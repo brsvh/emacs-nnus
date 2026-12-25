@@ -15,11 +15,6 @@
     nixpkgs = {
       url = "git+https://github.com/NixOS/nixpkgs.git?ref=nixos-unstable";
     };
-
-    textui = {
-      flake = false;
-      url = "git+https://github.com/yibie/textui.git?ref=main";
-    };
   };
 
   outputs =
@@ -27,7 +22,6 @@
       flake-parts,
       nixpkgs,
       self,
-      textui,
       ...
     }:
     let
@@ -119,25 +113,19 @@
           version = cargoManifest.workspace.package.version;
         };
 
-      emacsTextuiPackage =
+      emacs-textui =
         {
+          fetchFromGitHub,
           lib,
           melpaBuild,
           ...
         }:
         let
           inherit (lib)
-            head
             licenses
-            match
-            readFile
             ;
 
-          versionMatch = match ".*\n;; Version:[ \t]*([0-9]+(\\.[0-9]+)*)\n.*" (
-            readFile (textui + /textui.el)
-          );
-
-          version = if versionMatch != null then head versionMatch else "0.9.0";
+          version = "0.9.0";
         in
         melpaBuild {
           inherit
@@ -153,7 +141,13 @@
           };
 
           pname = "textui";
-          src = textui;
+
+          src = fetchFromGitHub {
+            hash = "sha256-wykekboJStk5Nv8tpYpgzgQTT+4W9hQlOndZbI6SLR0=";
+            owner = "yibie";
+            repo = "textui";
+            rev = "f3bf19109a1e5304ffcadd61809e975b47350e7c";
+          };
         };
 
       emacsNnusPackage =
@@ -248,7 +242,7 @@
 
                 scope = finalAttrs: _: {
                   nnus = finalAttrs.callPackage emacsNnusPackage { };
-                  textui = finalAttrs.callPackage emacsTextuiPackage { };
+                  textui = finalAttrs.callPackage emacs-textui { };
                 };
               in
               {
