@@ -33,6 +33,7 @@
 
 (require 'find-func)
 (require 'json)
+(require 'nnus-ipc)
 (require 'package)
 (require 'seq)
 (require 'subr-x)
@@ -162,6 +163,24 @@ Returns the diagnostic plist produced by `nnus-env-report'."
                "tmpfs"
              "inband"))))
     (message "%s" summary)
+    report))
+
+;;;###autoload
+(defun nnus-ping (&optional bytes)
+  "Connect to `nnusd', complete `hello', and display daemon status.
+With optional numeric prefix argument BYTES, echo a payload of that
+many bytes."
+  (interactive "P")
+  (let* ((count (if bytes (prefix-numeric-value bytes) 0))
+         (report (nnus-ipc-ping nil count)))
+    (message
+     "nnus ping: server=%s proto=%d stage=%s mode=%s bytes=%d rtt=%.2fms"
+     (plist-get report :server)
+     (plist-get report :proto)
+     (if (plist-get report :stage-enabled) "tmpfs" "inband")
+     (plist-get report :mode)
+     (plist-get report :bytes)
+     (plist-get report :rtt-ms))
     report))
 
 ;;;###autoload

@@ -107,7 +107,11 @@
               find target -maxdepth 3 -path '*/release/nnusctl' \
                 -type f | head -n 1
             )"
-            export NNUSCTL_BIN
+            NNUSD_BIN="$(
+              find target -maxdepth 3 -path '*/release/nnusd' \
+                -type f | head -n 1
+            )"
+            export NNUSCTL_BIN NNUSD_BIN
           '';
 
           version = cargoManifest.workspace.package.version;

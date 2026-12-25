@@ -1,0 +1,429 @@
+;;; nnus-ipc.el --- Unix socket IPC client for nnus -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>
+
+;; This file is not part of GNU Emacs.
+
+;; This file is free software: you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published
+;; by the Free Software Foundation, either version 3 of the License,
+;; or (at your option) any later version.
+
+;; This file is distributed in the hope that it will be useful, but
+;; WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+;; General Public License for more details.
+
+;; You should have received a copy of the GNU General Public License
+;; along with this file.  If not, see <https://www.gnu.org/licenses/>.
+
+;;; Commentary:
+
+;; Fixed 18-byte hexadecimal frame codec and hardened process filter
+;; for communicating with the external `nnusd' daemon over a local
+;; Unix domain socket.
+
+;;; Code:
+
+(require 'json)
+(require 'subr-x)
+
+(defconst nnus-ipc-protocol-version 1
+  "Wire protocol version spoken with `nnusd'.")
+
+(defconst nnus-ipc-max-json-bytes (* 4 1024 1024)
+  "Hard wire protocol limit for JSON header payload (4 MiB).")
+
+(defconst nnus-ipc-max-blob-bytes (* 64 1024 1024)
+  "Hard wire protocol limit for in-band binary blob (64 MiB).")
+
+(defconst nnus-ipc-stage-threshold (* 32 1024)
+  "Soft threshold (32 KiB) above which `stage/' bypass is preferred.")
+
+(defcustom nnus-socket-file nil
+  "Explicit file name of the `nnusd' Unix domain socket.
+When nil, resolve `$XDG_RUNTIME_DIR/nnus/nnusd.sock' if set and
+absolute, falling back to `$XDG_STATE_HOME/nnus/run/nnusd.sock'
+without ever using `/tmp'."
+  :type '(choice (const :tag "Default XDG socket" nil)
+                 (file :tag "Socket file"))
+  :group 'nnus)
+
+(defvar-local nnus-ipc--rx-cursor 1
+  "Buffer position of the first unconsumed byte in the rx buffer.")
+
+(defvar-local nnus-ipc--in-filter nil
+  "Non-nil while this receive buffer is draining incoming frames.")
+
+(defvar nnus-ipc--scratch nil
+  "Reusable multibyte scratch buffer for UTF-8 JSON decoding.")
+
+(defvar nnus-ipc--session-counter 0
+  "Monotonic counter for generating unique client session IDs.")
+
+(defvar nnus-ipc--dispatch-function #'nnus-ipc--default-dispatch
+  "Function called for each decoded frame.
+Called with `(PROC KIND MSG BUF BBEG END)' where `[BBEG, END)' in
+unibyte buffer BUF holds the raw binary blob valid until return.")
+
+(defvar nnus-ipc--protocol-error-function
+  #'nnus-ipc--default-protocol-error
+  "Function called as `(PROC POS)' on malformed or oversized header.")
+
+(defun nnus-ipc-socket-file (&optional explicit)
+  "Return the resolved `nnusd' Unix socket file name.
+Uses EXPLICIT when non-nil, then `nnus-socket-file', then
+`$XDG_RUNTIME_DIR/nnus/nnusd.sock', and finally
+`$XDG_STATE_HOME/nnus/run/nnusd.sock'."
+  (or explicit
+      nnus-socket-file
+      (let ((rt (getenv "XDG_RUNTIME_DIR")))
+        (when (and rt
+                   (not (string-empty-p rt))
+                   (file-name-absolute-p rt))
+          (expand-file-name "nnus/nnusd.sock" rt)))
+      (let* ((state (getenv "XDG_STATE_HOME"))
+             (base
+              (if (and state
+                       (not (string-empty-p state))
+                       (file-name-absolute-p state))
+                  state
+                (expand-file-name ".local/state" "~"))))
+        (expand-file-name "nnus/run/nnusd.sock" base))))
+
+(defun nnus-ipc--make-process-buffer (&optional name)
+  "Return a fresh unibyte receive buffer NAME.
+NAME defaults to \" *nnus-ipc*\"."
+  (let ((buf (generate-new-buffer (or name " *nnus-ipc*"))))
+    (with-current-buffer buf
+      (set-buffer-multibyte nil)
+      (buffer-disable-undo)
+      (setq nnus-ipc--rx-cursor 1
+            nnus-ipc--in-filter nil))
+    buf))
+
+(defun nnus-ipc--scratch ()
+  "Return the reusable multibyte JSON scratch buffer."
+  (or (and (buffer-live-p nnus-ipc--scratch) nnus-ipc--scratch)
+      (setq nnus-ipc--scratch
+            (with-current-buffer
+                (generate-new-buffer " *nnus-ipc-json*")
+              (buffer-disable-undo)
+              (current-buffer)))))
+
+(defsubst nnus-ipc--hex8 (pos)
+  "Parse 8 lowercase hex digits at POS, or return nil if malformed."
+  (let ((s (buffer-substring-no-properties pos (+ pos 8))))
+    (and (string-match-p "\\`[0-9a-f]\\{8\\}\\'" s)
+         (string-to-number s 16))))
+
+(defun nnus-ipc--parse-json (beg end)
+  "Decode UTF-8 JSON in [BEG, END) of the current unibyte buffer."
+  (let ((src (current-buffer))
+        (dst (nnus-ipc--scratch)))
+    (with-current-buffer dst
+      (erase-buffer))
+    (with-current-buffer src
+      (decode-coding-region beg end 'utf-8-unix dst))
+    (with-current-buffer dst
+      (goto-char (point-min))
+      (json-parse-buffer :object-type 'plist
+                         :array-type 'array
+                         :null-object nil
+                         :false-object :false))))
+
+(defun nnus-ipc--drain (proc buf)
+  "Dispatch every complete frame in BUF for PROC.
+Caller owns the batch-tail `delete-region' cleanup."
+  (let ((more t))
+    (while more
+      (setq more nil)
+      (with-current-buffer buf
+        (let ((c nnus-ipc--rx-cursor))
+          (when (>= (- (point-max) c) 18)
+            (let ((jlen (nnus-ipc--hex8 c))
+                  (blen (nnus-ipc--hex8 (+ c 8)))
+                  (kind (char-after (+ c 16))))
+              (if (not (and jlen
+                            blen
+                            (<= jlen nnus-ipc-max-json-bytes)
+                            (<= blen nnus-ipc-max-blob-bytes)
+                            (memq kind '(?q ?r ?e ?x))
+                            (eq (char-after (+ c 17)) ?\n)))
+                  (progn
+                    (setq nnus-ipc--rx-cursor (point-max))
+                    (funcall nnus-ipc--protocol-error-function proc c))
+                (let* ((jbeg (+ c 18))
+                       (bbeg (+ jbeg jlen))
+                       (end (+ bbeg blen)))
+                  (when (<= end (point-max))
+                    (setq nnus-ipc--rx-cursor end
+                          more t)
+                    (let ((msg
+                           (condition-case err
+                               (nnus-ipc--parse-json jbeg bbeg)
+                             (json-error
+                              (message "nnus-ipc: bad JSON frame: %S"
+                                       err)
+                              nil))))
+                      (when msg
+                        (condition-case-unless-debug err
+                            (funcall nnus-ipc--dispatch-function
+                                     proc kind msg buf bbeg end)
+                          (error
+                           (message "nnus-ipc: dispatch error: %S"
+                                    err)))))))))))))))
+
+(defun nnus-ipc--filter (proc chunk)
+  "Process filter for `nnusd' connection PROC receiving unibyte CHUNK."
+  (let ((buf (process-buffer proc)))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (save-excursion
+          (goto-char (point-max))
+          (insert chunk))
+        (unless nnus-ipc--in-filter
+          (setq nnus-ipc--in-filter t)
+          (unwind-protect
+              (nnus-ipc--drain proc buf)
+            (when (buffer-live-p buf)
+              (with-current-buffer buf
+                (when (> nnus-ipc--rx-cursor 1)
+                  (delete-region 1 nnus-ipc--rx-cursor)
+                  (setq nnus-ipc--rx-cursor 1))
+                (setq nnus-ipc--in-filter nil)))))))))
+
+(defun nnus-ipc--encode-frame (kind envelope &optional blob)
+  "Encode KIND, ENVELOPE plist, and optional unibyte BLOB into bytes."
+  (unless (memq kind '(?q ?r ?e ?x))
+    (error "Invalid IPC frame kind: %S" kind))
+  (let* ((raw-blob (or blob ""))
+         (json-bytes
+          (encode-coding-string
+           (json-serialize envelope
+                           :null-object nil
+                           :false-object :false)
+           'utf-8))
+         (jlen (length json-bytes))
+         (blen (length raw-blob)))
+    (when (multibyte-string-p raw-blob)
+      (error "IPC binary blob must be a unibyte string"))
+    (when (> jlen nnus-ipc-max-json-bytes)
+      (error "JSON payload (%d) exceeds 4 MiB wire limit" jlen))
+    (when (> blen nnus-ipc-max-blob-bytes)
+      (error "Blob payload (%d) exceeds 64 MiB wire limit" blen))
+    (let ((hdr (encode-coding-string
+                (format "%08x%08x%c\n" jlen blen kind)
+                'us-ascii)))
+      (concat hdr json-bytes raw-blob))))
+
+(defun nnus-ipc--default-dispatch (proc kind msg buf bbeg end)
+  "Deliver reply frame MSG of KIND on PROC to any waiting caller.
+Copies raw blob `[BBEG, END)' out of BUF while still valid."
+  (when (memq kind '(?r ?x))
+    (let* ((id (plist-get msg :i))
+           (pending (process-get proc 'nnus-ipc-pending))
+           (entry (and id pending (assq id pending)))
+           (blob (if (> end bbeg)
+                     (with-current-buffer buf
+                       (buffer-substring-no-properties bbeg end))
+                   (unibyte-string))))
+      (when entry
+        (setcdr entry (list :done t :kind kind :msg msg :blob blob)))
+      (when (and (eq kind ?x) (null id) pending)
+        (dolist (item pending)
+          (unless (plist-get (cdr item) :done)
+            (setcdr item (list :done t :kind ?x :msg msg
+                               :blob blob))))))))
+
+(defun nnus-ipc--default-protocol-error (proc pos)
+  "Handle a framing or wire-limit violation on PROC at POS."
+  (let ((pending (process-get proc 'nnus-ipc-pending)))
+    (dolist (item pending)
+      (unless (plist-get (cdr item) :done)
+        (setcdr item
+                (list :done t
+                      :kind ?x
+                      :msg (list :e (list :code "protocol_error"
+                                          :msg (format
+                                                "framing error at %d"
+                                                pos)))
+                      :blob (unibyte-string))))))
+  (when (process-live-p proc)
+    (delete-process proc)))
+
+(defun nnus-ipc--sentinel (proc _event)
+  "Wake pending synchronous requests when PROC closes."
+  (unless (process-live-p proc)
+    (let ((pending (process-get proc 'nnus-ipc-pending)))
+      (dolist (item pending)
+        (unless (plist-get (cdr item) :done)
+          (setcdr item
+                  (list :done t
+                        :kind ?x
+                        :msg (list :e (list :code "disconnected"
+                                            :msg "daemon disconnected"))
+                        :blob (unibyte-string))))))))
+
+(defun nnus-ipc-request (proc method &optional params blob timeout)
+  "Send RPC METHOD with PARAMS and optional unibyte BLOB on PROC.
+Waits up to TIMEOUT seconds (default 10) and returns a cons cell
+`(RESULT . REPLY-BLOB)'.  Signals an error on RPC or wire failure."
+  (unless (process-live-p proc)
+    (error "Connection to nnusd is not live"))
+  (let* ((id (1+ (or (process-get proc 'nnus-ipc-next-id) 0)))
+         (entry (cons id (list :done nil)))
+         (deadline (+ (float-time) (or timeout 10.0)))
+         (env (list :i id
+                    :m method
+                    :p (or params (make-hash-table :test 'equal))))
+         (wire (nnus-ipc--encode-frame ?q env blob)))
+    (process-put proc 'nnus-ipc-next-id id)
+    (process-put proc 'nnus-ipc-pending
+                 (cons entry (process-get proc 'nnus-ipc-pending)))
+    (unwind-protect
+        (progn
+          (process-send-string proc wire)
+          (while (and (not (plist-get (cdr entry) :done))
+                      (< (float-time) deadline)
+                      (process-live-p proc))
+            (accept-process-output
+             proc (max 0.01 (min 0.2 (- deadline (float-time))))))
+          (let ((res (cdr entry)))
+            (unless (plist-get res :done)
+              (error "Timed out waiting for nnusd reply to `%s'"
+                     method))
+            (let ((kind (plist-get res :kind))
+                  (msg (plist-get res :msg))
+                  (rblob (plist-get res :blob)))
+              (if (eq kind ?x)
+                  (let ((err (plist-get msg :e)))
+                    (error "Daemon error (%s): %s"
+                           (or (plist-get err :code) "unknown")
+                           (or (plist-get err :msg) "request failed")))
+                (cons (plist-get msg :r) rblob)))))
+      (process-put proc 'nnus-ipc-pending
+                   (delq entry (process-get proc 'nnus-ipc-pending))))))
+
+(defun nnus-ipc-connect (&optional socket-file timeout)
+  "Connect to `nnusd' at SOCKET-FILE and complete the `hello' handshake.
+TIMEOUT specifies the handshake timeout in seconds (default 10).
+Returns the live network process with `:hello' stored on its plist."
+  (let* ((sock (nnus-ipc-socket-file socket-file))
+         (buf (nnus-ipc--make-process-buffer))
+         (proc nil))
+    (condition-case err
+        (progn
+          (setq proc
+                (make-network-process
+                 :name "nnus-ipc"
+                 :buffer buf
+                 :family 'local
+                 :service sock
+                 :coding 'binary
+                 :noquery t
+                 :filter #'nnus-ipc--filter
+                 :sentinel #'nnus-ipc--sentinel))
+          (setq nnus-ipc--session-counter
+                (1+ nnus-ipc--session-counter))
+          (let* ((session (format "nnus-el-%d-%d"
+                                  (emacs-pid)
+                                  nnus-ipc--session-counter))
+                 (params (list :proto nnus-ipc-protocol-version
+                               :client "nnus.el/0.1.0"
+                               :emacs emacs-version
+                               :session session))
+                 (reply (nnus-ipc-request
+                         proc "hello" params nil timeout))
+                 (hello (car reply)))
+            (process-put proc 'nnus-ipc-hello hello)
+            proc))
+      (error
+       (when (and proc (process-live-p proc))
+         (delete-process proc))
+       (when (buffer-live-p buf)
+         (kill-buffer buf))
+       (signal (car err) (cdr err))))))
+
+(defun nnus-ipc-disconnect (proc)
+  "Close `nnusd' connection PROC and clean up its receive buffer."
+  (when proc
+    (let ((buf (process-buffer proc)))
+      (when (process-live-p proc)
+        (delete-process proc))
+      (when (buffer-live-p buf)
+        (kill-buffer buf)))))
+
+(defun nnus-ipc--make-pattern (len)
+  "Return a deterministic unibyte string of LEN bytes."
+  (let ((s (make-string len 0)))
+    (dotimes (i len)
+      (aset s i (logand i #xff)))
+    s))
+
+(defun nnus-ipc-ping (&optional socket-file bytes mode timeout)
+  "Connect to `nnusd' at SOCKET-FILE, run `hello' and `ping'.
+BYTES is the payload size to echo (default 0).  MODE is one of
+\"auto\", \"stage\", or \"inband\".  TIMEOUT is the RPC timeout in
+seconds.  Returns a diagnostic plist describing the round-trip."
+  (let* ((n (or bytes 0))
+         (req-mode (or mode "auto"))
+         (t0 (float-time))
+         (proc (nnus-ipc-connect socket-file timeout)))
+    (unwind-protect
+        (let* ((hello (process-get proc 'nnus-ipc-hello))
+               (stage-dir (plist-get hello :stage))
+               (payload (nnus-ipc--make-pattern n))
+               (use-stage
+                (cond
+                 ((equal req-mode "stage")
+                  (unless stage-dir
+                    (error "Daemon disabled staging bypass"))
+                  t)
+                 ((equal req-mode "inband") nil)
+                 (t (and stage-dir (> n nnus-ipc-stage-threshold)))))
+               (req-file
+                (when use-stage
+                  (let ((f (expand-file-name "el-ping-req" stage-dir))
+                        (coding-system-for-write 'binary))
+                    (with-temp-file f
+                      (set-buffer-multibyte nil)
+                      (insert payload))
+                    f)))
+               (params (if req-file
+                           (list :bytes n :mode req-mode
+                                 :file req-file)
+                         (list :bytes n :mode req-mode)))
+               (reply (nnus-ipc-request
+                       proc "ping" params
+                       (unless req-file payload)
+                       timeout))
+               (res (car reply))
+               (rblob (cdr reply))
+               (rfile (plist-get res :file))
+               (echoed
+                (if rfile
+                    (prog1
+                        (with-temp-buffer
+                          (set-buffer-multibyte nil)
+                          (insert-file-contents-literally rfile)
+                          (buffer-substring-no-properties
+                           (point-min) (point-max)))
+                      (ignore-errors (delete-file rfile)))
+                  rblob)))
+          (unless (equal echoed payload)
+            (error "Echo mismatch: sent %d bytes, got %d bytes"
+                   (length payload) (length echoed)))
+          (list :ok t
+                :server (plist-get hello :server)
+                :proto (plist-get hello :proto)
+                :stage stage-dir
+                :stage-enabled (and stage-dir t)
+                :bytes (plist-get res :bytes)
+                :mode (plist-get res :mode)
+                :pid (plist-get res :pid)
+                :rtt-ms (* 1e3 (- (float-time) t0))))
+      (nnus-ipc-disconnect proc))))
+
+(provide 'nnus-ipc)
+;;; nnus-ipc.el ends here

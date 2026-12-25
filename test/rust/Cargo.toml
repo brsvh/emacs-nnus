@@ -8,8 +8,10 @@ license.workspace = true
 publish = false
 
 [dependencies]
+libc.workspace = true
 nnus-core.workspace = true
 nnus-nntp.workspace = true
+nnus-proto.workspace = true
 serde_json.workspace = true
 
 [lints]

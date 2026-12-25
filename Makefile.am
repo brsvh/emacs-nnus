@@ -10,7 +10,7 @@ CARGO_BIN_DIR = $(abs_top_builddir)/target/$(CARGO_TARGET_SUBDIR)
 RUST_BINS = nnusd nnusctl
 
 # GNU Emacs Lisp frontend
-dist_lisp_LISP = lisp/nnus.el
+dist_lisp_LISP = lisp/nnus-ipc.el lisp/nnus.el
 AM_ELCFLAGS = -L "$(srcdir)/lisp" $(EMACS_TEXTUI_FLAG)
 ELISP_CHECK_FILES = \
 	$(dist_lisp_LISP) \
@@ -18,6 +18,7 @@ ELISP_CHECK_FILES = \
 	test/lisp/run-tests.el \
 	test/lisp/nnus-tests.el \
 	test/lisp/nnus-env-tests.el \
+	test/lisp/nnus-ipc-tests.el \
 	test/bench/nnus-bench.el
 
 # GNU Texinfo & man documentation
@@ -51,21 +52,31 @@ EXTRA_DIST = \
 	src/ctl/Cargo.toml \
 	src/ctl/src/doctor.rs \
 	src/ctl/src/main.rs \
+	src/ctl/src/ping.rs \
 	src/ctl/src/platform.rs \
 	src/daemon/Cargo.toml \
 	src/daemon/src/main.rs \
+	src/daemon/src/runtime.rs \
+	src/daemon/src/server.rs \
 	src/nntp/Cargo.toml \
 	src/nntp/src/lib.rs \
+	src/proto/Cargo.toml \
+	src/proto/src/error.rs \
+	src/proto/src/frame.rs \
+	src/proto/src/lib.rs \
+	src/proto/src/msg.rs \
 	test/bench/Cargo.toml \
 	test/bench/benches/smoke.rs \
 	test/bench/nnus-bench.el \
 	test/bench/src/lib.rs \
 	test/lisp/nnus-env-tests.el \
+	test/lisp/nnus-ipc-tests.el \
 	test/lisp/nnus-tests.el \
 	test/lisp/run-tests.el \
 	test/rust/Cargo.toml \
 	test/rust/src/lib.rs \
 	test/rust/tests/m0_blackbox.rs \
+	test/rust/tests/m1_blackbox.rs \
 	test/rust/tests/smoke.rs
 
 .PHONY: \
@@ -104,7 +115,8 @@ uninstall-local:
 
 rust-check: rust-build
 	NNUSCTL_BIN="$(CARGO_BIN_DIR)/nnusctl" \
-		$(CARGO) test $(CARGO_COMMON_FLAGS) --workspace --exclude nnus-bench
+	NNUSD_BIN="$(CARGO_BIN_DIR)/nnusd" \
+	$(CARGO) test $(CARGO_COMMON_FLAGS) --workspace --exclude nnus-bench
 	$(CARGO) clippy $(CARGO_COMMON_FLAGS) \
 		--workspace --all-targets -- -D warnings
 
@@ -112,14 +124,15 @@ gnus-check:
 	$(SHELL) "$(srcdir)/build-aux/check-no-gnus.sh" \
 		"$(srcdir)/lisp" "$(srcdir)/test/lisp" "$(srcdir)/test/bench"
 
-elisp-check:
+elisp-check: rust-build
 	@for f in $(ELISP_CHECK_FILES); do \
 		$(EMACS) --batch -Q -L "$(srcdir)/lisp" -L "$(srcdir)/test/lisp" \
 		$(EMACS_TEXTUI_FLAG) \
 		-l "$(srcdir)/build-aux/check-elisp.el" "$(srcdir)/$$f" \
 		|| exit $$?; \
 	done
-	$(EMACS) --batch -Q -L "$(srcdir)/lisp" $(EMACS_TEXTUI_FLAG) \
+	NNUSD_BIN="$(CARGO_BIN_DIR)/nnusd" \
+		$(EMACS) --batch -Q -L "$(srcdir)/lisp" $(EMACS_TEXTUI_FLAG) \
 		-l "$(srcdir)/test/lisp/run-tests.el"
 
 check-local: rust-check gnus-check elisp-check

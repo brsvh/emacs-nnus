@@ -15,17 +15,165 @@
 
 //! `nnusd` -- background mail and news daemon for `nnus`.
 
+mod runtime;
+mod server;
+
 use std::env;
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
+
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::watch;
+
+use crate::runtime::DaemonPaths;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Command {
+    Help,
+    Version,
+    Serve {
+        foreground: bool,
+        socket: Option<PathBuf>,
+    },
+}
+
+fn parse_args(args: &[String]) -> Result<Command, String> {
+    if args.is_empty() {
+        return Ok(Command::Help);
+    }
+
+    let mut foreground = false;
+    let mut socket: Option<PathBuf> = None;
+    let mut idx = 0usize;
+
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        match arg {
+            "-h" | "--help" => return Ok(Command::Help),
+            "-V" | "--version" => return Ok(Command::Version),
+            "-f" | "--foreground" => foreground = true,
+            "--socket" => {
+                idx += 1;
+                let Some(val) = args.get(idx) else {
+                    return Err("option '--socket' requires a path"
+                        .to_owned());
+                };
+                socket = Some(PathBuf::from(val));
+            }
+            _ if arg.starts_with("--socket=") => {
+                let val = &arg["--socket=".len()..];
+                if val.is_empty() {
+                    return Err("option '--socket' requires a path"
+                        .to_owned());
+                }
+                socket = Some(PathBuf::from(val));
+            }
+            other => {
+                return Err(format!("unrecognized option '{other}'"));
+            }
+        }
+        idx += 1;
+    }
+
+    Ok(Command::Serve { foreground, socket })
+}
+
+fn print_help(out: &mut impl Write) {
+    let _ = writeln!(out, "Usage: nnusd [OPTION]...");
+    let _ = writeln!(
+        out,
+        "Background daemon for {}.",
+        nnus_core::PACKAGE_NAME
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "  -f, --foreground       run in the foreground"
+    );
+    let _ = writeln!(
+        out,
+        "      --socket=PATH      listen on Unix socket PATH"
+    );
+    let _ = writeln!(
+        out,
+        "  -h, --help             display this help and exit"
+    );
+    let _ = writeln!(
+        out,
+        "  -V, --version          output version information and exit"
+    );
+}
+
+fn init_tracing() {
+    let filter =
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| {
+                tracing_subscriber::EnvFilter::new("nnusd=info")
+            });
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(io::stderr)
+        .with_ansi(false)
+        .try_init();
+}
+
+fn run_server(
+    socket: Option<PathBuf>,
+    err: &mut impl Write,
+) -> ExitCode {
+    init_tracing();
+
+    let paths = match DaemonPaths::resolve(socket.as_deref()) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = writeln!(err, "nnusd: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            let _ =
+                writeln!(err, "nnusd: failed starting runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let res = rt.block_on(async move {
+        let (tx, rx) = watch::channel(false);
+        let mut sigint = signal(SignalKind::interrupt())?;
+        let mut sigterm = signal(SignalKind::terminate())?;
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = sigint.recv() => {}
+                _ = sigterm.recv() => {}
+            }
+            let _ = tx.send(true);
+        });
+        server::serve(paths, rx).await
+    });
+
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            let _ = writeln!(err, "nnusd: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
 
 fn run(
     args: &[String],
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> ExitCode {
-    match args.first().map(String::as_str) {
-        Some("--version" | "-V") => {
+    match parse_args(args) {
+        Ok(Command::Version) => {
             let _ = writeln!(
                 out,
                 "nnusd ({}) {}",
@@ -34,27 +182,25 @@ fn run(
             );
             ExitCode::SUCCESS
         }
-        Some("--help" | "-h") | None => {
-            let _ = writeln!(out, "Usage: nnusd [OPTION]");
-            let _ = writeln!(
-                out,
-                "Background daemon for {}.",
-                nnus_core::PACKAGE_NAME
-            );
-            let _ = writeln!(out);
-            let _ = writeln!(
-                out,
-                "  -h, --help     display this help and exit"
-            );
-            let _ = writeln!(
-                out,
-                "  -V, --version  output version information and exit"
-            );
+        Ok(Command::Help) => {
+            print_help(out);
             ExitCode::SUCCESS
         }
-        Some(other) => {
-            let _ =
-                writeln!(err, "nnusd: unrecognized option '{other}'");
+        Ok(Command::Serve {
+            foreground: false, ..
+        }) => {
+            let _ = writeln!(
+                err,
+                "nnusd: pass --foreground to run the daemon"
+            );
+            ExitCode::from(2)
+        }
+        Ok(Command::Serve {
+            foreground: true,
+            socket,
+        }) => run_server(socket, err),
+        Err(msg) => {
+            let _ = writeln!(err, "nnusd: {msg}");
             let _ = writeln!(
                 err,
                 "Try 'nnusd --help' for more information."
@@ -66,8 +212,8 @@ fn run(
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    let mut stdout = io::stdout().lock();
-    let mut stderr = io::stderr().lock();
+    let mut stdout = io::stdout();
+    let mut stderr = io::stderr();
     run(&args, &mut stdout, &mut stderr)
 }
 
@@ -98,6 +244,24 @@ mod tests {
         assert!(
             String::from_utf8_lossy(&err)
                 .contains("unrecognized option")
+        );
+    }
+
+    #[test]
+    fn parses_foreground_and_socket() {
+        let cmd = parse_args(&[
+            "--foreground".to_owned(),
+            "--socket".to_owned(),
+            "/run/user/1000/nnus/test.sock".to_owned(),
+        ]);
+        assert_eq!(
+            cmd,
+            Ok(Command::Serve {
+                foreground: true,
+                socket: Some(PathBuf::from(
+                    "/run/user/1000/nnus/test.sock"
+                )),
+            })
         );
     }
 }

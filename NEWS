@@ -16,7 +16,17 @@ Added 'nnus-check-env' (and 'nnus-env-report') to verify Emacs >= 30.1,
 native JSON support, 'textui' availability, and 'nnusctl' diagnostics.
 Added user options 'nnus-ctl-program' and 'nnus-daemon-program'.
 
+*** Daemon IPC client and ping command.
+Added 'nnus-ipc.el' implementing the hardened 18-byte framed Unix
+domain socket client, user option 'nnus-socket-file', and interactive
+command 'nnus-ping' to verify daemon connectivity and staging mode.
+
 ** Daemon (nnusd)
+
+*** Foreground Unix socket listener and handshake.
+Added 'nnusd --foreground [--socket PATH]' with 'flock' single-instance
+locking, 0600 socket permissions, protocol version 1 'hello' and 'ping'
+RPCs, automatic tmpfs 'stage/<session>/' cleanup, and in-band fallback.
 
 ** Command-line utility (nnusctl)
 
@@ -25,6 +35,11 @@ Added 'nnusctl doctor [--json]' to report resolved XDG directories,
 'XDG_RUNTIME_DIR' tmpfs staging eligibility (never falling back to
 '/tmp'), 'FS_NOCOMP_FL' pack-directory support, linked SQLite version,
 and GnuPG availability.
+
+*** Daemon ping subcommand.
+Added 'nnusctl ping [--bytes N] [--stage|--inband] [--socket PATH]
+[--json]' to test daemon handshakes and byte-exact echo across both
+tmpfs staging and degraded in-band blob paths.
 
 ** Build system and documentation
 

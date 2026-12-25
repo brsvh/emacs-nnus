@@ -14,10 +14,25 @@ license = "GPL-3.0-or-later"
 libc = "0.2"
 nnus-core = { path = "src/core" }
 nnus-nntp = { path = "src/nntp" }
+nnus-proto = { path = "src/proto" }
 rusqlite = { version = "0.44", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+tokio = { version = "1", features = [
+  "io-util",
+  "macros",
+  "net",
+  "rt-multi-thread",
+  "signal",
+  "sync",
+  "time",
+] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = [
+  "env-filter",
+  "fmt",
+] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

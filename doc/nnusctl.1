@@ -20,6 +20,22 @@ along with gpg and gpg-agent availability.
 Pass
 .B \-\-json
 for machine-readable JSON output on stdout.
+.TP
+.B ping
+[\fB\-\-bytes\fR \fIN\fR]
+[\fB\-\-stage\fR|\fB\-\-inband\fR]
+[\fB\-\-socket\fR \fIPATH\fR]
+[\fB\-\-json\fR]
+Connect to
+.BR nnusd (1),
+complete the protocol version 1
+.B hello
+handshake, echo
+.I N
+binary bytes, and verify byte-for-byte fidelity across in-band blobs
+or tmpfs
+.I stage/
+bypass files.
 .SH OPTIONS
 .TP
 .BR \-h ", " \-\-help

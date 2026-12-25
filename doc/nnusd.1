@@ -3,13 +3,35 @@
 nnusd \- background mail and news daemon for nnus
 .SH SYNOPSIS
 .B nnusd
-[\fIOPTION\fR]
+[\fIOPTION\fR]...
 .SH DESCRIPTION
 .B nnusd
 is the external background daemon for the GNU Emacs
 .B nnus
 mail and news reader.
+It listens on a local Unix domain socket (mode 0600) protected by an
+exclusive
+.BR flock (2)
+instance lock and speaks the 18-byte hexadecimal framed IPC protocol.
+When
+.B XDG_RUNTIME_DIR
+is mounted on tmpfs, payloads larger than 32 KiB use per-session
+staging files that are removed on disconnect; otherwise staging is
+disabled and payloads up to 64 MiB are transferred in-band without
+ever using
+.IR /tmp .
 .SH OPTIONS
+.TP
+.BR \-f ", " \-\-foreground
+Run the daemon in the foreground until
+.B SIGINT
+or
+.BR SIGTERM .
+.TP
+.BI \-\-socket= PATH
+Listen on Unix domain socket
+.I PATH
+instead of the default XDG runtime socket.
 .TP
 .BR \-h ", " \-\-help
 Display help text and exit.

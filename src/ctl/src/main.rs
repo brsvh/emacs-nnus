@@ -16,13 +16,16 @@
 //! `nnusctl` -- command-line control utility for `nnus`.
 
 mod doctor;
+mod ping;
 mod platform;
 
 use std::env;
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use nnus_core::XdgPaths;
+use nnus_proto::PingMode;
 
 fn print_help(out: &mut impl Write) {
     let _ = writeln!(out, "Usage: nnusctl [OPTION] | COMMAND [ARGS]");
@@ -36,6 +39,17 @@ fn print_help(out: &mut impl Write) {
     let _ = writeln!(
         out,
         "  doctor [--json]  inspect XDG paths, tmpfs, and tools"
+    );
+    let _ = writeln!(
+        out,
+        concat!(
+            "  ping [--bytes N] [--stage|--inband] [--socket PATH] ",
+            "[--json]"
+        )
+    );
+    let _ = writeln!(
+        out,
+        "                   handshake with nnusd and echo payload"
     );
     let _ = writeln!(out);
     let _ = writeln!(out, "Options:");
@@ -96,6 +110,128 @@ fn run_doctor(
     ExitCode::SUCCESS
 }
 
+fn run_ping(
+    rest: &[String],
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> ExitCode {
+    let mut socket: Option<PathBuf> = None;
+    let mut bytes: usize = 0;
+    let mut mode = PingMode::Auto;
+    let mut json = false;
+    let mut idx = 0usize;
+
+    while idx < rest.len() {
+        let arg = rest[idx].as_str();
+        match arg {
+            "-h" | "--help" => {
+                let _ = writeln!(
+                    out,
+                    concat!(
+                        "Usage: nnusctl ping [--socket PATH] ",
+                        "[--bytes N] [--stage|--inband] [--json]"
+                    )
+                );
+                return ExitCode::SUCCESS;
+            }
+            "--json" => json = true,
+            "--stage" => mode = PingMode::Stage,
+            "--inband" => mode = PingMode::Inband,
+            "--bytes" => {
+                idx += 1;
+                let Some(val) = rest.get(idx) else {
+                    let _ = writeln!(
+                        err,
+                        "nnusctl ping: '--bytes' requires an integer"
+                    );
+                    return ExitCode::from(2);
+                };
+                match val.parse::<usize>() {
+                    Ok(n) => bytes = n,
+                    Err(_) => {
+                        let _ = writeln!(
+                            err,
+                            "nnusctl ping: invalid byte count '{val}'"
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            _ if arg.starts_with("--bytes=") => {
+                let val = &arg["--bytes=".len()..];
+                match val.parse::<usize>() {
+                    Ok(n) => bytes = n,
+                    Err(_) => {
+                        let _ = writeln!(
+                            err,
+                            "nnusctl ping: invalid byte count '{val}'"
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--socket" => {
+                idx += 1;
+                let Some(val) = rest.get(idx) else {
+                    let _ = writeln!(
+                        err,
+                        "nnusctl ping: '--socket' requires a path"
+                    );
+                    return ExitCode::from(2);
+                };
+                socket = Some(PathBuf::from(val));
+            }
+            _ if arg.starts_with("--socket=") => {
+                let val = &arg["--socket=".len()..];
+                if val.is_empty() {
+                    let _ = writeln!(
+                        err,
+                        "nnusctl ping: '--socket' requires a path"
+                    );
+                    return ExitCode::from(2);
+                }
+                socket = Some(PathBuf::from(val));
+            }
+            other => {
+                let _ = writeln!(
+                    err,
+                    "nnusctl ping: unrecognized option '{other}'"
+                );
+                return ExitCode::from(2);
+            }
+        }
+        idx += 1;
+    }
+
+    let opts = ping::PingOptions {
+        socket,
+        bytes,
+        mode,
+        json,
+    };
+
+    match ping::execute(&opts) {
+        Ok(report) => {
+            if opts.json {
+                if let Err(e) =
+                    serde_json::to_writer_pretty(&mut *out, &report)
+                {
+                    let _ = writeln!(err, "nnusctl ping: {e}");
+                    return ExitCode::FAILURE;
+                }
+                let _ = writeln!(out);
+            } else {
+                ping::write_human(&report, out);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(msg) => {
+            let _ = writeln!(err, "nnusctl ping: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn run(
     args: &[String],
     out: &mut impl Write,
@@ -116,6 +252,7 @@ fn run(
             ExitCode::SUCCESS
         }
         Some("doctor") => run_doctor(&args[1..], out, err),
+        Some("ping") => run_ping(&args[1..], out, err),
         Some(other) => {
             let _ = writeln!(
                 err,

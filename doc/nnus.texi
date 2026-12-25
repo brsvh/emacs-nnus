@@ -74,6 +74,22 @@ GNU Emacs is version 30.1 or newer, that native JSON parsing
 available with its required functions, and that @command{nnusctl} can
 report XDG directory status.
 
+@findex nnus-ping
+  Once @command{nnusd} is running, you can test the Unix domain socket
+connection from Emacs with @kbd{M-x nnus-ping}.  It completes the
+protocol version 1 @code{hello} handshake, echoes an optional byte
+count supplied via prefix argument, and reports the daemon version and
+staging mode in the echo area.
+
+@defopt nnus-socket-file
+Explicit file name of the @command{nnusd} Unix domain socket.  When
+@code{nil} (the default), @code{nnus} resolves
+@file{$XDG_RUNTIME_DIR/nnus/nnusd.sock} if @env{XDG_RUNTIME_DIR} is
+set and absolute, falling back to
+@file{$XDG_STATE_HOME/nnus/run/nnusd.sock} without ever using
+@file{/tmp}.
+@end defopt
+
 @defopt nnus-ctl-program
 Name or file path of the @command{nnusctl} executable invoked by
 @code{nnus-check-env} and administrative helpers.  The default value
@@ -88,8 +104,34 @@ default value is @code{"nnusd"}.
 @node Invoking nnusd
 @chapter Invoking @command{nnusd}
 
-  Run @command{nnusd} @option{--help} to display available command-line
-options.
+  The @command{nnusd} daemon listens on a local Unix domain socket
+(mode @code{0600}) guarded by an exclusive @code{flock} lock file so
+only one daemon instance runs per runtime directory.  When
+@env{XDG_RUNTIME_DIR} is mounted on @code{tmpfs}, payloads larger than
+32 KiB use per-session files under
+@file{$XDG_RUNTIME_DIR/nnus/stage/@var{session}/} that are removed
+automatically when the client disconnects.  Otherwise @command{nnusd}
+disables staging and transfers payloads up to 64 MiB in-band without
+ever writing to @file{/tmp}.
+
+@table @option
+@item -f
+@itemx --foreground
+Run the daemon in the foreground until interrupted by @code{SIGINT} or
+@code{SIGTERM}.
+
+@item --socket=@var{file}
+Listen on Unix domain socket @var{file} instead of the default XDG
+socket path.
+
+@item -h
+@itemx --help
+Display usage information and exit.
+
+@item -V
+@itemx --version
+Output version information and exit.
+@end table
 
 @node Invoking nnusctl
 @chapter Invoking @command{nnusctl}
@@ -107,6 +149,14 @@ is not), probe @code{FS_NOCOMP_FL} support on pack directories, and
 report the linked SQLite library version (@code{STRICT} table support)
 along with @command{gpg} and @command{gpg-agent} availability.  Pass
 @option{--json} for machine-readable JSON output on standard output.
+
+@item ping [@var{options}]
+Connect to @command{nnusd}, perform the protocol version 1
+@code{hello} handshake, echo @var{n} binary bytes, and verify
+byte-for-byte fidelity.  Supported options are @option{--bytes @var{n}},
+@option{--stage}, @option{--inband}, @option{--socket @var{file}}, and
+@option{--json}.  By default payloads above 32 KiB use @file{stage/}
+when available and fall back to in-band blobs otherwise.
 @end table
 
 @node GNU Free Documentation License
