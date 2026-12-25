@@ -1,0 +1,133 @@
+# Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>
+# Top-level GNU Automake file for nnus.
+
+CARGO_COMMON_FLAGS = \
+	--manifest-path "$(abs_top_srcdir)/Cargo.toml" \
+	--target-dir "$(abs_top_builddir)/target" \
+	--locked
+
+CARGO_BIN_DIR = $(abs_top_builddir)/target/$(CARGO_TARGET_SUBDIR)
+RUST_BINS = nnusd nnusctl
+
+# GNU Emacs Lisp frontend
+dist_lisp_LISP = lisp/nnus.el
+AM_ELCFLAGS = -L "$(srcdir)/lisp" $(EMACS_TEXTUI_FLAG)
+ELISP_CHECK_FILES = \
+	$(dist_lisp_LISP) \
+	build-aux/check-elisp.el \
+	test/lisp/run-tests.el \
+	test/lisp/nnus-tests.el \
+	test/bench/nnus-bench.el
+
+# GNU Texinfo & man documentation
+info_TEXINFOS = doc/nnus.texi
+doc_nnus_TEXINFOS = doc/fdl.texi
+dist_man1_MANS = doc/nnusd.1 doc/nnusctl.1
+
+EXTRA_DIST = \
+	COPYING \
+	NEWS \
+	README \
+	Cargo.toml \
+	Cargo.lock \
+	autogen.sh \
+	.dir-locals.el \
+	flake.nix \
+	flake.lock \
+	tool/checks.nix \
+	tool/flake.nix \
+	tool/flake.lock \
+	tool/flake-module.nix \
+	tool/formatter.nix \
+	tool/devshells/default.nix \
+	build-aux/check-elisp.el \
+	build-aux/check-no-gnus.sh \
+	src/core/Cargo.toml \
+	src/core/src/lib.rs \
+	src/ctl/Cargo.toml \
+	src/ctl/src/main.rs \
+	src/daemon/Cargo.toml \
+	src/daemon/src/main.rs \
+	test/bench/Cargo.toml \
+	test/bench/benches/smoke.rs \
+	test/bench/nnus-bench.el \
+	test/bench/src/lib.rs \
+	test/lisp/nnus-tests.el \
+	test/lisp/run-tests.el \
+	test/rust/Cargo.toml \
+	test/rust/src/lib.rs \
+	test/rust/tests/smoke.rs
+
+.PHONY: \
+	all-local \
+	bench \
+	bench-elisp \
+	bench-rust \
+	check-live \
+	check-local \
+	clean-local \
+	elisp-check \
+	gnus-check \
+	install-exec-local \
+	rust-build \
+	rust-check \
+	uninstall-local
+
+rust-build:
+	$(CARGO) build $(CARGO_COMMON_FLAGS) $(CARGO_PROFILE_FLAG)
+
+all-local: rust-build
+
+install-exec-local: rust-build
+	$(MKDIR_P) "$(DESTDIR)$(bindir)"
+	@for bin in $(RUST_BINS); do \
+		echo " $(INSTALL_PROGRAM) '$(CARGO_BIN_DIR)/$$bin'" \
+		"'$(DESTDIR)$(bindir)/$$bin'"; \
+		$(INSTALL_PROGRAM) "$(CARGO_BIN_DIR)/$$bin" \
+		"$(DESTDIR)$(bindir)/$$bin" || exit $$?; \
+	done
+
+uninstall-local:
+	@for bin in $(RUST_BINS); do \
+		rm -f "$(DESTDIR)$(bindir)/$$bin"; \
+	done
+
+rust-check:
+	$(CARGO) test $(CARGO_COMMON_FLAGS) --workspace --exclude nnus-bench
+	$(CARGO) clippy $(CARGO_COMMON_FLAGS) \
+		--workspace --all-targets -- -D warnings
+
+gnus-check:
+	$(SHELL) "$(srcdir)/build-aux/check-no-gnus.sh" \
+		"$(srcdir)/lisp" "$(srcdir)/test/lisp" "$(srcdir)/test/bench"
+
+elisp-check:
+	@for f in $(ELISP_CHECK_FILES); do \
+		$(EMACS) --batch -Q -L "$(srcdir)/lisp" -L "$(srcdir)/test/lisp" \
+		$(EMACS_TEXTUI_FLAG) \
+		-l "$(srcdir)/build-aux/check-elisp.el" "$(srcdir)/$$f" \
+		|| exit $$?; \
+	done
+	$(EMACS) --batch -Q -L "$(srcdir)/lisp" $(EMACS_TEXTUI_FLAG) \
+		-l "$(srcdir)/test/lisp/run-tests.el"
+
+check-local: rust-check gnus-check elisp-check
+
+check-live:
+	$(CARGO) test $(CARGO_COMMON_FLAGS) -p nnus-testkit -- --ignored
+
+bench-rust:
+	$(MKDIR_P) "$(abs_top_builddir)/bench-results"
+	NNUS_BENCH_OUT="$(abs_top_builddir)/bench-results/rust.json" \
+		$(CARGO) bench $(CARGO_COMMON_FLAGS) -p nnus-bench
+
+bench-elisp:
+	$(MKDIR_P) "$(abs_top_builddir)/bench-results"
+	NNUS_BENCH_OUT="$(abs_top_builddir)/bench-results/elisp.json" \
+		$(EMACS) --batch -Q -L "$(srcdir)/lisp" $(EMACS_TEXTUI_FLAG) \
+		-l "$(srcdir)/test/bench/nnus-bench.el"
+
+bench: bench-rust bench-elisp
+
+clean-local:
+	rm -rf "$(abs_top_builddir)/target" "$(abs_top_builddir)/bench-results"

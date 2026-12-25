@@ -1,0 +1,18 @@
+[package]
+name = "nnus-bench"
+authors.workspace = true
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+nnus-core.workspace = true
+
+[[bench]]
+name = "smoke"
+harness = false
+
+[lints]
+workspace = true

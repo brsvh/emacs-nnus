@@ -1,0 +1,64 @@
+# .gitignore --- Git untracked files -*- mode: gitignore; -*-
+
+# autotools
+/INSTALL
+/Makefile
+/Makefile.in
+/aclocal.m4
+/autom4te.cache
+/build-aux/elisp-comp
+/build-aux/install-sh
+/build-aux/mdate-sh
+/build-aux/missing
+/build-aux/texinfo.tex
+/config.log
+/config.status
+/configure
+/configure~
+
+# devshells
+/.editorconfig
+/.rustfmt.toml
+/prek.toml
+/treefmt.toml
+
+# direnv
+/.envrc
+/.direnv
+
+# doc
+/doc/nnus.info
+/doc/stamp-vti
+/doc/version.texi
+/doc/*.aux
+/doc/*.cp
+/doc/*.fn
+/doc/*.ky
+/doc/*.log
+/doc/*.pg
+/doc/*.toc
+/doc/*.tp
+/doc/*.vr
+
+# emacs
+*-autoloads.el
+*-pkg.el
+*.elc
+/.dir-locals-2.el
+/TAGS
+/dist
+/local
+
+# nix
+/repl-result-out
+/result
+/result-*
+
+# rust
+/debug
+/target
+
+# test
+/bench-results
+
+# .gitignore ends here

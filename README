@@ -1,0 +1,66 @@
+# README --- Emacs nnus README -*- mode: org; -*-
+
+#+begin_quote
+Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>.
+
+Permission is granted to copy, distribute and/or modify this document
+under the terms of the GNU Free Documentation License, Version 1.3 or
+any later version published by the Free Software Foundation; with no
+Invariant Sections, no Front-Cover Texts, and no Back-Cover Texts.  A
+copy of the license is included in the file =doc/fdl.texi=.
+#+end_quote
+
+#+startup: noindent
+
+* emacs-nnus
+
+~nnus~ is a modern, daemon-backed mail and news reader for GNU Emacs.
+It separates user interaction from protocol, storage, and indexing work:
+
+- ~lisp/nnus.el~ provides a lightweight GNU Emacs Lisp frontend.
+- ~nnusd~ (Rust) handles synchronization, storage, indexing, MIME,
+  cryptography, and outbound queuing.
+- ~nnusctl~ (Rust) provides command-line diagnostics and control.
+
+** Getting Started
+
+*** Prerequisites
+
+- GNU Emacs 30.1 or later
+- Rust toolchain (Edition 2024) and Cargo
+- GNU Autoconf, GNU Automake, GNU M4, GNU Make, and GNU Texinfo
+
+A Nix flake development shell (~nix develop~) provides the full
+toolchain, formatters (~nix fmt~), and EditorConfig checks.
+
+*** Build and Install
+
+From a repository checkout:
+
+#+begin_src sh
+./autogen.sh
+./configure
+make
+make check
+make install
+#+end_src
+
+Useful ~configure~ options:
+
+- ~--enable-debug~ :: Build Rust crates in the debug profile.
+- ~--with-textui=DIR~ :: Add ~DIR~ to Emacs ~load-path~ for
+  ~yibie/textui~.
+
+** Development
+
+Enter the development shell with ~nix develop~ (or ~direnv allow~) to
+generate ~.editorconfig~, ~treefmt.toml~, and ~prek.toml~ and install
+the pre-commit formatting hook.  Run ~nix fmt~ to format all project
+files and ~editorconfig-checker~ to verify style constraints.
+
+** License
+
+Program source files are licensed under the GNU General Public License,
+Version 3 or (at your option) any later version; see =COPYING=.
+Documentation files are licensed under the GNU Free Documentation
+License, Version 1.3 or later; see =doc/fdl.texi=.

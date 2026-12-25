@@ -1,0 +1,27 @@
+[workspace]
+members = ["src/*", "test/rust", "test/bench"]
+default-members = ["src/*"]
+resolver = "3"
+
+[workspace.package]
+authors = ["Bingshan Chang <chang@bingshan.org>"]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+nnus-core = { path = "src/core" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+dbg_macro = "deny"
+await_holding_lock = "deny"
