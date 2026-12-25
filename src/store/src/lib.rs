@@ -26,7 +26,8 @@ mod writer;
 
 pub use error::StoreError;
 pub use hash::{
-    encode_refs_blob, mid_hash, normalize_mid, normalize_subject,
+    ParsedRefs, encode_refs_blob, is_reply_subject, mid_hash,
+    normalize_mid, normalize_subject, parse_refs_tokens,
     parse_rfc2822_timestamp, subj_hash,
 };
 pub use marks::{

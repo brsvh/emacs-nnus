@@ -26,6 +26,7 @@ use nnus_store::{
     MarkOp, StoreReader, StoreWriter, parse_num_ranges,
     parse_overview_tsv_line,
 };
+use nnus_thread::import_and_stitch_overviews;
 use serde::Serialize;
 
 const DEFAULT_BATCH_SIZE: usize = 5000;
@@ -102,6 +103,7 @@ fn run_import_tsv(
     let mut account_name: Option<String> = None;
     let mut db_path: Option<PathBuf> = None;
     let mut batch_size = DEFAULT_BATCH_SIZE;
+    let mut stitch = true;
     let mut json = false;
     let mut i = 0;
 
@@ -113,12 +115,13 @@ fn run_import_tsv(
                     concat!(
                         "Usage: nnusctl db import-tsv FILE ",
                         "--account NAME [--db FILE] [--batch N] ",
-                        "[--json]"
+                        "[--no-stitch] [--json]"
                     )
                 );
                 return ExitCode::SUCCESS;
             }
             "--json" => json = true,
+            "--no-stitch" => stitch = false,
             "--account" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
@@ -240,9 +243,18 @@ fn run_import_tsv(
                             &mut batch,
                             Vec::with_capacity(batch_size),
                         );
-                        match writer
-                            .import_overviews(acct_id, to_send)
-                        {
+                        let step = if stitch {
+                            import_and_stitch_overviews(
+                                &writer, acct_id, to_send,
+                            )
+                            .map(|(imp, _)| imp)
+                            .map_err(|e| e.to_string())
+                        } else {
+                            writer
+                                .import_overviews(acct_id, to_send)
+                                .map_err(|e| e.to_string())
+                        };
+                        match step {
                             Ok(res) => {
                                 total_rows += res.rows_processed;
                                 total_msgs += res.messages_inserted;
@@ -268,7 +280,16 @@ fn run_import_tsv(
     }
 
     if !batch.is_empty() {
-        match writer.import_overviews(acct_id, batch) {
+        let step = if stitch {
+            import_and_stitch_overviews(&writer, acct_id, batch)
+                .map(|(imp, _)| imp)
+                .map_err(|e| e.to_string())
+        } else {
+            writer
+                .import_overviews(acct_id, batch)
+                .map_err(|e| e.to_string())
+        };
+        match step {
             Ok(res) => {
                 total_rows += res.rows_processed;
                 total_msgs += res.messages_inserted;

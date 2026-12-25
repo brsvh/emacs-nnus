@@ -1,0 +1,737 @@
+// Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>
+
+// nnus is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+
+// nnus is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+// General Public License for more details.
+
+// You should have received a copy of the GNU General Public License
+// along with nnus.  If not, see <https://www.gnu.org/licenses/>.
+
+//! M4 black-box tests for incremental JWZ stitching,
+//! `provisional_parent` authoritative override, 20-shuffle
+//! deterministic `--rethread`, bounded 30-day subject fallback,
+//! versioned DFS snapshots (`anchor_fallback`), and `nnusctl thread`
+//! / `nnusctl fsck --rethread` CLI subcommands.
+
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use nnus_core::Aid;
+use nnus_store::{
+    OverviewRow, StoreReader, StoreWriter, parse_overview_tsv_line,
+};
+use nnus_thread::{
+    SortOrder, THREAD_FLAG_CYCLE_BROKEN,
+    THREAD_FLAG_PROVISIONAL_PARENT, THREAD_FLAG_SUBJECT_FALLBACK,
+    ThreadError, ThreadSnapshot, ViewMode, ViewSnapRing,
+    WindowAnchorPos, import_and_stitch_overviews,
+    logical_topology_tuples, rethread, verify_thread_invariants,
+};
+
+static SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn workspace_root() -> PathBuf {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .unwrap_or(manifest_dir)
+}
+
+fn find_nnusctl() -> Option<PathBuf> {
+    if let Ok(explicit) = env::var("NNUSCTL_BIN") {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let root = workspace_root();
+    for profile in ["debug", "release"] {
+        let p = root.join("target").join(profile).join("nnusctl");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn temp_dir(label: &str) -> Result<PathBuf, String> {
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = env::temp_dir()
+        .join(format!("nnus-m4-{label}-{}-{n}", std::process::id()));
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+fn make_row(
+    group: &str,
+    num: u32,
+    subject: &str,
+    date_rfc: &str,
+    mid: &str,
+    refs: &str,
+) -> Result<OverviewRow, String> {
+    let line = format!(
+        concat!(
+            "{group}\t{num}\t{subject}\tAlice <a@ex.org>\t",
+            "{date_rfc}\t{mid}\t{refs}\t512\t10\t",
+            "Xref: local {group}:{num}"
+        ),
+        group = group,
+        num = num,
+        subject = subject,
+        date_rfc = date_rfc,
+        mid = mid,
+        refs = refs,
+    );
+    parse_overview_tsv_line(&line)
+        .ok_or_else(|| format!("failed to parse line: {line}"))
+}
+
+#[test]
+fn provisional_parent_override_updates_subtree_root()
+-> Result<(), String> {
+    let dir = temp_dir("provisional")?;
+    let db = dir.join("meta.sqlite");
+
+    // Scenario from §4.2 v1.2 / p11_v12_check.py:
+    // A -> B (refs=[A]) -> C (refs=[A, B]) -> D (truncated [A, C]).
+    // D arrives BEFORE C: creates phantoms A & C, sets C->A
+    // provisional, D->C.  Then B arrives, then C arrives with
+    // authoritative [A, B]: C unlinks A, clears bit 4, links to B.
+    // Also test cross-root reparenting: X (root) -> Y -> Z, and W
+    // arrives with truncated [P, Z], then Z arrives with [X, Y] so
+    // W.root changes from P to X!
+    let writer = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+    let acct = writer
+        .ensure_account("nntp", "local", "{}")
+        .map_err(|e| e.to_string())?;
+
+    let rows = vec![
+        make_row(
+            "g.test",
+            1,
+            "Re: D",
+            "Thu, 01 Jan 2026 00:04:00 +0000",
+            "<D@ex.org>",
+            "<A@ex.org> <C@ex.org>",
+        )?,
+        make_row(
+            "g.test",
+            2,
+            "Re: W",
+            "Thu, 01 Jan 2026 00:05:00 +0000",
+            "<W@ex.org>",
+            "<P@ex.org> <Z@ex.org>",
+        )?,
+        make_row(
+            "g.test",
+            3,
+            "B",
+            "Thu, 01 Jan 2026 00:02:00 +0000",
+            "<B@ex.org>",
+            "<A@ex.org>",
+        )?,
+        make_row(
+            "g.test",
+            4,
+            "A",
+            "Thu, 01 Jan 2026 00:01:00 +0000",
+            "<A@ex.org>",
+            "",
+        )?,
+        make_row(
+            "g.test",
+            5,
+            "X",
+            "Thu, 01 Jan 2026 00:01:00 +0000",
+            "<X@ex.org>",
+            "",
+        )?,
+        make_row(
+            "g.test",
+            6,
+            "Y",
+            "Thu, 01 Jan 2026 00:02:00 +0000",
+            "<Y@ex.org>",
+            "<X@ex.org>",
+        )?,
+    ];
+    let (_, st1) = import_and_stitch_overviews(&writer, acct, rows)
+        .map_err(|e| e.to_string())?;
+    assert!(st1.phantoms_created >= 3);
+
+    // Before C and Z arrive, verify C and Z carry provisional_parent.
+    let reader = StoreReader::open(&db).map_err(|e| e.to_string())?;
+    let tuples_before = reader
+        .with_conn(|c| {
+            logical_topology_tuples(c).map_err(|e| {
+                nnus_store::StoreError::InvalidInput(e.to_string())
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    let by_mid_before: HashMap<_, _> =
+        tuples_before.iter().map(|t| (t.mid.as_str(), t)).collect();
+    assert_eq!(
+        by_mid_before["C@ex.org"].parent_mid.as_deref(),
+        Some("A@ex.org")
+    );
+    assert_ne!(
+        by_mid_before["C@ex.org"].thread_flags
+            & THREAD_FLAG_PROVISIONAL_PARENT,
+        0
+    );
+    assert_eq!(by_mid_before["W@ex.org"].root_mid, "P@ex.org");
+
+    // Now C and Z arrive with their authoritative References.
+    let arrivals = vec![
+        make_row(
+            "g.test",
+            7,
+            "C",
+            "Thu, 01 Jan 2026 00:03:00 +0000",
+            "<C@ex.org>",
+            "<A@ex.org> <B@ex.org>",
+        )?,
+        make_row(
+            "g.test",
+            8,
+            "Z",
+            "Thu, 01 Jan 2026 00:03:00 +0000",
+            "<Z@ex.org>",
+            "<X@ex.org> <Y@ex.org>",
+        )?,
+    ];
+    let (_, st2) =
+        import_and_stitch_overviews(&writer, acct, arrivals)
+            .map_err(|e| e.to_string())?;
+    assert_eq!(st2.provisional_overrides, 2);
+    writer.shutdown().map_err(|e| e.to_string())?;
+
+    let inv = reader
+        .with_conn(|c| {
+            verify_thread_invariants(c).map_err(|e| {
+                nnus_store::StoreError::InvalidInput(e.to_string())
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    assert!(inv.ok, "invariants broken: {inv:?}");
+
+    let tuples = reader
+        .with_conn(|c| {
+            logical_topology_tuples(c).map_err(|e| {
+                nnus_store::StoreError::InvalidInput(e.to_string())
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    let by_mid: HashMap<_, _> =
+        tuples.iter().map(|t| (t.mid.as_str(), t)).collect();
+    assert_eq!(
+        by_mid["C@ex.org"].parent_mid.as_deref(),
+        Some("B@ex.org")
+    );
+    assert_eq!(
+        by_mid["C@ex.org"].thread_flags
+            & THREAD_FLAG_PROVISIONAL_PARENT,
+        0
+    );
+    assert_eq!(
+        by_mid["Z@ex.org"].parent_mid.as_deref(),
+        Some("Y@ex.org")
+    );
+    assert_eq!(by_mid["Z@ex.org"].root_mid, "X@ex.org");
+    // Descendant W must have followed Z from root P to root X!
+    assert_eq!(
+        by_mid["W@ex.org"].parent_mid.as_deref(),
+        Some("Z@ex.org")
+    );
+    assert_eq!(by_mid["W@ex.org"].root_mid, "X@ex.org");
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn twenty_random_shuffles_produce_identical_rethread_topology()
+-> Result<(), String> {
+    let dir = temp_dir("shuffles")?;
+
+    // Corpus with same-second ties, truncated chain, mutual cycle,
+    // self-reference, phantom ancestor, and subject fallback.
+    let base_specs = vec![
+        ("Root A", "Thu, 01 Jan 2026 00:00:10 +0000", "<A@ex>", ""),
+        (
+            "Re: Root A",
+            "Thu, 01 Jan 2026 00:00:20 +0000",
+            "<B@ex>",
+            "<A@ex>",
+        ),
+        (
+            "Re: Root A",
+            "Thu, 01 Jan 2026 00:00:30 +0000",
+            "<C@ex>",
+            "<A@ex> <B@ex>",
+        ),
+        (
+            "Re: Root A",
+            "Thu, 01 Jan 2026 00:00:40 +0000",
+            "<D@ex>",
+            "<A@ex> <C@ex>",
+        ),
+        // Same-second mutual cycle X <-> Y
+        (
+            "Cycle X",
+            "Thu, 01 Jan 2026 00:00:50 +0000",
+            "<X@ex>",
+            "<Y@ex>",
+        ),
+        (
+            "Cycle Y",
+            "Thu, 01 Jan 2026 00:00:50 +0000",
+            "<Y@ex>",
+            "<X@ex>",
+        ),
+        // Phantom ancestor
+        (
+            "Ghost reply",
+            "Thu, 01 Jan 2026 00:01:00 +0000",
+            "<Z@ex>",
+            "<GHOST@ex>",
+        ),
+        // Self-reference stripped + subject fallback
+        (
+            "Topic S",
+            "Thu, 01 Jan 2026 01:00:00 +0000",
+            "<S1@ex>",
+            "<S1@ex>",
+        ),
+        (
+            "Re: Topic S",
+            "Thu, 01 Jan 2026 02:00:00 +0000",
+            "<S2@ex>",
+            "",
+        ),
+    ];
+
+    let mut canonical = None;
+    // Deterministic Fisher-Yates LCG across 20 distinct shuffles.
+    let mut seed: u64 = 0x5eed_c0de_2026_0001;
+    for round in 0..20usize {
+        let mut order: Vec<usize> = (0..base_specs.len()).collect();
+        for i in (1..order.len()).rev() {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let j = ((seed >> 33) as usize) % (i + 1);
+            order.swap(i, j);
+        }
+
+        let db = dir.join(format!("shuffle_{round}.sqlite"));
+        let writer =
+            StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let acct = writer
+            .ensure_account("nntp", "local", "{}")
+            .map_err(|e| e.to_string())?;
+
+        let mut rows = Vec::new();
+        for (pos, &idx) in order.iter().enumerate() {
+            let (subj, dt, mid, refs) = base_specs[idx];
+            rows.push(make_row(
+                "g.shuf",
+                (pos + 1) as u32,
+                subj,
+                dt,
+                mid,
+                refs,
+            )?);
+        }
+        import_and_stitch_overviews(&writer, acct, rows)
+            .map_err(|e| e.to_string())?;
+
+        // Record real aids before rethread to prove aid preservation.
+        let reader =
+            StoreReader::open(&db).map_err(|e| e.to_string())?;
+        let aids_before: HashMap<String, i64> = reader
+            .with_conn(|c| {
+                let mut st = c.prepare(
+                    "SELECT mid, id FROM message WHERE state > 0",
+                )?;
+                let mut m = HashMap::new();
+                for r in st.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                    ))
+                })? {
+                    let (k, v) = r?;
+                    m.insert(k, v);
+                }
+                Ok(m)
+            })
+            .map_err(|e| e.to_string())?;
+
+        let rep =
+            rethread(&writer, None).map_err(|e| e.to_string())?;
+        assert!(rep.invariants.ok);
+        assert!(rep.invariants.cycles_broken >= 1);
+        assert_eq!(rep.invariants.subject_fallbacks, 1);
+        writer.shutdown().map_err(|e| e.to_string())?;
+
+        let aids_after: HashMap<String, i64> = reader
+            .with_conn(|c| {
+                let mut st = c.prepare(
+                    "SELECT mid, id FROM message WHERE state > 0",
+                )?;
+                let mut m = HashMap::new();
+                for r in st.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                    ))
+                })? {
+                    let (k, v) = r?;
+                    m.insert(k, v);
+                }
+                Ok(m)
+            })
+            .map_err(|e| e.to_string())?;
+        assert_eq!(aids_before, aids_after, "rethread mutated aids");
+
+        let tuples = reader
+            .with_conn(|c| {
+                logical_topology_tuples(c).map_err(|e| {
+                    nnus_store::StoreError::InvalidInput(
+                        e.to_string(),
+                    )
+                })
+            })
+            .map_err(|e| e.to_string())?;
+
+        if let Some(ref expected) = canonical {
+            assert_eq!(
+                &tuples, expected,
+                "shuffle {round} diverged after rethread"
+            );
+        } else {
+            // Confirm cycle bit is set on Y (second in total order).
+            let by_mid: HashMap<_, _> =
+                tuples.iter().map(|t| (t.mid.as_str(), t)).collect();
+            assert_ne!(
+                by_mid["Y@ex"].thread_flags
+                    & THREAD_FLAG_CYCLE_BROKEN,
+                0
+            );
+            assert_ne!(
+                by_mid["S2@ex"].thread_flags
+                    & THREAD_FLAG_SUBJECT_FALLBACK,
+                0
+            );
+            assert_eq!(
+                by_mid["S2@ex"].parent_mid.as_deref(),
+                Some("S1@ex")
+            );
+            canonical = Some(tuples);
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn subject_fallback_respects_30d_window_and_folder_policy()
+-> Result<(), String> {
+    let dir = temp_dir("subj-fb")?;
+    let db = dir.join("meta.sqlite");
+
+    let writer = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+    let acct = writer
+        .ensure_account("nntp", "local", "{}")
+        .map_err(|e| e.to_string())?;
+    let f_on = writer
+        .ensure_folder(acct, "net.unix-wizards", 0)
+        .map_err(|e| e.to_string())?;
+    let f_off = writer
+        .ensure_folder(acct, "net.no-fallback", 0)
+        .map_err(|e| e.to_string())?;
+    writer
+        .set_folder_policy(
+            f_off,
+            Some(r#"{"subject_fallback":false}"#),
+        )
+        .map_err(|e| e.to_string())?;
+
+    let rows = vec![
+        // Folder with subject fallback enabled (default):
+        make_row(
+            "net.unix-wizards",
+            1,
+            "Kernel panic in tty",
+            "Thu, 01 Jan 2026 00:00:00 +0000",
+            "<u1@ex>",
+            "",
+        )?,
+        // 10 days later with Re: -> MUST link
+        make_row(
+            "net.unix-wizards",
+            2,
+            "Re: Kernel panic in tty",
+            "Sun, 11 Jan 2026 00:00:00 +0000",
+            "<u2@ex>",
+            "",
+        )?,
+        // 45 days after u2 (> 30d window) -> MUST NOT link
+        make_row(
+            "net.unix-wizards",
+            3,
+            "Re[2]: Kernel panic in tty",
+            "Wed, 25 Feb 2026 00:00:00 +0000",
+            "<u3@ex>",
+            "",
+        )?,
+        // Within 30d but NO Re: prefix -> MUST NOT link
+        make_row(
+            "net.unix-wizards",
+            4,
+            "Kernel panic in tty",
+            "Mon, 12 Jan 2026 00:00:00 +0000",
+            "<u4@ex>",
+            "",
+        )?,
+        // Folder with subject_fallback: false -> MUST NOT link
+        make_row(
+            "net.no-fallback",
+            1,
+            "Disabled topic",
+            "Thu, 01 Jan 2026 00:00:00 +0000",
+            "<d1@ex>",
+            "",
+        )?,
+        make_row(
+            "net.no-fallback",
+            2,
+            "Re: Disabled topic",
+            "Fri, 02 Jan 2026 00:00:00 +0000",
+            "<d2@ex>",
+            "",
+        )?,
+    ];
+    import_and_stitch_overviews(&writer, acct, rows)
+        .map_err(|e| e.to_string())?;
+    writer.shutdown().map_err(|e| e.to_string())?;
+
+    let _ = f_on;
+    let reader = StoreReader::open(&db).map_err(|e| e.to_string())?;
+    let tuples = reader
+        .with_conn(|c| {
+            logical_topology_tuples(c).map_err(|e| {
+                nnus_store::StoreError::InvalidInput(e.to_string())
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    let by_mid: HashMap<_, _> =
+        tuples.iter().map(|t| (t.mid.as_str(), t)).collect();
+
+    assert_eq!(by_mid["u2@ex"].parent_mid.as_deref(), Some("u1@ex"));
+    assert_ne!(
+        by_mid["u2@ex"].thread_flags & THREAD_FLAG_SUBJECT_FALLBACK,
+        0
+    );
+    assert_eq!(by_mid["u3@ex"].parent_mid, None);
+    assert_eq!(by_mid["u4@ex"].parent_mid, None);
+    assert_eq!(by_mid["d2@ex"].parent_mid, None);
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn snapshot_ring_anchor_fallback_and_cli_thread_dump_fsck()
+-> Result<(), String> {
+    let dir = temp_dir("snap-cli")?;
+    let db = dir.join("meta.sqlite");
+    let tsv = dir.join("ov.tsv");
+
+    let tsv_data = concat!(
+        "g.demo\t1\tRoot One\tAlice\t",
+        "Thu, 01 Jan 2026 00:01:00 +0000\t<r1@ex>\t\t512\t10\t",
+        "Xref: local g.demo:1\n",
+        "g.demo\t2\tRe: Root One\tBob\t",
+        "Thu, 01 Jan 2026 00:02:00 +0000\t<c1@ex>\t<r1@ex>\t",
+        "512\t12\tXref: local g.demo:2\n",
+        "g.demo\t3\tRe: Root One\tCarol\t",
+        "Thu, 01 Jan 2026 00:03:00 +0000\t<c2@ex>\t<r1@ex> <c1@ex>\t",
+        "512\t15\tXref: local g.demo:3\n",
+        "g.demo\t4\tRoot Two\tDave\t",
+        "Thu, 01 Jan 2026 00:04:00 +0000\t<r2@ex>\t\t512\t8\t",
+        "Xref: local g.demo:4\n",
+    );
+    fs::write(&tsv, tsv_data).map_err(|e| e.to_string())?;
+
+    if let Some(nnusctl) = find_nnusctl() {
+        let imp = Command::new(&nnusctl)
+            .args(["db", "import-tsv"])
+            .arg(&tsv)
+            .args(["--account", "local", "--db"])
+            .arg(&db)
+            .arg("--json")
+            .output()
+            .map_err(|e| e.to_string())?;
+        assert!(
+            imp.status.success(),
+            "import-tsv failed: {}",
+            String::from_utf8_lossy(&imp.stderr)
+        );
+
+        let reth = Command::new(&nnusctl)
+            .args(["fsck", "--rethread", "--db"])
+            .arg(&db)
+            .arg("--json")
+            .output()
+            .map_err(|e| e.to_string())?;
+        assert!(
+            reth.status.success(),
+            "fsck --rethread failed: {}",
+            String::from_utf8_lossy(&reth.stderr)
+        );
+        let rv: serde_json::Value =
+            serde_json::from_slice(&reth.stdout)
+                .map_err(|e| e.to_string())?;
+        assert_eq!(rv["invariants"]["ok"], true);
+        assert_eq!(rv["invariants"]["i1_violations"], 0);
+        assert_eq!(rv["invariants"]["i2_violations"], 0);
+        assert_eq!(rv["invariants"]["i3_violations"], 0);
+
+        let dump_ascii = Command::new(&nnusctl)
+            .args(["thread", "dump", "g.demo", "--db"])
+            .arg(&db)
+            .output()
+            .map_err(|e| e.to_string())?;
+        assert!(dump_ascii.status.success());
+        let txt = String::from_utf8_lossy(&dump_ascii.stdout);
+        assert!(
+            txt.contains("└─"),
+            "expected tree connectors: {txt}"
+        );
+
+        let dump_json = Command::new(&nnusctl)
+            .args([
+                "thread", "dump", "g.demo", "--sort", "activity",
+                "--db",
+            ])
+            .arg(&db)
+            .arg("--json")
+            .output()
+            .map_err(|e| e.to_string())?;
+        assert!(dump_json.status.success());
+        let dv: serde_json::Value =
+            serde_json::from_slice(&dump_json.stdout)
+                .map_err(|e| e.to_string())?;
+        assert_eq!(dv["total"], 4);
+        assert_eq!(dv["cols"].as_array().map(Vec::len), Some(9));
+        assert_eq!(dv["rows"].as_array().map(Vec::len), Some(4));
+    } else {
+        let writer =
+            StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let acct = writer
+            .ensure_account("nntp", "local", "{}")
+            .map_err(|e| e.to_string())?;
+        let rows: Vec<OverviewRow> = tsv_data
+            .lines()
+            .filter_map(parse_overview_tsv_line)
+            .collect();
+        import_and_stitch_overviews(&writer, acct, rows)
+            .map_err(|e| e.to_string())?;
+        writer.shutdown().map_err(|e| e.to_string())?;
+    }
+
+    // Verify 2-version ViewSnapRing & anchor_fallback on collapse.
+    let reader = StoreReader::open(&db).map_err(|e| e.to_string())?;
+    let fid = reader
+        .resolve_folder("g.demo")
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "missing g.demo".to_owned())?;
+    let r1_aid = reader
+        .lookup_by_mid("<r1@ex>")
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "missing r1".to_owned())?
+        .aid;
+    let c2_aid = reader
+        .lookup_by_mid("<c2@ex>")
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "missing c2".to_owned())?
+        .aid;
+
+    let empty = HashSet::new();
+    let s1 = ThreadSnapshot::build(
+        &reader,
+        fid,
+        1,
+        ViewMode::Threaded,
+        SortOrder::Activity,
+        &empty,
+    )
+    .map_err(|e| e.to_string())?;
+    let mut collapsed = HashSet::new();
+    collapsed.insert(r1_aid as u32);
+    let s2 = ThreadSnapshot::build(
+        &reader,
+        fid,
+        2,
+        ViewMode::Threaded,
+        SortOrder::Activity,
+        &collapsed,
+    )
+    .map_err(|e| e.to_string())?;
+    let s3 = ThreadSnapshot::build(
+        &reader,
+        fid,
+        3,
+        ViewMode::Flat,
+        SortOrder::Num,
+        &empty,
+    )
+    .map_err(|e| e.to_string())?;
+
+    // Requesting collapsed descendant c2 must fall back to root r1.
+    let fb_slice = s2
+        .slice_window(
+            &reader,
+            Some(Aid::new(c2_aid)),
+            WindowAnchorPos::First,
+            Some(2),
+            5,
+            5,
+        )
+        .map_err(|e| e.to_string())?;
+    assert!(fb_slice.fallback);
+    assert_eq!(fb_slice.anchor, r1_aid as u32);
+
+    let mut ring = ViewSnapRing::new();
+    ring.push(s1);
+    ring.push(s2);
+    assert!(ring.get(1).is_ok());
+    assert!(ring.get(2).is_ok());
+    ring.push(s3);
+    assert!(matches!(
+        ring.get(1),
+        Err(ThreadError::SnapExpired {
+            requested: 1,
+            current: 3
+        })
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

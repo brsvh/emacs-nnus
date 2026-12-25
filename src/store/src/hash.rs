@@ -37,26 +37,136 @@ pub fn mid_hash(normalized_mid: &str) -> i64 {
     xxh3_64(normalized_mid.as_bytes()) as i64
 }
 
+/// Parsed `References` header tokens with malformed-token detection.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedRefs {
+    /// Ordered, deduplicated, self-stripped normalized `Message-ID`s.
+    pub mids: Vec<String>,
+    /// Packed little-endian `u64` `mid_h` BLOB (`None` if empty).
+    pub blob: Option<Vec<u8>>,
+    /// True if any whitespace-separated token in the raw header was
+    /// not a well-formed `<local@domain>` `Message-ID`.
+    pub malformed: bool,
+}
+
+fn is_valid_mid_token(tok: &str) -> bool {
+    let Some(inner) =
+        tok.strip_prefix('<').and_then(|s| s.strip_suffix('>'))
+    else {
+        return false;
+    };
+    let Some((local, domain)) = inner.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && !domain.contains('@')
+        && !inner.bytes().any(|b| {
+            b == b'<' || b == b'>' || b.is_ascii_whitespace()
+        })
+}
+
+fn strip_reply_prefix(s: &str) -> Option<&str> {
+    let trimmed = s.trim_start();
+    let bytes = trimmed.as_bytes();
+    let prefixes: [&[u8]; 7] =
+        [b"antw", b"fwd", b"odp", b"re", b"aw", b"sv", b"vs"];
+    for pfx in prefixes {
+        if bytes.len() <= pfx.len() {
+            continue;
+        }
+        if !bytes[..pfx.len()].eq_ignore_ascii_case(pfx) {
+            continue;
+        }
+        let mut idx = pfx.len();
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx < bytes.len() && bytes[idx] == b'[' {
+            let start = idx + 1;
+            let mut j = start;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > start && j < bytes.len() && bytes[j] == b']' {
+                idx = j + 1;
+            }
+        } else if idx < bytes.len() && bytes[idx] == b'^' {
+            let start = idx + 1;
+            let mut j = start;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > start {
+                idx = j;
+            }
+        }
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx < bytes.len() && bytes[idx] == b':' {
+            return Some(trimmed[idx + 1..].trim_start());
+        }
+    }
+    None
+}
+
+/// Return true if `raw_subject` starts with a standard reply prefix
+/// matching §4.2 (`^(Re|AW|SV|Antw|Odp|VS)(\[\d+\]|\^\d+)?:`).
+#[must_use]
+pub fn is_reply_subject(raw_subject: &str) -> bool {
+    let trimmed = raw_subject.trim_start();
+    let bytes = trimmed.as_bytes();
+    let prefixes: [&[u8]; 6] =
+        [b"antw", b"odp", b"re", b"aw", b"sv", b"vs"];
+    for pfx in prefixes {
+        if bytes.len() <= pfx.len() {
+            continue;
+        }
+        if !bytes[..pfx.len()].eq_ignore_ascii_case(pfx) {
+            continue;
+        }
+        let mut idx = pfx.len();
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx < bytes.len() && bytes[idx] == b'[' {
+            let start = idx + 1;
+            let mut j = start;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > start && j < bytes.len() && bytes[j] == b']' {
+                idx = j + 1;
+            }
+        } else if idx < bytes.len() && bytes[idx] == b'^' {
+            let start = idx + 1;
+            let mut j = start;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > start {
+                idx = j;
+            }
+        }
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx < bytes.len() && bytes[idx] == b':' {
+            return true;
+        }
+    }
+    false
+}
+
 /// Normalize a subject line for bounded subject-fallback threading:
-/// strips leading `Re:`/`Fwd:`/`Aw:` prefixes and collapses spaces.
+/// strips leading `Re:`/`AW:`/`SV:`/`Antw:`/`Odp:`/`VS:`/`Fwd:`
+/// prefixes and collapses spaces.
 #[must_use]
 pub fn normalize_subject(raw: &str) -> String {
     let mut s = raw.trim();
-    loop {
-        let lower = s.to_ascii_lowercase();
-        if let Some(rest) = lower.strip_prefix("re:") {
-            s = s[s.len() - rest.len()..].trim_start();
-            continue;
-        }
-        if let Some(rest) = lower.strip_prefix("fwd:") {
-            s = s[s.len() - rest.len()..].trim_start();
-            continue;
-        }
-        if let Some(rest) = lower.strip_prefix("aw:") {
-            s = s[s.len() - rest.len()..].trim_start();
-            continue;
-        }
-        break;
+    while let Some(rest) = strip_reply_prefix(s) {
+        s = rest;
     }
     let mut out = String::with_capacity(s.len());
     let mut prev_ws = false;
@@ -88,6 +198,59 @@ pub fn subj_hash(raw_subject: &str) -> Option<i64> {
     }
 }
 
+/// Extract valid `<[^<>\s]+>` tokens from `References` (deduplicated,
+/// self-reference stripped, oldest to newest) along with their packed
+/// little-endian `mid_h` BLOB and `malformed` flag.
+#[must_use]
+pub fn parse_refs_tokens(
+    raw_refs: &str,
+    self_mid_h: i64,
+) -> ParsedRefs {
+    let trimmed = raw_refs.trim();
+    if trimmed.is_empty() {
+        return ParsedRefs::default();
+    }
+
+    let malformed =
+        trimmed.split_whitespace().any(|t| !is_valid_mid_token(t));
+
+    let mut seen = HashSet::new();
+    let mut mids = Vec::new();
+    let mut out = Vec::new();
+
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let mut j = i + 1;
+            while j < bytes.len()
+                && bytes[j] != b'>'
+                && bytes[j] != b'<'
+                && !bytes[j].is_ascii_whitespace()
+            {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'>' && j > i + 1 {
+                let norm = &trimmed[i + 1..j];
+                let h = mid_hash(norm);
+                if h != self_mid_h && seen.insert(h) {
+                    mids.push(norm.to_owned());
+                    out.extend_from_slice(&(h as u64).to_le_bytes());
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    ParsedRefs {
+        mids,
+        blob: if out.is_empty() { None } else { Some(out) },
+        malformed,
+    }
+}
+
 /// Encode `References` header tokens into a packed little-endian
 /// `u64` `mid_h` BLOB (deduplicated, self-reference stripped, oldest
 /// to newest).  Returns `None` when no valid parent references exist.
@@ -96,24 +259,7 @@ pub fn encode_refs_blob(
     raw_refs: &str,
     self_mid_h: i64,
 ) -> Option<Vec<u8>> {
-    let trimmed = raw_refs.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for tok in trimmed.split_whitespace() {
-        let norm = normalize_mid(tok);
-        if norm.is_empty() {
-            continue;
-        }
-        let h = mid_hash(norm);
-        if h == self_mid_h || !seen.insert(h) {
-            continue;
-        }
-        out.extend_from_slice(&(h as u64).to_le_bytes());
-    }
-    if out.is_empty() { None } else { Some(out) }
+    parse_refs_tokens(raw_refs, self_mid_h).blob
 }
 
 /// Fast best-effort parser for RFC 2822 / RFC 5322 `Date` strings

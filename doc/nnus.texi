@@ -187,9 +187,9 @@ packfiles to the last valid record boundary.
 
 @item db import-tsv @var{file} --account @var{name} [@var{options}]
 Batch-import tab-separated overview lines into @file{meta.sqlite}
-through the single-writer @code{STRICT} store engine (supporting
-@option{--db @var{file}}, @option{--batch @var{n}}, and
-@option{--json}).
+through the single-writer @code{STRICT} store engine and incrementally
+stitch thread trees (supporting @option{--db @var{file}},
+@option{--batch @var{n}}, @option{--no-stitch}, and @option{--json}).
 
 @item db stats [@option{--db} @var{file}] [@option{--json}]
 Display per-table and per-index SQLite @code{dbstat} sizes, bytes per
@@ -203,10 +203,25 @@ bit-exact consistency between @code{marks} and @code{global_marks}.
 @item mark [@var{options}]
 Update folder-local @code{RoaringBitmap} marks (requiring
 @option{--folder @var{id}}, @option{--nums @var{ranges}}, and
-@option{--op @var{op}} such as @code{read}, @code{unread},
+@option{--op @var{op}} such as @code{read}, @option{unread},
 @code{tick}, @code{untick}, @code{dormant}, @code{expirable}) and
 atomically maintain cached @code{folder.unread} and global
 @code{aid}-space bitmaps.
+
+@item thread dump @var{folder} [@var{options}]
+Build a versioned DFS or flat snapshot for @var{folder} (numeric ID or
+name) and render an ASCII discussion tree slice around @option{--anchor
+@var{aid}} (or @option{--at first|last|unread-first}, with
+@option{--before @var{n}}, @option{--after @var{m}}, @option{--sort
+activity|date|num}, @option{--mode threaded|flat}, @option{--db
+@var{file}}, and @option{--json} positional wire output).
+
+@item fsck [@option{--rethread}] [@var{options}]
+Verify thread invariants I1--I3 across @file{meta.sqlite}.  With
+@option{--rethread}, recompute thread topology deterministically in
+@code{(COALESCE(date, 0), mid)} order while preserving all article IDs
+and cleaning up orphaned phantom rows (supporting @option{--folder
+@var{id-or-name}}, @option{--db @var{file}}, and @option{--json}).
 @end table
 
 @node GNU Free Documentation License

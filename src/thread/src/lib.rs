@@ -1,0 +1,46 @@
+// Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>
+
+// nnus is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+
+// nnus is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+// General Public License for more details.
+
+// You should have received a copy of the GNU General Public License
+// along with nnus.  If not, see <https://www.gnu.org/licenses/>.
+
+//! Incremental JWZ thread stitching, deterministic rethreading, and
+//! versioned anchored DFS snapshots (`nnus-thread`).
+
+mod error;
+mod flags;
+mod rethread;
+mod snapshot;
+mod stitch;
+
+pub use error::ThreadError;
+pub use flags::{
+    SUBJECT_FALLBACK_WINDOW_SECS, THREAD_FLAG_CYCLE_BROKEN,
+    THREAD_FLAG_PROVISIONAL_PARENT, THREAD_FLAG_REFS_INCONSISTENT,
+    THREAD_FLAG_REFS_MALFORMED, THREAD_FLAG_SUBJECT_FALLBACK,
+    decode_refs_hashes, folder_allows_subject_fallback,
+};
+pub use rethread::{
+    LogicalTuple, RethreadReport, logical_topology_tuples, rethread,
+};
+pub use snapshot::{
+    HydratedRow, MFLAG_DORMANT, MFLAG_PHANTOM, MFLAG_PINNED,
+    MFLAG_TICKED, MFLAG_UNREAD, SUMMARY_COLS, SnapshotEntry,
+    SortOrder, ThreadSnapshot, ViewMode, ViewSnapRing,
+    WindowAnchorPos, WindowSlice, WindowSliceJson, WireSummaryRow,
+    render_ascii_tree,
+};
+pub use stitch::{
+    InvariantReport, StitchReport, import_and_stitch_overviews,
+    is_in_subtree, link_parent, stitch_overview_batch, unlink_parent,
+    verify_thread_invariants,
+};

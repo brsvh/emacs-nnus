@@ -31,7 +31,7 @@ use serde::Serialize;
 
 use crate::StoreError;
 use crate::hash::{
-    encode_refs_blob, mid_hash, normalize_mid,
+    mid_hash, normalize_mid, parse_refs_tokens,
     parse_rfc2822_timestamp, subj_hash,
 };
 use crate::marks::{
@@ -68,6 +68,10 @@ pub struct OverviewRow {
     pub mid_h: i64,
     /// Packed little-endian `u64` `mid_h` references BLOB.
     pub refs: Option<Vec<u8>>,
+    /// Ordered, deduplicated normalized `References` `Message-ID`s.
+    pub ref_mids: Vec<String>,
+    /// True if raw `References` contained any malformed token.
+    pub refs_malformed: bool,
     /// Subject hash populated only when `refs` is `None`.
     pub subj_h: Option<i64>,
     /// Article byte size hint.
@@ -124,8 +128,8 @@ pub fn parse_overview_tsv_line(line: &str) -> Option<OverviewRow> {
         return None;
     }
     let m_hash = mid_hash(norm_mid);
-    let refs = encode_refs_blob(refs_raw, m_hash);
-    let s_hash = if refs.is_none() {
+    let parsed_refs = parse_refs_tokens(refs_raw, m_hash);
+    let s_hash = if parsed_refs.blob.is_none() {
         subj_hash(&subject)
     } else {
         None
@@ -139,7 +143,9 @@ pub fn parse_overview_tsv_line(line: &str) -> Option<OverviewRow> {
         date: parse_rfc2822_timestamp(date_raw),
         mid: norm_mid.to_owned(),
         mid_h: m_hash,
-        refs,
+        refs: parsed_refs.blob,
+        ref_mids: parsed_refs.mids,
+        refs_malformed: parsed_refs.malformed,
         subj_h: s_hash,
         bytes,
         lines,
@@ -148,6 +154,9 @@ pub fn parse_overview_tsv_line(line: &str) -> Option<OverviewRow> {
 }
 
 type Reply<T> = mpsc::Sender<Result<T, StoreError>>;
+type WriteTxJob = Box<
+    dyn FnOnce(&Transaction<'_>) -> Result<(), StoreError> + Send,
+>;
 
 enum WriteCmd {
     EnsureAccount {
@@ -212,6 +221,15 @@ enum WriteCmd {
         epoch: Epoch,
         num: u32,
         keyword: String,
+        reply: Reply<()>,
+    },
+    SetFolderPolicy {
+        folder: FolderId,
+        policy: Option<String>,
+        reply: Reply<()>,
+    },
+    WithWriteTx {
+        job: WriteTxJob,
         reply: Reply<()>,
     },
     SnapshotGlobalMarks {
@@ -515,6 +533,54 @@ impl StoreWriter {
         })
     }
 
+    /// Set or clear the JSON `policy` string for `folder`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or channel failure.
+    pub fn set_folder_policy(
+        &self,
+        folder: FolderId,
+        policy: Option<&str>,
+    ) -> Result<(), StoreError> {
+        self.call(|reply| WriteCmd::SetFolderPolicy {
+            folder,
+            policy: policy.map(str::to_owned),
+            reply,
+        })
+    }
+
+    /// Execute `f` inside a SQLite write transaction on the dedicated
+    /// single-writer thread.
+    ///
+    /// Intended for higher-layer engines (`nnus-thread`, `nnus-sync`)
+    /// that mutate `message` topology or auxiliary tables while
+    /// preserving the single-writer SQLite invariant without cyclic
+    /// crate dependencies.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the closure, transaction commit, or
+    /// writer channel fails.
+    pub fn with_write_tx<F, T>(&self, f: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(&Transaction<'_>) -> Result<T, StoreError>
+            + Send
+            + 'static,
+        T: Send + 'static,
+    {
+        let (out_tx, out_rx) = mpsc::channel();
+        self.call(|reply| WriteCmd::WithWriteTx {
+            job: Box::new(move |tx| {
+                let val = f(tx)?;
+                let _ = out_tx.send(val);
+                Ok(())
+            }),
+            reply,
+        })?;
+        out_rx.recv().map_err(|_| StoreError::WriterClosed)
+    }
+
     /// Persist `global_marks` snapshot and prune applied journal.
     ///
     /// # Errors
@@ -696,6 +762,25 @@ impl WriterEngine {
                         account, folder, epoch, num, &keyword,
                     ));
                 }
+                WriteCmd::SetFolderPolicy {
+                    folder,
+                    policy,
+                    reply,
+                } => {
+                    let _ = reply.send(self.set_folder_policy(
+                        folder,
+                        policy.as_deref(),
+                    ));
+                }
+                WriteCmd::WithWriteTx { job, reply } => {
+                    let res = (|| -> Result<(), StoreError> {
+                        let tx = self.conn.transaction()?;
+                        job(&tx)?;
+                        tx.commit()?;
+                        Ok(())
+                    })();
+                    let _ = reply.send(res);
+                }
                 WriteCmd::SnapshotGlobalMarks { reply } => {
                     let _ = reply.send(self.snapshot_global_marks());
                 }
@@ -777,18 +862,32 @@ impl WriterEngine {
 
         let mut messages_inserted = 0usize;
         let mut memberships_inserted = 0usize;
+        let mut next_aid: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(id), 0) + 1 FROM message",
+            [],
+            |r| r.get(0),
+        )?;
 
         {
             let mut sel_msg = tx.prepare_cached(concat!(
-                "SELECT id FROM message ",
+                "SELECT id, state FROM message ",
                 "WHERE mid_h = ?1 AND mid = ?2"
+            ))?;
+            let mut upg_phantom = tx.prepare_cached(concat!(
+                "UPDATE message SET ",
+                "state = 1, date = ?1, arrived = ?2, bytes = ?3, ",
+                "lines = ?4, subj_h = ?5, subject = ?6, ",
+                "author = ?7, refs = ?8 ",
+                "WHERE id = ?9 AND state = 0"
             ))?;
             let mut ins_msg = tx.prepare_cached(concat!(
                 "INSERT INTO message(",
-                "mid_h, state, xflags, thread_flags, date, arrived, ",
-                "bytes, lines, subj_h, mid, subject, author, refs",
+                "id, mid_h, state, xflags, thread_flags, date, ",
+                "arrived, root, bytes, lines, subj_h, mid, subject, ",
+                "author, refs",
                 ") VALUES (",
-                "?1, 1, 0, 0, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10",
+                "?1, ?2, 1, 0, 0, ?3, ?4, ?1, ?5, ?6, ?7, ?8, ?9, ",
+                "?10, ?11",
                 ")"
             ))?;
             let mut ins_mem = tx.prepare_cached(concat!(
@@ -819,14 +918,34 @@ impl WriterEngine {
                     (fid, ep)
                 };
 
-                let existing: Option<i64> = sel_msg
-                    .query_row((row.mid_h, &row.mid), |r| r.get(0))
+                let existing: Option<(i64, i64)> = sel_msg
+                    .query_row((row.mid_h, &row.mid), |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })
                     .optional()?;
 
                 let (aid, existed) = match existing {
-                    Some(id) => (id, true),
+                    Some((id, 0)) => {
+                        upg_phantom.execute((
+                            row.date,
+                            now,
+                            row.bytes,
+                            row.lines,
+                            row.subj_h,
+                            &row.subject,
+                            &row.author,
+                            row.refs.as_deref(),
+                            id,
+                        ))?;
+                        messages_inserted += 1;
+                        (id, false)
+                    }
+                    Some((id, _)) => (id, true),
                     None => {
+                        let assigned = next_aid;
+                        next_aid += 1;
                         ins_msg.execute((
+                            assigned,
                             row.mid_h,
                             row.date,
                             now,
@@ -839,7 +958,7 @@ impl WriterEngine {
                             row.refs.as_deref(),
                         ))?;
                         messages_inserted += 1;
-                        (tx.last_insert_rowid(), false)
+                        (assigned, false)
                     }
                 };
 
@@ -1385,7 +1504,12 @@ impl WriterEngine {
                     author,
                 ),
             )?;
-            tx.last_insert_rowid()
+            let new_id = tx.last_insert_rowid();
+            tx.execute(
+                "UPDATE message SET root = ?1 WHERE id = ?1",
+                [new_id],
+            )?;
+            new_id
         };
 
         let mut affected = HashSet::new();
@@ -1431,6 +1555,26 @@ impl WriterEngine {
             ),
             (folder.get(), epoch.get(), i64::from(num), kw_id),
         )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn set_folder_policy(
+        &mut self,
+        folder: FolderId,
+        policy: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE folder SET policy = ?1 WHERE id = ?2",
+            (policy, folder.get()),
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(format!(
+                "folder {}",
+                folder.get()
+            )));
+        }
         tx.commit()?;
         Ok(())
     }

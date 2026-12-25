@@ -52,6 +52,12 @@ Added 'nnusctl db import-tsv', 'nnusctl db stats', 'nnusctl db verify',
 and 'nnusctl mark' backed by the 20-table STRICT WAL database,
 single-writer transaction engine, and dual-space RoaringBitmap marks.
 
+*** Thread stitching, tree dump, and rethread verification subcommands.
+Added 'nnusctl thread dump' for versioned anchored DFS tree slicing
+and 'nnusctl fsck [--rethread]' for deterministic JWZ thread
+recomputation, cycle breaking, provisional-parent overriding, and
+30-day bounded subject fallback.
+
 ** Build system and documentation
 
 ----------------------------------------------------------------------

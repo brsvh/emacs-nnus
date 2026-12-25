@@ -100,6 +100,26 @@ validate bit-exact marks and global_marks consistency.
 [\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
 Update folder marks (read, unread, tick, untick, dormant, undormant,
 expirable, unexpirable) and keep global_marks synchronized.
+.TP
+.B thread dump
+.I FOLDER
+[\fB\-\-anchor\fR \fIAID\fR]
+[\fB\-\-at\fR first|last|unread-first]
+[\fB\-\-before\fR \fIN\fR]
+[\fB\-\-after\fR \fIM\fR]
+[\fB\-\-sort\fR activity|date|num]
+[\fB\-\-mode\fR threaded|flat]
+[\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
+Render an ASCII discussion tree slice or versioned JSON snapshot for
+.I FOLDER
+(specified by numeric ID or exact name).
+.TP
+.B fsck
+[\fB\-\-rethread\fR]
+[\fB\-\-folder\fR \fIID|NAME\fR]
+[\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
+Check thread invariants I1\-I3 or deterministically recompute thread
+topology in (COALESCE(date, 0), mid) order while preserving article IDs.
 .SH OPTIONS
 .TP
 .BR \-h ", " \-\-help

@@ -235,6 +235,7 @@ dependencies = [
  "nnus-core",
  "nnus-pack",
  "nnus-store",
+ "nnus-thread",
 ]
 
 [[package]]
@@ -299,9 +300,23 @@ dependencies = [
  "nnus-pack",
  "nnus-proto",
  "nnus-store",
+ "nnus-thread",
  "rusqlite",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "nnus-thread"
+version = "0.1.0"
+dependencies = [
+ "nnus-core",
+ "nnus-store",
+ "roaring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -313,6 +328,7 @@ dependencies = [
  "nnus-pack",
  "nnus-proto",
  "nnus-store",
+ "nnus-thread",
  "rusqlite",
  "serde",
  "serde_json",

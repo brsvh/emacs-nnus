@@ -179,6 +179,53 @@ impl StoreReader {
         })
     }
 
+    /// Run a read-only query closure against the underlying WAL
+    /// connection (`query_only = ON`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`StoreError`] returned by `f`.
+    pub fn with_conn<F, T>(&self, f: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(&Connection) -> Result<T, StoreError>,
+    {
+        f(&self.conn)
+    }
+
+    /// Resolve a folder specifier (either numeric folder ID or exact
+    /// folder name) to its [`FolderId`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn resolve_folder(
+        &self,
+        spec: &str,
+    ) -> Result<Option<FolderId>, StoreError> {
+        if let Ok(id) = spec.parse::<i64>() {
+            let found: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT id FROM folder WHERE id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(fid) = found {
+                return Ok(Some(FolderId::new(fid)));
+            }
+        }
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM folder WHERE name = ?1 LIMIT 1",
+                [spec],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.map(FolderId::new))
+    }
+
     /// Fetch up to `limit` Summary rows starting at `num > after_num`
     /// in `folder`'s active epoch (hitting the `(folder, epoch, num)`
     /// primary key prefix).

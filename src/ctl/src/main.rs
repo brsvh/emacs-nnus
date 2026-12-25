@@ -20,6 +20,7 @@ mod doctor;
 mod pack;
 mod ping;
 mod platform;
+mod thread;
 
 use std::env;
 use std::io::{self, Write};
@@ -64,6 +65,14 @@ fn print_help(out: &mut impl Write) {
     let _ = writeln!(
         out,
         "  mark OPTIONS     update folder marks and global_marks"
+    );
+    let _ = writeln!(
+        out,
+        "  thread COMMAND   render folder thread trees and slices"
+    );
+    let _ = writeln!(
+        out,
+        "  fsck OPTIONS     verify invariants or rebuild threads"
     );
     let _ = writeln!(out);
     let _ = writeln!(out, "Options:");
@@ -270,6 +279,8 @@ fn run(
         Some("pack") => pack::run(&args[1..], out, err),
         Some("db") => db::run_db(&args[1..], out, err),
         Some("mark") => db::run_mark(&args[1..], out, err),
+        Some("thread") => thread::run_thread(&args[1..], out, err),
+        Some("fsck") => thread::run_fsck(&args[1..], out, err),
         Some(other) => {
             let _ = writeln!(
                 err,

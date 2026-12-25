@@ -1,0 +1,1095 @@
+// Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>
+
+// nnus is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+
+// nnus is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+// General Public License for more details.
+
+// You should have received a copy of the GNU General Public License
+// along with nnus.  If not, see <https://www.gnu.org/licenses/>.
+
+//! Compact versioned DFS thread snapshots, 2-version view ring,
+//! `aid`-anchored window slicing with `anchor_fallback`, and ASCII
+//! tree rendering (§4.3 / §5.2).
+
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+
+use nnus_core::{Aid, FolderId};
+use nnus_store::{MarkKind, StoreReader, deserialize_bitmap};
+use roaring::RoaringBitmap;
+use rusqlite::{Connection, OptionalExtension};
+use serde::Serialize;
+
+use crate::ThreadError;
+
+/// Canonical Summary window column names (§5.2 `view.window`).
+pub const SUMMARY_COLS: [&str; 9] = [
+    "aid", "depth", "tflags", "mflags", "date", "lines", "from",
+    "subject", "score",
+];
+
+/// `mflags` bit 0: message is unread in this folder.
+pub const MFLAG_UNREAD: u16 = 1 << 0;
+/// `mflags` bit 1: message is ticked/starred in this folder.
+pub const MFLAG_TICKED: u16 = 1 << 1;
+/// `mflags` bit 2: message is dormant in this folder.
+pub const MFLAG_DORMANT: u16 = 1 << 2;
+/// `mflags` bit 3: message is a `state = 0` phantom placeholder.
+pub const MFLAG_PHANTOM: u16 = 1 << 3;
+/// `mflags` bit 4: message is pinned (`state = 3`).
+pub const MFLAG_PINNED: u16 = 1 << 4;
+
+const TREE_BIT_LAST_CHILD: u16 = 1 << 0;
+const TREE_BIT_HAS_CHILDREN: u16 = 1 << 1;
+const TREE_BIT_COLLAPSED: u16 = 1 << 2;
+
+/// Summary view layout mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewMode {
+    /// Hierarchical DFS thread order.
+    #[default]
+    Threaded,
+    /// Flat list without thread grouping.
+    Flat,
+}
+
+/// Summary view sort order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortOrder {
+    /// Sort threads by most recent message date (ascending).
+    #[default]
+    Activity,
+    /// Sort by root/message date (ascending).
+    Date,
+    /// Sort by folder article number (ascending).
+    Num,
+}
+
+/// Default landing position when `anchor` is `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WindowAnchorPos {
+    /// First unread message (falling back to first row).
+    #[default]
+    UnreadFirst,
+    /// First row in the snapshot.
+    First,
+    /// Last row in the snapshot.
+    Last,
+}
+
+/// Compact 32-byte entry stored per visible row in a
+/// [`ThreadSnapshot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotEntry {
+    /// Global article identifier (`message.id`).
+    pub aid: u32,
+    /// Folder article number (`0` for phantom ancestors outside the
+    /// folder).
+    pub num: u32,
+    /// Thread root `aid`.
+    pub root: u32,
+    /// Direct parent `aid` (`0` for roots).
+    pub parent: u32,
+    /// Message UTC timestamp (`0` for phantoms).
+    pub date: i64,
+    /// Nesting depth (`0` for thread roots).
+    pub depth: u16,
+    /// Low 16 bits of `message.thread_flags`.
+    pub tflags: u16,
+    /// Display/mark flags (`MFLAG_*`).
+    pub mflags: u16,
+    /// Tree-drawing helper bits (`last_child`, `has_children`,
+    /// `collapsed`).
+    pub tree_bits: u16,
+}
+
+impl SnapshotEntry {
+    /// Whether this entry is the last sibling under its parent.
+    #[must_use]
+    pub const fn is_last_child(self) -> bool {
+        (self.tree_bits & TREE_BIT_LAST_CHILD) != 0
+    }
+
+    /// Whether this entry has children in the thread tree.
+    #[must_use]
+    pub const fn has_children(self) -> bool {
+        (self.tree_bits & TREE_BIT_HAS_CHILDREN) != 0
+    }
+
+    /// Whether this thread root is currently collapsed.
+    #[must_use]
+    pub const fn is_collapsed(self) -> bool {
+        (self.tree_bits & TREE_BIT_COLLAPSED) != 0
+    }
+}
+
+/// Immutable versioned DFS snapshot of one folder.
+#[derive(Debug, Clone)]
+pub struct ThreadSnapshot {
+    /// Monotonic snapshot version number.
+    pub snap: u64,
+    /// Target folder identifier.
+    pub folder_id: FolderId,
+    /// Active folder epoch when built.
+    pub epoch: i64,
+    /// Layout mode (`Threaded` or `Flat`).
+    pub mode: ViewMode,
+    /// Sort order (`Activity`, `Date`, or `Num`).
+    pub sort: SortOrder,
+    entries: Vec<SnapshotEntry>,
+    aid_to_index: HashMap<u32, u32>,
+    hidden_parents: HashMap<u32, u32>,
+}
+
+/// Hydrated row inside a [`WindowSlice`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HydratedRow {
+    /// Compact snapshot entry.
+    pub entry: SnapshotEntry,
+    /// Message line count (`0` if unknown).
+    pub lines: i64,
+    /// Decoded author display string.
+    pub author: String,
+    /// Decoded subject display string.
+    pub subject: String,
+    /// Declarative score (`0` until M21).
+    pub score: i64,
+    /// Ancestor vertical-bar continuation prefix for ASCII trees.
+    pub guide_prefix: String,
+}
+
+/// Slice returned by [`ThreadSnapshot::slice_window`], serializable
+/// directly to the §5.2 `view.window` JSON wire schema.
+#[derive(Debug, Clone)]
+pub struct WindowSlice {
+    /// Snapshot version serving this slice.
+    pub snap: u64,
+    /// Effective anchor `aid` (`0` if snapshot is empty).
+    pub anchor: u32,
+    /// Zero-based index of `anchor` in the snapshot.
+    pub index: usize,
+    /// Total rows in the snapshot.
+    pub total: usize,
+    /// True if the requested anchor was absent and resolved via
+    /// `anchor_fallback`.
+    pub fallback: bool,
+    /// Zero-based snapshot index of `rows[0]`.
+    pub start_index: usize,
+    /// Hydrated display rows in order.
+    pub rows: Vec<HydratedRow>,
+}
+
+/// Single positional wire row tuple matching [`SUMMARY_COLS`].
+pub type WireSummaryRow<'a> =
+    (u32, u16, u16, u16, i64, i64, &'a str, &'a str, i64);
+
+/// Wire-format JSON view of [`WindowSlice`] matching §5.2
+/// `view.window`.
+#[derive(Debug, Serialize)]
+pub struct WindowSliceJson<'a> {
+    /// Snapshot version number.
+    pub snap: u64,
+    /// Effective anchor `aid`.
+    pub anchor: u32,
+    /// Zero-based index of `anchor`.
+    pub index: usize,
+    /// Total rows in snapshot.
+    pub total: usize,
+    /// Whether `anchor_fallback` triggered.
+    pub fallback: bool,
+    /// Positional column names.
+    pub cols: [&'static str; 9],
+    /// Positional row tuples matching `cols`.
+    pub rows: Vec<WireSummaryRow<'a>>,
+}
+
+impl WindowSlice {
+    /// Convert this slice into the §5.2 positional JSON shape.
+    #[must_use]
+    pub fn to_wire_json(&self) -> WindowSliceJson<'_> {
+        let rows = self
+            .rows
+            .iter()
+            .map(|r| {
+                (
+                    r.entry.aid,
+                    r.entry.depth,
+                    r.entry.tflags,
+                    r.entry.mflags,
+                    r.entry.date,
+                    r.lines,
+                    r.author.as_str(),
+                    r.subject.as_str(),
+                    r.score,
+                )
+            })
+            .collect();
+        WindowSliceJson {
+            snap: self.snap,
+            anchor: self.anchor,
+            index: self.index,
+            total: self.total,
+            fallback: self.fallback,
+            cols: SUMMARY_COLS,
+            rows,
+        }
+    }
+}
+
+/// Two-version snapshot ring per open Summary view (§4.3 rule 1).
+#[derive(Debug, Default)]
+pub struct ViewSnapRing {
+    current: Option<ThreadSnapshot>,
+    previous: Option<ThreadSnapshot>,
+}
+
+impl ViewSnapRing {
+    /// Create an empty snapshot ring.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            current: None,
+            previous: None,
+        }
+    }
+
+    /// Push a newly built snapshot, evicting any version older than
+    /// the previous snapshot.
+    pub fn push(&mut self, snap: ThreadSnapshot) {
+        self.previous = self.current.take();
+        self.current = Some(snap);
+    }
+
+    /// Return the latest snapshot version, or `0` if empty.
+    #[must_use]
+    pub fn current_version(&self) -> u64 {
+        self.current.as_ref().map_or(0, |s| s.snap)
+    }
+
+    /// Fetch snapshot version `snap`, returning
+    /// [`ThreadError::SnapExpired`] if evicted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ThreadError::SnapExpired`] when `snap` is neither
+    /// the current nor previous retained version.
+    pub fn get(
+        &self,
+        snap: u64,
+    ) -> Result<&ThreadSnapshot, ThreadError> {
+        if let Some(ref cur) = self.current
+            && cur.snap == snap
+        {
+            return Ok(cur);
+        }
+        if let Some(ref prev) = self.previous
+            && prev.snap == snap
+        {
+            return Ok(prev);
+        }
+        Err(ThreadError::SnapExpired {
+            requested: snap,
+            current: self.current_version(),
+        })
+    }
+}
+
+struct RawRow {
+    aid: u32,
+    num: u32,
+    parent: u32,
+    root: u32,
+    date: i64,
+    tflags: u16,
+    mflags: u16,
+}
+
+impl ThreadSnapshot {
+    /// Build a versioned DFS or flat snapshot for `folder_id` using
+    /// a read-only WAL [`StoreReader`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ThreadError`] if the folder does not exist or any
+    /// SQLite query fails.
+    pub fn build(
+        reader: &StoreReader,
+        folder_id: FolderId,
+        snap: u64,
+        mode: ViewMode,
+        sort: SortOrder,
+        collapsed_roots: &HashSet<u32>,
+    ) -> Result<Self, ThreadError> {
+        reader
+            .with_conn(|conn| {
+                build_snapshot_in_conn(
+                    conn,
+                    folder_id,
+                    snap,
+                    mode,
+                    sort,
+                    collapsed_roots,
+                )
+            })
+            .map_err(ThreadError::from)
+    }
+
+    /// Total visible entries in this snapshot.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether this snapshot has zero entries.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Borrow all compact entries in display order.
+    #[must_use]
+    pub fn entries(&self) -> &[SnapshotEntry] {
+        &self.entries
+    }
+
+    /// Look up the zero-based snapshot index of `aid`.
+    #[must_use]
+    pub fn index_of(&self, aid: Aid) -> Option<usize> {
+        let a = u32::try_from(aid.get()).ok()?;
+        self.aid_to_index.get(&a).map(|&i| i as usize)
+    }
+
+    /// Approximate heap bytes occupied by this snapshot's internal
+    /// vectors and maps (for memory budget telemetry).
+    #[must_use]
+    pub fn estimated_heap_bytes(&self) -> usize {
+        let entries_bytes =
+            self.entries.capacity() * size_of::<SnapshotEntry>();
+        let map_bytes =
+            self.aid_to_index.capacity() * (size_of::<u32>() * 2 + 1);
+        let hidden_bytes = self.hidden_parents.capacity()
+            * (size_of::<u32>() * 2 + 1);
+        entries_bytes + map_bytes + hidden_bytes
+    }
+
+    /// Resolve `anchor` (with `anchor_fallback` per §4.3 rule 4) and
+    /// hydrate `[index - before ..= index + after]` from SQLite.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ThreadError`] if hydrating display columns fails.
+    pub fn slice_window(
+        &self,
+        reader: &StoreReader,
+        anchor: Option<Aid>,
+        at: WindowAnchorPos,
+        prev_index: Option<usize>,
+        before: usize,
+        after: usize,
+    ) -> Result<WindowSlice, ThreadError> {
+        if self.entries.is_empty() {
+            return Ok(WindowSlice {
+                snap: self.snap,
+                anchor: 0,
+                index: 0,
+                total: 0,
+                fallback: false,
+                start_index: 0,
+                rows: Vec::new(),
+            });
+        }
+
+        let (index, fallback) =
+            self.resolve_anchor(reader, anchor, at, prev_index)?;
+        let start = index.saturating_sub(before);
+        let end = index
+            .saturating_add(1)
+            .saturating_add(after)
+            .min(self.entries.len());
+
+        let slice = &self.entries[start..end];
+        let mut hydrated = Vec::with_capacity(slice.len());
+
+        reader.with_conn(|conn| {
+            let mut stmt = conn.prepare_cached(concat!(
+                "SELECT COALESCE(lines, 0), COALESCE(author, ''), ",
+                "COALESCE(subject, ''), mid, state ",
+                "FROM message WHERE id = ?1"
+            ))?;
+            for (offset, &entry) in slice.iter().enumerate() {
+                let (lines, author, subject, mid, state): (
+                    i64,
+                    String,
+                    String,
+                    String,
+                    i64,
+                ) = stmt
+                    .query_row([i64::from(entry.aid)], |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                        ))
+                    })
+                    .optional()?
+                    .unwrap_or_else(|| {
+                        (
+                            0,
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            0,
+                        )
+                    });
+
+                let (disp_author, disp_subject) = if state == 0 {
+                    (
+                        "<phantom>".to_owned(),
+                        format!("[missing <{mid}>]"),
+                    )
+                } else {
+                    (author, subject)
+                };
+
+                let guide = self.compute_guide_prefix(start + offset);
+                hydrated.push(HydratedRow {
+                    entry,
+                    lines,
+                    author: disp_author,
+                    subject: disp_subject,
+                    score: 0,
+                    guide_prefix: guide,
+                });
+            }
+            Ok(())
+        })?;
+
+        Ok(WindowSlice {
+            snap: self.snap,
+            anchor: self.entries[index].aid,
+            index,
+            total: self.entries.len(),
+            fallback,
+            start_index: start,
+            rows: hydrated,
+        })
+    }
+
+    fn resolve_anchor(
+        &self,
+        reader: &StoreReader,
+        anchor: Option<Aid>,
+        at: WindowAnchorPos,
+        prev_index: Option<usize>,
+    ) -> Result<(usize, bool), ThreadError> {
+        if let Some(target_aid) = anchor {
+            if let Ok(a32) = u32::try_from(target_aid.get()) {
+                if let Some(&idx) = self.aid_to_index.get(&a32) {
+                    return Ok((idx as usize, false));
+                }
+                // Fallback 1: walk hidden collapsed parents.
+                let mut cur = a32;
+                for _ in 0..128 {
+                    let Some(&p) = self.hidden_parents.get(&cur)
+                    else {
+                        break;
+                    };
+                    if p == 0 || p == cur {
+                        break;
+                    }
+                    if let Some(&idx) = self.aid_to_index.get(&p) {
+                        return Ok((idx as usize, true));
+                    }
+                    cur = p;
+                }
+                // Fallback 2: walk SQLite message.parent chain for
+                // nearest visible ancestor in the same thread.
+                let db_anc: Option<usize> =
+                    reader.with_conn(|conn| {
+                        let mut sel =
+                            conn.prepare_cached(concat!(
+                                "SELECT parent FROM message ",
+                                "WHERE id = ?1"
+                            ))?;
+                        let mut node = Some(target_aid.get());
+                        for _ in 0..128 {
+                            let Some(id) = node else {
+                                break;
+                            };
+                            let par: Option<i64> = sel
+                                .query_row([id], |r| r.get(0))
+                                .optional()?
+                                .flatten();
+                            if let Some(p_id) = par
+                                && let Ok(p32) = u32::try_from(p_id)
+                                && let Some(&idx) =
+                                    self.aid_to_index.get(&p32)
+                            {
+                                return Ok(Some(idx as usize));
+                            }
+                            node = par;
+                        }
+                        Ok(None)
+                    })?;
+                if let Some(idx) = db_anc {
+                    return Ok((idx, true));
+                }
+            }
+            // Fallback 3: nearest +/- 1 neighbor around prev_index.
+            let last = self.entries.len() - 1;
+            let idx = prev_index.map_or(0, |p| p.min(last));
+            return Ok((idx, true));
+        }
+
+        let idx = match at {
+            WindowAnchorPos::First => 0,
+            WindowAnchorPos::Last => self.entries.len() - 1,
+            WindowAnchorPos::UnreadFirst => self
+                .entries
+                .iter()
+                .position(|e| (e.mflags & MFLAG_UNREAD) != 0)
+                .unwrap_or(0),
+        };
+        Ok((idx, false))
+    }
+
+    fn compute_guide_prefix(&self, idx: usize) -> String {
+        let entry = self.entries[idx];
+        let depth = usize::from(entry.depth);
+        if depth == 0 {
+            return String::new();
+        }
+        // Walk ancestors up to root to determine which vertical bars
+        // continue down past this row.
+        let mut bars = vec![false; depth];
+        let mut cur_parent = entry.parent;
+        let mut level = depth - 1;
+        while level > 0 && cur_parent != 0 {
+            level -= 1;
+            if let Some(&pidx) = self.aid_to_index.get(&cur_parent) {
+                let pe = self.entries[pidx as usize];
+                bars[level] = !pe.is_last_child();
+                cur_parent = pe.parent;
+            } else {
+                break;
+            }
+        }
+        let mut out = String::with_capacity(depth * 4);
+        for &cont in &bars[..depth - 1] {
+            if cont {
+                out.push_str("│ ");
+            } else {
+                out.push_str("  ");
+            }
+        }
+        if entry.is_last_child() {
+            out.push_str("└─");
+        } else {
+            out.push_str("├─");
+        }
+        out
+    }
+}
+
+fn load_mark_bitmap(
+    conn: &Connection,
+    folder_id: i64,
+    kind: MarkKind,
+) -> Result<RoaringBitmap, nnus_store::StoreError> {
+    let blob: Option<Vec<u8>> = conn
+        .query_row(
+            concat!(
+                "SELECT bitmap FROM marks ",
+                "WHERE folder = ?1 AND kind = ?2"
+            ),
+            (folder_id, kind as i64),
+            |r| r.get(0),
+        )
+        .optional()?;
+    match blob {
+        Some(b) => deserialize_bitmap(&b),
+        None => Ok(RoaringBitmap::new()),
+    }
+}
+
+fn build_snapshot_in_conn(
+    conn: &Connection,
+    folder_id: FolderId,
+    snap: u64,
+    mode: ViewMode,
+    sort: SortOrder,
+    collapsed_roots: &HashSet<u32>,
+) -> Result<ThreadSnapshot, nnus_store::StoreError> {
+    let epoch: i64 = conn
+        .query_row(
+            "SELECT epoch FROM folder WHERE id = ?1",
+            [folder_id.get()],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| {
+            nnus_store::StoreError::NotFound(format!(
+                "folder {}",
+                folder_id.get()
+            ))
+        })?;
+
+    let read_bm =
+        load_mark_bitmap(conn, folder_id.get(), MarkKind::Read)?;
+    let ticked_bm =
+        load_mark_bitmap(conn, folder_id.get(), MarkKind::Ticked)?;
+    let dormant_bm =
+        load_mark_bitmap(conn, folder_id.get(), MarkKind::Dormant)?;
+
+    let mut raw: Vec<RawRow> = Vec::new();
+    let mut aid_to_raw: HashMap<u32, usize> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(concat!(
+            "SELECT mb.num, m.id, COALESCE(m.parent, 0), ",
+            "COALESCE(m.root, m.id), COALESCE(m.date, 0), ",
+            "m.thread_flags, m.state ",
+            "FROM membership mb ",
+            "JOIN message m ON m.id = mb.aid ",
+            "WHERE mb.folder = ?1 AND mb.epoch = ?2"
+        ))?;
+        let rows = stmt.query_map((folder_id.get(), epoch), |r| {
+            let num: i64 = r.get(0)?;
+            let aid: i64 = r.get(1)?;
+            let parent: i64 = r.get(2)?;
+            let root: i64 = r.get(3)?;
+            let date: i64 = r.get(4)?;
+            let tflags: i64 = r.get(5)?;
+            let state: i64 = r.get(6)?;
+            Ok((num, aid, parent, root, date, tflags, state))
+        })?;
+        for row in rows {
+            let (num, aid, parent, root, date, tflags, state) = row?;
+            let Ok(aid32) = u32::try_from(aid) else {
+                continue;
+            };
+            let num32 = u32::try_from(num).unwrap_or(0);
+            let par32 = u32::try_from(parent).unwrap_or(0);
+            let root32 = u32::try_from(root).unwrap_or(aid32);
+            let mut mflags = 0u16;
+            if !read_bm.contains(num32) {
+                mflags |= MFLAG_UNREAD;
+            }
+            if ticked_bm.contains(num32) {
+                mflags |= MFLAG_TICKED;
+            }
+            if dormant_bm.contains(num32) {
+                mflags |= MFLAG_DORMANT;
+            }
+            if state == 0 {
+                mflags |= MFLAG_PHANTOM;
+            } else if state == 3 {
+                mflags |= MFLAG_PINNED;
+            }
+
+            if aid_to_raw.contains_key(&aid32) {
+                continue;
+            }
+            let idx = raw.len();
+            aid_to_raw.insert(aid32, idx);
+            raw.push(RawRow {
+                aid: aid32,
+                num: num32,
+                parent: par32,
+                root: root32,
+                date,
+                tflags: (tflags & 0xffff) as u16,
+                mflags,
+            });
+        }
+    }
+
+    if mode == ViewMode::Flat {
+        return Ok(build_flat_snapshot(
+            folder_id, epoch, snap, sort, raw,
+        ));
+    }
+
+    // Pull in any missing ancestor nodes (e.g. state=0 phantoms or
+    // cross-posted parents outside this folder) so DFS stays intact.
+    let mut missing: Vec<u32> = Vec::new();
+    for r in &raw {
+        if r.parent != 0 && !aid_to_raw.contains_key(&r.parent) {
+            missing.push(r.parent);
+        }
+    }
+    if !missing.is_empty() {
+        let mut sel = conn.prepare_cached(concat!(
+            "SELECT id, COALESCE(parent, 0), COALESCE(root, id), ",
+            "COALESCE(date, 0), thread_flags, state ",
+            "FROM message WHERE id = ?1"
+        ))?;
+        let mut cursor = 0usize;
+        while cursor < missing.len() {
+            let need = missing[cursor];
+            cursor += 1;
+            if aid_to_raw.contains_key(&need) {
+                continue;
+            }
+            let fetched: Option<(i64, i64, i64, i64, i64, i64)> = sel
+                .query_row([i64::from(need)], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                })
+                .optional()?;
+            if let Some((aid, par, root, date, tflags, state)) =
+                fetched
+                && let Ok(aid32) = u32::try_from(aid)
+            {
+                let par32 = u32::try_from(par).unwrap_or(0);
+                let root32 = u32::try_from(root).unwrap_or(aid32);
+                let mut mflags = 0u16;
+                if state == 0 {
+                    mflags |= MFLAG_PHANTOM;
+                } else if state == 3 {
+                    mflags |= MFLAG_PINNED;
+                }
+                let idx = raw.len();
+                aid_to_raw.insert(aid32, idx);
+                raw.push(RawRow {
+                    aid: aid32,
+                    num: 0,
+                    parent: par32,
+                    root: root32,
+                    date,
+                    tflags: (tflags & 0xffff) as u16,
+                    mflags,
+                });
+                if par32 != 0 && !aid_to_raw.contains_key(&par32) {
+                    missing.push(par32);
+                }
+            }
+        }
+    }
+
+    let n = raw.len();
+    let mut parent_idx: Vec<u32> = vec![u32::MAX; n];
+    let mut child_counts: Vec<u32> = vec![0; n];
+    let mut roots: Vec<u32> = Vec::new();
+
+    for (i, r) in raw.iter().enumerate() {
+        if r.parent != 0
+            && let Some(&p) = aid_to_raw.get(&r.parent)
+            && p != i
+        {
+            parent_idx[i] = p as u32;
+            child_counts[p] += 1;
+        } else {
+            roots.push(i as u32);
+        }
+    }
+
+    // Build CSR adjacency array (zero per-node Vec heap allocations).
+    let mut offsets: Vec<u32> = Vec::with_capacity(n + 1);
+    let mut total_edges = 0u32;
+    for &c in &child_counts {
+        offsets.push(total_edges);
+        total_edges += c;
+    }
+    offsets.push(total_edges);
+
+    let mut children: Vec<u32> = vec![0; total_edges as usize];
+    let mut write_pos = offsets[..n].to_vec();
+    for (i, &p) in parent_idx.iter().enumerate() {
+        if p != u32::MAX {
+            let slot = write_pos[p as usize] as usize;
+            children[slot] = i as u32;
+            write_pos[p as usize] += 1;
+        }
+    }
+    drop(write_pos);
+    drop(child_counts);
+
+    // Sort sibling lists deterministically by (date, num, aid).
+    for i in 0..n {
+        let start = offsets[i] as usize;
+        let end = offsets[i + 1] as usize;
+        if end - start > 1 {
+            children[start..end].sort_unstable_by(|&a, &b| {
+                let ra = &raw[a as usize];
+                let rb = &raw[b as usize];
+                (ra.date, ra.num, ra.aid)
+                    .cmp(&(rb.date, rb.num, rb.aid))
+            });
+        }
+    }
+
+    // Compute thread sort key per root (single pass over raw).
+    let mut root_max_date: HashMap<u32, i64> =
+        HashMap::with_capacity(roots.len());
+    let mut root_max_num: HashMap<u32, u32> =
+        HashMap::with_capacity(roots.len());
+    for r in &raw {
+        let entry_d = root_max_date.entry(r.root).or_insert(i64::MIN);
+        if r.date > *entry_d {
+            *entry_d = r.date;
+        }
+        let entry_n = root_max_num.entry(r.root).or_insert(0);
+        if r.num > *entry_n {
+            *entry_n = r.num;
+        }
+    }
+
+    roots.sort_unstable_by(|&a, &b| {
+        let ra = &raw[a as usize];
+        let rb = &raw[b as usize];
+        match sort {
+            SortOrder::Activity => {
+                let ka = (
+                    root_max_date
+                        .get(&ra.aid)
+                        .copied()
+                        .unwrap_or(ra.date),
+                    ra.date,
+                    ra.num,
+                    ra.aid,
+                );
+                let kb = (
+                    root_max_date
+                        .get(&rb.aid)
+                        .copied()
+                        .unwrap_or(rb.date),
+                    rb.date,
+                    rb.num,
+                    rb.aid,
+                );
+                ka.cmp(&kb)
+            }
+            SortOrder::Date => (ra.date, ra.num, ra.aid)
+                .cmp(&(rb.date, rb.num, rb.aid)),
+            SortOrder::Num => {
+                let na = root_max_num
+                    .get(&ra.aid)
+                    .copied()
+                    .unwrap_or(ra.num);
+                let nb = root_max_num
+                    .get(&rb.aid)
+                    .copied()
+                    .unwrap_or(rb.num);
+                (na, ra.date, ra.aid).cmp(&(nb, rb.date, rb.aid))
+            }
+        }
+    });
+    drop(root_max_date);
+    drop(root_max_num);
+
+    // Iterative DFS emitting compact 32-byte SnapshotEntry rows.
+    let mut entries: Vec<SnapshotEntry> = Vec::with_capacity(n);
+    let mut aid_to_index: HashMap<u32, u32> =
+        HashMap::with_capacity(n);
+    let mut hidden_parents: HashMap<u32, u32> = HashMap::new();
+
+    // Stack elements: (raw_idx, depth, is_last_child, is_hidden)
+    let mut stack: Vec<(u32, u16, bool, bool)> =
+        Vec::with_capacity(128);
+
+    for &root_i in &roots {
+        let root_aid = raw[root_i as usize].aid;
+        let root_collapsed = collapsed_roots.contains(&root_aid);
+        stack.push((root_i, 0, true, false));
+
+        while let Some((u, depth, is_last, hidden)) = stack.pop() {
+            let r = &raw[u as usize];
+            let c_start = offsets[u as usize] as usize;
+            let c_end = offsets[u as usize + 1] as usize;
+            let has_children = c_end > c_start;
+
+            if hidden {
+                if r.parent != 0 {
+                    hidden_parents.insert(r.aid, r.parent);
+                }
+            } else {
+                let mut tree_bits = 0u16;
+                if is_last {
+                    tree_bits |= TREE_BIT_LAST_CHILD;
+                }
+                if has_children {
+                    tree_bits |= TREE_BIT_HAS_CHILDREN;
+                }
+                if depth == 0 && root_collapsed && has_children {
+                    tree_bits |= TREE_BIT_COLLAPSED;
+                }
+                let pos = entries.len() as u32;
+                aid_to_index.insert(r.aid, pos);
+                entries.push(SnapshotEntry {
+                    aid: r.aid,
+                    num: r.num,
+                    root: root_aid,
+                    parent: r.parent,
+                    date: r.date,
+                    depth,
+                    tflags: r.tflags,
+                    mflags: r.mflags,
+                    tree_bits,
+                });
+            }
+
+            let child_hidden =
+                hidden || (depth == 0 && root_collapsed);
+            let child_depth = depth.saturating_add(1);
+            for pos in (c_start..c_end).rev() {
+                let ch = children[pos];
+                let ch_last = pos + 1 == c_end;
+                stack.push((ch, child_depth, ch_last, child_hidden));
+            }
+        }
+    }
+
+    Ok(ThreadSnapshot {
+        snap,
+        folder_id,
+        epoch,
+        mode,
+        sort,
+        entries,
+        aid_to_index,
+        hidden_parents,
+    })
+}
+
+fn build_flat_snapshot(
+    folder_id: FolderId,
+    epoch: i64,
+    snap: u64,
+    sort: SortOrder,
+    mut raw: Vec<RawRow>,
+) -> ThreadSnapshot {
+    raw.sort_unstable_by(|a, b| match sort {
+        SortOrder::Activity | SortOrder::Date => {
+            (a.date, a.num, a.aid).cmp(&(b.date, b.num, b.aid))
+        }
+        SortOrder::Num => {
+            (a.num, a.date, a.aid).cmp(&(b.num, b.date, b.aid))
+        }
+    });
+
+    let mut entries = Vec::with_capacity(raw.len());
+    let mut aid_to_index = HashMap::with_capacity(raw.len());
+    for (i, r) in raw.into_iter().enumerate() {
+        aid_to_index.insert(r.aid, i as u32);
+        entries.push(SnapshotEntry {
+            aid: r.aid,
+            num: r.num,
+            root: r.root,
+            parent: r.parent,
+            date: r.date,
+            depth: 0,
+            tflags: r.tflags,
+            mflags: r.mflags,
+            tree_bits: TREE_BIT_LAST_CHILD,
+        });
+    }
+
+    ThreadSnapshot {
+        snap,
+        folder_id,
+        epoch,
+        mode: ViewMode::Flat,
+        sort,
+        entries,
+        aid_to_index,
+        hidden_parents: HashMap::new(),
+    }
+}
+
+/// Render a [`WindowSlice`] as a readable ASCII/UTF-8 discussion tree
+/// for `nnusctl thread dump`.
+#[must_use]
+pub fn render_ascii_tree(slice: &WindowSlice) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "snap={} total={} anchor={} index={} fallback={}",
+        slice.snap,
+        slice.total,
+        slice.anchor,
+        slice.index,
+        slice.fallback
+    );
+
+    for row in &slice.rows {
+        let e = row.entry;
+        let mark = if (e.mflags & MFLAG_PHANTOM) != 0 {
+            '?'
+        } else if (e.mflags & MFLAG_TICKED) != 0 {
+            '!'
+        } else if (e.mflags & MFLAG_UNREAD) != 0 {
+            'U'
+        } else {
+            'R'
+        };
+        let pin = if (e.mflags & MFLAG_PINNED) != 0 {
+            '*'
+        } else {
+            ' '
+        };
+        let marker = if e.aid == slice.anchor { '>' } else { ' ' };
+        let collapsed = if e.is_collapsed() { "[+] " } else { "" };
+        let date_str = format_ymd(e.date);
+        let author = truncate_chars(&row.author, 20);
+        let subj = truncate_chars(&row.subject, 64);
+
+        let _ = writeln!(
+            out,
+            concat!(
+                "{marker}{mark}{pin} {:>7} {date_str} ",
+                "{:<20} {}{collapsed}{subj}"
+            ),
+            e.aid,
+            author,
+            row.guide_prefix,
+            marker = marker,
+            mark = mark,
+            pin = pin,
+            date_str = date_str,
+            collapsed = collapsed,
+            subj = subj
+        );
+    }
+    out
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let clean: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(max_chars)
+        .collect();
+    clean
+}
+
+// Howard Hinnant's days-to-civil algorithm for YYYY-MM-DD display.
+fn format_ymd(unix_secs: i64) -> String {
+    if unix_secs == 0 {
+        return "---- -- --".to_owned();
+    }
+    let z = unix_secs.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}")
+}

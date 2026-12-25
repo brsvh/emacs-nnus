@@ -11,6 +11,7 @@ publish = false
 nnus-core.workspace = true
 nnus-pack.workspace = true
 nnus-store.workspace = true
+nnus-thread.workspace = true
 
 [[bench]]
 name = "smoke"
@@ -22,6 +23,10 @@ harness = false
 
 [[bench]]
 name = "store"
+harness = false
+
+[[bench]]
+name = "thread"
 harness = false
 
 [lints]
