@@ -213,6 +213,12 @@ in
           max_line_length = 72;
         };
 
+        "{*.yml,*.yaml}" = {
+          indent_size = 2;
+          indent_style = "space";
+          max_line_length = 80;
+        };
+
         "{*.toml,*.toml.example}" = {
           indent_size = 2;
           indent_style = "space";
@@ -569,6 +575,8 @@ in
               "*.service"
               "*.sql"
               "*.texi"
+              "*.yaml"
+              "*.yml"
               ".gitignore"
               "NEWS"
               "README"

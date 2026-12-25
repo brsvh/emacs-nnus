@@ -55,6 +55,7 @@ let
 
     fileset = fileset.unions [
       (projectRoot + /.dir-locals.el)
+      (projectRoot + /.github)
       (projectRoot + /.gitignore)
       (projectRoot + /COPYING)
       (projectRoot + /Cargo.lock)

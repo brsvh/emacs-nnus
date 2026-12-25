@@ -1,0 +1,31 @@
+repository:
+  name: emacs-nnus
+  description: Daemon-backed mail and news reader for GNU Emacs.
+  private: false
+  topics:
+    - emacs
+    - emacs-lisp
+    - imap
+    - mail
+    - news
+    - nntp
+    - rss
+    - rust
+
+  has_issues: true
+  has_discussions: false
+  has_projects: false
+  has_wiki: false
+  has_downloads: false
+
+  default_branch: main
+
+  allow_squash_merge: true
+  allow_merge_commit: false
+  allow_rebase_merge: true
+  allow_auto_merge: false
+  allow_update_branch: true
+  delete_branch_on_merge: true
+
+  enable_vulnerability_alerts: false
+  enable_automated_security_fixes: false
