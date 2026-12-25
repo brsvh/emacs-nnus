@@ -20,7 +20,8 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use nnus_core::FolderId;
+use nnus_core::{AccountId, FolderId};
+use roaring::RoaringBitmap;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 
@@ -124,6 +125,33 @@ pub struct DbStats {
     pub folders: Vec<FolderEpochInfo>,
     /// Aggregated `global_marks` cardinalities.
     pub global_marks: GlobalMarkCounts,
+}
+
+/// Sync watermark and bitmap snapshot for one folder.
+#[derive(Debug, Clone)]
+pub struct FolderSyncState {
+    /// Folder identifier.
+    pub id: FolderId,
+    /// Owning account identifier.
+    pub account: AccountId,
+    /// Folder / newsgroup name.
+    pub name: String,
+    /// Active epoch.
+    pub epoch: i64,
+    /// Last observed server low watermark.
+    pub srv_low: Option<i64>,
+    /// Last observed server high watermark.
+    pub srv_high: Option<i64>,
+    /// Last observed server article count.
+    pub srv_count: Option<i64>,
+    /// Lowest synced overview number in the active epoch.
+    pub ov_low: Option<i64>,
+    /// Highest synced overview number in the active epoch.
+    pub ov_high: i64,
+    /// `marks[OvSynced]` bitmap for the active epoch.
+    pub ov_synced: RoaringBitmap,
+    /// `marks[ServerGone]` bitmap for the active epoch.
+    pub server_gone: RoaringBitmap,
 }
 
 /// Full output of `nnusctl db verify`.
@@ -523,5 +551,139 @@ impl StoreReader {
             global_marks_exact,
             errors,
         })
+    }
+
+    /// Look up an account's `(AccountId, config_json)` by name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn account_config(
+        &self,
+        name: &str,
+    ) -> Result<Option<(AccountId, String)>, StoreError> {
+        let row: Option<(i64, String)> = self
+            .conn
+            .query_row(
+                "SELECT id, config FROM account WHERE name = ?1",
+                [name],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(id, cfg)| (AccountId::new(id), cfg)))
+    }
+
+    /// Load sync watermarks and `OvSynced`/`ServerGone` bitmaps for
+    /// `folder`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if `folder` does not exist or query
+    /// fails.
+    pub fn folder_sync_state(
+        &self,
+        folder: FolderId,
+    ) -> Result<FolderSyncState, StoreError> {
+        type SyncRow = (
+            i64,
+            String,
+            i64,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+            i64,
+        );
+        let row: Option<SyncRow> = self
+            .conn
+            .query_row(
+                concat!(
+                    "SELECT account, name, epoch, srv_low, ",
+                    "srv_high, srv_count, ov_low, ov_high ",
+                    "FROM folder WHERE id = ?1"
+                ),
+                [folder.get()],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            account,
+            name,
+            epoch,
+            srv_low,
+            srv_high,
+            srv_count,
+            ov_low,
+            ov_high,
+        )) = row
+        else {
+            return Err(StoreError::NotFound(format!(
+                "folder {}",
+                folder.get()
+            )));
+        };
+        let (_, _, ov_synced) = load_folder_mark_bitmap(
+            &self.conn,
+            folder.get(),
+            MarkKind::OvSynced,
+        )?;
+        let (_, _, server_gone) = load_folder_mark_bitmap(
+            &self.conn,
+            folder.get(),
+            MarkKind::ServerGone,
+        )?;
+        Ok(FolderSyncState {
+            id: folder,
+            account: AccountId::new(account),
+            name,
+            epoch,
+            srv_low,
+            srv_high,
+            srv_count,
+            ov_low,
+            ov_high,
+            ov_synced,
+            server_gone,
+        })
+    }
+
+    /// Return sorted active-epoch article numbers in `folder` whose
+    /// `message` carries `xflags.forgotten` (`bit 2`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn forgotten_nums(
+        &self,
+        folder: FolderId,
+    ) -> Result<Vec<u32>, StoreError> {
+        let mut stmt = self.conn.prepare(concat!(
+            "SELECT mb.num FROM membership mb ",
+            "JOIN folder f ON f.id = mb.folder ",
+            "AND f.epoch = mb.epoch ",
+            "JOIN message m ON m.id = mb.aid ",
+            "WHERE mb.folder = ?1 AND (m.xflags & 4) <> 0 ",
+            "ORDER BY mb.num"
+        ))?;
+        let rows =
+            stmt.query_map([folder.get()], |r| r.get::<_, i64>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            if let Ok(n32) = u32::try_from(r?) {
+                out.push(n32);
+            }
+        }
+        Ok(out)
     }
 }

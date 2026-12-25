@@ -1,0 +1,50 @@
+// Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>
+
+// nnus is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+
+// nnus is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+// General Public License for more details.
+
+// You should have received a copy of the GNU General Public License
+// along with nnus.  If not, see <https://www.gnu.org/licenses/>.
+
+//! Non-exhaustive error types for `nnus-sync`.
+
+use nnus_nntp::NntpError;
+use nnus_store::StoreError;
+use nnus_thread::ThreadError;
+use thiserror::Error;
+
+/// Errors returned by protocol synchronization and backfill tasks.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum SyncError {
+    /// NNTP transport or protocol error.
+    #[error("nntp error: {0}")]
+    Nntp(#[from] NntpError),
+
+    /// SQLite store error.
+    #[error("store error: {0}")]
+    Store(#[from] StoreError),
+
+    /// Thread stitching or rethreading error.
+    #[error("thread error: {0}")]
+    Thread(#[from] ThreadError),
+
+    /// JSON serialization error.
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    /// Background task join or channel error.
+    #[error("sync task failed: {0}")]
+    Task(String),
+
+    /// Invalid configuration or missing folder.
+    #[error("invalid sync argument: {0}")]
+    InvalidArg(String),
+}

@@ -1,0 +1,1276 @@
+// Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>
+
+// nnus is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+
+// nnus is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+// General Public License for more details.
+
+// You should have received a copy of the GNU General Public License
+// along with nnus.  If not, see <https://www.gnu.org/licenses/>.
+
+//! NNTP high-throughput overview sync, historical backfill, and
+//! read-only network benchmark (§4.2 / §4.4).
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use nnus_core::{AccountId, Epoch, FolderId};
+use nnus_nntp::{
+    MAX_IN_FLIGHT_DEFAULT, NntpConn, RawOverview, VerbAudit,
+};
+use nnus_store::{
+    EpochRemapResult, MarkKind, OverviewRow, StoreReader,
+    StoreWriter, mid_hash,
+};
+use nnus_thread::{
+    rethread, stitch_overview_batch, verify_thread_invariants,
+};
+use roaring::RoaringBitmap;
+use serde::Serialize;
+use tokio::sync::mpsc;
+
+use crate::SyncError;
+
+const DEFAULT_MAX_CONNS: usize = 4;
+const DEFAULT_OVER_BATCH: u32 = 1_000;
+const DEFAULT_DB_BATCH: usize = 5_000;
+const WRITER_CHAN_CAP: usize = 16;
+const BULK_RETHREAD_THRESHOLD: usize = 10_000;
+
+/// Configuration for [`sync_nntp_overviews`].
+#[derive(Debug, Clone)]
+pub struct SyncConfig {
+    /// NNTP server `host:port` endpoint.
+    pub endpoint: String,
+    /// Account name in `meta.sqlite`.
+    pub account_name: String,
+    /// Optional single newsgroup name (`None` syncs all non-empty
+    /// active groups).
+    pub folder: Option<String>,
+    /// Maximum concurrent NNTP connections (default 4, capped 1..=8).
+    pub max_conns: usize,
+    /// Articles per `OVER` / `HDR` range command (default 1,000).
+    pub over_batch_size: u32,
+    /// Maximum pipelined in-flight commands per connection (<= 64).
+    pub max_in_flight: usize,
+    /// Overview rows per SQLite write transaction (default 5,000).
+    pub db_batch_size: usize,
+}
+
+impl SyncConfig {
+    /// Build a [`SyncConfig`] with spec §4.2 defaults.
+    #[must_use]
+    pub fn new(
+        endpoint: impl Into<String>,
+        account_name: impl Into<String>,
+    ) -> Self {
+        Self {
+            endpoint: endpoint.into(),
+            account_name: account_name.into(),
+            folder: None,
+            max_conns: DEFAULT_MAX_CONNS,
+            over_batch_size: DEFAULT_OVER_BATCH,
+            max_in_flight: MAX_IN_FLIGHT_DEFAULT,
+            db_batch_size: DEFAULT_DB_BATCH,
+        }
+    }
+}
+
+/// Summary returned by [`sync_nntp_overviews`].
+#[derive(Debug, Clone, Serialize)]
+pub struct OverviewSyncReport {
+    /// Target NNTP endpoint.
+    pub endpoint: String,
+    /// Account name in `meta.sqlite`.
+    pub account: String,
+    /// Number of groups synchronized.
+    pub groups_synced: usize,
+    /// Total overview rows downloaded from the server.
+    pub rows_downloaded: usize,
+    /// Newly inserted `message` rows.
+    pub messages_inserted: usize,
+    /// Newly inserted `membership` rows.
+    pub memberships_inserted: usize,
+    /// Total raw wire payload bytes received.
+    pub wire_bytes: u64,
+    /// Whether any connection fell back from `OVER` to `HDR`.
+    pub used_hdr_fallback: bool,
+    /// Whether `OVERVIEW.FMT` advertised `Xref`.
+    pub has_xref: bool,
+    /// Number of folder numbering resets (`epoch += 1`) executed.
+    pub epoch_remaps: Vec<EpochRemapResult>,
+    /// Pure network worker completion time (seconds).
+    pub network_secs: f64,
+    /// End-to-end wall time including SQLite + threading (seconds).
+    pub total_secs: f64,
+    /// Post-sync thread invariant check result.
+    pub invariants_ok: bool,
+    /// Combined transmitted NNTP verb audit across all connections.
+    pub audit: VerbAudit,
+}
+
+/// Configuration for [`backfill_nntp_folder`].
+#[derive(Debug, Clone)]
+pub struct BackfillConfig {
+    /// NNTP server `host:port` endpoint.
+    pub endpoint: String,
+    /// Account name in `meta.sqlite`.
+    pub account_name: String,
+    /// Newsgroup name to backfill.
+    pub folder: String,
+    /// Maximum historical article numbers to pull downward from
+    /// `ov_low - 1`.
+    pub count: u32,
+    /// Re-fetch `xflags.forgotten` headers instead of pulling older
+    /// history below `ov_low`.
+    pub refetch_forgotten: bool,
+    /// Articles per `OVER` range command (default 1,000).
+    pub over_batch_size: u32,
+    /// Maximum pipelined in-flight commands (<= 64).
+    pub max_in_flight: usize,
+}
+
+/// Summary returned by [`backfill_nntp_folder`].
+#[derive(Debug, Clone, Serialize)]
+pub struct BackfillReport {
+    /// Target newsgroup name.
+    pub folder: String,
+    /// Overview rows fetched from the server.
+    pub rows_fetched: usize,
+    /// Forgotten headers restored (when `refetch_forgotten = true`).
+    pub restored_forgotten: usize,
+    /// Count of article numbers marked `server_gone` (< `srv_low`).
+    pub server_gone_marked: u64,
+    /// Updated `folder.ov_low` after backfill.
+    pub new_ov_low: Option<i64>,
+    /// True if backfill reached or crossed `srv_low`.
+    pub reached_srv_low: bool,
+    /// Transmitted NNTP verb audit.
+    pub audit: VerbAudit,
+}
+
+/// Summary returned by [`bench_nntp_overview_readonly`].
+#[derive(Debug, Clone, Serialize)]
+pub struct NntpBenchReport {
+    /// Target NNTP endpoint.
+    pub endpoint: String,
+    /// Suite label (`"overview"`).
+    pub suite: String,
+    /// Number of groups scanned.
+    pub groups_scanned: usize,
+    /// Total overview rows read from the wire.
+    pub rows: usize,
+    /// Total raw wire payload bytes read.
+    pub wire_bytes: u64,
+    /// Wall clock seconds for pure network download.
+    pub secs: f64,
+    /// Effective overview lines per second.
+    pub rows_per_sec: f64,
+    /// Effective wire throughput in MiB/s.
+    pub mib_per_sec: f64,
+    /// True iff zero write/transfer verbs were emitted.
+    pub strictly_readonly: bool,
+    /// Combined verb audit across all connections.
+    pub audit: VerbAudit,
+}
+
+enum WriterMsg {
+    Rows {
+        rows: Vec<OverviewRow>,
+    },
+    MarkRanges {
+        folder: FolderId,
+        kind: MarkKind,
+        ranges: Vec<(u32, u32)>,
+    },
+    Watermarks {
+        folder: FolderId,
+        srv_low: Option<i64>,
+        srv_high: Option<i64>,
+        srv_count: Option<i64>,
+        ov_low: Option<i64>,
+        ov_high: Option<i64>,
+    },
+}
+
+struct WorkerOutcome {
+    groups_synced: usize,
+    rows_downloaded: usize,
+    wire_bytes: u64,
+    used_hdr_fallback: bool,
+    epoch_remaps: Vec<EpochRemapResult>,
+    audit: VerbAudit,
+}
+
+struct WriterOutcome {
+    messages_inserted: usize,
+    memberships_inserted: usize,
+    total_rows: usize,
+    used_incremental_stitch: bool,
+    missing_phantoms: Vec<String>,
+}
+
+/// Synchronize NNTP overview headers into `db_path` using pipelined
+/// `OVER` (with automatic `HDR` fallback, Linux `TCP_QUICKACK`,
+/// numbering-reset epoch remap, and thread stitching).
+///
+/// # Errors
+///
+/// Returns [`SyncError`] on network, protocol, store, or thread
+/// failure.
+pub async fn sync_nntp_overviews(
+    db_path: &Path,
+    cfg: &SyncConfig,
+) -> Result<OverviewSyncReport, SyncError> {
+    let total_start = Instant::now();
+    let db_owned = db_path.to_path_buf();
+
+    let writer = Arc::new(
+        tokio::task::spawn_blocking({
+            let p = db_owned.clone();
+            move || StoreWriter::open(&p)
+        })
+        .await
+        .map_err(|e| SyncError::Task(e.to_string()))??,
+    );
+
+    let acct_cfg = serde_json::json!({
+        "endpoint": cfg.endpoint,
+    })
+    .to_string();
+    let acct_id = tokio::task::spawn_blocking({
+        let w = Arc::clone(&writer);
+        let name = cfg.account_name.clone();
+        move || w.ensure_account("nntp", &name, &acct_cfg)
+    })
+    .await
+    .map_err(|e| SyncError::Task(e.to_string()))??;
+
+    // 1. Control connection: preflight CAPABILITIES + OVERVIEW.FMT
+    //    and discover active groups when --folder is omitted.
+    let mut ctrl =
+        NntpConn::connect_readonly(cfg.endpoint.clone()).await?;
+    let caps_json = serde_json::to_string(ctrl.capabilities())?;
+    let has_xref = ctrl.capabilities().overview_fmt.has_xref();
+    tokio::task::spawn_blocking({
+        let w = Arc::clone(&writer);
+        move || w.update_account_caps(acct_id, &caps_json)
+    })
+    .await
+    .map_err(|e| SyncError::Task(e.to_string()))??;
+
+    let groups: Vec<String> = if let Some(ref g) = cfg.folder {
+        vec![g.clone()]
+    } else {
+        let mut active = ctrl.list_active().await?;
+        active.retain(|g| g.high > 0 && g.high >= g.low);
+        // Largest groups first for balanced parallel scheduling.
+        active.sort_by(|a, b| {
+            let sa = a.high.saturating_sub(a.low);
+            let sb = b.high.saturating_sub(b.low);
+            sb.cmp(&sa)
+        });
+        active.into_iter().map(|g| g.name).collect()
+    };
+
+    let mut total_audit = ctrl.quit().await?;
+    if groups.is_empty() {
+        if let Ok(w) = Arc::try_unwrap(writer) {
+            w.shutdown()?;
+        }
+        return Ok(OverviewSyncReport {
+            endpoint: cfg.endpoint.clone(),
+            account: cfg.account_name.clone(),
+            groups_synced: 0,
+            rows_downloaded: 0,
+            messages_inserted: 0,
+            memberships_inserted: 0,
+            wire_bytes: 0,
+            used_hdr_fallback: false,
+            has_xref,
+            epoch_remaps: Vec::new(),
+            network_secs: 0.0,
+            total_secs: total_start.elapsed().as_secs_f64(),
+            invariants_ok: true,
+            audit: total_audit,
+        });
+    }
+
+    // Estimate whether this sync is small (incremental stitch) or
+    // bulk (pre-insert phantoms + one fast memory rethread).
+    let bulk_mode = cfg.folder.is_none() && groups.len() > 1;
+
+    let (tx, mut rx) = mpsc::channel::<WriterMsg>(WRITER_CHAN_CAP);
+    let writer_handle = tokio::spawn({
+        let w = Arc::clone(&writer);
+        let db_batch = cfg.db_batch_size.max(100);
+        async move {
+            let mut out = WriterOutcome {
+                messages_inserted: 0,
+                memberships_inserted: 0,
+                total_rows: 0,
+                used_incremental_stitch: !bulk_mode,
+                missing_phantoms: Vec::new(),
+            };
+            let mut seen_real_h: HashSet<i64> = HashSet::new();
+            let mut missing_ph: HashMap<i64, String> = HashMap::new();
+            let mut pending: Vec<OverviewRow> =
+                Vec::with_capacity(db_batch);
+
+            while let Some(msg) = rx.recv().await {
+                match msg {
+                    WriterMsg::Rows { rows } => {
+                        for r in rows {
+                            out.total_rows += 1;
+                            if bulk_mode
+                                || out.total_rows
+                                    > BULK_RETHREAD_THRESHOLD
+                            {
+                                out.used_incremental_stitch = false;
+                            }
+                            seen_real_h.insert(r.mid_h);
+                            missing_ph.remove(&r.mid_h);
+                            for rm in &r.ref_mids {
+                                let rh = mid_hash(rm);
+                                if !seen_real_h.contains(&rh) {
+                                    missing_ph
+                                        .entry(rh)
+                                        .or_insert_with(|| {
+                                            rm.clone()
+                                        });
+                                }
+                            }
+                            pending.push(r);
+                            if pending.len() >= db_batch {
+                                let batch = std::mem::replace(
+                                    &mut pending,
+                                    Vec::with_capacity(db_batch),
+                                );
+                                flush_rows_batch(
+                                    &w,
+                                    acct_id,
+                                    batch,
+                                    out.used_incremental_stitch,
+                                    &mut out,
+                                )
+                                .await?;
+                            }
+                        }
+                    }
+                    WriterMsg::MarkRanges {
+                        folder,
+                        kind,
+                        ranges,
+                    } => {
+                        if !pending.is_empty() {
+                            let batch = std::mem::replace(
+                                &mut pending,
+                                Vec::with_capacity(db_batch),
+                            );
+                            flush_rows_batch(
+                                &w,
+                                acct_id,
+                                batch,
+                                out.used_incremental_stitch,
+                                &mut out,
+                            )
+                            .await?;
+                        }
+                        tokio::task::spawn_blocking({
+                            let w2 = Arc::clone(&w);
+                            move || {
+                                w2.mark_folder_ranges(
+                                    folder, kind, ranges,
+                                )
+                            }
+                        })
+                        .await
+                        .map_err(
+                            |e| SyncError::Task(e.to_string()),
+                        )??;
+                    }
+                    WriterMsg::Watermarks {
+                        folder,
+                        srv_low,
+                        srv_high,
+                        srv_count,
+                        ov_low,
+                        ov_high,
+                    } => {
+                        if !pending.is_empty() {
+                            let batch = std::mem::replace(
+                                &mut pending,
+                                Vec::with_capacity(db_batch),
+                            );
+                            flush_rows_batch(
+                                &w,
+                                acct_id,
+                                batch,
+                                out.used_incremental_stitch,
+                                &mut out,
+                            )
+                            .await?;
+                        }
+                        tokio::task::spawn_blocking({
+                            let w2 = Arc::clone(&w);
+                            move || {
+                                w2.update_folder_watermarks(
+                                    folder, srv_low, srv_high,
+                                    srv_count, ov_low, ov_high,
+                                )
+                            }
+                        })
+                        .await
+                        .map_err(
+                            |e| SyncError::Task(e.to_string()),
+                        )??;
+                    }
+                }
+            }
+
+            if !pending.is_empty() {
+                flush_rows_batch(
+                    &w,
+                    acct_id,
+                    pending,
+                    out.used_incremental_stitch,
+                    &mut out,
+                )
+                .await?;
+            }
+            if !out.used_incremental_stitch {
+                out.missing_phantoms =
+                    missing_ph.into_values().collect();
+            }
+            Ok::<WriterOutcome, SyncError>(out)
+        }
+    });
+
+    // 2. Spawn concurrent NNTP worker pool.
+    let net_start = Instant::now();
+    let queue = Arc::new(Mutex::new(VecDeque::from(groups)));
+    let n_workers = cfg.max_conns.clamp(1, 8);
+    let over_batch = cfg.over_batch_size.clamp(100, 2_000);
+    let max_in_flight =
+        cfg.max_in_flight.clamp(1, MAX_IN_FLIGHT_DEFAULT);
+
+    let mut handles = Vec::with_capacity(n_workers);
+    for _ in 0..n_workers {
+        let q = Arc::clone(&queue);
+        let w = Arc::clone(&writer);
+        let tx_c = tx.clone();
+        let ep = cfg.endpoint.clone();
+        let db_p = db_owned.clone();
+        handles.push(tokio::spawn(async move {
+            run_sync_worker(
+                ep,
+                db_p,
+                acct_id,
+                q,
+                w,
+                tx_c,
+                over_batch,
+                max_in_flight,
+            )
+            .await
+        }));
+    }
+    drop(tx);
+
+    let mut groups_synced = 0usize;
+    let mut rows_downloaded = 0usize;
+    let mut wire_bytes = 0u64;
+    let mut used_hdr_fallback = false;
+    let mut epoch_remaps = Vec::new();
+
+    for h in handles {
+        let res =
+            h.await.map_err(|e| SyncError::Task(e.to_string()))??;
+        groups_synced += res.groups_synced;
+        rows_downloaded += res.rows_downloaded;
+        wire_bytes += res.wire_bytes;
+        used_hdr_fallback |= res.used_hdr_fallback;
+        epoch_remaps.extend(res.epoch_remaps);
+        total_audit.merge(&res.audit);
+    }
+    let network_secs = net_start.elapsed().as_secs_f64();
+
+    let writer_out = writer_handle
+        .await
+        .map_err(|e| SyncError::Task(e.to_string()))??;
+
+    // 3. Finalize bulk threading if bulk mode was used.
+    if !writer_out.used_incremental_stitch {
+        let missing = writer_out.missing_phantoms;
+        let single_folder = cfg.folder.clone();
+        let db_p = db_owned.clone();
+        tokio::task::spawn_blocking({
+            let w = Arc::clone(&writer);
+            move || -> Result<(), SyncError> {
+                if !missing.is_empty() {
+                    w.ensure_phantoms(missing)?;
+                }
+                let fid = if let Some(ref fname) = single_folder {
+                    let r = StoreReader::open(&db_p)?;
+                    r.resolve_folder(fname)?
+                } else {
+                    None
+                };
+                let _ = rethread(&w, fid)?;
+                Ok(())
+            }
+        })
+        .await
+        .map_err(|e| SyncError::Task(e.to_string()))??;
+    }
+
+    // 4. Clean shutdown & verify thread invariants.
+    tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
+        if let Ok(w) = Arc::try_unwrap(writer) {
+            w.shutdown()?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| SyncError::Task(e.to_string()))??;
+
+    let invariants_ok = tokio::task::spawn_blocking(move || {
+        let r = StoreReader::open(&db_owned)?;
+        let inv = r.with_conn(|c| {
+            verify_thread_invariants(c).map_err(|e| {
+                nnus_store::StoreError::InvalidInput(e.to_string())
+            })
+        })?;
+        Ok::<bool, SyncError>(inv.ok)
+    })
+    .await
+    .map_err(|e| SyncError::Task(e.to_string()))??;
+
+    Ok(OverviewSyncReport {
+        endpoint: cfg.endpoint.clone(),
+        account: cfg.account_name.clone(),
+        groups_synced,
+        rows_downloaded,
+        messages_inserted: writer_out.messages_inserted,
+        memberships_inserted: writer_out.memberships_inserted,
+        wire_bytes,
+        used_hdr_fallback,
+        has_xref,
+        epoch_remaps,
+        network_secs,
+        total_secs: total_start.elapsed().as_secs_f64(),
+        invariants_ok,
+        audit: total_audit,
+    })
+}
+
+async fn flush_rows_batch(
+    writer: &Arc<StoreWriter>,
+    account: AccountId,
+    rows: Vec<OverviewRow>,
+    incremental_stitch: bool,
+    out: &mut WriterOutcome,
+) -> Result<(), SyncError> {
+    let w = Arc::clone(writer);
+    let (msgs, mems) = tokio::task::spawn_blocking(move || {
+        if incremental_stitch {
+            let imp = w.import_overviews(account, rows.clone())?;
+            let _ = stitch_overview_batch(&w, account, &rows)?;
+            Ok::<(usize, usize), SyncError>((
+                imp.messages_inserted,
+                imp.memberships_inserted,
+            ))
+        } else {
+            let imp = w.import_overviews(account, rows)?;
+            Ok((imp.messages_inserted, imp.memberships_inserted))
+        }
+    })
+    .await
+    .map_err(|e| SyncError::Task(e.to_string()))??;
+    out.messages_inserted += msgs;
+    out.memberships_inserted += mems;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_sync_worker(
+    endpoint: String,
+    db_path: PathBuf,
+    account: AccountId,
+    queue: Arc<Mutex<VecDeque<String>>>,
+    writer: Arc<StoreWriter>,
+    tx: mpsc::Sender<WriterMsg>,
+    over_batch: u32,
+    max_in_flight: usize,
+) -> Result<WorkerOutcome, SyncError> {
+    let mut outcome = WorkerOutcome {
+        groups_synced: 0,
+        rows_downloaded: 0,
+        wire_bytes: 0,
+        used_hdr_fallback: false,
+        epoch_remaps: Vec::new(),
+        audit: VerbAudit::default(),
+    };
+
+    let first_group = pop_next_group(&queue);
+    let Some(mut cur_group) = first_group else {
+        return Ok(outcome);
+    };
+
+    let mut conn = NntpConn::connect_readonly(endpoint).await?;
+
+    loop {
+        let gi = conn.select_group(&cur_group).await?;
+
+        // Ensure folder exists and read its current sync state.
+        let (fid, mut state) = tokio::task::spawn_blocking({
+            let w = Arc::clone(&writer);
+            let p = db_path.clone();
+            let gname = cur_group.clone();
+            move || -> Result<_, SyncError> {
+                let fid = w.ensure_folder(account, &gname, 0)?;
+                let r = StoreReader::open(&p)?;
+                let st = r.folder_sync_state(fid)?;
+                Ok((fid, st))
+            }
+        })
+        .await
+        .map_err(|e| SyncError::Task(e.to_string()))??;
+
+        // Step 2: NNTP numbering reset (high < ov_high) -> §4.4.
+        if state.ov_high > 0 && gi.high < state.ov_high as u64 {
+            let new_epoch = Epoch::new(state.epoch + 1);
+            let remap_ranges = if gi.high > 0 && gi.high >= gi.low {
+                chunk_range(
+                    gi.low.max(1) as u32,
+                    gi.high as u32,
+                    over_batch,
+                )
+            } else {
+                Vec::new()
+            };
+            let (pairs, nb) = conn
+                .hdr_field_pipelined(
+                    "Message-ID",
+                    &remap_ranges,
+                    max_in_flight,
+                )
+                .await?;
+            outcome.wire_bytes += nb;
+
+            let remap = tokio::task::spawn_blocking({
+                let w = Arc::clone(&writer);
+                move || w.remap_folder_epoch(fid, new_epoch, pairs)
+            })
+            .await
+            .map_err(|e| SyncError::Task(e.to_string()))??;
+            outcome.epoch_remaps.push(remap);
+
+            // Refresh state after epoch rotation.
+            state.epoch = new_epoch.get();
+            state.ov_low = None;
+            state.ov_high = 0;
+            state.ov_synced = RoaringBitmap::new();
+            state.server_gone = RoaringBitmap::new();
+        }
+
+        // Step 3: Rising srv_low -> marks[ServerGone].
+        if let Some(prev_low) = state.srv_low
+            && gi.low > prev_low as u64
+            && gi.low > 1
+        {
+            let gone_lo = prev_low.max(1) as u32;
+            let gone_hi = (gi.low - 1) as u32;
+            if gone_lo <= gone_hi {
+                tx.send(WriterMsg::MarkRanges {
+                    folder: fid,
+                    kind: MarkKind::ServerGone,
+                    ranges: vec![(gone_lo, gone_hi)],
+                })
+                .await
+                .map_err(|e| SyncError::Task(e.to_string()))?;
+                state.server_gone.insert_range(gone_lo..=gone_hi);
+            }
+        }
+
+        // Step 4: Compute missing ranges (head + internal gaps).
+        let chunks = compute_missing_chunks(
+            gi.low,
+            gi.high,
+            state.ov_low,
+            state.ov_high,
+            &state.ov_synced,
+            &state.server_gone,
+            over_batch,
+        );
+
+        let mut min_synced = state.ov_low;
+        let mut max_synced = state.ov_high;
+
+        // Step 5: Pipelined OVER (or HDR fallback) in waves.
+        for wave in chunks.chunks(max_in_flight) {
+            let out =
+                conn.fetch_overviews(wave, max_in_flight).await?;
+            outcome.wire_bytes += out.wire_bytes;
+            outcome.used_hdr_fallback |= out.used_hdr_fallback;
+            outcome.rows_downloaded += out.rows.len();
+
+            if let (Some(&(lo, _)), Some(&(_, hi))) =
+                (wave.first(), wave.last())
+            {
+                min_synced = Some(match min_synced {
+                    Some(prev) => prev.min(i64::from(lo)),
+                    None => i64::from(lo),
+                });
+                max_synced = max_synced.max(i64::from(hi));
+            }
+
+            let converted: Vec<OverviewRow> = out
+                .rows
+                .into_iter()
+                .filter_map(|r| convert_raw_overview(&cur_group, r))
+                .collect();
+            if !converted.is_empty() {
+                tx.send(WriterMsg::Rows { rows: converted })
+                    .await
+                    .map_err(|e| SyncError::Task(e.to_string()))?;
+            }
+            // Mark entire scanned range in OvSynced (incl. holes).
+            tx.send(WriterMsg::MarkRanges {
+                folder: fid,
+                kind: MarkKind::OvSynced,
+                ranges: wave.to_vec(),
+            })
+            .await
+            .map_err(|e| SyncError::Task(e.to_string()))?;
+        }
+
+        // Update folder server & overview watermarks.
+        tx.send(WriterMsg::Watermarks {
+            folder: fid,
+            srv_low: Some(gi.low as i64),
+            srv_high: Some(gi.high as i64),
+            srv_count: Some(gi.count as i64),
+            ov_low: min_synced,
+            ov_high: Some(max_synced.max(gi.high as i64)),
+        })
+        .await
+        .map_err(|e| SyncError::Task(e.to_string()))?;
+
+        outcome.groups_synced += 1;
+
+        match pop_next_group(&queue) {
+            Some(next) => cur_group = next,
+            None => break,
+        }
+    }
+
+    outcome.audit = conn.quit().await?;
+    Ok(outcome)
+}
+
+/// Backfill historical overviews below `ov_low` or re-fetch
+/// `xflags.forgotten` headers in one newsgroup (§4.1 / M5).
+///
+/// # Errors
+///
+/// Returns [`SyncError`] on network, protocol, or store failure.
+pub async fn backfill_nntp_folder(
+    db_path: &Path,
+    cfg: &BackfillConfig,
+) -> Result<BackfillReport, SyncError> {
+    let db_owned = db_path.to_path_buf();
+    let over_batch = cfg.over_batch_size.clamp(100, 2_000);
+    let max_in_flight =
+        cfg.max_in_flight.clamp(1, MAX_IN_FLIGHT_DEFAULT);
+
+    let writer = Arc::new(
+        tokio::task::spawn_blocking({
+            let p = db_owned.clone();
+            move || StoreWriter::open(&p)
+        })
+        .await
+        .map_err(|e| SyncError::Task(e.to_string()))??,
+    );
+
+    let acct_cfg = serde_json::json!({
+        "endpoint": cfg.endpoint,
+    })
+    .to_string();
+    let (acct_id, fid, state, forgotten) =
+        tokio::task::spawn_blocking({
+            let w = Arc::clone(&writer);
+            let p = db_owned.clone();
+            let aname = cfg.account_name.clone();
+            let gname = cfg.folder.clone();
+            let want_fg = cfg.refetch_forgotten;
+            move || -> Result<_, SyncError> {
+                let acct =
+                    w.ensure_account("nntp", &aname, &acct_cfg)?;
+                let fid = w.ensure_folder(acct, &gname, 0)?;
+                let r = StoreReader::open(&p)?;
+                let st = r.folder_sync_state(fid)?;
+                let fg = if want_fg {
+                    r.forgotten_nums(fid)?
+                } else {
+                    Vec::new()
+                };
+                Ok((acct, fid, st, fg))
+            }
+        })
+        .await
+        .map_err(|e| SyncError::Task(e.to_string()))??;
+
+    let mut conn =
+        NntpConn::connect_readonly(cfg.endpoint.clone()).await?;
+    let gi = conn.select_group(&cfg.folder).await?;
+
+    let mut rows_fetched = 0usize;
+    let mut restored_forgotten = 0usize;
+    let mut server_gone_marked = 0u64;
+    let mut new_ov_low = state.ov_low;
+    let mut reached_srv_low = false;
+
+    if cfg.refetch_forgotten {
+        let ranges = compress_nums_to_ranges(&forgotten, over_batch);
+        for wave in ranges.chunks(max_in_flight) {
+            let out =
+                conn.fetch_overviews(wave, max_in_flight).await?;
+            rows_fetched += out.rows.len();
+            let converted: Vec<OverviewRow> = out
+                .rows
+                .into_iter()
+                .filter_map(|r| convert_raw_overview(&cfg.folder, r))
+                .collect();
+            if !converted.is_empty() {
+                let n = tokio::task::spawn_blocking({
+                    let w = Arc::clone(&writer);
+                    move || -> Result<usize, SyncError> {
+                        let c =
+                            w.restore_forgotten_overviews(converted)?;
+                        Ok(c)
+                    }
+                })
+                .await
+                .map_err(|e| SyncError::Task(e.to_string()))??;
+                restored_forgotten += n;
+            }
+        }
+    } else if cfg.count > 0 {
+        let hi_i64 = state
+            .ov_low
+            .map_or(gi.high as i64, |low| low.saturating_sub(1));
+        let srv_lo = gi.low as i64;
+        if hi_i64 < 1 || hi_i64 < srv_lo {
+            reached_srv_low = true;
+            if hi_i64 >= 1 {
+                let gone_lo =
+                    (hi_i64 - i64::from(cfg.count) + 1).max(1) as u32;
+                let gone_hi = hi_i64 as u32;
+                if gone_lo <= gone_hi {
+                    server_gone_marked =
+                        u64::from(gone_hi - gone_lo) + 1;
+                    tokio::task::spawn_blocking({
+                        let w = Arc::clone(&writer);
+                        move || {
+                            w.mark_folder_ranges(
+                                fid,
+                                MarkKind::ServerGone,
+                                vec![(gone_lo, gone_hi)],
+                            )
+                        }
+                    })
+                    .await
+                    .map_err(|e| SyncError::Task(e.to_string()))??;
+                }
+            }
+        } else {
+            let want_lo = (hi_i64 - i64::from(cfg.count) + 1).max(1);
+            if want_lo < srv_lo {
+                reached_srv_low = true;
+                let gone_lo = want_lo as u32;
+                let gone_hi = (srv_lo - 1) as u32;
+                if gone_lo <= gone_hi {
+                    server_gone_marked =
+                        u64::from(gone_hi - gone_lo) + 1;
+                    tokio::task::spawn_blocking({
+                        let w = Arc::clone(&writer);
+                        move || {
+                            w.mark_folder_ranges(
+                                fid,
+                                MarkKind::ServerGone,
+                                vec![(gone_lo, gone_hi)],
+                            )
+                        }
+                    })
+                    .await
+                    .map_err(|e| SyncError::Task(e.to_string()))??;
+                }
+            }
+            let fetch_lo = want_lo.max(srv_lo) as u32;
+            let fetch_hi = hi_i64.min(gi.high as i64) as u32;
+            if fetch_lo <= fetch_hi {
+                let chunks = missing_in_span(
+                    fetch_lo,
+                    fetch_hi,
+                    &state.ov_synced,
+                    &state.server_gone,
+                    over_batch,
+                );
+                for wave in chunks.chunks(max_in_flight) {
+                    let out = conn
+                        .fetch_overviews(wave, max_in_flight)
+                        .await?;
+                    rows_fetched += out.rows.len();
+                    let converted: Vec<OverviewRow> = out
+                        .rows
+                        .into_iter()
+                        .filter_map(|r| {
+                            convert_raw_overview(&cfg.folder, r)
+                        })
+                        .collect();
+                    let wave_vec = wave.to_vec();
+                    tokio::task::spawn_blocking({
+                        let w = Arc::clone(&writer);
+                        move || -> Result<(), SyncError> {
+                            if !converted.is_empty() {
+                                let _ = w.import_overviews(
+                                    acct_id,
+                                    converted.clone(),
+                                )?;
+                                let _ = stitch_overview_batch(
+                                    &w, acct_id, &converted,
+                                )?;
+                            }
+                            w.mark_folder_ranges(
+                                fid,
+                                MarkKind::OvSynced,
+                                wave_vec,
+                            )?;
+                            Ok(())
+                        }
+                    })
+                    .await
+                    .map_err(|e| SyncError::Task(e.to_string()))??;
+                }
+                let lowered = i64::from(fetch_lo);
+                new_ov_low = Some(match new_ov_low {
+                    Some(prev) => prev.min(lowered),
+                    None => lowered,
+                });
+                let new_ov_high =
+                    state.ov_high.max(i64::from(fetch_hi));
+                tokio::task::spawn_blocking({
+                    let w = Arc::clone(&writer);
+                    move || {
+                        w.update_folder_watermarks(
+                            fid,
+                            Some(gi.low as i64),
+                            Some(gi.high as i64),
+                            Some(gi.count as i64),
+                            new_ov_low,
+                            Some(new_ov_high),
+                        )
+                    }
+                })
+                .await
+                .map_err(|e| SyncError::Task(e.to_string()))??;
+            }
+        }
+    }
+
+    let audit = conn.quit().await?;
+    tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
+        if let Ok(w) = Arc::try_unwrap(writer) {
+            w.shutdown()?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| SyncError::Task(e.to_string()))??;
+
+    Ok(BackfillReport {
+        folder: cfg.folder.clone(),
+        rows_fetched,
+        restored_forgotten,
+        server_gone_marked,
+        new_ov_low,
+        reached_srv_low,
+        audit,
+    })
+}
+
+/// Pure network-only read-only overview download benchmark against
+/// `endpoint` (`nnusctl bench nntp HOST:PORT --read-only --suite
+/// overview`).
+///
+/// # Errors
+///
+/// Returns [`SyncError`] on connection or protocol failure.
+pub async fn bench_nntp_overview_readonly(
+    endpoint: &str,
+    folder: Option<&str>,
+    max_conns: usize,
+    over_batch: u32,
+    max_in_flight: usize,
+) -> Result<NntpBenchReport, SyncError> {
+    let mut ctrl =
+        NntpConn::connect_readonly(endpoint.to_owned()).await?;
+    let groups: Vec<(String, u64, u64)> = if let Some(g) = folder {
+        let gi = ctrl.select_group(g).await?;
+        vec![(gi.name, gi.low, gi.high)]
+    } else {
+        let mut active = ctrl.list_active().await?;
+        active.retain(|g| g.high > 0 && g.high >= g.low);
+        active.sort_by(|a, b| {
+            let sa = a.high.saturating_sub(a.low);
+            let sb = b.high.saturating_sub(b.low);
+            sb.cmp(&sa)
+        });
+        active
+            .into_iter()
+            .map(|g| (g.name, g.low, g.high))
+            .collect()
+    };
+    let mut total_audit = ctrl.quit().await?;
+
+    let started = Instant::now();
+    let queue = Arc::new(Mutex::new(VecDeque::from(groups)));
+    let n_workers = max_conns.clamp(1, 8);
+    let batch = over_batch.clamp(100, 2_000);
+    let inflight = max_in_flight.clamp(1, MAX_IN_FLIGHT_DEFAULT);
+
+    let mut handles = Vec::with_capacity(n_workers);
+    for _ in 0..n_workers {
+        let q = Arc::clone(&queue);
+        let ep = endpoint.to_owned();
+        handles.push(tokio::spawn(async move {
+            let mut rows = 0usize;
+            let mut wire_bytes = 0u64;
+            let mut scanned = 0usize;
+            let Some(mut item) = pop_next_group(&q) else {
+                return Ok::<_, SyncError>((
+                    0usize,
+                    0u64,
+                    0usize,
+                    VerbAudit::default(),
+                ));
+            };
+            let mut conn = NntpConn::connect_readonly(ep).await?;
+            loop {
+                let (name, _low_hint, _high_hint) = item;
+                let gi = conn.select_group(&name).await?;
+                if gi.high > 0 && gi.high >= gi.low {
+                    let chunks = chunk_range(
+                        gi.low.max(1) as u32,
+                        gi.high as u32,
+                        batch,
+                    );
+                    for wave in chunks.chunks(inflight) {
+                        let out = conn
+                            .fetch_overviews(wave, inflight)
+                            .await?;
+                        rows += out.rows.len();
+                        wire_bytes += out.wire_bytes;
+                    }
+                }
+                scanned += 1;
+                match pop_next_group(&q) {
+                    Some(next) => item = next,
+                    None => break,
+                }
+            }
+            let audit = conn.quit().await?;
+            Ok((rows, wire_bytes, scanned, audit))
+        }));
+    }
+
+    let mut total_rows = 0usize;
+    let mut total_bytes = 0u64;
+    let mut groups_scanned = 0usize;
+    for h in handles {
+        let (r, b, g, a) =
+            h.await.map_err(|e| SyncError::Task(e.to_string()))??;
+        total_rows += r;
+        total_bytes += b;
+        groups_scanned += g;
+        total_audit.merge(&a);
+    }
+
+    let secs = started.elapsed().as_secs_f64().max(1e-9);
+    let rows_per_sec = (total_rows as f64) / secs;
+    let mib_per_sec = (total_bytes as f64) / (1024.0 * 1024.0) / secs;
+    let strictly_readonly = total_audit.is_strictly_readonly();
+
+    Ok(NntpBenchReport {
+        endpoint: endpoint.to_owned(),
+        suite: "overview".to_owned(),
+        groups_scanned,
+        rows: total_rows,
+        wire_bytes: total_bytes,
+        secs,
+        rows_per_sec,
+        mib_per_sec,
+        strictly_readonly,
+        audit: total_audit,
+    })
+}
+
+fn pop_next_group<T>(queue: &Mutex<VecDeque<T>>) -> Option<T> {
+    let mut guard = queue.lock().ok()?;
+    guard.pop_front()
+}
+
+fn convert_raw_overview(
+    group: &str,
+    raw: RawOverview,
+) -> Option<OverviewRow> {
+    OverviewRow::from_fields(
+        group,
+        raw.num,
+        raw.subject,
+        raw.from,
+        &raw.date,
+        &raw.message_id,
+        &raw.references,
+        raw.bytes,
+        raw.lines,
+    )
+}
+
+fn chunk_range(lo: u32, hi: u32, batch: u32) -> Vec<(u32, u32)> {
+    if lo == 0 || lo > hi {
+        return Vec::new();
+    }
+    let step = batch.max(1);
+    let mut out = Vec::new();
+    let mut cur = lo;
+    while cur <= hi {
+        let end = cur.saturating_add(step - 1).min(hi);
+        out.push((cur, end));
+        if end == u32::MAX {
+            break;
+        }
+        cur = end + 1;
+    }
+    out
+}
+
+fn compute_missing_chunks(
+    srv_low: u64,
+    srv_high: u64,
+    ov_low: Option<i64>,
+    ov_high: i64,
+    ov_synced: &RoaringBitmap,
+    server_gone: &RoaringBitmap,
+    batch: u32,
+) -> Vec<(u32, u32)> {
+    if srv_high == 0 || srv_low > srv_high {
+        return Vec::new();
+    }
+    let lo_u32 = srv_low.max(1) as u32;
+    let hi_u32 = srv_high as u32;
+
+    let mut out = Vec::new();
+
+    // 1. Internal gaps inside [ov_low ..= ov_high] clipped to server.
+    if let Some(ol) = ov_low
+        && ov_high >= ol
+        && ov_high > 0
+    {
+        let gap_lo = (ol.max(1) as u32).max(lo_u32);
+        let gap_hi = (ov_high as u32).min(hi_u32);
+        if gap_lo <= gap_hi {
+            out.extend(missing_in_span(
+                gap_lo,
+                gap_hi,
+                ov_synced,
+                server_gone,
+                batch,
+            ));
+        }
+    }
+
+    // 2. New head above ov_high.
+    let head_lo = if ov_high > 0 {
+        ((ov_high as u32).saturating_add(1)).max(lo_u32)
+    } else {
+        lo_u32
+    };
+    if head_lo <= hi_u32 {
+        out.extend(chunk_range(head_lo, hi_u32, batch));
+    }
+
+    out
+}
+
+fn missing_in_span(
+    lo: u32,
+    hi: u32,
+    ov_synced: &RoaringBitmap,
+    server_gone: &RoaringBitmap,
+    batch: u32,
+) -> Vec<(u32, u32)> {
+    if lo > hi {
+        return Vec::new();
+    }
+    // Fast path: if neither bitmap covers any part of lo..=hi.
+    if ov_synced.is_empty() && server_gone.is_empty() {
+        return chunk_range(lo, hi, batch);
+    }
+    let mut covered = RoaringBitmap::new();
+    covered.insert_range(lo..=hi);
+    covered -= ov_synced;
+    covered -= server_gone;
+    if covered.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let mut iter = covered.iter();
+    let Some(mut run_start) = iter.next() else {
+        return out;
+    };
+    let mut run_end = run_start;
+    for n in iter {
+        if n == run_end + 1 && (n - run_start + 1) <= batch {
+            run_end = n;
+        } else {
+            out.push((run_start, run_end));
+            run_start = n;
+            run_end = n;
+        }
+    }
+    out.push((run_start, run_end));
+    out
+}
+
+fn compress_nums_to_ranges(
+    nums: &[u32],
+    batch: u32,
+) -> Vec<(u32, u32)> {
+    if nums.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut run_start = nums[0];
+    let mut run_end = nums[0];
+    for &n in &nums[1..] {
+        if n == run_end + 1 && (n - run_start + 1) <= batch {
+            run_end = n;
+        } else {
+            out.push((run_start, run_end));
+            run_start = n;
+            run_end = n;
+        }
+    }
+    out.push((run_start, run_end));
+    out
+}

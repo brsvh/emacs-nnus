@@ -56,6 +56,7 @@ EXTRA_DIST = \
 	src/ctl/src/pack.rs \
 	src/ctl/src/ping.rs \
 	src/ctl/src/platform.rs \
+	src/ctl/src/sync.rs \
 	src/ctl/src/thread.rs \
 	src/daemon/Cargo.toml \
 	src/daemon/src/main.rs \
@@ -63,6 +64,9 @@ EXTRA_DIST = \
 	src/daemon/src/server.rs \
 	src/nntp/Cargo.toml \
 	src/nntp/src/lib.rs \
+	src/nntp/src/overview.rs \
+	src/nntp/src/platform.rs \
+	src/nntp/src/transport.rs \
 	src/pack/Cargo.toml \
 	src/pack/src/dict.rs \
 	src/pack/src/error.rs \
@@ -87,6 +91,10 @@ EXTRA_DIST = \
 	src/store/src/schema.rs \
 	src/store/src/schema.sql \
 	src/store/src/writer.rs \
+	src/sync/Cargo.toml \
+	src/sync/src/error.rs \
+	src/sync/src/lib.rs \
+	src/sync/src/nntp.rs \
 	src/thread/Cargo.toml \
 	src/thread/src/error.rs \
 	src/thread/src/flags.rs \
@@ -107,11 +115,13 @@ EXTRA_DIST = \
 	test/lisp/run-tests.el \
 	test/rust/Cargo.toml \
 	test/rust/src/lib.rs \
+	test/rust/src/mock_nntp.rs \
 	test/rust/tests/m0_blackbox.rs \
 	test/rust/tests/m1_blackbox.rs \
 	test/rust/tests/m2_blackbox.rs \
 	test/rust/tests/m3_blackbox.rs \
 	test/rust/tests/m4_blackbox.rs \
+	test/rust/tests/m5_blackbox.rs \
 	test/rust/tests/smoke.rs
 
 .PHONY: \
@@ -173,7 +183,8 @@ elisp-check: rust-build
 check-local: rust-check gnus-check elisp-check
 
 check-live:
-	$(CARGO) test $(CARGO_COMMON_FLAGS) -p nnus-testkit -- --ignored
+	$(CARGO) test $(CARGO_COMMON_FLAGS) $(CARGO_PROFILE_FLAG) \
+		-p nnus-testkit -- --ignored
 
 bench-rust:
 	$(MKDIR_P) "$(abs_top_builddir)/bench-results"

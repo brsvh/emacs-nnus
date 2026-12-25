@@ -17,6 +17,7 @@ nnus-nntp = { path = "src/nntp" }
 nnus-pack = { path = "src/pack" }
 nnus-proto = { path = "src/proto" }
 nnus-store = { path = "src/store" }
+nnus-sync = { path = "src/sync" }
 nnus-thread = { path = "src/thread" }
 roaring = "0.11"
 rusqlite = { version = "0.44", default-features = false, features = ["cache"] }

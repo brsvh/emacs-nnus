@@ -1,0 +1,476 @@
+// Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>
+
+// nnus is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+
+// nnus is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+// General Public License for more details.
+
+// You should have received a copy of the GNU General Public License
+// along with nnus.  If not, see <https://www.gnu.org/licenses/>.
+
+//! In-process programmable mock NNTP server for offline fault
+//! injection (missing `Xref:full`, `500` on `OVER`, 30% holes,
+//! out-of-order responses, rising `srv_low`, and numbering reset).
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+
+use tokio::io::{
+    AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter,
+};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+
+/// Single synthetic article hosted by [`MockNntpServer`].
+#[derive(Debug, Clone)]
+pub struct MockArticle {
+    /// Article number inside its group.
+    pub num: u32,
+    /// `Subject` header.
+    pub subject: String,
+    /// `From` header.
+    pub from: String,
+    /// `Date` header (RFC 2822).
+    pub date: String,
+    /// `Message-ID` header (with angle brackets).
+    pub message_id: String,
+    /// `References` header.
+    pub references: String,
+    /// Byte size hint.
+    pub bytes: i64,
+    /// Line count hint.
+    pub lines: i64,
+    /// Optional `Xref` value (without `Xref: ` prefix).
+    pub xref: Option<String>,
+}
+
+/// Group state inside [`MockNntpState`].
+#[derive(Debug, Clone, Default)]
+pub struct MockGroup {
+    /// Low watermark reported by `GROUP` / `LIST ACTIVE`.
+    pub low: u32,
+    /// High watermark reported by `GROUP` / `LIST ACTIVE`.
+    pub high: u32,
+    /// Stored articles keyed by article number (missing = holes).
+    pub articles: BTreeMap<u32, MockArticle>,
+}
+
+/// Mutable server behavior and recorded client command log.
+#[derive(Debug, Clone)]
+pub struct MockNntpState {
+    /// Advertised `LIST OVERVIEW.FMT` lines.
+    pub overview_fmt: Vec<String>,
+    /// Advertise `OVER` in `CAPABILITIES`.
+    pub advertise_over: bool,
+    /// Return `500 Command not supported` for `OVER`.
+    pub reject_over_500: bool,
+    /// Emit `OVER` / `HDR` rows in reverse (out-of-order) order.
+    pub out_of_order: bool,
+    /// Hosted newsgroups keyed by group name.
+    pub groups: BTreeMap<String, MockGroup>,
+    /// Exact commands received from all clients.
+    pub received_commands: Vec<String>,
+}
+
+impl Default for MockNntpState {
+    fn default() -> Self {
+        Self {
+            overview_fmt: vec![
+                "Subject:".to_owned(),
+                "From:".to_owned(),
+                "Date:".to_owned(),
+                "Message-ID:".to_owned(),
+                "References:".to_owned(),
+                "Bytes:".to_owned(),
+                "Lines:".to_owned(),
+                "Xref:full".to_owned(),
+            ],
+            advertise_over: true,
+            reject_over_500: false,
+            out_of_order: false,
+            groups: BTreeMap::new(),
+            received_commands: Vec::new(),
+        }
+    }
+}
+
+/// Running local TCP mock NNTP server handle.
+#[derive(Debug)]
+pub struct MockNntpServer {
+    addr: SocketAddr,
+    state: Arc<Mutex<MockNntpState>>,
+    stop_tx: Option<oneshot::Sender<()>>,
+}
+
+impl MockNntpServer {
+    /// Bind an ephemeral localhost port and start serving `initial`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`std::io::Error`] if TCP binding fails.
+    pub async fn start(
+        initial: MockNntpState,
+    ) -> std::io::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let state = Arc::new(Mutex::new(initial));
+        let (stop_tx, mut stop_rx) = oneshot::channel();
+        let st_clone = Arc::clone(&state);
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    res = listener.accept() => {
+                        let Ok((stream, _)) = res else {
+                            break;
+                        };
+                        let st = Arc::clone(&st_clone);
+                        tokio::spawn(async move {
+                            let _ = handle_client(stream, st).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            addr,
+            state,
+            stop_tx: Some(stop_tx),
+        })
+    }
+
+    /// Return `host:port` endpoint string.
+    #[must_use]
+    pub fn endpoint(&self) -> String {
+        self.addr.to_string()
+    }
+
+    /// Mutate live server state (e.g. simulate rising `srv_low` or
+    /// numbering reset between two sync runs).
+    pub fn mutate<F>(&self, f: F)
+    where
+        F: FnOnce(&mut MockNntpState),
+    {
+        if let Ok(mut guard) = self.state.lock() {
+            f(&mut guard);
+        }
+    }
+
+    /// Return a copy of all commands received so far.
+    #[must_use]
+    pub fn commands(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .map(|g| g.received_commands.clone())
+            .unwrap_or_default()
+    }
+
+    /// Clear recorded commands.
+    pub fn clear_commands(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.received_commands.clear();
+        }
+    }
+}
+
+impl Drop for MockNntpServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+async fn handle_client(
+    stream: TcpStream,
+    state: Arc<Mutex<MockNntpState>>,
+) -> std::io::Result<()> {
+    let _ = stream.set_nodelay(true);
+    let (rd, wr) = stream.into_split();
+    let mut reader = BufReader::new(rd);
+    let mut writer = BufWriter::new(wr);
+
+    writer
+        .write_all(b"200 mock-nntp ready (transit mode)\r\n")
+        .await?;
+    writer.flush().await?;
+
+    let mut current_group: Option<String> = None;
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 {
+            break;
+        }
+        let cmd = line.trim_end_matches(['\r', '\n']).to_owned();
+        if cmd.is_empty() {
+            continue;
+        }
+
+        let snapshot = {
+            let Ok(mut guard) = state.lock() else {
+                break;
+            };
+            guard.received_commands.push(cmd.clone());
+            guard.clone()
+        };
+
+        let mut parts = cmd.split_ascii_whitespace();
+        let verb = parts
+            .next()
+            .map(str::to_ascii_uppercase)
+            .unwrap_or_default();
+
+        match verb.as_str() {
+            "MODE" => {
+                writer
+                    .write_all(b"200 mock-nntp NNRP ready\r\n")
+                    .await?;
+            }
+            "CAPABILITIES" => {
+                writer.write_all(b"101 Capability list:\r\n").await?;
+                writer.write_all(b"VERSION 2\r\n").await?;
+                writer
+                    .write_all(b"IMPLEMENTATION mock-nntp\r\n")
+                    .await?;
+                writer.write_all(b"READER\r\n").await?;
+                writer.write_all(b"HDR\r\n").await?;
+                if snapshot.advertise_over {
+                    writer.write_all(b"OVER\r\n").await?;
+                }
+                writer
+                    .write_all(b"LIST ACTIVE OVERVIEW.FMT\r\n")
+                    .await?;
+                writer.write_all(b".\r\n").await?;
+            }
+            "LIST" => {
+                let sub = parts
+                    .next()
+                    .map(str::to_ascii_uppercase)
+                    .unwrap_or_default();
+                if sub == "OVERVIEW.FMT" {
+                    writer
+                        .write_all(b"215 Order of fields:\r\n")
+                        .await?;
+                    for f in &snapshot.overview_fmt {
+                        writer.write_all(f.as_bytes()).await?;
+                        writer.write_all(b"\r\n").await?;
+                    }
+                    writer.write_all(b".\r\n").await?;
+                } else {
+                    writer
+                        .write_all(b"215 Newsgroups follow:\r\n")
+                        .await?;
+                    for (name, grp) in &snapshot.groups {
+                        let row = format!(
+                            "{name} {} {} y\r\n",
+                            grp.high, grp.low
+                        );
+                        writer.write_all(row.as_bytes()).await?;
+                    }
+                    writer.write_all(b".\r\n").await?;
+                }
+            }
+            "GROUP" => {
+                let gname = parts.next().unwrap_or("");
+                if let Some(grp) = snapshot.groups.get(gname) {
+                    current_group = Some(gname.to_owned());
+                    let resp = format!(
+                        "211 {} {} {} {gname}\r\n",
+                        grp.articles.len(),
+                        grp.low,
+                        grp.high
+                    );
+                    writer.write_all(resp.as_bytes()).await?;
+                } else {
+                    writer
+                        .write_all(b"411 No such newsgroup\r\n")
+                        .await?;
+                }
+            }
+            "OVER" => {
+                if snapshot.reject_over_500 {
+                    writer
+                        .write_all(b"500 OVER not supported\r\n")
+                        .await?;
+                } else if let Some(ref gname) = current_group
+                    && let Some(grp) = snapshot.groups.get(gname)
+                {
+                    let (lo, hi) =
+                        parse_range(parts.next(), grp.low, grp.high);
+                    let mut rows: Vec<&MockArticle> = grp
+                        .articles
+                        .range(lo..=hi)
+                        .map(|(_, a)| a)
+                        .collect();
+                    if rows.is_empty() {
+                        writer
+                            .write_all(
+                                b"423 No articles in range\r\n",
+                            )
+                            .await?;
+                    } else {
+                        if snapshot.out_of_order {
+                            rows.reverse();
+                        }
+                        writer
+                            .write_all(
+                                b"224 Overview info follows\r\n",
+                            )
+                            .await?;
+                        for art in rows {
+                            let line = format_over_row(
+                                art,
+                                &snapshot.overview_fmt,
+                            );
+                            if line.starts_with('.') {
+                                writer.write_all(b".").await?;
+                            }
+                            writer.write_all(line.as_bytes()).await?;
+                            writer.write_all(b"\r\n").await?;
+                        }
+                        writer.write_all(b".\r\n").await?;
+                    }
+                } else {
+                    writer
+                        .write_all(b"412 No newsgroup selected\r\n")
+                        .await?;
+                }
+            }
+            "HDR" => {
+                let field = parts.next().unwrap_or("");
+                if let Some(ref gname) = current_group
+                    && let Some(grp) = snapshot.groups.get(gname)
+                {
+                    let (lo, hi) =
+                        parse_range(parts.next(), grp.low, grp.high);
+                    let mut rows: Vec<&MockArticle> = grp
+                        .articles
+                        .range(lo..=hi)
+                        .map(|(_, a)| a)
+                        .collect();
+                    if rows.is_empty() {
+                        writer
+                            .write_all(
+                                b"423 No articles in range\r\n",
+                            )
+                            .await?;
+                    } else {
+                        if snapshot.out_of_order {
+                            rows.reverse();
+                        }
+                        writer
+                            .write_all(b"225 Headers follow\r\n")
+                            .await?;
+                        for art in rows {
+                            let val = article_hdr_field(art, field);
+                            let out =
+                                format!("{} {val}\r\n", art.num);
+                            writer.write_all(out.as_bytes()).await?;
+                        }
+                        writer.write_all(b".\r\n").await?;
+                    }
+                } else {
+                    writer
+                        .write_all(b"412 No newsgroup selected\r\n")
+                        .await?;
+                }
+            }
+            "QUIT" => {
+                writer.write_all(b"205 Bye\r\n").await?;
+                writer.flush().await?;
+                break;
+            }
+            _ => {
+                writer.write_all(b"500 Unknown command\r\n").await?;
+            }
+        }
+        writer.flush().await?;
+    }
+    Ok(())
+}
+
+fn parse_range(
+    spec: Option<&str>,
+    default_lo: u32,
+    default_hi: u32,
+) -> (u32, u32) {
+    let Some(s) = spec else {
+        return (default_lo, default_hi);
+    };
+    if let Some((a, b)) = s.split_once('-') {
+        let lo = a.parse::<u32>().unwrap_or(default_lo);
+        let hi = if b.is_empty() {
+            default_hi
+        } else {
+            b.parse::<u32>().unwrap_or(default_hi)
+        };
+        (lo, hi)
+    } else {
+        let n = s.parse::<u32>().unwrap_or(default_lo);
+        (n, n)
+    }
+}
+
+fn format_over_row(art: &MockArticle, fmt: &[String]) -> String {
+    let mut cols = Vec::with_capacity(fmt.len() + 1);
+    cols.push(art.num.to_string());
+    for spec in fmt {
+        let low = spec.to_ascii_lowercase();
+        let val = if low.starts_with("subject") {
+            art.subject.clone()
+        } else if low.starts_with("from") {
+            art.from.clone()
+        } else if low.starts_with("date") {
+            art.date.clone()
+        } else if low.starts_with("message-id") {
+            art.message_id.clone()
+        } else if low.starts_with("references") {
+            art.references.clone()
+        } else if low.starts_with("bytes")
+            || low.starts_with(":bytes")
+        {
+            art.bytes.to_string()
+        } else if low.starts_with("lines")
+            || low.starts_with(":lines")
+        {
+            art.lines.to_string()
+        } else if low.starts_with("xref") {
+            match &art.xref {
+                Some(x) if low.contains("full") => {
+                    format!("Xref: {x}")
+                }
+                Some(x) => x.clone(),
+                None => String::new(),
+            }
+        } else {
+            String::new()
+        };
+        cols.push(val);
+    }
+    cols.join("\t")
+}
+
+fn article_hdr_field(art: &MockArticle, field: &str) -> String {
+    match field.to_ascii_lowercase().as_str() {
+        "subject" => art.subject.clone(),
+        "from" => art.from.clone(),
+        "date" => art.date.clone(),
+        "message-id" => art.message_id.clone(),
+        "references" => art.references.clone(),
+        ":bytes" | "bytes" => art.bytes.to_string(),
+        ":lines" | "lines" => art.lines.to_string(),
+        "xref" => art.xref.clone().unwrap_or_default(),
+        _ => String::new(),
+    }
+}

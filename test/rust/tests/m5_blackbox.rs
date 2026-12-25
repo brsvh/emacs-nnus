@@ -1,0 +1,573 @@
+// Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>
+
+// nnus is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+
+// nnus is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+// General Public License for more details.
+
+// You should have received a copy of the GNU General Public License
+// along with nnus.  If not, see <https://www.gnu.org/licenses/>.
+
+//! M5 black-box fault-injection tests against `mock_nntp` and
+//! opt-in live `:1119` read-only audit E2E test.
+
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use nnus_store::{MarkOp, StoreReader, StoreWriter};
+use nnus_sync::{
+    BackfillConfig, SyncConfig, backfill_nntp_folder,
+    bench_nntp_overview_readonly, sync_nntp_overviews,
+};
+use nnus_testkit::mock_nntp::{
+    MockArticle, MockGroup, MockNntpServer, MockNntpState,
+};
+
+static SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn workspace_root() -> PathBuf {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .unwrap_or(manifest_dir)
+}
+
+fn find_nnusctl() -> Option<PathBuf> {
+    if let Ok(explicit) = env::var("NNUSCTL_BIN") {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let root = workspace_root();
+    for profile in ["debug", "release"] {
+        let p = root.join("target").join(profile).join("nnusctl");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn temp_dir(label: &str) -> Result<PathBuf, String> {
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = env::temp_dir()
+        .join(format!("nnus-m5-{label}-{}-{n}", std::process::id()));
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+fn sample_article(num: u32, id_tag: u32) -> MockArticle {
+    let refs = if id_tag > 1 && !id_tag.is_multiple_of(3) {
+        format!("<art-{}@mock.ex>", id_tag - 1)
+    } else {
+        String::new()
+    };
+    MockArticle {
+        num,
+        subject: format!("Mock post {id_tag}"),
+        from: "Alice <alice@mock.ex>".to_owned(),
+        date: format!(
+            "Fri, 25 Dec 2026 12:{:02}:{:02} +0000",
+            (id_tag / 60) % 60,
+            id_tag % 60
+        ),
+        message_id: format!("<art-{id_tag}@mock.ex>"),
+        references: refs,
+        bytes: 1024,
+        lines: 20,
+        xref: Some(format!("mock g.test:{num}")),
+    }
+}
+
+#[tokio::test]
+async fn mock_missing_xref_and_over_500_hdr_fallback()
+-> Result<(), String> {
+    let dir = temp_dir("xref-500")?;
+
+    // Case 1: OVERVIEW.FMT omits Xref:full -> zero HDR Xref!
+    let mut st1 = MockNntpState {
+        overview_fmt: vec![
+            "Subject:".to_owned(),
+            "From:".to_owned(),
+            "Date:".to_owned(),
+            "Message-ID:".to_owned(),
+            "References:".to_owned(),
+            ":bytes".to_owned(),
+            ":lines".to_owned(),
+        ],
+        ..Default::default()
+    };
+    let mut arts = BTreeMap::new();
+    for i in 1..=20u32 {
+        arts.insert(i, sample_article(i, i));
+    }
+    st1.groups.insert(
+        "g.noxref".to_owned(),
+        MockGroup {
+            low: 1,
+            high: 20,
+            articles: arts.clone(),
+        },
+    );
+
+    let srv1 = MockNntpServer::start(st1)
+        .await
+        .map_err(|e| e.to_string())?;
+    let db1 = dir.join("noxref.sqlite");
+    let cfg1 = SyncConfig::new(srv1.endpoint(), "mock1");
+    let rep1 = sync_nntp_overviews(&db1, &cfg1)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert!(!rep1.has_xref);
+    assert!(!rep1.used_hdr_fallback);
+    assert_eq!(rep1.rows_downloaded, 20);
+    assert!(rep1.invariants_ok);
+    assert!(rep1.audit.is_strictly_readonly());
+    assert!(
+        !srv1
+            .commands()
+            .iter()
+            .any(|c| c.to_ascii_uppercase().starts_with("HDR")),
+        "unexpected HDR command when OVER succeeded: {:?}",
+        srv1.commands()
+    );
+
+    // Case 2: Server rejects OVER with 500 -> automatic HDR fallback,
+    // still NEVER requesting undeclared Xref!
+    let mut st2 = MockNntpState {
+        overview_fmt: vec![
+            "Subject:".to_owned(),
+            "From:".to_owned(),
+            "Date:".to_owned(),
+            "Message-ID:".to_owned(),
+            "References:".to_owned(),
+            ":bytes".to_owned(),
+            ":lines".to_owned(),
+        ],
+        reject_over_500: true,
+        ..Default::default()
+    };
+    st2.groups.insert(
+        "g.hdrfb".to_owned(),
+        MockGroup {
+            low: 1,
+            high: 20,
+            articles: arts,
+        },
+    );
+    let srv2 = MockNntpServer::start(st2)
+        .await
+        .map_err(|e| e.to_string())?;
+    let db2 = dir.join("hdrfb.sqlite");
+    let cfg2 = SyncConfig::new(srv2.endpoint(), "mock2");
+    let rep2 = sync_nntp_overviews(&db2, &cfg2)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert!(rep2.used_hdr_fallback);
+    assert_eq!(rep2.rows_downloaded, 20);
+    assert_eq!(rep2.messages_inserted, 20);
+    assert!(rep2.invariants_ok);
+    assert!(
+        !srv2.commands().iter().any(|c| {
+            c.to_ascii_uppercase().starts_with("HDR XREF")
+        }),
+        "must not query undeclared HDR Xref: {:?}",
+        srv2.commands()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mock_holes_out_of_order_rising_low_and_epoch_reset()
+-> Result<(), String> {
+    let dir = temp_dir("holes-reset")?;
+    let db = dir.join("meta.sqlite");
+
+    // Build group with 30% holes (skip every num % 10 in 0, 3, 7)
+    // and out-of-order responses.
+    let mut st = MockNntpState {
+        out_of_order: true,
+        ..Default::default()
+    };
+    let mut arts = BTreeMap::new();
+    for num in 101..=200u32 {
+        if matches!(num % 10, 0 | 3 | 7) {
+            continue;
+        }
+        arts.insert(num, sample_article(num, num));
+    }
+    let expected_initial = arts.len();
+    st.groups.insert(
+        "g.holes".to_owned(),
+        MockGroup {
+            low: 101,
+            high: 200,
+            articles: arts,
+        },
+    );
+
+    let srv =
+        MockNntpServer::start(st).await.map_err(|e| e.to_string())?;
+    let mut cfg = SyncConfig::new(srv.endpoint(), "mock");
+    cfg.folder = Some("g.holes".to_owned());
+
+    // 1. Initial sync with 30% holes & out-of-order rows.
+    let rep1 = sync_nntp_overviews(&db, &cfg)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(rep1.rows_downloaded, expected_initial);
+    assert_eq!(rep1.messages_inserted, expected_initial);
+    assert!(rep1.invariants_ok);
+
+    // Re-sync immediately: holes are already in OvSynced -> 0 rows!
+    srv.clear_commands();
+    let rep_noop = sync_nntp_overviews(&db, &cfg)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(rep_noop.rows_downloaded, 0);
+    assert!(
+        !srv.commands()
+            .iter()
+            .any(|c| c.to_ascii_uppercase().starts_with("OVER")),
+        "holes should not trigger re-fetch: {:?}",
+        srv.commands()
+    );
+
+    // Mark articles 111, 121, 131 as Read before epoch reset.
+    {
+        let writer =
+            StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let reader =
+            StoreReader::open(&db).map_err(|e| e.to_string())?;
+        let fid = reader
+            .resolve_folder("g.holes")
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "missing g.holes".to_owned())?;
+        writer
+            .apply_marks(fid, vec![111, 121, 131], MarkOp::Read)
+            .map_err(|e| e.to_string())?;
+        writer.shutdown().map_err(|e| e.to_string())?;
+    }
+
+    // 2. Simulate rising srv_low (101 -> 120): marks[ServerGone] set.
+    srv.mutate(|s| {
+        if let Some(g) = s.groups.get_mut("g.holes") {
+            g.low = 120;
+            g.articles.retain(|&k, _| k >= 120);
+        }
+    });
+    let _rep_low = sync_nntp_overviews(&db, &cfg)
+        .await
+        .map_err(|e| e.to_string())?;
+    {
+        let reader =
+            StoreReader::open(&db).map_err(|e| e.to_string())?;
+        let fid = reader
+            .resolve_folder("g.holes")
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "missing g.holes".to_owned())?;
+        let fs = reader
+            .folder_sync_state(fid)
+            .map_err(|e| e.to_string())?;
+        assert!(fs.server_gone.contains(101));
+        assert!(fs.server_gone.contains(119));
+        assert!(!fs.server_gone.contains(120));
+    }
+
+    // 3. Simulate server numbering reset (high drops from 200 -> 15,
+    //    renumbering articles 121, 131, 141 to new nums 1, 2, 3 plus
+    //    new articles 4..=15).
+    srv.mutate(|s| {
+        let mut new_arts = BTreeMap::new();
+        new_arts.insert(1, sample_article(1, 121));
+        new_arts.insert(2, sample_article(2, 131));
+        new_arts.insert(3, sample_article(3, 141));
+        for n in 4..=15u32 {
+            new_arts.insert(n, sample_article(n, 500 + n));
+        }
+        s.groups.insert(
+            "g.holes".to_owned(),
+            MockGroup {
+                low: 1,
+                high: 15,
+                articles: new_arts,
+            },
+        );
+    });
+    srv.clear_commands();
+    let rep_reset = sync_nntp_overviews(&db, &cfg)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(rep_reset.epoch_remaps.len(), 1);
+    let remap = &rep_reset.epoch_remaps[0];
+    assert_eq!(remap.old_epoch, 0);
+    assert_eq!(remap.new_epoch, 1);
+    assert_eq!(remap.remapped_memberships, 3);
+    // 121 & 131 migrated Read; 111 was pruned -> dropped.
+    assert_eq!(remap.marks_migrated, 2);
+    assert_eq!(remap.marks_dropped, 1);
+    assert!(
+        srv.commands().iter().any(|c| {
+            c.to_ascii_uppercase().starts_with("HDR MESSAGE-ID")
+        }),
+        "expected HDR Message-ID on reset"
+    );
+
+    // Verify new epoch active marks, archived kind=100 bitmap, old
+    // epoch coexistence, and full db verify!
+    let reader = StoreReader::open(&db).map_err(|e| e.to_string())?;
+    let ver = reader.verify().map_err(|e| e.to_string())?;
+    assert!(ver.ok, "db verify failed after reset: {:?}", ver.errors);
+    let (old_cnt, new_cnt, archived_cnt): (i64, i64, i64) = reader
+        .with_conn(|c| {
+            let o: i64 = c.query_row(
+                "SELECT count(*) FROM membership WHERE epoch = 0",
+                [],
+                |r| r.get(0),
+            )?;
+            let n: i64 = c.query_row(
+                "SELECT count(*) FROM membership WHERE epoch = 1",
+                [],
+                |r| r.get(0),
+            )?;
+            let a: i64 = c.query_row(
+                "SELECT count(*) FROM marks WHERE kind = 100",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((o, n, a))
+        })
+        .map_err(|e| e.to_string())?;
+    assert!(old_cnt > 0);
+    assert_eq!(new_cnt, 15);
+    assert_eq!(archived_cnt, 1);
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mock_backfill_past_srv_low_and_refetch_forgotten()
+-> Result<(), String> {
+    let dir = temp_dir("backfill")?;
+    let db = dir.join("meta.sqlite");
+
+    let mut st = MockNntpState::default();
+    let mut arts = BTreeMap::new();
+    for num in 50..=100u32 {
+        arts.insert(num, sample_article(num, num));
+    }
+    st.groups.insert(
+        "g.hist".to_owned(),
+        MockGroup {
+            low: 50,
+            high: 100,
+            articles: arts,
+        },
+    );
+    let srv =
+        MockNntpServer::start(st).await.map_err(|e| e.to_string())?;
+
+    // Seed a sliding-window state where only 81..=100 were synced.
+    {
+        let writer =
+            StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let acct = writer
+            .ensure_account("nntp", "mock", "{}")
+            .map_err(|e| e.to_string())?;
+        let fid = writer
+            .ensure_folder(acct, "g.hist", 0)
+            .map_err(|e| e.to_string())?;
+        let rows: Vec<_> = (81..=100u32)
+            .filter_map(|n| {
+                let a = sample_article(n, n);
+                nnus_store::OverviewRow::from_fields(
+                    "g.hist",
+                    n,
+                    a.subject,
+                    a.from,
+                    &a.date,
+                    &a.message_id,
+                    &a.references,
+                    Some(a.bytes),
+                    Some(a.lines),
+                )
+            })
+            .collect();
+        writer
+            .import_overviews(acct, rows)
+            .map_err(|e| e.to_string())?;
+        writer
+            .update_folder_watermarks(
+                fid,
+                Some(50),
+                Some(100),
+                Some(51),
+                Some(81),
+                Some(100),
+            )
+            .map_err(|e| e.to_string())?;
+        writer.shutdown().map_err(|e| e.to_string())?;
+    }
+
+    // Backfill 40 downward from 80 -> crosses srv_low=50 (41..=49
+    // marked server_gone, 50..=80 fetched).
+    let bf_cfg = BackfillConfig {
+        endpoint: srv.endpoint(),
+        account_name: "mock".to_owned(),
+        folder: "g.hist".to_owned(),
+        count: 40,
+        refetch_forgotten: false,
+        over_batch_size: 100,
+        max_in_flight: 16,
+    };
+    let rep1 = backfill_nntp_folder(&db, &bf_cfg)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(rep1.rows_fetched, 31);
+    assert_eq!(rep1.server_gone_marked, 9);
+    assert!(rep1.reached_srv_low);
+    assert_eq!(rep1.new_ov_low, Some(50));
+
+    // Second backfill from ov_low=50 -> must not loop, 0 fetched.
+    let rep2 = backfill_nntp_folder(&db, &bf_cfg)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(rep2.rows_fetched, 0);
+    assert!(rep2.reached_srv_low);
+
+    // Mark articles 90..=92 as forgotten (xflags |= 4, NULL headers),
+    // verify regular sync does NOT refetch them, then verify
+    // --refetch-forgotten restores them and queues index_queue op=1.
+    {
+        let writer =
+            StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        writer
+            .with_write_tx(|tx| {
+                tx.execute(
+                    concat!(
+                        "UPDATE message SET xflags = xflags | 4, ",
+                        "subject = NULL, author = NULL, refs = NULL ",
+                        "WHERE mid IN ('art-90@mock.ex', ",
+                        "'art-91@mock.ex', 'art-92@mock.ex')"
+                    ),
+                    [],
+                )?;
+                Ok(())
+            })
+            .map_err(|e| e.to_string())?;
+        writer.shutdown().map_err(|e| e.to_string())?;
+    }
+
+    let mut sync_cfg = SyncConfig::new(srv.endpoint(), "mock");
+    sync_cfg.folder = Some("g.hist".to_owned());
+    let reg = sync_nntp_overviews(&db, &sync_cfg)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(reg.rows_downloaded, 0);
+
+    let fg_cfg = BackfillConfig {
+        refetch_forgotten: true,
+        count: 0,
+        ..bf_cfg
+    };
+    let fg_rep = backfill_nntp_folder(&db, &fg_cfg)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(fg_rep.restored_forgotten, 3);
+
+    let reader = StoreReader::open(&db).map_err(|e| e.to_string())?;
+    let (still_fg, iq_cnt): (i64, i64) = reader
+        .with_conn(|c| {
+            let fg: i64 = c.query_row(
+                concat!(
+                    "SELECT count(*) FROM message ",
+                    "WHERE (xflags & 4) <> 0"
+                ),
+                [],
+                |r| r.get(0),
+            )?;
+            let iq: i64 = c.query_row(
+                "SELECT count(*) FROM index_queue WHERE op = 1",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((fg, iq))
+        })
+        .map_err(|e| e.to_string())?;
+    assert_eq!(still_fg, 0);
+    assert_eq!(iq_cnt, 3);
+
+    // Exercise nnusctl bench nntp --read-only --suite overview CLI.
+    if let Some(nnusctl) = find_nnusctl() {
+        let ep = srv.endpoint();
+        let out = tokio::task::spawn_blocking(move || {
+            Command::new(&nnusctl)
+                .args([
+                    "bench",
+                    "nntp",
+                    &ep,
+                    "--read-only",
+                    "--suite",
+                    "overview",
+                    "--json",
+                ])
+                .output()
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        assert!(
+            out.status.success(),
+            "bench nntp failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let val: serde_json::Value =
+            serde_json::from_slice(&out.stdout)
+                .map_err(|e| e.to_string())?;
+        assert_eq!(val["rows"], 51);
+        assert_eq!(val["strictly_readonly"], true);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// Live read-only audit E2E test against local INN (`:1119`),
+/// invoked via `make check-live` (`cargo test -- --ignored`).
+#[tokio::test]
+#[ignore = "requires local read-only INN archive at 127.0.0.1:1119"]
+async fn live_1119_readonly_bench_and_audit() -> Result<(), String> {
+    let rep = bench_nntp_overview_readonly(
+        "127.0.0.1:1119",
+        None,
+        4,
+        1_000,
+        64,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    assert!(rep.strictly_readonly);
+    assert!(rep.rows >= 1_500_000);
+    assert!(rep.secs <= 15.0, "download took {:.2}s > 15s", rep.secs);
+    assert!(
+        !rep.audit.counts.contains_key("HDR"),
+        "live overview bench should use OVER, not HDR: {:?}",
+        rep.audit
+    );
+    Ok(())
+}

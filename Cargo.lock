@@ -250,8 +250,11 @@ dependencies = [
 name = "nnus-nntp"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "nnus-core",
+ "serde",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -291,6 +294,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "nnus-sync"
+version = "0.1.0"
+dependencies = [
+ "nnus-core",
+ "nnus-nntp",
+ "nnus-store",
+ "nnus-thread",
+ "roaring",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "nnus-testkit"
 version = "0.1.0"
 dependencies = [
@@ -300,10 +318,12 @@ dependencies = [
  "nnus-pack",
  "nnus-proto",
  "nnus-store",
+ "nnus-sync",
  "nnus-thread",
  "rusqlite",
  "serde_json",
  "sha2",
+ "tokio",
 ]
 
 [[package]]
@@ -325,13 +345,16 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "nnus-core",
+ "nnus-nntp",
  "nnus-pack",
  "nnus-proto",
  "nnus-store",
+ "nnus-sync",
  "nnus-thread",
  "rusqlite",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

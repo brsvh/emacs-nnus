@@ -20,6 +20,7 @@ mod doctor;
 mod pack;
 mod ping;
 mod platform;
+mod sync;
 mod thread;
 
 use std::env;
@@ -73,6 +74,18 @@ fn print_help(out: &mut impl Write) {
     let _ = writeln!(
         out,
         "  fsck OPTIONS     verify invariants or rebuild threads"
+    );
+    let _ = writeln!(
+        out,
+        "  sync OPTIONS     synchronize NNTP overviews to meta.sqlite"
+    );
+    let _ = writeln!(
+        out,
+        "  backfill OPTIONS pull historical overviews or forgotten"
+    );
+    let _ = writeln!(
+        out,
+        "  bench TARGET     run read-only NNTP regression benchmark"
     );
     let _ = writeln!(out);
     let _ = writeln!(out, "Options:");
@@ -281,6 +294,9 @@ fn run(
         Some("mark") => db::run_mark(&args[1..], out, err),
         Some("thread") => thread::run_thread(&args[1..], out, err),
         Some("fsck") => thread::run_fsck(&args[1..], out, err),
+        Some("sync") => sync::run_sync(&args[1..], out, err),
+        Some("backfill") => sync::run_backfill(&args[1..], out, err),
+        Some("bench") => sync::run_bench(&args[1..], out, err),
         Some(other) => {
             let _ = writeln!(
                 err,

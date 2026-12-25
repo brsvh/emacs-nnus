@@ -15,6 +15,8 @@
 
 //! Shared integration-test harness, mocks, and fixture helpers.
 
+pub mod mock_nntp;
+
 use std::path::PathBuf;
 
 /// Return the path to the shared sanitized `test/fixtures` directory.

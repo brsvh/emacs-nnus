@@ -14,10 +14,12 @@ nnus-nntp.workspace = true
 nnus-pack.workspace = true
 nnus-proto.workspace = true
 nnus-store.workspace = true
+nnus-sync.workspace = true
 nnus-thread.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

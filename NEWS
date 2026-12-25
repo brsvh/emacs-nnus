@@ -58,6 +58,13 @@ and 'nnusctl fsck [--rethread]' for deterministic JWZ thread
 recomputation, cycle breaking, provisional-parent overriding, and
 30-day bounded subject fallback.
 
+*** High-throughput NNTP overview sync, backfill, and read-only bench.
+Added 'nnusctl sync --overview', 'nnusctl backfill', and 'nnusctl bench
+nntp --read-only --suite overview' backed by async pipelined NNTP
+transport with 'LIST OVERVIEW.FMT' preflight, Linux 'TCP_QUICKACK',
+automatic 'HDR' fallback, numbering-reset epoch remapping, and
+read-only verb auditing.
+
 ** Build system and documentation
 
 ----------------------------------------------------------------------

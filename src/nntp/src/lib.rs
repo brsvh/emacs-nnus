@@ -32,9 +32,22 @@
 //! let _ = client.post(b"From: a@b\r\n\r\nhello\r\n");
 //! ```
 
+mod overview;
+mod platform;
+mod transport;
+
+use std::io;
 use std::marker::PhantomData;
 
 use thiserror::Error;
+
+pub use overview::{
+    OverviewField, OverviewFmt, RawOverview, parse_over_line,
+};
+pub use transport::{
+    ActiveGroup, Capabilities, GroupInfo, MAX_IN_FLIGHT_DEFAULT,
+    NntpConn, OverBatchOutput, VerbAudit,
+};
 
 mod private {
     pub trait Sealed {}
@@ -58,7 +71,7 @@ impl private::Sealed for ReadWrite {}
 impl Mode for ReadWrite {}
 
 /// Errors produced by `nnus-nntp`.
-#[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum NntpError {
     /// A command line was empty or contained embedded CRLF injection.
@@ -72,6 +85,27 @@ pub enum NntpError {
     /// Network transport is not yet wired in the M0 typestate shell.
     #[error("NNTP network transport is not connected")]
     NotConnected,
+
+    /// Underlying TCP socket I/O error.
+    #[error("NNTP I/O error: {0}")]
+    Io(#[from] io::Error),
+
+    /// Server closed the TCP connection unexpectedly mid-response.
+    #[error("unexpected EOF from NNTP server")]
+    UnexpectedEof,
+
+    /// Server rejected `OVER` (`500`/`501`), triggering fallback.
+    #[error("NNTP server does not support OVER")]
+    OverUnsupported,
+
+    /// Unexpected NNTP status line from server.
+    #[error("unexpected NNTP status {code}: {line}")]
+    Protocol {
+        /// Three-digit NNTP response code (`0` if unparseable).
+        code: u16,
+        /// Full response line returned by server.
+        line: String,
+    },
 }
 
 /// Read-only NNTP command whitelist permitted on read-only archives.
@@ -177,6 +211,18 @@ impl NntpClient<ReadOnly> {
     pub fn check_command(&self, line: &str) -> Result<(), NntpError> {
         validate_readonly_command(line)
     }
+
+    /// Open a live async read-only NNTP connection to this client's
+    /// endpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NntpError`] if connecting or handshaking fails.
+    pub async fn connect(
+        &self,
+    ) -> Result<NntpConn<ReadOnly>, NntpError> {
+        NntpConn::connect_readonly(self.endpoint.clone()).await
+    }
 }
 
 impl NntpClient<ReadWrite> {
@@ -257,9 +303,9 @@ mod tests {
     #[test]
     fn readwrite_client_exposes_post() {
         let mut client = NntpClient::new_readwrite("127.0.0.1:19999");
-        assert_eq!(
+        assert!(matches!(
             client.post(b"From: a@b\r\n\r\nhi\r\n"),
             Err(NntpError::NotConnected)
-        );
+        ));
     }
 }

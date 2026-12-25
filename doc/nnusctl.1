@@ -120,6 +120,38 @@ Render an ASCII discussion tree slice or versioned JSON snapshot for
 [\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
 Check thread invariants I1\-I3 or deterministically recompute thread
 topology in (COALESCE(date, 0), mid) order while preserving article IDs.
+.TP
+.B sync \-\-overview
+[\fB\-\-account\fR \fINAME\fR]
+[\fB\-\-folder\fR \fIGROUP\fR]
+[\fB\-\-server\fR \fIHOST:PORT\fR]
+[\fB\-\-conns\fR \fIN\fR]
+[\fB\-\-batch\fR \fIN\fR]
+[\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
+Synchronize NNTP overviews with OVERVIEW.FMT preflight, pipelined OVER
+(or HDR fallback), numbering-reset epoch remap, and thread stitching.
+.TP
+.B backfill
+.B \-\-folder
+.I GROUP
+[\fB\-\-count\fR \fIN\fR]
+[\fB\-\-refetch\-forgotten\fR]
+[\fB\-\-account\fR \fINAME\fR]
+[\fB\-\-server\fR \fIHOST:PORT\fR]
+[\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
+Backfill historical overviews downward from ov_low \- 1 or restore
+forgotten headers.
+.TP
+.B bench nntp
+.I HOST:PORT
+.B \-\-read\-only
+.B \-\-suite
+overview
+[\fB\-\-folder\fR \fIGROUP\fR]
+[\fB\-\-conns\fR \fIN\fR]
+[\fB\-\-batch\fR \fIN\fR] [\fB\-\-json\fR]
+Run a strict read-only NNTP overview download benchmark and audit
+transmitted verbs.
 .SH OPTIONS
 .TP
 .BR \-h ", " \-\-help
