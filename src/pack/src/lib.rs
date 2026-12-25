@@ -1,0 +1,40 @@
+// Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>
+
+// nnus is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+
+// nnus is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+// General Public License for more details.
+
+// You should have received a copy of the GNU General Public License
+// along with nnus.  If not, see <https://www.gnu.org/licenses/>.
+
+//! Dual-pool `.nnpk` Zstd-compressed packfile engine for `nnus`.
+
+mod dict;
+mod error;
+mod format;
+mod fsck;
+mod platform;
+mod reader;
+mod writer;
+
+pub use dict::{DICT_SIZE_BYTES, PackDict, sha256_prefix};
+pub use error::PackError;
+pub use format::{
+    ARCHIVE_TARGET_BYTES, CACHE_TARGET_BYTES, Codec, FILE_HEADER_LEN,
+    FLAG_SEALED, FOOTER_ENTRY_LEN, FOOTER_MAGIC, FOOTER_TRAILER_LEN,
+    FileHeader, FooterEntry, FooterTrailer, PACK_MAGIC, PACK_VERSION,
+    Pool, RECORD_HEADER_LEN, RECORD_MAGIC, RecordHeader, RecordKind,
+    align_up_8, speculative_window,
+};
+pub use fsck::{FsckOptions, FsckReport, fsck_pack};
+pub use platform::{init_pack_dir, try_enable_dir_nocomp};
+pub use reader::{PackReader, ReadRecord};
+pub use writer::{
+    AppendReceipt, DEFAULT_ZSTD_LEVEL, PackWriter, SealReport,
+};

@@ -36,6 +36,40 @@ binary bytes, and verify byte-for-byte fidelity across in-band blobs
 or tmpfs
 .I stage/
 bypass files.
+.TP
+.B pack dict-train
+.B \-\-scope
+.I SCOPE
+.B \-\-input
+.I PATH
+[\fB\-\-out\fR \fIFILE\fR] [\fB\-\-json\fR]
+Train a 64 KiB Zstd dictionary from a directory of RFC 5322 files or an
+mbox archive.
+.TP
+.B pack import
+.B \-\-pool
+archive|cache
+.B \-\-input
+.I PATH
+[\fB\-\-dict\fR \fIFILE\fR] [\fB\-\-seal\fR] [\fB\-\-json\fR]
+Append raw RFC 5322 messages into a dual-pool
+.I .nnpk
+packfile and print assigned locations.
+.TP
+.B pack cat
+.I LOC
+[\fB\-\-dir\fR \fIDIR\fR] [\fB\-\-dict\fR \fIFILE\fR]
+Decompress and write the unmodified raw message addressed by
+.I LOC
+to stdout.
+.TP
+.B pack fsck
+[\fB\-\-dir\fR \fIPATH\fR] [\fB\-\-dict\fR \fIFILE\fR]
+[\fB\-\-repair\-open\fR] [\fB\-\-json\fR]
+Verify
+.I .nnpk
+record magic, XXH3 checksums, and sealed NNUSIDX1 footers, optionally
+truncating torn trailing bytes on open packfiles.
 .SH OPTIONS
 .TP
 .BR \-h ", " \-\-help

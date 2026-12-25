@@ -13,6 +13,7 @@ AC_PROG_INSTALL
 # Native libraries
 PKG_PROG_PKG_CONFIG
 PKG_CHECK_MODULES([SQLITE3], [sqlite3 >= 3.37])
+PKG_CHECK_MODULES([ZSTD], [libzstd >= 1.5])
 
 # Rust toolchain
 AC_ARG_VAR([CARGO], [Cargo package manager command])

@@ -52,6 +52,7 @@ EXTRA_DIST = \
 	src/ctl/Cargo.toml \
 	src/ctl/src/doctor.rs \
 	src/ctl/src/main.rs \
+	src/ctl/src/pack.rs \
 	src/ctl/src/ping.rs \
 	src/ctl/src/platform.rs \
 	src/daemon/Cargo.toml \
@@ -60,12 +61,22 @@ EXTRA_DIST = \
 	src/daemon/src/server.rs \
 	src/nntp/Cargo.toml \
 	src/nntp/src/lib.rs \
+	src/pack/Cargo.toml \
+	src/pack/src/dict.rs \
+	src/pack/src/error.rs \
+	src/pack/src/format.rs \
+	src/pack/src/fsck.rs \
+	src/pack/src/lib.rs \
+	src/pack/src/platform.rs \
+	src/pack/src/reader.rs \
+	src/pack/src/writer.rs \
 	src/proto/Cargo.toml \
 	src/proto/src/error.rs \
 	src/proto/src/frame.rs \
 	src/proto/src/lib.rs \
 	src/proto/src/msg.rs \
 	test/bench/Cargo.toml \
+	test/bench/benches/pack.rs \
 	test/bench/benches/smoke.rs \
 	test/bench/nnus-bench.el \
 	test/bench/src/lib.rs \
@@ -77,6 +88,7 @@ EXTRA_DIST = \
 	test/rust/src/lib.rs \
 	test/rust/tests/m0_blackbox.rs \
 	test/rust/tests/m1_blackbox.rs \
+	test/rust/tests/m2_blackbox.rs \
 	test/rust/tests/smoke.rs
 
 .PHONY: \

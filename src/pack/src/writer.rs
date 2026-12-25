@@ -1,0 +1,403 @@
+// Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>
+
+// nnus is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+
+// nnus is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+// General Public License for more details.
+
+// You should have received a copy of the GNU General Public License
+// along with nnus.  If not, see <https://www.gnu.org/licenses/>.
+
+//! Append-only `.nnpk` packfile writer and zero-recompress sealer.
+
+use std::fmt;
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use nnus_core::{Aid, PackId, PackLoc};
+use serde::Serialize;
+use xxhash_rust::xxh3::xxh3_64;
+
+use crate::dict::PackDict;
+use crate::error::PackError;
+use crate::format::{
+    Codec, FILE_HEADER_LEN, FLAG_SEALED, FileHeader, FooterEntry,
+    FooterTrailer, PACK_VERSION, Pool, RECORD_HEADER_LEN,
+    RecordHeader, RecordKind, align_up_8, encode_footer_entries,
+};
+use crate::platform::init_pack_dir;
+
+/// Default Zstd compression level for normal append writes (§3.4).
+pub const DEFAULT_ZSTD_LEVEL: i32 = 3;
+
+const ZERO_PAD: [u8; 8] = [0u8; 8];
+
+/// Receipt returned for each record appended to a [`PackWriter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct AppendReceipt {
+    /// Encoded `pack_id << 32 | offset >> 3` location.
+    pub loc: PackLoc,
+    /// 8-byte-aligned byte offset in the `.nnpk` file.
+    pub offset: u64,
+    /// Original uncompressed byte length.
+    pub raw_len: u32,
+    /// Stored payload byte length.
+    pub comp_len: u32,
+    /// `XXH3-64` checksum of the raw uncompressed bytes.
+    pub raw_xxh3: u64,
+    /// Codec tag used to store this record.
+    pub codec_id: u8,
+}
+
+/// Summary returned after sealing a `.nnpk` file with `NNUSIDX1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SealReport {
+    /// Sealed pack identifier.
+    pub pack_id: PackId,
+    /// Number of indexed records in the footer.
+    pub entries: u64,
+    /// Byte offset where the `NNUSIDX1` entry array begins.
+    pub index_offset: u64,
+    /// Final `.nnpk` file size in bytes.
+    pub file_size: u64,
+}
+
+/// Append-only writer for a single `.nnpk` packfile.
+pub struct PackWriter {
+    path: PathBuf,
+    header: FileHeader,
+    writer: BufWriter<File>,
+    offset: u64,
+    entries: Vec<FooterEntry>,
+    compressor: zstd::bulk::Compressor<'static>,
+    scratch: Vec<u8>,
+    has_dict: bool,
+    sealed: bool,
+}
+
+impl fmt::Debug for PackWriter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PackWriter")
+            .field("path", &self.path)
+            .field("header", &self.header)
+            .field("offset", &self.offset)
+            .field("entries", &self.entries.len())
+            .field("sealed", &self.sealed)
+            .finish()
+    }
+}
+
+impl PackWriter {
+    /// Create a new `.nnpk` packfile at `path` at Zstd level 3.
+    ///
+    /// Automatically initializes the parent directory with
+    /// `FS_NOCOMP_FL` on Linux btrfs (gracefully ignoring
+    /// unsupported filesystems).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PackError`] if directory initialization, file
+    /// creation, or Zstd compressor setup fails.
+    pub fn create(
+        path: &Path,
+        pool: Pool,
+        pack_id: PackId,
+        dict: Option<&PackDict>,
+    ) -> Result<Self, PackError> {
+        Self::create_with_level(
+            path,
+            pool,
+            pack_id,
+            dict,
+            DEFAULT_ZSTD_LEVEL,
+        )
+    }
+
+    /// Create a new `.nnpk` packfile using an explicit Zstd level.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PackError`] if creation or Zstd setup fails.
+    pub fn create_with_level(
+        path: &Path,
+        pool: Pool,
+        pack_id: PackId,
+        dict: Option<&PackDict>,
+        level: i32,
+    ) -> Result<Self, PackError> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = init_pack_dir(parent)?;
+        }
+
+        let created = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+            .unwrap_or(0);
+
+        let (dict_id, dict_sha256, mut compressor, has_dict) =
+            match dict {
+                Some(d) => {
+                    let comp =
+                        zstd::bulk::Compressor::with_dictionary(
+                            level,
+                            d.bytes(),
+                        )
+                        .map_err(|e| {
+                            PackError::Zstd(e.to_string())
+                        })?;
+                    (d.id(), d.sha256_prefix(), comp, true)
+                }
+                None => {
+                    let comp = zstd::bulk::Compressor::new(level)
+                        .map_err(|e| {
+                            PackError::Zstd(e.to_string())
+                        })?;
+                    (0, [0u8; 8], comp, false)
+                }
+            };
+
+        compressor
+            .include_checksum(false)
+            .map_err(|e| PackError::Zstd(e.to_string()))?;
+        compressor
+            .include_dictid(has_dict)
+            .map_err(|e| PackError::Zstd(e.to_string()))?;
+        compressor
+            .include_contentsize(true)
+            .map_err(|e| PackError::Zstd(e.to_string()))?;
+
+        let header = FileHeader {
+            version: PACK_VERSION,
+            flags: 0,
+            pool,
+            pack_id,
+            dict_id,
+            dict_sha256,
+            created,
+        };
+
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(path)?;
+        let mut writer = BufWriter::with_capacity(256 * 1024, file);
+        writer.write_all(&header.encode())?;
+
+        Ok(Self {
+            path: path.to_path_buf(),
+            header,
+            writer,
+            offset: FILE_HEADER_LEN as u64,
+            entries: Vec::new(),
+            compressor,
+            scratch: Vec::with_capacity(64 * 1024),
+            has_dict,
+            sealed: false,
+        })
+    }
+
+    /// Return the `.nnpk` file header.
+    #[must_use]
+    pub const fn header(&self) -> FileHeader {
+        self.header
+    }
+
+    /// Return the current 8-byte-aligned write offset in bytes.
+    #[must_use]
+    pub const fn current_offset(&self) -> u64 {
+        self.offset
+    }
+
+    /// Return the number of records appended so far.
+    #[must_use]
+    pub fn record_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Append a single unmodified RFC 5322 record using the writer's
+    /// configured Zstd codec (with or without dictionary).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PackError::AlreadySealed`],
+    /// [`PackError::PayloadTooLarge`], [`PackError::Zstd`], or
+    /// [`PackError::Io`].
+    pub fn append(
+        &mut self,
+        aid: Aid,
+        kind: RecordKind,
+        raw: &[u8],
+    ) -> Result<AppendReceipt, PackError> {
+        let codec = if self.has_dict {
+            Codec::ZstdDict
+        } else {
+            Codec::Zstd
+        };
+        self.append_with_codec(aid, kind, codec, raw)
+    }
+
+    /// Append a record with an explicit [`Codec`] (for example
+    /// `Codec::Stored` for pre-compressed or empty payloads).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PackError`] on sealed pack, oversized input, codec
+    /// mismatch, or I/O failure.
+    pub fn append_with_codec(
+        &mut self,
+        aid: Aid,
+        kind: RecordKind,
+        codec: Codec,
+        raw: &[u8],
+    ) -> Result<AppendReceipt, PackError> {
+        if self.sealed {
+            return Err(PackError::AlreadySealed);
+        }
+        let raw_len = u32::try_from(raw.len())
+            .map_err(|_| PackError::PayloadTooLarge(raw.len()))?;
+        let raw_xxh3 = xxh3_64(raw);
+
+        let payload_len = match codec {
+            Codec::Stored => {
+                self.scratch.clear();
+                self.scratch.extend_from_slice(raw);
+                raw.len()
+            }
+            Codec::Zstd | Codec::ZstdDict => {
+                let bound = raw
+                    .len()
+                    .saturating_add(raw.len() / 128)
+                    .saturating_add(512);
+                if self.scratch.len() < bound {
+                    self.scratch.resize(bound, 0);
+                }
+                match self
+                    .compressor
+                    .compress_to_buffer(raw, &mut self.scratch)
+                {
+                    Ok(n) => n,
+                    Err(_) => {
+                        let fallback =
+                            self.compressor.compress(raw).map_err(
+                                |e| PackError::Zstd(e.to_string()),
+                            )?;
+                        let n = fallback.len();
+                        self.scratch = fallback;
+                        n
+                    }
+                }
+            }
+        };
+
+        let comp_len = u32::try_from(payload_len)
+            .map_err(|_| PackError::PayloadTooLarge(payload_len))?;
+
+        let rec_offset = self.offset;
+        let loc = PackLoc::new(self.header.pack_id, rec_offset)?;
+        let rec_hdr = RecordHeader {
+            kind,
+            codec,
+            rflags: 0,
+            aid,
+            raw_len,
+            comp_len,
+            raw_xxh3,
+        };
+
+        self.writer.write_all(&rec_hdr.encode())?;
+        self.writer.write_all(&self.scratch[..payload_len])?;
+
+        let unaligned_end = rec_offset
+            + (RECORD_HEADER_LEN as u64)
+            + u64::from(comp_len);
+        let aligned_end = align_up_8(unaligned_end);
+        let pad_len =
+            usize::try_from(aligned_end - unaligned_end).unwrap_or(0);
+        if pad_len > 0 {
+            self.writer.write_all(&ZERO_PAD[..pad_len])?;
+        }
+
+        self.offset = aligned_end;
+        self.entries.push(FooterEntry {
+            aid,
+            offset: rec_offset,
+            comp_len,
+            raw_len,
+        });
+
+        Ok(AppendReceipt {
+            loc,
+            offset: rec_offset,
+            raw_len,
+            comp_len,
+            raw_xxh3,
+            codec_id: codec as u8,
+        })
+    }
+
+    /// Flush userspace buffers and `fdatasync` the packfile.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PackError::Io`] on flush or sync failure.
+    pub fn sync(&mut self) -> Result<(), PackError> {
+        self.writer.flush()?;
+        self.writer.get_ref().sync_data()?;
+        Ok(())
+    }
+
+    /// Seal the packfile by appending the `NNUSIDX1` footer and
+    /// setting `FLAG_SEALED` in the file header without recompressing
+    /// or moving any existing record offsets (§3.4).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PackError`] if writing the footer or updating the
+    /// header fails.
+    pub fn seal(mut self) -> Result<SealReport, PackError> {
+        if self.sealed {
+            return Err(PackError::AlreadySealed);
+        }
+
+        let index_offset = self.offset;
+        let (entries_raw, entries_xxh3) =
+            encode_footer_entries(&self.entries);
+        let trailer = FooterTrailer {
+            count: self.entries.len() as u64,
+            index_offset,
+            entries_xxh3,
+        };
+
+        self.writer.write_all(&entries_raw)?;
+        self.writer.write_all(&trailer.encode())?;
+        self.writer.flush()?;
+
+        self.header.flags |= FLAG_SEALED;
+        let file = self.writer.get_mut();
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&self.header.encode())?;
+        file.sync_data()?;
+        self.sealed = true;
+
+        let file_size = index_offset
+            + (entries_raw.len() as u64)
+            + (crate::format::FOOTER_TRAILER_LEN as u64);
+
+        Ok(SealReport {
+            pack_id: self.header.pack_id,
+            entries: trailer.count,
+            index_offset,
+            file_size,
+        })
+    }
+}

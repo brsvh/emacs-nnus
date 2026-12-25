@@ -157,6 +157,33 @@ byte-for-byte fidelity.  Supported options are @option{--bytes @var{n}},
 @option{--stage}, @option{--inband}, @option{--socket @var{file}}, and
 @option{--json}.  By default payloads above 32 KiB use @file{stage/}
 when available and fall back to in-band blobs otherwise.
+
+@item pack dict-train [@var{options}]
+Train a 64 KiB Zstd dictionary from a directory of raw RFC 5322 files
+or an mbox archive (@option{--scope @var{scope}} and
+@option{--input @var{path}}) and write it to
+@file{$XDG_DATA_HOME/nnus/dict/@var{scope}-@var{id}.zdict} (or
+@option{--out @var{file}}).
+
+@item pack import [@var{options}]
+Compress unmodified RFC 5322 messages (@option{--pool archive|cache}
+and @option{--input @var{path}}) as independent Zstd frames into a
+@file{.nnpk} packfile, applying @code{FS_NOCOMP_FL} on Linux btrfs
+directories where supported.  Pass @option{--dict @var{file}} to bind a
+trained dictionary and @option{--seal} to append the @code{NNUSIDX1}
+footer without recompressing existing records.
+
+@item pack cat @var{loc} [@var{options}]
+Read and verify the single record addressed by @var{loc} using a
+speculative @code{pread} window and write the exact original bytes to
+standard output.
+
+@item pack fsck [@var{options}]
+Verify record magic, @code{XXH3} checksums, and sealed @code{NNUSIDX1}
+footers across @file{.nnpk} files (options: @option{--dir @var{path}},
+@option{--dict @var{file}}, @option{--repair-open}, @option{--json}).
+With @option{--repair-open}, truncate torn trailing writes on unsealed
+packfiles to the last valid record boundary.
 @end table
 
 @node GNU Free Documentation License

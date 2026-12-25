@@ -186,12 +186,24 @@ in
       prefix = "${pkgs.sqlite.out}/lib";
     }
     {
+      name = "LD_LIBRARY_PATH";
+      prefix = "${pkgs.zstd.out}/lib";
+    }
+    {
       name = "LIBRARY_PATH";
       prefix = "${pkgs.sqlite.out}/lib";
     }
     {
+      name = "LIBRARY_PATH";
+      prefix = "${pkgs.zstd.out}/lib";
+    }
+    {
       name = "PKG_CONFIG_PATH";
       prefix = "${pkgs.sqlite.dev}/lib/pkgconfig";
+    }
+    {
+      name = "PKG_CONFIG_PATH";
+      prefix = "${pkgs.zstd.dev}/lib/pkgconfig";
     }
   ];
 

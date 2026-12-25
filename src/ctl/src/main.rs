@@ -16,6 +16,7 @@
 //! `nnusctl` -- command-line control utility for `nnus`.
 
 mod doctor;
+mod pack;
 mod ping;
 mod platform;
 
@@ -50,6 +51,10 @@ fn print_help(out: &mut impl Write) {
     let _ = writeln!(
         out,
         "                   handshake with nnusd and echo payload"
+    );
+    let _ = writeln!(
+        out,
+        "  pack COMMAND     offline .nnpk packfile and dictionary ops"
     );
     let _ = writeln!(out);
     let _ = writeln!(out, "Options:");
@@ -253,6 +258,7 @@ fn run(
         }
         Some("doctor") => run_doctor(&args[1..], out, err),
         Some("ping") => run_ping(&args[1..], out, err),
+        Some("pack") => pack::run(&args[1..], out, err),
         Some(other) => {
             let _ = writeln!(
                 err,

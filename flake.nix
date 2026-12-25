@@ -37,6 +37,7 @@
           pkg-config,
           rustPlatform,
           sqlite,
+          zstd,
           ...
         }:
         let
@@ -71,6 +72,7 @@
 
           buildInputs = [
             sqlite
+            zstd
           ];
 
           cargoLock = {

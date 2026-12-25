@@ -41,6 +41,12 @@ Added 'nnusctl ping [--bytes N] [--stage|--inband] [--socket PATH]
 [--json]' to test daemon handshakes and byte-exact echo across both
 tmpfs staging and degraded in-band blob paths.
 
+*** Packfile and Zstd dictionary subcommands.
+Added 'nnusctl pack dict-train', 'nnusctl pack import', 'nnusctl pack
+cat', and 'nnusctl pack fsck [--repair-open]' for dual-pool '.nnpk'
+Zstd packfiles with 64 KiB dictionaries, single-pread speculative reads,
+and open-pack crash truncation recovery.
+
 ** Build system and documentation
 
 ----------------------------------------------------------------------

@@ -26,6 +26,7 @@ let
     sqlite
     stdenv
     texinfo
+    zstd
     ;
 
   autotoolsSrc = fileset.toSource {
@@ -88,6 +89,7 @@ in
   autotools = stdenv.mkDerivation {
     buildInputs = [
       sqlite
+      zstd
     ];
 
     cargoDeps = rustPlatform.importCargoLock {
