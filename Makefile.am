@@ -17,6 +17,7 @@ ELISP_CHECK_FILES = \
 	build-aux/check-elisp.el \
 	test/lisp/run-tests.el \
 	test/lisp/nnus-tests.el \
+	test/lisp/nnus-env-tests.el \
 	test/bench/nnus-bench.el
 
 # GNU Texinfo & man documentation
@@ -43,19 +44,28 @@ EXTRA_DIST = \
 	build-aux/check-elisp.el \
 	build-aux/check-no-gnus.sh \
 	src/core/Cargo.toml \
+	src/core/src/error.rs \
+	src/core/src/ids.rs \
 	src/core/src/lib.rs \
+	src/core/src/xdg.rs \
 	src/ctl/Cargo.toml \
+	src/ctl/src/doctor.rs \
 	src/ctl/src/main.rs \
+	src/ctl/src/platform.rs \
 	src/daemon/Cargo.toml \
 	src/daemon/src/main.rs \
+	src/nntp/Cargo.toml \
+	src/nntp/src/lib.rs \
 	test/bench/Cargo.toml \
 	test/bench/benches/smoke.rs \
 	test/bench/nnus-bench.el \
 	test/bench/src/lib.rs \
+	test/lisp/nnus-env-tests.el \
 	test/lisp/nnus-tests.el \
 	test/lisp/run-tests.el \
 	test/rust/Cargo.toml \
 	test/rust/src/lib.rs \
+	test/rust/tests/m0_blackbox.rs \
 	test/rust/tests/smoke.rs
 
 .PHONY: \
@@ -92,8 +102,9 @@ uninstall-local:
 		rm -f "$(DESTDIR)$(bindir)/$$bin"; \
 	done
 
-rust-check:
-	$(CARGO) test $(CARGO_COMMON_FLAGS) --workspace --exclude nnus-bench
+rust-check: rust-build
+	NNUSCTL_BIN="$(CARGO_BIN_DIR)/nnusctl" \
+		$(CARGO) test $(CARGO_COMMON_FLAGS) --workspace --exclude nnus-bench
 	$(CARGO) clippy $(CARGO_COMMON_FLAGS) \
 		--workspace --all-targets -- -D warnings
 

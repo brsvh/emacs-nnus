@@ -18,6 +18,7 @@ let
     ;
 
   inherit (pkgs)
+    emacsPackagesFor
     writeText
     ;
 
@@ -25,13 +26,11 @@ let
     toml
     ;
 
-  mbakeConfig = (toml { }).generate "mbake.toml" {
-    formatter = {
-      ensure_final_newline = true;
-    };
-  };
+  inherit (pkgs.writers)
+    writePython3Bin
+    ;
 
-  autoconfFmt = pkgs.writers.writePython3Bin "autoconf-fmt" { } ''
+  autoconfFmt = writePython3Bin "autoconf-fmt" { } ''
     import pathlib
     import sys
 
@@ -119,7 +118,30 @@ let
         raise SystemExit(main(sys.argv[1:]))
   '';
 
-  textFmt = pkgs.writers.writePython3Bin "text-fmt" { } ''
+  emacsPackages = emacsPackagesFor pkgs.emacs;
+
+  emacs' = emacsPackages.emacsWithPackages (epkgs: [
+    epkgs.textui
+  ]);
+
+  formatters = with pkgs; [
+    autoconfFmt
+    elfmt
+    mbake
+    nixfmt
+    rustfmt
+    shfmt
+    taplo
+    textFmt
+  ];
+
+  mbakeConfig = (toml { }).generate "mbake.toml" {
+    formatter = {
+      ensure_final_newline = true;
+    };
+  };
+
+  textFmt = writePython3Bin "text-fmt" { } ''
     import pathlib
     import sys
 
@@ -152,19 +174,27 @@ let
     if __name__ == "__main__":
         raise SystemExit(main(sys.argv[1:]))
   '';
-
-  formatters = with pkgs; [
-    autoconfFmt
-    elfmt
-    mbake
-    nixfmt
-    rustfmt
-    shfmt
-    taplo
-    textFmt
-  ];
 in
 {
+  env = [
+    {
+      name = "ACLOCAL_PATH";
+      prefix = "${pkgs.pkg-config-unwrapped}/share/aclocal";
+    }
+    {
+      name = "LD_LIBRARY_PATH";
+      prefix = "${pkgs.sqlite.out}/lib";
+    }
+    {
+      name = "LIBRARY_PATH";
+      prefix = "${pkgs.sqlite.out}/lib";
+    }
+    {
+      name = "PKG_CONFIG_PATH";
+      prefix = "${pkgs.sqlite.dev}/lib/pkgconfig";
+    }
+  ];
+
   files = rec {
     editorconfig = rec {
       data = {
@@ -313,10 +343,17 @@ in
     prek =
       let
         formatter = import ../formatter.nix {
-          inherit lib pkgs;
+          inherit
+            lib
+            pkgs
+            ;
+
           treefmtConfig = {
+            inherit (treefmt)
+              packages
+              ;
+
             file = treefmt.generator treefmt.data;
-            inherit (treefmt) packages;
           };
         };
       in
@@ -328,8 +365,6 @@ in
 
           repos = [
             {
-              repo = "local";
-
               hooks = [
                 {
                   entry = "${getExe formatter} --fail-on-change";
@@ -354,6 +389,8 @@ in
                   ];
                 }
               ];
+
+              repo = "local";
             }
           ];
         };
@@ -450,36 +487,6 @@ in
 
     treefmt = rec {
       data = {
-        global = {
-          excludes = [
-            ".dir-locals-2.el"
-            ".editorconfig"
-            ".rustfmt.toml"
-            "COPYING"
-            "INSTALL"
-            "Makefile"
-            "Makefile.in"
-            "aclocal.m4"
-            "autom4te.cache/**"
-            "bench-results/**"
-            "build-aux/elisp-comp"
-            "build-aux/install-sh"
-            "build-aux/mdate-sh"
-            "build-aux/missing"
-            "build-aux/texinfo.tex"
-            "configure"
-            "configure~"
-            "doc/fdl.texi"
-            "doc/nnus.info"
-            "doc/stamp-vti"
-            "doc/version.texi"
-            "prek.toml"
-            "target/**"
-            "treefmt.toml"
-            "*.lock"
-          ];
-        };
-
         formatter = {
           autoconf = {
             command = "autoconf-fmt";
@@ -600,6 +607,36 @@ in
             ];
           };
         };
+
+        global = {
+          excludes = [
+            "*.lock"
+            ".dir-locals-2.el"
+            ".editorconfig"
+            ".rustfmt.toml"
+            "COPYING"
+            "INSTALL"
+            "Makefile"
+            "Makefile.in"
+            "aclocal.m4"
+            "autom4te.cache/**"
+            "bench-results/**"
+            "build-aux/elisp-comp"
+            "build-aux/install-sh"
+            "build-aux/mdate-sh"
+            "build-aux/missing"
+            "build-aux/texinfo.tex"
+            "configure"
+            "configure~"
+            "doc/fdl.texi"
+            "doc/nnus.info"
+            "doc/stamp-vti"
+            "doc/version.texi"
+            "prek.toml"
+            "target/**"
+            "treefmt.toml"
+          ];
+        };
       };
 
       generator = data: (toml { }).generate (baseNameOf path) data;
@@ -618,7 +655,7 @@ in
     cargo
     clippy
     editorconfig-checker
-    emacs
+    emacs'
     gnum4
     gnumake
     gnutar

@@ -5,7 +5,7 @@
 ;; Author: Bingshan Chang <chang@bingshan.org>
 ;; Maintainer: Bingshan Chang <chang@bingshan.org>
 ;; Version: 0.1.0
-;; Package-Requires: ((emacs "30.1"))
+;; Package-Requires: ((emacs "30.1") (textui "0.9.0"))
 ;; Keywords: mail, news
 ;; URL: https://github.com/brsvh/emacs-nnus
 
@@ -31,6 +31,12 @@
 
 ;;; Code:
 
+(require 'find-func)
+(require 'json)
+(require 'package)
+(require 'seq)
+(require 'subr-x)
+
 (defgroup nnus nil
   "Modern daemon-backed mail and news reader."
   :group 'applications
@@ -38,6 +44,125 @@
 
 (defconst nnus-version "0.1.0"
   "Version string of the nnus Emacs frontend.")
+
+(defvar nnus--required-textui-functions
+  '(textui-open
+    textui-refresh-region
+    textui-request-refresh
+    textui-set-state)
+  "Functions expected from `yibie/textui' when loaded.")
+
+(defcustom nnus-ctl-program "nnusctl"
+  "Name or file path of the `nnusctl' control executable."
+  :type 'string
+  :group 'nnus)
+
+(defcustom nnus-daemon-program "nnusd"
+  "Name or file path of the `nnusd' daemon executable."
+  :type 'string
+  :group 'nnus)
+
+(defun nnus--package-desc (package)
+  "Return `package-desc' for PACKAGE from `package.el' or source."
+  (or (package-get-descriptor package)
+      (when-let* ((file
+                   (ignore-errors
+                     (find-library-name (symbol-name package)))))
+        (with-temp-buffer
+          (insert-file-contents file)
+          (ignore-errors (package-buffer-info))))))
+
+(defun nnus--required-version (package)
+  "Return the minimum version string required for PACKAGE."
+  (when-let* ((desc (nnus--package-desc 'nnus))
+              (req (assq package (package-desc-reqs desc))))
+    (package-version-join (cadr req))))
+
+(defun nnus--library-version (library)
+  "Return the installed version string for LIBRARY, or nil."
+  (when-let* ((desc (nnus--package-desc library)))
+    (package-version-join (package-desc-version desc))))
+
+(defun nnus--check-textui ()
+  "Probe `yibie/textui' availability, version, and required APIs."
+  (let* ((loaded (and (require 'textui nil t) t))
+         (required (nnus--required-version 'textui))
+         (version (and loaded (nnus--library-version 'textui)))
+         (missing
+          (and loaded
+               (seq-remove #'fboundp
+                           nnus--required-textui-functions)))
+         (version-ok
+          (and loaded
+               (or (null required)
+                   (and version
+                        (version<= required version))))))
+    (list :available loaded
+          :required required
+          :version version
+          :version-ok version-ok
+          :missing missing
+          :ok (and loaded (null missing) version-ok))))
+
+(defun nnus--run-ctl-doctor (ctl-file)
+  "Run CTL-FILE `doctor --json' and return parsed plist or nil."
+  (when ctl-file
+    (with-temp-buffer
+      (let ((exit-code
+             (call-process ctl-file nil (list t nil) nil
+                           "doctor" "--json")))
+        (when (eql exit-code 0)
+          (goto-char (point-min))
+          (ignore-errors
+            (json-parse-buffer
+             :object-type 'plist
+             :null-object nil
+             :false-object nil)))))))
+
+(defun nnus-env-report ()
+  "Return a plist describing the local nnus runtime environment."
+  (let* ((min-emacs (nnus--required-version 'emacs))
+         (emacs-ok
+          (and min-emacs (version<= min-emacs emacs-version)))
+         (native-json (fboundp 'json-parse-buffer))
+         (textui (nnus--check-textui))
+         (ctl-file (executable-find nnus-ctl-program))
+         (doctor (nnus--run-ctl-doctor ctl-file))
+         (ok (and emacs-ok native-json (plist-get textui :ok)
+                  (and ctl-file doctor t))))
+    (list :ok ok
+          :emacs-version emacs-version
+          :emacs-required min-emacs
+          :emacs-ok emacs-ok
+          :native-json native-json
+          :textui textui
+          :ctl-file ctl-file
+          :doctor doctor)))
+
+;;;###autoload
+(defun nnus-check-env ()
+  "Check local prerequisites for nnus and display a summary.
+Returns the diagnostic plist produced by `nnus-env-report'."
+  (interactive)
+  (let* ((report (nnus-env-report))
+         (textui (plist-get report :textui))
+         (doctor (plist-get report :doctor))
+         (runtime (and doctor (plist-get doctor :runtime)))
+         (summary
+          (format
+           "nnus env: emacs=%s(%s) json=%s textui=%s(%s) ctl=%s stage=%s"
+           (plist-get report :emacs-version)
+           (if (plist-get report :emacs-ok) "ok" "too-old")
+           (if (plist-get report :native-json) "ok" "missing")
+           (or (plist-get textui :version)
+               (if (plist-get textui :available) "loaded" "missing"))
+           (if (plist-get textui :ok) "ok" "incomplete")
+           (if (plist-get report :ctl-file) "ok" "missing")
+           (if (and runtime (plist-get runtime :stage_enabled))
+               "tmpfs"
+             "inband"))))
+    (message "%s" summary)
+    report))
 
 ;;;###autoload
 (defun nnus ()

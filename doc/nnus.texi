@@ -48,6 +48,7 @@ Documentation License''.
 
 @menu
 * Overview::                    Architecture and components.
+* Checking Your Environment::   Verifying Emacs, textui, and XDG paths.
 * Invoking nnusd::              Running the background daemon.
 * Invoking nnusctl::            Command-line control utility.
 * GNU Free Documentation License::  License for this manual.
@@ -62,6 +63,28 @@ lightweight GNU Emacs Lisp user interface (@file{nnus.el}) and an
 external Rust daemon (@command{nnusd}) responsible for synchronization,
 storage, indexing, MIME decoding, and outbound queuing.
 
+@node Checking Your Environment
+@chapter Checking Your Environment
+
+@findex nnus-check-env
+  Before connecting to a daemon, you can verify local prerequisites
+from Emacs with @kbd{M-x nnus-check-env}.  This command checks that
+GNU Emacs is version 30.1 or newer, that native JSON parsing
+(@code{json-parse-buffer}) is built in, that @code{textui} is
+available with its required functions, and that @command{nnusctl} can
+report XDG directory status.
+
+@defopt nnus-ctl-program
+Name or file path of the @command{nnusctl} executable invoked by
+@code{nnus-check-env} and administrative helpers.  The default value
+is @code{"nnusctl"}.
+@end defopt
+
+@defopt nnus-daemon-program
+Name or file path of the @command{nnusd} daemon executable.  The
+default value is @code{"nnusd"}.
+@end defopt
+
 @node Invoking nnusd
 @chapter Invoking @command{nnusd}
 
@@ -71,8 +94,20 @@ options.
 @node Invoking nnusctl
 @chapter Invoking @command{nnusctl}
 
-  Run @command{nnusctl} @option{--help} to display available
-command-line options.
+  The @command{nnusctl} utility inspects and administers the local
+@code{nnus} environment and daemon.  Run @command{nnusctl}
+@option{--help} to list all options.
+
+@table @code
+@item doctor [--json]
+Inspect resolved XDG directories, verify whether
+@env{XDG_RUNTIME_DIR} is mounted on @code{tmpfs} (disabling
+@file{stage/} bypass rather than falling back to @file{/tmp} when it
+is not), probe @code{FS_NOCOMP_FL} support on pack directories, and
+report the linked SQLite library version (@code{STRICT} table support)
+along with @command{gpg} and @command{gpg-agent} availability.  Pass
+@option{--json} for machine-readable JSON output on standard output.
+@end table
 
 @node GNU Free Documentation License
 @appendix GNU Free Documentation License

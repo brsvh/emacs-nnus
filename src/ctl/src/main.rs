@@ -15,9 +15,86 @@
 
 //! `nnusctl` -- command-line control utility for `nnus`.
 
+mod doctor;
+mod platform;
+
 use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;
+
+use nnus_core::XdgPaths;
+
+fn print_help(out: &mut impl Write) {
+    let _ = writeln!(out, "Usage: nnusctl [OPTION] | COMMAND [ARGS]");
+    let _ = writeln!(
+        out,
+        "Command-line utility for {}.",
+        nnus_core::PACKAGE_NAME
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Commands:");
+    let _ = writeln!(
+        out,
+        "  doctor [--json]  inspect XDG paths, tmpfs, and tools"
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Options:");
+    let _ = writeln!(
+        out,
+        "  -h, --help       display this help and exit"
+    );
+    let _ = writeln!(
+        out,
+        "  -V, --version    output version information and exit"
+    );
+}
+
+fn run_doctor(
+    rest: &[String],
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> ExitCode {
+    let mut json = false;
+    for arg in rest {
+        match arg.as_str() {
+            "--json" => json = true,
+            "-h" | "--help" => {
+                let _ =
+                    writeln!(out, "Usage: nnusctl doctor [--json]");
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                let _ = writeln!(
+                    err,
+                    "nnusctl doctor: unrecognized option '{other}'"
+                );
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let paths = match XdgPaths::from_env() {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = writeln!(err, "nnusctl doctor: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let report = doctor::collect(paths);
+    if json {
+        if let Err(e) =
+            serde_json::to_writer_pretty(&mut *out, &report)
+        {
+            let _ = writeln!(err, "nnusctl doctor: {e}");
+            return ExitCode::FAILURE;
+        }
+        let _ = writeln!(out);
+    } else {
+        doctor::write_human(&report, out);
+    }
+    ExitCode::SUCCESS
+}
 
 fn run(
     args: &[String],
@@ -35,23 +112,10 @@ fn run(
             ExitCode::SUCCESS
         }
         Some("--help" | "-h") | None => {
-            let _ = writeln!(out, "Usage: nnusctl [OPTION]");
-            let _ = writeln!(
-                out,
-                "Command-line utility for {}.",
-                nnus_core::PACKAGE_NAME
-            );
-            let _ = writeln!(out);
-            let _ = writeln!(
-                out,
-                "  -h, --help     display this help and exit"
-            );
-            let _ = writeln!(
-                out,
-                "  -V, --version  output version information and exit"
-            );
+            print_help(out);
             ExitCode::SUCCESS
         }
+        Some("doctor") => run_doctor(&args[1..], out, err),
         Some(other) => {
             let _ = writeln!(
                 err,
@@ -101,5 +165,21 @@ mod tests {
             String::from_utf8_lossy(&err)
                 .contains("unrecognized option")
         );
+    }
+
+    #[test]
+    fn doctor_json_emits_valid_json_to_stdout() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &["doctor".to_owned(), "--json".to_owned()],
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        let parsed: Result<serde_json::Value, _> =
+            serde_json::from_slice(&out);
+        assert!(parsed.is_ok());
     }
 }

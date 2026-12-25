@@ -15,6 +15,11 @@
     nixpkgs = {
       url = "git+https://github.com/NixOS/nixpkgs.git?ref=nixos-unstable";
     };
+
+    textui = {
+      flake = false;
+      url = "git+https://github.com/yibie/textui.git?ref=main";
+    };
   };
 
   outputs =
@@ -22,6 +27,7 @@
       flake-parts,
       nixpkgs,
       self,
+      textui,
       ...
     }:
     let
@@ -34,7 +40,9 @@
       nnusPackage =
         {
           lib,
+          pkg-config,
           rustPlatform,
+          sqlite,
           ...
         }:
         let
@@ -48,17 +56,18 @@
           cargoManifest = importTOML (projectRoot + /Cargo.toml);
 
           src = fileset.toSource {
-            root = projectRoot;
-
             fileset = fileset.unions [
               (projectRoot + /Cargo.lock)
               (projectRoot + /Cargo.toml)
+              (projectRoot + /build-aux/check-no-gnus.sh)
               (projectRoot + /doc/nnusctl.1)
               (projectRoot + /doc/nnusd.1)
               (projectRoot + /src)
               (projectRoot + /test/bench)
               (projectRoot + /test/rust)
             ];
+
+            root = projectRoot;
           };
         in
         rustPlatform.buildRustPackage {
@@ -66,8 +75,9 @@
             src
             ;
 
-          pname = "nnus";
-          version = cargoManifest.workspace.package.version;
+          buildInputs = [
+            sqlite
+          ];
 
           cargoLock = {
             lockFile = projectRoot + /Cargo.lock;
@@ -87,10 +97,63 @@
             maintainers = with maintainers; [ brsvh ];
           };
 
+          nativeBuildInputs = [
+            pkg-config
+          ];
+
+          pname = "nnus";
+
           postInstall = ''
             install -Dm644 doc/nnusd.1 "$out/share/man/man1/nnusd.1"
             install -Dm644 doc/nnusctl.1 "$out/share/man/man1/nnusctl.1"
           '';
+
+          preCheck = ''
+            NNUSCTL_BIN="$(
+              find target -maxdepth 3 -path '*/release/nnusctl' \
+                -type f | head -n 1
+            )"
+            export NNUSCTL_BIN
+          '';
+
+          version = cargoManifest.workspace.package.version;
+        };
+
+      emacsTextuiPackage =
+        {
+          lib,
+          melpaBuild,
+          ...
+        }:
+        let
+          inherit (lib)
+            head
+            licenses
+            match
+            readFile
+            ;
+
+          versionMatch = match ".*\n;; Version:[ \t]*([0-9]+(\\.[0-9]+)*)\n.*" (
+            readFile (textui + /textui.el)
+          );
+
+          version = if versionMatch != null then head versionMatch else "0.9.0";
+        in
+        melpaBuild {
+          inherit
+            version
+            ;
+
+          files = ''("textui*.el")'';
+
+          meta = {
+            description = "Declarative text interfaces for GNU Emacs";
+            homepage = "https://github.com/yibie/textui";
+            license = licenses.gpl3Plus;
+          };
+
+          pname = "textui";
+          src = textui;
         };
 
       emacsNnusPackage =
@@ -98,6 +161,7 @@
           lib,
           melpaBuild,
           texinfo,
+          textui,
           ...
         }:
         let
@@ -112,14 +176,14 @@
           version = cargoManifest.workspace.package.version;
 
           src = fileset.toSource {
-            root = projectRoot;
-
             fileset = fileset.unions [
               (projectRoot + /NEWS)
               (projectRoot + /doc/fdl.texi)
               (projectRoot + /doc/nnus.texi)
               (projectRoot + /lisp)
             ];
+
+            root = projectRoot;
           };
         in
         melpaBuild {
@@ -129,7 +193,6 @@
             ;
 
           files = ''("lisp/*.el" "NEWS" "nnus.info")'';
-          pname = "nnus";
 
           meta = {
             description = "Daemon-backed mail and news reader for GNU Emacs";
@@ -141,6 +204,12 @@
           nativeBuildInputs = [
             texinfo
           ];
+
+          packageRequires = [
+            textui
+          ];
+
+          pname = "nnus";
 
           preBuild = ''
             cat > version.texi <<EOF
@@ -179,6 +248,7 @@
 
                 scope = finalAttrs: _: {
                   nnus = finalAttrs.callPackage emacsNnusPackage { };
+                  textui = finalAttrs.callPackage emacsTextuiPackage { };
                 };
               in
               {
@@ -275,6 +345,7 @@
 
               default = pkgs.nnus;
               emacs-nnus = emacsPackages.nnus;
+              emacs-textui = emacsPackages.textui;
             };
           };
 

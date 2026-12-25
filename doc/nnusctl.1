@@ -3,11 +3,23 @@
 nnusctl \- command-line control utility for nnus
 .SH SYNOPSIS
 .B nnusctl
-[\fIOPTION\fR]
+[\fIOPTION\fR] | \fICOMMAND\fR [\fIARGS\fR]
 .SH DESCRIPTION
 .B nnusctl
 is the command-line utility for controlling and inspecting
-.BR nnusd (1).
+.BR nnusd (1)
+and the local nnus environment.
+.SH COMMANDS
+.TP
+.BR doctor " [" \-\-json ]
+Inspect resolved XDG directories, verify whether
+.B XDG_RUNTIME_DIR
+is mounted on tmpfs for staging bypass, probe FS_NOCOMP_FL support on
+pack directories, and report the linked SQLite version (STRICT support)
+along with gpg and gpg-agent availability.
+Pass
+.B \-\-json
+for machine-readable JSON output on stdout.
 .SH OPTIONS
 .TP
 .BR \-h ", " \-\-help

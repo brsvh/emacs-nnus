@@ -17,18 +17,18 @@ let
     clippy
     editorconfig-checker
     emacs
+    emacsPackagesFor
     pkg-config
     runCommand
     rustPlatform
     rustc
     shellcheck
+    sqlite
     stdenv
     texinfo
     ;
 
   autotoolsSrc = fileset.toSource {
-    root = projectRoot;
-
     fileset = fileset.unions [
       (projectRoot + /COPYING)
       (projectRoot + /Cargo.lock)
@@ -48,11 +48,13 @@ let
       (projectRoot + /src)
       (projectRoot + /test)
     ];
+
+    root = projectRoot;
   };
 
-  lintSrc = fileset.toSource {
-    root = projectRoot;
+  emacsPackages = emacsPackagesFor emacs;
 
+  lintSrc = fileset.toSource {
     fileset = fileset.unions [
       (projectRoot + /.dir-locals.el)
       (projectRoot + /.github)
@@ -78,21 +80,27 @@ let
       (projectRoot + /test)
       (projectRoot + /tool)
     ];
+
+    root = projectRoot;
   };
 in
 {
   autotools = stdenv.mkDerivation {
+    buildInputs = [
+      sqlite
+    ];
+
     cargoDeps = rustPlatform.importCargoLock {
       lockFile = projectRoot + /Cargo.lock;
     };
 
     doCheck = true;
-    name = "nnus-autotools-check";
-    src = autotoolsSrc;
 
     installPhase = ''
       mkdir -p "$out"
     '';
+
+    name = "nnus-autotools-check";
 
     nativeBuildInputs = [
       autoreconfHook
@@ -107,6 +115,18 @@ in
     nativeCheckInputs = [
       clippy
     ];
+
+    preConfigure = ''
+      textuiDir="$(
+        dirname "$(
+          find "${emacsPackages.textui}/share/emacs" -name 'textui.el' \
+            | head -n 1
+        )"
+      )"
+      configureFlagsArray+=( "--with-textui=$textuiDir" )
+    '';
+
+    src = autotoolsSrc;
   };
 
   lint = runCommand "nnus-lint" { } ''

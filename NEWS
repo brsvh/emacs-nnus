@@ -11,9 +11,20 @@ interfaces.
 
 ** Emacs frontend (nnus.el)
 
+*** Environment self-check command.
+Added 'nnus-check-env' (and 'nnus-env-report') to verify Emacs >= 30.1,
+native JSON support, 'textui' availability, and 'nnusctl' diagnostics.
+Added user options 'nnus-ctl-program' and 'nnus-daemon-program'.
+
 ** Daemon (nnusd)
 
 ** Command-line utility (nnusctl)
+
+*** Environment diagnostics subcommand.
+Added 'nnusctl doctor [--json]' to report resolved XDG directories,
+'XDG_RUNTIME_DIR' tmpfs staging eligibility (never falling back to
+'/tmp'), 'FS_NOCOMP_FL' pack-directory support, linked SQLite version,
+and GnuPG availability.
 
 ** Build system and documentation
 

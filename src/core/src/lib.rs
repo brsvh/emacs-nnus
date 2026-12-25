@@ -13,13 +13,31 @@
 // You should have received a copy of the GNU General Public License
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
-//! Core domain types and metadata for `nnus` (L0 zero-I/O crate).
+//! Core domain types, errors, and pure XDG path resolution (L0).
+
+pub mod error;
+pub mod ids;
+pub mod xdg;
+
+pub use error::CoreError;
+pub use ids::{AccountId, Aid, Epoch, FolderId, PackId, PackLoc};
+pub use xdg::{RuntimePaths, XdgPaths};
 
 /// Package name.
 pub const PACKAGE_NAME: &str = "nnus";
 
 /// Package version.
 pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Soft byte threshold above which payloads use `stage/` when
+/// available.
+pub const STAGE_BYPASS_THRESHOLD: usize = 32 * 1024;
+
+/// Hard wire limit for IPC JSON headers (4 MiB).
+pub const WIRE_MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
+
+/// Hard wire limit for IPC binary payloads (64 MiB).
+pub const WIRE_MAX_BLOB_BYTES: usize = 64 * 1024 * 1024;
 
 #[cfg(test)]
 mod tests {

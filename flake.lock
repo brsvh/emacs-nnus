@@ -40,7 +40,25 @@
     "root": {
       "inputs": {
         "flake-parts": "flake-parts",
-        "nixpkgs": "nixpkgs"
+        "nixpkgs": "nixpkgs",
+        "textui": "textui"
+      }
+    },
+    "textui": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1792948453,
+        "narHash": "sha256-wykekboJStk5Nv8tpYpgzgQTT+4W9hQlOndZbI6SLR0=",
+        "ref": "main",
+        "rev": "f3bf19109a1e5304ffcadd61809e975b47350e7c",
+        "revCount": 48,
+        "type": "git",
+        "url": "https://github.com/yibie/textui.git"
+      },
+      "original": {
+        "ref": "main",
+        "type": "git",
+        "url": "https://github.com/yibie/textui.git"
       }
     }
   },
