@@ -85,6 +85,14 @@ fn print_help(out: &mut impl Write) {
     );
     let _ = writeln!(
         out,
+        "  fetch OPTIONS    checkout raw article bodies into .nnpk"
+    );
+    let _ = writeln!(
+        out,
+        "  heal AID         heal Phantom ancestors via ARTICLE <mid>"
+    );
+    let _ = writeln!(
+        out,
         "  bench TARGET     run read-only NNTP regression benchmark"
     );
     let _ = writeln!(out);
@@ -296,6 +304,8 @@ fn run(
         Some("fsck") => thread::run_fsck(&args[1..], out, err),
         Some("sync") => sync::run_sync(&args[1..], out, err),
         Some("backfill") => sync::run_backfill(&args[1..], out, err),
+        Some("fetch") => sync::run_fetch(&args[1..], out, err),
+        Some("heal") => sync::run_heal(&args[1..], out, err),
         Some("bench") => sync::run_bench(&args[1..], out, err),
         Some(other) => {
             let _ = writeln!(

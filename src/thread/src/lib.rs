@@ -40,7 +40,8 @@ pub use snapshot::{
     render_ascii_tree,
 };
 pub use stitch::{
-    InvariantReport, StitchReport, import_and_stitch_overviews,
-    is_in_subtree, link_parent, stitch_overview_batch, unlink_parent,
+    HealedStitchItem, InvariantReport, StitchReport,
+    import_and_stitch_overviews, is_in_subtree, link_parent,
+    stitch_healed_messages, stitch_overview_batch, unlink_parent,
     verify_thread_invariants,
 };

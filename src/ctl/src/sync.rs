@@ -16,15 +16,19 @@
 //! `nnusctl sync`, `nnusctl backfill`, and `nnusctl bench nntp`
 //! subcommands.
 
+use std::env;
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use nnus_core::XdgPaths;
-use nnus_store::StoreReader;
+use nnus_core::{Aid, XdgPaths};
+use nnus_store::{FetchSelector, StoreReader};
 use nnus_sync::{
-    BackfillConfig, SyncConfig, backfill_nntp_folder,
-    bench_nntp_overview_readonly, sync_nntp_overviews,
+    BackfillConfig, FetchConfig, HealConfig, HealDepth, SyncConfig,
+    backfill_nntp_folder, bench_nntp_bodies_readonly,
+    bench_nntp_heal_readonly, bench_nntp_overview_readonly,
+    fetch_nntp_bodies, heal_ancestors, sync_nntp_overviews,
 };
 use serde_json::Value;
 
@@ -463,6 +467,488 @@ pub(crate) fn run_backfill(
     ExitCode::SUCCESS
 }
 
+fn resolve_cache_dir(
+    explicit: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if let Some(p) = explicit {
+        return Ok(p.to_path_buf());
+    }
+    let xdg = XdgPaths::from_env().map_err(|e| e.to_string())?;
+    Ok(xdg.cache_dir)
+}
+
+/// Dispatch `nnusctl fetch --folder GROUP [OPTIONS]`.
+pub(crate) fn run_fetch(
+    args: &[String],
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> ExitCode {
+    let mut folder: Option<String> = None;
+    let mut selector: Option<FetchSelector> = None;
+    let mut account = "local".to_owned();
+    let mut server: Option<String> = None;
+    let mut db_path: Option<PathBuf> = None;
+    let mut cache_dir: Option<PathBuf> = None;
+    let mut dict_path: Option<PathBuf> = None;
+    let mut conns = 4usize;
+    let mut batch = 400usize;
+    let mut json = false;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                let _ = writeln!(
+                    out,
+                    concat!(
+                        "Usage: nnusctl fetch --folder GROUP ",
+                        "[--recent N | --all | --aids ID,...] ",
+                        "[--account NAME] [--server HOST:PORT] ",
+                        "[--cache-dir DIR] [--dict FILE] ",
+                        "[--conns N] [--batch N] [--db FILE] ",
+                        "[--json]"
+                    )
+                );
+                return ExitCode::SUCCESS;
+            }
+            "--all" => selector = Some(FetchSelector::All),
+            "--json" => json = true,
+            "--folder" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    let _ = writeln!(
+                        err,
+                        "fetch: --folder requires a group name"
+                    );
+                    return ExitCode::from(2);
+                };
+                folder = Some(v.clone());
+            }
+            "--recent" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    let _ = writeln!(
+                        err,
+                        "fetch: --recent requires an integer"
+                    );
+                    return ExitCode::from(2);
+                };
+                match v.parse::<usize>() {
+                    Ok(n) if n > 0 => {
+                        selector = Some(FetchSelector::Recent(n));
+                    }
+                    _ => {
+                        let _ = writeln!(
+                            err,
+                            "fetch: invalid --recent '{v}'"
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--aids" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    let _ = writeln!(
+                        err,
+                        "fetch: --aids requires comma-separated IDs"
+                    );
+                    return ExitCode::from(2);
+                };
+                let mut aids = Vec::new();
+                for part in v.split(',') {
+                    match part.trim().parse::<i64>() {
+                        Ok(id) if id > 0 => aids.push(Aid::new(id)),
+                        _ => {
+                            let _ = writeln!(
+                                err,
+                                "fetch: invalid aid '{part}'"
+                            );
+                            return ExitCode::from(2);
+                        }
+                    }
+                }
+                selector = Some(FetchSelector::Aids(aids));
+            }
+            "--account" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    let _ = writeln!(
+                        err,
+                        "fetch: --account requires a name"
+                    );
+                    return ExitCode::from(2);
+                };
+                account = v.clone();
+            }
+            "--server" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    let _ = writeln!(
+                        err,
+                        "fetch: --server requires HOST:PORT"
+                    );
+                    return ExitCode::from(2);
+                };
+                server = Some(v.clone());
+            }
+            "--cache-dir" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    let _ = writeln!(
+                        err,
+                        "fetch: --cache-dir requires a path"
+                    );
+                    return ExitCode::from(2);
+                };
+                cache_dir = Some(PathBuf::from(v));
+            }
+            "--dict" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    let _ = writeln!(
+                        err,
+                        "fetch: --dict requires a path"
+                    );
+                    return ExitCode::from(2);
+                };
+                dict_path = Some(PathBuf::from(v));
+            }
+            "--conns" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    let _ = writeln!(
+                        err,
+                        "fetch: --conns requires an integer"
+                    );
+                    return ExitCode::from(2);
+                };
+                match v.parse::<usize>() {
+                    Ok(n) if n > 0 => conns = n,
+                    _ => {
+                        let _ = writeln!(
+                            err,
+                            "fetch: invalid --conns '{v}'"
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--batch" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    let _ = writeln!(
+                        err,
+                        "fetch: --batch requires an integer"
+                    );
+                    return ExitCode::from(2);
+                };
+                match v.parse::<usize>() {
+                    Ok(n) if n > 0 => batch = n,
+                    _ => {
+                        let _ = writeln!(
+                            err,
+                            "fetch: invalid --batch '{v}'"
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--db" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    let _ =
+                        writeln!(err, "fetch: --db requires a path");
+                    return ExitCode::from(2);
+                };
+                db_path = Some(PathBuf::from(v));
+            }
+            other => {
+                let _ =
+                    writeln!(err, "fetch: unknown option '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let Some(folder_name) = folder else {
+        let _ = writeln!(err, "fetch: --folder is required");
+        return ExitCode::from(2);
+    };
+    let db = match resolve_db_path(db_path.as_deref()) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = writeln!(err, "fetch: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let cdir = match resolve_cache_dir(cache_dir.as_deref()) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = writeln!(err, "fetch: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let endpoint = resolve_endpoint(server.as_deref(), &db, &account);
+
+    let cfg = FetchConfig {
+        endpoint,
+        folder: folder_name,
+        selector: selector.unwrap_or(FetchSelector::Recent(500)),
+        cache_dir: cdir,
+        dict_path,
+        max_conns: conns,
+        batch_size: batch,
+    };
+
+    let rt = match build_runtime() {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = writeln!(err, "fetch: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let report = match rt.block_on(fetch_nntp_bodies(&db, &cfg)) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = writeln!(err, "fetch: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if json {
+        if let Err(e) =
+            serde_json::to_writer_pretty(&mut *out, &report)
+        {
+            let _ = writeln!(err, "fetch: {e}");
+            return ExitCode::FAILURE;
+        }
+        let _ = writeln!(out);
+    } else {
+        let _ = writeln!(
+            out,
+            concat!(
+                "fetched folder={} planned={} fetched={} ",
+                "missing={} raw_bytes={} comp_bytes={} ",
+                "packs={} rate={:.0} art/s"
+            ),
+            report.folder,
+            report.planned,
+            report.fetched,
+            report.missing,
+            report.raw_bytes,
+            report.comp_bytes,
+            report.packs_written,
+            report.articles_per_sec,
+        );
+    }
+    if report.audit.is_strictly_readonly() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// Dispatch `nnusctl heal AID [--depth 1|root] [OPTIONS]`.
+pub(crate) fn run_heal(
+    args: &[String],
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> ExitCode {
+    let mut aid: Option<Aid> = None;
+    let mut depth = HealDepth::Root;
+    let mut account = "local".to_owned();
+    let mut server: Option<String> = None;
+    let mut db_path: Option<PathBuf> = None;
+    let mut cache_dir: Option<PathBuf> = None;
+    let mut dict_path: Option<PathBuf> = None;
+    let mut json = false;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                let _ = writeln!(
+                    out,
+                    concat!(
+                        "Usage: nnusctl heal AID [--depth 1|root] ",
+                        "[--account NAME] [--server HOST:PORT] ",
+                        "[--cache-dir DIR] [--dict FILE] ",
+                        "[--db FILE] [--json]"
+                    )
+                );
+                return ExitCode::SUCCESS;
+            }
+            "--json" => json = true,
+            "--depth" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    let _ = writeln!(
+                        err,
+                        "heal: --depth requires '1' or 'root'"
+                    );
+                    return ExitCode::from(2);
+                };
+                depth = match v.as_str() {
+                    "1" => HealDepth::One,
+                    "root" => HealDepth::Root,
+                    other => {
+                        let _ = writeln!(
+                            err,
+                            "heal: invalid --depth '{other}'"
+                        );
+                        return ExitCode::from(2);
+                    }
+                };
+            }
+            "--account" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    let _ = writeln!(
+                        err,
+                        "heal: --account requires a name"
+                    );
+                    return ExitCode::from(2);
+                };
+                account = v.clone();
+            }
+            "--server" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    let _ = writeln!(
+                        err,
+                        "heal: --server requires HOST:PORT"
+                    );
+                    return ExitCode::from(2);
+                };
+                server = Some(v.clone());
+            }
+            "--cache-dir" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    let _ = writeln!(
+                        err,
+                        "heal: --cache-dir requires a path"
+                    );
+                    return ExitCode::from(2);
+                };
+                cache_dir = Some(PathBuf::from(v));
+            }
+            "--dict" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    let _ =
+                        writeln!(err, "heal: --dict requires a path");
+                    return ExitCode::from(2);
+                };
+                dict_path = Some(PathBuf::from(v));
+            }
+            "--db" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    let _ =
+                        writeln!(err, "heal: --db requires a path");
+                    return ExitCode::from(2);
+                };
+                db_path = Some(PathBuf::from(v));
+            }
+            other if !other.starts_with('-') && aid.is_none() => {
+                match other.parse::<i64>() {
+                    Ok(n) if n > 0 => aid = Some(Aid::new(n)),
+                    _ => {
+                        let _ = writeln!(
+                            err,
+                            "heal: invalid aid '{other}'"
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            other => {
+                let _ =
+                    writeln!(err, "heal: unknown option '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let Some(target_aid) = aid else {
+        let _ = writeln!(err, "heal: AID is required");
+        return ExitCode::from(2);
+    };
+    let db = match resolve_db_path(db_path.as_deref()) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = writeln!(err, "heal: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let cdir = match resolve_cache_dir(cache_dir.as_deref()) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = writeln!(err, "heal: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let endpoint = resolve_endpoint(server.as_deref(), &db, &account);
+
+    let cfg = HealConfig {
+        endpoint,
+        aid: target_aid,
+        depth,
+        cache_dir: cdir,
+        dict_path,
+        now_secs: None,
+    };
+
+    let rt = match build_runtime() {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = writeln!(err, "heal: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let report = match rt.block_on(heal_ancestors(&db, &cfg)) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = writeln!(err, "heal: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if json {
+        if let Err(e) =
+            serde_json::to_writer_pretty(&mut *out, &report)
+        {
+            let _ = writeln!(err, "heal: {e}");
+            return ExitCode::FAILURE;
+        }
+        let _ = writeln!(out);
+    } else {
+        let _ = writeln!(
+            out,
+            concat!(
+                "heal aid={} healed={} absent={} cooldown_skip={} ",
+                "overrides={} rounds={} invariants_ok={}"
+            ),
+            report.start_aid,
+            report.healed,
+            report.marked_absent,
+            report.skipped_cooldown,
+            report.provisional_overrides,
+            report.rounds,
+            report.invariants_ok,
+        );
+    }
+    if report.invariants_ok && report.audit.is_strictly_readonly() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 /// Dispatch `nnusctl bench nntp HOST:PORT --read-only`.
 pub(crate) fn run_bench(
     args: &[String],
@@ -475,9 +961,9 @@ pub(crate) fn run_bench(
                 out,
                 concat!(
                     "Usage: nnusctl bench nntp HOST:PORT ",
-                    "--read-only --suite overview ",
-                    "[--folder GROUP] [--conns N] [--batch N] ",
-                    "[--json]"
+                    "--read-only --suite overview|bodies|heal ",
+                    "[--folder GROUP] [--limit N] [--dict FILE] ",
+                    "[--conns N] [--batch N] [--json]"
                 )
             );
             ExitCode::SUCCESS
@@ -502,6 +988,8 @@ fn run_bench_nntp(
     let mut read_only = false;
     let mut suite: Option<String> = None;
     let mut folder: Option<String> = None;
+    let mut limit: Option<usize> = None;
+    let mut dict_path: Option<PathBuf> = None;
     let mut conns = 4usize;
     let mut batch = 1_000u32;
     let mut json = false;
@@ -514,9 +1002,9 @@ fn run_bench_nntp(
                     out,
                     concat!(
                         "Usage: nnusctl bench nntp HOST:PORT ",
-                        "--read-only --suite overview ",
-                        "[--folder GROUP] [--conns N] ",
-                        "[--batch N] [--json]"
+                        "--read-only --suite overview|bodies|heal ",
+                        "[--folder GROUP] [--limit N] [--dict FILE] ",
+                        "[--conns N] [--batch N] [--json]"
                     )
                 );
                 return ExitCode::SUCCESS;
@@ -544,6 +1032,37 @@ fn run_bench_nntp(
                     return ExitCode::from(2);
                 };
                 folder = Some(v.clone());
+            }
+            "--limit" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    let _ = writeln!(
+                        err,
+                        "bench nntp: --limit requires an integer"
+                    );
+                    return ExitCode::from(2);
+                };
+                match v.parse::<usize>() {
+                    Ok(n) if n > 0 => limit = Some(n),
+                    _ => {
+                        let _ = writeln!(
+                            err,
+                            "bench nntp: invalid --limit '{v}'"
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--dict" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    let _ = writeln!(
+                        err,
+                        "bench nntp: --dict requires a path"
+                    );
+                    return ExitCode::from(2);
+                };
+                dict_path = Some(PathBuf::from(v));
             }
             "--conns" => {
                 i += 1;
@@ -612,13 +1131,6 @@ fn run_bench_nntp(
         );
         return ExitCode::from(2);
     }
-    if suite.as_deref() != Some("overview") {
-        let _ = writeln!(
-            err,
-            "bench nntp: only '--suite overview' is supported"
-        );
-        return ExitCode::from(2);
-    }
 
     let rt = match build_runtime() {
         Ok(r) => r,
@@ -627,48 +1139,160 @@ fn run_bench_nntp(
             return ExitCode::FAILURE;
         }
     };
-    let report = match rt.block_on(bench_nntp_overview_readonly(
-        &ep,
-        folder.as_deref(),
-        conns,
-        batch,
-        nnus_nntp::MAX_IN_FLIGHT_DEFAULT,
-    )) {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = writeln!(err, "bench nntp: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
 
-    if json {
-        if let Err(e) =
-            serde_json::to_writer_pretty(&mut *out, &report)
-        {
-            let _ = writeln!(err, "bench nntp: {e}");
-            return ExitCode::FAILURE;
+    match suite.as_deref() {
+        Some("overview") => {
+            let report =
+                match rt.block_on(bench_nntp_overview_readonly(
+                    &ep,
+                    folder.as_deref(),
+                    conns,
+                    batch,
+                    nnus_nntp::MAX_IN_FLIGHT_DEFAULT,
+                )) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = writeln!(err, "bench nntp: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+            if json {
+                if let Err(e) =
+                    serde_json::to_writer_pretty(&mut *out, &report)
+                {
+                    let _ = writeln!(err, "bench nntp: {e}");
+                    return ExitCode::FAILURE;
+                }
+                let _ = writeln!(out);
+            } else {
+                let _ = writeln!(
+                    out,
+                    concat!(
+                        "nntp overview bench endpoint={} groups={} ",
+                        "rows={} secs={:.3} rate={:.0} rows/s ",
+                        "throughput={:.1} MiB/s readonly={}"
+                    ),
+                    report.endpoint,
+                    report.groups_scanned,
+                    report.rows,
+                    report.secs,
+                    report.rows_per_sec,
+                    report.mib_per_sec,
+                    report.strictly_readonly,
+                );
+            }
+            if report.strictly_readonly {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
         }
-        let _ = writeln!(out);
-    } else {
-        let _ = writeln!(
-            out,
-            concat!(
-                "nntp overview bench endpoint={} groups={} rows={} ",
-                "secs={:.3} rate={:.0} rows/s ",
-                "throughput={:.1} MiB/s readonly={}"
-            ),
-            report.endpoint,
-            report.groups_scanned,
-            report.rows,
-            report.secs,
-            report.rows_per_sec,
-            report.mib_per_sec,
-            report.strictly_readonly,
-        );
-    }
-    if report.strictly_readonly {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
+        Some("bodies") => {
+            let work = env::temp_dir().join(format!(
+                "nnus-body-bench-{}",
+                std::process::id()
+            ));
+            let _ = fs::create_dir_all(&work);
+            let res = rt.block_on(bench_nntp_bodies_readonly(
+                &ep,
+                folder.as_deref(),
+                limit,
+                &work,
+                dict_path.as_deref(),
+                conns,
+            ));
+            let _ = fs::remove_dir_all(&work);
+            let report = match res {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = writeln!(err, "bench nntp: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if json {
+                if let Err(e) =
+                    serde_json::to_writer_pretty(&mut *out, &report)
+                {
+                    let _ = writeln!(err, "bench nntp: {e}");
+                    return ExitCode::FAILURE;
+                }
+                let _ = writeln!(out);
+            } else {
+                let _ = writeln!(
+                    out,
+                    concat!(
+                        "nntp bodies bench endpoint={} groups={} ",
+                        "articles={} secs={:.2} rate={:.0} art/s ",
+                        "throughput={:.1} MiB/s readonly={}"
+                    ),
+                    report.endpoint,
+                    report.groups,
+                    report.articles,
+                    report.secs,
+                    report.articles_per_sec,
+                    report.mib_per_sec,
+                    report.strictly_readonly,
+                );
+            }
+            if report.strictly_readonly {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Some("heal") => {
+            let samples = limit.unwrap_or(200);
+            let report = match rt.block_on(bench_nntp_heal_readonly(
+                &ep,
+                folder.as_deref(),
+                samples,
+            )) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = writeln!(err, "bench nntp: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if json {
+                if let Err(e) =
+                    serde_json::to_writer_pretty(&mut *out, &report)
+                {
+                    let _ = writeln!(err, "bench nntp: {e}");
+                    return ExitCode::FAILURE;
+                }
+                let _ = writeln!(out);
+            } else {
+                let _ = writeln!(
+                    out,
+                    concat!(
+                        "nntp heal bench endpoint={} samples={} ",
+                        "found={} p50={:.3}ms p95={:.3}ms ",
+                        "p99={:.3}ms readonly={}"
+                    ),
+                    report.endpoint,
+                    report.samples,
+                    report.found,
+                    report.p50_ms,
+                    report.p95_ms,
+                    report.p99_ms,
+                    report.strictly_readonly,
+                );
+            }
+            if report.strictly_readonly {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        _ => {
+            let _ = writeln!(
+                err,
+                concat!(
+                    "bench nntp: --suite must be one of ",
+                    "'overview', 'bodies', or 'heal'"
+                )
+            );
+            ExitCode::from(2)
+        }
     }
 }

@@ -242,12 +242,29 @@ to restore @code{xflags.forgotten} headers and enqueue index updates
 @var{host:port}}, @option{--batch @var{n}}, @option{--db @var{file}},
 and @option{--json}).
 
-@item bench nntp @var{host:port} --read-only --suite overview
-Run a strict read-only NNTP overview download benchmark against
-@var{host:port} and audit every transmitted command against the
-read-only verb whitelist (supporting @option{--folder @var{group}},
-@option{--conns @var{n}}, @option{--batch @var{n}}, and
-@option{--json}).
+@item fetch --folder @var{group} [@var{options}]
+Batch-checkout raw RFC 5322 article bodies for @var{group}
+(@option{--recent @var{n}}, @option{--all}, or @option{--aids
+@var{ids}}) via pipelined @code{ARTICLE} waves (400 per wave), writing
+unmodified payloads into rolling cache @file{.nnpk} packfiles before
+committing @code{state = 2} and @code{loc} in @file{meta.sqlite}.
+Crossposted articles sharing an @code{aid} are stored once and
+interrupted runs resume without duplicate frames.
+
+@item heal @var{aid} [@option{--depth 1|root}] [@var{options}]
+Walk the ancestor chain of @var{aid} and pipeline @code{ARTICLE
+<Message-ID>} to heal @code{Phantom} ancestors in place up to depth 74,
+overriding @code{provisional_parent} edges and syncing descendant
+roots.  Missing IDs (@code{430}) set @code{xflags.remote_absent} with
+a 30-day cooldown.
+
+@item bench nntp @var{host:port} --read-only --suite @var{suite}
+Run a strict read-only NNTP regression benchmark against
+@var{host:port} for @var{suite} (@code{overview}, @code{bodies}, or
+@code{heal}) and audit every transmitted command against the read-only
+verb whitelist (supporting @option{--folder @var{group}},
+@option{--limit @var{n}}, @option{--dict @var{file}}, @option{--conns
+@var{n}}, @option{--batch @var{n}}, and @option{--json}).
 @end table
 
 @node GNU Free Documentation License

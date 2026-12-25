@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 
-use nnus_core::AccountId;
+use nnus_core::{AccountId, Aid};
 use nnus_store::{
     ImportBatchResult, OverviewRow, StoreError, StoreWriter,
     is_reply_subject, mid_hash,
@@ -469,6 +469,190 @@ fn stitch_items_in_tx(
                         aid,
                     ))?;
                     report.subject_fallbacks += 1;
+                }
+            }
+        }
+
+        // Step 7: non-blocking References chain consistency check.
+        if !ref_hashes.is_empty()
+            && let Some(par_aid) = {
+                let mut sel = tx.prepare_cached(
+                    "SELECT parent FROM message WHERE id = ?1",
+                )?;
+                sel.query_row([aid], |r| r.get::<_, Option<i64>>(0))?
+            }
+        {
+            let (p_state, p_refs): (i64, Option<Vec<u8>>) = {
+                let mut sel = tx.prepare_cached(
+                    "SELECT state, refs FROM message WHERE id = ?1",
+                )?;
+                sel.query_row([par_aid], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?
+            };
+            if p_state > 0
+                && let Some(p_blob) = p_refs
+            {
+                let parent_hashes = decode_refs_hashes(Some(&p_blob));
+                let expected_prefix =
+                    &ref_hashes[..ref_hashes.len() - 1];
+                if parent_hashes.as_slice() != expected_prefix {
+                    let mut set_inc = tx.prepare_cached(concat!(
+                        "UPDATE message ",
+                        "SET thread_flags = thread_flags | ?1 ",
+                        "WHERE id = ?2"
+                    ))?;
+                    set_inc.execute((
+                        THREAD_FLAG_REFS_INCONSISTENT,
+                        aid,
+                    ))?;
+                }
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+/// Healed phantom/article payload for §4.2 step 6 incremental
+/// re-stitching (creating new upper phantoms and overriding
+/// `provisional_parent`).
+#[derive(Debug, Clone)]
+pub struct HealedStitchItem {
+    /// Upgraded article identifier.
+    pub aid: Aid,
+    /// Ordered, deduplicated normalized `References ∪ In-Reply-To`
+    /// `Message-ID`s.
+    pub ref_mids: Vec<String>,
+    /// True if raw reference headers contained malformed tokens.
+    pub refs_malformed: bool,
+}
+
+/// Stitch one or more newly healed messages (§4.2 step 6 + steps
+/// 1–3 & 7), overriding `provisional_parent` edges and updating all
+/// descendant `root` values cleanly.
+///
+/// # Errors
+///
+/// Returns [`ThreadError`] if SQLite or channel execution fails.
+pub fn stitch_healed_messages(
+    writer: &StoreWriter,
+    items: &[HealedStitchItem],
+) -> Result<StitchReport, ThreadError> {
+    if items.is_empty() {
+        return Ok(StitchReport::default());
+    }
+    let owned = items.to_vec();
+    let rep = writer
+        .with_write_tx(move |tx| stitch_healed_in_tx(tx, &owned))?;
+    Ok(rep)
+}
+
+fn stitch_healed_in_tx(
+    tx: &Transaction<'_>,
+    items: &[HealedStitchItem],
+) -> Result<StitchReport, StoreError> {
+    let mut report = StitchReport::default();
+    let mut next_aid: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(id), 0) + 1 FROM message",
+        [],
+        |r| r.get(0),
+    )?;
+
+    for item in items {
+        let aid = item.aid.get();
+        report.messages_stitched += 1;
+
+        if item.refs_malformed {
+            let mut set_malf = tx.prepare_cached(concat!(
+                "UPDATE message ",
+                "SET thread_flags = thread_flags | ?1 ",
+                "WHERE id = ?2"
+            ))?;
+            set_malf.execute((THREAD_FLAG_REFS_MALFORMED, aid))?;
+        }
+
+        // Step 1: resolve/insert Phantom rows for all valid refs.
+        let mut ref_aids = Vec::with_capacity(item.ref_mids.len());
+        let mut ref_hashes = Vec::with_capacity(item.ref_mids.len());
+        for rm in &item.ref_mids {
+            let rh = mid_hash(rm);
+            let (ra, created) =
+                resolve_or_insert_phantom(tx, rh, rm, &mut next_aid)?;
+            if created {
+                report.phantoms_created += 1;
+            }
+            if ra != aid {
+                ref_aids.push(ra);
+                ref_hashes.push(rh);
+            }
+        }
+
+        // Step 2: chain completion with provisional flag on state=0.
+        for pair in ref_aids.windows(2) {
+            let par_a = pair[0];
+            let child_a = pair[1];
+            let child_state: i64 = {
+                let mut sel_st = tx.prepare_cached(
+                    "SELECT state FROM message WHERE id = ?1",
+                )?;
+                sel_st.query_row([child_a], |r| r.get(0))?
+            };
+            let _ =
+                link_parent(tx, child_a, par_a, child_state == 0)?;
+        }
+
+        // Step 3: authoritative parent attachment + v1.2 override.
+        let (cur_par, cur_tf): (Option<i64>, i64) = {
+            let mut sel = tx.prepare_cached(concat!(
+                "SELECT parent, thread_flags FROM message ",
+                "WHERE id = ?1"
+            ))?;
+            sel.query_row([aid], |r| Ok((r.get(0)?, r.get(1)?)))?
+        };
+
+        if (cur_tf & THREAD_FLAG_PROVISIONAL_PARENT) != 0
+            && let Some(prev_par) = cur_par
+        {
+            let mut auth_par = None;
+            for &cand in ref_aids.iter().rev() {
+                if !is_in_subtree(tx, cand, aid)? {
+                    auth_par = Some(cand);
+                    break;
+                }
+                let mut set_cyc = tx.prepare_cached(concat!(
+                    "UPDATE message ",
+                    "SET thread_flags = thread_flags | ?1 ",
+                    "WHERE id = ?2"
+                ))?;
+                set_cyc.execute((THREAD_FLAG_CYCLE_BROKEN, aid))?;
+                report.cycles_broken += 1;
+            }
+            if let Some(target) = auth_par {
+                let clr_mask = !THREAD_FLAG_PROVISIONAL_PARENT;
+                if target == prev_par {
+                    let mut clr = tx.prepare_cached(concat!(
+                        "UPDATE message ",
+                        "SET thread_flags = thread_flags & ?1 ",
+                        "WHERE id = ?2"
+                    ))?;
+                    clr.execute((clr_mask, aid))?;
+                } else {
+                    unlink_parent(tx, aid)?;
+                    let mut clr = tx.prepare_cached(concat!(
+                        "UPDATE message ",
+                        "SET thread_flags = thread_flags & ?1 ",
+                        "WHERE id = ?2"
+                    ))?;
+                    clr.execute((clr_mask, aid))?;
+                    let _ = link_parent(tx, aid, target, false)?;
+                    report.provisional_overrides += 1;
+                }
+            }
+        } else if cur_par.is_none() {
+            for &cand in ref_aids.iter().rev() {
+                if link_parent(tx, aid, cand, false)? {
+                    break;
                 }
             }
         }

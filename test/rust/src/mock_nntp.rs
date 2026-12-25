@@ -74,6 +74,14 @@ pub struct MockNntpState {
     pub out_of_order: bool,
     /// Hosted newsgroups keyed by group name.
     pub groups: BTreeMap<String, MockGroup>,
+    /// Optional raw RFC 5322 articles keyed by `<Message-ID>` (for
+    /// `ARTICLE <mid>` healing or explicit raw body payloads).
+    pub by_mid: BTreeMap<String, Vec<u8>>,
+    /// When `Some(n)`, drop the TCP connection after serving `n`
+    /// `ARTICLE` responses (simulating mid-fetch disconnect).
+    pub disconnect_after_articles: Option<usize>,
+    /// Running count of `ARTICLE` commands served.
+    pub articles_served: usize,
     /// Exact commands received from all clients.
     pub received_commands: Vec<String>,
 }
@@ -95,6 +103,9 @@ impl Default for MockNntpState {
             reject_over_500: false,
             out_of_order: false,
             groups: BTreeMap::new(),
+            by_mid: BTreeMap::new(),
+            disconnect_after_articles: None,
+            articles_served: 0,
             received_commands: Vec::new(),
         }
     }
@@ -386,6 +397,80 @@ async fn handle_client(
                         .await?;
                 }
             }
+            "ARTICLE" => {
+                let drop_now = {
+                    let Ok(mut guard) = state.lock() else {
+                        break;
+                    };
+                    if let Some(limit) =
+                        guard.disconnect_after_articles
+                        && guard.articles_served >= limit
+                    {
+                        true
+                    } else {
+                        guard.articles_served += 1;
+                        false
+                    }
+                };
+                if drop_now {
+                    break;
+                }
+                let arg = parts.next().unwrap_or("");
+                if arg.starts_with('<') {
+                    let raw_opt = find_article_by_mid(&snapshot, arg);
+                    if let Some(raw) = raw_opt {
+                        let status =
+                            format!("220 0 {arg} article\r\n");
+                        writer.write_all(status.as_bytes()).await?;
+                        write_stuffed_body(&mut writer, &raw).await?;
+                        writer.write_all(b".\r\n").await?;
+                    } else {
+                        writer
+                            .write_all(b"430 No such article\r\n")
+                            .await?;
+                    }
+                } else if let Ok(num) = arg.parse::<u32>() {
+                    if let Some(ref gname) = current_group
+                        && let Some(grp) = snapshot.groups.get(gname)
+                    {
+                        if let Some(art) = grp.articles.get(&num) {
+                            let raw = snapshot
+                                .by_mid
+                                .get(&art.message_id)
+                                .cloned()
+                                .unwrap_or_else(|| {
+                                    synthesize_rfc5322(art)
+                                });
+                            let status = format!(
+                                "220 {num} {} article\r\n",
+                                art.message_id
+                            );
+                            writer
+                                .write_all(status.as_bytes())
+                                .await?;
+                            write_stuffed_body(&mut writer, &raw)
+                                .await?;
+                            writer.write_all(b".\r\n").await?;
+                        } else {
+                            writer
+                                .write_all(
+                                    b"423 No such article number\r\n",
+                                )
+                                .await?;
+                        }
+                    } else {
+                        writer
+                            .write_all(
+                                b"412 No newsgroup selected\r\n",
+                            )
+                            .await?;
+                    }
+                } else {
+                    writer
+                        .write_all(b"430 No such article\r\n")
+                        .await?;
+                }
+            }
             "QUIT" => {
                 writer.write_all(b"205 Bye\r\n").await?;
                 writer.flush().await?;
@@ -473,4 +558,70 @@ fn article_hdr_field(art: &MockArticle, field: &str) -> String {
         "xref" => art.xref.clone().unwrap_or_default(),
         _ => String::new(),
     }
+}
+
+fn find_article_by_mid(
+    snapshot: &MockNntpState,
+    mid: &str,
+) -> Option<Vec<u8>> {
+    if let Some(raw) = snapshot.by_mid.get(mid) {
+        return Some(raw.clone());
+    }
+    for grp in snapshot.groups.values() {
+        for art in grp.articles.values() {
+            if art.message_id == mid {
+                return Some(synthesize_rfc5322(art));
+            }
+        }
+    }
+    None
+}
+
+fn synthesize_rfc5322(art: &MockArticle) -> Vec<u8> {
+    let mut s = format!(
+        concat!(
+            "From: {}\r\n",
+            "Subject: {}\r\n",
+            "Date: {}\r\n",
+            "Message-ID: {}\r\n"
+        ),
+        art.from, art.subject, art.date, art.message_id
+    );
+    if !art.references.is_empty() {
+        s.push_str(&format!("References: {}\r\n", art.references));
+    }
+    s.push_str("\r\n");
+    s.push_str(&format!(
+        "Body for {} (num={}).\r\n..dot-stuffed-line-check\r\n",
+        art.message_id, art.num
+    ));
+    s.into_bytes()
+}
+
+async fn write_stuffed_body<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    raw: &[u8],
+) -> std::io::Result<()> {
+    let mut start = 0usize;
+    while start < raw.len() {
+        let mut end = raw.len();
+        let mut i = start;
+        while i + 1 < raw.len() {
+            if raw[i] == b'\r' && raw[i + 1] == b'\n' {
+                end = i + 2;
+                break;
+            }
+            i += 1;
+        }
+        let slice = &raw[start..end];
+        if slice.starts_with(b".") {
+            writer.write_all(b".").await?;
+        }
+        writer.write_all(slice).await?;
+        if end == raw.len() && !slice.ends_with(b"\r\n") {
+            writer.write_all(b"\r\n").await?;
+        }
+        start = end;
+    }
+    Ok(())
 }

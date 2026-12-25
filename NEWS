@@ -65,6 +65,13 @@ transport with 'LIST OVERVIEW.FMT' preflight, Linux 'TCP_QUICKACK',
 automatic 'HDR' fallback, numbering-reset epoch remapping, and
 read-only verb auditing.
 
+*** NNTP body checkout and Message-ID ancestor healing.
+Added 'nnusctl fetch', 'nnusctl heal', and 'nnusctl bench nntp
+--read-only --suite bodies|heal' for pipelined raw RFC 5322 checkout
+into rolling cache '.nnpk' packfiles (with crosspost deduplication and
+disconnect resume) and recursive Phantom ancestor healing with 30-day
+'430' cooldown and provisional-parent override.
+
 ** Build system and documentation
 
 ----------------------------------------------------------------------

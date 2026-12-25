@@ -92,6 +92,7 @@ EXTRA_DIST = \
 	src/store/src/schema.sql \
 	src/store/src/writer.rs \
 	src/sync/Cargo.toml \
+	src/sync/src/body.rs \
 	src/sync/src/error.rs \
 	src/sync/src/lib.rs \
 	src/sync/src/nntp.rs \
@@ -122,6 +123,7 @@ EXTRA_DIST = \
 	test/rust/tests/m3_blackbox.rs \
 	test/rust/tests/m4_blackbox.rs \
 	test/rust/tests/m5_blackbox.rs \
+	test/rust/tests/m6_blackbox.rs \
 	test/rust/tests/smoke.rs
 
 .PHONY: \

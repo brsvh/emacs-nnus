@@ -45,8 +45,8 @@ pub use overview::{
     OverviewField, OverviewFmt, RawOverview, parse_over_line,
 };
 pub use transport::{
-    ActiveGroup, Capabilities, GroupInfo, MAX_IN_FLIGHT_DEFAULT,
-    NntpConn, OverBatchOutput, VerbAudit,
+    ActiveGroup, ArticleResult, Capabilities, GroupInfo,
+    MAX_IN_FLIGHT_DEFAULT, NntpConn, OverBatchOutput, VerbAudit,
 };
 
 mod private {

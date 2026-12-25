@@ -1,0 +1,1262 @@
+// Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>
+
+// nnus is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+
+// nnus is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+// General Public License for more details.
+
+// You should have received a copy of the GNU General Public License
+// along with nnus.  If not, see <https://www.gnu.org/licenses/>.
+
+//! NNTP batch body checkout (`nnusctl fetch`), `<Message-ID>` online
+//! ancestor healing (`nnusctl heal`), cache `.nnpk` rolling writer,
+//! and read-only body/heal benchmarks (§4.1 / §4.2 / M6).
+
+use std::collections::{HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use nnus_core::{Aid, PackId};
+use nnus_nntp::{
+    ArticleResult, MAX_IN_FLIGHT_DEFAULT, NntpConn, VerbAudit,
+};
+use nnus_pack::{
+    CACHE_TARGET_BYTES, DEFAULT_ZSTD_LEVEL, PackDict, PackWriter,
+    Pool, RecordKind, init_pack_dir,
+};
+use nnus_store::{
+    FetchSelector, FetchedBodyUpdate, HealedMessageUpdate,
+    PackMetaUpdate, PendingBodyTarget, StoreReader, StoreWriter,
+    mid_hash, normalize_mid, parse_refs_tokens,
+    parse_rfc2822_timestamp, subj_hash,
+};
+use nnus_thread::{
+    HealedStitchItem, stitch_healed_messages,
+    verify_thread_invariants,
+};
+use serde::Serialize;
+use tokio::sync::mpsc;
+use xxhash_rust::xxh3::xxh3_128;
+
+use crate::SyncError;
+
+/// Maximum recursive ancestor healing depth (full-server max
+/// `References` depth, §4.2).
+pub const MAX_HEAL_DEPTH: usize = 74;
+
+/// Cooldown window (30 days) before retrying a `430`
+/// `xflags.remote_absent` `Message-ID`.
+pub const REMOTE_ABSENT_COOLDOWN_SECS: i64 = 30 * 86_400;
+
+const DEFAULT_ARTICLE_BATCH: usize = 400;
+const BODY_CHANNEL_CAP: usize = 8;
+const BODY_FLUSH_THRESHOLD: usize = 1000;
+
+/// Depth selector for [`heal_ancestors`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HealDepth {
+    /// Heal only the immediate missing ancestor along the chain.
+    One,
+    /// Recursively heal missing ancestors up to [`MAX_HEAL_DEPTH`].
+    #[default]
+    Root,
+}
+
+/// Configuration for [`fetch_nntp_bodies`].
+#[derive(Debug, Clone)]
+pub struct FetchConfig {
+    /// NNTP server `host:port` endpoint.
+    pub endpoint: String,
+    /// Newsgroup name to fetch from.
+    pub folder: String,
+    /// Selection strategy (`Recent`, `All`, or explicit `Aids`).
+    pub selector: FetchSelector,
+    /// Cache pool root directory (`$XDG_CACHE_HOME/nnus/cache`).
+    pub cache_dir: PathBuf,
+    /// Optional 64 KiB Zstd dictionary file path.
+    pub dict_path: Option<PathBuf>,
+    /// Maximum concurrent NNTP worker connections (default 4).
+    pub max_conns: usize,
+    /// Pipelined `ARTICLE` commands per wave (default 400).
+    pub batch_size: usize,
+}
+
+/// Summary returned by [`fetch_nntp_bodies`].
+#[derive(Debug, Clone, Serialize)]
+pub struct BodyFetchReport {
+    /// Target newsgroup name.
+    pub folder: String,
+    /// Deduplicated `loc IS NULL` candidates scheduled.
+    pub planned: usize,
+    /// Articles fetched (`220`) and durably written to `.nnpk` + DB.
+    pub fetched: usize,
+    /// Articles missing on server (`423`/`430`).
+    pub missing: usize,
+    /// Total raw RFC 5322 bytes stored.
+    pub raw_bytes: u64,
+    /// Total compressed payload bytes written to `.nnpk`.
+    pub comp_bytes: u64,
+    /// Number of `.nnpk` packfiles touched.
+    pub packs_written: usize,
+    /// Wall clock seconds.
+    pub secs: f64,
+    /// Effective articles stored per second.
+    pub articles_per_sec: f64,
+    /// Combined transmitted NNTP verb audit.
+    pub audit: VerbAudit,
+}
+
+/// Configuration for [`heal_ancestors`].
+#[derive(Debug, Clone)]
+pub struct HealConfig {
+    /// NNTP server `host:port` endpoint.
+    pub endpoint: String,
+    /// Starting article ID whose ancestor chain should be healed.
+    pub aid: Aid,
+    /// Healing depth (`One` or `Root`).
+    pub depth: HealDepth,
+    /// Cache pool root directory (`$XDG_CACHE_HOME/nnus/cache`).
+    pub cache_dir: PathBuf,
+    /// Optional 64 KiB Zstd dictionary file path.
+    pub dict_path: Option<PathBuf>,
+    /// Optional Unix timestamp override for cooldown evaluation
+    /// (`None` uses system wall clock).
+    pub now_secs: Option<i64>,
+}
+
+/// Summary returned by [`heal_ancestors`].
+#[derive(Debug, Clone, Serialize)]
+pub struct HealReport {
+    /// Starting `aid`.
+    pub start_aid: i64,
+    /// Phantoms healed (`220`) and upgraded to `state = 2`.
+    pub healed: usize,
+    /// Phantoms marked `xflags.remote_absent` after `430`.
+    pub marked_absent: usize,
+    /// Phantoms skipped due to active 30-day `remote_absent`
+    /// cooldown (zero network requests issued).
+    pub skipped_cooldown: usize,
+    /// `provisional_parent` edges overridden during stitching.
+    pub provisional_overrides: usize,
+    /// Number of pipelined RTT waves executed.
+    pub rounds: usize,
+    /// Post-heal I1–I3 invariant check result.
+    pub invariants_ok: bool,
+    /// Combined transmitted NNTP verb audit.
+    pub audit: VerbAudit,
+}
+
+/// Summary returned by [`bench_nntp_bodies_readonly`].
+#[derive(Debug, Clone, Serialize)]
+pub struct BodyBenchReport {
+    /// Target NNTP endpoint.
+    pub endpoint: String,
+    /// Suite name (`"bodies"`).
+    pub suite: String,
+    /// Groups scanned.
+    pub groups: usize,
+    /// Articles fetched and stored in `.nnpk` + SQLite.
+    pub articles: usize,
+    /// Raw RFC 5322 bytes stored.
+    pub raw_bytes: u64,
+    /// Compressed bytes in `.nnpk`.
+    pub comp_bytes: u64,
+    /// Wall clock seconds.
+    pub secs: f64,
+    /// End-to-end articles per second.
+    pub articles_per_sec: f64,
+    /// End-to-end raw MiB/s.
+    pub mib_per_sec: f64,
+    /// True iff zero write/transfer verbs were emitted.
+    pub strictly_readonly: bool,
+    /// Combined verb audit.
+    pub audit: VerbAudit,
+}
+
+/// Summary returned by [`bench_nntp_heal_readonly`].
+#[derive(Debug, Clone, Serialize)]
+pub struct HealBenchReport {
+    /// Target NNTP endpoint.
+    pub endpoint: String,
+    /// Suite name (`"heal"`).
+    pub suite: String,
+    /// Serial `ARTICLE <Message-ID>` probes attempted.
+    pub samples: usize,
+    /// Probes returning `220`.
+    pub found: usize,
+    /// Median serial latency in milliseconds.
+    pub p50_ms: f64,
+    /// P95 serial latency in milliseconds.
+    pub p95_ms: f64,
+    /// P99 serial latency in milliseconds.
+    pub p99_ms: f64,
+    /// True iff zero write/transfer verbs were emitted.
+    pub strictly_readonly: bool,
+    /// Combined verb audit.
+    pub audit: VerbAudit,
+}
+
+/// Rolling cache-pool `.nnpk` writer enforcing `W1 -> W2 -> W3`.
+struct CachePackRoller {
+    gen_dir: PathBuf,
+    generation: i64,
+    dict: Option<PackDict>,
+    dict_id: i64,
+    active: Option<(PackWriter, PathBuf, i64, i64)>,
+    packs_created: usize,
+}
+
+impl CachePackRoller {
+    fn open(
+        writer: &StoreWriter,
+        cache_dir: &Path,
+        dict_path: Option<&Path>,
+    ) -> Result<Self, SyncError> {
+        let generation = 1i64;
+        let gen_dir = cache_dir.join(format!("g{generation}"));
+        let _ = init_pack_dir(&gen_dir)?;
+
+        let (dict, dict_id) = if let Some(dp) = dict_path {
+            let loaded = PackDict::load(1, "cache", dp)?;
+            let id = i64::from(loaded.id());
+            let mut full_sha = [0u8; 32];
+            full_sha[..8].copy_from_slice(&loaded.sha256_prefix());
+            writer.ensure_zdict_row(
+                id,
+                "cache",
+                &full_sha,
+                &dp.display().to_string(),
+                0,
+            )?;
+            (Some(loaded), id)
+        } else {
+            let zero_sha = [0u8; 32];
+            writer.ensure_zdict_row(0, "none", &zero_sha, "", 0)?;
+            (None, 0)
+        };
+
+        Ok(Self {
+            gen_dir,
+            generation,
+            dict,
+            dict_id,
+            active: None,
+            packs_created: 0,
+        })
+    }
+
+    fn ensure_active(
+        &mut self,
+        writer: &StoreWriter,
+    ) -> Result<Option<PackMetaUpdate>, SyncError> {
+        let mut sealed_meta = None;
+        if let Some((ref pw, _, _, _)) = self.active
+            && pw.current_offset() >= CACHE_TARGET_BYTES
+            && let Some((old_pw, old_path, frames, bytes)) =
+                self.active.take()
+        {
+            let rep = old_pw.seal()?;
+            sealed_meta = Some(PackMetaUpdate {
+                pack_id: rep.pack_id,
+                pool: Pool::Cache as i64,
+                generation: self.generation,
+                path: old_path.display().to_string(),
+                dict_id: self.dict_id,
+                level: i64::from(DEFAULT_ZSTD_LEVEL),
+                state: 1,
+                frames,
+                bytes: rep.file_size as i64,
+                live_frames: frames,
+                live_bytes: bytes,
+                sealed: Some(now_unix_secs()),
+            });
+        }
+        if self.active.is_none() {
+            let pid: PackId = writer.allocate_next_pack_id()?;
+            let path = self
+                .gen_dir
+                .join(format!("pack-{:08}.nnpk", pid.get()));
+            let pw = PackWriter::create(
+                &path,
+                Pool::Cache,
+                pid,
+                self.dict.as_ref(),
+            )?;
+            self.packs_created += 1;
+            self.active = Some((pw, path, 0, 0));
+        }
+        Ok(sealed_meta)
+    }
+
+    fn append(
+        &mut self,
+        writer: &StoreWriter,
+        aid: Aid,
+        raw: &[u8],
+    ) -> Result<
+        (nnus_pack::AppendReceipt, Option<PackMetaUpdate>),
+        SyncError,
+    > {
+        let sealed = self.ensure_active(writer)?;
+        let Some((ref mut pw, _, ref mut frames, ref mut bytes)) =
+            self.active
+        else {
+            return Err(SyncError::Task(
+                "pack roller has no active writer".to_owned(),
+            ));
+        };
+        let rec = pw.append(aid, RecordKind::ArticleRaw, raw)?;
+        *frames += 1;
+        *bytes += i64::from(rec.comp_len);
+        Ok((rec, sealed))
+    }
+
+    fn sync_current(
+        &mut self,
+    ) -> Result<Option<PackMetaUpdate>, SyncError> {
+        let Some((ref mut pw, ref path, frames, bytes)) = self.active
+        else {
+            return Ok(None);
+        };
+        pw.sync()?;
+        Ok(Some(PackMetaUpdate {
+            pack_id: pw.header().pack_id,
+            pool: Pool::Cache as i64,
+            generation: self.generation,
+            path: path.display().to_string(),
+            dict_id: self.dict_id,
+            level: i64::from(DEFAULT_ZSTD_LEVEL),
+            state: 0,
+            frames,
+            bytes: pw.current_offset() as i64,
+            live_frames: frames,
+            live_bytes: bytes,
+            sealed: None,
+        }))
+    }
+}
+
+/// Fetch raw RFC 5322 bodies for pending (`loc IS NULL`) articles in
+/// `cfg.folder`, compressing into cache `.nnpk` files (`W1 -> W2`)
+/// and recording `loc`/`body_h`/`index_queue` in SQLite (`W3`).
+///
+/// Crossposted articles sharing an `aid` are downloaded and stored
+/// once; interrupted fetches resume cleanly without duplicate frames.
+///
+/// # Errors
+///
+/// Returns [`SyncError`] on network, pack, or store failure.
+pub async fn fetch_nntp_bodies(
+    db_path: &Path,
+    cfg: &FetchConfig,
+) -> Result<BodyFetchReport, SyncError> {
+    let started = Instant::now();
+    let db_owned = db_path.to_path_buf();
+
+    let writer = Arc::new(
+        tokio::task::spawn_blocking({
+            let p = db_owned.clone();
+            move || StoreWriter::open(&p)
+        })
+        .await
+        .map_err(|e| SyncError::Task(e.to_string()))??,
+    );
+
+    let targets: Vec<PendingBodyTarget> =
+        tokio::task::spawn_blocking({
+            let p = db_owned.clone();
+            let fname = cfg.folder.clone();
+            let sel = cfg.selector.clone();
+            move || -> Result<Vec<PendingBodyTarget>, SyncError> {
+                let reader = StoreReader::open(&p)?;
+                let Some(fid) = reader.resolve_folder(&fname)? else {
+                    return Err(SyncError::InvalidArg(format!(
+                        "folder '{fname}' not found"
+                    )));
+                };
+                Ok(reader.pending_body_targets(fid, &sel)?)
+            }
+        })
+        .await
+        .map_err(|e| SyncError::Task(e.to_string()))??;
+
+    let planned = targets.len();
+    if planned == 0 {
+        tokio::task::spawn_blocking(
+            move || -> Result<(), SyncError> {
+                if let Ok(w) = Arc::try_unwrap(writer) {
+                    w.shutdown()?;
+                }
+                Ok(())
+            },
+        )
+        .await
+        .map_err(|e| SyncError::Task(e.to_string()))??;
+        return Ok(BodyFetchReport {
+            folder: cfg.folder.clone(),
+            planned: 0,
+            fetched: 0,
+            missing: 0,
+            raw_bytes: 0,
+            comp_bytes: 0,
+            packs_written: 0,
+            secs: started.elapsed().as_secs_f64(),
+            articles_per_sec: 0.0,
+            audit: VerbAudit::default(),
+        });
+    }
+
+    let batch_size = cfg.batch_size.clamp(1, 500);
+    let mut work_chunks: VecDeque<Vec<PendingBodyTarget>> =
+        VecDeque::new();
+    for chunk in targets.chunks(batch_size) {
+        work_chunks.push_back(chunk.to_vec());
+    }
+
+    let (tx, mut rx) =
+        mpsc::channel::<Vec<(Aid, Vec<u8>)>>(BODY_CHANNEL_CAP);
+
+    // Dedicated blocking pack+DB consumer enforcing W1 -> W2 -> W3.
+    let sink_handle = tokio::task::spawn_blocking({
+        let w = Arc::clone(&writer);
+        let cache_dir = cfg.cache_dir.clone();
+        let dict_path = cfg.dict_path.clone();
+        move || -> Result<(usize, u64, u64, usize), SyncError> {
+            let mut roller = CachePackRoller::open(
+                &w,
+                &cache_dir,
+                dict_path.as_deref(),
+            )?;
+            let mut pending: Vec<FetchedBodyUpdate> =
+                Vec::with_capacity(BODY_FLUSH_THRESHOLD);
+            let mut stored = 0usize;
+            let mut raw_total = 0u64;
+            let mut comp_total = 0u64;
+
+            while let Some(batch) = rx.blocking_recv() {
+                for (aid, raw) in batch {
+                    let body_h = xxh3_128(&raw).to_le_bytes();
+                    let (rec, sealed_opt) =
+                        roller.append(&w, aid, &raw)?;
+                    if let Some(sealed_meta) = sealed_opt {
+                        // Commit pending frames from the just-sealed
+                        // pack before recording the new pack's frame.
+                        if !pending.is_empty() {
+                            let flush = std::mem::take(&mut pending);
+                            let _ = w.record_fetched_bodies(
+                                flush,
+                                Some(sealed_meta),
+                            )?;
+                        } else {
+                            w.upsert_pack_meta(sealed_meta)?;
+                        }
+                    }
+                    raw_total += u64::from(rec.raw_len);
+                    comp_total += u64::from(rec.comp_len);
+                    stored += 1;
+                    pending.push(FetchedBodyUpdate {
+                        aid,
+                        loc: rec.loc,
+                        body_h,
+                        bytes: i64::from(rec.raw_len),
+                    });
+
+                    if pending.len() >= BODY_FLUSH_THRESHOLD {
+                        let meta = roller.sync_current()?;
+                        let flush = std::mem::take(&mut pending);
+                        let _ =
+                            w.record_fetched_bodies(flush, meta)?;
+                    }
+                }
+            }
+
+            if !pending.is_empty() {
+                let meta = roller.sync_current()?;
+                let _ = w.record_fetched_bodies(pending, meta)?;
+            }
+            Ok((stored, raw_total, comp_total, roller.packs_created))
+        }
+    });
+
+    // Concurrent NNTP article workers.
+    let queue = Arc::new(Mutex::new(work_chunks));
+    let n_workers = cfg.max_conns.clamp(1, 8).min(planned.max(1));
+    let mut handles = Vec::with_capacity(n_workers);
+
+    for _ in 0..n_workers {
+        let q = Arc::clone(&queue);
+        let ep = cfg.endpoint.clone();
+        let grp = cfg.folder.clone();
+        let tx_c = tx.clone();
+        handles.push(tokio::spawn(async move {
+            let mut missing = 0usize;
+            let first = pop_chunk(&q);
+            let Some(mut cur_chunk) = first else {
+                return Ok::<(usize, VerbAudit), SyncError>((
+                    0,
+                    VerbAudit::default(),
+                ));
+            };
+            let mut conn = NntpConn::connect_readonly(ep).await?;
+            let _ = conn.select_group(&grp).await?;
+
+            loop {
+                let nums: Vec<u32> =
+                    cur_chunk.iter().map(|t| t.num).collect();
+                let res = conn
+                    .article_by_num_pipelined(&nums, batch_size)
+                    .await?;
+                let mut found_batch = Vec::with_capacity(res.len());
+                for (target, (_num, art)) in cur_chunk.iter().zip(res)
+                {
+                    match art {
+                        ArticleResult::Found { raw, .. } => {
+                            found_batch.push((target.aid, raw));
+                        }
+                        ArticleResult::NotFound { .. } => {
+                            missing += 1;
+                        }
+                    }
+                }
+                if !found_batch.is_empty() {
+                    tx_c.send(found_batch).await.map_err(|e| {
+                        SyncError::Task(e.to_string())
+                    })?;
+                }
+                match pop_chunk(&q) {
+                    Some(next) => cur_chunk = next,
+                    None => break,
+                }
+            }
+            let audit = conn.quit().await?;
+            Ok((missing, audit))
+        }));
+    }
+    drop(tx);
+
+    let mut total_missing = 0usize;
+    let mut total_audit = VerbAudit::default();
+    let mut worker_err: Option<SyncError> = None;
+
+    for h in handles {
+        match h.await {
+            Ok(Ok((miss, aud))) => {
+                total_missing += miss;
+                total_audit.merge(&aud);
+            }
+            Ok(Err(e)) => {
+                if worker_err.is_none() {
+                    worker_err = Some(e);
+                }
+            }
+            Err(e) => {
+                if worker_err.is_none() {
+                    worker_err = Some(SyncError::Task(e.to_string()));
+                }
+            }
+        }
+    }
+
+    // Always wait for the pack/DB sink so completed batches commit
+    // cleanly before propagating any worker disconnect error.
+    let (fetched, raw_bytes, comp_bytes, packs_written) = sink_handle
+        .await
+        .map_err(|e| SyncError::Task(e.to_string()))??;
+
+    tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
+        if let Ok(w) = Arc::try_unwrap(writer) {
+            w.shutdown()?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| SyncError::Task(e.to_string()))??;
+
+    if let Some(err) = worker_err {
+        return Err(err);
+    }
+
+    let secs = started.elapsed().as_secs_f64().max(1e-9);
+    let articles_per_sec = (fetched as f64) / secs;
+
+    Ok(BodyFetchReport {
+        folder: cfg.folder.clone(),
+        planned,
+        fetched,
+        missing: total_missing,
+        raw_bytes,
+        comp_bytes,
+        packs_written,
+        secs,
+        articles_per_sec,
+        audit: total_audit,
+    })
+}
+
+/// Heal missing `Phantom` ancestors along `cfg.aid`'s parent chain
+/// via pipelined `ARTICLE <Message-ID>` waves (depth cap 74, 30-day
+/// `430` `remote_absent` cooldown, `provisional_parent` override).
+///
+/// # Errors
+///
+/// Returns [`SyncError`] on network, pack, store, or thread failure.
+pub async fn heal_ancestors(
+    db_path: &Path,
+    cfg: &HealConfig,
+) -> Result<HealReport, SyncError> {
+    let db_owned = db_path.to_path_buf();
+    let now = cfg.now_secs.unwrap_or_else(now_unix_secs);
+
+    let writer = Arc::new(
+        tokio::task::spawn_blocking({
+            let p = db_owned.clone();
+            move || StoreWriter::open(&p)
+        })
+        .await
+        .map_err(|e| SyncError::Task(e.to_string()))??,
+    );
+
+    let mut conn: Option<NntpConn> = None;
+    let mut healed = 0usize;
+    let mut marked_absent = 0usize;
+    let mut skipped_cooldown = 0usize;
+    let mut provisional_overrides = 0usize;
+    let mut rounds = 0usize;
+    let mut attempted: HashSet<i64> = HashSet::new();
+
+    for _round in 0..MAX_HEAL_DEPTH {
+        let chain = tokio::task::spawn_blocking({
+            let p = db_owned.clone();
+            let start = cfg.aid;
+            move || -> Result<_, SyncError> {
+                let r = StoreReader::open(&p)?;
+                Ok(r.phantom_ancestor_chain(start, MAX_HEAL_DEPTH)?)
+            }
+        })
+        .await
+        .map_err(|e| SyncError::Task(e.to_string()))??;
+
+        let mut wave = Vec::new();
+        for cand in chain {
+            if !attempted.insert(cand.aid.get()) {
+                continue;
+            }
+            let in_cooldown = (cand.xflags & 1) != 0
+                && cand.checked_at.is_some_and(|ts| {
+                    now.saturating_sub(ts)
+                        < REMOTE_ABSENT_COOLDOWN_SECS
+                });
+            if in_cooldown {
+                skipped_cooldown += 1;
+                continue;
+            }
+            wave.push(cand);
+            if cfg.depth == HealDepth::One {
+                break;
+            }
+        }
+
+        if wave.is_empty() {
+            break;
+        }
+        rounds += 1;
+
+        if conn.is_none() {
+            conn = Some(
+                NntpConn::connect_readonly(cfg.endpoint.clone())
+                    .await?,
+            );
+        }
+        let Some(ref mut active_conn) = conn else {
+            break;
+        };
+
+        let mids: Vec<String> =
+            wave.iter().map(|c| c.mid.clone()).collect();
+        let results = active_conn
+            .article_by_mid_pipelined(&mids, MAX_IN_FLIGHT_DEFAULT)
+            .await?;
+
+        let mut found_raw: Vec<(Aid, String, Vec<u8>)> = Vec::new();
+        let mut absent_aids: Vec<Aid> = Vec::new();
+
+        for (cand, (_mid, res)) in wave.into_iter().zip(results) {
+            match res {
+                ArticleResult::Found { raw, .. } => {
+                    found_raw.push((cand.aid, cand.mid, raw));
+                }
+                ArticleResult::NotFound { .. } => {
+                    absent_aids.push(cand.aid);
+                }
+            }
+        }
+
+        let (wave_healed, wave_absent, wave_overrides) =
+            tokio::task::spawn_blocking({
+                let w = Arc::clone(&writer);
+                let cache_dir = cfg.cache_dir.clone();
+                let dict_path = cfg.dict_path.clone();
+                move || -> Result<(usize, usize, usize), SyncError> {
+                    let mut n_healed = 0usize;
+                    let mut n_overrides = 0usize;
+
+                    if !found_raw.is_empty() {
+                        let mut roller = CachePackRoller::open(
+                            &w,
+                            &cache_dir,
+                            dict_path.as_deref(),
+                        )?;
+                        let mut updates =
+                            Vec::with_capacity(found_raw.len());
+                        let mut stitch_items =
+                            Vec::with_capacity(found_raw.len());
+
+                        for (aid, mid, raw) in found_raw {
+                            let body_h = xxh3_128(&raw).to_le_bytes();
+                            let parsed =
+                                parse_rfc5322_headers(&raw, &mid);
+                            let (rec, sealed_opt) =
+                                roller.append(&w, aid, &raw)?;
+                            if let Some(sm) = sealed_opt {
+                                w.upsert_pack_meta(sm)?;
+                            }
+                            updates.push(HealedMessageUpdate {
+                                aid,
+                                loc: rec.loc,
+                                body_h,
+                                bytes: i64::from(rec.raw_len),
+                                lines: parsed.lines,
+                                date: parsed.date,
+                                subject: parsed.subject,
+                                author: parsed.author,
+                                refs: parsed.refs_blob,
+                                subj_h: parsed.subj_h,
+                            });
+                            stitch_items.push(HealedStitchItem {
+                                aid,
+                                ref_mids: parsed.ref_mids,
+                                refs_malformed: parsed.refs_malformed,
+                            });
+                        }
+
+                        let meta = roller.sync_current()?;
+                        n_healed =
+                            w.upgrade_healed_messages(updates, meta)?;
+                        let st = stitch_healed_messages(
+                            &w,
+                            &stitch_items,
+                        )?;
+                        n_overrides = st.provisional_overrides;
+                    }
+
+                    let n_absent = if !absent_aids.is_empty() {
+                        w.mark_remote_absent(absent_aids, now)?
+                    } else {
+                        0
+                    };
+                    Ok((n_healed, n_absent, n_overrides))
+                }
+            })
+            .await
+            .map_err(|e| SyncError::Task(e.to_string()))??;
+
+        healed += wave_healed;
+        marked_absent += wave_absent;
+        provisional_overrides += wave_overrides;
+
+        if cfg.depth == HealDepth::One {
+            break;
+        }
+    }
+
+    let audit = if let Some(c) = conn {
+        c.quit().await?
+    } else {
+        VerbAudit::default()
+    };
+
+    tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
+        if let Ok(w) = Arc::try_unwrap(writer) {
+            w.shutdown()?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| SyncError::Task(e.to_string()))??;
+
+    let invariants_ok = tokio::task::spawn_blocking(move || {
+        let r = StoreReader::open(&db_owned)?;
+        let inv = r.with_conn(|c| {
+            verify_thread_invariants(c).map_err(|e| {
+                nnus_store::StoreError::InvalidInput(e.to_string())
+            })
+        })?;
+        Ok::<bool, SyncError>(inv.ok)
+    })
+    .await
+    .map_err(|e| SyncError::Task(e.to_string()))??;
+
+    Ok(HealReport {
+        start_aid: cfg.aid.get(),
+        healed,
+        marked_absent,
+        skipped_cooldown,
+        provisional_overrides,
+        rounds,
+        invariants_ok,
+        audit,
+    })
+}
+
+/// Default `p7a` 5-group 195,207-article corpus plan for
+/// `nnusctl bench nntp --read-only --suite bodies`.
+const P7A_BODY_PLAN: [(&str, usize); 5] = [
+    ("gmane.emacs.devel", 100_000),
+    ("gmane.linux.ports.riscv", 30_000),
+    ("comp.lang.c", 19_353),
+    ("rec.arts.sf.written", 25_854),
+    ("gmane.comp.lib.glibc.alpha", 20_000),
+];
+
+/// Read-only end-to-end body checkout benchmark (network `ARTICLE`
+/// pipelining + `.nnpk` Zstd L3 compression + SQLite `loc` updates).
+///
+/// # Errors
+///
+/// Returns [`SyncError`] on network, pack, or store failure.
+pub async fn bench_nntp_bodies_readonly(
+    endpoint: &str,
+    folder: Option<&str>,
+    limit: Option<usize>,
+    work_dir: &Path,
+    dict_path: Option<&Path>,
+    max_conns: usize,
+) -> Result<BodyBenchReport, SyncError> {
+    let db_path = work_dir.join("meta.sqlite");
+    let cache_dir = work_dir.join("cache");
+
+    let plan: Vec<(String, usize)> = if let Some(g) = folder {
+        vec![(g.to_owned(), limit.unwrap_or(5_000))]
+    } else if let Some(lim) = limit {
+        vec![("gmane.emacs.devel".to_owned(), lim)]
+    } else {
+        P7A_BODY_PLAN
+            .iter()
+            .map(|&(g, n)| (g.to_owned(), n))
+            .collect()
+    };
+
+    // Query group watermarks and build article-number waves.
+    let mut ctrl =
+        NntpConn::connect_readonly(endpoint.to_owned()).await?;
+    let mut work_items: VecDeque<(String, Vec<u32>)> =
+        VecDeque::new();
+    let mut active_groups = 0usize;
+
+    for (gname, want) in &plan {
+        let Ok(gi) = ctrl.select_group(gname).await else {
+            continue;
+        };
+        if gi.high == 0 || gi.high < gi.low {
+            continue;
+        }
+        let lo =
+            gi.low
+                .max(gi.high.saturating_sub(
+                    (*want as u64).saturating_sub(1),
+                ));
+        let nums: Vec<u32> = (lo as u32..=gi.high as u32).collect();
+        for chunk in nums.chunks(DEFAULT_ARTICLE_BATCH) {
+            work_items.push_back((gname.clone(), chunk.to_vec()));
+        }
+        active_groups += 1;
+    }
+    let mut total_audit = ctrl.quit().await?;
+
+    let writer = Arc::new(
+        tokio::task::spawn_blocking({
+            let p = db_path.clone();
+            move || StoreWriter::open(&p)
+        })
+        .await
+        .map_err(|e| SyncError::Task(e.to_string()))??,
+    );
+
+    let started = Instant::now();
+    let (tx, mut rx) =
+        mpsc::channel::<Vec<Vec<u8>>>(BODY_CHANNEL_CAP);
+
+    let sink_handle = tokio::task::spawn_blocking({
+        let w = Arc::clone(&writer);
+        let cdir = cache_dir.clone();
+        let dp = dict_path.map(Path::to_path_buf);
+        move || -> Result<(usize, u64, u64), SyncError> {
+            let mut roller =
+                CachePackRoller::open(&w, &cdir, dp.as_deref())?;
+            let mut next_aid = 1i64;
+            let mut pending: Vec<(i64, i64, [u8; 16], i64)> =
+                Vec::with_capacity(BODY_FLUSH_THRESHOLD);
+            let mut count = 0usize;
+            let mut raw_bytes = 0u64;
+            let mut comp_bytes = 0u64;
+
+            while let Some(batch) = rx.blocking_recv() {
+                for raw in batch {
+                    let aid = Aid::new(next_aid);
+                    next_aid += 1;
+                    let body_h = xxh3_128(&raw).to_le_bytes();
+                    let (rec, sealed_opt) =
+                        roller.append(&w, aid, &raw)?;
+                    if let Some(sm) = sealed_opt {
+                        w.upsert_pack_meta(sm)?;
+                    }
+                    raw_bytes += u64::from(rec.raw_len);
+                    comp_bytes += u64::from(rec.comp_len);
+                    count += 1;
+                    pending.push((
+                        aid.get(),
+                        rec.loc.as_raw(),
+                        body_h,
+                        i64::from(rec.raw_len),
+                    ));
+                    if pending.len() >= BODY_FLUSH_THRESHOLD {
+                        let meta = roller.sync_current()?;
+                        let flush = std::mem::take(&mut pending);
+                        flush_bench_rows(&w, flush, meta)?;
+                    }
+                }
+            }
+            if !pending.is_empty() {
+                let meta = roller.sync_current()?;
+                flush_bench_rows(&w, pending, meta)?;
+            }
+            Ok((count, raw_bytes, comp_bytes))
+        }
+    });
+
+    let queue = Arc::new(Mutex::new(work_items));
+    let n_workers = max_conns.clamp(1, 8);
+    let mut handles = Vec::with_capacity(n_workers);
+
+    for _ in 0..n_workers {
+        let q = Arc::clone(&queue);
+        let ep = endpoint.to_owned();
+        let tx_c = tx.clone();
+        handles.push(tokio::spawn(async move {
+            let Some(mut item) = pop_chunk(&q) else {
+                return Ok::<VerbAudit, SyncError>(
+                    VerbAudit::default(),
+                );
+            };
+            let mut conn = NntpConn::connect_readonly(ep).await?;
+            let mut cur_grp = String::new();
+            loop {
+                let (grp, nums) = item;
+                if grp != cur_grp {
+                    let _ = conn.select_group(&grp).await?;
+                    cur_grp = grp;
+                }
+                let res = conn
+                    .article_by_num_pipelined(
+                        &nums,
+                        DEFAULT_ARTICLE_BATCH,
+                    )
+                    .await?;
+                let mut raws = Vec::with_capacity(res.len());
+                for (_, art) in res {
+                    if let ArticleResult::Found { raw, .. } = art {
+                        raws.push(raw);
+                    }
+                }
+                if !raws.is_empty() {
+                    tx_c.send(raws).await.map_err(|e| {
+                        SyncError::Task(e.to_string())
+                    })?;
+                }
+                match pop_chunk(&q) {
+                    Some(next) => item = next,
+                    None => break,
+                }
+            }
+            Ok(conn.quit().await?)
+        }));
+    }
+    drop(tx);
+
+    for h in handles {
+        let aud =
+            h.await.map_err(|e| SyncError::Task(e.to_string()))??;
+        total_audit.merge(&aud);
+    }
+    let (articles, raw_bytes, comp_bytes) = sink_handle
+        .await
+        .map_err(|e| SyncError::Task(e.to_string()))??;
+
+    tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
+        if let Ok(w) = Arc::try_unwrap(writer) {
+            w.shutdown()?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| SyncError::Task(e.to_string()))??;
+
+    let secs = started.elapsed().as_secs_f64().max(1e-9);
+    let articles_per_sec = (articles as f64) / secs;
+    let mib_per_sec = (raw_bytes as f64) / (1024.0 * 1024.0) / secs;
+
+    Ok(BodyBenchReport {
+        endpoint: endpoint.to_owned(),
+        suite: "bodies".to_owned(),
+        groups: active_groups,
+        articles,
+        raw_bytes,
+        comp_bytes,
+        secs,
+        articles_per_sec,
+        mib_per_sec,
+        strictly_readonly: total_audit.is_strictly_readonly(),
+        audit: total_audit,
+    })
+}
+
+fn flush_bench_rows(
+    writer: &StoreWriter,
+    rows: Vec<(i64, i64, [u8; 16], i64)>,
+    meta: Option<PackMetaUpdate>,
+) -> Result<(), SyncError> {
+    if let Some(m) = meta {
+        writer.upsert_pack_meta(m)?;
+    }
+    writer.with_write_tx(move |tx| {
+        let mut ins = tx.prepare_cached(concat!(
+            "INSERT INTO message(",
+            "id, mid_h, state, xflags, thread_flags, root, ",
+            "loc, body_h, bytes, mid",
+            ") VALUES (?1, ?1, 2, 0, 0, ?1, ?2, ?3, ?4, ?5)"
+        ))?;
+        for (aid, loc, bh, bytes) in rows {
+            let mid = format!("bench-{aid}@nnus.local");
+            ins.execute((aid, loc, bh.as_slice(), bytes, mid))?;
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// Read-only serial `ARTICLE <Message-ID>` healing latency benchmark
+/// (target P50 <= 1 ms with Linux `TCP_QUICKACK`).
+///
+/// # Errors
+///
+/// Returns [`SyncError`] on connection or protocol failure.
+pub async fn bench_nntp_heal_readonly(
+    endpoint: &str,
+    folder: Option<&str>,
+    samples: usize,
+) -> Result<HealBenchReport, SyncError> {
+    let target_group = folder.unwrap_or("gmane.emacs.devel");
+    let want = samples.clamp(1, 2_000);
+
+    let mut conn =
+        NntpConn::connect_readonly(endpoint.to_owned()).await?;
+    let gi = conn.select_group(target_group).await?;
+    let mut mids = Vec::new();
+    if gi.high > 0 && gi.high >= gi.low {
+        let lo = gi.low.max(
+            gi.high.saturating_sub((want as u64).saturating_sub(1)),
+        );
+        let out = conn
+            .fetch_overviews(&[(lo as u32, gi.high as u32)], 4)
+            .await?;
+        for r in out.rows.into_iter().take(want) {
+            if !r.message_id.trim().is_empty() {
+                mids.push(r.message_id);
+            }
+        }
+    }
+
+    let mut found = 0usize;
+    let mut latencies_ms = Vec::with_capacity(mids.len());
+    for mid in &mids {
+        let t0 = Instant::now();
+        let res = conn.article_by_mid(mid).await?;
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        if matches!(res, ArticleResult::Found { .. }) {
+            found += 1;
+        }
+        latencies_ms.push(ms);
+    }
+
+    let audit = conn.quit().await?;
+    latencies_ms.sort_by(f64::total_cmp);
+
+    let pct = |p: usize| -> f64 {
+        if latencies_ms.is_empty() {
+            return 0.0;
+        }
+        let idx = ((latencies_ms.len() * p) / 100)
+            .min(latencies_ms.len() - 1);
+        latencies_ms[idx]
+    };
+
+    Ok(HealBenchReport {
+        endpoint: endpoint.to_owned(),
+        suite: "heal".to_owned(),
+        samples: mids.len(),
+        found,
+        p50_ms: pct(50),
+        p95_ms: pct(95),
+        p99_ms: pct(99),
+        strictly_readonly: audit.is_strictly_readonly(),
+        audit,
+    })
+}
+
+struct ParsedArticleHeaders {
+    subject: String,
+    author: String,
+    date: Option<i64>,
+    ref_mids: Vec<String>,
+    refs_blob: Option<Vec<u8>>,
+    refs_malformed: bool,
+    subj_h: Option<i64>,
+    lines: i64,
+}
+
+fn parse_rfc5322_headers(
+    raw: &[u8],
+    fallback_mid: &str,
+) -> ParsedArticleHeaders {
+    let header_end = find_header_end(raw).unwrap_or(raw.len());
+    let header_bytes = &raw[..header_end];
+    let body_bytes = if header_end < raw.len() {
+        &raw[header_end..]
+    } else {
+        b""
+    };
+    let lines =
+        body_bytes.iter().filter(|&&b| b == b'\n').count() as i64;
+
+    let mut unfolded: Vec<(String, String)> = Vec::new();
+    for line in header_bytes.split(|&b| b == b'\n') {
+        let clean = line.strip_suffix(b"\r").unwrap_or(line);
+        if clean.is_empty() {
+            continue;
+        }
+        if clean[0] == b' ' || clean[0] == b'\t' {
+            if let Some((_, val)) = unfolded.last_mut() {
+                val.push(' ');
+                val.push_str(String::from_utf8_lossy(clean).trim());
+            }
+            continue;
+        }
+        if let Some(colon) = clean.iter().position(|&b| b == b':') {
+            let name = String::from_utf8_lossy(&clean[..colon])
+                .trim()
+                .to_ascii_lowercase();
+            let val = String::from_utf8_lossy(&clean[colon + 1..])
+                .trim()
+                .to_owned();
+            unfolded.push((name, val));
+        }
+    }
+
+    let mut subject = String::new();
+    let mut author = String::new();
+    let mut date_raw = String::new();
+    let mut mid_raw = String::new();
+    let mut refs_raw = String::new();
+    let mut in_reply_to = String::new();
+
+    for (name, val) in unfolded {
+        match name.as_str() {
+            "subject" if subject.is_empty() => subject = val,
+            "from" if author.is_empty() => author = val,
+            "date" if date_raw.is_empty() => date_raw = val,
+            "message-id" if mid_raw.is_empty() => mid_raw = val,
+            "references" => {
+                if !refs_raw.is_empty() {
+                    refs_raw.push(' ');
+                }
+                refs_raw.push_str(&val);
+            }
+            "in-reply-to" => {
+                if !in_reply_to.is_empty() {
+                    in_reply_to.push(' ');
+                }
+                in_reply_to.push_str(&val);
+            }
+            _ => {}
+        }
+    }
+
+    let norm_mid = if mid_raw.is_empty() {
+        normalize_mid(fallback_mid)
+    } else {
+        normalize_mid(&mid_raw)
+    };
+    let self_h = mid_hash(norm_mid);
+
+    let combined_refs = if in_reply_to.is_empty() {
+        refs_raw
+    } else if refs_raw.is_empty() {
+        in_reply_to
+    } else {
+        format!("{refs_raw} {in_reply_to}")
+    };
+    let parsed_refs = parse_refs_tokens(&combined_refs, self_h);
+    let s_hash = if parsed_refs.blob.is_none() {
+        subj_hash(&subject)
+    } else {
+        None
+    };
+
+    ParsedArticleHeaders {
+        subject,
+        author,
+        date: parse_rfc2822_timestamp(&date_raw),
+        ref_mids: parsed_refs.mids,
+        refs_blob: parsed_refs.blob,
+        refs_malformed: parsed_refs.malformed,
+        subj_h: s_hash,
+        lines,
+    }
+}
+
+fn find_header_end(raw: &[u8]) -> Option<usize> {
+    let mut i = 0usize;
+    while i + 1 < raw.len() {
+        if i + 3 < raw.len()
+            && raw[i] == b'\r'
+            && raw[i + 1] == b'\n'
+            && raw[i + 2] == b'\r'
+            && raw[i + 3] == b'\n'
+        {
+            return Some(i + 4);
+        }
+        if raw[i] == b'\n' && raw[i + 1] == b'\n' {
+            return Some(i + 2);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn pop_chunk<T>(queue: &Mutex<VecDeque<T>>) -> Option<T> {
+    let mut guard = queue.lock().ok()?;
+    guard.pop_front()
+}
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}

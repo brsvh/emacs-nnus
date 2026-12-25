@@ -142,16 +142,48 @@ Synchronize NNTP overviews with OVERVIEW.FMT preflight, pipelined OVER
 Backfill historical overviews downward from ov_low \- 1 or restore
 forgotten headers.
 .TP
+.B fetch
+.B \-\-folder
+.I GROUP
+[\fB\-\-recent\fR \fIN\fR|\fB\-\-all\fR|\fB\-\-aids\fR \fIIDS\fR]
+[\fB\-\-account\fR \fINAME\fR]
+[\fB\-\-server\fR \fIHOST:PORT\fR]
+[\fB\-\-cache\-dir\fR \fIDIR\fR]
+[\fB\-\-dict\fR \fIFILE\fR]
+[\fB\-\-conns\fR \fIN\fR]
+[\fB\-\-batch\fR \fIN\fR]
+[\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
+Checkout raw RFC 5322 article bodies into rolling cache
+.I .nnpk
+packfiles and update
+.I meta.sqlite
+with crosspost deduplication and disconnect resume.
+.TP
+.B heal
+.I AID
+[\fB\-\-depth\fR 1|root]
+[\fB\-\-account\fR \fINAME\fR]
+[\fB\-\-server\fR \fIHOST:PORT\fR]
+[\fB\-\-cache\-dir\fR \fIDIR\fR]
+[\fB\-\-dict\fR \fIFILE\fR]
+[\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
+Heal Phantom ancestors along
+.IR AID 's
+thread chain via pipelined ARTICLE <Message-ID> with 30-day 430
+cooldown and provisional-parent override.
+.TP
 .B bench nntp
 .I HOST:PORT
 .B \-\-read\-only
 .B \-\-suite
-overview
+overview|bodies|heal
 [\fB\-\-folder\fR \fIGROUP\fR]
+[\fB\-\-limit\fR \fIN\fR]
+[\fB\-\-dict\fR \fIFILE\fR]
 [\fB\-\-conns\fR \fIN\fR]
 [\fB\-\-batch\fR \fIN\fR] [\fB\-\-json\fR]
-Run a strict read-only NNTP overview download benchmark and audit
-transmitted verbs.
+Run a strict read-only NNTP overview, body-checkout, or serial heal
+benchmark and audit transmitted verbs.
 .SH OPTIONS
 .TP
 .BR \-h ", " \-\-help

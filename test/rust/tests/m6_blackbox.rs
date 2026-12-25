@@ -1,0 +1,599 @@
+// Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>
+
+// nnus is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+
+// nnus is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+// General Public License for more details.
+
+// You should have received a copy of the GNU General Public License
+// along with nnus.  If not, see <https://www.gnu.org/licenses/>.
+
+//! M6 black-box tests: batch `ARTICLE` body checkout, crosspost
+//! deduplication, disconnect/resume zero-duplicate frames, `430`
+//! 30-day `remote_absent` cooldown, `provisional_parent` healing
+//! override, CLI commands, and opt-in live `:1119` bench.
+
+use std::collections::{BTreeMap, HashMap};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use nnus_core::Aid;
+use nnus_pack::{FsckOptions, PackReader, fsck_pack};
+use nnus_store::{FetchSelector, StoreReader};
+use nnus_sync::{
+    FetchConfig, HealConfig, HealDepth, REMOTE_ABSENT_COOLDOWN_SECS,
+    SyncConfig, bench_nntp_bodies_readonly, bench_nntp_heal_readonly,
+    fetch_nntp_bodies, heal_ancestors, sync_nntp_overviews,
+};
+use nnus_testkit::mock_nntp::{
+    MockArticle, MockGroup, MockNntpServer, MockNntpState,
+};
+use nnus_thread::{
+    THREAD_FLAG_PROVISIONAL_PARENT, logical_topology_tuples,
+    verify_thread_invariants,
+};
+use sha2::{Digest, Sha256};
+
+static SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn workspace_root() -> PathBuf {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .unwrap_or(manifest_dir)
+}
+
+fn find_nnusctl() -> Option<PathBuf> {
+    if let Ok(explicit) = env::var("NNUSCTL_BIN") {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let root = workspace_root();
+    for profile in ["debug", "release"] {
+        let p = root.join("target").join(profile).join("nnusctl");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn temp_dir(label: &str) -> Result<PathBuf, String> {
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = env::temp_dir()
+        .join(format!("nnus-m6-{label}-{}-{n}", std::process::id()));
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+fn make_art(
+    num: u32,
+    mid: &str,
+    refs: &str,
+    subj: &str,
+    sec: u32,
+) -> MockArticle {
+    MockArticle {
+        num,
+        subject: subj.to_owned(),
+        from: "Alice <alice@mock.ex>".to_owned(),
+        date: format!("Fri, 25 Dec 2026 12:00:{sec:02} +0000"),
+        message_id: mid.to_owned(),
+        references: refs.to_owned(),
+        bytes: 512,
+        lines: 10,
+        xref: None,
+    }
+}
+
+#[tokio::test]
+async fn heal_430_cooldown_and_provisional_parent_override()
+-> Result<(), String> {
+    let dir = temp_dir("heal")?;
+    let db = dir.join("meta.sqlite");
+    let cache_dir = dir.join("cache");
+
+    // 1. Setup group containing:
+    //    - W (refs=[<P@ex>, <Z@ex>]) -> Z is Phantom with provisional
+    //      parent P (truncated chain omitting X -> Y).
+    //    - M (refs=[<GONE@ex>]) -> GONE returns 430.
+    //    Put real RFC 5322 articles for Z ([X, Y]), Y ([X]), and X
+    //    (root) in server's by_mid map!
+    let mut st = MockNntpState::default();
+    let mut arts = BTreeMap::new();
+    arts.insert(
+        1,
+        make_art(1, "<W@ex>", "<P@ex> <Z@ex>", "Re: W", 40),
+    );
+    arts.insert(
+        2,
+        make_art(2, "<M@ex>", "<GONE@ex>", "Re: Missing", 50),
+    );
+    st.groups.insert(
+        "g.heal".to_owned(),
+        MockGroup {
+            low: 1,
+            high: 2,
+            articles: arts,
+        },
+    );
+
+    let raw_x = concat!(
+        "From: Root <x@ex>\r\n",
+        "Subject: Root X\r\n",
+        "Date: Fri, 25 Dec 2026 12:00:10 +0000\r\n",
+        "Message-ID: <X@ex>\r\n",
+        "\r\n",
+        "Hello from root X.\r\n"
+    )
+    .as_bytes()
+    .to_vec();
+    let raw_y = concat!(
+        "From: Mid <y@ex>\r\n",
+        "Subject: Re: Root X\r\n",
+        "Date: Fri, 25 Dec 2026 12:00:20 +0000\r\n",
+        "Message-ID: <Y@ex>\r\n",
+        "References: <X@ex>\r\n",
+        "\r\n",
+        "Reply Y.\r\n"
+    )
+    .as_bytes()
+    .to_vec();
+    let raw_z = concat!(
+        "From: Parent <z@ex>\r\n",
+        "Subject: Re: Root X\r\n",
+        "Date: Fri, 25 Dec 2026 12:00:30 +0000\r\n",
+        "Message-ID: <Z@ex>\r\n",
+        "References: <X@ex> <Y@ex>\r\n",
+        "\r\n",
+        "Reply Z.\r\n"
+    )
+    .as_bytes()
+    .to_vec();
+    st.by_mid.insert("<X@ex>".to_owned(), raw_x.clone());
+    st.by_mid.insert("<Y@ex>".to_owned(), raw_y);
+    st.by_mid.insert("<Z@ex>".to_owned(), raw_z.clone());
+
+    let srv =
+        MockNntpServer::start(st).await.map_err(|e| e.to_string())?;
+
+    let mut scfg = SyncConfig::new(srv.endpoint(), "mock");
+    scfg.folder = Some("g.heal".to_owned());
+    sync_nntp_overviews(&db, &scfg)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let (w_aid, m_aid) = {
+        let r = StoreReader::open(&db).map_err(|e| e.to_string())?;
+        let w = r
+            .lookup_by_mid("<W@ex>")
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "missing W".to_owned())?
+            .aid;
+        let m = r
+            .lookup_by_mid("<M@ex>")
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "missing M".to_owned())?
+            .aid;
+        (Aid::new(w), Aid::new(m))
+    };
+
+    // Part A: Heal W recursively -> heals Z, Y, X; overrides Z's
+    // provisional parent P to Y; updates W's root from P to X!
+    let h_w = heal_ancestors(
+        &db,
+        &HealConfig {
+            endpoint: srv.endpoint(),
+            aid: w_aid,
+            depth: HealDepth::Root,
+            cache_dir: cache_dir.clone(),
+            dict_path: None,
+            now_secs: Some(1_766_700_000),
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    assert_eq!(h_w.healed, 3);
+    assert_eq!(h_w.provisional_overrides, 1);
+    assert!(h_w.invariants_ok);
+
+    {
+        let r = StoreReader::open(&db).map_err(|e| e.to_string())?;
+        let inv = r
+            .with_conn(|c| {
+                verify_thread_invariants(c).map_err(|e| {
+                    nnus_store::StoreError::InvalidInput(
+                        e.to_string(),
+                    )
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        assert!(inv.ok, "invariants failed: {inv:?}");
+
+        let tuples = r
+            .with_conn(|c| {
+                logical_topology_tuples(c).map_err(|e| {
+                    nnus_store::StoreError::InvalidInput(
+                        e.to_string(),
+                    )
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let by_mid: HashMap<_, _> =
+            tuples.iter().map(|t| (t.mid.as_str(), t)).collect();
+        assert_eq!(
+            by_mid["Z@ex"].parent_mid.as_deref(),
+            Some("Y@ex")
+        );
+        assert_eq!(
+            by_mid["Z@ex"].thread_flags
+                & THREAD_FLAG_PROVISIONAL_PARENT,
+            0
+        );
+        assert_eq!(by_mid["W@ex"].root_mid, "X@ex");
+
+        // Verify healed Z raw bytes round-trip from .nnpk.
+        let z_aid = r
+            .lookup_by_mid("<Z@ex>")
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "missing Z".to_owned())?
+            .aid;
+        let (state, loc_opt) = r
+            .message_body_loc(Aid::new(z_aid))
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "missing Z loc".to_owned())?;
+        assert_eq!(state, 2);
+        let loc =
+            loc_opt.ok_or_else(|| "Z loc was None".to_owned())?;
+        let pack_file = cache_dir
+            .join("g1")
+            .join(format!("pack-{:08}.nnpk", loc.pack_id().get()));
+        let reader = PackReader::open(&pack_file, None)
+            .map_err(|e| e.to_string())?;
+        let rec = reader
+            .read_at(loc.offset(), None)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(rec.raw, raw_z);
+    }
+
+    // Part B: Heal M -> GONE returns 430 -> remote_absent set.
+    let base_now = 1_766_700_000i64;
+    let h_m1 = heal_ancestors(
+        &db,
+        &HealConfig {
+            endpoint: srv.endpoint(),
+            aid: m_aid,
+            depth: HealDepth::Root,
+            cache_dir: cache_dir.clone(),
+            dict_path: None,
+            now_secs: Some(base_now),
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    assert_eq!(h_m1.marked_absent, 1);
+
+    // Repeat heal within 30d cooldown -> ZERO network ARTICLE cmds!
+    srv.clear_commands();
+    let h_m2 = heal_ancestors(
+        &db,
+        &HealConfig {
+            endpoint: srv.endpoint(),
+            aid: m_aid,
+            depth: HealDepth::Root,
+            cache_dir: cache_dir.clone(),
+            dict_path: None,
+            now_secs: Some(base_now + 10 * 86_400),
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    assert_eq!(h_m2.skipped_cooldown, 1);
+    assert_eq!(h_m2.rounds, 0);
+    assert!(
+        srv.commands().is_empty(),
+        "must not hit network during 30d cooldown: {:?}",
+        srv.commands()
+    );
+
+    // After 30-day cooldown expires -> retries ARTICLE <GONE@ex>.
+    let h_m3 = heal_ancestors(
+        &db,
+        &HealConfig {
+            endpoint: srv.endpoint(),
+            aid: m_aid,
+            depth: HealDepth::Root,
+            cache_dir,
+            dict_path: None,
+            now_secs: Some(
+                base_now + REMOTE_ABSENT_COOLDOWN_SECS + 1,
+            ),
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    assert_eq!(h_m3.marked_absent, 1);
+    assert!(
+        srv.commands()
+            .iter()
+            .any(|c| c.starts_with("ARTICLE <GONE@ex>")),
+        "expected retry after 30d cooldown"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn crosspost_dedup_disconnect_resume_and_cli()
+-> Result<(), String> {
+    let dir = temp_dir("fetch-resume")?;
+    let db = dir.join("meta.sqlite");
+    let cache_dir = dir.join("cache");
+
+    // g.one has 20 articles (1..=20); g.two crossposts 1..=10.
+    let mut st = MockNntpState::default();
+    let mut g1 = BTreeMap::new();
+    let mut g2 = BTreeMap::new();
+    let mut expected_sha = HashMap::new();
+
+    for i in 1..=20u32 {
+        let mid = format!("<cp-{i}@mock.ex>");
+        let art = make_art(i, &mid, "", &format!("Post {i}"), i % 60);
+        let raw = format!(
+            concat!(
+                "From: Alice <alice@mock.ex>\r\n",
+                "Subject: Post {i}\r\n",
+                "Date: Fri, 25 Dec 2026 12:00:{sec:02} +0000\r\n",
+                "Message-ID: {mid}\r\n\r\n",
+                "Payload line for article {i}.\r\n",
+                ".leading-dot-preserved-{i}\r\n"
+            ),
+            i = i,
+            sec = i % 60,
+            mid = mid
+        )
+        .into_bytes();
+        expected_sha
+            .insert(mid.clone(), Sha256::digest(&raw).to_vec());
+        st.by_mid.insert(mid, raw);
+        g1.insert(i, art.clone());
+        if i <= 10 {
+            g2.insert(i, art);
+        }
+    }
+    st.groups.insert(
+        "g.one".to_owned(),
+        MockGroup {
+            low: 1,
+            high: 20,
+            articles: g1,
+        },
+    );
+    st.groups.insert(
+        "g.two".to_owned(),
+        MockGroup {
+            low: 1,
+            high: 10,
+            articles: g2,
+        },
+    );
+    // Drop connection after 7 ARTICLEs to force mid-fetch EOF.
+    st.disconnect_after_articles = Some(7);
+
+    let srv =
+        MockNntpServer::start(st).await.map_err(|e| e.to_string())?;
+
+    // Sync overviews for both groups first.
+    let scfg = SyncConfig::new(srv.endpoint(), "mock");
+    sync_nntp_overviews(&db, &scfg)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    // First fetch on g.one (batch=5, 1 conn) commits batch 1 (5
+    // articles), then disconnects mid batch 2.
+    let fcfg1 = FetchConfig {
+        endpoint: srv.endpoint(),
+        folder: "g.one".to_owned(),
+        selector: FetchSelector::All,
+        cache_dir: cache_dir.clone(),
+        dict_path: None,
+        max_conns: 1,
+        batch_size: 5,
+    };
+    let first_res = fetch_nntp_bodies(&db, &fcfg1).await;
+    assert!(first_res.is_err(), "expected mid-stream disconnect");
+
+    // Reconnect (clear disconnect fault) and resume g.one.
+    srv.mutate(|s| {
+        s.disconnect_after_articles = None;
+    });
+    let resume_rep = fetch_nntp_bodies(&db, &fcfg1)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(resume_rep.planned, 15);
+    assert_eq!(resume_rep.fetched, 15);
+
+    // Fetching g.two (10 crossposts already stored via g.one) must
+    // schedule 0 articles -> zero duplicate downloads or frames!
+    let fcfg2 = FetchConfig {
+        folder: "g.two".to_owned(),
+        ..fcfg1
+    };
+    let cp_rep = fetch_nntp_bodies(&db, &fcfg2)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(cp_rep.planned, 0);
+    assert_eq!(cp_rep.fetched, 0);
+
+    // Verify total frames across all .nnpk files == 20 (zero dups)
+    // and SHA-256 byte-exact fidelity including dot-unstuffing!
+    let mut total_frames = 0u64;
+    let g1_dir = cache_dir.join("g1");
+    for entry in fs::read_dir(&g1_dir).map_err(|e| e.to_string())? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path.extension().and_then(|s| s.to_str()) == Some("nnpk") {
+            let frep = fsck_pack(
+                &path,
+                None,
+                FsckOptions { repair_open: false },
+            )
+            .map_err(|e| e.to_string())?;
+            assert!(frep.ok, "pack fsck failed: {frep:?}");
+            total_frames += frep.valid_records;
+        }
+    }
+    assert_eq!(total_frames, 20, "duplicate .nnpk frames written");
+
+    let reader = StoreReader::open(&db).map_err(|e| e.to_string())?;
+    for (mid, want_sha) in &expected_sha {
+        let info = reader
+            .lookup_by_mid(mid)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("missing {mid}"))?;
+        let (state, loc_opt) = reader
+            .message_body_loc(Aid::new(info.aid))
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "missing body loc".to_owned())?;
+        assert_eq!(state, 2);
+        let loc = loc_opt.ok_or_else(|| "loc None".to_owned())?;
+        let pack_file = g1_dir
+            .join(format!("pack-{:08}.nnpk", loc.pack_id().get()));
+        let pr = PackReader::open(&pack_file, None)
+            .map_err(|e| e.to_string())?;
+        let rec = pr
+            .read_at(loc.offset(), None)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            Sha256::digest(&rec.raw).as_slice(),
+            want_sha.as_slice()
+        );
+    }
+
+    // Exercise nnusctl bench nntp --suite bodies and --suite heal.
+    if let Some(nnusctl) = find_nnusctl() {
+        let ep = srv.endpoint();
+        let out_b = tokio::task::spawn_blocking({
+            let ctl = nnusctl.clone();
+            let e = ep.clone();
+            move || {
+                Command::new(&ctl)
+                    .args([
+                        "bench",
+                        "nntp",
+                        &e,
+                        "--read-only",
+                        "--suite",
+                        "bodies",
+                        "--folder",
+                        "g.one",
+                        "--limit",
+                        "10",
+                        "--json",
+                    ])
+                    .output()
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        assert!(
+            out_b.status.success(),
+            "bench bodies failed: {}",
+            String::from_utf8_lossy(&out_b.stderr)
+        );
+        let vb: serde_json::Value =
+            serde_json::from_slice(&out_b.stdout)
+                .map_err(|e| e.to_string())?;
+        assert_eq!(vb["articles"], 10);
+        assert_eq!(vb["strictly_readonly"], true);
+
+        let out_h = tokio::task::spawn_blocking(move || {
+            Command::new(&nnusctl)
+                .args([
+                    "bench",
+                    "nntp",
+                    &ep,
+                    "--read-only",
+                    "--suite",
+                    "heal",
+                    "--folder",
+                    "g.one",
+                    "--limit",
+                    "10",
+                    "--json",
+                ])
+                .output()
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        assert!(
+            out_h.status.success(),
+            "bench heal failed: {}",
+            String::from_utf8_lossy(&out_h.stderr)
+        );
+        let vh: serde_json::Value =
+            serde_json::from_slice(&out_h.stdout)
+                .map_err(|e| e.to_string())?;
+        assert_eq!(vh["found"], 10);
+        assert_eq!(vh["strictly_readonly"], true);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// Live read-only bodies & heal benchmark against `:1119` (`make
+/// check-live`).
+#[tokio::test]
+#[ignore = "requires local read-only INN archive at 127.0.0.1:1119"]
+async fn live_1119_bodies_and_heal_bench() -> Result<(), String> {
+    let dir = temp_dir("live-bodies")?;
+    let hrep = bench_nntp_heal_readonly(
+        "127.0.0.1:1119",
+        Some("gmane.emacs.devel"),
+        200,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    assert!(hrep.strictly_readonly);
+    assert_eq!(hrep.found, 200);
+    assert!(
+        hrep.p50_ms <= 1.0,
+        "heal P50 {:.3}ms > 1.0ms",
+        hrep.p50_ms
+    );
+
+    let brep = bench_nntp_bodies_readonly(
+        "127.0.0.1:1119",
+        None,
+        None,
+        &dir,
+        None,
+        4,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let _ = fs::remove_dir_all(&dir);
+    assert!(brep.strictly_readonly);
+    assert_eq!(brep.articles, 195_207);
+    assert!(
+        brep.articles_per_sec >= 5_000.0,
+        "bodies rate {:.1}/s < 5000/s",
+        brep.articles_per_sec
+    );
+    Ok(())
+}

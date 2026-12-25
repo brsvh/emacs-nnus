@@ -156,6 +156,27 @@ pub struct OverBatchOutput {
     pub used_hdr_fallback: bool,
 }
 
+/// Outcome of a single `ARTICLE <num>` or `ARTICLE <Message-ID>`
+/// command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArticleResult {
+    /// Server returned `220` with dot-unstuffed raw RFC 5322 bytes.
+    Found {
+        /// Exact unmodified RFC 5322 bytes (CRLF preserved).
+        raw: Vec<u8>,
+        /// Raw wire bytes consumed for status + payload.
+        wire_bytes: u64,
+    },
+    /// Server returned `423` (no such article number) or `430` (no
+    /// such article by Message-ID).
+    NotFound {
+        /// Three-digit NNTP response code (`423` or `430`).
+        code: u16,
+        /// Raw wire bytes consumed for the status line.
+        wire_bytes: u64,
+    },
+}
+
 /// Active async NNTP TCP connection with typestate mode guard `M`.
 #[derive(Debug)]
 pub struct NntpConn<M: Mode = ReadOnly> {
@@ -264,6 +285,38 @@ impl<M: Mode> NntpConn<M> {
                 self.pos = term_at + 5;
                 self.compact_if_needed();
                 return Ok(consumed);
+            }
+            scan = self.buf.len();
+            self.read_more().await?;
+        }
+    }
+
+    /// Read one dot-terminated multiline block in linear time and
+    /// return exact dot-unstuffed raw RFC 5322 bytes (CRLF intact)
+    /// plus total wire bytes consumed.
+    async fn read_multiline_unstuffed(
+        &mut self,
+    ) -> Result<(Vec<u8>, u64), NntpError> {
+        let mut scan = self.pos;
+        loop {
+            let start = self.pos;
+            if self.buf.len() >= start + 3
+                && &self.buf[start..start + 3] == b".\r\n"
+            {
+                self.pos = start + 3;
+                return Ok((Vec::new(), 3));
+            }
+            let search_from = scan.saturating_sub(4).max(start);
+            if let Some(rel) = find_dot_term(&self.buf[search_from..])
+            {
+                let term_at = search_from + rel;
+                let content_end = term_at + 2;
+                let consumed = (term_at + 5 - start) as u64;
+                let raw =
+                    unstuff_raw_block(&self.buf[start..content_end]);
+                self.pos = term_at + 5;
+                self.compact_if_needed();
+                return Ok((raw, consumed));
             }
             scan = self.buf.len();
             self.read_more().await?;
@@ -678,6 +731,159 @@ impl NntpConn<ReadOnly> {
         })
     }
 
+    /// Fetch full raw RFC 5322 articles by article number in the
+    /// currently selected group using pipelined `ARTICLE <num>`
+    /// waves (default 400 per wave, capped 1..=500).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NntpError`] on I/O or unexpected protocol status.
+    pub async fn article_by_num_pipelined(
+        &mut self,
+        nums: &[u32],
+        batch_size: usize,
+    ) -> Result<Vec<(u32, ArticleResult)>, NntpError> {
+        if nums.is_empty() {
+            return Ok(Vec::new());
+        }
+        let window = batch_size.clamp(1, 500);
+        let mut out = Vec::with_capacity(nums.len());
+
+        for chunk in nums.chunks(window) {
+            let cmds: Vec<String> = chunk
+                .iter()
+                .map(|&n| format!("ARTICLE {n}"))
+                .collect();
+            self.send_readonly_batch(&cmds).await?;
+
+            for &num in chunk {
+                let (code, line, slen) =
+                    self.read_status_line().await?;
+                match code {
+                    220 => {
+                        let (raw, mlen) =
+                            self.read_multiline_unstuffed().await?;
+                        out.push((
+                            num,
+                            ArticleResult::Found {
+                                raw,
+                                wire_bytes: slen + mlen,
+                            },
+                        ));
+                    }
+                    420 | 423 | 430 => {
+                        out.push((
+                            num,
+                            ArticleResult::NotFound {
+                                code,
+                                wire_bytes: slen,
+                            },
+                        ));
+                    }
+                    _ => {
+                        return Err(NntpError::Protocol {
+                            code,
+                            line,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Fetch one raw RFC 5322 article by `Message-ID`
+    /// (`ARTICLE <mid>`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NntpError`] on malformed ID, I/O, or protocol error.
+    pub async fn article_by_mid(
+        &mut self,
+        mid: &str,
+    ) -> Result<ArticleResult, NntpError> {
+        let bracketed = format_bracketed_mid(mid)?;
+        let cmd = format!("ARTICLE {bracketed}");
+        self.send_readonly_one(&cmd).await?;
+        let (code, line, slen) = self.read_status_line().await?;
+        match code {
+            220 => {
+                let (raw, mlen) =
+                    self.read_multiline_unstuffed().await?;
+                Ok(ArticleResult::Found {
+                    raw,
+                    wire_bytes: slen + mlen,
+                })
+            }
+            423 | 430 => Ok(ArticleResult::NotFound {
+                code,
+                wire_bytes: slen,
+            }),
+            _ => Err(NntpError::Protocol { code, line }),
+        }
+    }
+
+    /// Fetch multiple raw RFC 5322 articles by `Message-ID` in
+    /// pipelined waves (e.g. one RTT per depth level during `heal`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NntpError`] on malformed ID, I/O, or protocol error.
+    pub async fn article_by_mid_pipelined(
+        &mut self,
+        mids: &[String],
+        max_in_flight: usize,
+    ) -> Result<Vec<(String, ArticleResult)>, NntpError> {
+        if mids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let window = max_in_flight.clamp(1, MAX_IN_FLIGHT_DEFAULT);
+        let mut out = Vec::with_capacity(mids.len());
+
+        for chunk in mids.chunks(window) {
+            let mut cmds = Vec::with_capacity(chunk.len());
+            for mid in chunk {
+                let b = format_bracketed_mid(mid)?;
+                cmds.push(format!("ARTICLE {b}"));
+            }
+            self.send_readonly_batch(&cmds).await?;
+
+            for mid in chunk {
+                let (code, line, slen) =
+                    self.read_status_line().await?;
+                match code {
+                    220 => {
+                        let (raw, mlen) =
+                            self.read_multiline_unstuffed().await?;
+                        out.push((
+                            mid.clone(),
+                            ArticleResult::Found {
+                                raw,
+                                wire_bytes: slen + mlen,
+                            },
+                        ));
+                    }
+                    423 | 430 => {
+                        out.push((
+                            mid.clone(),
+                            ArticleResult::NotFound {
+                                code,
+                                wire_bytes: slen,
+                            },
+                        ));
+                    }
+                    _ => {
+                        return Err(NntpError::Protocol {
+                            code,
+                            line,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Gracefully send `QUIT` and return the session verb audit.
     ///
     /// # Errors
@@ -688,6 +894,49 @@ impl NntpConn<ReadOnly> {
         let _ = self.read_status_line().await;
         Ok(self.audit)
     }
+}
+
+fn format_bracketed_mid(raw: &str) -> Result<String, NntpError> {
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(trimmed)
+        .trim();
+    if inner.is_empty()
+        || inner.bytes().any(|b| {
+            b == b'<' || b == b'>' || b.is_ascii_whitespace()
+        })
+    {
+        return Err(NntpError::MalformedCommand);
+    }
+    Ok(format!("<{inner}>"))
+}
+
+fn unstuff_raw_block(raw: &[u8]) -> Vec<u8> {
+    let has_stuffed = raw.starts_with(b"..")
+        || raw.windows(4).any(|w| w == b"\r\n..");
+    if !has_stuffed {
+        return raw.to_vec();
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    let mut start = 0usize;
+    while start < raw.len() {
+        let end = find_crlf(&raw[start..])
+            .map_or(raw.len(), |rel| start + rel);
+        let mut line = &raw[start..end];
+        if line.starts_with(b"..") {
+            line = &line[1..];
+        }
+        out.extend_from_slice(line);
+        if end + 2 <= raw.len() {
+            out.extend_from_slice(b"\r\n");
+            start = end + 2;
+        } else {
+            start = raw.len();
+        }
+    }
+    out
 }
 
 fn find_crlf(hay: &[u8]) -> Option<usize> {

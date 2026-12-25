@@ -24,7 +24,7 @@ use std::sync::mpsc::{self, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use nnus_core::{AccountId, Aid, Epoch, FolderId};
+use nnus_core::{AccountId, Aid, Epoch, FolderId, PackId, PackLoc};
 use roaring::RoaringBitmap;
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde::Serialize;
@@ -104,6 +104,73 @@ pub struct MarkUpdateResult {
     pub version: i64,
     /// Number of article numbers affected.
     pub affected_nums: usize,
+}
+
+/// Metadata row upsert for a `.nnpk` packfile (`pack` table).
+#[derive(Debug, Clone)]
+pub struct PackMetaUpdate {
+    /// Pack identifier (`1 ..= 2^31 - 1`).
+    pub pack_id: PackId,
+    /// Pool tag (`0` archive, `1` cache).
+    pub pool: i64,
+    /// Cache generation number (`0` for archive).
+    pub generation: i64,
+    /// Packfile path on disk.
+    pub path: String,
+    /// Foreign key into `zdict(id)` (`0` for no dictionary).
+    pub dict_id: i64,
+    /// Zstd compression level.
+    pub level: i64,
+    /// Pack state (`0` open, `1` sealed).
+    pub state: i64,
+    /// Total frame count in this packfile.
+    pub frames: i64,
+    /// Total byte size of this packfile.
+    pub bytes: i64,
+    /// Live frame count.
+    pub live_frames: i64,
+    /// Live byte size.
+    pub live_bytes: i64,
+    /// Optional seal UTC timestamp.
+    pub sealed: Option<i64>,
+}
+
+/// Body-fetch SQLite update applied in `W3` after `W2 fdatasync`.
+#[derive(Debug, Clone)]
+pub struct FetchedBodyUpdate {
+    /// Target article identifier.
+    pub aid: Aid,
+    /// Packed `.nnpk` location (`pack_id << 32 | offset >> 3`).
+    pub loc: PackLoc,
+    /// `XXH3-128` hash of raw RFC 5322 bytes.
+    pub body_h: [u8; 16],
+    /// Raw RFC 5322 byte length.
+    pub bytes: i64,
+}
+
+/// Healed phantom/header update applied in `W3` after `W2 fdatasync`.
+#[derive(Debug, Clone)]
+pub struct HealedMessageUpdate {
+    /// Target article identifier upgraded in place.
+    pub aid: Aid,
+    /// Packed `.nnpk` location.
+    pub loc: PackLoc,
+    /// `XXH3-128` hash of raw RFC 5322 bytes.
+    pub body_h: [u8; 16],
+    /// Raw RFC 5322 byte length.
+    pub bytes: i64,
+    /// Line count of the article.
+    pub lines: i64,
+    /// Parsed `Date` UTC timestamp, if valid.
+    pub date: Option<i64>,
+    /// Decoded `Subject`.
+    pub subject: String,
+    /// Decoded `From`.
+    pub author: String,
+    /// Packed little-endian `mid_h` `refs` BLOB.
+    pub refs: Option<Vec<u8>>,
+    /// Subject hash when `refs` is `None`.
+    pub subj_h: Option<i64>,
 }
 
 /// Summary returned after an NNTP numbering-reset epoch remap (§4.4).
@@ -298,6 +365,36 @@ enum WriteCmd {
     },
     EnsurePhantoms {
         mids: Vec<String>,
+        reply: Reply<usize>,
+    },
+    EnsureZdictRow {
+        dict_id: i64,
+        scope: String,
+        sha256: Vec<u8>,
+        path: String,
+        samples: i64,
+        reply: Reply<()>,
+    },
+    AllocateNextPackId {
+        reply: Reply<PackId>,
+    },
+    UpsertPackMeta {
+        meta: PackMetaUpdate,
+        reply: Reply<()>,
+    },
+    RecordFetchedBodies {
+        updates: Vec<FetchedBodyUpdate>,
+        pack_meta: Option<PackMetaUpdate>,
+        reply: Reply<usize>,
+    },
+    UpgradeHealedMessages {
+        updates: Vec<HealedMessageUpdate>,
+        pack_meta: Option<PackMetaUpdate>,
+        reply: Reply<usize>,
+    },
+    MarkRemoteAbsent {
+        aids: Vec<Aid>,
+        checked_at: i64,
         reply: Reply<usize>,
     },
     WithWriteTx {
@@ -736,6 +833,110 @@ impl StoreWriter {
         self.call(|reply| WriteCmd::EnsurePhantoms { mids, reply })
     }
 
+    /// Ensure a `zdict` row exists (including `dict_id = 0` sentinel
+    /// for cold-start packs without a trained dictionary).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or channel failure.
+    pub fn ensure_zdict_row(
+        &self,
+        dict_id: i64,
+        scope: &str,
+        sha256: &[u8],
+        path: &str,
+        samples: i64,
+    ) -> Result<(), StoreError> {
+        self.call(|reply| WriteCmd::EnsureZdictRow {
+            dict_id,
+            scope: scope.to_owned(),
+            sha256: sha256.to_vec(),
+            path: path.to_owned(),
+            samples,
+            reply,
+        })
+    }
+
+    /// Allocate the next positive `PackId` (`1 ..= 2^31 - 1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on overflow or SQLite failure.
+    pub fn allocate_next_pack_id(
+        &self,
+    ) -> Result<PackId, StoreError> {
+        self.call(|reply| WriteCmd::AllocateNextPackId { reply })
+    }
+
+    /// Insert or update a `pack` metadata row.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or channel failure.
+    pub fn upsert_pack_meta(
+        &self,
+        meta: PackMetaUpdate,
+    ) -> Result<(), StoreError> {
+        self.call(|reply| WriteCmd::UpsertPackMeta { meta, reply })
+    }
+
+    /// Commit fetched body locations (`W3`, strictly after `W2`
+    /// `fdatasync`), updating `message`, `pack`, and
+    /// `index_queue(op = 2)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or channel failure.
+    pub fn record_fetched_bodies(
+        &self,
+        updates: Vec<FetchedBodyUpdate>,
+        pack_meta: Option<PackMetaUpdate>,
+    ) -> Result<usize, StoreError> {
+        self.call(|reply| WriteCmd::RecordFetchedBodies {
+            updates,
+            pack_meta,
+            reply,
+        })
+    }
+
+    /// Upgrade healed phantom/header rows in-place to `state = 2`
+    /// (`W3`), populating headers, `loc`, `body_h`, clearing
+    /// `remote_absent`/`forgotten`, and writing `index_queue` op 2.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or channel failure.
+    pub fn upgrade_healed_messages(
+        &self,
+        updates: Vec<HealedMessageUpdate>,
+        pack_meta: Option<PackMetaUpdate>,
+    ) -> Result<usize, StoreError> {
+        self.call(|reply| WriteCmd::UpgradeHealedMessages {
+            updates,
+            pack_meta,
+            reply,
+        })
+    }
+
+    /// Set `xflags.remote_absent` (`bit 0`) on `aids` after `430` and
+    /// record `checked_at` on `state = 0` phantoms for the 30-day
+    /// cooldown window.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or channel failure.
+    pub fn mark_remote_absent(
+        &self,
+        aids: Vec<Aid>,
+        checked_at: i64,
+    ) -> Result<usize, StoreError> {
+        self.call(|reply| WriteCmd::MarkRemoteAbsent {
+            aids,
+            checked_at,
+            reply,
+        })
+    }
+
     /// Execute `f` inside a SQLite write transaction on the dedicated
     /// single-writer thread.
     ///
@@ -1013,6 +1214,53 @@ impl WriterEngine {
                 }
                 WriteCmd::EnsurePhantoms { mids, reply } => {
                     let _ = reply.send(self.ensure_phantoms(&mids));
+                }
+                WriteCmd::EnsureZdictRow {
+                    dict_id,
+                    scope,
+                    sha256,
+                    path,
+                    samples,
+                    reply,
+                } => {
+                    let _ = reply.send(self.ensure_zdict_row(
+                        dict_id, &scope, &sha256, &path, samples,
+                    ));
+                }
+                WriteCmd::AllocateNextPackId { reply } => {
+                    let _ = reply.send(self.allocate_next_pack_id());
+                }
+                WriteCmd::UpsertPackMeta { meta, reply } => {
+                    let _ = reply.send(self.upsert_pack_meta(&meta));
+                }
+                WriteCmd::RecordFetchedBodies {
+                    updates,
+                    pack_meta,
+                    reply,
+                } => {
+                    let _ = reply.send(self.record_fetched_bodies(
+                        &updates,
+                        pack_meta.as_ref(),
+                    ));
+                }
+                WriteCmd::UpgradeHealedMessages {
+                    updates,
+                    pack_meta,
+                    reply,
+                } => {
+                    let _ = reply.send(self.upgrade_healed_messages(
+                        &updates,
+                        pack_meta.as_ref(),
+                    ));
+                }
+                WriteCmd::MarkRemoteAbsent {
+                    aids,
+                    checked_at,
+                    reply,
+                } => {
+                    let _ = reply.send(
+                        self.mark_remote_absent(&aids, checked_at),
+                    );
                 }
                 WriteCmd::WithWriteTx { job, reply } => {
                     let res = (|| -> Result<(), StoreError> {
@@ -2203,6 +2451,168 @@ impl WriterEngine {
         Ok(inserted)
     }
 
+    fn ensure_zdict_row(
+        &mut self,
+        dict_id: i64,
+        scope: &str,
+        sha256: &[u8],
+        path: &str,
+        samples: i64,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            concat!(
+                "INSERT OR IGNORE INTO zdict(",
+                "id, scope, sha256, path, samples, created",
+                ") VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+            ),
+            (dict_id, scope, sha256, path, samples, now_unix_secs()),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn allocate_next_pack_id(
+        &mut self,
+    ) -> Result<PackId, StoreError> {
+        let max_id: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(id), 0) FROM pack",
+            [],
+            |r| r.get(0),
+        )?;
+        let next = u32::try_from(max_id.saturating_add(1)).map_err(
+            |_| {
+                StoreError::InvalidInput(
+                    "pack_id overflow".to_owned(),
+                )
+            },
+        )?;
+        PackId::new(next)
+            .map_err(|e| StoreError::InvalidInput(e.to_string()))
+    }
+
+    fn upsert_pack_meta(
+        &mut self,
+        meta: &PackMetaUpdate,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        upsert_pack_in_tx(&tx, meta)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn record_fetched_bodies(
+        &mut self,
+        updates: &[FetchedBodyUpdate],
+        pack_meta: Option<&PackMetaUpdate>,
+    ) -> Result<usize, StoreError> {
+        let tx = self.conn.transaction()?;
+        if let Some(meta) = pack_meta {
+            upsert_pack_in_tx(&tx, meta)?;
+        }
+        let mut changed = 0usize;
+        if !updates.is_empty() {
+            let clr_mask = !((1i64 << 0) | (1i64 << 2));
+            let mut upd = tx.prepare_cached(concat!(
+                "UPDATE message SET ",
+                "state = CASE WHEN state = 3 THEN 3 ELSE 2 END, ",
+                "loc = ?1, body_h = ?2, bytes = ?3, ",
+                "xflags = xflags & ?4 WHERE id = ?5"
+            ))?;
+            let mut iq = tx.prepare_cached(
+                "INSERT INTO index_queue(aid, op) VALUES (?1, 2)",
+            )?;
+            for u in updates {
+                let n = upd.execute((
+                    u.loc.as_raw(),
+                    u.body_h.as_slice(),
+                    u.bytes,
+                    clr_mask,
+                    u.aid.get(),
+                ))?;
+                if n > 0 {
+                    iq.execute([u.aid.get()])?;
+                    changed += n;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    fn upgrade_healed_messages(
+        &mut self,
+        updates: &[HealedMessageUpdate],
+        pack_meta: Option<&PackMetaUpdate>,
+    ) -> Result<usize, StoreError> {
+        let now = now_unix_secs();
+        let tx = self.conn.transaction()?;
+        if let Some(meta) = pack_meta {
+            upsert_pack_in_tx(&tx, meta)?;
+        }
+        let mut upgraded = 0usize;
+        if !updates.is_empty() {
+            let clr_mask = !((1i64 << 0) | (1i64 << 2));
+            let mut upd = tx.prepare_cached(concat!(
+                "UPDATE message SET ",
+                "state = CASE WHEN state = 3 THEN 3 ELSE 2 END, ",
+                "loc = ?1, body_h = ?2, bytes = ?3, lines = ?4, ",
+                "date = COALESCE(?5, date), arrived = ?6, ",
+                "subject = ?7, author = ?8, refs = ?9, ",
+                "subj_h = ?10, xflags = xflags & ?11 WHERE id = ?12"
+            ))?;
+            let mut iq = tx.prepare_cached(
+                "INSERT INTO index_queue(aid, op) VALUES (?1, 2)",
+            )?;
+            for u in updates {
+                let n = upd.execute((
+                    u.loc.as_raw(),
+                    u.body_h.as_slice(),
+                    u.bytes,
+                    u.lines,
+                    u.date,
+                    now,
+                    &u.subject,
+                    &u.author,
+                    u.refs.as_deref(),
+                    u.subj_h,
+                    clr_mask,
+                    u.aid.get(),
+                ))?;
+                if n > 0 {
+                    iq.execute([u.aid.get()])?;
+                    upgraded += n;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(upgraded)
+    }
+
+    fn mark_remote_absent(
+        &mut self,
+        aids: &[Aid],
+        checked_at: i64,
+    ) -> Result<usize, StoreError> {
+        if aids.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        let mut marked = 0usize;
+        {
+            let mut upd = tx.prepare_cached(concat!(
+                "UPDATE message SET xflags = xflags | 1, ",
+                "arrived = CASE WHEN state = 0 ",
+                "THEN ?1 ELSE arrived END WHERE id = ?2"
+            ))?;
+            for &aid in aids {
+                marked += upd.execute((checked_at, aid.get()))?;
+            }
+        }
+        tx.commit()?;
+        Ok(marked)
+    }
+
     fn snapshot_global_marks(&mut self) -> Result<i64, StoreError> {
         let tx = self.conn.transaction()?;
         persist_global_marks_snapshot(&tx, &self.global_marks)?;
@@ -2360,6 +2770,44 @@ fn write_folder_mark_bitmap(
             "version = excluded.version",
         ),
         (folder_id, kind as i64, epoch, blob, version),
+    )?;
+    Ok(())
+}
+
+fn upsert_pack_in_tx(
+    tx: &Transaction<'_>,
+    meta: &PackMetaUpdate,
+) -> Result<(), StoreError> {
+    tx.execute(
+        concat!(
+            "INSERT INTO pack(",
+            "id, pool, generation, path, dict, level, state, ",
+            "frames, bytes, live_frames, live_bytes, created, sealed",
+            ") VALUES (",
+            "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13",
+            ") ON CONFLICT(id) DO UPDATE SET ",
+            "state = excluded.state, ",
+            "frames = excluded.frames, ",
+            "bytes = excluded.bytes, ",
+            "live_frames = excluded.live_frames, ",
+            "live_bytes = excluded.live_bytes, ",
+            "sealed = COALESCE(excluded.sealed, pack.sealed)"
+        ),
+        (
+            i64::from(meta.pack_id.get()),
+            meta.pool,
+            meta.generation,
+            &meta.path,
+            meta.dict_id,
+            meta.level,
+            meta.state,
+            meta.frames,
+            meta.bytes,
+            meta.live_frames,
+            meta.live_bytes,
+            now_unix_secs(),
+            meta.sealed,
+        ),
     )?;
     Ok(())
 }

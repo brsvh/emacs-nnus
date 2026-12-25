@@ -16,11 +16,12 @@
 //! Read-only WAL snapshot queries, `dbstat` accounting, and full
 //! store verification (`nnusctl db stats` / `nnusctl db verify`).
 
+use std::collections::HashSet;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use nnus_core::{AccountId, FolderId};
+use nnus_core::{AccountId, Aid, FolderId, PackLoc};
 use roaring::RoaringBitmap;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
@@ -125,6 +126,39 @@ pub struct DbStats {
     pub folders: Vec<FolderEpochInfo>,
     /// Aggregated `global_marks` cardinalities.
     pub global_marks: GlobalMarkCounts,
+}
+
+/// Pending article target needing body fetch (`loc IS NULL`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingBodyTarget {
+    /// Active-epoch folder article number.
+    pub num: u32,
+    /// Deduplicated global article identifier.
+    pub aid: Aid,
+}
+
+/// Selector for [`StoreReader::pending_body_targets`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchSelector {
+    /// Most recent `N` articles in the folder (by `num DESC`).
+    Recent(usize),
+    /// All articles in the folder lacking a cached body.
+    All,
+    /// Specific explicit `aid`s in the folder.
+    Aids(Vec<Aid>),
+}
+
+/// Ancestor phantom candidate discovered along a `parent` chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhantomCandidate {
+    /// Phantom `message.id`.
+    pub aid: Aid,
+    /// Normalized `Message-ID` (without angle brackets).
+    pub mid: String,
+    /// `message.xflags` bitmask (`bit 0 = remote_absent`).
+    pub xflags: i64,
+    /// Last `430` check timestamp (stored in `arrived` for phantoms).
+    pub checked_at: Option<i64>,
 }
 
 /// Sync watermark and bitmap snapshot for one folder.
@@ -685,5 +719,215 @@ impl StoreReader {
             }
         }
         Ok(out)
+    }
+
+    /// Return deduplicated `(num, aid)` targets in `folder`'s active
+    /// epoch whose `message.loc IS NULL` (already cached/pinned and
+    /// crossposted duplicates are excluded).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if `folder` is missing or SQL fails.
+    pub fn pending_body_targets(
+        &self,
+        folder: FolderId,
+        selector: &FetchSelector,
+    ) -> Result<Vec<PendingBodyTarget>, StoreError> {
+        let epoch: i64 = self
+            .conn
+            .query_row(
+                "SELECT epoch FROM folder WHERE id = ?1",
+                [folder.get()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                StoreError::NotFound(format!(
+                    "folder {}",
+                    folder.get()
+                ))
+            })?;
+
+        let mut seen_aids: HashSet<i64> = HashSet::new();
+        let mut out = Vec::new();
+
+        match selector {
+            FetchSelector::Recent(limit) => {
+                let mut stmt = self.conn.prepare(concat!(
+                    "SELECT mb.num, m.id FROM membership mb ",
+                    "JOIN message m ON m.id = mb.aid ",
+                    "WHERE mb.folder = ?1 AND mb.epoch = ?2 ",
+                    "AND m.loc IS NULL AND m.state > 0 ",
+                    "ORDER BY mb.num DESC LIMIT ?3"
+                ))?;
+                let rows = stmt.query_map(
+                    (folder.get(), epoch, *limit as i64),
+                    |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                    },
+                )?;
+                for row in rows {
+                    let (num, aid) = row?;
+                    if let Ok(n32) = u32::try_from(num)
+                        && seen_aids.insert(aid)
+                    {
+                        out.push(PendingBodyTarget {
+                            num: n32,
+                            aid: Aid::new(aid),
+                        });
+                    }
+                }
+                out.sort_unstable_by_key(|t| t.num);
+            }
+            FetchSelector::All => {
+                let mut stmt = self.conn.prepare(concat!(
+                    "SELECT mb.num, m.id FROM membership mb ",
+                    "JOIN message m ON m.id = mb.aid ",
+                    "WHERE mb.folder = ?1 AND mb.epoch = ?2 ",
+                    "AND m.loc IS NULL AND m.state > 0 ",
+                    "ORDER BY mb.num ASC"
+                ))?;
+                let rows =
+                    stmt.query_map((folder.get(), epoch), |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                    })?;
+                for row in rows {
+                    let (num, aid) = row?;
+                    if let Ok(n32) = u32::try_from(num)
+                        && seen_aids.insert(aid)
+                    {
+                        out.push(PendingBodyTarget {
+                            num: n32,
+                            aid: Aid::new(aid),
+                        });
+                    }
+                }
+            }
+            FetchSelector::Aids(aids) => {
+                let mut stmt = self.conn.prepare_cached(concat!(
+                    "SELECT mb.num, m.id FROM membership mb ",
+                    "JOIN message m ON m.id = mb.aid ",
+                    "WHERE mb.folder = ?1 AND mb.epoch = ?2 ",
+                    "AND mb.aid = ?3 AND m.loc IS NULL ",
+                    "LIMIT 1"
+                ))?;
+                for &aid in aids {
+                    if !seen_aids.insert(aid.get()) {
+                        continue;
+                    }
+                    if let Some((num, id)) = stmt
+                        .query_row(
+                            (folder.get(), epoch, aid.get()),
+                            |r| {
+                                Ok((
+                                    r.get::<_, i64>(0)?,
+                                    r.get::<_, i64>(1)?,
+                                ))
+                            },
+                        )
+                        .optional()?
+                        && let Ok(n32) = u32::try_from(num)
+                    {
+                        out.push(PendingBodyTarget {
+                            num: n32,
+                            aid: Aid::new(id),
+                        });
+                    }
+                }
+                out.sort_unstable_by_key(|t| t.num);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Walk `message.parent` upward from `start_aid` (up to
+    /// `max_depth` hops) and collect all `state = 0` phantoms.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn phantom_ancestor_chain(
+        &self,
+        start_aid: Aid,
+        max_depth: usize,
+    ) -> Result<Vec<PhantomCandidate>, StoreError> {
+        struct AncestorRow {
+            aid: i64,
+            state: i64,
+            parent: Option<i64>,
+            mid: String,
+            xflags: i64,
+            arrived: Option<i64>,
+        }
+        let mut stmt = self.conn.prepare_cached(concat!(
+            "SELECT id, state, parent, mid, xflags, arrived ",
+            "FROM message WHERE id = ?1"
+        ))?;
+        let mut out = Vec::new();
+        let mut visited: HashSet<i64> = HashSet::new();
+        let mut cur = Some(start_aid.get());
+
+        for _ in 0..=max_depth {
+            let Some(id) = cur else {
+                break;
+            };
+            if !visited.insert(id) {
+                break;
+            }
+            let row = stmt
+                .query_row([id], |r| {
+                    Ok(AncestorRow {
+                        aid: r.get(0)?,
+                        state: r.get(1)?,
+                        parent: r.get(2)?,
+                        mid: r.get(3)?,
+                        xflags: r.get(4)?,
+                        arrived: r.get(5)?,
+                    })
+                })
+                .optional()?;
+            let Some(row) = row else {
+                break;
+            };
+            if row.state == 0 {
+                out.push(PhantomCandidate {
+                    aid: Aid::new(row.aid),
+                    mid: row.mid,
+                    xflags: row.xflags,
+                    checked_at: row.arrived,
+                });
+            }
+            cur = row.parent;
+        }
+        Ok(out)
+    }
+
+    /// Fetch `(state, loc)` for a single message `aid`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite query or invalid `PackLoc`.
+    pub fn message_body_loc(
+        &self,
+        aid: Aid,
+    ) -> Result<Option<(i64, Option<PackLoc>)>, StoreError> {
+        let row: Option<(i64, Option<i64>)> = self
+            .conn
+            .query_row(
+                "SELECT state, loc FROM message WHERE id = ?1",
+                [aid.get()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match row {
+            None => Ok(None),
+            Some((state, None)) => Ok(Some((state, None))),
+            Some((state, Some(raw))) => {
+                let loc = PackLoc::from_raw(raw).map_err(|e| {
+                    StoreError::InvalidInput(e.to_string())
+                })?;
+                Ok(Some((state, Some(loc))))
+            }
+        }
     }
 }

@@ -16,6 +16,7 @@
 //! Non-exhaustive error types for `nnus-sync`.
 
 use nnus_nntp::NntpError;
+use nnus_pack::PackError;
 use nnus_store::StoreError;
 use nnus_thread::ThreadError;
 use thiserror::Error;
@@ -28,6 +29,10 @@ pub enum SyncError {
     #[error("nntp error: {0}")]
     Nntp(#[from] NntpError),
 
+    /// Packfile storage error.
+    #[error("pack error: {0}")]
+    Pack(#[from] PackError),
+
     /// SQLite store error.
     #[error("store error: {0}")]
     Store(#[from] StoreError),
@@ -35,6 +40,10 @@ pub enum SyncError {
     /// Thread stitching or rethreading error.
     #[error("thread error: {0}")]
     Thread(#[from] ThreadError),
+
+    /// Filesystem I/O error.
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
 
     /// JSON serialization error.
     #[error("json error: {0}")]

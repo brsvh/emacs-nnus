@@ -16,9 +16,16 @@
 //! Multi-protocol synchronization and backfill orchestration
 //! (`nnus-sync`).
 
+mod body;
 mod error;
 mod nntp;
 
+pub use body::{
+    BodyBenchReport, BodyFetchReport, FetchConfig, HealBenchReport,
+    HealConfig, HealDepth, HealReport, MAX_HEAL_DEPTH,
+    REMOTE_ABSENT_COOLDOWN_SECS, bench_nntp_bodies_readonly,
+    bench_nntp_heal_readonly, fetch_nntp_bodies, heal_ancestors,
+};
 pub use error::SyncError;
 pub use nntp::{
     BackfillConfig, BackfillReport, NntpBenchReport,
