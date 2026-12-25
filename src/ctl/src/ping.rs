@@ -219,7 +219,7 @@ fn make_pattern(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i & 0xff) as u8).collect()
 }
 
-fn rpc_call<T: Serialize>(
+pub(crate) fn rpc_call<T: Serialize>(
     stream: &mut UnixStream,
     id: u64,
     method: &str,

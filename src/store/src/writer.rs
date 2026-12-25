@@ -146,6 +146,8 @@ pub struct FetchedBodyUpdate {
     pub body_h: [u8; 16],
     /// Raw RFC 5322 byte length.
     pub bytes: i64,
+    /// Optional 8-bit `message.mime_class` bitmask.
+    pub mime_class: Option<i64>,
 }
 
 /// Healed phantom/header update applied in `W3` after `W2 fdatasync`.
@@ -161,6 +163,8 @@ pub struct HealedMessageUpdate {
     pub bytes: i64,
     /// Line count of the article.
     pub lines: i64,
+    /// Optional 8-bit `message.mime_class` bitmask.
+    pub mime_class: Option<i64>,
     /// Parsed `Date` UTC timestamp, if valid.
     pub date: Option<i64>,
     /// Decoded `Subject`.
@@ -2517,7 +2521,8 @@ impl WriterEngine {
                 "UPDATE message SET ",
                 "state = CASE WHEN state = 3 THEN 3 ELSE 2 END, ",
                 "loc = ?1, body_h = ?2, bytes = ?3, ",
-                "xflags = xflags & ?4 WHERE id = ?5"
+                "mime_class = COALESCE(?4, mime_class), ",
+                "xflags = xflags & ?5 WHERE id = ?6"
             ))?;
             let mut iq = tx.prepare_cached(
                 "INSERT INTO index_queue(aid, op) VALUES (?1, 2)",
@@ -2527,6 +2532,7 @@ impl WriterEngine {
                     u.loc.as_raw(),
                     u.body_h.as_slice(),
                     u.bytes,
+                    u.mime_class,
                     clr_mask,
                     u.aid.get(),
                 ))?;
@@ -2557,9 +2563,10 @@ impl WriterEngine {
                 "UPDATE message SET ",
                 "state = CASE WHEN state = 3 THEN 3 ELSE 2 END, ",
                 "loc = ?1, body_h = ?2, bytes = ?3, lines = ?4, ",
-                "date = COALESCE(?5, date), arrived = ?6, ",
-                "subject = ?7, author = ?8, refs = ?9, ",
-                "subj_h = ?10, xflags = xflags & ?11 WHERE id = ?12"
+                "mime_class = COALESCE(?5, mime_class), ",
+                "date = COALESCE(?6, date), arrived = ?7, ",
+                "subject = ?8, author = ?9, refs = ?10, ",
+                "subj_h = ?11, xflags = xflags & ?12 WHERE id = ?13"
             ))?;
             let mut iq = tx.prepare_cached(
                 "INSERT INTO index_queue(aid, op) VALUES (?1, 2)",
@@ -2570,6 +2577,7 @@ impl WriterEngine {
                     u.body_h.as_slice(),
                     u.bytes,
                     u.lines,
+                    u.mime_class,
                     u.date,
                     now,
                     &u.subject,

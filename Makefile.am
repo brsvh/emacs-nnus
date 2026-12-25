@@ -56,12 +56,23 @@ EXTRA_DIST = \
 	src/ctl/src/pack.rs \
 	src/ctl/src/ping.rs \
 	src/ctl/src/platform.rs \
+	src/ctl/src/show.rs \
 	src/ctl/src/sync.rs \
 	src/ctl/src/thread.rs \
 	src/daemon/Cargo.toml \
 	src/daemon/src/main.rs \
 	src/daemon/src/runtime.rs \
 	src/daemon/src/server.rs \
+	src/daemon/src/stage.rs \
+	src/mime/Cargo.toml \
+	src/mime/src/charset.rs \
+	src/mime/src/classify.rs \
+	src/mime/src/decode.rs \
+	src/mime/src/error.rs \
+	src/mime/src/flowed.rs \
+	src/mime/src/html.rs \
+	src/mime/src/lib.rs \
+	src/mime/src/parts.rs \
 	src/nntp/Cargo.toml \
 	src/nntp/src/lib.rs \
 	src/nntp/src/overview.rs \
@@ -124,6 +135,7 @@ EXTRA_DIST = \
 	test/rust/tests/m4_blackbox.rs \
 	test/rust/tests/m5_blackbox.rs \
 	test/rust/tests/m6_blackbox.rs \
+	test/rust/tests/m7_blackbox.rs \
 	test/rust/tests/smoke.rs
 
 .PHONY: \

@@ -20,6 +20,7 @@ mod doctor;
 mod pack;
 mod ping;
 mod platform;
+mod show;
 mod sync;
 mod thread;
 
@@ -93,7 +94,15 @@ fn print_help(out: &mut impl Write) {
     );
     let _ = writeln!(
         out,
-        "  bench TARGET     run read-only NNTP regression benchmark"
+        "  show AID         decode and display article parts or raw"
+    );
+    let _ = writeln!(
+        out,
+        "  stage stats      inspect nnusd tmpfs stage/ LRU occupancy"
+    );
+    let _ = writeln!(
+        out,
+        "  bench TARGET     run NNTP or MIME regression benchmarks"
     );
     let _ = writeln!(out);
     let _ = writeln!(out, "Options:");
@@ -306,6 +315,8 @@ fn run(
         Some("backfill") => sync::run_backfill(&args[1..], out, err),
         Some("fetch") => sync::run_fetch(&args[1..], out, err),
         Some("heal") => sync::run_heal(&args[1..], out, err),
+        Some("show") => show::run_show(&args[1..], out, err),
+        Some("stage") => show::run_stage(&args[1..], out, err),
         Some("bench") => sync::run_bench(&args[1..], out, err),
         Some(other) => {
             let _ = writeln!(

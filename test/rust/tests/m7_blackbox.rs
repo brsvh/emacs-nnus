@@ -1,0 +1,721 @@
+// Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>
+
+// nnus is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+
+// nnus is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+// General Public License for more details.
+
+// You should have received a copy of the GNU General Public License
+// along with nnus.  If not, see <https://www.gnu.org/licenses/>.
+
+//! M7 black-box integration tests: MIME decoding, HTML sanitization,
+//! `format=flowed`, binary/patch classification, `stage/` LRU quota,
+//! `nnusd` `article.get`/`article.raw`/`stage.stats`, and real `p3a`
+//! 2,289-article corpus verification.
+
+use std::env;
+use std::fs;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use nnus_core::PackId;
+use nnus_mime::{
+    DecodeOptions, MimeClass, PartKind, classify_raw, decode_article,
+};
+use nnus_pack::{PackWriter, Pool, RecordKind};
+use nnus_proto::{
+    ArticleGetParams, ArticleGetResult, FrameKind, HelloParams,
+    HelloResult, PROTOCOL_VERSION, RawFrame, RequestEnvelope,
+    ResponseEnvelope, StageStatsResult,
+};
+use nnus_store::{
+    FetchedBodyUpdate, PackMetaUpdate, StoreWriter, mid_hash,
+};
+use serde_json::Value;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn temp_dir(label: &str) -> PathBuf {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = env::temp_dir().join(format!(
+        "nnus-m7-{label}-{}-{seq}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+fn find_bin(name: &str) -> Result<PathBuf, String> {
+    let env_key = match name {
+        "nnusd" => "NNUSD_BIN",
+        "nnusctl" => "NNUSCTL_BIN",
+        _ => "",
+    };
+    if !env_key.is_empty()
+        && let Ok(explicit) = env::var(env_key)
+    {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    let exe = env::current_exe().map_err(|e| e.to_string())?;
+    if let Some(profile_dir) = exe.parent().and_then(Path::parent) {
+        let same = profile_dir.join(name);
+        if same.is_file() {
+            return Ok(same);
+        }
+        if let Some(target_dir) = profile_dir.parent() {
+            for prof in ["release", "debug"] {
+                let cand = target_dir.join(prof).join(name);
+                if cand.is_file() {
+                    return Ok(cand);
+                }
+            }
+        }
+    }
+    Err(format!("could not locate built binary '{name}'"))
+}
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn wait_for_socket(sock: &Path, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if sock.exists() && UnixStream::connect(sock).is_ok() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+fn rpc_roundtrip(
+    stream: &mut UnixStream,
+    id: u64,
+    method: &str,
+    params: Value,
+) -> Result<(Value, Vec<u8>), String> {
+    let env = RequestEnvelope {
+        i: id,
+        m: method.to_owned(),
+        p: params,
+    };
+    let frame = RawFrame::from_json(FrameKind::Request, &env, vec![])
+        .map_err(|e| e.to_string())?;
+    frame.write_to(stream).map_err(|e| e.to_string())?;
+    let reply = RawFrame::read_from(stream)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "EOF from nnusd".to_owned())?;
+    if reply.kind != FrameKind::Response {
+        return Err(format!(
+            "unexpected frame kind {:?}: {}",
+            reply.kind,
+            String::from_utf8_lossy(&reply.json)
+        ));
+    }
+    let resp: ResponseEnvelope = serde_json::from_slice(&reply.json)
+        .map_err(|e| e.to_string())?;
+    Ok((resp.r, reply.blob))
+}
+
+#[test]
+fn mime_charsets_flowed_html_binary_and_patch_fixtures() {
+    // 1. Malformed charset names (`3dutf-8`, `utf-8stipulation`),
+    //    GB2312, and bare invalid UTF-8 8-bit bytes.
+    let malformed_3d = concat!(
+        "From: User <u@example.org>\r\n",
+        "Subject: =?utf-8?B?5rWL6K+V?=\r\n",
+        "Content-Type: text/plain; charset=3dutf-8\r\n\r\n",
+        "Hello UTF-8!\r\n"
+    )
+    .as_bytes();
+    let d1 = decode_article(malformed_3d, &DecodeOptions::default());
+    assert!(
+        d1.headers
+            .iter()
+            .any(|(k, v)| k == "Subject" && v == "测试")
+    );
+    assert_eq!(d1.parts[0].payload.as_text(), Some("Hello UTF-8!\n"));
+
+    let mut gb2312 = Vec::new();
+    gb2312.extend_from_slice(
+        concat!(
+            "From: CN <cn@example.org>\r\n",
+            "Subject: GB2312\r\n",
+            "Content-Type: text/plain; charset=gb2312\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    gb2312.extend_from_slice(&[0xD6, 0xD0, 0xCE, 0xC4, b'\r', b'\n']);
+    let d_gb = decode_article(&gb2312, &DecodeOptions::default());
+    assert_eq!(d_gb.parts[0].payload.as_text(), Some("中文\n"));
+    assert!(d_gb.mime_class.contains(MimeClass::NON_UTF8));
+
+    let mut bare8 = Vec::new();
+    bare8.extend_from_slice(b"From: FR <fr@example.org>\r\n");
+    bare8.extend_from_slice(b"Subject: Bare8\r\n\r\ncaf\xe9\r\n");
+    let d_bare = decode_article(&bare8, &DecodeOptions::default());
+    assert_eq!(d_bare.parts[0].payload.as_text(), Some("café\n"));
+    assert!(d_bare.mime_class.contains(MimeClass::NON_UTF8));
+
+    // 2. RFC 3676 format=flowed (DelSp=yes + space-unstuff + quote
+    //    folding + signature separator).
+    let flowed = concat!(
+        "From: Flow <f@example.org>\r\n",
+        "Subject: Flowed\r\n",
+        "Content-Type: text/plain; charset=utf-8; ",
+        "format=flowed; delsp=yes\r\n\r\n",
+        "Line one \r\n",
+        " continues here.\r\n",
+        "> Q1\r\n",
+        "> Q2\r\n",
+        "> Q3\r\n",
+        "> Q4\r\n",
+        "-- \r\n",
+        "Sig line\r\n"
+    )
+    .as_bytes();
+    let df = decode_article(flowed, &DecodeOptions::default());
+    assert_eq!(df.parts[0].kind, PartKind::Text);
+    assert_eq!(
+        df.parts[0].payload.as_text(),
+        Some("Line onecontinues here.")
+    );
+    assert_eq!(df.parts[1].kind, PartKind::Quote);
+    assert!(df.parts[1].fold);
+    assert_eq!(df.parts[2].kind, PartKind::Signature);
+
+    // 3. Evil HTML sanitization + multipart/alternative preference.
+    let evil_html = concat!(
+        "From: Evil <e@example.org>\r\n",
+        "Subject: HTML test\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: multipart/alternative; ",
+        "boundary=\"B1\"\r\n\r\n",
+        "--B1\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+        "Plain fallback.\r\n",
+        "--B1\r\n",
+        "Content-Type: text/html; charset=utf-8\r\n\r\n",
+        "<html><body><script>alert(1)</script>",
+        "<iframe src=\"https://evil.invalid/x\"></iframe>",
+        "<img src=\"https://track.invalid/t.gif\" width=1 height=1>",
+        "<p>Safe <a href=\"javascript:steal()\">link</a> text.</p>",
+        "</body></html>\r\n",
+        "--B1--\r\n"
+    )
+    .as_bytes();
+    let d_plain =
+        decode_article(evil_html, &DecodeOptions::default());
+    assert!(d_plain.mime_class.contains(MimeClass::MULTIPART));
+    assert!(d_plain.mime_class.contains(MimeClass::HTML));
+    assert_eq!(d_plain.parts[0].kind, PartKind::Text);
+
+    let d_html = decode_article(
+        evil_html,
+        &DecodeOptions {
+            prefer: vec![
+                "text/html".to_owned(),
+                "text/plain".to_owned(),
+            ],
+            quote_fold: true,
+        },
+    );
+    assert_eq!(d_html.parts[0].kind, PartKind::HtmlText);
+    let htxt = d_html.parts[0].payload.as_text().unwrap_or("");
+    assert!(htxt.contains("Safe"));
+    assert!(!htxt.contains("alert"));
+    assert!(!htxt.contains("javascript:"));
+    assert!(!htxt.contains("track.invalid"));
+    assert!(!htxt.contains("evil.invalid"));
+
+    // 4. Synthetic yEnc & uuencode fixtures (Appendix B #7).
+    let yenc = concat!(
+        "From: Bin <b@example.org>\r\n",
+        "Subject: yEnc\r\n\r\n",
+        "=ybegin line=128 size=10 name=foo.bin\r\n",
+        "data\r\n=yend size=10\r\n"
+    )
+    .as_bytes();
+    assert!(classify_raw(yenc).contains(MimeClass::BINARY));
+
+    let uu = concat!(
+        "From: Bin <b@example.org>\r\n",
+        "Subject: uu\r\n\r\n",
+        "begin 644 demo.bin\r\n",
+        "$=&5S=`\r\n`\r\nend\r\n"
+    )
+    .as_bytes();
+    assert!(classify_raw(uu).contains(MimeClass::BINARY));
+}
+
+#[test]
+fn daemon_show_stage_lru_quota_and_no_tmpfs_degrade()
+-> Result<(), String> {
+    let nnusd = find_bin("nnusd")?;
+    let nnusctl = find_bin("nnusctl")?;
+
+    let work = temp_dir("daemon-show");
+    let db = work.join("meta.sqlite");
+    let pack_dir = work.join("cache").join("g1");
+    fs::create_dir_all(&pack_dir).map_err(|e| e.to_string())?;
+
+    // Build 3 test articles:
+    //  aid=1: > 40 KiB git patch (triggers stage/ > 32 KiB)
+    //  aid=2: > 40 KiB git patch (triggers LRU at 64 KiB cap)
+    //  aid=3: multipart/mixed with PNG image + PDF attachment
+    let raw1 = make_large_patch("patch-1@test.local", 42_000);
+    let raw2 = make_large_patch("patch-2@test.local", 42_000);
+    let raw3 = make_multipart_image_and_pdf();
+
+    let writer = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+    writer
+        .ensure_zdict_row(0, "none", &[0u8; 32], "", 0)
+        .map_err(|e| e.to_string())?;
+
+    let a1 = writer
+        .insert_message_with_hash(
+            mid_hash("patch-1@test.local"),
+            "patch-1@test.local",
+            Some("[PATCH 1]"),
+            Some("Dev"),
+            Some(1_766_700_001),
+            1,
+        )
+        .map_err(|e| e.to_string())?;
+    let a2 = writer
+        .insert_message_with_hash(
+            mid_hash("patch-2@test.local"),
+            "patch-2@test.local",
+            Some("[PATCH 2]"),
+            Some("Dev"),
+            Some(1_766_700_002),
+            1,
+        )
+        .map_err(|e| e.to_string())?;
+    let a3 = writer
+        .insert_message_with_hash(
+            mid_hash("media-3@test.local"),
+            "media-3@test.local",
+            Some("Media"),
+            Some("Dev"),
+            Some(1_766_700_003),
+            1,
+        )
+        .map_err(|e| e.to_string())?;
+
+    let pid = PackId::new(1).map_err(|e| e.to_string())?;
+    let pack_path = pack_dir.join("pack-00000001.nnpk");
+    let mut pw =
+        PackWriter::create(&pack_path, Pool::Cache, pid, None)
+            .map_err(|e| e.to_string())?;
+    let r1 = pw
+        .append(a1, RecordKind::ArticleRaw, &raw1)
+        .map_err(|e| e.to_string())?;
+    let r2 = pw
+        .append(a2, RecordKind::ArticleRaw, &raw2)
+        .map_err(|e| e.to_string())?;
+    let r3 = pw
+        .append(a3, RecordKind::ArticleRaw, &raw3)
+        .map_err(|e| e.to_string())?;
+    pw.sync().map_err(|e| e.to_string())?;
+    let meta = PackMetaUpdate {
+        pack_id: pid,
+        pool: Pool::Cache as i64,
+        generation: 1,
+        path: pack_path.display().to_string(),
+        dict_id: 0,
+        level: 3,
+        state: 0,
+        frames: 3,
+        bytes: pw.current_offset() as i64,
+        live_frames: 3,
+        live_bytes: i64::from(
+            r1.comp_len + r2.comp_len + r3.comp_len,
+        ),
+        sealed: None,
+    };
+    writer
+        .record_fetched_bodies(
+            vec![
+                FetchedBodyUpdate {
+                    aid: a1,
+                    loc: r1.loc,
+                    body_h: [1u8; 16],
+                    bytes: i64::from(r1.raw_len),
+                    mime_class: Some(classify_raw(&raw1).as_i64()),
+                },
+                FetchedBodyUpdate {
+                    aid: a2,
+                    loc: r2.loc,
+                    body_h: [2u8; 16],
+                    bytes: i64::from(r2.raw_len),
+                    mime_class: Some(classify_raw(&raw2).as_i64()),
+                },
+                FetchedBodyUpdate {
+                    aid: a3,
+                    loc: r3.loc,
+                    body_h: [3u8; 16],
+                    bytes: i64::from(r3.raw_len),
+                    mime_class: Some(classify_raw(&raw3).as_i64()),
+                },
+            ],
+            Some(meta),
+        )
+        .map_err(|e| e.to_string())?;
+    writer.shutdown().map_err(|e| e.to_string())?;
+
+    // Sub-test 1: Standalone `nnusctl show --db ... --json`.
+    let out_standalone = Command::new(&nnusctl)
+        .args([
+            "show",
+            &a3.get().to_string(),
+            "--db",
+            &db.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out_standalone.status.success() {
+        return Err(format!(
+            "standalone show failed: {}",
+            String::from_utf8_lossy(&out_standalone.stderr)
+        ));
+    }
+    let j3: Value = serde_json::from_slice(&out_standalone.stdout)
+        .map_err(|e| e.to_string())?;
+    let parts3 = j3["parts"]
+        .as_array()
+        .ok_or_else(|| "missing parts".to_owned())?;
+    assert!(
+        parts3.iter().any(|p| p["kind"] == "image"
+            && p["w"] == 16
+            && p["h"] == 16),
+        "expected probed 16x16 PNG part: {parts3:?}"
+    );
+    assert!(
+        parts3
+            .iter()
+            .any(|p| p["kind"] == "attachment"
+                && p["name"] == "spec.pdf"),
+        "expected spec.pdf attachment part: {parts3:?}"
+    );
+
+    // Sub-test 2: Daemon with real tmpfs XDG_RUNTIME_DIR and 64 KiB
+    // session quota -> verify staging bypass AND LRU eviction!
+    if let Ok(rt_dir) = env::var("XDG_RUNTIME_DIR")
+        && Path::new(&rt_dir).is_dir()
+    {
+        let rt_sub = PathBuf::from(&rt_dir)
+            .join(format!("nnus-m7-rt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&rt_sub);
+        fs::create_dir_all(&rt_sub).map_err(|e| e.to_string())?;
+        let sock = rt_sub.join("nnusd.sock");
+
+        let child = Command::new(&nnusd)
+            .env("XDG_RUNTIME_DIR", &rt_sub)
+            .args([
+                "--foreground",
+                "--socket",
+                &sock.display().to_string(),
+                "--db",
+                &db.display().to_string(),
+                "--stage-session-quota",
+                "65536",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let _guard = ChildGuard(child);
+        if !wait_for_socket(&sock, Duration::from_secs(5)) {
+            return Err("nnusd socket did not appear".to_owned());
+        }
+
+        // Open a single persistent session to observe LRU eviction
+        // between article 1 (>40 KiB) and article 2 (>40 KiB) under
+        // the 65,536-byte session cap.
+        let mut stream =
+            UnixStream::connect(&sock).map_err(|e| e.to_string())?;
+        let (h_val, _) = rpc_roundtrip(
+            &mut stream,
+            1,
+            "hello",
+            serde_json::to_value(&HelloParams {
+                proto: PROTOCOL_VERSION,
+                client: "m7-test".to_owned(),
+                emacs: None,
+                session: "m7-lru-sess".to_owned(),
+            })
+            .map_err(|e| e.to_string())?,
+        )?;
+        let hello: HelloResult = serde_json::from_value(h_val)
+            .map_err(|e| e.to_string())?;
+        assert!(hello.stage.is_some(), "expected tmpfs stage active");
+
+        let (g1_val, _) = rpc_roundtrip(
+            &mut stream,
+            2,
+            "article.get",
+            serde_json::to_value(&ArticleGetParams {
+                aid: a1.get(),
+                prefer: vec!["text/plain".to_owned()],
+                raw: false,
+                quote_fold: true,
+            })
+            .map_err(|e| e.to_string())?,
+        )?;
+        let g1: ArticleGetResult = serde_json::from_value(g1_val)
+            .map_err(|e| e.to_string())?;
+        let f1 =
+            g1.parts.iter().find_map(|p| p.file.clone()).ok_or_else(
+                || "expected staged diff for aid 1".to_owned(),
+            )?;
+        assert!(Path::new(&f1).exists());
+
+        // Fetch aid 2 (> 40 KiB) -> 42K + 42K > 64K -> must evict f1!
+        let (g2_val, _) = rpc_roundtrip(
+            &mut stream,
+            3,
+            "article.get",
+            serde_json::to_value(&ArticleGetParams {
+                aid: a2.get(),
+                prefer: vec!["text/plain".to_owned()],
+                raw: false,
+                quote_fold: true,
+            })
+            .map_err(|e| e.to_string())?,
+        )?;
+        let g2: ArticleGetResult = serde_json::from_value(g2_val)
+            .map_err(|e| e.to_string())?;
+        let f2 =
+            g2.parts.iter().find_map(|p| p.file.clone()).ok_or_else(
+                || "expected staged diff for aid 2".to_owned(),
+            )?;
+        assert!(Path::new(&f2).exists());
+        assert!(
+            !Path::new(&f1).exists(),
+            "LRU should have evicted oldest staged file {f1}"
+        );
+
+        // Verify `nnusctl stage stats --json` reports the eviction.
+        let st_out = Command::new(&nnusctl)
+            .env("XDG_RUNTIME_DIR", &rt_sub)
+            .args([
+                "stage",
+                "stats",
+                "--socket",
+                &sock.display().to_string(),
+                "--json",
+            ])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !st_out.status.success() {
+            return Err(format!(
+                "stage stats failed: {}",
+                String::from_utf8_lossy(&st_out.stderr)
+            ));
+        }
+        let stats: StageStatsResult =
+            serde_json::from_slice(&st_out.stdout)
+                .map_err(|e| e.to_string())?;
+        assert!(stats.enabled);
+        assert!(
+            stats.evictions >= 1,
+            "expected >=1 eviction: {stats:?}"
+        );
+        assert!(stats.bytes_used <= 65_536);
+
+        drop(stream);
+        drop(_guard);
+        let _ = fs::remove_dir_all(&rt_sub);
+    }
+
+    // Sub-test 3: Degraded mode without XDG_RUNTIME_DIR -> in-band
+    // blob delivery of > 40 KiB patch, stage.enabled == false.
+    let sock_deg = work.join("nnusd-deg.sock");
+    let child_deg = Command::new(&nnusd)
+        .env_remove("XDG_RUNTIME_DIR")
+        .env("XDG_STATE_HOME", work.join("state"))
+        .args([
+            "--foreground",
+            "--socket",
+            &sock_deg.display().to_string(),
+            "--db",
+            &db.display().to_string(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let _guard_deg = ChildGuard(child_deg);
+    if !wait_for_socket(&sock_deg, Duration::from_secs(5)) {
+        return Err("degraded nnusd socket did not appear".to_owned());
+    }
+
+    let deg_show = Command::new(&nnusctl)
+        .env_remove("XDG_RUNTIME_DIR")
+        .args([
+            "show",
+            &a1.get().to_string(),
+            "--socket",
+            &sock_deg.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !deg_show.status.success() {
+        return Err(format!(
+            "degraded show failed: {}",
+            String::from_utf8_lossy(&deg_show.stderr)
+        ));
+    }
+    let deg_res: ArticleGetResult =
+        serde_json::from_slice(&deg_show.stdout)
+            .map_err(|e| e.to_string())?;
+    assert!(
+        deg_res.parts.iter().all(|p| p.file.is_none()),
+        "degraded mode must never stage files"
+    );
+    assert!(
+        deg_res.parts.iter().any(|p| p.kind == "diff"
+            && p.blob.is_some()
+            && p.bytes > 32_768),
+        "expected >32 KiB diff delivered in-band"
+    );
+
+    let deg_stats_out = Command::new(&nnusctl)
+        .env_remove("XDG_RUNTIME_DIR")
+        .args([
+            "stage",
+            "stats",
+            "--socket",
+            &sock_deg.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .map_err(|e| e.to_string())?;
+    let deg_stats: StageStatsResult =
+        serde_json::from_slice(&deg_stats_out.stdout)
+            .map_err(|e| e.to_string())?;
+    assert!(!deg_stats.enabled);
+
+    drop(_guard_deg);
+    let _ = fs::remove_dir_all(&work);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires local p3a 2,289-article corpus"]
+fn live_p3a_2289_real_corpus_zero_panic_and_throughput()
+-> Result<(), String> {
+    let dir = Path::new("/tmp/nnus-probe/data/articles");
+    if !dir.is_dir() {
+        return Err(
+            "missing /tmp/nnus-probe/data/articles".to_owned()
+        );
+    }
+    let nnusctl = find_bin("nnusctl")?;
+    let out = Command::new(&nnusctl)
+        .args(["bench", "mime", &dir.display().to_string(), "--json"])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(format!(
+            "bench mime failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let v: Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| e.to_string())?;
+    assert_eq!(v["articles"].as_u64(), Some(2289));
+    assert_eq!(v["utf8_lf_valid"].as_bool(), Some(true));
+    let rate =
+        v["single_thread_articles_per_sec"].as_f64().unwrap_or(0.0);
+    let p95 = v["patch_64k_p95_ms"].as_f64().unwrap_or(999.0);
+    assert!(
+        rate >= 2_000.0,
+        "MIME throughput {rate:.1} art/s < 2,000 art/s"
+    );
+    assert!(
+        p95 <= 2.0,
+        "64 KiB patch decode P95 {p95:.3} ms > 2.0 ms"
+    );
+    Ok(())
+}
+
+fn make_large_patch(mid: &str, min_bytes: usize) -> Vec<u8> {
+    let mut s = format!(
+        concat!(
+            "From: Dev <dev@example.org>\r\n",
+            "Subject: [PATCH] Large diff\r\n",
+            "Date: Fri, 26 Dec 2026 07:00:00 +0000\r\n",
+            "Message-ID: <{}>\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+            "Summary line.\r\n\r\n",
+            "diff --git a/src/a.c b/src/a.c\r\n",
+            "--- a/src/a.c\r\n",
+            "+++ b/src/a.c\r\n",
+            "@@ -1,400 +1,400 @@\r\n"
+        ),
+        mid
+    );
+    let mut i = 0usize;
+    while s.len() < min_bytes {
+        s.push_str(&format!("-    old_line_{i:04}();\r\n"));
+        s.push_str(&format!("+    new_line_{i:04}();\r\n"));
+        i += 1;
+    }
+    s.into_bytes()
+}
+
+fn make_multipart_image_and_pdf() -> Vec<u8> {
+    // Minimal 16x16 PNG header (24 bytes) base64-encoded:
+    // 89 50 4E 47 0D 0A 1A 0A 00 00 00 0D 49 48 44 52
+    // 00 00 00 10 00 00 00 10
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQ";
+    let pdf_b64 = "JVBERi0xLjQK";
+    format!(
+        concat!(
+            "From: Media <m@example.org>\r\n",
+            "Subject: Media message\r\n",
+            "Message-ID: <media-3@test.local>\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"MIX\"\r\n\r\n",
+            "--MIX\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+            "See attached PNG and PDF.\r\n",
+            "--MIX\r\n",
+            "Content-Type: image/png; name=\"icon.png\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "{}\r\n",
+            "--MIX\r\n",
+            "Content-Type: application/pdf; name=\"spec.pdf\"\r\n",
+            "Content-Disposition: attachment; ",
+            "filename=\"spec.pdf\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "{}\r\n",
+            "--MIX--\r\n"
+        ),
+        png_b64, pdf_b64
+    )
+    .into_bytes()
+}

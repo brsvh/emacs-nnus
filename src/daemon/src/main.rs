@@ -17,6 +17,7 @@
 
 mod runtime;
 mod server;
+mod stage;
 
 use std::env;
 use std::io::{self, Write};
@@ -35,6 +36,8 @@ enum Command {
     Serve {
         foreground: bool,
         socket: Option<PathBuf>,
+        db: Option<PathBuf>,
+        stage_session_quota: Option<u64>,
     },
 }
 
@@ -45,6 +48,8 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
 
     let mut foreground = false;
     let mut socket: Option<PathBuf> = None;
+    let mut db: Option<PathBuf> = None;
+    let mut stage_session_quota: Option<u64> = None;
     let mut idx = 0usize;
 
     while idx < args.len() {
@@ -69,6 +74,55 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 }
                 socket = Some(PathBuf::from(val));
             }
+            "--db" => {
+                idx += 1;
+                let Some(val) = args.get(idx) else {
+                    return Err(
+                        "option '--db' requires a path".to_owned()
+                    );
+                };
+                db = Some(PathBuf::from(val));
+            }
+            _ if arg.starts_with("--db=") => {
+                let val = &arg["--db=".len()..];
+                if val.is_empty() {
+                    return Err(
+                        "option '--db' requires a path".to_owned()
+                    );
+                }
+                db = Some(PathBuf::from(val));
+            }
+            "--stage-session-quota" => {
+                idx += 1;
+                let Some(val) = args.get(idx) else {
+                    return Err(concat!(
+                        "option '--stage-session-quota' ",
+                        "requires bytes"
+                    )
+                    .to_owned());
+                };
+                let n = val.parse::<u64>().map_err(|_| {
+                    format!("invalid stage quota '{val}'")
+                })?;
+                if n == 0 {
+                    return Err(
+                        "stage quota must be positive".to_owned()
+                    );
+                }
+                stage_session_quota = Some(n);
+            }
+            _ if arg.starts_with("--stage-session-quota=") => {
+                let val = &arg["--stage-session-quota=".len()..];
+                let n = val.parse::<u64>().map_err(|_| {
+                    format!("invalid stage quota '{val}'")
+                })?;
+                if n == 0 {
+                    return Err(
+                        "stage quota must be positive".to_owned()
+                    );
+                }
+                stage_session_quota = Some(n);
+            }
             other => {
                 return Err(format!("unrecognized option '{other}'"));
             }
@@ -76,7 +130,12 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         idx += 1;
     }
 
-    Ok(Command::Serve { foreground, socket })
+    Ok(Command::Serve {
+        foreground,
+        socket,
+        db,
+        stage_session_quota,
+    })
 }
 
 fn print_help(out: &mut impl Write) {
@@ -94,6 +153,17 @@ fn print_help(out: &mut impl Write) {
     let _ = writeln!(
         out,
         "      --socket=PATH      listen on Unix socket PATH"
+    );
+    let _ = writeln!(
+        out,
+        "      --db=FILE          SQLite metadata database path"
+    );
+    let _ = writeln!(
+        out,
+        concat!(
+            "      --stage-session-quota=BYTES\n",
+            "                         per-session stage/ LRU quota"
+        )
     );
     let _ = writeln!(
         out,
@@ -120,11 +190,17 @@ fn init_tracing() {
 
 fn run_server(
     socket: Option<PathBuf>,
+    db: Option<PathBuf>,
+    stage_session_quota: Option<u64>,
     err: &mut impl Write,
 ) -> ExitCode {
     init_tracing();
 
-    let paths = match DaemonPaths::resolve(socket.as_deref()) {
+    let paths = match DaemonPaths::resolve(
+        socket.as_deref(),
+        db.as_deref(),
+        stage_session_quota,
+    ) {
         Ok(p) => p,
         Err(e) => {
             let _ = writeln!(err, "nnusd: {e}");
@@ -198,7 +274,9 @@ fn run(
         Ok(Command::Serve {
             foreground: true,
             socket,
-        }) => run_server(socket, err),
+            db,
+            stage_session_quota,
+        }) => run_server(socket, db, stage_session_quota, err),
         Err(msg) => {
             let _ = writeln!(err, "nnusd: {msg}");
             let _ = writeln!(
@@ -261,6 +339,8 @@ mod tests {
                 socket: Some(PathBuf::from(
                     "/run/user/1000/nnus/test.sock"
                 )),
+                db: None,
+                stage_session_quota: None,
             })
         );
     }

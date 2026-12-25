@@ -460,11 +460,14 @@ pub async fn fetch_nntp_bodies(
                     raw_total += u64::from(rec.raw_len);
                     comp_total += u64::from(rec.comp_len);
                     stored += 1;
+                    let mime_class =
+                        Some(nnus_mime::classify_raw(&raw).as_i64());
                     pending.push(FetchedBodyUpdate {
                         aid,
                         loc: rec.loc,
                         body_h,
                         bytes: i64::from(rec.raw_len),
+                        mime_class,
                     });
 
                     if pending.len() >= BODY_FLUSH_THRESHOLD {
@@ -726,12 +729,17 @@ pub async fn heal_ancestors(
                             if let Some(sm) = sealed_opt {
                                 w.upsert_pack_meta(sm)?;
                             }
+                            let mime_class = Some(
+                                nnus_mime::classify_raw(&raw)
+                                    .as_i64(),
+                            );
                             updates.push(HealedMessageUpdate {
                                 aid,
                                 loc: rec.loc,
                                 body_h,
                                 bytes: i64::from(rec.raw_len),
                                 lines: parsed.lines,
+                                mime_class,
                                 date: parsed.date,
                                 subject: parsed.subject,
                                 author: parsed.author,

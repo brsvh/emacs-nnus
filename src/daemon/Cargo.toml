@@ -8,7 +8,10 @@ license.workspace = true
 
 [dependencies]
 nnus-core.workspace = true
+nnus-mime.workspace = true
+nnus-pack.workspace = true
 nnus-proto.workspace = true
+nnus-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

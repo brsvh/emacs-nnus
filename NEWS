@@ -28,6 +28,11 @@ Added 'nnusd --foreground [--socket PATH]' with 'flock' single-instance
 locking, 0600 socket permissions, protocol version 1 'hello' and 'ping'
 RPCs, automatic tmpfs 'stage/<session>/' cleanup, and in-band fallback.
 
+*** Article decoding RPCs and quota-enforced stage/ LRU manager.
+Added 'article.get', 'article.raw', and 'stage.stats' IPC methods along
+with '--db' and '--stage-session-quota' options and per-session/global
+LRU eviction for tmpfs staging files.
+
 ** Command-line utility (nnusctl)
 
 *** Environment diagnostics subcommand.
@@ -71,6 +76,13 @@ Added 'nnusctl fetch', 'nnusctl heal', and 'nnusctl bench nntp
 into rolling cache '.nnpk' packfiles (with crosspost deduplication and
 disconnect resume) and recursive Phantom ancestor healing with 30-day
 '430' cooldown and provisional-parent override.
+
+*** MIME decoding, HTML sanitization, and terminal article reader.
+Added 'nnusctl show AID [--raw] [--prefer ...] [--json]', 'nnusctl
+stage stats [--json]', and 'nnusctl bench mime DIR [--json]' backed by
+tolerant charset decoding, RFC 3676 'format=flowed' unwrapping,
+'ammonia' HTML sanitization, structured part splitting, and 8-bit
+'mime_class' classification.
 
 ** Build system and documentation
 

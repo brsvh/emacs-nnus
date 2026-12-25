@@ -18,30 +18,37 @@
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use nnus_core::Aid;
+use nnus_mime::{DecodeOptions, PartKind, decode_article};
+use nnus_pack::{PackDict, PackReader};
 use nnus_proto::{
-    ErrorBody, ErrorEnvelope, FrameHeader, FrameKind, HEADER_LEN,
-    HelloParams, HelloResult, MAX_BLOB_BYTES, PROTOCOL_VERSION,
-    PingMode, PingParams, PingResult, ProtoError, RawFrame,
-    RequestEnvelope, ResponseEnvelope, STAGE_THRESHOLD_BYTES,
-    is_valid_session_id,
+    ArticleGetParams, ArticleGetResult, ArticlePartWire,
+    ArticleRawParams, ArticleRawResult, ArticleThreadWire, ErrorBody,
+    ErrorEnvelope, FrameHeader, FrameKind, HEADER_LEN, HelloParams,
+    HelloResult, MAX_BLOB_BYTES, PROTOCOL_VERSION, PingMode,
+    PingParams, PingResult, ProtoError, RawFrame, RequestEnvelope,
+    ResponseEnvelope, STAGE_THRESHOLD_BYTES, is_valid_session_id,
 };
+use nnus_store::StoreReader;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
-use crate::runtime::{DaemonPaths, InstanceLock, SessionStage};
+use crate::runtime::{DaemonPaths, InstanceLock};
+use crate::stage::StageManager;
 
 const MAX_CONCURRENT_SESSIONS: usize = 64;
 
 #[derive(Debug)]
 struct ServerState {
-    stage_root: Option<PathBuf>,
+    meta_db_file: PathBuf,
+    stage: Arc<StageManager>,
 }
 
 /// Bind the Unix domain socket, accept sessions, and shut down
@@ -57,15 +64,23 @@ pub(crate) async fn serve(
         fs::Permissions::from_mode(0o600),
     )?;
 
+    let stage = Arc::new(StageManager::new(
+        paths.stage_root.clone(),
+        paths.stage_global_quota_bytes,
+        paths.stage_session_quota_override,
+    ));
+
     info!(
         socket = %paths.socket_file.display(),
+        db = %paths.meta_db_file.display(),
         stage = ?paths.stage_root,
-        quota = ?paths.stage_quota_bytes,
+        global_quota = ?paths.stage_global_quota_bytes,
         "nnusd listening"
     );
 
     let state = Arc::new(ServerState {
-        stage_root: paths.stage_root.clone(),
+        meta_db_file: paths.meta_db_file.clone(),
+        stage,
     });
     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_SESSIONS));
     let mut tasks = JoinSet::new();
@@ -115,7 +130,7 @@ async fn handle_connection(
     state: Arc<ServerState>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let mut session_stage: Option<Arc<SessionStage>> = None;
+    let mut active_session: Option<String> = None;
 
     loop {
         let frame_res = tokio::select! {
@@ -179,7 +194,7 @@ async fn handle_connection(
             };
 
         let reply =
-            dispatch(req, frame.blob, &state, &mut session_stage)
+            dispatch(req, frame.blob, &state, &mut active_session)
                 .await;
 
         if let Err(err) = write_frame(&mut stream, &reply).await {
@@ -188,9 +203,12 @@ async fn handle_connection(
         }
     }
 
-    if let Some(stage) = session_stage.take() {
-        let _ =
-            tokio::task::spawn_blocking(move || drop(stage)).await;
+    if let Some(sess) = active_session.take() {
+        let mgr = Arc::clone(&state.stage);
+        let _ = tokio::task::spawn_blocking(move || {
+            mgr.drop_session(&sess);
+        })
+        .await;
     }
 }
 
@@ -198,15 +216,43 @@ async fn dispatch(
     req: RequestEnvelope,
     blob: Vec<u8>,
     state: &ServerState,
-    session_stage: &mut Option<Arc<SessionStage>>,
+    active_session: &mut Option<String>,
 ) -> RawFrame {
     match req.m.as_str() {
         "hello" => {
-            handle_hello(req.i, req.p, state, session_stage).await
+            handle_hello(req.i, req.p, state, active_session).await
         }
         "ping" => {
-            handle_ping(req.i, req.p, blob, session_stage.as_ref())
-                .await
+            handle_ping(
+                req.i,
+                req.p,
+                blob,
+                state,
+                active_session.as_deref(),
+            )
+            .await
+        }
+        "stage.stats" => {
+            let stats = state.stage.stats();
+            response_frame(req.i, &stats, Vec::new())
+        }
+        "article.get" => {
+            handle_article_get(
+                req.i,
+                req.p,
+                state,
+                active_session.as_deref(),
+            )
+            .await
+        }
+        "article.raw" => {
+            handle_article_raw(
+                req.i,
+                req.p,
+                state,
+                active_session.as_deref(),
+            )
+            .await
         }
         other => error_frame(
             Some(req.i),
@@ -220,7 +266,7 @@ async fn handle_hello(
     id: u64,
     params_val: serde_json::Value,
     state: &ServerState,
-    session_stage: &mut Option<Arc<SessionStage>>,
+    active_session: &mut Option<String>,
 ) -> RawFrame {
     let params: HelloParams = match serde_json::from_value(params_val)
     {
@@ -254,26 +300,31 @@ async fn handle_hello(
         );
     }
 
-    if let Some(prev) = session_stage.take() {
-        let _ = tokio::task::spawn_blocking(move || drop(prev)).await;
+    if let Some(prev) = active_session.take() {
+        let mgr = Arc::clone(&state.stage);
+        let _ = tokio::task::spawn_blocking(move || {
+            mgr.drop_session(&prev);
+        })
+        .await;
     }
 
     let mut stage_path = None;
-    let mut caps = vec!["ping".to_owned()];
+    let mut caps = vec!["ping".to_owned(), "article".to_owned()];
 
-    if let Some(root) = state.stage_root.clone() {
+    if state.stage.is_enabled() {
+        let mgr = Arc::clone(&state.stage);
         let sess = params.session.clone();
         match tokio::task::spawn_blocking(move || {
-            SessionStage::create(&root, &sess)
+            mgr.create_session(&sess)
         })
         .await
         {
-            Ok(Ok(stage)) => {
-                stage_path =
-                    Some(stage.dir().to_string_lossy().into_owned());
-                *session_stage = Some(Arc::new(stage));
+            Ok(Ok(Some(dir))) => {
+                stage_path = Some(dir.to_string_lossy().into_owned());
+                *active_session = Some(params.session);
                 caps.push("stage".to_owned());
             }
+            Ok(Ok(None)) => {}
             Ok(Err(err)) => {
                 warn!(error = %err, "failed to create session stage");
             }
@@ -281,6 +332,8 @@ async fn handle_hello(
                 warn!(error = %err, "stage init task failed");
             }
         }
+    } else {
+        *active_session = Some(params.session);
     }
 
     let result = HelloResult {
@@ -298,7 +351,8 @@ async fn handle_ping(
     id: u64,
     params_val: serde_json::Value,
     blob: Vec<u8>,
-    session_stage: Option<&Arc<SessionStage>>,
+    state: &ServerState,
+    session: Option<&str>,
 ) -> RawFrame {
     let params: PingParams = match serde_json::from_value(params_val)
     {
@@ -323,8 +377,10 @@ async fn handle_ping(
         );
     }
 
+    let stage_ready = state.stage.is_enabled() && session.is_some();
+
     let payload = if let Some(file_str) = params.file {
-        let Some(stage) = session_stage.cloned() else {
+        let Some(sess) = session.filter(|_| stage_ready) else {
             return error_frame(
                 Some(id),
                 "stage_unavailable",
@@ -332,9 +388,11 @@ async fn handle_ping(
                     .to_owned(),
             );
         };
+        let mgr = Arc::clone(&state.stage);
+        let sess_owned = sess.to_owned();
         let path = PathBuf::from(file_str);
         match tokio::task::spawn_blocking(move || {
-            stage.read_and_remove(&path)
+            mgr.read_and_remove(&sess_owned, &path)
         })
         .await
         {
@@ -363,7 +421,7 @@ async fn handle_ping(
     let len = payload.len();
     let use_stage = match params.mode {
         PingMode::Stage => {
-            if session_stage.is_none() {
+            if !stage_ready {
                 return error_frame(
                     Some(id),
                     "stage_unavailable",
@@ -374,13 +432,11 @@ async fn handle_ping(
             true
         }
         PingMode::Inband => false,
-        PingMode::Auto => {
-            session_stage.is_some() && len > STAGE_THRESHOLD_BYTES
-        }
+        PingMode::Auto => stage_ready && len > STAGE_THRESHOLD_BYTES,
     };
 
     if use_stage {
-        let Some(stage) = session_stage.cloned() else {
+        let Some(sess) = session else {
             return error_frame(
                 Some(id),
                 "stage_unavailable",
@@ -388,9 +444,11 @@ async fn handle_ping(
                     .to_owned(),
             );
         };
+        let mgr = Arc::clone(&state.stage);
+        let sess_owned = sess.to_owned();
         let fname = format!("ping-reply-{id}");
         match tokio::task::spawn_blocking(move || {
-            stage.write_file(&fname, &payload)
+            mgr.write_file(&sess_owned, &fname, &payload)
         })
         .await
         {
@@ -424,6 +482,316 @@ async fn handle_ping(
             pid: std::process::id(),
         };
         response_frame(id, &res, payload)
+    }
+}
+
+async fn handle_article_raw(
+    id: u64,
+    params_val: serde_json::Value,
+    state: &ServerState,
+    session: Option<&str>,
+) -> RawFrame {
+    let params: ArticleRawParams =
+        match serde_json::from_value(params_val) {
+            Ok(p) => p,
+            Err(err) => {
+                return error_frame(
+                    Some(id),
+                    "invalid_params",
+                    format!("invalid article.raw params: {err}"),
+                );
+            }
+        };
+
+    let db_path = state.meta_db_file.clone();
+    let mgr = Arc::clone(&state.stage);
+    let sess = session.map(str::to_owned);
+    let aid = params.aid;
+
+    let res = tokio::task::spawn_blocking(move || {
+        let loaded = load_raw_article(&db_path, Aid::new(aid))?;
+        let raw = loaded.raw;
+        let len = raw.len();
+        if len > MAX_BLOB_BYTES {
+            return Err((
+                "payload_too_large",
+                format!("article raw size {len} exceeds 64 MiB"),
+            ));
+        }
+
+        let stage_ready = mgr.is_enabled() && sess.is_some();
+        if stage_ready
+            && len > STAGE_THRESHOLD_BYTES
+            && let Some(ref s) = sess
+        {
+            let fname = format!("a{aid}-raw.eml");
+            if let Ok(path) = mgr.write_file(s, &fname, &raw) {
+                return Ok((
+                    ArticleRawResult {
+                        aid,
+                        bytes: len,
+                        mode: "stage".to_owned(),
+                        file: Some(
+                            path.to_string_lossy().into_owned(),
+                        ),
+                    },
+                    Vec::new(),
+                ));
+            }
+        }
+
+        Ok((
+            ArticleRawResult {
+                aid,
+                bytes: len,
+                mode: "inband".to_owned(),
+                file: None,
+            },
+            raw,
+        ))
+    })
+    .await;
+
+    match res {
+        Ok(Ok((body, blob))) => response_frame(id, &body, blob),
+        Ok(Err((code, msg))) => error_frame(Some(id), code, msg),
+        Err(err) => error_frame(
+            Some(id),
+            "internal_error",
+            format!("article.raw task failed: {err}"),
+        ),
+    }
+}
+
+async fn handle_article_get(
+    id: u64,
+    params_val: serde_json::Value,
+    state: &ServerState,
+    session: Option<&str>,
+) -> RawFrame {
+    let params: ArticleGetParams =
+        match serde_json::from_value(params_val) {
+            Ok(p) => p,
+            Err(err) => {
+                return error_frame(
+                    Some(id),
+                    "invalid_params",
+                    format!("invalid article.get params: {err}"),
+                );
+            }
+        };
+
+    if params.raw {
+        let raw_val = serde_json::json!({ "aid": params.aid });
+        return handle_article_raw(id, raw_val, state, session).await;
+    }
+
+    let db_path = state.meta_db_file.clone();
+    let mgr = Arc::clone(&state.stage);
+    let sess = session.map(str::to_owned);
+    let aid = params.aid;
+    let opts = DecodeOptions {
+        prefer: params.prefer,
+        quote_fold: params.quote_fold,
+    };
+
+    let res = tokio::task::spawn_blocking(move || {
+        let loaded = load_raw_article(&db_path, Aid::new(aid))?;
+        let decoded = decode_article(&loaded.raw, &opts);
+        let stage_ready = mgr.is_enabled() && sess.is_some();
+
+        let mut blob_buf: Vec<u8> = Vec::new();
+        let mut wire_parts: Vec<ArticlePartWire> =
+            Vec::with_capacity(decoded.parts.len());
+
+        for part in decoded.parts {
+            let bytes = part.payload.as_bytes();
+            let byte_len = bytes.len();
+            let mut part_file: Option<String> = None;
+            let mut part_blob: Option<[usize; 2]> = None;
+
+            match part.kind {
+                PartKind::Attachment => {
+                    // Metadata-only descriptor; attachments are
+                    // fetched/saved explicitly on demand (§5.2).
+                }
+                PartKind::Image => {
+                    if stage_ready && let Some(ref s) = sess {
+                        let ext = image_ext_for_mime(&part.mime);
+                        let fname =
+                            format!("a{aid}-p{}.{ext}", part.id);
+                        if let Ok(path) =
+                            mgr.write_file(s, &fname, bytes)
+                        {
+                            part_file = Some(
+                                path.to_string_lossy().into_owned(),
+                            );
+                        }
+                    }
+                    if part_file.is_none()
+                        && blob_buf.len().saturating_add(byte_len)
+                            <= MAX_BLOB_BYTES
+                    {
+                        let off = blob_buf.len();
+                        blob_buf.extend_from_slice(bytes);
+                        part_blob = Some([off, byte_len]);
+                    }
+                }
+                _ => {
+                    if stage_ready
+                        && byte_len > STAGE_THRESHOLD_BYTES
+                        && let Some(ref s) = sess
+                    {
+                        let fname = format!("a{aid}-p{}", part.id);
+                        if let Ok(path) =
+                            mgr.write_file(s, &fname, bytes)
+                        {
+                            part_file = Some(
+                                path.to_string_lossy().into_owned(),
+                            );
+                        }
+                    }
+                    if part_file.is_none() {
+                        if blob_buf.len().saturating_add(byte_len)
+                            > MAX_BLOB_BYTES
+                        {
+                            return Err((
+                                "payload_too_large",
+                                "decoded article exceeds 64 MiB limit"
+                                    .to_owned(),
+                            ));
+                        }
+                        let off = blob_buf.len();
+                        blob_buf.extend_from_slice(bytes);
+                        part_blob = Some([off, byte_len]);
+                    }
+                }
+            }
+
+            wire_parts.push(ArticlePartWire {
+                id: part.id,
+                kind: part.kind.as_str().to_owned(),
+                mime: part.mime,
+                charset_orig: part.charset_orig,
+                name: part.name,
+                depth: part.depth,
+                fold: part.fold,
+                bytes: byte_len,
+                lines: part.lines,
+                w: part.width,
+                h: part.height,
+                blob: part_blob,
+                file: part_file,
+            });
+        }
+
+        let headers = decoded
+            .headers
+            .into_iter()
+            .map(|(k, v)| [k, v])
+            .collect();
+        let result = ArticleGetResult {
+            aid,
+            state: loaded.state,
+            mime_class: decoded.mime_class.bits(),
+            headers,
+            parts: wire_parts,
+            crypto: Vec::new(),
+            thread: ArticleThreadWire {
+                parent: loaded.parent,
+                root: loaded.root,
+                depth: loaded.depth,
+            },
+        };
+        Ok((result, blob_buf))
+    })
+    .await;
+
+    match res {
+        Ok(Ok((body, blob))) => response_frame(id, &body, blob),
+        Ok(Err((code, msg))) => error_frame(Some(id), code, msg),
+        Err(err) => error_frame(
+            Some(id),
+            "internal_error",
+            format!("article.get task failed: {err}"),
+        ),
+    }
+}
+
+struct LoadedArticle {
+    state: i64,
+    parent: Option<i64>,
+    root: Option<i64>,
+    depth: u32,
+    raw: Vec<u8>,
+}
+
+fn load_raw_article(
+    db_path: &Path,
+    aid: Aid,
+) -> Result<LoadedArticle, (&'static str, String)> {
+    let reader = StoreReader::open(db_path).map_err(|e| {
+        ("store_error", format!("failed opening store: {e}"))
+    })?;
+    let Some(rec) = reader.article_record(aid).map_err(|e| {
+        ("store_error", format!("failed reading article: {e}"))
+    })?
+    else {
+        return Err((
+            "not_found",
+            format!("article {aid} not found"),
+        ));
+    };
+    let Some(loc) = rec.loc else {
+        return Err((
+            "body_unavailable",
+            format!(
+                "article {aid} has no cached body (state={})",
+                rec.state
+            ),
+        ));
+    };
+    let Some(ploc) = reader
+        .pack_location(loc.pack_id())
+        .map_err(|e| ("store_error", format!("pack lookup: {e}")))?
+    else {
+        return Err((
+            "pack_missing",
+            format!("pack {} not registered", loc.pack_id()),
+        ));
+    };
+    let dict = if let Some(ref dp) = ploc.dict_path {
+        Some(
+            PackDict::load(ploc.dict_id, &ploc.dict_scope, dp)
+                .map_err(|e| {
+                    ("pack_error", format!("dict load: {e}"))
+                })?,
+        )
+    } else {
+        None
+    };
+    let pr = PackReader::open(&ploc.path, dict.as_ref())
+        .map_err(|e| ("pack_error", format!("pack open: {e}")))?;
+    let pack_rec = pr
+        .read_at(loc.offset(), rec.bytes)
+        .map_err(|e| ("pack_error", format!("pack read: {e}")))?;
+    Ok(LoadedArticle {
+        state: rec.state,
+        parent: rec.parent,
+        root: rec.root,
+        depth: rec.depth,
+        raw: pack_rec.raw,
+    })
+}
+
+fn image_ext_for_mime(mime: &str) -> &'static str {
+    match mime {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/svg+xml" => "svg",
+        _ => "img",
     }
 }
 

@@ -35,10 +35,10 @@ pub use marks::{
     deserialize_bitmap, parse_num_ranges, serialize_bitmap,
 };
 pub use reader::{
-    DbStats, FetchSelector, FolderEpochInfo, FolderSyncState,
-    GlobalMarkCounts, MessageLookup, PendingBodyTarget,
-    PhantomCandidate, StoreReader, SummaryRow, TableStat,
-    VerifyReport,
+    ArticleRecord, DbStats, FetchSelector, FolderEpochInfo,
+    FolderSyncState, GlobalMarkCounts, MessageLookup,
+    PackFileLocation, PendingBodyTarget, PhantomCandidate,
+    StoreReader, SummaryRow, TableStat, VerifyReport,
 };
 pub use recovery::{RecoveryReport, recover_connection};
 pub use schema::{

@@ -172,6 +172,27 @@ Heal Phantom ancestors along
 thread chain via pipelined ARTICLE <Message-ID> with 30-day 430
 cooldown and provisional-parent override.
 .TP
+.B show
+.I AID
+[\fB\-\-raw\fR]
+[\fB\-\-prefer\fR \fITYPE[,TYPE...]\fR]
+[\fB\-\-no\-quote\-fold\fR]
+[\fB\-\-socket\fR \fIPATH\fR|\fB\-\-db\fR \fIFILE\fR]
+[\fB\-\-json\fR]
+Decode and render article
+.I AID
+into structured UTF\-8 parts with tolerant charset decoding, RFC 3676
+format=flowed unwrapping, ammonia HTML sanitization, and 8\-bit
+mime_class classification.
+.TP
+.B stage stats
+[\fB\-\-socket\fR \fIPATH\fR] [\fB\-\-json\fR]
+Inspect
+.BR nnusd (1)
+tmpfs
+.I stage/
+occupancy, quotas, and cumulative LRU evictions.
+.TP
 .B bench nntp
 .I HOST:PORT
 .B \-\-read\-only
@@ -184,6 +205,13 @@ overview|bodies|heal
 [\fB\-\-batch\fR \fIN\fR] [\fB\-\-json\fR]
 Run a strict read-only NNTP overview, body-checkout, or serial heal
 benchmark and audit transmitted verbs.
+.TP
+.B bench mime
+.I DIR
+[\fB\-\-json\fR]
+Decode every raw RFC 5322 file in
+.I DIR
+and report MIME decoding throughput and 64 KiB patch latency.
 .SH OPTIONS
 .TP
 .BR \-h ", " \-\-help

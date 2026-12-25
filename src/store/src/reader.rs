@@ -21,7 +21,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use nnus_core::{AccountId, Aid, FolderId, PackLoc};
+use nnus_core::{AccountId, Aid, FolderId, PackId, PackLoc};
 use roaring::RoaringBitmap;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
@@ -35,6 +35,42 @@ use crate::recovery::{
     rebuild_global_marks_from_truth,
 };
 use crate::schema::{EXPECTED_TABLES, apply_pragmas};
+
+/// Full metadata record for displaying one article (`article.get`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ArticleRecord {
+    /// Global article identifier.
+    pub aid: Aid,
+    /// Storage residency state (`0..=3`).
+    pub state: i64,
+    /// Packed `.nnpk` location when a body is present.
+    pub loc: Option<PackLoc>,
+    /// Raw RFC 5322 byte length hint, if recorded.
+    pub bytes: Option<u64>,
+    /// Stored 8-bit `message.mime_class`, if classified.
+    pub mime_class: Option<u32>,
+    /// Parent article ID, if any.
+    pub parent: Option<i64>,
+    /// Thread root article ID, if any.
+    pub root: Option<i64>,
+    /// Computed ancestor depth from root (`0` for root).
+    pub depth: u32,
+}
+
+/// Resolved packfile path and optional Zstd dictionary metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PackFileLocation {
+    /// Pack identifier.
+    pub pack_id: PackId,
+    /// Filesystem path to the `.nnpk` packfile.
+    pub path: PathBuf,
+    /// Dictionary identifier (`0` when uncompressed/plain).
+    pub dict_id: u32,
+    /// Dictionary scope label.
+    pub dict_scope: String,
+    /// Filesystem path to the dictionary file when `dict_id > 0`.
+    pub dict_path: Option<PathBuf>,
+}
 
 /// Single row returned by a 70-row Summary window query.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -929,5 +965,125 @@ impl StoreReader {
                 Ok(Some((state, Some(loc))))
             }
         }
+    }
+
+    /// Fetch article metadata and thread depth for `article.get` /
+    /// `nnusctl show`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite query or invalid `PackLoc`.
+    pub fn article_record(
+        &self,
+        aid: Aid,
+    ) -> Result<Option<ArticleRecord>, StoreError> {
+        struct MsgRow {
+            state: i64,
+            loc: Option<i64>,
+            bytes: Option<i64>,
+            mime_class: Option<i64>,
+            parent: Option<i64>,
+            root: Option<i64>,
+        }
+        let row = self
+            .conn
+            .query_row(
+                concat!(
+                    "SELECT state, loc, bytes, mime_class, ",
+                    "parent, root FROM message WHERE id = ?1"
+                ),
+                [aid.get()],
+                |r| {
+                    Ok(MsgRow {
+                        state: r.get(0)?,
+                        loc: r.get(1)?,
+                        bytes: r.get(2)?,
+                        mime_class: r.get(3)?,
+                        parent: r.get(4)?,
+                        root: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let loc = match row.loc {
+            Some(raw) => {
+                Some(PackLoc::from_raw(raw).map_err(|e| {
+                    StoreError::InvalidInput(e.to_string())
+                })?)
+            }
+            None => None,
+        };
+        let mut depth = 0u32;
+        let mut cur = row.parent;
+        let mut seen = HashSet::new();
+        seen.insert(aid.get());
+        let mut p_stmt = self.conn.prepare_cached(
+            "SELECT parent FROM message WHERE id = ?1",
+        )?;
+        while let Some(pid) = cur {
+            if !seen.insert(pid) || depth >= 128 {
+                break;
+            }
+            depth += 1;
+            cur = p_stmt
+                .query_row([pid], |r| r.get::<_, Option<i64>>(0))
+                .optional()?
+                .flatten();
+        }
+        Ok(Some(ArticleRecord {
+            aid,
+            state: row.state,
+            loc,
+            bytes: row.bytes.and_then(|b| u64::try_from(b).ok()),
+            mime_class: row
+                .mime_class
+                .and_then(|m| u32::try_from(m).ok()),
+            parent: row.parent,
+            root: row.root,
+            depth,
+        }))
+    }
+
+    /// Resolve `.nnpk` file path and optional dictionary path for
+    /// `pack_id` from the `pack` and `zdict` tables.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite query error.
+    pub fn pack_location(
+        &self,
+        pack_id: PackId,
+    ) -> Result<Option<PackFileLocation>, StoreError> {
+        let row: Option<(String, i64, String, String)> = self
+            .conn
+            .query_row(
+                concat!(
+                    "SELECT p.path, p.dict, z.scope, z.path ",
+                    "FROM pack p JOIN zdict z ON z.id = p.dict ",
+                    "WHERE p.id = ?1"
+                ),
+                [i64::from(pack_id.get())],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((path, dict_id_i64, scope, dpath)) = row else {
+            return Ok(None);
+        };
+        let dict_id = u32::try_from(dict_id_i64).unwrap_or(0);
+        let dict_path = if dict_id > 0 && !dpath.trim().is_empty() {
+            Some(PathBuf::from(dpath))
+        } else {
+            None
+        };
+        Ok(Some(PackFileLocation {
+            pack_id,
+            path: PathBuf::from(path),
+            dict_id,
+            dict_scope: scope,
+            dict_path,
+        }))
     }
 }

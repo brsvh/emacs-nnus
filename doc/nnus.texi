@@ -124,6 +124,14 @@ Run the daemon in the foreground until interrupted by @code{SIGINT} or
 Listen on Unix domain socket @var{file} instead of the default XDG
 socket path.
 
+@item --db=@var{file}
+Use SQLite metadata database @var{file} instead of the default XDG data
+path.
+
+@item --stage-session-quota=@var{bytes}
+Override the per-session @code{tmpfs} @file{stage/} LRU quota ceiling
+(default 256 MiB, clamped to 10% of @code{tmpfs}).
+
 @item -h
 @itemx --help
 Display usage information and exit.
@@ -258,6 +266,20 @@ overriding @code{provisional_parent} edges and syncing descendant
 roots.  Missing IDs (@code{430}) set @code{xflags.remote_absent} with
 a 30-day cooldown.
 
+@item show @var{aid} [@option{--raw}] [@option{--prefer} @var{types}]
+Decode and display article @var{aid} as structured UTF-8 parts
+(@code{text}, @code{quote}, @code{diff}, @code{code}, @code{html-text},
+@code{signature}, @code{image}, @code{attachment}, @code{notice}) along
+with its 8-bit @code{mime_class} bitmask.  Supports RFC 3676
+@code{format=flowed}, @code{ammonia} HTML sanitization, tolerant
+charset decoding, @option{--no-quote-fold}, @option{--socket
+@var{path}} (via @command{nnusd} with @file{stage/} bypass),
+@option{--db @var{file}} (standalone offline mode), and @option{--json}.
+
+@item stage stats [@option{--socket} @var{path}] [@option{--json}]
+Query @command{nnusd} for current @file{stage/} occupancy, active
+sessions, per-session and global quotas, and cumulative LRU evictions.
+
 @item bench nntp @var{host:port} --read-only --suite @var{suite}
 Run a strict read-only NNTP regression benchmark against
 @var{host:port} for @var{suite} (@code{overview}, @code{bodies}, or
@@ -265,6 +287,11 @@ Run a strict read-only NNTP regression benchmark against
 verb whitelist (supporting @option{--folder @var{group}},
 @option{--limit @var{n}}, @option{--dict @var{file}}, @option{--conns
 @var{n}}, @option{--batch @var{n}}, and @option{--json}).
+
+@item bench mime @var{dir} [@option{--json}]
+Decode every raw RFC 5322 file in @var{dir} through @code{nnus-mime},
+verify zero panics and UTF-8 + LF output, and report single-threaded
+throughput plus 64 KiB patch latency percentiles.
 @end table
 
 @node GNU Free Documentation License

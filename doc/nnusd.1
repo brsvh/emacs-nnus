@@ -33,6 +33,16 @@ Listen on Unix domain socket
 .I PATH
 instead of the default XDG runtime socket.
 .TP
+.BI \-\-db= FILE
+Use SQLite metadata database
+.I FILE
+instead of the default XDG data path.
+.TP
+.BI \-\-stage\-session\-quota= BYTES
+Override the per-session tmpfs
+.I stage/
+LRU quota ceiling (default 256 MiB, clamped to 10% of tmpfs).
+.TP
 .BR \-h ", " \-\-help
 Display help text and exit.
 .TP

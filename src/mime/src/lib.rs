@@ -1,0 +1,44 @@
+// Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>
+
+// nnus is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+
+// nnus is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+// General Public License for more details.
+
+// You should have received a copy of the GNU General Public License
+// along with nnus.  If not, see <https://www.gnu.org/licenses/>.
+
+//! `nnus-mime` -- tolerant RFC 5322 / MIME decoder, HTML sanitizer,
+//! RFC 3676 `format=flowed` normalizer, and part splitter.
+
+pub mod charset;
+pub mod classify;
+pub mod decode;
+pub mod error;
+pub mod flowed;
+pub mod html;
+pub mod parts;
+
+pub use charset::{
+    DecodedText, decode_text_bytes, normalize_charset_label,
+    normalize_lf,
+};
+pub use classify::{
+    MimeClass, has_binary_encoding, has_inline_pgp_encrypted,
+    has_inline_pgp_signed, has_patch_lines,
+};
+pub use decode::{
+    DecodeOptions, DecodedArticle, classify_raw, decode_article,
+};
+pub use error::MimeError;
+pub use flowed::unflow_rfc3676;
+pub use html::{sanitize_and_render_html, sanitize_html};
+pub use parts::{
+    DecodedPart, PartKind, PartPayload, probe_image_dimensions,
+    split_text_into_parts,
+};

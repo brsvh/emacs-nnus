@@ -13,17 +13,15 @@
 // You should have received a copy of the GNU General Public License
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
-//! Runtime directories, `flock` single-instance lock, and `stage/`.
+//! Runtime directories, `flock` single-instance lock, and `tmpfs`
+//! stage probing.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use nnus_core::XdgPaths;
-
-/// Per-session staging quota ceiling (256 MiB).
-const STAGE_SESSION_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Resolved runtime paths for a running `nnusd` instance.
 #[derive(Debug, Clone)]
@@ -36,18 +34,24 @@ pub(crate) struct DaemonPaths {
     pub(crate) lock_file: PathBuf,
     /// Daemon PID file path.
     pub(crate) pid_file: PathBuf,
+    /// SQLite metadata database path.
+    pub(crate) meta_db_file: PathBuf,
     /// `tmpfs`-backed `stage/` root, or `None` when staging is
     /// disabled (never falls back to `/tmp`).
     pub(crate) stage_root: Option<PathBuf>,
-    /// Effective stage quota in bytes when staging is active.
-    pub(crate) stage_quota_bytes: Option<u64>,
+    /// Global stage quota ceiling in bytes (`<= 10%` of `tmpfs`).
+    pub(crate) stage_global_quota_bytes: Option<u64>,
+    /// Optional explicit per-session stage quota override.
+    pub(crate) stage_session_quota_override: Option<u64>,
 }
 
 impl DaemonPaths {
     /// Resolve daemon runtime paths from XDG environment variables
-    /// and an optional explicit `--socket` path.
+    /// and optional explicit CLI overrides.
     pub(crate) fn resolve(
         explicit_socket: Option<&Path>,
+        explicit_db: Option<&Path>,
+        stage_session_quota_override: Option<u64>,
     ) -> io::Result<Self> {
         let xdg = XdgPaths::from_env()
             .map_err(|e| io::Error::other(e.to_string()))?;
@@ -82,20 +86,26 @@ impl DaemonPaths {
                 )
             };
 
+        let meta_db_file =
+            explicit_db.map(Path::to_path_buf).unwrap_or(xdg.meta_db);
+
         // Staging bypass is ONLY allowed under a real tmpfs
         // `$XDG_RUNTIME_DIR`.  Never fall back to `/tmp`.
-        let (stage_root, stage_quota_bytes) = match &xdg.runtime {
-            Some(rt) => probe_tmpfs_stage(&rt.stage_dir),
-            None => (None, None),
-        };
+        let (stage_root, stage_global_quota_bytes) =
+            match &xdg.runtime {
+                Some(rt) => probe_tmpfs_stage(&rt.stage_dir),
+                None => (None, None),
+            };
 
         Ok(Self {
             runtime_dir,
             socket_file,
             lock_file,
             pid_file,
+            meta_db_file,
             stage_root,
-            stage_quota_bytes,
+            stage_global_quota_bytes,
+            stage_session_quota_override,
         })
     }
 }
@@ -168,86 +178,6 @@ impl Drop for InstanceLock {
     }
 }
 
-/// Per-session `stage/<session>/` directory with automatic cleanup.
-#[derive(Debug)]
-pub(crate) struct SessionStage {
-    dir: PathBuf,
-}
-
-impl SessionStage {
-    /// Create `stage_root/<session>/` with `0700` permissions.
-    pub(crate) fn create(
-        stage_root: &Path,
-        session: &str,
-    ) -> io::Result<Self> {
-        ensure_private_dir(stage_root)?;
-        let dir = stage_root.join(session);
-        ensure_private_dir(&dir)?;
-        Ok(Self { dir })
-    }
-
-    /// Return the session stage directory path.
-    pub(crate) fn dir(&self) -> &Path {
-        &self.dir
-    }
-
-    /// Write a `0600` file inside this session's staging directory.
-    pub(crate) fn write_file(
-        &self,
-        name: &str,
-        data: &[u8],
-    ) -> io::Result<PathBuf> {
-        if !is_safe_filename(name) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid stage filename",
-            ));
-        }
-        let path = self.dir.join(name);
-        let mut file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&path)?;
-        file.write_all(data)?;
-        Ok(path)
-    }
-
-    /// Read and delete a client-supplied file strictly inside this
-    /// session's staging directory.
-    pub(crate) fn read_and_remove(
-        &self,
-        raw_path: &Path,
-    ) -> io::Result<Vec<u8>> {
-        let canonical_dir = fs::canonicalize(&self.dir)?;
-        let canonical_file = fs::canonicalize(raw_path)?;
-        if !canonical_file.starts_with(&canonical_dir)
-            || canonical_file == canonical_dir
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "stage file escapes session staging directory",
-            ));
-        }
-        let bytes = fs::read(&canonical_file)?;
-        let _ = fs::remove_file(&canonical_file);
-        Ok(bytes)
-    }
-}
-
-impl Drop for SessionStage {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
-    }
-}
-
-fn is_safe_filename(name: &str) -> bool {
-    let mut comps = Path::new(name).components();
-    matches!(comps.next(), Some(Component::Normal(_)))
-        && comps.next().is_none()
-}
-
 /// Create `dir` (and parents) and restrict its mode to `0700`.
 pub(crate) fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
@@ -295,8 +225,6 @@ mod linux {
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
-    use super::STAGE_SESSION_MAX_BYTES;
-
     pub(super) fn statfs_tmpfs_quota(path: &Path) -> Option<u64> {
         let c_path =
             CString::new(path.as_os_str().as_bytes()).ok()?;
@@ -326,6 +254,6 @@ mod linux {
         }
         let bsize = u64::try_from(stat.f_bsize).ok()?;
         let total = stat.f_blocks.checked_mul(bsize)?;
-        Some((total / 10).min(STAGE_SESSION_MAX_BYTES))
+        Some(total / 10)
     }
 }

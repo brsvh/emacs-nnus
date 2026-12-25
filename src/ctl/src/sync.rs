@@ -949,7 +949,7 @@ pub(crate) fn run_heal(
     }
 }
 
-/// Dispatch `nnusctl bench nntp HOST:PORT --read-only`.
+/// Dispatch `nnusctl bench nntp|mime ...`.
 pub(crate) fn run_bench(
     args: &[String],
     out: &mut impl Write,
@@ -960,19 +960,28 @@ pub(crate) fn run_bench(
             let _ = writeln!(
                 out,
                 concat!(
-                    "Usage: nnusctl bench nntp HOST:PORT ",
-                    "--read-only --suite overview|bodies|heal ",
-                    "[--folder GROUP] [--limit N] [--dict FILE] ",
-                    "[--conns N] [--batch N] [--json]"
+                    "Usage:\n",
+                    "  nnusctl bench nntp HOST:PORT --read-only ",
+                    "--suite overview|bodies|heal [--folder GROUP] ",
+                    "[--limit N] [--dict FILE] [--conns N] ",
+                    "[--batch N] [--json]\n",
+                    "  nnusctl bench mime DIR [--json]"
                 )
             );
             ExitCode::SUCCESS
         }
         Some("nntp") => run_bench_nntp(&args[1..], out, err),
+        Some("mime") => {
+            crate::show::run_bench_mime(&args[1..], out, err)
+        }
         Some(other) => {
             let _ = writeln!(
                 err,
-                "bench: unknown target '{other}' (expected 'nntp')"
+                concat!(
+                    "bench: unknown target '{}' ",
+                    "(expected 'nntp' or 'mime')"
+                ),
+                other
             );
             ExitCode::from(2)
         }

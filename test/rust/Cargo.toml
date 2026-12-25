@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 libc.workspace = true
 nnus-core.workspace = true
+nnus-mime.workspace = true
 nnus-nntp.workspace = true
 nnus-pack.workspace = true
 nnus-proto.workspace = true

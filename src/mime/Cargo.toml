@@ -1,0 +1,19 @@
+[package]
+name = "nnus-mime"
+authors.workspace = true
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ammonia.workspace = true
+encoding_rs.workspace = true
+html2text.workspace = true
+mail-parser.workspace = true
+nnus-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

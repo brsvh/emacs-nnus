@@ -26,7 +26,9 @@ pub use frame::{
     STAGE_THRESHOLD_BYTES,
 };
 pub use msg::{
-    ErrorBody, ErrorEnvelope, EventEnvelope, HelloParams,
-    HelloResult, PingMode, PingParams, PingResult, RequestEnvelope,
-    ResponseEnvelope, is_valid_session_id,
+    ArticleGetParams, ArticleGetResult, ArticlePartWire,
+    ArticleRawParams, ArticleRawResult, ArticleThreadWire, ErrorBody,
+    ErrorEnvelope, EventEnvelope, HelloParams, HelloResult, PingMode,
+    PingParams, PingResult, RequestEnvelope, ResponseEnvelope,
+    StageStatsResult, is_valid_session_id,
 };
