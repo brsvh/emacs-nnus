@@ -47,6 +47,11 @@ cat', and 'nnusctl pack fsck [--repair-open]' for dual-pool '.nnpk'
 Zstd packfiles with 64 KiB dictionaries, single-pread speculative reads,
 and open-pack crash truncation recovery.
 
+*** SQLite metadata store and bitmap marking subcommands.
+Added 'nnusctl db import-tsv', 'nnusctl db stats', 'nnusctl db verify',
+and 'nnusctl mark' backed by the 20-table STRICT WAL database,
+single-writer transaction engine, and dual-space RoaringBitmap marks.
+
 ** Build system and documentation
 
 ----------------------------------------------------------------------

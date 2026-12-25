@@ -1,0 +1,47 @@
+// Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>
+
+// nnus is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+
+// nnus is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+// General Public License for more details.
+
+// You should have received a copy of the GNU General Public License
+// along with nnus.  If not, see <https://www.gnu.org/licenses/>.
+
+//! SQLite `STRICT` metadata engine and dual-space `RoaringBitmap`
+//! store for `nnus`.
+
+mod error;
+mod hash;
+mod marks;
+mod reader;
+mod recovery;
+mod schema;
+mod writer;
+
+pub use error::StoreError;
+pub use hash::{
+    encode_refs_blob, mid_hash, normalize_mid, normalize_subject,
+    parse_rfc2822_timestamp, subj_hash,
+};
+pub use marks::{
+    GlobalMarkKind, GlobalMarks, JournalOp, MarkKind, MarkOp,
+    deserialize_bitmap, parse_num_ranges, serialize_bitmap,
+};
+pub use reader::{
+    DbStats, FolderEpochInfo, GlobalMarkCounts, MessageLookup,
+    StoreReader, SummaryRow, TableStat, VerifyReport,
+};
+pub use recovery::{RecoveryReport, recover_connection};
+pub use schema::{
+    EXPECTED_TABLES, SCHEMA_VERSION, apply_pragmas, init_schema,
+};
+pub use writer::{
+    ImportBatchResult, MarkUpdateResult, OverviewRow, StoreWriter,
+    parse_overview_tsv_line,
+};

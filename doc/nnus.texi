@@ -184,6 +184,29 @@ footers across @file{.nnpk} files (options: @option{--dir @var{path}},
 @option{--dict @var{file}}, @option{--repair-open}, @option{--json}).
 With @option{--repair-open}, truncate torn trailing writes on unsealed
 packfiles to the last valid record boundary.
+
+@item db import-tsv @var{file} --account @var{name} [@var{options}]
+Batch-import tab-separated overview lines into @file{meta.sqlite}
+through the single-writer @code{STRICT} store engine (supporting
+@option{--db @var{file}}, @option{--batch @var{n}}, and
+@option{--json}).
+
+@item db stats [@option{--db} @var{file}] [@option{--json}]
+Display per-table and per-index SQLite @code{dbstat} sizes, bytes per
+row, active folder epochs, and @code{global_marks} bitmap counts.
+
+@item db verify [@option{--db} @var{file}] [@option{--json}]
+Verify @code{PRAGMA integrity_check}, confirm all 20 tables are
+@code{STRICT}, check cached folder unread counts, and validate
+bit-exact consistency between @code{marks} and @code{global_marks}.
+
+@item mark [@var{options}]
+Update folder-local @code{RoaringBitmap} marks (requiring
+@option{--folder @var{id}}, @option{--nums @var{ranges}}, and
+@option{--op @var{op}} such as @code{read}, @code{unread},
+@code{tick}, @code{untick}, @code{dormant}, @code{expirable}) and
+atomically maintain cached @code{folder.unread} and global
+@code{aid}-space bitmaps.
 @end table
 
 @node GNU Free Documentation License

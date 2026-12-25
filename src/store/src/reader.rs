@@ -1,0 +1,480 @@
+// Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>
+
+// nnus is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+
+// nnus is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+// General Public License for more details.
+
+// You should have received a copy of the GNU General Public License
+// along with nnus.  If not, see <https://www.gnu.org/licenses/>.
+
+//! Read-only WAL snapshot queries, `dbstat` accounting, and full
+//! store verification (`nnusctl db stats` / `nnusctl db verify`).
+
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use nnus_core::FolderId;
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use serde::Serialize;
+
+use crate::StoreError;
+use crate::hash::{mid_hash, normalize_mid};
+use crate::marks::{GlobalMarkKind, MarkKind};
+use crate::recovery::{
+    compute_folder_unread, load_and_replay_global_marks,
+    load_folder_mark_bitmap, read_marks_seq,
+    rebuild_global_marks_from_truth,
+};
+use crate::schema::{EXPECTED_TABLES, apply_pragmas};
+
+/// Single row returned by a 70-row Summary window query.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SummaryRow {
+    /// Folder article number (`membership.num`).
+    pub num: i64,
+    /// Global article identifier (`message.id`).
+    pub aid: i64,
+    /// Article state (`0..=3`).
+    pub state: i64,
+    /// Message UTC timestamp.
+    pub date: Option<i64>,
+    /// Line count.
+    pub lines: Option<i64>,
+    /// Decoded author string.
+    pub author: Option<String>,
+    /// Decoded subject string.
+    pub subject: Option<String>,
+}
+
+/// Exact `Message-ID` lookup result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MessageLookup {
+    /// Article identifier (`message.id`).
+    pub aid: i64,
+    /// Article state (`0..=3`).
+    pub state: i64,
+    /// Stored normalized `Message-ID`.
+    pub mid: String,
+    /// Decoded subject.
+    pub subject: Option<String>,
+}
+
+/// Storage size statistics for one table or index from `dbstat`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TableStat {
+    /// Table or index name.
+    pub name: String,
+    /// Total allocated SQLite bytes (`SUM(pgsize)`).
+    pub bytes: i64,
+    /// SQLite page count.
+    pub pages: i64,
+}
+
+/// Active epoch summary for a folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FolderEpochInfo {
+    /// Folder identifier.
+    pub id: i64,
+    /// Folder name.
+    pub name: String,
+    /// Active epoch.
+    pub epoch: i64,
+    /// Cached unread count.
+    pub unread: i64,
+}
+
+/// Cardinalities of the 4 global `aid`-space bitmaps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GlobalMarkCounts {
+    /// `meta.marks_seq` watermark.
+    pub marks_seq: i64,
+    /// Count of `aid`s in `read_all`.
+    pub read_all: u64,
+    /// Count of `aid`s in `ticked_any`.
+    pub ticked_any: u64,
+    /// Count of `aid`s in `dormant_any`.
+    pub dormant_any: u64,
+    /// Count of `aid`s in `pinned`.
+    pub pinned: u64,
+}
+
+/// Full output of `nnusctl db stats`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DbStats {
+    /// Database file path.
+    pub path: PathBuf,
+    /// Main SQLite file size on disk in bytes.
+    pub file_bytes: u64,
+    /// Total `message` rows.
+    pub messages: i64,
+    /// Total `membership` rows.
+    pub memberships: i64,
+    /// Amortized database bytes per `membership` row (or `message`).
+    pub bytes_per_row: f64,
+    /// Per-table and per-index size breakdown from `dbstat`.
+    pub objects: Vec<TableStat>,
+    /// Active folder epochs and unread counts.
+    pub folders: Vec<FolderEpochInfo>,
+    /// Aggregated `global_marks` cardinalities.
+    pub global_marks: GlobalMarkCounts,
+}
+
+/// Full output of `nnusctl db verify`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VerifyReport {
+    /// Overall pass/fail status.
+    pub ok: bool,
+    /// Result of `PRAGMA integrity_check`.
+    pub integrity_check: String,
+    /// Number of `STRICT` tables verified (expected 20).
+    pub strict_tables: usize,
+    /// Whether all 20 expected tables exist and are `STRICT`.
+    pub all_strict: bool,
+    /// Number of folders whose cached `unread` differed from truth.
+    pub unread_mismatches: usize,
+    /// Whether persisted `global_marks` + journal match ground truth
+    /// bit-for-bit.
+    pub global_marks_exact: bool,
+    /// Human-readable error details if `ok == false`.
+    pub errors: Vec<String>,
+}
+
+/// Read-only WAL handle to `meta.sqlite`.
+pub struct StoreReader {
+    path: PathBuf,
+    conn: Connection,
+}
+
+impl fmt::Debug for StoreReader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoreReader")
+            .field("path", &self.path)
+            .finish()
+    }
+}
+
+impl StoreReader {
+    /// Open `db_path` in read-only WAL mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] if the file cannot be opened.
+    pub fn open(db_path: &Path) -> Result<Self, StoreError> {
+        let conn = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        apply_pragmas(&conn, true)?;
+        Ok(Self {
+            path: db_path.to_path_buf(),
+            conn,
+        })
+    }
+
+    /// Fetch up to `limit` Summary rows starting at `num > after_num`
+    /// in `folder`'s active epoch (hitting the `(folder, epoch, num)`
+    /// primary key prefix).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite query failure.
+    pub fn summary_window(
+        &self,
+        folder: FolderId,
+        after_num: i64,
+        limit: i64,
+    ) -> Result<Vec<SummaryRow>, StoreError> {
+        let epoch: i64 = self
+            .conn
+            .query_row(
+                "SELECT epoch FROM folder WHERE id = ?1",
+                [folder.get()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                StoreError::NotFound(format!(
+                    "folder {}",
+                    folder.get()
+                ))
+            })?;
+
+        let mut stmt = self.conn.prepare_cached(concat!(
+            "SELECT m.num, msg.id, msg.state, msg.date, msg.lines, ",
+            "msg.author, msg.subject ",
+            "FROM membership m ",
+            "JOIN message msg ON msg.id = m.aid ",
+            "WHERE m.folder = ?1 AND m.epoch = ?2 AND m.num > ?3 ",
+            "ORDER BY m.num ASC ",
+            "LIMIT ?4"
+        ))?;
+        let rows = stmt
+            .query_map(
+                (folder.get(), epoch, after_num, limit),
+                |r| {
+                    Ok(SummaryRow {
+                        num: r.get(0)?,
+                        aid: r.get(1)?,
+                        state: r.get(2)?,
+                        date: r.get(3)?,
+                        lines: r.get(4)?,
+                        author: r.get(5)?,
+                        subject: r.get(6)?,
+                    })
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Exact `Message-ID` lookup via `(mid_h, mid)` contract.
+    /// contract.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn lookup_by_mid(
+        &self,
+        raw_mid: &str,
+    ) -> Result<Option<MessageLookup>, StoreError> {
+        let norm = normalize_mid(raw_mid);
+        self.lookup_by_hash_and_mid(mid_hash(norm), norm)
+    }
+
+    /// Lookup a message using an explicit `(mid_h, mid)` pair.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn lookup_by_hash_and_mid(
+        &self,
+        hash: i64,
+        norm_mid: &str,
+    ) -> Result<Option<MessageLookup>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(concat!(
+            "SELECT id, state, mid, subject FROM message ",
+            "WHERE mid_h = ?1 AND mid = ?2"
+        ))?;
+        let row = stmt
+            .query_row((hash, norm_mid), |r| {
+                Ok(MessageLookup {
+                    aid: r.get(0)?,
+                    state: r.get(1)?,
+                    mid: r.get(2)?,
+                    subject: r.get(3)?,
+                })
+            })
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Return `EXPLAIN QUERY PLAN` detail lines for `sql`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] if preparing `sql` fails.
+    pub fn explain_query_plan(
+        &self,
+        sql: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let query = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut stmt = self.conn.prepare(&query)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(3))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Collect `dbstat` table/index sizes, row counts, active epochs,
+    /// and `global_marks` cardinalities.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or metadata failure.
+    pub fn db_stats(&self) -> Result<DbStats, StoreError> {
+        let file_bytes = fs::metadata(&self.path)?.len();
+        let messages: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM message",
+            [],
+            |r| r.get(0),
+        )?;
+        let memberships: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM membership",
+            [],
+            |r| r.get(0),
+        )?;
+
+        let mut objects = Vec::new();
+        if let Ok(mut stmt) = self.conn.prepare(concat!(
+            "SELECT name, SUM(pgsize) AS bytes, COUNT(*) AS pages ",
+            "FROM dbstat GROUP BY name ORDER BY bytes DESC, name ASC"
+        )) {
+            let rows = stmt.query_map([], |r| {
+                Ok(TableStat {
+                    name: r.get(0)?,
+                    bytes: r.get(1)?,
+                    pages: r.get(2)?,
+                })
+            })?;
+            for r in rows {
+                objects.push(r?);
+            }
+        }
+
+        let mut fstmt = self.conn.prepare(
+            "SELECT id, name, epoch, unread FROM folder ORDER BY id",
+        )?;
+        let folders = fstmt
+            .query_map([], |r| {
+                Ok(FolderEpochInfo {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    epoch: r.get(2)?,
+                    unread: r.get(3)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let gm = match load_and_replay_global_marks(&self.conn)? {
+            Some((loaded, _)) => loaded,
+            None => rebuild_global_marks_from_truth(&self.conn)?,
+        };
+        let marks_seq = read_marks_seq(&self.conn)?;
+
+        let denom = memberships.max(messages).max(1) as f64;
+        let bytes_per_row = (file_bytes as f64) / denom;
+
+        Ok(DbStats {
+            path: self.path.clone(),
+            file_bytes,
+            messages,
+            memberships,
+            bytes_per_row,
+            objects,
+            folders,
+            global_marks: GlobalMarkCounts {
+                marks_seq,
+                read_all: gm.bitmap(GlobalMarkKind::ReadAll).len(),
+                ticked_any: gm
+                    .bitmap(GlobalMarkKind::TickedAny)
+                    .len(),
+                dormant_any: gm
+                    .bitmap(GlobalMarkKind::DormantAny)
+                    .len(),
+                pinned: gm.bitmap(GlobalMarkKind::Pinned).len(),
+            },
+        })
+    }
+
+    /// Run `PRAGMA integrity_check`, check all 20 `STRICT` tables,
+    /// check `folder.unread`, and verify `global_marks` bit-for-bit
+    /// against `marks` + `membership` + `message.state == 3`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] if querying SQLite fails.
+    pub fn verify(&self) -> Result<VerifyReport, StoreError> {
+        let mut errors = Vec::new();
+
+        let integrity_check: String = self.conn.query_row(
+            "PRAGMA integrity_check",
+            [],
+            |r| r.get(0),
+        )?;
+        if integrity_check != "ok" {
+            errors.push(format!(
+                "integrity_check failed: {integrity_check}"
+            ));
+        }
+
+        let mut tstmt = self.conn.prepare(concat!(
+            "SELECT name, strict FROM pragma_table_list ",
+            "WHERE schema = 'main' AND type = 'table' ",
+            "AND name NOT LIKE 'sqlite_%' ",
+            "ORDER BY name"
+        ))?;
+        let tables: Vec<(String, i64)> = tstmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let strict_tables =
+            tables.iter().filter(|(_, s)| *s == 1).count();
+        let names: Vec<&str> =
+            tables.iter().map(|(n, _)| n.as_str()).collect();
+        let all_strict =
+            names == EXPECTED_TABLES && strict_tables == 20;
+        if !all_strict {
+            errors.push(format!(
+                "expected 20 STRICT tables, got {} ({} STRICT)",
+                tables.len(),
+                strict_tables
+            ));
+        }
+
+        let mut fstmt = self
+            .conn
+            .prepare("SELECT id, epoch, unread FROM folder")?;
+        let folders: Vec<(i64, i64, i64)> = fstmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut unread_mismatches = 0usize;
+        for (fid, epoch, cached) in folders {
+            let (_, _, read_bm) = load_folder_mark_bitmap(
+                &self.conn,
+                fid,
+                MarkKind::Read,
+            )?;
+            let truth = compute_folder_unread(
+                &self.conn, fid, epoch, &read_bm,
+            )?;
+            if truth != cached {
+                unread_mismatches += 1;
+                errors.push(format!(
+                    "folder {fid} unread {cached} != {truth}"
+                ));
+            }
+        }
+
+        let truth_gm = rebuild_global_marks_from_truth(&self.conn)?;
+        let global_marks_exact =
+            match load_and_replay_global_marks(&self.conn)? {
+                Some((loaded, _)) => {
+                    let eq = GlobalMarkKind::ALL.iter().all(|&k| {
+                        loaded.bitmap(k) == truth_gm.bitmap(k)
+                    });
+                    if !eq {
+                        errors.push(
+                            "global_marks bitmap mismatch vs truth"
+                                .to_owned(),
+                        );
+                    }
+                    eq
+                }
+                None => {
+                    errors.push(
+                    "global_marks snapshot missing or seq mismatch"
+                        .to_owned(),
+                );
+                    false
+                }
+            };
+
+        Ok(VerifyReport {
+            ok: errors.is_empty(),
+            integrity_check,
+            strict_tables,
+            all_strict,
+            unread_mismatches,
+            global_marks_exact,
+            errors,
+        })
+    }
+}

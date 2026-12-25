@@ -1,0 +1,1604 @@
+// Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>
+
+// nnus is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+
+// nnus is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+// General Public License for more details.
+
+// You should have received a copy of the GNU General Public License
+// along with nnus.  If not, see <https://www.gnu.org/licenses/>.
+
+//! Dedicated single-writer SQLite engine (`StoreWriter`) enforcing
+//! `W3 -> COMMIT -> W4` and `recalc_global_marks` (§3.3/§4.9).
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::fs;
+use std::path::Path;
+use std::sync::mpsc::{self, SyncSender};
+use std::thread::{self, JoinHandle};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use nnus_core::{AccountId, Aid, Epoch, FolderId};
+use roaring::RoaringBitmap;
+use rusqlite::{Connection, OptionalExtension, Transaction};
+use serde::Serialize;
+
+use crate::StoreError;
+use crate::hash::{
+    encode_refs_blob, mid_hash, normalize_mid,
+    parse_rfc2822_timestamp, subj_hash,
+};
+use crate::marks::{
+    GlobalMarkKind, GlobalMarks, JournalOp, MarkKind, MarkOp,
+    encode_aids_blob, serialize_bitmap,
+};
+use crate::recovery::{
+    RecoveryReport, compute_aid_global_state, compute_folder_unread,
+    load_all_agg_folder_marks, load_folder_mark_bitmap,
+    persist_global_marks_snapshot, read_marks_seq,
+    recover_connection,
+};
+use crate::schema::init_schema;
+
+const WRITER_QUEUE_CAP: usize = 64;
+const JOURNAL_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Parsed NNTP/overview metadata row ready for batched import.
+#[derive(Debug, Clone)]
+pub struct OverviewRow {
+    /// Target folder/newsgroup name.
+    pub folder_name: String,
+    /// Article number inside the folder's active epoch.
+    pub num: u32,
+    /// Decoded UTF-8 subject line.
+    pub subject: String,
+    /// Decoded UTF-8 author line.
+    pub author: String,
+    /// Message Date UTC Unix timestamp (seconds), when parseable.
+    pub date: Option<i64>,
+    /// Normalized `Message-ID`.
+    pub mid: String,
+    /// `XXH3-64` hash of normalized `Message-ID`.
+    pub mid_h: i64,
+    /// Packed little-endian `u64` `mid_h` references BLOB.
+    pub refs: Option<Vec<u8>>,
+    /// Subject hash populated only when `refs` is `None`.
+    pub subj_h: Option<i64>,
+    /// Article byte size hint.
+    pub bytes: Option<i64>,
+    /// Article line count hint.
+    pub lines: Option<i64>,
+    /// Optional IMAP server flags (`bit0 \Seen`, `bit2 \Flagged`).
+    pub sflags: i64,
+}
+
+/// Summary returned after importing one overview batch.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ImportBatchResult {
+    /// Total rows processed in this batch.
+    pub rows_processed: usize,
+    /// Newly created `message` rows.
+    pub messages_inserted: usize,
+    /// Newly created `membership` rows.
+    pub memberships_inserted: usize,
+}
+
+/// Summary returned after mutating folder marks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MarkUpdateResult {
+    /// Folder identifier updated.
+    pub folder_id: i64,
+    /// New cached `folder.unread` count.
+    pub unread: i64,
+    /// New `marks.version` counter.
+    pub version: i64,
+    /// Number of article numbers affected.
+    pub affected_nums: usize,
+}
+
+/// Parse one tab-separated overview line of the form
+/// `group\tnum\tsubj\tauthor\tdate\tmid\trefs\tbytes\tlines[\txref]`.
+#[must_use]
+pub fn parse_overview_tsv_line(line: &str) -> Option<OverviewRow> {
+    let mut fields = line.split('\t');
+    let group = fields.next()?.trim();
+    let num: u32 = fields.next()?.trim().parse().ok()?;
+    let subject = fields.next()?.to_owned();
+    let author = fields.next()?.to_owned();
+    let date_raw = fields.next()?;
+    let mid_raw = fields.next()?;
+    let refs_raw = fields.next().unwrap_or("");
+    let bytes =
+        fields.next().and_then(|s| s.trim().parse::<i64>().ok());
+    let lines =
+        fields.next().and_then(|s| s.trim().parse::<i64>().ok());
+
+    let norm_mid = normalize_mid(mid_raw);
+    if group.is_empty() || norm_mid.is_empty() {
+        return None;
+    }
+    let m_hash = mid_hash(norm_mid);
+    let refs = encode_refs_blob(refs_raw, m_hash);
+    let s_hash = if refs.is_none() {
+        subj_hash(&subject)
+    } else {
+        None
+    };
+
+    Some(OverviewRow {
+        folder_name: group.to_owned(),
+        num,
+        subject,
+        author,
+        date: parse_rfc2822_timestamp(date_raw),
+        mid: norm_mid.to_owned(),
+        mid_h: m_hash,
+        refs,
+        subj_h: s_hash,
+        bytes,
+        lines,
+        sflags: 0,
+    })
+}
+
+type Reply<T> = mpsc::Sender<Result<T, StoreError>>;
+
+enum WriteCmd {
+    EnsureAccount {
+        kind: String,
+        name: String,
+        config: String,
+        reply: Reply<AccountId>,
+    },
+    EnsureFolder {
+        account: AccountId,
+        name: String,
+        kind: i64,
+        reply: Reply<FolderId>,
+    },
+    ImportOverviews {
+        account: AccountId,
+        rows: Vec<OverviewRow>,
+        reply: Reply<ImportBatchResult>,
+    },
+    ApplyMarks {
+        folder: FolderId,
+        nums: Vec<u32>,
+        op: MarkOp,
+        reply: Reply<MarkUpdateResult>,
+    },
+    AddMembership {
+        folder: FolderId,
+        epoch: Epoch,
+        num: u32,
+        aid: Aid,
+        sflags: i64,
+        reply: Reply<()>,
+    },
+    DeleteMemberships {
+        folder: FolderId,
+        epoch: Epoch,
+        nums: Vec<u32>,
+        reply: Reply<usize>,
+    },
+    SetPinned {
+        aids: Vec<Aid>,
+        pinned: bool,
+        reply: Reply<()>,
+    },
+    RotateFolderEpoch {
+        folder: FolderId,
+        new_epoch: Epoch,
+        reply: Reply<()>,
+    },
+    InsertMessageExplicitHash {
+        mid_h: i64,
+        mid: String,
+        subject: Option<String>,
+        author: Option<String>,
+        date: Option<i64>,
+        state: i64,
+        reply: Reply<Aid>,
+    },
+    AddMembershipKeyword {
+        account: AccountId,
+        folder: FolderId,
+        epoch: Epoch,
+        num: u32,
+        keyword: String,
+        reply: Reply<()>,
+    },
+    SnapshotGlobalMarks {
+        reply: Reply<i64>,
+    },
+    GlobalMarksCopy {
+        reply: Reply<GlobalMarks>,
+    },
+    Shutdown {
+        reply: Reply<()>,
+    },
+}
+
+/// Handle to the dedicated single-writer OS thread for `meta.sqlite`.
+pub struct StoreWriter {
+    tx: SyncSender<WriteCmd>,
+    join: Option<JoinHandle<()>>,
+    recovery: RecoveryReport,
+}
+
+impl fmt::Debug for StoreWriter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoreWriter")
+            .field("recovery", &self.recovery)
+            .finish()
+    }
+}
+
+impl StoreWriter {
+    /// Open or create `db_path`, initialize all 20 `STRICT` tables,
+    /// run `R1/R2/R5/R6` startup recovery, and spawn the dedicated
+    /// single-writer thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if opening, initializing, or recovering
+    /// the database fails.
+    pub fn open(db_path: &Path) -> Result<Self, StoreError> {
+        if let Some(parent) = db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+
+        let path_owned = db_path.to_path_buf();
+        let (tx, rx) =
+            mpsc::sync_channel::<WriteCmd>(WRITER_QUEUE_CAP);
+        let (init_tx, init_rx) =
+            mpsc::channel::<Result<RecoveryReport, StoreError>>();
+
+        let handle = thread::Builder::new()
+            .name("nnus-store-writer".to_owned())
+            .spawn(move || {
+                let mut conn = match Connection::open(&path_owned) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ =
+                            init_tx.send(Err(StoreError::Sqlite(e)));
+                        return;
+                    }
+                };
+                if let Err(e) = init_schema(&conn) {
+                    let _ = init_tx.send(Err(e));
+                    return;
+                }
+                let (global_marks, report) =
+                    match recover_connection(&mut conn) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            let _ = init_tx.send(Err(e));
+                            return;
+                        }
+                    };
+                let _ = init_tx.send(Ok(report));
+
+                let mut engine =
+                    WriterEngine::new(conn, global_marks);
+                engine.run(rx);
+            })?;
+
+        let recovery = init_rx
+            .recv()
+            .map_err(|_| StoreError::WriterClosed)??;
+        Ok(Self {
+            tx,
+            join: Some(handle),
+            recovery,
+        })
+    }
+
+    /// Return the startup recovery report from opening this store.
+    #[must_use]
+    pub const fn recovery_report(&self) -> &RecoveryReport {
+        &self.recovery
+    }
+
+    /// Ensure an `account` row exists and return its [`AccountId`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or channel failure.
+    pub fn ensure_account(
+        &self,
+        kind: &str,
+        name: &str,
+        config: &str,
+    ) -> Result<AccountId, StoreError> {
+        self.call(|reply| WriteCmd::EnsureAccount {
+            kind: kind.to_owned(),
+            name: name.to_owned(),
+            config: config.to_owned(),
+            reply,
+        })
+    }
+
+    /// Ensure a `folder` row exists under `account` and return its
+    /// [`FolderId`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or channel failure.
+    pub fn ensure_folder(
+        &self,
+        account: AccountId,
+        name: &str,
+        kind: i64,
+    ) -> Result<FolderId, StoreError> {
+        self.call(|reply| WriteCmd::EnsureFolder {
+            account,
+            name: name.to_owned(),
+            kind,
+            reply,
+        })
+    }
+
+    /// Import a batch of overview rows in a single SQLite tx.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or channel failure.
+    pub fn import_overviews(
+        &self,
+        account: AccountId,
+        rows: Vec<OverviewRow>,
+    ) -> Result<ImportBatchResult, StoreError> {
+        self.call(|reply| WriteCmd::ImportOverviews {
+            account,
+            rows,
+            reply,
+        })
+    }
+
+    /// Apply a mark operation (`read`/`unread`/`tick`/...) to `nums`
+    /// inside `folder`, updating `marks`, `folder.unread`, and
+    /// `global_marks` atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if `folder` does not exist or write
+    /// fails.
+    pub fn apply_marks(
+        &self,
+        folder: FolderId,
+        nums: Vec<u32>,
+        op: MarkOp,
+    ) -> Result<MarkUpdateResult, StoreError> {
+        self.call(|reply| WriteCmd::ApplyMarks {
+            folder,
+            nums,
+            op,
+            reply,
+        })
+    }
+
+    /// Insert a single `membership` row for an existing `aid` and run
+    /// `recalc_global_marks`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or channel failure.
+    pub fn add_membership(
+        &self,
+        folder: FolderId,
+        epoch: Epoch,
+        num: u32,
+        aid: Aid,
+        sflags: i64,
+    ) -> Result<(), StoreError> {
+        self.call(|reply| WriteCmd::AddMembership {
+            folder,
+            epoch,
+            num,
+            aid,
+            sflags,
+            reply,
+        })
+    }
+
+    /// Delete `membership` rows in `(folder, epoch, nums)` and run
+    /// `recalc_global_marks` for all affected `aid`s.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or channel failure.
+    pub fn delete_memberships(
+        &self,
+        folder: FolderId,
+        epoch: Epoch,
+        nums: Vec<u32>,
+    ) -> Result<usize, StoreError> {
+        self.call(|reply| WriteCmd::DeleteMemberships {
+            folder,
+            epoch,
+            nums,
+            reply,
+        })
+    }
+
+    /// Pin or unpin `aids` (`message.state = 3` vs `1`/`2`) and
+    /// update `global_marks[Pinned]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or channel failure.
+    pub fn set_pinned(
+        &self,
+        aids: Vec<Aid>,
+        pinned: bool,
+    ) -> Result<(), StoreError> {
+        self.call(|reply| WriteCmd::SetPinned {
+            aids,
+            pinned,
+            reply,
+        })
+    }
+
+    /// Advance `folder.epoch` to `new_epoch`, preserving older-epoch
+    /// `membership` rows without PK conflicts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or channel failure.
+    pub fn rotate_folder_epoch(
+        &self,
+        folder: FolderId,
+        new_epoch: Epoch,
+    ) -> Result<(), StoreError> {
+        self.call(|reply| WriteCmd::RotateFolderEpoch {
+            folder,
+            new_epoch,
+            reply,
+        })
+    }
+
+    /// Insert a `message` row using an explicit `mid_h` while still
+    /// enforcing the single-writer `(mid_h, mid)` deduplication rule.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or channel failure.
+    pub fn insert_message_with_hash(
+        &self,
+        mid_h: i64,
+        mid: &str,
+        subject: Option<&str>,
+        author: Option<&str>,
+        date: Option<i64>,
+        state: i64,
+    ) -> Result<Aid, StoreError> {
+        self.call(|reply| WriteCmd::InsertMessageExplicitHash {
+            mid_h,
+            mid: mid.to_owned(),
+            subject: subject.map(str::to_owned),
+            author: author.map(str::to_owned),
+            date,
+            state,
+            reply,
+        })
+    }
+
+    /// Attach an IMAP/Gmail keyword to `(folder, epoch, num)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or channel failure.
+    pub fn add_membership_keyword(
+        &self,
+        account: AccountId,
+        folder: FolderId,
+        epoch: Epoch,
+        num: u32,
+        keyword: &str,
+    ) -> Result<(), StoreError> {
+        self.call(|reply| WriteCmd::AddMembershipKeyword {
+            account,
+            folder,
+            epoch,
+            num,
+            keyword: keyword.to_owned(),
+            reply,
+        })
+    }
+
+    /// Persist `global_marks` snapshot and prune applied journal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or channel failure.
+    pub fn snapshot_global_marks(&self) -> Result<i64, StoreError> {
+        self.call(|reply| WriteCmd::SnapshotGlobalMarks { reply })
+    }
+
+    /// Clone the current in-memory [`GlobalMarks`] bitmaps.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the writer thread has stopped.
+    pub fn global_marks(&self) -> Result<GlobalMarks, StoreError> {
+        self.call(|reply| WriteCmd::GlobalMarksCopy { reply })
+    }
+
+    /// Flush snapshot and shut down the writer thread cleanly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if flushing fails.
+    pub fn shutdown(mut self) -> Result<(), StoreError> {
+        let res = self.call(|reply| WriteCmd::Shutdown { reply });
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+        res
+    }
+
+    fn call<T>(
+        &self,
+        build: impl FnOnce(Reply<T>) -> WriteCmd,
+    ) -> Result<T, StoreError> {
+        let (rtx, rrx) = mpsc::channel();
+        self.tx
+            .send(build(rtx))
+            .map_err(|_| StoreError::WriterClosed)?;
+        rrx.recv().map_err(|_| StoreError::WriterClosed)?
+    }
+}
+
+impl Drop for StoreWriter {
+    fn drop(&mut self) {
+        if let Some(handle) = self.join.take() {
+            let (rtx, rrx) = mpsc::channel();
+            let _ = self.tx.send(WriteCmd::Shutdown { reply: rtx });
+            let _ = rrx.recv();
+            let _ = handle.join();
+        }
+    }
+}
+
+type PendingJournal = Vec<(i64, GlobalMarkKind, JournalOp, Vec<u32>)>;
+
+struct WriterEngine {
+    conn: Connection,
+    global_marks: GlobalMarks,
+    journal_bytes: usize,
+}
+
+impl WriterEngine {
+    fn new(conn: Connection, global_marks: GlobalMarks) -> Self {
+        Self {
+            conn,
+            global_marks,
+            journal_bytes: 0,
+        }
+    }
+
+    fn run(&mut self, rx: mpsc::Receiver<WriteCmd>) {
+        for cmd in rx {
+            match cmd {
+                WriteCmd::EnsureAccount {
+                    kind,
+                    name,
+                    config,
+                    reply,
+                } => {
+                    let _ = reply.send(
+                        self.ensure_account(&kind, &name, &config),
+                    );
+                }
+                WriteCmd::EnsureFolder {
+                    account,
+                    name,
+                    kind,
+                    reply,
+                } => {
+                    let _ = reply.send(
+                        self.ensure_folder(account, &name, kind),
+                    );
+                }
+                WriteCmd::ImportOverviews {
+                    account,
+                    rows,
+                    reply,
+                } => {
+                    let _ = reply
+                        .send(self.import_overviews(account, &rows));
+                }
+                WriteCmd::ApplyMarks {
+                    folder,
+                    nums,
+                    op,
+                    reply,
+                } => {
+                    let _ = reply
+                        .send(self.apply_marks(folder, &nums, op));
+                }
+                WriteCmd::AddMembership {
+                    folder,
+                    epoch,
+                    num,
+                    aid,
+                    sflags,
+                    reply,
+                } => {
+                    let _ = reply.send(self.add_membership(
+                        folder, epoch, num, aid, sflags,
+                    ));
+                }
+                WriteCmd::DeleteMemberships {
+                    folder,
+                    epoch,
+                    nums,
+                    reply,
+                } => {
+                    let _ = reply.send(
+                        self.delete_memberships(folder, epoch, &nums),
+                    );
+                }
+                WriteCmd::SetPinned {
+                    aids,
+                    pinned,
+                    reply,
+                } => {
+                    let _ =
+                        reply.send(self.set_pinned(&aids, pinned));
+                }
+                WriteCmd::RotateFolderEpoch {
+                    folder,
+                    new_epoch,
+                    reply,
+                } => {
+                    let _ = reply.send(
+                        self.rotate_folder_epoch(folder, new_epoch),
+                    );
+                }
+                WriteCmd::InsertMessageExplicitHash {
+                    mid_h,
+                    mid,
+                    subject,
+                    author,
+                    date,
+                    state,
+                    reply,
+                } => {
+                    let _ =
+                        reply.send(self.insert_message_with_hash(
+                            mid_h,
+                            &mid,
+                            subject.as_deref(),
+                            author.as_deref(),
+                            date,
+                            state,
+                        ));
+                }
+                WriteCmd::AddMembershipKeyword {
+                    account,
+                    folder,
+                    epoch,
+                    num,
+                    keyword,
+                    reply,
+                } => {
+                    let _ = reply.send(self.add_membership_keyword(
+                        account, folder, epoch, num, &keyword,
+                    ));
+                }
+                WriteCmd::SnapshotGlobalMarks { reply } => {
+                    let _ = reply.send(self.snapshot_global_marks());
+                }
+                WriteCmd::GlobalMarksCopy { reply } => {
+                    let _ = reply.send(Ok(self.global_marks.clone()));
+                }
+                WriteCmd::Shutdown { reply } => {
+                    let res =
+                        self.snapshot_global_marks().map(|_| ());
+                    let _ = reply.send(res);
+                    break;
+                }
+            }
+
+            if self.journal_bytes >= JOURNAL_SNAPSHOT_BYTES {
+                let _ = self.snapshot_global_marks();
+            }
+        }
+    }
+
+    fn ensure_account(
+        &mut self,
+        kind: &str,
+        name: &str,
+        config: &str,
+    ) -> Result<AccountId, StoreError> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            concat!(
+                "INSERT OR IGNORE INTO account(kind, name, config) ",
+                "VALUES (?1, ?2, ?3)"
+            ),
+            (kind, name, config),
+        )?;
+        let id: i64 = tx.query_row(
+            "SELECT id FROM account WHERE name = ?1",
+            [name],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        Ok(AccountId::new(id))
+    }
+
+    fn ensure_folder(
+        &mut self,
+        account: AccountId,
+        name: &str,
+        kind: i64,
+    ) -> Result<FolderId, StoreError> {
+        let tx = self.conn.transaction()?;
+        let id = ensure_folder_in_tx(&tx, account.get(), name, kind)?;
+        tx.commit()?;
+        Ok(FolderId::new(id))
+    }
+
+    fn import_overviews(
+        &mut self,
+        account: AccountId,
+        rows: &[OverviewRow],
+    ) -> Result<ImportBatchResult, StoreError> {
+        if rows.is_empty() {
+            return Ok(ImportBatchResult::default());
+        }
+
+        let now = now_unix_secs();
+        let tx = self.conn.transaction()?;
+        let mut folder_cache: HashMap<String, (i64, i64)> =
+            HashMap::new();
+        let mut folder_added_nums: HashMap<i64, (i64, Vec<u32>)> =
+            HashMap::new();
+        let mut folder_new_unread: HashMap<i64, i64> = HashMap::new();
+        let mut folder_sflags: HashMap<
+            (i64, MarkKind),
+            (i64, Vec<u32>),
+        > = HashMap::new();
+        let mut affected_aids: HashSet<i64> = HashSet::new();
+        let read_all_bm =
+            self.global_marks.bitmap(GlobalMarkKind::ReadAll);
+
+        let mut messages_inserted = 0usize;
+        let mut memberships_inserted = 0usize;
+
+        {
+            let mut sel_msg = tx.prepare_cached(concat!(
+                "SELECT id FROM message ",
+                "WHERE mid_h = ?1 AND mid = ?2"
+            ))?;
+            let mut ins_msg = tx.prepare_cached(concat!(
+                "INSERT INTO message(",
+                "mid_h, state, xflags, thread_flags, date, arrived, ",
+                "bytes, lines, subj_h, mid, subject, author, refs",
+                ") VALUES (",
+                "?1, 1, 0, 0, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10",
+                ")"
+            ))?;
+            let mut ins_mem = tx.prepare_cached(concat!(
+                "INSERT OR IGNORE INTO membership(",
+                "folder, epoch, num, aid, sflags",
+                ") VALUES (?1, ?2, ?3, ?4, ?5)"
+            ))?;
+
+            for row in rows {
+                let (folder_id, epoch) = if let Some(&pair) =
+                    folder_cache.get(&row.folder_name)
+                {
+                    pair
+                } else {
+                    let fid = ensure_folder_in_tx(
+                        &tx,
+                        account.get(),
+                        &row.folder_name,
+                        0,
+                    )?;
+                    let ep: i64 = tx.query_row(
+                        "SELECT epoch FROM folder WHERE id = ?1",
+                        [fid],
+                        |r| r.get(0),
+                    )?;
+                    folder_cache
+                        .insert(row.folder_name.clone(), (fid, ep));
+                    (fid, ep)
+                };
+
+                let existing: Option<i64> = sel_msg
+                    .query_row((row.mid_h, &row.mid), |r| r.get(0))
+                    .optional()?;
+
+                let (aid, existed) = match existing {
+                    Some(id) => (id, true),
+                    None => {
+                        ins_msg.execute((
+                            row.mid_h,
+                            row.date,
+                            now,
+                            row.bytes,
+                            row.lines,
+                            row.subj_h,
+                            &row.mid,
+                            &row.subject,
+                            &row.author,
+                            row.refs.as_deref(),
+                        ))?;
+                        messages_inserted += 1;
+                        (tx.last_insert_rowid(), false)
+                    }
+                };
+
+                let inserted = ins_mem.execute((
+                    folder_id,
+                    epoch,
+                    i64::from(row.num),
+                    aid,
+                    row.sflags,
+                ))?;
+                if inserted > 0 {
+                    memberships_inserted += 1;
+                    folder_added_nums
+                        .entry(folder_id)
+                        .or_insert_with(|| (epoch, Vec::new()))
+                        .1
+                        .push(row.num);
+                    let seen = (row.sflags & 1) != 0;
+                    let flagged = (row.sflags & 4) != 0;
+                    if seen {
+                        folder_sflags
+                            .entry((folder_id, MarkKind::Read))
+                            .or_insert_with(|| (epoch, Vec::new()))
+                            .1
+                            .push(row.num);
+                    } else {
+                        *folder_new_unread
+                            .entry(folder_id)
+                            .or_insert(0) += 1;
+                    }
+                    if flagged {
+                        folder_sflags
+                            .entry((folder_id, MarkKind::Ticked))
+                            .or_insert_with(|| (epoch, Vec::new()))
+                            .1
+                            .push(row.num);
+                    }
+                    // Contract 4: adding an unseen/unflagged
+                    // membership can only change global_marks if
+                    // this aid currently has ReadAll set (or was
+                    // already touched earlier in this batch).
+                    let may_clear_read_all = existed
+                        && (u32::try_from(aid).is_ok_and(|id| {
+                            read_all_bm.contains(id)
+                        }) || affected_aids.contains(&aid));
+                    if may_clear_read_all || seen || flagged {
+                        affected_aids.insert(aid);
+                    }
+                }
+            }
+        }
+
+        // Update folder marks (OvSynced + any sflags) and metadata.
+        for (&folder_id, (epoch, nums)) in &folder_added_nums {
+            let mut min_n = u32::MAX;
+            let mut max_n = 0u32;
+            let (_, mut ver, mut ov_bm) = load_folder_mark_bitmap(
+                &tx,
+                folder_id,
+                MarkKind::OvSynced,
+            )?;
+            for &n in nums {
+                min_n = min_n.min(n);
+                max_n = max_n.max(n);
+                ov_bm.insert(n);
+            }
+            ver += 1;
+            write_folder_mark_bitmap(
+                &tx,
+                folder_id,
+                MarkKind::OvSynced,
+                *epoch,
+                ver,
+                &ov_bm,
+            )?;
+
+            let add_unread = folder_new_unread
+                .get(&folder_id)
+                .copied()
+                .unwrap_or(0);
+            tx.execute(
+                concat!(
+                    "UPDATE folder SET ",
+                    "ov_low = CASE WHEN ov_low IS NULL ",
+                    "OR ?1 < ov_low THEN ?1 ELSE ov_low END, ",
+                    "ov_high = CASE WHEN ?2 > ov_high ",
+                    "THEN ?2 ELSE ov_high END, ",
+                    "unread = unread + ?3 WHERE id = ?4",
+                ),
+                (
+                    i64::from(min_n),
+                    i64::from(max_n),
+                    add_unread,
+                    folder_id,
+                ),
+            )?;
+        }
+
+        for ((folder_id, kind), (epoch, nums)) in folder_sflags {
+            let (_, mut ver, mut bm) =
+                load_folder_mark_bitmap(&tx, folder_id, kind)?;
+            for n in nums {
+                bm.insert(n);
+            }
+            ver += 1;
+            write_folder_mark_bitmap(
+                &tx, folder_id, kind, epoch, ver, &bm,
+            )?;
+        }
+
+        let pending = recalc_global_marks_in_tx(
+            &tx,
+            &self.global_marks,
+            &affected_aids,
+        )?;
+        tx.commit()?;
+        self.apply_pending_w4(pending);
+
+        Ok(ImportBatchResult {
+            rows_processed: rows.len(),
+            messages_inserted,
+            memberships_inserted,
+        })
+    }
+
+    fn apply_marks(
+        &mut self,
+        folder: FolderId,
+        nums: &[u32],
+        op: MarkOp,
+    ) -> Result<MarkUpdateResult, StoreError> {
+        let tx = self.conn.transaction()?;
+        let (epoch, _old_unread): (i64, i64) = tx
+            .query_row(
+                "SELECT epoch, unread FROM folder WHERE id = ?1",
+                [folder.get()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                StoreError::NotFound(format!(
+                    "folder {}",
+                    folder.get()
+                ))
+            })?;
+
+        let (kind, set_bit) = op.target();
+        let (_, mut version, mut bm) =
+            load_folder_mark_bitmap(&tx, folder.get(), kind)?;
+
+        for &n in nums {
+            if set_bit {
+                bm.insert(n);
+            } else {
+                bm.remove(n);
+            }
+        }
+        version += 1;
+        write_folder_mark_bitmap(
+            &tx,
+            folder.get(),
+            kind,
+            epoch,
+            version,
+            &bm,
+        )?;
+
+        let unread = if kind == MarkKind::Read {
+            let new_unread =
+                compute_folder_unread(&tx, folder.get(), epoch, &bm)?;
+            tx.execute(
+                "UPDATE folder SET unread = ?1 WHERE id = ?2",
+                (new_unread, folder.get()),
+            )?;
+            new_unread
+        } else {
+            tx.query_row(
+                "SELECT unread FROM folder WHERE id = ?1",
+                [folder.get()],
+                |r| r.get(0),
+            )?
+        };
+
+        let mut affected_aids = HashSet::new();
+        if matches!(
+            kind,
+            MarkKind::Read | MarkKind::Ticked | MarkKind::Dormant
+        ) {
+            let mut stmt = tx.prepare_cached(concat!(
+                "SELECT aid FROM membership ",
+                "WHERE folder = ?1 AND epoch = ?2 AND num = ?3"
+            ))?;
+            for &n in nums {
+                if let Some(aid) = stmt
+                    .query_row(
+                        (folder.get(), epoch, i64::from(n)),
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()?
+                {
+                    affected_aids.insert(aid);
+                }
+            }
+        }
+
+        let pending = recalc_global_marks_in_tx(
+            &tx,
+            &self.global_marks,
+            &affected_aids,
+        )?;
+        tx.commit()?;
+        self.apply_pending_w4(pending);
+
+        Ok(MarkUpdateResult {
+            folder_id: folder.get(),
+            unread,
+            version,
+            affected_nums: nums.len(),
+        })
+    }
+
+    fn add_membership(
+        &mut self,
+        folder: FolderId,
+        epoch: Epoch,
+        num: u32,
+        aid: Aid,
+        sflags: i64,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        let active_epoch: i64 = tx
+            .query_row(
+                "SELECT epoch FROM folder WHERE id = ?1",
+                [folder.get()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                StoreError::NotFound(format!(
+                    "folder {}",
+                    folder.get()
+                ))
+            })?;
+
+        tx.execute(
+            concat!(
+                "INSERT INTO membership(",
+                "folder, epoch, num, aid, sflags",
+                ") VALUES (?1, ?2, ?3, ?4, ?5) ",
+                "ON CONFLICT(folder, epoch, num) DO UPDATE SET ",
+                "aid = excluded.aid, sflags = excluded.sflags",
+            ),
+            (
+                folder.get(),
+                epoch.get(),
+                i64::from(num),
+                aid.get(),
+                sflags,
+            ),
+        )?;
+
+        if epoch.get() == active_epoch {
+            if (sflags & 1) != 0 {
+                let (_, mut ver, mut bm) = load_folder_mark_bitmap(
+                    &tx,
+                    folder.get(),
+                    MarkKind::Read,
+                )?;
+                bm.insert(num);
+                ver += 1;
+                write_folder_mark_bitmap(
+                    &tx,
+                    folder.get(),
+                    MarkKind::Read,
+                    active_epoch,
+                    ver,
+                    &bm,
+                )?;
+            }
+            if (sflags & 4) != 0 {
+                let (_, mut ver, mut bm) = load_folder_mark_bitmap(
+                    &tx,
+                    folder.get(),
+                    MarkKind::Ticked,
+                )?;
+                bm.insert(num);
+                ver += 1;
+                write_folder_mark_bitmap(
+                    &tx,
+                    folder.get(),
+                    MarkKind::Ticked,
+                    active_epoch,
+                    ver,
+                    &bm,
+                )?;
+            }
+
+            let (_, _, read_bm) = load_folder_mark_bitmap(
+                &tx,
+                folder.get(),
+                MarkKind::Read,
+            )?;
+            let unread = compute_folder_unread(
+                &tx,
+                folder.get(),
+                active_epoch,
+                &read_bm,
+            )?;
+            tx.execute(
+                "UPDATE folder SET unread = ?1 WHERE id = ?2",
+                (unread, folder.get()),
+            )?;
+        }
+
+        let mut affected = HashSet::new();
+        affected.insert(aid.get());
+        let pending = recalc_global_marks_in_tx(
+            &tx,
+            &self.global_marks,
+            &affected,
+        )?;
+        tx.commit()?;
+        self.apply_pending_w4(pending);
+        Ok(())
+    }
+
+    fn delete_memberships(
+        &mut self,
+        folder: FolderId,
+        epoch: Epoch,
+        nums: &[u32],
+    ) -> Result<usize, StoreError> {
+        let tx = self.conn.transaction()?;
+        let active_epoch: i64 = tx
+            .query_row(
+                "SELECT epoch FROM folder WHERE id = ?1",
+                [folder.get()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                StoreError::NotFound(format!(
+                    "folder {}",
+                    folder.get()
+                ))
+            })?;
+
+        let mut affected = HashSet::new();
+        let mut deleted = 0usize;
+        {
+            let mut sel = tx.prepare_cached(concat!(
+                "SELECT aid FROM membership ",
+                "WHERE folder = ?1 AND epoch = ?2 AND num = ?3"
+            ))?;
+            let mut del = tx.prepare_cached(concat!(
+                "DELETE FROM membership ",
+                "WHERE folder = ?1 AND epoch = ?2 AND num = ?3"
+            ))?;
+            for &n in nums {
+                if let Some(aid) = sel
+                    .query_row(
+                        (folder.get(), epoch.get(), i64::from(n)),
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()?
+                {
+                    affected.insert(aid);
+                }
+                deleted += del.execute((
+                    folder.get(),
+                    epoch.get(),
+                    i64::from(n),
+                ))?;
+            }
+        }
+
+        if epoch.get() == active_epoch {
+            let (_, _, read_bm) = load_folder_mark_bitmap(
+                &tx,
+                folder.get(),
+                MarkKind::Read,
+            )?;
+            let unread = compute_folder_unread(
+                &tx,
+                folder.get(),
+                active_epoch,
+                &read_bm,
+            )?;
+            tx.execute(
+                "UPDATE folder SET unread = ?1 WHERE id = ?2",
+                (unread, folder.get()),
+            )?;
+        }
+
+        let pending = recalc_global_marks_in_tx(
+            &tx,
+            &self.global_marks,
+            &affected,
+        )?;
+        tx.commit()?;
+        self.apply_pending_w4(pending);
+        Ok(deleted)
+    }
+
+    fn set_pinned(
+        &mut self,
+        aids: &[Aid],
+        pinned: bool,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        let mut affected = HashSet::new();
+        {
+            let mut stmt = if pinned {
+                tx.prepare_cached(
+                    "UPDATE message SET state = 3 WHERE id = ?1",
+                )?
+            } else {
+                tx.prepare_cached(concat!(
+                    "UPDATE message SET ",
+                    "state = CASE WHEN loc IS NOT NULL ",
+                    "THEN 2 ELSE 1 END ",
+                    "WHERE id = ?1 AND state = 3"
+                ))?
+            };
+            for &aid in aids {
+                if stmt.execute([aid.get()])? > 0 {
+                    affected.insert(aid.get());
+                }
+            }
+        }
+        let pending = recalc_global_marks_in_tx(
+            &tx,
+            &self.global_marks,
+            &affected,
+        )?;
+        tx.commit()?;
+        self.apply_pending_w4(pending);
+        Ok(())
+    }
+
+    fn rotate_folder_epoch(
+        &mut self,
+        folder: FolderId,
+        new_epoch: Epoch,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        let old_epoch: i64 = tx
+            .query_row(
+                "SELECT epoch FROM folder WHERE id = ?1",
+                [folder.get()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                StoreError::NotFound(format!(
+                    "folder {}",
+                    folder.get()
+                ))
+            })?;
+
+        let mut affected = HashSet::new();
+        {
+            let mut stmt = tx.prepare(concat!(
+                "SELECT aid FROM membership ",
+                "WHERE folder = ?1 AND epoch IN (?2, ?3)"
+            ))?;
+            let rows = stmt.query_map(
+                (folder.get(), old_epoch, new_epoch.get()),
+                |r| r.get::<_, i64>(0),
+            )?;
+            for r in rows {
+                affected.insert(r?);
+            }
+        }
+
+        tx.execute(
+            "UPDATE folder SET epoch = ?1 WHERE id = ?2",
+            (new_epoch.get(), folder.get()),
+        )?;
+
+        let (_, _, read_bm) = load_folder_mark_bitmap(
+            &tx,
+            folder.get(),
+            MarkKind::Read,
+        )?;
+        let unread = compute_folder_unread(
+            &tx,
+            folder.get(),
+            new_epoch.get(),
+            &read_bm,
+        )?;
+        tx.execute(
+            "UPDATE folder SET unread = ?1 WHERE id = ?2",
+            (unread, folder.get()),
+        )?;
+
+        let pending = recalc_global_marks_in_tx(
+            &tx,
+            &self.global_marks,
+            &affected,
+        )?;
+        tx.commit()?;
+        self.apply_pending_w4(pending);
+        Ok(())
+    }
+
+    fn insert_message_with_hash(
+        &mut self,
+        mid_h: i64,
+        mid: &str,
+        subject: Option<&str>,
+        author: Option<&str>,
+        date: Option<i64>,
+        state: i64,
+    ) -> Result<Aid, StoreError> {
+        let tx = self.conn.transaction()?;
+        let existing: Option<i64> = tx
+            .query_row(
+                concat!(
+                    "SELECT id FROM message ",
+                    "WHERE mid_h = ?1 AND mid = ?2",
+                ),
+                (mid_h, mid),
+                |r| r.get(0),
+            )
+            .optional()?;
+        let aid = if let Some(id) = existing {
+            id
+        } else {
+            tx.execute(
+                concat!(
+                    "INSERT INTO message(",
+                    "mid_h, state, date, arrived, mid, subject, ",
+                    "author) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                ),
+                (
+                    mid_h,
+                    state,
+                    date,
+                    now_unix_secs(),
+                    mid,
+                    subject,
+                    author,
+                ),
+            )?;
+            tx.last_insert_rowid()
+        };
+
+        let mut affected = HashSet::new();
+        if state == 3 {
+            affected.insert(aid);
+        }
+        let pending = recalc_global_marks_in_tx(
+            &tx,
+            &self.global_marks,
+            &affected,
+        )?;
+        tx.commit()?;
+        self.apply_pending_w4(pending);
+        Ok(Aid::new(aid))
+    }
+
+    fn add_membership_keyword(
+        &mut self,
+        account: AccountId,
+        folder: FolderId,
+        epoch: Epoch,
+        num: u32,
+        keyword: &str,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            concat!(
+                "INSERT OR IGNORE INTO keyword(account, name) ",
+                "VALUES (?1, ?2)"
+            ),
+            (account.get(), keyword),
+        )?;
+        let kw_id: i64 = tx.query_row(
+            "SELECT id FROM keyword WHERE account = ?1 AND name = ?2",
+            (account.get(), keyword),
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            concat!(
+                "INSERT OR IGNORE INTO membership_kw(",
+                "folder, epoch, num, kw",
+                ") VALUES (?1, ?2, ?3, ?4)"
+            ),
+            (folder.get(), epoch.get(), i64::from(num), kw_id),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn snapshot_global_marks(&mut self) -> Result<i64, StoreError> {
+        let tx = self.conn.transaction()?;
+        persist_global_marks_snapshot(&tx, &self.global_marks)?;
+        tx.commit()?;
+        self.journal_bytes = 0;
+        Ok(self.global_marks.seq())
+    }
+
+    fn apply_pending_w4(&mut self, pending: PendingJournal) {
+        for (seq, kind, op, aids) in pending {
+            self.journal_bytes += aids.len() * 4 + 24;
+            self.global_marks.apply_journal(seq, kind, op, &aids);
+        }
+    }
+}
+
+/// Unified transaction tail hook (`recalc_global_marks`, §3.3).
+///
+/// Computes changed `global_marks` bits for `affected_aids` in `tx`
+/// and writes `global_marks_journal` + `meta.marks_seq` without
+/// mutating `global_marks` until `COMMIT` (W4).
+fn recalc_global_marks_in_tx(
+    tx: &Transaction<'_>,
+    global_marks: &GlobalMarks,
+    affected_aids: &HashSet<i64>,
+) -> Result<PendingJournal, StoreError> {
+    if affected_aids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let folder_marks = load_all_agg_folder_marks(tx)?;
+    let mut sets: [Vec<u32>; 4] = Default::default();
+    let mut clears: [Vec<u32>; 4] = Default::default();
+
+    let mut sorted: Vec<i64> =
+        affected_aids.iter().copied().collect();
+    sorted.sort_unstable();
+
+    for aid in sorted {
+        let Ok(aid_u32) = u32::try_from(aid) else {
+            continue;
+        };
+        let (r, t, d, p) =
+            compute_aid_global_state(tx, aid, &folder_marks)?;
+        let desired = [r, t, d, p];
+        for kind in GlobalMarkKind::ALL {
+            let idx = kind as usize;
+            let cur = global_marks.bitmap(kind).contains(aid_u32);
+            if desired[idx] != cur {
+                if desired[idx] {
+                    sets[idx].push(aid_u32);
+                } else {
+                    clears[idx].push(aid_u32);
+                }
+            }
+        }
+    }
+
+    let mut seq = read_marks_seq(tx)?;
+    let mut pending = Vec::new();
+    let mut ins = tx.prepare_cached(concat!(
+        "INSERT INTO global_marks_journal(seq, kind, op, aids) ",
+        "VALUES (?1, ?2, ?3, ?4)"
+    ))?;
+
+    for kind in GlobalMarkKind::ALL {
+        let idx = kind as usize;
+        if !sets[idx].is_empty() {
+            seq += 1;
+            let blob = encode_aids_blob(&sets[idx]);
+            ins.execute((
+                seq,
+                kind.as_i64(),
+                JournalOp::Set as i64,
+                &blob,
+            ))?;
+            pending.push((
+                seq,
+                kind,
+                JournalOp::Set,
+                std::mem::take(&mut sets[idx]),
+            ));
+        }
+        if !clears[idx].is_empty() {
+            seq += 1;
+            let blob = encode_aids_blob(&clears[idx]);
+            ins.execute((
+                seq,
+                kind.as_i64(),
+                JournalOp::Clear as i64,
+                &blob,
+            ))?;
+            pending.push((
+                seq,
+                kind,
+                JournalOp::Clear,
+                std::mem::take(&mut clears[idx]),
+            ));
+        }
+    }
+
+    if !pending.is_empty() {
+        tx.execute(
+            concat!(
+                "INSERT INTO meta(key, value) ",
+                "VALUES ('marks_seq', ?1) ",
+                "ON CONFLICT(key) DO UPDATE SET ",
+                "value = excluded.value",
+            ),
+            [seq],
+        )?;
+    }
+
+    Ok(pending)
+}
+
+fn ensure_folder_in_tx(
+    tx: &Transaction<'_>,
+    account_id: i64,
+    name: &str,
+    kind: i64,
+) -> Result<i64, StoreError> {
+    tx.execute(
+        concat!(
+            "INSERT OR IGNORE INTO folder(account, name, kind) ",
+            "VALUES (?1, ?2, ?3)"
+        ),
+        (account_id, name, kind),
+    )?;
+    let id: i64 = tx.query_row(
+        "SELECT id FROM folder WHERE account = ?1 AND name = ?2",
+        (account_id, name),
+        |r| r.get(0),
+    )?;
+    Ok(id)
+}
+
+fn write_folder_mark_bitmap(
+    tx: &Transaction<'_>,
+    folder_id: i64,
+    kind: MarkKind,
+    epoch: i64,
+    version: i64,
+    bm: &RoaringBitmap,
+) -> Result<(), StoreError> {
+    let blob = serialize_bitmap(bm)?;
+    tx.execute(
+        concat!(
+            "INSERT INTO marks(",
+            "folder, kind, epoch, bitmap, version",
+            ") VALUES (?1, ?2, ?3, ?4, ?5) ",
+            "ON CONFLICT(folder, kind) DO UPDATE SET ",
+            "epoch = excluded.epoch, ",
+            "bitmap = excluded.bitmap, ",
+            "version = excluded.version",
+        ),
+        (folder_id, kind as i64, epoch, blob, version),
+    )?;
+    Ok(())
+}
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}

@@ -1,0 +1,372 @@
+// Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>
+
+// nnus is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+
+// nnus is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+// General Public License for more details.
+
+// You should have received a copy of the GNU General Public License
+// along with nnus.  If not, see <https://www.gnu.org/licenses/>.
+
+//! Dual-space `RoaringBitmap` types for folder `marks` and global
+//! `aid` state (`global_marks`).
+
+use std::io::Cursor;
+
+use roaring::RoaringBitmap;
+use serde::{Deserialize, Serialize};
+
+use crate::StoreError;
+
+/// Folder-local bitmap category stored in `marks(folder, kind)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(i64)]
+pub enum MarkKind {
+    /// Article has been read (`0`).
+    Read = 0,
+    /// Article is ticked/flagged (`1`).
+    Ticked = 1,
+    /// Article is dormant (`2`).
+    Dormant = 2,
+    /// Article is marked expirable (`3`).
+    Expirable = 3,
+    /// Article was killed (`4`).
+    Killed = 4,
+    /// Overview header range already synchronized (`5`).
+    OvSynced = 5,
+    /// Article number fell below remote low watermark (`6`).
+    ServerGone = 6,
+    /// User replied to article (`7`).
+    Replied = 7,
+}
+
+impl MarkKind {
+    /// Convert SQLite integer code to [`MarkKind`].
+    #[must_use]
+    pub const fn from_i64(val: i64) -> Option<Self> {
+        match val {
+            0 => Some(Self::Read),
+            1 => Some(Self::Ticked),
+            2 => Some(Self::Dormant),
+            3 => Some(Self::Expirable),
+            4 => Some(Self::Killed),
+            5 => Some(Self::OvSynced),
+            6 => Some(Self::ServerGone),
+            7 => Some(Self::Replied),
+            _ => None,
+        }
+    }
+}
+
+/// Global `aid`-space aggregated bitmap category (`global_marks`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(usize)]
+pub enum GlobalMarkKind {
+    /// Every active-epoch membership of `aid` is read (`0`).
+    ReadAll = 0,
+    /// At least one active-epoch membership is ticked (`1`).
+    TickedAny = 1,
+    /// At least one active-epoch membership is dormant (`2`).
+    DormantAny = 2,
+    /// `message.state == 3 (ArchivedPinned)` (`3`).
+    Pinned = 3,
+}
+
+impl GlobalMarkKind {
+    /// All four global mark kinds in numeric order.
+    pub const ALL: [Self; 4] = [
+        Self::ReadAll,
+        Self::TickedAny,
+        Self::DormantAny,
+        Self::Pinned,
+    ];
+
+    /// Return the SQLite integer key for `global_marks.kind`.
+    #[must_use]
+    pub const fn as_i64(self) -> i64 {
+        self as i64
+    }
+
+    /// Decode a SQLite integer key into [`GlobalMarkKind`].
+    #[must_use]
+    pub const fn from_i64(val: i64) -> Option<Self> {
+        match val {
+            0 => Some(Self::ReadAll),
+            1 => Some(Self::TickedAny),
+            2 => Some(Self::DormantAny),
+            3 => Some(Self::Pinned),
+            _ => None,
+        }
+    }
+}
+
+/// User-level mark mutation operation for `nnusctl mark`.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkOp {
+    /// Set `Read` bit.
+    Read,
+    /// Clear `Read` bit.
+    Unread,
+    /// Set `Ticked` bit.
+    Tick,
+    /// Clear `Ticked` bit.
+    Untick,
+    /// Set `Dormant` bit.
+    Dormant,
+    /// Clear `Dormant` bit.
+    Undormant,
+    /// Set `Expirable` bit.
+    Expirable,
+    /// Clear `Expirable` bit.
+    Unexpirable,
+}
+
+impl MarkOp {
+    /// Return `(MarkKind, set_bit)` pair for this operation.
+    #[must_use]
+    pub const fn target(self) -> (MarkKind, bool) {
+        match self {
+            Self::Read => (MarkKind::Read, true),
+            Self::Unread => (MarkKind::Read, false),
+            Self::Tick => (MarkKind::Ticked, true),
+            Self::Untick => (MarkKind::Ticked, false),
+            Self::Dormant => (MarkKind::Dormant, true),
+            Self::Undormant => (MarkKind::Dormant, false),
+            Self::Expirable => (MarkKind::Expirable, true),
+            Self::Unexpirable => (MarkKind::Expirable, false),
+        }
+    }
+
+    /// Parse a CLI operation string.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "read" => Some(Self::Read),
+            "unread" => Some(Self::Unread),
+            "tick" => Some(Self::Tick),
+            "untick" => Some(Self::Untick),
+            "dormant" => Some(Self::Dormant),
+            "undormant" => Some(Self::Undormant),
+            "expirable" => Some(Self::Expirable),
+            "unexpirable" => Some(Self::Unexpirable),
+            _ => None,
+        }
+    }
+}
+
+/// Incremental operation recorded in `global_marks_journal.op`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i64)]
+pub enum JournalOp {
+    /// Insert `aid` bits (`1`).
+    Set = 1,
+    /// Remove `aid` bits (`2`).
+    Clear = 2,
+}
+
+impl JournalOp {
+    /// Decode a SQLite integer code into [`JournalOp`].
+    #[must_use]
+    pub const fn from_i64(val: i64) -> Option<Self> {
+        match val {
+            1 => Some(Self::Set),
+            2 => Some(Self::Clear),
+            _ => None,
+        }
+    }
+}
+
+/// In-memory resident `aid`-space bitmaps mirroring `global_marks`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GlobalMarks {
+    bitmaps: [RoaringBitmap; 4],
+    seq: i64,
+}
+
+impl GlobalMarks {
+    /// Construct empty bitmaps at sequence `seq`.
+    #[must_use]
+    pub fn with_seq(seq: i64) -> Self {
+        Self {
+            bitmaps: std::array::from_fn(|_| RoaringBitmap::new()),
+            seq,
+        }
+    }
+
+    /// Return the current applied `meta.marks_seq` watermark.
+    #[must_use]
+    pub const fn seq(&self) -> i64 {
+        self.seq
+    }
+
+    /// Set the applied `marks_seq` watermark.
+    pub fn set_seq(&mut self, seq: i64) {
+        self.seq = seq;
+    }
+
+    /// Borrow the bitmap for `kind`.
+    #[must_use]
+    pub fn bitmap(&self, kind: GlobalMarkKind) -> &RoaringBitmap {
+        &self.bitmaps[kind as usize]
+    }
+
+    /// Mutably borrow the bitmap for `kind`.
+    pub fn bitmap_mut(
+        &mut self,
+        kind: GlobalMarkKind,
+    ) -> &mut RoaringBitmap {
+        &mut self.bitmaps[kind as usize]
+    }
+
+    /// Apply a single journal batch in memory (`W4` / `R6`).
+    pub fn apply_journal(
+        &mut self,
+        seq: i64,
+        kind: GlobalMarkKind,
+        op: JournalOp,
+        aids: &[u32],
+    ) {
+        let bm = &mut self.bitmaps[kind as usize];
+        match op {
+            JournalOp::Set => {
+                for &aid in aids {
+                    bm.insert(aid);
+                }
+            }
+            JournalOp::Clear => {
+                for &aid in aids {
+                    bm.remove(aid);
+                }
+            }
+        }
+        self.seq = seq;
+    }
+}
+
+/// Serialize a `RoaringBitmap` in standard portable format.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Io`] on write failure.
+pub fn serialize_bitmap(
+    bm: &RoaringBitmap,
+) -> Result<Vec<u8>, StoreError> {
+    let mut out = Vec::with_capacity(bm.serialized_size());
+    bm.serialize_into(&mut out)?;
+    Ok(out)
+}
+
+/// Deserialize a `RoaringBitmap` from portable format bytes.
+///
+/// # Errors
+///
+/// Returns [`StoreError::CorruptBitmap`] if decoding fails.
+pub fn deserialize_bitmap(
+    bytes: &[u8],
+) -> Result<RoaringBitmap, StoreError> {
+    let mut cursor = Cursor::new(bytes);
+    RoaringBitmap::deserialize_from(&mut cursor)
+        .map_err(|e| StoreError::CorruptBitmap(e.to_string()))
+}
+
+/// Encode a slice of `u32` `aid`s as little-endian bytes for
+/// `global_marks_journal.aids`.
+#[must_use]
+pub(crate) fn encode_aids_blob(aids: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(aids.len() * 4);
+    for &aid in aids {
+        out.extend_from_slice(&aid.to_le_bytes());
+    }
+    out
+}
+
+/// Decode little-endian `u32` `aid`s from journal `aids` BLOB.
+pub(crate) fn decode_aids_blob(
+    bytes: &[u8],
+) -> Result<Vec<u32>, StoreError> {
+    if !bytes.len().is_multiple_of(4) {
+        return Err(StoreError::CorruptBitmap(
+            "journal aids blob length is not a multiple of 4"
+                .to_owned(),
+        ));
+    }
+    let (chunks, _) = bytes.as_chunks::<4>();
+    Ok(chunks.iter().map(|c| u32::from_le_bytes(*c)).collect())
+}
+
+/// Parse comma-separated numbers and inclusive ranges such as
+/// `"1,5-8,42"` into sorted deduplicated `u32` article numbers.
+///
+/// # Errors
+///
+/// Returns [`StoreError::InvalidInput`] on empty or malformed specs.
+pub fn parse_num_ranges(spec: &str) -> Result<Vec<u32>, StoreError> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err(StoreError::InvalidInput(
+            "empty number range specification".to_owned(),
+        ));
+    }
+    let mut bm = RoaringBitmap::new();
+    for part in trimmed.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            return Err(StoreError::InvalidInput(format!(
+                "empty element in range '{spec}'"
+            )));
+        }
+        if let Some((start_s, end_s)) = token.split_once('-') {
+            let start: u32 =
+                start_s.trim().parse().map_err(|_| {
+                    StoreError::InvalidInput(format!(
+                        "invalid range start '{start_s}'"
+                    ))
+                })?;
+            let end: u32 = end_s.trim().parse().map_err(|_| {
+                StoreError::InvalidInput(format!(
+                    "invalid range end '{end_s}'"
+                ))
+            })?;
+            if start > end {
+                return Err(StoreError::InvalidInput(format!(
+                    "inverted range '{token}'"
+                )));
+            }
+            bm.insert_range(start..=end);
+        } else {
+            let n: u32 = token.parse().map_err(|_| {
+                StoreError::InvalidInput(format!(
+                    "invalid article number '{token}'"
+                ))
+            })?;
+            bm.insert(n);
+        }
+    }
+    Ok(bm.iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ranges_and_round_trips_portable_bitmap()
+    -> Result<(), StoreError> {
+        let nums = parse_num_ranges("10, 1-3, 2, 100-101")?;
+        assert_eq!(nums, vec![1, 2, 3, 10, 100, 101]);
+        assert!(parse_num_ranges("9-3").is_err());
+
+        let mut bm = RoaringBitmap::new();
+        bm.insert_range(1..=1000);
+        let raw = serialize_bitmap(&bm)?;
+        assert_eq!(deserialize_bitmap(&raw)?, bm);
+        Ok(())
+    }
+}

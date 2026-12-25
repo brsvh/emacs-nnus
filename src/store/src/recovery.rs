@@ -1,0 +1,536 @@
+// Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>
+
+// nnus is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+
+// nnus is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+// General Public License for more details.
+
+// You should have received a copy of the GNU General Public License
+// along with nnus.  If not, see <https://www.gnu.org/licenses/>.
+
+//! Startup recovery (`R1`, `R2`, `R5`, `R6`) and ground-truth
+//! `global_marks` recomputation (§4.9).
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use nnus_pack::{FsckOptions, fsck_pack};
+use roaring::RoaringBitmap;
+use rusqlite::{Connection, OptionalExtension, Transaction};
+use serde::Serialize;
+
+use crate::StoreError;
+use crate::marks::{
+    GlobalMarkKind, GlobalMarks, JournalOp, MarkKind,
+    decode_aids_blob, deserialize_bitmap, serialize_bitmap,
+};
+
+const SPOT_CHECK_LIMIT: usize = 1000;
+
+/// Summary of actions taken during startup recovery (`R1/R2/R5/R6`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct RecoveryReport {
+    /// Number of open `.nnpk` packfiles inspected (`R2`).
+    pub open_packs_checked: usize,
+    /// Number of open `.nnpk` packfiles truncated/repaired (`R2`).
+    pub open_packs_repaired: usize,
+    /// Number of folders whose cached `unread` was fixed (`R5`).
+    pub unread_fixed: usize,
+    /// Number of `global_marks_journal` entries replayed (`R6`).
+    pub journal_replayed: usize,
+    /// Number of `aid`s verified in the startup spot-check (`R6`).
+    pub spot_checked: usize,
+    /// Whether `global_marks` was rebuilt from ground truth (`R6`).
+    pub rebuilt_global_marks: bool,
+}
+
+/// Read current `meta.marks_seq` (defaults to `0`).
+pub(crate) fn read_marks_seq(
+    conn: &Connection,
+) -> Result<i64, StoreError> {
+    let seq: Option<i64> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'marks_seq'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(seq.unwrap_or(0))
+}
+
+/// Load a single folder mark bitmap from SQLite (empty if absent).
+pub(crate) fn load_folder_mark_bitmap(
+    conn: &Connection,
+    folder_id: i64,
+    kind: MarkKind,
+) -> Result<(i64, i64, RoaringBitmap), StoreError> {
+    let row: Option<(i64, i64, Vec<u8>)> = conn
+        .query_row(
+            concat!(
+                "SELECT epoch, version, bitmap FROM marks ",
+                "WHERE folder = ?1 AND kind = ?2"
+            ),
+            (folder_id, kind as i64),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    match row {
+        Some((epoch, version, blob)) => {
+            Ok((epoch, version, deserialize_bitmap(&blob)?))
+        }
+        None => Ok((0, 0, RoaringBitmap::new())),
+    }
+}
+
+/// Load all `(folder_id, kind)` bitmaps for `Read`, `Ticked`,
+/// and `Dormant`.
+pub(crate) fn load_all_agg_folder_marks(
+    conn: &Connection,
+) -> Result<HashMap<(i64, MarkKind), RoaringBitmap>, StoreError> {
+    let mut map = HashMap::new();
+    let mut stmt = conn.prepare(concat!(
+        "SELECT folder, kind, bitmap FROM marks ",
+        "WHERE kind IN (0, 1, 2)"
+    ))?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, Vec<u8>>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (folder, kind_raw, blob) = row?;
+        if let Some(kind) = MarkKind::from_i64(kind_raw) {
+            map.insert((folder, kind), deserialize_bitmap(&blob)?);
+        }
+    }
+    Ok(map)
+}
+
+/// Compute the 4 global mark bits `(read_all, ticked_any,
+/// pinned)` for a single `aid` directly from `membership`, `marks`,
+/// and `message.state`.
+pub(crate) fn compute_aid_global_state(
+    conn: &Connection,
+    aid: i64,
+    folder_marks: &HashMap<(i64, MarkKind), RoaringBitmap>,
+) -> Result<(bool, bool, bool, bool), StoreError> {
+    let state: Option<i64> = conn
+        .query_row(
+            "SELECT state FROM message WHERE id = ?1",
+            [aid],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let pinned = state == Some(3);
+
+    let mut stmt = conn.prepare_cached(concat!(
+        "SELECT m.folder, m.num ",
+        "FROM membership m ",
+        "JOIN folder f ON f.id = m.folder AND f.epoch = m.epoch ",
+        "WHERE m.aid = ?1"
+    ))?;
+    let rows = stmt.query_map([aid], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+    })?;
+
+    let mut has_active = false;
+    let mut all_read = true;
+    let mut ticked_any = false;
+    let mut dormant_any = false;
+
+    for row in rows {
+        let (folder, num_i64) = row?;
+        let Ok(num) = u32::try_from(num_i64) else {
+            continue;
+        };
+        has_active = true;
+        let is_read = folder_marks
+            .get(&(folder, MarkKind::Read))
+            .is_some_and(|bm| bm.contains(num));
+        if !is_read {
+            all_read = false;
+        }
+        if !ticked_any
+            && folder_marks
+                .get(&(folder, MarkKind::Ticked))
+                .is_some_and(|bm| bm.contains(num))
+        {
+            ticked_any = true;
+        }
+        if !dormant_any
+            && folder_marks
+                .get(&(folder, MarkKind::Dormant))
+                .is_some_and(|bm| bm.contains(num))
+        {
+            dormant_any = true;
+        }
+    }
+
+    Ok((
+        has_active && all_read,
+        has_active && ticked_any,
+        has_active && dormant_any,
+        pinned,
+    ))
+}
+
+/// Linear ground-truth rebuild of all 4 `GlobalMarks` bitmaps from
+/// active-epoch `membership`, `marks`, and `message.state == 3`.
+///
+/// # Errors
+///
+/// Returns [`StoreError`] on SQLite or bitmap decoding errors.
+pub(crate) fn rebuild_global_marks_from_truth(
+    conn: &Connection,
+) -> Result<GlobalMarks, StoreError> {
+    let seq = read_marks_seq(conn)?;
+    let folder_marks = load_all_agg_folder_marks(conn)?;
+
+    let mut active_aids = RoaringBitmap::new();
+    let mut unread_aids = RoaringBitmap::new();
+    let mut ticked_any = RoaringBitmap::new();
+    let mut dormant_any = RoaringBitmap::new();
+
+    {
+        let mut stmt = conn.prepare(concat!(
+            "SELECT m.folder, m.num, m.aid ",
+            "FROM membership m ",
+            "JOIN folder f ON f.id = m.folder AND f.epoch = m.epoch"
+        ))?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+
+        for row in rows {
+            let (folder, num_i64, aid_i64) = row?;
+            let (Ok(num), Ok(aid)) =
+                (u32::try_from(num_i64), u32::try_from(aid_i64))
+            else {
+                continue;
+            };
+            active_aids.insert(aid);
+
+            let is_read = folder_marks
+                .get(&(folder, MarkKind::Read))
+                .is_some_and(|bm| bm.contains(num));
+            if !is_read {
+                unread_aids.insert(aid);
+            }
+            if folder_marks
+                .get(&(folder, MarkKind::Ticked))
+                .is_some_and(|bm| bm.contains(num))
+            {
+                ticked_any.insert(aid);
+            }
+            if folder_marks
+                .get(&(folder, MarkKind::Dormant))
+                .is_some_and(|bm| bm.contains(num))
+            {
+                dormant_any.insert(aid);
+            }
+        }
+    }
+
+    let read_all = active_aids - unread_aids;
+
+    let mut pinned = RoaringBitmap::new();
+    {
+        let mut stmt =
+            conn.prepare("SELECT id FROM message WHERE state = 3")?;
+        let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+        for row in rows {
+            if let Ok(aid) = u32::try_from(row?) {
+                pinned.insert(aid);
+            }
+        }
+    }
+
+    let mut gm = GlobalMarks::with_seq(seq);
+    *gm.bitmap_mut(GlobalMarkKind::ReadAll) = read_all;
+    *gm.bitmap_mut(GlobalMarkKind::TickedAny) = ticked_any;
+    *gm.bitmap_mut(GlobalMarkKind::DormantAny) = dormant_any;
+    *gm.bitmap_mut(GlobalMarkKind::Pinned) = pinned;
+    Ok(gm)
+}
+
+/// Persist all 4 `global_marks` snapshot rows and prune applied
+/// journal entries in one transaction.
+pub(crate) fn persist_global_marks_snapshot(
+    tx: &Transaction<'_>,
+    gm: &GlobalMarks,
+) -> Result<(), StoreError> {
+    let built_seq = gm.seq();
+    let mut stmt = tx.prepare_cached(concat!(
+        "INSERT INTO global_marks(kind, bitmap, built_seq) ",
+        "VALUES (?1, ?2, ?3) ",
+        "ON CONFLICT(kind) DO UPDATE SET ",
+        "bitmap = excluded.bitmap, ",
+        "built_seq = excluded.built_seq"
+    ))?;
+    for kind in GlobalMarkKind::ALL {
+        let blob = serialize_bitmap(gm.bitmap(kind))?;
+        stmt.execute((kind.as_i64(), blob, built_seq))?;
+    }
+    tx.execute(
+        "DELETE FROM global_marks_journal WHERE seq <= ?1",
+        [built_seq],
+    )?;
+    Ok(())
+}
+
+/// Load `global_marks` snapshot and replay `global_marks_journal`
+/// without mutating SQLite.  Returns `Ok(None)` if the snapshot is
+/// missing, corrupt, or sequence-mismatched.
+pub(crate) fn load_and_replay_global_marks(
+    conn: &Connection,
+) -> Result<Option<(GlobalMarks, usize)>, StoreError> {
+    let target_seq = read_marks_seq(conn)?;
+    let mut stmt = conn.prepare(concat!(
+        "SELECT kind, bitmap, built_seq FROM global_marks ",
+        "ORDER BY kind"
+    ))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    if rows.len() != 4 {
+        return Ok(None);
+    }
+
+    let built_seq = rows[0].2;
+    if built_seq > target_seq
+        || rows.iter().any(|(_, _, s)| *s != built_seq)
+    {
+        return Ok(None);
+    }
+
+    let mut gm = GlobalMarks::with_seq(built_seq);
+    for (kind_raw, blob, _) in rows {
+        let Some(kind) = GlobalMarkKind::from_i64(kind_raw) else {
+            return Ok(None);
+        };
+        let Ok(bm) = deserialize_bitmap(&blob) else {
+            return Ok(None);
+        };
+        *gm.bitmap_mut(kind) = bm;
+    }
+
+    let mut jstmt = conn.prepare(concat!(
+        "SELECT seq, kind, op, aids FROM global_marks_journal ",
+        "WHERE seq > ?1 ORDER BY seq ASC"
+    ))?;
+    let jrows = jstmt.query_map([built_seq], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, Vec<u8>>(3)?,
+        ))
+    })?;
+
+    let mut replayed = 0usize;
+    for row in jrows {
+        let (seq, kind_raw, op_raw, aids_blob) = row?;
+        let (Some(kind), Some(op)) = (
+            GlobalMarkKind::from_i64(kind_raw),
+            JournalOp::from_i64(op_raw),
+        ) else {
+            return Ok(None);
+        };
+        let Ok(aids) = decode_aids_blob(&aids_blob) else {
+            return Ok(None);
+        };
+        gm.apply_journal(seq, kind, op, &aids);
+        replayed += 1;
+    }
+
+    if gm.seq() != target_seq {
+        return Ok(None);
+    }
+    Ok(Some((gm, replayed)))
+}
+
+/// Compute exact unread count for one folder's active epoch.
+pub(crate) fn compute_folder_unread(
+    conn: &Connection,
+    folder_id: i64,
+    epoch: i64,
+    read_bm: &RoaringBitmap,
+) -> Result<i64, StoreError> {
+    let mut stmt = conn.prepare_cached(concat!(
+        "SELECT num FROM membership ",
+        "WHERE folder = ?1 AND epoch = ?2"
+    ))?;
+    let rows =
+        stmt.query_map((folder_id, epoch), |r| r.get::<_, i64>(0))?;
+    let mut unread = 0i64;
+    for row in rows {
+        let num_i64 = row?;
+        let is_read = u32::try_from(num_i64)
+            .ok()
+            .is_some_and(|n| read_bm.contains(n));
+        if !is_read {
+            unread += 1;
+        }
+    }
+    Ok(unread)
+}
+
+/// Execute startup recovery stages `R1`, `R2`, `R5`, and `R6` on an
+/// open read-write connection and return the verified in-memory
+/// [`GlobalMarks`].
+///
+/// # Errors
+///
+/// Returns [`StoreError`] on SQLite failure.
+pub fn recover_connection(
+    conn: &mut Connection,
+) -> Result<(GlobalMarks, RecoveryReport), StoreError> {
+    let mut report = RecoveryReport::default();
+
+    // R2: check/repair any state=0 (open) packfiles recorded in DB.
+    {
+        let mut stmt =
+            conn.prepare("SELECT path FROM pack WHERE state = 0")?;
+        let paths: Vec<String> = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for p in paths {
+            let path = Path::new(&p);
+            if !path.is_file() {
+                continue;
+            }
+            report.open_packs_checked += 1;
+            if let Ok(rep) = fsck_pack(
+                path,
+                None,
+                FsckOptions { repair_open: true },
+            ) && rep.repaired
+            {
+                report.open_packs_repaired += 1;
+            }
+        }
+    }
+
+    // R5: reconcile folder.unread against active membership + marks.
+    {
+        let folders: Vec<(i64, i64, i64)> = {
+            let mut fstmt = conn.prepare(
+                "SELECT id, epoch, unread FROM folder ORDER BY id",
+            )?;
+            fstmt
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let mut updates = Vec::new();
+        for (fid, epoch, cached_unread) in folders {
+            let (_, _, read_bm) =
+                load_folder_mark_bitmap(conn, fid, MarkKind::Read)?;
+            let truth_unread =
+                compute_folder_unread(conn, fid, epoch, &read_bm)?;
+            if truth_unread != cached_unread {
+                updates.push((fid, truth_unread));
+            }
+        }
+        if !updates.is_empty() {
+            let tx = conn.transaction()?;
+            for (fid, unread) in updates {
+                tx.execute(
+                    "UPDATE folder SET unread = ?1 WHERE id = ?2",
+                    (unread, fid),
+                )?;
+                report.unread_fixed += 1;
+            }
+            tx.commit()?;
+        }
+    }
+
+    // R6: load global_marks snapshot + replay journal + spot-check.
+    let loaded = load_and_replay_global_marks(conn)?;
+    let mut need_rebuild = true;
+    let mut gm = GlobalMarks::default();
+
+    if let Some((candidate, replayed)) = loaded {
+        report.journal_replayed = replayed;
+        let (ok, checked) =
+            spot_check_global_marks(conn, &candidate)?;
+        report.spot_checked = checked;
+        if ok {
+            gm = candidate;
+            need_rebuild = false;
+        }
+    }
+
+    if need_rebuild {
+        gm = rebuild_global_marks_from_truth(conn)?;
+        let tx = conn.transaction()?;
+        persist_global_marks_snapshot(&tx, &gm)?;
+        tx.commit()?;
+        report.rebuilt_global_marks = true;
+    }
+
+    Ok((gm, report))
+}
+
+fn spot_check_global_marks(
+    conn: &Connection,
+    gm: &GlobalMarks,
+) -> Result<(bool, usize), StoreError> {
+    let total: i64 =
+        conn.query_row("SELECT COUNT(*) FROM message", [], |r| {
+            r.get(0)
+        })?;
+    if total == 0 {
+        return Ok((true, 0));
+    }
+
+    let step = (total / (SPOT_CHECK_LIMIT as i64)).max(1);
+    let mut stmt = conn.prepare(
+        "SELECT id FROM message WHERE (id % ?1) = 0 LIMIT ?2",
+    )?;
+    let aids: Vec<i64> = stmt
+        .query_map((step, SPOT_CHECK_LIMIT as i64), |r| r.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let folder_marks = load_all_agg_folder_marks(conn)?;
+    let mut checked = 0usize;
+
+    for aid in aids {
+        let Ok(aid_u32) = u32::try_from(aid) else {
+            continue;
+        };
+        let (r, t, d, p) =
+            compute_aid_global_state(conn, aid, &folder_marks)?;
+        checked += 1;
+        if gm.bitmap(GlobalMarkKind::ReadAll).contains(aid_u32) != r
+            || gm.bitmap(GlobalMarkKind::TickedAny).contains(aid_u32)
+                != t
+            || gm.bitmap(GlobalMarkKind::DormantAny).contains(aid_u32)
+                != d
+            || gm.bitmap(GlobalMarkKind::Pinned).contains(aid_u32)
+                != p
+        {
+            return Ok((false, checked));
+        }
+    }
+    Ok((true, checked))
+}

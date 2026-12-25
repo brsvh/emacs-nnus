@@ -70,6 +70,36 @@ Verify
 .I .nnpk
 record magic, XXH3 checksums, and sealed NNUSIDX1 footers, optionally
 truncating torn trailing bytes on open packfiles.
+.TP
+.B db import-tsv
+.I FILE
+.B \-\-account
+.I NAME
+[\fB\-\-db\fR \fIFILE\fR] [\fB\-\-batch\fR \fIN\fR] [\fB\-\-json\fR]
+Batch-import tab-separated overview rows into the 20-table STRICT
+.I meta.sqlite
+database through the single-writer engine.
+.TP
+.B db stats
+[\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
+Report SQLite dbstat object sizes, amortized bytes per row, active
+folder epochs, and global_marks bitmap counts.
+.TP
+.B db verify
+[\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
+Verify SQLite integrity_check, confirm all 20 tables are STRICT, and
+validate bit-exact marks and global_marks consistency.
+.TP
+.B mark
+.B \-\-folder
+.I ID
+.B \-\-nums
+.I RANGES
+.B \-\-op
+.I OP
+[\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
+Update folder marks (read, unread, tick, untick, dormant, undormant,
+expirable, unexpirable) and keep global_marks synchronized.
 .SH OPTIONS
 .TP
 .BR \-h ", " \-\-help

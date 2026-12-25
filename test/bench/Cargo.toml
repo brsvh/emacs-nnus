@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 nnus-core.workspace = true
 nnus-pack.workspace = true
+nnus-store.workspace = true
 
 [[bench]]
 name = "smoke"
@@ -17,6 +18,10 @@ harness = false
 
 [[bench]]
 name = "pack"
+harness = false
+
+[[bench]]
+name = "store"
 harness = false
 
 [lints]

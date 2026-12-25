@@ -15,6 +15,7 @@
 
 //! `nnusctl` -- command-line control utility for `nnus`.
 
+mod db;
 mod doctor;
 mod pack;
 mod ping;
@@ -55,6 +56,14 @@ fn print_help(out: &mut impl Write) {
     let _ = writeln!(
         out,
         "  pack COMMAND     offline .nnpk packfile and dictionary ops"
+    );
+    let _ = writeln!(
+        out,
+        "  db COMMAND       import, inspect, and verify meta.sqlite"
+    );
+    let _ = writeln!(
+        out,
+        "  mark OPTIONS     update folder marks and global_marks"
     );
     let _ = writeln!(out);
     let _ = writeln!(out, "Options:");
@@ -259,6 +268,8 @@ fn run(
         Some("doctor") => run_doctor(&args[1..], out, err),
         Some("ping") => run_ping(&args[1..], out, err),
         Some("pack") => pack::run(&args[1..], out, err),
+        Some("db") => db::run_db(&args[1..], out, err),
+        Some("mark") => db::run_mark(&args[1..], out, err),
         Some(other) => {
             let _ = writeln!(
                 err,
