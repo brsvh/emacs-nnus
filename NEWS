@@ -70,12 +70,14 @@ transport with 'LIST OVERVIEW.FMT' preflight, Linux 'TCP_QUICKACK',
 automatic 'HDR' fallback, numbering-reset epoch remapping, and
 read-only verb auditing.
 
-*** NNTP body checkout and Message-ID ancestor healing.
-Added 'nnusctl fetch', 'nnusctl heal', and 'nnusctl bench nntp
---read-only --suite bodies|heal' for pipelined raw RFC 5322 checkout
+*** NNTP body checkout and Message-ID ancestor referral.
+Added 'nnusctl fetch', 'nnusctl refer', and 'nnusctl bench nntp
+--read-only --suite bodies|refer' for pipelined raw RFC 5322 checkout
 into rolling cache '.nnpk' packfiles (with crosspost deduplication and
-disconnect resume) and recursive Phantom ancestor healing with 30-day
-'430' cooldown and provisional-parent override.
+disconnect resume) and recursive Sparse ancestor referral with 30-day
+'430' cooldown and provisional-parent override.  Standardized CLI
+options to '--group', '--server', '--endpoint', and
+'--pool persistent|cache'.
 
 *** MIME decoding, HTML sanitization, and terminal article reader.
 Added 'nnusctl show AID [--raw] [--prefer ...] [--json]', 'nnusctl

@@ -174,7 +174,7 @@ or an mbox archive (@option{--scope @var{scope}} and
 @option{--out @var{file}}).
 
 @item pack import [@var{options}]
-Compress unmodified RFC 5322 messages (@option{--pool archive|cache}
+Compress unmodified RFC 5322 messages (@option{--pool persistent|cache}
 and @option{--input @var{path}}) as independent Zstd frames into a
 @file{.nnpk} packfile, applying @code{FS_NOCOMP_FL} on Linux btrfs
 directories where supported.  Pass @option{--dict @var{file}} to bind a
@@ -193,7 +193,7 @@ footers across @file{.nnpk} files (options: @option{--dir @var{path}},
 With @option{--repair-open}, truncate torn trailing writes on unsealed
 packfiles to the last valid record boundary.
 
-@item db import-tsv @var{file} --account @var{name} [@var{options}]
+@item db import-tsv @var{file} --server @var{name} [@var{options}]
 Batch-import tab-separated overview lines into @file{meta.sqlite}
 through the single-writer @code{STRICT} store engine and incrementally
 stitch thread trees (supporting @option{--db @var{file}},
@@ -201,23 +201,23 @@ stitch thread trees (supporting @option{--db @var{file}},
 
 @item db stats [@option{--db} @var{file}] [@option{--json}]
 Display per-table and per-index SQLite @code{dbstat} sizes, bytes per
-row, active folder epochs, and @code{global_marks} bitmap counts.
+row, active group epochs, and @code{global_marks} bitmap counts.
 
 @item db verify [@option{--db} @var{file}] [@option{--json}]
 Verify @code{PRAGMA integrity_check}, confirm all 20 tables are
-@code{STRICT}, check cached folder unread counts, and validate
+@code{STRICT}, check cached group unread counts, and validate
 bit-exact consistency between @code{marks} and @code{global_marks}.
 
 @item mark [@var{options}]
-Update folder-local @code{RoaringBitmap} marks (requiring
-@option{--folder @var{id}}, @option{--nums @var{ranges}}, and
+Update group-local @code{RoaringBitmap} marks (requiring
+@option{--group @var{id}}, @option{--nums @var{ranges}}, and
 @option{--op @var{op}} such as @code{read}, @option{unread},
 @code{tick}, @code{untick}, @code{dormant}, @code{expirable}) and
-atomically maintain cached @code{folder.unread} and global
+atomically maintain cached @code{group_info.unread} and global
 @code{aid}-space bitmaps.
 
-@item thread dump @var{folder} [@var{options}]
-Build a versioned DFS or flat snapshot for @var{folder} (numeric ID or
+@item thread dump @var{group} [@var{options}]
+Build a versioned DFS or flat snapshot for @var{group} (numeric ID or
 name) and render an ASCII discussion tree slice around @option{--anchor
 @var{aid}} (or @option{--at first|last|unread-first}, with
 @option{--before @var{n}}, @option{--after @var{m}}, @option{--sort
@@ -228,7 +228,7 @@ activity|date|num}, @option{--mode threaded|flat}, @option{--db
 Verify thread invariants I1--I3 across @file{meta.sqlite}.  With
 @option{--rethread}, recompute thread topology deterministically in
 @code{(COALESCE(date, 0), mid)} order while preserving all article IDs
-and cleaning up orphaned phantom rows (supporting @option{--folder
+and cleaning up orphaned sparse rows (supporting @option{--group
 @var{id-or-name}}, @option{--db @var{file}}, and @option{--json}).
 
 @item sync --overview [@var{options}]
@@ -236,34 +236,34 @@ Synchronize NNTP overview headers into @file{meta.sqlite} using
 @code{LIST OVERVIEW.FMT} preflight, pipelined @code{OVER} (falling back
 to @code{HDR} over declared fields when @code{OVER} is unsupported),
 Linux @code{TCP_QUICKACK}, numbering-reset epoch remapping, and thread
-stitching (supporting @option{--account @var{name}}, @option{--folder
-@var{group}}, @option{--server @var{host:port}}, @option{--conns
+stitching (supporting @option{--server @var{name}}, @option{--group
+@var{group}}, @option{--endpoint @var{host:port}}, @option{--conns
 @var{n}}, @option{--batch @var{n}}, @option{--db @var{file}}, and
 @option{--json}).
 
-@item backfill --folder @var{group} [@var{options}]
+@item backfill --group @var{group} [@var{options}]
 Pull historical NNTP overviews downward from @code{ov_low - 1}
-(@option{--count @var{n}}), marking numbers below @code{srv_low} as
+(@option{--count @var{n}}), marking numbers below @code{active_low} as
 @code{server_gone} without looping, or pass @option{--refetch-forgotten}
-to restore @code{xflags.forgotten} headers and enqueue index updates
-(supporting @option{--account @var{name}}, @option{--server
+to restore @code{XFLAG_FORGOTTEN} headers and enqueue index updates
+(supporting @option{--server @var{name}}, @option{--endpoint
 @var{host:port}}, @option{--batch @var{n}}, @option{--db @var{file}},
 and @option{--json}).
 
-@item fetch --folder @var{group} [@var{options}]
+@item fetch --group @var{group} [@var{options}]
 Batch-checkout raw RFC 5322 article bodies for @var{group}
 (@option{--recent @var{n}}, @option{--all}, or @option{--aids
 @var{ids}}) via pipelined @code{ARTICLE} waves (400 per wave), writing
 unmodified payloads into rolling cache @file{.nnpk} packfiles before
-committing @code{state = 2} and @code{loc} in @file{meta.sqlite}.
+committing @code{Fetched} state and @code{loc} in @file{meta.sqlite}.
 Crossposted articles sharing an @code{aid} are stored once and
 interrupted runs resume without duplicate frames.
 
-@item heal @var{aid} [@option{--depth 1|root}] [@var{options}]
+@item refer @var{aid} [@option{--parent [@var{n}]}|@option{--root}]
 Walk the ancestor chain of @var{aid} and pipeline @code{ARTICLE
-<Message-ID>} to heal @code{Phantom} ancestors in place up to depth 74,
+<Message-ID>} to refer @code{Sparse} ancestors in place up to depth 74,
 overriding @code{provisional_parent} edges and syncing descendant
-roots.  Missing IDs (@code{430}) set @code{xflags.remote_absent} with
+roots.  Missing IDs (@code{430}) set @code{XFLAG_REMOTE_ABSENT} with
 a 30-day cooldown.
 
 @item show @var{aid} [@option{--raw}] [@option{--prefer} @var{types}]
@@ -283,8 +283,8 @@ sessions, per-session and global quotas, and cumulative LRU evictions.
 @item bench nntp @var{host:port} --read-only --suite @var{suite}
 Run a strict read-only NNTP regression benchmark against
 @var{host:port} for @var{suite} (@code{overview}, @code{bodies}, or
-@code{heal}) and audit every transmitted command against the read-only
-verb whitelist (supporting @option{--folder @var{group}},
+@code{refer}) and audit every transmitted command against the read-only
+verb whitelist (supporting @option{--group @var{group}},
 @option{--limit @var{n}}, @option{--dict @var{file}}, @option{--conns
 @var{n}}, @option{--batch @var{n}}, and @option{--json}).
 

@@ -48,7 +48,7 @@ mbox archive.
 .TP
 .B pack import
 .B \-\-pool
-archive|cache
+persistent|cache
 .B \-\-input
 .I PATH
 [\fB\-\-dict\fR \fIFILE\fR] [\fB\-\-seal\fR] [\fB\-\-json\fR]
@@ -73,7 +73,7 @@ truncating torn trailing bytes on open packfiles.
 .TP
 .B db import-tsv
 .I FILE
-.B \-\-account
+.B \-\-server
 .I NAME
 [\fB\-\-db\fR \fIFILE\fR] [\fB\-\-batch\fR \fIN\fR] [\fB\-\-json\fR]
 Batch-import tab-separated overview rows into the 20-table STRICT
@@ -83,7 +83,7 @@ database through the single-writer engine.
 .B db stats
 [\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
 Report SQLite dbstat object sizes, amortized bytes per row, active
-folder epochs, and global_marks bitmap counts.
+group epochs, and global_marks bitmap counts.
 .TP
 .B db verify
 [\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
@@ -91,18 +91,18 @@ Verify SQLite integrity_check, confirm all 20 tables are STRICT, and
 validate bit-exact marks and global_marks consistency.
 .TP
 .B mark
-.B \-\-folder
+.B \-\-group
 .I ID
 .B \-\-nums
 .I RANGES
 .B \-\-op
 .I OP
 [\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
-Update folder marks (read, unread, tick, untick, dormant, undormant,
+Update group marks (read, unread, tick, untick, dormant, undormant,
 expirable, unexpirable) and keep global_marks synchronized.
 .TP
 .B thread dump
-.I FOLDER
+.I GROUP
 [\fB\-\-anchor\fR \fIAID\fR]
 [\fB\-\-at\fR first|last|unread-first]
 [\fB\-\-before\fR \fIN\fR]
@@ -111,20 +111,20 @@ expirable, unexpirable) and keep global_marks synchronized.
 [\fB\-\-mode\fR threaded|flat]
 [\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
 Render an ASCII discussion tree slice or versioned JSON snapshot for
-.I FOLDER
+.I GROUP
 (specified by numeric ID or exact name).
 .TP
 .B fsck
 [\fB\-\-rethread\fR]
-[\fB\-\-folder\fR \fIID|NAME\fR]
+[\fB\-\-group\fR \fIID|NAME\fR]
 [\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
 Check thread invariants I1\-I3 or deterministically recompute thread
 topology in (COALESCE(date, 0), mid) order while preserving article IDs.
 .TP
 .B sync \-\-overview
-[\fB\-\-account\fR \fINAME\fR]
-[\fB\-\-folder\fR \fIGROUP\fR]
-[\fB\-\-server\fR \fIHOST:PORT\fR]
+[\fB\-\-server\fR \fINAME\fR]
+[\fB\-\-group\fR \fIGROUP\fR]
+[\fB\-\-endpoint\fR \fIHOST:PORT\fR]
 [\fB\-\-conns\fR \fIN\fR]
 [\fB\-\-batch\fR \fIN\fR]
 [\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
@@ -132,22 +132,22 @@ Synchronize NNTP overviews with OVERVIEW.FMT preflight, pipelined OVER
 (or HDR fallback), numbering-reset epoch remap, and thread stitching.
 .TP
 .B backfill
-.B \-\-folder
+.B \-\-group
 .I GROUP
 [\fB\-\-count\fR \fIN\fR]
 [\fB\-\-refetch\-forgotten\fR]
-[\fB\-\-account\fR \fINAME\fR]
-[\fB\-\-server\fR \fIHOST:PORT\fR]
+[\fB\-\-server\fR \fINAME\fR]
+[\fB\-\-endpoint\fR \fIHOST:PORT\fR]
 [\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
 Backfill historical overviews downward from ov_low \- 1 or restore
 forgotten headers.
 .TP
 .B fetch
-.B \-\-folder
+.B \-\-group
 .I GROUP
 [\fB\-\-recent\fR \fIN\fR|\fB\-\-all\fR|\fB\-\-aids\fR \fIIDS\fR]
-[\fB\-\-account\fR \fINAME\fR]
-[\fB\-\-server\fR \fIHOST:PORT\fR]
+[\fB\-\-server\fR \fINAME\fR]
+[\fB\-\-endpoint\fR \fIHOST:PORT\fR]
 [\fB\-\-cache\-dir\fR \fIDIR\fR]
 [\fB\-\-dict\fR \fIFILE\fR]
 [\fB\-\-conns\fR \fIN\fR]
@@ -159,15 +159,15 @@ packfiles and update
 .I meta.sqlite
 with crosspost deduplication and disconnect resume.
 .TP
-.B heal
+.B refer
 .I AID
-[\fB\-\-depth\fR 1|root]
-[\fB\-\-account\fR \fINAME\fR]
-[\fB\-\-server\fR \fIHOST:PORT\fR]
+[\fB\-\-parent\fR [\fIN\fR]|\fB\-\-root\fR]
+[\fB\-\-server\fR \fINAME\fR]
+[\fB\-\-endpoint\fR \fIHOST:PORT\fR]
 [\fB\-\-cache\-dir\fR \fIDIR\fR]
 [\fB\-\-dict\fR \fIFILE\fR]
 [\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
-Heal Phantom ancestors along
+Refer sparse ancestors along
 .IR AID 's
 thread chain via pipelined ARTICLE <Message-ID> with 30-day 430
 cooldown and provisional-parent override.
@@ -197,13 +197,13 @@ occupancy, quotas, and cumulative LRU evictions.
 .I HOST:PORT
 .B \-\-read\-only
 .B \-\-suite
-overview|bodies|heal
-[\fB\-\-folder\fR \fIGROUP\fR]
+overview|bodies|refer
+[\fB\-\-group\fR \fIGROUP\fR]
 [\fB\-\-limit\fR \fIN\fR]
 [\fB\-\-dict\fR \fIFILE\fR]
 [\fB\-\-conns\fR \fIN\fR]
 [\fB\-\-batch\fR \fIN\fR] [\fB\-\-json\fR]
-Run a strict read-only NNTP overview, body-checkout, or serial heal
+Run a strict read-only NNTP overview, body-checkout, or serial refer
 benchmark and audit transmitted verbs.
 .TP
 .B bench mime
