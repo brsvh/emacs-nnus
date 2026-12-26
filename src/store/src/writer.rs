@@ -379,6 +379,13 @@ enum WriteCmd {
         samples: i64,
         reply: Reply<()>,
     },
+    RegisterZdict {
+        scope: String,
+        sha256: [u8; 32],
+        path: String,
+        samples: i64,
+        reply: Reply<u32>,
+    },
     AllocateNextPackId {
         reply: Reply<PackId>,
     },
@@ -861,6 +868,28 @@ impl StoreWriter {
         })
     }
 
+    /// Look up or register a Zstd dictionary by full 32-byte SHA-256,
+    /// returning its unique positive `zdict.id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or ID-overflow failure.
+    pub fn register_zdict(
+        &self,
+        scope: &str,
+        sha256: [u8; 32],
+        path: &str,
+        samples: i64,
+    ) -> Result<u32, StoreError> {
+        self.call(|reply| WriteCmd::RegisterZdict {
+            scope: scope.to_owned(),
+            sha256,
+            path: path.to_owned(),
+            samples,
+            reply,
+        })
+    }
+
     /// Allocate the next positive `PackId` (`1 ..= 2^31 - 1`).
     ///
     /// # Errors
@@ -1229,6 +1258,17 @@ impl WriterEngine {
                 } => {
                     let _ = reply.send(self.ensure_zdict_row(
                         dict_id, &scope, &sha256, &path, samples,
+                    ));
+                }
+                WriteCmd::RegisterZdict {
+                    scope,
+                    sha256,
+                    path,
+                    samples,
+                    reply,
+                } => {
+                    let _ = reply.send(self.register_zdict(
+                        &scope, &sha256, &path, samples,
                     ));
                 }
                 WriteCmd::AllocateNextPackId { reply } => {
@@ -2474,6 +2514,61 @@ impl WriterEngine {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    fn register_zdict(
+        &mut self,
+        scope: &str,
+        sha256: &[u8; 32],
+        path: &str,
+        samples: i64,
+    ) -> Result<u32, StoreError> {
+        let tx = self.conn.transaction()?;
+        let existing: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM zdict WHERE sha256 = ?1",
+                [sha256.as_slice()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = existing {
+            tx.execute(
+                "UPDATE zdict SET path = ?1 WHERE id = ?2",
+                (path, id),
+            )?;
+            tx.commit()?;
+            return u32::try_from(id).map_err(|_| {
+                StoreError::InvalidInput(
+                    "zdict id overflow".to_owned(),
+                )
+            });
+        }
+        let max_id: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(id), 0) FROM zdict",
+            [],
+            |r| r.get(0),
+        )?;
+        let next = max_id.saturating_add(1).max(1);
+        let id_u32 = u32::try_from(next).map_err(|_| {
+            StoreError::InvalidInput("zdict id overflow".to_owned())
+        })?;
+        tx.execute(
+            concat!(
+                "INSERT INTO zdict(",
+                "id, scope, sha256, path, samples, created",
+                ") VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+            ),
+            (
+                next,
+                scope,
+                sha256.as_slice(),
+                path,
+                samples,
+                now_unix_secs(),
+            ),
+        )?;
+        tx.commit()?;
+        Ok(id_u32)
     }
 
     fn allocate_next_pack_id(

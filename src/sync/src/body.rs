@@ -18,6 +18,7 @@
 //! and read-only body/heal benchmarks (§4.1 / §4.2 / M6).
 
 use std::collections::{HashSet, VecDeque};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -41,6 +42,7 @@ use nnus_thread::{
     verify_thread_invariants,
 };
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use xxhash_rust::xxh3::xxh3_128;
 
@@ -206,6 +208,7 @@ pub struct HealBenchReport {
 struct CachePackRoller {
     gen_dir: PathBuf,
     generation: i64,
+    target_bytes: u64,
     dict: Option<PackDict>,
     dict_id: i64,
     active: Option<(PackWriter, PathBuf, i64, i64)>,
@@ -218,23 +221,37 @@ impl CachePackRoller {
         cache_dir: &Path,
         dict_path: Option<&Path>,
     ) -> Result<Self, SyncError> {
+        Self::open_with_target(
+            writer,
+            cache_dir,
+            dict_path,
+            CACHE_TARGET_BYTES,
+        )
+    }
+
+    fn open_with_target(
+        writer: &StoreWriter,
+        cache_dir: &Path,
+        dict_path: Option<&Path>,
+        target_bytes: u64,
+    ) -> Result<Self, SyncError> {
         let generation = 1i64;
         let gen_dir = cache_dir.join(format!("g{generation}"));
         let _ = init_pack_dir(&gen_dir)?;
 
         let (dict, dict_id) = if let Some(dp) = dict_path {
-            let loaded = PackDict::load(1, "cache", dp)?;
-            let id = i64::from(loaded.id());
+            let raw_dict = fs::read(dp)?;
+            let digest = Sha256::digest(&raw_dict);
             let mut full_sha = [0u8; 32];
-            full_sha[..8].copy_from_slice(&loaded.sha256_prefix());
-            writer.ensure_zdict_row(
-                id,
+            full_sha.copy_from_slice(digest.as_slice());
+            let id_u32 = writer.register_zdict(
                 "cache",
-                &full_sha,
+                full_sha,
                 &dp.display().to_string(),
                 0,
             )?;
-            (Some(loaded), id)
+            let loaded = PackDict::load(id_u32, "cache", dp)?;
+            (Some(loaded), i64::from(id_u32))
         } else {
             let zero_sha = [0u8; 32];
             writer.ensure_zdict_row(0, "none", &zero_sha, "", 0)?;
@@ -244,6 +261,7 @@ impl CachePackRoller {
         Ok(Self {
             gen_dir,
             generation,
+            target_bytes: target_bytes.max(1),
             dict,
             dict_id,
             active: None,
@@ -251,47 +269,73 @@ impl CachePackRoller {
         })
     }
 
-    fn ensure_active(
+    fn needs_roll(&self) -> bool {
+        self.active.as_ref().is_some_and(|(pw, _, _, _)| {
+            pw.current_offset() >= self.target_bytes
+        })
+    }
+
+    fn seal_active(
+        &mut self,
+    ) -> Result<Option<PackMetaUpdate>, SyncError> {
+        let Some((old_pw, old_path, frames, bytes)) =
+            self.active.take()
+        else {
+            return Ok(None);
+        };
+        let rep = old_pw.seal()?;
+        Ok(Some(PackMetaUpdate {
+            pack_id: rep.pack_id,
+            pool: Pool::Cache as i64,
+            generation: self.generation,
+            path: old_path.display().to_string(),
+            dict_id: self.dict_id,
+            level: i64::from(DEFAULT_ZSTD_LEVEL),
+            state: 1,
+            frames,
+            bytes: rep.file_size as i64,
+            live_frames: frames,
+            live_bytes: bytes,
+            sealed: Some(now_unix_secs()),
+        }))
+    }
+
+    fn ensure_open(
         &mut self,
         writer: &StoreWriter,
-    ) -> Result<Option<PackMetaUpdate>, SyncError> {
-        let mut sealed_meta = None;
-        if let Some((ref pw, _, _, _)) = self.active
-            && pw.current_offset() >= CACHE_TARGET_BYTES
-            && let Some((old_pw, old_path, frames, bytes)) =
-                self.active.take()
-        {
-            let rep = old_pw.seal()?;
-            sealed_meta = Some(PackMetaUpdate {
-                pack_id: rep.pack_id,
-                pool: Pool::Cache as i64,
-                generation: self.generation,
-                path: old_path.display().to_string(),
-                dict_id: self.dict_id,
-                level: i64::from(DEFAULT_ZSTD_LEVEL),
-                state: 1,
-                frames,
-                bytes: rep.file_size as i64,
-                live_frames: frames,
-                live_bytes: bytes,
-                sealed: Some(now_unix_secs()),
-            });
+    ) -> Result<(), SyncError> {
+        if self.active.is_some() {
+            return Ok(());
         }
-        if self.active.is_none() {
-            let pid: PackId = writer.allocate_next_pack_id()?;
-            let path = self
-                .gen_dir
-                .join(format!("pack-{:08}.nnpk", pid.get()));
-            let pw = PackWriter::create(
-                &path,
-                Pool::Cache,
-                pid,
-                self.dict.as_ref(),
-            )?;
-            self.packs_created += 1;
-            self.active = Some((pw, path, 0, 0));
-        }
-        Ok(sealed_meta)
+        let pid: PackId = writer.allocate_next_pack_id()?;
+        let path =
+            self.gen_dir.join(format!("pack-{:08}.nnpk", pid.get()));
+        let pw = PackWriter::create(
+            &path,
+            Pool::Cache,
+            pid,
+            self.dict.as_ref(),
+        )?;
+        // Register the new open pack row immediately so subsequent
+        // rolls never reuse `pid` and `R2` startup recovery tracks
+        // every open packfile even on early SIGKILL.
+        writer.upsert_pack_meta(PackMetaUpdate {
+            pack_id: pid,
+            pool: Pool::Cache as i64,
+            generation: self.generation,
+            path: path.display().to_string(),
+            dict_id: self.dict_id,
+            level: i64::from(DEFAULT_ZSTD_LEVEL),
+            state: 0,
+            frames: 0,
+            bytes: pw.current_offset() as i64,
+            live_frames: 0,
+            live_bytes: 0,
+            sealed: None,
+        })?;
+        self.packs_created += 1;
+        self.active = Some((pw, path, 0, 0));
+        Ok(())
     }
 
     fn append(
@@ -299,11 +343,8 @@ impl CachePackRoller {
         writer: &StoreWriter,
         aid: Aid,
         raw: &[u8],
-    ) -> Result<
-        (nnus_pack::AppendReceipt, Option<PackMetaUpdate>),
-        SyncError,
-    > {
-        let sealed = self.ensure_active(writer)?;
+    ) -> Result<nnus_pack::AppendReceipt, SyncError> {
+        self.ensure_open(writer)?;
         let Some((ref mut pw, _, ref mut frames, ref mut bytes)) =
             self.active
         else {
@@ -314,7 +355,7 @@ impl CachePackRoller {
         let rec = pw.append(aid, RecordKind::ArticleRaw, raw)?;
         *frames += 1;
         *bytes += i64::from(rec.comp_len);
-        Ok((rec, sealed))
+        Ok(rec)
     }
 
     fn sync_current(
@@ -441,22 +482,26 @@ pub async fn fetch_nntp_bodies(
 
             while let Some(batch) = rx.blocking_recv() {
                 for (aid, raw) in batch {
-                    let body_h = xxh3_128(&raw).to_le_bytes();
-                    let (rec, sealed_opt) =
-                        roller.append(&w, aid, &raw)?;
-                    if let Some(sealed_meta) = sealed_opt {
-                        // Commit pending frames from the just-sealed
-                        // pack before recording the new pack's frame.
-                        if !pending.is_empty() {
-                            let flush = std::mem::take(&mut pending);
-                            let _ = w.record_fetched_bodies(
-                                flush,
-                                Some(sealed_meta),
-                            )?;
-                        } else {
-                            w.upsert_pack_meta(sealed_meta)?;
+                    if roller.needs_roll() {
+                        // Seal & commit all pending frames from the
+                        // closing pack BEFORE opening the next pack.
+                        if let Some(sealed_meta) =
+                            roller.seal_active()?
+                        {
+                            if !pending.is_empty() {
+                                let flush =
+                                    std::mem::take(&mut pending);
+                                let _ = w.record_fetched_bodies(
+                                    flush,
+                                    Some(sealed_meta),
+                                )?;
+                            } else {
+                                w.upsert_pack_meta(sealed_meta)?;
+                            }
                         }
                     }
+                    let body_h = xxh3_128(&raw).to_le_bytes();
+                    let rec = roller.append(&w, aid, &raw)?;
                     raw_total += u64::from(rec.raw_len);
                     comp_total += u64::from(rec.comp_len);
                     stored += 1;
@@ -626,6 +671,7 @@ pub async fn heal_ancestors(
     );
 
     let mut conn: Option<NntpConn> = None;
+    let mut heal_roller: Option<CachePackRoller> = None;
     let mut healed = 0usize;
     let mut marked_absent = 0usize;
     let mut skipped_cooldown = 0usize;
@@ -700,80 +746,112 @@ pub async fn heal_ancestors(
             }
         }
 
-        let (wave_healed, wave_absent, wave_overrides) =
-            tokio::task::spawn_blocking({
-                let w = Arc::clone(&writer);
-                let cache_dir = cfg.cache_dir.clone();
-                let dict_path = cfg.dict_path.clone();
-                move || -> Result<(usize, usize, usize), SyncError> {
-                    let mut n_healed = 0usize;
-                    let mut n_overrides = 0usize;
+        let (
+            wave_healed,
+            wave_absent,
+            wave_overrides,
+            returned_roller,
+        ) = tokio::task::spawn_blocking({
+            let w = Arc::clone(&writer);
+            let cache_dir = cfg.cache_dir.clone();
+            let dict_path = cfg.dict_path.clone();
+            let mut roller_slot = heal_roller.take();
+            move || -> Result<
+                (usize, usize, usize, Option<CachePackRoller>),
+                SyncError,
+            > {
+                let mut n_healed = 0usize;
+                let mut n_overrides = 0usize;
 
-                    if !found_raw.is_empty() {
-                        let mut roller = CachePackRoller::open(
+                if !found_raw.is_empty() {
+                    if roller_slot.is_none() {
+                        roller_slot = Some(CachePackRoller::open(
                             &w,
                             &cache_dir,
                             dict_path.as_deref(),
-                        )?;
-                        let mut updates =
-                            Vec::with_capacity(found_raw.len());
-                        let mut stitch_items =
-                            Vec::with_capacity(found_raw.len());
+                        )?);
+                    }
+                    let Some(ref mut roller) = roller_slot else {
+                        return Err(SyncError::Task(
+                            "missing heal pack roller".to_owned(),
+                        ));
+                    };
+                    let mut updates =
+                        Vec::with_capacity(found_raw.len());
+                    let mut stitch_items =
+                        Vec::with_capacity(found_raw.len());
 
-                        for (aid, mid, raw) in found_raw {
-                            let body_h = xxh3_128(&raw).to_le_bytes();
-                            let parsed =
-                                parse_rfc5322_headers(&raw, &mid);
-                            let (rec, sealed_opt) =
-                                roller.append(&w, aid, &raw)?;
-                            if let Some(sm) = sealed_opt {
+                    for (aid, mid, raw) in found_raw {
+                        if roller.needs_roll()
+                            && let Some(sm) = roller.seal_active()?
+                        {
+                            if !updates.is_empty() {
+                                let u =
+                                    std::mem::take(&mut updates);
+                                n_healed +=
+                                    w.upgrade_healed_messages(
+                                        u,
+                                        Some(sm),
+                                    )?;
+                            } else {
                                 w.upsert_pack_meta(sm)?;
                             }
-                            let mime_class = Some(
-                                nnus_mime::classify_raw(&raw)
-                                    .as_i64(),
-                            );
-                            updates.push(HealedMessageUpdate {
-                                aid,
-                                loc: rec.loc,
-                                body_h,
-                                bytes: i64::from(rec.raw_len),
-                                lines: parsed.lines,
-                                mime_class,
-                                date: parsed.date,
-                                subject: parsed.subject,
-                                author: parsed.author,
-                                refs: parsed.refs_blob,
-                                subj_h: parsed.subj_h,
-                            });
-                            stitch_items.push(HealedStitchItem {
-                                aid,
-                                ref_mids: parsed.ref_mids,
-                                refs_malformed: parsed.refs_malformed,
-                            });
                         }
-
-                        let meta = roller.sync_current()?;
-                        n_healed =
-                            w.upgrade_healed_messages(updates, meta)?;
-                        let st = stitch_healed_messages(
-                            &w,
-                            &stitch_items,
-                        )?;
-                        n_overrides = st.provisional_overrides;
+                        let body_h = xxh3_128(&raw).to_le_bytes();
+                        let parsed =
+                            parse_rfc5322_headers(&raw, &mid);
+                        let rec = roller.append(&w, aid, &raw)?;
+                        let mime_class = Some(
+                            nnus_mime::classify_raw(&raw).as_i64(),
+                        );
+                        updates.push(HealedMessageUpdate {
+                            aid,
+                            loc: rec.loc,
+                            body_h,
+                            bytes: i64::from(rec.raw_len),
+                            lines: parsed.lines,
+                            mime_class,
+                            date: parsed.date,
+                            subject: parsed.subject,
+                            author: parsed.author,
+                            refs: parsed.refs_blob,
+                            subj_h: parsed.subj_h,
+                        });
+                        stitch_items.push(HealedStitchItem {
+                            aid,
+                            ref_mids: parsed.ref_mids,
+                            refs_malformed: parsed.refs_malformed,
+                        });
                     }
 
-                    let n_absent = if !absent_aids.is_empty() {
-                        w.mark_remote_absent(absent_aids, now)?
-                    } else {
-                        0
-                    };
-                    Ok((n_healed, n_absent, n_overrides))
+                    if !updates.is_empty() {
+                        let meta = roller.sync_current()?;
+                        n_healed += w.upgrade_healed_messages(
+                            updates, meta,
+                        )?;
+                    }
+                    let st =
+                        stitch_healed_messages(&w, &stitch_items)?;
+                    n_overrides = st.provisional_overrides;
                 }
-            })
-            .await
-            .map_err(|e| SyncError::Task(e.to_string()))??;
 
+                let n_absent = if !absent_aids.is_empty() {
+                    w.mark_remote_absent(absent_aids, now)?
+                } else {
+                    0
+                };
+                Ok((
+                    n_healed,
+                    n_absent,
+                    n_overrides,
+                    roller_slot,
+                ))
+            }
+        })
+        .await
+        .map_err(|e| SyncError::Task(e.to_string()))??;
+
+        heal_roller = returned_roller;
         healed += wave_healed;
         marked_absent += wave_absent;
         provisional_overrides += wave_overrides;
@@ -916,14 +994,20 @@ pub async fn bench_nntp_bodies_readonly(
 
             while let Some(batch) = rx.blocking_recv() {
                 for raw in batch {
+                    if roller.needs_roll()
+                        && let Some(sm) = roller.seal_active()?
+                    {
+                        if !pending.is_empty() {
+                            let flush = std::mem::take(&mut pending);
+                            flush_bench_rows(&w, flush, Some(sm))?;
+                        } else {
+                            w.upsert_pack_meta(sm)?;
+                        }
+                    }
                     let aid = Aid::new(next_aid);
                     next_aid += 1;
                     let body_h = xxh3_128(&raw).to_le_bytes();
-                    let (rec, sealed_opt) =
-                        roller.append(&w, aid, &raw)?;
-                    if let Some(sm) = sealed_opt {
-                        w.upsert_pack_meta(sm)?;
-                    }
+                    let rec = roller.append(&w, aid, &raw)?;
                     raw_bytes += u64::from(rec.raw_len);
                     comp_bytes += u64::from(rec.comp_len);
                     count += 1;
@@ -1267,4 +1351,181 @@ fn now_unix_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nnus_pack::PackReader;
+
+    #[test]
+    fn roller_rolls_before_db_flush_without_overwriting_pack_id()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir()
+            .join(format!("nnus-roller-roll-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let db = dir.join("meta.sqlite");
+        let cache = dir.join("cache");
+
+        let writer =
+            StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let mut roller = CachePackRoller::open_with_target(
+            &writer, &cache, None, 100,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let body1 = b"From: A\r\nSubject: 1\r\n\r\n".repeat(40);
+        let body2 = b"From: B\r\nSubject: 2\r\n\r\n".repeat(40);
+
+        let r1 = roller
+            .append(&writer, Aid::new(1), &body1)
+            .map_err(|e| e.to_string())?;
+        assert!(roller.needs_roll());
+        let sm = roller
+            .seal_active()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "missing sealed meta".to_owned())?;
+        writer.upsert_pack_meta(sm).map_err(|e| e.to_string())?;
+
+        let r2 = roller
+            .append(&writer, Aid::new(2), &body2)
+            .map_err(|e| e.to_string())?;
+        let m2 = roller
+            .sync_current()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "missing open meta".to_owned())?;
+        writer.upsert_pack_meta(m2).map_err(|e| e.to_string())?;
+        writer.shutdown().map_err(|e| e.to_string())?;
+
+        assert_ne!(r1.loc.pack_id(), r2.loc.pack_id());
+
+        let reader =
+            StoreReader::open(&db).map_err(|e| e.to_string())?;
+        let p1 = reader
+            .pack_location(r1.loc.pack_id())
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "missing p1".to_owned())?;
+        let p2 = reader
+            .pack_location(r2.loc.pack_id())
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "missing p2".to_owned())?;
+        let pr1 = PackReader::open(&p1.path, None)
+            .map_err(|e| e.to_string())?;
+        let pr2 = PackReader::open(&p2.path, None)
+            .map_err(|e| e.to_string())?;
+        let got1 = pr1
+            .read_at(r1.loc.offset(), None)
+            .map_err(|e| e.to_string())?;
+        let got2 = pr2
+            .read_at(r2.loc.offset(), None)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(got1.raw, body1);
+        assert_eq!(got2.raw, body2);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn roller_assigns_distinct_zdict_ids_for_two_dictionaries()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "nnus-roller-dicts-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let db = dir.join("meta.sqlite");
+        let cache = dir.join("cache");
+
+        let samples_a: Vec<Vec<u8>> = (0..40)
+            .map(|i| {
+                format!(
+                    concat!(
+                        "From: a{0}@a.org\r\n",
+                        "Subject: A {0}\r\n\r\n",
+                        "body a {0}\r\n"
+                    ),
+                    i
+                )
+                .into_bytes()
+            })
+            .collect();
+        let samples_b: Vec<Vec<u8>> = (0..40)
+            .map(|i| {
+                format!(
+                    concat!(
+                        "From: b{0}@b.org\r\n",
+                        "Subject: B {0}\r\n\r\n",
+                        "body b {0}\r\n"
+                    ),
+                    i
+                )
+                .into_bytes()
+            })
+            .collect();
+        let da = dir.join("dict-a.zdict");
+        let db_dict = dir.join("dict-b.zdict");
+        let d_a = PackDict::train(1, "a", &samples_a, 16_384)
+            .map_err(|e| e.to_string())?;
+        fs::write(&da, d_a.bytes()).map_err(|e| e.to_string())?;
+        let d_b = PackDict::train(2, "b", &samples_b, 16_384)
+            .map_err(|e| e.to_string())?;
+        fs::write(&db_dict, d_b.bytes())
+            .map_err(|e| e.to_string())?;
+
+        let writer =
+            StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let mut r_a =
+            CachePackRoller::open(&writer, &cache, Some(&da))
+                .map_err(|e| e.to_string())?;
+        let rec_a = r_a
+            .append(&writer, Aid::new(1), &samples_a[0])
+            .map_err(|e| e.to_string())?;
+        let ma = r_a
+            .sync_current()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "missing ma".to_owned())?;
+        writer.upsert_pack_meta(ma).map_err(|e| e.to_string())?;
+
+        let mut r_b =
+            CachePackRoller::open(&writer, &cache, Some(&db_dict))
+                .map_err(|e| e.to_string())?;
+        let rec_b = r_b
+            .append(&writer, Aid::new(2), &samples_b[0])
+            .map_err(|e| e.to_string())?;
+        let mb = r_b
+            .sync_current()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "missing mb".to_owned())?;
+        writer.upsert_pack_meta(mb).map_err(|e| e.to_string())?;
+        writer.shutdown().map_err(|e| e.to_string())?;
+
+        assert_ne!(r_a.dict_id, r_b.dict_id);
+
+        let reader =
+            StoreReader::open(&db).map_err(|e| e.to_string())?;
+        for (rec, want) in
+            [(rec_a, &samples_a[0]), (rec_b, &samples_b[0])]
+        {
+            let pl = reader
+                .pack_location(rec.loc.pack_id())
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "missing pack loc".to_owned())?;
+            let dp = pl
+                .dict_path
+                .as_ref()
+                .ok_or_else(|| "missing dict path".to_owned())?;
+            let d = PackDict::load(pl.dict_id, &pl.dict_scope, dp)
+                .map_err(|e| e.to_string())?;
+            let pr = PackReader::open(&pl.path, Some(&d))
+                .map_err(|e| e.to_string())?;
+            let got = pr
+                .read_at(rec.loc.offset(), None)
+                .map_err(|e| e.to_string())?;
+            assert_eq!(got.raw, *want);
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }
