@@ -795,7 +795,7 @@ With prefix argument REFRESH, force a server `LIST NEWSGROUPS' query."
   (let* ((nnus-group--symbolic-arg char)
          (keys (read-key-sequence-vector
                 (format "Symbolic (%c)- " char)))
-         (cmd (key-binding keys t)))
+         (cmd (keymap-lookup nil (key-description keys) t)))
     (unless (commandp cmd)
       (user-error "%s is undefined" (key-description keys)))
     (call-interactively cmd)))
@@ -1043,7 +1043,7 @@ Optional prefix ARG selects target groups via process/prefix rules."
   (interactive "P")
   (let* ((gids (nnus-group--work-groups arg))
          (keys (read-key-sequence-vector "Execute on marked groups: "))
-         (cmd (key-binding keys t)))
+         (cmd (keymap-lookup nil (key-description keys) t)))
     (unless (commandp cmd)
       (user-error "%s is undefined" (key-description keys)))
     (nnus-group--clear-process-marks gids)
@@ -1480,155 +1480,133 @@ Optional prefix ARG selects target groups via process/prefix rules."
 
 (defun nnus-group--make-set-map (cmd)
   "Build a sub-keymap binding the 11 group-set subkeys to CMD."
-  (let ((map (make-sparse-keymap)))
+  (let ((map (define-keymap)))
     (dolist (key '("!" "?" "c" "l" "M" "m" "A" "u" "s" "z" "k"))
-      (define-key map (kbd key) cmd))
+      (keymap-set map key cmd))
     map))
 
-(defvar nnus-group-mode-map
-  (let ((map (make-sparse-keymap))
-        (a-map (make-sparse-keymap))
-        (h-map (make-sparse-keymap))
-        (s-map (make-sparse-keymap))
-        (m-map (make-sparse-keymap))
-        (g-map (make-sparse-keymap))
-        (gs-map (make-sparse-keymap))
-        (gp-map (make-sparse-keymap)))
-    ;; Suppress unbound printable keys and special-mode defaults.
-    (define-key map [remap self-insert-command] #'undefined)
-    (define-key map (kbd "M-u") #'undefined)
-    (define-key map (kbd "h") #'undefined)
-    ;; Numeric prefix arguments and buffer bounds.
-    (dotimes (d 10)
-      (define-key map (kbd (number-to-string d)) #'digit-argument))
-    (define-key map (kbd "-") #'negative-argument)
-    (define-key map (kbd "<") #'beginning-of-buffer)
-    (define-key map (kbd ">") #'end-of-buffer)
-    (define-key map (kbd "M-i") #'nnus-symbolic-argument)
-    ;; Pure-cursor movement.
-    (define-key map (kbd "n") #'nnus-group-next-unread-group)
-    (define-key map (kbd "p") #'nnus-group-prev-unread-group)
-    (define-key map (kbd "DEL") #'nnus-group-prev-unread-group)
-    (define-key map (kbd "<delete>") #'nnus-group-prev-unread-group)
-    (define-key map (kbd "N") #'nnus-group-next-group)
-    (define-key map (kbd "P") #'nnus-group-prev-group)
-    (define-key map (kbd "M-n")
-                #'nnus-group-next-unread-group-same-level)
-    (define-key map (kbd "M-p")
-                #'nnus-group-prev-unread-group-same-level)
-    (define-key map (kbd ",") #'nnus-group-best-unread-group)
-    (define-key map (kbd ".") #'nnus-group-first-unread-group)
-    (define-key map (kbd "j") #'nnus-group-jump-to-group)
-    ;; Subscription, level, kill, yank, and transpose.
-    (define-key map (kbd "u") #'nnus-group-toggle-subscription-at-point)
-    (define-key map (kbd "U") #'nnus-group-toggle-subscription)
-    (define-key map (kbd "C-k") #'nnus-group-kill-group)
-    (define-key map (kbd "C-w") #'nnus-group-kill-region)
-    (define-key map (kbd "C-y") #'nnus-group-yank-group)
-    (define-key map (kbd "C-x C-t") #'nnus-group-transpose-groups)
-    (define-key s-map (kbd "t")
-                #'nnus-group-toggle-subscription-at-point)
-    (define-key s-map (kbd "s") #'nnus-group-toggle-subscription)
-    (define-key s-map (kbd "l") #'nnus-group-set-current-level)
-    (define-key s-map (kbd "k") #'nnus-group-kill-group)
-    (define-key s-map (kbd "w") #'nnus-group-kill-region)
-    (define-key s-map (kbd "y") #'nnus-group-yank-group)
-    (define-key s-map (kbd "z") #'nnus-group-kill-all-zombies)
-    (define-key s-map (kbd "C-k") #'nnus-group-kill-level)
-    (define-key map (kbd "S") s-map)
-    ;; Session-only process marks (`#' and `M' prefix).
-    (define-key map (kbd "#") #'nnus-group-mark-group)
-    (define-key map (kbd "M-#") #'nnus-group-unmark-group)
-    (define-key map (kbd "M-&") #'nnus-group-universal-argument)
-    (define-key m-map (kbd "m") #'nnus-group-mark-group)
-    (define-key m-map (kbd "u") #'nnus-group-unmark-group)
-    (define-key m-map (kbd "U") #'nnus-group-unmark-all-groups)
-    (define-key m-map (kbd "b") #'nnus-group-mark-buffer)
-    (define-key m-map (kbd "r") #'nnus-group-mark-regexp)
-    (define-key m-map (kbd "w") #'nnus-group-mark-region)
-    (define-key map (kbd "M") m-map)
-    ;; Group sorting (`C-c C-s', `G S *', `G P *').
-    (define-key map (kbd "C-c C-s") #'nnus-group-sort-groups)
-    (define-key gs-map (kbd "s") #'nnus-group-sort-groups)
-    (define-key gs-map (kbd "a") #'nnus-group-sort-groups-by-alphabet)
-    (define-key gs-map (kbd "n")
-                #'nnus-group-sort-groups-by-real-name)
-    (define-key gs-map (kbd "u") #'nnus-group-sort-groups-by-unread)
-    (define-key gs-map (kbd "l") #'nnus-group-sort-groups-by-level)
-    (define-key gs-map (kbd "m") #'nnus-group-sort-groups-by-method)
-    (define-key gs-map (kbd "r") #'nnus-group-sort-groups-by-rank)
-    (define-key gp-map (kbd "s") #'nnus-group-sort-selected-groups)
-    (define-key gp-map (kbd "a")
-                #'nnus-group-sort-selected-groups-by-alphabet)
-    (define-key gp-map (kbd "n")
-                #'nnus-group-sort-selected-groups-by-real-name)
-    (define-key gp-map (kbd "u")
-                #'nnus-group-sort-selected-groups-by-unread)
-    (define-key gp-map (kbd "l")
-                #'nnus-group-sort-selected-groups-by-level)
-    (define-key gp-map (kbd "m")
-                #'nnus-group-sort-selected-groups-by-method)
-    (define-key gp-map (kbd "r")
-                #'nnus-group-sort-selected-groups-by-rank)
-    (define-key g-map (kbd "S") gs-map)
-    (define-key g-map (kbd "P") gp-map)
-    (define-key map (kbd "G") g-map)
-    ;; Catch-up and clear data.
-    (define-key map (kbd "c") #'nnus-group-catchup-current)
-    (define-key map (kbd "C") #'nnus-group-catchup-current-all)
-    (define-key map (kbd "M-c") #'nnus-group-clear-data)
-    ;; Read-only listing and composable set operations (`A' prefix).
-    (define-key map (kbd "l") #'nnus-group-list-groups)
-    (define-key map (kbd "L") #'nnus-group-list-all-groups)
-    (define-key a-map (kbd "s") #'nnus-group-list-groups)
-    (define-key a-map (kbd "u") #'nnus-group-list-all-groups)
-    (define-key a-map (kbd "l") #'nnus-group-list-level)
-    (define-key a-map (kbd "m") #'nnus-group-list-matching)
-    (define-key a-map (kbd "M") #'nnus-group-list-all-matching)
-    (define-key a-map (kbd "a") #'nnus-group-apropos)
-    (define-key a-map (kbd "d") #'nnus-group-description-apropos)
-    (define-key a-map (kbd "k") #'nnus-group-list-killed)
-    (define-key a-map (kbd "z") #'nnus-group-list-zombies)
-    (define-key a-map (kbd "!") #'nnus-group-list-ticked)
-    (define-key a-map (kbd "?") #'nnus-group-list-dormant)
-    (define-key a-map (kbd "p")
-                (nnus-group--make-set-map #'nnus-group-list-plus))
-    (define-key a-map (kbd "f")
-                (nnus-group--make-set-map #'nnus-group-list-flush))
-    (define-key a-map (kbd "/")
-                (nnus-group--make-set-map #'nnus-group-list-limit))
-    (define-key map (kbd "A") a-map)
-    ;; Help and description commands (`H' and `C-c' control sequences).
-    (define-key h-map (kbd "v") #'nnus-group-version)
-    (define-key h-map (kbd "d") #'nnus-group-describe-group)
-    (define-key map (kbd "H") h-map)
-    (define-key map (kbd "V") #'nnus-group-version)
-    (define-key map (kbd "?") #'nnus-group-describe-briefly)
-    (define-key map (kbd "M-d") #'nnus-group-describe-all-groups)
-    (define-key map (kbd "C-c C-d") #'nnus-group-describe-group)
-    (define-key map (kbd "C-c C-a") #'nnus-group-apropos)
-    (define-key map (kbd "C-c C-M-a")
-                #'nnus-group-description-apropos)
-    (define-key map (kbd "C-c C-l") #'nnus-group-list-killed)
-    (define-key map (kbd "C-c TAB") #'nnus-info-find-node)
-    (define-key map (kbd "C-c C-b") #'nnus-bug)
-    ;; Sync commands (explicitly overriding special-mode `g').
-    (define-key map (kbd "g") #'nnus-group-get-new-news)
-    (define-key map (kbd "M-g") #'nnus-group-get-new-news-this-group)
-    (define-key map (kbd "C-c M-g") #'nnus-group-activate-all-groups)
-    ;; Session lifecycle commands.
-    (define-key map (kbd "q") #'nnus-group-exit)
-    (define-key map (kbd "Q") #'nnus-group-quit)
-    (define-key map (kbd "z") #'nnus-group-suspend)
-    (define-key map (kbd "s") #'nnus-group-save-newsrc)
-    (define-key map (kbd "R") #'nnus-group-restart)
-    ;; Group selection and mouse links.
-    (define-key map (kbd "RET") #'nnus-group-select-group)
-    (define-key map (kbd "SPC") #'nnus-group-select-group)
-    (define-key map [mouse-2] #'nnus-mouse-pick-group)
-    (define-key map [follow-link] 'mouse-face)
-    map)
-  "Keymap for `nnus-group-mode'.")
+(defvar-keymap nnus-group-mode-map
+  :doc "Keymap for `nnus-group-mode'."
+  ;; Suppress unbound printable keys and special-mode defaults.
+  "<remap> <self-insert-command>" #'undefined
+  "M-u" #'undefined
+  "h" #'undefined
+  ;; Numeric prefix arguments and buffer bounds.
+  "0" #'digit-argument
+  "1" #'digit-argument
+  "2" #'digit-argument
+  "3" #'digit-argument
+  "4" #'digit-argument
+  "5" #'digit-argument
+  "6" #'digit-argument
+  "7" #'digit-argument
+  "8" #'digit-argument
+  "9" #'digit-argument
+  "-" #'negative-argument
+  "<" #'beginning-of-buffer
+  ">" #'end-of-buffer
+  "M-i" #'nnus-symbolic-argument
+  ;; Pure-cursor movement.
+  "n" #'nnus-group-next-unread-group
+  "p" #'nnus-group-prev-unread-group
+  "DEL" #'nnus-group-prev-unread-group
+  "<delete>" #'nnus-group-prev-unread-group
+  "N" #'nnus-group-next-group
+  "P" #'nnus-group-prev-group
+  "M-n" #'nnus-group-next-unread-group-same-level
+  "M-p" #'nnus-group-prev-unread-group-same-level
+  "," #'nnus-group-best-unread-group
+  "." #'nnus-group-first-unread-group
+  "j" #'nnus-group-jump-to-group
+  ;; Subscription, level, kill, yank, and transpose.
+  "u" #'nnus-group-toggle-subscription-at-point
+  "U" #'nnus-group-toggle-subscription
+  "C-k" #'nnus-group-kill-group
+  "C-w" #'nnus-group-kill-region
+  "C-y" #'nnus-group-yank-group
+  "C-x C-t" #'nnus-group-transpose-groups
+  "S t" #'nnus-group-toggle-subscription-at-point
+  "S s" #'nnus-group-toggle-subscription
+  "S l" #'nnus-group-set-current-level
+  "S k" #'nnus-group-kill-group
+  "S w" #'nnus-group-kill-region
+  "S y" #'nnus-group-yank-group
+  "S z" #'nnus-group-kill-all-zombies
+  "S C-k" #'nnus-group-kill-level
+  ;; Session-only process marks (`#' and `M' prefix).
+  "#" #'nnus-group-mark-group
+  "M-#" #'nnus-group-unmark-group
+  "M-&" #'nnus-group-universal-argument
+  "M m" #'nnus-group-mark-group
+  "M u" #'nnus-group-unmark-group
+  "M U" #'nnus-group-unmark-all-groups
+  "M b" #'nnus-group-mark-buffer
+  "M r" #'nnus-group-mark-regexp
+  "M w" #'nnus-group-mark-region
+  ;; Group sorting (`C-c C-s', `G S *', `G P *').
+  "C-c C-s" #'nnus-group-sort-groups
+  "G S s" #'nnus-group-sort-groups
+  "G S a" #'nnus-group-sort-groups-by-alphabet
+  "G S n" #'nnus-group-sort-groups-by-real-name
+  "G S u" #'nnus-group-sort-groups-by-unread
+  "G S l" #'nnus-group-sort-groups-by-level
+  "G S m" #'nnus-group-sort-groups-by-method
+  "G S r" #'nnus-group-sort-groups-by-rank
+  "G P s" #'nnus-group-sort-selected-groups
+  "G P a" #'nnus-group-sort-selected-groups-by-alphabet
+  "G P n" #'nnus-group-sort-selected-groups-by-real-name
+  "G P u" #'nnus-group-sort-selected-groups-by-unread
+  "G P l" #'nnus-group-sort-selected-groups-by-level
+  "G P m" #'nnus-group-sort-selected-groups-by-method
+  "G P r" #'nnus-group-sort-selected-groups-by-rank
+  ;; Catch-up and clear data.
+  "c" #'nnus-group-catchup-current
+  "C" #'nnus-group-catchup-current-all
+  "M-c" #'nnus-group-clear-data
+  ;; Read-only listing and composable set operations (`A' prefix).
+  "l" #'nnus-group-list-groups
+  "L" #'nnus-group-list-all-groups
+  "A s" #'nnus-group-list-groups
+  "A u" #'nnus-group-list-all-groups
+  "A l" #'nnus-group-list-level
+  "A m" #'nnus-group-list-matching
+  "A M" #'nnus-group-list-all-matching
+  "A a" #'nnus-group-apropos
+  "A d" #'nnus-group-description-apropos
+  "A k" #'nnus-group-list-killed
+  "A z" #'nnus-group-list-zombies
+  "A !" #'nnus-group-list-ticked
+  "A ?" #'nnus-group-list-dormant
+  "A p" (nnus-group--make-set-map #'nnus-group-list-plus)
+  "A f" (nnus-group--make-set-map #'nnus-group-list-flush)
+  "A /" (nnus-group--make-set-map #'nnus-group-list-limit)
+  ;; Help and description commands (`H' and `C-c' control sequences).
+  "H v" #'nnus-group-version
+  "H d" #'nnus-group-describe-group
+  "V" #'nnus-group-version
+  "?" #'nnus-group-describe-briefly
+  "M-d" #'nnus-group-describe-all-groups
+  "C-c C-d" #'nnus-group-describe-group
+  "C-c C-a" #'nnus-group-apropos
+  "C-c C-M-a" #'nnus-group-description-apropos
+  "C-c C-l" #'nnus-group-list-killed
+  "C-c TAB" #'nnus-info-find-node
+  "C-c C-b" #'nnus-bug
+  ;; Sync commands (explicitly overriding special-mode `g').
+  "g" #'nnus-group-get-new-news
+  "M-g" #'nnus-group-get-new-news-this-group
+  "C-c M-g" #'nnus-group-activate-all-groups
+  ;; Session lifecycle commands.
+  "q" #'nnus-group-exit
+  "Q" #'nnus-group-quit
+  "z" #'nnus-group-suspend
+  "s" #'nnus-group-save-newsrc
+  "R" #'nnus-group-restart
+  ;; Group selection and mouse links.
+  "RET" #'nnus-group-select-group
+  "SPC" #'nnus-group-select-group
+  "<mouse-2>" #'nnus-mouse-pick-group
+  "<follow-link>" 'mouse-face)
 
 ;;;###autoload
 (define-derived-mode nnus-group-mode textui-mode "nnus-Group"

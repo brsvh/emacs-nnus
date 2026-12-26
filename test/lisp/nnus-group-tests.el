@@ -69,24 +69,23 @@
       (_ (error "Unexpected RPC %s" method)))))
 
 (ert-deftest nnus-group-keymap-audit-p ()
-  "Verify all 85 group bindings, overrides, and forbidden keys."
+  "Verify all group bindings, overrides, and forbidden keys."
   (with-temp-buffer
     (nnus-group-mode)
     ;; Key overrides over special-mode-map.
-    (should (eq (key-binding (kbd "g")) #'nnus-group-get-new-news))
-    (should-not (eq (key-binding (kbd "g")) #'revert-buffer))
-    (should (eq (key-binding (kbd "q")) #'nnus-group-exit))
-    (should (eq (key-binding (kbd "h")) #'undefined))
-    (should (eq (key-binding (kbd "M-u")) #'undefined))
+    (should (eq (keymap-lookup nil "g") #'nnus-group-get-new-news))
+    (should-not (eq (keymap-lookup nil "g") #'revert-buffer))
+    (should (eq (keymap-lookup nil "q") #'nnus-group-exit))
+    (should (eq (keymap-lookup nil "h") #'undefined))
+    (should (eq (keymap-lookup nil "M-u") #'undefined))
     ;; Forbidden `C-c C-g' and `C-c <letter>'.
-    (should-not (lookup-key nnus-group-mode-map (kbd "C-c C-g")))
+    (should-not (keymap-lookup nnus-group-mode-map "C-c C-g"))
     (dolist (ch (number-sequence ?a ?z))
       (should-not
-       (lookup-key nnus-group-mode-map
-                   (kbd (format "C-c %c" ch))))
+       (keymap-lookup nnus-group-mode-map (format "C-c %c" ch)))
       (should-not
-       (lookup-key nnus-group-mode-map
-                   (kbd (format "C-c %c" (upcase ch))))))
+       (keymap-lookup nnus-group-mode-map
+                      (format "C-c %c" (upcase ch)))))
     ;; Core single/prefix/navigation/listing/help/sync/session bindings.
     (dolist (key '("C-c C-b" "C-c TAB" "C-c C-l" "C-c M-g"
                    "C-c C-M-a" "C-c C-a" "C-c C-d" "C-c C-s"
@@ -103,18 +102,18 @@
                    "G P r" "G P s"
                    "A !" "A ?" "A l" "A M" "A m" "A d" "A a"
                    "A u" "A s" "A z" "A k"))
-      (should (commandp (key-binding (kbd key)))))
+      (should (commandp (keymap-lookup nil key))))
     (dotimes (d 10)
-      (should (eq (key-binding (kbd (number-to-string d)))
+      (should (eq (keymap-lookup nil (number-to-string d))
                   #'digit-argument)))
     ;; Composable 33 set-operation bindings (`A p', `A f', `A /').
     (dolist (op '("p" "f" "/"))
       (dolist (sub '("!" "?" "c" "l" "M" "m" "A" "u" "s" "z" "k"))
         (should (commandp
-                 (key-binding (kbd (format "A %s %s" op sub)))))))
-    (should (eq (lookup-key nnus-group-mode-map [follow-link])
+                 (keymap-lookup nil (format "A %s %s" op sub))))))
+    (should (eq (keymap-lookup nnus-group-mode-map "<follow-link>")
                 'mouse-face))
-    (should (eq (lookup-key nnus-group-mode-map [mouse-2])
+    (should (eq (keymap-lookup nnus-group-mode-map "<mouse-2>")
                 #'nnus-mouse-pick-group))))
 
 (ert-deftest nnus-group-pure-cursor-navigation-p ()
