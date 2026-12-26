@@ -64,6 +64,10 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                     return Err("option '--socket' requires a path"
                         .to_owned());
                 };
+                if val.is_empty() {
+                    return Err("option '--socket' requires a path"
+                        .to_owned());
+                }
                 socket = Some(PathBuf::from(val));
             }
             _ if arg.starts_with("--socket=") => {
@@ -81,6 +85,11 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                         "option '--db' requires a path".to_owned()
                     );
                 };
+                if val.is_empty() {
+                    return Err(
+                        "option '--db' requires a path".to_owned()
+                    );
+                }
                 db = Some(PathBuf::from(val));
             }
             _ if arg.starts_with("--db=") => {
@@ -342,6 +351,13 @@ mod tests {
                 db: None,
                 stage_session_quota: None,
             })
+        );
+        assert!(
+            parse_args(&["--socket".to_owned(), String::new()])
+                .is_err()
+        );
+        assert!(
+            parse_args(&["--db".to_owned(), String::new()]).is_err()
         );
     }
 }
