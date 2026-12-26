@@ -151,7 +151,7 @@ fn run_bench() -> Result<String, String> {
     let pid = PackId::new(1).map_err(|e| e.to_string())?;
     let mut writer = PackWriter::create(
         &pack_path,
-        Pool::Archive,
+        Pool::Persistent,
         pid,
         Some(&dict),
     )

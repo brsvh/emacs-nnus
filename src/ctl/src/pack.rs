@@ -327,7 +327,7 @@ fn run_import(
                     out,
                     concat!(
                         "Usage: nnusctl pack import ",
-                        "--pool archive|cache --input PATH ",
+                        "--pool persistent|cache --input PATH ",
                         "[--dir DIR] [--pack-id N] [--dict FILE] ",
                         "[--dict-id N] [--seal] [--json]"
                     )
@@ -339,7 +339,9 @@ fn run_import(
             "--pool" => {
                 i += 1;
                 match args.get(i).map(String::as_str) {
-                    Some("archive") => pool = Some(Pool::Archive),
+                    Some("persistent") => {
+                        pool = Some(Pool::Persistent);
+                    }
                     Some("cache") => pool = Some(Pool::Cache),
                     other => {
                         let _ = writeln!(
@@ -450,7 +452,7 @@ fn run_import(
         Some(d) => d,
         None => match XdgPaths::from_env() {
             Ok(xdg) => match pool {
-                Pool::Archive => xdg.archive_dir,
+                Pool::Persistent => xdg.persistent_dir,
                 Pool::Cache => xdg.cache_pack_dir,
             },
             Err(e) => {
@@ -991,7 +993,7 @@ fn find_pack_file(
         vec![d.to_path_buf()]
     } else {
         let xdg = XdgPaths::from_env().map_err(|e| e.to_string())?;
-        vec![xdg.archive_dir, xdg.cache_pack_dir]
+        vec![xdg.persistent_dir, xdg.cache_pack_dir]
     };
 
     for expected in [&primary, &legacy] {
@@ -1038,7 +1040,7 @@ fn collect_pack_files(
         vec![p.to_path_buf()]
     } else {
         let xdg = XdgPaths::from_env().map_err(|e| e.to_string())?;
-        vec![xdg.archive_dir, xdg.cache_pack_dir]
+        vec![xdg.persistent_dir, xdg.cache_pack_dir]
     };
 
     for root in roots {

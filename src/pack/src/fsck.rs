@@ -42,7 +42,7 @@ pub struct FsckReport {
     pub path: PathBuf,
     /// Pack identifier decoded from the header.
     pub pack_id: u32,
-    /// Pool name (`"archive"` or `"cache"`).
+    /// Pool name (`"persistent"` or `"cache"`).
     pub pool: String,
     /// Whether the file header has `FLAG_SEALED`.
     pub sealed: bool,

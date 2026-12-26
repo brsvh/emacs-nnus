@@ -70,8 +70,8 @@ pub struct XdgPaths {
     pub data_dir: PathBuf,
     /// Primary SQLite metadata database (`meta.sqlite`).
     pub meta_db: PathBuf,
-    /// Permanent packfile archive directory (`archive/`).
-    pub archive_dir: PathBuf,
+    /// Permanent packfile persistent directory (`persistent/`).
+    pub persistent_dir: PathBuf,
     /// Zstd dictionary directory (`dict/`).
     pub dict_dir: PathBuf,
     /// Rebuildable cache directory (`$XDG_CACHE_HOME/nnus`).
@@ -150,7 +150,7 @@ impl XdgPaths {
             config_file: config_dir.join("config.toml"),
             config_dir,
             meta_db: data_dir.join("meta.sqlite"),
-            archive_dir: data_dir.join("archive"),
+            persistent_dir: data_dir.join("persistent"),
             dict_dir: data_dir.join("dict"),
             data_dir,
             cache_pack_dir: cache_dir.join("cache"),
@@ -218,8 +218,8 @@ mod tests {
             )
         );
         assert_eq!(
-            paths.archive_dir,
-            PathBuf::from("/home/alice/.local/share/nnus/archive")
+            paths.persistent_dir,
+            PathBuf::from("/home/alice/.local/share/nnus/persistent")
         );
         assert_eq!(
             paths.cache_pack_dir,

@@ -64,8 +64,8 @@ const MAX_PREAD_WINDOW: usize = 256 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Pool {
-    /// Permanent archive pool (`$XDG_DATA_HOME/nnus/archive/`).
-    Archive = 0,
+    /// Permanent persistent pool (`$XDG_DATA_HOME/nnus/persistent/`).
+    Persistent = 0,
     /// Ephemeral generational cache (`$XDG_CACHE_HOME/nnus/cache/`).
     Cache = 1,
 }
@@ -78,7 +78,7 @@ impl Pool {
     /// Returns [`PackError::InvalidPool`] for unknown byte values.
     pub const fn from_byte(byte: u8) -> Result<Self, PackError> {
         match byte {
-            0 => Ok(Self::Archive),
+            0 => Ok(Self::Persistent),
             1 => Ok(Self::Cache),
             other => Err(PackError::InvalidPool(other)),
         }
@@ -88,7 +88,7 @@ impl Pool {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Archive => "archive",
+            Self::Persistent => "persistent",
             Self::Cache => "cache",
         }
     }
@@ -160,7 +160,7 @@ pub struct FileHeader {
     pub version: u16,
     /// Bitflags (`FLAG_SEALED` indicates `NNUSIDX1` footer exists).
     pub flags: u16,
-    /// Storage pool (`Archive` or `Cache`).
+    /// Storage pool (`Persistent` or `Cache`).
     pub pool: Pool,
     /// Positive 31-bit pack identifier.
     pub pack_id: PackId,
@@ -488,7 +488,7 @@ mod tests {
         let hdr = FileHeader {
             version: PACK_VERSION,
             flags: FLAG_SEALED,
-            pool: Pool::Archive,
+            pool: Pool::Persistent,
             pack_id: PackId::new(42)?,
             dict_id: 7,
             dict_sha256: [1, 2, 3, 4, 5, 6, 7, 8],

@@ -73,8 +73,9 @@ pub(crate) struct RuntimeReport {
 /// Pack directory `FS_NOCOMP_FL` diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct PackProbes {
-    /// Permanent archive pack pool (`$XDG_DATA_HOME/nnus/archive`).
-    pub(crate) archive: NocompProbe,
+    /// Permanent persistent pack pool
+    /// (`$XDG_DATA_HOME/nnus/persistent`).
+    pub(crate) persistent: NocompProbe,
     /// Ephemeral cache pack pool (`$XDG_CACHE_HOME/nnus/cache`).
     pub(crate) cache: NocompProbe,
 }
@@ -131,7 +132,7 @@ pub(crate) struct DoctorReport {
 pub(crate) fn collect(paths: XdgPaths) -> DoctorReport {
     let runtime = probe_runtime(&paths);
     let packs = PackProbes {
-        archive: probe_nocomp(&paths.archive_dir),
+        persistent: probe_nocomp(&paths.persistent_dir),
         cache: probe_nocomp(&paths.cache_pack_dir),
     };
     let version_number = rusqlite::version_number();
@@ -270,10 +271,10 @@ pub(crate) fn write_human(
     );
     let _ = writeln!(
         out,
-        "archive:      {} (fs={}, nocomp={})",
-        report.paths.archive_dir.display(),
-        report.packs.archive.fs_type,
-        report.packs.archive.supported
+        "persistent:   {} (fs={}, nocomp={})",
+        report.paths.persistent_dir.display(),
+        report.packs.persistent.fs_type,
+        report.packs.persistent.supported
     );
     let _ = writeln!(
         out,

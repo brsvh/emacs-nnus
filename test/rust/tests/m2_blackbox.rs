@@ -129,7 +129,7 @@ fn pack_id_boundaries_and_dict_mismatch_are_rejected()
     let pid = PackId::new(1).map_err(|e| e.to_string())?;
     let mut writer = PackWriter::create(
         &pack_path,
-        Pool::Archive,
+        Pool::Persistent,
         pid,
         Some(&dict_a),
     )
@@ -313,7 +313,7 @@ fn cli_pack_dict_train_import_cat_and_fsck_roundtrip()
 
     let dir = temp_dir("cli")?;
     let corpus_dir = dir.join("corpus");
-    let pool_dir = dir.join("archive");
+    let pool_dir = dir.join("persistent");
     let dict_file = dir.join("global-1.zdict");
     fs::create_dir_all(&corpus_dir).map_err(|e| e.to_string())?;
 
@@ -341,9 +341,9 @@ fn cli_pack_dict_train_import_cat_and_fsck_roundtrip()
     );
     assert!(dict_file.is_file());
 
-    // 2. import --pool archive --dict ... --seal --json
+    // 2. import --pool persistent --dict ... --seal --json
     let imp = Command::new(&nnusctl)
-        .args(["pack", "import", "--pool", "archive", "--input"])
+        .args(["pack", "import", "--pool", "persistent", "--input"])
         .arg(&corpus_dir)
         .arg("--dir")
         .arg(&pool_dir)
