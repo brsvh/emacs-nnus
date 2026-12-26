@@ -31,7 +31,7 @@ use serde::Serialize;
 
 use crate::StoreError;
 use crate::hash::{
-    mid_hash, normalize_mid, parse_refs_tokens,
+    mid_hash, normalize_mid, normalize_subject, parse_refs_tokens,
     parse_rfc2822_timestamp, subj_hash,
 };
 use crate::marks::{
@@ -368,6 +368,23 @@ enum WriteCmd {
     ApplyMarks {
         folder: GroupId,
         nums: Vec<u32>,
+        op: MarkOp,
+        reply: Reply<MarkUpdateResult>,
+    },
+    CatchupGroup {
+        group: GroupId,
+        all: bool,
+        reply: Reply<MarkUpdateResult>,
+    },
+    MarkThread {
+        group: GroupId,
+        root: Aid,
+        op: MarkOp,
+        reply: Reply<MarkUpdateResult>,
+    },
+    MarkSameSubject {
+        group: GroupId,
+        aid: Aid,
         op: MarkOp,
         reply: Reply<MarkUpdateResult>,
     },
@@ -887,7 +904,7 @@ impl StoreWriter {
     }
 
     /// Apply a mark operation (`read`/`unread`/`tick`/...) to `nums`
-    /// inside `folder`, updating `marks`, `folder.unread`, and
+    /// inside `folder`, updating `mark`, `group_info.unread`, and
     /// `global_marks` atomically.
     ///
     /// # Errors
@@ -903,6 +920,75 @@ impl StoreWriter {
         self.call(|reply| WriteCmd::ApplyMarks {
             folder,
             nums,
+            op,
+            reply,
+        })
+    }
+
+    /// Catch up active-epoch unread articles in `group` (`c` / `C`).
+    ///
+    /// When `all` is `false` (Gnus `c`), marks all unread articles
+    /// read while preserving `Ticked` and `Dormant` articles.
+    /// When `all` is `true` (Gnus `C`), marks all active-epoch
+    /// articles read and clears `Ticked` and `Dormant`.  Propagates
+    /// read state across sibling NNTP `Xref` groups and updates
+    /// `global_marks` atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] if `group` does not exist.
+    pub fn catchup_group(
+        &self,
+        group: GroupId,
+        all: bool,
+    ) -> Result<MarkUpdateResult, StoreError> {
+        self.call(|reply| WriteCmd::CatchupGroup {
+            group,
+            all,
+            reply,
+        })
+    }
+
+    /// Apply `op` to every active-epoch article in `group` belonging
+    /// to the thread (or subthread) rooted at `root`, with NNTP
+    /// `Xref` propagation and `global_marks` consistency.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] if `group` or `root` does
+    /// not exist.
+    pub fn mark_thread(
+        &self,
+        group: GroupId,
+        root: Aid,
+        op: MarkOp,
+    ) -> Result<MarkUpdateResult, StoreError> {
+        self.call(|reply| WriteCmd::MarkThread {
+            group,
+            root,
+            op,
+            reply,
+        })
+    }
+
+    /// Apply `op` to every active-epoch article in `group` sharing
+    /// the same normalized subject as `aid` (`subj_h` + normalized
+    /// string equality), with NNTP `Xref` propagation and
+    /// `global_marks` consistency.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] if `group` or `aid` does not
+    /// exist.
+    pub fn mark_same_subject(
+        &self,
+        group: GroupId,
+        aid: Aid,
+        op: MarkOp,
+    ) -> Result<MarkUpdateResult, StoreError> {
+        self.call(|reply| WriteCmd::MarkSameSubject {
+            group,
+            aid,
             op,
             reply,
         })
@@ -1529,6 +1615,28 @@ impl WriterEngine {
                 } => {
                     let _ = reply
                         .send(self.apply_marks(folder, &nums, op));
+                }
+                WriteCmd::CatchupGroup { group, all, reply } => {
+                    let _ =
+                        reply.send(self.catchup_group(group, all));
+                }
+                WriteCmd::MarkThread {
+                    group,
+                    root,
+                    op,
+                    reply,
+                } => {
+                    let _ =
+                        reply.send(self.mark_thread(group, root, op));
+                }
+                WriteCmd::MarkSameSubject {
+                    group,
+                    aid,
+                    op,
+                    reply,
+                } => {
+                    let _ = reply
+                        .send(self.mark_same_subject(group, aid, op));
                 }
                 WriteCmd::AddMembership {
                     folder,
@@ -2533,160 +2641,8 @@ impl WriterEngine {
         op: MarkOp,
     ) -> Result<MarkUpdateResult, StoreError> {
         let tx = self.conn.transaction()?;
-        let (account_id, account_kind, epoch): (i64, String, i64) =
-            tx.query_row(
-                concat!(
-                    "SELECT f.server, a.kind, f.epoch ",
-                    "FROM group_info f JOIN server a ",
-                    "ON a.id = f.server WHERE f.id = ?1"
-                ),
-                [folder.get()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?
-            .ok_or_else(|| {
-                StoreError::NotFound(format!(
-                    "folder {}",
-                    folder.get()
-                ))
-            })?;
-
-        let (kind, set_bit) = op.target();
-        let (_, mut version, mut bm) =
-            load_group_mark_bitmap(&tx, folder.get(), kind)?;
-
-        for &n in nums {
-            if set_bit {
-                bm.insert(n);
-            } else {
-                bm.remove(n);
-            }
-        }
-        version += 1;
-        write_group_mark_bitmap(
-            &tx,
-            folder.get(),
-            kind,
-            epoch,
-            version,
-            &bm,
-        )?;
-
-        let unread = if kind == ArticleMark::Read {
-            let new_unread =
-                compute_folder_unread(&tx, folder.get(), epoch, &bm)?;
-            tx.execute(
-                "UPDATE group_info SET unread = ?1 WHERE id = ?2",
-                (new_unread, folder.get()),
-            )?;
-            new_unread
-        } else {
-            tx.query_row(
-                "SELECT unread FROM group_info WHERE id = ?1",
-                [folder.get()],
-                |r| r.get(0),
-            )?
-        };
-
-        let mut affected_aids = HashSet::new();
-        if matches!(
-            kind,
-            ArticleMark::Read
-                | ArticleMark::Ticked
-                | ArticleMark::Dormant
-        ) {
-            let mut stmt = tx.prepare_cached(concat!(
-                "SELECT aid FROM group_article ",
-                "WHERE grp = ?1 AND epoch = ?2 AND artnum = ?3"
-            ))?;
-            for &n in nums {
-                if let Some(aid) = stmt
-                    .query_row(
-                        (folder.get(), epoch, i64::from(n)),
-                        |r| r.get::<_, i64>(0),
-                    )
-                    .optional()?
-                {
-                    affected_aids.insert(aid);
-                }
-            }
-        }
-
-        // Propagate Read/Unread marks across sibling NNTP groups
-        // sharing an `aid` (crossposted via Xref, §2.3 & §3.5), while
-        // keeping IMAP and other accounts strictly folder-local.
-        if account_kind == "nntp"
-            && kind == ArticleMark::Read
-            && !affected_aids.is_empty()
-        {
-            let mut sib_nums: HashMap<i64, (i64, Vec<u32>)> =
-                HashMap::new();
-            {
-                let mut sib_stmt = tx.prepare_cached(concat!(
-                    "SELECT m.grp, f.epoch, m.artnum ",
-                    "FROM group_article m ",
-                    "JOIN group_info f ON f.id = m.grp ",
-                    "AND f.epoch = m.epoch ",
-                    "WHERE m.aid = ?1 AND f.server = ?2 ",
-                    "AND m.grp <> ?3"
-                ))?;
-                for &aid in &affected_aids {
-                    let rows = sib_stmt.query_map(
-                        (aid, account_id, folder.get()),
-                        |r| {
-                            Ok((
-                                r.get::<_, i64>(0)?,
-                                r.get::<_, i64>(1)?,
-                                r.get::<_, i64>(2)?,
-                            ))
-                        },
-                    )?;
-                    for row in rows {
-                        let (sfid, sepoch, snum_i64) = row?;
-                        if let Ok(snum) = u32::try_from(snum_i64) {
-                            sib_nums
-                                .entry(sfid)
-                                .or_insert_with(|| {
-                                    (sepoch, Vec::new())
-                                })
-                                .1
-                                .push(snum);
-                        }
-                    }
-                }
-            }
-
-            for (sfid, (sepoch, snums)) in sib_nums {
-                let (_, mut sver, mut sbm) = load_group_mark_bitmap(
-                    &tx,
-                    sfid,
-                    ArticleMark::Read,
-                )?;
-                for snum in snums {
-                    if set_bit {
-                        sbm.insert(snum);
-                    } else {
-                        sbm.remove(snum);
-                    }
-                }
-                sver += 1;
-                write_group_mark_bitmap(
-                    &tx,
-                    sfid,
-                    ArticleMark::Read,
-                    sepoch,
-                    sver,
-                    &sbm,
-                )?;
-                let sib_unread =
-                    compute_folder_unread(&tx, sfid, sepoch, &sbm)?;
-                tx.execute(
-                    "UPDATE group_info SET unread = ?1 WHERE id = ?2",
-                    (sib_unread, sfid),
-                )?;
-            }
-        }
-
+        let (res, affected_aids) =
+            apply_marks_in_tx(&tx, folder, nums, op)?;
         let pending = recalc_global_marks_in_tx(
             &tx,
             &self.global_marks,
@@ -2694,13 +2650,296 @@ impl WriterEngine {
         )?;
         tx.commit()?;
         self.apply_pending_w4(pending);
+        Ok(res)
+    }
 
-        Ok(MarkUpdateResult {
-            group_id: folder.get(),
-            unread,
-            version,
-            affected_nums: nums.len(),
-        })
+    fn catchup_group(
+        &mut self,
+        group: GroupId,
+        all: bool,
+    ) -> Result<MarkUpdateResult, StoreError> {
+        let tx = self.conn.transaction()?;
+        let epoch: i64 = tx
+            .query_row(
+                "SELECT epoch FROM group_info WHERE id = ?1",
+                [group.get()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                StoreError::NotFound(format!("group {}", group.get()))
+            })?;
+
+        let (_, _, read_bm) = load_group_mark_bitmap(
+            &tx,
+            group.get(),
+            ArticleMark::Read,
+        )?;
+        let (_, _, ticked_bm) = load_group_mark_bitmap(
+            &tx,
+            group.get(),
+            ArticleMark::Ticked,
+        )?;
+        let (_, _, dormant_bm) = load_group_mark_bitmap(
+            &tx,
+            group.get(),
+            ArticleMark::Dormant,
+        )?;
+
+        let mut to_read = Vec::new();
+        let mut to_untick = Vec::new();
+        let mut to_undormant = Vec::new();
+        {
+            let mut stmt = tx.prepare(concat!(
+                "SELECT artnum FROM group_article ",
+                "WHERE grp = ?1 AND epoch = ?2 ORDER BY artnum"
+            ))?;
+            let rows = stmt.query_map((group.get(), epoch), |r| {
+                r.get::<_, i64>(0)
+            })?;
+            for row in rows {
+                let Ok(n) = u32::try_from(row?) else {
+                    continue;
+                };
+                if all {
+                    if !read_bm.contains(n) {
+                        to_read.push(n);
+                    }
+                    if ticked_bm.contains(n) {
+                        to_untick.push(n);
+                    }
+                    if dormant_bm.contains(n) {
+                        to_undormant.push(n);
+                    }
+                } else if !read_bm.contains(n)
+                    && !ticked_bm.contains(n)
+                    && !dormant_bm.contains(n)
+                {
+                    to_read.push(n);
+                }
+            }
+        }
+
+        let mut affected = HashSet::new();
+        if !to_untick.is_empty() {
+            let (_, a) = apply_marks_in_tx(
+                &tx,
+                group,
+                &to_untick,
+                MarkOp::Untick,
+            )?;
+            affected.extend(a);
+        }
+        if !to_undormant.is_empty() {
+            let (_, a) = apply_marks_in_tx(
+                &tx,
+                group,
+                &to_undormant,
+                MarkOp::Undormant,
+            )?;
+            affected.extend(a);
+        }
+        let (mut res, a_read) =
+            apply_marks_in_tx(&tx, group, &to_read, MarkOp::Read)?;
+        affected.extend(a_read);
+        res.affected_nums = to_read.len();
+
+        let pending = recalc_global_marks_in_tx(
+            &tx,
+            &self.global_marks,
+            &affected,
+        )?;
+        tx.commit()?;
+        self.apply_pending_w4(pending);
+        Ok(res)
+    }
+
+    fn mark_thread(
+        &mut self,
+        group: GroupId,
+        root: Aid,
+        op: MarkOp,
+    ) -> Result<MarkUpdateResult, StoreError> {
+        let tx = self.conn.transaction()?;
+        let epoch: i64 = tx
+            .query_row(
+                "SELECT epoch FROM group_info WHERE id = ?1",
+                [group.get()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                StoreError::NotFound(format!("group {}", group.get()))
+            })?;
+
+        let node_info: Option<(Option<i64>, Option<i64>)> = tx
+            .query_row(
+                "SELECT parent, root FROM article WHERE id = ?1",
+                [root.get()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((node_parent, node_root)) = node_info else {
+            return Err(StoreError::NotFound(format!(
+                "article {}",
+                root.get()
+            )));
+        };
+
+        let thread_root = node_root.unwrap_or(root.get());
+        let nums: Vec<u32> = if node_parent.is_none()
+            || thread_root == root.get()
+        {
+            let mut stmt = tx.prepare(concat!(
+                "SELECT ga.artnum FROM group_article ga ",
+                "JOIN article a ON a.id = ga.aid ",
+                "WHERE ga.grp = ?1 AND ga.epoch = ?2 ",
+                "AND (a.root = ?3 OR a.id = ?3) ",
+                "ORDER BY ga.artnum"
+            ))?;
+            let rows = stmt.query_map(
+                (group.get(), epoch, thread_root),
+                |r| r.get::<_, i64>(0),
+            )?;
+            let mut out = Vec::new();
+            for r in rows {
+                if let Ok(n) = u32::try_from(r?) {
+                    out.push(n);
+                }
+            }
+            out
+        } else {
+            // Subthread rooted at an interior node: collect all
+            // descendants within `thread_root` via parent links.
+            let mut children: HashMap<i64, Vec<i64>> = HashMap::new();
+            {
+                let mut stmt = tx.prepare(concat!(
+                    "SELECT id, parent FROM article ",
+                    "WHERE root = ?1 AND parent IS NOT NULL"
+                ))?;
+                let rows = stmt.query_map([thread_root], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                })?;
+                for r in rows {
+                    let (id, par) = r?;
+                    children.entry(par).or_default().push(id);
+                }
+            }
+            let mut sub_aids = HashSet::new();
+            let mut stack = vec![root.get()];
+            while let Some(cur) = stack.pop() {
+                if sub_aids.insert(cur)
+                    && let Some(ch) = children.get(&cur)
+                {
+                    stack.extend(ch.iter().copied());
+                }
+            }
+            let mut stmt = tx.prepare(concat!(
+                "SELECT ga.artnum, ga.aid FROM group_article ga ",
+                "JOIN article a ON a.id = ga.aid ",
+                "WHERE ga.grp = ?1 AND ga.epoch = ?2 ",
+                "AND a.root = ?3 ORDER BY ga.artnum"
+            ))?;
+            let rows = stmt.query_map(
+                (group.get(), epoch, thread_root),
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )?;
+            let mut out = Vec::new();
+            for r in rows {
+                let (num, aid) = r?;
+                if sub_aids.contains(&aid)
+                    && let Ok(n) = u32::try_from(num)
+                {
+                    out.push(n);
+                }
+            }
+            out
+        };
+
+        let (res, affected_aids) =
+            apply_marks_in_tx(&tx, group, &nums, op)?;
+        let pending = recalc_global_marks_in_tx(
+            &tx,
+            &self.global_marks,
+            &affected_aids,
+        )?;
+        tx.commit()?;
+        self.apply_pending_w4(pending);
+        Ok(res)
+    }
+
+    fn mark_same_subject(
+        &mut self,
+        group: GroupId,
+        aid: Aid,
+        op: MarkOp,
+    ) -> Result<MarkUpdateResult, StoreError> {
+        let tx = self.conn.transaction()?;
+        let epoch: i64 = tx
+            .query_row(
+                "SELECT epoch FROM group_info WHERE id = ?1",
+                [group.get()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                StoreError::NotFound(format!("group {}", group.get()))
+            })?;
+
+        let target: Option<(Option<i64>, Option<String>)> = tx
+            .query_row(
+                "SELECT subj_h, subject FROM article WHERE id = ?1",
+                [aid.get()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((subj_h, subject)) = target else {
+            return Err(StoreError::NotFound(format!(
+                "article {}",
+                aid.get()
+            )));
+        };
+
+        let target_norm =
+            normalize_subject(subject.as_deref().unwrap_or(""));
+        let target_hash = subj_h.or_else(|| subj_hash(&target_norm));
+
+        let mut nums = Vec::new();
+        if let Some(th) = target_hash {
+            let mut stmt = tx.prepare(concat!(
+                "SELECT ga.artnum, a.subject FROM group_article ga ",
+                "JOIN article a ON a.id = ga.aid ",
+                "WHERE ga.grp = ?1 AND ga.epoch = ?2 ",
+                "AND a.subj_h = ?3 ORDER BY ga.artnum"
+            ))?;
+            let rows =
+                stmt.query_map((group.get(), epoch, th), |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                    ))
+                })?;
+            for r in rows {
+                let (num, subj) = r?;
+                if normalize_subject(subj.as_deref().unwrap_or(""))
+                    == target_norm
+                    && let Ok(n) = u32::try_from(num)
+                {
+                    nums.push(n);
+                }
+            }
+        }
+
+        let (res, affected_aids) =
+            apply_marks_in_tx(&tx, group, &nums, op)?;
+        let pending = recalc_global_marks_in_tx(
+            &tx,
+            &self.global_marks,
+            &affected_aids,
+        )?;
+        tx.commit()?;
+        self.apply_pending_w4(pending);
+        Ok(res)
     }
 
     fn add_membership(
@@ -4075,6 +4314,168 @@ fn ensure_group_with_level_in_tx(
         |r| r.get(0),
     )?;
     Ok(id)
+}
+
+fn apply_marks_in_tx(
+    tx: &Transaction<'_>,
+    folder: GroupId,
+    nums: &[u32],
+    op: MarkOp,
+) -> Result<(MarkUpdateResult, HashSet<i64>), StoreError> {
+    let (account_id, account_kind, epoch): (i64, String, i64) = tx
+        .query_row(
+            concat!(
+                "SELECT f.server, a.kind, f.epoch ",
+                "FROM group_info f JOIN server a ",
+                "ON a.id = f.server WHERE f.id = ?1"
+            ),
+            [folder.get()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .ok_or_else(|| {
+            StoreError::NotFound(format!("group {}", folder.get()))
+        })?;
+
+    let (kind, set_bit) = op.target();
+    let (_, mut version, mut bm) =
+        load_group_mark_bitmap(tx, folder.get(), kind)?;
+
+    for &n in nums {
+        if set_bit {
+            bm.insert(n);
+        } else {
+            bm.remove(n);
+        }
+    }
+    version += 1;
+    write_group_mark_bitmap(
+        tx,
+        folder.get(),
+        kind,
+        epoch,
+        version,
+        &bm,
+    )?;
+
+    let unread = if kind == ArticleMark::Read {
+        let new_unread =
+            compute_folder_unread(tx, folder.get(), epoch, &bm)?;
+        tx.execute(
+            "UPDATE group_info SET unread = ?1 WHERE id = ?2",
+            (new_unread, folder.get()),
+        )?;
+        new_unread
+    } else {
+        tx.query_row(
+            "SELECT unread FROM group_info WHERE id = ?1",
+            [folder.get()],
+            |r| r.get(0),
+        )?
+    };
+
+    let mut affected_aids = HashSet::new();
+    if matches!(
+        kind,
+        ArticleMark::Read
+            | ArticleMark::Ticked
+            | ArticleMark::Dormant
+    ) {
+        let mut stmt = tx.prepare_cached(concat!(
+            "SELECT aid FROM group_article ",
+            "WHERE grp = ?1 AND epoch = ?2 AND artnum = ?3"
+        ))?;
+        for &n in nums {
+            if let Some(aid) = stmt
+                .query_row((folder.get(), epoch, i64::from(n)), |r| {
+                    r.get::<_, i64>(0)
+                })
+                .optional()?
+            {
+                affected_aids.insert(aid);
+            }
+        }
+    }
+
+    // Propagate Read/Unread marks across sibling NNTP groups sharing
+    // an `aid` (crossposted via Xref, §2.3 & §3.5), while keeping
+    // IMAP and other accounts strictly group-local.
+    if account_kind == "nntp"
+        && kind == ArticleMark::Read
+        && !affected_aids.is_empty()
+    {
+        let mut sib_nums: HashMap<i64, (i64, Vec<u32>)> =
+            HashMap::new();
+        {
+            let mut sib_stmt = tx.prepare_cached(concat!(
+                "SELECT m.grp, f.epoch, m.artnum ",
+                "FROM group_article m ",
+                "JOIN group_info f ON f.id = m.grp ",
+                "AND f.epoch = m.epoch ",
+                "WHERE m.aid = ?1 AND f.server = ?2 ",
+                "AND m.grp <> ?3"
+            ))?;
+            for &aid in &affected_aids {
+                let rows = sib_stmt.query_map(
+                    (aid, account_id, folder.get()),
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                        ))
+                    },
+                )?;
+                for row in rows {
+                    let (sfid, sepoch, snum_i64) = row?;
+                    if let Ok(snum) = u32::try_from(snum_i64) {
+                        sib_nums
+                            .entry(sfid)
+                            .or_insert_with(|| (sepoch, Vec::new()))
+                            .1
+                            .push(snum);
+                    }
+                }
+            }
+        }
+
+        for (sfid, (sepoch, snums)) in sib_nums {
+            let (_, mut sver, mut sbm) =
+                load_group_mark_bitmap(tx, sfid, ArticleMark::Read)?;
+            for snum in snums {
+                if set_bit {
+                    sbm.insert(snum);
+                } else {
+                    sbm.remove(snum);
+                }
+            }
+            sver += 1;
+            write_group_mark_bitmap(
+                tx,
+                sfid,
+                ArticleMark::Read,
+                sepoch,
+                sver,
+                &sbm,
+            )?;
+            let sib_unread =
+                compute_folder_unread(tx, sfid, sepoch, &sbm)?;
+            tx.execute(
+                "UPDATE group_info SET unread = ?1 WHERE id = ?2",
+                (sib_unread, sfid),
+            )?;
+        }
+    }
+
+    Ok((
+        MarkUpdateResult {
+            group_id: folder.get(),
+            unread,
+            version,
+            affected_nums: nums.len(),
+        },
+        affected_aids,
+    ))
 }
 
 fn write_group_mark_bitmap(
@@ -5999,6 +6400,169 @@ mod tests {
             .ok_or("missing reparented Grand")?;
         assert_eq!(gnode2.parent, Some(root));
 
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn batch_mark_catchup_thread_and_same_subject_propagate_xref()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir()
+            .join(format!("nnus-b5-batch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let db = dir.join("meta.sqlite");
+
+        let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let srv = w
+            .ensure_server("nntp", "local", "{}")
+            .map_err(|e| e.to_string())?;
+        let ga = w
+            .ensure_group(srv, "g.alpha", 0)
+            .map_err(|e| e.to_string())?;
+        let gb = w
+            .ensure_group(srv, "g.beta", 0)
+            .map_err(|e| e.to_string())?;
+
+        // Build a 3-article thread (1 -> 2 -> 3) + unrelated 4,
+        // crossposting article 2 into g.beta as #20.
+        let mk_row = |num: u32, mid: &str, subj: &str| {
+            let norm = normalize_subject(subj);
+            OverviewRow {
+                group_name: "g.alpha".to_owned(),
+                artnum: num,
+                mid: mid.to_owned(),
+                mid_h: mid_hash(mid),
+                subject: subj.to_owned(),
+                subj_h: subj_hash(&norm),
+                author: "A <a@ex>".to_owned(),
+                date: Some(1_766_700_000 + i64::from(num)),
+                bytes: Some(100),
+                lines: Some(3),
+                refs: None,
+                ref_mids: Vec::new(),
+                refs_malformed: false,
+                sflags: 0,
+            }
+        };
+        w.import_overviews(
+            srv,
+            vec![
+                mk_row(1, "b5-1@ex", "Topic One"),
+                mk_row(2, "b5-2@ex", "Re: Topic One"),
+                mk_row(3, "b5-3@ex", "Re: [PATCH] Subthread"),
+                mk_row(4, "b5-4@ex", "Other Topic"),
+                mk_row(5, "b5-5@ex", "Re: Topic One"),
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Wire thread parent/root (1 <- 2 <- 3) and crosspost 2.
+        let (a1, a2, a3, a4, a5) = w
+            .with_write_tx(|tx| {
+                let get = |m: &str| -> Result<i64, StoreError> {
+                    Ok(tx.query_row(
+                        "SELECT id FROM article WHERE mid = ?1",
+                        [m],
+                        |r| r.get(0),
+                    )?)
+                };
+                let (a1, a2, a3, a4, a5) = (
+                    get("b5-1@ex")?,
+                    get("b5-2@ex")?,
+                    get("b5-3@ex")?,
+                    get("b5-4@ex")?,
+                    get("b5-5@ex")?,
+                );
+                tx.execute(
+                    concat!(
+                        "UPDATE article SET parent = ?1, root = ?1 ",
+                        "WHERE id = ?2"
+                    ),
+                    (a1, a2),
+                )?;
+                tx.execute(
+                    concat!(
+                        "UPDATE article SET parent = ?1, root = ?2 ",
+                        "WHERE id = ?3"
+                    ),
+                    (a2, a1, a3),
+                )?;
+                Ok((a1, a2, a3, a4, a5))
+            })
+            .map_err(|e| e.to_string())?;
+        w.add_membership(gb, Epoch::new(0), 20, Aid::new(a2), 0)
+            .map_err(|e| e.to_string())?;
+
+        // 1. mark_thread on subnode a2 marks {2, 3} read and Xref-
+        //    propagates a2 to g.beta (#20).
+        let mt = w
+            .mark_thread(ga, Aid::new(a2), MarkOp::Read)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(mt.affected_nums, 2);
+        assert_eq!(mt.unread, 3);
+        let gm1 = w.global_marks().map_err(|e| e.to_string())?;
+        assert!(
+            gm1.bitmap(GlobalMarkKind::ReadAll).contains(a2 as u32)
+        );
+        assert!(
+            gm1.bitmap(GlobalMarkKind::ReadAll).contains(a3 as u32)
+        );
+        assert!(
+            !gm1.bitmap(GlobalMarkKind::ReadAll).contains(a1 as u32)
+        );
+
+        // 2. mark_same_subject on a1 ("Topic One") matches {1, 2, 5}
+        //    with MarkOp::Tick.
+        let ms = w
+            .mark_same_subject(ga, Aid::new(a1), MarkOp::Tick)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(ms.affected_nums, 3);
+        let gm2 = w.global_marks().map_err(|e| e.to_string())?;
+        assert!(
+            gm2.bitmap(GlobalMarkKind::TickedAny).contains(a1 as u32)
+        );
+        assert!(
+            gm2.bitmap(GlobalMarkKind::TickedAny).contains(a5 as u32)
+        );
+        assert!(
+            !gm2.bitmap(GlobalMarkKind::TickedAny)
+                .contains(a4 as u32)
+        );
+
+        // Mark #4 dormant and run catchup_group(all = false): must
+        // preserve ticked (#1, #5) and dormant (#4), marking 0 new.
+        w.apply_marks(ga, vec![4], MarkOp::Dormant)
+            .map_err(|e| e.to_string())?;
+        let cu_soft =
+            w.catchup_group(ga, false).map_err(|e| e.to_string())?;
+        assert_eq!(cu_soft.affected_nums, 0);
+        assert_eq!(cu_soft.unread, 3);
+
+        // Untick #5 so it becomes plain unread; soft catchup marks
+        // only #5 read while keeping #1 (ticked) & #4 (dormant).
+        w.apply_marks(ga, vec![5], MarkOp::Untick)
+            .map_err(|e| e.to_string())?;
+        let cu_soft2 =
+            w.catchup_group(ga, false).map_err(|e| e.to_string())?;
+        assert_eq!(cu_soft2.affected_nums, 1);
+        assert_eq!(cu_soft2.unread, 2);
+
+        // 3. catchup_group(all = true) marks ALL remaining read and
+        //    clears Ticked & Dormant.
+        let cu_all =
+            w.catchup_group(ga, true).map_err(|e| e.to_string())?;
+        assert_eq!(cu_all.affected_nums, 2);
+        assert_eq!(cu_all.unread, 0);
+        let gm3 = w.global_marks().map_err(|e| e.to_string())?;
+        assert_eq!(gm3.bitmap(GlobalMarkKind::ReadAll).len(), 5);
+        assert_eq!(gm3.bitmap(GlobalMarkKind::TickedAny).len(), 0);
+        assert_eq!(gm3.bitmap(GlobalMarkKind::DormantAny).len(), 0);
+
+        w.shutdown().map_err(|e| e.to_string())?;
+        let r = StoreReader::open(&db).map_err(|e| e.to_string())?;
+        let v = r.verify().map_err(|e| e.to_string())?;
+        assert!(v.ok, "verify failed: {:?}", v.errors);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
