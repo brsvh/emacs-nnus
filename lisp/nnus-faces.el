@@ -1,0 +1,105 @@
+;;; nnus-faces.el --- Semantic faces for nnus -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>
+
+;; This file is not part of GNU Emacs.
+
+;; This file is free software: you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published
+;; by the Free Software Foundation, either version 3 of the License,
+;; or (at your option) any later version.
+
+;; This file is distributed in the hope that it will be useful, but
+;; WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+;; General Public License for more details.
+
+;; You should have received a copy of the GNU General Public License
+;; along with this file.  If not, see <https://www.gnu.org/licenses/>.
+
+;;; Commentary:
+
+;; Semantic face definitions for nnus views.  All faces inherit only
+;; from core Emacs `faces.el' faces so light and dark themes work
+;; without hardcoded RGB colors.
+
+;;; Code:
+
+(defgroup nnus-faces nil
+  "Faces used by nnus buffers."
+  :group 'nnus
+  :group 'faces
+  :prefix "nnus-")
+
+(defface nnus-header
+  '((t :inherit bold))
+  "Face for nnus view header titles."
+  :group 'nnus-faces)
+
+(defface nnus-header-status
+  '((t :inherit shadow))
+  "Face for secondary status text in nnus headers."
+  :group 'nnus-faces)
+
+(defface nnus-group-unread
+  '((t :inherit bold))
+  "Face for subscribed groups with unread articles."
+  :group 'nnus-faces)
+
+(defface nnus-group-read
+  '((t :inherit default))
+  "Face for subscribed groups with no unread articles."
+  :group 'nnus-faces)
+
+(defface nnus-group-ticked
+  '((t :inherit warning))
+  "Face for groups containing ticked articles."
+  :group 'nnus-faces)
+
+(defface nnus-group-empty
+  '((t :inherit shadow))
+  "Face for empty groups."
+  :group 'nnus-faces)
+
+(defface nnus-group-unsubscribed
+  '((t :inherit (italic shadow)))
+  "Face for unsubscribed groups."
+  :group 'nnus-faces)
+
+(defface nnus-group-zombie
+  '((t :inherit shadow))
+  "Face for zombie groups."
+  :group 'nnus-faces)
+
+(defface nnus-group-killed
+  '((t :inherit (italic shadow)))
+  "Face for killed groups."
+  :group 'nnus-faces)
+
+(defface nnus-group-level
+  '((t :inherit shadow))
+  "Face for group subscription level indicators."
+  :group 'nnus-faces)
+
+(defface nnus-group-status
+  '((t :inherit shadow))
+  "Face for group posting status flags."
+  :group 'nnus-faces)
+
+(defface nnus-group-count
+  '((t :inherit bold))
+  "Face for non-zero unread counts in the group buffer."
+  :group 'nnus-faces)
+
+(defface nnus-group-count-zero
+  '((t :inherit shadow))
+  "Face for zero unread counts in the group buffer."
+  :group 'nnus-faces)
+
+(defface nnus-group-description
+  '((t :inherit shadow))
+  "Face for newsgroup descriptions."
+  :group 'nnus-faces)
+
+(provide 'nnus-faces)
+;;; nnus-faces.el ends here

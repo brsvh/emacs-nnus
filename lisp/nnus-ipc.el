@@ -49,6 +49,28 @@ without ever using `/tmp'."
                  (file :tag "Socket file"))
   :group 'nnus)
 
+(defcustom nnus-ipc-auto-start nil
+  "When non-nil, start `nnusd' automatically if the socket is absent."
+  :type 'boolean
+  :group 'nnus)
+
+(defvar nnus-ipc-event-functions nil
+  "Abnormal hook run on unsolicited daemon `KIND = e' events.
+Each function is called with `(TOPIC PAYLOAD)' where TOPIC is a
+string such as \"group.counts\" and PAYLOAD is a decoded plist.")
+
+(defvar nnus-ipc-disconnect-hook nil
+  "Normal hook run when the shared `nnusd' IPC connection closes.")
+
+(defvar nnus-ipc--connection nil
+  "Shared persistent network process connected to `nnusd'.")
+
+(defvar nnus-ipc--connection-socket nil
+  "Socket file name associated with `nnus-ipc--connection'.")
+
+(defvar nnus-ipc--daemon-process nil
+  "Subprocess handle when `nnus-ipc-auto-start' spawned `nnusd'.")
+
 (defvar-local nnus-ipc--rx-cursor 1
   "Buffer position of the first unconsumed byte in the rx buffer.")
 
@@ -230,10 +252,43 @@ Caller owns the batch-tail `delete-region' cleanup."
                 'us-ascii)))
       (concat hdr json-bytes raw-blob))))
 
+(define-error 'nnus-ipc-disconnected
+              "Connection to nnusd closed" 'error)
+
+(defun nnus-ipc--fail-pending (proc code msg)
+  "Fail all pending requests on PROC with error CODE and MSG."
+  (let ((pending (process-get proc 'nnus-ipc-pending))
+        (err-obj (list :code code :msg msg)))
+    (process-put proc 'nnus-ipc-pending nil)
+    (dolist (item pending)
+      (let ((state (cdr item)))
+        (unless (plist-get state :done)
+          (if (plist-get state :async)
+              (let ((err-cb (plist-get state :error-callback)))
+                (setcdr item (list :done t :async t))
+                (when (functionp err-cb)
+                  (condition-case-unless-debug err
+                      (funcall err-cb err-obj)
+                    (error
+                     (message "nnus-ipc: async error handler: %S"
+                              err)))))
+            (setcdr item
+                    (list :done t
+                          :kind ?x
+                          :msg (list :e err-obj)
+                          :blob (unibyte-string)))))))))
+
 (defun nnus-ipc--default-dispatch (proc kind msg buf bbeg end)
-  "Deliver reply frame MSG of KIND on PROC to any waiting caller.
+  "Deliver frame MSG of KIND on PROC to waiters or event hooks.
 Copies raw blob `[BBEG, END)' out of BUF while still valid."
-  (when (memq kind '(?r ?x))
+  (cond
+   ((eq kind ?e)
+    (let ((topic (plist-get msg :m))
+          (payload (plist-get msg :p)))
+      (when (stringp topic)
+        (run-hook-with-args 'nnus-ipc-event-functions
+                            topic payload))))
+   ((memq kind '(?r ?x))
     (let* ((id (plist-get msg :i))
            (pending (process-get proc 'nnus-ipc-pending))
            (entry (and id pending (assq id pending)))
@@ -242,50 +297,52 @@ Copies raw blob `[BBEG, END)' out of BUF while still valid."
                        (buffer-substring-no-properties bbeg end))
                    (unibyte-string))))
       (when entry
-        (setcdr entry (list :done t :kind kind :msg msg :blob blob)))
+        (let ((state (cdr entry)))
+          (if (plist-get state :async)
+              (let ((cb (plist-get state :callback))
+                    (err-cb (plist-get state :error-callback)))
+                (process-put proc 'nnus-ipc-pending
+                             (delq entry pending))
+                (setcdr entry (list :done t :async t))
+                (if (eq kind ?x)
+                    (when (functionp err-cb)
+                      (funcall err-cb (plist-get msg :e)))
+                  (when (functionp cb)
+                    (funcall cb (plist-get msg :r) blob))))
+            (setcdr entry
+                    (list :done t :kind kind :msg msg :blob blob)))))
       (when (and (eq kind ?x) (null id) pending)
-        (dolist (item pending)
-          (unless (plist-get (cdr item) :done)
-            (setcdr item (list :done t :kind ?x :msg msg
-                               :blob blob))))))))
+        (let ((err-obj (plist-get msg :e)))
+          (nnus-ipc--fail-pending
+           proc
+           (or (plist-get err-obj :code) "protocol_error")
+           (or (plist-get err-obj :msg) "protocol error"))))))))
 
 (defun nnus-ipc--default-protocol-error (proc pos)
   "Handle a framing or wire-limit violation on PROC at POS."
-  (let ((pending (process-get proc 'nnus-ipc-pending)))
-    (process-put proc 'nnus-ipc-pending nil)
-    (dolist (item pending)
-      (unless (plist-get (cdr item) :done)
-        (setcdr item
-                (list :done t
-                      :kind ?x
-                      :msg (list :e (list :code "protocol_error"
-                                          :msg (format
-                                                "framing error at %d"
-                                                pos)))
-                      :blob (unibyte-string))))))
+  (nnus-ipc--fail-pending
+   proc "protocol_error" (format "framing error at %d" pos))
   (when (process-live-p proc)
     (delete-process proc)))
 
 (defun nnus-ipc--sentinel (proc _event)
-  "Wake pending synchronous requests when PROC closes."
+  "Wake pending requests and notify hooks when PROC closes."
   (unless (process-live-p proc)
-    (let ((pending (process-get proc 'nnus-ipc-pending)))
-      (process-put proc 'nnus-ipc-pending nil)
-      (dolist (item pending)
-        (unless (plist-get (cdr item) :done)
-          (setcdr item
-                  (list :done t
-                        :kind ?x
-                        :msg (list :e (list :code "disconnected"
-                                            :msg "daemon disconnected"))
-                        :blob (unibyte-string))))))))
+    (nnus-ipc--fail-pending
+     proc "disconnected" "daemon disconnected")
+    (when (eq proc nnus-ipc--connection)
+      (setq nnus-ipc--connection nil
+            nnus-ipc--connection-socket nil)
+      (run-hooks 'nnus-ipc-disconnect-hook))))
 
 (defun nnus-ipc-request (proc method &optional params blob timeout)
   "Send RPC METHOD with PARAMS and optional unibyte BLOB on PROC.
 Waits up to TIMEOUT seconds (default 10) and returns a cons cell
 `(RESULT . REPLY-BLOB)'.  Signals an error on RPC or wire failure."
   (unless (process-live-p proc)
-    (error "Connection to nnusd is not live"))
+    (signal 'nnus-ipc-disconnected
+            (list (format "Connection to nnusd closed before `%s'"
+                          method))))
   (let* ((id (1+ (or (process-get proc 'nnus-ipc-next-id) 0)))
          (entry (cons id (list :done nil)))
          (deadline (+ (float-time) (or timeout 10.0)))
@@ -298,7 +355,11 @@ Waits up to TIMEOUT seconds (default 10) and returns a cons cell
                  (cons entry (process-get proc 'nnus-ipc-pending)))
     (unwind-protect
         (progn
-          (process-send-string proc wire)
+          (condition-case err
+              (process-send-string proc wire)
+            (error
+             (signal 'nnus-ipc-disconnected
+                     (list (error-message-string err)))))
           (while (and (not (plist-get (cdr entry) :done))
                       (< (float-time) deadline)
                       (process-live-p proc))
@@ -307,20 +368,155 @@ Waits up to TIMEOUT seconds (default 10) and returns a cons cell
           (let ((res (cdr entry)))
             (unless (plist-get res :done)
               (unless (process-live-p proc)
-                (error "Daemon disconnected waiting for `%s'" method))
+                (signal 'nnus-ipc-disconnected
+                        (list (format
+                               "Daemon disconnected waiting for `%s'"
+                               method))))
               (error "Timed out waiting for nnusd reply to `%s'"
                      method))
             (let ((kind (plist-get res :kind))
                   (msg (plist-get res :msg))
                   (rblob (plist-get res :blob)))
               (if (eq kind ?x)
-                  (let ((err (plist-get msg :e)))
-                    (error "Daemon error (%s): %s"
-                           (or (plist-get err :code) "unknown")
-                           (or (plist-get err :msg) "request failed")))
+                  (let* ((err (plist-get msg :e))
+                         (code (or (plist-get err :code) "unknown"))
+                         (emsg (or (plist-get err :msg)
+                                   "request failed")))
+                    (if (equal code "disconnected")
+                        (signal 'nnus-ipc-disconnected (list emsg))
+                      (error "Daemon error (%s): %s" code emsg)))
                 (cons (plist-get msg :r) rblob)))))
       (process-put proc 'nnus-ipc-pending
                    (delq entry (process-get proc 'nnus-ipc-pending))))))
+
+(defun nnus-ipc-request-async
+    (proc method &optional params callback error-callback blob)
+  "Send asynchronous RPC METHOD with PARAMS on PROC.
+CALLBACK is called as `(RESULT BLOB)' on success; ERROR-CALLBACK is
+called as `(ERR-PLIST)' on failure.  Optional BLOB is a unibyte
+string.  Returns the numeric request ID."
+  (unless (process-live-p proc)
+    (signal 'nnus-ipc-disconnected
+            (list (format "Connection to nnusd closed before `%s'"
+                          method))))
+  (let* ((id (1+ (or (process-get proc 'nnus-ipc-next-id) 0)))
+         (entry (cons id (list :done nil
+                               :async t
+                               :callback callback
+                               :error-callback error-callback)))
+         (env (list :i id
+                    :m method
+                    :p (or params (make-hash-table :test 'equal))))
+         (wire (nnus-ipc--encode-frame ?q env blob)))
+    (process-put proc 'nnus-ipc-next-id id)
+    (process-put proc 'nnus-ipc-pending
+                 (cons entry (process-get proc 'nnus-ipc-pending)))
+    (condition-case err
+        (process-send-string proc wire)
+      (error
+       (process-put proc 'nnus-ipc-pending
+                    (delq entry (process-get proc 'nnus-ipc-pending)))
+       (signal 'nnus-ipc-disconnected
+               (list (error-message-string err)))))
+    id))
+
+(defun nnus-ipc--start-daemon (sock)
+  "Spawn `nnusd' listening on SOCK and wait briefly for readiness."
+  (let* ((prog (or (bound-and-true-p nnus-daemon-program) "nnusd"))
+         (exe (executable-find prog)))
+    (unless exe
+      (error "Cannot find nnusd executable `%s'" prog))
+    (setq nnus-ipc--daemon-process
+          (start-process "nnusd" nil exe
+                         "--foreground" "--socket" sock))
+    (set-process-query-on-exit-flag nnus-ipc--daemon-process nil)
+    (let ((deadline (+ (float-time) 3.0))
+          (ready nil))
+      (while (and (not ready)
+                  (process-live-p nnus-ipc--daemon-process)
+                  (< (float-time) deadline))
+        (if (file-exists-p sock)
+            (condition-case nil
+                (let ((probe (make-network-process
+                              :name "nnus-ipc-probe"
+                              :family 'local
+                              :service sock
+                              :noquery t)))
+                  (delete-process probe)
+                  (setq ready t))
+              (file-error (sleep-for 0.02)))
+          (sleep-for 0.02))))))
+
+(defun nnus-ipc-connected-p ()
+  "Return non-nil when the shared `nnusd' connection is live."
+  (and nnus-ipc--connection
+       (process-live-p nnus-ipc--connection)))
+
+(defun nnus-ipc-close-connection ()
+  "Close the shared persistent `nnusd' connection if open."
+  (let ((proc nnus-ipc--connection))
+    (setq nnus-ipc--connection nil
+          nnus-ipc--connection-socket nil)
+    (when proc
+      (nnus-ipc-disconnect proc))))
+
+(defun nnus-ipc-ensure-connection (&optional socket-file timeout)
+  "Return the shared live `nnusd' connection, connecting if needed.
+When SOCKET-FILE differs from the current connection's socket,
+reconnect to the requested socket.  TIMEOUT is passed to
+`nnus-ipc-connect'."
+  (let ((sock (nnus-ipc-socket-file socket-file)))
+    (when (and (nnus-ipc-connected-p)
+               (not (equal sock nnus-ipc--connection-socket)))
+      (nnus-ipc-close-connection))
+    (unless (nnus-ipc-connected-p)
+      (setq nnus-ipc--connection nil
+            nnus-ipc--connection-socket nil)
+      (let ((proc
+             (condition-case err
+                 (nnus-ipc-connect sock timeout)
+               (file-error
+                (if nnus-ipc-auto-start
+                    (progn
+                      (nnus-ipc--start-daemon sock)
+                      (nnus-ipc-connect sock timeout))
+                  (signal (car err) (cdr err)))))))
+        (setq nnus-ipc--connection proc
+              nnus-ipc--connection-socket sock)))
+    nnus-ipc--connection))
+
+(defun nnus-ipc-reconnect (&optional socket-file timeout)
+  "Force-reconnect the shared persistent `nnusd' connection.
+SOCKET-FILE and TIMEOUT are passed to `nnus-ipc-ensure-connection'."
+  (nnus-ipc-close-connection)
+  (nnus-ipc-ensure-connection socket-file timeout))
+
+(defun nnus-ipc-call (method &optional params blob timeout)
+  "Invoke RPC METHOD with PARAMS on the shared `nnusd' connection.
+Automatically reconnects once and retries if the daemon closed an
+idle connection before replying.  Returns `(RESULT . REPLY-BLOB)'
+like `nnus-ipc-request' with optional BLOB and TIMEOUT."
+  (let ((proc (nnus-ipc-ensure-connection nil timeout)))
+    (condition-case nil
+        (nnus-ipc-request proc method params blob timeout)
+      (nnus-ipc-disconnected
+       (let ((fresh (nnus-ipc-reconnect nil timeout)))
+         (nnus-ipc-request fresh method params blob timeout))))))
+
+(defun nnus-ipc-call-async
+    (method &optional params callback error-callback blob)
+  "Invoke asynchronous RPC METHOD on the shared `nnusd' connection.
+PARAMS, CALLBACK, ERROR-CALLBACK, and BLOB are passed to
+`nnus-ipc-request-async'.  Reconnects once if the cached connection
+was closed."
+  (let ((proc (nnus-ipc-ensure-connection)))
+    (condition-case nil
+        (nnus-ipc-request-async
+         proc method params callback error-callback blob)
+      (nnus-ipc-disconnected
+       (let ((fresh (nnus-ipc-reconnect)))
+         (nnus-ipc-request-async
+          fresh method params callback error-callback blob))))))
 
 (defun nnus-ipc-connect (&optional socket-file timeout)
   "Connect to `nnusd' at SOCKET-FILE and complete the `hello' handshake.

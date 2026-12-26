@@ -10,7 +10,11 @@ CARGO_BIN_DIR = $(abs_top_builddir)/target/$(CARGO_TARGET_SUBDIR)
 RUST_BINS = nnusd nnusctl
 
 # GNU Emacs Lisp frontend
-dist_lisp_LISP = lisp/nnus-ipc.el lisp/nnus.el
+dist_lisp_LISP = \
+	lisp/nnus-faces.el \
+	lisp/nnus-ipc.el \
+	lisp/nnus-window.el \
+	lisp/nnus.el
 AM_ELCFLAGS = -L "$(srcdir)/lisp" $(EMACS_TEXTUI_FLAG)
 ELISP_CHECK_FILES = \
 	$(dist_lisp_LISP) \
@@ -19,6 +23,7 @@ ELISP_CHECK_FILES = \
 	test/lisp/nnus-tests.el \
 	test/lisp/nnus-env-tests.el \
 	test/lisp/nnus-ipc-tests.el \
+	test/lisp/nnus-window-tests.el \
 	test/bench/nnus-bench.el
 
 # GNU Texinfo & man documentation
@@ -130,6 +135,7 @@ EXTRA_DIST = \
 	test/lisp/nnus-env-tests.el \
 	test/lisp/nnus-ipc-tests.el \
 	test/lisp/nnus-tests.el \
+	test/lisp/nnus-window-tests.el \
 	test/lisp/run-tests.el \
 	test/rust/Cargo.toml \
 	test/rust/src/lib.rs \
