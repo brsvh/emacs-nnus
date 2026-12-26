@@ -2225,7 +2225,7 @@ mod tests {
 
         let stage = Arc::new(StageManager::new(None, None, None));
         let mut reg = MethodRegistry::default_registry();
-        reg.register("test.slow", dispatch_test_slow);
+        reg.handlers.insert("test.slow", dispatch_test_slow);
         let (config_reload_tx, _) = watch::channel(0u64);
         let state = Arc::new(ServerState {
             meta_db_file: dir.join("meta.sqlite"),
