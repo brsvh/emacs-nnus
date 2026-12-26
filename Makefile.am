@@ -117,6 +117,7 @@ EXTRA_DIST = \
 	src/thread/src/rethread.rs \
 	src/thread/src/snapshot.rs \
 	src/thread/src/stitch.rs \
+	src/thread/src/view.rs \
 	test/bench/Cargo.toml \
 	test/bench/benches/pack.rs \
 	test/bench/benches/smoke.rs \

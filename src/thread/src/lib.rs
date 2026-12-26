@@ -21,6 +21,7 @@ mod flags;
 mod rethread;
 mod snapshot;
 mod stitch;
+mod view;
 
 pub use error::ThreadError;
 pub use flags::{
@@ -44,4 +45,8 @@ pub use stitch::{
     import_and_stitch_overviews, is_in_subtree, link_parent,
     stitch_healed_messages, stitch_overview_batch, unlink_parent,
     verify_thread_invariants,
+};
+pub use view::{
+    LimitPred, LimitRowMeta, LimitStack, NavDir, NavPred,
+    ProcessMarkState, TargetIntent, resolve_targets, view_next,
 };
