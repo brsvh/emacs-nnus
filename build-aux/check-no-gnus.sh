@@ -8,10 +8,15 @@ if [ "$#" -lt 1 ]; then
   exit 2
 fi
 
-FORBIDDEN='gnus(-[^)[:space:]]*)?|message|mml(-[^)[:space:]]*)?'
-FORBIDDEN="${FORBIDDEN}|mm-[^)[:space:]]*|nntp|nnimap|nnmail"
+FORBIDDEN='gnus(-[^)"[:space:]]*)?|message'
+FORBIDDEN="${FORBIDDEN}|mml([0-9]+|-[^)\"[:space:]]*)?"
+FORBIDDEN="${FORBIDDEN}|mm-[^)\"[:space:]]*|nntp|nnimap|nnmail"
 FORBIDDEN="${FORBIDDEN}|mail-source|pop3|smtpmail"
-PATTERN="(\((require|autoload)[[:space:]]+'(${FORBIDDEN})\b)"
+P_REQ="\((require|autoload)[[:space:]]+'(${FORBIDDEN})([)[:space:]]|\$)"
+P_AUTO="\(autoload[[:space:]]+'[^)[:space:]]+[[:space:]]+"
+P_AUTO="${P_AUTO}\"(${FORBIDDEN})(\.elc?)?\""
+P_LOAD="\(load(-library)?[[:space:]]+\"(${FORBIDDEN})(\.elc?)?\""
+PATTERN="${P_REQ}|${P_AUTO}|${P_LOAD}"
 
 if grep -rnE "$PATTERN" "$@" --include='*.el'; then
   echo "check-no-gnus: forbidden legacy Gnus dependency detected" >&2
