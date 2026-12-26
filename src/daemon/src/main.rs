@@ -20,6 +20,7 @@ mod groups;
 mod runtime;
 mod server;
 mod stage;
+mod topics;
 
 use std::env;
 use std::io::{self, Write};

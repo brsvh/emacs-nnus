@@ -60,6 +60,11 @@ use crate::groups::{
 };
 use crate::runtime::{DaemonPaths, InstanceLock};
 use crate::stage::{StageManager, StagePinGuard};
+use crate::topics::{
+    handle_topic_create, handle_topic_delete, handle_topic_hide,
+    handle_topic_indent, handle_topic_list, handle_topic_move,
+    handle_topic_rename,
+};
 
 const MAX_CONCURRENT_SESSIONS: usize = 64;
 
@@ -138,8 +143,71 @@ impl MethodRegistry {
         reg.register("group.move", dispatch_group_move);
         reg.register("group.sort", dispatch_group_sort);
         reg.register("group.catchup", dispatch_group_catchup);
+        reg.register("topic.list", dispatch_topic_list);
+        reg.register("topic.create", dispatch_topic_create);
+        reg.register("topic.rename", dispatch_topic_rename);
+        reg.register("topic.delete", dispatch_topic_delete);
+        reg.register("topic.move", dispatch_topic_move);
+        reg.register("topic.indent", dispatch_topic_indent);
+        reg.register("topic.hide", dispatch_topic_hide);
         reg
     }
+}
+
+fn dispatch_topic_list<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_topic_list(ctx.id, params, ctx.state))
+}
+
+fn dispatch_topic_create<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_topic_create(ctx.id, params, ctx.state))
+}
+
+fn dispatch_topic_rename<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_topic_rename(ctx.id, params, ctx.state))
+}
+
+fn dispatch_topic_delete<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_topic_delete(ctx.id, params, ctx.state))
+}
+
+fn dispatch_topic_move<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_topic_move(ctx.id, params, ctx.state))
+}
+
+fn dispatch_topic_indent<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_topic_indent(ctx.id, params, ctx.state))
+}
+
+fn dispatch_topic_hide<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_topic_hide(ctx.id, params, ctx.state))
 }
 
 fn dispatch_group_level<'a>(
@@ -303,6 +371,7 @@ pub(crate) struct ServerState {
     pub(crate) next_job_id: Arc<AtomicU64>,
     pub(crate) writer: Arc<StdMutex<Option<StoreWriter>>>,
     pub(crate) kill_ring: KillRing,
+    pub(crate) show_empty_topics: Arc<AtomicBool>,
     registry: MethodRegistry,
 }
 
@@ -344,6 +413,7 @@ pub(crate) async fn serve(
         next_job_id: Arc::new(AtomicU64::new(1)),
         writer: Arc::new(StdMutex::new(None)),
         kill_ring: Arc::new(StdMutex::new(Vec::new())),
+        show_empty_topics: Arc::new(AtomicBool::new(true)),
         registry: MethodRegistry::default_registry(),
     });
     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_SESSIONS));
@@ -1580,6 +1650,7 @@ mod tests {
             next_job_id: Arc::new(AtomicU64::new(1)),
             writer: Arc::new(StdMutex::new(None)),
             kill_ring: Arc::new(StdMutex::new(Vec::new())),
+            show_empty_topics: Arc::new(AtomicBool::new(true)),
             registry: MethodRegistry::default_registry(),
         })
     }

@@ -953,3 +953,191 @@ fn daemon_group_management_rpcs_persist_and_verify()
     assert!(vr.ok, "store verify failed: {vr:?}");
     Ok(())
 }
+
+#[test]
+fn daemon_topic_rpcs_persist_and_enforce_invariants()
+-> Result<(), String> {
+    let root = make_temp_dir(&env::temp_dir(), "daemon-topic-rpcs")?;
+    let db = root.join("meta.sqlite");
+    let sock = root.join("nnusd.sock");
+    let Some(nnusd) = find_bin("NNUSD_BIN", "nnusd") else {
+        return Ok(());
+    };
+    let Some(nnusctl) = find_bin("NNUSCTL_BIN", "nnusctl") else {
+        return Ok(());
+    };
+
+    let (g1, g2, g3) = {
+        let w = nnus_store::StoreWriter::open(&db)
+            .map_err(|e| e.to_string())?;
+        let srv = w
+            .ensure_server("nntp", "local-nntp", "{}")
+            .map_err(|e| e.to_string())?;
+        let g1 = w
+            .ensure_group(srv, "gmane.emacs.devel", 0)
+            .map_err(|e| e.to_string())?;
+        let g2 = w
+            .ensure_group(srv, "gmane.emacs.orgmode", 0)
+            .map_err(|e| e.to_string())?;
+        let g3 = w
+            .ensure_group(srv, "gmane.lang.rust", 0)
+            .map_err(|e| e.to_string())?;
+        w.shutdown().map_err(|e| e.to_string())?;
+        (g1.get(), g2.get(), g3.get())
+    };
+
+    let mut daemon = DaemonGuard::spawn_with_db(
+        &nnusd,
+        &sock,
+        Some(&db),
+        None,
+        &root,
+        root.clone(),
+    )?;
+
+    let rpc = |method: &str, params: &str| -> Result<_, String> {
+        let out = Command::new(&nnusctl)
+            .args(["rpc", "--socket"])
+            .arg(&sock)
+            .args([method, params])
+            .output()
+            .map_err(|e| format!("rpc {method}: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "rpc {method} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        let val: serde_json::Value =
+            serde_json::from_slice(&out.stdout)
+                .map_err(|e| format!("parse {method}: {e}"))?;
+        Ok(val)
+    };
+
+    // 1. Create topics and verify indent / cycle rejection.
+    let t_root = rpc("topic.create", r#"{"name":"Root"}"#)?["tid"]
+        .as_i64()
+        .ok_or("t_root")?;
+    let t_dev = rpc("topic.create", r#"{"name":"Dev"}"#)?["tid"]
+        .as_i64()
+        .ok_or("t_dev")?;
+    let t_sub = rpc(
+        "topic.create",
+        &format!(r#"{{"name":"Sub","parent":{t_dev}}}"#),
+    )?["tid"]
+        .as_i64()
+        .ok_or("t_sub")?;
+
+    // Indent Dev under Root (dir: 1), then reject cycle Root -> Sub.
+    let ind = rpc(
+        "topic.indent",
+        &format!(r#"{{"tid":{t_dev},"dir":1}}"#),
+    )?;
+    assert_eq!(ind["parent"], serde_json::json!(t_root));
+    let cyc = rpc(
+        "topic.indent",
+        &format!(r#"{{"tid":{t_root},"parent":{t_sub}}}"#),
+    );
+    assert!(
+        cyc.as_ref().is_err_and(|e| e.contains("invalid_params")),
+        "expected cycle rejection, got {cyc:?}"
+    );
+
+    // Rename Sub -> Emacs.
+    let _ = rpc(
+        "topic.rename",
+        &format!(r#"{{"tid":{t_sub},"name":"Emacs"}}"#),
+    )?;
+
+    // 2. Pattern move emacs groups to Emacs, copy g1 to Root,
+    // then remove g1 only from Emacs (T D).
+    let mv = rpc(
+        "topic.move",
+        &format!(r#"{{"pattern":"*emacs*","to":{t_sub}}}"#),
+    )?;
+    assert_eq!(mv["moved"], serde_json::json!([g1, g2]));
+    let _ = rpc(
+        "topic.move",
+        &format!(r#"{{"targets":[{g1}],"to":{t_root},"copy":true}}"#),
+    )?;
+    let _ = rpc(
+        "topic.move",
+        &format!(r#"{{"targets":[{g1}],"from":{t_sub},"to":null}}"#),
+    )?;
+    let _ = rpc(
+        "topic.move",
+        &format!(r#"{{"targets":[{g3}],"to":{t_dev}}}"#),
+    )?;
+
+    // 3. Delete Dev -> Emacs reparents to Root, g3 migrates to Root.
+    let _ = rpc("topic.delete", &format!(r#"{{"tid":{t_dev}}}"#))?;
+
+    // 4. Toggle hidden on Root and toggle show_empty.
+    let hide_req = serde_json::json!({
+        "tid": t_root,
+        "hidden": "toggle",
+        "show_empty": "toggle",
+    })
+    .to_string();
+    let h1 = rpc("topic.hide", &hide_req)?;
+    assert_eq!(h1["hidden"], serde_json::json!(true));
+    assert_eq!(h1["show_empty"], serde_json::json!(false));
+
+    // 5. Restart daemon and confirm hidden + reparenting persisted.
+    let code = daemon.stop_gracefully()?;
+    assert_eq!(code, 0);
+    let mut daemon2 = DaemonGuard::spawn_with_db(
+        &nnusd,
+        &sock,
+        Some(&db),
+        None,
+        &root,
+        root.clone(),
+    )?;
+    let out2 = Command::new(&nnusctl)
+        .args(["rpc", "--socket"])
+        .arg(&sock)
+        .args(["topic.list", "{}"])
+        .output()
+        .map_err(|e| e.to_string())?;
+    assert!(out2.status.success());
+    let list2: serde_json::Value =
+        serde_json::from_slice(&out2.stdout)
+            .map_err(|e| e.to_string())?;
+    let rows = list2["rows"].as_array().ok_or("topic rows")?;
+    assert_eq!(rows.len(), 2);
+    let root_row = rows
+        .iter()
+        .find(|r| r[0].as_i64() == Some(t_root))
+        .ok_or("root row")?;
+    assert_eq!(root_row[4], serde_json::json!(true));
+    let emacs_row = rows
+        .iter()
+        .find(|r| r[0].as_i64() == Some(t_sub))
+        .ok_or("emacs row")?;
+    assert_eq!(emacs_row[1], serde_json::json!(t_root));
+    assert_eq!(emacs_row[2], serde_json::json!("Emacs"));
+
+    let members = list2["members"].as_array().ok_or("members")?;
+    let root_members: Vec<i64> = members
+        .iter()
+        .filter(|m| m[0].as_i64() == Some(t_root))
+        .filter_map(|m| m[1].as_i64())
+        .collect();
+    assert_eq!(root_members, vec![g1, g3]);
+    let emacs_members: Vec<i64> = members
+        .iter()
+        .filter(|m| m[0].as_i64() == Some(t_sub))
+        .filter_map(|m| m[1].as_i64())
+        .collect();
+    assert_eq!(emacs_members, vec![g2]);
+
+    let code2 = daemon2.stop_gracefully()?;
+    assert_eq!(code2, 0);
+
+    let reader = nnus_store::StoreReader::open(&db)
+        .map_err(|e| e.to_string())?;
+    let vr = reader.verify().map_err(|e| e.to_string())?;
+    assert!(vr.ok, "store verify failed: {vr:?}");
+    Ok(())
+}

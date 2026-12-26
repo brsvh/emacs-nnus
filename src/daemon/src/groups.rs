@@ -45,7 +45,7 @@ use tracing::warn;
 
 use crate::server::{ServerState, error_frame, response_frame};
 
-fn open_or_init_reader(
+pub(crate) fn open_or_init_reader(
     db_path: &Path,
 ) -> Result<StoreReader, (RpcErrorCode, String)> {
     if !db_path.exists() {
@@ -743,7 +743,9 @@ pub(crate) async fn handle_group_backfill(
 
 const MAX_KILL_RING_ENTRIES: usize = 64;
 
-fn map_store_err(err: StoreError) -> (RpcErrorCode, String) {
+pub(crate) fn map_store_err(
+    err: StoreError,
+) -> (RpcErrorCode, String) {
     match err {
         StoreError::NotFound(msg) => (RpcErrorCode::NotFound, msg),
         StoreError::InvalidInput(msg) => {
@@ -753,7 +755,7 @@ fn map_store_err(err: StoreError) -> (RpcErrorCode, String) {
     }
 }
 
-fn with_writer_sync<F, T>(
+pub(crate) fn with_writer_sync<F, T>(
     writer_slot: &StdMutex<Option<StoreWriter>>,
     db_path: &Path,
     f: F,
