@@ -47,6 +47,7 @@ use tokio::sync::mpsc;
 use xxhash_rust::xxh3::xxh3_128;
 
 use crate::SyncError;
+use crate::nntp::shutdown_writer;
 
 /// Maximum recursive ancestor healing depth (full-server max
 /// `References` depth, §4.2).
@@ -409,9 +410,29 @@ pub async fn fetch_nntp_bodies(
         .map_err(|e| SyncError::Task(e.to_string()))??,
     );
 
+    let res = fetch_nntp_bodies_inner(
+        &db_owned,
+        cfg,
+        Arc::clone(&writer),
+        started,
+    )
+    .await;
+
+    let shutdown_res = shutdown_writer(writer).await;
+    let report = res?;
+    shutdown_res?;
+    Ok(report)
+}
+
+async fn fetch_nntp_bodies_inner(
+    db_owned: &Path,
+    cfg: &FetchConfig,
+    writer: Arc<StoreWriter>,
+    started: Instant,
+) -> Result<BodyFetchReport, SyncError> {
     let targets: Vec<PendingBodyTarget> =
         tokio::task::spawn_blocking({
-            let p = db_owned.clone();
+            let p = db_owned.to_path_buf();
             let fname = cfg.folder.clone();
             let sel = cfg.selector.clone();
             move || -> Result<Vec<PendingBodyTarget>, SyncError> {
@@ -429,16 +450,6 @@ pub async fn fetch_nntp_bodies(
 
     let planned = targets.len();
     if planned == 0 {
-        tokio::task::spawn_blocking(
-            move || -> Result<(), SyncError> {
-                if let Ok(w) = Arc::try_unwrap(writer) {
-                    w.shutdown()?;
-                }
-                Ok(())
-            },
-        )
-        .await
-        .map_err(|e| SyncError::Task(e.to_string()))??;
         return Ok(BodyFetchReport {
             folder: cfg.folder.clone(),
             planned: 0,
@@ -617,15 +628,6 @@ pub async fn fetch_nntp_bodies(
         .await
         .map_err(|e| SyncError::Task(e.to_string()))??;
 
-    tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
-        if let Ok(w) = Arc::try_unwrap(writer) {
-            w.shutdown()?;
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|e| SyncError::Task(e.to_string()))??;
-
     if let Some(err) = worker_err {
         return Err(err);
     }
@@ -659,7 +661,6 @@ pub async fn heal_ancestors(
     cfg: &HealConfig,
 ) -> Result<HealReport, SyncError> {
     let db_owned = db_path.to_path_buf();
-    let now = cfg.now_secs.unwrap_or_else(now_unix_secs);
 
     let writer = Arc::new(
         tokio::task::spawn_blocking({
@@ -669,6 +670,37 @@ pub async fn heal_ancestors(
         .await
         .map_err(|e| SyncError::Task(e.to_string()))??,
     );
+
+    let res =
+        heal_ancestors_inner(&db_owned, cfg, Arc::clone(&writer))
+            .await;
+
+    let shutdown_res = shutdown_writer(writer).await;
+    let mut report = res?;
+    shutdown_res?;
+
+    let invariants_ok = tokio::task::spawn_blocking(move || {
+        let r = StoreReader::open(&db_owned)?;
+        let inv = r.with_conn(|c| {
+            verify_thread_invariants(c).map_err(|e| {
+                nnus_store::StoreError::InvalidInput(e.to_string())
+            })
+        })?;
+        Ok::<bool, SyncError>(inv.ok)
+    })
+    .await
+    .map_err(|e| SyncError::Task(e.to_string()))??;
+
+    report.invariants_ok = invariants_ok;
+    Ok(report)
+}
+
+async fn heal_ancestors_inner(
+    db_owned: &Path,
+    cfg: &HealConfig,
+    writer: Arc<StoreWriter>,
+) -> Result<HealReport, SyncError> {
+    let now = cfg.now_secs.unwrap_or_else(now_unix_secs);
 
     let mut conn: Option<NntpConn> = None;
     let mut heal_roller: Option<CachePackRoller> = None;
@@ -681,7 +713,7 @@ pub async fn heal_ancestors(
 
     for _round in 0..MAX_HEAL_DEPTH {
         let chain = tokio::task::spawn_blocking({
-            let p = db_owned.clone();
+            let p = db_owned.to_path_buf();
             let start = cfg.aid;
             move || -> Result<_, SyncError> {
                 let r = StoreReader::open(&p)?;
@@ -867,27 +899,6 @@ pub async fn heal_ancestors(
         VerbAudit::default()
     };
 
-    tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
-        if let Ok(w) = Arc::try_unwrap(writer) {
-            w.shutdown()?;
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|e| SyncError::Task(e.to_string()))??;
-
-    let invariants_ok = tokio::task::spawn_blocking(move || {
-        let r = StoreReader::open(&db_owned)?;
-        let inv = r.with_conn(|c| {
-            verify_thread_invariants(c).map_err(|e| {
-                nnus_store::StoreError::InvalidInput(e.to_string())
-            })
-        })?;
-        Ok::<bool, SyncError>(inv.ok)
-    })
-    .await
-    .map_err(|e| SyncError::Task(e.to_string()))??;
-
     Ok(HealReport {
         start_aid: cfg.aid.get(),
         healed,
@@ -895,7 +906,7 @@ pub async fn heal_ancestors(
         skipped_cooldown,
         provisional_overrides,
         rounds,
-        invariants_ok,
+        invariants_ok: true,
         audit,
     })
 }
@@ -963,7 +974,7 @@ pub async fn bench_nntp_bodies_readonly(
         }
         active_groups += 1;
     }
-    let mut total_audit = ctrl.quit().await?;
+    let total_audit = ctrl.quit().await?;
 
     let writer = Arc::new(
         tokio::task::spawn_blocking({
@@ -975,12 +986,43 @@ pub async fn bench_nntp_bodies_readonly(
     );
 
     let started = Instant::now();
+    let res = bench_nntp_bodies_inner(
+        endpoint,
+        &cache_dir,
+        dict_path,
+        max_conns,
+        active_groups,
+        work_items,
+        Arc::clone(&writer),
+        total_audit,
+        started,
+    )
+    .await;
+
+    let shutdown_res = shutdown_writer(writer).await;
+    let report = res?;
+    shutdown_res?;
+    Ok(report)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn bench_nntp_bodies_inner(
+    endpoint: &str,
+    cache_dir: &Path,
+    dict_path: Option<&Path>,
+    max_conns: usize,
+    active_groups: usize,
+    work_items: VecDeque<(String, Vec<u32>)>,
+    writer: Arc<StoreWriter>,
+    mut total_audit: VerbAudit,
+    started: Instant,
+) -> Result<BodyBenchReport, SyncError> {
     let (tx, mut rx) =
         mpsc::channel::<Vec<Vec<u8>>>(BODY_CHANNEL_CAP);
 
     let sink_handle = tokio::task::spawn_blocking({
         let w = Arc::clone(&writer);
-        let cdir = cache_dir.clone();
+        let cdir = cache_dir.to_path_buf();
         let dp = dict_path.map(Path::to_path_buf);
         move || -> Result<(usize, u64, u64), SyncError> {
             let mut roller =
@@ -1081,23 +1123,38 @@ pub async fn bench_nntp_bodies_readonly(
     }
     drop(tx);
 
-    for h in handles {
-        let aud =
-            h.await.map_err(|e| SyncError::Task(e.to_string()))??;
-        total_audit.merge(&aud);
+    let mut worker_err: Option<SyncError> = None;
+    for i in 0..handles.len() {
+        match (&mut handles[i]).await {
+            Ok(Ok(aud)) => total_audit.merge(&aud),
+            Ok(Err(err)) => {
+                if worker_err.is_none() {
+                    worker_err = Some(err);
+                    for h in &handles[i + 1..] {
+                        h.abort();
+                    }
+                }
+            }
+            Err(err) => {
+                if worker_err.is_none() && !err.is_cancelled() {
+                    worker_err =
+                        Some(SyncError::Task(err.to_string()));
+                    for h in &handles[i + 1..] {
+                        h.abort();
+                    }
+                }
+            }
+        }
     }
+
+    if let Some(err) = worker_err {
+        let _ = sink_handle.await;
+        return Err(err);
+    }
+
     let (articles, raw_bytes, comp_bytes) = sink_handle
         .await
         .map_err(|e| SyncError::Task(e.to_string()))??;
-
-    tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
-        if let Ok(w) = Arc::try_unwrap(writer) {
-            w.shutdown()?;
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|e| SyncError::Task(e.to_string()))??;
 
     let secs = started.elapsed().as_secs_f64().max(1e-9);
     let articles_per_sec = (articles as f64) / secs;

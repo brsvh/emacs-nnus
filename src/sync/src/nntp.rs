@@ -241,6 +241,41 @@ pub async fn sync_nntp_overviews(
         .map_err(|e| SyncError::Task(e.to_string()))??,
     );
 
+    let res = sync_nntp_overviews_inner(
+        &db_owned,
+        cfg,
+        Arc::clone(&writer),
+        total_start,
+    )
+    .await;
+
+    let shutdown_res = shutdown_writer(writer).await;
+    let mut report = res?;
+    shutdown_res?;
+
+    let invariants_ok = tokio::task::spawn_blocking(move || {
+        let r = StoreReader::open(&db_owned)?;
+        let inv = r.with_conn(|c| {
+            verify_thread_invariants(c).map_err(|e| {
+                nnus_store::StoreError::InvalidInput(e.to_string())
+            })
+        })?;
+        Ok::<bool, SyncError>(inv.ok)
+    })
+    .await
+    .map_err(|e| SyncError::Task(e.to_string()))??;
+
+    report.invariants_ok = invariants_ok;
+    report.total_secs = total_start.elapsed().as_secs_f64();
+    Ok(report)
+}
+
+async fn sync_nntp_overviews_inner(
+    db_owned: &Path,
+    cfg: &SyncConfig,
+    writer: Arc<StoreWriter>,
+    total_start: Instant,
+) -> Result<OverviewSyncReport, SyncError> {
     let acct_cfg = serde_json::json!({
         "endpoint": cfg.endpoint,
     })
@@ -282,9 +317,6 @@ pub async fn sync_nntp_overviews(
 
     let mut total_audit = ctrl.quit().await?;
     if groups.is_empty() {
-        if let Ok(w) = Arc::try_unwrap(writer) {
-            w.shutdown()?;
-        }
         return Ok(OverviewSyncReport {
             endpoint: cfg.endpoint.clone(),
             account: cfg.account_name.clone(),
@@ -467,7 +499,7 @@ pub async fn sync_nntp_overviews(
         let w = Arc::clone(&writer);
         let tx_c = tx.clone();
         let ep = cfg.endpoint.clone();
-        let db_p = db_owned.clone();
+        let db_p = db_owned.to_path_buf();
         handles.push(tokio::spawn(async move {
             run_sync_worker(
                 ep,
@@ -489,18 +521,43 @@ pub async fn sync_nntp_overviews(
     let mut wire_bytes = 0u64;
     let mut used_hdr_fallback = false;
     let mut epoch_remaps = Vec::new();
+    let mut worker_err: Option<SyncError> = None;
 
-    for h in handles {
-        let res =
-            h.await.map_err(|e| SyncError::Task(e.to_string()))??;
-        groups_synced += res.groups_synced;
-        rows_downloaded += res.rows_downloaded;
-        wire_bytes += res.wire_bytes;
-        used_hdr_fallback |= res.used_hdr_fallback;
-        epoch_remaps.extend(res.epoch_remaps);
-        total_audit.merge(&res.audit);
+    for i in 0..handles.len() {
+        match (&mut handles[i]).await {
+            Ok(Ok(res)) => {
+                groups_synced += res.groups_synced;
+                rows_downloaded += res.rows_downloaded;
+                wire_bytes += res.wire_bytes;
+                used_hdr_fallback |= res.used_hdr_fallback;
+                epoch_remaps.extend(res.epoch_remaps);
+                total_audit.merge(&res.audit);
+            }
+            Ok(Err(err)) => {
+                if worker_err.is_none() {
+                    worker_err = Some(err);
+                    for h in &handles[i + 1..] {
+                        h.abort();
+                    }
+                }
+            }
+            Err(err) => {
+                if worker_err.is_none() && !err.is_cancelled() {
+                    worker_err =
+                        Some(SyncError::Task(err.to_string()));
+                    for h in &handles[i + 1..] {
+                        h.abort();
+                    }
+                }
+            }
+        }
     }
     let network_secs = net_start.elapsed().as_secs_f64();
+
+    if let Some(err) = worker_err {
+        let _ = writer_handle.await;
+        return Err(err);
+    }
 
     let writer_out = writer_handle
         .await
@@ -510,7 +567,7 @@ pub async fn sync_nntp_overviews(
     if !writer_out.used_incremental_stitch {
         let missing = writer_out.missing_phantoms;
         let single_folder = cfg.folder.clone();
-        let db_p = db_owned.clone();
+        let db_p = db_owned.to_path_buf();
         tokio::task::spawn_blocking({
             let w = Arc::clone(&writer);
             move || -> Result<(), SyncError> {
@@ -531,28 +588,6 @@ pub async fn sync_nntp_overviews(
         .map_err(|e| SyncError::Task(e.to_string()))??;
     }
 
-    // 4. Clean shutdown & verify thread invariants.
-    tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
-        if let Ok(w) = Arc::try_unwrap(writer) {
-            w.shutdown()?;
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|e| SyncError::Task(e.to_string()))??;
-
-    let invariants_ok = tokio::task::spawn_blocking(move || {
-        let r = StoreReader::open(&db_owned)?;
-        let inv = r.with_conn(|c| {
-            verify_thread_invariants(c).map_err(|e| {
-                nnus_store::StoreError::InvalidInput(e.to_string())
-            })
-        })?;
-        Ok::<bool, SyncError>(inv.ok)
-    })
-    .await
-    .map_err(|e| SyncError::Task(e.to_string()))??;
-
     Ok(OverviewSyncReport {
         endpoint: cfg.endpoint.clone(),
         account: cfg.account_name.clone(),
@@ -566,7 +601,7 @@ pub async fn sync_nntp_overviews(
         epoch_remaps,
         network_secs,
         total_secs: total_start.elapsed().as_secs_f64(),
-        invariants_ok,
+        invariants_ok: true,
         audit: total_audit,
     })
 }
@@ -787,9 +822,6 @@ pub async fn backfill_nntp_folder(
     cfg: &BackfillConfig,
 ) -> Result<BackfillReport, SyncError> {
     let db_owned = db_path.to_path_buf();
-    let over_batch = cfg.over_batch_size.clamp(100, 2_000);
-    let max_in_flight =
-        cfg.max_in_flight.clamp(1, MAX_IN_FLIGHT_DEFAULT);
 
     let writer = Arc::new(
         tokio::task::spawn_blocking({
@@ -800,6 +832,28 @@ pub async fn backfill_nntp_folder(
         .map_err(|e| SyncError::Task(e.to_string()))??,
     );
 
+    let res = backfill_nntp_folder_inner(
+        &db_owned,
+        cfg,
+        Arc::clone(&writer),
+    )
+    .await;
+
+    let shutdown_res = shutdown_writer(writer).await;
+    let report = res?;
+    shutdown_res?;
+    Ok(report)
+}
+
+async fn backfill_nntp_folder_inner(
+    db_owned: &Path,
+    cfg: &BackfillConfig,
+    writer: Arc<StoreWriter>,
+) -> Result<BackfillReport, SyncError> {
+    let over_batch = cfg.over_batch_size.clamp(100, 2_000);
+    let max_in_flight =
+        cfg.max_in_flight.clamp(1, MAX_IN_FLIGHT_DEFAULT);
+
     let acct_cfg = serde_json::json!({
         "endpoint": cfg.endpoint,
     })
@@ -807,7 +861,7 @@ pub async fn backfill_nntp_folder(
     let (acct_id, fid, state, forgotten) =
         tokio::task::spawn_blocking({
             let w = Arc::clone(&writer);
-            let p = db_owned.clone();
+            let p = db_owned.to_path_buf();
             let aname = cfg.account_name.clone();
             let gname = cfg.folder.clone();
             let want_fg = cfg.refetch_forgotten;
@@ -987,14 +1041,6 @@ pub async fn backfill_nntp_folder(
     }
 
     let audit = conn.quit().await?;
-    tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
-        if let Ok(w) = Arc::try_unwrap(writer) {
-            w.shutdown()?;
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|e| SyncError::Task(e.to_string()))??;
 
     Ok(BackfillReport {
         folder: cfg.folder.clone(),
@@ -1095,13 +1141,36 @@ pub async fn bench_nntp_overview_readonly(
     let mut total_rows = 0usize;
     let mut total_bytes = 0u64;
     let mut groups_scanned = 0usize;
-    for h in handles {
-        let (r, b, g, a) =
-            h.await.map_err(|e| SyncError::Task(e.to_string()))??;
-        total_rows += r;
-        total_bytes += b;
-        groups_scanned += g;
-        total_audit.merge(&a);
+    let mut worker_err: Option<SyncError> = None;
+    for i in 0..handles.len() {
+        match (&mut handles[i]).await {
+            Ok(Ok((r, b, g, a))) => {
+                total_rows += r;
+                total_bytes += b;
+                groups_scanned += g;
+                total_audit.merge(&a);
+            }
+            Ok(Err(err)) => {
+                if worker_err.is_none() {
+                    worker_err = Some(err);
+                    for h in &handles[i + 1..] {
+                        h.abort();
+                    }
+                }
+            }
+            Err(err) => {
+                if worker_err.is_none() && !err.is_cancelled() {
+                    worker_err =
+                        Some(SyncError::Task(err.to_string()));
+                    for h in &handles[i + 1..] {
+                        h.abort();
+                    }
+                }
+            }
+        }
+    }
+    if let Some(err) = worker_err {
+        return Err(err);
     }
 
     let secs = started.elapsed().as_secs_f64().max(1e-9);
@@ -1126,6 +1195,20 @@ pub async fn bench_nntp_overview_readonly(
 fn pop_next_group<T>(queue: &Mutex<VecDeque<T>>) -> Option<T> {
     let mut guard = queue.lock().ok()?;
     guard.pop_front()
+}
+
+pub(crate) async fn shutdown_writer(
+    writer: Arc<StoreWriter>,
+) -> Result<(), SyncError> {
+    tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
+        match Arc::try_unwrap(writer) {
+            Ok(w) => w.shutdown()?,
+            Err(arc) => drop(arc),
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| SyncError::Task(e.to_string()))?
 }
 
 fn convert_raw_overview(
@@ -1273,4 +1356,46 @@ fn compress_nums_to_ranges(
     }
     out.push((run_start, run_end));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn early_error_shuts_down_writer_cleanly_off_async_thread()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "nnus-sync-early-err-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let db = dir.join("meta.sqlite");
+
+        // Bind then drop an ephemeral port so connect fails fast.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| e.to_string())?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| e.to_string())?
+            .to_string();
+        drop(listener);
+
+        let cfg = SyncConfig::new(addr, "local");
+        let err = sync_nntp_overviews(&db, &cfg).await;
+        assert!(err.is_err());
+
+        // DB must be cleanly readable immediately after shutdown.
+        let reader =
+            StoreReader::open(&db).map_err(|e| e.to_string())?;
+        assert_eq!(
+            reader.db_stats().map_err(|e| e.to_string())?.messages,
+            0
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }
