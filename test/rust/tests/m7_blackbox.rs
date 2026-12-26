@@ -685,6 +685,28 @@ fn daemon_show_stage_lru_quota_and_no_tmpfs_degrade()
             "LRU should have evicted oldest staged file {f1}"
         );
 
+        // Same-session re-hello must be idempotent and MUST NOT
+        // delete live staged files (`f2` stays on disk).
+        let (h_same, _) = rpc_roundtrip(
+            &mut stream,
+            30,
+            "hello",
+            serde_json::to_value(&HelloParams {
+                proto: PROTOCOL_VERSION,
+                client: "m7-test".to_owned(),
+                emacs: None,
+                session: "m7-lru-sess".to_owned(),
+            })
+            .map_err(|e| e.to_string())?,
+        )?;
+        let same_hello: HelloResult = serde_json::from_value(h_same)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(same_hello.stage, hello.stage);
+        assert!(
+            Path::new(&f2).exists(),
+            "same-session re-hello deleted live staged file {f2}"
+        );
+
         // Verify `article.get(raw=true)` returns ArticleGetResult
         // (single `message/rfc822` part), not ArticleRawResult.
         let (gr_val, _) = rpc_roundtrip(

@@ -324,56 +324,59 @@ async fn handle_hello(
         );
     }
 
-    let same_session =
-        active_session.as_deref() == Some(params.session.as_str());
-    if same_session && let Some(prev) = active_session.take() {
-        let mgr = Arc::clone(&state.stage);
-        let _ = tokio::task::spawn_blocking(move || {
-            mgr.drop_session(&prev);
-        })
-        .await;
-    }
-
     let mut stage_path = None;
     let mut caps = vec!["ping".to_owned(), "article".to_owned()];
 
-    if state.stage.is_enabled() {
-        let mgr = Arc::clone(&state.stage);
-        let sess = params.session.clone();
-        match tokio::task::spawn_blocking(move || {
-            mgr.create_session(&sess)
-        })
-        .await
-        {
-            Ok(Ok(Some(dir))) => {
-                stage_path = Some(dir.to_string_lossy().into_owned());
-                caps.push("stage".to_owned());
-            }
-            Ok(Ok(None)) => {}
-            Ok(Err(err))
-                if err.kind() == io::ErrorKind::AlreadyExists =>
+    // Idempotent same-session re-hello: preserve live staged files
+    // and avoid any drop/recreate TOCTOU hijack window.
+    if active_session.as_deref() == Some(params.session.as_str()) {
+        if let Some(dir) = state.stage.session_dir(&params.session) {
+            stage_path = Some(dir.to_string_lossy().into_owned());
+            caps.push("stage".to_owned());
+        }
+    } else {
+        if state.stage.is_enabled() {
+            let mgr = Arc::clone(&state.stage);
+            let sess = params.session.clone();
+            match tokio::task::spawn_blocking(move || {
+                mgr.create_session(&sess)
+            })
+            .await
             {
-                return error_frame(
-                    Some(id),
-                    "session_in_use",
-                    err.to_string(),
-                );
-            }
-            Ok(Err(err)) => {
-                warn!(error = %err, "failed to create session stage");
-            }
-            Err(err) => {
-                warn!(error = %err, "stage init task failed");
+                Ok(Ok(Some(dir))) => {
+                    stage_path =
+                        Some(dir.to_string_lossy().into_owned());
+                    caps.push("stage".to_owned());
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(err))
+                    if err.kind() == io::ErrorKind::AlreadyExists =>
+                {
+                    return error_frame(
+                        Some(id),
+                        "session_in_use",
+                        err.to_string(),
+                    );
+                }
+                Ok(Err(err)) => {
+                    warn!(
+                        error = %err,
+                        "failed to create session stage"
+                    );
+                }
+                Err(err) => {
+                    warn!(error = %err, "stage init task failed");
+                }
             }
         }
-    }
 
-    if let Some(prev) = active_session.replace(params.session) {
-        let mgr = Arc::clone(&state.stage);
-        let _ = tokio::task::spawn_blocking(move || {
-            mgr.drop_session(&prev);
-        })
-        .await;
+        if let Some(prev) = active_session.replace(params.session) {
+            let mgr = Arc::clone(&state.stage);
+            let _ = tokio::task::spawn_blocking(move || {
+                mgr.drop_session(&prev);
+            })
+            .await;
+        }
     }
 
     let result = HelloResult {

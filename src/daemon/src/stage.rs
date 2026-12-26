@@ -157,14 +157,21 @@ impl StageManager {
     /// Return `true` when `session` has an initialized staging
     /// directory.
     pub(crate) fn has_session(&self, session: &str) -> bool {
-        if self.root.is_none() {
-            return false;
-        }
+        self.session_dir(session).is_some()
+    }
+
+    /// Return the staging directory path for an active `session`,
+    /// or `None` if staging is disabled or the session is absent.
+    pub(crate) fn session_dir(
+        &self,
+        session: &str,
+    ) -> Option<PathBuf> {
+        self.root.as_ref()?;
         let guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.sessions.contains_key(session)
+        guard.sessions.get(session).map(|(dir, _)| dir.clone())
     }
 
     /// Sweep any leftover session directories/files inside `stage/`

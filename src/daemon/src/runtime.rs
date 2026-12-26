@@ -58,14 +58,19 @@ impl DaemonPaths {
 
         let (runtime_dir, socket_file, lock_file, pid_file) =
             if let Some(sock) = explicit_socket {
-                let dir = sock
+                let abs_sock = if sock.is_absolute() {
+                    sock.to_path_buf()
+                } else {
+                    std::env::current_dir()?.join(sock)
+                };
+                let dir = abs_sock
                     .parent()
                     .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(|| Path::new("."))
+                    .unwrap_or_else(|| Path::new("/"))
                     .to_path_buf();
                 (
                     dir.clone(),
-                    sock.to_path_buf(),
+                    abs_sock,
                     dir.join("nnusd.lock"),
                     dir.join("nnusd.pid"),
                 )
@@ -294,6 +299,20 @@ mod tests {
                 root,
                 PathBuf::from("/tmp/nnus-rt-iso-test/stage")
             );
+        }
+
+        // Relative `--socket` must always absolutize `runtime_dir`,
+        // `socket_file`, and `stage_root` (when on tmpfs).
+        let rel = Path::new("nnus-rel-sub/nnusd.sock");
+        let Ok(rel_paths) =
+            DaemonPaths::resolve(Some(rel), None, None)
+        else {
+            return;
+        };
+        assert!(rel_paths.socket_file.is_absolute());
+        assert!(rel_paths.runtime_dir.is_absolute());
+        if let Some(root) = rel_paths.stage_root {
+            assert!(root.is_absolute());
         }
     }
 }
