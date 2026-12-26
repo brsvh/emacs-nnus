@@ -15,12 +15,28 @@
 
 //! Core domain types, errors, and pure XDG path resolution (L0).
 
+pub mod auth;
+pub mod config;
 pub mod error;
 pub mod ids;
+pub mod secret;
 pub mod xdg;
 
+pub use auth::{
+    AuthError, AuthFuture, CredentialSource, pass_candidate_suffixes,
+};
+pub use config::{
+    AuthConfig, AuthMode, CommandOutputFormat, CompressMode,
+    DEFAULT_AUTH_TIMEOUT_SECS, DEFAULT_IDLE_TIMEOUT_SECS,
+    DEFAULT_IO_TIMEOUT_SECS, DEFAULT_LOCAL_MAX_CONNS,
+    DEFAULT_OVERVIEW_DEPTH, DEFAULT_REMOTE_MAX_CONNS, GeneralConfig,
+    MAX_AUTH_TIMEOUT_SECS, MAX_SERVER_CONNS, NnusConfig,
+    RedactedAuthConfig, RedactedServerConfig, ServerConfig,
+    ServerKind, TlsMode, is_disallowed_tmp_path, is_loopback_host,
+};
 pub use error::CoreError;
 pub use ids::{Aid, Epoch, GroupId, PackId, PackLoc, ServerId};
+pub use secret::{Credentials, REDACTED_VALUE, SecretString};
 pub use xdg::{RuntimePaths, XdgPaths};
 
 /// Package name.

@@ -34,17 +34,20 @@ tokio = { version = "1", features = [
   "io-util",
   "macros",
   "net",
+  "process",
   "rt-multi-thread",
   "signal",
   "sync",
   "time",
 ] }
+toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = [
   "env-filter",
   "fmt",
 ] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
+zeroize = "1"
 zstd = { version = "0.13", default-features = false, features = [
   "pkg-config",
   "zdict_builder",

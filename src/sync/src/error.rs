@@ -15,6 +15,7 @@
 
 //! Non-exhaustive error types for `nnus-sync`.
 
+use nnus_core::{AuthError, CoreError};
 use nnus_nntp::NntpError;
 use nnus_pack::PackError;
 use nnus_store::StoreError;
@@ -25,6 +26,14 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum SyncError {
+    /// Core domain or configuration error.
+    #[error("core error: {0}")]
+    Core(#[from] CoreError),
+
+    /// Pluggable credential lookup or authentication error.
+    #[error("auth error: {0}")]
+    Auth(#[from] AuthError),
+
     /// NNTP transport or protocol error.
     #[error("nntp error: {0}")]
     Nntp(#[from] NntpError),

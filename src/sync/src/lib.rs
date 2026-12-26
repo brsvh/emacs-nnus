@@ -16,10 +16,15 @@
 //! Multi-protocol synchronization and backfill orchestration
 //! (`nnus-sync`).
 
+mod auth;
 mod body;
 mod error;
 mod nntp;
 
+pub use auth::{
+    AuthCheckReport, CredentialCache, MASKED_USERNAME,
+    load_config_file,
+};
 pub use body::{
     BodyBenchReport, BodyFetchReport, DEFAULT_REFER_THREAD_LIMIT,
     FetchConfig, ForgottenRestoreOutcome, MAX_REFER_DEPTH,

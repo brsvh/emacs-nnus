@@ -38,4 +38,8 @@ pub enum CoreError {
     /// directory.
     #[error("missing absolute HOME or XDG base directory for {0}")]
     MissingBaseDir(&'static str),
+
+    /// Configuration TOML failed to parse or violated schema rules.
+    #[error("invalid configuration: {0}")]
+    InvalidConfig(String),
 }
