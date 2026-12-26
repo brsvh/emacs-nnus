@@ -47,7 +47,7 @@
   ;; Browse entry bindings (3).
   (dolist (key '("RET" "=" "SPC"))
     (should (commandp (keymap-lookup nnus-browse-mode-map key))))
-  ;; Summary bindings (33) plus virtual-scroll remaps.
+  ;; Summary bindings (115 total) plus virtual-scroll remaps.
   (should (eq (keymap-lookup nnus-summary-mode-map
                              "<remap> <self-insert-command>")
               #'undefined))
@@ -58,8 +58,28 @@
                  "H i" "H h" "H d" "H v"
                  "C-l" "C-t" "="
                  "M-n" "G M-n" "M-p" "G M-p" "G g"
-                 "Y g" "C-x C-s" "Z R" "M-g" "Z G" "Z s"
-                 "q" "Z Z" "Z Q" "Q" "Z E" "Z N" "Z P"))
+                 "Y g" "Y t" "Y d"
+                 "C-x C-s" "Z R" "M-g" "Z G" "Z s"
+                 "q" "Z Z" "Z Q" "Q" "Z E" "Z N" "Z P"
+                 ;; Direct marking & clearing (21).
+                 "d" "D" "!" "u" "U" "?" "E" "M-u" "M-U"
+                 "C-w" "C-k" "M d" "M r" "M !" "M t" "M ?"
+                 "M e" "M x" "M c" "M SPC" "M K"
+                 ;; `M M <mark> <move>' precision matrix (25).
+                 "M M d d" "M M d n" "M M d N" "M M d p" "M M d P"
+                 "M M u u" "M M u n" "M M u N" "M M u p" "M M u P"
+                 "M M ! !" "M M ! n" "M M ! N" "M M ! p" "M M ! P"
+                 "M M ? ?" "M M ? n" "M M ? N" "M M ? p" "M M ? P"
+                 "M M e e" "M M e n" "M M e N" "M M e p" "M M e P"
+                 ;; Process/Prefix workset (25).
+                 "#" "M-#" "M #" "M M-#"
+                 "M P p" "M P u" "M P U" "M P i" "M P w" "M P y"
+                 "M P k" "M P b" "M P a" "M P s" "M P S"
+                 "M P t" "M P T" "M P r" "M P g" "M P R" "M P G"
+                 "T #" "T M-#" "M-&" "&"
+                 ;; Catch-up (9).
+                 "M C" "M C-c" "M h" "M H"
+                 "c" "Z c" "Z C" "Z n" "Z p"))
     (should (commandp (keymap-lookup nnus-summary-mode-map key))))
   ;; Forbidden `C-c C-g' and `C-c <letter>'.
   (should-not
@@ -385,6 +405,279 @@
                 (when (buffer-live-p gbuf)
                   (with-current-buffer gbuf
                     (nnus-group-exit)))))
+          (nnus-ipc-close-connection)
+          (setq display-buffer-alist orig-alist)
+          (when (and daemon (process-live-p daemon))
+            (signal-process daemon 'SIGTERM)
+            (let ((deadline (+ (float-time) 2.0)))
+              (while (and (process-live-p daemon)
+                          (< (float-time) deadline))
+                (sleep-for 0.02)))
+            (when (process-live-p daemon)
+              (delete-process daemon)))
+          (ignore-errors (delete-directory dir t)))))))
+
+(ert-deftest nnus-summary-marks-process-and-catchup-offline-p ()
+  "Verify optimistic single-row repaint, `M M', `#', `M-&', and `c'."
+  (let* ((orig-alist display-buffer-alist)
+         (nnus-window--saved-config nil)
+         (nnus-interactive-catchup t)
+         (all-rows (nnus-summary-tests--make-rows 10))
+         (mark-rpcs nil)
+         (proc-rpcs nil)
+         (open-rpcs nil)
+         (proc-set nil)
+         (buf nil))
+    (cl-letf (((symbol-function 'nnus-ipc-ensure-connection)
+               (lambda (&rest _) 'fake))
+              ((symbol-function 'nnus-ipc-connected-p) (lambda () t))
+              ((symbol-function 'nnus-ipc-call)
+               (lambda (method &optional params _blob _timeout)
+                 (pcase method
+                   ("view.open"
+                    (push params open-rpcs)
+                    (cons (list :view 77 :snap 1 :gid 9
+                                :group "comp.mark"
+                                :server "local-nntp"
+                                :total (length all-rows)
+                                :unread 5 :unseen 10
+                                :ephemeral :false
+                                :cols ["aid" "depth" "tflags" "mflags"
+                                       "date" "lines" "from" "subject"
+                                       "score"])
+                          ""))
+                   ("view.window"
+                    (let ((guides (make-vector (length all-rows) "")))
+                      (cons (list :snap 1 :anchor 1001 :index 0
+                                  :start_index 0
+                                  :total (length all-rows)
+                                  :fallback :false
+                                  :rows (cl-map 'vector #'copy-sequence
+                                                all-rows)
+                                  :guides guides)
+                            "")))
+                   ("view.process"
+                    (push params proc-rpcs)
+                    (let ((op (plist-get params :op))
+                          (cur (plist-get (plist-get params :targets)
+                                          :current)))
+                      (pcase op
+                        ("set"
+                         (push cur proc-set)
+                         (cons (list :count (length proc-set)
+                                     :resolved (vector cur)
+                                     :stack_depth 0)
+                               ""))
+                        ("clear"
+                         (setq proc-set (delq cur proc-set))
+                         (cons (list :count (length proc-set)
+                                     :resolved (vector cur)
+                                     :stack_depth 0)
+                               ""))
+                        ("push"
+                         (cons (list :count (length proc-set)
+                                     :resolved (vconcat proc-set)
+                                     :stack_depth 1)
+                               ""))
+                        ("pop"
+                         (cons (list :count (length proc-set)
+                                     :resolved (vconcat proc-set)
+                                     :stack_depth 0)
+                               ""))
+                        ("none"
+                         (let ((prev (vconcat proc-set)))
+                           (setq proc-set nil)
+                           (cons (list :count 0 :resolved prev
+                                       :stack_depth 0)
+                                 "")))
+                        ("match"
+                         (cons (list :count (length proc-set)
+                                     :resolved [1001 1002]
+                                     :stack_depth 0)
+                               ""))
+                        (_
+                         (cons (list :count (length proc-set)
+                                     :resolved (vconcat proc-set)
+                                     :stack_depth 0)
+                               "")))))
+                   ("marks.apply"
+                    (push params mark-rpcs)
+                    (let* ((tg (plist-get params :targets))
+                           (cur (plist-get tg :current))
+                           (aids (or (plist-get tg :aids)
+                                     (and (plist-get tg :process)
+                                          proc-set
+                                          (prog1 (vconcat proc-set)
+                                            (setq proc-set nil)))
+                                     (and cur (vector cur))
+                                     [1001 1003 1005])))
+                      (cons (list :unread 3
+                                  :resolved aids
+                                  :xref []
+                                  :process_count (length proc-set))
+                            "")))
+                   ("view.close"
+                    (cons (list :closed t :seen_merged 0) ""))
+                   (_ (cons nil ""))))))
+      (unwind-protect
+          (progn
+            (setq buf (nnus-summary-open :group 9 :all t))
+            (with-current-buffer buf
+              ;; Single-row `M M ! !' repaints `!` in place without
+              ;; disturbing buffer line count.
+              (nnus-summary-put-mark-as-ticked)
+              (should (= (count-lines (point-min) (point-max)) 12))
+              (should (= (char-after (line-beginning-position)) ?!))
+              (should (= nnus-summary--anchor-index 0))
+              ;; `#` adds process mark in col 2 and advances point.
+              (nnus-summary-mark-as-processable nil)
+              (should (= nnus-summary--process-count 1))
+              (should (= nnus-summary--anchor-index 1))
+              ;; `M-& d' sends single batched `marks.apply' with
+              ;; `:process t' and consumes process marks.
+              (cl-letf (((symbol-function 'read-key-sequence-vector)
+                         (lambda (&rest _) [?d])))
+                (nnus-summary-universal-argument nil))
+              (should (equal (plist-get (car mark-rpcs) :op) "read"))
+              (should (eq (plist-get (plist-get (car mark-rpcs)
+                                                :targets)
+                                     :process)
+                          t))
+              (should (= nnus-summary--process-count 0))
+              ;; `&` matches via `view.process' `match' and batches
+              ;; `marks.apply' with `:aids [1001 1002]'.
+              (nnus-summary-execute-command "Subject" "Subject" [?!])
+              (should (equal (plist-get (car proc-rpcs) :op) "match"))
+              (should (equal (plist-get (car mark-rpcs) :op) "tick"))
+              (should (equal (plist-get (plist-get (car mark-rpcs)
+                                                   :targets)
+                                        :aids)
+                             [1001 1002]))
+              ;; `c' respects `nnus-interactive-catchup' decline.
+              (cl-letf (((symbol-function 'y-or-n-p)
+                         (lambda (&rest _) nil)))
+                (should-not (nnus-summary-catchup)))
+              ;; `Y d' reopens with `:include_dormant t'.
+              (nnus-summary-insert-dormant-articles)
+              (should (eq (plist-get (car open-rpcs) :include_dormant)
+                          t))
+              (nnus-summary-exit-no-update)))
+        (when (buffer-live-p buf)
+          (kill-buffer buf))
+        (setq display-buffer-alist orig-alist)))))
+
+(ert-deftest nnus-summary-live-daemon-marks-xref-and-process-p ()
+  "End-to-end marks, `#` stack, `Y d`, and NNTP Xref against `nnusd'."
+  (let* ((nnusd (getenv "NNUSD_BIN"))
+         (nnusctl (or (getenv "NNUSCTL_BIN")
+                      (and nnusd
+                           (expand-file-name
+                            "nnusctl"
+                            (file-name-directory nnusd))))))
+    (if (not (and nnusd (file-executable-p nnusd)
+                  nnusctl (file-executable-p nnusctl)))
+        (ert-skip "Set NNUSD_BIN to run live Summary marks test")
+      (let* ((dir (make-temp-file "nnus-sum-marks-" t))
+             (sock (expand-file-name "nnusd.sock" dir))
+             (db (expand-file-name "meta.sqlite" dir))
+             (tsv (expand-file-name "seed.tsv" dir))
+             (nnus-socket-file sock)
+             (nnus-large-newsgroup nil)
+             (nnus-interactive-catchup nil)
+             (orig-alist display-buffer-alist)
+             (nnus-window--saved-config nil)
+             (process-environment
+              (cons (format "XDG_STATE_HOME=%s" dir)
+                    (cons (format "XDG_DATA_HOME=%s" dir)
+                          (cl-remove-if
+                           (lambda (s)
+                             (string-prefix-p "XDG_RUNTIME_DIR=" s))
+                           process-environment))))
+             (daemon nil))
+        (unwind-protect
+            (progn
+              (with-temp-file tsv
+                (insert
+                 (concat
+                  "comp.x1\t1\tRoot thread\tAlice <a@ex>\t"
+                  "Thu, 01 Jan 2026 00:00:00 +0000\t<x1@ex>\t\t"
+                  "120\t10\tXref: local comp.x1:1 comp.x2:10\n"
+                  "comp.x2\t10\tRoot thread\tAlice <a@ex>\t"
+                  "Thu, 01 Jan 2026 00:00:00 +0000\t<x1@ex>\t\t"
+                  "120\t10\tXref: local comp.x1:1 comp.x2:10\n"
+                  "comp.x1\t2\tRe: Root thread\tBob <b@ex>\t"
+                  "Thu, 01 Jan 2026 00:01:00 +0000\t<x2@ex>\t<x1@ex>\t"
+                  "120\t12\tXref: local comp.x1:2\n"
+                  "comp.x1\t3\tStandalone dormant\tCarol <c@ex>\t"
+                  "Thu, 01 Jan 2026 00:02:00 +0000\t<x3@ex>\t\t"
+                  "120\t8\tXref: local comp.x1:3\n")))
+              (should
+               (= 0 (call-process nnusctl nil nil nil
+                                  "db" "import-tsv" tsv
+                                  "--server" "local-nntp"
+                                  "--db" db)))
+              ;; Mark #3 dormant via CLI before launching daemon.
+              (should
+               (= 0 (call-process nnusctl nil nil nil
+                                  "mark" "--group" "1"
+                                  "--nums" "3" "--op" "dormant"
+                                  "--db" db)))
+              (setq daemon
+                    (start-process "nnusd-marks" nil nnusd
+                                   "--foreground"
+                                   "--socket" sock
+                                   "--db" db))
+              (let ((deadline (+ (float-time) 5.0))
+                    (ready nil))
+                (while (and (not ready)
+                            (process-live-p daemon)
+                            (< (float-time) deadline))
+                  (if (file-exists-p sock)
+                      (condition-case nil
+                          (let ((probe (make-network-process
+                                        :name "nnus-marks-probe"
+                                        :family 'local
+                                        :service sock
+                                        :noquery t)))
+                            (delete-process probe)
+                            (setq ready t))
+                        (file-error (sleep-for 0.02)))
+                    (sleep-for 0.02)))
+                (should ready))
+              ;; Open `comp.x1' unread-only: dormant #3 is hidden per
+              ;; strict Gnus defaults (`total == 2').
+              (let ((sbuf (nnus-summary-open :group 1 :all nil)))
+                (with-current-buffer sbuf
+                  (should (= nnus-summary--total 2))
+                  ;; `Y d' pulls standalone dormant #3 into view.
+                  (nnus-summary-insert-dormant-articles)
+                  (should (= nnus-summary--total 3))
+                  ;; `T #' marks subthread (#1 + #2), `M-& d' marks
+                  ;; both read and propagates Xref to `comp.x2'.
+                  (nnus-summary-beginning-of-buffer)
+                  (nnus-summary-mark-thread)
+                  (should (= nnus-summary--process-count 2))
+                  (cl-letf (((symbol-function 'read-key-sequence-vector)
+                             (lambda (&rest _) [?d])))
+                    (nnus-summary-universal-argument nil))
+                  (should (= nnus-summary--process-count 0))
+                  (should (= nnus-summary--unread 1))
+                  ;; `M P y' pops the consumed process set back.
+                  (nnus-summary-yank-process-mark)
+                  (should (= nnus-summary--process-count 2))
+                  ;; Verify `comp.x2' unread dropped to 0 via Xref.
+                  (let* ((gl (car (nnus-ipc-call "group.list"
+                                                 '(:max_level 5))))
+                         (g2 (seq-find (lambda (r)
+                                         (equal (aref r 5) "comp.x2"))
+                                       (plist-get gl :rows))))
+                    (should g2)
+                    (should (= (aref g2 2) 0)))
+                  (nnus-summary-exit-no-update)))
+              ;; Verify SQLite store invariants via `nnusctl db verify'.
+              (should
+               (= 0 (call-process nnusctl nil nil nil
+                                  "db" "verify" "--db" db))))
           (nnus-ipc-close-connection)
           (setq display-buffer-alist orig-alist)
           (when (and daemon (process-live-p daemon))

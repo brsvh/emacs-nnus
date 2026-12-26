@@ -84,6 +84,25 @@ Set to nil to open ephemeral groups without prompting."
   :type 'string
   :group 'nnus)
 
+(defcustom nnus-summary-goto-unread t
+  "Controls unread stepping after marking articles read or expirable.
+When t, advance to the next unread article.  When `never' or nil,
+move to the immediately adjacent row instead."
+  :type '(choice (const :tag "Advance to next unread" t)
+                 (const :tag "Never skip read articles" never)
+                 (const :tag "Adjacent row" nil))
+  :group 'nnus)
+
+(defcustom nnus-interactive-catchup t
+  "When non-nil, ask confirmation before catching up a whole group."
+  :type 'boolean
+  :group 'nnus)
+
+(defcustom nnus-process-mark-toggle nil
+  "When non-nil, `#` toggles an existing process mark off."
+  :type 'boolean
+  :group 'nnus)
+
 (defvar nnus-summary-buffer-name "*nnus-summary*"
   "Name of the nnus Summary buffer.")
 
@@ -201,6 +220,9 @@ Set to nil to open ephemeral groups without prompting."
 (defvar-local nnus-summary--symbolic-arg nil
   "Active symbolic prefix character read by `M-i'.")
 
+(defvar-local nnus-summary--header-widget nil
+  "Live `nnus-summary-header' block widget for fast in-place updates.")
+
 (defvar-local nnus-summary--rows-widget nil
   "Live `nnus-summary-rows' block widget for fast in-place viewport updates.")
 
@@ -209,6 +231,15 @@ Set to nil to open ephemeral groups without prompting."
 
 (defvar-local nnus-summary--last-page-h nil
   "Last visible row height used to render `*nnus-summary*'.")
+
+(defvar-local nnus-summary--include-ticked nil
+  "Non-nil when `Y t' has pulled all ticked articles into this view.")
+
+(defvar-local nnus-summary--include-dormant nil
+  "Non-nil when `Y d' has pulled all dormant articles into this view.")
+
+(defvar-local nnus-summary--process-count 0
+  "Count of session-local `#` process-marked articles in this view.")
 
 (defvar-local nnus-summary--closed nil
   "Non-nil once `view.close' has been sent for this buffer.")
@@ -682,9 +713,8 @@ Returns a plist `(:all BOOL :last INT-OR-NIL)' or nil if aborted."
          (text (concat title eph pend stat)))
     (concat (nnus-summary--fit-width text (max 24 (1- width))) "\n")))
 
-(defun nnus-summary--header-attach (widget from to)
-  "Attach Summary header WIDGET to FROM..TO with semantic faces."
-  (nnus-summary--block-attach widget from to)
+(defun nnus-summary--paint-header (widget from to)
+  "Apply Summary header semantic faces for WIDGET across FROM..TO."
   (let* ((inhibit-read-only t)
          (buffer-undo-list t)
          (title-len (length (or (widget-get widget :title) "")))
@@ -702,6 +732,12 @@ Returns a plist `(:all BOOL :last INT-OR-NIL)' or nil if aborted."
       (put-text-property p-eph p-pend 'face 'nnus-summary-pending))
     (when (< p-pend end)
       (put-text-property p-pend end 'face 'nnus-header-status))))
+
+(defun nnus-summary--header-attach (widget from to)
+  "Attach Summary header WIDGET to FROM..TO with semantic faces."
+  (nnus-summary--block-attach widget from to)
+  (setq nnus-summary--header-widget widget)
+  (nnus-summary--paint-header widget from to))
 
 (define-widget 'nnus-summary-header 'default
   "Zero-pixel-measure single-line header block widget for Summary."
@@ -728,14 +764,17 @@ Returns a plist `(:all BOOL :last INT-OR-NIL)' or nil if aborted."
   (let* ((n (length nnus-summary--rows))
          (lo (if (> n 0) (1+ nnus-summary--start-index) 0))
          (hi (+ nnus-summary--start-index n))
+         (proc (if (> nnus-summary--process-count 0)
+                   (format "  #%d" nnus-summary--process-count)
+                 ""))
          (pos (if (> nnus-summary--total 0)
-                  (format "%d-%d/%d (row %d)  snap %d"
+                  (format "%d-%d/%d (row %d)  snap %d%s"
                           lo hi nnus-summary--total
                           (1+ nnus-summary--anchor-index)
-                          nnus-summary--snap)
-                (format "0/0  snap %d" nnus-summary--snap))))
+                          nnus-summary--snap proc)
+                (format "0/0  snap %d%s" nnus-summary--snap proc))))
     (format
-     "%s   M-n/M-p unread  G g goto  M-g rescan  = expand  q exit"
+     "%s   d/!/E/# mark  c catchup  M-n/M-p unread  G g goto  q exit"
      pos)))
 
 (defun nnus-summary--refresh-viewport-in-place ()
@@ -816,6 +855,306 @@ Returns non-nil if the fast path succeeded; nil requests full refresh."
         (buffer-disable-undo)
         (textui-refresh buf)
         (buffer-disable-undo)))))
+
+;;;; Single-row optimistic in-place repaint (<= 2 ms GUI hot path)
+
+(defun nnus-summary--repaint-row-in-place (rel-idx)
+  "Repaint only row REL-IDX in place without rebuilding the viewport.
+Returns non-nil on success, or nil if a full refresh is required."
+  (let* ((rw nnus-summary--rows-widget)
+         (r-from (and rw (widget-get rw :from)))
+         (rbeg (and (markerp r-from)
+                    (eq (marker-buffer r-from) (current-buffer))
+                    (marker-position r-from)))
+         (n (length nnus-summary--rows)))
+    (when (and rbeg (>= rel-idx 0) (< rel-idx n))
+      (let* ((row (aref nnus-summary--rows rel-idx))
+             (aid (nnus-summary--row-aid row))
+             (mflags (nnus-summary--row-mflags row))
+             (tflags (nnus-summary--row-tflags row))
+             (gidx (+ nnus-summary--start-index rel-idx))
+             (mk (nnus-summary--mark-strings mflags))
+             (mk-s (car mk))
+             (mk-face (cdr mk))
+             (mk-pl (or (cdr (assq mk-face
+                                   nnus-summary--mark-plists))
+                        nnus-summary--plist-nl))
+             (sface (nnus-summary--subject-face mflags))
+             (sf-pl (or (cdr (assq sface
+                                   nnus-summary--subject-plists))
+                        nnus-summary--plist-nl)))
+        (save-excursion
+          (goto-char rbeg)
+          (forward-line rel-idx)
+          (let ((p0 (point))
+                (lend (line-end-position)))
+            (when (and (<= (+ p0 3) lend)
+                       (eql (get-text-property p0 'nnus-aid) aid))
+              (let ((inhibit-read-only t)
+                    (inhibit-modification-hooks t)
+                    (buffer-undo-list t))
+                (unless (equal (buffer-substring-no-properties
+                                p0 (+ p0 3))
+                               mk-s)
+                  (delete-region p0 (+ p0 3))
+                  (goto-char p0)
+                  (insert mk-s))
+                (set-text-properties
+                 p0 (1+ p0)
+                 (list 'nnus-aid aid
+                       'nnus-index gidx
+                       'nnus-mflags mflags
+                       'nnus-tflags tflags
+                       'face mk-face
+                       'read-only t
+                       'front-sticky t))
+                (set-text-properties (1+ p0) (+ p0 3) mk-pl)
+                (let ((sbeg (next-single-property-change
+                             p0 'mouse-face nil lend)))
+                  (when (and sbeg (< sbeg lend))
+                    (set-text-properties sbeg lend sf-pl))))
+              t)))))))
+
+(defun nnus-summary--repaint-header-in-place ()
+  "Repaint the single-line header in place after unread count changes."
+  (let* ((hw nnus-summary--header-widget)
+         (rw nnus-summary--rows-widget)
+         (fw nnus-summary--footer-widget)
+         (win (get-buffer-window (current-buffer) t))
+         (w (and (window-live-p win)
+                 (max 0 (1- (window-body-width win)))))
+         (h-from (and hw (widget-get hw :from)))
+         (h-to (and hw (widget-get hw :to)))
+         (r-from (and rw (widget-get rw :from)))
+         (r-to (and rw (widget-get rw :to)))
+         (f-from (and fw (widget-get fw :from)))
+         (f-to (and fw (widget-get fw :to)))
+         (hbeg (and (markerp h-from)
+                    (eq (marker-buffer h-from) (current-buffer))
+                    (marker-position h-from)))
+         (hend-old (and (markerp h-to)
+                        (eq (marker-buffer h-to) (current-buffer))
+                        (marker-position h-to)))
+         (rbeg-old (and (markerp r-from)
+                        (eq (marker-buffer r-from) (current-buffer))
+                        (marker-position r-from)))
+         (rend-old (and (markerp r-to)
+                        (eq (marker-buffer r-to) (current-buffer))
+                        (marker-position r-to)))
+         (fbeg-old (and (markerp f-from)
+                        (eq (marker-buffer f-from) (current-buffer))
+                        (marker-position f-from)))
+         (fend-old (and (markerp f-to)
+                        (eq (marker-buffer f-to) (current-buffer))
+                        (marker-position f-to))))
+    (when (and w hbeg hend-old rbeg-old rend-old fbeg-old fend-old
+               (<= (point-min) hbeg)
+               (<= hbeg hend-old)
+               (<= hend-old rbeg-old)
+               (<= rbeg-old rend-old)
+               (<= rend-old fbeg-old)
+               (<= fbeg-old fend-old)
+               (<= fend-old (point-max)))
+      (let* ((title (format "%s  [%s  %d/%d unread]"
+                            nnus-summary--group-name
+                            nnus-summary--server-name
+                            nnus-summary--unread
+                            nnus-summary--total))
+             (eph (if nnus-summary--ephemeral "  [ephemeral]" ""))
+             (pend (if (> nnus-summary--pending-new 0)
+                       (format "  +%d new (M-g)"
+                               nnus-summary--pending-new)
+                     ""))
+             (stat (if (and nnus-summary--status
+                            (not (string-empty-p
+                                  nnus-summary--status)))
+                       (format "  %s" nnus-summary--status)
+                     "")))
+        (widget-put hw :title title)
+        (widget-put hw :ephemeral eph)
+        (widget-put hw :pending pend)
+        (widget-put hw :status stat)
+        (let* ((inhibit-read-only t)
+               (inhibit-modification-hooks t)
+               (buffer-undo-list t)
+               (old-pt (point))
+               (new-text (nnus-summary--header-layout hw w))
+               (old-text (buffer-substring-no-properties
+                          hbeg hend-old)))
+          (unless (equal new-text old-text)
+            (delete-region hbeg hend-old)
+            (goto-char hbeg)
+            (insert new-text)
+            (let* ((hend-new (point))
+                   (delta (- hend-new hend-old)))
+              (set-marker h-from hbeg)
+              (set-marker h-to hend-new)
+              (set-marker r-from (+ rbeg-old delta))
+              (set-marker r-to (+ rend-old delta))
+              (set-marker f-from (+ fbeg-old delta))
+              (set-marker f-to (+ fend-old delta))
+              (nnus-summary--paint-header hw hbeg hend-new)
+              (goto-char
+               (if (>= old-pt hend-old)
+                   (+ old-pt delta)
+                 (min old-pt hend-new)))
+              (set-window-point win (point)))))
+        t))))
+
+(defun nnus-summary--repaint-footer-in-place ()
+  "Repaint the single-line footer in place without touching rows."
+  (let* ((fw nnus-summary--footer-widget)
+         (win (get-buffer-window (current-buffer) t))
+         (w (and (window-live-p win)
+                 (max 0 (1- (window-body-width win)))))
+         (f-from (and fw (widget-get fw :from)))
+         (f-to (and fw (widget-get fw :to)))
+         (fbeg (and (markerp f-from)
+                    (eq (marker-buffer f-from) (current-buffer))
+                    (marker-position f-from)))
+         (fend (and (markerp f-to)
+                    (eq (marker-buffer f-to) (current-buffer))
+                    (marker-position f-to))))
+    (when (and w fbeg fend (<= (point-min) fbeg)
+               (<= fbeg fend) (<= fend (point-max)))
+      (widget-put fw :text (nnus-summary--footer-string))
+      (let* ((inhibit-read-only t)
+             (inhibit-modification-hooks t)
+             (buffer-undo-list t)
+             (new-text (nnus-summary--footer-layout fw w))
+             (old-text (buffer-substring-no-properties fbeg fend)))
+        (unless (equal new-text old-text)
+          (save-excursion
+            (delete-region fbeg fend)
+            (goto-char fbeg)
+            (insert new-text)
+            (let ((fend-new (point)))
+              (set-marker f-from fbeg)
+              (set-marker f-to fend-new)
+              (set-text-properties
+               fbeg fend-new
+               '(face nnus-header-status
+                      read-only t front-sticky t))))))
+      t)))
+
+(defun nnus-summary--mflags-for-op (mflags op)
+  "Return updated MFLAGS after applying mark OP string."
+  (let ((primary (logior nnus-summary--mflag-ticked
+                         nnus-summary--mflag-dormant
+                         nnus-summary--mflag-expirable
+                         nnus-summary--mflag-killed)))
+    (pcase op
+      ("read"
+       (logand mflags (lognot (logior nnus-summary--mflag-unread
+                                      primary))))
+      ((or "unread" "clear")
+       (logior (logand mflags (lognot primary))
+               nnus-summary--mflag-unread))
+      ("tick"
+       (logior (logand mflags (lognot primary))
+               nnus-summary--mflag-unread
+               nnus-summary--mflag-ticked))
+      ("untick"
+       (logand mflags (lognot nnus-summary--mflag-ticked)))
+      ("dormant"
+       (logior (logand mflags (lognot primary))
+               nnus-summary--mflag-unread
+               nnus-summary--mflag-dormant))
+      ("undormant"
+       (logand mflags (lognot nnus-summary--mflag-dormant)))
+      ("expirable"
+       (logior (logand mflags
+                       (lognot (logior nnus-summary--mflag-unread
+                                       primary)))
+               nnus-summary--mflag-expirable))
+      ("unexpirable"
+       (logand mflags (lognot nnus-summary--mflag-expirable)))
+      ("killed"
+       (logior (logand mflags
+                       (lognot (logior nnus-summary--mflag-unread
+                                       primary)))
+               nnus-summary--mflag-killed))
+      ("unkilled"
+       (logand mflags (lognot nnus-summary--mflag-killed)))
+      ("replied" (logior mflags nnus-summary--mflag-replied))
+      ("unreplied"
+       (logand mflags (lognot nnus-summary--mflag-replied)))
+      ("forwarded" (logior mflags nnus-summary--mflag-forwarded))
+      ("unforwarded"
+       (logand mflags (lognot nnus-summary--mflag-forwarded)))
+      ("saved" (logior mflags nnus-summary--mflag-saved))
+      ("unsaved"
+       (logand mflags (lognot nnus-summary--mflag-saved)))
+      ("seen" (logand mflags (lognot nnus-summary--mflag-unseen)))
+      ("unseen" (logior mflags nnus-summary--mflag-unseen))
+      ("downloadable"
+       (logior mflags nnus-summary--mflag-downloadable))
+      ("undownloadable"
+       (logand mflags (lognot nnus-summary--mflag-downloadable)))
+      (_ mflags))))
+
+(defun nnus-summary--apply-local-mflags (aids fn)
+  "Apply FN to `mflags' of rows matching AIDS and repaint visible rows.
+AIDS is a vector or list of `aid' integers, or `all' for every row."
+  (let ((aid-table
+         (unless (eq aids 'all)
+           (let ((ht (make-hash-table :test 'eql)))
+             (seq-doseq (a aids)
+               (puthash a t ht))
+             ht)))
+        (dirty-rels nil))
+    ;; Update cached slices.
+    (dolist (slice nnus-summary--window-cache)
+      (let ((srows (plist-get slice :rows)))
+        (dotimes (i (length srows))
+          (let* ((r (aref srows i))
+                 (a (nnus-summary--row-aid r)))
+            (when (or (eq aids 'all) (gethash a aid-table))
+              (aset r 3 (funcall fn (aref r 3))))))))
+    ;; Update currently rendered rows and collect dirty indices.
+    (dotimes (i (length nnus-summary--rows))
+      (let* ((r (aref nnus-summary--rows i))
+             (a (nnus-summary--row-aid r)))
+        (when (or (eq aids 'all) (gethash a aid-table))
+          (aset r 3 (funcall fn (aref r 3)))
+          (push i dirty-rels))))
+    (cond
+     ((null dirty-rels) nil)
+     ((<= (length dirty-rels) 8)
+      (let ((ok t))
+        (dolist (rel dirty-rels)
+          (unless (nnus-summary--repaint-row-in-place rel)
+            (setq ok nil)))
+        (unless ok
+          (unless (nnus-summary--refresh-viewport-in-place)
+            (nnus-summary--refresh-buffer (current-buffer))))))
+     (t
+      (unless (nnus-summary--refresh-viewport-in-place)
+        (nnus-summary--refresh-buffer (current-buffer)))
+      (nnus-summary--goto-index-in-buffer
+       nnus-summary--anchor-index)))))
+
+(defun nnus-summary--refresh-visible-from-daemon ()
+  "Clear local window cache and redraw current viewport from `nnusd'."
+  (setq nnus-summary--window-cache nil)
+  (when (> nnus-summary--total 0)
+    (let* ((page-h (nnus-summary--page-height))
+           (screen-row (max 0 (- nnus-summary--anchor-index
+                                 nnus-summary--start-index)))
+           (slice
+            (if nnus-summary--anchor-aid
+                (nnus-summary--fetch-and-cache
+                 :anchor nnus-summary--anchor-aid
+                 :prev-index nnus-summary--anchor-index
+                 :before page-h
+                 :after (* 2 page-h))
+              (nnus-summary--fetch-and-cache
+               :at "first"
+               :before 0
+               :after (* 2 page-h))))
+           (idx (plist-get slice :index)))
+      (nnus-summary--apply-slice-viewport
+       slice (max 0 (- idx screen-row)) page-h idx))))
 
 (define-widget 'nnus-summary-footer 'default
   "Zero-pixel-measure single-line footer block widget for Summary."
@@ -1258,16 +1597,18 @@ article numbers into `mark[seen]'."
 ;;;###autoload
 (cl-defun nnus-summary-open
     (&key group server server-id group-name
-          all last ephemeral
+          all last ephemeral include-ticked include-dormant
           (mode nnus-summary-default-mode)
           (sort nnus-summary-default-sort)
           (return-to 'group)
           (auto-sync t))
   "Open `*nnus-summary*' for GROUP or (SERVER / SERVER-ID, GROUP-NAME).
 ALL includes read articles; LAST limits to latest (+N) or oldest (-N)
-articles; EPHEMERAL prevents updating `mark[seen]' on exit.  MODE and
-SORT select layout and ordering; RETURN-TO chooses `group' or `browse'
-on exit; AUTO-SYNC controls on-demand sync for empty remote groups."
+articles; EPHEMERAL prevents updating `mark[seen]' on exit.
+INCLUDE-TICKED and INCLUDE-DORMANT force inclusion of ticked or
+dormant articles (`Y t' / `Y d').  MODE and SORT select layout and
+ordering; RETURN-TO chooses `group' or `browse' on exit; AUTO-SYNC
+controls on-demand sync for empty remote groups."
   (nnus-ipc-ensure-connection)
   (when-let* ((old (get-buffer nnus-summary-buffer-name)))
     (when (buffer-live-p old)
@@ -1277,6 +1618,8 @@ on exit; AUTO-SYNC controls on-demand sync for empty remote groups."
                       :sort (symbol-name (or sort 'activity))
                       :all (if all t :false)
                       :ephemeral (if ephemeral t :false)
+                      :include_ticked (if include-ticked t :false)
+                      :include_dormant (if include-dormant t :false)
                       :auto_sync (if auto-sync t :false))))
     (when group
       (setq params (plist-put params :group group)))
@@ -1328,9 +1671,13 @@ on exit; AUTO-SYNC controls on-demand sync for empty remote groups."
               nnus-summary--anchor-aid nil
               nnus-summary--anchor-index 0
               nnus-summary--window-cache nil
+              nnus-summary--header-widget nil
               nnus-summary--rows-widget nil
               nnus-summary--footer-widget nil
               nnus-summary--last-page-h nil
+              nnus-summary--include-ticked (and include-ticked t)
+              nnus-summary--include-dormant (and include-dormant t)
+              nnus-summary--process-count 0
               nnus-summary--expanded-config nil
               nnus-summary--closed nil)
         (if (> total 0)
@@ -1719,6 +2066,886 @@ With prefix argument ALL, reopen with read articles included."
         (message "Article view for aid %d is not yet implemented" aid)
       (message "No article on current line"))))
 
+;;;; Marking, Process/Prefix (`#`), and Catch-up commands
+
+(defun nnus-summary--region-aids (beg end)
+  "Return `[START-AID END-AID]' for Summary region BEG..END, or nil."
+  (save-excursion
+    (let ((lo (min beg end))
+          (hi (max beg end))
+          (a1 nil)
+          (a2 nil))
+      (goto-char lo)
+      (beginning-of-line)
+      (setq a1 (nnus-summary--aid-at-point))
+      (unless a1
+        (when-let* ((first (nnus-summary--first-row-pos)))
+          (when (<= first hi)
+            (goto-char first)
+            (setq a1 (nnus-summary--aid-at-point)))))
+      (goto-char hi)
+      (when (and (> hi lo) (bolp))
+        (forward-line -1))
+      (beginning-of-line)
+      (setq a2 (nnus-summary--aid-at-point))
+      (unless a2
+        (let ((n (length nnus-summary--rows)))
+          (when (> n 0)
+            (setq a2 (nnus-summary--row-aid
+                      (aref nnus-summary--rows (1- n)))))))
+      (when (and a1 a2)
+        (vector a1 a2)))))
+
+(defun nnus-summary--move-after-mark (dir goto-unread-p)
+  "Move point in DIR (`1' or `-1') after a mark command.
+When GOTO-UNREAD-P is non-nil and `nnus-summary-goto-unread' permits,
+jump to the next/previous unread article; otherwise move one row."
+  (let ((want-unread (and goto-unread-p
+                          nnus-summary-goto-unread
+                          (not (eq nnus-summary-goto-unread 'never)))))
+    (if want-unread
+        (let* ((n (length nnus-summary--rows))
+               (rel (- nnus-summary--anchor-index
+                       nnus-summary--start-index))
+               (hit nil)
+               (i (+ rel dir)))
+          ;; Fast local scan within current viewport before RPC.
+          (while (and (>= i 0) (< i n) (not hit))
+            (when (/= (logand (nnus-summary--row-mflags
+                               (aref nnus-summary--rows i))
+                              nnus-summary--mflag-unread)
+                      0)
+              (setq hit (+ nnus-summary--start-index i)))
+            (setq i (+ i dir)))
+          (if hit
+              (nnus-summary--goto-index-in-buffer hit)
+            (nnus-summary--step-nav dir "unread" 1)))
+      (nnus-summary-next-line dir))))
+
+(defun nnus-summary--apply-marks-rpc
+    (op targets &optional scope include-protected unread-only)
+  "Call `marks.apply' for OP and TARGETS, syncing local rows and header.
+SCOPE, INCLUDE-PROTECTED, and UNREAD-ONLY pass optional RPC modifiers.
+Returns the daemon response plist."
+  (unless nnus-summary--view
+    (user-error "No active summary view"))
+  (let ((params (list :view nnus-summary--view
+                      :targets targets
+                      :op op)))
+    (when scope
+      (setq params (plist-put params :scope scope)))
+    (when include-protected
+      (setq params (plist-put params :include_protected t)))
+    (when unread-only
+      (setq params (plist-put params :unread_only t)))
+    (let* ((res (car (nnus-ipc-call "marks.apply" params)))
+           (unread (plist-get res :unread))
+           (resolved (or (plist-get res :resolved) []))
+           (pcount (plist-get res :process_count))
+           (prev-pcount nnus-summary--process-count))
+      (when (integerp unread)
+        (setq nnus-summary--unread unread))
+      (when (integerp pcount)
+        (setq nnus-summary--process-count pcount))
+      (if (and (> prev-pcount 0) (eql nnus-summary--process-count 0))
+          ;; Process marks were consumed onto stack: drop `#` bits too.
+          (nnus-summary--apply-local-mflags
+           resolved
+           (lambda (mf)
+             (logand (nnus-summary--mflags-for-op mf op)
+                     (lognot nnus-summary--mflag-processable))))
+        (nnus-summary--apply-local-mflags
+         resolved
+         (lambda (mf) (nnus-summary--mflags-for-op mf op))))
+      (unless (nnus-summary--repaint-header-in-place)
+        (nnus-summary--refresh-buffer (current-buffer))
+        (nnus-summary--goto-index-in-buffer
+         nnus-summary--anchor-index))
+      (when (/= prev-pcount nnus-summary--process-count)
+        (nnus-summary--repaint-footer-in-place))
+      res)))
+
+(defun nnus-summary--mark-forward (n op goto-unread-p)
+  "Mark N articles forward (or backward if negative) with OP.
+GOTO-UNREAD-P controls advancing to the next unread article."
+  (unless nnus-summary--view
+    (user-error "No active summary view"))
+  (let ((aid (nnus-summary--aid-at-point))
+        (count (or n 1)))
+    (unless aid
+      (user-error "No article on current line"))
+    (when (/= count 0)
+      (let* ((dir (if (< count 0) -1 1))
+             (abs-n (abs count))
+             (res (nnus-summary--apply-marks-rpc
+                   op (list :n count :current aid)))
+             (done (length (or (plist-get res :resolved) []))))
+        (when (> done 1)
+          (nnus-summary-next-line (* dir (1- done))))
+        (nnus-summary--move-after-mark dir goto-unread-p)
+        (when (< done abs-n)
+          (message "No more articles"))
+        (- abs-n done)))))
+
+(defun nnus-summary-mark-as-read-forward (&optional n)
+  "Mark N articles as read forwards (backwards if N is negative)."
+  (interactive "p")
+  (nnus-summary--mark-forward (or n 1) "read" t))
+
+(defun nnus-summary-mark-as-read-backward (&optional n)
+  "Mark N articles as read backwards."
+  (interactive "p")
+  (nnus-summary--mark-forward (- (or n 1)) "read" t))
+
+(defun nnus-summary-tick-article-forward (&optional n)
+  "Tick N articles forwards (backwards if N is negative)."
+  (interactive "p")
+  (nnus-summary--mark-forward (or n 1) "tick" nil))
+
+(defun nnus-summary-tick-article-backward (&optional n)
+  "Tick N articles backwards."
+  (interactive "p")
+  (nnus-summary--mark-forward (- (or n 1)) "tick" nil))
+
+(defun nnus-summary-mark-as-dormant (&optional n)
+  "Mark N articles forward as dormant (backward if N is negative)."
+  (interactive "p")
+  (nnus-summary--mark-forward (or n 1) "dormant" nil))
+
+(defun nnus-summary-mark-as-expirable (&optional n)
+  "Mark N articles forward as expirable (backward if N is negative)."
+  (interactive "p")
+  (nnus-summary--mark-forward (or n 1) "expirable" t))
+
+(defun nnus-summary-clear-mark-forward (&optional n)
+  "Clear primary marks from N articles forward (backward if negative)."
+  (interactive "p")
+  (nnus-summary--mark-forward (or n 1) "clear" nil))
+
+(defun nnus-summary-clear-mark-backward (&optional n)
+  "Clear primary marks from N articles backward."
+  (interactive "p")
+  (nnus-summary--mark-forward (- (or n 1)) "clear" nil))
+
+(defun nnus-summary-mark-region-as-read (beg end &optional all)
+  "Mark unread articles in region BEG..END as read.
+With prefix argument ALL, also mark ticked and dormant articles."
+  (interactive "r\nP")
+  (let ((reg (nnus-summary--region-aids beg end)))
+    (unless reg
+      (user-error "No articles in region"))
+    (let* ((res (nnus-summary--apply-marks-rpc
+                 "read" (list :region reg) nil (and all t) t))
+           (cnt (length (or (plist-get res :resolved) []))))
+      (deactivate-mark)
+      (message "Marked %d article%s as read"
+               cnt (if (= cnt 1) "" "s")))))
+
+(defun nnus-summary-kill-same-subject (&optional unmark)
+  "Mark articles with the same normalized subject as read.
+With positive prefix UNMARK, clear their primary marks instead.
+With negative prefix UNMARK, tick them instead."
+  (interactive "P")
+  (let ((aid (nnus-summary--aid-at-point)))
+    (unless aid
+      (user-error "No article on current line"))
+    (let* ((num (and unmark (prefix-numeric-value unmark)))
+           (op (cond
+                ((null num) "read")
+                ((< num 0) "tick")
+                (t "clear")))
+           (res (nnus-summary--apply-marks-rpc
+                 op (list :current aid) "same-subject"))
+           (cnt (length (or (plist-get res :resolved) []))))
+      (when (null unmark)
+        (nnus-summary--move-after-mark 1 t))
+      (message "%d articles are marked as %s"
+               cnt (pcase op
+                     ("tick" "ticked")
+                     ("clear" "unread")
+                     (_ "read"))))))
+
+;;;; `M M <mark> <move>' precision marking matrix (25 commands)
+
+(defun nnus-summary--put-mark (op move)
+  "Mark current article with OP and perform cursor MOVE.
+MOVE is one of `stay', `next', `next-unread', `prev', `prev-unread'."
+  (let ((aid (nnus-summary--aid-at-point)))
+    (unless aid
+      (user-error "No article on current line"))
+    (nnus-summary--apply-marks-rpc op (list :current aid))
+    (pcase move
+      ('next (nnus-summary-next-line 1))
+      ('prev (nnus-summary-previous-line 1))
+      ('next-unread (nnus-summary--move-after-mark 1 t))
+      ('prev-unread (nnus-summary--move-after-mark -1 t))
+      (_ nil))))
+
+(defun nnus-summary-put-mark-as-read ()
+  "Mark the current article as read without moving."
+  (interactive)
+  (nnus-summary--put-mark "read" 'stay))
+
+(defun nnus-summary-put-mark-as-read-next ()
+  "Mark the current article as read and move to the next article."
+  (interactive)
+  (nnus-summary--put-mark "read" 'next))
+
+(defun nnus-summary-put-mark-as-read-next-unread ()
+  "Mark the current article as read and move to the next unread."
+  (interactive)
+  (nnus-summary--put-mark "read" 'next-unread))
+
+(defun nnus-summary-put-mark-as-read-prev ()
+  "Mark the current article as read and move to the previous article."
+  (interactive)
+  (nnus-summary--put-mark "read" 'prev))
+
+(defun nnus-summary-put-mark-as-read-prev-unread ()
+  "Mark the current article as read and move to the previous unread."
+  (interactive)
+  (nnus-summary--put-mark "read" 'prev-unread))
+
+(defun nnus-summary-put-mark-as-unread ()
+  "Mark the current article as unread without moving."
+  (interactive)
+  (nnus-summary--put-mark "clear" 'stay))
+
+(defun nnus-summary-put-mark-as-unread-next ()
+  "Mark the current article as unread and move to the next article."
+  (interactive)
+  (nnus-summary--put-mark "clear" 'next))
+
+(defun nnus-summary-put-mark-as-unread-next-unread ()
+  "Mark the current article as unread and move to the next unread."
+  (interactive)
+  (nnus-summary--put-mark "clear" 'next-unread))
+
+(defun nnus-summary-put-mark-as-unread-prev ()
+  "Mark the current article as unread and move to the previous row."
+  (interactive)
+  (nnus-summary--put-mark "clear" 'prev))
+
+(defun nnus-summary-put-mark-as-unread-prev-unread ()
+  "Mark the current article as unread and move to previous unread."
+  (interactive)
+  (nnus-summary--put-mark "clear" 'prev-unread))
+
+(defun nnus-summary-put-mark-as-ticked ()
+  "Mark the current article as ticked without moving."
+  (interactive)
+  (nnus-summary--put-mark "tick" 'stay))
+
+(defun nnus-summary-put-mark-as-ticked-next ()
+  "Mark the current article as ticked and move to the next article."
+  (interactive)
+  (nnus-summary--put-mark "tick" 'next))
+
+(defun nnus-summary-put-mark-as-ticked-next-unread ()
+  "Mark the current article as ticked and move to the next unread."
+  (interactive)
+  (nnus-summary--put-mark "tick" 'next-unread))
+
+(defun nnus-summary-put-mark-as-ticked-prev ()
+  "Mark the current article as ticked and move to the previous row."
+  (interactive)
+  (nnus-summary--put-mark "tick" 'prev))
+
+(defun nnus-summary-put-mark-as-ticked-prev-unread ()
+  "Mark the current article as ticked and move to previous unread."
+  (interactive)
+  (nnus-summary--put-mark "tick" 'prev-unread))
+
+(defun nnus-summary-put-mark-as-dormant ()
+  "Mark the current article as dormant without moving."
+  (interactive)
+  (nnus-summary--put-mark "dormant" 'stay))
+
+(defun nnus-summary-put-mark-as-dormant-next ()
+  "Mark the current article as dormant and move to the next article."
+  (interactive)
+  (nnus-summary--put-mark "dormant" 'next))
+
+(defun nnus-summary-put-mark-as-dormant-next-unread ()
+  "Mark the current article as dormant and move to the next unread."
+  (interactive)
+  (nnus-summary--put-mark "dormant" 'next-unread))
+
+(defun nnus-summary-put-mark-as-dormant-prev ()
+  "Mark the current article as dormant and move to the previous row."
+  (interactive)
+  (nnus-summary--put-mark "dormant" 'prev))
+
+(defun nnus-summary-put-mark-as-dormant-prev-unread ()
+  "Mark the current article as dormant and move to previous unread."
+  (interactive)
+  (nnus-summary--put-mark "dormant" 'prev-unread))
+
+(defun nnus-summary-put-mark-as-expirable ()
+  "Mark the current article as expirable without moving."
+  (interactive)
+  (nnus-summary--put-mark "expirable" 'stay))
+
+(defun nnus-summary-put-mark-as-expirable-next ()
+  "Mark the current article as expirable and move to the next row."
+  (interactive)
+  (nnus-summary--put-mark "expirable" 'next))
+
+(defun nnus-summary-put-mark-as-expirable-next-unread ()
+  "Mark the current article as expirable and move to next unread."
+  (interactive)
+  (nnus-summary--put-mark "expirable" 'next-unread))
+
+(defun nnus-summary-put-mark-as-expirable-prev ()
+  "Mark the current article as expirable and move to previous row."
+  (interactive)
+  (nnus-summary--put-mark "expirable" 'prev))
+
+(defun nnus-summary-put-mark-as-expirable-prev-unread ()
+  "Mark the current article as expirable and move to previous unread."
+  (interactive)
+  (nnus-summary--put-mark "expirable" 'prev-unread))
+
+;;;; Process/Prefix (`#`, `M P *`, `T #`, `M-&`, `&`)
+
+(defun nnus-summary--process-rpc
+    (op &optional targets pattern field unmark backward)
+  "Call `view.process' for OP and optional TARGETS/PATTERN/FIELD.
+UNMARK and BACKWARD control regexp unmarking and reverse match order.
+Returns the daemon response plist."
+  (unless nnus-summary--view
+    (user-error "No active summary view"))
+  (let ((params (list :view nnus-summary--view :op op)))
+    (when targets
+      (setq params (plist-put params :targets targets)))
+    (when pattern
+      (setq params (plist-put params :pattern pattern)))
+    (when field
+      (setq params (plist-put params :field field)))
+    (when unmark
+      (setq params (plist-put params :unmark t)))
+    (when backward
+      (setq params (plist-put params :backward t)))
+    (let* ((res (car (nnus-ipc-call "view.process" params)))
+           (cnt (or (plist-get res :count) 0)))
+      (setq nnus-summary--process-count cnt)
+      (nnus-summary--repaint-footer-in-place)
+      res)))
+
+(defun nnus-summary-mark-as-processable (&optional n unmark)
+  "Set the `#` process mark on the next N articles (or active region).
+When N is negative, mark backward.  When UNMARK is non-nil, clear the
+process mark instead."
+  (interactive "P")
+  (if (and (null n) (use-region-p))
+      (if unmark
+          (nnus-summary-unmark-region (region-beginning) (region-end))
+        (nnus-summary-mark-region (region-beginning) (region-end)))
+    (let ((aid (nnus-summary--aid-at-point))
+          (count (prefix-numeric-value n)))
+      (unless aid
+        (user-error "No article on current line"))
+      (when (/= count 0)
+        (let* ((op (cond
+                    (unmark "clear")
+                    (nnus-process-mark-toggle "toggle")
+                    (t "set")))
+               (res (nnus-summary--process-rpc
+                     op (list :n count :current aid)))
+               (resolved (or (plist-get res :resolved) [])))
+          (nnus-summary--apply-local-mflags
+           resolved
+           (lambda (mf)
+             (pcase op
+               ("clear"
+                (logand mf (lognot nnus-summary--mflag-processable)))
+               ("toggle"
+                (logxor mf nnus-summary--mflag-processable))
+               (_
+                (logior mf nnus-summary--mflag-processable)))))
+          (nnus-summary-next-line count))))))
+
+(defun nnus-summary-unmark-as-processable (&optional n)
+  "Remove the `#` process mark from the next N articles (or region)."
+  (interactive "P")
+  (nnus-summary-mark-as-processable n t))
+
+(defun nnus-summary-unmark-all-processable ()
+  "Remove all `#` process marks in the current Summary buffer."
+  (interactive)
+  (let* ((res (nnus-summary--process-rpc "none"))
+         (prev (or (plist-get res :resolved) [])))
+    (nnus-summary--apply-local-mflags
+     'all
+     (lambda (mf)
+       (logand mf (lognot nnus-summary--mflag-processable))))
+    (message "Unmarked %d process-marked article%s"
+             (length prev) (if (= (length prev) 1) "" "s"))))
+
+(defun nnus-summary-invert-processable ()
+  "Invert `#` process marks across all articles in this Summary view."
+  (interactive)
+  (let ((res (nnus-summary--process-rpc "invert")))
+    (nnus-summary--refresh-visible-from-daemon)
+    (message "%d article%s process-marked"
+             (or (plist-get res :count) 0)
+             (if (eql (plist-get res :count) 1) "" "s"))))
+
+(defun nnus-summary-save-process-mark ()
+  "Push the current set of `#` process-marked articles onto the stack."
+  (interactive)
+  (let ((res (nnus-summary--process-rpc "push")))
+    (message "Saved %d process mark%s (stack depth %d)"
+             (or (plist-get res :count) 0)
+             (if (eql (plist-get res :count) 1) "" "s")
+             (or (plist-get res :stack_depth) 0))))
+
+(defun nnus-summary-yank-process-mark ()
+  "Pop the top saved `#` process mark set from the stack."
+  (interactive)
+  (let ((res (nnus-summary--process-rpc "pop")))
+    (nnus-summary--refresh-visible-from-daemon)
+    (message "Restored %d process mark%s (stack depth %d)"
+             (or (plist-get res :count) 0)
+             (if (eql (plist-get res :count) 1) "" "s")
+             (or (plist-get res :stack_depth) 0))))
+
+(defun nnus-summary-kill-process-mark ()
+  "Push the current `#` process mark set onto the stack and clear it."
+  (interactive)
+  (let ((res (nnus-summary--process-rpc "kill")))
+    (nnus-summary--apply-local-mflags
+     'all
+     (lambda (mf)
+       (logand mf (lognot nnus-summary--mflag-processable))))
+    (message "Killed process marks (stack depth %d)"
+             (or (plist-get res :stack_depth) 0))))
+
+(defun nnus-summary-mark-buffer ()
+  "Set the `#` process mark on every article in this Summary view."
+  (interactive)
+  (let ((res (nnus-summary--process-rpc "all")))
+    (nnus-summary--apply-local-mflags
+     'all
+     (lambda (mf) (logior mf nnus-summary--mflag-processable)))
+    (message "Marked %d articles" (or (plist-get res :count) 0))))
+
+(defun nnus-summary-mark-all-series ()
+  "Set the `#` process mark on all articles in series order."
+  (interactive)
+  (let ((res (nnus-summary--process-rpc "series-all")))
+    (nnus-summary--refresh-visible-from-daemon)
+    (message "Marked %d articles in series order"
+             (or (plist-get res :count) 0))))
+
+(defun nnus-summary-mark-series ()
+  "Set the `#` process mark on all articles in the current series."
+  (interactive)
+  (let ((aid (nnus-summary--aid-at-point)))
+    (unless aid
+      (user-error "No article on current line"))
+    (let* ((res (nnus-summary--process-rpc
+                 "series" (list :current aid)))
+           (resolved (or (plist-get res :resolved) [])))
+      (nnus-summary--apply-local-mflags
+       resolved
+       (lambda (mf) (logior mf nnus-summary--mflag-processable)))
+      (message "Marked %d article%s in series"
+               (length resolved)
+               (if (= (length resolved) 1) "" "s")))))
+
+(defun nnus-summary-mark-sparse-series ()
+  "Complete `#` process marks for every series with a marked article."
+  (interactive)
+  (let* ((res (nnus-summary--process-rpc "sparse"))
+         (resolved (or (plist-get res :resolved) [])))
+    (nnus-summary--refresh-visible-from-daemon)
+    (message "Marked %d article%s across sparse series"
+             (length resolved)
+             (if (= (length resolved) 1) "" "s"))))
+
+(defun nnus-summary-mark-thread ()
+  "Set the `#` process mark on all articles downwards in this thread."
+  (interactive)
+  (let ((aid (nnus-summary--aid-at-point)))
+    (unless aid
+      (user-error "No article on current line"))
+    (let* ((res (nnus-summary--process-rpc
+                 "thread-set" (list :current aid)))
+           (resolved (or (plist-get res :resolved) [])))
+      (nnus-summary--apply-local-mflags
+       resolved
+       (lambda (mf) (logior mf nnus-summary--mflag-processable)))
+      (message "Marked %d article%s in subthread"
+               (length resolved)
+               (if (= (length resolved) 1) "" "s")))))
+
+(defun nnus-summary-unmark-thread ()
+  "Clear the `#` process mark on all articles downwards in thread."
+  (interactive)
+  (let ((aid (nnus-summary--aid-at-point)))
+    (unless aid
+      (user-error "No article on current line"))
+    (let* ((res (nnus-summary--process-rpc
+                 "thread-clear" (list :current aid)))
+           (resolved (or (plist-get res :resolved) [])))
+      (nnus-summary--apply-local-mflags
+       resolved
+       (lambda (mf)
+         (logand mf (lognot nnus-summary--mflag-processable))))
+      (message "Unmarked %d article%s in subthread"
+               (length resolved)
+               (if (= (length resolved) 1) "" "s")))))
+
+(defun nnus-summary-mark-region (beg end)
+  "Set the `#` process mark on all articles between BEG and END."
+  (interactive "r")
+  (let ((reg (nnus-summary--region-aids beg end)))
+    (unless reg
+      (user-error "No articles in region"))
+    (let* ((res (nnus-summary--process-rpc
+                 "set" (list :region reg)))
+           (resolved (or (plist-get res :resolved) [])))
+      (nnus-summary--apply-local-mflags
+       resolved
+       (lambda (mf) (logior mf nnus-summary--mflag-processable)))
+      (deactivate-mark)
+      (message "Marked %d article%s in region"
+               (length resolved)
+               (if (= (length resolved) 1) "" "s")))))
+
+(defun nnus-summary-unmark-region (beg end)
+  "Remove the `#` process mark from all articles between BEG and END."
+  (interactive "r")
+  (let ((reg (nnus-summary--region-aids beg end)))
+    (unless reg
+      (user-error "No articles in region"))
+    (let* ((res (nnus-summary--process-rpc
+                 "clear" (list :region reg)))
+           (resolved (or (plist-get res :resolved) [])))
+      (nnus-summary--apply-local-mflags
+       resolved
+       (lambda (mf)
+         (logand mf (lognot nnus-summary--mflag-processable))))
+      (deactivate-mark)
+      (message "Unmarked %d article%s in region"
+               (length resolved)
+               (if (= (length resolved) 1) "" "s")))))
+
+(defun nnus-summary-mark-by-regexp (regexp &optional unmark)
+  "Set `#` process mark on articles whose subjects match REGEXP.
+When UNMARK is non-nil, remove the process mark instead."
+  (interactive "sMark (regexp): \nP")
+  (let* ((res (nnus-summary--process-rpc
+               "regexp" nil regexp "subject" (and unmark t)))
+         (resolved (or (plist-get res :resolved) [])))
+    (nnus-summary--apply-local-mflags
+     resolved
+     (lambda (mf)
+       (if unmark
+           (logand mf (lognot nnus-summary--mflag-processable))
+         (logior mf nnus-summary--mflag-processable))))
+    (message "%s %d article%s matching %s"
+             (if unmark "Unmarked" "Marked")
+             (length resolved)
+             (if (= (length resolved) 1) "" "s")
+             regexp)))
+
+(defun nnus-summary-unmark-by-regexp (regexp)
+  "Remove `#` process mark from articles matching REGEXP."
+  (interactive "sUnmark (regexp): ")
+  (nnus-summary-mark-by-regexp regexp t))
+
+(defvar nnus-summary--batch-mark-commands
+  '((nnus-summary-mark-as-read-forward . "read")
+    (nnus-summary-mark-as-read-backward . "read")
+    (nnus-summary-put-mark-as-read . "read")
+    (nnus-summary-put-mark-as-read-next . "read")
+    (nnus-summary-put-mark-as-read-next-unread . "read")
+    (nnus-summary-put-mark-as-read-prev . "read")
+    (nnus-summary-put-mark-as-read-prev-unread . "read")
+    (nnus-summary-clear-mark-forward . "clear")
+    (nnus-summary-clear-mark-backward . "clear")
+    (nnus-summary-put-mark-as-unread . "clear")
+    (nnus-summary-put-mark-as-unread-next . "clear")
+    (nnus-summary-put-mark-as-unread-next-unread . "clear")
+    (nnus-summary-put-mark-as-unread-prev . "clear")
+    (nnus-summary-put-mark-as-unread-prev-unread . "clear")
+    (nnus-summary-tick-article-forward . "tick")
+    (nnus-summary-tick-article-backward . "tick")
+    (nnus-summary-put-mark-as-ticked . "tick")
+    (nnus-summary-put-mark-as-ticked-next . "tick")
+    (nnus-summary-put-mark-as-ticked-next-unread . "tick")
+    (nnus-summary-put-mark-as-ticked-prev . "tick")
+    (nnus-summary-put-mark-as-ticked-prev-unread . "tick")
+    (nnus-summary-mark-as-dormant . "dormant")
+    (nnus-summary-put-mark-as-dormant . "dormant")
+    (nnus-summary-put-mark-as-dormant-next . "dormant")
+    (nnus-summary-put-mark-as-dormant-next-unread . "dormant")
+    (nnus-summary-put-mark-as-dormant-prev . "dormant")
+    (nnus-summary-put-mark-as-dormant-prev-unread . "dormant")
+    (nnus-summary-mark-as-expirable . "expirable")
+    (nnus-summary-put-mark-as-expirable . "expirable")
+    (nnus-summary-put-mark-as-expirable-next . "expirable")
+    (nnus-summary-put-mark-as-expirable-next-unread . "expirable")
+    (nnus-summary-put-mark-as-expirable-prev . "expirable")
+    (nnus-summary-put-mark-as-expirable-prev-unread . "expirable"))
+  "Alist mapping Summary mark commands to batched `marks.apply' ops.")
+
+(defun nnus-summary--work-targets (arg)
+  "Build `TargetsWire' plist for ARG following Gnus Process/Prefix."
+  (let ((aid (nnus-summary--aid-at-point)))
+    (cond
+     (arg
+      (unless aid
+        (user-error "No article on current line"))
+      (list :n (prefix-numeric-value arg) :current aid))
+     ((use-region-p)
+      (let ((reg (nnus-summary--region-aids
+                  (region-beginning) (region-end))))
+        (unless reg
+          (user-error "No articles in region"))
+        (list :region reg)))
+     (t
+      (let ((t-pl (list :process t)))
+        (when aid
+          (setq t-pl (plist-put t-pl :current aid)))
+        t-pl)))))
+
+(defun nnus-summary--run-command-on-aids (cmd aids)
+  "Execute Summary command CMD across AIDS vector or list."
+  (let ((saved-aid nnus-summary--anchor-aid)
+        (saved-idx nnus-summary--anchor-index))
+    (unwind-protect
+        (seq-doseq (aid aids)
+          (unless (nnus-summary--goto-aid-in-buffer aid)
+            (let* ((page-h (nnus-summary--page-height))
+                   (slice (nnus-summary--fetch-and-cache
+                           :anchor aid
+                           :before page-h
+                           :after (* 2 page-h)))
+                   (idx (plist-get slice :index)))
+              (nnus-summary--apply-slice-viewport
+               slice (max 0 (- idx (/ page-h 3))) page-h idx)))
+          (let ((current-prefix-arg nil))
+            (call-interactively cmd)))
+      (when saved-aid
+        (unless (nnus-summary--goto-aid-in-buffer saved-aid)
+          (nnus-summary--show-index saved-idx))))))
+
+(defun nnus-summary-universal-argument (&optional arg)
+  "Execute a Summary command on all Process/Prefix target articles.
+Precedence matches Gnus: numeric ARG > active region > `#` process
+marks (pushed and cleared) > current article."
+  (interactive "P")
+  (unless nnus-summary--view
+    (user-error "No active summary view"))
+  (let* ((targets (nnus-summary--work-targets arg))
+         (keys (read-key-sequence-vector "M-& "))
+         (cmd (keymap-lookup nil (key-description keys) t)))
+    (unless (commandp cmd)
+      (user-error "%s is undefined" (key-description keys)))
+    (if-let* ((mark-op (cdr (assq cmd
+                                  nnus-summary--batch-mark-commands))))
+        (let* ((res (nnus-summary--apply-marks-rpc mark-op targets))
+               (cnt (length (or (plist-get res :resolved) []))))
+          (when (use-region-p)
+            (deactivate-mark))
+          (message "Applied %s to %d article%s"
+                   mark-op cnt (if (= cnt 1) "" "s")))
+      (let* ((res (nnus-summary--process-rpc "list" targets))
+             (aids (or (plist-get res :resolved) [])))
+        (when (and (plist-get targets :process)
+                   (> nnus-summary--process-count 0))
+          (nnus-summary--process-rpc "kill")
+          (nnus-summary--apply-local-mflags
+           'all
+           (lambda (mf)
+             (logand mf (lognot nnus-summary--mflag-processable)))))
+        (when (use-region-p)
+          (deactivate-mark))
+        (nnus-summary--run-command-on-aids cmd aids)))))
+
+(defun nnus-summary-execute-command
+    (header regexp keys &optional backward)
+  "Find articles whose HEADER matches REGEXP and run command KEYS.
+With prefix argument BACKWARD, iterate matches in reverse order."
+  (interactive
+   (list
+    (let ((completion-ignore-case t))
+      (completing-read
+       "Header name: "
+       '("Subject" "From" "Date" "Lines" "Number" "Message-ID" "Any")
+       nil t nil nil "Subject"))
+    (read-string "Regexp: ")
+    (read-key-sequence-vector "Command: ")
+    current-prefix-arg))
+  (let* ((cmd (keymap-lookup nil (key-description keys) t))
+         (field (pcase (downcase header)
+                  ("from" "author")
+                  ("date" "date")
+                  ("lines" "lines")
+                  ("number" "artnum")
+                  ("message-id" "mid")
+                  ("any" "any")
+                  (_ "subject"))))
+    (unless (commandp cmd)
+      (user-error "%s is undefined" (key-description keys)))
+    (let* ((res (nnus-summary--process-rpc
+                 "match" nil regexp field nil (and backward t)))
+           (aids (or (plist-get res :resolved) [])))
+      (if (= (length aids) 0)
+          (message "No articles matching %s: %s" header regexp)
+        (if-let* ((mark-op (cdr (assq cmd
+                                      nnus-summary--batch-mark-commands))))
+            (let* ((mres (nnus-summary--apply-marks-rpc
+                          mark-op (list :aids aids)))
+                   (cnt (length (or (plist-get mres :resolved) []))))
+              (message "Applied %s to %d matching article%s"
+                       mark-op cnt (if (= cnt 1) "" "s")))
+          (nnus-summary--run-command-on-aids cmd aids)
+          (message "Executed %s on %d matching article%s"
+                   (key-description keys) (length aids)
+                   (if (= (length aids) 1) "" "s")))))))
+
+;;;; Catch-up commands (`c`, `Z c`, `Z C`, `Z n`, `Z p`, `M C`, `M h`)
+
+(defun nnus-summary-catchup (&optional all quietly)
+  "Mark unread articles in the current Summary view as read.
+With prefix argument ALL, also mark ticked and dormant articles as
+read.  When QUIETLY is non-nil or `nnus-interactive-catchup' is nil,
+skip confirmation.  Returns the count of marked articles, or nil."
+  (interactive "P")
+  (unless nnus-summary--view
+    (user-error "No active summary view"))
+  (when (or quietly
+            (not nnus-interactive-catchup)
+            (y-or-n-p
+             (if all
+                 "Mark absolutely all articles as read? "
+               "Mark all unread articles as read? ")))
+    (let* ((scope (if all "all" "unread-only"))
+           (res (nnus-summary--apply-marks-rpc "read" nil scope))
+           (cnt (length (or (plist-get res :resolved) []))))
+      (message "Marked %d article%s as read"
+               cnt (if (= cnt 1) "" "s"))
+      cnt)))
+
+(defun nnus-summary-catchup-all (&optional quietly)
+  "Mark all articles in the current Summary view as read.
+When QUIETLY is non-nil, skip confirmation."
+  (interactive "P")
+  (nnus-summary-catchup t quietly))
+
+(defun nnus-summary-catchup-from-here (&optional all)
+  "Mark unread articles from point (inclusive) to end as read.
+With prefix argument ALL, also mark ticked and dormant articles."
+  (interactive "P")
+  (let ((aid (nnus-summary--aid-at-point)))
+    (unless aid
+      (user-error "No article on current line"))
+    (let* ((res (nnus-summary--apply-marks-rpc
+                 "read" (list :current aid) "from-here" (and all t)))
+           (cnt (length (or (plist-get res :resolved) []))))
+      (message "Marked %d article%s as read from here"
+               cnt (if (= cnt 1) "" "s")))))
+
+(defun nnus-summary-catchup-to-here (&optional all)
+  "Mark unread articles before point as read.
+With prefix argument ALL, also mark ticked and dormant articles."
+  (interactive "P")
+  (let ((aid (nnus-summary--aid-at-point)))
+    (unless aid
+      (user-error "No article on current line"))
+    (let* ((res (nnus-summary--apply-marks-rpc
+                 "read" (list :current aid) "to-here" (and all t)))
+           (cnt (length (or (plist-get res :resolved) []))))
+      (message "Marked %d article%s as read up to here"
+               cnt (if (= cnt 1) "" "s")))))
+
+(defun nnus-summary-catchup-and-exit (&optional all quietly)
+  "Mark unread articles in this group as read, then exit Summary.
+With prefix argument ALL, mark ticked and dormant articles too.
+When QUIETLY is non-nil, skip confirmation."
+  (interactive "P")
+  (when (nnus-summary-catchup all quietly)
+    (nnus-summary-exit)))
+
+(defun nnus-summary-catchup-all-and-exit (&optional quietly)
+  "Mark all articles in this group as read, then exit Summary.
+When QUIETLY is non-nil, skip confirmation."
+  (interactive "P")
+  (nnus-summary-catchup-and-exit t quietly))
+
+(defun nnus-summary-catchup-and-goto-next-group (&optional all)
+  "Catch up the current group and open the next unread group.
+With prefix argument ALL, mark ticked and dormant articles too."
+  (interactive "P")
+  (when (nnus-summary-catchup all)
+    (nnus-summary-next-group)))
+
+(defun nnus-summary-catchup-and-goto-prev-group (&optional all)
+  "Catch up the current group and open the previous unread group.
+With prefix argument ALL, mark ticked and dormant articles too."
+  (interactive "P")
+  (when (nnus-summary-catchup all)
+    (nnus-summary-prev-group)))
+
+;;;; Insert ticked / dormant articles into current view (`Y t`, `Y d`)
+
+(defun nnus-summary--reopen-with-extra (ticked dormant label)
+  "Reopen current view enabling TICKED and/or DORMANT inclusion.
+LABEL is used in the echo-area feedback message."
+  (unless nnus-summary--gid
+    (user-error "No active summary group"))
+  (let ((prev-total nnus-summary--total)
+        (anchor nnus-summary--anchor-aid)
+        (screen-row (max 0 (- nnus-summary--anchor-index
+                              nnus-summary--start-index)))
+        (gid nnus-summary--gid)
+        (all nnus-summary--all)
+        (last nnus-summary--last)
+        (eph nnus-summary--ephemeral)
+        (mode nnus-summary--mode)
+        (sort nnus-summary--sort)
+        (ret nnus-summary--return-to)
+        (inc-t (or ticked nnus-summary--include-ticked))
+        (inc-d (or dormant nnus-summary--include-dormant)))
+    (nnus-summary-open :group gid
+                       :all all
+                       :last last
+                       :ephemeral eph
+                       :include-ticked inc-t
+                       :include-dormant inc-d
+                       :mode mode
+                       :sort sort
+                       :return-to ret
+                       :auto-sync nil)
+    (when (and anchor (> nnus-summary--total 0))
+      (let* ((page-h (nnus-summary--page-height))
+             (slice (nnus-summary--fetch-and-cache
+                     :anchor anchor
+                     :before page-h
+                     :after (* 2 page-h)))
+             (idx (plist-get slice :index)))
+        (nnus-summary--apply-slice-viewport
+         slice (max 0 (- idx screen-row)) page-h idx)))
+    (let ((added (max 0 (- nnus-summary--total prev-total))))
+      (if (> added 0)
+          (message "Inserted %d %s article%s"
+                   added label (if (= added 1) "" "s"))
+        (message "No additional %s articles for this group" label)))))
+
+(defun nnus-summary-insert-ticked-articles ()
+  "Insert all ticked articles for this group into `*nnus-summary*'."
+  (interactive)
+  (nnus-summary--reopen-with-extra t nil "ticked"))
+
+(defun nnus-summary-insert-dormant-articles ()
+  "Insert all dormant articles for this group into `*nnus-summary*'."
+  (interactive)
+  (nnus-summary--reopen-with-extra nil t "dormant"))
+
 ;;;; Keymap and major mode
 
 (defvar-keymap nnus-summary-mode-map
@@ -1760,8 +2987,94 @@ With prefix argument ALL, reopen with read articles included."
   "M-p" #'nnus-summary-prev-unread-subject
   "G M-p" #'nnus-summary-prev-unread-subject
   "G g" #'nnus-summary-goto-subject
-  ;; Regenerate, reselect, rescan, and save.
+  ;; Direct marking, clearing, region, and same-subject kill.
+  "d" #'nnus-summary-mark-as-read-forward
+  "D" #'nnus-summary-mark-as-read-backward
+  "!" #'nnus-summary-tick-article-forward
+  "u" #'nnus-summary-tick-article-forward
+  "U" #'nnus-summary-tick-article-backward
+  "?" #'nnus-summary-mark-as-dormant
+  "E" #'nnus-summary-mark-as-expirable
+  "M-u" #'nnus-summary-clear-mark-forward
+  "M-U" #'nnus-summary-clear-mark-backward
+  "C-w" #'nnus-summary-mark-region-as-read
+  "C-k" #'nnus-summary-kill-same-subject
+  "M d" #'nnus-summary-mark-as-read-forward
+  "M r" #'nnus-summary-mark-as-read-forward
+  "M !" #'nnus-summary-tick-article-forward
+  "M t" #'nnus-summary-tick-article-forward
+  "M ?" #'nnus-summary-mark-as-dormant
+  "M e" #'nnus-summary-mark-as-expirable
+  "M x" #'nnus-summary-mark-as-expirable
+  "M c" #'nnus-summary-clear-mark-forward
+  "M SPC" #'nnus-summary-clear-mark-forward
+  "M K" #'nnus-summary-kill-same-subject
+  ;; `M M <mark> <move>' precision marking matrix (25 bindings).
+  "M M d d" #'nnus-summary-put-mark-as-read
+  "M M d n" #'nnus-summary-put-mark-as-read-next
+  "M M d N" #'nnus-summary-put-mark-as-read-next-unread
+  "M M d p" #'nnus-summary-put-mark-as-read-prev
+  "M M d P" #'nnus-summary-put-mark-as-read-prev-unread
+  "M M u u" #'nnus-summary-put-mark-as-unread
+  "M M u n" #'nnus-summary-put-mark-as-unread-next
+  "M M u N" #'nnus-summary-put-mark-as-unread-next-unread
+  "M M u p" #'nnus-summary-put-mark-as-unread-prev
+  "M M u P" #'nnus-summary-put-mark-as-unread-prev-unread
+  "M M ! !" #'nnus-summary-put-mark-as-ticked
+  "M M ! n" #'nnus-summary-put-mark-as-ticked-next
+  "M M ! N" #'nnus-summary-put-mark-as-ticked-next-unread
+  "M M ! p" #'nnus-summary-put-mark-as-ticked-prev
+  "M M ! P" #'nnus-summary-put-mark-as-ticked-prev-unread
+  "M M ? ?" #'nnus-summary-put-mark-as-dormant
+  "M M ? n" #'nnus-summary-put-mark-as-dormant-next
+  "M M ? N" #'nnus-summary-put-mark-as-dormant-next-unread
+  "M M ? p" #'nnus-summary-put-mark-as-dormant-prev
+  "M M ? P" #'nnus-summary-put-mark-as-dormant-prev-unread
+  "M M e e" #'nnus-summary-put-mark-as-expirable
+  "M M e n" #'nnus-summary-put-mark-as-expirable-next
+  "M M e N" #'nnus-summary-put-mark-as-expirable-next-unread
+  "M M e p" #'nnus-summary-put-mark-as-expirable-prev
+  "M M e P" #'nnus-summary-put-mark-as-expirable-prev-unread
+  ;; Process/Prefix workset (`#`, `M P *`, `T #`, `M-&`, `&`).
+  "#" #'nnus-summary-mark-as-processable
+  "M-#" #'nnus-summary-unmark-as-processable
+  "M #" #'nnus-summary-mark-as-processable
+  "M M-#" #'nnus-summary-unmark-as-processable
+  "M P p" #'nnus-summary-mark-as-processable
+  "M P u" #'nnus-summary-unmark-as-processable
+  "M P U" #'nnus-summary-unmark-all-processable
+  "M P i" #'nnus-summary-invert-processable
+  "M P w" #'nnus-summary-save-process-mark
+  "M P y" #'nnus-summary-yank-process-mark
+  "M P k" #'nnus-summary-kill-process-mark
+  "M P b" #'nnus-summary-mark-buffer
+  "M P a" #'nnus-summary-mark-all-series
+  "M P s" #'nnus-summary-mark-series
+  "M P S" #'nnus-summary-mark-sparse-series
+  "M P t" #'nnus-summary-mark-thread
+  "M P T" #'nnus-summary-unmark-thread
+  "M P r" #'nnus-summary-mark-region
+  "M P g" #'nnus-summary-unmark-region
+  "M P R" #'nnus-summary-mark-by-regexp
+  "M P G" #'nnus-summary-unmark-by-regexp
+  "T #" #'nnus-summary-mark-thread
+  "T M-#" #'nnus-summary-unmark-thread
+  "M-&" #'nnus-summary-universal-argument
+  "&" #'nnus-summary-execute-command
+  ;; Catch-up commands.
+  "M C" #'nnus-summary-catchup
+  "M C-c" #'nnus-summary-catchup-all
+  "M h" #'nnus-summary-catchup-from-here
+  "M H" #'nnus-summary-catchup-to-here
+  "c" #'nnus-summary-catchup-and-exit
+  "Z c" #'nnus-summary-catchup-and-exit
+  "Z C" #'nnus-summary-catchup-all-and-exit
+  "Z n" #'nnus-summary-catchup-and-goto-next-group
+  "Z p" #'nnus-summary-catchup-and-goto-prev-group
+  ;; Regenerate, insert marked, reselect, rescan, and save.
   "Y g" #'nnus-summary-prepare
+  "Y t" #'nnus-summary-insert-ticked-articles
+  "Y d" #'nnus-summary-insert-dormant-articles
   "C-x C-s" #'nnus-summary-reselect-current-group
   "Z R" #'nnus-summary-reselect-current-group
   "M-g" #'nnus-summary-rescan-group
