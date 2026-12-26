@@ -39,6 +39,7 @@ const BIT_REPLY_SUBJ: u8 = 1 << 0;
 const BIT_REPLAYED: u8 = 1 << 1;
 const BIT_SYNTHETIC: u8 = 1 << 2;
 const BIT_HAS_MEMBERSHIP: u8 = 1 << 3;
+const BIT_FORGOTTEN: u8 = 1 << 4;
 
 /// Logical topology 4-tuple used for order-independence verification
 /// (`(mid, parent_mid, root_mid, thread_flags)`).
@@ -118,6 +119,10 @@ impl MemNode {
 
     fn has_membership(&self) -> bool {
         (self.bits & BIT_HAS_MEMBERSHIP) != 0
+    }
+
+    fn is_forgotten(&self) -> bool {
+        (self.bits & BIT_FORGOTTEN) != 0
     }
 }
 
@@ -447,25 +452,26 @@ fn rethread_in_tx(
     let mut max_aid = 0i64;
     {
         let mut stmt = tx.prepare(concat!(
-            "SELECT id, mid_h, state, date, subj_h, mid, subject, ",
-            "refs, parent, root, thread_flags ",
+            "SELECT id, mid_h, state, xflags, date, subj_h, mid, ",
+            "subject, refs, parent, root, thread_flags ",
             "FROM message ORDER BY id"
         ))?;
         let rows = stmt.query_map([], |r| {
             let aid: i64 = r.get(0)?;
             let mid_h: i64 = r.get(1)?;
             let state: i64 = r.get(2)?;
-            let date: Option<i64> = r.get(3)?;
-            let subj_h: Option<i64> = r.get(4)?;
-            let mid: String = r.get(5)?;
-            let subject: Option<String> = r.get(6)?;
-            let refs_blob: Option<Vec<u8>> = r.get(7)?;
-            let old_parent: Option<i64> = r.get(8)?;
-            let old_root: Option<i64> = r.get(9)?;
-            let old_flags: i64 = r.get(10)?;
+            let xflags: i64 = r.get(3)?;
+            let date: Option<i64> = r.get(4)?;
+            let subj_h: Option<i64> = r.get(5)?;
+            let mid: String = r.get(6)?;
+            let subject: Option<String> = r.get(7)?;
+            let refs_blob: Option<Vec<u8>> = r.get(8)?;
+            let old_parent: Option<i64> = r.get(9)?;
+            let old_root: Option<i64> = r.get(10)?;
+            let old_flags: i64 = r.get(11)?;
             Ok((
-                aid, mid_h, state, date, subj_h, mid, subject,
-                refs_blob, old_parent, old_root, old_flags,
+                aid, mid_h, state, xflags, date, subj_h, mid,
+                subject, refs_blob, old_parent, old_root, old_flags,
             ))
         })?;
 
@@ -474,6 +480,7 @@ fn rethread_in_tx(
                 aid,
                 mid_h,
                 state,
+                xflags,
                 date,
                 subj_h,
                 mid,
@@ -488,6 +495,9 @@ fn rethread_in_tx(
             let mut bits = 0u8;
             if subject.as_deref().is_some_and(is_reply_subject) {
                 bits |= BIT_REPLY_SUBJ;
+            }
+            if state == 1 && (xflags & (1 << 2)) != 0 {
+                bits |= BIT_FORGOTTEN;
             }
             let has_mem = u32::try_from(aid).map_or_else(
                 |_| member_hi.contains(&aid),
@@ -701,12 +711,14 @@ fn rethread_in_tx(
         }
 
         // Step 2: chain completion with provisional flag on any node
-        // not yet replayed (true phantoms + not-yet-arrived nodes).
+        // lacking authoritative headers (phantoms, forgotten rows, or
+        // not-yet-replayed nodes).
         for pair in ref_nodes.windows(2) {
             let par_i = pair[0];
             let child_i = pair[1];
+            let child = &graph.nodes[child_i as usize];
             let provisional =
-                !graph.nodes[child_i as usize].is_replayed();
+                !child.is_replayed() || child.is_forgotten();
             let _ = graph.link_parent(child_i, par_i, provisional);
         }
 
@@ -970,4 +982,166 @@ pub fn logical_topology_tuples(
         out.push(r?);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stitch::{
+        HealedStitchItem, import_and_stitch_overviews,
+        stitch_healed_messages,
+    };
+    use nnus_core::Aid;
+    use nnus_store::OverviewRow;
+
+    #[test]
+    fn forgotten_inferred_parent_is_provisional_and_overrides()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "nnus-r8-04-fg-prov-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let db = dir.join("meta.sqlite");
+
+        let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let acct = w
+            .ensure_account("nntp", "local", "{}")
+            .map_err(|e| e.to_string())?;
+
+        // G (100) <- P (200) <- F (300, Forgotten)
+        // <- C (400, refs=[G, F])
+        let rows = vec![
+            OverviewRow::from_fields(
+                "g.t",
+                1,
+                "Root".to_owned(),
+                "A <a@ex>".to_owned(),
+                "Fri, 26 Dec 2026 01:00:00 +0000",
+                "<g@ex>",
+                "",
+                Some(100),
+                Some(4),
+            )
+            .ok_or_else(|| "bad G".to_owned())?,
+            OverviewRow::from_fields(
+                "g.t",
+                2,
+                "Re: Root".to_owned(),
+                "B <b@ex>".to_owned(),
+                "Fri, 26 Dec 2026 02:00:00 +0000",
+                "<p@ex>",
+                "<g@ex>",
+                Some(100),
+                Some(4),
+            )
+            .ok_or_else(|| "bad P".to_owned())?,
+            OverviewRow::from_fields(
+                "g.t",
+                3,
+                "Re: Root".to_owned(),
+                "C <c@ex>".to_owned(),
+                "Fri, 26 Dec 2026 03:00:00 +0000",
+                "<f@ex>",
+                "<g@ex> <p@ex>",
+                Some(100),
+                Some(4),
+            )
+            .ok_or_else(|| "bad F".to_owned())?,
+            OverviewRow::from_fields(
+                "g.t",
+                4,
+                "Re: Root".to_owned(),
+                "D <d@ex>".to_owned(),
+                "Fri, 26 Dec 2026 04:00:00 +0000",
+                "<c@ex>",
+                "<g@ex> <f@ex>",
+                Some(100),
+                Some(4),
+            )
+            .ok_or_else(|| "bad C".to_owned())?,
+        ];
+        let _ = import_and_stitch_overviews(&w, acct, rows)
+            .map_err(|e| e.to_string())?;
+
+        let (aid_g, aid_p, aid_f): (i64, i64, i64) = w
+            .with_write_tx(|tx| {
+                let g: i64 = tx.query_row(
+                    "SELECT id FROM message WHERE mid = 'g@ex'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let p: i64 = tx.query_row(
+                    "SELECT id FROM message WHERE mid = 'p@ex'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let f: i64 = tx.query_row(
+                    "SELECT id FROM message WHERE mid = 'f@ex'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                tx.execute(
+                    concat!(
+                        "UPDATE message SET xflags = xflags | 4, ",
+                        "subject = NULL, author = NULL, refs = NULL ",
+                        "WHERE id = ?1"
+                    ),
+                    [f],
+                )?;
+                Ok((g, p, f))
+            })
+            .map_err(|e| e.to_string())?;
+
+        // Rethread: C links F -> G as provisional because F is
+        // Forgotten.
+        let rr = rethread(&w, None).map_err(|e| e.to_string())?;
+        assert!(rr.invariants.ok);
+        let (f_par, f_tf): (Option<i64>, i64) = w
+            .with_write_tx(move |tx| {
+                Ok(tx.query_row(
+                    concat!(
+                        "SELECT parent, thread_flags FROM message ",
+                        "WHERE id = ?1"
+                    ),
+                    [aid_f],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .map_err(|e| e.to_string())?;
+        assert_eq!(f_par, Some(aid_g));
+        assert_ne!(f_tf & THREAD_FLAG_PROVISIONAL_PARENT, 0);
+
+        // Restoring F overrides its provisional parent G with P.
+        let sr = stitch_healed_messages(
+            &w,
+            &[HealedStitchItem {
+                aid: Aid::new(aid_f),
+                ref_mids: vec!["g@ex".to_owned(), "p@ex".to_owned()],
+                refs_malformed: false,
+            }],
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(sr.provisional_overrides, 1);
+
+        let (f_par2, f_tf2): (Option<i64>, i64) = w
+            .with_write_tx(move |tx| {
+                Ok(tx.query_row(
+                    concat!(
+                        "SELECT parent, thread_flags FROM message ",
+                        "WHERE id = ?1"
+                    ),
+                    [aid_f],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .map_err(|e| e.to_string())?;
+        assert_eq!(f_par2, Some(aid_p));
+        assert_eq!(f_tf2 & THREAD_FLAG_PROVISIONAL_PARENT, 0);
+
+        w.shutdown().map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

@@ -346,18 +346,24 @@ fn stitch_items_in_tx(
             ref_hashes.push(rh);
         }
 
-        // Step 2: chain completion with provisional flag on state=0
-        // phantoms and not-yet-stitched members of this batch.
+        // Step 2: chain completion with provisional flag on
+        // headerless nodes (phantoms, forgotten) and not-yet-stitched
+        // members of this batch.
         for pair in ref_aids.windows(2) {
             let par_a = pair[0];
             let child_a = pair[1];
-            let child_state: i64 = {
+            let (child_state, child_xflags): (i64, i64) = {
                 let mut sel_st = tx.prepare_cached(
-                    "SELECT state FROM message WHERE id = ?1",
+                    "SELECT state, xflags FROM message WHERE id = ?1",
                 )?;
-                sel_st.query_row([child_a], |r| r.get(0))?
+                sel_st.query_row([child_a], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?
             };
-            let provisional = child_state == 0
+            let lacks_headers = child_state == 0
+                || (child_state == 1
+                    && (child_xflags & (1 << 2)) != 0);
+            let provisional = lacks_headers
                 || (batch_aids.contains(&child_a)
                     && !stitched_aids.contains(&child_a));
             let _ = link_parent(tx, child_a, par_a, provisional)?;
@@ -614,18 +620,24 @@ fn stitch_healed_in_tx(
             }
         }
 
-        // Step 2: chain completion with provisional flag on state=0
-        // phantoms and not-yet-stitched members of this batch.
+        // Step 2: chain completion with provisional flag on
+        // headerless nodes (phantoms, forgotten) and not-yet-stitched
+        // members of this batch.
         for pair in ref_aids.windows(2) {
             let par_a = pair[0];
             let child_a = pair[1];
-            let child_state: i64 = {
+            let (child_state, child_xflags): (i64, i64) = {
                 let mut sel_st = tx.prepare_cached(
-                    "SELECT state FROM message WHERE id = ?1",
+                    "SELECT state, xflags FROM message WHERE id = ?1",
                 )?;
-                sel_st.query_row([child_a], |r| r.get(0))?
+                sel_st.query_row([child_a], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?
             };
-            let provisional = child_state == 0
+            let lacks_headers = child_state == 0
+                || (child_state == 1
+                    && (child_xflags & (1 << 2)) != 0);
+            let provisional = lacks_headers
                 || (batch_aids.contains(&child_a)
                     && !stitched_aids.contains(&child_a));
             let _ = link_parent(tx, child_a, par_a, provisional)?;
