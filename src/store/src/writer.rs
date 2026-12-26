@@ -530,6 +530,108 @@ enum WriteCmd {
     },
 }
 
+/// Persist `group_info.description` and `desc_fetched` in a single
+/// WAL `IMMEDIATE` transaction without running full startup recovery
+/// over `group_article` or `global_marks`.
+///
+/// Intended for short-lived metadata-only CLI commands such as
+/// `nnusctl group describe --refresh`.
+///
+/// # Errors
+///
+/// Returns [`StoreError`] on empty path, server kind mismatch, or
+/// SQLite failure.
+pub fn persist_group_descriptions(
+    db_path: &Path,
+    server_kind: &str,
+    server_name: &str,
+    server_config: &str,
+    descriptions: &[(String, String)],
+    fetched_at: i64,
+) -> Result<usize, StoreError> {
+    if db_path.as_os_str().is_empty() {
+        return Err(StoreError::InvalidInput(
+            "database path cannot be empty".to_owned(),
+        ));
+    }
+    if let Some(parent) = db_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut conn = Connection::open(db_path)?;
+    init_schema(&mut conn)?;
+
+    let tx = conn.transaction_with_behavior(
+        rusqlite::TransactionBehavior::Immediate,
+    )?;
+    let existing: Option<(i64, String, String)> = tx
+        .query_row(
+            concat!(
+                "SELECT id, kind, config FROM server ",
+                "WHERE name = ?1"
+            ),
+            [server_name],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let sid = match existing {
+        Some((id, existing_kind, existing_config)) => {
+            if existing_kind != server_kind {
+                return Err(StoreError::InvalidInput(format!(
+                    concat!(
+                        "server '{}' already exists with ",
+                        "kind '{}', not '{}'"
+                    ),
+                    server_name, existing_kind, server_kind
+                )));
+            }
+            let trimmed = server_config.trim();
+            if !trimmed.is_empty()
+                && trimmed != "{}"
+                && server_config != existing_config
+            {
+                tx.execute(
+                    "UPDATE server SET config = ?1 WHERE id = ?2",
+                    (server_config, id),
+                )?;
+            }
+            id
+        }
+        None => {
+            tx.execute(
+                concat!(
+                    "INSERT INTO server(kind, name, config) ",
+                    "VALUES (?1, ?2, ?3)"
+                ),
+                (server_kind, server_name, server_config),
+            )?;
+            tx.last_insert_rowid()
+        }
+    };
+
+    let mut updated = 0usize;
+    if !descriptions.is_empty() {
+        let mut stmt = tx.prepare_cached(concat!(
+            "UPDATE group_info ",
+            "SET description = ?1, desc_fetched = ?2 ",
+            "WHERE server = ?3 AND name = ?4"
+        ))?;
+        for (name, desc) in descriptions {
+            let changed = stmt.execute((
+                desc.as_str(),
+                fetched_at,
+                sid,
+                name.as_str(),
+            ))?;
+            updated += changed;
+        }
+    }
+    tx.commit()?;
+    Ok(updated)
+}
+
 /// Handle to the dedicated single-writer OS thread for `meta.sqlite`.
 pub struct StoreWriter {
     tx: SyncSender<WriteCmd>,
@@ -546,7 +648,7 @@ impl fmt::Debug for StoreWriter {
 }
 
 impl StoreWriter {
-    /// Open or create `db_path`, initialize all 20 `STRICT` tables,
+    /// Open or create `db_path`, initialize all 23 `STRICT` tables,
     /// run startup crash recovery, and spawn the dedicated
     /// single-writer thread.
     ///
@@ -6724,6 +6826,78 @@ mod tests {
             })
             .map_err(|e| e.to_string())?;
         assert!(seen_bm.contains(1));
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn persist_group_descriptions_rejects_empty_path_and_updates()
+    -> Result<(), String> {
+        let empty = persist_group_descriptions(
+            Path::new(""),
+            "nntp",
+            "local-nntp",
+            "{}",
+            &[],
+            1,
+        );
+        assert!(empty.is_err());
+
+        let dir = std::env::temp_dir().join(format!(
+            "nnus-persist-desc-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let db = dir.join("meta.sqlite");
+        let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let sid = w
+            .ensure_server("nntp", "local-nntp", "{}")
+            .map_err(|e| e.to_string())?;
+        w.ensure_group(sid, "comp.lang.rust", 0)
+            .map_err(|e| e.to_string())?;
+        w.shutdown().map_err(|e| e.to_string())?;
+
+        // Kind mismatch against built-in local server must fail.
+        let mismatch = persist_group_descriptions(
+            &db,
+            "nntp",
+            "local",
+            "{}",
+            &[],
+            100,
+        );
+        assert!(mismatch.is_err());
+
+        let updated = persist_group_descriptions(
+            &db,
+            "nntp",
+            "local-nntp",
+            r#"{"endpoint":"127.0.0.1:1119"}"#,
+            &[(
+                "comp.lang.rust".to_owned(),
+                "Rust language discussion".to_owned(),
+            )],
+            12345,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(updated, 1);
+
+        let reader =
+            StoreReader::open(&db).map_err(|e| e.to_string())?;
+        let rows = reader
+            .group_descriptions(
+                Some("local-nntp"),
+                Some("comp.lang.rust"),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].description.as_deref(),
+            Some("Rust language discussion")
+        );
+        assert_eq!(rows[0].desc_fetched, Some(12345));
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

@@ -1570,15 +1570,10 @@ pub async fn fetch_nntp_descriptions(
     })
     .to_string();
     let updated = tokio::task::spawn_blocking(move || {
-        let writer = StoreWriter::open(&db_owned)?;
-        let sid = writer.ensure_server("nntp", &srv_owned, &cfg_json);
-        let res = sid.and_then(|s| {
-            writer.update_group_descriptions(s, pairs, now)
-        });
-        let shutdown_res = writer.shutdown();
-        let count = res?;
-        shutdown_res?;
-        Ok::<usize, SyncError>(count)
+        nnus_store::persist_group_descriptions(
+            &db_owned, "nntp", &srv_owned, &cfg_json, &pairs, now,
+        )
+        .map_err(SyncError::from)
     })
     .await
     .map_err(|e| SyncError::Task(e.to_string()))??;

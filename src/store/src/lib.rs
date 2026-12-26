@@ -62,4 +62,5 @@ pub use writer::{
     ActiveGroupEntry, EpochRemapResult, FetchedBodyUpdate,
     ImportBatchResult, MarkUpdateResult, OverviewRow, PackMetaUpdate,
     ReferredArticleUpdate, StoreWriter, parse_overview_tsv_line,
+    persist_group_descriptions,
 };
