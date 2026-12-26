@@ -412,6 +412,28 @@ fn mime_charsets_flowed_html_binary_and_patch_fixtures() {
     assert_eq!(classify_raw(html_att), d_ha.mime_class);
     assert!(d_ha.mime_class.contains(MimeClass::HTML));
     assert!(d_ha.mime_class.contains(MimeClass::ATTACHMENT));
+
+    // 8. UTF-8 BOM followed by invalid UTF-8 bytes in text/html must
+    //    preserve `classify_raw == decode_article` parity and set
+    //    `NON_UTF8`.
+    let mut bom_bad_html =
+        b"From: B <b@ex>\r\nContent-Type: text/html\r\n\r\n".to_vec();
+    bom_bad_html.extend_from_slice(b"\xEF\xBB\xBF<p>caf\xe9</p>\r\n");
+    let d_bom =
+        decode_article(&bom_bad_html, &DecodeOptions::default());
+    assert_eq!(classify_raw(&bom_bad_html), d_bom.mime_class);
+    assert!(d_bom.mime_class.contains(MimeClass::NON_UTF8));
+
+    // 9. Linear-time guard on 50,000 unclosed yEnc lines (no O(N^2)).
+    let mut unclosed_yenc =
+        b"From: U <u@ex>\r\nSubject: DoS\r\n\r\n".to_vec();
+    for _ in 0..50_000 {
+        unclosed_yenc.extend_from_slice(b"=ybegin a\r\n");
+    }
+    let d_unc =
+        decode_article(&unclosed_yenc, &DecodeOptions::default());
+    assert_eq!(classify_raw(&unclosed_yenc), d_unc.mime_class);
+    assert!(!d_unc.mime_class.contains(MimeClass::BINARY));
 }
 
 #[test]

@@ -151,12 +151,17 @@ pub fn decode_text_bytes(
             };
         }
         if let Some((bom_enc, bom_len)) = Encoding::for_bom(bytes) {
-            let (cow, _) = bom_enc
-                .decode_without_bom_handling(&bytes[bom_len..]);
+            let (enc, label) = if bom_enc == UTF_8 {
+                (WINDOWS_1252, "windows-1252")
+            } else {
+                (bom_enc, bom_enc.name())
+            };
+            let (cow, _) =
+                enc.decode_without_bom_handling(&bytes[bom_len..]);
             return DecodedText {
                 text: normalize_lf(&cow),
-                charset_orig: Some(bom_enc.name().to_owned()),
-                non_utf8: bom_enc != UTF_8,
+                charset_orig: Some(label.to_owned()),
+                non_utf8: true,
             };
         }
         let (cow, _) =
@@ -181,8 +186,13 @@ pub fn decode_text_bytes(
             };
         }
         if let Some((bom_enc, bom_len)) = Encoding::for_bom(bytes) {
-            let (cow, _) = bom_enc
-                .decode_without_bom_handling(&bytes[bom_len..]);
+            let enc = if bom_enc == UTF_8 {
+                WINDOWS_1252
+            } else {
+                bom_enc
+            };
+            let (cow, _) =
+                enc.decode_without_bom_handling(&bytes[bom_len..]);
             return DecodedText {
                 text: normalize_lf(&cow),
                 charset_orig: orig,
@@ -224,8 +234,13 @@ pub fn decode_text_bytes(
         };
     }
     if let Some((bom_enc, bom_len)) = Encoding::for_bom(bytes) {
+        let enc = if bom_enc == UTF_8 {
+            WINDOWS_1252
+        } else {
+            bom_enc
+        };
         let (cow, _) =
-            bom_enc.decode_without_bom_handling(&bytes[bom_len..]);
+            enc.decode_without_bom_handling(&bytes[bom_len..]);
         return DecodedText {
             text: normalize_lf(&cow),
             charset_orig: orig,
@@ -289,5 +304,12 @@ mod tests {
         let res4 = decode_text_bytes(utf8_bom, Some("utf-8"));
         assert_eq!(res4.text, "Hello\n");
         assert!(!res4.non_utf8);
+
+        // UTF-8 BOM followed by invalid UTF-8 bytes must strip BOM,
+        // fall back to windows-1252, and flag `non_utf8 = true`.
+        let utf8_bom_bad = b"\xEF\xBB\xBFcaf\xe9\r\n";
+        let res5 = decode_text_bytes(utf8_bom_bad, None);
+        assert_eq!(res5.text, "café\n");
+        assert!(res5.non_utf8);
     }
 }

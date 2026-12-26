@@ -24,6 +24,14 @@
 #[must_use]
 pub fn unflow_rfc3676(text: &str, delsp: bool) -> String {
     let lines: Vec<&str> = text.split('\n').collect();
+    let mut next_non_empty = vec![lines.len(); lines.len()];
+    let mut next_idx = lines.len();
+    for i in (0..lines.len()).rev() {
+        next_non_empty[i] = next_idx;
+        if !lines[i].is_empty() {
+            next_idx = i;
+        }
+    }
     let mut out = String::with_capacity(text.len());
     let mut pending_depth: Option<usize> = None;
     let mut pending = String::new();
@@ -93,7 +101,9 @@ pub fn unflow_rfc3676(text: &str, delsp: bool) -> String {
         if in_diff {
             let is_sig = raw_line == "-- "
                 || (raw_line == "--" && idx + 1 < lines.len());
-            if !is_sig && is_diff_continuation(&lines, idx) {
+            if !is_sig
+                && is_diff_continuation(&lines, idx, &next_non_empty)
+            {
                 push_verbatim(&mut out, &mut first_line, raw_line);
                 continue;
             }
@@ -207,17 +217,20 @@ fn is_diff_start(lines: &[&str], idx: usize) -> bool {
     line.starts_with("@@ -") && line.contains(" @@")
 }
 
-fn is_diff_continuation(lines: &[&str], idx: usize) -> bool {
+fn is_diff_continuation(
+    lines: &[&str],
+    idx: usize,
+    next_non_empty: &[usize],
+) -> bool {
     let line = lines[idx];
     if line.is_empty() {
         // Stay in diff across a blank line only if the next
         // non-empty line is unmistakably another diff header or
         // hunk line (not space-stuffed flowed prose).
-        let Some(next_idx) =
-            (idx + 1..lines.len()).find(|&i| !lines[i].is_empty())
-        else {
+        let next_idx = next_non_empty[idx];
+        if next_idx >= lines.len() {
             return false;
-        };
+        }
         let next = lines[next_idx];
         if next == "-- "
             || (next == "--" && next_idx + 1 < lines.len())
@@ -338,5 +351,13 @@ mod tests {
             out2.ends_with("\nFrom space-stuffed continuation.\n"),
             "post-diff space-stuffed prose was not unflowed: {out2:?}"
         );
+
+        // Linear-time guard: 50,000 blank lines inside a diff must
+        // finish in milliseconds (no quadratic scan).
+        let mut many_blanks = String::from("diff --git a/x b/x\n");
+        many_blanks.push_str(&"\n".repeat(50_000));
+        many_blanks.push_str("diff --git a/y b/y\n");
+        let out3 = unflow_rfc3676(&many_blanks, false);
+        assert!(out3.ends_with("diff --git a/y b/y\n"));
     }
 }

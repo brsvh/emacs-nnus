@@ -145,6 +145,10 @@ pub fn split_text_into_parts(
     noquote_out: &mut String,
 ) -> Vec<DecodedPart> {
     let lines: Vec<&str> = text.split('\n').collect();
+    let last_yend =
+        lines.iter().rposition(|l| l.starts_with("=yend"));
+    let last_uu_end =
+        lines.iter().rposition(|l| l.trim_end() == "end");
     let mut parts: Vec<DecodedPart> = Vec::new();
     let mut idx = 0usize;
 
@@ -186,7 +190,9 @@ pub fn split_text_into_parts(
         // Inline yEnc binary payload (anchored with `=yend`): emit
         // compact Notice and keep binary noise out of
         // `plain_text_noquote`.
-        if is_anchored_yenc_start(&lines, idx) {
+        if line.starts_with("=ybegin ")
+            && last_yend.is_some_and(|e| e > idx)
+        {
             let start = idx;
             let name = parse_yenc_name(line);
             let mut block_bytes = line.len();
@@ -232,7 +238,9 @@ pub fn split_text_into_parts(
         // Inline uuencode binary payload (anchored with `end`): emit
         // compact Notice and keep binary noise out of
         // `plain_text_noquote`.
-        if let Some(name) = anchored_uuencode_start(&lines, idx) {
+        if last_uu_end.is_some_and(|e| e > idx)
+            && let Some(name) = parse_uuencode_start(line)
+        {
             let start = idx;
             let mut block_bytes = line.len();
             idx += 1;
@@ -408,8 +416,10 @@ pub fn split_text_into_parts(
             if l == "-- "
                 || (l == "--" && idx + 1 < lines.len())
                 || inline_pgp_marker(l.trim_end()).is_some()
-                || is_anchored_yenc_start(&lines, idx)
-                || anchored_uuencode_start(&lines, idx).is_some()
+                || (l.starts_with("=ybegin ")
+                    && last_yend.is_some_and(|e| e > idx))
+                || (last_uu_end.is_some_and(|e| e > idx)
+                    && parse_uuencode_start(l).is_some())
                 || quote_depth(l) > 0
                 || l.trim_start().starts_with("```")
                 || is_diff_start(&lines, idx)
@@ -547,23 +557,6 @@ fn inline_pgp_marker(
             Some(("-----END PGP MESSAGE-----", true))
         }
         _ => None,
-    }
-}
-
-fn is_anchored_yenc_start(lines: &[&str], idx: usize) -> bool {
-    lines[idx].starts_with("=ybegin ")
-        && lines[idx + 1..].iter().any(|l| l.starts_with("=yend"))
-}
-
-fn anchored_uuencode_start(
-    lines: &[&str],
-    idx: usize,
-) -> Option<String> {
-    let name = parse_uuencode_start(lines[idx])?;
-    if lines[idx + 1..].iter().any(|l| l.trim_end() == "end") {
-        Some(name)
-    } else {
-        None
     }
 }
 

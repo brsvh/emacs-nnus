@@ -138,17 +138,26 @@ pub fn has_inline_pgp_encrypted(text: &str) -> bool {
 }
 
 /// Detect anchored `yEnc` (`=ybegin `..`=yend`) or `uuencode`
-/// (`begin 644 name`..`end`) inline binary payloads.
+/// (`begin 644 name`..`end`) inline binary payloads in `O(N)` time.
 #[must_use]
 pub fn has_binary_encoding(text: &str) -> bool {
     let lines: Vec<&str> = text.split('\n').collect();
+    let last_yend =
+        lines.iter().rposition(|l| l.starts_with("=yend"));
+    let last_uu_end =
+        lines.iter().rposition(|l| l.trim_end() == "end");
+    if last_yend.is_none() && last_uu_end.is_none() {
+        return false;
+    }
     for (idx, &line) in lines.iter().enumerate() {
         if line.starts_with("=ybegin ")
-            && lines[idx + 1..].iter().any(|l| l.starts_with("=yend"))
+            && last_yend.is_some_and(|e| e > idx)
         {
             return true;
         }
-        if let Some(rest) = line.strip_prefix("begin ") {
+        if last_uu_end.is_some_and(|e| e > idx)
+            && let Some(rest) = line.strip_prefix("begin ")
+        {
             let bytes = rest.as_bytes();
             if bytes.len() >= 5
                 && bytes[0].is_ascii_digit()
@@ -159,9 +168,6 @@ pub fn has_binary_encoding(text: &str) -> bool {
                 && bytes[0] <= b'7'
                 && bytes[1] <= b'7'
                 && bytes[2] <= b'7'
-                && lines[idx + 1..]
-                    .iter()
-                    .any(|l| l.trim_end() == "end")
             {
                 return true;
             }

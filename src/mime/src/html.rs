@@ -60,6 +60,7 @@ pub fn sanitize_and_render_html(
 ) -> Result<String, MimeError> {
     let clean = sanitize_html(html);
     let rendered = html2text::config::plain_no_decorate()
+        .no_table_borders()
         .string_from_read(clean.as_bytes(), HTML_RENDER_WIDTH)
         .map_err(|e| MimeError::HtmlRender(e.to_string()))?;
     Ok(collapse_excess_blank_lines(&normalize_lf(&rendered)))
@@ -151,5 +152,21 @@ mod tests {
             );
         }
         assert!(clean.contains("Visible body"));
+    }
+
+    #[test]
+    fn wide_table_does_not_amplify_border_memory() {
+        let mut html = String::from("<table><tr>");
+        for _ in 0..5_001 {
+            html.push_str("<td>a</td>");
+        }
+        html.push_str("</tr></table>");
+        let rendered = sanitize_and_render_html(&html)
+            .unwrap_or_else(|_| String::new());
+        assert!(
+            rendered.len() < 100_000,
+            "wide table amplified to {} bytes",
+            rendered.len()
+        );
     }
 }
