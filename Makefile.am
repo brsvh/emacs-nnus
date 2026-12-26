@@ -60,6 +60,7 @@ EXTRA_DIST = \
 	src/ctl/src/show.rs \
 	src/ctl/src/sync.rs \
 	src/ctl/src/thread.rs \
+	src/ctl/src/topic.rs \
 	src/daemon/Cargo.toml \
 	src/daemon/src/main.rs \
 	src/daemon/src/runtime.rs \

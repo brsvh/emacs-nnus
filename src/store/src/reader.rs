@@ -161,6 +161,24 @@ pub struct GroupSummary {
     pub first_seen: Option<i64>,
 }
 
+/// Topic node and its ordered member group IDs (`topic` +
+/// `group_topic`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TopicRecord {
+    /// Topic identifier.
+    pub id: i64,
+    /// Unique topic name.
+    pub name: String,
+    /// Optional parent topic ID (`None` for top-level topics).
+    pub parent: Option<i64>,
+    /// Ordering position among siblings.
+    pub pos: i64,
+    /// Whether the topic is collapsed/hidden by default.
+    pub hidden: bool,
+    /// Member `group_info.id` list ordered by `(pos ASC, grp ASC)`.
+    pub group_ids: Vec<i64>,
+}
+
 /// Active epoch summary for a folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GroupEpochInfo {
@@ -560,6 +578,84 @@ impl StoreReader {
             }
         }
         Ok(out)
+    }
+
+    /// Resolve a topic specifier (numeric ID or exact name).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn resolve_topic(
+        &self,
+        spec: &str,
+    ) -> Result<Option<i64>, StoreError> {
+        if let Ok(id) = spec.parse::<i64>() {
+            let found: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT id FROM topic WHERE id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM topic WHERE name = ?1",
+                [spec],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found)
+    }
+
+    /// List all topics ordered by `(parent NULLS FIRST, pos, id)`
+    /// together with their ordered member group IDs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn topic_list(&self) -> Result<Vec<TopicRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(concat!(
+            "SELECT id, name, parent, pos, hidden FROM topic ",
+            "ORDER BY parent IS NOT NULL, parent, pos, id"
+        ))?;
+        let mut topics: Vec<TopicRecord> = stmt
+            .query_map([], |r| {
+                Ok(TopicRecord {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    parent: r.get(2)?,
+                    pos: r.get(3)?,
+                    hidden: r.get::<_, i64>(4)? != 0,
+                    group_ids: Vec::new(),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut gstmt = self.conn.prepare(concat!(
+            "SELECT topic, grp FROM group_topic ",
+            "ORDER BY topic, pos, grp"
+        ))?;
+        let mut by_topic: std::collections::HashMap<i64, Vec<i64>> =
+            std::collections::HashMap::new();
+        let grows = gstmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        for row in grows {
+            let (tid, gid) = row?;
+            by_topic.entry(tid).or_default().push(gid);
+        }
+        for topic in &mut topics {
+            if let Some(gids) = by_topic.remove(&topic.id) {
+                topic.group_ids = gids;
+            }
+        }
+        Ok(topics)
     }
 
     /// Fetch up to `limit` Summary rows starting at `num > after_num`

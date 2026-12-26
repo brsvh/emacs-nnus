@@ -328,6 +328,38 @@ enum WriteCmd {
         now: i64,
         reply: Reply<()>,
     },
+    TopicCreate {
+        name: String,
+        parent: Option<i64>,
+        pos: i64,
+        reply: Reply<i64>,
+    },
+    TopicRename {
+        topic_id: i64,
+        new_name: String,
+        reply: Reply<()>,
+    },
+    TopicDelete {
+        topic_id: i64,
+        reply: Reply<()>,
+    },
+    TopicIndent {
+        topic_id: i64,
+        new_parent: Option<i64>,
+        new_pos: Option<i64>,
+        reply: Reply<()>,
+    },
+    TopicMoveGroup {
+        group: GroupId,
+        topic_id: Option<i64>,
+        pos: i64,
+        reply: Reply<()>,
+    },
+    TopicSetHidden {
+        topic_id: i64,
+        hidden: bool,
+        reply: Reply<()>,
+    },
     ImportOverviews {
         account: ServerId,
         rows: Vec<OverviewRow>,
@@ -722,6 +754,117 @@ impl StoreWriter {
             group,
             status: status.to_owned(),
             now,
+            reply,
+        })
+    }
+
+    /// Create a topic with optional `parent` and sibling `pos`,
+    /// returning its new topic ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if `name` is empty, already exists, or
+    /// `parent` does not exist.
+    pub fn topic_create(
+        &self,
+        name: &str,
+        parent: Option<i64>,
+        pos: i64,
+    ) -> Result<i64, StoreError> {
+        self.call(|reply| WriteCmd::TopicCreate {
+            name: name.to_owned(),
+            parent,
+            pos,
+            reply,
+        })
+    }
+
+    /// Rename an existing topic.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if `new_name` is empty or `topic_id` is
+    /// missing.
+    pub fn topic_rename(
+        &self,
+        topic_id: i64,
+        new_name: &str,
+    ) -> Result<(), StoreError> {
+        self.call(|reply| WriteCmd::TopicRename {
+            topic_id,
+            new_name: new_name.to_owned(),
+            reply,
+        })
+    }
+
+    /// Delete a topic, re-parenting its child topics to its own
+    /// parent and clearing its `group_topic` memberships.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] if `topic_id` does not exist.
+    pub fn topic_delete(
+        &self,
+        topic_id: i64,
+    ) -> Result<(), StoreError> {
+        self.call(|reply| WriteCmd::TopicDelete { topic_id, reply })
+    }
+
+    /// Reparent (and optionally reposition) a topic while rejecting
+    /// cycles.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] if `new_parent` would
+    /// create a cycle, or [`StoreError::NotFound`] if missing.
+    pub fn topic_indent(
+        &self,
+        topic_id: i64,
+        new_parent: Option<i64>,
+        new_pos: Option<i64>,
+    ) -> Result<(), StoreError> {
+        self.call(|reply| WriteCmd::TopicIndent {
+            topic_id,
+            new_parent,
+            new_pos,
+            reply,
+        })
+    }
+
+    /// Move `group` into `topic_id` at `pos` (or remove from all
+    /// topics when `topic_id` is `None`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] if `group` or `topic_id` is
+    /// missing.
+    pub fn topic_move_group(
+        &self,
+        group: GroupId,
+        topic_id: Option<i64>,
+        pos: i64,
+    ) -> Result<(), StoreError> {
+        self.call(|reply| WriteCmd::TopicMoveGroup {
+            group,
+            topic_id,
+            pos,
+            reply,
+        })
+    }
+
+    /// Toggle a topic's `hidden` (collapsed) flag.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] if `topic_id` is missing.
+    pub fn topic_set_hidden(
+        &self,
+        topic_id: i64,
+        hidden: bool,
+    ) -> Result<(), StoreError> {
+        self.call(|reply| WriteCmd::TopicSetHidden {
+            topic_id,
+            hidden,
             reply,
         })
     }
@@ -1320,6 +1463,56 @@ impl WriterEngine {
                             group, &status, now,
                         ));
                 }
+                WriteCmd::TopicCreate {
+                    name,
+                    parent,
+                    pos,
+                    reply,
+                } => {
+                    let _ = reply
+                        .send(self.topic_create(&name, parent, pos));
+                }
+                WriteCmd::TopicRename {
+                    topic_id,
+                    new_name,
+                    reply,
+                } => {
+                    let _ = reply
+                        .send(self.topic_rename(topic_id, &new_name));
+                }
+                WriteCmd::TopicDelete { topic_id, reply } => {
+                    let _ = reply.send(self.topic_delete(topic_id));
+                }
+                WriteCmd::TopicIndent {
+                    topic_id,
+                    new_parent,
+                    new_pos,
+                    reply,
+                } => {
+                    let _ =
+                        reply.send(self.topic_indent(
+                            topic_id, new_parent, new_pos,
+                        ));
+                }
+                WriteCmd::TopicMoveGroup {
+                    group,
+                    topic_id,
+                    pos,
+                    reply,
+                } => {
+                    let _ = reply.send(
+                        self.topic_move_group(group, topic_id, pos),
+                    );
+                }
+                WriteCmd::TopicSetHidden {
+                    topic_id,
+                    hidden,
+                    reply,
+                } => {
+                    let _ = reply.send(
+                        self.topic_set_hidden(topic_id, hidden),
+                    );
+                }
                 WriteCmd::ImportOverviews {
                     account,
                     rows,
@@ -1743,6 +1936,236 @@ impl WriterEngine {
             return Err(StoreError::NotFound(format!(
                 "group {}",
                 group.get()
+            )));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn topic_create(
+        &mut self,
+        name: &str,
+        parent: Option<i64>,
+        pos: i64,
+    ) -> Result<i64, StoreError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "topic name must not be empty".to_owned(),
+            ));
+        }
+        let tx = self.conn.transaction()?;
+        if let Some(pid) = parent {
+            let exists: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM topic WHERE id = ?1",
+                    [pid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                return Err(StoreError::NotFound(format!(
+                    "parent topic {pid}"
+                )));
+            }
+        }
+        tx.execute(
+            concat!(
+                "INSERT INTO topic(name, parent, pos) ",
+                "VALUES (?1, ?2, ?3)"
+            ),
+            (trimmed, parent, pos),
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(id)
+    }
+
+    fn topic_rename(
+        &mut self,
+        topic_id: i64,
+        new_name: &str,
+    ) -> Result<(), StoreError> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "topic name must not be empty".to_owned(),
+            ));
+        }
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE topic SET name = ?1 WHERE id = ?2",
+            (trimmed, topic_id),
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(format!(
+                "topic {topic_id}"
+            )));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn topic_delete(
+        &mut self,
+        topic_id: i64,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        let parent: Option<Option<i64>> = tx
+            .query_row(
+                "SELECT parent FROM topic WHERE id = ?1",
+                [topic_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(grandparent) = parent else {
+            return Err(StoreError::NotFound(format!(
+                "topic {topic_id}"
+            )));
+        };
+        tx.execute(
+            "UPDATE topic SET parent = ?1 WHERE parent = ?2",
+            (grandparent, topic_id),
+        )?;
+        tx.execute("DELETE FROM topic WHERE id = ?1", [topic_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn topic_indent(
+        &mut self,
+        topic_id: i64,
+        new_parent: Option<i64>,
+        new_pos: Option<i64>,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM topic WHERE id = ?1",
+                [topic_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(StoreError::NotFound(format!(
+                "topic {topic_id}"
+            )));
+        }
+
+        if let Some(pid) = new_parent {
+            let mut cur = Some(pid);
+            let mut steps = 0usize;
+            while let Some(node) = cur {
+                if node == topic_id {
+                    return Err(StoreError::InvalidInput(
+                        "topic parent would create a cycle"
+                            .to_owned(),
+                    ));
+                }
+                steps += 1;
+                if steps > 10_000 {
+                    return Err(StoreError::InvalidInput(
+                        "topic hierarchy cycle detected".to_owned(),
+                    ));
+                }
+                let next: Option<Option<i64>> = tx
+                    .query_row(
+                        "SELECT parent FROM topic WHERE id = ?1",
+                        [node],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let Some(next_parent) = next else {
+                    return Err(StoreError::NotFound(format!(
+                        "parent topic {node}"
+                    )));
+                };
+                cur = next_parent;
+            }
+        }
+
+        if let Some(pos) = new_pos {
+            tx.execute(
+                concat!(
+                    "UPDATE topic SET parent = ?1, pos = ?2 ",
+                    "WHERE id = ?3"
+                ),
+                (new_parent, pos, topic_id),
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE topic SET parent = ?1 WHERE id = ?2",
+                (new_parent, topic_id),
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn topic_move_group(
+        &mut self,
+        group: GroupId,
+        topic_id: Option<i64>,
+        pos: i64,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        let g_exists: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM group_info WHERE id = ?1",
+                [group.get()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if g_exists.is_none() {
+            return Err(StoreError::NotFound(format!(
+                "group {}",
+                group.get()
+            )));
+        }
+        if let Some(tid) = topic_id {
+            let t_exists: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM topic WHERE id = ?1",
+                    [tid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if t_exists.is_none() {
+                return Err(StoreError::NotFound(format!(
+                    "topic {tid}"
+                )));
+            }
+        }
+        tx.execute(
+            "DELETE FROM group_topic WHERE grp = ?1",
+            [group.get()],
+        )?;
+        if let Some(tid) = topic_id {
+            tx.execute(
+                concat!(
+                    "INSERT INTO group_topic(grp, topic, pos) ",
+                    "VALUES (?1, ?2, ?3)"
+                ),
+                (group.get(), tid, pos),
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn topic_set_hidden(
+        &mut self,
+        topic_id: i64,
+        hidden: bool,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE topic SET hidden = ?1 WHERE id = ?2",
+            (i64::from(hidden), topic_id),
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(format!(
+                "topic {topic_id}"
             )));
         }
         tx.commit()?;
@@ -5495,6 +5918,86 @@ mod tests {
         assert!(is_group_subscribed(all[0].level));
         assert!(!is_group_subscribed(all[1].level));
         assert_eq!(all[2].level, LEVEL_KILLED);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn topics_enforce_acyclicity_ordering_and_reparent_on_delete()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir()
+            .join(format!("nnus-b4-topics-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let db = dir.join("meta.sqlite");
+
+        let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let srv = w
+            .ensure_server("nntp", "local", "{}")
+            .map_err(|e| e.to_string())?;
+        let g1 = w
+            .ensure_group(srv, "g.one", 0)
+            .map_err(|e| e.to_string())?;
+        let g2 = w
+            .ensure_group(srv, "g.two", 0)
+            .map_err(|e| e.to_string())?;
+
+        let root = w
+            .topic_create("Root", None, 0)
+            .map_err(|e| e.to_string())?;
+        let child = w
+            .topic_create("Child", Some(root), 10)
+            .map_err(|e| e.to_string())?;
+        let grand = w
+            .topic_create("Grand", Some(child), 5)
+            .map_err(|e| e.to_string())?;
+
+        // Direct self-cycle and 3-node cycle must be rejected.
+        assert!(w.topic_indent(root, Some(root), None).is_err());
+        assert!(w.topic_indent(root, Some(grand), None).is_err());
+        assert!(w.topic_create("   ", None, 0).is_err());
+
+        w.topic_rename(child, "Emacs").map_err(|e| e.to_string())?;
+        w.topic_move_group(g2, Some(child), 1)
+            .map_err(|e| e.to_string())?;
+        w.topic_move_group(g1, Some(child), 2)
+            .map_err(|e| e.to_string())?;
+        w.topic_set_hidden(grand, true).map_err(|e| e.to_string())?;
+
+        w.shutdown().map_err(|e| e.to_string())?;
+        let r = StoreReader::open(&db).map_err(|e| e.to_string())?;
+        let list = r.topic_list().map_err(|e| e.to_string())?;
+        assert_eq!(list.len(), 3);
+        let emacs = list
+            .iter()
+            .find(|t| t.id == child)
+            .ok_or("missing Emacs topic")?;
+        assert_eq!(emacs.name, "Emacs");
+        assert_eq!(emacs.group_ids, vec![g2.get(), g1.get()]);
+        let gnode = list
+            .iter()
+            .find(|t| t.id == grand)
+            .ok_or("missing Grand topic")?;
+        assert!(gnode.hidden);
+        drop(r);
+
+        // Deleting `child` re-parents `grand` to `root` and cascades
+        // `group_topic` cleanly.
+        let w2 = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        w2.topic_delete(child).map_err(|e| e.to_string())?;
+        w2.shutdown().map_err(|e| e.to_string())?;
+
+        let r2 = StoreReader::open(&db).map_err(|e| e.to_string())?;
+        let v = r2.verify().map_err(|e| e.to_string())?;
+        assert!(v.ok, "verify failed: {:?}", v.errors);
+        let list2 = r2.topic_list().map_err(|e| e.to_string())?;
+        assert_eq!(list2.len(), 2);
+        let gnode2 = list2
+            .iter()
+            .find(|t| t.id == grand)
+            .ok_or("missing reparented Grand")?;
+        assert_eq!(gnode2.parent, Some(root));
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

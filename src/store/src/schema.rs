@@ -26,8 +26,8 @@ use crate::StoreError;
 /// Current `meta.sqlite` schema version.
 pub const SCHEMA_VERSION: i64 = 3;
 
-/// All `STRICT` tables defined by §3.3 (schema version 3).
-pub const EXPECTED_TABLES: [&str; 21] = [
+/// All 23 `STRICT` tables defined by §3.3 (schema version 3).
+pub const EXPECTED_TABLES: [&str; 23] = [
     "article",
     "article_rev",
     "crypto_status",
@@ -39,6 +39,7 @@ pub const EXPECTED_TABLES: [&str; 21] = [
     "group_article",
     "group_article_kw",
     "group_info",
+    "group_topic",
     "index_queue",
     "keyword",
     "mark",
@@ -48,6 +49,7 @@ pub const EXPECTED_TABLES: [&str; 21] = [
     "server",
     "sync_oplog",
     "sync_range",
+    "topic",
     "zdict",
 ];
 
@@ -123,6 +125,19 @@ const MIGRATE_V2_TO_V3_SQL: &str = concat!(
     "ALTER TABLE group_info DROP COLUMN subscribed;",
     "ALTER TABLE group_info ADD COLUMN active_status TEXT;",
     "ALTER TABLE group_info ADD COLUMN first_seen INTEGER;",
+    "CREATE TABLE IF NOT EXISTS topic(",
+    "id INTEGER PRIMARY KEY, ",
+    "name TEXT NOT NULL UNIQUE, ",
+    "parent INTEGER REFERENCES topic(id), ",
+    "pos INTEGER NOT NULL DEFAULT 0, ",
+    "hidden INTEGER NOT NULL DEFAULT 0) STRICT;",
+    "CREATE TABLE IF NOT EXISTS group_topic(",
+    "grp INTEGER NOT NULL REFERENCES group_info(id) ",
+    "ON DELETE CASCADE, ",
+    "topic INTEGER NOT NULL REFERENCES topic(id) ",
+    "ON DELETE CASCADE, ",
+    "pos INTEGER NOT NULL DEFAULT 0, ",
+    "PRIMARY KEY (grp, topic)) WITHOUT ROWID, STRICT;",
 );
 
 /// Configure WAL, page size, cache, and foreign keys on `conn`.
