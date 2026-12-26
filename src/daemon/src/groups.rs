@@ -1220,7 +1220,24 @@ pub(crate) async fn handle_group_catchup(
         Ok(Ok(rows)) => {
             let updated_gids: Vec<i64> =
                 rows.iter().map(|&(g, _)| g).collect();
-            emit_counts_for_groups(state, &updated_gids, true).await;
+            let db_path = state.meta_db_file.clone();
+            let events = Arc::clone(&state.events);
+            tokio::spawn(async move {
+                let loaded = tokio::task::spawn_blocking(move || {
+                    let reader = StoreReader::open(&db_path).ok()?;
+                    let all = reader.group_list_wire(1, 9).ok()?;
+                    let out: Vec<(i64, i64, u64, u64)> = all
+                        .into_iter()
+                        .filter(|g| updated_gids.contains(&g.gid))
+                        .map(|g| (g.gid, g.unread, g.ticked, g.total))
+                        .collect();
+                    Some(out)
+                })
+                .await;
+                if let Ok(Some(ev_rows)) = loaded {
+                    events.emit_group_counts(ev_rows, true);
+                }
+            });
             response_frame(
                 id,
                 &GroupCatchupResult { rows },

@@ -3509,58 +3509,70 @@ impl WriterEngine {
             ArticleMark::Dormant,
         )?;
 
-        let mut changed_read_aids: Vec<u32> = Vec::new();
+        let mut read_acc = RunAccumulator::new();
+        let mut read_aid_acc = RunAccumulator::new();
         let mut unticked_aids: Vec<u32> = Vec::new();
         let mut undormant_aids: Vec<u32> = Vec::new();
         let mut new_unread: i64 = 0;
+        let mut affected_nums: usize = 0;
+        let read_empty = read_bm.is_empty();
+        let tick_empty = tick_bm.is_empty();
+        let dorm_empty = dorm_bm.is_empty();
 
         {
-            let mut stmt = tx.prepare(concat!(
+            let mut stmt = tx.prepare_cached(concat!(
                 "SELECT artnum, aid FROM group_article ",
-                "WHERE grp = ?1 AND epoch = ?2 ORDER BY artnum"
+                "WHERE grp = ?1 AND epoch = ?2"
             ))?;
-            let rows = stmt.query_map((group.get(), epoch), |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
-            })?;
-            for row in rows {
-                let (num_i64, aid_i64) = row?;
+            let mut rows = stmt.query((group.get(), epoch))?;
+            while let Some(row) = rows.next()? {
+                let num_i64: i64 = row.get(0)?;
+                let aid_i64: i64 = row.get(1)?;
                 let Ok(n) = u32::try_from(num_i64) else {
                     continue;
                 };
                 let aid_u32 = u32::try_from(aid_i64).ok();
+                let already_read = !read_empty && read_bm.contains(n);
                 if all {
-                    if !read_bm.contains(n) {
-                        read_bm.insert(n);
+                    if !already_read {
+                        read_acc.push(&mut read_bm, n);
+                        affected_nums += 1;
                         if let Some(a) = aid_u32 {
-                            changed_read_aids.push(a);
+                            read_aid_acc.push_only(a);
                         }
                     }
-                    if tick_bm.remove(n)
+                    if !tick_empty
+                        && tick_bm.remove(n)
                         && let Some(a) = aid_u32
                     {
                         unticked_aids.push(a);
                     }
-                    if dorm_bm.remove(n)
+                    if !dorm_empty
+                        && dorm_bm.remove(n)
                         && let Some(a) = aid_u32
                     {
                         undormant_aids.push(a);
                     }
                 } else {
-                    let keep_unread =
-                        tick_bm.contains(n) || dorm_bm.contains(n);
+                    let keep_unread = (!tick_empty
+                        && tick_bm.contains(n))
+                        || (!dorm_empty && dorm_bm.contains(n));
                     if keep_unread {
-                        if !read_bm.contains(n) {
+                        if !already_read {
                             new_unread += 1;
                         }
-                    } else if !read_bm.contains(n) {
-                        read_bm.insert(n);
+                    } else if !already_read {
+                        read_acc.push(&mut read_bm, n);
+                        affected_nums += 1;
                         if let Some(a) = aid_u32 {
-                            changed_read_aids.push(a);
+                            read_aid_acc.push_only(a);
                         }
                     }
                 }
             }
         }
+        read_acc.finish(&mut read_bm);
+        let read_aid_bm = read_aid_acc.into_bitmap();
 
         if !unticked_aids.is_empty() {
             tick_ver += 1;
@@ -3598,8 +3610,7 @@ impl WriterEngine {
             (new_unread, group.get()),
         )?;
 
-        let affected_nums = changed_read_aids.len();
-        let any_changed = !changed_read_aids.is_empty()
+        let any_changed = !read_aid_bm.is_empty()
             || !unticked_aids.is_empty()
             || !undormant_aids.is_empty();
 
@@ -3614,8 +3625,6 @@ impl WriterEngine {
                 |r| r.get(0),
             )?;
             if has_other_groups {
-                let read_set: RoaringBitmap =
-                    changed_read_aids.iter().copied().collect();
                 let mut sib_nums: HashMap<i64, (i64, Vec<u32>)> =
                     HashMap::new();
                 {
@@ -3650,7 +3659,7 @@ impl WriterEngine {
                                 u32::try_from(aid),
                                 u32::try_from(snum),
                             )
-                            && read_set.contains(aid_u32)
+                            && read_aid_bm.contains(aid_u32)
                         {
                             sib_nums
                                 .entry(sgrp)
@@ -3694,43 +3703,59 @@ impl WriterEngine {
                 }
             }
 
-            let mut sets: [Vec<u32>; 4] = Default::default();
-            let mut clears: [Vec<u32>; 4] = Default::default();
+            let mut set_bms: [RoaringBitmap; 4] = Default::default();
+            let mut clear_bms: [RoaringBitmap; 4] =
+                Default::default();
             let mut cross_recalc: HashSet<i64> = HashSet::new();
 
-            for aid in changed_read_aids {
-                if crossposted.contains(&i64::from(aid)) {
-                    cross_recalc.insert(i64::from(aid));
-                } else if !self
-                    .global_marks
-                    .bitmap(GlobalMarkKind::ReadAll)
-                    .contains(aid)
-                {
-                    sets[GlobalMarkKind::ReadAll as usize].push(aid);
+            if crossposted.is_empty() {
+                let diff = &read_aid_bm
+                    - self
+                        .global_marks
+                        .bitmap(GlobalMarkKind::ReadAll);
+                set_bms[GlobalMarkKind::ReadAll as usize] = diff;
+            } else {
+                let mut non_cross = read_aid_bm;
+                for &aid in &crossposted {
+                    if let Ok(aid_u32) = u32::try_from(aid)
+                        && non_cross.remove(aid_u32)
+                    {
+                        cross_recalc.insert(aid);
+                    }
                 }
+                let diff = &non_cross
+                    - self
+                        .global_marks
+                        .bitmap(GlobalMarkKind::ReadAll);
+                set_bms[GlobalMarkKind::ReadAll as usize] = diff;
             }
+
             for aid in unticked_aids {
-                if crossposted.contains(&i64::from(aid)) {
+                if !crossposted.is_empty()
+                    && crossposted.contains(&i64::from(aid))
+                {
                     cross_recalc.insert(i64::from(aid));
                 } else if self
                     .global_marks
                     .bitmap(GlobalMarkKind::TickedAny)
                     .contains(aid)
                 {
-                    clears[GlobalMarkKind::TickedAny as usize]
-                        .push(aid);
+                    clear_bms[GlobalMarkKind::TickedAny as usize]
+                        .insert(aid);
                 }
             }
             for aid in undormant_aids {
-                if crossposted.contains(&i64::from(aid)) {
+                if !crossposted.is_empty()
+                    && crossposted.contains(&i64::from(aid))
+                {
                     cross_recalc.insert(i64::from(aid));
                 } else if self
                     .global_marks
                     .bitmap(GlobalMarkKind::DormantAny)
                     .contains(aid)
                 {
-                    clears[GlobalMarkKind::DormantAny as usize]
-                        .push(aid);
+                    clear_bms[GlobalMarkKind::DormantAny as usize]
+                        .insert(aid);
                 }
             }
 
@@ -3757,22 +3782,35 @@ impl WriterEngine {
                             .contains(aid_u32);
                         if desired[idx] != cur {
                             if desired[idx] {
-                                sets[idx].push(aid_u32);
+                                set_bms[idx].insert(aid_u32);
                             } else {
-                                clears[idx].push(aid_u32);
+                                clear_bms[idx].insert(aid_u32);
                             }
                         }
                     }
                 }
             }
 
-            write_global_marks_journal_in_tx(&tx, sets, clears)?
+            persist_bitmap_global_marks_in_tx(
+                &tx,
+                &self.global_marks,
+                set_bms,
+                clear_bms,
+            )?
         } else {
-            Vec::new()
+            BulkGlobalUpdate::Journal(Vec::new())
         };
 
         tx.commit()?;
-        self.apply_pending_global_marks(pending);
+        match pending {
+            BulkGlobalUpdate::Journal(j) => {
+                self.apply_pending_global_marks(j);
+            }
+            BulkGlobalUpdate::Snapshot(gm) => {
+                self.global_marks = gm;
+                self.journal_bytes = 0;
+            }
+        }
         Ok(MarkUpdateResult {
             group_id: group.get(),
             version: read_ver,
@@ -3967,13 +4005,26 @@ impl WriterEngine {
                 }
             }
 
-            write_global_marks_journal_in_tx(&tx, sets, clears)?
+            persist_bulk_global_marks_in_tx(
+                &tx,
+                &self.global_marks,
+                sets,
+                clears,
+            )?
         } else {
-            Vec::new()
+            BulkGlobalUpdate::Journal(Vec::new())
         };
 
         tx.commit()?;
-        self.apply_pending_global_marks(pending);
+        match pending {
+            BulkGlobalUpdate::Journal(j) => {
+                self.apply_pending_global_marks(j);
+            }
+            BulkGlobalUpdate::Snapshot(gm) => {
+                self.global_marks = gm;
+                self.journal_bytes = 0;
+            }
+        }
         Ok(MarkUpdateResult {
             group_id: group.get(),
             version: read_ver + 1,
@@ -5533,6 +5584,203 @@ fn write_group_order_in_tx(
         map.insert(gid, pos);
     }
     Ok(map)
+}
+
+struct RunAccumulator {
+    bm: RoaringBitmap,
+    run: Option<(u32, u32)>,
+}
+
+impl RunAccumulator {
+    fn new() -> Self {
+        Self {
+            bm: RoaringBitmap::new(),
+            run: None,
+        }
+    }
+
+    fn push(&mut self, target: &mut RoaringBitmap, val: u32) {
+        match self.run {
+            Some((s, e)) if val == e.saturating_add(1) => {
+                self.run = Some((s, val));
+            }
+            Some((s, e)) => {
+                if s == e {
+                    target.insert(s);
+                } else {
+                    target.insert_range(s..=e);
+                }
+                self.run = Some((val, val));
+            }
+            None => self.run = Some((val, val)),
+        }
+    }
+
+    fn finish(mut self, target: &mut RoaringBitmap) {
+        if let Some((s, e)) = self.run.take() {
+            if s == e {
+                target.insert(s);
+            } else {
+                target.insert_range(s..=e);
+            }
+        }
+    }
+
+    fn push_only(&mut self, val: u32) {
+        match self.run {
+            Some((s, e)) if val == e.saturating_add(1) => {
+                self.run = Some((s, val));
+            }
+            Some((s, e)) => {
+                if s == e {
+                    self.bm.insert(s);
+                } else {
+                    self.bm.insert_range(s..=e);
+                }
+                self.run = Some((val, val));
+            }
+            None => self.run = Some((val, val)),
+        }
+    }
+
+    fn into_bitmap(mut self) -> RoaringBitmap {
+        if let Some((s, e)) = self.run.take() {
+            if s == e {
+                self.bm.insert(s);
+            } else {
+                self.bm.insert_range(s..=e);
+            }
+        }
+        self.bm
+    }
+}
+
+fn persist_bitmap_global_marks_in_tx(
+    tx: &Transaction<'_>,
+    current: &GlobalMarks,
+    set_bms: [RoaringBitmap; 4],
+    clear_bms: [RoaringBitmap; 4],
+) -> Result<BulkGlobalUpdate, StoreError> {
+    let total_edits: u64 =
+        set_bms.iter().map(RoaringBitmap::len).sum::<u64>()
+            + clear_bms.iter().map(RoaringBitmap::len).sum::<u64>();
+    if total_edits == 0 {
+        return Ok(BulkGlobalUpdate::Journal(Vec::new()));
+    }
+    if total_edits <= 4096 {
+        let sets: [Vec<u32>; 4] =
+            std::array::from_fn(|i| set_bms[i].iter().collect());
+        let clears: [Vec<u32>; 4] =
+            std::array::from_fn(|i| clear_bms[i].iter().collect());
+        return Ok(BulkGlobalUpdate::Journal(
+            write_global_marks_journal_in_tx(tx, sets, clears)?,
+        ));
+    }
+    let seq = read_marks_seq(tx)? + 1;
+    let mut next_gm = current.clone();
+    for kind in GlobalMarkKind::ALL {
+        let idx = kind as usize;
+        if !set_bms[idx].is_empty() {
+            *next_gm.bitmap_mut(kind) |= &set_bms[idx];
+        }
+        if !clear_bms[idx].is_empty() {
+            *next_gm.bitmap_mut(kind) -= &clear_bms[idx];
+        }
+    }
+    next_gm.set_seq(seq);
+    persist_global_marks_snapshot(tx, &next_gm)?;
+    tx.execute(
+        concat!(
+            "INSERT INTO meta(key, value) ",
+            "VALUES ('marks_seq', ?1) ",
+            "ON CONFLICT(key) DO UPDATE SET ",
+            "value = excluded.value",
+        ),
+        [seq],
+    )?;
+    Ok(BulkGlobalUpdate::Snapshot(next_gm))
+}
+
+enum BulkGlobalUpdate {
+    Journal(PendingJournal),
+    Snapshot(GlobalMarks),
+}
+
+fn insert_runs(bm: &mut RoaringBitmap, vals: &[u32]) {
+    let mut i = 0;
+    while i < vals.len() {
+        let start = vals[i];
+        let mut end = start;
+        i += 1;
+        while i < vals.len() && vals[i] == end.saturating_add(1) {
+            end = vals[i];
+            i += 1;
+        }
+        if start == end {
+            bm.insert(start);
+        } else {
+            bm.insert_range(start..=end);
+        }
+    }
+}
+
+fn remove_runs(bm: &mut RoaringBitmap, vals: &[u32]) {
+    let mut i = 0;
+    while i < vals.len() {
+        let start = vals[i];
+        let mut end = start;
+        i += 1;
+        while i < vals.len() && vals[i] == end.saturating_add(1) {
+            end = vals[i];
+            i += 1;
+        }
+        if start == end {
+            bm.remove(start);
+        } else {
+            bm.remove_range(start..=end);
+        }
+    }
+}
+
+fn persist_bulk_global_marks_in_tx(
+    tx: &Transaction<'_>,
+    current: &GlobalMarks,
+    sets: [Vec<u32>; 4],
+    clears: [Vec<u32>; 4],
+) -> Result<BulkGlobalUpdate, StoreError> {
+    let total_edits: usize = sets.iter().map(Vec::len).sum::<usize>()
+        + clears.iter().map(Vec::len).sum::<usize>();
+    if total_edits == 0 {
+        return Ok(BulkGlobalUpdate::Journal(Vec::new()));
+    }
+    if total_edits <= 4096 {
+        return Ok(BulkGlobalUpdate::Journal(
+            write_global_marks_journal_in_tx(tx, sets, clears)?,
+        ));
+    }
+    let seq = read_marks_seq(tx)? + 1;
+    let mut next_gm = current.clone();
+    for kind in GlobalMarkKind::ALL {
+        let idx = kind as usize;
+        if !sets[idx].is_empty() {
+            insert_runs(next_gm.bitmap_mut(kind), &sets[idx]);
+        }
+        if !clears[idx].is_empty() {
+            remove_runs(next_gm.bitmap_mut(kind), &clears[idx]);
+        }
+    }
+    next_gm.set_seq(seq);
+    persist_global_marks_snapshot(tx, &next_gm)?;
+    tx.execute(
+        concat!(
+            "INSERT INTO meta(key, value) ",
+            "VALUES ('marks_seq', ?1) ",
+            "ON CONFLICT(key) DO UPDATE SET ",
+            "value = excluded.value",
+        ),
+        [seq],
+    )?;
+    Ok(BulkGlobalUpdate::Snapshot(next_gm))
 }
 
 fn write_global_marks_journal_in_tx(
