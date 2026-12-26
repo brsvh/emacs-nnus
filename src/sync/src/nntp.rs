@@ -42,8 +42,9 @@ use crate::SyncError;
 
 const DEFAULT_MAX_CONNS: usize = 4;
 const DEFAULT_OVER_BATCH: u32 = 1_000;
-const DEFAULT_DB_BATCH: usize = 5_000;
-const WRITER_CHAN_CAP: usize = 8;
+const DEFAULT_DB_BATCH: usize = 25_000;
+const WRITER_CHAN_CAP: usize = 4;
+const WORKER_STREAM_SLICE: usize = 5_000;
 const BULK_RETHREAD_THRESHOLD: usize = 10_000;
 
 /// Configuration for [`sync_nntp_overviews`].
@@ -378,6 +379,12 @@ async fn sync_nntp_overviews_inner(
             let mut missing_ph: HashMap<i64, String> = HashMap::new();
             let mut pending: Vec<OverviewRow> =
                 Vec::with_capacity(db_batch);
+            let mut pending_marks: HashMap<
+                (FolderId, MarkKind),
+                Vec<(u32, u32)>,
+            > = HashMap::new();
+            let mut pending_watermarks: PendingWatermarkMap =
+                HashMap::new();
 
             while let Some(msg) = rx.recv().await {
                 match msg {
@@ -416,6 +423,12 @@ async fn sync_nntp_overviews_inner(
                                     &mut out,
                                 )
                                 .await?;
+                                flush_marks_and_watermarks(
+                                    &w,
+                                    &mut pending_marks,
+                                    &mut pending_watermarks,
+                                )
+                                .await?;
                             }
                         }
                     }
@@ -424,32 +437,10 @@ async fn sync_nntp_overviews_inner(
                         kind,
                         ranges,
                     } => {
-                        if !pending.is_empty() {
-                            let batch = std::mem::replace(
-                                &mut pending,
-                                Vec::with_capacity(db_batch),
-                            );
-                            flush_rows_batch(
-                                &w,
-                                acct_id,
-                                batch,
-                                out.used_incremental_stitch,
-                                &mut out,
-                            )
-                            .await?;
-                        }
-                        tokio::task::spawn_blocking({
-                            let w2 = Arc::clone(&w);
-                            move || {
-                                w2.mark_folder_ranges(
-                                    folder, kind, ranges,
-                                )
-                            }
-                        })
-                        .await
-                        .map_err(
-                            |e| SyncError::Task(e.to_string()),
-                        )??;
+                        pending_marks
+                            .entry((folder, kind))
+                            .or_default()
+                            .extend(ranges);
                     }
                     WriterMsg::Watermarks {
                         folder,
@@ -459,33 +450,13 @@ async fn sync_nntp_overviews_inner(
                         ov_low,
                         ov_high,
                     } => {
-                        if !pending.is_empty() {
-                            let batch = std::mem::replace(
-                                &mut pending,
-                                Vec::with_capacity(db_batch),
-                            );
-                            flush_rows_batch(
-                                &w,
-                                acct_id,
-                                batch,
-                                out.used_incremental_stitch,
-                                &mut out,
-                            )
-                            .await?;
-                        }
-                        tokio::task::spawn_blocking({
-                            let w2 = Arc::clone(&w);
-                            move || {
-                                w2.update_folder_watermarks(
-                                    folder, srv_low, srv_high,
-                                    srv_count, ov_low, ov_high,
-                                )
-                            }
-                        })
-                        .await
-                        .map_err(
-                            |e| SyncError::Task(e.to_string()),
-                        )??;
+                        pending_watermarks.insert(
+                            folder,
+                            (
+                                srv_low, srv_high, srv_count, ov_low,
+                                ov_high,
+                            ),
+                        );
                     }
                 }
             }
@@ -500,6 +471,12 @@ async fn sync_nntp_overviews_inner(
                 )
                 .await?;
             }
+            flush_marks_and_watermarks(
+                &w,
+                &mut pending_marks,
+                &mut pending_watermarks,
+            )
+            .await?;
             if !out.used_incremental_stitch {
                 out.missing_phantoms =
                     missing_ph.into_values().collect();
@@ -516,7 +493,8 @@ async fn sync_nntp_overviews_inner(
     let over_batch = cfg.over_batch_size.clamp(100, 2_000);
     let max_in_flight =
         cfg.max_in_flight.clamp(1, MAX_IN_FLIGHT_DEFAULT);
-    let db_batch = cfg.db_batch_size.max(100);
+    let stream_slice =
+        cfg.db_batch_size.clamp(100, WORKER_STREAM_SLICE);
 
     let mut workers = JoinSet::new();
     for _ in 0..n_workers {
@@ -537,7 +515,7 @@ async fn sync_nntp_overviews_inner(
                 tx_c,
                 over_batch,
                 max_in_flight,
-                db_batch,
+                stream_slice,
             )
             .await
         });
@@ -662,6 +640,45 @@ async fn flush_rows_batch(
     .map_err(|e| SyncError::Task(e.to_string()))??;
     out.messages_inserted += msgs;
     out.memberships_inserted += mems;
+    Ok(())
+}
+
+type PendingWatermarkMap = HashMap<
+    FolderId,
+    (
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+    ),
+>;
+
+async fn flush_marks_and_watermarks(
+    writer: &Arc<StoreWriter>,
+    pending_marks: &mut HashMap<
+        (FolderId, MarkKind),
+        Vec<(u32, u32)>,
+    >,
+    pending_watermarks: &mut PendingWatermarkMap,
+) -> Result<(), SyncError> {
+    if pending_marks.is_empty() && pending_watermarks.is_empty() {
+        return Ok(());
+    }
+    let marks = std::mem::take(pending_marks);
+    let wms = std::mem::take(pending_watermarks);
+    let w = Arc::clone(writer);
+    tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
+        for ((folder, kind), ranges) in marks {
+            w.mark_folder_ranges(folder, kind, ranges)?;
+        }
+        for (folder, (sl, sh, sc, ol, oh)) in wms {
+            w.update_folder_watermarks(folder, sl, sh, sc, ol, oh)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| SyncError::Task(e.to_string()))??;
     Ok(())
 }
 
