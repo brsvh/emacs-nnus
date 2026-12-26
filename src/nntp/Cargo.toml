@@ -7,10 +7,17 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+flate2.workspace = true
 nnus-core.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+rustls-pki-types.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true

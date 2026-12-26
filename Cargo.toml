@@ -13,6 +13,9 @@ license = "GPL-3.0-or-later"
 [workspace.dependencies]
 ammonia = "4"
 encoding_rs = "0.8"
+flate2 = { version = "1", default-features = false, features = [
+  "rust_backend",
+] }
 html2text = "0.17"
 libc = "0.2"
 mail-parser = { version = "1.1", features = ["full_encoding"] }
@@ -25,7 +28,18 @@ nnus-store = { path = "src/store" }
 nnus-sync = { path = "src/sync" }
 nnus-thread = { path = "src/thread" }
 roaring = "0.11"
+rcgen = { version = "0.13", default-features = false, features = [
+  "pem",
+  "ring",
+] }
 rusqlite = { version = "0.44", default-features = false, features = ["cache"] }
+rustls = { version = "0.23", default-features = false, features = [
+  "ring",
+  "std",
+  "tls12",
+] }
+rustls-native-certs = "0.8"
+rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -39,6 +53,10 @@ tokio = { version = "1", features = [
   "signal",
   "sync",
   "time",
+] }
+tokio-rustls = { version = "0.26", default-features = false, features = [
+  "ring",
+  "tls12",
 ] }
 toml = "0.8"
 tracing = "0.1"

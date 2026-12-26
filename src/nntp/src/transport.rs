@@ -18,15 +18,33 @@
 //! `OVER` / `HDR` fallback, and read-only verb auditing.
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::io;
 use std::marker::PhantomData;
+use std::sync::Arc;
 use std::time::Duration;
 
+use flate2::{
+    Compress, Compression, Decompress, FlushCompress, FlushDecompress,
+};
+use nnus_core::{
+    AuthError, AuthMode, CompressMode, CredentialSource,
+    GeneralConfig, ServerConfig, TlsMode,
+};
+use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio_rustls::client::TlsStream;
+use tracing::{debug, warn};
+use zeroize::Zeroize;
 
 use crate::overview::{OverviewFmt, RawOverview, parse_over_line};
 use crate::platform::enable_quickack;
+use crate::tls::{
+    build_tls_connector, format_protocol_version,
+    server_name_for_host,
+};
 use crate::{Mode, NntpError, ReadOnly, validate_readonly_command};
 
 /// Default maximum in-flight pipelined commands.
@@ -75,6 +93,28 @@ impl VerbAudit {
                     format!("LIST {sub}")
                 }
             }
+            "AUTHINFO" => {
+                let sub = parts
+                    .next()
+                    .map(str::to_ascii_uppercase)
+                    .unwrap_or_default();
+                if sub.is_empty() {
+                    "AUTHINFO".to_owned()
+                } else {
+                    format!("AUTHINFO {sub}")
+                }
+            }
+            "COMPRESS" => {
+                let sub = parts
+                    .next()
+                    .map(str::to_ascii_uppercase)
+                    .unwrap_or_default();
+                if sub.is_empty() {
+                    "COMPRESS".to_owned()
+                } else {
+                    format!("COMPRESS {sub}")
+                }
+            }
             other => other.to_owned(),
         };
         *self.counts.entry(key).or_insert(0) += 1;
@@ -119,10 +159,141 @@ pub struct Capabilities {
     pub has_reader: bool,
     /// True if `LIST` includes `OVERVIEW.FMT`.
     pub has_list_overview_fmt: bool,
+    /// True if server advertises `STARTTLS`.
+    #[serde(default)]
+    pub has_starttls: bool,
+    /// True if server advertises `COMPRESS DEFLATE`.
+    #[serde(default)]
+    pub has_compress_deflate: bool,
+    /// True if server advertises `AUTHINFO USER`.
+    #[serde(default)]
+    pub has_authinfo_user: bool,
+    /// Advertised SASL mechanism names, if any.
+    #[serde(default)]
+    pub sasl_mechanisms: Vec<String>,
+    /// Negotiated TLS version string (e.g. `"TLSv1.3"`, `"TLSv1.2"`).
+    #[serde(default)]
+    pub tls_version: Option<String>,
+    /// True if RFC 8054 `COMPRESS DEFLATE` is active on this session.
+    #[serde(default)]
+    pub compression_active: bool,
+    /// True if `AUTHINFO` succeeded on this session.
+    #[serde(default)]
+    pub authenticated: bool,
     /// Raw capability lines returned by `CAPABILITIES`.
     pub raw: Vec<String>,
     /// Parsed `LIST OVERVIEW.FMT` column mapping.
     pub overview_fmt: OverviewFmt,
+}
+
+/// Parameters controlling a read-only NNTP connection handshake.
+#[derive(Clone)]
+pub struct NntpConnectConfig {
+    /// Logical server name used for credential lookup.
+    pub server_name: String,
+    /// Target hostname or IP literal.
+    pub host: String,
+    /// Target TCP port.
+    pub port: u16,
+    /// Transport encryption policy.
+    pub tls: TlsMode,
+    /// RFC 8054 compression policy.
+    pub compress: CompressMode,
+    /// Explicitly allow `AUTHINFO` over unencrypted TCP.
+    pub allow_insecure_auth: bool,
+    /// Authentication timing when credentials are supplied.
+    pub auth_mode: Option<AuthMode>,
+    /// Per-operation socket I/O timeout.
+    pub io_timeout: Duration,
+    /// Optional custom TLS root certificates for offline tests.
+    pub custom_roots: Option<Vec<CertificateDer<'static>>>,
+}
+
+impl fmt::Debug for NntpConnectConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NntpConnectConfig")
+            .field("server_name", &self.server_name)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("tls", &self.tls)
+            .field("compress", &self.compress)
+            .field("allow_insecure_auth", &self.allow_insecure_auth)
+            .field("auth_mode", &self.auth_mode)
+            .field("io_timeout", &self.io_timeout)
+            .field(
+                "custom_roots_count",
+                &self.custom_roots.as_ref().map(Vec::len),
+            )
+            .finish()
+    }
+}
+
+impl NntpConnectConfig {
+    /// Build connection parameters from a validated [`ServerConfig`].
+    #[must_use]
+    pub fn from_server_config(
+        server_name: impl Into<String>,
+        server: &ServerConfig,
+        general: &GeneralConfig,
+    ) -> Self {
+        Self {
+            server_name: server_name.into(),
+            host: server.host.clone(),
+            port: server.effective_port(),
+            tls: server.effective_tls(),
+            compress: server.effective_compress(),
+            allow_insecure_auth: server.allow_insecure_auth,
+            auth_mode: server.auth.as_ref().map(|a| a.mode()),
+            io_timeout: Duration::from_secs(
+                server.effective_io_timeout_secs(general),
+            ),
+            custom_roots: None,
+        }
+    }
+
+    /// Build plaintext anonymous parameters from `host:port`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NntpError::MalformedCommand`] if `endpoint` lacks a
+    /// valid host or numeric port.
+    pub fn plain_endpoint(
+        endpoint: &str,
+        io_timeout: Duration,
+    ) -> Result<Self, NntpError> {
+        let (host, port) = split_host_port(endpoint)?;
+        Ok(Self {
+            server_name: endpoint.to_owned(),
+            host,
+            port,
+            tls: TlsMode::None,
+            compress: CompressMode::Off,
+            allow_insecure_auth: false,
+            auth_mode: None,
+            io_timeout,
+            custom_roots: None,
+        })
+    }
+
+    /// Return the formatted `host:port` address string.
+    #[must_use]
+    pub fn endpoint(&self) -> String {
+        if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+
+    /// Attach custom TLS root certificates for offline tests.
+    #[must_use]
+    pub fn with_custom_roots(
+        mut self,
+        roots: Vec<CertificateDer<'static>>,
+    ) -> Self {
+        self.custom_roots = Some(roots);
+        self
+    }
 }
 
 /// Result of `GROUP <name>`.
@@ -193,11 +364,181 @@ pub enum ArticleResult {
     },
 }
 
-/// Active async NNTP TCP connection with typestate mode guard `M`.
+enum BaseStream {
+    Plain(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+    Upgrading,
+}
+
+impl fmt::Debug for BaseStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Plain(_) => f.write_str("BaseStream::Plain"),
+            Self::Tls(_) => f.write_str("BaseStream::Tls"),
+            Self::Upgrading => f.write_str("BaseStream::Upgrading"),
+        }
+    }
+}
+
+impl BaseStream {
+    fn tcp_ref(&self) -> Option<&TcpStream> {
+        match self {
+            Self::Plain(s) => Some(s),
+            Self::Tls(s) => Some(s.get_ref().0),
+            Self::Upgrading => None,
+        }
+    }
+
+    const fn is_tls(&self) -> bool {
+        matches!(self, Self::Tls(_))
+    }
+
+    fn tls_version(&self) -> Option<String> {
+        match self {
+            Self::Tls(s) => format_protocol_version(
+                s.get_ref().1.protocol_version(),
+            ),
+            Self::Plain(_) | Self::Upgrading => None,
+        }
+    }
+
+    async fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(dst).await,
+            Self::Tls(s) => s.read(dst).await,
+            Self::Upgrading => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "stream is upgrading",
+            )),
+        }
+    }
+
+    async fn write_all_and_flush(
+        &mut self,
+        src: &[u8],
+    ) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.write_all(src).await,
+            Self::Tls(s) => {
+                s.write_all(src).await?;
+                s.flush().await
+            }
+            Self::Upgrading => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "stream is upgrading",
+            )),
+        }
+    }
+}
+
+struct DeflateCodec {
+    compressor: Compress,
+    decompressor: Decompress,
+    raw_in: Vec<u8>,
+    raw_pos: usize,
+    read_scratch: Vec<u8>,
+    write_scratch: Vec<u8>,
+}
+
+impl fmt::Debug for DeflateCodec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeflateCodec")
+            .field("buffered_in", &(self.raw_in.len() - self.raw_pos))
+            .finish()
+    }
+}
+
+impl DeflateCodec {
+    fn new(leftover: Vec<u8>) -> Self {
+        // RFC 8054 raw DEFLATE stream (zlib_header = false).
+        Self {
+            compressor: Compress::new(Compression::default(), false),
+            decompressor: Decompress::new(false),
+            raw_in: leftover,
+            raw_pos: 0,
+            read_scratch: vec![0u8; 64 * 1024],
+            write_scratch: vec![0u8; 8192],
+        }
+    }
+
+    fn compress_sync(
+        &mut self,
+        plain: &[u8],
+    ) -> Result<Vec<u8>, NntpError> {
+        let mut out = Vec::with_capacity(plain.len() + 16);
+        let mut in_pos = 0usize;
+        let tmp_len = self.write_scratch.len();
+
+        loop {
+            let before_in = self.compressor.total_in();
+            let before_out = self.compressor.total_out();
+            let _status = self
+                .compressor
+                .compress(
+                    &plain[in_pos..],
+                    &mut self.write_scratch,
+                    FlushCompress::Sync,
+                )
+                .map_err(|e| NntpError::Compression(e.to_string()))?;
+            let consumed =
+                (self.compressor.total_in() - before_in) as usize;
+            let produced =
+                (self.compressor.total_out() - before_out) as usize;
+            in_pos += consumed;
+            out.extend_from_slice(&self.write_scratch[..produced]);
+            if in_pos >= plain.len() && produced < tmp_len {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    fn inflate_step(
+        &mut self,
+        dst: &mut Vec<u8>,
+        max_out: usize,
+    ) -> Result<usize, NntpError> {
+        if self.raw_pos >= self.raw_in.len() {
+            return Ok(0);
+        }
+        let cap = max_out.clamp(4096, READ_CHUNK_BYTES);
+        let old_len = dst.len();
+        dst.resize(old_len + cap, 0);
+        let before_in = self.decompressor.total_in();
+        let before_out = self.decompressor.total_out();
+        let res = self.decompressor.decompress(
+            &self.raw_in[self.raw_pos..],
+            &mut dst[old_len..],
+            FlushDecompress::Sync,
+        );
+        let consumed =
+            (self.decompressor.total_in() - before_in) as usize;
+        let produced =
+            (self.decompressor.total_out() - before_out) as usize;
+        self.raw_pos += consumed;
+        if self.raw_pos == self.raw_in.len() {
+            self.raw_in.clear();
+            self.raw_pos = 0;
+        } else if self.raw_pos >= 1024 * 1024 {
+            self.raw_in.drain(..self.raw_pos);
+            self.raw_pos = 0;
+        }
+        dst.truncate(old_len + produced);
+        if let Err(err) = res {
+            return Err(NntpError::Compression(err.to_string()));
+        }
+        Ok(produced)
+    }
+}
+
+/// Active async NNTP connection with typestate mode guard `M`.
 #[derive(Debug)]
 pub struct NntpConn<M: Mode = ReadOnly> {
+    config: NntpConnectConfig,
     endpoint: String,
-    stream: TcpStream,
+    stream: BaseStream,
+    deflate: Option<DeflateCodec>,
+    auth: Option<Arc<dyn CredentialSource>>,
     buf: Vec<u8>,
     pos: usize,
     caps: Capabilities,
@@ -220,6 +561,18 @@ impl<M: Mode> NntpConn<M> {
         &self.caps
     }
 
+    /// True if TLS is active on this connection.
+    #[must_use]
+    pub const fn is_tls(&self) -> bool {
+        self.stream.is_tls()
+    }
+
+    /// True if RFC 8054 `COMPRESS DEFLATE` is active on this session.
+    #[must_use]
+    pub const fn is_compressed(&self) -> bool {
+        self.deflate.is_some()
+    }
+
     /// Current transmitted command verb audit counters.
     #[must_use]
     pub const fn audit(&self) -> &VerbAudit {
@@ -238,6 +591,12 @@ impl<M: Mode> NntpConn<M> {
         self.poisoned
     }
 
+    fn arm_quickack(&self) {
+        if let Some(tcp) = self.stream.tcp_ref() {
+            enable_quickack(tcp);
+        }
+    }
+
     fn compact_if_needed(&mut self) {
         if self.pos == self.buf.len() {
             self.buf.clear();
@@ -249,7 +608,10 @@ impl<M: Mode> NntpConn<M> {
     }
 
     async fn read_more(&mut self) -> Result<usize, NntpError> {
-        enable_quickack(&self.stream);
+        if self.deflate.is_some() {
+            return self.read_more_deflate().await;
+        }
+        self.arm_quickack();
         let old_len = self.buf.len();
         self.buf.resize(old_len + READ_CHUNK_BYTES, 0);
         let read_res = tokio::time::timeout(
@@ -271,12 +633,100 @@ impl<M: Mode> NntpConn<M> {
             }
         };
         self.buf.truncate(old_len + n);
-        enable_quickack(&self.stream);
+        self.arm_quickack();
         if n == 0 {
             self.poisoned = true;
             return Err(NntpError::UnexpectedEof);
         }
         Ok(n)
+    }
+
+    async fn read_more_deflate(
+        &mut self,
+    ) -> Result<usize, NntpError> {
+        loop {
+            if let Some(codec) = self.deflate.as_mut() {
+                match codec
+                    .inflate_step(&mut self.buf, READ_CHUNK_BYTES)
+                {
+                    Ok(n) if n > 0 => return Ok(n),
+                    Ok(_) => {}
+                    Err(err) => {
+                        self.poisoned = true;
+                        return Err(err);
+                    }
+                }
+            }
+
+            self.arm_quickack();
+            let Some(codec) = self.deflate.as_mut() else {
+                return Err(NntpError::ConnectionPoisoned);
+            };
+            let read_res = tokio::time::timeout(
+                self.io_timeout,
+                self.stream.read(&mut codec.read_scratch),
+            )
+            .await;
+            let n = match read_res {
+                Ok(Ok(n)) => n,
+                Ok(Err(e)) => {
+                    self.poisoned = true;
+                    return Err(NntpError::Io(e));
+                }
+                Err(_) => {
+                    self.poisoned = true;
+                    return Err(NntpError::Timeout);
+                }
+            };
+            self.arm_quickack();
+            if n == 0 {
+                self.poisoned = true;
+                return Err(NntpError::UnexpectedEof);
+            }
+            if let Some(codec) = self.deflate.as_mut() {
+                codec
+                    .raw_in
+                    .extend_from_slice(&codec.read_scratch[..n]);
+            }
+        }
+    }
+
+    async fn write_wire(
+        &mut self,
+        plain: &[u8],
+    ) -> Result<(), NntpError> {
+        let mut compressed_opt =
+            if let Some(codec) = self.deflate.as_mut() {
+                match codec.compress_sync(plain) {
+                    Ok(buf) => Some(buf),
+                    Err(err) => {
+                        self.poisoned = true;
+                        return Err(err);
+                    }
+                }
+            } else {
+                None
+            };
+        let payload = compressed_opt.as_deref().unwrap_or(plain);
+        let res = tokio::time::timeout(
+            self.io_timeout,
+            self.stream.write_all_and_flush(payload),
+        )
+        .await;
+        if let Some(mut c) = compressed_opt.take() {
+            c.zeroize();
+        }
+        match res {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => {
+                self.poisoned = true;
+                Err(NntpError::Io(e))
+            }
+            Err(_) => {
+                self.poisoned = true;
+                Err(NntpError::Timeout)
+            }
+        }
     }
 
     /// Read one CRLF-terminated status line in linear time.
@@ -444,16 +894,62 @@ impl NntpConn<ReadOnly> {
         io_timeout: Duration,
     ) -> Result<Self, NntpError> {
         let ep = endpoint.into();
-        let stream =
-            tokio::time::timeout(io_timeout, TcpStream::connect(&ep))
-                .await
-                .map_err(|_| NntpError::Timeout)??;
-        stream.set_nodelay(true)?;
-        enable_quickack(&stream);
+        let cfg = NntpConnectConfig::plain_endpoint(&ep, io_timeout)?;
+        Self::connect_readonly_configured(cfg, None).await
+    }
 
+    /// Connect in strict read-only mode using full TLS, `STARTTLS`,
+    /// `AUTHINFO`, and RFC 8054 `COMPRESS DEFLATE` negotiation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NntpError`] if TCP/TLS connect, `STARTTLS` upgrade,
+    /// authentication, compression, or handshake fails.
+    pub async fn connect_readonly_configured(
+        config: NntpConnectConfig,
+        auth: Option<Arc<dyn CredentialSource>>,
+    ) -> Result<Self, NntpError> {
+        let endpoint = config.endpoint();
+        let io_timeout = config.io_timeout;
+        let tcp = tokio::time::timeout(
+            io_timeout,
+            TcpStream::connect(&endpoint),
+        )
+        .await
+        .map_err(|_| NntpError::Timeout)??;
+        tcp.set_nodelay(true)?;
+        enable_quickack(&tcp);
+
+        let stream = match config.tls {
+            TlsMode::Implicit => {
+                let connector = build_tls_connector(
+                    config.custom_roots.as_deref(),
+                )?;
+                let server_name = server_name_for_host(&config.host)?;
+                let tls_stream = tokio::time::timeout(
+                    io_timeout,
+                    connector.connect(server_name, tcp),
+                )
+                .await
+                .map_err(|_| NntpError::Timeout)?
+                .map_err(|err| NntpError::Tls(err.to_string()))?;
+                BaseStream::Tls(Box::new(tls_stream))
+            }
+            TlsMode::Starttls | TlsMode::None | _ => {
+                BaseStream::Plain(tcp)
+            }
+        };
+
+        let mut caps = Capabilities {
+            tls_version: stream.tls_version(),
+            ..Capabilities::default()
+        };
         let mut conn = Self {
-            endpoint: ep,
+            config,
+            endpoint,
             stream,
+            deflate: None,
+            auth,
             buf: Vec::with_capacity(READ_CHUNK_BYTES),
             pos: 0,
             caps: Capabilities::default(),
@@ -462,6 +958,7 @@ impl NntpConn<ReadOnly> {
             poisoned: false,
             _mode: PhantomData,
         };
+        conn.caps.tls_version = caps.tls_version.take();
 
         // 1. Read server greeting banner (200 or 201).
         let (code, line, _) = conn.read_status_line().await?;
@@ -469,49 +966,380 @@ impl NntpConn<ReadOnly> {
             return Err(NntpError::Protocol { code, line });
         }
 
-        // 2. Switch from transit mode to NNRP reader mode.
-        conn.send_readonly_one("MODE READER").await?;
-        let (mcode, mline, _) = conn.read_status_line().await?;
+        // 2. When STARTTLS is requested, check CAPABILITIES and
+        //    upgrade before sending MODE READER or credentials.
+        if conn.config.tls == TlsMode::Starttls {
+            let saw_caps = conn.query_capabilities().await?;
+            if saw_caps && !conn.caps.has_starttls {
+                conn.poisoned = true;
+                return Err(NntpError::Tls(
+                    "server does not advertise STARTTLS".to_owned(),
+                ));
+            }
+            conn.upgrade_starttls().await?;
+            let _ = conn.query_capabilities().await?;
+            conn.negotiate_mode_reader().await?;
+        } else {
+            // Plain or implicit TLS: MODE READER then CAPABILITIES
+            // (preserving exact wire order for local archives/mocks).
+            conn.negotiate_mode_reader().await?;
+            let _ = conn.query_capabilities().await?;
+        }
+
+        // 3. Proactive AUTHINFO (strictly before COMPRESS DEFLATE).
+        if conn.config.auth_mode == Some(AuthMode::Proactive)
+            && conn.auth.is_some()
+        {
+            conn.authenticate_with_retry().await?;
+            let _ = conn.query_capabilities().await?;
+        }
+
+        // 4. Post-auth (or anonymous) RFC 8054 COMPRESS DEFLATE.
+        //    Never compress before OnDemand AUTHINFO completes.
+        if conn.can_enable_compression_now() {
+            conn.maybe_enable_compression().await?;
+        }
+
+        // 5. Preflight LIST OVERVIEW.FMT (with OnDemand 480 retry).
+        conn.preflight_overview_fmt().await?;
+
+        Ok(conn)
+    }
+
+    fn can_enable_compression_now(&self) -> bool {
+        if self.deflate.is_some() {
+            return false;
+        }
+        self.auth.is_none() || self.caps.authenticated
+    }
+
+    async fn query_capabilities(
+        &mut self,
+    ) -> Result<bool, NntpError> {
+        self.send_readonly_one("CAPABILITIES").await?;
+        let (ccode, _cline, _) = self.read_status_line().await?;
+        let tls_version = self.stream.tls_version();
+        let compression_active = self.deflate.is_some();
+        let authenticated = self.caps.authenticated;
+        let overview_fmt = self.caps.overview_fmt.clone();
+
+        if ccode == 101 {
+            let mut cap_lines = Vec::new();
+            self.read_multiline_lines(|l| {
+                cap_lines
+                    .push(String::from_utf8_lossy(l).into_owned());
+            })
+            .await?;
+            let mut fresh = Capabilities {
+                tls_version,
+                compression_active,
+                authenticated,
+                overview_fmt,
+                ..Capabilities::default()
+            };
+            parse_capabilities(&cap_lines, &mut fresh);
+            self.caps = fresh;
+            Ok(true)
+        } else {
+            self.caps.has_over = true;
+            self.caps.has_hdr = true;
+            self.caps.has_reader = true;
+            self.caps.tls_version = tls_version;
+            self.caps.compression_active = compression_active;
+            self.caps.authenticated = authenticated;
+            Ok(false)
+        }
+    }
+
+    async fn negotiate_mode_reader(
+        &mut self,
+    ) -> Result<(), NntpError> {
+        self.send_readonly_one("MODE READER").await?;
+        let (mcode, mline, _) = self.read_status_line().await?;
+        if mcode == 480
+            && self.auth.is_some()
+            && !self.caps.authenticated
+        {
+            self.authenticate_with_retry().await?;
+            self.send_readonly_one("MODE READER").await?;
+            let (rcode, rline, _) = self.read_status_line().await?;
+            if rcode != 200 && rcode != 201 && rcode != 500 {
+                return Err(NntpError::Protocol {
+                    code: rcode,
+                    line: rline,
+                });
+            }
+            return Ok(());
+        }
         if mcode != 200 && mcode != 201 && mcode != 500 {
             return Err(NntpError::Protocol {
                 code: mcode,
                 line: mline,
             });
         }
+        Ok(())
+    }
 
-        // 3. Query CAPABILITIES.
-        conn.send_readonly_one("CAPABILITIES").await?;
-        let (ccode, _cline, _) = conn.read_status_line().await?;
-        if ccode == 101 {
-            let mut cap_lines = Vec::new();
-            conn.read_multiline_lines(|l| {
-                cap_lines
-                    .push(String::from_utf8_lossy(l).into_owned());
-            })
-            .await?;
-            parse_capabilities(&cap_lines, &mut conn.caps);
-        } else {
-            // Legacy server without CAPABILITIES: assume OVER/HDR.
-            conn.caps.has_over = true;
-            conn.caps.has_hdr = true;
-            conn.caps.has_reader = true;
+    async fn upgrade_starttls(&mut self) -> Result<(), NntpError> {
+        self.send_readonly_one("STARTTLS").await?;
+        let (code, line, _) = self.read_status_line().await?;
+        if code != 382 {
+            self.poisoned = true;
+            return Err(NntpError::Tls(format!(
+                "STARTTLS rejected with status {code}: {line}"
+            )));
+        }
+        // Anti-injection check (RFC 4642): no plaintext bytes may be
+        // queued after the 382 response prior to TLS negotiation.
+        if self.pos != self.buf.len() {
+            self.poisoned = true;
+            return Err(NntpError::Tls(
+                "unexpected plaintext bytes after STARTTLS 382"
+                    .to_owned(),
+            ));
+        }
+        self.buf.clear();
+        self.pos = 0;
+
+        let connector =
+            build_tls_connector(self.config.custom_roots.as_deref())?;
+        let server_name = server_name_for_host(&self.config.host)?;
+        let prev = std::mem::replace(
+            &mut self.stream,
+            BaseStream::Upgrading,
+        );
+        let BaseStream::Plain(tcp) = prev else {
+            self.poisoned = true;
+            return Err(NntpError::Tls(
+                "STARTTLS attempted on non-plain stream".to_owned(),
+            ));
+        };
+        let tls_res = tokio::time::timeout(
+            self.io_timeout,
+            connector.connect(server_name, tcp),
+        )
+        .await;
+        let tls_stream = match tls_res {
+            Ok(Ok(s)) => s,
+            Ok(Err(err)) => {
+                self.poisoned = true;
+                return Err(NntpError::Tls(err.to_string()));
+            }
+            Err(_) => {
+                self.poisoned = true;
+                return Err(NntpError::Timeout);
+            }
+        };
+        self.stream = BaseStream::Tls(Box::new(tls_stream));
+        self.caps.tls_version = self.stream.tls_version();
+        debug!(
+            server = %self.config.server_name,
+            tls = ?self.caps.tls_version,
+            "STARTTLS upgrade complete"
+        );
+        Ok(())
+    }
+
+    async fn authenticate_with_retry(
+        &mut self,
+    ) -> Result<(), NntpError> {
+        if !self.is_tls() && !self.config.allow_insecure_auth {
+            self.poisoned = true;
+            return Err(NntpError::InsecureAuthDisallowed);
+        }
+        let Some(source) = self.auth.clone() else {
+            return Err(NntpError::Auth(AuthError::NotConfigured(
+                self.config.server_name.clone(),
+            )));
+        };
+
+        for attempt in 0..2u8 {
+            let creds =
+                source.resolve(&self.config.server_name).await?;
+            let cred_gen = creds.generation();
+            match self
+                .try_authinfo_user_pass(
+                    creds.username(),
+                    creds.password().expose(),
+                )
+                .await
+            {
+                Ok(()) => {
+                    self.caps.authenticated = true;
+                    return Ok(());
+                }
+                Err(AuthAttemptError::Rejected) if attempt == 0 => {
+                    source
+                        .invalidate(
+                            &self.config.server_name,
+                            cred_gen,
+                        )
+                        .await;
+                    debug!(
+                        server = %self.config.server_name,
+                        "AUTHINFO rejected; refreshing once"
+                    );
+                }
+                Err(AuthAttemptError::Rejected) => {
+                    self.poisoned = true;
+                    return Err(NntpError::Auth(
+                        AuthError::AuthenticationFailed(
+                            self.config.server_name.clone(),
+                        ),
+                    ));
+                }
+                Err(AuthAttemptError::Transport(err)) => {
+                    return Err(err);
+                }
+            }
+        }
+        self.poisoned = true;
+        Err(NntpError::Auth(AuthError::AuthenticationFailed(
+            self.config.server_name.clone(),
+        )))
+    }
+
+    async fn try_authinfo_user_pass(
+        &mut self,
+        username: &str,
+        password: &str,
+    ) -> Result<(), AuthAttemptError> {
+        let mut user_cmd = format!("AUTHINFO USER {username}");
+        let res =
+            self.send_readonly_one_sensitive(&mut user_cmd).await;
+        if let Err(err) = res {
+            return Err(AuthAttemptError::Transport(err));
+        }
+        let (ucode, uline, _) = self
+            .read_status_line()
+            .await
+            .map_err(AuthAttemptError::Transport)?;
+        match ucode {
+            281 => return Ok(()),
+            381 => {}
+            481 | 482 | 502 => {
+                return Err(AuthAttemptError::Rejected);
+            }
+            _ => {
+                self.poisoned = true;
+                return Err(AuthAttemptError::Transport(
+                    NntpError::Protocol {
+                        code: ucode,
+                        line: uline,
+                    },
+                ));
+            }
         }
 
-        // 4. Preflight LIST OVERVIEW.FMT.
-        conn.send_readonly_one("LIST OVERVIEW.FMT").await?;
-        let (fcode, _fline, _) = conn.read_status_line().await?;
+        let mut pass_cmd = format!("AUTHINFO PASS {password}");
+        let pres =
+            self.send_readonly_one_sensitive(&mut pass_cmd).await;
+        if let Err(err) = pres {
+            return Err(AuthAttemptError::Transport(err));
+        }
+        let (pcode, pline, _) = self
+            .read_status_line()
+            .await
+            .map_err(AuthAttemptError::Transport)?;
+        match pcode {
+            281 => Ok(()),
+            481 | 482 | 502 => Err(AuthAttemptError::Rejected),
+            _ => {
+                self.poisoned = true;
+                Err(AuthAttemptError::Transport(
+                    NntpError::Protocol {
+                        code: pcode,
+                        line: pline,
+                    },
+                ))
+            }
+        }
+    }
+
+    async fn maybe_enable_compression(
+        &mut self,
+    ) -> Result<(), NntpError> {
+        if self.deflate.is_some() {
+            return Ok(());
+        }
+        match self.config.compress {
+            CompressMode::Off => return Ok(()),
+            CompressMode::Auto if !self.caps.has_compress_deflate => {
+                return Ok(());
+            }
+            CompressMode::On if !self.caps.has_compress_deflate => {
+                self.poisoned = true;
+                return Err(NntpError::Compression(
+                    "server does not advertise COMPRESS DEFLATE"
+                        .to_owned(),
+                ));
+            }
+            CompressMode::Auto | CompressMode::On | _ => {}
+        }
+
+        self.send_readonly_one("COMPRESS DEFLATE").await?;
+        let (code, line, _) = self.read_status_line().await?;
+        if code == 206 {
+            let leftover = self.buf[self.pos..].to_vec();
+            self.buf.clear();
+            self.pos = 0;
+            self.deflate = Some(DeflateCodec::new(leftover));
+            self.caps.compression_active = true;
+            debug!(
+                server = %self.config.server_name,
+                "RFC 8054 COMPRESS DEFLATE activated"
+            );
+            return Ok(());
+        }
+        if self.config.compress == CompressMode::On {
+            self.poisoned = true;
+            return Err(NntpError::Compression(format!(
+                "COMPRESS DEFLATE rejected with {code}: {line}"
+            )));
+        }
+        warn!(
+            server = %self.config.server_name,
+            code,
+            "COMPRESS DEFLATE declined in auto mode; staying plain"
+        );
+        Ok(())
+    }
+
+    async fn handle_on_demand_480(
+        &mut self,
+    ) -> Result<bool, NntpError> {
+        if self.caps.authenticated || self.auth.is_none() {
+            return Ok(false);
+        }
+        self.authenticate_with_retry().await?;
+        let _ = self.query_capabilities().await?;
+        if self.can_enable_compression_now() {
+            self.maybe_enable_compression().await?;
+        }
+        Ok(true)
+    }
+
+    async fn preflight_overview_fmt(
+        &mut self,
+    ) -> Result<(), NntpError> {
+        self.send_readonly_one("LIST OVERVIEW.FMT").await?;
+        let (mut fcode, _fline, _) = self.read_status_line().await?;
+        if fcode == 480 && self.handle_on_demand_480().await? {
+            self.send_readonly_one("LIST OVERVIEW.FMT").await?;
+            let (rc, _rl, _) = self.read_status_line().await?;
+            fcode = rc;
+        }
         if fcode == 215 {
             let mut strs = Vec::new();
-            conn.read_multiline_lines(|l| {
+            self.read_multiline_lines(|l| {
                 strs.push(String::from_utf8_lossy(l).into_owned());
             })
             .await?;
-            conn.caps.overview_fmt = OverviewFmt::parse(&strs);
+            self.caps.overview_fmt = OverviewFmt::parse(&strs);
         } else {
-            conn.caps.overview_fmt = OverviewFmt::default();
+            self.caps.overview_fmt = OverviewFmt::default();
         }
-
-        Ok(conn)
+        Ok(())
     }
 
     async fn send_readonly_one(
@@ -526,22 +1354,30 @@ impl NntpConn<ReadOnly> {
         let mut wire = Vec::with_capacity(cmd.len() + 2);
         wire.extend_from_slice(cmd.as_bytes());
         wire.extend_from_slice(b"\r\n");
-        match tokio::time::timeout(
-            self.io_timeout,
-            self.stream.write_all(&wire),
-        )
-        .await
-        {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => {
-                self.poisoned = true;
-                Err(NntpError::Io(e))
-            }
-            Err(_) => {
-                self.poisoned = true;
-                Err(NntpError::Timeout)
-            }
+        self.write_wire(&wire).await
+    }
+
+    async fn send_readonly_one_sensitive(
+        &mut self,
+        cmd: &mut String,
+    ) -> Result<(), NntpError> {
+        if self.poisoned {
+            cmd.zeroize();
+            return Err(NntpError::ConnectionPoisoned);
         }
+        let valid = validate_readonly_command(cmd);
+        if let Err(err) = valid {
+            cmd.zeroize();
+            return Err(err);
+        }
+        self.audit.record(cmd);
+        let mut wire = Vec::with_capacity(cmd.len() + 2);
+        wire.extend_from_slice(cmd.as_bytes());
+        wire.extend_from_slice(b"\r\n");
+        cmd.zeroize();
+        let res = self.write_wire(&wire).await;
+        wire.zeroize();
+        res
     }
 
     async fn send_readonly_batch(
@@ -562,22 +1398,7 @@ impl NntpConn<ReadOnly> {
             wire.extend_from_slice(cmd.as_bytes());
             wire.extend_from_slice(b"\r\n");
         }
-        match tokio::time::timeout(
-            self.io_timeout,
-            self.stream.write_all(&wire),
-        )
-        .await
-        {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => {
-                self.poisoned = true;
-                Err(NntpError::Io(e))
-            }
-            Err(_) => {
-                self.poisoned = true;
-                Err(NntpError::Timeout)
-            }
-        }
+        self.write_wire(&wire).await
     }
 
     /// List active newsgroups via `LIST ACTIVE`.
@@ -589,7 +1410,13 @@ impl NntpConn<ReadOnly> {
         &mut self,
     ) -> Result<Vec<ActiveGroup>, NntpError> {
         self.send_readonly_one("LIST ACTIVE").await?;
-        let (code, line, _) = self.read_status_line().await?;
+        let (mut code, mut line, _) = self.read_status_line().await?;
+        if code == 480 && self.handle_on_demand_480().await? {
+            self.send_readonly_one("LIST ACTIVE").await?;
+            let (rc, rl, _) = self.read_status_line().await?;
+            code = rc;
+            line = rl;
+        }
         if code != 215 {
             return Err(NntpError::Protocol { code, line });
         }
@@ -644,7 +1471,13 @@ impl NntpConn<ReadOnly> {
             None => "LIST NEWSGROUPS".to_owned(),
         };
         self.send_readonly_one(&cmd).await?;
-        let (code, line, _) = self.read_status_line().await?;
+        let (mut code, mut line, _) = self.read_status_line().await?;
+        if code == 480 && self.handle_on_demand_480().await? {
+            self.send_readonly_one(&cmd).await?;
+            let (rc, rl, _) = self.read_status_line().await?;
+            code = rc;
+            line = rl;
+        }
         if code != 215 {
             return Err(NntpError::Protocol { code, line });
         }
@@ -683,7 +1516,13 @@ impl NntpConn<ReadOnly> {
         validate_token_arg(group)?;
         let cmd = format!("GROUP {group}");
         self.send_readonly_one(&cmd).await?;
-        let (code, line, _) = self.read_status_line().await?;
+        let (mut code, mut line, _) = self.read_status_line().await?;
+        if code == 480 && self.handle_on_demand_480().await? {
+            self.send_readonly_one(&cmd).await?;
+            let (rc, rl, _) = self.read_status_line().await?;
+            code = rc;
+            line = rl;
+        }
         if code != 211 {
             return Err(NntpError::Protocol { code, line });
         }
@@ -1232,6 +2071,39 @@ fn parse_hdr_line(line: &[u8]) -> Option<(u32, String)> {
     Some((num, String::from_utf8_lossy(rest).into_owned()))
 }
 
+enum AuthAttemptError {
+    Rejected,
+    Transport(NntpError),
+}
+
+fn split_host_port(
+    endpoint: &str,
+) -> Result<(String, u16), NntpError> {
+    let trimmed = endpoint.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((host, port_part)) = rest.split_once("]:") else {
+            return Err(NntpError::MalformedCommand);
+        };
+        let port = port_part
+            .parse::<u16>()
+            .map_err(|_| NntpError::MalformedCommand)?;
+        if host.is_empty() || port == 0 {
+            return Err(NntpError::MalformedCommand);
+        }
+        return Ok((host.to_owned(), port));
+    }
+    let Some((host, port_part)) = trimmed.rsplit_once(':') else {
+        return Err(NntpError::MalformedCommand);
+    };
+    let port = port_part
+        .parse::<u16>()
+        .map_err(|_| NntpError::MalformedCommand)?;
+    if host.is_empty() || port == 0 {
+        return Err(NntpError::MalformedCommand);
+    }
+    Ok((host.to_owned(), port))
+}
+
 fn parse_capabilities(lines: &[String], caps: &mut Capabilities) {
     for l in lines {
         let text = l.trim().to_owned();
@@ -1252,6 +2124,27 @@ fn parse_capabilities(lines: &[String], caps: &mut Capabilities) {
             "OVER" => caps.has_over = true,
             "HDR" => caps.has_hdr = true,
             "READER" => caps.has_reader = true,
+            "STARTTLS" => caps.has_starttls = true,
+            "COMPRESS" => {
+                for tok in parts {
+                    if tok.eq_ignore_ascii_case("DEFLATE") {
+                        caps.has_compress_deflate = true;
+                    }
+                }
+            }
+            "AUTHINFO" => {
+                for tok in parts {
+                    if tok.eq_ignore_ascii_case("USER") {
+                        caps.has_authinfo_user = true;
+                    }
+                }
+            }
+            "SASL" => {
+                for tok in parts {
+                    caps.sasl_mechanisms
+                        .push(tok.to_ascii_uppercase());
+                }
+            }
             "LIST" => {
                 for tok in parts {
                     if tok.eq_ignore_ascii_case("OVERVIEW.FMT") {

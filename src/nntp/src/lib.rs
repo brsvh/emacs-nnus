@@ -34,21 +34,25 @@
 
 mod overview;
 mod platform;
+mod pool;
+mod tls;
 mod transport;
 
 use std::io;
 use std::marker::PhantomData;
 
+use nnus_core::AuthError;
 use thiserror::Error;
 
 pub use overview::{
     OverviewField, OverviewFmt, RawOverview, parse_over_line,
     parse_xref,
 };
+pub use pool::{PooledConn, ServerPool};
 pub use transport::{
     ActiveGroup, ArticleResult, Capabilities, DEFAULT_IO_TIMEOUT,
     GroupInfo, MAX_IN_FLIGHT_DEFAULT, NewsgroupDescription, NntpConn,
-    OverBatchOutput, VerbAudit,
+    NntpConnectConfig, OverBatchOutput, VerbAudit,
 };
 
 mod private {
@@ -126,11 +130,30 @@ pub enum NntpError {
         /// Full response line returned by server.
         line: String,
     },
+
+    /// TLS handshake, certificate, or `STARTTLS` negotiation error.
+    #[error("NNTP TLS error: {0}")]
+    Tls(String),
+
+    /// Credential lookup or server authentication failure.
+    #[error("NNTP authentication error: {0}")]
+    Auth(#[from] AuthError),
+
+    /// Refused to transmit `AUTHINFO` over unencrypted TCP.
+    #[error(
+        "refusing AUTHINFO over plaintext TCP without explicit opt-in"
+    )]
+    InsecureAuthDisallowed,
+
+    /// RFC 8054 `COMPRESS DEFLATE` negotiation or codec failure.
+    #[error("NNTP compression error: {0}")]
+    Compression(String),
 }
 
 /// Read-only NNTP command whitelist permitted on read-only archives.
 const READONLY_VERBS: &[&str] = &[
     "ARTICLE",
+    "AUTHINFO",
     "BODY",
     "CAPABILITIES",
     "COMPRESS",
@@ -141,6 +164,7 @@ const READONLY_VERBS: &[&str] = &[
     "MODE",
     "OVER",
     "QUIT",
+    "STARTTLS",
     "STAT",
     "XHDR",
     "XOVER",
@@ -192,6 +216,29 @@ pub fn validate_readonly_command(
                 "COMPRESS {}",
                 arg.unwrap_or_default()
             )));
+        }
+    }
+
+    if verb == "STARTTLS" && parts.next().is_some() {
+        return Err(NntpError::ForbiddenVerb(
+            "STARTTLS <args>".to_owned(),
+        ));
+    }
+
+    if verb == "AUTHINFO" {
+        let sub = parts.next().map(str::to_ascii_uppercase);
+        match sub.as_deref() {
+            Some("USER" | "PASS") => {
+                if parts.next().is_none() {
+                    return Err(NntpError::MalformedCommand);
+                }
+            }
+            _ => {
+                return Err(NntpError::ForbiddenVerb(format!(
+                    "AUTHINFO {}",
+                    sub.unwrap_or_default()
+                )));
+            }
         }
     }
 
@@ -288,6 +335,9 @@ mod tests {
             "BODY 42",
             "ARTICLE <a@b>",
             "STAT <a@b>",
+            "STARTTLS",
+            "AUTHINFO USER alice",
+            "AUTHINFO PASS secret",
             "COMPRESS DEFLATE",
             "QUIT",
         ];
@@ -312,6 +362,10 @@ mod tests {
             "XBATCH 1024",
             "MODE STREAM",
             "COMPRESS ZSTD",
+            "STARTTLS extra",
+            "AUTHINFO GENERIC foo",
+            "AUTHINFO USER",
+            "AUTHINFO PASS",
             "CAPABILITIES\r\nPOST",
             "GROUP a\0b",
             "GROUP a\x7fb",

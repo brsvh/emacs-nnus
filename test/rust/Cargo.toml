@@ -8,6 +8,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+flate2.workspace = true
 libc.workspace = true
 nnus-core.workspace = true
 nnus-mime.workspace = true
@@ -17,10 +18,14 @@ nnus-proto.workspace = true
 nnus-store.workspace = true
 nnus-sync.workspace = true
 nnus-thread.workspace = true
+rcgen.workspace = true
 rusqlite.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 
 [lints]
 workspace = true

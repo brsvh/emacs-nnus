@@ -16,6 +16,7 @@
 //! Shared integration-test harness, mocks, and fixture helpers.
 
 pub mod mock_nntp;
+pub mod mock_tls_nntp;
 
 use std::path::PathBuf;
 
