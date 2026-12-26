@@ -17,9 +17,10 @@
 //! `global_marks` recomputation (§4.9).
 
 use std::collections::HashMap;
+use std::fs;
 use std::path::Path;
 
-use nnus_pack::{FsckOptions, fsck_pack};
+use nnus_pack::{FsckOptions, PackDict, fsck_pack};
 use roaring::RoaringBitmap;
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde::Serialize;
@@ -405,27 +406,99 @@ pub fn recover_connection(
 ) -> Result<(GlobalMarks, RecoveryReport), StoreError> {
     let mut report = RecoveryReport::default();
 
-    // R2: check/repair any state=0 (open) packfiles recorded in DB.
+    // R2: check/repair any state=0 (open) packfiles recorded in DB,
+    // loading their registered Zstd dictionary when `pack.dict > 0`.
     {
-        let mut stmt =
-            conn.prepare("SELECT path FROM pack WHERE state = 0")?;
-        let paths: Vec<String> = stmt
-            .query_map([], |r| r.get(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        for p in paths {
-            let path = Path::new(&p);
+        struct OpenPackRow {
+            id: i64,
+            path: String,
+            dict_id: i64,
+            dict_scope: String,
+            dict_path: String,
+        }
+        let open_packs: Vec<OpenPackRow> = {
+            let mut stmt = conn.prepare(concat!(
+                "SELECT p.id, p.path, p.dict, z.scope, z.path ",
+                "FROM pack p JOIN zdict z ON z.id = p.dict ",
+                "WHERE p.state = 0"
+            ))?;
+            stmt.query_map([], |r| {
+                Ok(OpenPackRow {
+                    id: r.get(0)?,
+                    path: r.get(1)?,
+                    dict_id: r.get(2)?,
+                    dict_scope: r.get(3)?,
+                    dict_path: r.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        let mut repaired_rows: Vec<(i64, i64, i64)> = Vec::new();
+        for row in open_packs {
+            let path = Path::new(&row.path);
             if !path.is_file() {
                 continue;
             }
             report.open_packs_checked += 1;
-            if let Ok(rep) = fsck_pack(
-                path,
-                None,
-                FsckOptions { repair_open: true },
-            ) && rep.repaired
+            let dict = if row.dict_id > 0
+                && !row.dict_path.trim().is_empty()
             {
+                let did =
+                    u32::try_from(row.dict_id).map_err(|_| {
+                        StoreError::InvalidInput(
+                            "zdict id overflow".to_owned(),
+                        )
+                    })?;
+                Some(
+                    PackDict::load(
+                        did,
+                        &row.dict_scope,
+                        Path::new(&row.dict_path),
+                    )
+                    .map_err(|e| {
+                        StoreError::InvalidInput(format!(
+                            "R2 dict load for {}: {e}",
+                            row.path
+                        ))
+                    })?,
+                )
+            } else {
+                None
+            };
+            let rep = fsck_pack(
+                path,
+                dict.as_ref(),
+                FsckOptions { repair_open: true },
+            )
+            .map_err(|e| {
+                StoreError::InvalidInput(format!(
+                    "R2 fsck failed for {}: {e}",
+                    row.path
+                ))
+            })?;
+            if rep.repaired {
                 report.open_packs_repaired += 1;
+                let new_len = fs::metadata(path)
+                    .map(|m| i64::try_from(m.len()).unwrap_or(0))
+                    .unwrap_or(0);
+                let frames =
+                    i64::try_from(rep.valid_records).unwrap_or(0);
+                repaired_rows.push((row.id, frames, new_len));
             }
+        }
+        if !repaired_rows.is_empty() {
+            let tx = conn.transaction()?;
+            {
+                let mut upd = tx.prepare_cached(concat!(
+                    "UPDATE pack SET frames = ?1, bytes = ?2, ",
+                    "live_frames = MIN(live_frames, ?1) ",
+                    "WHERE id = ?3"
+                ))?;
+                for (pid, frames, bytes) in repaired_rows {
+                    upd.execute((frames, bytes, pid))?;
+                }
+            }
+            tx.commit()?;
         }
     }
 

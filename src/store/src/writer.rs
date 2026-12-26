@@ -1403,16 +1403,22 @@ impl WriterEngine {
         )?;
 
         {
+            let mut folder_existing_marks: HashMap<
+                i64,
+                (RoaringBitmap, RoaringBitmap, RoaringBitmap),
+            > = HashMap::new();
             let mut sel_msg = tx.prepare_cached(concat!(
                 "SELECT id, state FROM message ",
                 "WHERE mid_h = ?1 AND mid = ?2"
             ))?;
             let mut upg_phantom = tx.prepare_cached(concat!(
                 "UPDATE message SET ",
-                "state = 1, date = ?1, arrived = ?2, bytes = ?3, ",
-                "lines = ?4, subj_h = ?5, subject = ?6, ",
-                "author = ?7, refs = ?8 ",
-                "WHERE id = ?9 AND state = 0"
+                "state = 1, ",
+                "thread_flags = thread_flags | ?1, ",
+                "date = ?2, arrived = ?3, bytes = ?4, ",
+                "lines = ?5, subj_h = ?6, subject = ?7, ",
+                "author = ?8, refs = ?9 ",
+                "WHERE id = ?10 AND state = 0"
             ))?;
             let mut ins_msg = tx.prepare_cached(concat!(
                 "INSERT INTO message(",
@@ -1420,10 +1426,13 @@ impl WriterEngine {
                 "arrived, root, bytes, lines, subj_h, mid, subject, ",
                 "author, refs",
                 ") VALUES (",
-                "?1, ?2, 1, 0, 0, ?3, ?4, ?1, ?5, ?6, ?7, ?8, ?9, ",
-                "?10, ?11",
+                "?1, ?2, 1, 0, ?3, ?4, ?5, ?1, ?6, ?7, ?8, ?9, ",
+                "?10, ?11, ?12",
                 ")"
             ))?;
+            let mut ins_iq = tx.prepare_cached(
+                "INSERT INTO index_queue(aid, op) VALUES (?1, 1)",
+            )?;
             let mut ins_mem = tx.prepare_cached(concat!(
                 "INSERT OR IGNORE INTO membership(",
                 "folder, epoch, num, aid, sflags",
@@ -1458,9 +1467,12 @@ impl WriterEngine {
                     })
                     .optional()?;
 
+                let malformed_bit: i64 =
+                    if row.refs_malformed { 1 << 3 } else { 0 };
                 let (aid, existed) = match existing {
                     Some((id, 0)) => {
                         upg_phantom.execute((
+                            malformed_bit,
                             row.date,
                             now,
                             row.bytes,
@@ -1471,16 +1483,25 @@ impl WriterEngine {
                             row.refs.as_deref(),
                             id,
                         ))?;
+                        ins_iq.execute([id])?;
                         messages_inserted += 1;
                         (id, false)
                     }
                     Some((id, _)) => (id, true),
                     None => {
                         let assigned = next_aid;
+                        if u32::try_from(assigned).is_err() {
+                            return Err(StoreError::InvalidInput(
+                                format!(
+                                    "aid {assigned} exceeds u32::MAX"
+                                ),
+                            ));
+                        }
                         next_aid += 1;
                         ins_msg.execute((
                             assigned,
                             row.mid_h,
+                            malformed_bit,
                             row.date,
                             now,
                             row.bytes,
@@ -1491,6 +1512,7 @@ impl WriterEngine {
                             &row.author,
                             row.refs.as_deref(),
                         ))?;
+                        ins_iq.execute([assigned])?;
                         messages_inserted += 1;
                         (assigned, false)
                     }
@@ -1510,6 +1532,38 @@ impl WriterEngine {
                         .or_insert_with(|| (epoch, Vec::new()))
                         .1
                         .push(row.num);
+                    if let std::collections::hash_map::Entry::Vacant(
+                        entry,
+                    ) = folder_existing_marks.entry(folder_id)
+                    {
+                        let (_, _, rbm) = load_folder_mark_bitmap(
+                            &tx,
+                            folder_id,
+                            MarkKind::Read,
+                        )?;
+                        let (_, _, tbm) = load_folder_mark_bitmap(
+                            &tx,
+                            folder_id,
+                            MarkKind::Ticked,
+                        )?;
+                        let (_, _, dbm) = load_folder_mark_bitmap(
+                            &tx,
+                            folder_id,
+                            MarkKind::Dormant,
+                        )?;
+                        entry.insert((rbm, tbm, dbm));
+                    }
+                    let (pre_read, pre_tick, pre_dorm) =
+                        folder_existing_marks.get(&folder_id).map_or(
+                            (false, false, false),
+                            |(r, t, d)| {
+                                (
+                                    r.contains(row.num),
+                                    t.contains(row.num),
+                                    d.contains(row.num),
+                                )
+                            },
+                        );
                     let seen = (row.sflags & 1) != 0;
                     let flagged = (row.sflags & 4) != 0;
                     if seen {
@@ -1518,7 +1572,7 @@ impl WriterEngine {
                             .or_insert_with(|| (epoch, Vec::new()))
                             .1
                             .push(row.num);
-                    } else {
+                    } else if !pre_read {
                         *folder_new_unread
                             .entry(folder_id)
                             .or_insert(0) += 1;
@@ -1530,15 +1584,17 @@ impl WriterEngine {
                             .1
                             .push(row.num);
                     }
-                    // Contract 4: adding an unseen/unflagged
-                    // membership can only change global_marks if
-                    // this aid currently has ReadAll set (or was
-                    // already touched earlier in this batch).
                     let may_clear_read_all = existed
                         && (u32::try_from(aid).is_ok_and(|id| {
                             read_all_bm.contains(id)
                         }) || affected_aids.contains(&aid));
-                    if may_clear_read_all || seen || flagged {
+                    if may_clear_read_all
+                        || seen
+                        || flagged
+                        || pre_read
+                        || pre_tick
+                        || pre_dorm
+                    {
                         affected_aids.insert(aid);
                     }
                 }
@@ -1625,11 +1681,15 @@ impl WriterEngine {
         op: MarkOp,
     ) -> Result<MarkUpdateResult, StoreError> {
         let tx = self.conn.transaction()?;
-        let (epoch, _old_unread): (i64, i64) = tx
-            .query_row(
-                "SELECT epoch, unread FROM folder WHERE id = ?1",
+        let (account_id, account_kind, epoch): (i64, String, i64) =
+            tx.query_row(
+                concat!(
+                    "SELECT f.account, a.kind, f.epoch ",
+                    "FROM folder f JOIN account a ",
+                    "ON a.id = f.account WHERE f.id = ?1"
+                ),
                 [folder.get()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?
             .ok_or_else(|| {
@@ -1698,6 +1758,81 @@ impl WriterEngine {
             }
         }
 
+        // Propagate Read/Unread marks across sibling NNTP groups
+        // sharing an `aid` (crossposted via Xref, §2.3 & §3.5), while
+        // keeping IMAP and other accounts strictly folder-local.
+        if account_kind == "nntp"
+            && kind == MarkKind::Read
+            && !affected_aids.is_empty()
+        {
+            let mut sib_nums: HashMap<i64, (i64, Vec<u32>)> =
+                HashMap::new();
+            {
+                let mut sib_stmt = tx.prepare_cached(concat!(
+                    "SELECT m.folder, f.epoch, m.num ",
+                    "FROM membership m ",
+                    "JOIN folder f ON f.id = m.folder ",
+                    "AND f.epoch = m.epoch ",
+                    "WHERE m.aid = ?1 AND f.account = ?2 ",
+                    "AND m.folder <> ?3"
+                ))?;
+                for &aid in &affected_aids {
+                    let rows = sib_stmt.query_map(
+                        (aid, account_id, folder.get()),
+                        |r| {
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                r.get::<_, i64>(1)?,
+                                r.get::<_, i64>(2)?,
+                            ))
+                        },
+                    )?;
+                    for row in rows {
+                        let (sfid, sepoch, snum_i64) = row?;
+                        if let Ok(snum) = u32::try_from(snum_i64) {
+                            sib_nums
+                                .entry(sfid)
+                                .or_insert_with(|| {
+                                    (sepoch, Vec::new())
+                                })
+                                .1
+                                .push(snum);
+                        }
+                    }
+                }
+            }
+
+            for (sfid, (sepoch, snums)) in sib_nums {
+                let (_, mut sver, mut sbm) = load_folder_mark_bitmap(
+                    &tx,
+                    sfid,
+                    MarkKind::Read,
+                )?;
+                for snum in snums {
+                    if set_bit {
+                        sbm.insert(snum);
+                    } else {
+                        sbm.remove(snum);
+                    }
+                }
+                sver += 1;
+                write_folder_mark_bitmap(
+                    &tx,
+                    sfid,
+                    MarkKind::Read,
+                    sepoch,
+                    sver,
+                    &sbm,
+                )?;
+                let sib_unread =
+                    compute_folder_unread(&tx, sfid, sepoch, &sbm)?;
+                tx.execute(
+                    "UPDATE folder SET unread = ?1 WHERE id = ?2",
+                    (sib_unread, sfid),
+                )?;
+            }
+        }
+
         let pending = recalc_global_marks_in_tx(
             &tx,
             &self.global_marks,
@@ -1736,6 +1871,17 @@ impl WriterEngine {
                     folder.get()
                 ))
             })?;
+
+        let displaced_aid: Option<i64> = tx
+            .query_row(
+                concat!(
+                    "SELECT aid FROM membership ",
+                    "WHERE folder = ?1 AND epoch = ?2 AND num = ?3"
+                ),
+                (folder.get(), epoch.get(), i64::from(num)),
+                |r| r.get(0),
+            )
+            .optional()?;
 
         tx.execute(
             concat!(
@@ -1809,6 +1955,9 @@ impl WriterEngine {
 
         let mut affected = HashSet::new();
         affected.insert(aid.get());
+        if let Some(prev) = displaced_aid {
+            affected.insert(prev);
+        }
         let pending = recalc_global_marks_in_tx(
             &tx,
             &self.global_marks,
@@ -2039,10 +2188,21 @@ impl WriterEngine {
                 ),
             )?;
             let new_id = tx.last_insert_rowid();
+            if u32::try_from(new_id).is_err() {
+                return Err(StoreError::InvalidInput(format!(
+                    "aid {new_id} exceeds u32::MAX"
+                )));
+            }
             tx.execute(
                 "UPDATE message SET root = ?1 WHERE id = ?1",
                 [new_id],
             )?;
+            if state >= 1 {
+                tx.execute(
+                    "INSERT INTO index_queue(aid, op) VALUES (?1, 1)",
+                    [new_id],
+                )?;
+            }
             new_id
         };
 
@@ -2166,6 +2326,16 @@ impl WriterEngine {
         kind: MarkKind,
         ranges: &[(u32, u32)],
     ) -> Result<(), StoreError> {
+        if !matches!(kind, MarkKind::OvSynced | MarkKind::ServerGone)
+        {
+            return Err(StoreError::InvalidInput(
+                concat!(
+                    "mark_folder_ranges only supports ",
+                    "OvSynced and ServerGone"
+                )
+                .to_owned(),
+            ));
+        }
         if ranges.is_empty() {
             return Ok(());
         }
@@ -2920,4 +3090,283 @@ fn now_unix_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+
+    use nnus_pack::{PackDict, PackWriter, Pool, RecordKind};
+
+    use super::*;
+    use crate::StoreReader;
+
+    #[test]
+    fn nntp_xref_read_propagates_while_imap_stays_folder_local()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "nnus-store-xref-prop-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let db = dir.join("meta.sqlite");
+
+        let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+
+        // 1. NNTP account: crossposted article across g.a and g.b.
+        let nntp_acc = w
+            .ensure_account("nntp", "nntp-local", "{}")
+            .map_err(|e| e.to_string())?;
+        let row_a = OverviewRow::from_fields(
+            "g.a",
+            10,
+            "Cross".to_owned(),
+            "Alice".to_owned(),
+            "",
+            "<cross@nntp>",
+            "bad-ref-token",
+            Some(100),
+            Some(5),
+        )
+        .ok_or_else(|| "row_a".to_owned())?;
+        let row_b = OverviewRow::from_fields(
+            "g.b",
+            20,
+            "Cross".to_owned(),
+            "Alice".to_owned(),
+            "",
+            "<cross@nntp>",
+            "",
+            Some(100),
+            Some(5),
+        )
+        .ok_or_else(|| "row_b".to_owned())?;
+        let _ = w
+            .import_overviews(nntp_acc, vec![row_a, row_b])
+            .map_err(|e| e.to_string())?;
+
+        // index_queue(op=1) must be enqueued on overview import.
+        let iq_count: i64 = w
+            .with_write_tx(|tx| {
+                Ok(tx.query_row(
+                    "SELECT count(*) FROM index_queue WHERE op = 1",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .map_err(|e| e.to_string())?;
+        assert!(iq_count >= 1);
+
+        let fa = w
+            .ensure_folder(nntp_acc, "g.a", 0)
+            .map_err(|e| e.to_string())?;
+        let fb = w
+            .ensure_folder(nntp_acc, "g.b", 0)
+            .map_err(|e| e.to_string())?;
+
+        // Marking read in g.a must propagate to g.b and set ReadAll.
+        let _ = w
+            .apply_marks(fa, vec![10], MarkOp::Read)
+            .map_err(|e| e.to_string())?;
+        let gm = w.global_marks().map_err(|e| e.to_string())?;
+        assert_eq!(gm.bitmap(GlobalMarkKind::ReadAll).len(), 1);
+
+        // 2. IMAP account: same aid in INBOX and Archive stays local.
+        let imap_acc = w
+            .ensure_account("imap", "imap-main", "{}")
+            .map_err(|e| e.to_string())?;
+        let fin = w
+            .ensure_folder(imap_acc, "INBOX", 1)
+            .map_err(|e| e.to_string())?;
+        let far = w
+            .ensure_folder(imap_acc, "Archive", 1)
+            .map_err(|e| e.to_string())?;
+        let aid_im = w
+            .insert_message_with_hash(
+                mid_hash("m@imap"),
+                "m@imap",
+                Some("Mail"),
+                Some("Bob"),
+                Some(1_766_700_000),
+                1,
+            )
+            .map_err(|e| e.to_string())?;
+        w.add_membership(fin, Epoch::new(0), 1, aid_im, 0)
+            .map_err(|e| e.to_string())?;
+        w.add_membership(far, Epoch::new(0), 2, aid_im, 0)
+            .map_err(|e| e.to_string())?;
+        let _ = w
+            .apply_marks(fin, vec![1], MarkOp::Read)
+            .map_err(|e| e.to_string())?;
+        // Archive copy stays unread -> ReadAll must NOT have aid_im.
+        let gm2 = w.global_marks().map_err(|e| e.to_string())?;
+        assert!(
+            !gm2.bitmap(GlobalMarkKind::ReadAll)
+                .contains(aid_im.get() as u32)
+        );
+
+        // 3. mark_folder_ranges rejects MarkKind::Read.
+        assert!(
+            w.mark_folder_ranges(fa, MarkKind::Read, vec![(1, 5)])
+                .is_err()
+        );
+
+        // 4. add_membership ON CONFLICT updates displaced old_aid.
+        let aid_old = w
+            .insert_message_with_hash(
+                mid_hash("old@imap"),
+                "old@imap",
+                Some("Old"),
+                Some("Bob"),
+                Some(1_766_700_001),
+                1,
+            )
+            .map_err(|e| e.to_string())?;
+        let aid_new = w
+            .insert_message_with_hash(
+                mid_hash("new@imap"),
+                "new@imap",
+                Some("New"),
+                Some("Bob"),
+                Some(1_766_700_002),
+                1,
+            )
+            .map_err(|e| e.to_string())?;
+        w.add_membership(fin, Epoch::new(0), 99, aid_old, 1)
+            .map_err(|e| e.to_string())?;
+        assert!(
+            w.global_marks()
+                .map_err(|e| e.to_string())?
+                .bitmap(GlobalMarkKind::ReadAll)
+                .contains(aid_old.get() as u32)
+        );
+        w.add_membership(fin, Epoch::new(0), 99, aid_new, 0)
+            .map_err(|e| e.to_string())?;
+        assert!(
+            !w.global_marks()
+                .map_err(|e| e.to_string())?
+                .bitmap(GlobalMarkKind::ReadAll)
+                .contains(aid_old.get() as u32)
+        );
+
+        let fb_unread: i64 = w
+            .with_write_tx(move |tx| {
+                Ok(tx.query_row(
+                    "SELECT unread FROM folder WHERE id = ?1",
+                    [fb.get()],
+                    |r| r.get(0),
+                )?)
+            })
+            .map_err(|e| e.to_string())?;
+        assert_eq!(fb_unread, 0);
+
+        w.shutdown().map_err(|e| e.to_string())?;
+
+        let r = StoreReader::open(&db).map_err(|e| e.to_string())?;
+        let v = r.verify().map_err(|e| e.to_string())?;
+        assert!(v.ok, "verify failed: {v:?}");
+        assert_eq!(v.unread_mismatches, 0);
+        assert!(v.global_marks_exact);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn r2_repairs_dictionary_compressed_open_packfile()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "nnus-store-r2-dict-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let db = dir.join("meta.sqlite");
+
+        let samples: Vec<Vec<u8>> = (0..32)
+            .map(|i| {
+                format!("From: u{i}@ex\r\n\r\nbody sample {i}\r\n")
+                    .into_bytes()
+            })
+            .collect();
+        let dict = PackDict::train(1, "cache", &samples, 16_384)
+            .map_err(|e| e.to_string())?;
+        let dict_path = dir.join("cache.zdict");
+        fs::write(&dict_path, dict.bytes())
+            .map_err(|e| e.to_string())?;
+
+        let pack_path = dir.join("pack-00000001.nnpk");
+        let pid = PackId::new(1).map_err(|e| e.to_string())?;
+        let mut pw = PackWriter::create(
+            &pack_path,
+            Pool::Cache,
+            pid,
+            Some(&dict),
+        )
+        .map_err(|e| e.to_string())?;
+        let rec = pw
+            .append(Aid::new(1), RecordKind::ArticleRaw, &samples[0])
+            .map_err(|e| e.to_string())?;
+        pw.sync().map_err(|e| e.to_string())?;
+        let clean_len = pw.current_offset();
+        drop(pw);
+
+        // Append torn trailing garbage bytes.
+        {
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(&pack_path)
+                .map_err(|e| e.to_string())?;
+            f.write_all(&[0xDEu8; 19]).map_err(|e| e.to_string())?;
+        }
+
+        let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        w.ensure_zdict_row(
+            1,
+            "cache",
+            &[1u8; 32],
+            &dict_path.display().to_string(),
+            32,
+        )
+        .map_err(|e| e.to_string())?;
+        w.upsert_pack_meta(PackMetaUpdate {
+            pack_id: pid,
+            pool: Pool::Cache as i64,
+            generation: 1,
+            path: pack_path.display().to_string(),
+            dict_id: 1,
+            level: 3,
+            state: 0,
+            frames: 2,
+            bytes: (clean_len + 19) as i64,
+            live_frames: 2,
+            live_bytes: i64::from(rec.comp_len),
+            sealed: None,
+        })
+        .map_err(|e| e.to_string())?;
+        w.shutdown().map_err(|e| e.to_string())?;
+
+        // Reopen triggers R2 startup recovery with dictionary loaded.
+        let w2 = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let rep = w2.recovery_report();
+        assert_eq!(rep.open_packs_checked, 1);
+        assert_eq!(rep.open_packs_repaired, 1);
+        let (frames, bytes): (i64, i64) = w2
+            .with_write_tx(|tx| {
+                Ok(tx.query_row(
+                    "SELECT frames, bytes FROM pack WHERE id = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .map_err(|e| e.to_string())?;
+        assert_eq!(frames, 1);
+        assert_eq!(bytes, clean_len as i64);
+        w2.shutdown().map_err(|e| e.to_string())?;
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

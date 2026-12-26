@@ -480,6 +480,18 @@ async fn mock_backfill_past_srv_low_and_refetch_forgotten()
         .map_err(|e| e.to_string())?;
     assert_eq!(reg.rows_downloaded, 0);
 
+    let iq_before: i64 = StoreReader::open(&db)
+        .map_err(|e| e.to_string())?
+        .with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT count(*) FROM index_queue WHERE op = 1",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .map_err(|e| e.to_string())?;
+    assert_eq!(iq_before, 51);
+
     let fg_cfg = BackfillConfig {
         refetch_forgotten: true,
         count: 0,
@@ -510,7 +522,7 @@ async fn mock_backfill_past_srv_low_and_refetch_forgotten()
         })
         .map_err(|e| e.to_string())?;
     assert_eq!(still_fg, 0);
-    assert_eq!(iq_cnt, 3);
+    assert_eq!(iq_cnt - iq_before, 3);
 
     // Exercise nnusctl bench nntp --read-only --suite overview CLI.
     if let Some(nnusctl) = find_nnusctl() {

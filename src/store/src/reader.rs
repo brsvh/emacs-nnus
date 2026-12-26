@@ -1024,7 +1024,7 @@ impl StoreReader {
             "SELECT parent FROM message WHERE id = ?1",
         )?;
         while let Some(pid) = cur {
-            if !seen.insert(pid) || depth >= 128 {
+            if !seen.insert(pid) || depth >= 65_536 {
                 break;
             }
             depth += 1;
