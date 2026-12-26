@@ -15,7 +15,7 @@
 
 //! Compact versioned DFS thread snapshots, 2-version view ring,
 //! `aid`-anchored window slicing with `anchor_fallback`, and ASCII
-//! tree rendering (§4.3 / §5.2).
+//! tree rendering.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -28,7 +28,7 @@ use serde::Serialize;
 
 use crate::ThreadError;
 
-/// Canonical Summary window column names (§5.2 `view.window`).
+/// Canonical Summary window column names (`view.window`).
 pub const SUMMARY_COLS: [&str; 9] = [
     "aid", "depth", "tflags", "mflags", "date", "lines", "from",
     "subject", "score",
@@ -160,14 +160,14 @@ pub struct HydratedRow {
     pub author: String,
     /// Decoded subject display string.
     pub subject: String,
-    /// Declarative score (`0` until M21).
+    /// Declarative score (`0` when scoring is disabled).
     pub score: i64,
     /// Ancestor vertical-bar continuation prefix for ASCII trees.
     pub guide_prefix: String,
 }
 
 /// Slice returned by [`ThreadSnapshot::slice_window`], serializable
-/// directly to the §5.2 `view.window` JSON wire schema.
+/// directly to the `view.window` JSON wire schema.
 #[derive(Debug, Clone)]
 pub struct WindowSlice {
     /// Snapshot version serving this slice.
@@ -191,7 +191,7 @@ pub struct WindowSlice {
 pub type WireSummaryRow<'a> =
     (u32, u16, u16, u16, i64, i64, &'a str, &'a str, i64);
 
-/// Wire-format JSON view of [`WindowSlice`] matching §5.2
+/// Wire-format JSON view of [`WindowSlice`] matching the
 /// `view.window`.
 #[derive(Debug, Serialize)]
 pub struct WindowSliceJson<'a> {
@@ -212,7 +212,7 @@ pub struct WindowSliceJson<'a> {
 }
 
 impl WindowSlice {
-    /// Convert this slice into the §5.2 positional JSON shape.
+    /// Convert this slice into the positional JSON wire shape.
     #[must_use]
     pub fn to_wire_json(&self) -> WindowSliceJson<'_> {
         let rows = self
@@ -244,7 +244,7 @@ impl WindowSlice {
     }
 }
 
-/// Two-version snapshot ring per open Summary view (§4.3 rule 1).
+/// Two-version snapshot ring per open Summary view.
 #[derive(Debug, Default)]
 pub struct ViewSnapRing {
     current: Option<ThreadSnapshot>,
@@ -380,7 +380,7 @@ impl ThreadSnapshot {
         entries_bytes + map_bytes + hidden_bytes
     }
 
-    /// Resolve `anchor` (with `anchor_fallback` per §4.3 rule 4) and
+    /// Resolve `anchor` (with `anchor_fallback`) and
     /// hydrate `[index - before ..= index + after]` from SQLite.
     ///
     /// # Errors

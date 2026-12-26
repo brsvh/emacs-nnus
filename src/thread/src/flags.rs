@@ -14,7 +14,7 @@
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Threading flag bit definitions, folder policy parsing, and
-//! reference BLOB decoding (§3.3 / §4.2).
+//! reference BLOB decoding.
 
 use serde_json::Value;
 
@@ -36,15 +36,15 @@ pub const THREAD_FLAG_REFS_MALFORMED: i64 = 1 << 3;
 
 /// `message.thread_flags` bit 4: provisional parent inferred on a
 /// sparse placeholder during chain completion; overridable when the
-/// authoritative header arrives (§4.2 v1.2).
+/// authoritative header arrives.
 pub const THREAD_FLAG_PROVISIONAL_PARENT: i64 = 1 << 4;
 
 /// Maximum age difference (seconds) for bounded subject-fallback
-/// threading (30 days, §4.2 step 4).
+/// threading (30 days).
 pub const SUBJECT_FALLBACK_WINDOW_SECS: i64 = 30 * 86_400;
 
 /// Parse `folder.policy` JSON to determine whether bounded subject
-/// fallback is enabled (defaults to `true` per §4.2 step 4).
+/// fallback is enabled (defaults to `true`).
 #[must_use]
 pub fn folder_allows_subject_fallback(
     policy_json: Option<&str>,

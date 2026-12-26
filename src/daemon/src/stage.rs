@@ -27,7 +27,7 @@ use nnus_proto::{MAX_BLOB_BYTES, StageStatsResult};
 
 use crate::runtime::ensure_private_dir;
 
-/// Default per-session staging quota (256 MiB, §3.2).
+/// Default per-session staging quota (256 MiB).
 pub(crate) const DEFAULT_SESSION_QUOTA_BYTES: u64 = 256 * 1024 * 1024;
 
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);

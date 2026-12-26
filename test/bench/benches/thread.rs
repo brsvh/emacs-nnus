@@ -13,7 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
-//! M4 thread stitching, deterministic `--rethread`, and versioned
+//! Thread stitching, deterministic `--rethread`, and versioned
 //! DFS snapshot benchmark harness.
 //!
 //! Set `NNUS_BENCH_OVERVIEW_TSV` to run against the full 1.54M-row

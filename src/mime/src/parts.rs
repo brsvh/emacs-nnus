@@ -17,7 +17,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Semantic kind of a decoded article part (§5.2).
+/// Semantic kind of a decoded article part.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize,
 )]

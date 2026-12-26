@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 
 use crate::PackError;
 
-/// Default trained Zstd dictionary size (64 KiB, §1.4.2).
+/// Default trained Zstd dictionary size (64 KiB).
 pub const DICT_SIZE_BYTES: usize = 64 * 1024;
 
 /// Compute the 8-byte SHA-256 prefix stored in `.nnpk` file headers.

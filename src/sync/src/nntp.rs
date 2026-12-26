@@ -14,7 +14,7 @@
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
 //! NNTP high-throughput overview sync, historical backfill, and
-//! read-only network benchmark (§4.2 / §4.4).
+//! read-only network benchmark.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -68,7 +68,7 @@ pub struct SyncConfig {
 }
 
 impl SyncConfig {
-    /// Build a [`SyncConfig`] with spec §4.2 defaults.
+    /// Build a [`SyncConfig`] with default pipelining parameters.
     #[must_use]
     pub fn new(
         endpoint: impl Into<String>,
@@ -790,7 +790,7 @@ async fn run_sync_worker(
         .await
         .map_err(|e| SyncError::Task(e.to_string()))??;
 
-        // Step 2: NNTP numbering reset (high < ov_high) -> §4.4.
+        // Step 2: NNTP numbering reset (high < ov_high).
         if state.ov_high > 0 && gi.high < state.ov_high as u64 {
             let new_epoch = Epoch::new(state.epoch + 1);
             let remap_ranges = if gi.high > 0 && gi.high >= gi.low {
@@ -951,7 +951,7 @@ async fn run_sync_worker(
 }
 
 /// Backfill historical overviews below `ov_low` or re-fetch
-/// `xflags.forgotten` headers in one newsgroup (§4.1 / M5).
+/// `xflags.forgotten` headers in one newsgroup.
 ///
 /// # Errors
 ///

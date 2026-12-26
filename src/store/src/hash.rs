@@ -112,7 +112,7 @@ fn strip_reply_prefix(s: &str) -> Option<&str> {
 }
 
 /// Return true if `raw_subject` starts with a standard reply prefix
-/// matching §4.2 (`^(Re|AW|SV|Antw|Odp|VS)(\[\d+\]|\^\d+)?:`).
+/// matching `^(Re|AW|SV|Antw|Odp|VS)(\[\d+\]|\^\d+)?:`.
 #[must_use]
 pub fn is_reply_subject(raw_subject: &str) -> bool {
     let trimmed = raw_subject.trim_start();

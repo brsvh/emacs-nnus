@@ -13,7 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
-//! M4 black-box tests for incremental JWZ stitching,
+//! Integration tests for incremental JWZ stitching,
 //! `provisional_parent` authoritative override, 20-shuffle
 //! deterministic `--rethread`, bounded 30-day subject fallback,
 //! versioned DFS snapshots (`anchor_fallback`), and `nnusctl thread`
@@ -69,8 +69,10 @@ fn find_nnusctl() -> Option<PathBuf> {
 
 fn temp_dir(label: &str) -> Result<PathBuf, String> {
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = env::temp_dir()
-        .join(format!("nnus-m4-{label}-{}-{n}", std::process::id()));
+    let dir = env::temp_dir().join(format!(
+        "nnus-thread-{label}-{}-{n}",
+        std::process::id()
+    ));
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir)
 }
@@ -106,7 +108,7 @@ fn provisional_parent_override_updates_subtree_root()
     let dir = temp_dir("provisional")?;
     let db = dir.join("meta.sqlite");
 
-    // Scenario from §4.2 v1.2 / p11_v12_check.py:
+    // Provisional parent overridden when the true parent arrives.
     // A -> B (refs=[A]) -> C (refs=[A, B]) -> D (truncated [A, C]).
     // D arrives BEFORE C: creates phantoms A & C, sets C->A
     // provisional, D->C.  Then B arrives, then C arrives with

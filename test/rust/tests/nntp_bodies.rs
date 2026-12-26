@@ -13,7 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
-//! M6 black-box tests: batch `ARTICLE` body checkout, crosspost
+//! Integration tests: batch `ARTICLE` body checkout, crosspost
 //! deduplication, disconnect/resume zero-duplicate frames, `430`
 //! 30-day `remote_absent` cooldown, `provisional_parent` healing
 //! override, CLI commands, and opt-in live `:1119` bench.
@@ -73,8 +73,10 @@ fn find_nnusctl() -> Option<PathBuf> {
 
 fn temp_dir(label: &str) -> Result<PathBuf, String> {
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = env::temp_dir()
-        .join(format!("nnus-m6-{label}-{}-{n}", std::process::id()));
+    let dir = env::temp_dir().join(format!(
+        "nnus-nntp-body-{label}-{}-{n}",
+        std::process::id()
+    ));
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir)
 }

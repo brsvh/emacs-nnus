@@ -13,7 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
-//! Wire envelope and M1 handshake/ping payload schemas.
+//! Wire envelope and IPC handshake/ping/article payload schemas.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -163,7 +163,7 @@ pub struct PingResult {
     pub pid: u32,
 }
 
-/// Parameters for the `article.get` RPC (§5.2).
+/// Parameters for the `article.get` RPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArticleGetParams {
     /// Target article identifier.
@@ -180,7 +180,7 @@ pub struct ArticleGetParams {
     pub quote_fold: bool,
 }
 
-/// Wire descriptor for one decoded article part (§5.2).
+/// Wire descriptor for one decoded article part.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArticlePartWire {
     /// 1-indexed part identifier within the article.
@@ -236,7 +236,7 @@ pub struct ArticleThreadWire {
     pub depth: u32,
 }
 
-/// Result returned by the `article.get` RPC (§5.2).
+/// Result returned by the `article.get` RPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArticleGetResult {
     /// Article identifier.
@@ -250,21 +250,21 @@ pub struct ArticleGetResult {
     /// Structured decoded parts.
     pub parts: Vec<ArticlePartWire>,
     /// Cryptographic verification/decryption metadata (populated in
-    /// M18).
+    /// signature verification).
     #[serde(default)]
     pub crypto: Vec<Value>,
     /// Thread ancestry metadata.
     pub thread: ArticleThreadWire,
 }
 
-/// Parameters for the `article.raw` RPC (§5.2).
+/// Parameters for the `article.raw` RPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArticleRawParams {
     /// Target article identifier.
     pub aid: i64,
 }
 
-/// Result returned by the `article.raw` RPC (§5.2).
+/// Result returned by the `article.raw` RPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArticleRawResult {
     /// Article identifier.

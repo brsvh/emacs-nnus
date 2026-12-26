@@ -151,7 +151,7 @@
   "Verify 2,000 frames with binary blobs survive random chunk sizes."
   (nnus-ipc-test--with-pipe
    (lambda (proc _buf)
-     (random "nnus-m1")
+     (random "nnus-ipc")
      (let ((frames nil)
            (expect nil)
            (seen nil))

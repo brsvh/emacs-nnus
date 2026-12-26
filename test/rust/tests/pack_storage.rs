@@ -13,7 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
-//! M2 black-box and fault-injection tests for `nnus-pack` and
+//! Integration and fault-injection tests for `nnus-pack` and
 //! `nnusctl pack`.
 
 use std::env;
@@ -60,8 +60,10 @@ fn find_nnusctl() -> Option<PathBuf> {
 
 fn temp_dir(label: &str) -> Result<PathBuf, String> {
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = env::temp_dir()
-        .join(format!("nnus-m2-{label}-{}-{n}", std::process::id()));
+    let dir = env::temp_dir().join(format!(
+        "nnus-pack-{label}-{}-{n}",
+        std::process::id()
+    ));
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir)
 }
@@ -81,7 +83,7 @@ fn synthetic_rfc5322(idx: usize) -> Vec<u8> {
             "Newsgroups: gmane.emacs.devel\r\n",
             "Subject: Re: [PATCH {}/64] Packfile raw fidelity\r\n",
             "Date: Fri, 25 Dec 2026 12:{:02}:{:02} +0000\r\n",
-            "Message-ID: <m2-test-{}@nnus.example.org>\r\n",
+            "Message-ID: <pack-test-{}@nnus.example.org>\r\n",
             "MIME-Version: 1.0\r\n",
             "Content-Type: text/plain; charset=iso-8859-1\r\n",
             "\r\n"

@@ -13,10 +13,10 @@
 // You should have received a copy of the GNU General Public License
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
-//! M7 black-box integration tests: MIME decoding, HTML sanitization,
+//! Integration tests: MIME decoding, HTML sanitization,
 //! `format=flowed`, binary/patch classification, `stage/` LRU quota,
-//! `nnusd` `article.get`/`article.raw`/`stage.stats`, and real `p3a`
-//! 2,289-article corpus verification.
+//! `nnusd` `article.get`/`article.raw`/`stage.stats`, and real
+//! article corpus verification.
 
 use std::env;
 use std::fs;
@@ -47,7 +47,7 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 fn temp_dir(label: &str) -> PathBuf {
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = env::temp_dir().join(format!(
-        "nnus-m7-{label}-{}-{seq}",
+        "nnus-mime-{label}-{}-{seq}",
         std::process::id()
     ));
     let _ = fs::remove_dir_all(&dir);
@@ -594,7 +594,7 @@ fn daemon_show_stage_lru_quota_and_no_tmpfs_degrade()
         && Path::new(&rt_dir).is_dir()
     {
         let rt_sub = PathBuf::from(&rt_dir)
-            .join(format!("nnus-m7-rt-{}", std::process::id()));
+            .join(format!("nnus-mime-rt-{}", std::process::id()));
         let _ = fs::remove_dir_all(&rt_sub);
         fs::create_dir_all(&rt_sub).map_err(|e| e.to_string())?;
         let sock = rt_sub.join("nnusd.sock");
@@ -630,7 +630,7 @@ fn daemon_show_stage_lru_quota_and_no_tmpfs_degrade()
             "hello",
             serde_json::to_value(&HelloParams {
                 proto: PROTOCOL_VERSION,
-                client: "m7-test".to_owned(),
+                client: "mime-test".to_owned(),
                 emacs: None,
                 session: "m7-lru-sess".to_owned(),
             })
@@ -693,7 +693,7 @@ fn daemon_show_stage_lru_quota_and_no_tmpfs_degrade()
             "hello",
             serde_json::to_value(&HelloParams {
                 proto: PROTOCOL_VERSION,
-                client: "m7-test".to_owned(),
+                client: "mime-test".to_owned(),
                 emacs: None,
                 session: "m7-lru-sess".to_owned(),
             })
@@ -1023,7 +1023,7 @@ fn daemon_show_stage_lru_quota_and_no_tmpfs_degrade()
 
     drop(_guard_deg);
 
-    // Stopped daemon must return exit code 3 per CONVENTIONS §3.2.
+    // Stopped daemon must return exit code 3.
     let missing_sock = work.join("no-such-nnusd.sock");
     for cmd_args in [
         vec!["ping", "--socket"],
@@ -1679,9 +1679,9 @@ fn concurrent_daemon_forgotten_restores_do_not_race_or_corrupt()
 }
 
 #[test]
-#[ignore = "requires local p3a 2,289-article corpus"]
-fn live_p3a_2289_real_corpus_zero_panic_and_throughput()
--> Result<(), String> {
+#[ignore = "requires local real article sample corpus"]
+fn live_real_corpus_zero_panic_and_throughput() -> Result<(), String>
+{
     let dir = Path::new("/tmp/nnus-probe/data/articles");
     if !dir.is_dir() {
         return Err(

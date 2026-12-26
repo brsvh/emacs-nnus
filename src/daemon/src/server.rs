@@ -773,7 +773,7 @@ async fn handle_article_get(
             match part.kind {
                 PartKind::Attachment => {
                     // Metadata-only descriptor; attachments are
-                    // fetched/saved explicitly on demand (§5.2).
+                    // fetched/saved explicitly on demand.
                 }
                 PartKind::Image => {
                     if stage_ready && let Some(ref s) = sess {
@@ -1240,10 +1240,8 @@ mod tests {
     #[tokio::test]
     async fn unowned_session_cannot_hijack_or_drop_other_stage()
     -> Result<(), String> {
-        let dir = std::env::temp_dir().join(format!(
-            "nnus-r9-03-stage-own-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir()
+            .join(format!("nnus-stage-owner-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
 

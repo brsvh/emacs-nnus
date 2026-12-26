@@ -13,7 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
-//! M5 black-box fault-injection tests against `mock_nntp` and
+//! Integration fault-injection tests against `mock_nntp` and
 //! opt-in live `:1119` read-only audit E2E test.
 
 use std::collections::BTreeMap;
@@ -62,8 +62,10 @@ fn find_nnusctl() -> Option<PathBuf> {
 
 fn temp_dir(label: &str) -> Result<PathBuf, String> {
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = env::temp_dir()
-        .join(format!("nnus-m5-{label}-{}-{n}", std::process::id()));
+    let dir = env::temp_dir().join(format!(
+        "nnus-nntp-ov-{label}-{}-{n}",
+        std::process::id()
+    ));
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir)
 }

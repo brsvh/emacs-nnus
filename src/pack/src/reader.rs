@@ -167,7 +167,7 @@ impl PackReader {
     }
 
     /// Read and verify a single record at `offset` using the
-    /// speculative single-`pread` window (§3.4).
+    /// speculative single-`pread` window.
     ///
     /// # Errors
     ///

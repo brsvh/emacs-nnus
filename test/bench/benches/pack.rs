@@ -13,13 +13,13 @@
 // You should have received a copy of the GNU General Public License
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
-//! M2 `.nnpk` compression, random decompression, and single-`pread`
+//! `.nnpk` packfile compression, random decompression, and read
 //! benchmark harness.
 //!
 //! Uses a deterministic synthetic RFC 5322 corpus by default so
 //! `make bench` works offline anywhere.  When `NNUS_BENCH_CORPUS`
 //! points to a directory containing `corpus.bin` and `corpus.idx`,
-//! benchmarks the full real corpus against the M2 exit gates.
+//! benchmarks the full real corpus against pack throughput targets.
 
 use std::env;
 use std::fs::{self, File};

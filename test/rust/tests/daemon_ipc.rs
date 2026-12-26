@@ -13,7 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
-//! M1 black-box and fault-injection tests for `nnusd` and `nnusctl`.
+//! Integration and fault-injection tests for `nnusd`/`nnusctl` IPC.
 
 use std::env;
 use std::fs;
@@ -62,7 +62,7 @@ fn make_temp_dir(
 ) -> Result<PathBuf, String> {
     let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = base.join(format!(
-        "nnus-m1-{label}-{}-{seq}",
+        "nnus-ipc-{label}-{}-{seq}",
         std::process::id()
     ));
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;

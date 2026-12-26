@@ -20,7 +20,7 @@
 ;;; Commentary:
 
 ;; Batch microbenchmark harness for the nnus Emacs Lisp frontend.
-;; Measures M1 IPC decoding and `stage/' file bypass performance and
+;; Measures IPC decoding and `stage/' file bypass performance and
 ;; writes JSON output to `NNUS_BENCH_OUT' when set, or to stdout.
 
 ;;; Code:

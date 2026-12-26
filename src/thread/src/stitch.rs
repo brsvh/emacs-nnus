@@ -14,7 +14,7 @@
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Incremental SQL-backed JWZ thread stitching and I1–I3 invariant
-//! verification (§4.2).
+//! verification.
 
 use std::collections::{HashMap, HashSet};
 
@@ -82,7 +82,7 @@ pub struct StitchReport {
 }
 
 /// Sole write entry point that transitions `message.parent` from
-/// `NULL` to `parent_aid`, maintaining invariants I1–I3 (§4.2).
+/// `NULL` to `parent_aid`, maintaining tree invariants.
 ///
 /// # Errors
 ///
@@ -135,7 +135,7 @@ pub fn link_parent(
 }
 
 /// Detach `child_aid` from its current parent and reset
-/// `root = child` across `child_aid` and all its descendants (§4.2).
+/// `root = child` across `child_aid` and all its descendants.
 ///
 /// # Errors
 ///
@@ -540,7 +540,7 @@ fn stitch_items_in_tx(
     Ok(report)
 }
 
-/// Healed phantom/article payload for §4.2 step 6 incremental
+/// Referred article payload for incremental thread stitching.
 /// re-stitching (creating new upper phantoms and overriding
 /// `provisional_parent`).
 #[derive(Debug, Clone)]
@@ -554,7 +554,7 @@ pub struct HealedStitchItem {
     pub refs_malformed: bool,
 }
 
-/// Stitch one or more newly healed messages (§4.2 step 6 + steps
+/// Stitch one or more newly referred messages into the thread tree.
 /// 1–3 & 7), overriding `provisional_parent` edges and updating all
 /// descendant `root` values cleanly.
 ///

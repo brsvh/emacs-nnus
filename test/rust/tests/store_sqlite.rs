@@ -13,7 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
-//! M3 black-box and 100x `SIGKILL` crash-injection tests for
+//! Integration and 100x `SIGKILL` crash-injection tests for
 //! `nnus-store`, `nnusctl db`, and `nnusctl mark`.
 
 use std::env;
@@ -61,8 +61,10 @@ fn find_nnusctl() -> Option<PathBuf> {
 
 fn temp_dir(label: &str) -> Result<PathBuf, String> {
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = env::temp_dir()
-        .join(format!("nnus-m3-{label}-{}-{n}", std::process::id()));
+    let dir = env::temp_dir().join(format!(
+        "nnus-store-{label}-{}-{n}",
+        std::process::id()
+    ));
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir)
 }
@@ -292,7 +294,7 @@ fn global_marks_four_write_paths_and_snapshot_rebuild()
     let before = writer.global_marks().map_err(|e| e.to_string())?;
     writer.shutdown().map_err(|e| e.to_string())?;
 
-    // Delete global_marks snapshot rows -> R6 must rebuild bit-exact.
+    // Delete global_marks snapshot so recovery rebuilds bit-exact.
     {
         let conn =
             Connection::open(&db).map_err(|e| e.to_string())?;
@@ -413,7 +415,7 @@ fn cli_import_mark_stats_verify_and_100x_sigkill_recovery()
     );
     assert_eq!(ver_val["global_marks_exact"], true);
 
-    // 3. 100x SIGKILL crash injection across write paths W1-W4.
+    // 3. 100x SIGKILL crash injection across store write paths.
     let small_tsv = dir.join("chunk.tsv");
     let mut chunk_buf = String::new();
     for i in 1501..=1650u32 {
@@ -464,7 +466,7 @@ fn cli_import_mark_stats_verify_and_100x_sigkill_recovery()
         let _ = child.wait();
     }
 
-    // Reopen StoreWriter to run R1/R2/R5/R6 recovery, then verify.
+    // Reopen StoreWriter to run startup crash recovery, then verify.
     let recovered =
         StoreWriter::open(&db).map_err(|e| e.to_string())?;
     recovered.shutdown().map_err(|e| e.to_string())?;

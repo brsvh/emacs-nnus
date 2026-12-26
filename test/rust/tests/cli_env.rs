@@ -13,7 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
-//! M0 black-box, fault-injection, and red-line verification tests.
+//! CLI environment, diagnostics, and XDG safety integration tests.
 
 use std::env;
 use std::fs;
@@ -101,7 +101,7 @@ fn nnusctl_doctor_degrades_cleanly_without_runtime_dir()
     let Some(bin) = find_nnusctl_bin() else {
         return Ok(());
     };
-    let home = unique_temp_dir("nnus-m0-home")?;
+    let home = unique_temp_dir("nnus-cli-env-home")?;
     let out = Command::new(&bin)
         .args(["doctor", "--json"])
         .env_clear()
@@ -135,7 +135,7 @@ fn nnusctl_doctor_disables_stage_on_non_tmpfs_runtime_dir()
     let Some(bin) = find_nnusctl_bin() else {
         return Ok(());
     };
-    let dir = unique_temp_dir("nnus-m0-non-tmpfs")?;
+    let dir = unique_temp_dir("nnus-cli-env-non-tmpfs")?;
     let out = Command::new(&bin)
         .args(["doctor", "--json"])
         .env_clear()

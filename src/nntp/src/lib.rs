@@ -84,7 +84,7 @@ pub enum NntpError {
     #[error("NNTP verb '{0}' is forbidden in read-only mode")]
     ForbiddenVerb(String),
 
-    /// Network transport is not yet wired in the M0 typestate shell.
+    /// Network transport is not yet wired in the typestate handle.
     #[error("NNTP network transport is not connected")]
     NotConnected,
 
@@ -260,7 +260,7 @@ impl NntpClient<ReadWrite> {
     ///
     /// # Errors
     ///
-    /// Always returns [`NntpError::NotConnected`] in the M0 shell.
+    /// Always returns [`NntpError::NotConnected`] in the placeholder.
     pub fn post(&mut self, _article: &[u8]) -> Result<(), NntpError> {
         Err(NntpError::NotConnected)
     }

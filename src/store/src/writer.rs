@@ -14,7 +14,7 @@
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Dedicated single-writer SQLite engine (`StoreWriter`) enforcing
-//! `W3 -> COMMIT -> W4` and `recalc_global_marks` (§3.3/§4.9).
+//! ordered pack flush, SQLite commit, and `global_marks` updates.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -153,7 +153,7 @@ pub struct PackMetaUpdate {
     pub sealed: Option<i64>,
 }
 
-/// Body-fetch SQLite update applied in `W3` after `W2 fdatasync`.
+/// Body-fetch SQLite update applied after packfile `fdatasync`.
 #[derive(Debug, Clone)]
 pub struct FetchedBodyUpdate {
     /// Target article identifier.
@@ -168,7 +168,7 @@ pub struct FetchedBodyUpdate {
     pub mime_class: Option<i64>,
 }
 
-/// Healed phantom/header update applied in `W3` after `W2 fdatasync`.
+/// Referred sparse/header update applied after packfile `fdatasync`.
 #[derive(Debug, Clone)]
 pub struct HealedMessageUpdate {
     /// Target article identifier upgraded in place.
@@ -195,7 +195,7 @@ pub struct HealedMessageUpdate {
     pub subj_h: Option<i64>,
 }
 
-/// Summary returned after an NNTP numbering-reset epoch remap (§4.4).
+/// Summary returned after an NNTP numbering-reset epoch remap.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct EpochRemapResult {
     /// Previous folder epoch preserved for 30-day orphan audit.
@@ -537,7 +537,7 @@ impl fmt::Debug for StoreWriter {
 
 impl StoreWriter {
     /// Open or create `db_path`, initialize all 20 `STRICT` tables,
-    /// run `R1/R2/R5/R6` startup recovery, and spawn the dedicated
+    /// run startup crash recovery, and spawn the dedicated
     /// single-writer thread.
     ///
     /// # Errors
@@ -1201,7 +1201,7 @@ impl StoreWriter {
         })
     }
 
-    /// Execute §4.4 NNTP numbering-reset epoch remap atomically:
+    /// Execute NNTP numbering-reset epoch remap atomically:
     /// archive old mark bitmaps under `kind = 100 + old_kind`, insert
     /// new-epoch memberships matched by `(mid_h, mid)`, migrate
     /// marks, advance `folder.epoch`, and update `global_marks`.
@@ -1321,7 +1321,7 @@ impl StoreWriter {
         self.call(|reply| WriteCmd::UpsertPackMeta { meta, reply })
     }
 
-    /// Commit fetched body locations (`W3`, strictly after `W2`
+    /// Commit fetched body locations strictly after packfile
     /// `fdatasync`), updating `message`, `pack`, and
     /// `index_queue(op = 2)`.
     ///
@@ -1342,7 +1342,7 @@ impl StoreWriter {
 
     /// Upgrade referred sparse/overview rows in-place to
     /// [`ArticleState::Fetched`]
-    /// (`W3`), populating headers, `loc`, `body_h`, clearing
+    /// Upgrade referred articles, updating headers, `loc`, `body_h`,
     /// `remote_absent`/`forgotten`, and writing `index_queue` op 2.
     ///
     /// # Errors
@@ -2622,7 +2622,7 @@ impl WriterEngine {
             &affected_aids,
         )?;
         tx.commit()?;
-        self.apply_pending_w4(pending);
+        self.apply_pending_global_marks(pending);
 
         Ok(ImportBatchResult {
             rows_processed: rows.len(),
@@ -2646,7 +2646,7 @@ impl WriterEngine {
             &affected_aids,
         )?;
         tx.commit()?;
-        self.apply_pending_w4(pending);
+        self.apply_pending_global_marks(pending);
         Ok(res)
     }
 
@@ -2747,7 +2747,7 @@ impl WriterEngine {
             &affected,
         )?;
         tx.commit()?;
-        self.apply_pending_w4(pending);
+        self.apply_pending_global_marks(pending);
         Ok(res)
     }
 
@@ -2861,7 +2861,7 @@ impl WriterEngine {
             &affected_aids,
         )?;
         tx.commit()?;
-        self.apply_pending_w4(pending);
+        self.apply_pending_global_marks(pending);
         Ok(res)
     }
 
@@ -2935,7 +2935,7 @@ impl WriterEngine {
             &affected_aids,
         )?;
         tx.commit()?;
-        self.apply_pending_w4(pending);
+        self.apply_pending_global_marks(pending);
         Ok(res)
     }
 
@@ -3088,7 +3088,7 @@ impl WriterEngine {
             &affected,
         )?;
         tx.commit()?;
-        self.apply_pending_w4(pending);
+        self.apply_pending_global_marks(pending);
         Ok(())
     }
 
@@ -3176,7 +3176,7 @@ impl WriterEngine {
             &affected,
         )?;
         tx.commit()?;
-        self.apply_pending_w4(pending);
+        self.apply_pending_global_marks(pending);
         Ok(deleted)
     }
 
@@ -3226,7 +3226,7 @@ impl WriterEngine {
             &affected,
         )?;
         tx.commit()?;
-        self.apply_pending_w4(pending);
+        self.apply_pending_global_marks(pending);
         Ok(())
     }
 
@@ -3267,7 +3267,7 @@ impl WriterEngine {
 
         // Clear old-epoch active mark bitmaps and server/overview
         // watermarks so numbering resets never leak stale state into
-        // the new epoch (§2.4).
+        // the new epoch.
         if new_epoch.get() != old_epoch {
             tx.execute(
                 concat!(
@@ -3324,7 +3324,7 @@ impl WriterEngine {
             &affected,
         )?;
         tx.commit()?;
-        self.apply_pending_w4(pending);
+        self.apply_pending_global_marks(pending);
         Ok(())
     }
 
@@ -3396,7 +3396,7 @@ impl WriterEngine {
             &affected,
         )?;
         tx.commit()?;
-        self.apply_pending_w4(pending);
+        self.apply_pending_global_marks(pending);
         Ok(Aid::new(aid))
     }
 
@@ -3743,7 +3743,7 @@ impl WriterEngine {
             &affected,
         )?;
         tx.commit()?;
-        self.apply_pending_w4(pending);
+        self.apply_pending_global_marks(pending);
 
         Ok(EpochRemapResult {
             old_epoch,
@@ -4122,7 +4122,10 @@ impl WriterEngine {
         Ok(self.global_marks.seq())
     }
 
-    fn apply_pending_w4(&mut self, pending: PendingJournal) {
+    fn apply_pending_global_marks(
+        &mut self,
+        pending: PendingJournal,
+    ) {
         for (seq, kind, op, aids) in pending {
             self.journal_bytes += aids.len() * 4 + 24;
             self.global_marks.apply_journal(seq, kind, op, &aids);
@@ -4130,11 +4133,11 @@ impl WriterEngine {
     }
 }
 
-/// Unified transaction tail hook (`recalc_global_marks`, §3.3).
+/// Unified transaction tail hook (`recalc_global_marks`).
 ///
 /// Computes changed `global_marks` bits for `affected_aids` in `tx`
 /// and writes `global_marks_journal` + `meta.marks_seq` without
-/// mutating `global_marks` until `COMMIT` (W4).
+/// mutating `global_marks` until after `COMMIT`.
 fn enqueue_folder_reindex_in_tx(
     tx: &rusqlite::Transaction<'_>,
     affected_aids: &HashSet<i64>,
@@ -4162,7 +4165,7 @@ fn enqueue_folder_reindex_in_tx(
         };
         // Forgotten rows (`ArticleState::Overview` with
         // `XFLAG_FORGOTTEN` set) have NULL headers and must never be
-        // resurrected in Tantivy until headers are restored (§4.1).
+        // resurrected in full-text index until headers are restored.
         if state == ArticleState::Overview.as_i64()
             && (xflags & XFLAG_FORGOTTEN) != 0
         {
@@ -4395,7 +4398,7 @@ fn apply_marks_in_tx(
     }
 
     // Propagate Read/Unread marks across sibling NNTP groups sharing
-    // an `aid` (crossposted via Xref, §2.3 & §3.5), while keeping
+    // an `aid` (crossposted via Xref), while keeping
     // IMAP and other accounts strictly group-local.
     if account_kind == "nntp"
         && kind == ArticleMark::Read
@@ -4750,10 +4753,10 @@ mod tests {
     }
 
     #[test]
-    fn r2_repairs_dictionary_compressed_open_packfile()
+    fn startup_recovery_repairs_dictionary_open_packfile()
     -> Result<(), String> {
         let dir = std::env::temp_dir().join(format!(
-            "nnus-store-r2-dict-{}",
+            "nnus-store-recovery-dict-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -4823,7 +4826,7 @@ mod tests {
         .map_err(|e| e.to_string())?;
         w.shutdown().map_err(|e| e.to_string())?;
 
-        // Reopen triggers R2 startup recovery with dictionary loaded.
+        // Reopen triggers startup recovery with dictionary loaded.
         let w2 = StoreWriter::open(&db).map_err(|e| e.to_string())?;
         let rep = w2.recovery_report();
         assert_eq!(rep.open_packs_checked, 1);
@@ -4850,14 +4853,16 @@ mod tests {
     }
 
     #[test]
-    fn r2_handles_fresh_open_pack_sealed_uncommitted_and_zero_dict()
+    fn startup_recovery_handles_fresh_open_pack_and_uncommitted_seal()
     -> Result<(), String> {
         use nnus_pack::{
             PackDict, PackError, PackWriter, Pool, RecordKind,
         };
 
-        let dir = std::env::temp_dir()
-            .join(format!("nnus-r2-fresh-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "nnus-recovery-fresh-{}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let db = dir.join("meta.sqlite");
@@ -4957,7 +4962,7 @@ mod tests {
             .map_err(|e| e.to_string())?;
         assert_eq!(
             st2, 1,
-            "R2 must reconcile sealed pack to state=1"
+            "recovery must reconcile sealed pack to state=1"
         );
         w2.shutdown().map_err(|e| e.to_string())?;
 
@@ -5074,23 +5079,25 @@ mod tests {
     }
 
     #[test]
-    fn r2_marks_zero_byte_pack_dead_and_reconciles_w2_frames()
+    fn startup_recovery_marks_zero_byte_pack_dead_and_reconciles()
     -> Result<(), String> {
         use nnus_pack::{PackWriter, Pool, RecordKind};
 
-        let dir = std::env::temp_dir()
-            .join(format!("nnus-r2-w2-dead-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "nnus-recovery-dead-{}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let db = dir.join("meta.sqlite");
 
-        // Pack 1: 0-byte unreferenced open file -> R2 must mark
+        // Pack 1: 0-byte unreferenced open file -> recovery must mark
         // dead (`PACK_STATE_DEAD`) and remove from disk.
         let p1 = dir.join("pk-000001.nnpk");
         fs::write(&p1, b"").map_err(|e| e.to_string())?;
         let pid1 = PackId::new(1).map_err(|e| e.to_string())?;
 
-        // Pack 2: valid open pack with 2 W2-synced frames whose
+        // Pack 2: valid open pack with 2 synced frames whose
         // SQLite row was still at frames=0, bytes=64 before crash.
         let p2 = dir.join("pk-000002.nnpk");
         let pid2 = PackId::new(2).map_err(|e| e.to_string())?;
@@ -5160,8 +5167,8 @@ mod tests {
             })
             .map_err(|e| e.to_string())?;
         assert_eq!(st1, 3, "0-byte pack must be marked dead (3)");
-        assert_eq!(frames2, 2, "W2-synced frames not reconciled");
-        assert_eq!(bytes2, disk_len2, "W2 bytes not reconciled");
+        assert_eq!(frames2, 2, "synced frames not reconciled");
+        assert_eq!(bytes2, disk_len2, "pack bytes not reconciled");
         w2.shutdown().map_err(|e| e.to_string())?;
 
         let _ = fs::remove_dir_all(&dir);
@@ -5516,8 +5523,10 @@ mod tests {
     #[test]
     fn import_overviews_crosspost_forgotten_clears_read_all()
     -> Result<(), String> {
-        let dir = std::env::temp_dir()
-            .join(format!("nnus-r6-01-fg-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "nnus-forgotten-crosspost-{}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let db = dir.join("meta.sqlite");
@@ -5646,7 +5655,7 @@ mod tests {
     fn import_overviews_phantom_upgrade_enqueues_and_keeps_unread()
     -> Result<(), String> {
         let dir = std::env::temp_dir()
-            .join(format!("nnus-r6-01-ph-{}", std::process::id()));
+            .join(format!("nnus-sparse-iq-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let db = dir.join("meta.sqlite");
@@ -5756,7 +5765,7 @@ mod tests {
         use crate::reader::FetchSelector;
 
         let dir = std::env::temp_dir().join(format!(
-            "nnus-r6-02-fg-fetch-{}",
+            "nnus-forgotten-fetch-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -5918,10 +5927,8 @@ mod tests {
     #[test]
     fn cache_pack_dir_hint_strips_generation_subdir()
     -> Result<(), String> {
-        let dir = std::env::temp_dir().join(format!(
-            "nnus-r8-cache-hint-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir()
+            .join(format!("nnus-cache-hint-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let db = dir.join("meta.sqlite");
@@ -5962,7 +5969,7 @@ mod tests {
     fn ensure_account_updates_config_and_rejects_kind_mismatch()
     -> Result<(), String> {
         let dir = std::env::temp_dir()
-            .join(format!("nnus-r8-05-acct-{}", std::process::id()));
+            .join(format!("nnus-server-kind-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let db = dir.join("meta.sqlite");
@@ -6007,7 +6014,7 @@ mod tests {
     fn restore_forgotten_sets_malformed_and_requires_state1()
     -> Result<(), String> {
         let dir = std::env::temp_dir()
-            .join(format!("nnus-r9-05-rfg-{}", std::process::id()));
+            .join(format!("nnus-restore-fg-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let db = dir.join("meta.sqlite");
@@ -6132,7 +6139,7 @@ mod tests {
     fn remap_folder_epoch_rejects_same_epoch_and_skips_phantoms()
     -> Result<(), String> {
         let dir = std::env::temp_dir()
-            .join(format!("nnus-r9-02-remap-{}", std::process::id()));
+            .join(format!("nnus-epoch-remap-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let db = dir.join("meta.sqlite");
@@ -6216,8 +6223,10 @@ mod tests {
             LEVEL_ZOMBIE, is_group_subscribed,
         };
 
-        let dir = std::env::temp_dir()
-            .join(format!("nnus-b2-levels-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "nnus-group-levels-{}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let db = dir.join("meta.sqlite");
@@ -6325,7 +6334,7 @@ mod tests {
     fn topics_enforce_acyclicity_ordering_and_reparent_on_delete()
     -> Result<(), String> {
         let dir = std::env::temp_dir()
-            .join(format!("nnus-b4-topics-{}", std::process::id()));
+            .join(format!("nnus-topics-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let db = dir.join("meta.sqlite");
@@ -6405,7 +6414,7 @@ mod tests {
     fn batch_mark_catchup_thread_and_same_subject_propagate_xref()
     -> Result<(), String> {
         let dir = std::env::temp_dir()
-            .join(format!("nnus-b5-batch-{}", std::process::id()));
+            .join(format!("nnus-batch-marks-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let db = dir.join("meta.sqlite");
@@ -6445,11 +6454,11 @@ mod tests {
         w.import_overviews(
             srv,
             vec![
-                mk_row(1, "b5-1@ex", "Topic One"),
-                mk_row(2, "b5-2@ex", "Re: Topic One"),
-                mk_row(3, "b5-3@ex", "Re: [PATCH] Subthread"),
-                mk_row(4, "b5-4@ex", "Other Topic"),
-                mk_row(5, "b5-5@ex", "Re: Topic One"),
+                mk_row(1, "batch-1@ex", "Topic One"),
+                mk_row(2, "batch-2@ex", "Re: Topic One"),
+                mk_row(3, "batch-3@ex", "Re: [PATCH] Subthread"),
+                mk_row(4, "batch-4@ex", "Other Topic"),
+                mk_row(5, "batch-5@ex", "Re: Topic One"),
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -6465,11 +6474,11 @@ mod tests {
                     )?)
                 };
                 let (a1, a2, a3, a4, a5) = (
-                    get("b5-1@ex")?,
-                    get("b5-2@ex")?,
-                    get("b5-3@ex")?,
-                    get("b5-4@ex")?,
-                    get("b5-5@ex")?,
+                    get("batch-1@ex")?,
+                    get("batch-2@ex")?,
+                    get("batch-3@ex")?,
+                    get("batch-4@ex")?,
+                    get("batch-5@ex")?,
                 );
                 tx.execute(
                     concat!(

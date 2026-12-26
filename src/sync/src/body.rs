@@ -15,7 +15,7 @@
 
 //! NNTP batch body checkout (`nnusctl fetch`), `<Message-ID>` online
 //! ancestor healing (`nnusctl heal`), cache `.nnpk` rolling writer,
-//! and read-only body/heal benchmarks (§4.1 / §4.2 / M6).
+//! and read-only body/refer benchmarks.
 
 use std::collections::{HashSet, VecDeque};
 use std::fs;
@@ -51,8 +51,7 @@ use xxhash_rust::xxh3::xxh3_128;
 use crate::SyncError;
 use crate::nntp::shutdown_writer;
 
-/// Maximum recursive ancestor healing depth (full-server max
-/// `References` depth, §4.2).
+/// Maximum recursive ancestor referral depth.
 pub const MAX_REFER_DEPTH: usize = 74;
 
 /// Cooldown window (30 days) before retrying a `430`
@@ -295,7 +294,7 @@ pub struct ReferBenchReport {
     pub audit: VerbAudit,
 }
 
-/// Rolling cache-pool `.nnpk` writer enforcing `W1 -> W2 -> W3`.
+/// Rolling cache-pool `.nnpk` writer flushing data before DB commit.
 struct CachePackRoller {
     gen_dir: PathBuf,
     generation: i64,
@@ -408,7 +407,7 @@ impl CachePackRoller {
             self.dict.as_ref(),
         )?;
         // Register the new open pack row immediately so subsequent
-        // rolls never reuse `pid` and `R2` startup recovery tracks
+        // rolls never reuse `pid` and startup recovery tracks
         // every open packfile even on early SIGKILL.
         writer.upsert_pack_meta(PackMetaUpdate {
             pack_id: pid,
@@ -475,8 +474,8 @@ impl CachePackRoller {
 }
 
 /// Fetch raw RFC 5322 bodies for pending (`loc IS NULL`) articles in
-/// `cfg.folder`, compressing into cache `.nnpk` files (`W1 -> W2`)
-/// and recording `loc`/`body_h`/`index_queue` in SQLite (`W3`).
+/// `cfg.group`, compressing into cache `.nnpk` files and flushing
+/// before recording `loc`/`body_h`/`index_queue` in SQLite.
 ///
 /// Crossposted articles sharing an `aid` are downloaded and stored
 /// once; interrupted fetches resume cleanly without duplicate frames.
@@ -564,7 +563,7 @@ async fn fetch_nntp_bodies_inner(
     let (tx, mut rx) =
         mpsc::channel::<Vec<(Aid, Vec<u8>)>>(BODY_CHANNEL_CAP);
 
-    // Dedicated blocking pack+DB consumer enforcing W1 -> W2 -> W3.
+    // Dedicated blocking pack+DB consumer flushing packs before DB.
     let sink_handle = tokio::task::spawn_blocking({
         let w = Arc::clone(&writer);
         let cache_dir = cfg.cache_dir.clone();
@@ -1634,8 +1633,7 @@ pub enum ForgottenRestoreOutcome {
 /// Explicitly fetch a single `Forgotten`
 /// (`Overview` + `XFLAG_FORGOTTEN`)
 /// article by `Message-ID` over a read-only NNTP connection and
-/// restore headers and body into SQLite + cache `.nnpk` (§4.1
-/// Invariant 5).
+/// restore headers and body into SQLite + cache `.nnpk`.
 ///
 /// # Errors
 ///

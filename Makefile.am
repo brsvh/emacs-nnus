@@ -132,15 +132,15 @@ EXTRA_DIST = \
 	test/rust/Cargo.toml \
 	test/rust/src/lib.rs \
 	test/rust/src/mock_nntp.rs \
-	test/rust/tests/m0_blackbox.rs \
-	test/rust/tests/m1_blackbox.rs \
-	test/rust/tests/m2_blackbox.rs \
-	test/rust/tests/m3_blackbox.rs \
-	test/rust/tests/m4_blackbox.rs \
-	test/rust/tests/m5_blackbox.rs \
-	test/rust/tests/m6_blackbox.rs \
-	test/rust/tests/m7_blackbox.rs \
-	test/rust/tests/smoke.rs
+	test/rust/tests/cli_env.rs \
+	test/rust/tests/daemon_ipc.rs \
+	test/rust/tests/mime_article.rs \
+	test/rust/tests/nntp_bodies.rs \
+	test/rust/tests/nntp_overview.rs \
+	test/rust/tests/pack_storage.rs \
+	test/rust/tests/smoke.rs \
+	test/rust/tests/store_sqlite.rs \
+	test/rust/tests/thread_engine.rs
 
 .PHONY: \
 	all-local \

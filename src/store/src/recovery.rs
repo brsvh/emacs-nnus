@@ -13,8 +13,8 @@
 // You should have received a copy of the GNU General Public License
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
-//! Startup recovery (`R1`, `R2`, `R5`, `R6`) and ground-truth
-//! `global_marks` recomputation (§4.9).
+//! Startup crash recovery (open pack repair, cached unread
+//! reconciliation, and `global_marks` journal replay/rebuild).
 
 use std::collections::HashMap;
 use std::fs;
@@ -36,20 +36,20 @@ use crate::state::{
 
 const SPOT_CHECK_LIMIT: usize = 1000;
 
-/// Summary of actions taken during startup recovery (`R1/R2/R5/R6`).
+/// Summary of actions taken during startup recovery.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct RecoveryReport {
-    /// Number of open `.nnpk` packfiles inspected (`R2`).
+    /// Number of open `.nnpk` packfiles inspected.
     pub open_packs_checked: usize,
-    /// Number of open `.nnpk` packfiles truncated/repaired (`R2`).
+    /// Number of open `.nnpk` packfiles truncated/repaired.
     pub open_packs_repaired: usize,
-    /// Number of folders whose cached `unread` was fixed (`R5`).
+    /// Number of groups whose cached `unread` was fixed.
     pub unread_fixed: usize,
-    /// Number of `global_marks_journal` entries replayed (`R6`).
+    /// Number of `global_marks_journal` entries replayed.
     pub journal_replayed: usize,
-    /// Number of `aid`s verified in the startup spot-check (`R6`).
+    /// Number of `aid`s verified in the startup spot-check.
     pub spot_checked: usize,
-    /// Whether `global_marks` was rebuilt from ground truth (`R6`).
+    /// Whether `global_marks` was rebuilt from ground truth.
     pub rebuilt_global_marks: bool,
 }
 
@@ -433,7 +433,8 @@ pub(crate) fn compute_folder_unread(
     Ok(unread)
 }
 
-/// Execute startup recovery stages `R1`, `R2`, `R5`, and `R6` on an
+/// Execute startup recovery stages (pack repair, unread
+/// reconciliation, and `global_marks` replay/spot-check) on an
 /// open read-write connection and return the verified in-memory
 /// [`GlobalMarks`].
 ///
@@ -445,7 +446,7 @@ pub fn recover_connection(
 ) -> Result<(GlobalMarks, RecoveryReport), StoreError> {
     let mut report = RecoveryReport::default();
 
-    // R2: check/repair any state=0 (open) packfiles recorded in DB,
+    // Check/repair any state=0 (open) packfiles recorded in DB,
     // loading their registered Zstd dictionary when `pack.dict > 0`.
     {
         struct OpenPackRow {
@@ -529,7 +530,7 @@ pub fn recover_connection(
                     )
                     .map_err(|e| {
                         StoreError::InvalidInput(format!(
-                            "R2 dict load for {}: {e}",
+                            "recovery dict load for {}: {e}",
                             row.path
                         ))
                     })?,
@@ -544,13 +545,16 @@ pub fn recover_connection(
             )
             .map_err(|e| {
                 StoreError::InvalidInput(format!(
-                    "R2 fsck failed for {}: {e}",
+                    "recovery fsck failed for {}: {e}",
                     row.path
                 ))
             })?;
             if !rep.ok {
                 return Err(StoreError::InvalidInput(format!(
-                    "R2 fsck failed for {} (corrupt_offset={:?})",
+                    concat!(
+                        "recovery fsck failed for {} ",
+                        "(corrupt_offset={:?})"
+                    ),
                     row.path, rep.first_corrupt_offset
                 )));
             }
@@ -600,7 +604,7 @@ pub fn recover_connection(
         }
     }
 
-    // R5: reconcile folder.unread against active membership + marks.
+    // Reconcile group_info.unread against active rows and marks.
     {
         let folders: Vec<(i64, i64, i64)> = {
             let mut fstmt = conn.prepare(concat!(
@@ -636,7 +640,7 @@ pub fn recover_connection(
         }
     }
 
-    // R6: load global_marks snapshot + replay journal + spot-check.
+    // Load global_marks snapshot, replay journal, and spot-check.
     let loaded = load_and_replay_global_marks(conn)?;
     let mut need_rebuild = true;
     let mut gm = GlobalMarks::default();

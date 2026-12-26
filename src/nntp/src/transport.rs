@@ -15,7 +15,7 @@
 
 //! Async linear-time pipelined NNTP transport (`NntpConn<M>`) with
 //! Linux `TCP_QUICKACK`, `LIST OVERVIEW.FMT` preflight, pipelined
-//! `OVER` / `HDR` fallback, and read-only verb auditing (§4.2).
+//! `OVER` / `HDR` fallback, and read-only verb auditing.
 
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
@@ -29,7 +29,7 @@ use crate::overview::{OverviewFmt, RawOverview, parse_over_line};
 use crate::platform::enable_quickack;
 use crate::{Mode, NntpError, ReadOnly, validate_readonly_command};
 
-/// Default maximum in-flight pipelined commands (§4.2 step 5).
+/// Default maximum in-flight pipelined commands.
 pub const MAX_IN_FLIGHT_DEFAULT: usize = 64;
 
 /// Default connect/read/write timeout for NNTP sockets.
@@ -487,7 +487,7 @@ impl NntpConn<ReadOnly> {
             conn.caps.has_reader = true;
         }
 
-        // 4. Preflight LIST OVERVIEW.FMT (§4.2 step 0).
+        // 4. Preflight LIST OVERVIEW.FMT.
         conn.send_readonly_one("LIST OVERVIEW.FMT").await?;
         let (fcode, _fline, _) = conn.read_status_line().await?;
         if fcode == 215 {
@@ -747,7 +747,7 @@ impl NntpConn<ReadOnly> {
     }
 
     /// Fetch a single overview/header field across `ranges` via
-    /// pipelined `HDR <field> a-b` (used for §4.4 numbering-reset
+    /// pipelined `HDR <field> a-b` (used for numbering-reset
     /// `HDR Message-ID` remapping and `500` `OVER` fallback).
     ///
     /// # Errors

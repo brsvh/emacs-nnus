@@ -271,7 +271,7 @@ impl GlobalMarks {
         &mut self.bitmaps[kind as usize]
     }
 
-    /// Apply a single journal batch in memory (`W4` / `R6`).
+    /// Apply a single journal batch in memory after commit or replay.
     pub fn apply_journal(
         &mut self,
         seq: i64,

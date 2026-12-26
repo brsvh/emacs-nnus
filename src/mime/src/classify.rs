@@ -18,7 +18,7 @@
 use serde::{Deserialize, Serialize};
 
 /// 8-bit classification bitmask matching SQLite `message.mime_class`
-/// and Tantivy multi-value `mclass` (§3.3 / §3.5).
+/// and multi-value search index classification.
 #[derive(
     Debug,
     Clone,

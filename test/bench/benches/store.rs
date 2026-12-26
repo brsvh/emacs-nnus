@@ -13,7 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
-//! M3 SQLite `STRICT` store benchmark harness.
+//! SQLite `STRICT` metadata store benchmark harness.
 //!
 //! Benchmarks 5,000-row batched overview import throughput, database
 //! bytes/row, 70-row Summary window P99 latency, and `mid_h + mid`

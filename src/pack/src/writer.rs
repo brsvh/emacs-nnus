@@ -34,7 +34,7 @@ use crate::format::{
 };
 use crate::platform::init_pack_dir;
 
-/// Default Zstd compression level for normal append writes (§3.4).
+/// Default Zstd compression level for normal append writes.
 pub const DEFAULT_ZSTD_LEVEL: i32 = 3;
 
 const ZERO_PAD: [u8; 8] = [0u8; 8];
@@ -202,7 +202,7 @@ impl PackWriter {
         writer.write_all(&header.encode())?;
         // Flush and sync the 64-byte header immediately so an early
         // crash after registering `pack(state=0)` never leaves a
-        // 0-byte file on disk for R2 recovery.
+        // 0-byte file on disk for startup recovery.
         writer.flush()?;
         writer.get_ref().sync_data()?;
 
@@ -388,7 +388,7 @@ impl PackWriter {
 
     /// Seal the packfile by appending the `NNUSIDX1` footer and
     /// setting `FLAG_SEALED` in the file header without recompressing
-    /// or moving any existing record offsets (§3.4).
+    /// or moving any existing record offsets.
     ///
     /// # Errors
     ///

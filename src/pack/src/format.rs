@@ -13,7 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
-//! Little-endian binary structures for `.nnpk` packfiles (§3.4).
+//! Little-endian binary structures for `.nnpk` packfiles.
 
 use nnus_core::{Aid, PackId};
 use serde::{Deserialize, Serialize};
@@ -443,7 +443,7 @@ pub const fn align_up_8(val: u64) -> u64 {
     (val + 7) & !7
 }
 
-/// Compute the speculative single-`pread` buffer size (§3.4).
+/// Compute the speculative single-`pread` buffer size.
 ///
 /// Uses `clamp(round_up_4K(32 + raw/2 + 512), 4 KiB, 256 KiB)` when
 /// an article's raw byte count hint is known, or `16 KiB` otherwise.

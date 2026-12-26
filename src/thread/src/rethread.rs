@@ -15,7 +15,7 @@
 
 //! Deterministic full or per-folder rethreading in strict
 //! `(COALESCE(date, 0), mid)` total order while preserving `aid`
-//! (§4.2 `nnusctl fsck --rethread`).
+//! (`nnusctl fsck --rethread`).
 
 use std::collections::{HashMap, HashSet};
 
@@ -361,7 +361,7 @@ impl FolderMap {
 
 /// Deterministically recompute thread topology in strict
 /// `(COALESCE(date, 0), mid)` total order while preserving `aid`
-/// (§4.2 `nnusctl fsck --rethread`).
+/// (`nnusctl fsck --rethread`).
 ///
 /// # Errors
 ///
@@ -624,7 +624,7 @@ fn rethread_in_tx(
         })
         .collect();
 
-    // Strict total order: (COALESCE(date, 0), mid) ascending (§4.2).
+    // Strict total order: (COALESCE(date, 0), mid) ascending.
     replay_order.sort_unstable_by(|&a, &b| {
         let na = &nodes[a as usize];
         let nb = &nodes[b as usize];
@@ -958,7 +958,7 @@ fn rethread_in_tx(
 }
 
 /// Export canonical logical topology 4-tuples ordered by `mid` for
-/// order-independence verification (§4.2).
+/// order-independence verification.
 ///
 /// # Errors
 ///
@@ -1002,7 +1002,7 @@ mod tests {
     fn forgotten_inferred_parent_is_provisional_and_overrides()
     -> Result<(), String> {
         let dir = std::env::temp_dir().join(format!(
-            "nnus-r8-04-fg-prov-{}",
+            "nnus-forgotten-prov-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);

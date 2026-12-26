@@ -13,7 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
-//! Linux `TCP_QUICKACK` socket helper for NNTP pipelining (§4.2).
+//! Linux `TCP_QUICKACK` socket helper for NNTP pipelining.
 
 use tokio::net::TcpStream;
 
