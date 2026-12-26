@@ -565,12 +565,10 @@ async fn sync_nntp_overviews_inner(
         .await
         .map_err(|e| SyncError::Task(e.to_string()))??;
 
-    if let Some(err) = worker_err {
-        return Err(err);
-    }
-
-    // 3. Finalize bulk threading if bulk mode was used and rows
-    //    were actually imported (skip full-DB rethread on no-op).
+    // 3. Finalize bulk threading whenever unstitched rows were
+    //    committed, EVEN if a worker failed partway through, so
+    //    already-committed groups never stay permanently unthreaded
+    //    after a retry skips their `OvSynced` ranges.
     if !writer_out.used_incremental_stitch
         && writer_out.total_rows > 0
     {
@@ -595,6 +593,10 @@ async fn sync_nntp_overviews_inner(
         })
         .await
         .map_err(|e| SyncError::Task(e.to_string()))??;
+    }
+
+    if let Some(err) = worker_err {
+        return Err(err);
     }
 
     Ok(OverviewSyncReport {

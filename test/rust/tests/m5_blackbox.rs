@@ -614,6 +614,105 @@ async fn mock_backfill_past_srv_low_and_refetch_forgotten()
     Ok(())
 }
 
+#[tokio::test]
+async fn partial_bulk_sync_failure_still_threads_committed_groups()
+-> Result<(), String> {
+    let dir = temp_dir("partial-bulk")?;
+    let db = dir.join("meta.sqlite");
+
+    // group.a has a 3-message thread (1 <- 2 <- 3); group.b fails on
+    // OVER during the first bulk sync, then succeeds on retry.
+    let mut st = MockNntpState::default();
+    let mut ga = BTreeMap::new();
+    let mut a1 = sample_article(1, 1);
+    a1.references = String::new();
+    let mut a2 = sample_article(2, 2);
+    a2.references = "<art-1@mock.ex>".to_owned();
+    let mut a3 = sample_article(3, 3);
+    a3.references = "<art-1@mock.ex> <art-2@mock.ex>".to_owned();
+    ga.insert(1, a1);
+    ga.insert(2, a2);
+    ga.insert(3, a3);
+
+    let mut gb = BTreeMap::new();
+    gb.insert(1, sample_article(1, 10));
+    gb.insert(2, sample_article(2, 11));
+
+    st.groups.insert(
+        "group.a".to_owned(),
+        MockGroup {
+            low: 1,
+            high: 3,
+            articles: ga,
+        },
+    );
+    st.groups.insert(
+        "group.b".to_owned(),
+        MockGroup {
+            low: 1,
+            high: 2,
+            articles: gb,
+        },
+    );
+    st.fail_over_group = Some("group.b".to_owned());
+
+    let srv =
+        MockNntpServer::start(st).await.map_err(|e| e.to_string())?;
+    let mut cfg = SyncConfig::new(srv.endpoint(), "mock");
+    cfg.max_conns = 1;
+
+    // First bulk sync commits group.a (larger) then fails on group.b.
+    let first = sync_nntp_overviews(&db, &cfg).await;
+    assert!(first.is_err(), "expected failure on group.b");
+
+    // Clear fault and retry -> incremental sync of group.b only.
+    srv.mutate(|s| s.fail_over_group = None);
+    let second = sync_nntp_overviews(&db, &cfg)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert!(second.invariants_ok);
+
+    // group.a's 3-message thread must be threaded (NOT flat roots)!
+    let reader = StoreReader::open(&db).map_err(|e| e.to_string())?;
+    let (a1_id, a2_par, a3_par, a3_root): (
+        i64,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+    ) = reader
+        .with_conn(|c| {
+            let id1: i64 = c.query_row(
+                "SELECT id FROM message WHERE mid = 'art-1@mock.ex'",
+                [],
+                |r| r.get(0),
+            )?;
+            let p2: Option<i64> = c.query_row(
+                concat!(
+                    "SELECT parent FROM message ",
+                    "WHERE mid = 'art-2@mock.ex'"
+                ),
+                [],
+                |r| r.get(0),
+            )?;
+            let (p3, r3): (Option<i64>, Option<i64>) = c.query_row(
+                concat!(
+                    "SELECT parent, root FROM message ",
+                    "WHERE mid = 'art-3@mock.ex'"
+                ),
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            Ok((id1, p2, p3, r3))
+        })
+        .map_err(|e| e.to_string())?;
+    assert_eq!(a2_par, Some(a1_id), "group.a art-2 left unthreaded");
+    assert!(a3_par.is_some(), "group.a art-3 left unthreaded");
+    assert_eq!(a3_root, Some(a1_id));
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
 /// Live read-only audit E2E test against local INN (`:1119`),
 /// invoked via `make check-live` (`cargo test -- --ignored`).
 #[tokio::test]

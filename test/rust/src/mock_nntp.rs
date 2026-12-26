@@ -70,6 +70,9 @@ pub struct MockNntpState {
     pub advertise_over: bool,
     /// Return `500 Command not supported` for `OVER`.
     pub reject_over_500: bool,
+    /// When `Some(group)`, return `400 Temporary failure` on `OVER`
+    /// while that group is selected (mid-sync partial failure test).
+    pub fail_over_group: Option<String>,
     /// Emit `OVER` / `HDR` rows in reverse (out-of-order) order.
     pub out_of_order: bool,
     /// Hosted newsgroups keyed by group name.
@@ -101,6 +104,7 @@ impl Default for MockNntpState {
             ],
             advertise_over: true,
             reject_over_500: false,
+            fail_over_group: None,
             out_of_order: false,
             groups: BTreeMap::new(),
             by_mid: BTreeMap::new(),
@@ -313,6 +317,12 @@ async fn handle_client(
                 if snapshot.reject_over_500 {
                     writer
                         .write_all(b"500 OVER not supported\r\n")
+                        .await?;
+                } else if current_group.is_some()
+                    && current_group == snapshot.fail_over_group
+                {
+                    writer
+                        .write_all(b"400 Temporary failure\r\n")
                         .await?;
                 } else if let Some(ref gname) = current_group
                     && let Some(grp) = snapshot.groups.get(gname)
