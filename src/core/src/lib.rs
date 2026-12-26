@@ -33,6 +33,7 @@ pub use config::{
     MAX_AUTH_TIMEOUT_SECS, MAX_SERVER_CONNS, NnusConfig,
     RedactedAuthConfig, RedactedServerConfig, ServerConfig,
     ServerKind, TlsMode, is_disallowed_tmp_path, is_loopback_host,
+    validate_server_name,
 };
 pub use error::CoreError;
 pub use ids::{Aid, Epoch, GroupId, PackId, PackLoc, ServerId};

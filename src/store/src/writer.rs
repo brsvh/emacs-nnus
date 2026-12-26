@@ -514,6 +514,18 @@ enum WriteCmd {
         caps: String,
         reply: Reply<()>,
     },
+    UpdateServerState {
+        server: ServerId,
+        state: i64,
+        reply: Reply<()>,
+    },
+    DeleteServerIfUnused {
+        server: ServerId,
+        reply: Reply<bool>,
+    },
+    CompactStore {
+        reply: Reply<i64>,
+    },
     UpdateGroupWatermarks {
         group: GroupId,
         active_low: Option<i64>,
@@ -1605,6 +1617,53 @@ impl StoreWriter {
         })
     }
 
+    /// Persist `server.state` (`0=ok`, `1=auth-needed`,
+    /// `2=disabled/denied`, `3=error`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or channel failure.
+    pub fn update_server_state(
+        &self,
+        server: ServerId,
+        state: i64,
+    ) -> Result<(), StoreError> {
+        self.call(|reply| WriteCmd::UpdateServerState {
+            server,
+            state,
+            reply,
+        })
+    }
+
+    /// Delete `server` if it owns zero groups and zero `send_queue`
+    /// rows; otherwise mark it `SERVER_STATE_DISABLED` (`2`) to keep
+    /// foreign keys and reading marks intact.
+    ///
+    /// Returns `true` when the `server` row was deleted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or channel failure.
+    pub fn delete_server_if_unused(
+        &self,
+        server: ServerId,
+    ) -> Result<bool, StoreError> {
+        self.call(|reply| WriteCmd::DeleteServerIfUnused {
+            server,
+            reply,
+        })
+    }
+
+    /// Run a passive WAL checkpoint and `PRAGMA optimize`, returning
+    /// the checkpointed frame count.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or channel failure.
+    pub fn compact_store(&self) -> Result<i64, StoreError> {
+        self.call(|reply| WriteCmd::CompactStore { reply })
+    }
+
     /// Update server and overview watermarks on `group_info`.
     ///
     /// # Errors
@@ -2293,6 +2352,22 @@ impl WriterEngine {
                 } => {
                     let _ = reply
                         .send(self.update_server_caps(server, &caps));
+                }
+                WriteCmd::UpdateServerState {
+                    server,
+                    state,
+                    reply,
+                } => {
+                    let _ = reply.send(
+                        self.update_server_state(server, state),
+                    );
+                }
+                WriteCmd::DeleteServerIfUnused { server, reply } => {
+                    let _ = reply
+                        .send(self.delete_server_if_unused(server));
+                }
+                WriteCmd::CompactStore { reply } => {
+                    let _ = reply.send(self.compact_store());
                 }
                 WriteCmd::UpdateGroupWatermarks {
                     group,
@@ -5273,6 +5348,86 @@ impl WriterEngine {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    fn update_server_state(
+        &mut self,
+        server: ServerId,
+        state: i64,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE server SET state = ?1 WHERE id = ?2",
+            (state, server.get()),
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(format!(
+                "server {}",
+                server.get()
+            )));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn delete_server_if_unused(
+        &mut self,
+        server: ServerId,
+    ) -> Result<bool, StoreError> {
+        let tx = self.conn.transaction()?;
+        let exists: Option<String> = tx
+            .query_row(
+                "SELECT kind FROM server WHERE id = ?1",
+                [server.get()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(kind) = exists else {
+            return Err(StoreError::NotFound(format!(
+                "server {}",
+                server.get()
+            )));
+        };
+        if kind == "local" {
+            return Err(StoreError::InvalidInput(
+                "cannot delete built-in local server".to_owned(),
+            ));
+        }
+        let gcnt: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM group_info WHERE server = ?1",
+            [server.get()],
+            |r| r.get(0),
+        )?;
+        let qcnt: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM send_queue WHERE server = ?1",
+            [server.get()],
+            |r| r.get(0),
+        )?;
+        let deleted = if gcnt == 0 && qcnt == 0 {
+            tx.execute(
+                "DELETE FROM server WHERE id = ?1",
+                [server.get()],
+            )?;
+            true
+        } else {
+            tx.execute(
+                "UPDATE server SET state = ?1 WHERE id = ?2",
+                (crate::SERVER_STATE_DISABLED, server.get()),
+            )?;
+            false
+        };
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    fn compact_store(&mut self) -> Result<i64, StoreError> {
+        let checkpointed: i64 = self.conn.query_row(
+            "PRAGMA wal_checkpoint(PASSIVE)",
+            [],
+            |r| r.get(2),
+        )?;
+        self.conn.execute_batch("PRAGMA optimize;")?;
+        Ok(checkpointed)
     }
 
     fn update_group_watermarks(
@@ -9246,6 +9401,76 @@ mod tests {
         assert_eq!(page.rows[1].name, "comp.group.00011");
         assert_eq!(page.rows[1].level, LEVEL_ZOMBIE);
 
+        w.shutdown().map_err(|e| e.to_string())?;
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn server_state_delete_if_unused_and_compact()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "nnus-srv-lifecycle-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let db = dir.join("meta.sqlite");
+        let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let s_empty = w
+            .upsert_server_config("nntp", "empty-srv", "{}")
+            .map_err(|e| e.to_string())?;
+        let s_used = w
+            .upsert_server_config("nntp", "used-srv", "{}")
+            .map_err(|e| e.to_string())?;
+        w.ensure_group(s_used, "comp.test", 0)
+            .map_err(|e| e.to_string())?;
+
+        w.update_server_state(s_used, crate::SERVER_STATE_DISABLED)
+            .map_err(|e| e.to_string())?;
+
+        let r = StoreReader::open(&db).map_err(|e| e.to_string())?;
+        let row = r
+            .server_by_id(s_used)
+            .map_err(|e| e.to_string())?
+            .ok_or("missing used-srv")?;
+        assert_eq!(row.state, crate::SERVER_STATE_DISABLED);
+        assert_eq!(
+            r.server_by_name("used-srv")
+                .map_err(|e| e.to_string())?
+                .map(|s| s.id),
+            Some(s_used.get())
+        );
+
+        assert!(
+            w.delete_server_if_unused(s_empty)
+                .map_err(|e| e.to_string())?
+        );
+        assert!(
+            !w.delete_server_if_unused(s_used)
+                .map_err(|e| e.to_string())?
+        );
+        assert!(
+            r.server_by_id(s_empty)
+                .map_err(|e| e.to_string())?
+                .is_none()
+        );
+        let kept = r
+            .server_by_id(s_used)
+            .map_err(|e| e.to_string())?
+            .ok_or("used-srv should remain disabled")?;
+        assert_eq!(kept.state, crate::SERVER_STATE_DISABLED);
+
+        let local = r
+            .server_by_name("local")
+            .map_err(|e| e.to_string())?
+            .ok_or("missing local")?;
+        assert!(
+            w.delete_server_if_unused(ServerId::new(local.id))
+                .is_err()
+        );
+
+        let _ = w.compact_store().map_err(|e| e.to_string())?;
         w.shutdown().map_err(|e| e.to_string())?;
         let _ = fs::remove_dir_all(&dir);
         Ok(())

@@ -111,6 +111,14 @@ impl ServerPool {
         guard.len()
     }
 
+    /// Return the current number of checked-out active connections.
+    #[must_use]
+    pub fn in_use_count(&self) -> usize {
+        self.inner
+            .max_conns
+            .saturating_sub(self.inner.semaphore.available_permits())
+    }
+
     /// Acquire a pooled read-only connection, reusing a non-expired
     /// idle socket when available or opening a new connection.
     ///

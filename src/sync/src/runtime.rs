@@ -18,9 +18,11 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::path::Path;
-use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nnus_core::{
     AuthError, CredentialSource, DEFAULT_IDLE_TIMEOUT_SECS,
@@ -228,20 +230,29 @@ impl ResolvedNntpServer {
     }
 }
 
+struct RuntimeInner {
+    config: NnusConfig,
+    creds: Arc<CredentialCache>,
+}
+
 /// Shared configuration, single-flight credential cache, and
 /// per-server bounded NNTP connection pool registry.
 pub struct NntpRuntime {
-    config: NnusConfig,
-    creds: Arc<CredentialCache>,
+    inner: StdRwLock<RuntimeInner>,
     pools: StdMutex<HashMap<String, ServerPool>>,
 }
 
 impl fmt::Debug for NntpRuntime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let srv_count = self
+            .inner
+            .read()
+            .map(|g| g.config.servers.len())
+            .unwrap_or(0);
         let pool_count =
             self.pools.lock().map(|g| g.len()).unwrap_or(0);
         f.debug_struct("NntpRuntime")
-            .field("servers", &self.config.servers.len())
+            .field("servers", &srv_count)
             .field("active_pools", &pool_count)
             .finish()
     }
@@ -253,8 +264,7 @@ impl NntpRuntime {
     pub fn new(config: NnusConfig) -> Self {
         let creds = Arc::new(CredentialCache::from_config(&config));
         Self {
-            config,
-            creds,
+            inner: StdRwLock::new(RuntimeInner { config, creds }),
             pools: StdMutex::new(HashMap::new()),
         }
     }
@@ -271,16 +281,61 @@ impl NntpRuntime {
         Ok(Self::new(cfg))
     }
 
-    /// Return the loaded [`NnusConfig`].
+    /// Return a cloned snapshot of the currently active
+    /// [`NnusConfig`].
     #[must_use]
-    pub const fn config(&self) -> &NnusConfig {
-        &self.config
+    pub fn config(&self) -> NnusConfig {
+        match self.inner.read() {
+            Ok(g) => g.config.clone(),
+            Err(poisoned) => poisoned.into_inner().config.clone(),
+        }
     }
 
-    /// Return the shared [`CredentialCache`].
+    /// Return the currently active shared [`CredentialCache`].
     #[must_use]
     pub fn credentials(&self) -> Arc<CredentialCache> {
-        Arc::clone(&self.creds)
+        match self.inner.read() {
+            Ok(g) => Arc::clone(&g.creds),
+            Err(poisoned) => Arc::clone(&poisoned.into_inner().creds),
+        }
+    }
+
+    /// Atomically replace the active configuration and rebuild the
+    /// credential cache, evicting stale pooled connections.
+    pub fn replace_config(&self, config: NnusConfig) {
+        let creds = Arc::new(CredentialCache::from_config(&config));
+        {
+            let mut guard = match self.inner.write() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.config = config;
+            guard.creds = creds;
+        }
+        let mut pools = match self.pools.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for pool in pools.values() {
+            pool.evict_all_idle();
+        }
+        pools.clear();
+    }
+
+    /// Reload `config.toml` from `path`, replacing in-memory state
+    /// and returning the number of configured servers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyncError`] if `path` cannot be read or validated.
+    pub fn reload_from_path(
+        &self,
+        path: &Path,
+    ) -> Result<usize, SyncError> {
+        let cfg = load_config_file(path)?;
+        let count = cfg.servers.len();
+        self.replace_config(cfg);
+        Ok(count)
     }
 
     /// Upsert all non-sensitive server definitions from `config.toml`
@@ -294,10 +349,10 @@ impl NntpRuntime {
         &self,
         writer: &StoreWriter,
     ) -> Result<usize, SyncError> {
+        let cfg = self.config();
         let mut count = 0usize;
-        for (name, srv) in &self.config.servers {
-            let redacted =
-                srv.to_redacted_json(&self.config.general)?;
+        for (name, srv) in &cfg.servers {
+            let redacted = srv.to_redacted_json(&cfg.general)?;
             let _ = writer.upsert_server_config(
                 srv.kind.as_str(),
                 name,
@@ -320,16 +375,22 @@ impl NntpRuntime {
         server_name: &str,
         fallback_db_config: Option<&str>,
     ) -> Result<ResolvedNntpServer, SyncError> {
-        if let Some(srv) = self.config.server(server_name) {
-            let auth: Option<Arc<dyn CredentialSource>> =
-                srv.auth.as_ref().map(|_| {
-                    Arc::clone(&self.creds)
-                        as Arc<dyn CredentialSource>
-                });
+        let (cfg, creds) = {
+            let guard = match self.inner.read() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            (guard.config.clone(), Arc::clone(&guard.creds))
+        };
+        if let Some(srv) = cfg.server(server_name) {
+            let auth: Option<Arc<dyn CredentialSource>> = srv
+                .auth
+                .as_ref()
+                .map(|_| creds as Arc<dyn CredentialSource>);
             return ResolvedNntpServer::from_server_config(
                 server_name,
                 srv,
-                &self.config.general,
+                &cfg.general,
                 auth,
             );
         }
@@ -372,6 +433,31 @@ impl NntpRuntime {
         pool
     }
 
+    /// Evict cached idle connections and drop the pool entry for
+    /// `server_name`.
+    pub fn evict_server(&self, server_name: &str) {
+        let mut guard = match self.pools.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(pool) = guard.remove(server_name) {
+            pool.evict_all_idle();
+        }
+    }
+
+    /// Return the number of active plus idle pooled connections for
+    /// `server_name`.
+    #[must_use]
+    pub fn active_conns(&self, server_name: &str) -> usize {
+        let guard = match self.pools.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard
+            .get(server_name)
+            .map_or(0, |p| p.in_use_count() + p.idle_count())
+    }
+
     /// Evict all cached idle connections across every server pool.
     pub fn evict_all_idle(&self) {
         let guard = match self.pools.lock() {
@@ -382,6 +468,58 @@ impl NntpRuntime {
             pool.evict_all_idle();
         }
     }
+}
+
+/// Atomically serialize and write a validated [`NnusConfig`] to
+/// `path` with `0600` permissions using a sibling temporary file.
+///
+/// # Errors
+///
+/// Returns [`SyncError`] on config validation failure or I/O error.
+pub fn write_config_atomic(
+    path: &Path,
+    config: &NnusConfig,
+) -> Result<(), SyncError> {
+    if path.as_os_str().is_empty() {
+        return Err(SyncError::InvalidArg(
+            "config path must not be empty".to_owned(),
+        ));
+    }
+    let rendered = config.to_toml_string()?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.as_os_str().is_empty() {
+        fs::create_dir_all(parent)?;
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp_name =
+        format!(".nnus-config-{}-{stamp}.tmp", std::process::id());
+    let tmp_path = parent.join(tmp_name);
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(rendered.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(SyncError::Io(err));
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(SyncError::Io(err));
+    }
+    Ok(())
 }
 
 /// Unified read-only NNTP session backed by either a pooled socket or
@@ -467,5 +605,74 @@ impl SessionHandle {
                 Ok(audit)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_config_atomic_and_runtime_reload_roundtrip()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir()
+            .join(format!("nnus-rt-cfg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let cfg_path = dir.join("config.toml");
+
+        let mut cfg = NnusConfig::default();
+        cfg.servers.insert(
+            "gmane".to_owned(),
+            ServerConfig {
+                kind: ServerKind::Nntp,
+                host: "news.gmane.io".to_owned(),
+                port: Some(119),
+                tls: Some(nnus_core::TlsMode::Starttls),
+                compress: Some(nnus_core::CompressMode::Auto),
+                read_only: true,
+                allow_insecure_auth: false,
+                max_conns: Some(2),
+                overview_depth: Some(200),
+                idle_timeout_secs: None,
+                io_timeout_secs: None,
+                auth: None,
+            },
+        );
+        write_config_atomic(&cfg_path, &cfg)
+            .map_err(|e| e.to_string())?;
+
+        let rt = NntpRuntime::load_from_path(&cfg_path)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(rt.config().servers.len(), 1);
+        assert!(rt.config().server("gmane").is_some());
+
+        cfg.servers.insert(
+            "local-inn".to_owned(),
+            ServerConfig {
+                kind: ServerKind::Nntp,
+                host: "127.0.0.1".to_owned(),
+                port: Some(1119),
+                tls: Some(nnus_core::TlsMode::None),
+                compress: Some(nnus_core::CompressMode::Off),
+                read_only: true,
+                allow_insecure_auth: false,
+                max_conns: Some(4),
+                overview_depth: Some(0),
+                idle_timeout_secs: None,
+                io_timeout_secs: None,
+                auth: None,
+            },
+        );
+        write_config_atomic(&cfg_path, &cfg)
+            .map_err(|e| e.to_string())?;
+        let n = rt
+            .reload_from_path(&cfg_path)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(n, 2);
+        assert!(rt.config().server("local-inn").is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

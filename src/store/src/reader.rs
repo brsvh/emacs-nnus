@@ -1414,6 +1414,84 @@ impl StoreReader {
         Ok(out)
     }
 
+    /// Look up one server row by numeric [`ServerId`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn server_by_id(
+        &self,
+        sid: ServerId,
+    ) -> Result<Option<ServerRow>, StoreError> {
+        self.conn
+            .query_row(
+                concat!(
+                    "SELECT s.id, s.kind, s.name, s.config, s.caps, ",
+                    "s.state, COUNT(g.id), ",
+                    "COALESCE(SUM(CASE WHEN g.level <= ?1 ",
+                    "THEN 1 ELSE 0 END), 0) ",
+                    "FROM server s ",
+                    "LEFT JOIN group_info g ON g.server = s.id ",
+                    "WHERE s.id = ?2 ",
+                    "GROUP BY s.id"
+                ),
+                (LEVEL_SUBSCRIBED_MAX, sid.get()),
+                |r| {
+                    Ok(ServerRow {
+                        id: r.get(0)?,
+                        kind: r.get(1)?,
+                        name: r.get(2)?,
+                        config: r.get(3)?,
+                        caps: r.get(4)?,
+                        state: r.get(5)?,
+                        group_count: r.get(6)?,
+                        subscribed_count: r.get(7)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// Look up one server row by unique server name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn server_by_name(
+        &self,
+        name: &str,
+    ) -> Result<Option<ServerRow>, StoreError> {
+        self.conn
+            .query_row(
+                concat!(
+                    "SELECT s.id, s.kind, s.name, s.config, s.caps, ",
+                    "s.state, COUNT(g.id), ",
+                    "COALESCE(SUM(CASE WHEN g.level <= ?1 ",
+                    "THEN 1 ELSE 0 END), 0) ",
+                    "FROM server s ",
+                    "LEFT JOIN group_info g ON g.server = s.id ",
+                    "WHERE s.name = ?2 ",
+                    "GROUP BY s.id"
+                ),
+                (LEVEL_SUBSCRIBED_MAX, name),
+                |r| {
+                    Ok(ServerRow {
+                        id: r.get(0)?,
+                        kind: r.get(1)?,
+                        name: r.get(2)?,
+                        config: r.get(3)?,
+                        caps: r.get(4)?,
+                        state: r.get(5)?,
+                        group_count: r.get(6)?,
+                        subscribed_count: r.get(7)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
     /// Browse groups belonging to `server` with optional case-
     /// insensitive substring or wildcard (`*`, `?`) filtering and
     /// deterministic `offset`/`limit` pagination.

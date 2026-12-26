@@ -47,7 +47,9 @@ pub const DEFAULT_LOCAL_MAX_CONNS: usize = 4;
 pub const MAX_SERVER_CONNS: usize = 8;
 
 /// Top-level `config.toml` document.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
 #[serde(deny_unknown_fields)]
 pub struct NnusConfig {
     /// Global defaults shared across servers.
@@ -101,10 +103,25 @@ impl NnusConfig {
     pub fn server(&self, name: &str) -> Option<&ServerConfig> {
         self.servers.get(name)
     }
+
+    /// Validate and serialize this configuration to canonical TOML.
+    ///
+    /// Contains zero secret values (passphrases are never stored in
+    /// `NnusConfig`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidConfig`] if validation or TOML
+    /// serialization fails.
+    pub fn to_toml_string(&self) -> Result<String, CoreError> {
+        self.validate()?;
+        toml::to_string_pretty(self)
+            .map_err(|err| CoreError::InvalidConfig(err.to_string()))
+    }
 }
 
 /// Global configuration defaults under `[general]`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GeneralConfig {
     /// Default remote initial overview depth (`0` = unlimited).
@@ -269,7 +286,7 @@ pub enum CommandOutputFormat {
 
 /// Pluggable credential provider configuration under
 /// `[servers.<name>.auth]`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "provider", rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum AuthConfig {
@@ -280,16 +297,16 @@ pub enum AuthConfig {
     /// using Emacs `auth-source-pass.el` suffix precedence.
     Pass {
         /// Optional explicit password-store entry path.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         entry: Option<String>,
         /// Optional explicit account username override.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         username: Option<String>,
         /// Authentication trigger policy.
         #[serde(default)]
         mode: AuthMode,
         /// Optional subprocess timeout in seconds.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_secs: Option<u64>,
     },
     /// Generic external credential helper invoked directly via `argv`
@@ -298,7 +315,7 @@ pub enum AuthConfig {
         /// Non-empty executable path and argument vector.
         argv: Vec<String>,
         /// Optional explicit account username.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         username: Option<String>,
         /// Stdout parser format.
         #[serde(default)]
@@ -307,26 +324,26 @@ pub enum AuthConfig {
         #[serde(default)]
         mode: AuthMode,
         /// Optional subprocess timeout in seconds.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_secs: Option<u64>,
     },
     /// Emacs `.authinfo.gpg`, `.authinfo`, or `.netrc` file.
     Authinfo {
         /// Optional explicit file path (defaults to searching
         /// `~/.authinfo.gpg`, `~/.authinfo`, `~/.netrc`).
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         file: Option<PathBuf>,
         /// Optional username filter when matching entries.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         username: Option<String>,
         /// Optional port/protocol token filter (e.g. `"nntps"`).
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         port: Option<String>,
         /// Authentication trigger policy.
         #[serde(default)]
         mode: AuthMode,
         /// Optional GPG decryption timeout in seconds.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_secs: Option<u64>,
     },
     /// Restricted secret file (`0600`/`0400`, never under `/tmp`).
@@ -491,7 +508,7 @@ impl AuthConfig {
 }
 
 /// Configuration for a single named server under `[servers.<name>]`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     /// Upstream server protocol kind.
@@ -500,15 +517,15 @@ pub struct ServerConfig {
     /// Hostname or IP literal.
     pub host: String,
     /// Optional TCP port (defaults according to kind and TLS mode).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
     /// Optional TLS mode (defaults to `none` on loopback, `starttls`
     /// on port 119, `implicit` otherwise).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<TlsMode>,
     /// Optional compression policy (defaults to `off` on loopback,
     /// `auto` on remote servers).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compress: Option<CompressMode>,
     /// Enforce read-only client typestate and verb guard.
     #[serde(default = "default_read_only")]
@@ -517,19 +534,19 @@ pub struct ServerConfig {
     #[serde(default)]
     pub allow_insecure_auth: bool,
     /// Maximum concurrent connections (`1..=8`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_conns: Option<usize>,
     /// Initial per-group overview window (`0` = unlimited).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overview_depth: Option<u64>,
     /// Per-server idle connection timeout in seconds.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout_secs: Option<u64>,
     /// Per-server I/O timeout in seconds.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub io_timeout_secs: Option<u64>,
     /// Optional pluggable credential source.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<AuthConfig>,
 }
 
@@ -759,6 +776,38 @@ impl ServerConfig {
         serde_json::to_string(&self.redacted(general))
             .map_err(|err| CoreError::InvalidConfig(err.to_string()))
     }
+
+    /// Serialize this single server definition to TOML (without any
+    /// secret password values) for kill/yank snapshots.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidConfig`] on TOML serialization
+    /// failure.
+    pub fn to_toml_snippet(&self) -> Result<String, CoreError> {
+        toml::to_string_pretty(self)
+            .map_err(|err| CoreError::InvalidConfig(err.to_string()))
+    }
+
+    /// Parse a single [`ServerConfig`] TOML snippet previously
+    /// produced by [`Self::to_toml_snippet`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidConfig`] on TOML syntax or
+    /// validation failure.
+    pub fn parse_toml_snippet(
+        name: &str,
+        raw: &str,
+        general: &GeneralConfig,
+    ) -> Result<Self, CoreError> {
+        validate_server_name(name)?;
+        let srv: Self = toml::from_str(raw).map_err(|err| {
+            CoreError::InvalidConfig(err.to_string())
+        })?;
+        srv.validate(name, general)?;
+        Ok(srv)
+    }
 }
 
 /// Strictly non-sensitive metadata persisted into SQLite
@@ -821,7 +870,14 @@ pub fn is_disallowed_tmp_path(path: &Path) -> bool {
     )
 }
 
-fn validate_server_name(name: &str) -> Result<(), CoreError> {
+/// Validate a `[servers.<name>]` key (ASCII identifier, not the
+/// reserved built-in `"local"` server).
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidConfig`] when `name` is invalid or
+/// reserved.
+pub fn validate_server_name(name: &str) -> Result<(), CoreError> {
     if name.is_empty()
         || name == "local"
         || name.len() > 64
@@ -1068,5 +1124,42 @@ path = "/tmp/nnus-secret"
 host = "127.0.0.1"
 "#;
         assert!(NnusConfig::parse_toml(reserved_local).is_err());
+    }
+
+    #[test]
+    fn serializes_and_roundtrips_config_and_server_snippet()
+    -> Result<(), CoreError> {
+        let raw = r#"
+[general]
+default_overview_depth = 200
+idle_timeout_secs = 90
+io_timeout_secs = 25
+
+[servers.gmane]
+kind = "nntp"
+host = "news.gmane.io"
+port = 119
+tls = "starttls"
+compress = "auto"
+read_only = true
+"#;
+        let cfg = NnusConfig::parse_toml(raw)?;
+        let rendered = cfg.to_toml_string()?;
+        let reparsed = NnusConfig::parse_toml(&rendered)?;
+        assert_eq!(cfg, reparsed);
+
+        let Some(gmane) = cfg.server("gmane") else {
+            return Err(CoreError::InvalidConfig(
+                "missing gmane".to_owned(),
+            ));
+        };
+        let snippet = gmane.to_toml_snippet()?;
+        let restored = ServerConfig::parse_toml_snippet(
+            "gmane-copy",
+            &snippet,
+            &cfg.general,
+        )?;
+        assert_eq!(&restored, gmane);
+        Ok(())
     }
 }

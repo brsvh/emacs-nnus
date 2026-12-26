@@ -46,4 +46,6 @@ pub use nntp::{
     fetch_nntp_descriptions_configured, sync_nntp_active_list,
     sync_nntp_overviews, test_nntp_server,
 };
-pub use runtime::{NntpRuntime, ResolvedNntpServer};
+pub use runtime::{
+    NntpRuntime, ResolvedNntpServer, write_config_atomic,
+};

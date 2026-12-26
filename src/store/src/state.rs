@@ -139,6 +139,18 @@ pub const PACK_STATE_COMPACTING: i64 = 2;
 /// `pack.state` dead/unreferenced packfile (`3`).
 pub const PACK_STATE_DEAD: i64 = 3;
 
+/// `server.state` code: server healthy / available (`0`).
+pub const SERVER_STATE_OK: i64 = 0;
+
+/// `server.state` code: server requires authentication (`1`).
+pub const SERVER_STATE_AUTH_NEEDED: i64 = 1;
+
+/// `server.state` code: server denied or disabled (`2`).
+pub const SERVER_STATE_DISABLED: i64 = 2;
+
+/// `server.state` code: last server operation failed (`3`).
+pub const SERVER_STATE_ERROR: i64 = 3;
+
 /// Minimum valid Gnus-aligned group subscription level (`1`).
 pub const LEVEL_MIN: i64 = 1;
 

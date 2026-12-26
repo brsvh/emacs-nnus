@@ -55,9 +55,10 @@ pub use state::{
     LEVEL_KILLED, LEVEL_MIN, LEVEL_SUBSCRIBED_MAX,
     LEVEL_UNSUBSCRIBED_MAX, LEVEL_ZOMBIE, PACK_STATE_COMPACTING,
     PACK_STATE_DEAD, PACK_STATE_OPEN, PACK_STATE_SEALED,
-    PostingPolicy, XFLAG_FORGOTTEN, XFLAG_HAS_REVISIONS,
-    XFLAG_REMOTE_ABSENT, XFLAG_SERVER_GONE, is_group_subscribed,
-    posting_allowed, validate_group_level,
+    PostingPolicy, SERVER_STATE_AUTH_NEEDED, SERVER_STATE_DISABLED,
+    SERVER_STATE_ERROR, SERVER_STATE_OK, XFLAG_FORGOTTEN,
+    XFLAG_HAS_REVISIONS, XFLAG_REMOTE_ABSENT, XFLAG_SERVER_GONE,
+    is_group_subscribed, posting_allowed, validate_group_level,
 };
 pub use writer::{
     ActiveGroupEntry, EpochRemapResult, FetchedBodyUpdate,
