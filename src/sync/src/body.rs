@@ -929,6 +929,135 @@ async fn heal_ancestors_inner(
     })
 }
 
+/// Explicitly fetch a single `Forgotten` (`state = 1, xflags & 4`)
+/// article by `Message-ID` over a read-only NNTP connection and
+/// restore headers and body into SQLite + cache `.nnpk` (§4.1
+/// Invariant 5).
+///
+/// Returns `Ok(Some(raw))` when fetched and upgraded to `state = 2`
+/// (clearing `xflags.forgotten` and writing `index_queue(op = 2)`),
+/// or `Ok(None)` when the remote server returns `430` (setting
+/// `xflags.remote_absent` while keeping the row `Forgotten`) or when
+/// the article is no longer in `Forgotten` state.
+///
+/// # Errors
+///
+/// Returns [`SyncError`] on network, pack, store, or thread failure.
+pub async fn restore_forgotten_nntp_article(
+    db_path: &Path,
+    aid: Aid,
+    endpoint: &str,
+    cache_dir: &Path,
+    dict_path: Option<&Path>,
+) -> Result<Option<Vec<u8>>, SyncError> {
+    let db_owned = db_path.to_path_buf();
+    let mid_opt: Option<String> = tokio::task::spawn_blocking({
+        let p = db_owned.clone();
+        move || -> Result<Option<String>, SyncError> {
+            let reader = StoreReader::open(&p)?;
+            let Some(rec) = reader.article_record(aid)? else {
+                return Ok(None);
+            };
+            if rec.loc.is_none()
+                && rec.state == 1
+                && (rec.xflags & (1 << 2)) != 0
+            {
+                Ok(Some(rec.mid))
+            } else {
+                Ok(None)
+            }
+        }
+    })
+    .await
+    .map_err(|e| SyncError::Task(e.to_string()))??;
+
+    let Some(mid) = mid_opt else {
+        return Ok(None);
+    };
+
+    let mut conn =
+        NntpConn::connect_readonly(endpoint.to_owned()).await?;
+    let fetch_res = conn.article_by_mid(&mid).await;
+    let _ = conn.quit().await;
+    let art = fetch_res?;
+
+    let writer = Arc::new(
+        tokio::task::spawn_blocking({
+            let p = db_owned.clone();
+            move || StoreWriter::open(&p)
+        })
+        .await
+        .map_err(|e| SyncError::Task(e.to_string()))??,
+    );
+
+    let persist_res: Result<Option<Vec<u8>>, SyncError> = match art {
+        ArticleResult::Found { raw, .. } => {
+            tokio::task::spawn_blocking({
+                let w = Arc::clone(&writer);
+                let cdir = cache_dir.to_path_buf();
+                let dp = dict_path.map(Path::to_path_buf);
+                move || -> Result<Option<Vec<u8>>, SyncError> {
+                    let mut roller = CachePackRoller::open(
+                        &w,
+                        &cdir,
+                        dp.as_deref(),
+                    )?;
+                    let body_h = xxh3_128(&raw).to_le_bytes();
+                    let parsed = parse_rfc5322_headers(&raw, &mid);
+                    let rec = roller.append(&w, aid, &raw)?;
+                    let mime_class =
+                        Some(nnus_mime::classify_raw(&raw).as_i64());
+                    let meta = roller.sync_current()?;
+                    let _ = w.upgrade_healed_messages(
+                        vec![HealedMessageUpdate {
+                            aid,
+                            loc: rec.loc,
+                            body_h,
+                            bytes: i64::from(rec.raw_len),
+                            lines: parsed.lines,
+                            mime_class,
+                            date: parsed.date,
+                            subject: parsed.subject,
+                            author: parsed.author,
+                            refs: parsed.refs_blob,
+                            subj_h: parsed.subj_h,
+                        }],
+                        meta,
+                    )?;
+                    let _ = stitch_healed_messages(
+                        &w,
+                        &[HealedStitchItem {
+                            aid,
+                            ref_mids: parsed.ref_mids,
+                            refs_malformed: parsed.refs_malformed,
+                        }],
+                    )?;
+                    Ok(Some(raw))
+                }
+            })
+            .await
+            .map_err(|e| SyncError::Task(e.to_string()))?
+        }
+        ArticleResult::NotFound { .. } => {
+            let now = now_unix_secs();
+            tokio::task::spawn_blocking({
+                let w = Arc::clone(&writer);
+                move || -> Result<Option<Vec<u8>>, SyncError> {
+                    let _ = w.mark_remote_absent(vec![aid], now)?;
+                    Ok(None)
+                }
+            })
+            .await
+            .map_err(|e| SyncError::Task(e.to_string()))?
+        }
+    };
+
+    let shutdown_res = shutdown_writer(writer).await;
+    let out = persist_res?;
+    shutdown_res?;
+    Ok(out)
+}
+
 /// Default `p7a` 5-group 195,207-article corpus plan for
 /// `nnusctl bench nntp --read-only --suite bodies`.
 const P7A_BODY_PLAN: [(&str, usize); 5] = [

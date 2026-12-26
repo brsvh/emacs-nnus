@@ -50,6 +50,7 @@ const MAX_CONCURRENT_SESSIONS: usize = 64;
 #[derive(Debug)]
 struct ServerState {
     meta_db_file: PathBuf,
+    cache_pack_dir: PathBuf,
     stage: Arc<StageManager>,
 }
 
@@ -83,6 +84,7 @@ pub(crate) async fn serve(
 
     let state = Arc::new(ServerState {
         meta_db_file: paths.meta_db_file.clone(),
+        cache_pack_dir: paths.cache_pack_dir.clone(),
         stage,
     });
     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_SESSIONS));
@@ -548,12 +550,25 @@ async fn handle_article_raw(
         };
 
     let db_path = state.meta_db_file.clone();
+    let cache_dir = state.cache_pack_dir.clone();
     let mgr = Arc::clone(&state.stage);
     let sess = session.map(str::to_owned);
     let aid = params.aid;
 
+    let loaded = match load_or_restore_article(
+        &db_path,
+        &cache_dir,
+        Aid::new(aid),
+    )
+    .await
+    {
+        Ok(art) => art,
+        Err((code, msg)) => {
+            return error_frame(Some(id), code, msg);
+        }
+    };
+
     let res = tokio::task::spawn_blocking(move || {
-        let loaded = load_raw_article(&db_path, Aid::new(aid))?;
         let raw = loaded.raw;
         let len = raw.len();
 
@@ -628,6 +643,7 @@ async fn handle_article_get(
         };
 
     let db_path = state.meta_db_file.clone();
+    let cache_dir = state.cache_pack_dir.clone();
     let mgr = Arc::clone(&state.stage);
     let sess = session.map(str::to_owned);
     let aid = params.aid;
@@ -637,8 +653,20 @@ async fn handle_article_get(
         quote_fold: params.quote_fold,
     };
 
+    let loaded = match load_or_restore_article(
+        &db_path,
+        &cache_dir,
+        Aid::new(aid),
+    )
+    .await
+    {
+        Ok(art) => art,
+        Err((code, msg)) => {
+            return error_frame(Some(id), code, msg);
+        }
+    };
+
     let res = tokio::task::spawn_blocking(move || {
-        let loaded = load_raw_article(&db_path, Aid::new(aid))?;
         let stage_ready =
             sess.as_deref().is_some_and(|s| mgr.has_session(s));
 
@@ -872,6 +900,120 @@ struct LoadedArticle {
     raw: Vec<u8>,
 }
 
+enum ArticleLoadOutcome {
+    Cached(LoadedArticle),
+    ForgottenRestore {
+        endpoint: String,
+        cache_dir: PathBuf,
+    },
+}
+
+async fn load_or_restore_article(
+    db_path: &Path,
+    default_cache_dir: &Path,
+    aid: Aid,
+) -> Result<LoadedArticle, (&'static str, String)> {
+    let p1 = db_path.to_path_buf();
+    let c1 = default_cache_dir.to_path_buf();
+    let first = tokio::task::spawn_blocking(move || {
+        load_raw_article_or_restore_hint(&p1, &c1, aid)
+    })
+    .await
+    .map_err(|e| {
+        ("internal_error", format!("article load task failed: {e}"))
+    })??;
+
+    let (endpoint, eff_cache_dir) = match first {
+        ArticleLoadOutcome::Cached(art) => return Ok(art),
+        ArticleLoadOutcome::ForgottenRestore {
+            endpoint,
+            cache_dir,
+        } => (endpoint, cache_dir),
+    };
+
+    let restored = nnus_sync::restore_forgotten_nntp_article(
+        db_path,
+        aid,
+        &endpoint,
+        &eff_cache_dir,
+        None,
+    )
+    .await
+    .map_err(|e| {
+        ("sync_error", format!("forgotten restore failed: {e}"))
+    })?;
+
+    if restored.is_none() {
+        return Err((
+            "remote_absent",
+            format!(
+                concat!(
+                    "article {aid} unavailable on remote server ",
+                    "(430); kept forgotten"
+                ),
+                aid = aid
+            ),
+        ));
+    }
+
+    let p2 = db_path.to_path_buf();
+    tokio::task::spawn_blocking(move || load_raw_article(&p2, aid))
+        .await
+        .map_err(|e| {
+            (
+                "internal_error",
+                format!("article reload task failed: {e}"),
+            )
+        })?
+}
+
+fn load_raw_article_or_restore_hint(
+    db_path: &Path,
+    default_cache_dir: &Path,
+    aid: Aid,
+) -> Result<ArticleLoadOutcome, (&'static str, String)> {
+    let reader = StoreReader::open(db_path).map_err(|e| {
+        ("store_error", format!("failed opening store: {e}"))
+    })?;
+    let Some(rec) = reader.article_record(aid).map_err(|e| {
+        ("store_error", format!("failed reading article: {e}"))
+    })?
+    else {
+        return Err((
+            "not_found",
+            format!("article {aid} not found"),
+        ));
+    };
+    let Some(loc) = rec.loc else {
+        if rec.state == 1
+            && (rec.xflags & (1 << 2)) != 0
+            && let Some(endpoint) =
+                reader.article_nntp_endpoint(aid).map_err(|e| {
+                    ("store_error", format!("endpoint lookup: {e}"))
+                })?
+        {
+            let cache_dir = reader
+                .cache_pack_dir_hint()
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| default_cache_dir.to_path_buf());
+            return Ok(ArticleLoadOutcome::ForgottenRestore {
+                endpoint,
+                cache_dir,
+            });
+        }
+        return Err((
+            "body_unavailable",
+            format!(
+                "article {aid} has no cached body (state={})",
+                rec.state
+            ),
+        ));
+    };
+    let art = read_cached_article(&reader, &rec, loc)?;
+    Ok(ArticleLoadOutcome::Cached(art))
+}
+
 fn load_raw_article(
     db_path: &Path,
     aid: Aid,
@@ -897,6 +1039,14 @@ fn load_raw_article(
             ),
         ));
     };
+    read_cached_article(&reader, &rec, loc)
+}
+
+fn read_cached_article(
+    reader: &StoreReader,
+    rec: &nnus_store::ArticleRecord,
+    loc: nnus_core::PackLoc,
+) -> Result<LoadedArticle, (&'static str, String)> {
     let Some(ploc) = reader
         .pack_location(loc.pack_id())
         .map_err(|e| ("store_error", format!("pack lookup: {e}")))?

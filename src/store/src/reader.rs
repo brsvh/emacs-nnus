@@ -43,6 +43,11 @@ pub struct ArticleRecord {
     pub aid: Aid,
     /// Storage residency state (`0..=3`).
     pub state: i64,
+    /// `message.xflags` bitmask (`bit 0 = remote_absent`,
+    /// `bit 2 = forgotten`).
+    pub xflags: i64,
+    /// Normalized `Message-ID` (without angle brackets).
+    pub mid: String,
     /// Packed `.nnpk` location when a body is present.
     pub loc: Option<PackLoc>,
     /// Raw RFC 5322 byte length hint, if recorded.
@@ -794,6 +799,7 @@ impl StoreReader {
                     "JOIN message m ON m.id = mb.aid ",
                     "WHERE mb.folder = ?1 AND mb.epoch = ?2 ",
                     "AND m.loc IS NULL AND m.state > 0 ",
+                    "AND (m.xflags & 4) = 0 ",
                     "ORDER BY mb.num DESC LIMIT ?3"
                 ))?;
                 let rows = stmt.query_map(
@@ -821,6 +827,7 @@ impl StoreReader {
                     "JOIN message m ON m.id = mb.aid ",
                     "WHERE mb.folder = ?1 AND mb.epoch = ?2 ",
                     "AND m.loc IS NULL AND m.state > 0 ",
+                    "AND (m.xflags & 4) = 0 ",
                     "ORDER BY mb.num ASC"
                 ))?;
                 let rows =
@@ -845,6 +852,7 @@ impl StoreReader {
                     "JOIN message m ON m.id = mb.aid ",
                     "WHERE mb.folder = ?1 AND mb.epoch = ?2 ",
                     "AND mb.aid = ?3 AND m.loc IS NULL ",
+                    "AND m.state > 0 AND (m.xflags & 4) = 0 ",
                     "LIMIT 1"
                 ))?;
                 for &aid in aids {
@@ -925,7 +933,9 @@ impl StoreReader {
             let Some(row) = row else {
                 break;
             };
-            if row.state == 0 {
+            if row.state == 0
+                || (row.state == 1 && (row.xflags & (1 << 2)) != 0)
+            {
                 out.push(PhantomCandidate {
                     aid: Aid::new(row.aid),
                     mid: row.mid,
@@ -979,6 +989,8 @@ impl StoreReader {
     ) -> Result<Option<ArticleRecord>, StoreError> {
         struct MsgRow {
             state: i64,
+            xflags: i64,
+            mid: String,
             loc: Option<i64>,
             bytes: Option<i64>,
             mime_class: Option<i64>,
@@ -989,18 +1001,21 @@ impl StoreReader {
             .conn
             .query_row(
                 concat!(
-                    "SELECT state, loc, bytes, mime_class, ",
-                    "parent, root FROM message WHERE id = ?1"
+                    "SELECT state, xflags, mid, loc, bytes, ",
+                    "mime_class, parent, root ",
+                    "FROM message WHERE id = ?1"
                 ),
                 [aid.get()],
                 |r| {
                     Ok(MsgRow {
                         state: r.get(0)?,
-                        loc: r.get(1)?,
-                        bytes: r.get(2)?,
-                        mime_class: r.get(3)?,
-                        parent: r.get(4)?,
-                        root: r.get(5)?,
+                        xflags: r.get(1)?,
+                        mid: r.get(2)?,
+                        loc: r.get(3)?,
+                        bytes: r.get(4)?,
+                        mime_class: r.get(5)?,
+                        parent: r.get(6)?,
+                        root: r.get(7)?,
                     })
                 },
             )
@@ -1036,6 +1051,8 @@ impl StoreReader {
         Ok(Some(ArticleRecord {
             aid,
             state: row.state,
+            xflags: row.xflags,
+            mid: row.mid,
             loc,
             bytes: row.bytes.and_then(|b| u64::try_from(b).ok()),
             mime_class: row
@@ -1044,6 +1061,68 @@ impl StoreReader {
             parent: row.parent,
             root: row.root,
             depth,
+        }))
+    }
+
+    /// Resolve the configured NNTP endpoint (`"host:port"`) for an
+    /// article via `membership -> folder -> account.config`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn article_nntp_endpoint(
+        &self,
+        aid: Aid,
+    ) -> Result<Option<String>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(concat!(
+            "SELECT a.config FROM membership mb ",
+            "JOIN folder f ON f.id = mb.folder ",
+            "JOIN account a ON a.id = f.account ",
+            "WHERE mb.aid = ?1 AND a.kind = 'nntp' ",
+            "ORDER BY mb.folder ASC"
+        ))?;
+        let rows =
+            stmt.query_map([aid.get()], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            let cfg_str = row?;
+            if let Ok(val) =
+                serde_json::from_str::<serde_json::Value>(&cfg_str)
+                && let Some(ep) =
+                    val.get("endpoint").and_then(|v| v.as_str())
+                && !ep.trim().is_empty()
+            {
+                return Ok(Some(ep.to_owned()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Return the parent directory of the most recent active/sealed
+    /// cache pack (`pool = 1`), if any pack is registered.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn cache_pack_dir_hint(
+        &self,
+    ) -> Result<Option<PathBuf>, StoreError> {
+        let path: Option<String> = self
+            .conn
+            .query_row(
+                concat!(
+                    "SELECT path FROM pack ",
+                    "WHERE pool = 1 AND state IN (0, 1) ",
+                    "ORDER BY id DESC LIMIT 1"
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(path.and_then(|p| {
+            Path::new(&p)
+                .parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .map(Path::to_path_buf)
         }))
     }
 

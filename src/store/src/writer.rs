@@ -2925,13 +2925,14 @@ impl WriterEngine {
         }
         let mut changed = 0usize;
         if !updates.is_empty() {
-            let clr_mask = !((1i64 << 0) | (1i64 << 2));
+            let clr_mask = !1i64;
             let mut upd = tx.prepare_cached(concat!(
                 "UPDATE message SET ",
                 "state = CASE WHEN state = 3 THEN 3 ELSE 2 END, ",
                 "loc = ?1, body_h = ?2, bytes = ?3, ",
                 "mime_class = COALESCE(?4, mime_class), ",
-                "xflags = xflags & ?5 WHERE id = ?6"
+                "xflags = xflags & ?5 ",
+                "WHERE id = ?6 AND state > 0 AND (xflags & 4) = 0"
             ))?;
             let mut iq = tx.prepare_cached(
                 "INSERT INTO index_queue(aid, op) VALUES (?1, 2)",
@@ -3020,6 +3021,7 @@ impl WriterEngine {
             let mut upd = tx.prepare_cached(concat!(
                 "UPDATE message SET xflags = xflags | 1, ",
                 "arrived = CASE WHEN state = 0 ",
+                "OR (state = 1 AND (xflags & 4) != 0) ",
                 "THEN ?1 ELSE arrived END WHERE id = ?2"
             ))?;
             for &aid in aids {
@@ -4455,6 +4457,163 @@ mod tests {
         let v = r.verify().map_err(|e| e.to_string())?;
         assert!(v.ok, "verify failed: {:?}", v.errors);
 
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn forgotten_excluded_from_batch_fetch_and_included_in_heal()
+    -> Result<(), String> {
+        use crate::reader::FetchSelector;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nnus-r6-02-fg-fetch-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let db = dir.join("meta.sqlite");
+
+        let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let acct = w
+            .ensure_account("nntp", "local", "{}")
+            .map_err(|e| e.to_string())?;
+        let r1 = OverviewRow::from_fields(
+            "g.one",
+            1,
+            "Forgotten Subject".to_owned(),
+            "Alice <a@ex>".to_owned(),
+            "Fri, 26 Dec 2026 07:00:00 +0000",
+            "<fg-body@ex>",
+            "",
+            Some(100),
+            Some(5),
+        )
+        .ok_or_else(|| "bad row 1".to_owned())?;
+        let r2 = OverviewRow::from_fields(
+            "g.one",
+            2,
+            "Normal Subject".to_owned(),
+            "Bob <b@ex>".to_owned(),
+            "Fri, 26 Dec 2026 07:01:00 +0000",
+            "<norm-body@ex>",
+            "",
+            Some(120),
+            Some(6),
+        )
+        .ok_or_else(|| "bad row 2".to_owned())?;
+        let _ = w
+            .import_overviews(acct, vec![r1, r2])
+            .map_err(|e| e.to_string())?;
+
+        let (fid, fg_aid, norm_aid): (FolderId, Aid, Aid) = w
+            .with_write_tx(|tx| {
+                let fid: i64 = tx.query_row(
+                    "SELECT id FROM folder WHERE name = 'g.one'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let fg: i64 = tx.query_row(
+                    "SELECT id FROM message WHERE mid = 'fg-body@ex'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let nm: i64 = tx.query_row(
+                    concat!(
+                        "SELECT id FROM message ",
+                        "WHERE mid = 'norm-body@ex'"
+                    ),
+                    [],
+                    |r| r.get(0),
+                )?;
+                tx.execute(
+                    concat!(
+                        "UPDATE message SET xflags = xflags | 4, ",
+                        "subject = NULL, author = NULL, refs = NULL ",
+                        "WHERE id = ?1"
+                    ),
+                    [fg],
+                )?;
+                tx.execute("DELETE FROM index_queue", [])?;
+                Ok((FolderId::new(fid), Aid::new(fg), Aid::new(nm)))
+            })
+            .map_err(|e| e.to_string())?;
+
+        let reader =
+            StoreReader::open(&db).map_err(|e| e.to_string())?;
+        for sel in [
+            FetchSelector::Recent(10),
+            FetchSelector::All,
+            FetchSelector::Aids(vec![fg_aid, norm_aid]),
+        ] {
+            let targets = reader
+                .pending_body_targets(fid, &sel)
+                .map_err(|e| e.to_string())?;
+            assert_eq!(
+                targets.len(),
+                1,
+                "forgotten row leaked into {sel:?}: {targets:?}"
+            );
+            assert_eq!(targets[0].aid, norm_aid);
+        }
+
+        // Heal ancestor chain must include the forgotten row itself.
+        let chain = reader
+            .phantom_ancestor_chain(fg_aid, 16)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain[0].aid, fg_aid);
+        drop(reader);
+
+        // Even if called directly, record_fetched_bodies must refuse
+        // to promote a Forgotten row without header restoration.
+        let loc = PackLoc::new(
+            nnus_core::PackId::new(1).map_err(|e| e.to_string())?,
+            64,
+        )
+        .map_err(|e| e.to_string())?;
+        let changed = w
+            .record_fetched_bodies(
+                vec![FetchedBodyUpdate {
+                    aid: fg_aid,
+                    loc,
+                    body_h: [0xAB; 16],
+                    bytes: 100,
+                    mime_class: Some(0),
+                }],
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            changed, 0,
+            "record_fetched_bodies mutated forgotten"
+        );
+
+        let (st, xf, loc_raw, iq_cnt): (i64, i64, Option<i64>, i64) =
+            w.with_write_tx(move |tx| {
+                let (s, x, l): (i64, i64, Option<i64>) = tx
+                    .query_row(
+                        concat!(
+                            "SELECT state, xflags, loc ",
+                            "FROM message WHERE id = ?1"
+                        ),
+                        [fg_aid.get()],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )?;
+                let iq: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM index_queue",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((s, x, l, iq))
+            })
+            .map_err(|e| e.to_string())?;
+        assert_eq!(st, 1);
+        assert_eq!(xf & (1 << 2), 1 << 2);
+        assert!(loc_raw.is_none());
+        assert_eq!(iq_cnt, 0);
+
+        w.shutdown().map_err(|e| e.to_string())?;
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

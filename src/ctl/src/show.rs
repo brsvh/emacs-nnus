@@ -718,20 +718,68 @@ fn show_standalone(
     json: bool,
     out: &mut impl Write,
 ) -> Result<(), String> {
-    let db_path = if let Some(p) = explicit_db {
-        p.to_path_buf()
+    let (db_path, default_cache_dir) = if let Some(p) = explicit_db {
+        let cdir = p
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .join("cache");
+        (p.to_path_buf(), cdir)
     } else {
-        XdgPaths::from_env().map_err(|e| e.to_string())?.meta_db
+        let xdg = XdgPaths::from_env().map_err(|e| e.to_string())?;
+        (xdg.meta_db, xdg.cache_pack_dir)
     };
 
-    let reader =
+    let mut reader =
         StoreReader::open(&db_path).map_err(|e| e.to_string())?;
-    let Some(rec) = reader
+    let mut rec = reader
         .article_record(Aid::new(aid))
         .map_err(|e| e.to_string())?
-    else {
-        return Err(format!("article {aid} not found"));
-    };
+        .ok_or_else(|| format!("article {aid} not found"))?;
+    if rec.loc.is_none()
+        && rec.state == 1
+        && (rec.xflags & (1 << 2)) != 0
+        && let Some(endpoint) = reader
+            .article_nntp_endpoint(Aid::new(aid))
+            .map_err(|e| e.to_string())?
+    {
+        let cache_dir = reader
+            .cache_pack_dir_hint()
+            .ok()
+            .flatten()
+            .unwrap_or(default_cache_dir);
+        drop(reader);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        let restored = rt
+            .block_on(nnus_sync::restore_forgotten_nntp_article(
+                &db_path,
+                Aid::new(aid),
+                &endpoint,
+                &cache_dir,
+                None,
+            ))
+            .map_err(|e| e.to_string())?;
+        if restored.is_none() {
+            return Err(format!(
+                concat!(
+                    "article {aid} unavailable on remote server ",
+                    "(430); kept forgotten"
+                ),
+                aid = aid
+            ));
+        }
+
+        reader =
+            StoreReader::open(&db_path).map_err(|e| e.to_string())?;
+        rec = reader
+            .article_record(Aid::new(aid))
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("article {aid} not found"))?;
+    }
     let Some(loc) = rec.loc else {
         return Err(format!(
             "article {aid} has no cached body (state={})",

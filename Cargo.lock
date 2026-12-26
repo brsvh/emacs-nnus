@@ -681,6 +681,7 @@ dependencies = [
  "nnus-pack",
  "nnus-proto",
  "nnus-store",
+ "nnus-sync",
  "serde",
  "serde_json",
  "tokio",

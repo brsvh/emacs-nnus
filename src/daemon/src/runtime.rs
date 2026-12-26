@@ -36,6 +36,8 @@ pub(crate) struct DaemonPaths {
     pub(crate) pid_file: PathBuf,
     /// SQLite metadata database path.
     pub(crate) meta_db_file: PathBuf,
+    /// Cache packfile directory used for on-demand body fetches.
+    pub(crate) cache_pack_dir: PathBuf,
     /// `tmpfs`-backed `stage/` root, or `None` when staging is
     /// disabled (never falls back to `/tmp`).
     pub(crate) stage_root: Option<PathBuf>,
@@ -93,6 +95,14 @@ impl DaemonPaths {
 
         let meta_db_file =
             explicit_db.map(Path::to_path_buf).unwrap_or(xdg.meta_db);
+        let cache_pack_dir = if let Some(db) = explicit_db {
+            db.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .join("cache")
+        } else {
+            xdg.cache_pack_dir
+        };
 
         // Staging bypass is ONLY allowed under a real tmpfs
         // directory guarded by this daemon's own `InstanceLock`.
@@ -121,6 +131,7 @@ impl DaemonPaths {
             lock_file,
             pid_file,
             meta_db_file,
+            cache_pack_dir,
             stage_root,
             stage_global_quota_bytes,
             stage_session_quota_override,

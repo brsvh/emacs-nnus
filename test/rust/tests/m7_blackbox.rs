@@ -1050,6 +1050,364 @@ fn daemon_show_stage_lru_quota_and_no_tmpfs_degrade()
 }
 
 #[test]
+fn forgotten_batch_fetch_skips_and_explicit_show_restores()
+-> Result<(), String> {
+    use nnus_store::{FetchSelector, OverviewRow, StoreReader};
+    use nnus_sync::{FetchConfig, fetch_nntp_bodies};
+    use nnus_testkit::mock_nntp::{
+        MockArticle, MockGroup, MockNntpServer, MockNntpState,
+    };
+
+    let nnusd = find_bin("nnusd")?;
+    let nnusctl = find_bin("nnusctl")?;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let mut state = MockNntpState::default();
+    let raw_standalone = concat!(
+        "From: Alice <alice@example.org>\r\n",
+        "Subject: Restored Standalone Title\r\n",
+        "Date: Fri, 26 Dec 2026 08:00:00 +0000\r\n",
+        "Message-ID: <fg-standalone@test.local>\r\n",
+        "References: <root-ref@test.local>\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+        "Standalone body text restored from NNTP.\r\n"
+    )
+    .as_bytes()
+    .to_vec();
+    let raw_daemon = concat!(
+        "From: Bob <bob@example.org>\r\n",
+        "Subject: Restored Daemon Title\r\n",
+        "Date: Fri, 26 Dec 2026 08:01:00 +0000\r\n",
+        "Message-ID: <fg-daemon@test.local>\r\n",
+        "References: <root-ref@test.local>\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+        "Daemon IPC body text restored from NNTP.\r\n"
+    )
+    .as_bytes()
+    .to_vec();
+    state.by_mid.insert(
+        "<fg-standalone@test.local>".to_owned(),
+        raw_standalone.clone(),
+    );
+    state.by_mid.insert(
+        "<fg-daemon@test.local>".to_owned(),
+        raw_daemon.clone(),
+    );
+    let mut grp = MockGroup {
+        low: 1,
+        high: 3,
+        ..MockGroup::default()
+    };
+    grp.articles.insert(
+        1,
+        MockArticle {
+            num: 1,
+            subject: "Restored Standalone Title".to_owned(),
+            from: "Alice <alice@example.org>".to_owned(),
+            date: "Fri, 26 Dec 2026 08:00:00 +0000".to_owned(),
+            message_id: "<fg-standalone@test.local>".to_owned(),
+            references: "<root-ref@test.local>".to_owned(),
+            bytes: raw_standalone.len() as i64,
+            lines: 8,
+            xref: None,
+        },
+    );
+    grp.articles.insert(
+        2,
+        MockArticle {
+            num: 2,
+            subject: "Restored Daemon Title".to_owned(),
+            from: "Bob <bob@example.org>".to_owned(),
+            date: "Fri, 26 Dec 2026 08:01:00 +0000".to_owned(),
+            message_id: "<fg-daemon@test.local>".to_owned(),
+            references: "<root-ref@test.local>".to_owned(),
+            bytes: raw_daemon.len() as i64,
+            lines: 8,
+            xref: None,
+        },
+    );
+    state.groups.insert("g.fg".to_owned(), grp);
+    // Note: <fg-gone@test.local> is intentionally absent from by_mid
+    // so ARTICLE <fg-gone@test.local> returns 430.
+
+    let srv = rt
+        .block_on(MockNntpServer::start(state))
+        .map_err(|e| e.to_string())?;
+    let ep = srv.endpoint();
+
+    let work = temp_dir("fg-restore");
+    let db = work.join("meta.sqlite");
+    let cache_dir = work.join("cache");
+    fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
+
+    let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+    let acct_cfg = serde_json::json!({ "endpoint": ep }).to_string();
+    let acct = w
+        .ensure_account("nntp", "mock", &acct_cfg)
+        .map_err(|e| e.to_string())?;
+    let mut rows = Vec::new();
+    for (num, mid) in [
+        (1u32, "<fg-standalone@test.local>"),
+        (2u32, "<fg-daemon@test.local>"),
+        (3u32, "<fg-gone@test.local>"),
+    ] {
+        rows.push(
+            OverviewRow::from_fields(
+                "g.fg",
+                num,
+                "Old".to_owned(),
+                "Old <o@ex>".to_owned(),
+                "Fri, 26 Dec 2026 07:00:00 +0000",
+                mid,
+                "",
+                Some(100),
+                Some(4),
+            )
+            .ok_or_else(|| "bad row".to_owned())?,
+        );
+    }
+    let _ =
+        w.import_overviews(acct, rows).map_err(|e| e.to_string())?;
+
+    let (aid_sa, aid_dm, aid_gone): (i64, i64, i64) = w
+        .with_write_tx(|tx| {
+            tx.execute(
+                concat!(
+                    "UPDATE message SET xflags = xflags | 4, ",
+                    "subject = NULL, author = NULL, refs = NULL"
+                ),
+                [],
+            )?;
+            tx.execute("DELETE FROM index_queue", [])?;
+            let a1: i64 = tx.query_row(
+                concat!(
+                    "SELECT id FROM message ",
+                    "WHERE mid = 'fg-standalone@test.local'"
+                ),
+                [],
+                |r| r.get(0),
+            )?;
+            let a2: i64 = tx.query_row(
+                concat!(
+                    "SELECT id FROM message ",
+                    "WHERE mid = 'fg-daemon@test.local'"
+                ),
+                [],
+                |r| r.get(0),
+            )?;
+            let a3: i64 = tx.query_row(
+                concat!(
+                    "SELECT id FROM message ",
+                    "WHERE mid = 'fg-gone@test.local'"
+                ),
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((a1, a2, a3))
+        })
+        .map_err(|e| e.to_string())?;
+    w.shutdown().map_err(|e| e.to_string())?;
+
+    // 1. Batch fetch must skip all Forgotten rows (planned == 0).
+    let fetch_rep = rt
+        .block_on(fetch_nntp_bodies(
+            &db,
+            &FetchConfig {
+                endpoint: ep.clone(),
+                folder: "g.fg".to_owned(),
+                selector: FetchSelector::All,
+                cache_dir: cache_dir.clone(),
+                dict_path: None,
+                max_conns: 1,
+                batch_size: 10,
+            },
+        ))
+        .map_err(|e| e.to_string())?;
+    assert_eq!(fetch_rep.planned, 0);
+    assert_eq!(fetch_rep.fetched, 0);
+
+    // 2. Explicit standalone `nnusctl show` restores headers + body,
+    //    clears xflags.forgotten, upgrades state=2, writes op=2.
+    let sa_out = Command::new(&nnusctl)
+        .args([
+            "show",
+            &aid_sa.to_string(),
+            "--db",
+            &db.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !sa_out.status.success() {
+        return Err(format!(
+            "standalone show failed: {}",
+            String::from_utf8_lossy(&sa_out.stderr)
+        ));
+    }
+    let sa_json: Value = serde_json::from_slice(&sa_out.stdout)
+        .map_err(|e| e.to_string())?;
+    assert_eq!(sa_json["state"].as_i64(), Some(2));
+    assert!(
+        sa_json["parts"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Standalone body text restored")
+    );
+
+    // 3. Explicit daemon `article.get` restores second Forgotten row.
+    let sock = work.join("nnusd.sock");
+    let child = Command::new(&nnusd)
+        .args([
+            "--foreground",
+            "--socket",
+            &sock.display().to_string(),
+            "--db",
+            &db.display().to_string(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let _guard = ChildGuard(child);
+    assert!(wait_for_socket(&sock, Duration::from_secs(5)));
+
+    let dm_out = Command::new(&nnusctl)
+        .args([
+            "show",
+            &aid_dm.to_string(),
+            "--socket",
+            &sock.display().to_string(),
+            "--json",
+        ])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !dm_out.status.success() {
+        return Err(format!(
+            "daemon show failed: {}",
+            String::from_utf8_lossy(&dm_out.stderr)
+        ));
+    }
+    let dm_json: Value = serde_json::from_slice(&dm_out.stdout)
+        .map_err(|e| e.to_string())?;
+    assert_eq!(dm_json["state"].as_i64(), Some(2));
+    assert!(
+        dm_json["parts"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Daemon IPC body text restored")
+    );
+
+    // 4. Remote 430 sets remote_absent and keeps Forgotten intact.
+    let gone_out = Command::new(&nnusctl)
+        .args([
+            "show",
+            &aid_gone.to_string(),
+            "--socket",
+            &sock.display().to_string(),
+        ])
+        .output()
+        .map_err(|e| e.to_string())?;
+    assert!(!gone_out.status.success());
+
+    // Verify DB state for all 3 rows.
+    let reader = StoreReader::open(&db).map_err(|e| e.to_string())?;
+    reader
+        .with_conn(|c| {
+            for (aid, exp_subj, exp_auth) in [
+                (
+                    aid_sa,
+                    "Restored Standalone Title",
+                    "Alice <alice@example.org>",
+                ),
+                (
+                    aid_dm,
+                    "Restored Daemon Title",
+                    "Bob <bob@example.org>",
+                ),
+            ] {
+                let (st, xf, subj, auth, has_refs, loc): (
+                    i64,
+                    i64,
+                    Option<String>,
+                    Option<String>,
+                    bool,
+                    Option<i64>,
+                ) = c.query_row(
+                    concat!(
+                        "SELECT state, xflags, subject, author, ",
+                        "refs IS NOT NULL, loc FROM message ",
+                        "WHERE id = ?1"
+                    ),
+                    [aid],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
+                )?;
+                assert_eq!(st, 2);
+                assert_eq!(xf & (1 << 2), 0);
+                assert_eq!(subj.as_deref(), Some(exp_subj));
+                assert_eq!(auth.as_deref(), Some(exp_auth));
+                assert!(has_refs);
+                assert!(loc.is_some());
+                let iq: i64 = c.query_row(
+                    concat!(
+                        "SELECT COUNT(*) FROM index_queue ",
+                        "WHERE aid = ?1 AND op = 2"
+                    ),
+                    [aid],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(iq, 1);
+            }
+
+            let (gst, gxf, gsubj, gloc): (
+                i64,
+                i64,
+                Option<String>,
+                Option<i64>,
+            ) = c.query_row(
+                concat!(
+                    "SELECT state, xflags, subject, loc ",
+                    "FROM message WHERE id = ?1"
+                ),
+                [aid_gone],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+            assert_eq!(gst, 1);
+            assert_eq!(gxf & 1, 1, "430 must set remote_absent");
+            assert_eq!(
+                gxf & (1 << 2),
+                1 << 2,
+                "430 must keep forgotten"
+            );
+            assert!(gsubj.is_none());
+            assert!(gloc.is_none());
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+
+    let v = reader.verify().map_err(|e| e.to_string())?;
+    assert!(v.ok, "verify failed: {:?}", v.errors);
+    drop(reader);
+    drop(_guard);
+    drop(srv);
+    let _ = fs::remove_dir_all(&work);
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires local p3a 2,289-article corpus"]
 fn live_p3a_2289_real_corpus_zero_panic_and_throughput()
 -> Result<(), String> {
