@@ -28,8 +28,8 @@ use crate::ThreadError;
 use crate::flags::{
     SUBJECT_FALLBACK_WINDOW_SECS, THREAD_FLAG_CYCLE_BROKEN,
     THREAD_FLAG_PROVISIONAL_PARENT, THREAD_FLAG_REFS_INCONSISTENT,
-    THREAD_FLAG_SUBJECT_FALLBACK, decode_refs_hashes,
-    folder_allows_subject_fallback,
+    THREAD_FLAG_REFS_MALFORMED, THREAD_FLAG_SUBJECT_FALLBACK,
+    decode_refs_hashes, folder_allows_subject_fallback,
 };
 use crate::stitch::{InvariantReport, verify_thread_invariants};
 
@@ -345,7 +345,7 @@ fn rethread_in_tx(
                 old_flags,
                 parent: None,
                 root: idx,
-                flags: 0,
+                flags: old_flags & THREAD_FLAG_REFS_MALFORMED,
                 replayed: false,
                 synthetic: false,
                 has_membership,
@@ -355,17 +355,68 @@ fn rethread_in_tx(
         }
     }
 
-    // Determine which real messages are in replay scope.
+    // Determine which nodes are in replay scope.  For single-folder
+    // rethread, expand the scope to full connected components
+    // (sharing old_root or old_parent edges) intersecting the folder
+    // so cross-folder children are never detached.
+    let in_scope_set: Option<HashSet<usize>> =
+        folder_filter.map(|fid| {
+            let mut aid_to_idx: HashMap<i64, usize> =
+                HashMap::with_capacity(nodes.len());
+            for (i, n) in nodes.iter().enumerate() {
+                aid_to_idx.insert(n.aid, i);
+            }
+            let mut by_root: HashMap<i64, Vec<usize>> =
+                HashMap::new();
+            let mut adj: Vec<Vec<usize>> =
+                vec![Vec::new(); nodes.len()];
+            for (i, n) in nodes.iter().enumerate() {
+                let r = n.old_root.unwrap_or(n.aid);
+                by_root.entry(r).or_default().push(i);
+                if let Some(p_aid) = n.old_parent
+                    && let Some(&p_idx) = aid_to_idx.get(&p_aid)
+                {
+                    adj[i].push(p_idx);
+                    adj[p_idx].push(i);
+                }
+            }
+            let mut scope: HashSet<usize> = HashSet::new();
+            let mut queue: Vec<usize> = Vec::new();
+            for (i, n) in nodes.iter().enumerate() {
+                if aid_folders
+                    .get(&n.aid)
+                    .is_some_and(|v| v.contains(&fid))
+                    && scope.insert(i)
+                {
+                    queue.push(i);
+                }
+            }
+            while let Some(u) = queue.pop() {
+                let r = nodes[u].old_root.unwrap_or(nodes[u].aid);
+                if let Some(group) = by_root.get(&r) {
+                    for &v in group {
+                        if scope.insert(v) {
+                            queue.push(v);
+                        }
+                    }
+                }
+                for &v in &adj[u] {
+                    if scope.insert(v) {
+                        queue.push(v);
+                    }
+                }
+            }
+            scope
+        });
+
     let mut replay_order: Vec<usize> = (0..nodes.len())
         .filter(|&i| {
             if nodes[i].state <= 0 {
                 return false;
             }
-            match folder_filter {
+            match in_scope_set {
                 None => true,
-                Some(fid) => aid_folders
-                    .get(&nodes[i].aid)
-                    .is_some_and(|v| v.contains(&fid)),
+                Some(ref scope) => scope.contains(&i),
             }
         })
         .collect();
@@ -376,11 +427,6 @@ fn rethread_in_tx(
         let kb = (nodes[b].date.unwrap_or(0), nodes[b].mid.as_str());
         ka.cmp(&kb)
     });
-
-    // When rethreading a single folder, preserve untouched nodes'
-    // existing links outside the replayed subgraph.
-    let in_scope_set: Option<HashSet<usize>> =
-        folder_filter.map(|_| replay_order.iter().copied().collect());
 
     let mut graph = Graph {
         nodes,
@@ -395,11 +441,12 @@ fn rethread_in_tx(
         for (i, n) in graph.nodes.iter().enumerate() {
             aid_to_idx.insert(n.aid, i);
         }
-        // Keep links for out-of-scope nodes intact.
+        // Keep links and flags for out-of-scope nodes intact.
         for i in 0..graph.nodes.len() {
             if scope.contains(&i) {
                 continue;
             }
+            graph.nodes[i].flags = graph.nodes[i].old_flags;
             if let Some(p_aid) = graph.nodes[i].old_parent
                 && let Some(&p_idx) = aid_to_idx.get(&p_aid)
                 && !scope.contains(&p_idx)

@@ -497,7 +497,8 @@ impl ThreadSnapshot {
                 }
                 // Fallback 1: walk hidden collapsed parents.
                 let mut cur = a32;
-                for _ in 0..128 {
+                let mut visited_hidden: HashSet<u32> = HashSet::new();
+                while visited_hidden.insert(cur) {
                     let Some(&p) = self.hidden_parents.get(&cur)
                     else {
                         break;
@@ -519,11 +520,16 @@ impl ThreadSnapshot {
                                 "SELECT parent FROM message ",
                                 "WHERE id = ?1"
                             ))?;
+                        let mut visited_db: HashSet<i64> =
+                            HashSet::new();
                         let mut node = Some(target_aid.get());
-                        for _ in 0..128 {
+                        for _ in 0..65_536 {
                             let Some(id) = node else {
                                 break;
                             };
+                            if !visited_db.insert(id) {
+                                break;
+                            }
                             let par: Option<i64> = sel
                                 .query_row([id], |r| r.get(0))
                                 .optional()?

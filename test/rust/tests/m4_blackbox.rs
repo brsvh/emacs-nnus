@@ -32,10 +32,11 @@ use nnus_store::{
 };
 use nnus_thread::{
     SortOrder, THREAD_FLAG_CYCLE_BROKEN,
-    THREAD_FLAG_PROVISIONAL_PARENT, THREAD_FLAG_SUBJECT_FALLBACK,
-    ThreadError, ThreadSnapshot, ViewMode, ViewSnapRing,
-    WindowAnchorPos, import_and_stitch_overviews,
-    logical_topology_tuples, rethread, verify_thread_invariants,
+    THREAD_FLAG_PROVISIONAL_PARENT, THREAD_FLAG_REFS_MALFORMED,
+    THREAD_FLAG_SUBJECT_FALLBACK, ThreadError, ThreadSnapshot,
+    ViewMode, ViewSnapRing, WindowAnchorPos,
+    import_and_stitch_overviews, logical_topology_tuples, rethread,
+    verify_thread_invariants,
 };
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
@@ -731,6 +732,248 @@ fn snapshot_ring_anchor_fallback_and_cli_thread_dump_fsck()
             current: 3
         })
     ));
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn single_folder_rethread_preserves_cross_folder_and_flags()
+-> Result<(), String> {
+    let dir = temp_dir("rethread-scope")?;
+    let db = dir.join("meta.sqlite");
+    let writer = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+    let acct = writer
+        .ensure_account("nntp", "local", "{}")
+        .map_err(|e| e.to_string())?;
+
+    let rows = vec![
+        make_row(
+            "g.a",
+            1,
+            "Cross folder root",
+            "Mon, 01 Jan 2024 00:00:00 +0000",
+            "<r1@cf>",
+            "",
+        )?,
+        make_row(
+            "g.b",
+            1,
+            "Re: Cross folder root",
+            "Mon, 01 Jan 2024 00:01:00 +0000",
+            "<c1@cf>",
+            "<r1@cf>",
+        )?,
+        make_row(
+            "g.a",
+            2,
+            "Re: Cross folder root",
+            "Mon, 01 Jan 2024 00:02:00 +0000",
+            "<m1@cf>",
+            "malformed-token <r1@cf>",
+        )?,
+        make_row(
+            "g.b",
+            2,
+            "Unrelated out-of-scope root",
+            "Mon, 01 Jan 2024 00:03:00 +0000",
+            "<u1@cf>",
+            "bad-ref-token",
+        )?,
+    ];
+
+    import_and_stitch_overviews(&writer, acct, rows)
+        .map_err(|e| e.to_string())?;
+
+    let reader = StoreReader::open(&db).map_err(|e| e.to_string())?;
+    let fid_a = reader
+        .resolve_folder("g.a")
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "missing g.a".to_owned())?;
+
+    let rep =
+        rethread(&writer, Some(fid_a)).map_err(|e| e.to_string())?;
+    assert!(rep.invariants.ok);
+
+    let fetch_topo = |mid: &str| -> Result<
+        (i64, Option<i64>, Option<i64>, i64),
+        String,
+    > {
+        reader
+            .with_conn(|conn| {
+                conn.query_row(
+                    concat!(
+                        "SELECT id, parent, root, thread_flags ",
+                        "FROM message WHERE mid = ?1"
+                    ),
+                    [mid],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                        ))
+                    },
+                )
+                .map_err(nnus_store::StoreError::from)
+            })
+            .map_err(|e| e.to_string())
+    };
+
+    let (r1_id, _, _, _) = fetch_topo("r1@cf")?;
+    let (_, c1_par, c1_root, _) = fetch_topo("c1@cf")?;
+    let (_, _, _, m1_tf) = fetch_topo("m1@cf")?;
+    let (_, _, _, u1_tf) = fetch_topo("u1@cf")?;
+
+    assert_eq!(
+        c1_par,
+        Some(r1_id),
+        "cross-folder child must stay linked"
+    );
+    assert_eq!(c1_root, Some(r1_id));
+    assert_ne!(
+        m1_tf & THREAD_FLAG_REFS_MALFORMED,
+        0,
+        "in-scope replayed node must preserve refs_malformed"
+    );
+    assert_ne!(
+        u1_tf & THREAD_FLAG_REFS_MALFORMED,
+        0,
+        "out-of-scope root must preserve old thread_flags"
+    );
+
+    let rep_all =
+        rethread(&writer, None).map_err(|e| e.to_string())?;
+    assert!(rep_all.invariants.ok);
+    let (_, _, _, m1_after_tf) = fetch_topo("m1@cf")?;
+    assert_ne!(
+        m1_after_tf & THREAD_FLAG_REFS_MALFORMED,
+        0,
+        "full rethread must preserve refs_malformed"
+    );
+
+    writer.shutdown().map_err(|e| e.to_string())?;
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn resolve_anchor_walks_chains_deeper_than_128() -> Result<(), String>
+{
+    let dir = temp_dir("deep-anchor")?;
+    let db = dir.join("meta.sqlite");
+    let writer = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+    let acct = writer
+        .ensure_account("nntp", "local", "{}")
+        .map_err(|e| e.to_string())?;
+
+    let mut rows = Vec::with_capacity(255);
+    for i in 0..250u32 {
+        let refs = if i == 0 {
+            String::new()
+        } else {
+            format!("<d{}@ex>", i - 1)
+        };
+        let min = i / 60;
+        let sec = i % 60;
+        let date =
+            format!("Mon, 01 Jan 2024 00:{min:02}:{sec:02} +0000");
+        rows.push(make_row(
+            "g.deep",
+            i + 1,
+            &format!("Deep {i}"),
+            &date,
+            &format!("<d{i}@ex>"),
+            &refs,
+        )?);
+    }
+    rows.push(make_row(
+        "g.deep",
+        251,
+        "Other root",
+        "Tue, 02 Jan 2024 00:00:00 +0000",
+        "<other-root@ex>",
+        "",
+    )?);
+    rows.push(make_row(
+        "g.other",
+        1,
+        "Deep external leaf",
+        "Mon, 01 Jan 2024 01:00:00 +0000",
+        "<d250-ext@ex>",
+        "<d249@ex>",
+    )?);
+
+    import_and_stitch_overviews(&writer, acct, rows)
+        .map_err(|e| e.to_string())?;
+    writer.shutdown().map_err(|e| e.to_string())?;
+
+    let reader = StoreReader::open(&db).map_err(|e| e.to_string())?;
+    let fid = reader
+        .resolve_folder("g.deep")
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "missing g.deep".to_owned())?;
+    let d0_aid = reader
+        .lookup_by_mid("<d0@ex>")
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "missing d0".to_owned())?
+        .aid;
+    let d249_aid = reader
+        .lookup_by_mid("<d249@ex>")
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "missing d249".to_owned())?
+        .aid;
+    let d250_ext_aid = reader
+        .lookup_by_mid("<d250-ext@ex>")
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "missing d250-ext".to_owned())?
+        .aid;
+
+    let mut collapsed = HashSet::new();
+    collapsed.insert(d0_aid as u32);
+    let snap = ThreadSnapshot::build(
+        &reader,
+        fid,
+        1,
+        ViewMode::Threaded,
+        SortOrder::Date,
+        &collapsed,
+    )
+    .map_err(|e| e.to_string())?;
+    assert_eq!(snap.len(), 2);
+
+    let s1 = snap
+        .slice_window(
+            &reader,
+            Some(Aid::new(d249_aid)),
+            WindowAnchorPos::First,
+            Some(1),
+            5,
+            5,
+        )
+        .map_err(|e| e.to_string())?;
+    assert!(s1.fallback);
+    assert_eq!(
+        s1.anchor, d0_aid as u32,
+        "hidden_parents walk must traverse > 128 hops"
+    );
+
+    let s2 = snap
+        .slice_window(
+            &reader,
+            Some(Aid::new(d250_ext_aid)),
+            WindowAnchorPos::First,
+            Some(1),
+            5,
+            5,
+        )
+        .map_err(|e| e.to_string())?;
+    assert!(s2.fallback);
+    assert_eq!(
+        s2.anchor, d0_aid as u32,
+        "SQLite parent walk must traverse > 128 hops"
+    );
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())
