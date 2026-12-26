@@ -38,9 +38,9 @@ pub use marks::{
 };
 pub use reader::{
     ArticleRecord, DbStats, FetchSelector, GlobalMarkCounts,
-    GroupEpochInfo, GroupSyncState, MessageLookup, PackFileLocation,
-    PendingBodyTarget, SparseCandidate, StoreReader, SummaryRow,
-    TableStat, VerifyReport,
+    GroupEpochInfo, GroupSummary, GroupSyncState, MessageLookup,
+    PackFileLocation, PendingBodyTarget, SparseCandidate,
+    StoreReader, SummaryRow, TableStat, VerifyReport,
 };
 pub use recovery::{RecoveryReport, recover_connection};
 pub use schema::{
@@ -48,9 +48,13 @@ pub use schema::{
     init_or_migrate_schema, init_schema,
 };
 pub use state::{
-    ArticleState, PACK_STATE_COMPACTING, PACK_STATE_DEAD,
-    PACK_STATE_OPEN, PACK_STATE_SEALED, XFLAG_FORGOTTEN,
-    XFLAG_HAS_REVISIONS, XFLAG_REMOTE_ABSENT, XFLAG_SERVER_GONE,
+    ArticleState, LEVEL_DEFAULT_SUBSCRIBED,
+    LEVEL_DEFAULT_UNSUBSCRIBED, LEVEL_KILLED, LEVEL_MIN,
+    LEVEL_SUBSCRIBED_MAX, LEVEL_UNSUBSCRIBED_MAX, LEVEL_ZOMBIE,
+    PACK_STATE_COMPACTING, PACK_STATE_DEAD, PACK_STATE_OPEN,
+    PACK_STATE_SEALED, XFLAG_FORGOTTEN, XFLAG_HAS_REVISIONS,
+    XFLAG_REMOTE_ABSENT, XFLAG_SERVER_GONE, is_group_subscribed,
+    validate_group_level,
 };
 pub use writer::{
     EpochRemapResult, FetchedBodyUpdate, HealedMessageUpdate,

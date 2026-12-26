@@ -29,8 +29,7 @@ CREATE TABLE IF NOT EXISTS group_info(
   highest_modseq INTEGER,
   next_num       INTEGER NOT NULL DEFAULT 1,
   params         TEXT,
-  level          INTEGER NOT NULL DEFAULT 3,
-  subscribed     INTEGER NOT NULL DEFAULT 1,
+  level          INTEGER NOT NULL DEFAULT 3 CHECK (level BETWEEN 1 AND 9),
   unread         INTEGER NOT NULL DEFAULT 0,
   UNIQUE (server, name)
 ) STRICT;

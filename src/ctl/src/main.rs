@@ -17,6 +17,7 @@
 
 mod db;
 mod doctor;
+mod group;
 mod pack;
 mod ping;
 mod platform;
@@ -63,6 +64,10 @@ fn print_help(out: &mut impl Write) {
     let _ = writeln!(
         out,
         "  db COMMAND       import, inspect, and verify meta.sqlite"
+    );
+    let _ = writeln!(
+        out,
+        "  group COMMAND    list groups and update group levels"
     );
     let _ = writeln!(
         out,
@@ -311,6 +316,7 @@ fn run(
         Some("ping") => run_ping(&args[1..], out, err),
         Some("pack") => pack::run(&args[1..], out, err),
         Some("db") => db::run_db(&args[1..], out, err),
+        Some("group") => group::run_group(&args[1..], out, err),
         Some("mark") => db::run_mark(&args[1..], out, err),
         Some("thread") => thread::run_thread(&args[1..], out, err),
         Some("fsck") => thread::run_fsck(&args[1..], out, err),
@@ -409,6 +415,9 @@ mod tests {
             ],
             &["db", "stats", "--db", ""],
             &["db", "verify", "--db", ""],
+            &["group", "list", "--db", ""],
+            &["group", "level", "g", "3", "--db", ""],
+            &["group", "level", "g", "3", "--server", ""],
             &[
                 "mark", "--group", "1", "--nums", "1", "--op",
                 "read", "--db", "",

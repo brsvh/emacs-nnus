@@ -75,3 +75,47 @@ pub const PACK_STATE_COMPACTING: i64 = 2;
 
 /// `pack.state` dead/unreferenced packfile (`3`).
 pub const PACK_STATE_DEAD: i64 = 3;
+
+/// Minimum valid Gnus-aligned group subscription level (`1`).
+pub const LEVEL_MIN: i64 = 1;
+
+/// Default level for explicitly subscribed groups (`3`).
+pub const LEVEL_DEFAULT_SUBSCRIBED: i64 = 3;
+
+/// Highest subscribed group level (`5`; levels `1..=5` subscribed).
+pub const LEVEL_SUBSCRIBED_MAX: i64 = 5;
+
+/// Default level for unsubscribed groups (`6`; `6..=7` unsubscribed).
+pub const LEVEL_DEFAULT_UNSUBSCRIBED: i64 = 6;
+
+/// Highest unsubscribed group level (`7`).
+pub const LEVEL_UNSUBSCRIBED_MAX: i64 = 7;
+
+/// Zombie group level (`8`; newly discovered remote groups).
+pub const LEVEL_ZOMBIE: i64 = 8;
+
+/// Killed group level (`9`).
+pub const LEVEL_KILLED: i64 = 9;
+
+/// Return whether `level` represents a subscribed group (`1..=5`).
+#[must_use]
+pub const fn is_group_subscribed(level: i64) -> bool {
+    level >= LEVEL_MIN && level <= LEVEL_SUBSCRIBED_MAX
+}
+
+/// Validate that `level` is within the Gnus range `1..=9`.
+///
+/// # Errors
+///
+/// Returns [`crate::StoreError::InvalidInput`] if outside `1..=9`.
+pub fn validate_group_level(
+    level: i64,
+) -> Result<i64, crate::StoreError> {
+    if (LEVEL_MIN..=LEVEL_KILLED).contains(&level) {
+        Ok(level)
+    } else {
+        Err(crate::StoreError::InvalidInput(format!(
+            "group level {level} outside valid range 1..=9"
+        )))
+    }
+}

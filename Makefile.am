@@ -52,6 +52,7 @@ EXTRA_DIST = \
 	src/ctl/Cargo.toml \
 	src/ctl/src/db.rs \
 	src/ctl/src/doctor.rs \
+	src/ctl/src/group.rs \
 	src/ctl/src/main.rs \
 	src/ctl/src/pack.rs \
 	src/ctl/src/ping.rs \

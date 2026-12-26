@@ -46,7 +46,8 @@ use crate::recovery::{
 };
 use crate::schema::init_or_migrate_schema;
 use crate::state::{
-    ArticleState, XFLAG_FORGOTTEN, XFLAG_REMOTE_ABSENT,
+    ArticleState, LEVEL_DEFAULT_SUBSCRIBED, LEVEL_KILLED,
+    XFLAG_FORGOTTEN, XFLAG_REMOTE_ABSENT, validate_group_level,
 };
 
 const WRITER_QUEUE_CAP: usize = 64;
@@ -284,7 +285,22 @@ enum WriteCmd {
         account: ServerId,
         name: String,
         kind: i64,
+        level: i64,
         reply: Reply<GroupId>,
+    },
+    SetGroupLevel {
+        group: GroupId,
+        level: i64,
+        reply: Reply<i64>,
+    },
+    KillGroup {
+        group: GroupId,
+        reply: Reply<i64>,
+    },
+    YankGroup {
+        group: GroupId,
+        restore_level: Option<i64>,
+        reply: Reply<i64>,
     },
     ImportOverviews {
         account: ServerId,
@@ -539,8 +555,8 @@ impl StoreWriter {
         })
     }
 
-    /// Ensure a `folder` row exists under `account` and return its
-    /// [`GroupId`].
+    /// Ensure a `group_info` row exists under `account` with default
+    /// subscribed level (`3`) and return its [`GroupId`].
     ///
     /// # Errors
     ///
@@ -551,10 +567,90 @@ impl StoreWriter {
         name: &str,
         kind: i64,
     ) -> Result<GroupId, StoreError> {
+        self.ensure_group_with_level(
+            account,
+            name,
+            kind,
+            LEVEL_DEFAULT_SUBSCRIBED,
+        )
+    }
+
+    /// Ensure a `group_info` row exists under `account`, inserting
+    /// with `level` (`1..=9`) if newly created (does not overwrite
+    /// an existing group's level).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if `level` is outside `1..=9` or
+    /// SQLite fails.
+    pub fn ensure_group_with_level(
+        &self,
+        account: ServerId,
+        name: &str,
+        kind: i64,
+        level: i64,
+    ) -> Result<GroupId, StoreError> {
+        let lv = validate_group_level(level)?;
         self.call(|reply| WriteCmd::EnsureFolder {
             account,
             name: name.to_owned(),
             kind,
+            level: lv,
+            reply,
+        })
+    }
+
+    /// Update `group_info.level` to `level` (`1..=9`) and return the
+    /// previous level.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] if `level` is outside
+    /// `1..=9`, or [`StoreError::NotFound`] if `group` is missing.
+    pub fn set_group_level(
+        &self,
+        group: GroupId,
+        level: i64,
+    ) -> Result<i64, StoreError> {
+        let lv = validate_group_level(level)?;
+        self.call(|reply| WriteCmd::SetGroupLevel {
+            group,
+            level: lv,
+            reply,
+        })
+    }
+
+    /// Mark `group` killed (`level = 9`) and return its prior level.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] if `group` does not exist.
+    pub fn kill_group(
+        &self,
+        group: GroupId,
+    ) -> Result<i64, StoreError> {
+        self.call(|reply| WriteCmd::KillGroup { group, reply })
+    }
+
+    /// Restore a killed/unsubscribed group to `restore_level`
+    /// (defaulting to [`LEVEL_DEFAULT_SUBSCRIBED`] = `3`) and return
+    /// the resulting level.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] if `restore_level` is
+    /// outside `1..=9`, or [`StoreError::NotFound`] if missing.
+    pub fn yank_group(
+        &self,
+        group: GroupId,
+        restore_level: Option<i64>,
+    ) -> Result<i64, StoreError> {
+        if let Some(lv) = restore_level {
+            validate_group_level(lv)?;
+        }
+        self.call(|reply| WriteCmd::YankGroup {
+            group,
+            restore_level,
             reply,
         })
     }
@@ -1105,11 +1201,31 @@ impl WriterEngine {
                     account,
                     name,
                     kind,
+                    level,
                     reply,
                 } => {
-                    let _ = reply.send(
-                        self.ensure_group(account, &name, kind),
-                    );
+                    let _ = reply.send(self.ensure_group_with_level(
+                        account, &name, kind, level,
+                    ));
+                }
+                WriteCmd::SetGroupLevel {
+                    group,
+                    level,
+                    reply,
+                } => {
+                    let _ = reply
+                        .send(self.set_group_level(group, level));
+                }
+                WriteCmd::KillGroup { group, reply } => {
+                    let _ = reply.send(self.kill_group(group));
+                }
+                WriteCmd::YankGroup {
+                    group,
+                    restore_level,
+                    reply,
+                } => {
+                    let _ = reply
+                        .send(self.yank_group(group, restore_level));
                 }
                 WriteCmd::ImportOverviews {
                     account,
@@ -1412,16 +1528,68 @@ impl WriterEngine {
         Ok(ServerId::new(id))
     }
 
-    fn ensure_group(
+    fn ensure_group_with_level(
         &mut self,
         account: ServerId,
         name: &str,
         kind: i64,
+        level: i64,
     ) -> Result<GroupId, StoreError> {
+        let lv = validate_group_level(level)?;
         let tx = self.conn.transaction()?;
-        let id = ensure_group_in_tx(&tx, account.get(), name, kind)?;
+        let id = ensure_group_with_level_in_tx(
+            &tx,
+            account.get(),
+            name,
+            kind,
+            lv,
+        )?;
         tx.commit()?;
         Ok(GroupId::new(id))
+    }
+
+    fn set_group_level(
+        &mut self,
+        group: GroupId,
+        level: i64,
+    ) -> Result<i64, StoreError> {
+        let lv = validate_group_level(level)?;
+        let tx = self.conn.transaction()?;
+        let prev: i64 = tx
+            .query_row(
+                "SELECT level FROM group_info WHERE id = ?1",
+                [group.get()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                StoreError::NotFound(format!("group {}", group.get()))
+            })?;
+        tx.execute(
+            "UPDATE group_info SET level = ?1 WHERE id = ?2",
+            (lv, group.get()),
+        )?;
+        tx.commit()?;
+        Ok(prev)
+    }
+
+    fn kill_group(
+        &mut self,
+        group: GroupId,
+    ) -> Result<i64, StoreError> {
+        self.set_group_level(group, LEVEL_KILLED)
+    }
+
+    fn yank_group(
+        &mut self,
+        group: GroupId,
+        restore_level: Option<i64>,
+    ) -> Result<i64, StoreError> {
+        let target = validate_group_level(
+            restore_level.unwrap_or(LEVEL_DEFAULT_SUBSCRIBED),
+        )?;
+        let _prev = self.set_group_level(group, target)?;
+        Ok(target)
     }
 
     fn import_overviews(
@@ -3297,12 +3465,29 @@ fn ensure_group_in_tx(
     name: &str,
     kind: i64,
 ) -> Result<i64, StoreError> {
+    ensure_group_with_level_in_tx(
+        tx,
+        account_id,
+        name,
+        kind,
+        LEVEL_DEFAULT_SUBSCRIBED,
+    )
+}
+
+fn ensure_group_with_level_in_tx(
+    tx: &Transaction<'_>,
+    account_id: i64,
+    name: &str,
+    kind: i64,
+    level: i64,
+) -> Result<i64, StoreError> {
     tx.execute(
         concat!(
-            "INSERT OR IGNORE INTO group_info(server, name, kind) ",
-            "VALUES (?1, ?2, ?3)"
+            "INSERT OR IGNORE INTO group_info(",
+            "server, name, kind, level",
+            ") VALUES (?1, ?2, ?3, ?4)"
         ),
-        (account_id, name, kind),
+        (account_id, name, kind, level),
     )?;
     let id: i64 = tx.query_row(
         "SELECT id FROM group_info WHERE server = ?1 AND name = ?2",
@@ -5041,6 +5226,119 @@ mod tests {
         let r = StoreReader::open(&db).map_err(|e| e.to_string())?;
         let v = r.verify().map_err(|e| e.to_string())?;
         assert!(v.ok, "verify failed: {:?}", v.errors);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn group_levels_kill_yank_and_group_list_boundaries()
+    -> Result<(), String> {
+        use crate::state::{
+            LEVEL_DEFAULT_UNSUBSCRIBED, LEVEL_SUBSCRIBED_MAX,
+            LEVEL_ZOMBIE, is_group_subscribed,
+        };
+
+        let dir = std::env::temp_dir()
+            .join(format!("nnus-b2-levels-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let db = dir.join("meta.sqlite");
+
+        let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let srv = w
+            .ensure_server("nntp", "local", "{}")
+            .map_err(|e| e.to_string())?;
+        let g_sub = w
+            .ensure_group(srv, "g.sub", 0)
+            .map_err(|e| e.to_string())?;
+        let g_unsub = w
+            .ensure_group_with_level(
+                srv,
+                "g.unsub",
+                0,
+                LEVEL_DEFAULT_UNSUBSCRIBED,
+            )
+            .map_err(|e| e.to_string())?;
+        let g_zomb = w
+            .ensure_group_with_level(srv, "g.zombie", 0, LEVEL_ZOMBIE)
+            .map_err(|e| e.to_string())?;
+
+        // Invalid levels must be rejected.
+        assert!(w.set_group_level(g_sub, 0).is_err());
+        assert!(w.set_group_level(g_sub, 10).is_err());
+        assert!(
+            w.ensure_group_with_level(srv, "g.bad", 0, 0).is_err()
+        );
+
+        // Add two articles to g.sub and tick one so group_list
+        // counts unread & ticked accurately.
+        let a1 = w
+            .insert_message_with_hash(
+                mid_hash("lv1@ex"),
+                "lv1@ex",
+                Some("S1"),
+                Some("A"),
+                Some(10),
+                1,
+            )
+            .map_err(|e| e.to_string())?;
+        let a2 = w
+            .insert_message_with_hash(
+                mid_hash("lv2@ex"),
+                "lv2@ex",
+                Some("S2"),
+                Some("A"),
+                Some(20),
+                1,
+            )
+            .map_err(|e| e.to_string())?;
+        w.add_membership(g_sub, Epoch::new(0), 1, a1, 0)
+            .map_err(|e| e.to_string())?;
+        w.add_membership(g_sub, Epoch::new(0), 2, a2, 0)
+            .map_err(|e| e.to_string())?;
+        w.apply_marks(g_sub, vec![1], MarkOp::Tick)
+            .map_err(|e| e.to_string())?;
+
+        // Kill & yank roundtrip preserves original level.
+        let prev =
+            w.kill_group(g_unsub).map_err(|e| e.to_string())?;
+        assert_eq!(prev, LEVEL_DEFAULT_UNSUBSCRIBED);
+        let restored = w
+            .yank_group(g_unsub, Some(prev))
+            .map_err(|e| e.to_string())?;
+        assert_eq!(restored, LEVEL_DEFAULT_UNSUBSCRIBED);
+
+        // Kill g_zomb and verify level filtering via StoreReader.
+        let prev_z =
+            w.kill_group(g_zomb).map_err(|e| e.to_string())?;
+        assert_eq!(prev_z, LEVEL_ZOMBIE);
+
+        w.shutdown().map_err(|e| e.to_string())?;
+        let r = StoreReader::open(&db).map_err(|e| e.to_string())?;
+
+        let sub_only = r
+            .group_list(LEVEL_SUBSCRIBED_MAX, true)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(sub_only.len(), 1);
+        assert_eq!(sub_only[0].name, "g.sub");
+        assert_eq!(sub_only[0].level, 3);
+        assert!(sub_only[0].subscribed);
+        assert_eq!(sub_only[0].unread, 2);
+        assert_eq!(sub_only[0].ticked, 1);
+
+        let no_cnt = r
+            .group_list(LEVEL_SUBSCRIBED_MAX, false)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(no_cnt[0].ticked, 0);
+
+        let all = r
+            .group_list(LEVEL_KILLED, true)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(all.len(), 3);
+        assert!(is_group_subscribed(all[0].level));
+        assert!(!is_group_subscribed(all[1].level));
+        assert_eq!(all[2].level, LEVEL_KILLED);
+
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

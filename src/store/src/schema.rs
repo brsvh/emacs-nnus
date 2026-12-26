@@ -118,6 +118,9 @@ const MIGRATE_V2_TO_V3_SQL: &str = concat!(
     "SELECT grp, kind, epoch, bitmap, version FROM marks ",
     "WHERE kind IN (5, 6);",
     "DROP TABLE marks;",
+    "UPDATE group_info SET level = 6 ",
+    "WHERE subscribed = 0 AND level <= 5;",
+    "ALTER TABLE group_info DROP COLUMN subscribed;",
 );
 
 /// Configure WAL, page size, cache, and foreign keys on `conn`.
@@ -634,6 +637,22 @@ mod tests {
         )?;
         conn.execute(
             concat!(
+                "INSERT INTO account(id, kind, name, config) ",
+                "VALUES (1, 'nntp', 'local', '{}')",
+            ),
+            [],
+        )?;
+        conn.execute(
+            concat!(
+                "INSERT INTO folder(id, account, name, kind, level, ",
+                "subscribed) VALUES ",
+                "(1, 1, 'g.sub', 0, 3, 1), ",
+                "(2, 1, 'g.unsub', 0, 3, 0)",
+            ),
+            [],
+        )?;
+        conn.execute(
+            concat!(
                 "INSERT INTO zdict(id, scope, sha256, path, ",
                 "samples, created) ",
                 "VALUES (1, 's', X'01', '/d', 0, 1)",
@@ -751,6 +770,31 @@ mod tests {
             |r| r.get(0),
         )?;
         assert_eq!(old_marks_exists, 0);
+
+        // Verify `subscribed` column dropped and subscribed=0 mapped
+        // to level 6 (unsubscribed).
+        let has_subscribed: i64 = conn.query_row(
+            concat!(
+                "SELECT COUNT(*) FROM ",
+                "pragma_table_info('group_info') ",
+                "WHERE name = 'subscribed'",
+            ),
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(has_subscribed, 0);
+        let lv1: i64 = conn.query_row(
+            "SELECT level FROM group_info WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let lv2: i64 = conn.query_row(
+            "SELECT level FROM group_info WHERE id = 2",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(lv1, 3);
+        assert_eq!(lv2, 6);
 
         let p1: String = conn.query_row(
             "SELECT path FROM pack WHERE id = 1",

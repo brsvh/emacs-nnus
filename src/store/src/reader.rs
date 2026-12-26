@@ -28,14 +28,19 @@ use serde::Serialize;
 
 use crate::StoreError;
 use crate::hash::{mid_hash, normalize_mid};
-use crate::marks::{ArticleMark, GlobalMarkKind, SyncRange};
+use crate::marks::{
+    ArticleMark, GlobalMarkKind, SyncRange, deserialize_bitmap,
+};
 use crate::recovery::{
     compute_folder_unread, load_and_replay_global_marks,
     load_group_mark_bitmap, load_sync_range_bitmap, read_marks_seq,
     rebuild_global_marks_from_truth,
 };
 use crate::schema::{EXPECTED_TABLES, apply_pragmas};
-use crate::state::{ArticleState, XFLAG_FORGOTTEN};
+use crate::state::{
+    ArticleState, XFLAG_FORGOTTEN, is_group_subscribed,
+    validate_group_level,
+};
 
 /// Full metadata record for displaying one article (`article.get`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -119,6 +124,35 @@ pub struct TableStat {
     pub bytes: i64,
     /// SQLite page count.
     pub pages: i64,
+}
+
+/// Row returned by [`StoreReader::group_list`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GroupSummary {
+    /// Group database ID.
+    pub id: i64,
+    /// Owning server ID.
+    pub server_id: i64,
+    /// Owning server name.
+    pub server_name: String,
+    /// Group name.
+    pub name: String,
+    /// Group kind code (`0=nntp`, `1=imap`, `2=rss`, `3=local`).
+    pub kind: i64,
+    /// Subscription level (`1..=9`).
+    pub level: i64,
+    /// Derived from `level <= LEVEL_SUBSCRIBED_MAX` (`1..=5`).
+    pub subscribed: bool,
+    /// Cached active-epoch unread article count.
+    pub unread: i64,
+    /// Active-epoch ticked count (`0` if `with_counts=false`).
+    pub ticked: u64,
+    /// Remote active low watermark.
+    pub active_low: Option<i64>,
+    /// Remote active high watermark.
+    pub active_high: Option<i64>,
+    /// Remote active article count estimate.
+    pub active_count: Option<i64>,
 }
 
 /// Active epoch summary for a folder.
@@ -333,6 +367,162 @@ impl StoreReader {
             )
             .optional()?;
         Ok(found.map(GroupId::new))
+    }
+
+    /// Resolve a group specifier scoped to an optional server name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn resolve_group_on_server(
+        &self,
+        spec: &str,
+        server_name: Option<&str>,
+    ) -> Result<Option<GroupId>, StoreError> {
+        let Some(srv) = server_name else {
+            return self.resolve_group(spec);
+        };
+        if let Ok(id) = spec.parse::<i64>() {
+            let found: Option<i64> = self
+                .conn
+                .query_row(
+                    concat!(
+                        "SELECT g.id FROM group_info g ",
+                        "JOIN server s ON s.id = g.server ",
+                        "WHERE g.id = ?1 AND s.name = ?2"
+                    ),
+                    (id, srv),
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(gid) = found {
+                return Ok(Some(GroupId::new(gid)));
+            }
+        }
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                concat!(
+                    "SELECT g.id FROM group_info g ",
+                    "JOIN server s ON s.id = g.server ",
+                    "WHERE g.name = ?1 AND s.name = ?2 LIMIT 1"
+                ),
+                (spec, srv),
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.map(GroupId::new))
+    }
+
+    /// List groups with `level <= max_level` ordered by group ID.
+    ///
+    /// When `with_counts` is `true`, decodes each active-epoch
+    /// `Ticked` bitmap to populate [`GroupSummary::ticked`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if `max_level` is outside `1..=9` or a
+    /// query fails.
+    pub fn group_list(
+        &self,
+        max_level: i64,
+        with_counts: bool,
+    ) -> Result<Vec<GroupSummary>, StoreError> {
+        let max_lv = validate_group_level(max_level)?;
+        let mut out = Vec::new();
+        if with_counts {
+            let mut stmt = self.conn.prepare(concat!(
+                "SELECT g.id, g.server, s.name, g.name, g.kind, ",
+                "g.level, g.unread, g.active_low, g.active_high, ",
+                "g.active_count, m.bitmap ",
+                "FROM group_info g ",
+                "JOIN server s ON s.id = g.server ",
+                "LEFT JOIN mark m ON m.grp = g.id ",
+                "AND m.kind = ?1 AND m.epoch = g.epoch ",
+                "WHERE g.level <= ?2 ORDER BY g.id"
+            ))?;
+            let rows = stmt.query_map(
+                (ArticleMark::Ticked as i64, max_lv),
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, Option<i64>>(7)?,
+                        r.get::<_, Option<i64>>(8)?,
+                        r.get::<_, Option<i64>>(9)?,
+                        r.get::<_, Option<Vec<u8>>>(10)?,
+                    ))
+                },
+            )?;
+            for row in rows {
+                let (
+                    id,
+                    server_id,
+                    server_name,
+                    name,
+                    kind,
+                    level,
+                    unread,
+                    active_low,
+                    active_high,
+                    active_count,
+                    tick_blob,
+                ) = row?;
+                let ticked = match tick_blob {
+                    Some(b) => deserialize_bitmap(&b)?.len(),
+                    None => 0,
+                };
+                out.push(GroupSummary {
+                    id,
+                    server_id,
+                    server_name,
+                    name,
+                    kind,
+                    level,
+                    subscribed: is_group_subscribed(level),
+                    unread,
+                    ticked,
+                    active_low,
+                    active_high,
+                    active_count,
+                });
+            }
+        } else {
+            let mut stmt = self.conn.prepare(concat!(
+                "SELECT g.id, g.server, s.name, g.name, g.kind, ",
+                "g.level, g.unread, g.active_low, g.active_high, ",
+                "g.active_count ",
+                "FROM group_info g ",
+                "JOIN server s ON s.id = g.server ",
+                "WHERE g.level <= ?1 ORDER BY g.id"
+            ))?;
+            let rows = stmt.query_map([max_lv], |r| {
+                let level: i64 = r.get(5)?;
+                Ok(GroupSummary {
+                    id: r.get(0)?,
+                    server_id: r.get(1)?,
+                    server_name: r.get(2)?,
+                    name: r.get(3)?,
+                    kind: r.get(4)?,
+                    level,
+                    subscribed: is_group_subscribed(level),
+                    unread: r.get(6)?,
+                    ticked: 0,
+                    active_low: r.get(7)?,
+                    active_high: r.get(8)?,
+                    active_count: r.get(9)?,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
     }
 
     /// Fetch up to `limit` Summary rows starting at `num > after_num`
