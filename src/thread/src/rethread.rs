@@ -21,6 +21,7 @@ use std::collections::{HashMap, HashSet};
 
 use nnus_core::FolderId;
 use nnus_store::{StoreError, StoreWriter, is_reply_subject};
+use roaring::RoaringBitmap;
 use rusqlite::{Connection, Transaction};
 use serde::Serialize;
 
@@ -32,6 +33,12 @@ use crate::flags::{
     decode_refs_hashes, folder_allows_subject_fallback,
 };
 use crate::stitch::{InvariantReport, verify_thread_invariants};
+
+const NONE_IDX: u32 = u32::MAX;
+const BIT_REPLY_SUBJ: u8 = 1 << 0;
+const BIT_REPLAYED: u8 = 1 << 1;
+const BIT_SYNTHETIC: u8 = 1 << 2;
+const BIT_HAS_MEMBERSHIP: u8 = 1 << 3;
 
 /// Logical topology 4-tuple used for order-independence verification
 /// (`(mid, parent_mid, root_mid, thread_flags)`).
@@ -71,144 +78,279 @@ pub struct RethreadReport {
 struct MemNode {
     aid: i64,
     mid_h: i64,
-    state: i64,
-    date: Option<i64>,
-    subj_h: Option<i64>,
-    mid: String,
-    is_reply_subj: bool,
-    refs: Vec<i64>,
-    old_parent: Option<i64>,
-    old_root: Option<i64>,
-    old_flags: i64,
-    parent: Option<usize>,
-    root: usize,
-    flags: i64,
-    replayed: bool,
-    synthetic: bool,
-    has_membership: bool,
-    children: Vec<usize>,
+    date: i64,
+    subj_h: i64,
+    old_parent: i64,
+    old_root: i64,
+    mid_start: u32,
+    mid_len: u32,
+    refs_start: u32,
+    refs_len: u32,
+    parent: u32,
+    root: u32,
+    first_child: u32,
+    next_sibling: u32,
+    prev_sibling: u32,
+    old_flags: u16,
+    flags: u16,
+    state: i8,
+    bits: u8,
+    has_date: bool,
+    has_subj_h: bool,
+}
+
+impl MemNode {
+    fn is_reply_subj(&self) -> bool {
+        (self.bits & BIT_REPLY_SUBJ) != 0
+    }
+
+    fn is_replayed(&self) -> bool {
+        (self.bits & BIT_REPLAYED) != 0
+    }
+
+    fn set_replayed(&mut self) {
+        self.bits |= BIT_REPLAYED;
+    }
+
+    fn is_synthetic(&self) -> bool {
+        (self.bits & BIT_SYNTHETIC) != 0
+    }
+
+    fn has_membership(&self) -> bool {
+        (self.bits & BIT_HAS_MEMBERSHIP) != 0
+    }
 }
 
 struct Graph {
     nodes: Vec<MemNode>,
-    hash_to_idx: HashMap<i64, Vec<usize>>,
-    stack: Vec<usize>,
+    mid_arena: String,
+    refs_pool: Vec<i64>,
+    hash_first: HashMap<i64, u32>,
+    hash_extra: HashMap<i64, Vec<u32>>,
+    stack: Vec<u32>,
     next_aid: i64,
 }
 
 impl Graph {
-    fn resolve_or_create_phantom(&mut self, mh: i64) -> usize {
-        if let Some(cands) = self.hash_to_idx.get(&mh)
-            && !cands.is_empty()
+    fn mid_str(&self, idx: u32) -> &str {
+        let n = &self.nodes[idx as usize];
+        let s = n.mid_start as usize;
+        &self.mid_arena[s..s + n.mid_len as usize]
+    }
+
+    fn refs_slice(&self, idx: u32) -> &[i64] {
+        let n = &self.nodes[idx as usize];
+        let s = n.refs_start as usize;
+        &self.refs_pool[s..s + n.refs_len as usize]
+    }
+
+    fn insert_hash(&mut self, mh: i64, idx: u32) {
+        if let Some(&first) = self.hash_first.get(&mh) {
+            self.hash_extra
+                .entry(mh)
+                .or_insert_with(|| vec![first])
+                .push(idx);
+        } else {
+            self.hash_first.insert(mh, idx);
+        }
+    }
+
+    fn has_real_for_hash(&self, mh: i64) -> bool {
+        if let Some(extra) = self.hash_extra.get(&mh) {
+            extra.iter().any(|&ni| self.nodes[ni as usize].state > 0)
+        } else if let Some(&ni) = self.hash_first.get(&mh) {
+            self.nodes[ni as usize].state > 0
+        } else {
+            false
+        }
+    }
+
+    fn resolve_or_create_phantom(&mut self, mh: i64) -> u32 {
+        if let Some(extra) = self.hash_extra.get(&mh)
+            && !extra.is_empty()
         {
-            if cands.len() == 1 {
-                return cands[0];
-            }
             // Deterministic tie-break on synthetic 64-bit collision:
             // prefer real message, then smallest mid.
-            let mut best = cands[0];
-            for &idx in &cands[1..] {
-                let a = &self.nodes[idx];
-                let b = &self.nodes[best];
-                let a_key = (a.state == 0, a.mid.as_str());
-                let b_key = (b.state == 0, b.mid.as_str());
+            let mut best = extra[0];
+            for &idx in &extra[1..] {
+                let a = &self.nodes[idx as usize];
+                let b = &self.nodes[best as usize];
+                let a_key = (a.state == 0, self.mid_str(idx));
+                let b_key = (b.state == 0, self.mid_str(best));
                 if a_key < b_key {
                     best = idx;
                 }
             }
             return best;
         }
+        if let Some(&idx) = self.hash_first.get(&mh) {
+            return idx;
+        }
         let aid = self.next_aid;
         self.next_aid += 1;
-        let idx = self.nodes.len();
+        let idx = self.nodes.len() as u32;
         let mid = format!(
             "unknown-{:016x}@phantom.nnus.invalid",
             mh as u64
         );
+        let mid_start = self.mid_arena.len() as u32;
+        let mid_len = mid.len() as u32;
+        self.mid_arena.push_str(&mid);
         self.nodes.push(MemNode {
             aid,
             mid_h: mh,
-            state: 0,
-            date: None,
-            subj_h: None,
-            mid,
-            is_reply_subj: false,
-            refs: Vec::new(),
-            old_parent: None,
-            old_root: None,
-            old_flags: 0,
-            parent: None,
+            date: 0,
+            subj_h: 0,
+            old_parent: 0,
+            old_root: 0,
+            mid_start,
+            mid_len,
+            refs_start: 0,
+            refs_len: 0,
+            parent: NONE_IDX,
             root: idx,
+            first_child: NONE_IDX,
+            next_sibling: NONE_IDX,
+            prev_sibling: NONE_IDX,
+            old_flags: 0,
             flags: 0,
-            replayed: false,
-            synthetic: true,
-            has_membership: false,
-            children: Vec::new(),
+            state: 0,
+            bits: BIT_SYNTHETIC,
+            has_date: false,
+            has_subj_h: false,
         });
-        self.hash_to_idx.entry(mh).or_default().push(idx);
+        self.insert_hash(mh, idx);
         idx
     }
 
     fn link_parent(
         &mut self,
-        child: usize,
-        parent: usize,
+        child: u32,
+        parent: u32,
         provisional: bool,
     ) -> bool {
-        if self.nodes[child].parent.is_some() {
+        if self.nodes[child as usize].parent != NONE_IDX {
             return false;
         }
-        let parent_root = self.nodes[parent].root;
+        let parent_root = self.nodes[parent as usize].root;
         if parent_root == child {
-            self.nodes[child].flags |= THREAD_FLAG_CYCLE_BROKEN;
+            self.nodes[child as usize].flags |=
+                THREAD_FLAG_CYCLE_BROKEN as u16;
             return false;
         }
-        self.nodes[child].parent = Some(parent);
+        self.nodes[child as usize].parent = parent;
         if provisional {
-            self.nodes[child].flags |= THREAD_FLAG_PROVISIONAL_PARENT;
+            self.nodes[child as usize].flags |=
+                THREAD_FLAG_PROVISIONAL_PARENT as u16;
         }
-        self.nodes[parent].children.push(child);
+        let old_head = self.nodes[parent as usize].first_child;
+        self.nodes[child as usize].prev_sibling = NONE_IDX;
+        self.nodes[child as usize].next_sibling = old_head;
+        if old_head != NONE_IDX {
+            self.nodes[old_head as usize].prev_sibling = child;
+        }
+        self.nodes[parent as usize].first_child = child;
 
         // Update root across child's entire subtree (I1/I2).
         self.stack.clear();
         self.stack.push(child);
         while let Some(u) = self.stack.pop() {
-            self.nodes[u].root = parent_root;
-            for &ch in &self.nodes[u].children {
+            self.nodes[u as usize].root = parent_root;
+            let mut ch = self.nodes[u as usize].first_child;
+            while ch != NONE_IDX {
                 self.stack.push(ch);
+                ch = self.nodes[ch as usize].next_sibling;
             }
         }
         true
     }
 
-    fn unlink_parent(&mut self, child: usize) {
-        if let Some(prev_par) = self.nodes[child].parent.take() {
-            let siblings = &mut self.nodes[prev_par].children;
-            if let Some(pos) =
-                siblings.iter().position(|&x| x == child)
-            {
-                siblings.swap_remove(pos);
+    fn unlink_parent(&mut self, child: u32) {
+        let prev_par = self.nodes[child as usize].parent;
+        if prev_par != NONE_IDX {
+            let prev_sib = self.nodes[child as usize].prev_sibling;
+            let next_sib = self.nodes[child as usize].next_sibling;
+            if prev_sib != NONE_IDX {
+                self.nodes[prev_sib as usize].next_sibling = next_sib;
+            } else {
+                self.nodes[prev_par as usize].first_child = next_sib;
             }
+            if next_sib != NONE_IDX {
+                self.nodes[next_sib as usize].prev_sibling = prev_sib;
+            }
+            self.nodes[child as usize].parent = NONE_IDX;
+            self.nodes[child as usize].prev_sibling = NONE_IDX;
+            self.nodes[child as usize].next_sibling = NONE_IDX;
         }
         self.stack.clear();
         self.stack.push(child);
         while let Some(u) = self.stack.pop() {
-            self.nodes[u].root = child;
-            for &ch in &self.nodes[u].children {
+            self.nodes[u as usize].root = child;
+            let mut ch = self.nodes[u as usize].first_child;
+            while ch != NONE_IDX {
                 self.stack.push(ch);
+                ch = self.nodes[ch as usize].next_sibling;
             }
         }
     }
 
-    fn is_in_subtree(&self, cand: usize, ancestor: usize) -> bool {
-        let mut cur = Some(cand);
-        while let Some(u) = cur {
-            if u == ancestor {
+    fn is_in_subtree(&self, cand: u32, ancestor: u32) -> bool {
+        let mut cur = cand;
+        while cur != NONE_IDX {
+            if cur == ancestor {
                 return true;
             }
-            cur = self.nodes[u].parent;
+            cur = self.nodes[cur as usize].parent;
         }
         false
+    }
+}
+
+/// Compact map from `aid` to active folder IDs: stores the single
+/// folder inline for non-crossposted articles (~98.3%) and spills
+/// only crossposted extras into `extra`.
+struct FolderMap {
+    first: HashMap<i64, i64>,
+    extra: HashMap<i64, Vec<i64>>,
+}
+
+impl FolderMap {
+    fn new() -> Self {
+        Self {
+            first: HashMap::new(),
+            extra: HashMap::new(),
+        }
+    }
+
+    fn insert(&mut self, aid: i64, fid: i64) {
+        if let Some(&prev) = self.first.get(&aid) {
+            if prev != fid {
+                let v = self.extra.entry(aid).or_default();
+                if !v.contains(&fid) {
+                    v.push(fid);
+                }
+            }
+        } else {
+            self.first.insert(aid, fid);
+        }
+    }
+
+    fn contains(&self, aid: i64, fid: i64) -> bool {
+        if self.first.get(&aid) == Some(&fid) {
+            return true;
+        }
+        self.extra.get(&aid).is_some_and(|v| v.contains(&fid))
+    }
+
+    fn for_each<F: FnMut(i64)>(&self, aid: i64, mut f: F) {
+        if let Some(&first) = self.first.get(&aid) {
+            f(first);
+            if let Some(ex) = self.extra.get(&aid) {
+                for &fid in ex {
+                    f(fid);
+                }
+            }
+        }
     }
 }
 
@@ -250,8 +392,9 @@ fn rethread_in_tx(
         }
     }
 
-    let mut aid_folders: HashMap<i64, Vec<i64>> = HashMap::new();
-    let mut active_member_aids: HashSet<i64> = HashSet::new();
+    let mut aid_folders = FolderMap::new();
+    let mut member_bm = RoaringBitmap::new();
+    let mut member_hi: HashSet<i64> = HashSet::new();
     {
         let mut stmt = tx.prepare(concat!(
             "SELECT m.aid, m.folder FROM membership m ",
@@ -262,30 +405,45 @@ fn rethread_in_tx(
         })?;
         for row in rows {
             let (aid, fid) = row?;
-            active_member_aids.insert(aid);
-            aid_folders.entry(aid).or_default().push(fid);
+            if let Ok(a32) = u32::try_from(aid) {
+                member_bm.insert(a32);
+            } else {
+                member_hi.insert(aid);
+            }
+            aid_folders.insert(aid, fid);
         }
-    }
-    for fids in aid_folders.values_mut() {
-        fids.sort_unstable();
-        fids.dedup();
     }
 
     // Also mark any aid that appears in any epoch's membership so
     // orphan-phantom cleanup never drops a referenced aid.
-    let mut any_member_aids: HashSet<i64> = active_member_aids;
     {
         let mut stmt =
             tx.prepare("SELECT DISTINCT aid FROM membership")?;
         let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
         for r in rows {
-            any_member_aids.insert(r?);
+            let aid = r?;
+            if let Ok(a32) = u32::try_from(aid) {
+                member_bm.insert(a32);
+            } else {
+                member_hi.insert(aid);
+            }
         }
     }
 
-    // 2. Load all message rows into compact in-memory nodes.
-    let mut nodes: Vec<MemNode> = Vec::new();
-    let mut hash_to_idx: HashMap<i64, Vec<usize>> = HashMap::new();
+    // 2. Load all message rows into compact flat arenas (zero
+    //    per-node String/Vec heap allocations).
+    let row_hint: usize = tx
+        .query_row("SELECT COUNT(*) FROM message", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap_or(0)
+        .max(0) as usize;
+    let mut nodes: Vec<MemNode> = Vec::with_capacity(row_hint);
+    let mut mid_arena = String::with_capacity(row_hint * 36);
+    let mut refs_pool: Vec<i64> = Vec::with_capacity(row_hint * 2);
+    let mut hash_first: HashMap<i64, u32> =
+        HashMap::with_capacity(row_hint);
+    let mut hash_extra: HashMap<i64, Vec<u32>> = HashMap::new();
     let mut max_aid = 0i64;
     {
         let mut stmt = tx.prepare(concat!(
@@ -326,73 +484,107 @@ fn rethread_in_tx(
                 old_flags,
             ) = row?;
             max_aid = max_aid.max(aid);
-            let idx = nodes.len();
-            let is_reply_subj =
-                subject.as_deref().is_some_and(is_reply_subject);
-            let refs = decode_refs_hashes(refs_blob.as_deref());
-            let has_membership = any_member_aids.contains(&aid);
+            let idx = nodes.len() as u32;
+            let mut bits = 0u8;
+            if subject.as_deref().is_some_and(is_reply_subject) {
+                bits |= BIT_REPLY_SUBJ;
+            }
+            let has_mem = u32::try_from(aid).map_or_else(
+                |_| member_hi.contains(&aid),
+                |a| member_bm.contains(a),
+            );
+            if has_mem {
+                bits |= BIT_HAS_MEMBERSHIP;
+            }
+            let mid_start = mid_arena.len() as u32;
+            let mid_len = mid.len() as u32;
+            mid_arena.push_str(&mid);
+
+            let refs_start = refs_pool.len() as u32;
+            let decoded = decode_refs_hashes(refs_blob.as_deref());
+            let refs_len = decoded.len() as u32;
+            refs_pool.extend_from_slice(&decoded);
+
+            let old_fl_u16 = (old_flags & 0xffff) as u16;
             nodes.push(MemNode {
                 aid,
                 mid_h,
-                state,
-                date,
-                subj_h,
-                mid,
-                is_reply_subj,
-                refs,
-                old_parent,
-                old_root,
-                old_flags,
-                parent: None,
+                date: date.unwrap_or(0),
+                subj_h: subj_h.unwrap_or(0),
+                old_parent: old_parent.unwrap_or(0),
+                old_root: old_root.unwrap_or(0),
+                mid_start,
+                mid_len,
+                refs_start,
+                refs_len,
+                parent: NONE_IDX,
                 root: idx,
-                flags: old_flags & THREAD_FLAG_REFS_MALFORMED,
-                replayed: false,
-                synthetic: false,
-                has_membership,
-                children: Vec::new(),
+                first_child: NONE_IDX,
+                next_sibling: NONE_IDX,
+                prev_sibling: NONE_IDX,
+                old_flags: old_fl_u16,
+                flags: old_fl_u16
+                    & (THREAD_FLAG_REFS_MALFORMED as u16),
+                state: state.clamp(-128, 127) as i8,
+                bits,
+                has_date: date.is_some(),
+                has_subj_h: subj_h.is_some(),
             });
-            hash_to_idx.entry(mid_h).or_default().push(idx);
+            if let Some(&first) = hash_first.get(&mid_h) {
+                hash_extra
+                    .entry(mid_h)
+                    .or_insert_with(|| vec![first])
+                    .push(idx);
+            } else {
+                hash_first.insert(mid_h, idx);
+            }
         }
     }
+    drop(member_bm);
+    drop(member_hi);
 
     // Determine which nodes are in replay scope.  For single-folder
     // rethread, expand the scope to full connected components
     // (sharing old_root or old_parent edges) intersecting the folder
     // so cross-folder children are never detached.
-    let in_scope_set: Option<HashSet<usize>> =
+    let in_scope_set: Option<HashSet<u32>> =
         folder_filter.map(|fid| {
-            let mut aid_to_idx: HashMap<i64, usize> =
+            let mut aid_to_idx: HashMap<i64, u32> =
                 HashMap::with_capacity(nodes.len());
             for (i, n) in nodes.iter().enumerate() {
-                aid_to_idx.insert(n.aid, i);
+                aid_to_idx.insert(n.aid, i as u32);
             }
-            let mut by_root: HashMap<i64, Vec<usize>> =
-                HashMap::new();
-            let mut adj: Vec<Vec<usize>> =
+            let mut by_root: HashMap<i64, Vec<u32>> = HashMap::new();
+            let mut adj: Vec<Vec<u32>> =
                 vec![Vec::new(); nodes.len()];
             for (i, n) in nodes.iter().enumerate() {
-                let r = n.old_root.unwrap_or(n.aid);
-                by_root.entry(r).or_default().push(i);
-                if let Some(p_aid) = n.old_parent
-                    && let Some(&p_idx) = aid_to_idx.get(&p_aid)
+                let r =
+                    if n.old_root != 0 { n.old_root } else { n.aid };
+                by_root.entry(r).or_default().push(i as u32);
+                if n.old_parent != 0
+                    && let Some(&p_idx) =
+                        aid_to_idx.get(&n.old_parent)
                 {
                     adj[i].push(p_idx);
-                    adj[p_idx].push(i);
+                    adj[p_idx as usize].push(i as u32);
                 }
             }
-            let mut scope: HashSet<usize> = HashSet::new();
-            let mut queue: Vec<usize> = Vec::new();
+            let mut scope: HashSet<u32> = HashSet::new();
+            let mut queue: Vec<u32> = Vec::new();
             for (i, n) in nodes.iter().enumerate() {
-                if aid_folders
-                    .get(&n.aid)
-                    .is_some_and(|v| v.contains(&fid))
-                    && scope.insert(i)
+                if aid_folders.contains(n.aid, fid)
+                    && scope.insert(i as u32)
                 {
-                    queue.push(i);
+                    queue.push(i as u32);
                 }
             }
             while let Some(u) = queue.pop() {
-                let r = nodes[u].old_root.unwrap_or(nodes[u].aid);
+                let nu = &nodes[u as usize];
+                let r = if nu.old_root != 0 {
+                    nu.old_root
+                } else {
+                    nu.aid
+                };
                 if let Some(group) = by_root.get(&r) {
                     for &v in group {
                         if scope.insert(v) {
@@ -400,7 +592,7 @@ fn rethread_in_tx(
                         }
                     }
                 }
-                for &v in &adj[u] {
+                for &v in &adj[u as usize] {
                     if scope.insert(v) {
                         queue.push(v);
                     }
@@ -409,9 +601,9 @@ fn rethread_in_tx(
             scope
         });
 
-    let mut replay_order: Vec<usize> = (0..nodes.len())
+    let mut replay_order: Vec<u32> = (0..nodes.len() as u32)
         .filter(|&i| {
-            if nodes[i].state <= 0 {
+            if nodes[i as usize].state <= 0 {
                 return false;
             }
             match in_scope_set {
@@ -423,42 +615,52 @@ fn rethread_in_tx(
 
     // Strict total order: (COALESCE(date, 0), mid) ascending (§4.2).
     replay_order.sort_unstable_by(|&a, &b| {
-        let ka = (nodes[a].date.unwrap_or(0), nodes[a].mid.as_str());
-        let kb = (nodes[b].date.unwrap_or(0), nodes[b].mid.as_str());
-        ka.cmp(&kb)
+        let na = &nodes[a as usize];
+        let nb = &nodes[b as usize];
+        let ma = &mid_arena[na.mid_start as usize
+            ..(na.mid_start + na.mid_len) as usize];
+        let mb = &mid_arena[nb.mid_start as usize
+            ..(nb.mid_start + nb.mid_len) as usize];
+        (na.date, ma).cmp(&(nb.date, mb))
     });
 
     let mut graph = Graph {
         nodes,
-        hash_to_idx,
+        mid_arena,
+        refs_pool,
+        hash_first,
+        hash_extra,
         stack: Vec::with_capacity(128),
         next_aid: max_aid + 1,
     };
 
     if let Some(ref scope) = in_scope_set {
-        let mut aid_to_idx: HashMap<i64, usize> =
+        let mut aid_to_idx: HashMap<i64, u32> =
             HashMap::with_capacity(graph.nodes.len());
         for (i, n) in graph.nodes.iter().enumerate() {
-            aid_to_idx.insert(n.aid, i);
+            aid_to_idx.insert(n.aid, i as u32);
         }
         // Keep links and flags for out-of-scope nodes intact.
-        for i in 0..graph.nodes.len() {
+        for i in 0..graph.nodes.len() as u32 {
             if scope.contains(&i) {
                 continue;
             }
-            graph.nodes[i].flags = graph.nodes[i].old_flags;
-            if let Some(p_aid) = graph.nodes[i].old_parent
+            graph.nodes[i as usize].flags =
+                graph.nodes[i as usize].old_flags;
+            let p_aid = graph.nodes[i as usize].old_parent;
+            if p_aid != 0
                 && let Some(&p_idx) = aid_to_idx.get(&p_aid)
                 && !scope.contains(&p_idx)
             {
-                let prov = (graph.nodes[i].old_flags
-                    & THREAD_FLAG_PROVISIONAL_PARENT)
+                let prov = (graph.nodes[i as usize].old_flags
+                    & (THREAD_FLAG_PROVISIONAL_PARENT as u16))
                     != 0;
                 let _ = graph.link_parent(i, p_idx, prov);
-                graph.nodes[i].flags = graph.nodes[i].old_flags;
+                graph.nodes[i as usize].flags =
+                    graph.nodes[i as usize].old_flags;
             }
-            if graph.nodes[i].state > 0 {
-                graph.nodes[i].replayed = true;
+            if graph.nodes[i as usize].state > 0 {
+                graph.nodes[i as usize].set_replayed();
             }
         }
     }
@@ -469,31 +671,29 @@ fn rethread_in_tx(
 
     // Per-(folder_id, subj_h) index of already-replayed refs-empty
     // messages: Vec<(date, node_idx)>.
-    let mut subj_index: HashMap<(i64, i64), Vec<(i64, usize)>> =
+    let mut subj_index: HashMap<(i64, i64), Vec<(i64, u32)>> =
         HashMap::new();
 
     // 3. Replay all real messages in strict total order.
-    let mut ref_nodes: Vec<usize> = Vec::with_capacity(64);
+    let mut ref_nodes: Vec<u32> = Vec::with_capacity(64);
+    let mut refs_scratch: Vec<i64> = Vec::with_capacity(64);
     for &idx in &replay_order {
-        graph.nodes[idx].replayed = true;
-        let refs_copy = graph.nodes[idx].refs.clone();
+        graph.nodes[idx as usize].set_replayed();
+        refs_scratch.clear();
+        refs_scratch.extend_from_slice(graph.refs_slice(idx));
 
         // Step 1: resolve or create phantoms for every ref hash.
         ref_nodes.clear();
         if let (Some(&first_h), Some(&last_h)) =
-            (refs_copy.first(), refs_copy.last())
+            (refs_scratch.first(), refs_scratch.last())
         {
             for h in [first_h, last_h] {
-                let is_real =
-                    graph.hash_to_idx.get(&h).is_some_and(|v| {
-                        v.iter().any(|&ni| graph.nodes[ni].state > 0)
-                    });
-                if !is_real {
+                if !graph.has_real_for_hash(h) {
                     endpoint_missing_hashes.insert(h);
                 }
             }
         }
-        for &rh in &refs_copy {
+        for &rh in &refs_scratch {
             let ra = graph.resolve_or_create_phantom(rh);
             if ra != idx {
                 ref_nodes.push(ra);
@@ -505,15 +705,16 @@ fn rethread_in_tx(
         for pair in ref_nodes.windows(2) {
             let par_i = pair[0];
             let child_i = pair[1];
-            let provisional = !graph.nodes[child_i].replayed;
+            let provisional =
+                !graph.nodes[child_i as usize].is_replayed();
             let _ = graph.link_parent(child_i, par_i, provisional);
         }
 
         // Step 3: authoritative parent attachment + v1.2 override.
-        let cur_par = graph.nodes[idx].parent;
-        let cur_tf = graph.nodes[idx].flags;
-        if (cur_tf & THREAD_FLAG_PROVISIONAL_PARENT) != 0
-            && let Some(prev_par) = cur_par
+        let cur_par = graph.nodes[idx as usize].parent;
+        let cur_tf = graph.nodes[idx as usize].flags;
+        if (cur_tf & (THREAD_FLAG_PROVISIONAL_PARENT as u16)) != 0
+            && cur_par != NONE_IDX
         {
             let mut auth_par = None;
             for &cand in ref_nodes.iter().rev() {
@@ -521,17 +722,18 @@ fn rethread_in_tx(
                     auth_par = Some(cand);
                     break;
                 }
-                graph.nodes[idx].flags |= THREAD_FLAG_CYCLE_BROKEN;
+                graph.nodes[idx as usize].flags |=
+                    THREAD_FLAG_CYCLE_BROKEN as u16;
             }
             if let Some(target) = auth_par {
-                graph.nodes[idx].flags &=
-                    !THREAD_FLAG_PROVISIONAL_PARENT;
-                if target != prev_par {
+                graph.nodes[idx as usize].flags &=
+                    !(THREAD_FLAG_PROVISIONAL_PARENT as u16);
+                if target != cur_par {
                     graph.unlink_parent(idx);
                     let _ = graph.link_parent(idx, target, false);
                 }
             }
-        } else if cur_par.is_none() {
+        } else if cur_par == NONE_IDX {
             for &cand in ref_nodes.iter().rev() {
                 if graph.link_parent(idx, cand, false) {
                     break;
@@ -541,95 +743,91 @@ fn rethread_in_tx(
 
         // Step 4: bounded 30-day subject fallback.
         if ref_nodes.is_empty()
-            && graph.nodes[idx].parent.is_none()
-            && graph.nodes[idx].is_reply_subj
-            && let (Some(sh), Some(dt)) =
-                (graph.nodes[idx].subj_h, graph.nodes[idx].date)
+            && graph.nodes[idx as usize].parent == NONE_IDX
+            && graph.nodes[idx as usize].is_reply_subj()
+            && graph.nodes[idx as usize].has_subj_h
+            && graph.nodes[idx as usize].has_date
         {
+            let sh = graph.nodes[idx as usize].subj_h;
+            let dt = graph.nodes[idx as usize].date;
+            let aid = graph.nodes[idx as usize].aid;
             let min_dt =
                 dt.saturating_sub(SUBJECT_FALLBACK_WINDOW_SECS);
-            let mut best: Option<(i64, usize)> = None;
-            if let Some(fids) = aid_folders.get(&graph.nodes[idx].aid)
-            {
-                for &fid in fids {
-                    if !folder_policy
-                        .get(&fid)
-                        .copied()
-                        .unwrap_or(true)
-                    {
-                        continue;
-                    }
-                    if let Some(entries) = subj_index.get(&(fid, sh))
-                    {
-                        for &(ed, eidx) in entries.iter().rev() {
-                            if ed >= dt {
-                                continue;
-                            }
-                            if ed < min_dt {
-                                break;
-                            }
-                            if eidx == idx {
-                                continue;
-                            }
-                            let better = match best {
-                                None => true,
-                                Some((bd, bidx)) => {
-                                    (
-                                        ed,
-                                        graph.nodes[eidx]
-                                            .mid
-                                            .as_str(),
-                                    ) > (
-                                        bd,
-                                        graph.nodes[bidx]
-                                            .mid
-                                            .as_str(),
-                                    )
-                                }
-                            };
-                            if better {
-                                best = Some((ed, eidx));
-                            }
+            let mut best: Option<(i64, u32)> = None;
+            aid_folders.for_each(aid, |fid| {
+                if !folder_policy.get(&fid).copied().unwrap_or(true) {
+                    return;
+                }
+                if let Some(entries) = subj_index.get(&(fid, sh)) {
+                    for &(ed, eidx) in entries.iter().rev() {
+                        if ed >= dt {
+                            continue;
+                        }
+                        if ed < min_dt {
                             break;
                         }
+                        if eidx == idx {
+                            continue;
+                        }
+                        let better = match best {
+                            None => true,
+                            Some((bd, bidx)) => {
+                                (ed, graph.mid_str(eidx))
+                                    > (bd, graph.mid_str(bidx))
+                            }
+                        };
+                        if better {
+                            best = Some((ed, eidx));
+                        }
+                        break;
                     }
                 }
-            }
+            });
             if let Some((_, par_idx)) = best
                 && graph.link_parent(idx, par_idx, false)
             {
-                graph.nodes[idx].flags |=
-                    THREAD_FLAG_SUBJECT_FALLBACK;
+                graph.nodes[idx as usize].flags |=
+                    THREAD_FLAG_SUBJECT_FALLBACK as u16;
             }
         }
 
         // Register this node in subject index when refs are empty.
-        if refs_copy.is_empty()
-            && let (Some(sh), Some(dt)) =
-                (graph.nodes[idx].subj_h, graph.nodes[idx].date)
-            && let Some(fids) = aid_folders.get(&graph.nodes[idx].aid)
+        if refs_scratch.is_empty()
+            && graph.nodes[idx as usize].has_subj_h
+            && graph.nodes[idx as usize].has_date
         {
-            for &fid in fids {
+            let sh = graph.nodes[idx as usize].subj_h;
+            let dt = graph.nodes[idx as usize].date;
+            let aid = graph.nodes[idx as usize].aid;
+            aid_folders.for_each(aid, |fid| {
                 subj_index
                     .entry((fid, sh))
                     .or_default()
                     .push((dt, idx));
-            }
+            });
         }
 
         // Step 7: non-blocking References chain consistency check.
-        if !refs_copy.is_empty()
-            && let Some(par_idx) = graph.nodes[idx].parent
-            && graph.nodes[par_idx].replayed
-            && !graph.nodes[par_idx].refs.is_empty()
-        {
-            let expected = &refs_copy[..refs_copy.len() - 1];
-            if graph.nodes[par_idx].refs.as_slice() != expected {
-                graph.nodes[idx].flags |=
-                    THREAD_FLAG_REFS_INCONSISTENT;
+        if !refs_scratch.is_empty() {
+            let par_idx = graph.nodes[idx as usize].parent;
+            if par_idx != NONE_IDX
+                && graph.nodes[par_idx as usize].is_replayed()
+            {
+                let par_refs = graph.refs_slice(par_idx);
+                if !par_refs.is_empty() {
+                    let expected =
+                        &refs_scratch[..refs_scratch.len() - 1];
+                    if par_refs != expected {
+                        graph.nodes[idx as usize].flags |=
+                            THREAD_FLAG_REFS_INCONSISTENT as u16;
+                    }
+                }
             }
         }
     }
+    drop(subj_index);
+    drop(aid_folders);
+    drop(folder_policy);
 
     // 4. Flush synthesized phantoms, changed topology rows, and
     //    delete orphaned state=0 phantoms.
@@ -656,31 +854,44 @@ fn rethread_in_tx(
         for i in 0..graph.nodes.len() {
             let n = &graph.nodes[i];
             let is_orphan_phantom = n.state == 0
-                && n.children.is_empty()
-                && !n.has_membership;
+                && n.first_child == NONE_IDX
+                && !n.has_membership();
 
-            if n.synthetic {
+            if n.is_synthetic() {
                 if is_orphan_phantom {
                     continue;
                 }
-                let par_aid = n.parent.map(|pi| graph.nodes[pi].aid);
-                let root_aid = graph.nodes[n.root].aid;
+                let par_aid = (n.parent != NONE_IDX)
+                    .then(|| graph.nodes[n.parent as usize].aid);
+                let root_aid = graph.nodes[n.root as usize].aid;
+                let mid = graph.mid_str(i as u32);
                 ins_ph.execute((
-                    n.aid, n.mid_h, n.flags, par_aid, root_aid,
-                    &n.mid,
+                    n.aid,
+                    n.mid_h,
+                    i64::from(n.flags),
+                    par_aid,
+                    root_aid,
+                    mid,
                 ))?;
                 phantoms_inserted += 1;
             } else if is_orphan_phantom {
                 orphans_deleted += del_ph.execute([n.aid])?;
             } else {
-                let par_aid = n.parent.map(|pi| graph.nodes[pi].aid);
-                let root_aid = graph.nodes[n.root].aid;
-                if par_aid != n.old_parent
-                    || Some(root_aid) != n.old_root
+                let par_aid = (n.parent != NONE_IDX)
+                    .then(|| graph.nodes[n.parent as usize].aid);
+                let root_aid = graph.nodes[n.root as usize].aid;
+                let old_par =
+                    (n.old_parent != 0).then_some(n.old_parent);
+                let old_rt = (n.old_root != 0).then_some(n.old_root);
+                if par_aid != old_par
+                    || Some(root_aid) != old_rt
                     || n.flags != n.old_flags
                 {
                     upd_msg.execute((
-                        par_aid, root_aid, n.flags, n.aid,
+                        par_aid,
+                        root_aid,
+                        i64::from(n.flags),
+                        n.aid,
                     ))?;
                     rows_updated += 1;
                 }

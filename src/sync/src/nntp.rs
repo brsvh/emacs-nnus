@@ -41,7 +41,7 @@ use crate::SyncError;
 const DEFAULT_MAX_CONNS: usize = 4;
 const DEFAULT_OVER_BATCH: u32 = 1_000;
 const DEFAULT_DB_BATCH: usize = 5_000;
-const WRITER_CHAN_CAP: usize = 16;
+const WRITER_CHAN_CAP: usize = 8;
 const BULK_RETHREAD_THRESHOLD: usize = 10_000;
 
 /// Configuration for [`sync_nntp_overviews`].
@@ -492,6 +492,7 @@ async fn sync_nntp_overviews_inner(
     let over_batch = cfg.over_batch_size.clamp(100, 2_000);
     let max_in_flight =
         cfg.max_in_flight.clamp(1, MAX_IN_FLIGHT_DEFAULT);
+    let db_batch = cfg.db_batch_size.max(100);
 
     let mut handles = Vec::with_capacity(n_workers);
     for _ in 0..n_workers {
@@ -510,6 +511,7 @@ async fn sync_nntp_overviews_inner(
                 tx_c,
                 over_batch,
                 max_in_flight,
+                db_batch,
             )
             .await
         }));
@@ -644,6 +646,7 @@ async fn run_sync_worker(
     tx: mpsc::Sender<WriterMsg>,
     over_batch: u32,
     max_in_flight: usize,
+    db_batch: usize,
 ) -> Result<WorkerOutcome, SyncError> {
     let mut outcome = WorkerOutcome {
         groups_synced: 0,
@@ -767,13 +770,31 @@ async fn run_sync_worker(
                 max_synced = max_synced.max(i64::from(hi));
             }
 
-            let converted: Vec<OverviewRow> = out
-                .rows
-                .into_iter()
-                .filter_map(|r| convert_raw_overview(&cur_group, r))
-                .collect();
-            if !converted.is_empty() {
-                tx.send(WriterMsg::Rows { rows: converted })
+            // Bound per-wave channel memory by streaming converted
+            // overview rows in `db_batch`-sized slices instead of
+            // queuing entire 64k-row waves in the bounded channel.
+            let mut batch_buf: Vec<OverviewRow> =
+                Vec::with_capacity(db_batch);
+            for raw_ov in out.rows {
+                if let Some(row) =
+                    convert_raw_overview(&cur_group, raw_ov)
+                {
+                    batch_buf.push(row);
+                    if batch_buf.len() >= db_batch {
+                        let send_rows = std::mem::replace(
+                            &mut batch_buf,
+                            Vec::with_capacity(db_batch),
+                        );
+                        tx.send(WriterMsg::Rows { rows: send_rows })
+                            .await
+                            .map_err(|e| {
+                                SyncError::Task(e.to_string())
+                            })?;
+                    }
+                }
+            }
+            if !batch_buf.is_empty() {
+                tx.send(WriterMsg::Rows { rows: batch_buf })
                     .await
                     .map_err(|e| SyncError::Task(e.to_string()))?;
             }
