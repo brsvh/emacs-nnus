@@ -16,7 +16,7 @@
 //! Incremental SQL-backed JWZ thread stitching and I1–I3 invariant
 //! verification (§4.2).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use nnus_core::{AccountId, Aid};
 use nnus_store::{
@@ -283,18 +283,35 @@ fn stitch_items_in_tx(
     let mut folder_cache: HashMap<String, (i64, i64, bool)> =
         HashMap::new();
 
-    for item in items {
-        let aid: Option<i64> = {
-            let mut sel = tx.prepare_cached(concat!(
-                "SELECT id FROM message ",
-                "WHERE mid_h = ?1 AND mid = ?2"
-            ))?;
-            sel.query_row((item.mid_h, &item.mid), |r| r.get(0))
+    // Resolve all batch aids upfront so not-yet-stitched `state > 0`
+    // members in the same batch receive `provisional_parent` during
+    // Step 2 chain completion (matching `rethread_in_tx`).
+    let mut resolved: Vec<(i64, &StitchItem)> =
+        Vec::with_capacity(items.len());
+    let mut batch_aids: HashSet<i64> =
+        HashSet::with_capacity(items.len());
+    {
+        let mut sel = tx.prepare_cached(concat!(
+            "SELECT id FROM message ",
+            "WHERE mid_h = ?1 AND mid = ?2"
+        ))?;
+        for item in items {
+            if let Some(aid) = sel
+                .query_row((item.mid_h, &item.mid), |r| {
+                    r.get::<_, i64>(0)
+                })
                 .optional()?
-        };
-        let Some(aid) = aid else {
-            continue;
-        };
+            {
+                batch_aids.insert(aid);
+                resolved.push((aid, item));
+            }
+        }
+    }
+    let mut stitched_aids: HashSet<i64> =
+        HashSet::with_capacity(resolved.len());
+
+    for (aid, item) in resolved {
+        stitched_aids.insert(aid);
         report.messages_stitched += 1;
 
         // Ensure root is initialized for I2 before linking.
@@ -329,7 +346,8 @@ fn stitch_items_in_tx(
             ref_hashes.push(rh);
         }
 
-        // Step 2: chain completion with provisional flag on state=0.
+        // Step 2: chain completion with provisional flag on state=0
+        // phantoms and not-yet-stitched members of this batch.
         for pair in ref_aids.windows(2) {
             let par_a = pair[0];
             let child_a = pair[1];
@@ -339,8 +357,10 @@ fn stitch_items_in_tx(
                 )?;
                 sel_st.query_row([child_a], |r| r.get(0))?
             };
-            let _ =
-                link_parent(tx, child_a, par_a, child_state == 0)?;
+            let provisional = child_state == 0
+                || (batch_aids.contains(&child_a)
+                    && !stitched_aids.contains(&child_a));
+            let _ = link_parent(tx, child_a, par_a, provisional)?;
         }
 
         // Step 3: authoritative parent attachment + v1.2 override.
@@ -559,8 +579,14 @@ fn stitch_healed_in_tx(
         |r| r.get(0),
     )?;
 
+    let batch_aids: HashSet<i64> =
+        items.iter().map(|it| it.aid.get()).collect();
+    let mut stitched_aids: HashSet<i64> =
+        HashSet::with_capacity(items.len());
+
     for item in items {
         let aid = item.aid.get();
+        stitched_aids.insert(aid);
         report.messages_stitched += 1;
 
         if item.refs_malformed {
@@ -588,7 +614,8 @@ fn stitch_healed_in_tx(
             }
         }
 
-        // Step 2: chain completion with provisional flag on state=0.
+        // Step 2: chain completion with provisional flag on state=0
+        // phantoms and not-yet-stitched members of this batch.
         for pair in ref_aids.windows(2) {
             let par_a = pair[0];
             let child_a = pair[1];
@@ -598,8 +625,10 @@ fn stitch_healed_in_tx(
                 )?;
                 sel_st.query_row([child_a], |r| r.get(0))?
             };
-            let _ =
-                link_parent(tx, child_a, par_a, child_state == 0)?;
+            let provisional = child_state == 0
+                || (batch_aids.contains(&child_a)
+                    && !stitched_aids.contains(&child_a));
+            let _ = link_parent(tx, child_a, par_a, provisional)?;
         }
 
         // Step 3: authoritative parent attachment + v1.2 override.

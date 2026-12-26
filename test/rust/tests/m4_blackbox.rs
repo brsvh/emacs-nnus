@@ -978,3 +978,75 @@ fn resolve_anchor_walks_chains_deeper_than_128() -> Result<(), String>
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn batch_stitch_overrides_provisional_parent_for_later_batch_member()
+-> Result<(), String> {
+    let dir = temp_dir("batch-prov")?;
+    let db = dir.join("meta.sqlite");
+    let writer = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+    let acct = writer
+        .ensure_account("nntp", "local", "{}")
+        .map_err(|e| e.to_string())?;
+
+    // Single batch [C, B, A] where C has truncated Refs "<A> <B>"
+    // and B has authoritative Refs "<X>": B is already inserted as
+    // state=1 before stitching runs, so C must mark B->A provisional
+    // and B must override it to B->X.
+    let rows = vec![
+        make_row(
+            "g.bp",
+            3,
+            "Re: msg C",
+            "Mon, 01 Jan 2024 00:03:00 +0000",
+            "<c@bp>",
+            "<a@bp> <b@bp>",
+        )?,
+        make_row(
+            "g.bp",
+            2,
+            "Re: msg B",
+            "Mon, 01 Jan 2024 00:02:00 +0000",
+            "<b@bp>",
+            "<x@bp>",
+        )?,
+        make_row(
+            "g.bp",
+            1,
+            "msg A",
+            "Mon, 01 Jan 2024 00:01:00 +0000",
+            "<a@bp>",
+            "",
+        )?,
+    ];
+
+    let (_, st) = import_and_stitch_overviews(&writer, acct, rows)
+        .map_err(|e| e.to_string())?;
+    assert_eq!(st.provisional_overrides, 1);
+
+    let reader = StoreReader::open(&db).map_err(|e| e.to_string())?;
+    let (b_par, b_root): (Option<i64>, Option<i64>) = reader
+        .with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT parent, root FROM message WHERE mid = 'b@bp'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .map_err(|e| e.to_string())?;
+    let x_id: i64 = reader
+        .with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT id FROM message WHERE mid = 'x@bp'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .map_err(|e| e.to_string())?;
+    assert_eq!(b_par, Some(x_id));
+    assert_eq!(b_root, Some(x_id));
+
+    writer.shutdown().map_err(|e| e.to_string())?;
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
