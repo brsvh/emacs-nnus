@@ -829,6 +829,34 @@ fn rethread_in_tx(
     drop(aid_folders);
     drop(folder_policy);
 
+    // 3b. Iteratively peel multi-hop orphan phantom chains
+    //     (e.g., P1 <- P2 <- A after A detaches via provisional
+    //     override) so a single pass leaves zero childless state=0
+    //     phantoms behind.
+    let mut orphan_stack: Vec<u32> = Vec::new();
+    for i in 0..graph.nodes.len() {
+        let n = &graph.nodes[i];
+        if n.state == 0
+            && n.first_child == NONE_IDX
+            && !n.has_membership()
+        {
+            orphan_stack.push(i as u32);
+        }
+    }
+    while let Some(idx) = orphan_stack.pop() {
+        let par = graph.nodes[idx as usize].parent;
+        if par != NONE_IDX {
+            graph.unlink_parent(idx);
+            let pn = &graph.nodes[par as usize];
+            if pn.state == 0
+                && pn.first_child == NONE_IDX
+                && !pn.has_membership()
+            {
+                orphan_stack.push(par);
+            }
+        }
+    }
+
     // 4. Flush synthesized phantoms, changed topology rows, and
     //    delete orphaned state=0 phantoms.
     let mut phantoms_inserted = 0usize;

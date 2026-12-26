@@ -1050,3 +1050,76 @@ fn batch_stitch_overrides_provisional_parent_for_later_batch_member()
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn rethread_prunes_multi_hop_orphan_phantom_chain_in_single_pass()
+-> Result<(), String> {
+    let dir = temp_dir("orphan-chain")?;
+    let db = dir.join("meta.sqlite");
+    let writer = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+    let acct = writer
+        .ensure_account("nntp", "local", "{}")
+        .map_err(|e| e.to_string())?;
+
+    // R (t=50), B (t=100, refs=[p1, p2, a]), A (t=200, refs=[r]).
+    // During replay: B builds p1 <- p2 <- a <- b; then A overrides
+    // its provisional parent p2 -> r, leaving dead chain p1 <- p2.
+    let rows = vec![
+        make_row(
+            "g.oc",
+            1,
+            "Root R",
+            "Mon, 01 Jan 2024 00:00:50 +0000",
+            "<r@oc>",
+            "",
+        )?,
+        make_row(
+            "g.oc",
+            2,
+            "Re: B",
+            "Mon, 01 Jan 2024 00:01:40 +0000",
+            "<b@oc>",
+            "<p1@oc> <p2@oc> <a@oc>",
+        )?,
+        make_row(
+            "g.oc",
+            3,
+            "Re: A",
+            "Mon, 01 Jan 2024 00:03:20 +0000",
+            "<a@oc>",
+            "<r@oc>",
+        )?,
+    ];
+    let _ = writer
+        .import_overviews(acct, rows)
+        .map_err(|e| e.to_string())?;
+    writer
+        .ensure_phantoms(vec!["p1@oc".to_owned(), "p2@oc".to_owned()])
+        .map_err(|e| e.to_string())?;
+
+    let rep1 = rethread(&writer, None).map_err(|e| e.to_string())?;
+    assert!(rep1.invariants.ok);
+    assert_eq!(rep1.orphans_deleted, 2);
+
+    let reader = StoreReader::open(&db).map_err(|e| e.to_string())?;
+    let left_phantoms: i64 = reader
+        .with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM message WHERE state = 0",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .map_err(|e| e.to_string())?;
+    assert_eq!(left_phantoms, 0, "multi-hop orphan phantoms left");
+
+    // Second rethread must be a strict no-op.
+    let rep2 = rethread(&writer, None).map_err(|e| e.to_string())?;
+    assert!(rep2.invariants.ok);
+    assert_eq!(rep2.orphans_deleted, 0);
+    assert_eq!(rep2.rows_updated, 0);
+
+    writer.shutdown().map_err(|e| e.to_string())?;
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
