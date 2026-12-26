@@ -80,6 +80,7 @@ EXTRA_DIST = \
 	src/daemon/Cargo.toml \
 	src/daemon/src/events.rs \
 	src/daemon/src/groups.rs \
+	src/daemon/src/jobs.rs \
 	src/daemon/src/main.rs \
 	src/daemon/src/runtime.rs \
 	src/daemon/src/server.rs \
