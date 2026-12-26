@@ -338,8 +338,29 @@ async fn sync_nntp_overviews_inner(
     }
 
     // Estimate whether this sync is small (incremental stitch) or
-    // bulk (pre-insert phantoms + one fast memory rethread).
-    let bulk_mode = cfg.folder.is_none() && groups.len() > 1;
+    // bulk (pre-insert phantoms + one fast memory rethread).  Only
+    // start in bulk mode for fresh multi-group databases; existing
+    // databases stay incremental unless > BULK_RETHREAD_THRESHOLD
+    // rows arrive.
+    let existing_msgs = tokio::task::spawn_blocking({
+        let p = db_owned.to_path_buf();
+        move || -> Result<i64, SyncError> {
+            let r = StoreReader::open(&p)?;
+            let cnt: i64 = r.with_conn(|c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM message",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })?;
+            Ok(cnt)
+        }
+    })
+    .await
+    .map_err(|e| SyncError::Task(e.to_string()))??;
+    let bulk_mode = cfg.folder.is_none()
+        && groups.len() > 1
+        && existing_msgs == 0;
 
     let (tx, mut rx) = mpsc::channel::<WriterMsg>(WRITER_CHAN_CAP);
     let writer_handle = tokio::spawn({
@@ -570,8 +591,11 @@ async fn sync_nntp_overviews_inner(
         return Err(err);
     }
 
-    // 3. Finalize bulk threading if bulk mode was used.
-    if !writer_out.used_incremental_stitch {
+    // 3. Finalize bulk threading if bulk mode was used and rows
+    //    were actually imported (skip full-DB rethread on no-op).
+    if !writer_out.used_incremental_stitch
+        && writer_out.total_rows > 0
+    {
         let missing = writer_out.missing_phantoms;
         let single_folder = cfg.folder.clone();
         let db_p = db_owned.to_path_buf();
@@ -723,8 +747,11 @@ async fn run_sync_worker(
             .map_err(|e| SyncError::Task(e.to_string()))??;
             outcome.epoch_remaps.push(remap);
 
-            // Refresh state after epoch rotation.
+            // Refresh state after epoch rotation (including
+            // clearing stale `srv_low` so Step 3 never marks
+            // old-epoch numbers as ServerGone in the new epoch).
             state.epoch = new_epoch.get();
+            state.srv_low = None;
             state.ov_low = None;
             state.ov_high = 0;
             state.ov_synced = RoaringBitmap::new();
@@ -957,7 +984,8 @@ async fn backfill_nntp_folder_inner(
                 restored_forgotten += n;
             }
         }
-    } else if cfg.count > 0 {
+    }
+    if cfg.count > 0 {
         let hi_i64 = state
             .ov_low
             .map_or(gi.high as i64, |low| low.saturating_sub(1));

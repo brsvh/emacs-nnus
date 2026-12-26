@@ -288,22 +288,24 @@ async fn mock_holes_out_of_order_rising_low_and_epoch_reset()
         assert!(!fs.server_gone.contains(120));
     }
 
-    // 3. Simulate server numbering reset (high drops from 200 -> 15,
-    //    renumbering articles 121, 131, 141 to new nums 1, 2, 3 plus
-    //    new articles 4..=15).
+    // 3. Simulate server numbering reset (high drops from 200 -> 144,
+    //    with new low=130 > old srv_low=120 to verify stale old-epoch
+    //    `srv_low` does NOT pollute new-epoch `ServerGone`).
+    //    Renumber articles 121, 131, 141 to 130, 131, 132 plus new
+    //    articles 133..=144 (15 total).
     srv.mutate(|s| {
         let mut new_arts = BTreeMap::new();
-        new_arts.insert(1, sample_article(1, 121));
-        new_arts.insert(2, sample_article(2, 131));
-        new_arts.insert(3, sample_article(3, 141));
-        for n in 4..=15u32 {
+        new_arts.insert(130, sample_article(130, 121));
+        new_arts.insert(131, sample_article(131, 131));
+        new_arts.insert(132, sample_article(132, 141));
+        for n in 133..=144u32 {
             new_arts.insert(n, sample_article(n, 500 + n));
         }
         s.groups.insert(
             "g.holes".to_owned(),
             MockGroup {
-                low: 1,
-                high: 15,
+                low: 130,
+                high: 144,
                 articles: new_arts,
             },
         );
@@ -355,6 +357,19 @@ async fn mock_holes_out_of_order_rising_low_and_epoch_reset()
     assert!(old_cnt > 0);
     assert_eq!(new_cnt, 15);
     assert_eq!(archived_cnt, 1);
+
+    // New epoch 1 must NOT inherit old-epoch ServerGone [120..=129].
+    let fid = reader
+        .resolve_folder("g.holes")
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "missing g.holes".to_owned())?;
+    let fs_new =
+        reader.folder_sync_state(fid).map_err(|e| e.to_string())?;
+    assert!(
+        fs_new.server_gone.is_empty(),
+        "stale srv_low polluted new epoch ServerGone: {:?}",
+        fs_new.server_gone
+    );
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())
@@ -523,6 +538,46 @@ async fn mock_backfill_past_srv_low_and_refetch_forgotten()
         .map_err(|e| e.to_string())?;
     assert_eq!(still_fg, 0);
     assert_eq!(iq_cnt - iq_before, 3);
+
+    // Verify combining `count > 0` AND `refetch_forgotten = true`
+    // executes both historical backfill and forgotten restoration.
+    {
+        let writer =
+            StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let fid = StoreReader::open(&db)
+            .map_err(|e| e.to_string())?
+            .resolve_folder("g.hist")
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "missing g.hist".to_owned())?;
+        writer
+            .with_write_tx(move |tx| {
+                tx.execute(
+                    concat!(
+                        "UPDATE message SET xflags = xflags | 4, ",
+                        "subject = NULL, author = NULL, refs = NULL ",
+                        "WHERE mid = 'art-95@mock.ex'"
+                    ),
+                    [],
+                )?;
+                tx.execute(
+                    "UPDATE folder SET ov_low = 70 WHERE id = ?1",
+                    [fid.get()],
+                )?;
+                Ok(())
+            })
+            .map_err(|e| e.to_string())?;
+        writer.shutdown().map_err(|e| e.to_string())?;
+    }
+    let combo_cfg = BackfillConfig {
+        refetch_forgotten: true,
+        count: 5,
+        ..fg_cfg
+    };
+    let combo_rep = backfill_nntp_folder(&db, &combo_cfg)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(combo_rep.restored_forgotten, 1);
+    assert_eq!(combo_rep.new_ov_low, Some(65));
 
     // Exercise nnusctl bench nntp --read-only --suite overview CLI.
     if let Some(nnusctl) = find_nnusctl() {
