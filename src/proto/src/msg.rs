@@ -1492,6 +1492,229 @@ pub struct JobStateEvent {
     pub error: Option<String>,
 }
 
+/// Summary layout mode on the wire (`view.open`).
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ViewModeWire {
+    /// Hierarchical DFS threaded order.
+    #[default]
+    Threaded,
+    /// Flat chronological/artnum list.
+    Flat,
+}
+
+/// Summary sort order on the wire (`view.open`).
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ViewSortWire {
+    /// Sort threads by most recent article timestamp.
+    #[default]
+    Activity,
+    /// Sort threads by root/message timestamp.
+    Date,
+    /// Sort threads by article number.
+    Artnum,
+}
+
+/// Landing anchor selector when `anchor` is omitted (`view.window`).
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ViewAnchorAtWire {
+    /// First unread row (falling back to row 0).
+    #[default]
+    #[serde(alias = "unread-first")]
+    FirstUnread,
+    /// First row in the snapshot.
+    First,
+    /// Last row in the snapshot.
+    Last,
+}
+
+/// Navigation predicate on the wire (`view.next`).
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ViewNextPredWire {
+    /// Next unread article.
+    #[default]
+    Unread,
+    /// Any visible row.
+    Any,
+    /// Next unseen article.
+    Unseen,
+    /// Article sharing the anchor's normalized subject.
+    Subject,
+    /// Best unread article (highest score / first unread).
+    Best,
+    /// First unread article from the top of the snapshot.
+    FirstUnread,
+}
+
+/// Parameters for `view.open`.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct ViewOpenParams {
+    /// Target numeric `group_info.id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<i64>,
+    /// Target server name when opening by name (Browse or `G M`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    /// Target numeric `server.id` when opening by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_id: Option<i64>,
+    /// Target newsgroup name when opening by `(server, group_name)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_name: Option<String>,
+    /// Thread layout mode (`"threaded"` or `"flat"`).
+    #[serde(default)]
+    pub mode: ViewModeWire,
+    /// Sort order (`"activity"`, `"date"`, `"artnum"`).
+    #[serde(default)]
+    pub sort: ViewSortWire,
+    /// Include already-read articles (`C-u SPC` / `M-SPC`).
+    #[serde(default)]
+    pub all: bool,
+    /// Optional article count cap (`> 0` latest N, `< 0` oldest N).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<i64>,
+    /// Open as an ephemeral view that never mutates `mark[seen]`.
+    #[serde(default)]
+    pub ephemeral: bool,
+    /// When `true` and local overviews are empty on an online NNTP
+    /// server, dispatch a background singleflight sync job.
+    #[serde(default = "default_true")]
+    pub auto_sync: bool,
+}
+
+/// Result returned by `view.open`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewOpenResult {
+    /// Session-scoped view handle (`VHANDLE`).
+    pub view: u64,
+    /// Initial snapshot version number.
+    pub snap: u64,
+    /// Numeric `group_info.id`.
+    pub gid: i64,
+    /// Newsgroup name.
+    pub group: String,
+    /// Owning server name.
+    pub server: String,
+    /// Total rows in the initial snapshot.
+    pub total: usize,
+    /// Unread article count in the initial snapshot.
+    pub unread: usize,
+    /// Unseen article count in the initial snapshot.
+    pub unseen: usize,
+    /// Whether this view is ephemeral (no `seen` updates on close).
+    pub ephemeral: bool,
+    /// Positional column names matching `view.window` rows.
+    pub cols: Vec<String>,
+    /// Optional background overview sync job ID when the group had
+    /// zero cached overviews locally.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<u64>,
+}
+
+/// Parameters for `view.window`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewWindowParams {
+    /// Target view handle.
+    pub view: u64,
+    /// Requested snapshot version.
+    pub snap: u64,
+    /// Optional anchor `aid`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<i64>,
+    /// Optional group article number to resolve into an anchor `aid`
+    /// (`G g`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artnum: Option<u32>,
+    /// Landing position when neither `anchor` nor `artnum` is set.
+    #[serde(default)]
+    pub at: ViewAnchorAtWire,
+    /// Caller's previous snapshot index for neighbor fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_index: Option<usize>,
+    /// Rows requested before the anchor.
+    #[serde(default = "default_window_before")]
+    pub before: usize,
+    /// Rows requested after the anchor.
+    #[serde(default = "default_window_after")]
+    pub after: usize,
+}
+
+/// Parameters for `view.next`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewNextParams {
+    /// Target view handle.
+    pub view: u64,
+    /// Optional snapshot version (defaults to the view's current
+    /// snapshot).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snap: Option<u64>,
+    /// Starting `aid` (when omitted, scans from snapshot edge).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<i64>,
+    /// Direction: `>= 0` forward (`1`), `< 0` backward (`-1`).
+    #[serde(default = "default_nav_dir")]
+    pub dir: i32,
+    /// Row matching predicate.
+    #[serde(default)]
+    pub pred: ViewNextPredWire,
+    /// Match step count (default `1`).
+    #[serde(default = "default_nav_count")]
+    pub n: usize,
+}
+
+/// Result returned by `view.next`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewNextResult {
+    /// Matched `aid`, or `None` when no matching row exists.
+    pub aid: Option<i64>,
+    /// Zero-based snapshot index of `aid`, if found.
+    pub index: Option<usize>,
+    /// Whether navigation wrapped around the snapshot boundary.
+    pub wrapped: bool,
+}
+
+/// Parameters for `view.close`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewCloseParams {
+    /// Target view handle.
+    pub view: u64,
+    /// When `true` and the view is non-ephemeral, merge displayed
+    /// article numbers into `mark[seen]`.
+    #[serde(default = "default_true")]
+    pub merge_seen: bool,
+}
+
+/// Result returned by `view.close`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewCloseResult {
+    /// Whether the view handle existed and was closed.
+    pub closed: bool,
+    /// Count of newly added entries in `mark[seen]`.
+    pub seen_merged: u64,
+}
+
+/// Unsolicited `view.grew` event broadcast when background sync
+/// produces a newer snapshot for an open Summary view.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewGrewEvent {
+    /// Target view handle.
+    pub view: u64,
+    /// New snapshot version ready for adoption.
+    pub snap_next: u64,
+    /// Net newly arrived article count relative to the prior
+    /// snapshot.
+    pub pending: usize,
+}
+
 /// Validate a client-supplied session identifier so it cannot escape
 /// its `stage/<session>/` directory.
 #[must_use]
@@ -1537,6 +1760,22 @@ const fn default_yank_count() -> usize {
 
 const fn default_browse_limit() -> usize {
     500
+}
+
+const fn default_window_before() -> usize {
+    10
+}
+
+const fn default_window_after() -> usize {
+    60
+}
+
+const fn default_nav_dir() -> i32 {
+    1
+}
+
+const fn default_nav_count() -> usize {
+    1
 }
 
 fn deserialize_explicit_option<'de, D, T>(
@@ -1679,6 +1918,37 @@ mod tests {
         .map_err(|e| e.to_string())?;
         assert!(su.read_only);
         assert_eq!(su.host, "news.gmane.io");
+
+        let vo: ViewOpenParams =
+            serde_json::from_str(r#"{"group":3}"#)
+                .map_err(|e| e.to_string())?;
+        assert_eq!(vo.group, Some(3));
+        assert_eq!(vo.mode, ViewModeWire::Threaded);
+        assert_eq!(vo.sort, ViewSortWire::Activity);
+        assert!(!vo.all);
+        assert!(!vo.ephemeral);
+        assert!(vo.auto_sync);
+
+        let vw: ViewWindowParams = serde_json::from_str(
+            r#"{"view":7,"snap":1,"at":"unread-first"}"#,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(vw.at, ViewAnchorAtWire::FirstUnread);
+        assert_eq!(vw.before, 10);
+        assert_eq!(vw.after, 60);
+
+        let vn: ViewNextParams = serde_json::from_str(
+            r#"{"view":7,"from":42,"dir":-1,"pred":"unseen","n":2}"#,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(vn.dir, -1);
+        assert_eq!(vn.pred, ViewNextPredWire::Unseen);
+        assert_eq!(vn.n, 2);
+
+        let vc: ViewCloseParams =
+            serde_json::from_str(r#"{"view":7}"#)
+                .map_err(|e| e.to_string())?;
+        assert!(vc.merge_seen);
         Ok(())
     }
 }

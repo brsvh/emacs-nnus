@@ -53,5 +53,8 @@ pub use msg::{
     TopicHideParams, TopicHideResult, TopicIndentParams,
     TopicIndentResult, TopicListResult, TopicMoveParams,
     TopicMoveResult, TopicRenameParams, TopicRowWire,
-    is_valid_session_id,
+    ViewAnchorAtWire, ViewCloseParams, ViewCloseResult,
+    ViewGrewEvent, ViewModeWire, ViewNextParams, ViewNextPredWire,
+    ViewNextResult, ViewOpenParams, ViewOpenResult, ViewSortWire,
+    ViewWindowParams, is_valid_session_id,
 };

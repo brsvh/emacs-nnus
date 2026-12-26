@@ -38,7 +38,7 @@ pub use snapshot::{
     MFLAG_FETCHED, MFLAG_FORWARDED, MFLAG_KILLED, MFLAG_PERSISTENT,
     MFLAG_PROCESSABLE, MFLAG_REPLIED, MFLAG_SAVED, MFLAG_SPARSE,
     MFLAG_TICKED, MFLAG_UNREAD, MFLAG_UNSEEN, SUMMARY_COLS,
-    SnapshotEntry, SortOrder, TFLAG_TREE_COLLAPSED,
+    SnapshotEntry, SnapshotFilter, SortOrder, TFLAG_TREE_COLLAPSED,
     TFLAG_TREE_HAS_CHILDREN, TFLAG_TREE_LAST_CHILD, ThreadSnapshot,
     ViewMode, ViewSnapRing, WindowAnchorPos, WindowSlice,
     WindowSliceJson, WireSummaryRow, render_ascii_tree,
@@ -51,5 +51,6 @@ pub use stitch::{
 };
 pub use view::{
     LimitPred, LimitRowMeta, LimitStack, NavDir, NavPred,
-    ProcessMarkState, TargetIntent, resolve_targets, view_next,
+    ProcessMarkState, SnapshotNavPred, TargetIntent, resolve_targets,
+    view_next, view_step,
 };

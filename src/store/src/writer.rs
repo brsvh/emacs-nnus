@@ -449,6 +449,11 @@ enum WriteCmd {
         op: MarkOp,
         reply: Reply<MarkUpdateResult>,
     },
+    MergeSeenBitmap {
+        group: GroupId,
+        seen: RoaringBitmap,
+        reply: Reply<u64>,
+    },
     CatchupGroup {
         group: GroupId,
         all: bool,
@@ -1406,6 +1411,26 @@ impl StoreWriter {
         })
     }
 
+    /// Union `seen` article numbers into `mark[ArticleMark::Seen]`
+    /// for `group`'s active epoch and return the count of newly
+    /// added seen entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] if `group` does not exist,
+    /// or [`StoreError`] if SQLite write fails.
+    pub fn merge_seen_bitmap(
+        &self,
+        group: GroupId,
+        seen: RoaringBitmap,
+    ) -> Result<u64, StoreError> {
+        self.call(|reply| WriteCmd::MergeSeenBitmap {
+            group,
+            seen,
+            reply,
+        })
+    }
+
     /// Catch up active-epoch unread articles in `group` (`c` / `C`).
     ///
     /// When `all` is `false` (Gnus `c`), marks all unread articles
@@ -2318,6 +2343,10 @@ impl WriterEngine {
                 } => {
                     let _ = reply
                         .send(self.apply_marks(group, &nums, op));
+                }
+                WriteCmd::MergeSeenBitmap { group, seen, reply } => {
+                    let _ = reply
+                        .send(self.merge_seen_bitmap(group, &seen));
                 }
                 WriteCmd::CatchupGroup { group, all, reply } => {
                     let _ =
@@ -4265,6 +4294,47 @@ impl WriterEngine {
         tx.commit()?;
         self.apply_pending_global_marks(pending);
         Ok(res)
+    }
+
+    fn merge_seen_bitmap(
+        &mut self,
+        group: GroupId,
+        seen: &RoaringBitmap,
+    ) -> Result<u64, StoreError> {
+        if seen.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        let epoch: i64 = tx
+            .query_row(
+                "SELECT epoch FROM group_info WHERE id = ?1",
+                [group.get()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                StoreError::NotFound(format!("group {}", group.get()))
+            })?;
+        let (_, version, mut bm) = load_group_mark_bitmap(
+            &tx,
+            group.get(),
+            ArticleMark::Seen,
+        )?;
+        let before = bm.len();
+        bm |= seen;
+        let added = bm.len().saturating_sub(before);
+        if added > 0 {
+            write_group_mark_bitmap(
+                &tx,
+                group.get(),
+                ArticleMark::Seen,
+                epoch,
+                version + 1,
+                &bm,
+            )?;
+            tx.commit()?;
+        }
+        Ok(added)
     }
 
     fn catchup_group(
@@ -9975,6 +10045,50 @@ mod tests {
         let names: Vec<&str> =
             bogus.iter().map(|(_, _, n)| n.as_str()).collect();
         assert_eq!(names, vec!["comp.gone", "comp.x"]);
+
+        w.shutdown().map_err(|e| e.to_string())?;
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn merge_seen_bitmap_unions_idempotently() -> Result<(), String> {
+        let dir = std::env::temp_dir()
+            .join(format!("nnus-merge-seen-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let db = dir.join("meta.sqlite");
+        let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let sid = w
+            .ensure_server("nntp", "srv", "{}")
+            .map_err(|e| e.to_string())?;
+        let gid = w
+            .ensure_group(sid, "comp.seen", 0)
+            .map_err(|e| e.to_string())?;
+
+        let mut bm = RoaringBitmap::new();
+        bm.insert_range(1..=100);
+        let added1 = w
+            .merge_seen_bitmap(gid, bm.clone())
+            .map_err(|e| e.to_string())?;
+        assert_eq!(added1, 100);
+
+        // Second identical merge is a zero-delta no-op.
+        let added2 = w
+            .merge_seen_bitmap(gid, bm)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(added2, 0);
+
+        let mut extra = RoaringBitmap::new();
+        extra.insert_range(50..=150);
+        let added3 = w
+            .merge_seen_bitmap(gid, extra)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(added3, 50);
+
+        let r = StoreReader::open(&db).map_err(|e| e.to_string())?;
+        let report = r.verify().map_err(|e| e.to_string())?;
+        assert!(report.ok, "verify failed: {report:?}");
 
         w.shutdown().map_err(|e| e.to_string())?;
         let _ = fs::remove_dir_all(&dir);

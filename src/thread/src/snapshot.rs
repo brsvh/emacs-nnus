@@ -112,6 +112,37 @@ pub enum WindowAnchorPos {
     Last,
 }
 
+/// Article selection filter applied when building a
+/// [`ThreadSnapshot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SnapshotFilter {
+    /// When `true`, include already-read articles.  When `false`,
+    /// retain only unread, ticked, or dormant articles.
+    pub include_read: bool,
+    /// Optional article count cap applied before threading:
+    /// positive `N` selects the `N` latest articles (highest
+    /// `artnum`); negative `-N` selects the `N` oldest articles
+    /// (lowest `artnum`); `0` produces an empty snapshot.
+    pub limit_count: Option<i64>,
+}
+
+impl SnapshotFilter {
+    /// Unfiltered selection covering every article in the group.
+    #[must_use]
+    pub const fn all() -> Self {
+        Self {
+            include_read: true,
+            limit_count: None,
+        }
+    }
+
+    /// Return whether any subset filter or count cap is active.
+    #[must_use]
+    pub const fn is_filtered(self) -> bool {
+        !self.include_read || self.limit_count.is_some()
+    }
+}
+
 /// Compact 32-byte entry stored per visible row in a
 /// [`ThreadSnapshot`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,6 +259,8 @@ pub struct WindowSliceJson<'a> {
     pub anchor: u32,
     /// Zero-based index of `anchor`.
     pub index: usize,
+    /// Zero-based snapshot index of `rows[0]`.
+    pub start_index: usize,
     /// Total rows in snapshot.
     pub total: usize,
     /// Whether `anchor_fallback` triggered.
@@ -236,37 +269,40 @@ pub struct WindowSliceJson<'a> {
     pub cols: [&'static str; 9],
     /// Positional row tuples matching `cols`.
     pub rows: Vec<WireSummaryRow<'a>>,
+    /// Tree-drawing guide prefixes aligned 1-to-1 with `rows`.
+    pub guides: Vec<&'a str>,
 }
 
 impl WindowSlice {
     /// Convert this slice into the positional JSON wire shape.
     #[must_use]
     pub fn to_wire_json(&self) -> WindowSliceJson<'_> {
-        let rows = self
-            .rows
-            .iter()
-            .map(|r| {
-                (
-                    r.entry.aid,
-                    r.entry.depth,
-                    r.entry.tflags,
-                    r.entry.mflags,
-                    r.entry.date,
-                    r.lines,
-                    r.author.as_str(),
-                    r.subject.as_str(),
-                    r.score,
-                )
-            })
-            .collect();
+        let mut rows = Vec::with_capacity(self.rows.len());
+        let mut guides = Vec::with_capacity(self.rows.len());
+        for r in &self.rows {
+            rows.push((
+                r.entry.aid,
+                r.entry.depth,
+                r.entry.tflags,
+                r.entry.mflags,
+                r.entry.date,
+                r.lines,
+                r.author.as_str(),
+                r.subject.as_str(),
+                r.score,
+            ));
+            guides.push(r.guide_prefix.as_str());
+        }
         WindowSliceJson {
             snap: self.snap,
             anchor: self.anchor,
             index: self.index,
+            start_index: self.start_index,
             total: self.total,
             fallback: self.fallback,
             cols: SUMMARY_COLS,
             rows,
+            guides,
         }
     }
 }
@@ -299,6 +335,12 @@ impl ViewSnapRing {
     #[must_use]
     pub fn current_version(&self) -> u64 {
         self.current.as_ref().map_or(0, |s| s.snap)
+    }
+
+    /// Borrow the latest retained snapshot, if any.
+    #[must_use]
+    pub const fn current_snapshot(&self) -> Option<&ThreadSnapshot> {
+        self.current.as_ref()
     }
 
     /// Fetch snapshot version `snap`, returning
@@ -355,6 +397,34 @@ impl ThreadSnapshot {
         sort: SortOrder,
         collapsed_roots: &HashSet<u32>,
     ) -> Result<Self, ThreadError> {
+        Self::build_filtered(
+            reader,
+            group_id,
+            snap,
+            mode,
+            sort,
+            collapsed_roots,
+            SnapshotFilter::all(),
+        )
+    }
+
+    /// Build a versioned DFS or flat snapshot for `group_id` with an
+    /// explicit [`SnapshotFilter`] using a read-only WAL
+    /// [`StoreReader`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ThreadError`] if the group does not exist or any
+    /// SQLite query fails.
+    pub fn build_filtered(
+        reader: &StoreReader,
+        group_id: GroupId,
+        snap: u64,
+        mode: ViewMode,
+        sort: SortOrder,
+        collapsed_roots: &HashSet<u32>,
+        filter: SnapshotFilter,
+    ) -> Result<Self, ThreadError> {
         reader
             .with_conn(|conn| {
                 build_snapshot_in_conn(
@@ -364,6 +434,7 @@ impl ThreadSnapshot {
                     mode,
                     sort,
                     collapsed_roots,
+                    filter,
                 )
             })
             .map_err(ThreadError::from)
@@ -385,6 +456,61 @@ impl ThreadSnapshot {
     #[must_use]
     pub fn entries(&self) -> &[SnapshotEntry] {
         &self.entries
+    }
+
+    /// Return the entry at zero-based `index`, if in bounds.
+    #[must_use]
+    pub fn entry_at(&self, index: usize) -> Option<SnapshotEntry> {
+        self.entries.get(index).copied()
+    }
+
+    /// Count unread real group articles in this snapshot.
+    #[must_use]
+    pub fn unread_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| {
+                e.artnum > 0 && (e.mflags & MFLAG_UNREAD) != 0
+            })
+            .count()
+    }
+
+    /// Count unseen real group articles in this snapshot.
+    #[must_use]
+    pub fn unseen_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| {
+                e.artnum > 0 && (e.mflags & MFLAG_UNSEEN) != 0
+            })
+            .count()
+    }
+
+    /// Look up the [`Aid`] of a group article number (`artnum`) in
+    /// this snapshot, if visible.
+    #[must_use]
+    pub fn aid_for_artnum(&self, artnum: u32) -> Option<Aid> {
+        if artnum == 0 {
+            return None;
+        }
+        self.entries
+            .iter()
+            .find(|e| e.artnum == artnum)
+            .map(|e| Aid::new(i64::from(e.aid)))
+    }
+
+    /// Collect every real group article number (`artnum > 0`) in
+    /// this snapshot into a [`RoaringBitmap`] for `view.close`
+    /// `mark[seen]` merging.
+    #[must_use]
+    pub fn seen_artnums_bitmap(&self) -> RoaringBitmap {
+        let mut bm = RoaringBitmap::new();
+        for e in &self.entries {
+            if e.artnum > 0 {
+                bm.insert(e.artnum);
+            }
+        }
+        bm
     }
 
     /// Look up the zero-based snapshot index of `aid`.
@@ -664,6 +790,7 @@ fn build_snapshot_in_conn(
     mode: ViewMode,
     sort: SortOrder,
     collapsed_roots: &HashSet<u32>,
+    filter: SnapshotFilter,
 ) -> Result<ThreadSnapshot, nnus_store::StoreError> {
     let epoch: i64 = conn
         .query_row(
@@ -700,7 +827,8 @@ fn build_snapshot_in_conn(
             "m.thread_flags, m.state ",
             "FROM group_article mb ",
             "JOIN article m ON m.id = mb.aid ",
-            "WHERE mb.grp = ?1 AND mb.epoch = ?2"
+            "WHERE mb.grp = ?1 AND mb.epoch = ?2 ",
+            "ORDER BY mb.artnum ASC"
         ))?;
         let rows = stmt.query_map((group_id.get(), epoch), |r| {
             let num: i64 = r.get(0)?;
@@ -776,74 +904,154 @@ fn build_snapshot_in_conn(
         }
     }
 
+    if !filter.include_read {
+        raw.retain(|r| {
+            (r.mflags & (MFLAG_UNREAD | MFLAG_TICKED | MFLAG_DORMANT))
+                != 0
+        });
+    }
+    if let Some(limit) = filter.limit_count {
+        if limit == 0 {
+            raw.clear();
+        } else if limit > 0 {
+            let keep = usize::try_from(limit).unwrap_or(usize::MAX);
+            if raw.len() > keep {
+                let drop_n = raw.len() - keep;
+                raw.drain(0..drop_n);
+            }
+        } else {
+            let keep = usize::try_from(limit.unsigned_abs())
+                .unwrap_or(usize::MAX);
+            raw.truncate(keep);
+        }
+    }
+    if filter.is_filtered() {
+        aid_to_raw.clear();
+        aid_to_raw.reserve(raw.len());
+        for (idx, r) in raw.iter().enumerate() {
+            aid_to_raw.insert(r.aid, idx);
+        }
+    }
+
     if mode == ViewMode::Flat {
         return Ok(build_flat_snapshot(
             group_id, epoch, snap, sort, raw,
         ));
     }
 
-    // Pull in any missing ancestor nodes (e.g. state=0 sparse or
-    // cross-posted parents outside this group) so DFS stays intact.
-    let mut missing: Vec<u32> = Vec::new();
-    for r in &raw {
-        if r.parent != 0 && !aid_to_raw.contains_key(&r.parent) {
-            missing.push(r.parent);
+    // For unfiltered group snapshots, pull in missing ancestor nodes
+    // (state=0 sparse or cross-posted parents) so DFS stays intact.
+    // For filtered snapshots (`!include_read` or `limit_count`), keep
+    // the exact filtered article set and re-parent through excluded
+    // ancestors to the nearest included ancestor.
+    if !filter.is_filtered() {
+        let mut missing: Vec<u32> = Vec::new();
+        for r in &raw {
+            if r.parent != 0 && !aid_to_raw.contains_key(&r.parent) {
+                missing.push(r.parent);
+            }
         }
-    }
-    if !missing.is_empty() {
-        let mut sel = conn.prepare_cached(concat!(
-            "SELECT id, COALESCE(parent, 0), COALESCE(root, id), ",
-            "COALESCE(date, 0), thread_flags, state ",
-            "FROM article WHERE id = ?1"
-        ))?;
-        let mut cursor = 0usize;
-        while cursor < missing.len() {
-            let need = missing[cursor];
-            cursor += 1;
-            if aid_to_raw.contains_key(&need) {
+        if !missing.is_empty() {
+            let mut sel = conn.prepare_cached(concat!(
+                "SELECT id, COALESCE(parent, 0), ",
+                "COALESCE(root, id), ",
+                "COALESCE(date, 0), thread_flags, state ",
+                "FROM article WHERE id = ?1"
+            ))?;
+            let mut cursor = 0usize;
+            while cursor < missing.len() {
+                let need = missing[cursor];
+                cursor += 1;
+                if aid_to_raw.contains_key(&need) {
+                    continue;
+                }
+                let fetched: Option<(i64, i64, i64, i64, i64, i64)> =
+                    sel.query_row([i64::from(need)], |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    })
+                    .optional()?;
+                if let Some((aid, par, root, date, tflags, state)) =
+                    fetched
+                    && let Ok(aid32) = u32::try_from(aid)
+                {
+                    let par32 = u32::try_from(par).unwrap_or(0);
+                    let root32 = u32::try_from(root).unwrap_or(aid32);
+                    let mut mflags = 0u16;
+                    if state == 0 {
+                        mflags |= MFLAG_SPARSE;
+                    } else if state == 2 {
+                        mflags |= MFLAG_FETCHED;
+                    } else if state == 3 {
+                        mflags |= MFLAG_PERSISTENT | MFLAG_FETCHED;
+                    }
+                    let idx = raw.len();
+                    aid_to_raw.insert(aid32, idx);
+                    raw.push(RawRow {
+                        aid: aid32,
+                        num: 0,
+                        parent: par32,
+                        root: root32,
+                        date,
+                        tflags: (tflags & 0x00ff) as u16,
+                        mflags,
+                    });
+                    if par32 != 0 && !aid_to_raw.contains_key(&par32)
+                    {
+                        missing.push(par32);
+                    }
+                }
+            }
+        }
+    } else if !raw.is_empty() {
+        let mut sel = conn.prepare_cached(
+            "SELECT COALESCE(parent, 0) FROM article WHERE id = ?1",
+        )?;
+        let mut resolved: HashMap<u32, u32> = HashMap::new();
+        for r in &mut raw {
+            if r.parent == 0 || aid_to_raw.contains_key(&r.parent) {
                 continue;
             }
-            let fetched: Option<(i64, i64, i64, i64, i64, i64)> = sel
-                .query_row([i64::from(need)], |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                    ))
-                })
-                .optional()?;
-            if let Some((aid, par, root, date, tflags, state)) =
-                fetched
-                && let Ok(aid32) = u32::try_from(aid)
-            {
-                let par32 = u32::try_from(par).unwrap_or(0);
-                let root32 = u32::try_from(root).unwrap_or(aid32);
-                let mut mflags = 0u16;
-                if state == 0 {
-                    mflags |= MFLAG_SPARSE;
-                } else if state == 2 {
-                    mflags |= MFLAG_FETCHED;
-                } else if state == 3 {
-                    mflags |= MFLAG_PERSISTENT | MFLAG_FETCHED;
+            let mut chain: Vec<u32> = Vec::new();
+            let mut cur = r.parent;
+            let mut target = 0u32;
+            for _ in 0..1024 {
+                if cur == 0 {
+                    break;
                 }
-                let idx = raw.len();
-                aid_to_raw.insert(aid32, idx);
-                raw.push(RawRow {
-                    aid: aid32,
-                    num: 0,
-                    parent: par32,
-                    root: root32,
-                    date,
-                    tflags: (tflags & 0x00ff) as u16,
-                    mflags,
-                });
-                if par32 != 0 && !aid_to_raw.contains_key(&par32) {
-                    missing.push(par32);
+                if cur == r.aid {
+                    target = 0;
+                    break;
                 }
+                if aid_to_raw.contains_key(&cur) {
+                    target = cur;
+                    break;
+                }
+                if let Some(&cached) = resolved.get(&cur) {
+                    target = if cached == r.aid { 0 } else { cached };
+                    break;
+                }
+                if chain.contains(&cur) {
+                    break;
+                }
+                chain.push(cur);
+                let next: Option<i64> = sel
+                    .query_row([i64::from(cur)], |row| row.get(0))
+                    .optional()?;
+                cur = next
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0);
             }
+            for node in chain {
+                resolved.insert(node, target);
+            }
+            r.parent = target;
         }
     }
 
@@ -899,21 +1107,37 @@ fn build_snapshot_in_conn(
         }
     }
 
-    // Compute thread sort key per root (single pass over raw).
+    // Compute thread sort key per snapshot root (walking each root's
+    // subtree in CSR so filtered snapshots whose original DB root
+    // was excluded still sort accurately by subtree activity/artnum).
     let mut root_max_date: HashMap<u32, i64> =
         HashMap::with_capacity(roots.len());
     let mut root_max_num: HashMap<u32, u32> =
         HashMap::with_capacity(roots.len());
-    for r in &raw {
-        let entry_d = root_max_date.entry(r.root).or_insert(i64::MIN);
-        if r.date > *entry_d {
-            *entry_d = r.date;
+    let mut walk: Vec<u32> = Vec::with_capacity(128);
+    for &root_i in &roots {
+        let root_aid = raw[root_i as usize].aid;
+        let mut max_d = i64::MIN;
+        let mut max_n = 0u32;
+        walk.push(root_i);
+        while let Some(u) = walk.pop() {
+            let r = &raw[u as usize];
+            if r.date > max_d {
+                max_d = r.date;
+            }
+            if r.num > max_n {
+                max_n = r.num;
+            }
+            let c_start = offsets[u as usize] as usize;
+            let c_end = offsets[u as usize + 1] as usize;
+            for &ch in &children[c_start..c_end] {
+                walk.push(ch);
+            }
         }
-        let entry_n = root_max_num.entry(r.root).or_insert(0);
-        if r.num > *entry_n {
-            *entry_n = r.num;
-        }
+        root_max_date.insert(root_aid, max_d);
+        root_max_num.insert(root_aid, max_n);
     }
+    drop(walk);
 
     roots.sort_unstable_by(|&a, &b| {
         let ra = &raw[a as usize];
@@ -1379,9 +1603,153 @@ mod tests {
         let wire = slice.to_wire_json();
         assert_eq!(wire.rows[0].2, collapsed_root.tflags);
         assert_eq!(wire.rows[0].3, collapsed_root.mflags);
+        assert_eq!(wire.start_index, slice.start_index);
+        assert_eq!(wire.start_index, wire.index);
+        assert_eq!(wire.guides.len(), wire.rows.len());
 
         // Confirm ArticleMark count matches extended bit array.
         assert_eq!(ArticleMark::ALL.len(), 10);
+
+        if let Some(parent) = db.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn filtered_snapshot_supports_unread_and_signed_limits()
+    -> Result<(), String> {
+        let db = test_db_path("filtered-limits");
+        let writer =
+            StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let sid: ServerId = writer
+            .ensure_server("nntp", "local-nntp", "{}")
+            .map_err(|e| e.to_string())?;
+
+        let rows: Vec<_> = [
+            concat!(
+                "gmane.filt\t1\tRoot\tAlice <a@ex.org>\t",
+                "Thu, 01 Jan 2026 00:01:00 +0000\t",
+                "<r1@f.test>\t\t100\t5\tXref: local gmane.filt:1"
+            ),
+            concat!(
+                "gmane.filt\t2\tRe: Root\tBob <b@ex.org>\t",
+                "Thu, 01 Jan 2026 00:02:00 +0000\t",
+                "<r2@f.test>\t<r1@f.test>\t100\t5\t",
+                "Xref: local gmane.filt:2"
+            ),
+            concat!(
+                "gmane.filt\t3\tRe: Root\tCarol <c@ex.org>\t",
+                "Thu, 01 Jan 2026 00:03:00 +0000\t",
+                "<r3@f.test>\t<r1@f.test> <r2@f.test>\t100\t5\t",
+                "Xref: local gmane.filt:3"
+            ),
+            concat!(
+                "gmane.filt\t4\tOther\tDave <d@ex.org>\t",
+                "Thu, 01 Jan 2026 00:04:00 +0000\t",
+                "<r4@f.test>\t\t100\t5\tXref: local gmane.filt:4"
+            ),
+        ]
+        .iter()
+        .map(|l| {
+            parse_overview_tsv_line(l)
+                .ok_or_else(|| format!("bad tsv: {l}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+        import_and_stitch_overviews(&writer, sid, rows)
+            .map_err(|e| e.to_string())?;
+        let gid = writer
+            .ensure_group(sid, "gmane.filt", 0)
+            .map_err(|e| e.to_string())?;
+
+        // Mark #2 read (middle of thread 1 -> 2 -> 3) and #4
+        // read+ticked.
+        writer
+            .apply_marks(gid, vec![2, 4], MarkOp::Read)
+            .map_err(|e| e.to_string())?;
+        writer
+            .apply_marks(gid, vec![4], MarkOp::Tick)
+            .map_err(|e| e.to_string())?;
+        writer.shutdown().map_err(|e| e.to_string())?;
+
+        let reader = nnus_store::StoreReader::open(&db)
+            .map_err(|e| e.to_string())?;
+
+        // Unread/ticked-only omits read #2 and reparents #3 under #1.
+        let unread_snap = ThreadSnapshot::build_filtered(
+            &reader,
+            gid,
+            1,
+            ViewMode::Threaded,
+            SortOrder::Date,
+            &HashSet::new(),
+            SnapshotFilter {
+                include_read: false,
+                limit_count: None,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        let nums: Vec<u32> =
+            unread_snap.entries().iter().map(|e| e.artnum).collect();
+        assert_eq!(nums, vec![1, 3, 4]);
+        let e1 = unread_snap
+            .entries()
+            .iter()
+            .find(|e| e.artnum == 1)
+            .ok_or_else(|| "missing #1".to_owned())?;
+        let e3 = unread_snap
+            .entries()
+            .iter()
+            .find(|e| e.artnum == 3)
+            .ok_or_else(|| "missing #3".to_owned())?;
+        assert_eq!(e3.parent, e1.aid);
+        assert_eq!(e3.depth, 1);
+        assert_eq!(unread_snap.unread_count(), 2);
+        assert_eq!(unread_snap.unseen_count(), 3);
+        assert_eq!(
+            unread_snap.aid_for_artnum(3),
+            Some(Aid::new(i64::from(e3.aid)))
+        );
+        let seen_bm = unread_snap.seen_artnums_bitmap();
+        assert_eq!(seen_bm.len(), 3);
+        assert!(seen_bm.contains(1) && seen_bm.contains(3));
+
+        // Positive limit (+2): latest 2 articles of all (#3, #4).
+        let latest = ThreadSnapshot::build_filtered(
+            &reader,
+            gid,
+            2,
+            ViewMode::Threaded,
+            SortOrder::Artnum,
+            &HashSet::new(),
+            SnapshotFilter {
+                include_read: true,
+                limit_count: Some(2),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        let latest_nums: Vec<u32> =
+            latest.entries().iter().map(|e| e.artnum).collect();
+        assert_eq!(latest_nums, vec![3, 4]);
+
+        // Negative limit (-2): oldest 2 articles of all (#1, #2).
+        let oldest = ThreadSnapshot::build_filtered(
+            &reader,
+            gid,
+            3,
+            ViewMode::Threaded,
+            SortOrder::Artnum,
+            &HashSet::new(),
+            SnapshotFilter {
+                include_read: true,
+                limit_count: Some(-2),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        let oldest_nums: Vec<u32> =
+            oldest.entries().iter().map(|e| e.artnum).collect();
+        assert_eq!(oldest_nums, vec![1, 2]);
 
         if let Some(parent) = db.parent() {
             let _ = std::fs::remove_dir_all(parent);

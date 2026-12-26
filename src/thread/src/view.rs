@@ -21,7 +21,7 @@ use std::borrow::Cow;
 
 use roaring::RoaringBitmap;
 
-use crate::SnapshotEntry;
+use crate::{MFLAG_UNREAD, MFLAG_UNSEEN, SnapshotEntry};
 
 /// Traversal direction for [`view_next`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +111,111 @@ pub fn view_next(
             (0..end).rev().find(|&idx| matches(idx))
         }
     }
+}
+
+/// Matching predicate for [`view_step`] operating directly on
+/// [`SnapshotEntry::mflags`] in memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotNavPred {
+    /// Match any visible row (`N` / `P`).
+    Any,
+    /// Match an unread group article (`n` / `p` / `M-n` / `M-p`).
+    Unread,
+    /// Match an unseen group article (`G u` / `G U` / `[` / `]`).
+    Unseen,
+    /// Match an article with the given normalized subject hash.
+    SameSubject(i64),
+    /// Match the best unread article (highest score, falling back to
+    /// first unread when scores are tied).
+    Best,
+    /// Match the first unread article from index 0.
+    FirstUnread,
+}
+
+/// Step `count` matches (1-indexed; `0` returns `None`) from
+/// `from_idx` in `dir` matching `pred` directly against
+/// [`SnapshotEntry::mflags`].
+///
+/// For [`SnapshotNavPred::FirstUnread`] and
+/// [`SnapshotNavPred::Best`], scans from the start of `entries`
+/// regardless of `from_idx`.
+#[must_use]
+pub fn view_step(
+    entries: &[SnapshotEntry],
+    from_idx: Option<usize>,
+    dir: NavDir,
+    pred: SnapshotNavPred,
+    count: usize,
+    subj_hashes: Option<&[Option<i64>]>,
+) -> Option<usize> {
+    let len = entries.len();
+    if len == 0 || count == 0 {
+        return None;
+    }
+
+    match pred {
+        SnapshotNavPred::FirstUnread | SnapshotNavPred::Best => {
+            return entries.iter().position(|e| {
+                e.artnum > 0 && (e.mflags & MFLAG_UNREAD) != 0
+            });
+        }
+        _ => {}
+    }
+
+    let matches = |idx: usize| -> bool {
+        let e = entries[idx];
+        match pred {
+            SnapshotNavPred::Any => true,
+            SnapshotNavPred::Unread => {
+                e.artnum > 0 && (e.mflags & MFLAG_UNREAD) != 0
+            }
+            SnapshotNavPred::Unseen => {
+                e.artnum > 0 && (e.mflags & MFLAG_UNSEEN) != 0
+            }
+            SnapshotNavPred::SameSubject(h) => subj_hashes
+                .and_then(|s| s.get(idx))
+                .is_some_and(|sh| *sh == Some(h)),
+            SnapshotNavPred::Best | SnapshotNavPred::FirstUnread => {
+                false
+            }
+        }
+    };
+
+    let mut remaining = count;
+    let mut last_hit = None;
+    match dir {
+        NavDir::Forward => {
+            let start = match from_idx {
+                Some(i) => i.saturating_add(1),
+                None => 0,
+            };
+            for idx in start..len {
+                if matches(idx) {
+                    last_hit = Some(idx);
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        NavDir::Backward => {
+            let end = match from_idx {
+                Some(i) => i.min(len),
+                None => len,
+            };
+            for idx in (0..end).rev() {
+                if matches(idx) {
+                    last_hit = Some(idx);
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    last_hit
 }
 
 /// Session-local process-mark bitmap and undo/yank stack (`#`,
@@ -792,6 +897,69 @@ mod tests {
         assert_eq!(
             stack.visible_indices().as_ref(),
             &[0, 1, 2, 3, 4]
+        );
+    }
+
+    #[test]
+    fn view_step_handles_count_unseen_and_first_unread() {
+        let mut entries = vec![
+            mk_entry(1, 1, 1, 0, 10),
+            mk_entry(2, 2, 1, 1, 20),
+            mk_entry(3, 3, 3, 0, 30),
+            mk_entry(4, 4, 3, 1, 40),
+            mk_entry(5, 5, 5, 0, 50),
+        ];
+        // #1 read+seen, #2 unread+seen, #3 read+unseen,
+        // #4 unread+unseen, #5 unread+unseen.
+        entries[0].mflags = 0;
+        entries[1].mflags = MFLAG_UNREAD;
+        entries[2].mflags = MFLAG_UNSEEN;
+        entries[3].mflags = MFLAG_UNREAD | MFLAG_UNSEEN;
+        entries[4].mflags = MFLAG_UNREAD | MFLAG_UNSEEN;
+
+        assert_eq!(
+            view_step(
+                &entries,
+                Some(0),
+                NavDir::Forward,
+                SnapshotNavPred::Unread,
+                2,
+                None
+            ),
+            Some(3)
+        );
+        assert_eq!(
+            view_step(
+                &entries,
+                Some(4),
+                NavDir::Backward,
+                SnapshotNavPred::Unread,
+                2,
+                None
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            view_step(
+                &entries,
+                Some(0),
+                NavDir::Forward,
+                SnapshotNavPred::Unseen,
+                1,
+                None
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            view_step(
+                &entries,
+                Some(4),
+                NavDir::Forward,
+                SnapshotNavPred::FirstUnread,
+                1,
+                None
+            ),
+            Some(1)
         );
     }
 }
