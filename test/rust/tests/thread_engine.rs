@@ -118,7 +118,7 @@ fn provisional_parent_override_updates_subtree_root()
     // W.root changes from P to X!
     let writer = StoreWriter::open(&db).map_err(|e| e.to_string())?;
     let acct = writer
-        .ensure_server("nntp", "local", "{}")
+        .ensure_server("nntp", "local-nntp", "{}")
         .map_err(|e| e.to_string())?;
 
     let rows = vec![
@@ -344,7 +344,7 @@ fn twenty_random_shuffles_produce_identical_rethread_topology()
         let writer =
             StoreWriter::open(&db).map_err(|e| e.to_string())?;
         let acct = writer
-            .ensure_server("nntp", "local", "{}")
+            .ensure_server("nntp", "local-nntp", "{}")
             .map_err(|e| e.to_string())?;
 
         let mut rows = Vec::new();
@@ -460,7 +460,7 @@ fn subject_fallback_respects_30d_window_and_folder_policy()
 
     let writer = StoreWriter::open(&db).map_err(|e| e.to_string())?;
     let acct = writer
-        .ensure_server("nntp", "local", "{}")
+        .ensure_server("nntp", "local-nntp", "{}")
         .map_err(|e| e.to_string())?;
     let f_on = writer
         .ensure_group(acct, "net.unix-wizards", 0)
@@ -586,7 +586,7 @@ fn snapshot_ring_anchor_fallback_and_cli_thread_dump_fsck()
         let imp = Command::new(&nnusctl)
             .args(["db", "import-tsv"])
             .arg(&tsv)
-            .args(["--server", "local", "--db"])
+            .args(["--server", "local-nntp", "--db"])
             .arg(&db)
             .arg("--json")
             .output()
@@ -648,7 +648,7 @@ fn snapshot_ring_anchor_fallback_and_cli_thread_dump_fsck()
         let writer =
             StoreWriter::open(&db).map_err(|e| e.to_string())?;
         let acct = writer
-            .ensure_server("nntp", "local", "{}")
+            .ensure_server("nntp", "local-nntp", "{}")
             .map_err(|e| e.to_string())?;
         let rows: Vec<OverviewRow> = tsv_data
             .lines()
@@ -746,7 +746,7 @@ fn single_folder_rethread_preserves_cross_folder_and_flags()
     let db = dir.join("meta.sqlite");
     let writer = StoreWriter::open(&db).map_err(|e| e.to_string())?;
     let acct = writer
-        .ensure_server("nntp", "local", "{}")
+        .ensure_server("nntp", "local-nntp", "{}")
         .map_err(|e| e.to_string())?;
 
     let rows = vec![
@@ -867,7 +867,7 @@ fn resolve_anchor_walks_chains_deeper_than_128() -> Result<(), String>
     let db = dir.join("meta.sqlite");
     let writer = StoreWriter::open(&db).map_err(|e| e.to_string())?;
     let acct = writer
-        .ensure_server("nntp", "local", "{}")
+        .ensure_server("nntp", "local-nntp", "{}")
         .map_err(|e| e.to_string())?;
 
     let mut rows = Vec::with_capacity(255);
@@ -988,7 +988,7 @@ fn batch_stitch_overrides_provisional_parent_for_later_batch_member()
     let db = dir.join("meta.sqlite");
     let writer = StoreWriter::open(&db).map_err(|e| e.to_string())?;
     let acct = writer
-        .ensure_server("nntp", "local", "{}")
+        .ensure_server("nntp", "local-nntp", "{}")
         .map_err(|e| e.to_string())?;
 
     // Single batch [C, B, A] where C has truncated Refs "<A> <B>"
@@ -1060,7 +1060,7 @@ fn rethread_prunes_multi_hop_orphan_phantom_chain_in_single_pass()
     let db = dir.join("meta.sqlite");
     let writer = StoreWriter::open(&db).map_err(|e| e.to_string())?;
     let acct = writer
-        .ensure_server("nntp", "local", "{}")
+        .ensure_server("nntp", "local-nntp", "{}")
         .map_err(|e| e.to_string())?;
 
     // R (t=50), B (t=100, refs=[p1, p2, a]), A (t=200, refs=[r]).

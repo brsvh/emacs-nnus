@@ -33,8 +33,14 @@ CREATE TABLE IF NOT EXISTS group_info(
   params         TEXT,
   level          INTEGER NOT NULL DEFAULT 3 CHECK (level BETWEEN 1 AND 9),
   unread         INTEGER NOT NULL DEFAULT 0,
+  pos            INTEGER NOT NULL DEFAULT 0,
+  description    TEXT,
+  desc_fetched   INTEGER,
   UNIQUE (server, name)
 ) STRICT;
+
+CREATE INDEX IF NOT EXISTS group_info_level_pos
+  ON group_info(level, pos, id);
 
 CREATE TABLE IF NOT EXISTS article(
   id           INTEGER PRIMARY KEY,
@@ -55,7 +61,8 @@ CREATE TABLE IF NOT EXISTS article(
   mid          TEXT NOT NULL,
   subject      TEXT,
   author       TEXT,
-  refs         BLOB
+  refs         BLOB,
+  extra        TEXT
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS article_mid_h
@@ -206,7 +213,8 @@ CREATE TABLE IF NOT EXISTS draft(
   headers     TEXT NOT NULL,
   body_loc    INTEGER,
   attachments TEXT,
-  updated     INTEGER NOT NULL
+  updated     INTEGER NOT NULL,
+  flags       INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS send_queue(

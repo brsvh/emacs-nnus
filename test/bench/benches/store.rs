@@ -85,7 +85,7 @@ fn run_bench() -> Result<String, String> {
     let writer =
         StoreWriter::open(&db_path).map_err(|e| e.to_string())?;
     let acct = writer
-        .ensure_server("nntp", "local", "{}")
+        .ensure_server("nntp", "local-nntp", "{}")
         .map_err(|e| e.to_string())?;
 
     let mut total_rows = 0usize;

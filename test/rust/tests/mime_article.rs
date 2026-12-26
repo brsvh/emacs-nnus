@@ -531,6 +531,7 @@ fn daemon_show_stage_lru_quota_and_no_tmpfs_degrade()
                     body_h: [1u8; 16],
                     bytes: i64::from(r1.raw_len),
                     mime_class: Some(classify_raw(&raw1).as_i64()),
+                    extra: None,
                 },
                 FetchedBodyUpdate {
                     aid: a2,
@@ -538,6 +539,7 @@ fn daemon_show_stage_lru_quota_and_no_tmpfs_degrade()
                     body_h: [2u8; 16],
                     bytes: i64::from(r2.raw_len),
                     mime_class: Some(classify_raw(&raw2).as_i64()),
+                    extra: None,
                 },
                 FetchedBodyUpdate {
                     aid: a3,
@@ -545,6 +547,7 @@ fn daemon_show_stage_lru_quota_and_no_tmpfs_degrade()
                     body_h: [3u8; 16],
                     bytes: i64::from(r3.raw_len),
                     mime_class: Some(classify_raw(&raw3).as_i64()),
+                    extra: None,
                 },
             ],
             Some(meta),

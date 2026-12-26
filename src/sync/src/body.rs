@@ -473,6 +473,14 @@ impl CachePackRoller {
     }
 }
 
+fn classify_extra(raw: &[u8]) -> (Option<i64>, Option<String>) {
+    let (cls, extra_hdrs) =
+        nnus_mime::classify_and_extract_extra(raw);
+    let extra =
+        extra_hdrs.and_then(|e| serde_json::to_string(&e).ok());
+    (Some(cls.as_i64()), extra)
+}
+
 /// Fetch raw RFC 5322 bodies for pending (`loc IS NULL`) articles in
 /// `cfg.group`, compressing into cache `.nnpk` files and flushing
 /// before recording `loc`/`body_h`/`index_queue` in SQLite.
@@ -605,14 +613,14 @@ async fn fetch_nntp_bodies_inner(
                     raw_total += u64::from(rec.raw_len);
                     comp_total += u64::from(rec.comp_len);
                     stored += 1;
-                    let mime_class =
-                        Some(nnus_mime::classify_raw(&raw).as_i64());
+                    let (mime_class, extra) = classify_extra(&raw);
                     pending.push(FetchedBodyUpdate {
                         aid,
                         loc: rec.loc,
                         body_h,
                         bytes: i64::from(rec.raw_len),
                         mime_class,
+                        extra,
                     });
 
                     if pending.len() >= BODY_FLUSH_THRESHOLD {
@@ -943,9 +951,8 @@ async fn refer_ancestors_inner(
                         let parsed =
                             parse_rfc5322_headers(&raw, &mid);
                         let rec = roller.append(&w, aid, &raw)?;
-                        let mime_class = Some(
-                            nnus_mime::classify_raw(&raw).as_i64(),
-                        );
+                        let (mime_class, extra) =
+                            classify_extra(&raw);
                         updates.push(HealedMessageUpdate {
                             aid,
                             loc: rec.loc,
@@ -953,6 +960,7 @@ async fn refer_ancestors_inner(
                             bytes: i64::from(rec.raw_len),
                             lines: parsed.lines,
                             mime_class,
+                            extra,
                             date: parsed.date,
                             subject: parsed.subject,
                             author: parsed.author,
@@ -1242,10 +1250,8 @@ pub async fn refer_thread(
                                 let parsed =
                                     parse_rfc5322_headers(&raw, &mid);
                                 let rec = rlr.append(&w, aid, &raw)?;
-                                let mime_class = Some(
-                                    nnus_mime::classify_raw(&raw)
-                                        .as_i64(),
-                                );
+                                let (mime_class, extra) =
+                                    classify_extra(&raw);
                                 updates.push(HealedMessageUpdate {
                                     aid,
                                     loc: rec.loc,
@@ -1253,6 +1259,7 @@ pub async fn refer_thread(
                                     bytes: i64::from(rec.raw_len),
                                     lines: parsed.lines,
                                     mime_class,
+                                    extra,
                                     date: parsed.date,
                                     subject: parsed.subject,
                                     author: parsed.author,
@@ -1510,9 +1517,8 @@ pub async fn refer_article(
                         let parsed = parse_rfc5322_headers(&raw, &m);
                         let rec = roller.append(&w, aid, &raw)?;
                         let meta = roller.sync_current()?;
-                        let mime_class = Some(
-                            nnus_mime::classify_raw(&raw).as_i64(),
-                        );
+                        let (mime_class, extra) =
+                            classify_extra(&raw);
                         let needs_heal = state
                             == ArticleState::Sparse.as_i64()
                             || (xflags & nnus_store::XFLAG_FORGOTTEN)
@@ -1526,6 +1532,7 @@ pub async fn refer_article(
                                     bytes: i64::from(rec.raw_len),
                                     lines: parsed.lines,
                                     mime_class,
+                                    extra,
                                     date: parsed.date,
                                     subject: parsed.subject,
                                     author: parsed.author,
@@ -1551,6 +1558,7 @@ pub async fn refer_article(
                                     body_h,
                                     bytes: i64::from(rec.raw_len),
                                     mime_class,
+                                    extra,
                                 }],
                                 meta,
                             )?;
@@ -1705,9 +1713,8 @@ pub async fn restore_forgotten_nntp_article(
                         let parsed =
                             parse_rfc5322_headers(&raw, &mid);
                         let rec = roller.append(&w, aid, &raw)?;
-                        let mime_class = Some(
-                            nnus_mime::classify_raw(&raw).as_i64(),
-                        );
+                        let (mime_class, extra) =
+                            classify_extra(&raw);
                         let meta = roller.sync_current()?;
                         let _ = w.upgrade_healed_messages(
                             vec![HealedMessageUpdate {
@@ -1717,6 +1724,7 @@ pub async fn restore_forgotten_nntp_article(
                                 bytes: i64::from(rec.raw_len),
                                 lines: parsed.lines,
                                 mime_class,
+                                extra,
                                 date: parsed.date,
                                 subject: parsed.subject,
                                 author: parsed.author,

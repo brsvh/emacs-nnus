@@ -193,7 +193,7 @@ fn global_marks_four_write_paths_and_snapshot_rebuild()
 
     let writer = StoreWriter::open(&db).map_err(|e| e.to_string())?;
     let acct = writer
-        .ensure_server("nntp", "local", "{}")
+        .ensure_server("nntp", "local-nntp", "{}")
         .map_err(|e| e.to_string())?;
     let fa = writer
         .ensure_group(acct, "gmane.a", 0)
@@ -355,7 +355,7 @@ fn cli_import_mark_stats_verify_and_100x_sigkill_recovery()
     let imp = Command::new(&nnusctl)
         .args(["db", "import-tsv"])
         .arg(&tsv)
-        .args(["--server", "local", "--batch", "500", "--db"])
+        .args(["--server", "local-nntp", "--batch", "500", "--db"])
         .arg(&db)
         .arg("--json")
         .output()
@@ -436,7 +436,13 @@ fn cli_import_mark_stats_verify_and_100x_sigkill_recovery()
             Command::new(&nnusctl)
                 .args(["db", "import-tsv"])
                 .arg(&small_tsv)
-                .args(["--server", "local", "--batch", "15", "--db"])
+                .args([
+                    "--server",
+                    "local-nntp",
+                    "--batch",
+                    "15",
+                    "--db",
+                ])
                 .arg(&db)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -488,6 +494,101 @@ fn cli_import_mark_stats_verify_and_100x_sigkill_recovery()
     assert_eq!(fv["ok"], true);
     assert_eq!(fv["global_marks_exact"], true);
     assert_eq!(fv["unread_mismatches"], 0);
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn cli_extended_marks_preserve_global_marks_and_verify()
+-> Result<(), String> {
+    let dir = temp_dir("ext-marks-cli")?;
+    let db = dir.join("meta.sqlite");
+    let tsv = dir.join("ov.tsv");
+    let Some(nnusctl) = find_nnusctl() else {
+        return Ok(());
+    };
+
+    let line = concat!(
+        "gmane.ext\t1\tHello\tAlice\t",
+        "Fri, 25 Dec 2026 12:00:00 +0000\t",
+        "<ext-cli-1@example.org>\t\t512\t10\t",
+        "Xref: local gmane.ext:1\n"
+    );
+    fs::write(&tsv, line).map_err(|e| e.to_string())?;
+
+    let imp = Command::new(&nnusctl)
+        .args(["db", "import-tsv"])
+        .arg(&tsv)
+        .args(["--server", "local-nntp", "--db"])
+        .arg(&db)
+        .arg("--json")
+        .output()
+        .map_err(|e| e.to_string())?;
+    assert!(imp.status.success());
+
+    let stats_before = Command::new(&nnusctl)
+        .args(["db", "stats", "--db"])
+        .arg(&db)
+        .arg("--json")
+        .output()
+        .map_err(|e| e.to_string())?;
+    assert!(stats_before.status.success());
+    let sb: serde_json::Value =
+        serde_json::from_slice(&stats_before.stdout)
+            .map_err(|e| e.to_string())?;
+
+    for op in [
+        "seen",
+        "unseen",
+        "forwarded",
+        "unforwarded",
+        "saved",
+        "unsaved",
+        "downloadable",
+        "undownloadable",
+        "seen",
+    ] {
+        let out = Command::new(&nnusctl)
+            .args([
+                "mark", "--group", "1", "--nums", "1", "--op", op,
+                "--db",
+            ])
+            .arg(&db)
+            .arg("--json")
+            .output()
+            .map_err(|e| e.to_string())?;
+        assert!(
+            out.status.success(),
+            "mark --op {op} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let stats_after = Command::new(&nnusctl)
+        .args(["db", "stats", "--db"])
+        .arg(&db)
+        .arg("--json")
+        .output()
+        .map_err(|e| e.to_string())?;
+    assert!(stats_after.status.success());
+    let sa: serde_json::Value =
+        serde_json::from_slice(&stats_after.stdout)
+            .map_err(|e| e.to_string())?;
+    assert_eq!(sa["global_marks"], sb["global_marks"]);
+
+    let ver = Command::new(&nnusctl)
+        .args(["db", "verify", "--db"])
+        .arg(&db)
+        .arg("--json")
+        .output()
+        .map_err(|e| e.to_string())?;
+    assert!(ver.status.success());
+    let vj: serde_json::Value = serde_json::from_slice(&ver.stdout)
+        .map_err(|e| e.to_string())?;
+    assert_eq!(vj["ok"], true);
+    assert_eq!(vj["all_strict"], true);
+    assert_eq!(vj["strict_tables"], 23);
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())

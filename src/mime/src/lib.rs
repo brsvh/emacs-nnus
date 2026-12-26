@@ -33,7 +33,9 @@ pub use classify::{
     has_inline_pgp_signed, has_patch_lines,
 };
 pub use decode::{
-    DecodeOptions, DecodedArticle, classify_raw, decode_article,
+    DecodeOptions, DecodedArticle, ExtraHeaders,
+    classify_and_extract_extra, classify_raw, decode_article,
+    extract_extra_headers,
 };
 pub use error::MimeError;
 pub use flowed::unflow_rfc3676;

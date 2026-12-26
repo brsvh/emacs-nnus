@@ -22,6 +22,12 @@ use crate::StoreError;
 /// Current `meta.sqlite` schema version.
 pub const SCHEMA_VERSION: i64 = 1;
 
+/// Name of the built-in local server row seeded during schema init.
+pub const BUILTIN_LOCAL_SERVER: &str = "local";
+
+/// Kind of the built-in local server row seeded during schema init.
+pub const BUILTIN_LOCAL_SERVER_KIND: &str = "local";
+
 /// All 23 `STRICT` tables in `meta.sqlite`.
 pub const EXPECTED_TABLES: [&str; 23] = [
     "article",
@@ -125,6 +131,7 @@ pub fn init_schema(conn: &mut Connection) -> Result<(), StoreError> {
 
     conn.execute_batch(SCHEMA_DDL)?;
     ensure_meta_defaults(conn)?;
+    ensure_builtin_local_server(conn)?;
     Ok(())
 }
 
@@ -140,6 +147,19 @@ fn ensure_meta_defaults(conn: &Connection) -> Result<(), StoreError> {
     conn.execute(
         "INSERT OR IGNORE INTO meta(key, value) VALUES (?1, ?2)",
         ("index_seq_tail", 0i64),
+    )?;
+    Ok(())
+}
+
+fn ensure_builtin_local_server(
+    conn: &Connection,
+) -> Result<(), StoreError> {
+    conn.execute(
+        concat!(
+            "INSERT OR IGNORE INTO server(kind, name, config) ",
+            "VALUES (?1, ?2, '{}')",
+        ),
+        (BUILTIN_LOCAL_SERVER_KIND, BUILTIN_LOCAL_SERVER),
     )?;
     Ok(())
 }
@@ -185,22 +205,88 @@ mod tests {
         assert_eq!(ty, "text");
         assert_eq!(val, "007");
 
+        // Built-in local server must be seeded idempotently.
+        let (local_kind, local_cfg): (String, String) = conn
+            .query_row(
+                concat!(
+                    "SELECT kind, config FROM server ",
+                    "WHERE name = ?1",
+                ),
+                [BUILTIN_LOCAL_SERVER],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+        assert_eq!(local_kind, BUILTIN_LOCAL_SERVER_KIND);
+        assert_eq!(local_cfg, "{}");
+
         // Writing TEXT into INTEGER column must fail under STRICT.
         conn.execute(
             concat!(
-                "INSERT INTO server(id, kind, name, config) ",
-                "VALUES (1, 'nntp', 'local', '{}')",
+                "INSERT INTO server(kind, name, config) ",
+                "VALUES ('nntp', 'local-nntp', '{}')",
             ),
             [],
+        )?;
+        let sid: i64 = conn.query_row(
+            "SELECT id FROM server WHERE name = 'local-nntp'",
+            [],
+            |r| r.get(0),
         )?;
         let bad = conn.execute(
             concat!(
                 "INSERT INTO group_info(server, name, kind, level) ",
-                "VALUES (1, 'g.test', 0, 'not-an-int')",
+                "VALUES (?1, 'g.test', 0, 'not-an-int')",
             ),
-            [],
+            [sid],
         );
         assert!(bad.is_err());
+
+        // CHECK constraint must reject out-of-range group level.
+        let bad_level = conn.execute(
+            concat!(
+                "INSERT INTO group_info(server, name, kind, level) ",
+                "VALUES (?1, 'g.bad', 0, 10)",
+            ),
+            [sid],
+        );
+        assert!(bad_level.is_err());
+
+        // New columns on group_info, article, and draft exist and
+        // group_info_level_pos is used by ordered level queries.
+        conn.execute(
+            concat!(
+                "INSERT INTO group_info(server, name, kind, level, ",
+                "pos, description, desc_fetched) ",
+                "VALUES (?1, 'g.ok', 0, 3, 7, 'Sample desc', 100)",
+            ),
+            [sid],
+        )?;
+        conn.execute(
+            concat!(
+                "INSERT INTO article(mid_h, state, mid, extra) ",
+                "VALUES (1, 1, 'a@ex', '{\"to\":\"b@ex\"}')",
+            ),
+            [],
+        )?;
+        conn.execute(
+            concat!(
+                "INSERT INTO draft(headers, updated, flags) ",
+                "VALUES ('{}', 100, 1)",
+            ),
+            [],
+        )?;
+        let plan: String = conn.query_row(
+            concat!(
+                "EXPLAIN QUERY PLAN ",
+                "SELECT id FROM group_info ",
+                "WHERE level <= 5 ORDER BY level, pos, id",
+            ),
+            [],
+            |r| r.get(3),
+        )?;
+        assert!(
+            plan.contains("group_info_level_pos"),
+            "expected group_info_level_pos in plan, got: {plan}"
+        );
         Ok(())
     }
 

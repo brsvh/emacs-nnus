@@ -82,7 +82,7 @@ pub(crate) fn run_sync(
     err: &mut impl Write,
 ) -> ExitCode {
     let mut overview = false;
-    let mut account = "local".to_owned();
+    let mut account = "local-nntp".to_owned();
     let mut folder: Option<String> = None;
     let mut server: Option<String> = None;
     let mut db_path: Option<PathBuf> = None;
@@ -280,7 +280,7 @@ pub(crate) fn run_backfill(
     let mut folder: Option<String> = None;
     let mut count: Option<u32> = None;
     let mut refetch_forgotten = false;
-    let mut account = "local".to_owned();
+    let mut account = "local-nntp".to_owned();
     let mut server: Option<String> = None;
     let mut db_path: Option<PathBuf> = None;
     let mut batch = 1_000u32;
@@ -489,7 +489,7 @@ pub(crate) fn run_fetch(
 ) -> ExitCode {
     let mut folder: Option<String> = None;
     let mut selector: Option<FetchSelector> = None;
-    let mut account = "local".to_owned();
+    let mut account = "local-nntp".to_owned();
     let mut server: Option<String> = None;
     let mut db_path: Option<PathBuf> = None;
     let mut cache_dir: Option<PathBuf> = None;
@@ -769,7 +769,7 @@ pub(crate) fn run_refer(
     let mut mid_spec: Option<String> = None;
     let mut group_scope: Option<String> = None;
     let mut limit = DEFAULT_REFER_THREAD_LIMIT;
-    let mut account = "local".to_owned();
+    let mut account = "local-nntp".to_owned();
     let mut server: Option<String> = None;
     let mut db_path: Option<PathBuf> = None;
     let mut cache_dir: Option<PathBuf> = None;

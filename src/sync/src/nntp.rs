@@ -1543,7 +1543,7 @@ mod tests {
             .to_string();
         drop(listener);
 
-        let cfg = SyncConfig::new(addr, "local");
+        let cfg = SyncConfig::new(addr, "local-nntp");
         let err = sync_nntp_overviews(&db, &cfg).await;
         assert!(err.is_err());
 

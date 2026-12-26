@@ -44,16 +44,18 @@ pub use reader::{
 };
 pub use recovery::{RecoveryReport, recover_connection};
 pub use schema::{
-    EXPECTED_TABLES, SCHEMA_VERSION, apply_pragmas, init_schema,
+    BUILTIN_LOCAL_SERVER, BUILTIN_LOCAL_SERVER_KIND, EXPECTED_TABLES,
+    SCHEMA_VERSION, apply_pragmas, init_schema,
 };
 pub use state::{
-    ArticleState, LEVEL_DEFAULT_SUBSCRIBED,
-    LEVEL_DEFAULT_UNSUBSCRIBED, LEVEL_KILLED, LEVEL_MIN,
-    LEVEL_SUBSCRIBED_MAX, LEVEL_UNSUBSCRIBED_MAX, LEVEL_ZOMBIE,
-    PACK_STATE_COMPACTING, PACK_STATE_DEAD, PACK_STATE_OPEN,
-    PACK_STATE_SEALED, PostingPolicy, XFLAG_FORGOTTEN,
-    XFLAG_HAS_REVISIONS, XFLAG_REMOTE_ABSENT, XFLAG_SERVER_GONE,
-    is_group_subscribed, posting_allowed, validate_group_level,
+    ArticleState, DRAFT_FLAG_UNSENDABLE, GroupKind,
+    LEVEL_DEFAULT_SUBSCRIBED, LEVEL_DEFAULT_UNSUBSCRIBED,
+    LEVEL_KILLED, LEVEL_MIN, LEVEL_SUBSCRIBED_MAX,
+    LEVEL_UNSUBSCRIBED_MAX, LEVEL_ZOMBIE, PACK_STATE_COMPACTING,
+    PACK_STATE_DEAD, PACK_STATE_OPEN, PACK_STATE_SEALED,
+    PostingPolicy, XFLAG_FORGOTTEN, XFLAG_HAS_REVISIONS,
+    XFLAG_REMOTE_ABSENT, XFLAG_SERVER_GONE, is_group_subscribed,
+    posting_allowed, validate_group_level,
 };
 pub use writer::{
     ActiveGroupEntry, EpochRemapResult, FetchedBodyUpdate,

@@ -36,7 +36,10 @@ use crate::recovery::{
     load_group_mark_bitmap, load_sync_range_bitmap, read_marks_seq,
     rebuild_global_marks_from_truth,
 };
-use crate::schema::{EXPECTED_TABLES, apply_pragmas};
+use crate::schema::{
+    BUILTIN_LOCAL_SERVER, BUILTIN_LOCAL_SERVER_KIND, EXPECTED_TABLES,
+    apply_pragmas,
+};
 use crate::state::{
     ArticleState, PostingPolicy, XFLAG_FORGOTTEN,
     is_group_subscribed, posting_allowed, validate_group_level,
@@ -66,6 +69,9 @@ pub struct ArticleRecord {
     pub root: Option<i64>,
     /// Computed ancestor depth from root (`0` for root).
     pub depth: u32,
+    /// Optional JSON object of extra headers (`to`, `cc`,
+    /// `keywords`).
+    pub extra: Option<String>,
 }
 
 /// Resolved packfile path and optional Zstd dictionary metadata.
@@ -159,6 +165,12 @@ pub struct GroupSummary {
     pub posting: PostingPolicy,
     /// Unix timestamp when this group was first discovered.
     pub first_seen: Option<i64>,
+    /// Flat-mode display ordering position.
+    pub pos: i64,
+    /// Cached newsgroup description (`LIST NEWSGROUPS`).
+    pub description: Option<String>,
+    /// Unix timestamp when `description` was last fetched.
+    pub desc_fetched: Option<i64>,
 }
 
 /// Topic node and its ordered member group IDs (`topic` +
@@ -455,100 +467,98 @@ impl StoreReader {
         let max_lv = validate_group_level(max_level)?;
         let mut out = Vec::new();
         if with_counts {
-            type ListRow = (
-                i64,
-                i64,
-                String,
-                String,
-                i64,
-                i64,
-                i64,
-                Option<i64>,
-                Option<i64>,
-                Option<i64>,
-                Option<String>,
-                Option<i64>,
-                Option<Vec<u8>>,
-            );
+            struct ListRow {
+                id: i64,
+                server_id: i64,
+                server_name: String,
+                name: String,
+                kind: i64,
+                level: i64,
+                unread: i64,
+                active_low: Option<i64>,
+                active_high: Option<i64>,
+                active_count: Option<i64>,
+                active_status: Option<String>,
+                first_seen: Option<i64>,
+                pos: i64,
+                description: Option<String>,
+                desc_fetched: Option<i64>,
+                tick_blob: Option<Vec<u8>>,
+            }
             let mut stmt = self.conn.prepare(concat!(
                 "SELECT g.id, g.server, s.name, g.name, g.kind, ",
                 "g.level, g.unread, g.active_low, g.active_high, ",
                 "g.active_count, g.active_status, g.first_seen, ",
-                "m.bitmap ",
+                "g.pos, g.description, g.desc_fetched, m.bitmap ",
                 "FROM group_info g ",
                 "JOIN server s ON s.id = g.server ",
                 "LEFT JOIN mark m ON m.grp = g.id ",
                 "AND m.kind = ?1 AND m.epoch = g.epoch ",
-                "WHERE g.level <= ?2 ORDER BY g.id"
+                "WHERE g.level <= ?2 ",
+                "ORDER BY g.level, g.pos, g.id"
             ))?;
             let rows = stmt.query_map(
                 (ArticleMark::Ticked as i64, max_lv),
                 |r| -> rusqlite::Result<ListRow> {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                        r.get(7)?,
-                        r.get(8)?,
-                        r.get(9)?,
-                        r.get(10)?,
-                        r.get(11)?,
-                        r.get(12)?,
-                    ))
+                    Ok(ListRow {
+                        id: r.get(0)?,
+                        server_id: r.get(1)?,
+                        server_name: r.get(2)?,
+                        name: r.get(3)?,
+                        kind: r.get(4)?,
+                        level: r.get(5)?,
+                        unread: r.get(6)?,
+                        active_low: r.get(7)?,
+                        active_high: r.get(8)?,
+                        active_count: r.get(9)?,
+                        active_status: r.get(10)?,
+                        first_seen: r.get(11)?,
+                        pos: r.get(12)?,
+                        description: r.get(13)?,
+                        desc_fetched: r.get(14)?,
+                        tick_blob: r.get(15)?,
+                    })
                 },
             )?;
             for row in rows {
-                let (
-                    id,
-                    server_id,
-                    server_name,
-                    name,
-                    kind,
-                    level,
-                    unread,
-                    active_low,
-                    active_high,
-                    active_count,
-                    active_status,
-                    first_seen,
-                    tick_blob,
-                ) = row?;
-                let ticked = match tick_blob {
+                let row = row?;
+                let ticked = match row.tick_blob {
                     Some(b) => deserialize_bitmap(&b)?.len(),
                     None => 0,
                 };
                 let posting =
-                    posting_allowed(active_status.as_deref());
+                    posting_allowed(row.active_status.as_deref());
                 out.push(GroupSummary {
-                    id,
-                    server_id,
-                    server_name,
-                    name,
-                    kind,
-                    level,
-                    subscribed: is_group_subscribed(level),
-                    unread,
+                    id: row.id,
+                    server_id: row.server_id,
+                    server_name: row.server_name,
+                    name: row.name,
+                    kind: row.kind,
+                    level: row.level,
+                    subscribed: is_group_subscribed(row.level),
+                    unread: row.unread,
                     ticked,
-                    active_low,
-                    active_high,
-                    active_count,
-                    active_status,
+                    active_low: row.active_low,
+                    active_high: row.active_high,
+                    active_count: row.active_count,
+                    active_status: row.active_status,
                     posting,
-                    first_seen,
+                    first_seen: row.first_seen,
+                    pos: row.pos,
+                    description: row.description,
+                    desc_fetched: row.desc_fetched,
                 });
             }
         } else {
             let mut stmt = self.conn.prepare(concat!(
                 "SELECT g.id, g.server, s.name, g.name, g.kind, ",
                 "g.level, g.unread, g.active_low, g.active_high, ",
-                "g.active_count, g.active_status, g.first_seen ",
+                "g.active_count, g.active_status, g.first_seen, ",
+                "g.pos, g.description, g.desc_fetched ",
                 "FROM group_info g ",
                 "JOIN server s ON s.id = g.server ",
-                "WHERE g.level <= ?1 ORDER BY g.id"
+                "WHERE g.level <= ?1 ",
+                "ORDER BY g.level, g.pos, g.id"
             ))?;
             let rows = stmt.query_map([max_lv], |r| {
                 let level: i64 = r.get(5)?;
@@ -571,6 +581,9 @@ impl StoreReader {
                     active_status,
                     posting,
                     first_seen: r.get(11)?,
+                    pos: r.get(12)?,
+                    description: r.get(13)?,
+                    desc_fetched: r.get(14)?,
                 })
             })?;
             for row in rows {
@@ -901,6 +914,23 @@ impl StoreReader {
                 tables.len(),
                 strict_tables
             ));
+        }
+
+        let has_local_server: bool = self
+            .conn
+            .query_row(
+                concat!(
+                    "SELECT 1 FROM server ",
+                    "WHERE name = ?1 AND kind = ?2"
+                ),
+                (BUILTIN_LOCAL_SERVER, BUILTIN_LOCAL_SERVER_KIND),
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !has_local_server {
+            errors
+                .push("missing built-in local server row".to_owned());
         }
 
         let mut fstmt = self
@@ -1348,13 +1378,14 @@ impl StoreReader {
             mime_class: Option<i64>,
             parent: Option<i64>,
             root: Option<i64>,
+            extra: Option<String>,
         }
         let row = self
             .conn
             .query_row(
                 concat!(
                     "SELECT state, xflags, mid, loc, bytes, ",
-                    "mime_class, parent, root ",
+                    "mime_class, parent, root, extra ",
                     "FROM article WHERE id = ?1"
                 ),
                 [aid.get()],
@@ -1368,6 +1399,7 @@ impl StoreReader {
                         mime_class: r.get(5)?,
                         parent: r.get(6)?,
                         root: r.get(7)?,
+                        extra: r.get(8)?,
                     })
                 },
             )
@@ -1413,6 +1445,7 @@ impl StoreReader {
             parent: row.parent,
             root: row.root,
             depth,
+            extra: row.extra,
         }))
     }
 

@@ -164,8 +164,10 @@ pub struct FetchedBodyUpdate {
     pub body_h: [u8; 16],
     /// Raw RFC 5322 byte length.
     pub bytes: i64,
-    /// Optional 8-bit `message.mime_class` bitmask.
+    /// Optional 8-bit `article.mime_class` bitmask.
     pub mime_class: Option<i64>,
+    /// Optional JSON extra headers (`to`, `cc`, `keywords`).
+    pub extra: Option<String>,
 }
 
 /// Referred sparse/header update applied after packfile `fdatasync`.
@@ -181,8 +183,10 @@ pub struct HealedMessageUpdate {
     pub bytes: i64,
     /// Line count of the article.
     pub lines: i64,
-    /// Optional 8-bit `message.mime_class` bitmask.
+    /// Optional 8-bit `article.mime_class` bitmask.
     pub mime_class: Option<i64>,
+    /// Optional JSON extra headers (`to`, `cc`, `keywords`).
+    pub extra: Option<String>,
     /// Parsed `Date` UTC timestamp, if valid.
     pub date: Option<i64>,
     /// Decoded `Subject`.
@@ -3995,9 +3999,10 @@ impl WriterEngine {
                 "state = CASE WHEN state = ?1 THEN ?1 ELSE ?2 END, ",
                 "loc = ?3, body_h = ?4, bytes = ?5, ",
                 "mime_class = COALESCE(?6, mime_class), ",
-                "xflags = xflags & ?7 ",
-                "WHERE id = ?8 AND state > ?9 ",
-                "AND (xflags & ?10) = 0"
+                "extra = COALESCE(?7, extra), ",
+                "xflags = xflags & ?8 ",
+                "WHERE id = ?9 AND state > ?10 ",
+                "AND (xflags & ?11) = 0"
             ))?;
             let mut iq = tx.prepare_cached(
                 "INSERT INTO index_queue(aid, op) VALUES (?1, 2)",
@@ -4010,6 +4015,7 @@ impl WriterEngine {
                     u.body_h.as_slice(),
                     u.bytes,
                     u.mime_class,
+                    u.extra.as_deref(),
                     clr_mask,
                     u.aid.get(),
                     sparse_st,
@@ -4045,9 +4051,10 @@ impl WriterEngine {
                 "state = CASE WHEN state = ?1 THEN ?1 ELSE ?2 END, ",
                 "loc = ?3, body_h = ?4, bytes = ?5, lines = ?6, ",
                 "mime_class = COALESCE(?7, mime_class), ",
-                "date = COALESCE(?8, date), arrived = ?9, ",
-                "subject = ?10, author = ?11, refs = ?12, ",
-                "subj_h = ?13, xflags = xflags & ?14 WHERE id = ?15"
+                "extra = COALESCE(?8, extra), ",
+                "date = COALESCE(?9, date), arrived = ?10, ",
+                "subject = ?11, author = ?12, refs = ?13, ",
+                "subj_h = ?14, xflags = xflags & ?15 WHERE id = ?16"
             ))?;
             let mut iq = tx.prepare_cached(
                 "INSERT INTO index_queue(aid, op) VALUES (?1, 2)",
@@ -4061,6 +4068,7 @@ impl WriterEngine {
                     u.bytes,
                     u.lines,
                     u.mime_class,
+                    u.extra.as_deref(),
                     u.date,
                     now,
                     &u.subject,
@@ -5414,7 +5422,7 @@ mod tests {
 
         let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
         let acct = w
-            .ensure_server("nntp", "local", "{}")
+            .ensure_server("nntp", "local-nntp", "{}")
             .map_err(|e| e.to_string())?;
         let row1 = OverviewRow::from_fields(
             "g.one",
@@ -5533,7 +5541,7 @@ mod tests {
 
         let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
         let acct = w
-            .ensure_server("nntp", "local", "{}")
+            .ensure_server("nntp", "local-nntp", "{}")
             .map_err(|e| e.to_string())?;
         let row1 = OverviewRow::from_fields(
             "g.one",
@@ -5662,7 +5670,7 @@ mod tests {
 
         let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
         let acct = w
-            .ensure_server("nntp", "local", "{}")
+            .ensure_server("nntp", "local-nntp", "{}")
             .map_err(|e| e.to_string())?;
         let created = w
             .ensure_sparse(vec!["ph-upg@ex".to_owned()])
@@ -5774,7 +5782,7 @@ mod tests {
 
         let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
         let acct = w
-            .ensure_server("nntp", "local", "{}")
+            .ensure_server("nntp", "local-nntp", "{}")
             .map_err(|e| e.to_string())?;
         let r1 = OverviewRow::from_fields(
             "g.one",
@@ -5878,6 +5886,7 @@ mod tests {
                     body_h: [0xAB; 16],
                     bytes: 100,
                     mime_class: Some(0),
+                    extra: None,
                 }],
                 None,
             )
@@ -5976,17 +5985,17 @@ mod tests {
 
         let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
         let id1 = w
-            .ensure_server("nntp", "local", "{}")
+            .ensure_server("nntp", "local-nntp", "{}")
             .map_err(|e| e.to_string())?;
         let cfg = r#"{"endpoint":"127.0.0.1:1119"}"#;
         let id2 = w
-            .ensure_server("nntp", "local", cfg)
+            .ensure_server("nntp", "local-nntp", cfg)
             .map_err(|e| e.to_string())?;
         assert_eq!(id1, id2);
 
         // Placeholder "{}" later must NOT wipe real config.
         let id3 = w
-            .ensure_server("nntp", "local", "{}")
+            .ensure_server("nntp", "local-nntp", "{}")
             .map_err(|e| e.to_string())?;
         assert_eq!(id1, id3);
 
@@ -6002,7 +6011,7 @@ mod tests {
         assert_eq!(stored_cfg, cfg);
 
         // Mismatched kind for existing account name must error.
-        let bad = w.ensure_server("imap", "local", "{}");
+        let bad = w.ensure_server("imap", "local-nntp", "{}");
         assert!(matches!(bad, Err(StoreError::InvalidInput(_))));
 
         w.shutdown().map_err(|e| e.to_string())?;
@@ -6021,7 +6030,7 @@ mod tests {
 
         let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
         let acct = w
-            .ensure_server("nntp", "local", "{}")
+            .ensure_server("nntp", "local-nntp", "{}")
             .map_err(|e| e.to_string())?;
         let r1 = OverviewRow::from_fields(
             "g.one",
@@ -6146,7 +6155,7 @@ mod tests {
 
         let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
         let acct = w
-            .ensure_server("nntp", "local", "{}")
+            .ensure_server("nntp", "local-nntp", "{}")
             .map_err(|e| e.to_string())?;
         let r1 = OverviewRow::from_fields(
             "g.rm",
@@ -6233,7 +6242,7 @@ mod tests {
 
         let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
         let srv = w
-            .ensure_server("nntp", "local", "{}")
+            .ensure_server("nntp", "local-nntp", "{}")
             .map_err(|e| e.to_string())?;
         let g_sub = w
             .ensure_group(srv, "g.sub", 0)
@@ -6341,7 +6350,7 @@ mod tests {
 
         let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
         let srv = w
-            .ensure_server("nntp", "local", "{}")
+            .ensure_server("nntp", "local-nntp", "{}")
             .map_err(|e| e.to_string())?;
         let g1 = w
             .ensure_group(srv, "g.one", 0)
@@ -6421,7 +6430,7 @@ mod tests {
 
         let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
         let srv = w
-            .ensure_server("nntp", "local", "{}")
+            .ensure_server("nntp", "local-nntp", "{}")
             .map_err(|e| e.to_string())?;
         let ga = w
             .ensure_group(srv, "g.alpha", 0)
@@ -6569,6 +6578,104 @@ mod tests {
         let r = StoreReader::open(&db).map_err(|e| e.to_string())?;
         let v = r.verify().map_err(|e| e.to_string())?;
         assert!(v.ok, "verify failed: {:?}", v.errors);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn extended_group_marks_stay_local_and_extra_persists()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir()
+            .join(format!("nnus-ext-marks-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let db = dir.join("meta.sqlite");
+
+        let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let srv = w
+            .ensure_server("nntp", "local-nntp", "{}")
+            .map_err(|e| e.to_string())?;
+        let grp = w
+            .ensure_group(srv, "g.ext", 0)
+            .map_err(|e| e.to_string())?;
+        let aid = w
+            .insert_message_with_hash(
+                mid_hash("ext1@ex"),
+                "ext1@ex",
+                Some("Ext"),
+                Some("Author"),
+                Some(100),
+                1,
+            )
+            .map_err(|e| e.to_string())?;
+        w.add_membership(grp, Epoch::new(0), 1, aid, 0)
+            .map_err(|e| e.to_string())?;
+
+        let gm_before =
+            w.global_marks().map_err(|e| e.to_string())?;
+        for (set_op, clr_op) in [
+            (MarkOp::Seen, MarkOp::Unseen),
+            (MarkOp::Forwarded, MarkOp::Unforwarded),
+            (MarkOp::Saved, MarkOp::Unsaved),
+            (MarkOp::Downloadable, MarkOp::Undownloadable),
+        ] {
+            w.apply_marks(grp, vec![1], set_op)
+                .map_err(|e| e.to_string())?;
+            let gm_mid =
+                w.global_marks().map_err(|e| e.to_string())?;
+            assert_eq!(gm_mid, gm_before);
+            w.apply_marks(grp, vec![1], clr_op)
+                .map_err(|e| e.to_string())?;
+            let gm_after =
+                w.global_marks().map_err(|e| e.to_string())?;
+            assert_eq!(gm_after, gm_before);
+        }
+        w.apply_marks(grp, vec![1], MarkOp::Seen)
+            .map_err(|e| e.to_string())?;
+
+        // Record fetched body with extra JSON and verify roundtrip.
+        let loc = PackLoc::new(
+            PackId::new(1).map_err(|e| e.to_string())?,
+            64,
+        )
+        .map_err(|e| e.to_string())?;
+        let extra_json =
+            r#"{"to":"dev@ex.org","cc":"ops@ex.org"}"#.to_owned();
+        let n = w
+            .record_fetched_bodies(
+                vec![FetchedBodyUpdate {
+                    aid,
+                    loc,
+                    body_h: [0x11; 16],
+                    bytes: 64,
+                    mime_class: Some(0),
+                    extra: Some(extra_json.clone()),
+                }],
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(n, 1);
+
+        w.shutdown().map_err(|e| e.to_string())?;
+        let r = StoreReader::open(&db).map_err(|e| e.to_string())?;
+        let v = r.verify().map_err(|e| e.to_string())?;
+        assert!(v.ok, "verify failed: {:?}", v.errors);
+        let rec = r
+            .article_record(aid)
+            .map_err(|e| e.to_string())?
+            .ok_or("missing article")?;
+        assert_eq!(rec.extra.as_deref(), Some(extra_json.as_str()));
+        let (_, _, seen_bm) = r
+            .with_conn(|c| {
+                load_group_mark_bitmap(
+                    c,
+                    grp.get(),
+                    ArticleMark::Seen,
+                )
+            })
+            .map_err(|e| e.to_string())?;
+        assert!(seen_bm.contains(1));
+
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

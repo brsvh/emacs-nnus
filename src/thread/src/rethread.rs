@@ -1011,7 +1011,7 @@ mod tests {
 
         let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
         let acct = w
-            .ensure_server("nntp", "local", "{}")
+            .ensure_server("nntp", "local-nntp", "{}")
             .map_err(|e| e.to_string())?;
 
         // G (100) <- P (200) <- F (300, Forgotten)

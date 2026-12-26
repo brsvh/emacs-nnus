@@ -39,17 +39,29 @@ pub enum ArticleMark {
     Killed = 4,
     /// User replied to article (`5`).
     Replied = 5,
+    /// Article was previously seen in a group session (`6`).
+    Seen = 6,
+    /// Article was forwarded (`7`).
+    Forwarded = 7,
+    /// Article or part was saved to disk (`8`).
+    Saved = 8,
+    /// Article is marked for offline download (`9`).
+    Downloadable = 9,
 }
 
 impl ArticleMark {
-    /// All six user article mark kinds.
-    pub const ALL: [Self; 6] = [
+    /// All ten user article mark kinds.
+    pub const ALL: [Self; 10] = [
         Self::Read,
         Self::Ticked,
         Self::Dormant,
         Self::Expirable,
         Self::Killed,
         Self::Replied,
+        Self::Seen,
+        Self::Forwarded,
+        Self::Saved,
+        Self::Downloadable,
     ];
 
     /// Convert SQLite integer code to [`ArticleMark`].
@@ -62,6 +74,10 @@ impl ArticleMark {
             3 => Some(Self::Expirable),
             4 => Some(Self::Killed),
             5 => Some(Self::Replied),
+            6 => Some(Self::Seen),
+            7 => Some(Self::Forwarded),
+            8 => Some(Self::Saved),
+            9 => Some(Self::Downloadable),
             _ => None,
         }
     }
@@ -164,6 +180,22 @@ pub enum MarkOp {
     Replied,
     /// Clear `Replied` bit.
     Unreplied,
+    /// Set `Seen` bit.
+    Seen,
+    /// Clear `Seen` bit.
+    Unseen,
+    /// Set `Forwarded` bit.
+    Forwarded,
+    /// Clear `Forwarded` bit.
+    Unforwarded,
+    /// Set `Saved` bit.
+    Saved,
+    /// Clear `Saved` bit.
+    Unsaved,
+    /// Set `Downloadable` bit.
+    Downloadable,
+    /// Clear `Downloadable` bit.
+    Undownloadable,
 }
 
 impl MarkOp {
@@ -183,6 +215,16 @@ impl MarkOp {
             Self::Unkill => (ArticleMark::Killed, false),
             Self::Replied => (ArticleMark::Replied, true),
             Self::Unreplied => (ArticleMark::Replied, false),
+            Self::Seen => (ArticleMark::Seen, true),
+            Self::Unseen => (ArticleMark::Seen, false),
+            Self::Forwarded => (ArticleMark::Forwarded, true),
+            Self::Unforwarded => (ArticleMark::Forwarded, false),
+            Self::Saved => (ArticleMark::Saved, true),
+            Self::Unsaved => (ArticleMark::Saved, false),
+            Self::Downloadable => (ArticleMark::Downloadable, true),
+            Self::Undownloadable => {
+                (ArticleMark::Downloadable, false)
+            }
         }
     }
 
@@ -202,6 +244,14 @@ impl MarkOp {
             "unkill" => Some(Self::Unkill),
             "replied" => Some(Self::Replied),
             "unreplied" => Some(Self::Unreplied),
+            "seen" => Some(Self::Seen),
+            "unseen" => Some(Self::Unseen),
+            "forwarded" => Some(Self::Forwarded),
+            "unforwarded" => Some(Self::Unforwarded),
+            "saved" => Some(Self::Saved),
+            "unsaved" => Some(Self::Unsaved),
+            "downloadable" => Some(Self::Downloadable),
+            "undownloadable" => Some(Self::Undownloadable),
             _ => None,
         }
     }

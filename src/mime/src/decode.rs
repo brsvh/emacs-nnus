@@ -19,6 +19,7 @@ use mail_parser::{
     Address, AddressList, HeaderValue, Message, MessageParser,
     MessagePart, PartKind as MpPartKind,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::charset::{
     DecodedText, decode_text_bytes, is_utf8_or_ascii_label,
@@ -154,6 +155,33 @@ pub fn decode_article(
     }
 }
 
+/// Optional extra headers (`To`, `Cc`, `Keywords`) persisted as JSON
+/// in `article.extra` when available from full bodies or envelopes.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct ExtraHeaders {
+    /// Decoded `To` header value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    /// Decoded `Cc` header value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cc: Option<String>,
+    /// Decoded `Keywords` header value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keywords: Option<String>,
+}
+
+impl ExtraHeaders {
+    /// Return whether all optional extra header fields are absent.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.to.is_none()
+            && self.cc.is_none()
+            && self.keywords.is_none()
+    }
+}
+
 /// Fast classification of a raw RFC 5322 message into its 8-bit
 /// [`MimeClass`] bitmask (without HTML-to-text rendering).
 ///
@@ -162,6 +190,15 @@ pub fn decode_article(
 /// always holds.
 #[must_use]
 pub fn classify_raw(raw: &[u8]) -> MimeClass {
+    classify_and_extract_extra(raw).0
+}
+
+/// Classify a raw RFC 5322 message and extract optional `To`, `Cc`,
+/// and `Keywords` headers in a single parse pass.
+#[must_use]
+pub fn classify_and_extract_extra(
+    raw: &[u8],
+) -> (MimeClass, Option<ExtraHeaders>) {
     let mut cls = MimeClass::empty();
     let Some(msg) = MessageParser::new().parse(raw) else {
         let dt = decode_text_bytes(raw, None);
@@ -169,9 +206,10 @@ pub fn classify_raw(raw: &[u8]) -> MimeClass {
             cls.insert(MimeClass::NON_UTF8);
         }
         classify_text_flags(&dt.text, &mut cls);
-        return cls;
+        return (cls, None);
     };
 
+    let extra = extract_extra_from_message(&msg);
     let mut saw_leaf = false;
     walk_tree(msg.root_part(), None, &mut cls, &mut saw_leaf);
 
@@ -186,7 +224,15 @@ pub fn classify_raw(raw: &[u8]) -> MimeClass {
         classify_text_flags(&dt.text, &mut cls);
     }
 
-    cls
+    (cls, extra)
+}
+
+/// Extract optional `To`, `Cc`, and `Keywords` headers from a raw
+/// RFC 5322 article.
+#[must_use]
+pub fn extract_extra_headers(raw: &[u8]) -> Option<ExtraHeaders> {
+    let msg = MessageParser::new().parse(raw)?;
+    extract_extra_from_message(&msg)
 }
 
 fn walk_tree(
@@ -624,6 +670,31 @@ fn decode_part_text(part: &MessagePart<'_>) -> DecodedText {
     let charset = declared_charset(part);
     let raw_bytes = part.decoded();
     decode_text_bytes(raw_bytes.as_ref(), charset)
+}
+
+fn extract_extra_from_message(
+    msg: &Message<'_>,
+) -> Option<ExtraHeaders> {
+    let mut extra = ExtraHeaders::default();
+    for hdr in msg.headers().iter() {
+        let hdr_name = hdr.name();
+        let name = hdr_name.as_str();
+        if extra.to.is_none() && name.eq_ignore_ascii_case("To") {
+            extra.to = format_header_value(&hdr.value())
+                .filter(|v| !v.is_empty());
+        } else if extra.cc.is_none()
+            && name.eq_ignore_ascii_case("Cc")
+        {
+            extra.cc = format_header_value(&hdr.value())
+                .filter(|v| !v.is_empty());
+        } else if extra.keywords.is_none()
+            && name.eq_ignore_ascii_case("Keywords")
+        {
+            extra.keywords = format_header_value(&hdr.value())
+                .filter(|v| !v.is_empty());
+        }
+    }
+    if extra.is_empty() { None } else { Some(extra) }
 }
 
 fn extract_display_headers(

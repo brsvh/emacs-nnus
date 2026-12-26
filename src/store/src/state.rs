@@ -14,10 +14,70 @@
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Named article residency states (`article.state`), extended flag
-//! bitmasks (`article.xflags`), pack lifecycle states, group levels,
+//! bitmasks (`article.xflags`), group kinds (`group_info.kind`),
+//! draft flags (`draft.flags`), pack lifecycle states, group levels,
 //! and INN `active_status` posting policy helpers.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+
+/// Category of a group stored in `group_info.kind`.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+#[repr(i64)]
+pub enum GroupKind {
+    /// NNTP newsgroup (`0`).
+    Newsgroup = 0,
+    /// IMAP mailbox (`1`).
+    Mailbox = 1,
+    /// RSS / Atom / JSON Feed (`2`).
+    Feed = 2,
+    /// Saved or virtual search group (`3`).
+    Search = 3,
+    /// Outgoing send queue (`4`).
+    Queue = 4,
+    /// Compose drafts group (`5`).
+    Drafts = 5,
+    /// Local `Gcc` sent-article archive group (`6`).
+    Archive = 6,
+}
+
+impl GroupKind {
+    /// Return the integer representation stored in SQLite.
+    #[must_use]
+    pub const fn as_i64(self) -> i64 {
+        self as i64
+    }
+
+    /// Decode an integer stored in `group_info.kind`.
+    #[must_use]
+    pub const fn from_i64(raw: i64) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Newsgroup),
+            1 => Some(Self::Mailbox),
+            2 => Some(Self::Feed),
+            3 => Some(Self::Search),
+            4 => Some(Self::Queue),
+            5 => Some(Self::Drafts),
+            6 => Some(Self::Archive),
+            _ => None,
+        }
+    }
+}
+
+/// `draft.flags` bit 0: draft is marked unsendable (skipped by
+/// batch queue sending).
+pub const DRAFT_FLAG_UNSENDABLE: i64 = 1 << 0;
 
 /// Storage residency state of a row in `article` (`article.state`).
 #[derive(
@@ -209,5 +269,17 @@ mod tests {
             posting_allowed(Some("z")),
             PostingPolicy::Unknown
         );
+    }
+
+    #[test]
+    fn group_kind_roundtrips_all_seven_variants() {
+        for raw in 0..=6 {
+            let kind = GroupKind::from_i64(raw);
+            assert!(kind.is_some());
+            assert_eq!(kind.map(GroupKind::as_i64), Some(raw));
+        }
+        assert_eq!(GroupKind::from_i64(-1), None);
+        assert_eq!(GroupKind::from_i64(7), None);
+        assert_eq!(DRAFT_FLAG_UNSENDABLE, 1);
     }
 }
