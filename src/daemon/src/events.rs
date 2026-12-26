@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use nnus_proto::{
     EventEnvelope, FrameKind, GroupCountsEvent,
     GroupDescriptionsEvent, JobStateEvent, RawFrame,
-    ServerStateEvent, SyncProgressEvent,
+    ServerStateEvent, SyncProgressEvent, ViewGrewEvent,
 };
 use serde::Serialize;
 use tokio::sync::broadcast;
@@ -155,6 +155,12 @@ impl EventHub {
         ev: GroupDescriptionsEvent,
     ) {
         self.emit("group.descriptions", &ev);
+    }
+
+    /// Broadcast a `view.grew` snapshot update (never dropped by rate
+    /// limiting).
+    pub(crate) fn emit_view_grew(&self, ev: ViewGrewEvent) {
+        self.emit("view.grew", &ev);
     }
 }
 

@@ -872,6 +872,8 @@ async fn run_server_sync_targets(
                     true,
                 )
                 .await;
+                crate::views::notify_group_updated(state, t.group_id)
+                    .await;
             }
             Err(err) => {
                 warn!(
@@ -1030,6 +1032,11 @@ pub(crate) async fn handle_group_backfill(
                 true,
             );
             emit_counts_for_groups(&st, &[target_gid], true).await;
+            crate::views::notify_group_updated(
+                &st,
+                GroupId::new(target_gid),
+            )
+            .await;
             Ok(Some(rep.rows_fetched as u64))
         },
     );
@@ -1555,7 +1562,7 @@ pub(crate) async fn handle_group_catchup(
     }
 }
 
-async fn emit_counts_for_groups(
+pub(crate) async fn emit_counts_for_groups(
     state: &ServerState,
     gids: &[i64],
     force: bool,

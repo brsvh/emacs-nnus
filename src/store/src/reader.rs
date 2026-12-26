@@ -46,6 +46,27 @@ use crate::state::{
     validate_group_level,
 };
 
+/// Metadata for opening a Summary view over a group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupViewMeta {
+    /// Numeric `group_info.id`.
+    pub group_id: GroupId,
+    /// Owning `server.id`.
+    pub server_id: ServerId,
+    /// Newsgroup name.
+    pub group_name: String,
+    /// Owning server name.
+    pub server_name: String,
+    /// Owning server backend kind (`"nntp"`, `"local"`, etc.).
+    pub server_kind: String,
+    /// Sanitized server JSON configuration.
+    pub server_config: String,
+    /// Persisted `server.state`.
+    pub server_state: i64,
+    /// Highest synced overview article number (`0` when unsynced).
+    pub ov_high: i64,
+}
+
 /// Full metadata record for displaying one article (`article.get`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ArticleRecord {
@@ -558,6 +579,112 @@ impl StoreReader {
             )
             .optional()?;
         Ok(found.map(GroupId::new))
+    }
+
+    /// Look up owning server and sync metadata for `group_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn group_view_meta(
+        &self,
+        group_id: GroupId,
+    ) -> Result<Option<GroupViewMeta>, StoreError> {
+        let row: Option<(
+            i64,
+            String,
+            String,
+            String,
+            String,
+            i64,
+            i64,
+        )> = self
+            .conn
+            .query_row(
+                concat!(
+                    "SELECT g.server, g.name, s.name, s.kind, ",
+                    "s.config, s.state, g.ov_high ",
+                    "FROM group_info g ",
+                    "JOIN server s ON s.id = g.server ",
+                    "WHERE g.id = ?1"
+                ),
+                [group_id.get()],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(row.map(
+            |(
+                sid,
+                group_name,
+                server_name,
+                server_kind,
+                server_config,
+                server_state,
+                ov_high,
+            )| GroupViewMeta {
+                group_id,
+                server_id: ServerId::new(sid),
+                group_name,
+                server_name,
+                server_kind,
+                server_config,
+                server_state,
+                ov_high,
+            },
+        ))
+    }
+
+    /// Resolve `anchor_aid`'s normalized subject hash and all `aid`s
+    /// in `(group_id, epoch)` sharing that `subj_h`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn same_subject_aids(
+        &self,
+        group_id: GroupId,
+        epoch: i64,
+        anchor_aid: i64,
+    ) -> Result<(Option<i64>, Vec<u32>), StoreError> {
+        let subj_h: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT subj_h FROM article WHERE id = ?1",
+                [anchor_aid],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(sh) = subj_h else {
+            return Ok((None, Vec::new()));
+        };
+        let mut stmt = self.conn.prepare_cached(concat!(
+            "SELECT ga.aid FROM group_article ga ",
+            "JOIN article a ON a.id = ga.aid ",
+            "WHERE ga.grp = ?1 AND ga.epoch = ?2 ",
+            "AND a.subj_h = ?3"
+        ))?;
+        let rows = stmt
+            .query_map((group_id.get(), epoch, sh), |r| {
+                r.get::<_, i64>(0)
+            })?;
+        let mut aids = Vec::new();
+        for row in rows {
+            if let Ok(a32) = u32::try_from(row?) {
+                aids.push(a32);
+            }
+        }
+        Ok((Some(sh), aids))
     }
 
     /// Resolve a group specifier scoped to an optional server name.

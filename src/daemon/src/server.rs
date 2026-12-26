@@ -77,6 +77,10 @@ use crate::topics::{
     handle_topic_indent, handle_topic_list, handle_topic_move,
     handle_topic_rename,
 };
+use crate::views::{
+    ViewManager, handle_view_close, handle_view_next,
+    handle_view_open, handle_view_window,
+};
 
 const MAX_CONCURRENT_SESSIONS: usize = 64;
 const MAX_IN_FLIGHT_PER_CONN: usize = 16;
@@ -93,6 +97,7 @@ type MethodHandler = for<'a> fn(
 struct RequestContext<'a> {
     id: u64,
     state: &'a Arc<ServerState>,
+    session_id: &'a str,
     stage_session: Option<&'a str>,
 }
 
@@ -173,8 +178,64 @@ impl MethodRegistry {
         reg.register("server.yank", dispatch_server_yank);
         reg.register("server.compact", dispatch_server_compact);
         reg.register("group.bogus", dispatch_group_bogus);
+        reg.register("view.open", dispatch_view_open);
+        reg.register("view.window", dispatch_view_window);
+        reg.register("view.next", dispatch_view_next);
+        reg.register("view.close", dispatch_view_close);
         reg
     }
+}
+
+fn dispatch_view_open<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_view_open(
+        ctx.id,
+        params,
+        ctx.state,
+        ctx.session_id,
+    ))
+}
+
+fn dispatch_view_window<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_view_window(
+        ctx.id,
+        params,
+        ctx.state,
+        ctx.session_id,
+    ))
+}
+
+fn dispatch_view_next<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_view_next(
+        ctx.id,
+        params,
+        ctx.state,
+        ctx.session_id,
+    ))
+}
+
+fn dispatch_view_close<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_view_close(
+        ctx.id,
+        params,
+        ctx.state,
+        ctx.session_id,
+    ))
 }
 
 fn dispatch_server_list<'a>(
@@ -503,10 +564,46 @@ pub(crate) struct ServerState {
     pub(crate) nntp: Arc<NntpRuntime>,
     pub(crate) server_rt:
         Arc<StdMutex<HashMap<i64, ServerRuntimeInfo>>>,
+    pub(crate) views: Arc<ViewManager>,
     registry: MethodRegistry,
 }
 
 impl ServerState {
+    #[cfg(test)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test fixture constructs full ServerState"
+    )]
+    pub(crate) fn new_for_tests(
+        meta_db_file: PathBuf,
+        cache_pack_dir: PathBuf,
+        config_file: PathBuf,
+        stage: Arc<StageManager>,
+        restore_lock: Arc<AsyncMutex<()>>,
+        jobs: Arc<JobCoordinator>,
+        config_reload_tx: watch::Sender<u64>,
+        events: Arc<EventHub>,
+    ) -> Self {
+        Self {
+            meta_db_file,
+            cache_pack_dir,
+            config_file,
+            stage,
+            restore_lock,
+            jobs,
+            config_reload_tx,
+            events,
+            writer: Arc::new(StdMutex::new(None)),
+            kill_ring: Arc::new(StdMutex::new(Vec::new())),
+            show_empty_topics: Arc::new(AtomicBool::new(true)),
+            nntp: Arc::new(NntpRuntime::new(
+                nnus_core::NnusConfig::default(),
+            )),
+            server_rt: Arc::new(StdMutex::new(HashMap::new())),
+            views: Arc::new(ViewManager::new()),
+            registry: MethodRegistry::default_registry(),
+        }
+    }
     pub(crate) fn notify_config_reload(&self) {
         self.config_reload_tx.send_modify(|v| {
             *v = v.wrapping_add(1);
@@ -690,6 +787,7 @@ pub(crate) async fn serve(
         show_empty_topics: Arc::new(AtomicBool::new(true)),
         nntp,
         server_rt: Arc::new(StdMutex::new(HashMap::new())),
+        views: Arc::new(ViewManager::new()),
         registry: MethodRegistry::default_registry(),
     });
     let scheduler_task = spawn_periodic_scheduler(
@@ -943,6 +1041,10 @@ async fn handle_connection(
         };
         let st = Arc::clone(&state);
         let tx = reply_tx.clone();
+        let sess_id = active_session
+            .as_ref()
+            .map(|s| s.id.clone())
+            .unwrap_or_default();
         let stage_sess = active_session
             .as_ref()
             .and_then(ActiveSession::stage_id)
@@ -953,6 +1055,7 @@ async fn handle_connection(
             let ctx = RequestContext {
                 id: req.i,
                 state: &st,
+                session_id: &sess_id,
                 stage_session: stage_sess.as_deref(),
             };
             let reply = handler(ctx, req.p, blob).await;
@@ -966,14 +1069,15 @@ async fn handle_connection(
     drop(reply_tx);
     let _ = writer_task.await;
 
-    if let Some(sess) = active_session.take()
-        && sess.stage_owned
-    {
-        let mgr = Arc::clone(&state.stage);
-        let _ = tokio::task::spawn_blocking(move || {
-            mgr.drop_session(&sess.id);
-        })
-        .await;
+    if let Some(sess) = active_session.take() {
+        state.views.drop_session(&sess.id);
+        if sess.stage_owned {
+            let mgr = Arc::clone(&state.stage);
+            let _ = tokio::task::spawn_blocking(move || {
+                mgr.drop_session(&sess.id);
+            })
+            .await;
+        }
     }
 }
 
@@ -1022,6 +1126,7 @@ async fn handle_hello(
         "group".to_owned(),
         "sync".to_owned(),
         "events".to_owned(),
+        "view".to_owned(),
     ];
 
     // Idempotent same-session re-hello: preserve live staged files
@@ -1075,14 +1180,15 @@ async fn handle_hello(
             id: params.session,
             stage_owned: stage_path.is_some(),
         };
-        if let Some(prev) = active_session.replace(next)
-            && prev.stage_owned
-        {
-            let mgr = Arc::clone(&state.stage);
-            let _ = tokio::task::spawn_blocking(move || {
-                mgr.drop_session(&prev.id);
-            })
-            .await;
+        if let Some(prev) = active_session.replace(next) {
+            state.views.drop_session(&prev.id);
+            if prev.stage_owned {
+                let mgr = Arc::clone(&state.stage);
+                let _ = tokio::task::spawn_blocking(move || {
+                    mgr.drop_session(&prev.id);
+                })
+                .await;
+            }
         }
     }
 
@@ -1952,12 +2058,21 @@ pub(crate) fn error_frame(
     code: RpcErrorCode,
     msg: String,
 ) -> RawFrame {
+    error_frame_with_data(id, code, msg, None)
+}
+
+pub(crate) fn error_frame_with_data(
+    id: Option<u64>,
+    code: RpcErrorCode,
+    msg: String,
+    data: Option<serde_json::Value>,
+) -> RawFrame {
     let env = ErrorEnvelope {
         i: id,
         e: ErrorBody {
             code: code.as_str().to_owned(),
             msg,
-            data: None,
+            data,
         },
     };
     let json = serde_json::to_vec(&env).unwrap_or_else(|_| {
@@ -1996,6 +2111,7 @@ mod tests {
                 nnus_core::NnusConfig::default(),
             )),
             server_rt: Arc::new(StdMutex::new(HashMap::new())),
+            views: Arc::new(ViewManager::new()),
             registry: MethodRegistry::default_registry(),
         })
     }
@@ -2027,6 +2143,10 @@ mod tests {
                 format!("unknown method '{}'", req.m),
             );
         };
+        let sess_id = active_session
+            .as_ref()
+            .map(|s| s.id.clone())
+            .unwrap_or_default();
         let stage_sess = active_session
             .as_ref()
             .and_then(ActiveSession::stage_id)
@@ -2034,6 +2154,7 @@ mod tests {
         let ctx = RequestContext {
             id: req.i,
             state,
+            session_id: &sess_id,
             stage_session: stage_sess.as_deref(),
         };
         handler(ctx, req.p, blob).await
@@ -2243,6 +2364,7 @@ mod tests {
                 nnus_core::NnusConfig::default(),
             )),
             server_rt: Arc::new(StdMutex::new(HashMap::new())),
+            views: Arc::new(ViewManager::new()),
             registry: reg,
         });
 

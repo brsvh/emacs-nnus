@@ -19,6 +19,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use nnus_core::{Aid, GroupId};
 use nnus_store::{ArticleMark, StoreReader, deserialize_bitmap};
@@ -310,8 +311,8 @@ impl WindowSlice {
 /// Two-version snapshot ring per open Summary view.
 #[derive(Debug, Default)]
 pub struct ViewSnapRing {
-    current: Option<ThreadSnapshot>,
-    previous: Option<ThreadSnapshot>,
+    current: Option<Arc<ThreadSnapshot>>,
+    previous: Option<Arc<ThreadSnapshot>>,
 }
 
 impl ViewSnapRing {
@@ -327,6 +328,12 @@ impl ViewSnapRing {
     /// Push a newly built snapshot, evicting any version older than
     /// the previous snapshot.
     pub fn push(&mut self, snap: ThreadSnapshot) {
+        self.push_arc(Arc::new(snap));
+    }
+
+    /// Push a shared snapshot, evicting any version older than the
+    /// previous snapshot.
+    pub fn push_arc(&mut self, snap: Arc<ThreadSnapshot>) {
         self.previous = self.current.take();
         self.current = Some(snap);
     }
@@ -339,8 +346,14 @@ impl ViewSnapRing {
 
     /// Borrow the latest retained snapshot, if any.
     #[must_use]
-    pub const fn current_snapshot(&self) -> Option<&ThreadSnapshot> {
-        self.current.as_ref()
+    pub fn current_snapshot(&self) -> Option<&ThreadSnapshot> {
+        self.current.as_deref()
+    }
+
+    /// Clone a shared reference to the latest retained snapshot.
+    #[must_use]
+    pub fn current_arc(&self) -> Option<Arc<ThreadSnapshot>> {
+        self.current.as_ref().map(Arc::clone)
     }
 
     /// Fetch snapshot version `snap`, returning
@@ -357,12 +370,39 @@ impl ViewSnapRing {
         if let Some(ref cur) = self.current
             && cur.snap == snap
         {
-            return Ok(cur);
+            return Ok(cur.as_ref());
         }
         if let Some(ref prev) = self.previous
             && prev.snap == snap
         {
-            return Ok(prev);
+            return Ok(prev.as_ref());
+        }
+        Err(ThreadError::SnapExpired {
+            requested: snap,
+            current: self.current_version(),
+        })
+    }
+
+    /// Clone a shared reference to snapshot version `snap`, returning
+    /// [`ThreadError::SnapExpired`] if evicted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ThreadError::SnapExpired`] when `snap` is neither
+    /// the current nor previous retained version.
+    pub fn get_arc(
+        &self,
+        snap: u64,
+    ) -> Result<Arc<ThreadSnapshot>, ThreadError> {
+        if let Some(ref cur) = self.current
+            && cur.snap == snap
+        {
+            return Ok(Arc::clone(cur));
+        }
+        if let Some(ref prev) = self.previous
+            && prev.snap == snap
+        {
+            return Ok(Arc::clone(prev));
         }
         Err(ThreadError::SnapExpired {
             requested: snap,

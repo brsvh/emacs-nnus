@@ -23,6 +23,7 @@ mod server;
 mod servers;
 mod stage;
 mod topics;
+mod views;
 
 use std::env;
 use std::io::{self, Write};

@@ -13,6 +13,7 @@ nnus-pack.workspace = true
 nnus-proto.workspace = true
 nnus-store.workspace = true
 nnus-sync.workspace = true
+nnus-thread.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

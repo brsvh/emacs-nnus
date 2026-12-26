@@ -40,9 +40,10 @@ pub use reader::{
     ArticleRecord, BrowseGroupPage, BrowseGroupRow, DbStats,
     FetchSelector, GlobalMarkCounts, GroupDescription,
     GroupEpochInfo, GroupSummary, GroupSyncState, GroupSyncTarget,
-    GroupWireRow, MessageLookup, PackFileLocation, PendingBodyTarget,
-    ServerRow, SparseCandidate, StoreReader, SummaryRow, TableStat,
-    TopicMemberRecord, TopicRecord, TopicWireList, VerifyReport,
+    GroupViewMeta, GroupWireRow, MessageLookup, PackFileLocation,
+    PendingBodyTarget, ServerRow, SparseCandidate, StoreReader,
+    SummaryRow, TableStat, TopicMemberRecord, TopicRecord,
+    TopicWireList, VerifyReport,
 };
 pub use recovery::{RecoveryReport, recover_connection};
 pub use schema::{
