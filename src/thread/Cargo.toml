@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 nnus-core.workspace = true
 nnus-store.workspace = true
+regex.workspace = true
 roaring.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

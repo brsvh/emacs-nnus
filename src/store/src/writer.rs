@@ -35,8 +35,8 @@ use crate::hash::{
     parse_rfc2822_timestamp, subj_hash,
 };
 use crate::marks::{
-    ArticleMark, GlobalMarkKind, GlobalMarks, JournalOp, MarkOp,
-    SyncRange, encode_aids_blob, serialize_bitmap,
+    ArticleMark, GlobalMarkKind, GlobalMarks, JournalOp, MarkAction,
+    MarkOp, SyncRange, encode_aids_blob, serialize_bitmap,
 };
 use crate::recovery::{
     RecoveryReport, compute_aid_global_state, compute_group_unread,
@@ -125,6 +125,29 @@ pub struct MarkUpdateResult {
     pub version: i64,
     /// Number of article numbers affected.
     pub affected_nums: usize,
+    /// Sibling NNTP groups updated via Xref propagation as
+    /// `(group_id, unread)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub xref: Vec<(i64, i64)>,
+}
+
+/// Summary returned after a batch `marks.apply` mutation by `aid`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkBatchResult {
+    /// Primary group identifier updated.
+    pub group_id: i64,
+    /// New cached `group_info.unread` count for the primary group.
+    pub unread: i64,
+    /// Updated mark version counter for the primary group.
+    pub version: i64,
+    /// Resolved `aid`s present in the primary group's active epoch.
+    pub affected_aids: Vec<u32>,
+    /// Sibling NNTP groups updated via Xref propagation as
+    /// `(group_id, unread)`.
+    pub xref: Vec<(i64, i64)>,
+    /// Affected `aid`s per Xref-propagated sibling group for live
+    /// view synchronization.
+    pub xref_aids: Vec<(i64, Vec<u32>)>,
 }
 
 /// Metadata row upsert for a `.nnpk` packfile (`pack` table).
@@ -448,6 +471,12 @@ enum WriteCmd {
         nums: Vec<u32>,
         op: MarkOp,
         reply: Reply<MarkUpdateResult>,
+    },
+    ApplyMarkBatch {
+        group: GroupId,
+        aids: Vec<u32>,
+        action: MarkAction,
+        reply: Reply<MarkBatchResult>,
     },
     MergeSeenBitmap {
         group: GroupId,
@@ -1411,6 +1440,29 @@ impl StoreWriter {
         })
     }
 
+    /// Apply a high-level [`MarkAction`] atomically across `aids` in
+    /// `group`'s active epoch, propagating `Read`/`Unread` across
+    /// sibling NNTP groups via Xref and updating `global_marks` in a
+    /// single SQLite transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] if `group` does not exist or
+    /// [`StoreError`] on SQLite write failure.
+    pub fn apply_mark_batch(
+        &self,
+        group: GroupId,
+        aids: Vec<u32>,
+        action: MarkAction,
+    ) -> Result<MarkBatchResult, StoreError> {
+        self.call(|reply| WriteCmd::ApplyMarkBatch {
+            group,
+            aids,
+            action,
+            reply,
+        })
+    }
+
     /// Union `seen` article numbers into `mark[ArticleMark::Seen]`
     /// for `group`'s active epoch and return the count of newly
     /// added seen entries.
@@ -2343,6 +2395,16 @@ impl WriterEngine {
                 } => {
                     let _ = reply
                         .send(self.apply_marks(group, &nums, op));
+                }
+                WriteCmd::ApplyMarkBatch {
+                    group,
+                    aids,
+                    action,
+                    reply,
+                } => {
+                    let _ = reply.send(
+                        self.apply_mark_batch(group, &aids, action),
+                    );
                 }
                 WriteCmd::MergeSeenBitmap { group, seen, reply } => {
                     let _ = reply
@@ -4296,6 +4358,462 @@ impl WriterEngine {
         Ok(res)
     }
 
+    fn apply_mark_batch(
+        &mut self,
+        group: GroupId,
+        aids: &[u32],
+        action: MarkAction,
+    ) -> Result<MarkBatchResult, StoreError> {
+        let tx = self.conn.transaction()?;
+        let (server_id, server_kind, epoch, old_unread): (
+            i64,
+            String,
+            i64,
+            i64,
+        ) = tx
+            .query_row(
+                concat!(
+                    "SELECT g.server, s.kind, g.epoch, g.unread ",
+                    "FROM group_info g JOIN server s ",
+                    "ON s.id = g.server WHERE g.id = ?1"
+                ),
+                [group.get()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                StoreError::NotFound(format!("group {}", group.get()))
+            })?;
+
+        if aids.is_empty() {
+            return Ok(MarkBatchResult {
+                group_id: group.get(),
+                unread: old_unread,
+                version: 0,
+                affected_aids: Vec::new(),
+                xref: Vec::new(),
+                xref_aids: Vec::new(),
+            });
+        }
+
+        let mut unique_sorted: Vec<u32> = aids.to_vec();
+        unique_sorted.sort_unstable();
+        unique_sorted.dedup();
+
+        let (set_kinds, clear_kinds) = action.transitions();
+        let read_effect = action.read_effect();
+        let needs_all_memberships = action.affects_global_marks()
+            || (server_kind == "nntp" && read_effect.is_some());
+
+        let mut primary_aid_to_num: HashMap<u32, u32> =
+            HashMap::with_capacity(unique_sorted.len());
+        let mut memberships_by_aid: HashMap<u32, Vec<(i64, u32)>> =
+            if needs_all_memberships {
+                HashMap::with_capacity(unique_sorted.len())
+            } else {
+                HashMap::new()
+            };
+        struct SiblingXrefGroup {
+            epoch: i64,
+            old_unread: i64,
+            pairs: Vec<(u32, u32)>,
+        }
+        let mut sib_groups: HashMap<i64, SiblingXrefGroup> =
+            HashMap::new();
+
+        const CHUNK_SIZE: usize = 500;
+        for chunk in unique_sorted.chunks(CHUNK_SIZE) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            if needs_all_memberships {
+                let sql = format!(
+                    concat!(
+                        "SELECT m.aid, m.grp, f.epoch, m.artnum, ",
+                        "f.server, f.unread ",
+                        "FROM group_article m ",
+                        "JOIN group_info f ",
+                        "ON f.id = m.grp AND f.epoch = m.epoch ",
+                        "WHERE m.aid IN ({})"
+                    ),
+                    placeholders
+                );
+                let mut stmt = tx.prepare(&sql)?;
+                let params: Vec<rusqlite::types::Value> = chunk
+                    .iter()
+                    .map(|&a| {
+                        rusqlite::types::Value::Integer(i64::from(a))
+                    })
+                    .collect();
+                let rows = stmt.query_map(
+                    rusqlite::params_from_iter(params),
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, i64>(4)?,
+                            r.get::<_, i64>(5)?,
+                        ))
+                    },
+                )?;
+                for row in rows {
+                    let (aid_i, grp_i, ep_i, num_i, srv_i, unr_i) =
+                        row?;
+                    let (Ok(aid_u32), Ok(num_u32)) =
+                        (u32::try_from(aid_i), u32::try_from(num_i))
+                    else {
+                        continue;
+                    };
+                    memberships_by_aid
+                        .entry(aid_u32)
+                        .or_default()
+                        .push((grp_i, num_u32));
+                    if grp_i == group.get() && ep_i == epoch {
+                        primary_aid_to_num.insert(aid_u32, num_u32);
+                    } else if server_kind == "nntp"
+                        && read_effect.is_some()
+                        && srv_i == server_id
+                    {
+                        sib_groups
+                            .entry(grp_i)
+                            .or_insert_with(|| SiblingXrefGroup {
+                                epoch: ep_i,
+                                old_unread: unr_i,
+                                pairs: Vec::new(),
+                            })
+                            .pairs
+                            .push((num_u32, aid_u32));
+                    }
+                }
+            } else {
+                let sql = format!(
+                    concat!(
+                        "SELECT aid, artnum FROM group_article ",
+                        "WHERE grp = ?1 AND epoch = ?2 ",
+                        "AND aid IN ({})"
+                    ),
+                    placeholders
+                );
+                let mut stmt = tx.prepare(&sql)?;
+                let mut params: Vec<rusqlite::types::Value> =
+                    Vec::with_capacity(chunk.len() + 2);
+                params.push(rusqlite::types::Value::Integer(
+                    group.get(),
+                ));
+                params.push(rusqlite::types::Value::Integer(epoch));
+                for &a in chunk {
+                    params.push(rusqlite::types::Value::Integer(
+                        i64::from(a),
+                    ));
+                }
+                let rows = stmt.query_map(
+                    rusqlite::params_from_iter(params),
+                    |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                    },
+                )?;
+                for row in rows {
+                    let (aid_i, num_i) = row?;
+                    if let (Ok(aid_u32), Ok(num_u32)) =
+                        (u32::try_from(aid_i), u32::try_from(num_i))
+                    {
+                        primary_aid_to_num.insert(aid_u32, num_u32);
+                    }
+                }
+            }
+        }
+
+        if primary_aid_to_num.is_empty() {
+            return Ok(MarkBatchResult {
+                group_id: group.get(),
+                unread: old_unread,
+                version: 0,
+                affected_aids: Vec::new(),
+                xref: Vec::new(),
+                xref_aids: Vec::new(),
+            });
+        }
+
+        let mut seen_aid =
+            HashSet::with_capacity(primary_aid_to_num.len());
+        let mut affected_aids =
+            Vec::with_capacity(primary_aid_to_num.len());
+        let mut primary_nums =
+            Vec::with_capacity(primary_aid_to_num.len());
+        for &aid in aids {
+            if seen_aid.insert(aid)
+                && let Some(&num) = primary_aid_to_num.get(&aid)
+            {
+                affected_aids.push(aid);
+                primary_nums.push(num);
+            }
+        }
+        primary_nums.sort_unstable();
+        primary_nums.dedup();
+
+        // Update every touched `ArticleMark` bitmap for the primary
+        // group in one transaction, tracking exact unread delta.
+        let mut last_ver = 0i64;
+        let mut new_unread = old_unread;
+        for &kind in set_kinds {
+            let (_, mut ver, mut bm) =
+                load_group_mark_bitmap(&tx, group.get(), kind)?;
+            if kind == ArticleMark::Read {
+                let mut newly_read = 0i64;
+                for &n in &primary_nums {
+                    if bm.insert(n) {
+                        newly_read += 1;
+                    }
+                }
+                new_unread = old_unread.saturating_sub(newly_read);
+                if newly_read > 0 {
+                    ver += 1;
+                    write_group_mark_bitmap(
+                        &tx,
+                        group.get(),
+                        kind,
+                        epoch,
+                        ver,
+                        &bm,
+                    )?;
+                }
+            } else {
+                let before = bm.len();
+                insert_runs(&mut bm, &primary_nums);
+                if bm.len() != before {
+                    ver += 1;
+                    write_group_mark_bitmap(
+                        &tx,
+                        group.get(),
+                        kind,
+                        epoch,
+                        ver,
+                        &bm,
+                    )?;
+                }
+            }
+            last_ver = last_ver.max(ver);
+        }
+        for &kind in clear_kinds {
+            let (_, mut ver, mut bm) =
+                load_group_mark_bitmap(&tx, group.get(), kind)?;
+            if bm.is_empty() {
+                continue;
+            }
+            if kind == ArticleMark::Read {
+                let mut newly_unread = 0i64;
+                for &n in &primary_nums {
+                    if bm.remove(n) {
+                        newly_unread += 1;
+                    }
+                }
+                new_unread = old_unread.saturating_add(newly_unread);
+                if newly_unread > 0 {
+                    ver += 1;
+                    write_group_mark_bitmap(
+                        &tx,
+                        group.get(),
+                        kind,
+                        epoch,
+                        ver,
+                        &bm,
+                    )?;
+                }
+            } else {
+                let before = bm.len();
+                remove_runs(&mut bm, &primary_nums);
+                if bm.len() != before {
+                    ver += 1;
+                    write_group_mark_bitmap(
+                        &tx,
+                        group.get(),
+                        kind,
+                        epoch,
+                        ver,
+                        &bm,
+                    )?;
+                }
+            }
+            last_ver = last_ver.max(ver);
+        }
+        if new_unread != old_unread {
+            tx.execute(
+                "UPDATE group_info SET unread = ?1 WHERE id = ?2",
+                (new_unread, group.get()),
+            )?;
+        }
+
+        // Propagate NNTP Xref Read/Unread across sibling groups on
+        // the same server.
+        let mut xref: Vec<(i64, i64)> = Vec::new();
+        let mut xref_aids: Vec<(i64, Vec<u32>)> = Vec::new();
+        if let Some(set_read) = read_effect
+            && server_kind == "nntp"
+            && !sib_groups.is_empty()
+        {
+            let mut sib_ids: Vec<i64> =
+                sib_groups.keys().copied().collect();
+            sib_ids.sort_unstable();
+            for sgrp in sib_ids {
+                let Some(SiblingXrefGroup {
+                    epoch: sepoch,
+                    old_unread: sold_unread,
+                    pairs,
+                }) = sib_groups.remove(&sgrp)
+                else {
+                    continue;
+                };
+                let mut snums: Vec<u32> = Vec::new();
+                let mut saids: Vec<u32> = Vec::new();
+                for (sn, sa) in pairs {
+                    if primary_aid_to_num.contains_key(&sa) {
+                        snums.push(sn);
+                        saids.push(sa);
+                    }
+                }
+                if snums.is_empty() {
+                    continue;
+                }
+                snums.sort_unstable();
+                snums.dedup();
+                saids.sort_unstable();
+                saids.dedup();
+                let (_, mut sver, mut sbm) = load_group_mark_bitmap(
+                    &tx,
+                    sgrp,
+                    ArticleMark::Read,
+                )?;
+                let mut delta = 0i64;
+                for &sn in &snums {
+                    if set_read {
+                        if sbm.insert(sn) {
+                            delta -= 1;
+                        }
+                    } else if sbm.remove(sn) {
+                        delta += 1;
+                    }
+                }
+                let snew_unread = sold_unread.saturating_add(delta);
+                if delta != 0 {
+                    sver += 1;
+                    write_group_mark_bitmap(
+                        &tx,
+                        sgrp,
+                        ArticleMark::Read,
+                        sepoch,
+                        sver,
+                        &sbm,
+                    )?;
+                    tx.execute(
+                        concat!(
+                            "UPDATE group_info SET unread = ?1 ",
+                            "WHERE id = ?2"
+                        ),
+                        (snew_unread, sgrp),
+                    )?;
+                }
+                xref.push((sgrp, snew_unread));
+                xref_aids.push((sgrp, saids));
+            }
+        }
+
+        // Recompute `global_marks` (`ReadAll`, `TickedAny`,
+        // `DormantAny`) purely in RAM from `memberships_by_aid` and
+        // `load_all_agg_group_marks` (0 per-aid SQL queries).
+        let pending = if action.affects_global_marks() {
+            let group_marks = load_all_agg_group_marks(&tx)?;
+            let mut set_bms: [RoaringBitmap; 4] = Default::default();
+            let mut clear_bms: [RoaringBitmap; 4] =
+                Default::default();
+
+            let mut sorted_aids: Vec<u32> =
+                primary_aid_to_num.keys().copied().collect();
+            sorted_aids.sort_unstable();
+
+            for aid_u32 in sorted_aids {
+                let Some(mems) = memberships_by_aid.get(&aid_u32)
+                else {
+                    continue;
+                };
+                let mut all_read = true;
+                let mut ticked_any = false;
+                let mut dormant_any = false;
+                for &(grp_i, num_u32) in mems {
+                    if all_read
+                        && !group_marks
+                            .get(&(grp_i, ArticleMark::Read))
+                            .is_some_and(|bm| bm.contains(num_u32))
+                    {
+                        all_read = false;
+                    }
+                    if !ticked_any
+                        && group_marks
+                            .get(&(grp_i, ArticleMark::Ticked))
+                            .is_some_and(|bm| bm.contains(num_u32))
+                    {
+                        ticked_any = true;
+                    }
+                    if !dormant_any
+                        && group_marks
+                            .get(&(grp_i, ArticleMark::Dormant))
+                            .is_some_and(|bm| bm.contains(num_u32))
+                    {
+                        dormant_any = true;
+                    }
+                }
+                let desired = [
+                    (GlobalMarkKind::ReadAll, all_read),
+                    (GlobalMarkKind::TickedAny, ticked_any),
+                    (GlobalMarkKind::DormantAny, dormant_any),
+                ];
+                for (kind, want) in desired {
+                    let cur = self
+                        .global_marks
+                        .bitmap(kind)
+                        .contains(aid_u32);
+                    if want != cur {
+                        if want {
+                            set_bms[kind as usize].insert(aid_u32);
+                        } else {
+                            clear_bms[kind as usize].insert(aid_u32);
+                        }
+                    }
+                }
+            }
+
+            persist_bitmap_global_marks_in_tx(
+                &tx,
+                &self.global_marks,
+                set_bms,
+                clear_bms,
+            )?
+        } else {
+            BulkGlobalUpdate::Journal(Vec::new())
+        };
+
+        tx.commit()?;
+        match pending {
+            BulkGlobalUpdate::Journal(j) => {
+                self.apply_pending_global_marks(j);
+            }
+            BulkGlobalUpdate::Snapshot(gm) => {
+                self.global_marks = gm;
+                self.journal_bytes = 0;
+            }
+        }
+
+        Ok(MarkBatchResult {
+            group_id: group.get(),
+            unread: new_unread,
+            version: last_ver,
+            affected_aids,
+            xref,
+            xref_aids,
+        })
+    }
+
     fn merge_seen_bitmap(
         &mut self,
         group: GroupId,
@@ -4479,6 +4997,7 @@ impl WriterEngine {
             || !unticked_aids.is_empty()
             || !undormant_aids.is_empty();
 
+        let mut xref: Vec<(i64, i64)> = Vec::new();
         let pending = if any_changed {
             let mut crossposted: HashSet<i64> = HashSet::new();
             let has_other_groups: bool = tx.query_row(
@@ -4565,6 +5084,7 @@ impl WriterEngine {
                         ),
                         (sib_unread, sgrp),
                     )?;
+                    xref.push((sgrp, sib_unread));
                 }
             }
 
@@ -4681,6 +5201,7 @@ impl WriterEngine {
             version: read_ver,
             unread: new_unread,
             affected_nums,
+            xref,
         })
     }
 
@@ -4895,6 +5416,7 @@ impl WriterEngine {
             version: read_ver + 1,
             unread: total_count,
             affected_nums,
+            xref: Vec::new(),
         })
     }
 
@@ -7004,6 +7526,7 @@ fn apply_marks_in_tx(
     // Propagate Read/Unread marks across sibling NNTP groups sharing
     // an `aid` (crossposted via Xref), while keeping
     // IMAP and other servers strictly group-local.
+    let mut xref: Vec<(i64, i64)> = Vec::new();
     if server_kind == "nntp"
         && kind == ArticleMark::Read
         && !affected_aids.is_empty()
@@ -7068,6 +7591,7 @@ fn apply_marks_in_tx(
                 "UPDATE group_info SET unread = ?1 WHERE id = ?2",
                 (sib_unread, sfid),
             )?;
+            xref.push((sfid, sib_unread));
         }
     }
 
@@ -7077,6 +7601,7 @@ fn apply_marks_in_tx(
             unread,
             version,
             affected_nums: nums.len(),
+            xref,
         },
         affected_aids,
     ))
@@ -10091,6 +10616,120 @@ mod tests {
         assert!(report.ok, "verify failed: {report:?}");
 
         w.shutdown().map_err(|e| e.to_string())?;
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn apply_mark_batch_exclusivity_xref_and_verify()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir()
+            .join(format!("nnus-mark-batch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let db = dir.join("meta.sqlite");
+        let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+
+        let nntp = w
+            .ensure_server("nntp", "news", "{}")
+            .map_err(|e| e.to_string())?;
+        let ga = w
+            .ensure_group(nntp, "comp.a", 0)
+            .map_err(|e| e.to_string())?;
+        let gb = w
+            .ensure_group(nntp, "comp.b", 0)
+            .map_err(|e| e.to_string())?;
+
+        let aid1 = w
+            .insert_message_with_hash(
+                mid_hash("m1@ex"),
+                "m1@ex",
+                Some("One"),
+                Some("Alice"),
+                Some(1_766_800_001),
+                1,
+            )
+            .map_err(|e| e.to_string())?;
+        let aid2 = w
+            .insert_message_with_hash(
+                mid_hash("m2@ex"),
+                "m2@ex",
+                Some("Two"),
+                Some("Bob"),
+                Some(1_766_800_002),
+                1,
+            )
+            .map_err(|e| e.to_string())?;
+        w.add_group_article(ga, Epoch::new(0), 1, aid1, 0)
+            .map_err(|e| e.to_string())?;
+        w.add_group_article(gb, Epoch::new(0), 10, aid1, 0)
+            .map_err(|e| e.to_string())?;
+        w.add_group_article(ga, Epoch::new(0), 2, aid2, 0)
+            .map_err(|e| e.to_string())?;
+
+        let a1 = aid1.get() as u32;
+        let a2 = aid2.get() as u32;
+
+        // Secondary mark `Replied` survives primary mark transitions.
+        let r_rep = w
+            .apply_mark_batch(ga, vec![a1], MarkAction::Replied)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(r_rep.unread, 2);
+        assert!(r_rep.xref.is_empty());
+
+        // Expirable sets both Expirable and Read, propagating Read
+        // to NNTP Xref sibling `gb`.
+        let r_exp = w
+            .apply_mark_batch(ga, vec![a1], MarkAction::Expirable)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(r_exp.unread, 1);
+        assert_eq!(r_exp.xref, vec![(gb.get(), 0)]);
+        assert_eq!(r_exp.xref_aids, vec![(gb.get(), vec![a1])]);
+        assert!(
+            w.global_marks()
+                .map_err(|e| e.to_string())?
+                .bitmap(GlobalMarkKind::ReadAll)
+                .contains(a1)
+        );
+
+        // Tick clears Read + Expirable and propagates Unread to `gb`.
+        let r_tick = w
+            .apply_mark_batch(ga, vec![a1], MarkAction::Tick)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(r_tick.unread, 2);
+        assert_eq!(r_tick.xref, vec![(gb.get(), 1)]);
+        let gm = w.global_marks().map_err(|e| e.to_string())?;
+        assert!(!gm.bitmap(GlobalMarkKind::ReadAll).contains(a1));
+        assert!(gm.bitmap(GlobalMarkKind::TickedAny).contains(a1));
+
+        // Clear clears primary marks (Ticked) while keeping Replied.
+        let r_clr = w
+            .apply_mark_batch(ga, vec![a1, a2], MarkAction::Clear)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(r_clr.unread, 2);
+        let gm2 = w.global_marks().map_err(|e| e.to_string())?;
+        assert!(!gm2.bitmap(GlobalMarkKind::TickedAny).contains(a1));
+
+        let rep_present: bool = w
+            .with_write_tx(move |tx| {
+                let (_, _, bm) = load_group_mark_bitmap(
+                    tx,
+                    ga.get(),
+                    ArticleMark::Replied,
+                )?;
+                Ok(bm.contains(1))
+            })
+            .map_err(|e| e.to_string())?;
+        assert!(rep_present);
+
+        w.shutdown().map_err(|e| e.to_string())?;
+        let reader =
+            StoreReader::open(&db).map_err(|e| e.to_string())?;
+        let v = reader.verify().map_err(|e| e.to_string())?;
+        assert!(v.ok, "verify failed: {v:?}");
+        assert_eq!(v.unread_mismatches, 0);
+        assert!(v.global_marks_exact);
+
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

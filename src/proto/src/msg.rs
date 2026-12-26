@@ -1582,6 +1582,13 @@ pub struct ViewOpenParams {
     /// Optional article count cap (`> 0` latest N, `< 0` oldest N).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last: Option<i64>,
+    /// Always include all ticked articles outside `last` (`Y t`).
+    #[serde(default)]
+    pub include_ticked: bool,
+    /// Always include all dormant articles even without unread
+    /// followups (`Y d`).
+    #[serde(default)]
+    pub include_dormant: bool,
     /// Open as an ephemeral view that never mutates `mark[seen]`.
     #[serde(default)]
     pub ephemeral: bool,
@@ -1713,6 +1720,265 @@ pub struct ViewGrewEvent {
     /// Net newly arrived article count relative to the prior
     /// snapshot.
     pub pending: usize,
+}
+
+/// Process/Prefix target selector aligned with Gnus
+/// `gnus-summary-work-articles` priority (`n` > `region` > `process`
+/// > `current`, or explicit `aids`).
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct TargetsWire {
+    /// Optional view handle override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<u64>,
+    /// Signed numeric prefix (`> 0` forward, `< 0` backward).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n: Option<isize>,
+    /// Active region endpoints `[start_aid, end_aid]` (inclusive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<[i64; 2]>,
+    /// When `true`, target the session's process-marked set if
+    /// non-empty (pushing onto undo stack and clearing on execute).
+    #[serde(default)]
+    pub process: bool,
+    /// Fallback current anchor `aid`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<i64>,
+    /// Explicit list of target `aid`s (CLI or pre-resolved batch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aids: Option<Vec<i64>>,
+}
+
+/// Operation selector for `view.process`.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewProcessOpWire {
+    /// Add resolved targets to process-marked set (`#`, `M P p`,
+    /// `M P r`).
+    Set,
+    /// Remove resolved targets from process-marked set (`M-#`,
+    /// `M P u`, `M P g`).
+    Clear,
+    /// Toggle resolved targets in process-marked set.
+    Toggle,
+    /// Invert process marks across all real articles in view
+    /// (`M P i`).
+    Invert,
+    /// Process-mark every article in the current view (`M P b`).
+    All,
+    /// Clear every process mark in the current view (`M P U`).
+    None,
+    /// Push a copy of the current process set onto the stack
+    /// (`M P w`).
+    Push,
+    /// Pop the top saved process set from the stack (`M P y`).
+    Pop,
+    /// Push the current process set onto the stack and clear it
+    /// (`M P k`).
+    Kill,
+    /// Mark (or unmark when `unmark = true`) articles matching
+    /// `pattern` on `field` (`M P R`, `M P G`).
+    Regexp,
+    /// Mark all articles downwards in the current subthread
+    /// (`T #`, `M P t`).
+    ThreadSet,
+    /// Unmark all articles downwards in the current subthread
+    /// (`T M-#`, `M P T`).
+    ThreadClear,
+    /// Mark all articles sharing the current article's series key
+    /// (`M P s`).
+    Series,
+    /// Mark all series that already have at least one process-marked
+    /// article (`M P S`).
+    Sparse,
+    /// Mark all articles in series order (`M P a`).
+    SeriesAll,
+    /// Return matching `aid`s for `field`/`pattern` without modifying
+    /// process marks (`&` execute command).
+    Match,
+    /// Resolve `targets` (or current process set) without mutating
+    /// marks (`M-&`).
+    List,
+}
+
+/// Header field selector for `view.process` regex/match operations.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ViewProcessFieldWire {
+    /// Decoded `Subject` header.
+    #[default]
+    Subject,
+    /// Decoded `From` / author header.
+    Author,
+    /// Article Unix timestamp.
+    Date,
+    /// Article line count.
+    Lines,
+    /// Group article number.
+    Artnum,
+    /// `Message-ID` header.
+    Mid,
+    /// Any of subject, author, or Message-ID.
+    Any,
+}
+
+/// Parameters for `view.process`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewProcessParams {
+    /// Target Summary view handle.
+    pub view: u64,
+    /// Process-mark operation.
+    pub op: ViewProcessOpWire,
+    /// Optional targets (`n`/`region`/`current`/`aids`).
+    #[serde(default)]
+    pub targets: TargetsWire,
+    /// Optional regexp pattern (`regexp` / `match`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+    /// Target header field for `regexp` / `match`.
+    #[serde(default)]
+    pub field: ViewProcessFieldWire,
+    /// When `true` with `op = "regexp"`, remove matching articles
+    /// from the process set (`M P G`).
+    #[serde(default)]
+    pub unmark: bool,
+    /// When `true` with `op = "match"`, return matches in reverse
+    /// snapshot order (`C-u &`).
+    #[serde(default)]
+    pub backward: bool,
+}
+
+/// Result returned by `view.process`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewProcessResult {
+    /// Total process-marked articles currently in this view.
+    pub count: u64,
+    /// Resolved or affected `aid`s in snapshot order.
+    pub resolved: Vec<i64>,
+    /// Current saved process-mark stack depth (`M P w` / `M P y`).
+    pub stack_depth: usize,
+}
+
+/// Wire operation selector for `marks.apply` (maps strictly to
+/// `ArticleMark`, never `SyncRange`).
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkOpWire {
+    /// Mark read (`d`, `D`).
+    Read,
+    /// Clear primary marks to unread (`M-u`, `M-U`).
+    Unread,
+    /// Alias of `Unread` (`clear`).
+    Clear,
+    /// Tick article (`!`, `u`, `U`).
+    Tick,
+    /// Clear ticked bit only.
+    Untick,
+    /// Mark dormant (`?`).
+    Dormant,
+    /// Clear dormant bit only.
+    Undormant,
+    /// Mark expirable + read (`E`).
+    Expirable,
+    /// Clear expirable bit only.
+    Unexpirable,
+    /// Mark killed + read.
+    Killed,
+    /// Clear killed bit only.
+    Unkilled,
+    /// Set replied bit.
+    Replied,
+    /// Clear replied bit.
+    Unreplied,
+    /// Set forwarded bit.
+    Forwarded,
+    /// Clear forwarded bit.
+    Unforwarded,
+    /// Set saved bit.
+    Saved,
+    /// Clear saved bit.
+    Unsaved,
+    /// Set seen bit.
+    Seen,
+    /// Clear seen bit.
+    Unseen,
+    /// Set downloadable bit.
+    Downloadable,
+    /// Clear downloadable bit.
+    Undownloadable,
+}
+
+/// Optional target expansion scope for `marks.apply`.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkScopeWire {
+    /// Expand from current article to all articles in the group
+    /// sharing its normalized subject (`C-k`, `M K`).
+    SameSubject,
+    /// Expand from current article to its subthread downwards.
+    Thread,
+    /// Expand from current article (inclusive) to end of view
+    /// (`M h`).
+    FromHere,
+    /// Expand from start of view to strictly before current article
+    /// (`M H`).
+    ToHere,
+    /// All real articles currently in the view (`M C-c`, `Z C`).
+    All,
+    /// All unticked, non-dormant unread articles currently in the
+    /// view (`M C`, `c`, `Z c`).
+    UnreadOnly,
+}
+
+/// Parameters for `marks.apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarksApplyParams {
+    /// Target group ID (optional when `view` is provided).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<i64>,
+    /// Optional Summary view handle for snapshot resolution and
+    /// live `mflags` synchronization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<u64>,
+    /// Process/Prefix targets selector.
+    #[serde(default)]
+    pub targets: TargetsWire,
+    /// User article mark operation.
+    pub op: MarkOpWire,
+    /// Optional scope expansion (`same-subject`, `thread`,
+    /// `from-here`, `to-here`, `all`, `unread-only`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<MarkScopeWire>,
+    /// When `true` with `from-here`/`to-here`/region read marking,
+    /// also include ticked and dormant articles (`C-u M h`,
+    /// `C-u M H`, `C-u C-w`).
+    #[serde(default)]
+    pub include_protected: bool,
+    /// When `true` with explicit region (`C-w`), mark only unread
+    /// articles unless `include_protected` is set.
+    #[serde(default)]
+    pub unread_only: bool,
+}
+
+/// Result returned by `marks.apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarksApplyResult {
+    /// Updated unread count for the primary group.
+    pub unread: i64,
+    /// Resolved `aid`s mutated in the primary group.
+    pub resolved: Vec<i64>,
+    /// Sibling NNTP groups updated via Xref propagation as
+    /// `[gid, unread]`.
+    pub xref: Vec<(i64, i64)>,
+    /// Remaining process-marked article count in the view (when
+    /// called with `view`).
+    #[serde(default)]
+    pub process_count: u64,
 }
 
 /// Validate a client-supplied session identifier so it cannot escape

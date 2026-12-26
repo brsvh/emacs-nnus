@@ -21,7 +21,9 @@ use std::borrow::Cow;
 
 use roaring::RoaringBitmap;
 
-use crate::{MFLAG_UNREAD, MFLAG_UNSEEN, SnapshotEntry};
+use crate::{
+    MFLAG_UNREAD, MFLAG_UNSEEN, SnapshotEntry, ThreadSnapshot,
+};
 
 /// Traversal direction for [`view_next`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,6 +220,89 @@ pub fn view_step(
     last_hit
 }
 
+/// Step `count` matches from `from_idx` in `dir` reading live
+/// `mflags` directly from [`ThreadSnapshot`].
+#[must_use]
+pub fn view_step_snapshot(
+    snap: &ThreadSnapshot,
+    from_idx: Option<usize>,
+    dir: NavDir,
+    pred: SnapshotNavPred,
+    count: usize,
+    subj_hashes: Option<&[Option<i64>]>,
+) -> Option<usize> {
+    let entries = snap.entries();
+    let len = entries.len();
+    if len == 0 || count == 0 {
+        return None;
+    }
+    match pred {
+        SnapshotNavPred::FirstUnread | SnapshotNavPred::Best => {
+            return (0..len).find(|&i| {
+                entries[i].artnum > 0
+                    && (snap.mflags_at(i) & MFLAG_UNREAD) != 0
+            });
+        }
+        _ => {}
+    }
+
+    let matches = |idx: usize| -> bool {
+        let e = entries[idx];
+        let mf = snap.mflags_at(idx);
+        match pred {
+            SnapshotNavPred::Any => true,
+            SnapshotNavPred::Unread => {
+                e.artnum > 0 && (mf & MFLAG_UNREAD) != 0
+            }
+            SnapshotNavPred::Unseen => {
+                e.artnum > 0 && (mf & MFLAG_UNSEEN) != 0
+            }
+            SnapshotNavPred::SameSubject(h) => subj_hashes
+                .and_then(|s| s.get(idx))
+                .is_some_and(|sh| *sh == Some(h)),
+            SnapshotNavPred::Best | SnapshotNavPred::FirstUnread => {
+                false
+            }
+        }
+    };
+
+    let mut remaining = count;
+    let mut last_hit = None;
+    match dir {
+        NavDir::Forward => {
+            let start = match from_idx {
+                Some(i) => i.saturating_add(1),
+                None => 0,
+            };
+            for idx in start..len {
+                if matches(idx) {
+                    last_hit = Some(idx);
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        NavDir::Backward => {
+            let end = match from_idx {
+                Some(i) => i.min(len),
+                None => len,
+            };
+            for idx in (0..end).rev() {
+                if matches(idx) {
+                    last_hit = Some(idx);
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    last_hit
+}
+
 /// Session-local process-mark bitmap and undo/yank stack (`#`,
 /// `M-#`, `M P w`, `M P y`).  Strictly in-memory; never persisted to
 /// SQLite.
@@ -249,6 +334,59 @@ impl ProcessMarkState {
         if !self.marked.remove(aid) {
             self.marked.insert(aid);
         }
+    }
+
+    /// Add all `aids` to the process-marked set.
+    pub fn set_many(&mut self, aids: &[u32]) {
+        for &aid in aids {
+            self.marked.insert(aid);
+        }
+    }
+
+    /// Remove all `aids` from the process-marked set.
+    pub fn clear_many(&mut self, aids: &[u32]) {
+        for &aid in aids {
+            self.marked.remove(aid);
+        }
+    }
+
+    /// Toggle each `aid` in `aids` in the process-marked set.
+    pub fn toggle_many(&mut self, aids: &[u32]) {
+        for &aid in aids {
+            self.toggle(aid);
+        }
+    }
+
+    /// Replace the process-marked set with `aids`.
+    pub fn replace(&mut self, aids: &[u32]) {
+        self.marked.clear();
+        for &aid in aids {
+            self.marked.insert(aid);
+        }
+    }
+
+    /// Return all process-marked `aid`s present in `entries` in
+    /// snapshot display order.
+    #[must_use]
+    pub fn ordered_in_entries(
+        &self,
+        entries: &[SnapshotEntry],
+    ) -> Vec<u32> {
+        if self.marked.is_empty() {
+            return Vec::new();
+        }
+        entries
+            .iter()
+            .filter(|e| self.marked.contains(e.aid))
+            .map(|e| e.aid)
+            .collect()
+    }
+
+    /// Push the current process-marked set onto the stack and clear
+    /// it (`M P k`, `gnus-summary-kill-process-mark`).
+    pub fn kill_stack(&mut self) {
+        let prev = std::mem::take(&mut self.marked);
+        self.stack.push(prev);
     }
 
     /// Clear all current process marks (`M P U`).
@@ -322,6 +460,56 @@ impl ProcessMarkState {
     pub fn stack_depth(&self) -> usize {
         self.stack.len()
     }
+}
+
+/// Normalize a subject into a multi-part series key matching Gnus
+/// `gnus-uu-reginize-string` heuristics (`M P s`, `M P S`, `M P a`).
+///
+/// Strips `Re:` / `Fwd:` prefixes, replaces multi-part counters such
+/// as `(1/5)`, `[02/10]`, `part 3 of 5`, and runs of digits with a
+/// canonical placeholder, and collapses ASCII whitespace lowercase.
+#[must_use]
+pub fn normalize_series_key(subject: &str) -> String {
+    let mut s = subject.trim();
+    loop {
+        let lower = s.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("re:") {
+            s = s[s.len() - rest.len()..].trim_start();
+        } else if let Some(rest) = lower.strip_prefix("fwd:") {
+            s = s[s.len() - rest.len()..].trim_start();
+        } else if let Some(rest) = lower.strip_prefix("fw:") {
+            s = s[s.len() - rest.len()..].trim_start();
+        } else {
+            break;
+        }
+    }
+
+    let mut out = String::with_capacity(s.len());
+    let mut in_digits = false;
+    let mut last_space = true;
+    for ch in s.chars() {
+        if ch.is_ascii_digit() {
+            if !in_digits {
+                out.push('#');
+                in_digits = true;
+                last_space = false;
+            }
+        } else {
+            in_digits = false;
+            if ch.is_whitespace() {
+                if !last_space {
+                    out.push(' ');
+                    last_space = true;
+                }
+            } else {
+                for lc in ch.to_lowercase() {
+                    out.push(lc);
+                }
+                last_space = false;
+            }
+        }
+    }
+    out.trim().to_owned()
 }
 
 /// Caller intent following the Gnus `Process/Prefix` convention

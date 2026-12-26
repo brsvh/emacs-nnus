@@ -257,6 +257,188 @@ impl MarkOp {
     }
 }
 
+/// High-level Summary mark mutation applied atomically across one or
+/// more [`ArticleMark`] bitmaps.
+///
+/// Primary marks follow Gnus mutual-exclusivity rules:
+/// - Unread family (`Unread`/`Clear`, `Tick`, `Dormant`) clears
+///   `ArticleMark::Read`.
+/// - Read family (`Read`, `Expirable`, `Killed`) sets
+///   `ArticleMark::Read`.
+/// - Secondary marks (`Replied`, `Forwarded`, `Saved`, `Seen`,
+///   `Downloadable`) toggle only their own bit without altering
+///   primary read/ticked/dormant state.
+///
+/// Compile-time exhaustive mapping to [`ArticleMark`] makes it
+/// impossible for `marks.apply` to mutate [`SyncRange`].
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum MarkAction {
+    /// Mark read (`d`/`D`): set `Read`, clear `Ticked`/`Dormant`/
+    /// `Expirable`/`Killed`.
+    Read,
+    /// Clear primary marks (`M-u`/`M-U`): clear `Read`/`Ticked`/
+    /// `Dormant`/`Expirable`/`Killed`.
+    Unread,
+    /// Alias of [`Self::Unread`] (`clear`).
+    Clear,
+    /// Mark ticked (`!`/`u`/`U`): set `Ticked`, clear `Read`/
+    /// `Dormant`/`Expirable`/`Killed`.
+    Tick,
+    /// Clear `Ticked` bit only.
+    Untick,
+    /// Mark dormant (`?`): set `Dormant`, clear `Read`/`Ticked`/
+    /// `Expirable`/`Killed`.
+    Dormant,
+    /// Clear `Dormant` bit only.
+    Undormant,
+    /// Mark expirable (`E`): set `Expirable` and `Read`, clear
+    /// `Ticked`/`Dormant`/`Killed`.
+    Expirable,
+    /// Clear `Expirable` bit only.
+    Unexpirable,
+    /// Mark killed (`K`): set `Killed` and `Read`, clear
+    /// `Ticked`/`Dormant`/`Expirable`.
+    Killed,
+    /// Clear `Killed` bit only.
+    Unkilled,
+    /// Set `Replied` secondary bit.
+    Replied,
+    /// Clear `Replied` secondary bit.
+    Unreplied,
+    /// Set `Forwarded` secondary bit.
+    Forwarded,
+    /// Clear `Forwarded` secondary bit.
+    Unforwarded,
+    /// Set `Saved` secondary bit.
+    Saved,
+    /// Clear `Saved` secondary bit.
+    Unsaved,
+    /// Set `Seen` secondary bit.
+    Seen,
+    /// Clear `Seen` secondary bit.
+    Unseen,
+    /// Set `Downloadable` secondary bit.
+    Downloadable,
+    /// Clear `Downloadable` secondary bit.
+    Undownloadable,
+}
+
+impl MarkAction {
+    /// Return `(set_marks, clear_marks)` slices of [`ArticleMark`]
+    /// mutated atomically by this action.
+    #[must_use]
+    pub const fn transitions(
+        self,
+    ) -> (&'static [ArticleMark], &'static [ArticleMark]) {
+        match self {
+            Self::Read => (
+                &[ArticleMark::Read],
+                &[
+                    ArticleMark::Ticked,
+                    ArticleMark::Dormant,
+                    ArticleMark::Expirable,
+                    ArticleMark::Killed,
+                ],
+            ),
+            Self::Unread | Self::Clear => (
+                &[],
+                &[
+                    ArticleMark::Read,
+                    ArticleMark::Ticked,
+                    ArticleMark::Dormant,
+                    ArticleMark::Expirable,
+                    ArticleMark::Killed,
+                ],
+            ),
+            Self::Tick => (
+                &[ArticleMark::Ticked],
+                &[
+                    ArticleMark::Read,
+                    ArticleMark::Dormant,
+                    ArticleMark::Expirable,
+                    ArticleMark::Killed,
+                ],
+            ),
+            Self::Untick => (&[], &[ArticleMark::Ticked]),
+            Self::Dormant => (
+                &[ArticleMark::Dormant],
+                &[
+                    ArticleMark::Read,
+                    ArticleMark::Ticked,
+                    ArticleMark::Expirable,
+                    ArticleMark::Killed,
+                ],
+            ),
+            Self::Undormant => (&[], &[ArticleMark::Dormant]),
+            Self::Expirable => (
+                &[ArticleMark::Expirable, ArticleMark::Read],
+                &[
+                    ArticleMark::Ticked,
+                    ArticleMark::Dormant,
+                    ArticleMark::Killed,
+                ],
+            ),
+            Self::Unexpirable => (&[], &[ArticleMark::Expirable]),
+            Self::Killed => (
+                &[ArticleMark::Killed, ArticleMark::Read],
+                &[
+                    ArticleMark::Ticked,
+                    ArticleMark::Dormant,
+                    ArticleMark::Expirable,
+                ],
+            ),
+            Self::Unkilled => (&[], &[ArticleMark::Killed]),
+            Self::Replied => (&[ArticleMark::Replied], &[]),
+            Self::Unreplied => (&[], &[ArticleMark::Replied]),
+            Self::Forwarded => (&[ArticleMark::Forwarded], &[]),
+            Self::Unforwarded => (&[], &[ArticleMark::Forwarded]),
+            Self::Saved => (&[ArticleMark::Saved], &[]),
+            Self::Unsaved => (&[], &[ArticleMark::Saved]),
+            Self::Seen => (&[ArticleMark::Seen], &[]),
+            Self::Unseen => (&[], &[ArticleMark::Seen]),
+            Self::Downloadable => (&[ArticleMark::Downloadable], &[]),
+            Self::Undownloadable => {
+                (&[], &[ArticleMark::Downloadable])
+            }
+        }
+    }
+
+    /// Return `Some(true)` if `ArticleMark::Read` is set,
+    /// `Some(false)` if cleared, or `None` if `Read` is untouched.
+    #[must_use]
+    pub const fn read_effect(self) -> Option<bool> {
+        match self {
+            Self::Read | Self::Expirable | Self::Killed => Some(true),
+            Self::Unread
+            | Self::Clear
+            | Self::Tick
+            | Self::Dormant => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Return whether this action can change `global_marks`
+    /// (`ReadAll`, `TickedAny`, or `DormantAny`).
+    #[must_use]
+    pub const fn affects_global_marks(self) -> bool {
+        matches!(
+            self,
+            Self::Read
+                | Self::Unread
+                | Self::Clear
+                | Self::Tick
+                | Self::Untick
+                | Self::Dormant
+                | Self::Undormant
+                | Self::Expirable
+                | Self::Killed
+        )
+    }
+}
+
 /// Incremental operation recorded in `global_marks_journal.op`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i64)]

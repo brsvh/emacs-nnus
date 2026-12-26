@@ -395,6 +395,8 @@ pub(crate) async fn handle_view_open(
     let filter = SnapshotFilter {
         include_read: params.all,
         limit_count: params.last,
+        include_all_ticked: params.include_ticked,
+        include_all_dormant: params.include_dormant,
     };
 
     let st = Arc::clone(state);

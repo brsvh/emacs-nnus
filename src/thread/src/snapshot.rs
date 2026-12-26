@@ -20,9 +20,13 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, Ordering};
 
 use nnus_core::{Aid, GroupId};
-use nnus_store::{ArticleMark, StoreReader, deserialize_bitmap};
+use nnus_store::{
+    ArticleMark, MarkAction, StoreReader, deserialize_bitmap,
+};
+use regex::RegexBuilder;
 use roaring::RoaringBitmap;
 use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
@@ -118,13 +122,21 @@ pub enum WindowAnchorPos {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SnapshotFilter {
     /// When `true`, include already-read articles.  When `false`,
-    /// retain only unread, ticked, or dormant articles.
+    /// retain unread and ticked articles plus dormant articles in
+    /// threads that have unread followups (matching Gnus defaults).
     pub include_read: bool,
     /// Optional article count cap applied before threading:
     /// positive `N` selects the `N` latest articles (highest
     /// `artnum`); negative `-N` selects the `N` oldest articles
     /// (lowest `artnum`); `0` produces an empty snapshot.
     pub limit_count: Option<i64>,
+    /// Always include all ticked articles in the group even if
+    /// `limit_count` would otherwise omit older entries (`Y t`).
+    pub include_all_ticked: bool,
+    /// Always include all dormant articles in the group even when
+    /// they have no unread followups or fall outside `limit_count`
+    /// (`Y d`).
+    pub include_all_dormant: bool,
 }
 
 impl SnapshotFilter {
@@ -134,6 +146,8 @@ impl SnapshotFilter {
         Self {
             include_read: true,
             limit_count: None,
+            include_all_ticked: false,
+            include_all_dormant: false,
         }
     }
 
@@ -190,8 +204,10 @@ impl SnapshotEntry {
     }
 }
 
-/// Immutable versioned DFS snapshot of one group.
-#[derive(Debug, Clone)]
+/// Immutable versioned DFS snapshot of one group with lock-free live
+/// `mflags` overlay slots so mark mutations reflect immediately
+/// without cloning or bumping `snap`.
+#[derive(Debug)]
 pub struct ThreadSnapshot {
     /// Monotonic snapshot version number.
     pub snap: u64,
@@ -204,8 +220,50 @@ pub struct ThreadSnapshot {
     /// Sort order (`Activity`, `Date`, or `Num`).
     pub sort: SortOrder,
     entries: Vec<SnapshotEntry>,
+    live_mflags: Vec<AtomicU16>,
     aid_to_index: HashMap<u32, u32>,
     hidden_parents: HashMap<u32, u32>,
+}
+
+impl Clone for ThreadSnapshot {
+    fn clone(&self) -> Self {
+        let live_mflags = self
+            .live_mflags
+            .iter()
+            .map(|a| AtomicU16::new(a.load(Ordering::Relaxed)))
+            .collect();
+        Self {
+            snap: self.snap,
+            group_id: self.group_id,
+            epoch: self.epoch,
+            mode: self.mode,
+            sort: self.sort,
+            entries: self.entries.clone(),
+            live_mflags,
+            aid_to_index: self.aid_to_index.clone(),
+            hidden_parents: self.hidden_parents.clone(),
+        }
+    }
+}
+
+/// Header field selector for regex matching over snapshot rows
+/// (`M P R`, `M P G`, `&`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotMatchField {
+    /// Decoded `Subject` header.
+    Subject,
+    /// Decoded `From` / author header.
+    Author,
+    /// Unix timestamp formatted as decimal or RFC date string.
+    Date,
+    /// Line count formatted as decimal integer.
+    Lines,
+    /// Group article number formatted as decimal integer.
+    Artnum,
+    /// RFC 5322 `Message-ID` header.
+    Mid,
+    /// Match against subject, author, or Message-ID.
+    Any,
 }
 
 /// Hydrated row inside a [`WindowSlice`].
@@ -498,32 +556,404 @@ impl ThreadSnapshot {
         &self.entries
     }
 
-    /// Return the entry at zero-based `index`, if in bounds.
+    /// Return the live `mflags` bitmask at zero-based `index`.
     #[must_use]
-    pub fn entry_at(&self, index: usize) -> Option<SnapshotEntry> {
-        self.entries.get(index).copied()
+    pub fn mflags_at(&self, index: usize) -> u16 {
+        self.live_mflags
+            .get(index)
+            .map_or(0, |a| a.load(Ordering::Relaxed))
     }
 
-    /// Count unread real group articles in this snapshot.
+    /// Return the entry at zero-based `index` with live `mflags`, if
+    /// in bounds.
+    #[must_use]
+    pub fn entry_at(&self, index: usize) -> Option<SnapshotEntry> {
+        let mut e = self.entries.get(index).copied()?;
+        e.mflags = self.mflags_at(index);
+        Some(e)
+    }
+
+    /// Update live `mflags` in place for every real group article in
+    /// `aids` according to [`MarkAction`].
+    pub fn apply_mflags_action(
+        &self,
+        aids: &[u32],
+        action: MarkAction,
+    ) {
+        let (set_bits, clear_bits) = mflags_masks_for_action(action);
+        self.apply_mflags_bits(aids, set_bits, clear_bits);
+    }
+
+    /// Update live `mflags` in place for every real group article in
+    /// `aids` by setting `set_bits` and clearing `clear_bits`.
+    pub fn apply_mflags_bits(
+        &self,
+        aids: &[u32],
+        set_bits: u16,
+        clear_bits: u16,
+    ) {
+        for &aid in aids {
+            if let Some(&idx_u32) = self.aid_to_index.get(&aid) {
+                let idx = idx_u32 as usize;
+                if self.entries[idx].artnum == 0 {
+                    continue;
+                }
+                let _ = self.live_mflags[idx].try_update(
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                    |cur| Some((cur & !clear_bits) | set_bits),
+                );
+            }
+        }
+    }
+
+    /// Count unread real group articles in this snapshot using live
+    /// `mflags`.
     #[must_use]
     pub fn unread_count(&self) -> usize {
         self.entries
             .iter()
-            .filter(|e| {
-                e.artnum > 0 && (e.mflags & MFLAG_UNREAD) != 0
+            .enumerate()
+            .filter(|&(i, e)| {
+                e.artnum > 0
+                    && (self.mflags_at(i) & MFLAG_UNREAD) != 0
             })
             .count()
     }
 
-    /// Count unseen real group articles in this snapshot.
+    /// Count unseen real group articles in this snapshot using live
+    /// `mflags`.
     #[must_use]
     pub fn unseen_count(&self) -> usize {
         self.entries
             .iter()
-            .filter(|e| {
-                e.artnum > 0 && (e.mflags & MFLAG_UNSEEN) != 0
+            .enumerate()
+            .filter(|&(i, e)| {
+                e.artnum > 0
+                    && (self.mflags_at(i) & MFLAG_UNSEEN) != 0
             })
             .count()
+    }
+
+    /// Collect all real group `aid`s in the subthread rooted at
+    /// `anchor_aid` (matching Gnus `gnus-uu-mark-thread`).
+    #[must_use]
+    pub fn subthread_aids(&self, anchor_aid: u32) -> Vec<u32> {
+        let Some(&idx_u32) = self.aid_to_index.get(&anchor_aid)
+        else {
+            return Vec::new();
+        };
+        let idx = idx_u32 as usize;
+        let base_depth = self.entries[idx].depth;
+        let mut out = Vec::new();
+        if self.entries[idx].artnum > 0 {
+            out.push(self.entries[idx].aid);
+        }
+        for e in &self.entries[idx + 1..] {
+            if e.depth <= base_depth {
+                break;
+            }
+            if e.artnum > 0 {
+                out.push(e.aid);
+            }
+        }
+        out
+    }
+
+    /// Collect real group `aid`s from `anchor_aid` (inclusive) to the
+    /// end of the snapshot (`M h`).  When `unread_only` is `true`,
+    /// selects only unticked, non-dormant unread articles.
+    #[must_use]
+    pub fn range_aids_from(
+        &self,
+        anchor_aid: u32,
+        unread_only: bool,
+    ) -> Vec<u32> {
+        let Some(&idx_u32) = self.aid_to_index.get(&anchor_aid)
+        else {
+            return Vec::new();
+        };
+        let start = idx_u32 as usize;
+        self.collect_slice_aids(
+            start,
+            self.entries.len(),
+            unread_only,
+        )
+    }
+
+    /// Collect real group `aid`s strictly before `anchor_aid`
+    /// (`M H`).  When `unread_only` is `true`, selects only unticked,
+    /// non-dormant unread articles.
+    #[must_use]
+    pub fn range_aids_to(
+        &self,
+        anchor_aid: u32,
+        unread_only: bool,
+    ) -> Vec<u32> {
+        let Some(&idx_u32) = self.aid_to_index.get(&anchor_aid)
+        else {
+            return Vec::new();
+        };
+        self.collect_slice_aids(0, idx_u32 as usize, unread_only)
+    }
+
+    /// Collect all real group `aid`s in the snapshot (`M C`, `M C-c`,
+    /// `M P b`).  When `unread_only` is `true`, selects unticked,
+    /// non-dormant unread articles only.
+    #[must_use]
+    pub fn all_aids(&self, unread_only: bool) -> Vec<u32> {
+        self.collect_slice_aids(0, self.entries.len(), unread_only)
+    }
+
+    /// Collect real group `aid`s in the inclusive snapshot index span
+    /// `[lo..=hi]`.  When `unread_only` is `true`, skips read,
+    /// ticked, and dormant articles (`C-w`).
+    #[must_use]
+    pub fn span_aids(
+        &self,
+        start_idx: usize,
+        end_idx: usize,
+        unread_only: bool,
+    ) -> Vec<u32> {
+        if self.entries.is_empty() {
+            return Vec::new();
+        }
+        let lo = start_idx.min(end_idx);
+        let hi = start_idx.max(end_idx).min(self.entries.len() - 1);
+        if lo > hi {
+            return Vec::new();
+        }
+        self.collect_slice_aids(lo, hi + 1, unread_only)
+    }
+
+    fn collect_slice_aids(
+        &self,
+        start: usize,
+        end: usize,
+        unread_only: bool,
+    ) -> Vec<u32> {
+        let mut out = Vec::new();
+        for (idx, e) in self.entries[start..end].iter().enumerate() {
+            if e.artnum == 0 {
+                continue;
+            }
+            if unread_only {
+                let mf = self.mflags_at(start + idx);
+                let is_unread = (mf & MFLAG_UNREAD) != 0;
+                let protected =
+                    (mf & (MFLAG_TICKED | MFLAG_DORMANT)) != 0;
+                if !is_unread || protected {
+                    continue;
+                }
+            }
+            out.push(e.aid);
+        }
+        out
+    }
+
+    /// Return all real group `aid`s in this snapshot whose selected
+    /// header field matches case-insensitive `pattern` (`M P R`,
+    /// `M P G`, `&`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ThreadError::InvalidInput`] on invalid regex syntax
+    /// or [`ThreadError::Store`] on SQLite query failure.
+    pub fn match_field_regex(
+        &self,
+        reader: &StoreReader,
+        field: SnapshotMatchField,
+        pattern: &str,
+    ) -> Result<Vec<u32>, ThreadError> {
+        let re = RegexBuilder::new(pattern)
+            .case_insensitive(true)
+            .size_limit(4 * 1024 * 1024)
+            .build()
+            .map_err(|e| {
+                ThreadError::InvalidArg(format!(
+                    "invalid regexp '{pattern}': {e}"
+                ))
+            })?;
+
+        if field == SnapshotMatchField::Artnum {
+            let mut hits = Vec::new();
+            for e in &self.entries {
+                if e.artnum > 0 && re.is_match(&e.artnum.to_string())
+                {
+                    hits.push(e.aid);
+                }
+            }
+            return Ok(hits);
+        }
+        if field == SnapshotMatchField::Date {
+            let mut hits = Vec::new();
+            for e in &self.entries {
+                if e.artnum > 0 && re.is_match(&e.date.to_string()) {
+                    hits.push(e.aid);
+                }
+            }
+            return Ok(hits);
+        }
+
+        let mut matching = Vec::new();
+        reader.with_conn(|conn| {
+            let mut stmt = conn.prepare_cached(concat!(
+                "SELECT COALESCE(subject, ''), ",
+                "COALESCE(author, ''), ",
+                "COALESCE(lines, 0), mid ",
+                "FROM article WHERE id = ?1"
+            ))?;
+            for e in &self.entries {
+                if e.artnum == 0 {
+                    continue;
+                }
+                let row: Option<(String, String, i64, String)> = stmt
+                    .query_row([i64::from(e.aid)], |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                        ))
+                    })
+                    .optional()?;
+                let Some((subj, auth, lines, mid)) = row else {
+                    continue;
+                };
+                let matched = match field {
+                    SnapshotMatchField::Subject => re.is_match(&subj),
+                    SnapshotMatchField::Author => re.is_match(&auth),
+                    SnapshotMatchField::Lines => {
+                        re.is_match(&lines.to_string())
+                    }
+                    SnapshotMatchField::Mid => re.is_match(&mid),
+                    SnapshotMatchField::Any => {
+                        re.is_match(&subj)
+                            || re.is_match(&auth)
+                            || re.is_match(&mid)
+                    }
+                    SnapshotMatchField::Artnum
+                    | SnapshotMatchField::Date => false,
+                };
+                if matched {
+                    matching.push(e.aid);
+                }
+            }
+            Ok(())
+        })?;
+        Ok(matching)
+    }
+
+    /// Return all real group `aid`s in this snapshot sharing the same
+    /// normalized series key as `seed_aids` (`M P s`, `M P S`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ThreadError`] on SQLite query failure.
+    pub fn series_aids(
+        &self,
+        reader: &StoreReader,
+        seed_aids: &[u32],
+    ) -> Result<Vec<u32>, ThreadError> {
+        if seed_aids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut keys: HashSet<String> = HashSet::new();
+        reader.with_conn(|conn| {
+            let mut sel = conn.prepare_cached(concat!(
+                "SELECT COALESCE(subject, '') ",
+                "FROM article WHERE id = ?1"
+            ))?;
+            for &aid in seed_aids {
+                if let Some(subj) = sel
+                    .query_row([i64::from(aid)], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .optional()?
+                {
+                    let key =
+                        crate::view::normalize_series_key(&subj);
+                    if !key.is_empty() {
+                        keys.insert(key);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut matched = Vec::new();
+        reader.with_conn(|conn| {
+            let mut sel = conn.prepare_cached(concat!(
+                "SELECT COALESCE(subject, '') ",
+                "FROM article WHERE id = ?1"
+            ))?;
+            for e in &self.entries {
+                if e.artnum == 0 {
+                    continue;
+                }
+                if let Some(subj) = sel
+                    .query_row([i64::from(e.aid)], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .optional()?
+                {
+                    let key =
+                        crate::view::normalize_series_key(&subj);
+                    if keys.contains(&key) {
+                        matched.push(e.aid);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        Ok(matched)
+    }
+
+    /// Return all real group `aid`s in this snapshot grouped in
+    /// series order (`M P a`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ThreadError`] on SQLite query failure.
+    pub fn all_series_ordered_aids(
+        &self,
+        reader: &StoreReader,
+    ) -> Result<Vec<u32>, ThreadError> {
+        let mut order: Vec<String> = Vec::new();
+        let mut buckets: HashMap<String, Vec<u32>> = HashMap::new();
+        reader.with_conn(|conn| {
+            let mut sel = conn.prepare_cached(concat!(
+                "SELECT COALESCE(subject, '') ",
+                "FROM article WHERE id = ?1"
+            ))?;
+            for e in &self.entries {
+                if e.artnum == 0 {
+                    continue;
+                }
+                let subj = sel
+                    .query_row([i64::from(e.aid)], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .optional()?
+                    .unwrap_or_default();
+                let key = crate::view::normalize_series_key(&subj);
+                if !buckets.contains_key(&key) {
+                    order.push(key.clone());
+                }
+                buckets.entry(key).or_default().push(e.aid);
+            }
+            Ok(())
+        })?;
+        let mut out = Vec::with_capacity(self.entries.len());
+        for key in order {
+            if let Some(mut v) = buckets.remove(&key) {
+                out.append(&mut v);
+            }
+        }
+        Ok(out)
     }
 
     /// Look up the [`Aid`] of a group article number (`artnum`) in
@@ -588,6 +1018,31 @@ impl ThreadSnapshot {
         before: usize,
         after: usize,
     ) -> Result<WindowSlice, ThreadError> {
+        self.slice_window_with_process(
+            reader, anchor, at, prev_index, before, after, None,
+        )
+    }
+
+    /// Resolve `anchor` and hydrate the requested window slice with
+    /// live `mflags` and optional session `process` marks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ThreadError`] if hydrating display columns fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "slicing takes anchor, span, and process overlay"
+    )]
+    pub fn slice_window_with_process(
+        &self,
+        reader: &StoreReader,
+        anchor: Option<Aid>,
+        at: WindowAnchorPos,
+        prev_index: Option<usize>,
+        before: usize,
+        after: usize,
+        process: Option<&RoaringBitmap>,
+    ) -> Result<WindowSlice, ThreadError> {
         if self.entries.is_empty() {
             return Ok(WindowSlice {
                 snap: self.snap,
@@ -617,7 +1072,15 @@ impl ThreadSnapshot {
                 "COALESCE(subject, ''), mid, state ",
                 "FROM article WHERE id = ?1"
             ))?;
-            for (offset, &entry) in slice.iter().enumerate() {
+            for (offset, &base_entry) in slice.iter().enumerate() {
+                let mut entry = base_entry;
+                let mut mf = self.mflags_at(start + offset);
+                if process.is_some_and(|bm| bm.contains(entry.aid)) {
+                    mf |= MFLAG_PROCESSABLE;
+                } else {
+                    mf &= !MFLAG_PROCESSABLE;
+                }
+                entry.mflags = mf;
                 let (lines, author, subject, mid, state): (
                     i64,
                     String,
@@ -756,7 +1219,10 @@ impl ThreadSnapshot {
             WindowAnchorPos::UnreadFirst => self
                 .entries
                 .iter()
-                .position(|e| (e.mflags & MFLAG_UNREAD) != 0)
+                .enumerate()
+                .position(|(i, _)| {
+                    (self.mflags_at(i) & MFLAG_UNREAD) != 0
+                })
                 .unwrap_or(0),
         };
         Ok((idx, false))
@@ -944,10 +1410,55 @@ fn build_snapshot_in_conn(
         }
     }
 
+    // Preserve extra ticked / dormant rows when `Y t` or `Y d`
+    // requests pulling them into a capped or unread-only view.
+    let mut forced_extra: Vec<RawRow> = Vec::new();
+    if filter.include_all_ticked || filter.include_all_dormant {
+        for r in &raw {
+            let want_t = filter.include_all_ticked
+                && (r.mflags & MFLAG_TICKED) != 0;
+            let want_d = filter.include_all_dormant
+                && (r.mflags & MFLAG_DORMANT) != 0;
+            if want_t || want_d {
+                forced_extra.push(RawRow {
+                    aid: r.aid,
+                    num: r.num,
+                    parent: r.parent,
+                    root: r.root,
+                    date: r.date,
+                    tflags: r.tflags,
+                    mflags: r.mflags,
+                });
+            }
+        }
+    }
+
     if !filter.include_read {
+        // Strict Gnus dormant rule: dormant articles stay hidden on
+        // unread-only entry unless their thread contains an unread
+        // non-dormant article or `include_all_dormant` is set.
+        let mut unread_roots: HashSet<u32> = HashSet::new();
+        if !filter.include_all_dormant {
+            for r in &raw {
+                if (r.mflags & MFLAG_UNREAD) != 0
+                    && (r.mflags & MFLAG_DORMANT) == 0
+                {
+                    unread_roots.insert(r.root);
+                }
+            }
+        }
         raw.retain(|r| {
-            (r.mflags & (MFLAG_UNREAD | MFLAG_TICKED | MFLAG_DORMANT))
-                != 0
+            let is_ticked = (r.mflags & MFLAG_TICKED) != 0;
+            let is_dormant = (r.mflags & MFLAG_DORMANT) != 0;
+            let is_unread = (r.mflags & MFLAG_UNREAD) != 0;
+            if is_ticked {
+                true
+            } else if is_dormant {
+                filter.include_all_dormant
+                    || unread_roots.contains(&r.root)
+            } else {
+                is_unread
+            }
         });
     }
     if let Some(limit) = filter.limit_count {
@@ -963,6 +1474,20 @@ fn build_snapshot_in_conn(
             let keep = usize::try_from(limit.unsigned_abs())
                 .unwrap_or(usize::MAX);
             raw.truncate(keep);
+        }
+    }
+    if !forced_extra.is_empty() {
+        let existing: HashSet<u32> =
+            raw.iter().map(|r| r.aid).collect();
+        let mut added = false;
+        for extra in forced_extra {
+            if !existing.contains(&extra.aid) {
+                raw.push(extra);
+                added = true;
+            }
+        }
+        if added {
+            raw.sort_unstable_by_key(|r| (r.num, r.aid));
         }
     }
     if filter.is_filtered() {
@@ -1288,6 +1813,8 @@ fn build_snapshot_in_conn(
         }
     }
 
+    let live_mflags =
+        entries.iter().map(|e| AtomicU16::new(e.mflags)).collect();
     Ok(ThreadSnapshot {
         snap,
         group_id,
@@ -1295,9 +1822,49 @@ fn build_snapshot_in_conn(
         mode,
         sort,
         entries,
+        live_mflags,
         aid_to_index,
         hidden_parents,
     })
+}
+
+fn mflags_masks_for_action(action: MarkAction) -> (u16, u16) {
+    let (set_marks, clear_marks) = action.transitions();
+    let mut set_bits = 0u16;
+    let mut clear_bits = 0u16;
+    for &kind in set_marks {
+        match kind {
+            ArticleMark::Read => clear_bits |= MFLAG_UNREAD,
+            ArticleMark::Seen => clear_bits |= MFLAG_UNSEEN,
+            ArticleMark::Ticked => set_bits |= MFLAG_TICKED,
+            ArticleMark::Dormant => set_bits |= MFLAG_DORMANT,
+            ArticleMark::Expirable => set_bits |= MFLAG_EXPIRABLE,
+            ArticleMark::Killed => set_bits |= MFLAG_KILLED,
+            ArticleMark::Replied => set_bits |= MFLAG_REPLIED,
+            ArticleMark::Forwarded => set_bits |= MFLAG_FORWARDED,
+            ArticleMark::Saved => set_bits |= MFLAG_SAVED,
+            ArticleMark::Downloadable => {
+                set_bits |= MFLAG_DOWNLOADABLE;
+            }
+        }
+    }
+    for &kind in clear_marks {
+        match kind {
+            ArticleMark::Read => set_bits |= MFLAG_UNREAD,
+            ArticleMark::Seen => set_bits |= MFLAG_UNSEEN,
+            ArticleMark::Ticked => clear_bits |= MFLAG_TICKED,
+            ArticleMark::Dormant => clear_bits |= MFLAG_DORMANT,
+            ArticleMark::Expirable => clear_bits |= MFLAG_EXPIRABLE,
+            ArticleMark::Killed => clear_bits |= MFLAG_KILLED,
+            ArticleMark::Replied => clear_bits |= MFLAG_REPLIED,
+            ArticleMark::Forwarded => clear_bits |= MFLAG_FORWARDED,
+            ArticleMark::Saved => clear_bits |= MFLAG_SAVED,
+            ArticleMark::Downloadable => {
+                clear_bits |= MFLAG_DOWNLOADABLE;
+            }
+        }
+    }
+    (set_bits, clear_bits)
 }
 
 fn build_flat_snapshot(
@@ -1333,6 +1900,8 @@ fn build_flat_snapshot(
         });
     }
 
+    let live_mflags =
+        entries.iter().map(|e| AtomicU16::new(e.mflags)).collect();
     ThreadSnapshot {
         snap,
         group_id,
@@ -1340,6 +1909,7 @@ fn build_flat_snapshot(
         mode: ViewMode::Flat,
         sort,
         entries,
+        live_mflags,
         aid_to_index,
         hidden_parents: HashMap::new(),
     }
@@ -1726,7 +2296,7 @@ mod tests {
             &HashSet::new(),
             SnapshotFilter {
                 include_read: false,
-                limit_count: None,
+                ..SnapshotFilter::default()
             },
         )
         .map_err(|e| e.to_string())?;
@@ -1766,6 +2336,7 @@ mod tests {
             SnapshotFilter {
                 include_read: true,
                 limit_count: Some(2),
+                ..SnapshotFilter::default()
             },
         )
         .map_err(|e| e.to_string())?;
@@ -1784,6 +2355,7 @@ mod tests {
             SnapshotFilter {
                 include_read: true,
                 limit_count: Some(-2),
+                ..SnapshotFilter::default()
             },
         )
         .map_err(|e| e.to_string())?;
@@ -1794,6 +2366,123 @@ mod tests {
         if let Some(parent) = db.parent() {
             let _ = std::fs::remove_dir_all(parent);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn live_mflags_dormant_filtering_subthread_and_series()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "nnus-thread-live-mflags-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let db = dir.join("meta.sqlite");
+
+        let writer = nnus_store::StoreWriter::open(&db)
+            .map_err(|e| e.to_string())?;
+        let sid = writer
+            .ensure_server("nntp", "srv", "{}")
+            .map_err(|e| e.to_string())?;
+        let rows = [
+            concat!(
+                "comp.mark\t1\tPatch [1/2] core\tAlice <a@ex>\t",
+                "Thu, 01 Jan 2026 00:00:00 +0000\t<p1@ex>\t\t",
+                "100\t10\tXref: srv comp.mark:1"
+            ),
+            concat!(
+                "comp.mark\t2\tRe: Patch [2/2] core\tBob <b@ex>\t",
+                "Thu, 01 Jan 2026 00:01:00 +0000\t<p2@ex>\t<p1@ex>\t",
+                "100\t12\tXref: srv comp.mark:2"
+            ),
+            concat!(
+                "comp.mark\t3\tStandalone dormant\tCarol <c@ex>\t",
+                "Thu, 01 Jan 2026 00:02:00 +0000\t<d1@ex>\t\t",
+                "100\t8\tXref: srv comp.mark:3"
+            ),
+        ]
+        .iter()
+        .map(|l| {
+            parse_overview_tsv_line(l)
+                .ok_or_else(|| format!("bad tsv: {l}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+        import_and_stitch_overviews(&writer, sid, rows)
+            .map_err(|e| e.to_string())?;
+        let gid = writer
+            .ensure_group(sid, "comp.mark", 0)
+            .map_err(|e| e.to_string())?;
+        // Mark #3 dormant (standalone, no unread followups).
+        writer
+            .apply_marks(gid, vec![3], MarkOp::Dormant)
+            .map_err(|e| e.to_string())?;
+        writer.shutdown().map_err(|e| e.to_string())?;
+
+        let reader = nnus_store::StoreReader::open(&db)
+            .map_err(|e| e.to_string())?;
+
+        // Strict Gnus unread-only hides standalone dormant #3.
+        let s_default = ThreadSnapshot::build_filtered(
+            &reader,
+            gid,
+            1,
+            ViewMode::Threaded,
+            SortOrder::Artnum,
+            &HashSet::new(),
+            SnapshotFilter {
+                include_read: false,
+                ..SnapshotFilter::default()
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        let nums_default: Vec<u32> =
+            s_default.entries().iter().map(|e| e.artnum).collect();
+        assert_eq!(nums_default, vec![1, 2]);
+
+        // `include_all_dormant: true` (`Y d`) pulls dormant #3 in.
+        let s_dorm = ThreadSnapshot::build_filtered(
+            &reader,
+            gid,
+            2,
+            ViewMode::Threaded,
+            SortOrder::Artnum,
+            &HashSet::new(),
+            SnapshotFilter {
+                include_read: false,
+                include_all_dormant: true,
+                ..SnapshotFilter::default()
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        let nums_dorm: Vec<u32> =
+            s_dorm.entries().iter().map(|e| e.artnum).collect();
+        assert_eq!(nums_dorm, vec![1, 2, 3]);
+
+        // Live atomic mflags update + subthread + regex + series.
+        let a1 = s_dorm.entries()[0].aid;
+        let a2 = s_dorm.entries()[1].aid;
+        assert_eq!(s_dorm.subthread_aids(a1), vec![a1, a2]);
+        assert_eq!(s_dorm.unread_count(), 3);
+        s_dorm.apply_mflags_action(&[a1], MarkAction::Read);
+        assert_eq!(s_dorm.unread_count(), 2);
+        assert_eq!(s_dorm.mflags_at(0) & MFLAG_UNREAD, 0);
+
+        let rx_hits = s_dorm
+            .match_field_regex(
+                &reader,
+                SnapshotMatchField::Subject,
+                "patch.*core",
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(rx_hits, vec![a1, a2]);
+
+        let ser = s_dorm
+            .series_aids(&reader, &[a1])
+            .map_err(|e| e.to_string())?;
+        assert_eq!(ser, vec![a1, a2]);
+
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }

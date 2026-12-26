@@ -32,8 +32,8 @@ pub use hash::{
     parse_rfc2822_timestamp, subj_hash,
 };
 pub use marks::{
-    ArticleMark, GlobalMarkKind, GlobalMarks, JournalOp, MarkOp,
-    SyncRange, deserialize_bitmap, parse_num_ranges,
+    ArticleMark, GlobalMarkKind, GlobalMarks, JournalOp, MarkAction,
+    MarkOp, SyncRange, deserialize_bitmap, parse_num_ranges,
     serialize_bitmap,
 };
 pub use reader::{
@@ -63,7 +63,7 @@ pub use state::{
 };
 pub use writer::{
     ActiveGroupEntry, EpochRemapResult, FetchedBodyUpdate,
-    ImportBatchResult, MarkUpdateResult, OverviewRow, PackMetaUpdate,
-    ReferredArticleUpdate, StoreWriter, parse_overview_tsv_line,
-    persist_group_descriptions,
+    ImportBatchResult, MarkBatchResult, MarkUpdateResult,
+    OverviewRow, PackMetaUpdate, ReferredArticleUpdate, StoreWriter,
+    parse_overview_tsv_line, persist_group_descriptions,
 };
