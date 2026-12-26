@@ -710,6 +710,67 @@ fn daemon_show_stage_lru_quota_and_no_tmpfs_degrade()
             String::from_utf8_lossy(&dup_reply.json)
                 .contains("session_in_use")
         );
+        // Re-hello on an already-authenticated second connection with
+        // an in-use session ID must return `session_in_use` AND
+        // preserve that connection's existing active session.
+        let (h_other, _) = rpc_roundtrip(
+            &mut s_unauth,
+            3,
+            "hello",
+            serde_json::to_value(&HelloParams {
+                proto: PROTOCOL_VERSION,
+                client: "m7-other".to_owned(),
+                emacs: None,
+                session: "m7-other-sess".to_owned(),
+            })
+            .map_err(|e| e.to_string())?,
+        )?;
+        let other_hello: HelloResult =
+            serde_json::from_value(h_other)
+                .map_err(|e| e.to_string())?;
+        assert!(other_hello.stage.is_some());
+
+        let dup_rehello = RequestEnvelope {
+            i: 4,
+            m: "hello".to_owned(),
+            p: serde_json::to_value(&HelloParams {
+                proto: PROTOCOL_VERSION,
+                client: "m7-other".to_owned(),
+                emacs: None,
+                session: "m7-lru-sess".to_owned(),
+            })
+            .map_err(|e| e.to_string())?,
+        };
+        RawFrame::from_json(
+            FrameKind::Request,
+            &dup_rehello,
+            Vec::new(),
+        )
+        .map_err(|e| e.to_string())?
+        .write_to(&mut s_unauth)
+        .map_err(|e| e.to_string())?;
+        let rehello_err = RawFrame::read_from(&mut s_unauth)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| {
+                "EOF waiting for rehello session_in_use".to_owned()
+            })?;
+        assert_eq!(rehello_err.kind, FrameKind::Error);
+        assert!(
+            String::from_utf8_lossy(&rehello_err.json)
+                .contains("session_in_use")
+        );
+
+        // Existing `m7-other-sess` must still be active and usable!
+        let (st_after, _) = rpc_roundtrip(
+            &mut s_unauth,
+            5,
+            "stage.stats",
+            serde_json::json!({}),
+        )?;
+        let st_after_parsed: StageStatsResult =
+            serde_json::from_value(st_after)
+                .map_err(|e| e.to_string())?;
+        assert!(st_after_parsed.sessions >= 2);
         drop(s_unauth);
 
         // Verify `nnusctl stage stats --json` reports the eviction.

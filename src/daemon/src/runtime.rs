@@ -90,11 +90,24 @@ impl DaemonPaths {
             explicit_db.map(Path::to_path_buf).unwrap_or(xdg.meta_db);
 
         // Staging bypass is ONLY allowed under a real tmpfs
-        // `$XDG_RUNTIME_DIR`.  Never fall back to `/tmp`.
+        // directory guarded by this daemon's own `InstanceLock`.
+        // When `--socket` is explicit, isolate `stage/` beside the
+        // explicit socket so secondary instances never sweep or
+        // collide with the primary daemon's stage directory.  Never
+        // fall back to `/tmp` (non-tmpfs returns `(None, None)`).
         let (stage_root, stage_global_quota_bytes) =
-            match &xdg.runtime {
-                Some(rt) => probe_tmpfs_stage(&rt.stage_dir),
-                None => (None, None),
+            if explicit_socket.is_some() {
+                match &xdg.runtime {
+                    Some(_) => {
+                        probe_tmpfs_stage(&runtime_dir.join("stage"))
+                    }
+                    None => (None, None),
+                }
+            } else {
+                match &xdg.runtime {
+                    Some(rt) => probe_tmpfs_stage(&rt.stage_dir),
+                    None => (None, None),
+                }
             };
 
         Ok(Self {
@@ -255,5 +268,32 @@ mod linux {
         let bsize = u64::try_from(stat.f_bsize).ok()?;
         let total = stat.f_blocks.checked_mul(bsize)?;
         Some(total / 10)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_socket_isolates_stage_dir_beside_socket() {
+        let sock = PathBuf::from("/tmp/nnus-rt-iso-test/nnusd.sock");
+        let Ok(paths) = DaemonPaths::resolve(Some(&sock), None, None)
+        else {
+            return;
+        };
+        assert_eq!(
+            paths.runtime_dir,
+            PathBuf::from("/tmp/nnus-rt-iso-test")
+        );
+        // If `/tmp` is non-tmpfs (e.g. btrfs), stage_root must be
+        // `None`; if `/tmp` is tmpfs, it must stay beside `--socket`
+        // and never point at `$XDG_RUNTIME_DIR/nnus/stage`.
+        if let Some(root) = paths.stage_root {
+            assert_eq!(
+                root,
+                PathBuf::from("/tmp/nnus-rt-iso-test/stage")
+            );
+        }
     }
 }

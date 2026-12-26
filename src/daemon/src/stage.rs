@@ -15,13 +15,13 @@
 
 //! Quota-enforced LRU manager for `$XDG_RUNTIME_DIR/nnus/stage/`.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use nnus_proto::{MAX_BLOB_BYTES, StageStatsResult};
 
@@ -38,15 +38,68 @@ struct StageEntry {
     name: String,
     path: PathBuf,
     bytes: u64,
+    writing: bool,
 }
 
 #[derive(Debug)]
 struct StageInner {
     sessions: HashMap<String, (PathBuf, u64)>,
     lru: VecDeque<StageEntry>,
+    pinned: HashMap<(String, String), usize>,
     bytes_used: u64,
     evictions: u64,
     evicted_bytes: u64,
+}
+
+/// RAII guard pinning staged parts of an in-flight multi-part
+/// response against both per-session and cross-session global LRU
+/// eviction until the response is built.
+#[derive(Debug)]
+pub(crate) struct StagePinGuard {
+    mgr: Arc<StageManager>,
+    session: String,
+    names: Vec<String>,
+}
+
+impl StagePinGuard {
+    /// Create a new pin guard for `session`.
+    pub(crate) fn new(
+        mgr: Arc<StageManager>,
+        session: String,
+    ) -> Self {
+        Self {
+            mgr,
+            session,
+            names: Vec::new(),
+        }
+    }
+
+    fn record_pin(&mut self, name: String) {
+        self.names.push(name);
+    }
+}
+
+impl Drop for StagePinGuard {
+    fn drop(&mut self) {
+        if self.names.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .mgr
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for name in self.names.drain(..) {
+            let key = (self.session.clone(), name);
+            if let Some(cnt) = guard.pinned.get_mut(&key) {
+                if *cnt <= 1 {
+                    guard.pinned.remove(&key);
+                } else {
+                    *cnt -= 1;
+                }
+            }
+        }
+    }
 }
 
 /// Shared `tmpfs` staging directory manager with per-session and
@@ -88,6 +141,7 @@ impl StageManager {
             inner: Mutex::new(StageInner {
                 sessions: HashMap::new(),
                 lru: VecDeque::new(),
+                pinned: HashMap::new(),
                 bytes_used: 0,
                 evictions: 0,
                 evicted_bytes: 0,
@@ -98,6 +152,19 @@ impl StageManager {
     /// Return `true` when `tmpfs` staging bypass is active.
     pub(crate) fn is_enabled(&self) -> bool {
         self.root.is_some()
+    }
+
+    /// Return `true` when `session` has an initialized staging
+    /// directory.
+    pub(crate) fn has_session(&self, session: &str) -> bool {
+        if self.root.is_none() {
+            return false;
+        }
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.sessions.contains_key(session)
     }
 
     /// Sweep any leftover session directories/files inside `stage/`
@@ -182,6 +249,7 @@ impl StageManager {
                     true
                 }
             });
+            guard.pinned.retain(|(s, _), _| s != session);
             guard.bytes_used =
                 guard.bytes_used.saturating_sub(removed_bytes);
             guard.sessions.remove(session).map(|(d, _)| d)
@@ -200,6 +268,7 @@ impl StageManager {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.lru.clear();
+            guard.pinned.clear();
             guard.bytes_used = 0;
             guard.sessions.drain().map(|(_, (dir, _))| dir).collect()
         };
@@ -209,31 +278,31 @@ impl StageManager {
     }
 
     /// Write a `0600` staged file under `stage/<session>/<name>`,
-    /// evicting oldest LRU files as needed to stay within both
-    /// per-session and global quotas.
+    /// evicting oldest unpinned LRU files as needed to stay within
+    /// both per-session and global quotas.
     pub(crate) fn write_file(
         &self,
         session: &str,
         name: &str,
         data: &[u8],
     ) -> io::Result<PathBuf> {
-        let empty = HashSet::new();
-        self.write_file_pinned(session, name, data, &empty)
+        self.write_file_pinned(session, name, data, None)
     }
 
-    /// Write a `0600` staged file while refusing to evict any entry
-    /// in `session` whose filename is in `pinned` (protecting
-    /// earlier parts of an in-flight multi-part response).
+    /// Write a `0600` staged file while globally protecting every
+    /// currently writing or pinned entry across all sessions.
     ///
-    /// Quota is reserved under the mutex BEFORE writing to disk via
-    /// an exclusive temp file + atomic `rename`, rolling back cleanly
-    /// if I/O fails.
+    /// When `pin_guard` is `Some`, the newly written entry is
+    /// atomically pinned before releasing the mutex and stays pinned
+    /// until `pin_guard` is dropped.  If disk I/O fails before
+    /// `rename`, any replaced entry is restored so quota accounting
+    /// remains exact.
     pub(crate) fn write_file_pinned(
         &self,
         session: &str,
         name: &str,
         data: &[u8],
-        pinned: &HashSet<String>,
+        pin_guard: Option<&mut StagePinGuard>,
     ) -> io::Result<PathBuf> {
         if self.root.is_none() {
             return Err(io::Error::new(
@@ -260,7 +329,20 @@ impl StageManager {
             ));
         }
 
-        let (dir, path, to_unlink) = {
+        let is_locked =
+            |inner: &StageInner, e: &StageEntry| -> bool {
+                e.writing
+                    || inner
+                        .pinned
+                        .get(&(e.session.clone(), e.name.clone()))
+                        .copied()
+                        .unwrap_or(0)
+                        > 0
+            };
+
+        let want_pin = pin_guard.is_some();
+
+        let (dir, path, to_unlink, replaced_old) = {
             let mut guard = self
                 .inner
                 .lock()
@@ -274,47 +356,71 @@ impl StageManager {
             let dir = dir.clone();
             let path = dir.join(name);
 
-            // Check whether pinned entries in this session leave
-            // enough room for `len` before evicting anything.
-            let pinned_bytes: u64 = guard
-                .lru
-                .iter()
-                .filter(|e| {
-                    e.session == session
-                        && e.name != name
-                        && pinned.contains(&e.name)
-                })
-                .map(|e| e.bytes)
-                .sum();
-            if pinned_bytes.saturating_add(len)
+            // Reject overwriting a file that is currently mid-write.
+            if guard.lru.iter().any(|e| {
+                e.session == session && e.name == name && e.writing
+            }) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "staged file write already in progress",
+                ));
+            }
+
+            // Check whether un-evictable entries (writing or pinned
+            // across ANY session) leave room for `len` BEFORE
+            // evicting anything.
+            let mut session_locked = 0u64;
+            let mut global_locked = 0u64;
+            for e in &guard.lru {
+                if e.session == session && e.name == name {
+                    continue;
+                }
+                if is_locked(&guard, e) {
+                    global_locked =
+                        global_locked.saturating_add(e.bytes);
+                    if e.session == session {
+                        session_locked =
+                            session_locked.saturating_add(e.bytes);
+                    }
+                }
+            }
+            if session_locked.saturating_add(len)
                 > self.session_quota_bytes
-                || pinned_bytes.saturating_add(len)
+                || global_locked.saturating_add(len)
                     > self.global_quota_bytes
             {
                 return Err(io::Error::new(
                     io::ErrorKind::StorageFull,
-                    "stage quota exhausted by pinned in-flight parts",
+                    "stage quota exhausted by in-flight entries",
                 ));
             }
 
-            // Remove any previous entry with the same key.
-            if let Some(pos) = guard
+            // Save any previous entry with the same key so we can
+            // restore it if writing fails before rename.
+            let replaced_old = if let Some(pos) = guard
                 .lru
                 .iter()
                 .position(|e| e.session == session && e.name == name)
-                && let Some(old) = guard.lru.remove(pos)
             {
-                guard.bytes_used =
-                    guard.bytes_used.saturating_sub(old.bytes);
-                if let Some((_, sb)) = guard.sessions.get_mut(session)
-                {
-                    *sb = sb.saturating_sub(old.bytes);
+                if let Some(old) = guard.lru.remove(pos) {
+                    guard.bytes_used =
+                        guard.bytes_used.saturating_sub(old.bytes);
+                    if let Some((_, sb)) =
+                        guard.sessions.get_mut(session)
+                    {
+                        *sb = sb.saturating_sub(old.bytes);
+                    }
+                    Some(old)
+                } else {
+                    None
                 }
-            }
+            } else {
+                None
+            };
 
             let mut to_unlink = Vec::new();
 
-            // Enforce per-session LRU quota, skipping pinned keys.
+            // Enforce per-session LRU quota, skipping locked entries.
             loop {
                 let sbytes = guard
                     .sessions
@@ -326,8 +432,19 @@ impl StageManager {
                     break;
                 }
                 let Some(pos) = guard.lru.iter().position(|e| {
-                    e.session == session && !pinned.contains(&e.name)
+                    e.session == session && !is_locked(&guard, e)
                 }) else {
+                    if let Some(old) = replaced_old {
+                        guard.bytes_used = guard
+                            .bytes_used
+                            .saturating_add(old.bytes);
+                        if let Some((_, sb)) =
+                            guard.sessions.get_mut(session)
+                        {
+                            *sb = sb.saturating_add(old.bytes);
+                        }
+                        guard.lru.push_back(old);
+                    }
                     return Err(io::Error::new(
                         io::ErrorKind::StorageFull,
                         "session stage quota full",
@@ -349,14 +466,26 @@ impl StageManager {
             }
 
             // Enforce global LRU quota across all sessions, skipping
-            // pinned keys of the active session.
+            // writing and pinned entries of ALL sessions.
             while guard.bytes_used.saturating_add(len)
                 > self.global_quota_bytes
             {
-                let Some(pos) = guard.lru.iter().position(|e| {
-                    !(e.session == session
-                        && pinned.contains(&e.name))
-                }) else {
+                let Some(pos) = guard
+                    .lru
+                    .iter()
+                    .position(|e| !is_locked(&guard, e))
+                else {
+                    if let Some(old) = replaced_old {
+                        guard.bytes_used = guard
+                            .bytes_used
+                            .saturating_add(old.bytes);
+                        if let Some((_, sb)) =
+                            guard.sessions.get_mut(session)
+                        {
+                            *sb = sb.saturating_add(old.bytes);
+                        }
+                        guard.lru.push_back(old);
+                    }
                     return Err(io::Error::new(
                         io::ErrorKind::StorageFull,
                         "global stage quota full",
@@ -377,7 +506,8 @@ impl StageManager {
                 }
             }
 
-            // Reserve quota under the mutex BEFORE writing to disk.
+            // Reserve quota AND mark `writing = true` (plus global
+            // pin if requested) BEFORE releasing the mutex.
             if let Some((_, sb)) = guard.sessions.get_mut(session) {
                 *sb = sb.saturating_add(len);
                 guard.bytes_used =
@@ -387,10 +517,17 @@ impl StageManager {
                     name: name.to_owned(),
                     path: path.clone(),
                     bytes: len,
+                    writing: true,
                 });
+                if want_pin {
+                    *guard
+                        .pinned
+                        .entry((session.to_owned(), name.to_owned()))
+                        .or_insert(0) += 1;
+                }
             }
 
-            (dir, path, to_unlink)
+            (dir, path, to_unlink, replaced_old)
         };
 
         for old_path in to_unlink {
@@ -411,29 +548,68 @@ impl StageManager {
             Ok(())
         })();
 
-        if let Err(err) = write_res {
-            let _ = fs::remove_file(&tmp_path);
-            let mut guard = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(pos) = guard
-                .lru
-                .iter()
-                .rposition(|e| e.session == session && e.name == name)
-                && let Some(entry) = guard.lru.remove(pos)
-            {
-                guard.bytes_used =
-                    guard.bytes_used.saturating_sub(entry.bytes);
-                if let Some((_, sb)) = guard.sessions.get_mut(session)
+        match write_res {
+            Ok(()) => {
+                let mut guard = self.inner.lock().unwrap_or_else(
+                    std::sync::PoisonError::into_inner,
+                );
+                if let Some(entry) =
+                    guard.lru.iter_mut().rev().find(|e| {
+                        e.session == session && e.name == name
+                    })
                 {
-                    *sb = sb.saturating_sub(entry.bytes);
+                    entry.writing = false;
                 }
+                drop(guard);
+                if let Some(pg) = pin_guard {
+                    pg.record_pin(name.to_owned());
+                }
+                Ok(path)
             }
-            return Err(err);
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                let mut guard = self.inner.lock().unwrap_or_else(
+                    std::sync::PoisonError::into_inner,
+                );
+                if let Some(pos) = guard.lru.iter().rposition(|e| {
+                    e.session == session && e.name == name
+                }) && let Some(entry) = guard.lru.remove(pos)
+                {
+                    guard.bytes_used =
+                        guard.bytes_used.saturating_sub(entry.bytes);
+                    if let Some((_, sb)) =
+                        guard.sessions.get_mut(session)
+                    {
+                        *sb = sb.saturating_sub(entry.bytes);
+                    }
+                }
+                if want_pin {
+                    let key = (session.to_owned(), name.to_owned());
+                    if let Some(cnt) = guard.pinned.get_mut(&key) {
+                        if *cnt <= 1 {
+                            guard.pinned.remove(&key);
+                        } else {
+                            *cnt -= 1;
+                        }
+                    }
+                }
+                // Restore previous entry whose on-disk file was
+                // untouched because `fs::rename` did not succeed.
+                if let Some(old) = replaced_old
+                    && guard.sessions.contains_key(session)
+                {
+                    guard.bytes_used =
+                        guard.bytes_used.saturating_add(old.bytes);
+                    if let Some((_, sb)) =
+                        guard.sessions.get_mut(session)
+                    {
+                        *sb = sb.saturating_add(old.bytes);
+                    }
+                    guard.lru.push_back(old);
+                }
+                Err(err)
+            }
         }
-
-        Ok(path)
     }
 
     /// Read and delete a client-supplied regular file strictly inside
@@ -564,13 +740,14 @@ mod tests {
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&base);
-        let mgr = StageManager::new(
+        let mgr = Arc::new(StageManager::new(
             Some(base.clone()),
             Some(1024),
             Some(100),
-        );
+        ));
         let sess = "sess-1";
         assert!(mgr.create_session(sess).is_ok());
+        assert!(mgr.has_session(sess));
 
         // Duplicate active session ID must be rejected.
         let dup = mgr.create_session(sess);
@@ -582,7 +759,14 @@ mod tests {
         assert!(p1.is_ok());
         let p2 = mgr.write_file(sess, "f2", &[2u8; 40]);
         assert!(p2.is_ok());
-        let p3 = mgr.write_file(sess, "f3", &[3u8; 40]);
+        let mut pin =
+            StagePinGuard::new(Arc::clone(&mgr), sess.to_owned());
+        let p3 = mgr.write_file_pinned(
+            sess,
+            "f3",
+            &[3u8; 40],
+            Some(&mut pin),
+        );
         assert!(p3.is_ok());
 
         // 40 + 40 + 40 = 120 > 100 -> f1 must be evicted!
@@ -603,14 +787,17 @@ mod tests {
 
         // In-flight pinning must refuse to evict f3 when writing a
         // 70-byte part alongside pinned f3 (70 + 40 > 100).
-        let mut pinned = HashSet::new();
-        pinned.insert("f3".to_owned());
-        let pinned_err =
-            mgr.write_file_pinned(sess, "f4", &[4u8; 70], &pinned);
+        let pinned_err = mgr.write_file_pinned(
+            sess,
+            "f4",
+            &[4u8; 70],
+            Some(&mut pin),
+        );
         assert!(pinned_err.as_ref().is_err_and(|e| {
             e.kind() == io::ErrorKind::StorageFull
         }));
         assert!(base.join(sess).join("f3").exists());
+        drop(pin);
 
         mgr.drop_all_sessions();
         assert_eq!(mgr.stats().bytes_used, 0);
@@ -624,6 +811,92 @@ mod tests {
         mgr.sweep_stale_sessions();
         assert!(!stale.exists());
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cross_session_global_quota_respects_pinned_entries() {
+        let base = std::env::temp_dir().join(format!(
+            "nnus-stage-cross-pin-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let mgr = Arc::new(StageManager::new(
+            Some(base.clone()),
+            Some(100),
+            Some(100),
+        ));
+        assert!(mgr.create_session("sess-a").is_ok());
+        assert!(mgr.create_session("sess-b").is_ok());
+
+        let mut pin_a =
+            StagePinGuard::new(Arc::clone(&mgr), "sess-a".to_owned());
+        let pa = mgr.write_file_pinned(
+            "sess-a",
+            "p1",
+            &[1u8; 60],
+            Some(&mut pin_a),
+        );
+        assert!(pa.is_ok());
+
+        // Session B cannot evict Session A's pinned entry globally.
+        let pb_err = mgr.write_file("sess-b", "p2", &[2u8; 60]);
+        assert!(pb_err.as_ref().is_err_and(|e| {
+            e.kind() == io::ErrorKind::StorageFull
+        }));
+        assert!(base.join("sess-a").join("p1").exists());
+
+        // Once Session A drops its pin guard, Session B can evict p1.
+        drop(pin_a);
+        let pb_ok = mgr.write_file("sess-b", "p2", &[2u8; 60]);
+        assert!(pb_ok.is_ok());
+        assert!(!base.join("sess-a").join("p1").exists());
+        assert!(base.join("sess-b").join("p2").exists());
+
+        mgr.drop_all_sessions();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn overwrite_failure_restores_previous_entry_accounting() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "nnus-stage-rollback-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let mgr = StageManager::new(
+            Some(base.clone()),
+            Some(512),
+            Some(512),
+        );
+        let Ok(Some(dir)) = mgr.create_session("sess-r") else {
+            return;
+        };
+        let p = mgr.write_file("sess-r", "f1", &[7u8; 40]);
+        assert!(p.is_ok());
+        assert_eq!(mgr.stats().bytes_used, 40);
+
+        // Make session dir read-only so creating temp file fails
+        // before rename (skipped if running as root).
+        let _ = fs::set_permissions(
+            &dir,
+            fs::Permissions::from_mode(0o500),
+        );
+        let err = mgr.write_file("sess-r", "f1", &[9u8; 50]);
+        let _ = fs::set_permissions(
+            &dir,
+            fs::Permissions::from_mode(0o700),
+        );
+        if err.is_err() {
+            assert_eq!(mgr.stats().bytes_used, 40);
+            assert_eq!(mgr.stats().files, 1);
+            let data = fs::read(dir.join("f1")).unwrap_or_default();
+            assert_eq!(data, vec![7u8; 40]);
+        }
+
+        mgr.drop_all_sessions();
         let _ = fs::remove_dir_all(&base);
     }
 

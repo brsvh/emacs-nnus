@@ -15,7 +15,6 @@
 
 //! Async Unix domain socket IPC server for `nnusd`.
 
-use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -44,7 +43,7 @@ use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use crate::runtime::{DaemonPaths, InstanceLock};
-use crate::stage::StageManager;
+use crate::stage::{StageManager, StagePinGuard};
 
 const MAX_CONCURRENT_SESSIONS: usize = 64;
 
@@ -325,7 +324,9 @@ async fn handle_hello(
         );
     }
 
-    if let Some(prev) = active_session.take() {
+    let same_session =
+        active_session.as_deref() == Some(params.session.as_str());
+    if same_session && let Some(prev) = active_session.take() {
         let mgr = Arc::clone(&state.stage);
         let _ = tokio::task::spawn_blocking(move || {
             mgr.drop_session(&prev);
@@ -346,12 +347,9 @@ async fn handle_hello(
         {
             Ok(Ok(Some(dir))) => {
                 stage_path = Some(dir.to_string_lossy().into_owned());
-                *active_session = Some(params.session);
                 caps.push("stage".to_owned());
             }
-            Ok(Ok(None)) => {
-                *active_session = Some(params.session);
-            }
+            Ok(Ok(None)) => {}
             Ok(Err(err))
                 if err.kind() == io::ErrorKind::AlreadyExists =>
             {
@@ -363,15 +361,19 @@ async fn handle_hello(
             }
             Ok(Err(err)) => {
                 warn!(error = %err, "failed to create session stage");
-                *active_session = Some(params.session);
             }
             Err(err) => {
                 warn!(error = %err, "stage init task failed");
-                *active_session = Some(params.session);
             }
         }
-    } else {
-        *active_session = Some(params.session);
+    }
+
+    if let Some(prev) = active_session.replace(params.session) {
+        let mgr = Arc::clone(&state.stage);
+        let _ = tokio::task::spawn_blocking(move || {
+            mgr.drop_session(&prev);
+        })
+        .await;
     }
 
     let result = HelloResult {
@@ -415,7 +417,8 @@ async fn handle_ping(
         );
     }
 
-    let stage_ready = state.stage.is_enabled() && session.is_some();
+    let stage_ready =
+        session.is_some_and(|s| state.stage.has_session(s));
 
     let payload = if let Some(file_str) = params.file {
         let Some(sess) = session.filter(|_| stage_ready) else {
@@ -551,7 +554,8 @@ async fn handle_article_raw(
         let raw = loaded.raw;
         let len = raw.len();
 
-        let stage_ready = mgr.is_enabled() && sess.is_some();
+        let stage_ready =
+            sess.as_deref().is_some_and(|s| mgr.has_session(s));
         if stage_ready
             && len > STAGE_THRESHOLD_BYTES
             && let Some(ref s) = sess
@@ -632,7 +636,8 @@ async fn handle_article_get(
 
     let res = tokio::task::spawn_blocking(move || {
         let loaded = load_raw_article(&db_path, Aid::new(aid))?;
-        let stage_ready = mgr.is_enabled() && sess.is_some();
+        let stage_ready =
+            sess.as_deref().is_some_and(|s| mgr.has_session(s));
 
         if raw_mode {
             let mime_class = classify_raw(&loaded.raw).bits();
@@ -710,7 +715,10 @@ async fn handle_article_get(
         let mut blob_buf: Vec<u8> = Vec::new();
         let mut wire_parts: Vec<ArticlePartWire> =
             Vec::with_capacity(decoded.parts.len());
-        let mut pinned_stage_names: HashSet<String> = HashSet::new();
+        let mut pin_guard = sess
+            .as_ref()
+            .filter(|_| stage_ready)
+            .map(|s| StagePinGuard::new(Arc::clone(&mgr), s.clone()));
 
         for part in decoded.parts {
             let bytes = part.payload.as_bytes();
@@ -733,9 +741,8 @@ async fn handle_article_get(
                             s,
                             &fname,
                             bytes,
-                            &pinned_stage_names,
+                            pin_guard.as_mut(),
                         ) {
-                            pinned_stage_names.insert(fname);
                             part_file = Some(
                                 path.to_string_lossy().into_owned(),
                             );
@@ -766,9 +773,8 @@ async fn handle_article_get(
                             s,
                             &fname,
                             bytes,
-                            &pinned_stage_names,
+                            pin_guard.as_mut(),
                         ) {
-                            pinned_stage_names.insert(fname);
                             part_file = Some(
                                 path.to_string_lossy().into_owned(),
                             );
