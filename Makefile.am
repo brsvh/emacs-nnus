@@ -15,6 +15,7 @@ dist_lisp_LISP = \
 	lisp/nnus-group.el \
 	lisp/nnus-ipc.el \
 	lisp/nnus-server.el \
+	lisp/nnus-summary.el \
 	lisp/nnus-topic.el \
 	lisp/nnus-window.el \
 	lisp/nnus.el
@@ -29,6 +30,7 @@ ELISP_CHECK_FILES = \
 	test/lisp/nnus-window-tests.el \
 	test/lisp/nnus-group-tests.el \
 	test/lisp/nnus-server-tests.el \
+	test/lisp/nnus-summary-tests.el \
 	test/lisp/nnus-topic-tests.el \
 	test/bench/nnus-bench.el
 
@@ -87,6 +89,7 @@ EXTRA_DIST = \
 	src/daemon/src/servers.rs \
 	src/daemon/src/stage.rs \
 	src/daemon/src/topics.rs \
+	src/daemon/src/views.rs \
 	src/mime/Cargo.toml \
 	src/mime/src/charset.rs \
 	src/mime/src/classify.rs \
@@ -154,6 +157,7 @@ EXTRA_DIST = \
 	test/lisp/nnus-group-tests.el \
 	test/lisp/nnus-ipc-tests.el \
 	test/lisp/nnus-server-tests.el \
+	test/lisp/nnus-summary-tests.el \
 	test/lisp/nnus-tests.el \
 	test/lisp/nnus-topic-tests.el \
 	test/lisp/nnus-window-tests.el \
@@ -227,9 +231,10 @@ elisp-check: rust-build
 		-l "$(srcdir)/build-aux/check-elisp.el" "$(srcdir)/$$f" \
 		|| exit $$?; \
 	done
+	NNUSCTL_BIN="$(CARGO_BIN_DIR)/nnusctl" \
 	NNUSD_BIN="$(CARGO_BIN_DIR)/nnusd" \
-		$(EMACS) --batch -Q -L "$(srcdir)/lisp" $(EMACS_TEXTUI_FLAG) \
-		-l "$(srcdir)/test/lisp/run-tests.el"
+	$(EMACS) --batch -Q -L "$(srcdir)/lisp" $(EMACS_TEXTUI_FLAG) \
+	-l "$(srcdir)/test/lisp/run-tests.el"
 
 check-local: rust-check gnus-check elisp-check
 

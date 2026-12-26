@@ -51,6 +51,7 @@ Documentation License''.
 * Checking Your Environment::   Verifying Emacs, textui, and XDG paths.
 * Browsing Groups::             Navigating and listing groups in Emacs.
 * Managing Servers::            Server and paginated browse buffers.
+* Summary Buffer::              Anchored virtual scrolling summaries.
 * NNTP Support::                Read-only NNTP transport and limits.
 * Invoking nnusd::              Running the background daemon.
 * Invoking nnusctl::            Command-line control utility.
@@ -635,6 +636,142 @@ jump directly to the previous (@kbd{[}, @kbd{<}) or next (@kbd{]},
 Show a one-line key summary (@kbd{?}) or exit @file{*nnus-browse*}
 (@kbd{q}, @kbd{Q}, @kbd{l}, @kbd{L}, @kbd{C-c C-c}), automatically
 refreshing @file{*nnus-group*} if subscriptions changed.
+
+@item @key{RET}
+@itemx =
+@itemx @key{SPC}
+Enter the group at point in @file{*nnus-summary*}
+(@code{nnus-browse-select-group}, @code{nnus-browse-read-group}).
+Unsubscribed groups open ephemerally without modifying @code{seen}
+marks, and groups with no cached overviews start a non-blocking
+background synchronization job.
+@end table
+
+@node Summary Buffer
+@chapter Reading Summaries
+
+@cindex summary buffer
+@cindex anchored virtual scroll
+  The @file{*nnus-summary*} buffer (@code{nnus-summary-mode}) displays
+threaded or flat article summaries using daemon-managed versioned
+snapshots and anchored virtual scrolling.  Only the visible window of
+rows is rendered into Emacs at any moment, backed by a three-window
+local prefetch cache and fixed-column @code{(space :align-to @var{col})}
+alignment, so newsgroups with hundreds of thousands of articles scroll
+with constant memory and zero anchor drift.
+
+  From @file{*nnus-group*}, you can enter a group with @kbd{@key{RET}}
+or @kbd{=} (@code{nnus-group-select-group}), @kbd{@key{SPC}}
+(@code{nnus-group-read-group}), @kbd{M-@key{SPC}}
+(@code{nnus-group-visible-select-group}, including already-read
+articles), @kbd{M-@key{RET}} (@code{nnus-group-quick-select-group}),
+@kbd{C-M-@key{RET}} (@code{nnus-group-select-group-ephemerally}), or
+@kbd{G M} (@code{nnus-group-read-ephemeral-group}) to inspect any group
+on a configured server without subscribing.  When @code{nnus-topic-mode}
+is active, @kbd{@key{RET}}, @kbd{=}, and @kbd{@key{SPC}} toggle folding
+on topic headers and forward prefix arguments when point is on a group
+line.
+
+  Passing a positive numeric prefix @var{n} fetches the @var{n} most
+recent articles in the group, a negative prefix @minus{}@var{n} fetches
+the @var{n} oldest articles, and a non-numeric @kbd{C-u} includes
+already-read articles.  When a group has zero unread or ticked articles,
+all cached articles become candidates automatically.
+
+@defopt nnus-large-newsgroup
+Article count threshold above which entering a group prompts for how
+many articles to open.  The default value is @code{200}; set to
+@code{nil} to open directly without prompting.
+@end defopt
+
+@defopt nnus-large-ephemeral-newsgroup
+Article count threshold for prompting when opening an ephemeral group.
+The default value is @code{200}.
+@end defopt
+
+@defopt nnus-summary-default-mode
+Default layout mode for @file{*nnus-summary*}: @code{threaded} (the
+default) or @code{flat}.
+@end defopt
+
+@defopt nnus-summary-default-sort
+Default thread ordering for @file{*nnus-summary*}: @code{activity} (the
+default), @code{date}, or @code{artnum}.
+@end defopt
+
+@defopt nnus-summary-date-format
+Format string passed to @code{format-time-string} for the fixed-width
+Summary date column.  The default value is @code{"%Y-%m-%d"}.
+@end defopt
+
+  When background synchronization inserts new articles while
+@file{*nnus-summary*} is open, @command{nnusd} retains the previous
+snapshot read-only and pushes a @code{view.grew} event so the header
+shows a @samp{+@var{N} new (M-g)} badge without moving the viewport.
+Press @kbd{M-g} to adopt the new snapshot with the current anchor line
+pinned in place.  If older snapshots are evicted from the two-version
+ring, @file{nnus-summary.el} automatically retries with the latest
+snapshot version.
+
+@table @kbd
+@item C-n
+@itemx C-p
+@itemx C-v
+@itemx M-v
+@itemx M-<
+@itemx M->
+Move line by line, page by page, or jump to the start or end of the
+virtual snapshot, serving local prefetch cache hits without extra
+@acronym{RPC} round trips.
+
+@item M-n
+@itemx G M-n
+@itemx M-p
+@itemx G M-p
+@itemx G g
+Move point without selecting an article to the next or previous unread
+subject (@code{nnus-summary-next-unread-subject},
+@code{nnus-summary-prev-unread-subject}) or directly to a specified
+article number (@code{nnus-summary-goto-subject}).
+
+@item C-l
+@itemx C-t
+@itemx =
+Recenter the anchor row (@kbd{C-l}), toggle line truncation
+(@kbd{C-t}), or toggle expanding @file{*nnus-summary*} across the full
+frame (@kbd{=}, @code{nnus-summary-expand-window}).
+
+@item M-g
+@itemx Z G
+@itemx C-x C-s
+@itemx Z R
+@itemx Y g
+@itemx Z s
+Adopt pending new articles and rescan the group from the server
+(@kbd{M-g}, @kbd{Z G}), close and reselect the current group
+(@kbd{C-x C-s}, @kbd{Z R}), regenerate the current snapshot in place
+(@kbd{Y g}), or confirm durable database persistence (@kbd{Z s}).
+
+@item C-c C-d
+@itemx H d
+@itemx H h
+@itemx H i
+@itemx H v
+Display the current group's description (@kbd{C-c C-d}, @kbd{H d}),
+show a brief key summary (@kbd{H h}), open the Info manual (@kbd{H i},
+@kbd{C-c @key{TAB}}), or show the @code{nnus} version (@kbd{H v}).
+
+@item q
+@itemx Z Z
+@itemx Z Q
+@itemx Q
+@itemx Z E
+@itemx Z N
+@itemx Z P
+Exit @file{*nnus-summary*} merging displayed articles into
+@code{mark[seen]} (@kbd{q}, @kbd{Z Z}, @kbd{Z Q}), exit without
+updating @code{seen} (@kbd{Q}, @kbd{Z E}), or exit and immediately
+enter the next (@kbd{Z N}) or previous (@kbd{Z P}) unread group.
 @end table
 
 @node NNTP Support
@@ -899,9 +1036,10 @@ not yet implemented.
 
 @item
 @strong{Emacs interactive buffers:} Interactive @file{*nnus-group*}
-browsing, topic mode, @file{*nnus-server*}, and paginated
-@file{*nnus-browse*} buffers (@kbd{M-x nnus}) are implemented, while
-Summary, Article, and Compose buffers are not yet implemented.
+browsing, topic mode, @file{*nnus-server*}, paginated
+@file{*nnus-browse*}, and virtual-scrolling @file{*nnus-summary*}
+buffers (@kbd{M-x nnus}) are implemented, while Article and Compose
+buffers are not yet implemented.
 @end itemize
 
 @node Invoking nnusd

@@ -11,6 +11,19 @@ interfaces.
 
 ** Emacs frontend (nnus.el)
 
+*** Anchored virtual-scrolling Summary buffer and group entry.
+Added 'nnus-summary.el' implementing '*nnus-summary*'
+('nnus-summary-mode') backed by daemon snapshot rings, a TextUI block
+widget with '(space :align-to COL)' column spacers, 3-window local
+prefetch caching, automatic 'snap_expired' retry, non-jumping '+N new'
+header badges on 'view.grew', Gnus-aligned prefix and large-group
+prompting ('nnus-large-newsgroup', 'nnus-large-ephemeral-newsgroup'),
+point-only unread/goto navigation ('M-n', 'M-p', 'G g'), rescan and
+reselect ('M-g', 'Z G', 'C-x C-s', 'Z R', 'Y g'), window expansion
+('='), seen-mark merging exit and group stepping ('q', 'Q', 'Z *'),
+and entry bindings from '*nnus-group*' ('RET', '=', 'SPC', 'M-SPC',
+'M-RET', 'C-M-<return>', 'G M'), Topic mode, and '*nnus-browse*'.
+
 *** Server management and paginated group browse buffers.
 Added 'nnus-server.el' implementing '*nnus-server*' ('nnus-server-mode')
 and '*nnus-browse*' ('nnus-browse-mode') with Group/Topic entry keys
@@ -61,6 +74,16 @@ navigation ('T j', 'T M-n', 'T M-p'), subtree process marks, kill/yank,
 catch-up, sync, and topic-scoped sorting ('T S *').
 
 ** Daemon (nnusd)
+
+*** Versioned Summary view manager, view RPCs, and growth events.
+Added session-scoped Summary view handles (bounded to 8 views and 2
+snapshot versions per session, with automatic cleanup on disconnect),
+'view.open' (supporting filtered unread/all/signed-count snapshots and
+on-demand background sync for empty remote groups), 'view.window'
+(with 'snap_expired' recovery metadata and tree guide prefixes),
+'view.next', 'view.close' (with bulk RoaringBitmap 'mark[seen]'
+merging), and unsolicited 'view.grew' events on overview sync and
+backfill.
 
 *** Server lifecycle, paginated browse, config reload, and bogus RPCs.
 Added 'server.list', 'server.status', 'server.open', 'server.close'

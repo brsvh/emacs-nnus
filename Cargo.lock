@@ -789,6 +789,7 @@ dependencies = [
  "nnus-proto",
  "nnus-store",
  "nnus-sync",
+ "nnus-thread",
  "serde",
  "serde_json",
  "tokio",
