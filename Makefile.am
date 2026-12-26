@@ -12,6 +12,7 @@ RUST_BINS = nnusd nnusctl
 # GNU Emacs Lisp frontend
 dist_lisp_LISP = \
 	lisp/nnus-faces.el \
+	lisp/nnus-group.el \
 	lisp/nnus-ipc.el \
 	lisp/nnus-window.el \
 	lisp/nnus.el
@@ -24,6 +25,7 @@ ELISP_CHECK_FILES = \
 	test/lisp/nnus-env-tests.el \
 	test/lisp/nnus-ipc-tests.el \
 	test/lisp/nnus-window-tests.el \
+	test/lisp/nnus-group-tests.el \
 	test/bench/nnus-bench.el
 
 # GNU Texinfo & man documentation
@@ -133,6 +135,7 @@ EXTRA_DIST = \
 	test/bench/nnus-bench.el \
 	test/bench/src/lib.rs \
 	test/lisp/nnus-env-tests.el \
+	test/lisp/nnus-group-tests.el \
 	test/lisp/nnus-ipc-tests.el \
 	test/lisp/nnus-tests.el \
 	test/lisp/nnus-window-tests.el \

@@ -33,6 +33,7 @@
 
 (require 'find-func)
 (require 'json)
+(require 'nnus-group)
 (require 'nnus-ipc)
 (require 'package)
 (require 'seq)
@@ -184,10 +185,18 @@ many bytes."
     report))
 
 ;;;###autoload
-(defun nnus ()
-  "Start the nnus mail and news reader."
+(defun nnus (&optional arg)
+  "Start the nnus mail and news reader and open `*nnus-group*'.
+With prefix argument ARG, list all subscribed groups including
+those with zero unread articles."
+  (interactive "P")
+  (nnus-group-open arg))
+
+;;;###autoload
+(defun nnus-version ()
+  "Display the nnus version string in the echo area."
   (interactive)
-  (message "nnus %s initialized" nnus-version))
+  (message "nnus %s" nnus-version))
 
 ;;;###autoload
 (defun nnus-compose-mail

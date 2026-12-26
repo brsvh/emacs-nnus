@@ -1,0 +1,324 @@
+;;; nnus-group-tests.el --- Group buffer ERT suite -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>
+
+;; This file is not part of GNU Emacs.
+
+;; This file is free software: you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published
+;; by the Free Software Foundation, either version 3 of the License,
+;; or (at your option) any later version.
+
+;; This file is distributed in the hope that it will be useful, but
+;; WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+;; General Public License for more details.
+
+;; You should have received a copy of the GNU General Public License
+;; along with this file.  If not, see <https://www.gnu.org/licenses/>.
+
+;;; Commentary:
+
+;; ERT tests for `nnus-group.el': keymap audit, pure-cursor
+;; navigation, composable group-set listing operations, event-driven
+;; count patching, performance budgets, and live `nnusd' integration.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'ert)
+(require 'nnus)
+(require 'nnus-group)
+
+(defun nnus-group-test--sample-rows ()
+  "Return a deterministic list of synthetic group rows."
+  (list
+   (vector 1 3 5 0 20 "comp.lang.rust" "y" 0 nil 0 "Rust discussion")
+   (vector 2 2 0 1 10 "gnu.emacs.devel" "y" 0 nil 1 "Emacs dev")
+   (vector 3 1 12 0 40 "gnu.emacs.help" "y" 0 nil 2 "Emacs help")
+   (vector 4 3 8 0 30 "comp.security.ssh" "m" 0 nil 3 "SSH talk")
+   (vector 5 8 0 0 0 "alt.zombie.test" "n" 0 nil 4 "Zombie group")
+   (vector 6 9 0 0 0 "alt.killed.test" "x" 0 nil 5 "Killed group")))
+
+(defun nnus-group-test--fake-call (rows)
+  "Return a stub for `nnus-ipc-call' answering `group.list' from ROWS."
+  (lambda (method &optional params _blob _timeout)
+    (pcase method
+      ("group.list"
+       (let* ((min-lvl (or (plist-get params :min_level) 1))
+              (max-lvl (or (plist-get params :max_level) 5))
+              (unread-only (eq (plist-get params :unread_only) t))
+              (ticked-only (eq (plist-get params :ticked_only) t))
+              (dormant-only (eq (plist-get params :dormant_only) t))
+              (filtered
+               (cl-loop for r in rows
+                        for lvl = (aref r 1)
+                        for unr = (aref r 2)
+                        for tck = (aref r 3)
+                        when (and (>= lvl min-lvl)
+                                  (<= lvl max-lvl)
+                                  (or (not unread-only) (> unr 0))
+                                  (or (not ticked-only) (> tck 0))
+                                  (or (not dormant-only) (= (aref r 0) 2)))
+                        collect (copy-sequence r))))
+         (cons (list :rows (vconcat filtered)) "")))
+      ("group.describe"
+       (cons (list :rows (vector (vector 1 "Fresh Rust desc" 100))) ""))
+      ("sync.now"
+       (cons (list :job 7) ""))
+      (_ (error "Unexpected RPC %s" method)))))
+
+(ert-deftest nnus-group-keymap-audit-p ()
+  "Verify all 85 group bindings, overrides, and forbidden keys."
+  (with-temp-buffer
+    (nnus-group-mode)
+    ;; Key overrides over special-mode-map.
+    (should (eq (key-binding (kbd "g")) #'nnus-group-get-new-news))
+    (should-not (eq (key-binding (kbd "g")) #'revert-buffer))
+    (should (eq (key-binding (kbd "q")) #'nnus-group-exit))
+    (should (eq (key-binding (kbd "h")) #'undefined))
+    (should (eq (key-binding (kbd "M-u")) #'undefined))
+    ;; Forbidden `C-c C-g' and `C-c <letter>'.
+    (should-not (lookup-key nnus-group-mode-map (kbd "C-c C-g")))
+    (dolist (ch (number-sequence ?a ?z))
+      (should-not
+       (lookup-key nnus-group-mode-map
+                   (kbd (format "C-c %c" ch))))
+      (should-not
+       (lookup-key nnus-group-mode-map
+                   (kbd (format "C-c %c" (upcase ch))))))
+    ;; Core single/prefix/navigation/listing/help/sync/session bindings.
+    (dolist (key '("C-c C-b" "C-c TAB" "C-c C-l" "C-c M-g"
+                   "C-c C-M-a" "C-c C-a" "C-c C-d"
+                   "M-i" "M-d" "M-g" "M-p" "M-n" "," "-" "."
+                   "<" ">" "?" "H v" "H d" "L" "N" "P" "Q" "R"
+                   "V" "g" "j" "l" "n" "p" "q" "s" "z" "DEL"
+                   "<delete>"
+                   "A !" "A ?" "A l" "A M" "A m" "A d" "A a"
+                   "A u" "A s" "A z" "A k"))
+      (should (commandp (key-binding (kbd key)))))
+    (dotimes (d 10)
+      (should (eq (key-binding (kbd (number-to-string d)))
+                  #'digit-argument)))
+    ;; Composable 33 set-operation bindings (`A p', `A f', `A /').
+    (dolist (op '("p" "f" "/"))
+      (dolist (sub '("!" "?" "c" "l" "M" "m" "A" "u" "s" "z" "k"))
+        (should (commandp
+                 (key-binding (kbd (format "A %s %s" op sub)))))))
+    (should (eq (lookup-key nnus-group-mode-map [follow-link])
+                'mouse-face))
+    (should (eq (lookup-key nnus-group-mode-map [mouse-2])
+                #'nnus-mouse-pick-group))))
+
+(ert-deftest nnus-group-pure-cursor-navigation-p ()
+  "Verify navigation moves point cleanly without opening summary."
+  (let* ((rows (nnus-group-test--sample-rows))
+         (orig-alist display-buffer-alist)
+         (nnus-window--saved-config nil))
+    (cl-letf (((symbol-function 'nnus-ipc-ensure-connection) #'ignore)
+              ((symbol-function 'nnus-ipc-call)
+               (nnus-group-test--fake-call rows)))
+      (unwind-protect
+          (let ((buf (nnus-group-open t)))
+            (with-current-buffer buf
+              (should (eql (nnus-group--gid-at-point) 1))
+              (nnus-group-next-group 1)
+              (should (eql (nnus-group--gid-at-point) 2))
+              (nnus-group-prev-group 1)
+              (should (eql (nnus-group--gid-at-point) 1))
+              ;; `n' skips read group 2 and lands on unread group 3.
+              (nnus-group-next-unread-group 1)
+              (should (eql (nnus-group--gid-at-point) 3))
+              ;; `p' goes back to unread group 1.
+              (nnus-group-prev-unread-group 1)
+              (should (eql (nnus-group--gid-at-point) 1))
+              ;; `M-n' jumps to next unread at same level (3 -> gid 4).
+              (nnus-group-next-unread-group-same-level 1)
+              (should (eql (nnus-group--gid-at-point) 4))
+              (nnus-group-prev-unread-group-same-level 1)
+              (should (eql (nnus-group--gid-at-point) 1))
+              ;; `,' goes to lowest level unread (level 1 -> gid 3).
+              (nnus-group-best-unread-group)
+              (should (eql (nnus-group--gid-at-point) 3))
+              ;; `.' goes to first unread (gid 1).
+              (nnus-group-first-unread-group)
+              (should (eql (nnus-group--gid-at-point) 1))
+              ;; `j' jumps to zombie group and adds it to buffer.
+              (nnus-group-jump-to-group "alt.zombie.test")
+              (should (eql (nnus-group--gid-at-point) 5))
+              ;; No summary buffer was opened.
+              (should-not (get-buffer "*nnus-summary*")))
+            (nnus-window-quit t))
+        (setq display-buffer-alist orig-alist)
+        (when (get-buffer nnus-group-buffer-name)
+          (kill-buffer nnus-group-buffer-name))))))
+
+(ert-deftest nnus-group-composable-listings-and-events-p ()
+  "Verify listing commands, set combiners, and `group.counts' patching."
+  (let* ((rows (nnus-group-test--sample-rows))
+         (orig-alist display-buffer-alist)
+         (nnus-window--saved-config nil))
+    (cl-letf (((symbol-function 'nnus-ipc-ensure-connection) #'ignore)
+              ((symbol-function 'nnus-ipc-call)
+               (nnus-group-test--fake-call rows)))
+      (unwind-protect
+          (let ((buf (nnus-group-open)))
+            (with-current-buffer buf
+              ;; Default unread listing has gids 1, 3, 4.
+              (should (equal (mapcar #'nnus-group--row-gid
+                                     nnus-group--rows)
+                             '(1 3 4)))
+              ;; `L' lists all <=5 (gids 1, 2, 3, 4).
+              (nnus-group-list-all-groups)
+              (should (equal (mapcar #'nnus-group--row-gid
+                                     nnus-group--rows)
+                             '(1 2 3 4)))
+              ;; `A z' lists zombies (gid 5), `A k' lists killed (6).
+              (nnus-group-list-zombies)
+              (should (equal (mapcar #'nnus-group--row-gid
+                                     nnus-group--rows)
+                             '(5)))
+              (nnus-group-list-killed)
+              (should (equal (mapcar #'nnus-group--row-gid
+                                     nnus-group--rows)
+                             '(6)))
+              ;; `A !' lists ticked (gid 2), `A ?' lists dormant (2).
+              (nnus-group-list-ticked)
+              (should (equal (mapcar #'nnus-group--row-gid
+                                     nnus-group--rows)
+                             '(2)))
+              (nnus-group-list-dormant)
+              (should (equal (mapcar #'nnus-group--row-gid
+                                     nnus-group--rows)
+                             '(2)))
+              ;; Composable plus (`A p z'), limit (`A / !'), flush.
+              (nnus-group-list-groups)
+              (let ((next (nnus-group--combine-rows
+                           'plus (nnus-group--subkey-query ?z))))
+                (nnus-group--set-rows next "plus:z"))
+              (should (equal (mapcar #'nnus-group--row-gid
+                                     nnus-group--rows)
+                             '(1 3 4 5)))
+              (let ((next (nnus-group--combine-rows
+                           'flush (nnus-group--subkey-query ?z))))
+                (nnus-group--set-rows next "flush:z"))
+              (should (equal (mapcar #'nnus-group--row-gid
+                                     nnus-group--rows)
+                             '(1 3 4)))
+              ;; `group.counts' event updates row vector in O(1).
+              (nnus-group--handle-event
+               "group.counts"
+               (list :rows (vector (vector 1 99 2 150))))
+              (let ((r1 (gethash 1 nnus-group--index)))
+                (should (= (nnus-group--row-unread r1) 99))
+                (should (= (nnus-group--row-ticked r1) 2))
+                (should (= (nnus-group--row-total r1) 150)))
+              ;; `C-c C-d' updates description.
+              (nnus-group--goto-gid 1)
+              (nnus-group-describe-group)
+              (should (equal (nnus-group--row-desc
+                              (gethash 1 nnus-group--index))
+                             "Fresh Rust desc")))
+            (nnus-window-quit t))
+        (setq display-buffer-alist orig-alist)
+        (when (get-buffer nnus-group-buffer-name)
+          (kill-buffer nnus-group-buffer-name))))))
+
+(ert-deftest nnus-group-100-rows-refresh-budget-p ()
+  "Verify 100-group `textui-refresh' completes cleanly within budget."
+  (let* ((rows (cl-loop for i from 1 to 100
+                        collect
+                        (vector i 3 (% i 17) (% i 5) (+ 50 i)
+                                (format "comp.example.group.%03d" i)
+                                "y" 0 nil i
+                                (format "Description %03d" i))))
+         (orig-alist display-buffer-alist)
+         (nnus-window--saved-config nil))
+    (cl-letf (((symbol-function 'nnus-ipc-ensure-connection) #'ignore)
+              ((symbol-function 'nnus-ipc-call)
+               (nnus-group-test--fake-call rows)))
+      (unwind-protect
+          (let ((buf (nnus-group-open t)))
+            (with-current-buffer buf
+              (should (= (length nnus-group--rows) 100))
+              (let ((t0 (float-time)))
+                (textui-refresh buf)
+                (let ((ms (* 1e3 (- (float-time) t0))))
+                  (should (< ms 50.0)))))
+            (nnus-window-quit t))
+        (setq display-buffer-alist orig-alist)
+        (when (get-buffer nnus-group-buffer-name)
+          (kill-buffer nnus-group-buffer-name))))))
+
+(ert-deftest nnus-group-live-daemon-open-and-quit-p ()
+  "Verify `nnus' connects to live `nnusd', renders, and restores."
+  (let ((nnusd (getenv "NNUSD_BIN")))
+    (when (and nnusd
+               (not (string-empty-p nnusd))
+               (file-regular-p nnusd)
+               (file-executable-p nnusd))
+      (let* ((dir (make-temp-file "nnus-el-grp-" t))
+             (sock (expand-file-name "nnusd.sock" dir))
+             (db (expand-file-name "meta.sqlite" dir))
+             (nnus-socket-file sock)
+             (nnus-ipc-auto-start nil)
+             (orig-alist display-buffer-alist)
+             (nnus-window--saved-config nil)
+             (orig-buf (generate-new-buffer " *nnus-grp-orig*"))
+             (process-environment
+              (cons (format "XDG_STATE_HOME=%s" dir)
+                    (cons (format "XDG_DATA_HOME=%s" dir)
+                          (cl-remove-if
+                           (lambda (s)
+                             (string-prefix-p "XDG_RUNTIME_DIR=" s))
+                           process-environment))))
+             (daemon nil))
+        (unwind-protect
+            (progn
+              (setq daemon
+                    (start-process "nnusd-grp" nil nnusd
+                                   "--foreground"
+                                   "--socket" sock
+                                   "--db" db))
+              (let ((deadline (+ (float-time) 5.0))
+                    (ready nil))
+                (while (and (not ready)
+                            (process-live-p daemon)
+                            (< (float-time) deadline))
+                  (if (file-exists-p sock)
+                      (condition-case nil
+                          (let ((probe (make-network-process
+                                        :name "nnus-grp-probe"
+                                        :family 'local
+                                        :service sock
+                                        :noquery t)))
+                            (delete-process probe)
+                            (setq ready t))
+                        (file-error (sleep-for 0.02)))
+                    (sleep-for 0.02)))
+                (should ready))
+              (delete-other-windows)
+              (switch-to-buffer orig-buf)
+              (let ((buf (nnus)))
+                (should (buffer-live-p buf))
+                (should (eq (current-buffer) buf))
+                (should (derived-mode-p 'nnus-group-mode))
+                (nnus-group-exit)
+                (should-not (buffer-live-p buf))
+                (should (eq (current-buffer) orig-buf))))
+          (nnus-ipc-close-connection)
+          (setq display-buffer-alist orig-alist)
+          (when (buffer-live-p orig-buf)
+            (kill-buffer orig-buf))
+          (when (and daemon (process-live-p daemon))
+            (signal-process daemon 'SIGTERM)
+            (let ((deadline (+ (float-time) 2.0)))
+              (while (and (process-live-p daemon)
+                          (< (float-time) deadline))
+                (sleep-for 0.02)))
+            (when (process-live-p daemon)
+              (delete-process daemon)))
+          (ignore-errors (delete-directory dir t)))))))
+
+(provide 'nnus-group-tests)
+;;; nnus-group-tests.el ends here

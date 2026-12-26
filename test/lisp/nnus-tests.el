@@ -27,7 +27,7 @@
 (require 'nnus)
 
 (ert-deftest nnus-version-defined-p ()
-  "Ensure `nnus-version' is a non-empty string."
+  "Ensure variable `nnus-version' is a non-empty string."
   (should (stringp nnus-version))
   (should (> (length nnus-version) 0)))
 

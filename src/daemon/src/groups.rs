@@ -17,7 +17,7 @@
 //! handlers for `nnusd`.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -30,7 +30,7 @@ use nnus_proto::{
     SyncProgressEvent,
 };
 use nnus_store::{
-    GroupSyncTarget, LEVEL_SUBSCRIBED_MAX, StoreReader,
+    GroupSyncTarget, LEVEL_SUBSCRIBED_MAX, StoreReader, StoreWriter,
     validate_group_level,
 };
 use nnus_sync::{
@@ -40,6 +40,26 @@ use nnus_sync::{
 use tracing::warn;
 
 use crate::server::{ServerState, error_frame, response_frame};
+
+fn open_or_init_reader(
+    db_path: &Path,
+) -> Result<StoreReader, (RpcErrorCode, String)> {
+    if !db_path.exists() {
+        let writer = StoreWriter::open(db_path).map_err(|e| {
+            (
+                RpcErrorCode::StoreError,
+                format!("failed initializing store: {e}"),
+            )
+        })?;
+        drop(writer);
+    }
+    StoreReader::open(db_path).map_err(|e| {
+        (
+            RpcErrorCode::StoreError,
+            format!("failed opening store: {e}"),
+        )
+    })
+}
 
 fn parse_endpoint(cfg_json: &str) -> Option<String> {
     let val: serde_json::Value =
@@ -130,12 +150,7 @@ pub(crate) async fn handle_group_list(
 
     let db_path = state.meta_db_file.clone();
     let res = tokio::task::spawn_blocking(move || {
-        let reader = StoreReader::open(&db_path).map_err(|e| {
-            (
-                RpcErrorCode::StoreError,
-                format!("failed opening store: {e}"),
-            )
-        })?;
+        let reader = open_or_init_reader(&db_path)?;
         let raw_rows = reader
             .group_list_wire(params.min_level, params.max_level)
             .map_err(|e| {
@@ -242,12 +257,7 @@ pub(crate) async fn handle_group_describe(
     let db_path = state.meta_db_file.clone();
     let ids_for_load = target_ids.clone();
     let initial = tokio::task::spawn_blocking(move || {
-        let reader = StoreReader::open(&db_path).map_err(|e| {
-            (
-                RpcErrorCode::StoreError,
-                format!("failed opening store: {e}"),
-            )
-        })?;
+        let reader = open_or_init_reader(&db_path)?;
         let targets = reader
             .group_sync_targets(ids_for_load.as_deref(), Some(9))
             .map_err(|e| {
@@ -448,12 +458,7 @@ pub(crate) async fn handle_sync_now(
     let db_path = state.meta_db_file.clone();
     let lv_max = params.level_max.or(Some(LEVEL_SUBSCRIBED_MAX));
     let targets_res = tokio::task::spawn_blocking(move || {
-        let reader = StoreReader::open(&db_path).map_err(|e| {
-            (
-                RpcErrorCode::StoreError,
-                format!("failed opening store: {e}"),
-            )
-        })?;
+        let reader = open_or_init_reader(&db_path)?;
         reader
             .group_sync_targets(target_ids.as_deref(), lv_max)
             .map_err(|e| {

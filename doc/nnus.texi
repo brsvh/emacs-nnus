@@ -49,6 +49,7 @@ Documentation License''.
 @menu
 * Overview::                    Architecture and components.
 * Checking Your Environment::   Verifying Emacs, textui, and XDG paths.
+* Browsing Groups::             Navigating and listing groups in Emacs.
 * NNTP Support::                Read-only NNTP transport and limits.
 * Invoking nnusd::              Running the background daemon.
 * Invoking nnusctl::            Command-line control utility.
@@ -101,6 +102,152 @@ is @code{"nnusctl"}.
 Name or file path of the @command{nnusd} daemon executable.  The
 default value is @code{"nnusd"}.
 @end defopt
+
+@defopt nnus-ipc-auto-start
+When non-@code{nil}, automatically spawn @command{nnusd} in the
+background if the configured Unix domain socket does not exist.  The
+default value is @code{nil}.
+@end defopt
+
+@node Browsing Groups
+@chapter Browsing Groups
+
+@findex nnus
+@findex nnus-group-open
+  Start the interactive frontend with @kbd{M-x nnus}.  This connects to
+@command{nnusd} over the configured Unix domain socket, saves your
+current window configuration, and opens the @file{*nnus-group*} buffer
+in @code{nnus-group-mode}.  With a prefix argument (@kbd{C-u M-x nnus}),
+all subscribed groups up to @code{nnus-group-default-level} are listed,
+including groups with zero unread articles.
+
+@defopt nnus-group-default-level
+Default maximum subscription level listed in @file{*nnus-group*}.  The
+default value is @code{5}.
+@end defopt
+
+@defopt nnus-group-show-descriptions
+When non-@code{nil} (the default), display cached newsgroup
+descriptions alongside group names whenever the window is wide enough.
+@end defopt
+
+@defopt nnus-window-group-width
+Column width reserved for the left @file{*nnus-group*} pane when split
+next to additional views.  The default value is @code{32}.
+@end defopt
+
+@cindex group navigation
+  Cursor movement commands in @file{*nnus-group*} move point without
+opening a summary buffer:
+
+@table @kbd
+@item n
+@itemx p
+@itemx DEL
+Move to the next or previous group with unread articles.
+
+@item N
+@itemx P
+Move to the next or previous displayed group regardless of unread
+count.
+
+@item M-n
+@itemx M-p
+Move to the next or previous unread group at the same subscription
+level.
+
+@item ,
+@itemx .
+Move to the highest-priority (lowest numeric level) unread group
+(@kbd{,}) or the first displayed unread group (@kbd{.}).
+
+@item j
+Prompt for a newsgroup name with completion and jump to it.
+@end table
+
+@cindex group listing commands
+  Read-only listing commands query @command{nnusd} via
+@code{group.list} and replace or refine the displayed set:
+
+@table @kbd
+@item l
+@itemx A s
+List subscribed groups with unread articles up to the prefix level
+(default @code{nnus-group-default-level}).
+
+@item L
+@itemx A u
+List all groups up to the prefix level, including read groups.
+
+@item A l
+@itemx A m
+@itemx A M
+@itemx A a
+@itemx A d
+List groups on an exact level (@kbd{A l}), unread or all groups
+matching a regular expression (@kbd{A m}, @kbd{A M}, @kbd{A a},
+@kbd{C-c C-a}), or groups whose names or descriptions match a regular
+expression (@kbd{A d}, @kbd{C-c C-M-a}).
+
+@item A !
+@itemx A ?
+@itemx A z
+@itemx A k
+List groups with ticked articles (@kbd{A !}), dormant articles
+(@kbd{A ?}), zombie groups at level 8 (@kbd{A z}), or killed groups at
+level 9 (@kbd{A k}, @kbd{C-c C-l}).
+
+@item A p @var{key}
+@itemx A f @var{key}
+@itemx A / @var{key}
+Combine the current group list with another selector @var{key}
+(@samp{!}, @samp{?}, @samp{c}, @samp{l}, @samp{M}, @samp{m}, @samp{A},
+@samp{u}, @samp{s}, @samp{z}, or @samp{k}) by union (@kbd{A p}),
+difference (@kbd{A f}), or intersection (@kbd{A /}).
+@end table
+
+@cindex group descriptions and synchronization
+  Description, synchronization, and session commands communicate live
+with @command{nnusd}:
+
+@table @kbd
+@item C-c C-d
+@itemx H d
+Display the description of the current group; with @kbd{C-u}, force a
+server @code{LIST NEWSGROUPS} refresh.
+
+@item M-d
+Fetch descriptions for all groups (@kbd{C-u M-d} refreshes from the
+server) and display them inline.
+
+@item g
+@itemx M-g
+@itemx C-c M-g
+Trigger background overview synchronization via @code{sync.now} for
+subscribed groups (@kbd{g}), the current group (@kbd{M-g}), or all
+non-killed groups (@kbd{C-c M-g}).  Incoming @code{group.counts} and
+@code{sync.progress} events update the buffer asynchronously.
+
+@item z
+Suspend @code{nnus}, restoring the previous window configuration while
+keeping @file{*nnus-group*} alive.
+
+@item q
+@itemx Q
+Quit @code{nnus}, close all @file{*nnus-*} buffers, disconnect from
+@command{nnusd}, and restore the previous window configuration.
+
+@item R
+Reconnect to @command{nnusd} and reload the current group listing.
+
+@item ?
+@itemx H v
+@itemx V
+@itemx C-c TAB
+Show a one-line command summary (@kbd{?}), display the @code{nnus}
+version (@kbd{H v}, @kbd{V}), or open this Info manual
+(@kbd{C-c TAB}).
+@end table
 
 @node NNTP Support
 @chapter NNTP Support
@@ -248,11 +395,9 @@ compile time and transport level.  Outbound posting via @code{POST} is
 not yet implemented.
 
 @item
-@strong{Emacs interactive buffers:} Interactive Emacs Group, Summary,
-Article, Server, and Compose buffers are not yet implemented; the
-Emacs package currently provides environment verification
-(@code{nnus-check-env}) and daemon @acronym{IPC} diagnostics
-(@code{nnus-ping}).
+@strong{Emacs interactive buffers:} Interactive @file{*nnus-group*}
+browsing (@kbd{M-x nnus}) is implemented, while Summary, Article,
+Server, and Compose buffers are not yet implemented.
 
 @item
 @strong{Authentication, TLS, and compression:} @code{AUTHINFO}

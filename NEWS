@@ -18,10 +18,27 @@ Added user options 'nnus-ctl-program' and 'nnus-daemon-program'.
 
 *** Daemon IPC client and ping command.
 Added 'nnus-ipc.el' implementing the hardened 18-byte framed Unix
-domain socket client, user option 'nnus-socket-file', and interactive
-command 'nnus-ping' to verify daemon connectivity and staging mode.
+domain socket client, shared persistent connection with automatic
+reconnect, unsolicited event hooks, async RPC requests, user options
+'nnus-socket-file' and 'nnus-ipc-auto-start', and interactive command
+'nnus-ping' to verify daemon connectivity and staging mode.
+
+*** Window shell, semantic faces, and Group buffer browsing.
+Added 'nnus-faces.el', 'nnus-window.el', and 'nnus-group.el' backing
+'M-x nnus' ('*nnus-group*').  Provides theme-neutral semantic faces,
+role-based window management with window-configuration restore on
+'z'/'q'/'Q', coalesced background redraws, pure-cursor group
+navigation, composable set-based group listings ('A p', 'A f', 'A /'),
+live group descriptions ('C-c C-d', 'M-d'), and background overview
+sync ('g', 'M-g', 'C-c M-g').
 
 ** Daemon (nnusd)
+
+*** Group RPCs and full-duplex event streaming.
+Upgraded the 'nnusd' connection handler to full-duplex framed I/O with
+rate-limited unsolicited events ('group.counts', 'sync.progress',
+'job.state') and added 'group.list', 'group.describe', 'sync.now', and
+'group.backfill' RPC handlers.
 
 *** Foreground Unix socket listener and handshake.
 Added 'nnusd --foreground [--socket PATH]' with 'flock' single-instance
