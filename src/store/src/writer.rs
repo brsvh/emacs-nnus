@@ -448,6 +448,11 @@ impl StoreWriter {
     /// Returns [`StoreError`] if opening, initializing, or recovering
     /// the database fails.
     pub fn open(db_path: &Path) -> Result<Self, StoreError> {
+        if db_path.as_os_str().is_empty() {
+            return Err(StoreError::InvalidInput(
+                "database path cannot be empty".to_owned(),
+            ));
+        }
         if let Some(parent) = db_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -4616,5 +4621,13 @@ mod tests {
         w.shutdown().map_err(|e| e.to_string())?;
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn store_open_rejects_empty_path() {
+        let w_err = StoreWriter::open(Path::new(""));
+        assert!(matches!(w_err, Err(StoreError::InvalidInput(_))));
+        let r_err = StoreReader::open(Path::new(""));
+        assert!(matches!(r_err, Err(StoreError::InvalidInput(_))));
     }
 }

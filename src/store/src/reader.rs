@@ -270,6 +270,11 @@ impl StoreReader {
     ///
     /// Returns [`StoreError::Sqlite`] if the file cannot be opened.
     pub fn open(db_path: &Path) -> Result<Self, StoreError> {
+        if db_path.as_os_str().is_empty() {
+            return Err(StoreError::InvalidInput(
+                "database path cannot be empty".to_owned(),
+            ));
+        }
         let conn = Connection::open_with_flags(
             db_path,
             OpenFlags::SQLITE_OPEN_READ_ONLY

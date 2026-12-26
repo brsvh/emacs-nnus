@@ -225,7 +225,9 @@ fn run_ping(
             }
             "--socket" => {
                 idx += 1;
-                let Some(val) = rest.get(idx) else {
+                let Some(val) =
+                    rest.get(idx).filter(|v| !v.is_empty())
+                else {
                     let _ = writeln!(
                         err,
                         "nnusctl ping: '--socket' requires a path"
@@ -384,5 +386,69 @@ mod tests {
         let parsed: Result<serde_json::Value, _> =
             serde_json::from_slice(&out);
         assert!(parsed.is_ok());
+    }
+
+    #[test]
+    fn empty_path_options_exit_2_across_subcommands() {
+        let cases: &[&[&str]] = &[
+            &["ping", "--socket", ""],
+            &["ping", "--socket="],
+            &["show", "1", "--socket", ""],
+            &["show", "1", "--db", ""],
+            &["stage", "stats", "--socket", ""],
+            &["bench", "mime", ""],
+            &["db", "import-tsv", "", "--account", "local"],
+            &[
+                "db",
+                "import-tsv",
+                "x.tsv",
+                "--account",
+                "a",
+                "--db",
+                "",
+            ],
+            &["db", "stats", "--db", ""],
+            &["db", "verify", "--db", ""],
+            &[
+                "mark", "--folder", "1", "--nums", "1", "--op",
+                "read", "--db", "",
+            ],
+            &["thread", "dump", "g", "--db", ""],
+            &["fsck", "--rethread", "--db", ""],
+            &["sync", "--overview", "--db", ""],
+            &["backfill", "--folder", "g", "--db", ""],
+            &["fetch", "--folder", "g", "--cache-dir", ""],
+            &["fetch", "--folder", "g", "--dict", ""],
+            &["fetch", "--folder", "g", "--db", ""],
+            &["heal", "1", "--cache-dir", ""],
+            &["heal", "1", "--dict", ""],
+            &["heal", "1", "--db", ""],
+            &["bench", "nntp", "127.0.0.1:1", "--dict", ""],
+            &["pack", "dict-train", "--input", ""],
+            &["pack", "dict-train", "--out", ""],
+            &["pack", "import", "--input", ""],
+            &["pack", "import", "--dir", ""],
+            &["pack", "import", "--dict", ""],
+            &["pack", "cat", "0", "--dir", ""],
+            &["pack", "cat", "0", "--dict", ""],
+            &["pack", "fsck", "--dir", ""],
+            &["pack", "fsck", "--dict", ""],
+        ];
+        for argv in cases {
+            let args: Vec<String> =
+                argv.iter().map(|s| (*s).to_owned()).collect();
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run(&args, &mut out, &mut err);
+            assert_eq!(
+                code,
+                ExitCode::from(2),
+                "expected exit 2 for {argv:?}, stdout={}, stderr={}",
+                String::from_utf8_lossy(&out),
+                String::from_utf8_lossy(&err)
+            );
+            assert!(out.is_empty(), "non-empty stdout for {argv:?}");
+            assert!(!err.is_empty(), "empty stderr for {argv:?}");
+        }
     }
 }

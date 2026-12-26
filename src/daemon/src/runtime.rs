@@ -55,6 +55,18 @@ impl DaemonPaths {
         explicit_db: Option<&Path>,
         stage_session_quota_override: Option<u64>,
     ) -> io::Result<Self> {
+        if explicit_socket.is_some_and(|p| p.as_os_str().is_empty()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "socket path cannot be empty",
+            ));
+        }
+        if explicit_db.is_some_and(|p| p.as_os_str().is_empty()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "database path cannot be empty",
+            ));
+        }
         let xdg = XdgPaths::from_env()
             .map_err(|e| io::Error::other(e.to_string()))?;
 
@@ -209,6 +221,12 @@ impl Drop for InstanceLock {
 
 /// Create `dir` (and parents) and restrict its mode to `0700`.
 pub(crate) fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "directory path cannot be empty",
+        ));
+    }
     fs::create_dir_all(dir)?;
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     Ok(())
@@ -325,5 +343,17 @@ mod tests {
         if let Some(root) = rel_paths.stage_root {
             assert!(root.is_absolute());
         }
+    }
+
+    #[test]
+    fn resolve_and_private_dir_reject_empty_paths() {
+        let e1 =
+            DaemonPaths::resolve(Some(Path::new("")), None, None);
+        assert!(e1.is_err());
+        let e2 =
+            DaemonPaths::resolve(None, Some(Path::new("")), None);
+        assert!(e2.is_err());
+        let e3 = ensure_private_dir(Path::new(""));
+        assert!(e3.is_err());
     }
 }

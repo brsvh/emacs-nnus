@@ -30,6 +30,12 @@ use std::path::Path;
 /// Returns an I/O error if creating `dir` fails or an unexpected
 /// kernel error occurs while inspecting flags.
 pub fn init_pack_dir(dir: &Path) -> io::Result<bool> {
+    if dir.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "pack directory path cannot be empty",
+        ));
+    }
     fs::create_dir_all(dir)?;
     try_enable_dir_nocomp(dir)
 }
@@ -44,6 +50,12 @@ pub fn init_pack_dir(dir: &Path) -> io::Result<bool> {
 /// Returns an I/O error if opening `dir` fails or an unexpected
 /// ioctl error occurs.
 pub fn try_enable_dir_nocomp(dir: &Path) -> io::Result<bool> {
+    if dir.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "pack directory path cannot be empty",
+        ));
+    }
     #[cfg(target_os = "linux")]
     {
         linux::try_enable_dir_nocomp_linux(dir)

@@ -132,6 +132,12 @@ impl PackWriter {
         dict: Option<&PackDict>,
         level: i32,
     ) -> Result<Self, PackError> {
+        if path.as_os_str().is_empty() {
+            return Err(PackError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "pack path cannot be empty",
+            )));
+        }
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -428,5 +434,34 @@ impl PackWriter {
             index_offset,
             file_size,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        FsckOptions, PackReader, fsck_pack, init_pack_dir,
+        try_enable_dir_nocomp,
+    };
+
+    #[test]
+    fn pack_entrypoints_reject_empty_paths() -> Result<(), String> {
+        let pid = PackId::new(1).map_err(|e| e.to_string())?;
+        assert!(
+            PackWriter::create(Path::new(""), Pool::Cache, pid, None)
+                .is_err()
+        );
+        assert!(PackReader::open(Path::new(""), None).is_err());
+        assert!(
+            fsck_pack(Path::new(""), None, FsckOptions::default())
+                .is_err()
+        );
+        assert!(PackDict::load(1, "global", Path::new("")).is_err());
+        let dict = PackDict::from_bytes(1, "global", vec![1, 2, 3]);
+        assert!(dict.save(Path::new("")).is_err());
+        assert!(init_pack_dir(Path::new("")).is_err());
+        assert!(try_enable_dir_nocomp(Path::new("")).is_err());
+        Ok(())
     }
 }

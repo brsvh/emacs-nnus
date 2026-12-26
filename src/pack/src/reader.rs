@@ -87,6 +87,12 @@ impl PackReader {
         path: &Path,
         dict: Option<&PackDict>,
     ) -> Result<Self, PackError> {
+        if path.as_os_str().is_empty() {
+            return Err(PackError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "pack path cannot be empty",
+            )));
+        }
         let file = File::open(path)?;
         let file_len = file.metadata()?.len();
         if file_len < FILE_HEADER_LEN as u64 {

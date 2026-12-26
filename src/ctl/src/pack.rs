@@ -154,7 +154,8 @@ fn run_dict_train(
             }
             "--input" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ = writeln!(
                         err,
                         "nnusctl pack dict-train: --input needs path"
@@ -165,7 +166,8 @@ fn run_dict_train(
             }
             "--out" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ = writeln!(
                         err,
                         "nnusctl pack dict-train: --out needs path"
@@ -351,7 +353,8 @@ fn run_import(
             }
             "--input" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ = writeln!(
                         err,
                         "nnusctl pack import: --input needs path"
@@ -362,7 +365,8 @@ fn run_import(
             }
             "--dir" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ = writeln!(
                         err,
                         "nnusctl pack import: --dir needs path"
@@ -373,7 +377,8 @@ fn run_import(
             }
             "--dict" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ = writeln!(
                         err,
                         "nnusctl pack import: --dict needs path"
@@ -615,7 +620,8 @@ fn run_cat(
             }
             "--dir" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ = writeln!(
                         err,
                         "nnusctl pack cat: --dir needs path"
@@ -626,7 +632,8 @@ fn run_cat(
             }
             "--dict" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ = writeln!(
                         err,
                         "nnusctl pack cat: --dict needs path"
@@ -783,7 +790,8 @@ fn run_fsck(
             "--json" => json = true,
             "--dir" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ = writeln!(
                         err,
                         "nnusctl pack fsck: --dir needs path"
@@ -794,7 +802,8 @@ fn run_fsck(
             }
             "--dict" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ = writeln!(
                         err,
                         "nnusctl pack fsck: --dict needs path"

@@ -140,7 +140,8 @@ pub(crate) fn run_sync(
             }
             "--db" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ =
                         writeln!(err, "sync: --db requires a path");
                     return ExitCode::from(2);
@@ -375,7 +376,8 @@ pub(crate) fn run_backfill(
             }
             "--db" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ = writeln!(
                         err,
                         "backfill: --db requires a path"
@@ -594,7 +596,8 @@ pub(crate) fn run_fetch(
             }
             "--cache-dir" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ = writeln!(
                         err,
                         "fetch: --cache-dir requires a path"
@@ -605,7 +608,8 @@ pub(crate) fn run_fetch(
             }
             "--dict" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ = writeln!(
                         err,
                         "fetch: --dict requires a path"
@@ -656,7 +660,8 @@ pub(crate) fn run_fetch(
             }
             "--db" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ =
                         writeln!(err, "fetch: --db requires a path");
                     return ExitCode::from(2);
@@ -826,7 +831,8 @@ pub(crate) fn run_heal(
             }
             "--cache-dir" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ = writeln!(
                         err,
                         "heal: --cache-dir requires a path"
@@ -837,7 +843,8 @@ pub(crate) fn run_heal(
             }
             "--dict" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ =
                         writeln!(err, "heal: --dict requires a path");
                     return ExitCode::from(2);
@@ -846,7 +853,8 @@ pub(crate) fn run_heal(
             }
             "--db" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ =
                         writeln!(err, "heal: --db requires a path");
                     return ExitCode::from(2);
@@ -1064,7 +1072,8 @@ fn run_bench_nntp(
             }
             "--dict" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ = writeln!(
                         err,
                         "bench nntp: --dict requires a path"

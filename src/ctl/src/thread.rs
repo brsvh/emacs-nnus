@@ -100,7 +100,8 @@ fn run_thread_dump(
             "--json" => json = true,
             "--db" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ = writeln!(
                         err,
                         "thread dump: --db requires a path"
@@ -365,7 +366,8 @@ pub(crate) fn run_fsck(
             }
             "--db" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ =
                         writeln!(err, "fsck: --db requires a path");
                     return ExitCode::from(2);

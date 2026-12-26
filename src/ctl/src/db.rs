@@ -135,7 +135,8 @@ fn run_import_tsv(
             }
             "--db" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ = writeln!(
                         err,
                         "db import-tsv: --db requires a path"
@@ -167,6 +168,13 @@ fn run_import_tsv(
             other
                 if !other.starts_with('-') && tsv_path.is_none() =>
             {
+                if other.is_empty() {
+                    let _ = writeln!(
+                        err,
+                        "db import-tsv: FILE path cannot be empty"
+                    );
+                    return ExitCode::from(2);
+                }
                 tsv_path = Some(PathBuf::from(other));
             }
             other => {
@@ -370,7 +378,8 @@ fn run_stats(
             "--json" => json = true,
             "--db" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ =
                         writeln!(err, "db stats: --db requires path");
                     return ExitCode::from(2);
@@ -470,7 +479,8 @@ fn run_verify(
             "--json" => json = true,
             "--db" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ = writeln!(
                         err,
                         "db verify: --db requires path"
@@ -618,7 +628,8 @@ pub(crate) fn run_mark(
             }
             "--db" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ = writeln!(err, "mark: --db requires path");
                     return ExitCode::from(2);
                 };

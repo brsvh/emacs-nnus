@@ -93,6 +93,12 @@ impl PackDict {
         scope: impl Into<String>,
         path: &Path,
     ) -> Result<Self, PackError> {
+        if path.as_os_str().is_empty() {
+            return Err(PackError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "dictionary path cannot be empty",
+            )));
+        }
         let bytes = fs::read(path)?;
         Ok(Self::from_bytes(id, scope, bytes))
     }
@@ -103,6 +109,12 @@ impl PackDict {
     ///
     /// Returns [`PackError::Io`] if writing fails.
     pub fn save(&self, path: &Path) -> Result<(), PackError> {
+        if path.as_os_str().is_empty() {
+            return Err(PackError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "dictionary path cannot be empty",
+            )));
+        }
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {

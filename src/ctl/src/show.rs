@@ -97,7 +97,8 @@ pub(crate) fn run_show(
             }
             "--socket" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ = writeln!(
                         err,
                         "show: --socket requires a path"
@@ -108,7 +109,8 @@ pub(crate) fn run_show(
             }
             "--db" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ =
                         writeln!(err, "show: --db requires a path");
                     return ExitCode::from(2);
@@ -242,7 +244,8 @@ fn run_stage_stats(
             "--json" => json = true,
             "--socket" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ = writeln!(
                         err,
                         "stage stats: --socket requires a path"
@@ -365,6 +368,13 @@ pub(crate) fn run_bench_mime(
             }
             "--json" => json = true,
             other if !other.starts_with('-') && dir.is_none() => {
+                if other.is_empty() {
+                    let _ = writeln!(
+                        err,
+                        "bench mime: DIR path cannot be empty"
+                    );
+                    return ExitCode::from(2);
+                }
                 dir = Some(PathBuf::from(other));
             }
             other => {
