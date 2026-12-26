@@ -195,7 +195,10 @@ pub struct EpochRemapResult {
 impl OverviewRow {
     /// Build an [`OverviewRow`] directly from decoded header fields.
     #[must_use]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the 9-column RFC 3977 overview row"
+    )]
     pub fn from_fields(
         folder_name: &str,
         num: u32,

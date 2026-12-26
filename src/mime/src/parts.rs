@@ -448,7 +448,10 @@ pub fn split_text_into_parts(
     parts
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper constructing decoded text ArticlePart"
+)]
 fn make_text_part(
     next_id: &mut u32,
     kind: PartKind,

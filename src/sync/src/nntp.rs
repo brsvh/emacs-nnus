@@ -684,7 +684,10 @@ async fn flush_marks_and_watermarks(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal NNTP overview worker task context"
+)]
 async fn run_sync_worker(
     endpoint: String,
     db_path: PathBuf,

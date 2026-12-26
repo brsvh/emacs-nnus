@@ -1170,7 +1170,10 @@ pub async fn bench_nntp_bodies_readonly(
     Ok(report)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal read-only body benchmark runner parameters"
+)]
 async fn bench_nntp_bodies_inner(
     endpoint: &str,
     cache_dir: &Path,
