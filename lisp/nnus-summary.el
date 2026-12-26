@@ -201,6 +201,12 @@ Set to nil to open ephemeral groups without prompting."
 (defvar-local nnus-summary--symbolic-arg nil
   "Active symbolic prefix character read by `M-i'.")
 
+(defvar-local nnus-summary--rows-widget nil
+  "Live `nnus-summary-rows' block widget for fast in-place viewport updates.")
+
+(defvar-local nnus-summary--footer-widget nil
+  "Live `nnus-summary-footer' block widget for fast in-place footer updates.")
+
 (defvar-local nnus-summary--closed nil
   "Non-nil once `view.close' has been sent for this buffer.")
 
@@ -328,6 +334,58 @@ Returns a plist `(:all BOOL :last INT-OR-NIL)' or nil if aborted."
               clean)
           (truncate-string-to-width clean max-width nil nil "~"))))))
 
+(defvar nnus-summary--plist-date
+  '(face nnus-summary-date read-only t front-sticky t)
+  "Shared text property list for Summary date cells.")
+
+(defvar nnus-summary--plist-lines
+  '(face nnus-summary-lines read-only t front-sticky t)
+  "Shared text property list for Summary line-count cells.")
+
+(defvar nnus-summary--plist-author
+  '(face nnus-summary-author read-only t front-sticky t)
+  "Shared text property list for Summary author cells.")
+
+(defvar nnus-summary--plist-tree
+  '(face nnus-summary-tree read-only t front-sticky t)
+  "Shared text property list for Summary thread guide prefixes.")
+
+(defvar nnus-summary--plist-nl
+  '(read-only t front-sticky t)
+  "Shared text property list for Summary line terminators.")
+
+(defvar nnus-summary--subject-plists
+  '((nnus-summary-unread
+     face nnus-summary-unread mouse-face highlight
+     read-only t front-sticky t)
+    (nnus-summary-read
+     face nnus-summary-read mouse-face highlight
+     read-only t front-sticky t)
+    (nnus-summary-ticked
+     face nnus-summary-ticked mouse-face highlight
+     read-only t front-sticky t)
+    (nnus-summary-dormant
+     face nnus-summary-dormant mouse-face highlight
+     read-only t front-sticky t)
+    (nnus-summary-sparse
+     face nnus-summary-sparse mouse-face highlight
+     read-only t front-sticky t)
+    (nnus-summary-killed
+     face nnus-summary-killed mouse-face highlight
+     read-only t front-sticky t))
+  "Alist mapping Summary subject face symbols to shared property lists.")
+
+(defvar nnus-summary--mark-plists
+  '((nnus-summary-mark
+     face nnus-summary-mark read-only t front-sticky t)
+    (nnus-summary-sparse
+     face nnus-summary-sparse read-only t front-sticky t)
+    (nnus-summary-ticked
+     face nnus-summary-ticked read-only t front-sticky t)
+    (nnus-summary-persistent
+     face nnus-summary-persistent read-only t front-sticky t))
+  "Alist mapping Summary mark face symbols to shared property lists.")
+
 (defun nnus-summary--column-metrics (width)
   "Return cached column metrics and `:align-to' display specs at WIDTH."
   (let ((w (max 48 (or width 80))))
@@ -341,11 +399,16 @@ Returns a plist `(:all BOOL :last INT-OR-NIL)' or nil if aborted."
         (setq nnus-summary--metrics-width w
               nnus-summary--metrics
               (list :width w
-                    :d-date `(space :align-to ,date-col)
-                    :d-lines `(space :align-to ,lines-col)
-                    :d-author `(space :align-to ,author-col)
+                    :p-date (list 'display `(space :align-to ,date-col)
+                                  'read-only t 'front-sticky t)
+                    :p-lines (list 'display `(space :align-to ,lines-col)
+                                   'read-only t 'front-sticky t)
+                    :p-author (list 'display
+                                    `(space :align-to ,author-col)
+                                    'read-only t 'front-sticky t)
                     :author-w author-w
-                    :d-subj `(space :align-to ,subj-col)
+                    :p-subj (list 'display `(space :align-to ,subj-col)
+                                  'read-only t 'front-sticky t)
                     :subj-w subj-w))))
     nnus-summary--metrics))
 
@@ -400,11 +463,29 @@ Returns a plist `(:all BOOL :last INT-OR-NIL)' or nil if aborted."
     'nnus-summary-unread)
    (t 'nnus-summary-read)))
 
+(defvar nnus-summary--date-cache (make-hash-table :test 'eql)
+  "Cache mapping UTC day numbers to formatted date strings.")
+
+(defvar nnus-summary--date-cache-format nil
+  "Format string currently stored in `nnus-summary--date-cache'.")
+
 (defun nnus-summary--format-date (unix-secs)
   "Format UNIX-SECS as a fixed-width date string."
   (if (and (integerp unix-secs) (> unix-secs 0))
-      (format-time-string nnus-summary-date-format
-                          (seconds-to-time unix-secs))
+      (if (equal nnus-summary-date-format "%Y-%m-%d")
+          (let ((day (/ unix-secs 86400)))
+            (unless (equal nnus-summary--date-cache-format
+                           nnus-summary-date-format)
+              (clrhash nnus-summary--date-cache)
+              (setq nnus-summary--date-cache-format
+                    nnus-summary-date-format))
+            (or (gethash day nnus-summary--date-cache)
+                (puthash day
+                         (format-time-string
+                          "%Y-%m-%d" (seconds-to-time unix-secs) t)
+                         nnus-summary--date-cache)))
+        (format-time-string nnus-summary-date-format
+                            (seconds-to-time unix-secs)))
     "---- -- --"))
 
 (defun nnus-summary--format-author (raw)
@@ -431,21 +512,6 @@ Returns a plist `(:all BOOL :last INT-OR-NIL)' or nil if aborted."
   (widget-put widget :from (copy-marker from))
   (widget-put widget :to (copy-marker to))
   (widget-put widget :delete #'nnus-summary--block-delete))
-
-(defun nnus-summary--newline-layout (_widget _width)
-  "Return a single read-only newline separator for TextUI."
-  "\n")
-
-(defun nnus-summary--newline-attach (widget from to)
-  "Attach newline WIDGET to FROM..TO as read-only."
-  (nnus-summary--block-attach widget from to)
-  (let ((inhibit-read-only t))
-    (add-text-properties from to '(read-only t front-sticky t))))
-
-(define-widget 'nnus-summary-newline 'default
-  "Single newline separator block widget for `*nnus-summary*'."
-  :textui-layout #'nnus-summary--newline-layout
-  :textui-attach #'nnus-summary--newline-attach)
 
 (defun nnus-summary--rows-layout (widget width)
   "Build plain text and span metadata for Summary rows WIDGET at WIDTH."
@@ -518,19 +584,19 @@ Returns a plist `(:all BOOL :last INT-OR-NIL)' or nil if aborted."
         (setq nnus-summary--pending-spans (cons m spans))
         (apply #'concat (append chunks nil))))))
 
-(defun nnus-summary--rows-attach (widget from to)
-  "Attach `nnus-summary-rows' WIDGET to FROM..TO and paint properties."
-  (nnus-summary--block-attach widget from to)
-  (let ((inhibit-read-only t))
-    (add-text-properties from to '(read-only t front-sticky t))
+(defun nnus-summary--paint-rows (from to)
+  "Paint row faces, spacers, and metadata properties across FROM..TO."
+  (let ((inhibit-read-only t)
+        (buffer-undo-list t))
     (if (null nnus-summary--pending-spans)
-        (put-text-property from to 'face 'shadow)
+        (set-text-properties from to
+                             '(face shadow read-only t front-sticky t))
       (let* ((m (car nnus-summary--pending-spans))
              (spans (cdr nnus-summary--pending-spans))
-             (d-date (plist-get m :d-date))
-             (d-lines (plist-get m :d-lines))
-             (d-author (plist-get m :d-author))
-             (d-subj (plist-get m :d-subj)))
+             (p-date-sp (plist-get m :p-date))
+             (p-lines-sp (plist-get m :p-lines))
+             (p-author-sp (plist-get m :p-author))
+             (p-subj-sp (plist-get m :p-subj)))
         (dotimes (i (length spans))
           (let* ((sp (aref spans i))
                  (p0 (+ from (aref sp 0)))
@@ -549,28 +615,46 @@ Returns a plist `(:all BOOL :last INT-OR-NIL)' or nil if aborted."
                  (mflags (aref sp 13))
                  (tflags (aref sp 14))
                  (mk-face (aref sp 15))
-                 (sface (aref sp 16)))
-            (add-text-properties
-             p0 p-end
+                 (sface (aref sp 16))
+                 (mk-pl (or (cdr (assq mk-face
+                                       nnus-summary--mark-plists))
+                            nnus-summary--plist-nl))
+                 (sf-pl (or (cdr (assq sface
+                                       nnus-summary--subject-plists))
+                            nnus-summary--plist-nl)))
+            (set-text-properties
+             p0 (1+ p0)
              (list 'nnus-aid aid
                    'nnus-index gidx
                    'nnus-mflags mflags
                    'nnus-tflags tflags
-                   'mouse-face 'highlight))
-            (put-text-property p0 p-sd 'face mk-face)
-            (put-text-property p-sd p-date 'display d-date)
-            (put-text-property p-date p-sl 'face 'nnus-summary-date)
-            (put-text-property p-sl p-lines 'display d-lines)
-            (put-text-property p-lines p-sa 'face 'nnus-summary-lines)
-            (put-text-property p-sa p-author 'display d-author)
-            (put-text-property p-author p-ss
-                               'face 'nnus-summary-author)
-            (put-text-property p-ss p-pref 'display d-subj)
+                   'face mk-face
+                   'read-only t
+                   'front-sticky t))
+            (when (< (1+ p0) p-sd)
+              (set-text-properties (1+ p0) p-sd mk-pl))
+            (set-text-properties p-sd p-date p-date-sp)
+            (set-text-properties p-date p-sl nnus-summary--plist-date)
+            (set-text-properties p-sl p-lines p-lines-sp)
+            (set-text-properties
+             p-lines p-sa nnus-summary--plist-lines)
+            (set-text-properties p-sa p-author p-author-sp)
+            (set-text-properties
+             p-author p-ss nnus-summary--plist-author)
+            (set-text-properties p-ss p-pref p-subj-sp)
             (when (< p-pref p-subj)
-              (put-text-property p-pref p-subj
-                                 'face 'nnus-summary-tree))
-            (put-text-property p-subj (1- p-end) 'face sface)))
+              (set-text-properties
+               p-pref p-subj nnus-summary--plist-tree))
+            (set-text-properties p-subj (1- p-end) sf-pl)
+            (set-text-properties (1- p-end) p-end
+                                 nnus-summary--plist-nl)))
         (setq nnus-summary--pending-spans nil)))))
+
+(defun nnus-summary--rows-attach (widget from to)
+  "Attach `nnus-summary-rows' WIDGET to FROM..TO and paint properties."
+  (nnus-summary--block-attach widget from to)
+  (setq nnus-summary--rows-widget widget)
+  (nnus-summary--paint-rows from to))
 
 (define-widget 'nnus-summary-rows 'default
   "Top-level block widget rendering `*nnus-summary*' rows."
@@ -583,37 +667,61 @@ Returns a plist `(:all BOOL :last INT-OR-NIL)' or nil if aborted."
   "Return the number of article rows that fit in the Summary window."
   (let ((win (get-buffer-window (current-buffer) t)))
     (if (window-live-p win)
-        (max 4 (- (window-body-height win) 3))
+        (max 4 (- (window-body-height win) 2))
       20)))
 
-(defun nnus-summary--header-text ()
-  "Build the single-line header string for `*nnus-summary*'."
-  (let* ((title (propertize
-                 (format "%s  [%s  %d/%d unread]"
-                         nnus-summary--group-name
-                         nnus-summary--server-name
-                         nnus-summary--unread
-                         nnus-summary--total)
-                 'face 'nnus-header))
-         (eph (if nnus-summary--ephemeral
-                  (propertize "  [ephemeral]"
-                              'face 'nnus-header-status)
-                ""))
-         (pend (if (> nnus-summary--pending-new 0)
-                   (propertize
-                    (format "  +%d new (M-g)"
-                            nnus-summary--pending-new)
-                    'face 'nnus-summary-pending)
-                 ""))
-         (stat (if (and nnus-summary--status
-                        (not (string-empty-p nnus-summary--status)))
-                   (propertize (format "  %s" nnus-summary--status)
-                               'face 'nnus-header-status)
-                 "")))
-    (concat title eph pend stat)))
+(defun nnus-summary--header-layout (widget width)
+  "Lay out the Summary header line for WIDGET at WIDTH without pixel wrap."
+  (let* ((title (widget-get widget :title))
+         (eph (widget-get widget :ephemeral))
+         (pend (widget-get widget :pending))
+         (stat (widget-get widget :status))
+         (text (concat title eph pend stat)))
+    (concat (nnus-summary--fit-width text (max 24 (1- width))) "\n")))
 
-(defun nnus-summary--footer-text ()
-  "Build the single-line footer string showing global position."
+(defun nnus-summary--header-attach (widget from to)
+  "Attach Summary header WIDGET to FROM..TO with semantic faces."
+  (nnus-summary--block-attach widget from to)
+  (let* ((inhibit-read-only t)
+         (buffer-undo-list t)
+         (title-len (length (or (widget-get widget :title) "")))
+         (eph-len (length (or (widget-get widget :ephemeral) "")))
+         (pend-len (length (or (widget-get widget :pending) "")))
+         (end (max from (1- to)))
+         (p-title (min end (+ from title-len)))
+         (p-eph (min end (+ p-title eph-len)))
+         (p-pend (min end (+ p-eph pend-len))))
+    (add-text-properties from to '(read-only t front-sticky t))
+    (put-text-property from p-title 'face 'nnus-header)
+    (when (< p-title p-eph)
+      (put-text-property p-title p-eph 'face 'nnus-header-status))
+    (when (< p-eph p-pend)
+      (put-text-property p-eph p-pend 'face 'nnus-summary-pending))
+    (when (< p-pend end)
+      (put-text-property p-pend end 'face 'nnus-header-status))))
+
+(define-widget 'nnus-summary-header 'default
+  "Zero-pixel-measure single-line header block widget for Summary."
+  :textui-layout #'nnus-summary--header-layout
+  :textui-attach #'nnus-summary--header-attach)
+
+(defun nnus-summary--footer-layout (widget width)
+  "Lay out the Summary footer line for WIDGET at WIDTH without pixel wrap."
+  (concat (nnus-summary--fit-width (or (widget-get widget :text) "")
+                                   (max 24 (1- width)))
+          "\n"))
+
+(defun nnus-summary--footer-attach (widget from to)
+  "Attach Summary footer WIDGET to FROM..TO."
+  (nnus-summary--block-attach widget from to)
+  (setq nnus-summary--footer-widget widget)
+  (let ((inhibit-read-only t)
+        (buffer-undo-list t))
+    (set-text-properties
+     from to '(face nnus-header-status read-only t front-sticky t))))
+
+(defun nnus-summary--footer-string ()
+  "Build the plain footer string showing current global position."
   (let* ((n (length nnus-summary--rows))
          (lo (if (> n 0) (1+ nnus-summary--start-index) 0))
          (hi (+ nnus-summary--start-index n))
@@ -622,28 +730,112 @@ Returns a plist `(:all BOOL :last INT-OR-NIL)' or nil if aborted."
                           lo hi nnus-summary--total
                           (1+ nnus-summary--anchor-index)
                           nnus-summary--snap)
-                (format "0/0  snap %d" nnus-summary--snap)))
-         (hint "M-n/M-p unread  G g goto  M-g rescan  = expand  q exit"))
-    (propertize (format "%s   %s" pos hint)
-                'face 'nnus-header-status)))
+                (format "0/0  snap %d" nnus-summary--snap))))
+    (format
+     "%s   M-n/M-p unread  G g goto  M-g rescan  = expand  q exit"
+     pos)))
+
+(defun nnus-summary--refresh-viewport-in-place ()
+  "Update rows and footer blocks in place when window width is unchanged.
+Returns non-nil if the fast path succeeded; nil requests full refresh."
+  (let* ((rw nnus-summary--rows-widget)
+         (fw nnus-summary--footer-widget)
+         (win (get-buffer-window (current-buffer) t))
+         (w (and (window-live-p win)
+                 (max 0 (1- (window-body-width win)))))
+         (r-from (and rw (widget-get rw :from)))
+         (r-to (and rw (widget-get rw :to)))
+         (f-from (and fw (widget-get fw :from)))
+         (f-to (and fw (widget-get fw :to))))
+    (when (and w
+               (boundp 'textui--last-width)
+               (eql w textui--last-width)
+               (markerp r-from) (markerp r-to)
+               (eq (marker-buffer r-from) (current-buffer))
+               (eq (marker-buffer r-to) (current-buffer))
+               (markerp f-from) (markerp f-to)
+               (eq (marker-buffer f-from) (current-buffer))
+               (eq (marker-buffer f-to) (current-buffer))
+               (<= r-from r-to)
+               (<= r-to f-from)
+               (<= f-from f-to))
+      (widget-put rw :rows nnus-summary--rows)
+      (widget-put rw :guides nnus-summary--guides)
+      (widget-put rw :start-index nnus-summary--start-index)
+      (widget-put rw :syncing (and nnus-summary--sync-job t))
+      (widget-put fw :text (nnus-summary--footer-string))
+      (let* ((inhibit-read-only t)
+             (inhibit-modification-hooks t)
+             (buffer-undo-list t)
+             (rows-text (nnus-summary--rows-layout rw w))
+             (foot-text (nnus-summary--footer-layout fw w))
+             (rbeg (marker-position r-from)))
+        ;; Replace rows span in place.
+        (delete-region rbeg (marker-position r-to))
+        (goto-char rbeg)
+        (insert rows-text)
+        (let ((rend (point)))
+          (set-marker r-from rbeg)
+          (set-marker r-to rend)
+          ;; Reuse existing markers inside attach (avoid leaking markers).
+          (nnus-summary--paint-rows rbeg rend))
+        ;; Replace footer span in place.
+        (let ((fbeg (marker-position f-from)))
+          (delete-region fbeg (marker-position f-to))
+          (goto-char fbeg)
+          (insert foot-text)
+          (let ((fend (point)))
+            (set-marker f-from fbeg)
+            (set-marker f-to fend)
+            (set-text-properties
+             fbeg fend
+             '(face nnus-header-status read-only t front-sticky t)))))
+      (buffer-disable-undo)
+      t)))
+
+(defun nnus-summary--refresh-buffer (&optional buffer)
+  "Refresh BUFFER with `textui-refresh' while keeping undo disabled."
+  (let ((buf (or buffer (current-buffer))))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (buffer-disable-undo)
+        (textui-refresh buf)
+        (buffer-disable-undo)))))
+
+(define-widget 'nnus-summary-footer 'default
+  "Zero-pixel-measure single-line footer block widget for Summary."
+  :textui-layout #'nnus-summary--footer-layout
+  :textui-attach #'nnus-summary--footer-attach)
 
 (defun nnus-summary--render (_state)
-  "Render `*nnus-summary*' as a TextUI top-level frame list."
-  (list
-   (list :type :text
-         :value (nnus-summary--header-text)
-         :wrap 'greedy
-         :align 'left)
-   (list :type 'nnus-summary-newline)
-   (list :type 'nnus-summary-rows
-         :rows nnus-summary--rows
-         :guides nnus-summary--guides
-         :start-index nnus-summary--start-index
-         :syncing (and nnus-summary--sync-job t))
-   (list :type :text
-         :value (nnus-summary--footer-text)
-         :wrap 'greedy
-         :align 'left)))
+  "Render `*nnus-summary*' as a TextUI block-only frame list."
+  (let* ((title (format "%s  [%s  %d/%d unread]"
+                        nnus-summary--group-name
+                        nnus-summary--server-name
+                        nnus-summary--unread
+                        nnus-summary--total))
+         (eph (if nnus-summary--ephemeral "  [ephemeral]" ""))
+         (pend (if (> nnus-summary--pending-new 0)
+                   (format "  +%d new (M-g)" nnus-summary--pending-new)
+                 ""))
+         (stat (if (and nnus-summary--status
+                        (not (string-empty-p nnus-summary--status)))
+                   (format "  %s" nnus-summary--status)
+                 ""))
+         (footer (nnus-summary--footer-string)))
+    (list
+     (list :type 'nnus-summary-header
+           :title title
+           :ephemeral eph
+           :pending pend
+           :status stat)
+     (list :type 'nnus-summary-rows
+           :rows nnus-summary--rows
+           :guides nnus-summary--guides
+           :start-index nnus-summary--start-index
+           :syncing (and nnus-summary--sync-job t))
+     (list :type 'nnus-summary-footer
+           :text footer))))
 
 ;;;; Row inspection and point placement
 
@@ -762,7 +954,8 @@ Returns non-nil if TARGET-INDEX is currently rendered."
           (when (> vis-n 0)
             (nnus-summary--row-aid
              (aref vis-rows (- clamped-target clamped-start)))))
-    (textui-refresh (current-buffer))
+    (unless (nnus-summary--refresh-viewport-in-place)
+      (nnus-summary--refresh-buffer (current-buffer)))
     (nnus-summary--goto-index-in-buffer clamped-target)))
 
 (defun nnus-summary--rpc-with-snap-retry (method params)
@@ -848,7 +1041,7 @@ the corresponding `view.window' RPC parameters."
                 nnus-summary--start-index 0
                 nnus-summary--anchor-index 0
                 nnus-summary--anchor-aid nil)
-          (textui-refresh (current-buffer)))
+          (nnus-summary--refresh-buffer (current-buffer)))
       (let* ((clamped (max 0 (min (1- total) target-index)))
              (max-start (max 0 (- total page-h)))
              (desired-start
@@ -922,7 +1115,9 @@ screen row."
     (setq nnus-summary--snap next-snap
           nnus-summary--snap-next nil
           nnus-summary--pending-new 0
-          nnus-summary--window-cache nil)
+          nnus-summary--window-cache nil
+          nnus-summary--rows-widget nil
+          nnus-summary--footer-widget nil)
     (let* ((slice
             (if anchor
                 (nnus-summary--fetch-and-cache
@@ -1108,6 +1303,8 @@ on exit; AUTO-SYNC controls on-demand sync for empty remote groups."
               nnus-summary--anchor-aid nil
               nnus-summary--anchor-index 0
               nnus-summary--window-cache nil
+              nnus-summary--rows-widget nil
+              nnus-summary--footer-widget nil
               nnus-summary--expanded-config nil
               nnus-summary--closed nil)
         (if (> total 0)
@@ -1120,7 +1317,7 @@ on exit; AUTO-SYNC controls on-demand sync for empty remote groups."
                    (start (max 0 (- idx (/ page-h 4)))))
               (nnus-summary--apply-slice-viewport
                slice start page-h idx))
-          (textui-refresh buf)
+          (nnus-summary--refresh-buffer buf)
           (when (and job (nnus-ipc-should-wait-p t t))
             (let ((w (nnus-ipc-wait-jobs
                       job nil (format "Syncing %s" gname))))
@@ -1564,6 +1761,7 @@ With prefix argument ALL, reopen with read articles included."
 ;;;###autoload
 (define-derived-mode nnus-summary-mode textui-mode "nnus-Sum"
   "Major mode for viewing anchored threaded article summaries."
+  (buffer-disable-undo)
   (setq-local truncate-lines t)
   (setq-local cursor-type 'bar)
   (setq-local nnus-window-capture-anchor-function
