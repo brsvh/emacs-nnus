@@ -76,7 +76,7 @@ truncating torn trailing bytes on open packfiles.
 .B \-\-server
 .I NAME
 [\fB\-\-db\fR \fIFILE\fR] [\fB\-\-batch\fR \fIN\fR] [\fB\-\-json\fR]
-Batch-import tab-separated overview rows into the 20-table STRICT
+Batch-import tab-separated overview rows into the 23-table STRICT
 .I meta.sqlite
 database through the single-writer engine.
 .TP
@@ -87,8 +87,33 @@ group epochs, and global_marks bitmap counts.
 .TP
 .B db verify
 [\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
-Verify SQLite integrity_check, confirm all 20 tables are STRICT, and
-validate bit-exact marks and global_marks consistency.
+Verify SQLite integrity_check, confirm all 23 tables are STRICT, and
+validate bit-exact mark and global_marks consistency.
+.TP
+.B group list
+[\fB\-\-max\-level\fR \fIN\fR]
+[\fB\-\-with\-counts\fR|\fB\-\-no\-counts\fR]
+[\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
+List groups up to Gnus-aligned level
+.I N
+(default 5, range 1\-9) with unread/ticked counts, INN
+.I active_status
+flags, derived posting policy, and discovery timestamps.
+.TP
+.B group level
+.I GROUP
+.I LEVEL
+[\fB\-\-server\fR \fINAME\fR]
+[\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
+Set the subscription level (1\-5 subscribed, 6\-7 unsubscribed, 8
+zombie, 9 killed) of
+.IR GROUP .
+.TP
+.B topic
+\fBlist\fR|\fBcreate\fR|\fBrename\fR|\fBindent\fR|\fBmove\fR|\fBdelete\fR
+[\fIARGS\fR]
+Manage hierarchical group topics and group-to-topic assignments with
+cycle checking.
 .TP
 .B mark
 .B \-\-group
@@ -99,7 +124,8 @@ validate bit-exact marks and global_marks consistency.
 .I OP
 [\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
 Update group marks (read, unread, tick, untick, dormant, undormant,
-expirable, unexpirable) and keep global_marks synchronized.
+expirable, unexpirable, kill, unkill, replied, unreplied) and keep
+global_marks synchronized.
 .TP
 .B thread dump
 .I GROUP
@@ -160,8 +186,10 @@ packfiles and update
 with crosspost deduplication and disconnect resume.
 .TP
 .B refer
-.I AID
-[\fB\-\-parent\fR [\fIN\fR]|\fB\-\-root\fR]
+(\fIAID\fR [\fB\-\-parent\fR [\fIN\fR]|\fB\-\-root\fR] |
+\fB\-\-thread\fR \fIAID\fR [\fB\-\-group\fR \fIGROUP\fR]
+[\fB\-\-limit\fR \fIN\fR] |
+\fB\-\-mid\fR \fIMID\fR)
 [\fB\-\-server\fR \fINAME\fR]
 [\fB\-\-endpoint\fR \fIHOST:PORT\fR]
 [\fB\-\-cache\-dir\fR \fIDIR\fR]
@@ -169,8 +197,11 @@ with crosspost deduplication and disconnect resume.
 [\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
 Refer sparse ancestors along
 .IR AID 's
-thread chain via pipelined ARTICLE <Message-ID> with 30-day 430
-cooldown and provisional-parent override.
+thread chain, refer an entire thread up to
+.I N
+articles (default 500), or fetch a single article by
+.I Message-ID
+via pipelined ARTICLE <Message-ID> with 30-day 430 cooldown.
 .TP
 .B show
 .I AID

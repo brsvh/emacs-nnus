@@ -49,6 +49,7 @@ Documentation License''.
 @menu
 * Overview::                    Architecture and components.
 * Checking Your Environment::   Verifying Emacs, textui, and XDG paths.
+* NNTP Support::                Read-only NNTP transport and limits.
 * Invoking nnusd::              Running the background daemon.
 * Invoking nnusctl::            Command-line control utility.
 * GNU Free Documentation License::  License for this manual.
@@ -100,6 +101,161 @@ is @code{"nnusctl"}.
 Name or file path of the @command{nnusd} daemon executable.  The
 default value is @code{"nnusd"}.
 @end defopt
+
+@node NNTP Support
+@chapter NNTP Support
+
+  @code{nnus} includes an asynchronous, pipelined @acronym{NNTP}
+(@acronym{RFC} 3977) client for synchronizing overview headers,
+checking out raw @acronym{RFC} 5322 article bodies, and referring
+missing parent or thread articles by @code{Message-ID}.
+
+@menu
+* NNTP Protocol Features::      Commands, status flags, and transport.
+* NNTP Command-Line Usage::     Syncing, fetching, and referring.
+* NNTP Current Limitations::    Read-only scope and missing features.
+@end menu
+
+@node NNTP Protocol Features
+@section Protocol Features and Transport
+
+@cindex NNTP, read-only commands
+  The current @acronym{NNTP} engine is strictly read-only.  At both
+compile time (typestate read-only client) and transport level (a
+command-verb whitelist), it permits only read-only @acronym{RFC} 3977
+commands and rejects posting or peer-feeding verbs.  During normal
+synchronization and retrieval, @code{nnus} issues @code{CAPABILITIES},
+@code{MODE READER}, @code{LIST OVERVIEW.FMT}, @code{LIST ACTIVE},
+@code{GROUP}, @code{OVER} (with @code{XOVER} / @code{HDR} /
+@code{XHDR} fallback), @code{ARTICLE} (by article number or
+@code{<Message-ID>}), and @code{QUIT}.
+
+@cindex LIST OVERVIEW.FMT
+@cindex OVER fallback to HDR
+  Before downloading overview rows, @code{nnus} queries
+@code{CAPABILITIES} and @code{LIST OVERVIEW.FMT} to validate the
+server's column order and detect @code{Xref:full}, while tolerating
+legacy @acronym{INN} @code{Bytes:} and @code{Lines:} headers as well
+as extra trailing fields.  Overview metadata is fetched with pipelined
+@code{OVER} waves (up to 64 commands in flight by default).  If the
+server does not advertise @code{OVER} or returns @code{500},
+@code{nnus} automatically falls back to pipelined @code{HDR} requests
+over the declared overview fields.
+
+@cindex LIST ACTIVE
+@cindex active_status
+  Full-server @code{LIST ACTIVE} scans persist remote low and high
+watermarks, discovery timestamps (@code{first_seen}), and the
+fourth-column @acronym{INN} posting status flag (@code{active_status})
+for each newsgroup:
+
+@table @code
+@item y
+Posting is permitted.
+
+@item m
+The newsgroup is moderated; submissions are routed to a moderator.
+
+@item n
+@itemx x
+@itemx j
+Direct posting is prohibited (@samp{n} read-only, @samp{x} unavailable
+or removed, @samp{j} junk-only).
+
+@item =@var{group}
+The newsgroup is an alias redirecting to @var{group}; direct posting
+is prohibited.
+@end table
+
+  To avoid turning thousands of remote newsgroups into active
+subscriptions, groups newly discovered by a full-server @code{LIST
+ACTIVE} scan are inserted at Gnus-compatible level @code{8} (zombie)
+while preserving the existing level of any group already in
+@file{meta.sqlite}.  Explicitly targeted groups (for example via
+@option{--group}) default to subscribed level @code{3} (levels
+@code{1}--@code{5} subscribed, @code{6}--@code{7} unsubscribed,
+@code{8} zombie, @code{9} killed).
+
+@cindex numbering reset
+@cindex epoch remapping
+  If a server resets a newsgroup's article numbering so its reported
+high watermark drops below locally recorded @code{ov_high},
+@code{nnus} advances the group's epoch, remaps existing articles by
+@code{Message-ID}, archives previous mark bitmaps, migrates active
+user marks in the @code{mark} table, and resets @code{sync_range}
+(@code{ov_synced} and @code{server_gone}) for the new epoch.
+
+@cindex TCP_QUICKACK
+  On Linux, @code{nnus} re-enables @code{TCP_QUICKACK} after socket
+reads to prevent delayed-@acronym{ACK} stalls during pipelined
+overview and body transfers.
+
+@node NNTP Command-Line Usage
+@section Synchronizing, Fetching, and Referring Articles
+
+  Until the interactive Emacs buffers are implemented, @acronym{NNTP}
+operations are driven through @command{nnusctl} (@pxref{Invoking
+nnusctl}).  The following examples use a local @acronym{NNTP} server
+on @samp{127.0.0.1:1119}:
+
+@example
+# Synchronize overviews for a single group (subscribed level 3)
+nnusctl sync --overview --endpoint 127.0.0.1:1119 \
+  --server local-inn --group comp.security.ssh
+
+# Inspect discovered groups, levels, and active_status flags
+nnusctl group list --max-level 8 --json
+
+# Pull older overview headers or restore forgotten headers
+nnusctl backfill --group comp.security.ssh --count 200 \
+  --endpoint 127.0.0.1:1119 --server local-inn
+
+# Checkout raw RFC 5322 bodies into rolling cache .nnpk packfiles
+nnusctl fetch --group comp.security.ssh --recent 50 \
+  --endpoint 127.0.0.1:1119 --server local-inn
+
+# Refer missing ancestors, a full thread, or an arbitrary Message-ID
+nnusctl refer 42 --parent 2 --endpoint 127.0.0.1:1119
+nnusctl refer 42 --root --endpoint 127.0.0.1:1119
+nnusctl refer --thread 42 --group comp.security.ssh --limit 500 \
+  --endpoint 127.0.0.1:1119
+nnusctl refer --mid '<example@@host.invalid>' \
+  --endpoint 127.0.0.1:1119
+@end example
+
+  You can also inspect decoded articles from the command line with
+@command{nnusctl show @var{aid}}, adjust group levels with
+@command{nnusctl group level @var{group} @var{level}}, and organize
+groups into topics with @command{nnusctl topic}.
+
+@node NNTP Current Limitations
+@section Current Limitations
+
+  This version of @code{nnus} provides the offline storage, threading,
+@acronym{MIME} decoding, and read-only @acronym{NNTP} engine only.
+Keep the following boundaries in mind:
+
+@itemize @bullet
+@item
+@strong{Read-only NNTP engine:} All article posting and peer-feeding
+commands (@code{POST}, @code{IHAVE}, @code{TAKETHIS}, @code{CHECK},
+@code{XBATCH}, and @code{MODE STREAM}) are strictly forbidden at both
+compile time and transport level.  Outbound posting via @code{POST} is
+not yet implemented.
+
+@item
+@strong{Emacs interactive buffers:} Interactive Emacs Group, Summary,
+Article, Server, and Compose buffers are not yet implemented; the
+Emacs package currently provides environment verification
+(@code{nnus-check-env}) and daemon @acronym{IPC} diagnostics
+(@code{nnus-ping}).
+
+@item
+@strong{Authentication, TLS, and compression:} @code{AUTHINFO}
+authentication, @acronym{TLS} (@acronym{NNTPS} / @code{STARTTLS}), and
+@code{COMPRESS DEFLATE} wire compression are not yet implemented.
+Connections currently use plain @acronym{TCP} without authentication.
+@end itemize
 
 @node Invoking nnusd
 @chapter Invoking @command{nnusd}
@@ -204,17 +360,38 @@ Display per-table and per-index SQLite @code{dbstat} sizes, bytes per
 row, active group epochs, and @code{global_marks} bitmap counts.
 
 @item db verify [@option{--db} @var{file}] [@option{--json}]
-Verify @code{PRAGMA integrity_check}, confirm all 20 tables are
+Verify @code{PRAGMA integrity_check}, confirm all 23 tables are
 @code{STRICT}, check cached group unread counts, and validate
-bit-exact consistency between @code{marks} and @code{global_marks}.
+bit-exact consistency between @code{mark} and @code{global_marks}.
+
+@item group list [@var{options}]
+List groups whose subscription level is at most @option{--max-level
+@var{n}} (default @code{5}, range @code{1}--@code{9}), showing unread
+counts, optional active-epoch ticked counts
+(@option{--with-counts}/@option{--no-counts}), @code{active_status},
+derived posting policy, and @code{first_seen} (supporting
+@option{--db @var{file}} and @option{--json}).
+
+@item group level @var{group} @var{level} [@var{options}]
+Set the Gnus-aligned level (@code{1}--@code{5} subscribed,
+@code{6}--@code{7} unsubscribed, @code{8} zombie, @code{9} killed) for
+@var{group} (numeric ID or name, with optional @option{--server
+@var{name}}, @option{--db @var{file}}, and @option{--json}).
+
+@item topic @var{subcommand} [@var{options}]
+Manage the hierarchical group topic tree (@code{list}, @code{create},
+@code{rename}, @code{indent}, @code{move}, and @code{delete}) with
+cycle rejection and deterministic ordering (supporting @option{--db
+@var{file}} and @option{--json}).
 
 @item mark [@var{options}]
-Update group-local @code{RoaringBitmap} marks (requiring
-@option{--group @var{id}}, @option{--nums @var{ranges}}, and
-@option{--op @var{op}} such as @code{read}, @option{unread},
-@code{tick}, @code{untick}, @code{dormant}, @code{expirable}) and
-atomically maintain cached @code{group_info.unread} and global
-@code{aid}-space bitmaps.
+Update group-local @code{RoaringBitmap} user marks in @code{mark}
+(requiring @option{--group @var{id}}, @option{--nums @var{ranges}},
+and @option{--op @var{op}} such as @code{read}, @code{unread},
+@code{tick}, @code{untick}, @code{dormant}, @code{undormant},
+@code{expirable}, @code{unexpirable}, @code{kill}, @code{unkill},
+@code{replied}, or @code{unreplied}) and atomically maintain cached
+@code{group_info.unread} and global @code{aid}-space bitmaps.
 
 @item thread dump @var{group} [@var{options}]
 Build a versioned DFS or flat snapshot for @var{group} (numeric ID or
@@ -260,11 +437,18 @@ Crossposted articles sharing an @code{aid} are stored once and
 interrupted runs resume without duplicate frames.
 
 @item refer @var{aid} [@option{--parent [@var{n}]}|@option{--root}]
-Walk the ancestor chain of @var{aid} and pipeline @code{ARTICLE
-<Message-ID>} to refer @code{Sparse} ancestors in place up to depth 74,
-overriding @code{provisional_parent} edges and syncing descendant
-roots.  Missing IDs (@code{430}) set @code{XFLAG_REMOTE_ABSENT} with
-a 30-day cooldown.
+@itemx refer --thread @var{aid} [@var{options}]
+@itemx refer --mid @var{message-id} [@var{options}]
+Pipeline @code{ARTICLE <Message-ID>} to retrieve missing articles in
+place.  With @var{aid}, walk and refer @code{Sparse} ancestors up to
+depth 74, overriding @code{provisional_parent} edges and syncing
+descendant roots.  With @option{--thread @var{aid}}, heal ancestors to
+root and refer remaining @code{Sparse} or @code{Forgotten} members in
+the thread up to @option{--limit @var{n}} (default @code{500}).  With
+@option{--mid @var{message-id}}, retrieve a single article by
+@code{Message-ID}, short-circuiting with zero network traffic if
+already stored locally.  Missing IDs (@code{430}) set
+@code{XFLAG_REMOTE_ABSENT} with a 30-day cooldown.
 
 @item show @var{aid} [@option{--raw}] [@option{--prefer} @var{types}]
 Decode and display article @var{aid} as structured UTF-8 parts

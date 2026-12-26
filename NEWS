@@ -54,8 +54,10 @@ and open-pack crash truncation recovery.
 
 *** SQLite metadata store and bitmap marking subcommands.
 Added 'nnusctl db import-tsv', 'nnusctl db stats', 'nnusctl db verify',
-and 'nnusctl mark' backed by the 20-table STRICT WAL database,
-single-writer transaction engine, and dual-space RoaringBitmap marks.
+'nnusctl group list|level', 'nnusctl topic list|create|rename|indent|
+move|delete', and 'nnusctl mark' backed by the 23-table STRICT WAL
+database (schema v3), separate user 'mark' and 'sync_range' tables,
+Gnus-aligned 1-9 group levels, and dual-space RoaringBitmap marks.
 
 *** Thread stitching, tree dump, and rethread verification subcommands.
 Added 'nnusctl thread dump' for versioned anchored DFS tree slicing
@@ -70,14 +72,16 @@ transport with 'LIST OVERVIEW.FMT' preflight, Linux 'TCP_QUICKACK',
 automatic 'HDR' fallback, numbering-reset epoch remapping, and
 read-only verb auditing.
 
-*** NNTP body checkout and Message-ID ancestor referral.
-Added 'nnusctl fetch', 'nnusctl refer', and 'nnusctl bench nntp
+*** NNTP body checkout and Message-ID ancestor/thread referral.
+Added 'nnusctl fetch', 'nnusctl refer' (supporting '--parent',
+'--root', '--thread', and '--mid'), and 'nnusctl bench nntp
 --read-only --suite bodies|refer' for pipelined raw RFC 5322 checkout
 into rolling cache '.nnpk' packfiles (with crosspost deduplication and
-disconnect resume) and recursive Sparse ancestor referral with 30-day
-'430' cooldown and provisional-parent override.  Standardized CLI
-options to '--group', '--server', '--endpoint', and
-'--pool persistent|cache'.
+disconnect resume) and Sparse ancestor/thread/Message-ID referral with
+30-day '430' cooldown and provisional-parent override.  Full-server
+'LIST ACTIVE' scans persist INN 'active_status' flags and insert newly
+discovered remote groups at level 8 (zombie).  Standardized CLI options
+to '--group', '--server', '--endpoint', and '--pool persistent|cache'.
 
 *** MIME decoding, HTML sanitization, and terminal article reader.
 Added 'nnusctl show AID [--raw] [--prefer ...] [--json]', 'nnusctl
