@@ -34,18 +34,45 @@ pub const SUMMARY_COLS: [&str; 9] = [
     "subject", "score",
 ];
 
-/// `mflags` bit 0: message is unread in this folder.
+/// `mflags` bit 0: article is unread in this group.
 pub const MFLAG_UNREAD: u16 = 1 << 0;
-/// `mflags` bit 1: message is ticked/starred in this folder.
+/// `mflags` bit 1: article is ticked/starred in this group.
 pub const MFLAG_TICKED: u16 = 1 << 1;
-/// `mflags` bit 2: message is dormant in this folder.
+/// `mflags` bit 2: article is dormant in this group.
 pub const MFLAG_DORMANT: u16 = 1 << 2;
 /// `mflags` bit 3: article is a sparse placeholder
 /// (`ArticleState::Sparse`).
-pub const MFLAG_PHANTOM: u16 = 1 << 3;
+pub const MFLAG_SPARSE: u16 = 1 << 3;
 /// `mflags` bit 4: article is persistent
 /// (`ArticleState::Persistent`).
-pub const MFLAG_PINNED: u16 = 1 << 4;
+pub const MFLAG_PERSISTENT: u16 = 1 << 4;
+/// `mflags` bit 5: article is marked expirable in this group.
+pub const MFLAG_EXPIRABLE: u16 = 1 << 5;
+/// `mflags` bit 6: user replied to article in this group.
+pub const MFLAG_REPLIED: u16 = 1 << 6;
+/// `mflags` bit 7: article was forwarded in this group.
+pub const MFLAG_FORWARDED: u16 = 1 << 7;
+/// `mflags` bit 8: article or part was saved to disk.
+pub const MFLAG_SAVED: u16 = 1 << 8;
+/// `mflags` bit 9: article is not yet in `mark[seen]`.
+pub const MFLAG_UNSEEN: u16 = 1 << 9;
+/// `mflags` bit 10: session-state process mark (`#` / `M P`).
+pub const MFLAG_PROCESSABLE: u16 = 1 << 10;
+/// `mflags` bit 11: article was killed in this group.
+pub const MFLAG_KILLED: u16 = 1 << 11;
+/// `mflags` bit 12: article is marked downloadable for offline fetch.
+pub const MFLAG_DOWNLOADABLE: u16 = 1 << 12;
+/// `mflags` bit 13: article body is stored locally (`Fetched` or
+/// `Persistent`).
+pub const MFLAG_FETCHED: u16 = 1 << 13;
+
+/// `tflags` high-byte bit 8: entry is the last sibling under its
+/// parent.
+pub const TFLAG_TREE_LAST_CHILD: u16 = 1 << 8;
+/// `tflags` high-byte bit 9: entry has children in the thread tree.
+pub const TFLAG_TREE_HAS_CHILDREN: u16 = 1 << 9;
+/// `tflags` high-byte bit 10: thread root is currently collapsed.
+pub const TFLAG_TREE_COLLAPSED: u16 = 1 << 10;
 
 const TREE_BIT_LAST_CHILD: u16 = 1 << 0;
 const TREE_BIT_HAS_CHILDREN: u16 = 1 << 1;
@@ -69,8 +96,8 @@ pub enum SortOrder {
     Activity,
     /// Sort by root/message date (ascending).
     Date,
-    /// Sort by folder article number (ascending).
-    Num,
+    /// Sort by group article number (ascending).
+    Artnum,
 }
 
 /// Default landing position when `anchor` is `None`.
@@ -607,26 +634,27 @@ impl ThreadSnapshot {
     }
 }
 
-fn load_mark_bitmap(
+fn load_all_group_marks(
     conn: &Connection,
-    folder_id: i64,
+    group_id: i64,
     epoch: i64,
-    kind: ArticleMark,
-) -> Result<RoaringBitmap, nnus_store::StoreError> {
-    let blob: Option<Vec<u8>> = conn
-        .query_row(
-            concat!(
-                "SELECT bitmap FROM mark ",
-                "WHERE grp = ?1 AND kind = ?2 AND epoch = ?3"
-            ),
-            (folder_id, kind as i64, epoch),
-            |r| r.get(0),
-        )
-        .optional()?;
-    match blob {
-        Some(b) => deserialize_bitmap(&b),
-        None => Ok(RoaringBitmap::new()),
+) -> Result<[RoaringBitmap; 10], nnus_store::StoreError> {
+    let mut bms: [RoaringBitmap; 10] =
+        std::array::from_fn(|_| RoaringBitmap::new());
+    let mut stmt = conn.prepare(concat!(
+        "SELECT kind, bitmap FROM mark ",
+        "WHERE grp = ?1 AND epoch = ?2"
+    ))?;
+    let rows = stmt.query_map((group_id, epoch), |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+    })?;
+    for row in rows {
+        let (kind_raw, blob) = row?;
+        if let Some(kind) = ArticleMark::from_i64(kind_raw) {
+            bms[kind as usize] = deserialize_bitmap(&blob)?;
+        }
     }
+    Ok(bms)
 }
 
 fn build_snapshot_in_conn(
@@ -646,29 +674,22 @@ fn build_snapshot_in_conn(
         .optional()?
         .ok_or_else(|| {
             nnus_store::StoreError::NotFound(format!(
-                "folder {}",
+                "group {}",
                 folder_id.get()
             ))
         })?;
 
-    let read_bm = load_mark_bitmap(
-        conn,
-        folder_id.get(),
-        epoch,
-        ArticleMark::Read,
-    )?;
-    let ticked_bm = load_mark_bitmap(
-        conn,
-        folder_id.get(),
-        epoch,
-        ArticleMark::Ticked,
-    )?;
-    let dormant_bm = load_mark_bitmap(
-        conn,
-        folder_id.get(),
-        epoch,
-        ArticleMark::Dormant,
-    )?;
+    let marks = load_all_group_marks(conn, folder_id.get(), epoch)?;
+    let read_bm = &marks[ArticleMark::Read as usize];
+    let ticked_bm = &marks[ArticleMark::Ticked as usize];
+    let dormant_bm = &marks[ArticleMark::Dormant as usize];
+    let expirable_bm = &marks[ArticleMark::Expirable as usize];
+    let killed_bm = &marks[ArticleMark::Killed as usize];
+    let replied_bm = &marks[ArticleMark::Replied as usize];
+    let seen_bm = &marks[ArticleMark::Seen as usize];
+    let forwarded_bm = &marks[ArticleMark::Forwarded as usize];
+    let saved_bm = &marks[ArticleMark::Saved as usize];
+    let downloadable_bm = &marks[ArticleMark::Downloadable as usize];
 
     let mut raw: Vec<RawRow> = Vec::new();
     let mut aid_to_raw: HashMap<u32, usize> = HashMap::new();
@@ -710,9 +731,32 @@ fn build_snapshot_in_conn(
                 mflags |= MFLAG_DORMANT;
             }
             if state == 0 {
-                mflags |= MFLAG_PHANTOM;
+                mflags |= MFLAG_SPARSE;
+            } else if state == 2 {
+                mflags |= MFLAG_FETCHED;
             } else if state == 3 {
-                mflags |= MFLAG_PINNED;
+                mflags |= MFLAG_PERSISTENT | MFLAG_FETCHED;
+            }
+            if expirable_bm.contains(num32) {
+                mflags |= MFLAG_EXPIRABLE;
+            }
+            if replied_bm.contains(num32) {
+                mflags |= MFLAG_REPLIED;
+            }
+            if forwarded_bm.contains(num32) {
+                mflags |= MFLAG_FORWARDED;
+            }
+            if saved_bm.contains(num32) {
+                mflags |= MFLAG_SAVED;
+            }
+            if !seen_bm.contains(num32) {
+                mflags |= MFLAG_UNSEEN;
+            }
+            if killed_bm.contains(num32) {
+                mflags |= MFLAG_KILLED;
+            }
+            if downloadable_bm.contains(num32) {
+                mflags |= MFLAG_DOWNLOADABLE;
             }
 
             if aid_to_raw.contains_key(&aid32) {
@@ -726,7 +770,7 @@ fn build_snapshot_in_conn(
                 parent: par32,
                 root: root32,
                 date,
-                tflags: (tflags & 0xffff) as u16,
+                tflags: (tflags & 0x00ff) as u16,
                 mflags,
             });
         }
@@ -779,9 +823,11 @@ fn build_snapshot_in_conn(
                 let root32 = u32::try_from(root).unwrap_or(aid32);
                 let mut mflags = 0u16;
                 if state == 0 {
-                    mflags |= MFLAG_PHANTOM;
+                    mflags |= MFLAG_SPARSE;
+                } else if state == 2 {
+                    mflags |= MFLAG_FETCHED;
                 } else if state == 3 {
-                    mflags |= MFLAG_PINNED;
+                    mflags |= MFLAG_PERSISTENT | MFLAG_FETCHED;
                 }
                 let idx = raw.len();
                 aid_to_raw.insert(aid32, idx);
@@ -791,7 +837,7 @@ fn build_snapshot_in_conn(
                     parent: par32,
                     root: root32,
                     date,
-                    tflags: (tflags & 0xffff) as u16,
+                    tflags: (tflags & 0x00ff) as u16,
                     mflags,
                 });
                 if par32 != 0 && !aid_to_raw.contains_key(&par32) {
@@ -896,7 +942,7 @@ fn build_snapshot_in_conn(
             }
             SortOrder::Date => (ra.date, ra.num, ra.aid)
                 .cmp(&(rb.date, rb.num, rb.aid)),
-            SortOrder::Num => {
+            SortOrder::Artnum => {
                 let na = root_max_num
                     .get(&ra.aid)
                     .copied()
@@ -939,14 +985,18 @@ fn build_snapshot_in_conn(
                 }
             } else {
                 let mut tree_bits = 0u16;
+                let mut wire_tflags = r.tflags & 0x00ff;
                 if is_last {
                     tree_bits |= TREE_BIT_LAST_CHILD;
+                    wire_tflags |= TFLAG_TREE_LAST_CHILD;
                 }
                 if has_children {
                     tree_bits |= TREE_BIT_HAS_CHILDREN;
+                    wire_tflags |= TFLAG_TREE_HAS_CHILDREN;
                 }
                 if depth == 0 && root_collapsed && has_children {
                     tree_bits |= TREE_BIT_COLLAPSED;
+                    wire_tflags |= TFLAG_TREE_COLLAPSED;
                 }
                 let pos = entries.len() as u32;
                 aid_to_index.insert(r.aid, pos);
@@ -957,7 +1007,7 @@ fn build_snapshot_in_conn(
                     parent: r.parent,
                     date: r.date,
                     depth,
-                    tflags: r.tflags,
+                    tflags: wire_tflags,
                     mflags: r.mflags,
                     tree_bits,
                 });
@@ -997,7 +1047,7 @@ fn build_flat_snapshot(
         SortOrder::Activity | SortOrder::Date => {
             (a.date, a.num, a.aid).cmp(&(b.date, b.num, b.aid))
         }
-        SortOrder::Num => {
+        SortOrder::Artnum => {
             (a.num, a.date, a.aid).cmp(&(b.num, b.date, b.aid))
         }
     });
@@ -1013,7 +1063,7 @@ fn build_flat_snapshot(
             parent: r.parent,
             date: r.date,
             depth: 0,
-            tflags: r.tflags,
+            tflags: (r.tflags & 0x00ff) | TFLAG_TREE_LAST_CHILD,
             mflags: r.mflags,
             tree_bits: TREE_BIT_LAST_CHILD,
         });
@@ -1048,7 +1098,7 @@ pub fn render_ascii_tree(slice: &WindowSlice) -> String {
 
     for row in &slice.rows {
         let e = row.entry;
-        let mark = if (e.mflags & MFLAG_PHANTOM) != 0 {
+        let mark = if (e.mflags & MFLAG_SPARSE) != 0 {
             '?'
         } else if (e.mflags & MFLAG_TICKED) != 0 {
             '!'
@@ -1057,7 +1107,7 @@ pub fn render_ascii_tree(slice: &WindowSlice) -> String {
         } else {
             'R'
         };
-        let pin = if (e.mflags & MFLAG_PINNED) != 0 {
+        let pin = if (e.mflags & MFLAG_PERSISTENT) != 0 {
             '*'
         } else {
             ' '
@@ -1113,4 +1163,229 @@ fn format_ymd(unix_secs: i64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + i64::from(m <= 2);
     format!("{year:04}-{m:02}-{d:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use nnus_core::{PackLoc, ServerId};
+    use nnus_store::{
+        ArticleMark, FetchedBodyUpdate, MarkOp, PackMetaUpdate,
+        StoreWriter, parse_overview_tsv_line,
+    };
+
+    use super::*;
+    use crate::import_and_stitch_overviews;
+
+    fn test_db_path(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "nnus-snap-flags-{label}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join("meta.sqlite")
+    }
+
+    #[test]
+    fn snapshot_sets_extended_mflags_and_high_byte_tflags()
+    -> Result<(), String> {
+        let db = test_db_path("all-bits");
+        let writer =
+            StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let sid: ServerId = writer
+            .ensure_server("nntp", "local-nntp", "{}")
+            .map_err(|e| e.to_string())?;
+
+        let rows: Vec<_> = [
+            concat!(
+                "gmane.flags\t1\tRoot\tAlice <a@ex.org>\t",
+                "Thu, 01 Jan 2026 00:01:00 +0000\t",
+                "<root@flags.test>\t\t100\t5\t",
+                "Xref: local gmane.flags:1"
+            ),
+            concat!(
+                "gmane.flags\t2\tRe: Root\tBob <b@ex.org>\t",
+                "Thu, 01 Jan 2026 00:02:00 +0000\t",
+                "<child@flags.test>\t<root@flags.test>\t120\t6\t",
+                "Xref: local gmane.flags:2"
+            ),
+            concat!(
+                "gmane.flags\t3\tOrphan\tCarol <c@ex.org>\t",
+                "Thu, 01 Jan 2026 00:03:00 +0000\t",
+                "<orphan@flags.test>\t<missing@flags.test>\t80\t4\t",
+                "Xref: local gmane.flags:3"
+            ),
+        ]
+        .iter()
+        .map(|l| {
+            parse_overview_tsv_line(l)
+                .ok_or_else(|| format!("bad tsv: {l}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+        import_and_stitch_overviews(&writer, sid, rows)
+            .map_err(|e| e.to_string())?;
+        let gid = writer
+            .ensure_group(sid, "gmane.flags", 0)
+            .map_err(|e| e.to_string())?;
+
+        // Fetch child body so state == 2 (Fetched).
+        let reader = nnus_store::StoreReader::open(&db)
+            .map_err(|e| e.to_string())?;
+        let child_aid = reader
+            .lookup_by_mid("<child@flags.test>")
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "missing child aid".to_owned())?
+            .aid;
+        drop(reader);
+
+        writer
+            .ensure_zdict_row(0, "none", &[], "", 0)
+            .map_err(|e| e.to_string())?;
+        let pid = writer
+            .allocate_next_pack_id()
+            .map_err(|e| e.to_string())?;
+        let pack_meta = PackMetaUpdate {
+            pack_id: pid,
+            pool: 1,
+            generation: 1,
+            path: "/tmp/cache-test.nnpk".to_owned(),
+            dict_id: 0,
+            level: 3,
+            state: 0,
+            frames: 1,
+            bytes: 120,
+            live_frames: 1,
+            live_bytes: 120,
+            sealed: None,
+        };
+        let loc = PackLoc::new(pid, 0).map_err(|e| e.to_string())?;
+        writer
+            .record_fetched_bodies(
+                vec![FetchedBodyUpdate {
+                    aid: Aid::new(child_aid),
+                    loc,
+                    body_h: [0u8; 16],
+                    bytes: 120,
+                    mime_class: None,
+                    extra: None,
+                }],
+                Some(pack_meta),
+            )
+            .map_err(|e| e.to_string())?;
+
+        // Set all extended marks on article #2 (child).
+        for op in [
+            MarkOp::Read,
+            MarkOp::Tick,
+            MarkOp::Dormant,
+            MarkOp::Expirable,
+            MarkOp::Kill,
+            MarkOp::Replied,
+            MarkOp::Seen,
+            MarkOp::Forwarded,
+            MarkOp::Saved,
+            MarkOp::Downloadable,
+        ] {
+            writer
+                .apply_marks(gid, vec![2], op)
+                .map_err(|e| e.to_string())?;
+        }
+        writer.shutdown().map_err(|e| e.to_string())?;
+
+        let reader = nnus_store::StoreReader::open(&db)
+            .map_err(|e| e.to_string())?;
+        let snap = ThreadSnapshot::build(
+            &reader,
+            gid,
+            1,
+            ViewMode::Threaded,
+            SortOrder::Date,
+            &HashSet::new(),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let root_entry = snap
+            .entries()
+            .iter()
+            .find(|e| e.artnum == 1)
+            .ok_or_else(|| "missing root entry".to_owned())?;
+        // Unread & unseen (not in read or seen bitmaps), has child.
+        assert_ne!(root_entry.mflags & MFLAG_UNREAD, 0);
+        assert_ne!(root_entry.mflags & MFLAG_UNSEEN, 0);
+        assert_eq!(root_entry.mflags & MFLAG_FETCHED, 0);
+        assert_ne!(root_entry.tflags & TFLAG_TREE_HAS_CHILDREN, 0);
+        assert_ne!(root_entry.tflags & TFLAG_TREE_LAST_CHILD, 0);
+        assert_eq!(root_entry.tflags & TFLAG_TREE_COLLAPSED, 0);
+
+        let child_entry = snap
+            .entries()
+            .iter()
+            .find(|e| e.artnum == 2)
+            .ok_or_else(|| "missing child entry".to_owned())?;
+        assert_eq!(child_entry.mflags & MFLAG_UNREAD, 0);
+        assert_eq!(child_entry.mflags & MFLAG_UNSEEN, 0);
+        assert_ne!(child_entry.mflags & MFLAG_TICKED, 0);
+        assert_ne!(child_entry.mflags & MFLAG_DORMANT, 0);
+        assert_ne!(child_entry.mflags & MFLAG_EXPIRABLE, 0);
+        assert_ne!(child_entry.mflags & MFLAG_REPLIED, 0);
+        assert_ne!(child_entry.mflags & MFLAG_FORWARDED, 0);
+        assert_ne!(child_entry.mflags & MFLAG_SAVED, 0);
+        assert_ne!(child_entry.mflags & MFLAG_KILLED, 0);
+        assert_ne!(child_entry.mflags & MFLAG_DOWNLOADABLE, 0);
+        assert_ne!(child_entry.mflags & MFLAG_FETCHED, 0);
+        assert_eq!(child_entry.mflags & MFLAG_PROCESSABLE, 0);
+        assert_ne!(child_entry.tflags & TFLAG_TREE_LAST_CHILD, 0);
+
+        let sparse_entry = snap
+            .entries()
+            .iter()
+            .find(|e| (e.mflags & MFLAG_SPARSE) != 0)
+            .ok_or_else(|| "missing sparse entry".to_owned())?;
+        assert_ne!(sparse_entry.tflags & TFLAG_TREE_HAS_CHILDREN, 0);
+
+        // Collapse root thread and check TFLAG_TREE_COLLAPSED bit.
+        let mut collapsed = HashSet::new();
+        collapsed.insert(root_entry.aid);
+        let snap_c = ThreadSnapshot::build(
+            &reader,
+            gid,
+            2,
+            ViewMode::Threaded,
+            SortOrder::Date,
+            &collapsed,
+        )
+        .map_err(|e| e.to_string())?;
+        let collapsed_root = snap_c
+            .entries()
+            .iter()
+            .find(|e| e.artnum == 1)
+            .ok_or_else(|| "missing collapsed root".to_owned())?;
+        assert_ne!(collapsed_root.tflags & TFLAG_TREE_COLLAPSED, 0);
+
+        // Verify wire JSON carries packed tflags and mflags cleanly.
+        let slice = snap_c
+            .slice_window(
+                &reader,
+                Some(Aid::new(i64::from(collapsed_root.aid))),
+                WindowAnchorPos::First,
+                None,
+                0,
+                10,
+            )
+            .map_err(|e| e.to_string())?;
+        let wire = slice.to_wire_json();
+        assert_eq!(wire.rows[0].2, collapsed_root.tflags);
+        assert_eq!(wire.rows[0].3, collapsed_root.mflags);
+
+        // Confirm ArticleMark count matches extended bit array.
+        assert_eq!(ArticleMark::ALL.len(), 10);
+
+        if let Some(parent) = db.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+        Ok(())
+    }
 }

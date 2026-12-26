@@ -206,7 +206,7 @@ fn run_thread_dump(
                 sort = match v.as_str() {
                     "activity" => SortOrder::Activity,
                     "date" => SortOrder::Date,
-                    "num" => SortOrder::Num,
+                    "artnum" | "num" => SortOrder::Artnum,
                     other => {
                         let _ = writeln!(
                             err,

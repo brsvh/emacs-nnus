@@ -60,6 +60,10 @@ fn print_help(out: &mut impl Write) {
     );
     let _ = writeln!(
         out,
+        "  rpc METHOD [JSON] send an IPC request and print JSON"
+    );
+    let _ = writeln!(
+        out,
         "  pack COMMAND     offline .nnpk packfile and dictionary ops"
     );
     let _ = writeln!(
@@ -298,6 +302,118 @@ fn run_ping(
     }
 }
 
+fn run_rpc(
+    rest: &[String],
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> ExitCode {
+    let mut socket: Option<PathBuf> = None;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut idx = 0usize;
+
+    while idx < rest.len() {
+        let arg = rest[idx].as_str();
+        match arg {
+            "-h" | "--help" => {
+                let _ = writeln!(
+                    out,
+                    concat!(
+                        "Usage: nnusctl rpc [--socket PATH] ",
+                        "<METHOD> [<JSON_PARAMS>]"
+                    )
+                );
+                return ExitCode::SUCCESS;
+            }
+            "--socket" => {
+                idx += 1;
+                let Some(val) =
+                    rest.get(idx).filter(|v| !v.is_empty())
+                else {
+                    let _ = writeln!(
+                        err,
+                        "nnusctl rpc: '--socket' requires a path"
+                    );
+                    return ExitCode::from(2);
+                };
+                socket = Some(PathBuf::from(val));
+            }
+            _ if arg.starts_with("--socket=") => {
+                let val = &arg["--socket=".len()..];
+                if val.is_empty() {
+                    let _ = writeln!(
+                        err,
+                        "nnusctl rpc: '--socket' requires a path"
+                    );
+                    return ExitCode::from(2);
+                }
+                socket = Some(PathBuf::from(val));
+            }
+            _ if arg.starts_with('-') => {
+                let _ = writeln!(
+                    err,
+                    "nnusctl rpc: unrecognized option '{arg}'"
+                );
+                return ExitCode::from(2);
+            }
+            _ => positionals.push(arg.to_owned()),
+        }
+        idx += 1;
+    }
+
+    let Some(method) = positionals.first().filter(|m| !m.is_empty())
+    else {
+        let _ = writeln!(err, "nnusctl rpc: missing RPC method name");
+        return ExitCode::from(2);
+    };
+    if positionals.len() > 2 {
+        let _ = writeln!(
+            err,
+            "nnusctl rpc: unexpected extra argument '{}'",
+            positionals[2]
+        );
+        return ExitCode::from(2);
+    }
+
+    let params: serde_json::Value = match positionals.get(1) {
+        Some(raw) => match serde_json::from_str(raw) {
+            Ok(v @ serde_json::Value::Object(_)) => v,
+            Ok(_) => {
+                let _ = writeln!(
+                    err,
+                    "nnusctl rpc: JSON parameters must be an object"
+                );
+                return ExitCode::from(2);
+            }
+            Err(e) => {
+                let _ = writeln!(
+                    err,
+                    "nnusctl rpc: invalid JSON parameters: {e}"
+                );
+                return ExitCode::from(2);
+            }
+        },
+        None => serde_json::json!({}),
+    };
+
+    match ping::execute_rpc(socket.as_deref(), method, &params) {
+        Ok(val) => {
+            if let Err(e) =
+                serde_json::to_writer_pretty(&mut *out, &val)
+            {
+                let _ = writeln!(err, "nnusctl rpc: {e}");
+                return ExitCode::FAILURE;
+            }
+            let _ = writeln!(out);
+            ExitCode::SUCCESS
+        }
+        Err(err_ipc) => {
+            let _ =
+                writeln!(err, "nnusctl rpc: {}", err_ipc.message());
+            err_ipc.exit_code()
+        }
+    }
+}
+
 fn run(
     args: &[String],
     out: &mut impl Write,
@@ -319,6 +435,7 @@ fn run(
         }
         Some("doctor") => run_doctor(&args[1..], out, err),
         Some("ping") => run_ping(&args[1..], out, err),
+        Some("rpc") => run_rpc(&args[1..], out, err),
         Some("pack") => pack::run(&args[1..], out, err),
         Some("db") => db::run_db(&args[1..], out, err),
         Some("group") => group::run_group(&args[1..], out, err),
@@ -405,6 +522,13 @@ mod tests {
         let cases: &[&[&str]] = &[
             &["ping", "--socket", ""],
             &["ping", "--socket="],
+            &["rpc"],
+            &["rpc", ""],
+            &["rpc", "--socket", "", "ping"],
+            &["rpc", "--socket=", "ping"],
+            &["rpc", "ping", "not-json"],
+            &["rpc", "ping", "[1,2,3]"],
+            &["rpc", "ping", "{}", "extra"],
             &["show", "1", "--socket", ""],
             &["show", "1", "--db", ""],
             &["stage", "stats", "--socket", ""],

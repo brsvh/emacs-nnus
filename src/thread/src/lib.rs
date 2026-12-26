@@ -34,11 +34,14 @@ pub use rethread::{
     LogicalTuple, RethreadReport, logical_topology_tuples, rethread,
 };
 pub use snapshot::{
-    HydratedRow, MFLAG_DORMANT, MFLAG_PHANTOM, MFLAG_PINNED,
-    MFLAG_TICKED, MFLAG_UNREAD, SUMMARY_COLS, SnapshotEntry,
-    SortOrder, ThreadSnapshot, ViewMode, ViewSnapRing,
-    WindowAnchorPos, WindowSlice, WindowSliceJson, WireSummaryRow,
-    render_ascii_tree,
+    HydratedRow, MFLAG_DORMANT, MFLAG_DOWNLOADABLE, MFLAG_EXPIRABLE,
+    MFLAG_FETCHED, MFLAG_FORWARDED, MFLAG_KILLED, MFLAG_PERSISTENT,
+    MFLAG_PROCESSABLE, MFLAG_REPLIED, MFLAG_SAVED, MFLAG_SPARSE,
+    MFLAG_TICKED, MFLAG_UNREAD, MFLAG_UNSEEN, SUMMARY_COLS,
+    SnapshotEntry, SortOrder, TFLAG_TREE_COLLAPSED,
+    TFLAG_TREE_HAS_CHILDREN, TFLAG_TREE_LAST_CHILD, ThreadSnapshot,
+    ViewMode, ViewSnapRing, WindowAnchorPos, WindowSlice,
+    WindowSliceJson, WireSummaryRow, render_ascii_tree,
 };
 pub use stitch::{
     HealedStitchItem, InvariantReport, StitchReport,

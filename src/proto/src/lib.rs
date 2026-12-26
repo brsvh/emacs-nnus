@@ -30,5 +30,5 @@ pub use msg::{
     ArticleRawParams, ArticleRawResult, ArticleThreadWire, ErrorBody,
     ErrorEnvelope, EventEnvelope, HelloParams, HelloResult, PingMode,
     PingParams, PingResult, RequestEnvelope, ResponseEnvelope,
-    StageStatsResult, is_valid_session_id,
+    RpcErrorCode, StageStatsResult, is_valid_session_id,
 };

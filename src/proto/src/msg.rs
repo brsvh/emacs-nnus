@@ -15,8 +15,177 @@
 
 //! Wire envelope and IPC handshake/ping/article payload schemas.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// Stable machine-readable IPC error code returned in
+/// [`ErrorBody::code`].
+#[non_exhaustive]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RpcErrorCode {
+    /// Framing or wire-level protocol violation.
+    ProtocolError,
+    /// Frame JSON payload exceeds the 4 MiB wire ceiling.
+    JsonTooLarge,
+    /// Frame binary blob exceeds the 64 MiB wire ceiling.
+    BlobTooLarge,
+    /// Unexpected frame kind on the request stream.
+    InvalidKind,
+    /// Malformed JSON inside a frame.
+    InvalidJson,
+    /// Client invoked an RPC before completing `hello`.
+    HelloRequired,
+    /// Requested RPC method is not registered on the daemon.
+    UnknownMethod,
+    /// Method parameters failed validation or deserialization.
+    InvalidParams,
+    /// Requested wire protocol version is not supported.
+    UnsupportedProto,
+    /// Client session identifier failed format validation.
+    InvalidSession,
+    /// Client session identifier is already held by another session.
+    SessionInUse,
+    /// Requested or response payload exceeds transfer limits.
+    PayloadTooLarge,
+    /// `tmpfs` staging bypass is disabled for this session.
+    StageUnavailable,
+    /// Daemon could not read a staged file.
+    StageReadError,
+    /// Daemon could not write a staged file.
+    StageWriteError,
+    /// Unexpected internal daemon failure.
+    InternalError,
+    /// SQLite metadata store failure.
+    StoreError,
+    /// Packfile or Zstd dictionary read/write failure.
+    PackError,
+    /// Referenced `.nnpk` packfile is not registered.
+    PackMissing,
+    /// Upstream server synchronization failure.
+    SyncError,
+    /// Upstream server reported the article as absent (`430`).
+    RemoteAbsent,
+    /// Requested entity was not found.
+    NotFound,
+    /// Article metadata exists locally without a cached body.
+    BodyUnavailable,
+    /// Referenced view snapshot has expired and must be reopened.
+    SnapExpired,
+    /// Referenced view handle is closed or no longer valid.
+    StaleView,
+    /// Write operation attempted against a read-only server.
+    ReadOnlyServer,
+    /// Posting prohibited by the group's active status.
+    PostingProhibited,
+    /// Operation unsupported by this server or backend.
+    Unsupported,
+    /// Optimistic concurrency conflict (e.g. IMAP `UNCHANGEDSINCE`).
+    Conflict,
+    /// Operation cancelled before completion.
+    Cancelled,
+    /// OpenPGP / S/MIME cryptographic failure.
+    CryptoError,
+    /// Upstream or internal operation timed out.
+    Timeout,
+    /// Daemon or backend resource is temporarily busy.
+    Busy,
+}
+
+impl RpcErrorCode {
+    /// Complete ordered list of defined wire error codes.
+    pub const ALL: [Self; 33] = [
+        Self::ProtocolError,
+        Self::JsonTooLarge,
+        Self::BlobTooLarge,
+        Self::InvalidKind,
+        Self::InvalidJson,
+        Self::HelloRequired,
+        Self::UnknownMethod,
+        Self::InvalidParams,
+        Self::UnsupportedProto,
+        Self::InvalidSession,
+        Self::SessionInUse,
+        Self::PayloadTooLarge,
+        Self::StageUnavailable,
+        Self::StageReadError,
+        Self::StageWriteError,
+        Self::InternalError,
+        Self::StoreError,
+        Self::PackError,
+        Self::PackMissing,
+        Self::SyncError,
+        Self::RemoteAbsent,
+        Self::NotFound,
+        Self::BodyUnavailable,
+        Self::SnapExpired,
+        Self::StaleView,
+        Self::ReadOnlyServer,
+        Self::PostingProhibited,
+        Self::Unsupported,
+        Self::Conflict,
+        Self::Cancelled,
+        Self::CryptoError,
+        Self::Timeout,
+        Self::Busy,
+    ];
+
+    /// Return the stable snake_case wire string for this error code.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ProtocolError => "protocol_error",
+            Self::JsonTooLarge => "json_too_large",
+            Self::BlobTooLarge => "blob_too_large",
+            Self::InvalidKind => "invalid_kind",
+            Self::InvalidJson => "invalid_json",
+            Self::HelloRequired => "hello_required",
+            Self::UnknownMethod => "unknown_method",
+            Self::InvalidParams => "invalid_params",
+            Self::UnsupportedProto => "unsupported_proto",
+            Self::InvalidSession => "invalid_session",
+            Self::SessionInUse => "session_in_use",
+            Self::PayloadTooLarge => "payload_too_large",
+            Self::StageUnavailable => "stage_unavailable",
+            Self::StageReadError => "stage_read_error",
+            Self::StageWriteError => "stage_write_error",
+            Self::InternalError => "internal_error",
+            Self::StoreError => "store_error",
+            Self::PackError => "pack_error",
+            Self::PackMissing => "pack_missing",
+            Self::SyncError => "sync_error",
+            Self::RemoteAbsent => "remote_absent",
+            Self::NotFound => "not_found",
+            Self::BodyUnavailable => "body_unavailable",
+            Self::SnapExpired => "snap_expired",
+            Self::StaleView => "stale_view",
+            Self::ReadOnlyServer => "read_only_server",
+            Self::PostingProhibited => "posting_prohibited",
+            Self::Unsupported => "unsupported",
+            Self::Conflict => "conflict",
+            Self::Cancelled => "cancelled",
+            Self::CryptoError => "crypto_error",
+            Self::Timeout => "timeout",
+            Self::Busy => "busy",
+        }
+    }
+
+    /// Parse a snake_case wire error string into an [`RpcErrorCode`].
+    #[must_use]
+    pub fn from_str_code(code: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.as_str() == code)
+    }
+}
+
+impl fmt::Display for RpcErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Request envelope (`KIND = 'q'`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -338,5 +507,26 @@ mod tests {
         assert!(!is_valid_session_id("a/b"));
         assert!(!is_valid_session_id("a..b"));
         assert!(!is_valid_session_id(&"a".repeat(65)));
+    }
+
+    #[test]
+    fn rpc_error_codes_roundtrip_snake_case() -> Result<(), String> {
+        assert_eq!(RpcErrorCode::ALL.len(), 33);
+        let mut seen = std::collections::HashSet::new();
+        for code in RpcErrorCode::ALL {
+            let s = code.as_str();
+            assert!(seen.insert(s), "duplicate error code {s}");
+            assert_eq!(RpcErrorCode::from_str_code(s), Some(code));
+            assert_eq!(code.to_string(), s);
+            let encoded = serde_json::to_string(&code)
+                .map_err(|e| e.to_string())?;
+            assert_eq!(encoded, format!("\"{s}\""));
+            let decoded: RpcErrorCode =
+                serde_json::from_str(&encoded)
+                    .map_err(|e| e.to_string())?;
+            assert_eq!(decoded, code);
+        }
+        assert_eq!(RpcErrorCode::from_str_code("no_such_code"), None);
+        Ok(())
     }
 }

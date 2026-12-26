@@ -702,7 +702,7 @@ fn snapshot_ring_anchor_fallback_and_cli_thread_dump_fsck()
         gid,
         3,
         ViewMode::Flat,
-        SortOrder::Num,
+        SortOrder::Artnum,
         &empty,
     )
     .map_err(|e| e.to_string())?;

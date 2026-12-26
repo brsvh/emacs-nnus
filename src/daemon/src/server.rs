@@ -15,10 +15,14 @@
 
 //! Async Unix domain socket IPC server for `nnusd`.
 
+use std::collections::HashMap;
+use std::fmt;
 use std::fs;
+use std::future::Future;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,7 +37,8 @@ use nnus_proto::{
     ErrorEnvelope, FrameHeader, FrameKind, HEADER_LEN, HelloParams,
     HelloResult, MAX_BLOB_BYTES, PROTOCOL_VERSION, PingMode,
     PingParams, PingResult, ProtoError, RawFrame, RequestEnvelope,
-    ResponseEnvelope, STAGE_THRESHOLD_BYTES, is_valid_session_id,
+    ResponseEnvelope, RpcErrorCode, STAGE_THRESHOLD_BYTES,
+    is_valid_session_id,
 };
 use nnus_store::StoreReader;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -47,12 +52,141 @@ use crate::stage::{StageManager, StagePinGuard};
 
 const MAX_CONCURRENT_SESSIONS: usize = 64;
 
+type HandlerFuture<'a> =
+    Pin<Box<dyn Future<Output = RawFrame> + Send + 'a>>;
+
+type MethodHandler = for<'a> fn(
+    RequestContext<'a>,
+    serde_json::Value,
+    Vec<u8>,
+) -> HandlerFuture<'a>;
+
+struct RequestContext<'a> {
+    id: u64,
+    state: &'a ServerState,
+    active_session: &'a mut Option<ActiveSession>,
+}
+
+impl RequestContext<'_> {
+    fn stage_session(&self) -> Option<&str> {
+        self.active_session
+            .as_ref()
+            .and_then(ActiveSession::stage_id)
+    }
+}
+
+struct MethodRegistry {
+    handlers: HashMap<&'static str, MethodHandler>,
+}
+
+impl fmt::Debug for MethodRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut names: Vec<&'static str> =
+            self.handlers.keys().copied().collect();
+        names.sort_unstable();
+        f.debug_struct("MethodRegistry")
+            .field("methods", &names)
+            .finish()
+    }
+}
+
+impl MethodRegistry {
+    fn new() -> Self {
+        Self {
+            handlers: HashMap::new(),
+        }
+    }
+
+    fn register(
+        &mut self,
+        method: &'static str,
+        handler: MethodHandler,
+    ) {
+        self.handlers.insert(method, handler);
+    }
+
+    fn get(&self, method: &str) -> Option<MethodHandler> {
+        self.handlers.get(method).copied()
+    }
+
+    fn default_registry() -> Self {
+        let mut reg = Self::new();
+        reg.register("hello", dispatch_hello);
+        reg.register("ping", dispatch_ping);
+        reg.register("stage.stats", dispatch_stage_stats);
+        reg.register("article.get", dispatch_article_get);
+        reg.register("article.raw", dispatch_article_raw);
+        reg
+    }
+}
+
+fn dispatch_hello<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_hello(
+        ctx.id,
+        params,
+        ctx.state,
+        ctx.active_session,
+    ))
+}
+
+fn dispatch_ping<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(async move {
+        let sess = ctx.stage_session().map(str::to_owned);
+        handle_ping(ctx.id, params, blob, ctx.state, sess.as_deref())
+            .await
+    })
+}
+
+fn dispatch_stage_stats<'a>(
+    ctx: RequestContext<'a>,
+    _params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(async move {
+        let stats = ctx.state.stage.stats();
+        response_frame(ctx.id, &stats, Vec::new())
+    })
+}
+
+fn dispatch_article_get<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(async move {
+        let sess = ctx.stage_session().map(str::to_owned);
+        handle_article_get(ctx.id, params, ctx.state, sess.as_deref())
+            .await
+    })
+}
+
+fn dispatch_article_raw<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(async move {
+        let sess = ctx.stage_session().map(str::to_owned);
+        handle_article_raw(ctx.id, params, ctx.state, sess.as_deref())
+            .await
+    })
+}
+
 #[derive(Debug)]
 struct ServerState {
     meta_db_file: PathBuf,
     cache_pack_dir: PathBuf,
     stage: Arc<StageManager>,
     restore_lock: Arc<AsyncMutex<()>>,
+    registry: MethodRegistry,
 }
 
 /// Bind the Unix domain socket, accept sessions, and shut down
@@ -88,6 +222,7 @@ pub(crate) async fn serve(
         cache_pack_dir: paths.cache_pack_dir.clone(),
         stage,
         restore_lock: Arc::new(AsyncMutex::new(())),
+        registry: MethodRegistry::default_registry(),
     });
     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_SESSIONS));
     let mut tasks = JoinSet::new();
@@ -181,9 +316,13 @@ async fn handle_connection(
             Err(err) => {
                 warn!(error = %err, "protocol error; closing stream");
                 let code = match err {
-                    ProtoError::JsonTooLarge(_) => "json_too_large",
-                    ProtoError::BlobTooLarge(_) => "blob_too_large",
-                    _ => "protocol_error",
+                    ProtoError::JsonTooLarge(_) => {
+                        RpcErrorCode::JsonTooLarge
+                    }
+                    ProtoError::BlobTooLarge(_) => {
+                        RpcErrorCode::BlobTooLarge
+                    }
+                    _ => RpcErrorCode::ProtocolError,
                 };
                 let _ = write_error(
                     &mut stream,
@@ -200,7 +339,7 @@ async fn handle_connection(
             let _ = write_error(
                 &mut stream,
                 None,
-                "invalid_kind",
+                RpcErrorCode::InvalidKind,
                 "expected request frame ('q')",
             )
             .await;
@@ -214,7 +353,7 @@ async fn handle_connection(
                     let _ = write_error(
                         &mut stream,
                         None,
-                        "invalid_json",
+                        RpcErrorCode::InvalidJson,
                         &err.to_string(),
                     )
                     .await;
@@ -252,7 +391,7 @@ async fn dispatch(
     if req.m != "hello" && active_session.is_none() {
         return error_frame(
             Some(req.i),
-            "hello_required",
+            RpcErrorCode::HelloRequired,
             format!(
                 "must complete hello handshake before '{}'",
                 req.m
@@ -260,32 +399,20 @@ async fn dispatch(
         );
     }
 
-    let stage_sess =
-        active_session.as_ref().and_then(ActiveSession::stage_id);
-
-    match req.m.as_str() {
-        "hello" => {
-            handle_hello(req.i, req.p, state, active_session).await
-        }
-        "ping" => {
-            handle_ping(req.i, req.p, blob, state, stage_sess).await
-        }
-        "stage.stats" => {
-            let stats = state.stage.stats();
-            response_frame(req.i, &stats, Vec::new())
-        }
-        "article.get" => {
-            handle_article_get(req.i, req.p, state, stage_sess).await
-        }
-        "article.raw" => {
-            handle_article_raw(req.i, req.p, state, stage_sess).await
-        }
-        other => error_frame(
+    let Some(handler) = state.registry.get(&req.m) else {
+        return error_frame(
             Some(req.i),
-            "unknown_method",
-            format!("unknown method '{other}'"),
-        ),
-    }
+            RpcErrorCode::UnknownMethod,
+            format!("unknown method '{}'", req.m),
+        );
+    };
+
+    let ctx = RequestContext {
+        id: req.i,
+        state,
+        active_session,
+    };
+    handler(ctx, req.p, blob).await
 }
 
 async fn handle_hello(
@@ -300,7 +427,7 @@ async fn handle_hello(
         Err(err) => {
             return error_frame(
                 Some(id),
-                "invalid_params",
+                RpcErrorCode::InvalidParams,
                 format!("invalid hello params: {err}"),
             );
         }
@@ -309,7 +436,7 @@ async fn handle_hello(
     if params.proto != PROTOCOL_VERSION {
         return error_frame(
             Some(id),
-            "unsupported_proto",
+            RpcErrorCode::UnsupportedProto,
             format!(
                 "unsupported protocol version {} (expected {})",
                 params.proto, PROTOCOL_VERSION
@@ -320,7 +447,7 @@ async fn handle_hello(
     if !is_valid_session_id(&params.session) {
         return error_frame(
             Some(id),
-            "invalid_session",
+            RpcErrorCode::InvalidSession,
             "session id must be 1..=64 ASCII [A-Za-z0-9_-]"
                 .to_owned(),
         );
@@ -360,7 +487,7 @@ async fn handle_hello(
                 {
                     return error_frame(
                         Some(id),
-                        "session_in_use",
+                        RpcErrorCode::SessionInUse,
                         err.to_string(),
                     );
                 }
@@ -415,7 +542,7 @@ async fn handle_ping(
         Err(err) => {
             return error_frame(
                 Some(id),
-                "invalid_params",
+                RpcErrorCode::InvalidParams,
                 format!("invalid ping params: {err}"),
             );
         }
@@ -424,7 +551,7 @@ async fn handle_ping(
     if params.bytes > MAX_BLOB_BYTES {
         return error_frame(
             Some(id),
-            "payload_too_large",
+            RpcErrorCode::PayloadTooLarge,
             format!(
                 "requested {} bytes exceeds max {}",
                 params.bytes, MAX_BLOB_BYTES
@@ -439,7 +566,7 @@ async fn handle_ping(
         let Some(sess) = session.filter(|_| stage_ready) else {
             return error_frame(
                 Some(id),
-                "stage_unavailable",
+                RpcErrorCode::StageUnavailable,
                 "staging bypass is disabled for this session"
                     .to_owned(),
             );
@@ -456,14 +583,14 @@ async fn handle_ping(
             Ok(Err(err)) => {
                 return error_frame(
                     Some(id),
-                    "stage_read_error",
+                    RpcErrorCode::StageReadError,
                     format!("failed reading stage file: {err}"),
                 );
             }
             Err(err) => {
                 return error_frame(
                     Some(id),
-                    "internal_error",
+                    RpcErrorCode::InternalError,
                     format!("stage read task failed: {err}"),
                 );
             }
@@ -480,7 +607,7 @@ async fn handle_ping(
             if !stage_ready {
                 return error_frame(
                     Some(id),
-                    "stage_unavailable",
+                    RpcErrorCode::StageUnavailable,
                     "staging bypass is disabled for this session"
                         .to_owned(),
                 );
@@ -495,7 +622,7 @@ async fn handle_ping(
         let Some(sess) = session else {
             return error_frame(
                 Some(id),
-                "stage_unavailable",
+                RpcErrorCode::StageUnavailable,
                 "staging bypass is disabled for this session"
                     .to_owned(),
             );
@@ -520,12 +647,12 @@ async fn handle_ping(
             }
             Ok(Err(err)) => error_frame(
                 Some(id),
-                "stage_write_error",
+                RpcErrorCode::StageWriteError,
                 format!("failed writing stage reply: {err}"),
             ),
             Err(err) => error_frame(
                 Some(id),
-                "internal_error",
+                RpcErrorCode::InternalError,
                 format!("stage write task failed: {err}"),
             ),
         }
@@ -553,7 +680,7 @@ async fn handle_article_raw(
             Err(err) => {
                 return error_frame(
                     Some(id),
-                    "invalid_params",
+                    RpcErrorCode::InvalidParams,
                     format!("invalid article.raw params: {err}"),
                 );
             }
@@ -607,7 +734,7 @@ async fn handle_article_raw(
 
         if len > MAX_BLOB_BYTES {
             return Err((
-                "payload_too_large",
+                RpcErrorCode::PayloadTooLarge,
                 format!("article raw size {len} exceeds 64 MiB"),
             ));
         }
@@ -629,7 +756,7 @@ async fn handle_article_raw(
         Ok(Err((code, msg))) => error_frame(Some(id), code, msg),
         Err(err) => error_frame(
             Some(id),
-            "internal_error",
+            RpcErrorCode::InternalError,
             format!("article.raw task failed: {err}"),
         ),
     }
@@ -647,7 +774,7 @@ async fn handle_article_get(
             Err(err) => {
                 return error_frame(
                     Some(id),
-                    "invalid_params",
+                    RpcErrorCode::InvalidParams,
                     format!("invalid article.get params: {err}"),
                 );
             }
@@ -898,7 +1025,7 @@ async fn handle_article_get(
         Ok(Err((code, msg))) => error_frame(Some(id), code, msg),
         Err(err) => error_frame(
             Some(id),
-            "internal_error",
+            RpcErrorCode::InternalError,
             format!("article.get task failed: {err}"),
         ),
     }
@@ -925,7 +1052,7 @@ async fn load_or_restore_article(
     default_cache_dir: &Path,
     restore_lock: &Arc<AsyncMutex<()>>,
     aid: Aid,
-) -> Result<LoadedArticle, (&'static str, String)> {
+) -> Result<LoadedArticle, (RpcErrorCode, String)> {
     let p1 = db_path.to_path_buf();
     let c1 = default_cache_dir.to_path_buf();
     let first = tokio::task::spawn_blocking(move || {
@@ -933,7 +1060,10 @@ async fn load_or_restore_article(
     })
     .await
     .map_err(|e| {
-        ("internal_error", format!("article load task failed: {e}"))
+        (
+            RpcErrorCode::InternalError,
+            format!("article load task failed: {e}"),
+        )
     })??;
 
     if let ArticleLoadOutcome::Cached(art) = first {
@@ -952,7 +1082,10 @@ async fn load_or_restore_article(
     })
     .await
     .map_err(|e| {
-        ("internal_error", format!("article load task failed: {e}"))
+        (
+            RpcErrorCode::InternalError,
+            format!("article load task failed: {e}"),
+        )
     })??;
 
     let (endpoint, eff_cache_dir) = match recheck {
@@ -972,7 +1105,10 @@ async fn load_or_restore_article(
     )
     .await
     .map_err(|e| {
-        ("sync_error", format!("forgotten restore failed: {e}"))
+        (
+            RpcErrorCode::SyncError,
+            format!("forgotten restore failed: {e}"),
+        )
     })?;
 
     if matches!(
@@ -980,7 +1116,7 @@ async fn load_or_restore_article(
         nnus_sync::ForgottenRestoreOutcome::RemoteAbsent
     ) {
         return Err((
-            "remote_absent",
+            RpcErrorCode::RemoteAbsent,
             format!(
                 concat!(
                     "article {aid} unavailable on remote server ",
@@ -996,7 +1132,7 @@ async fn load_or_restore_article(
         .await
         .map_err(|e| {
             (
-                "internal_error",
+                RpcErrorCode::InternalError,
                 format!("article reload task failed: {e}"),
             )
         })?
@@ -1006,16 +1142,22 @@ fn load_raw_article_or_restore_hint(
     db_path: &Path,
     default_cache_dir: &Path,
     aid: Aid,
-) -> Result<ArticleLoadOutcome, (&'static str, String)> {
+) -> Result<ArticleLoadOutcome, (RpcErrorCode, String)> {
     let reader = StoreReader::open(db_path).map_err(|e| {
-        ("store_error", format!("failed opening store: {e}"))
+        (
+            RpcErrorCode::StoreError,
+            format!("failed opening store: {e}"),
+        )
     })?;
     let Some(rec) = reader.article_record(aid).map_err(|e| {
-        ("store_error", format!("failed reading article: {e}"))
+        (
+            RpcErrorCode::StoreError,
+            format!("failed reading article: {e}"),
+        )
     })?
     else {
         return Err((
-            "not_found",
+            RpcErrorCode::NotFound,
             format!("article {aid} not found"),
         ));
     };
@@ -1024,7 +1166,10 @@ fn load_raw_article_or_restore_hint(
             && (rec.xflags & nnus_store::XFLAG_FORGOTTEN) != 0
             && let Some(endpoint) =
                 reader.article_nntp_endpoint(aid).map_err(|e| {
-                    ("store_error", format!("endpoint lookup: {e}"))
+                    (
+                        RpcErrorCode::StoreError,
+                        format!("endpoint lookup: {e}"),
+                    )
                 })?
         {
             let cache_dir = reader
@@ -1038,7 +1183,7 @@ fn load_raw_article_or_restore_hint(
             });
         }
         return Err((
-            "body_unavailable",
+            RpcErrorCode::BodyUnavailable,
             format!(
                 "article {aid} has no cached body (state={})",
                 rec.state
@@ -1052,22 +1197,28 @@ fn load_raw_article_or_restore_hint(
 fn load_raw_article(
     db_path: &Path,
     aid: Aid,
-) -> Result<LoadedArticle, (&'static str, String)> {
+) -> Result<LoadedArticle, (RpcErrorCode, String)> {
     let reader = StoreReader::open(db_path).map_err(|e| {
-        ("store_error", format!("failed opening store: {e}"))
+        (
+            RpcErrorCode::StoreError,
+            format!("failed opening store: {e}"),
+        )
     })?;
     let Some(rec) = reader.article_record(aid).map_err(|e| {
-        ("store_error", format!("failed reading article: {e}"))
+        (
+            RpcErrorCode::StoreError,
+            format!("failed reading article: {e}"),
+        )
     })?
     else {
         return Err((
-            "not_found",
+            RpcErrorCode::NotFound,
             format!("article {aid} not found"),
         ));
     };
     let Some(loc) = rec.loc else {
         return Err((
-            "body_unavailable",
+            RpcErrorCode::BodyUnavailable,
             format!(
                 "article {aid} has no cached body (state={})",
                 rec.state
@@ -1081,13 +1232,14 @@ fn read_cached_article(
     reader: &StoreReader,
     rec: &nnus_store::ArticleRecord,
     loc: nnus_core::PackLoc,
-) -> Result<LoadedArticle, (&'static str, String)> {
-    let Some(ploc) = reader
-        .pack_location(loc.pack_id())
-        .map_err(|e| ("store_error", format!("pack lookup: {e}")))?
+) -> Result<LoadedArticle, (RpcErrorCode, String)> {
+    let Some(ploc) =
+        reader.pack_location(loc.pack_id()).map_err(|e| {
+            (RpcErrorCode::StoreError, format!("pack lookup: {e}"))
+        })?
     else {
         return Err((
-            "pack_missing",
+            RpcErrorCode::PackMissing,
             format!("pack {} not registered", loc.pack_id()),
         ));
     };
@@ -1095,17 +1247,23 @@ fn read_cached_article(
         Some(
             PackDict::load(ploc.dict_id, &ploc.dict_scope, dp)
                 .map_err(|e| {
-                    ("pack_error", format!("dict load: {e}"))
+                    (
+                        RpcErrorCode::PackError,
+                        format!("dict load: {e}"),
+                    )
                 })?,
         )
     } else {
         None
     };
-    let pr = PackReader::open(&ploc.path, dict.as_ref())
-        .map_err(|e| ("pack_error", format!("pack open: {e}")))?;
-    let pack_rec = pr
-        .read_at(loc.offset(), rec.bytes)
-        .map_err(|e| ("pack_error", format!("pack read: {e}")))?;
+    let pr =
+        PackReader::open(&ploc.path, dict.as_ref()).map_err(|e| {
+            (RpcErrorCode::PackError, format!("pack open: {e}"))
+        })?;
+    let pack_rec =
+        pr.read_at(loc.offset(), rec.bytes).map_err(|e| {
+            (RpcErrorCode::PackError, format!("pack read: {e}"))
+        })?;
     Ok(LoadedArticle {
         state: rec.state,
         parent: rec.parent,
@@ -1180,7 +1338,7 @@ async fn write_frame(
 async fn write_error(
     stream: &mut UnixStream,
     id: Option<u64>,
-    code: &str,
+    code: RpcErrorCode,
     msg: &str,
 ) -> Result<(), ProtoError> {
     let frame = error_frame(id, code, msg.to_owned());
@@ -1197,7 +1355,7 @@ fn response_frame<T: serde::Serialize>(
         Err(err) => {
             return error_frame(
                 Some(id),
-                "internal_error",
+                RpcErrorCode::InternalError,
                 format!("serialization failed: {err}"),
             );
         }
@@ -1207,17 +1365,21 @@ fn response_frame<T: serde::Serialize>(
         .unwrap_or_else(|err| {
             error_frame(
                 Some(id),
-                "internal_error",
+                RpcErrorCode::InternalError,
                 format!("frame encoding failed: {err}"),
             )
         })
 }
 
-fn error_frame(id: Option<u64>, code: &str, msg: String) -> RawFrame {
+fn error_frame(
+    id: Option<u64>,
+    code: RpcErrorCode,
+    msg: String,
+) -> RawFrame {
     let env = ErrorEnvelope {
         i: id,
         e: ErrorBody {
-            code: code.to_owned(),
+            code: code.as_str().to_owned(),
             msg,
             data: None,
         },
@@ -1236,6 +1398,106 @@ fn error_frame(id: Option<u64>, code: &str, msg: String) -> RawFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_state(
+        dir: &Path,
+        stage: Arc<StageManager>,
+    ) -> ServerState {
+        ServerState {
+            meta_db_file: dir.join("meta.sqlite"),
+            cache_pack_dir: dir.join("cache"),
+            stage,
+            restore_lock: Arc::new(AsyncMutex::new(())),
+            registry: MethodRegistry::default_registry(),
+        }
+    }
+
+    #[tokio::test]
+    async fn registry_enforces_handshake_and_routes_methods()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "nnus-registry-test-{}",
+            std::process::id()
+        ));
+        let stage = Arc::new(StageManager::new(None, None, None));
+        let state = test_state(&dir, stage);
+        let mut sess: Option<ActiveSession> = None;
+
+        // Calling any non-hello method before handshake fails.
+        let unauth = dispatch(
+            RequestEnvelope {
+                i: 1,
+                m: "ping".to_owned(),
+                p: serde_json::json!({"bytes": 8}),
+            },
+            Vec::new(),
+            &state,
+            &mut sess,
+        )
+        .await;
+        assert_eq!(unauth.kind, FrameKind::Error);
+        let err_env: ErrorEnvelope =
+            serde_json::from_slice(&unauth.json)
+                .map_err(|e| e.to_string())?;
+        assert_eq!(
+            err_env.e.code,
+            RpcErrorCode::HelloRequired.as_str()
+        );
+
+        // Complete handshake.
+        let hello = dispatch(
+            RequestEnvelope {
+                i: 2,
+                m: "hello".to_owned(),
+                p: serde_json::json!({
+                    "proto": PROTOCOL_VERSION,
+                    "client": "test",
+                    "session": "reg-1"
+                }),
+            },
+            Vec::new(),
+            &state,
+            &mut sess,
+        )
+        .await;
+        assert_eq!(hello.kind, FrameKind::Response);
+
+        // Registered method succeeds.
+        let stats = dispatch(
+            RequestEnvelope {
+                i: 3,
+                m: "stage.stats".to_owned(),
+                p: serde_json::json!({}),
+            },
+            Vec::new(),
+            &state,
+            &mut sess,
+        )
+        .await;
+        assert_eq!(stats.kind, FrameKind::Response);
+
+        // Unknown method yields unknown_method.
+        let unknown = dispatch(
+            RequestEnvelope {
+                i: 4,
+                m: "no.such.method".to_owned(),
+                p: serde_json::json!({}),
+            },
+            Vec::new(),
+            &state,
+            &mut sess,
+        )
+        .await;
+        assert_eq!(unknown.kind, FrameKind::Error);
+        let unk_env: ErrorEnvelope =
+            serde_json::from_slice(&unknown.json)
+                .map_err(|e| e.to_string())?;
+        assert_eq!(
+            unk_env.e.code,
+            RpcErrorCode::UnknownMethod.as_str()
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn unowned_session_cannot_hijack_or_drop_other_stage()
@@ -1257,12 +1519,7 @@ mod tests {
             .ok_or_else(|| "missing stage dir".to_owned())?;
         assert!(b_dir.is_dir());
 
-        let state = ServerState {
-            meta_db_file: dir.join("meta.sqlite"),
-            cache_pack_dir: dir.join("cache"),
-            stage: Arc::clone(&stage),
-            restore_lock: Arc::new(AsyncMutex::new(())),
-        };
+        let state = test_state(&dir, Arc::clone(&stage));
 
         // Client A has unowned session "S1" (simulating prior
         // transient create_session failure).

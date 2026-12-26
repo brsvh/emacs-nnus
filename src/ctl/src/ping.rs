@@ -242,6 +242,40 @@ pub(crate) fn execute(
     })
 }
 
+/// Perform `hello` (unless `method == "hello"`) and invoke an
+/// arbitrary RPC method, returning its decoded JSON result payload.
+pub(crate) fn execute_rpc(
+    socket: Option<&Path>,
+    method: &str,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, IpcError> {
+    let mut stream = connect_socket(socket)?;
+    let req_id = if method == "hello" {
+        1
+    } else {
+        let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+        let session =
+            format!("nnusctl-rpc-{}-{seq}", std::process::id());
+        let hello_params = HelloParams {
+            proto: PROTOCOL_VERSION,
+            client: format!("nnusctl/{}", nnus_core::PACKAGE_VERSION),
+            emacs: None,
+            session,
+        };
+        let _ = rpc_call(
+            &mut stream,
+            1,
+            "hello",
+            &hello_params,
+            Vec::new(),
+        )?;
+        2
+    };
+    let (val, _blob) =
+        rpc_call(&mut stream, req_id, method, params, Vec::new())?;
+    Ok(val)
+}
+
 /// Format a human-readable summary line for `nnusctl ping`.
 pub(crate) fn write_human(report: &PingReport, out: &mut impl Write) {
     let stage = if report.stage_enabled {
