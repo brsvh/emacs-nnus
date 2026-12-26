@@ -20,6 +20,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -74,30 +75,74 @@ pub(crate) fn resolve_socket_path(
     }
 }
 
+/// IPC client error distinguishing daemon-not-running (exit code 3)
+/// from other runtime or protocol errors (exit code 1).
+#[derive(Debug)]
+pub(crate) enum IpcError {
+    DaemonNotRunning(String),
+    Other(String),
+}
+
+impl IpcError {
+    pub(crate) fn exit_code(&self) -> ExitCode {
+        match self {
+            Self::DaemonNotRunning(_) => ExitCode::from(3),
+            Self::Other(_) => ExitCode::FAILURE,
+        }
+    }
+
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            Self::DaemonNotRunning(m) | Self::Other(m) => m,
+        }
+    }
+}
+
+impl From<String> for IpcError {
+    fn from(value: String) -> Self {
+        Self::Other(value)
+    }
+}
+
+/// Connect to the `nnusd` Unix socket, mapping `NotFound` and
+/// `ConnectionRefused` to [`IpcError::DaemonNotRunning`] (exit 3).
+pub(crate) fn connect_socket(
+    explicit: Option<&Path>,
+) -> Result<UnixStream, IpcError> {
+    let sock_path = resolve_socket_path(explicit)
+        .map_err(|e| IpcError::Other(e.to_string()))?;
+    let stream = UnixStream::connect(&sock_path).map_err(|e| {
+        let msg = format!(
+            "failed connecting to {}: {e}",
+            sock_path.display()
+        );
+        match e.kind() {
+            io::ErrorKind::NotFound
+            | io::ErrorKind::ConnectionRefused => {
+                IpcError::DaemonNotRunning(msg)
+            }
+            _ => IpcError::Other(msg),
+        }
+    })?;
+    let timeout = Some(Duration::from_secs(10));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    Ok(stream)
+}
+
 /// Perform `hello` + `ping` against `nnusd` and verify byte-exact
 /// echo fidelity.
 pub(crate) fn execute(
     opts: &PingOptions,
-) -> Result<PingReport, String> {
+) -> Result<PingReport, IpcError> {
     if opts.bytes > MAX_BLOB_BYTES {
-        return Err(format!(
+        return Err(IpcError::Other(format!(
             "--bytes {} exceeds wire limit ({MAX_BLOB_BYTES})",
             opts.bytes
-        ));
+        )));
     }
 
-    let sock_path = resolve_socket_path(opts.socket.as_deref())
-        .map_err(|e| e.to_string())?;
-    let mut stream =
-        UnixStream::connect(&sock_path).map_err(|e| {
-            format!(
-                "failed connecting to {}: {e}",
-                sock_path.display()
-            )
-        })?;
-    let timeout = Some(Duration::from_secs(10));
-    let _ = stream.set_read_timeout(timeout);
-    let _ = stream.set_write_timeout(timeout);
+    let mut stream = connect_socket(opts.socket.as_deref())?;
 
     let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
     let session = format!("nnusctl-{}-{seq}", std::process::id());
@@ -118,10 +163,10 @@ pub(crate) fn execute(
     let use_stage_req = match opts.mode {
         PingMode::Stage => {
             if hello.stage.is_none() {
-                return Err(
+                return Err(IpcError::Other(
                     "daemon disabled staging bypass (stage=null)"
                         .to_owned(),
-                );
+                ));
             }
             true
         }
@@ -134,7 +179,9 @@ pub(crate) fn execute(
 
     let (req_file, req_blob) = if use_stage_req {
         let Some(stage_dir) = &hello.stage else {
-            return Err("missing stage directory".to_owned());
+            return Err(IpcError::Other(
+                "missing stage directory".to_owned(),
+            ));
         };
         let path = PathBuf::from(stage_dir).join("ping-req-2");
         let mut f = OpenOptions::new()
@@ -172,11 +219,11 @@ pub(crate) fn execute(
     };
 
     if echoed != payload {
-        return Err(format!(
+        return Err(IpcError::Other(format!(
             "echo mismatch: sent {} bytes, received {} bytes",
             payload.len(),
             echoed.len()
-        ));
+        )));
     }
 
     let rtt_us = u64::try_from(started.elapsed().as_micros())

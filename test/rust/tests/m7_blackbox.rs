@@ -773,6 +773,39 @@ fn daemon_show_stage_lru_quota_and_no_tmpfs_degrade()
         assert!(st_after_parsed.sessions >= 2);
         drop(s_unauth);
 
+        // Verify `nnusctl show --raw --socket --json` materializes
+        // raw bytes without exposing a dangling stage `file` path.
+        let raw_show = Command::new(&nnusctl)
+            .env("XDG_RUNTIME_DIR", &rt_sub)
+            .args([
+                "show",
+                &a1.get().to_string(),
+                "--raw",
+                "--socket",
+                &sock.display().to_string(),
+                "--json",
+            ])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !raw_show.status.success() {
+            return Err(format!(
+                "show --raw --json failed: {}",
+                String::from_utf8_lossy(&raw_show.stderr)
+            ));
+        }
+        let raw_json: Value =
+            serde_json::from_slice(&raw_show.stdout)
+                .map_err(|e| e.to_string())?;
+        assert!(
+            raw_json.get("file").is_none(),
+            "show --raw --json must not expose dangling stage file"
+        );
+        assert!(
+            raw_json["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("diff --git a/src/a.c"))
+        );
+
         // Verify `nnusctl stage stats --json` reports the eviction.
         let st_out = Command::new(&nnusctl)
             .env("XDG_RUNTIME_DIR", &rt_sub)
@@ -922,6 +955,29 @@ fn daemon_show_stage_lru_quota_and_no_tmpfs_degrade()
     assert!(!deg_stats.enabled);
 
     drop(_guard_deg);
+
+    // Stopped daemon must return exit code 3 per CONVENTIONS §3.2.
+    let missing_sock = work.join("no-such-nnusd.sock");
+    for cmd_args in [
+        vec!["ping", "--socket"],
+        vec!["stage", "stats", "--socket"],
+        vec!["show", "1", "--socket"],
+    ] {
+        let mut full_args: Vec<String> =
+            cmd_args.into_iter().map(str::to_owned).collect();
+        full_args.push(missing_sock.display().to_string());
+        let st = Command::new(&nnusctl)
+            .args(&full_args)
+            .output()
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            st.status.code(),
+            Some(3),
+            "expected exit 3 for {full_args:?}, got {:?}",
+            st.status.code()
+        );
+    }
+
     let _ = fs::remove_dir_all(&work);
     Ok(())
 }

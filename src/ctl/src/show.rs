@@ -21,7 +21,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use nnus_core::{Aid, XdgPaths};
 use nnus_mime::{DecodeOptions, MimeClass, PartKind, decode_article};
@@ -34,7 +34,9 @@ use nnus_proto::{
 use nnus_store::StoreReader;
 use serde::Serialize;
 
-use crate::ping::{resolve_socket_path, rpc_call};
+use crate::ping::{
+    IpcError, connect_socket, resolve_socket_path, rpc_call,
+};
 
 static SHOW_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -175,13 +177,14 @@ pub(crate) fn run_show(
             json,
             out,
         )
+        .map_err(IpcError::Other)
     };
 
     match res {
         Ok(()) => ExitCode::SUCCESS,
-        Err(msg) => {
-            let _ = writeln!(err, "show: {msg}");
-            ExitCode::FAILURE
+        Err(ipc_err) => {
+            let _ = writeln!(err, "show: {}", ipc_err.message());
+            ipc_err.exit_code()
         }
     }
 }
@@ -259,7 +262,7 @@ fn run_stage_stats(
         i += 1;
     }
 
-    let res = (|| -> Result<StageStatsResult, String> {
+    let res = (|| -> Result<StageStatsResult, IpcError> {
         let mut stream = connect_and_hello(socket.as_deref())?.0;
         let (val, _) = rpc_call(
             &mut stream,
@@ -268,8 +271,9 @@ fn run_stage_stats(
             &serde_json::json!({}),
             Vec::new(),
         )?;
-        serde_json::from_value(val)
-            .map_err(|e| format!("invalid stage.stats reply: {e}"))
+        serde_json::from_value(val).map_err(|e| {
+            IpcError::Other(format!("invalid stage.stats reply: {e}"))
+        })
     })();
 
     match res {
@@ -302,9 +306,10 @@ fn run_stage_stats(
             }
             ExitCode::SUCCESS
         }
-        Err(msg) => {
-            let _ = writeln!(err, "stage stats: {msg}");
-            ExitCode::FAILURE
+        Err(ipc_err) => {
+            let _ =
+                writeln!(err, "stage stats: {}", ipc_err.message());
+            ipc_err.exit_code()
         }
     }
 }
@@ -525,19 +530,8 @@ pub(crate) fn run_bench_mime(
 
 fn connect_and_hello(
     socket: Option<&Path>,
-) -> Result<(UnixStream, HelloResult), String> {
-    let sock_path =
-        resolve_socket_path(socket).map_err(|e| e.to_string())?;
-    let mut stream =
-        UnixStream::connect(&sock_path).map_err(|e| {
-            format!(
-                "failed connecting to {}: {e}",
-                sock_path.display()
-            )
-        })?;
-    let timeout = Some(Duration::from_secs(10));
-    let _ = stream.set_read_timeout(timeout);
-    let _ = stream.set_write_timeout(timeout);
+) -> Result<(UnixStream, HelloResult), IpcError> {
+    let mut stream = connect_socket(socket)?;
 
     let seq = SHOW_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
     let session =
@@ -555,6 +549,14 @@ fn connect_and_hello(
     Ok((stream, hello))
 }
 
+#[derive(Debug, Serialize)]
+struct RawShowJson {
+    aid: i64,
+    bytes: usize,
+    mode: String,
+    text: String,
+}
+
 fn show_via_daemon(
     socket: Option<&Path>,
     aid: i64,
@@ -563,7 +565,7 @@ fn show_via_daemon(
     quote_fold: bool,
     json: bool,
     out: &mut impl Write,
-) -> Result<(), String> {
+) -> Result<(), IpcError> {
     let (mut stream, _hello) = connect_and_hello(socket)?;
 
     if raw {
@@ -577,16 +579,25 @@ fn show_via_daemon(
         )?;
         let res: ArticleRawResult = serde_json::from_value(val)
             .map_err(|e| format!("invalid article.raw reply: {e}"))?;
+        let raw_bytes = if let Some(ref fpath) = res.file {
+            fs::read(fpath)
+                .map_err(|e| format!("read {fpath}: {e}"))?
+        } else {
+            blob
+        };
         if json {
-            serde_json::to_writer_pretty(&mut *out, &res)
+            let obj = RawShowJson {
+                aid: res.aid,
+                bytes: res.bytes,
+                mode: res.mode,
+                text: String::from_utf8_lossy(&raw_bytes)
+                    .into_owned(),
+            };
+            serde_json::to_writer_pretty(&mut *out, &obj)
                 .map_err(|e| e.to_string())?;
             writeln!(out).map_err(|e| e.to_string())?;
-        } else if let Some(ref fpath) = res.file {
-            let data = fs::read(fpath)
-                .map_err(|e| format!("read {fpath}: {e}"))?;
-            out.write_all(&data).map_err(|e| e.to_string())?;
         } else {
-            out.write_all(&blob).map_err(|e| e.to_string())?;
+            out.write_all(&raw_bytes).map_err(|e| e.to_string())?;
         }
         return Ok(());
     }
@@ -662,7 +673,7 @@ fn show_via_daemon(
         return Ok(());
     }
 
-    render_article_wire(&res, &blob, out)
+    render_article_wire(&res, &blob, out).map_err(IpcError::Other)
 }
 
 #[derive(Debug, Serialize)]
@@ -749,11 +760,12 @@ fn show_standalone(
 
     if raw {
         if json {
-            let meta = ArticleRawResult {
+            let meta = RawShowJson {
                 aid,
                 bytes: pack_rec.raw.len(),
                 mode: "standalone".to_owned(),
-                file: None,
+                text: String::from_utf8_lossy(&pack_rec.raw)
+                    .into_owned(),
             };
             serde_json::to_writer_pretty(&mut *out, &meta)
                 .map_err(|e| e.to_string())?;

@@ -278,9 +278,10 @@ fn run_ping(
             }
             ExitCode::SUCCESS
         }
-        Err(msg) => {
-            let _ = writeln!(err, "nnusctl ping: {msg}");
-            ExitCode::FAILURE
+        Err(err_ipc) => {
+            let _ =
+                writeln!(err, "nnusctl ping: {}", err_ipc.message());
+            err_ipc.exit_code()
         }
     }
 }
