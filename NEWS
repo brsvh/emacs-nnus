@@ -11,6 +11,18 @@ interfaces.
 
 ** Emacs frontend (nnus.el)
 
+*** Server management and paginated group browse buffers.
+Added 'nnus-server.el' implementing '*nnus-server*' ('nnus-server-mode')
+and '*nnus-browse*' ('nnus-browse-mode') with Group/Topic entry keys
+('^', 'B', 'A A', 'F', 'b', 'A T').  Supports live server open, close,
+deny, and denial clearing ('O', 'M-o', 'C', 'M-c', 'D', 'R'), redacted
+status inspection ('S'), active-list refresh and server scan ('g', 's',
+'z'), declarative non-secret 'config.toml' editing with save-hook
+daemon reload ('a', 'e', 'c', 'k', 'y'), 500-row paginated remote group
+browsing ('nnus-browse-page-size') with wildcard filtering ('/'),
+seamless page-stepping navigation, prefix batch subscription ('u'),
+group description lookup ('d'), and 'server.state' push updates.
+
 *** Environment self-check command.
 Added 'nnus-check-env' (and 'nnus-env-report') to verify Emacs >= 30.1,
 native JSON support, 'textui' availability, and 'nnusctl' diagnostics.
@@ -46,6 +58,15 @@ navigation ('T j', 'T M-n', 'T M-p'), subtree process marks, kill/yank,
 catch-up, sync, and topic-scoped sorting ('T S *').
 
 ** Daemon (nnusd)
+
+*** Server lifecycle, paginated browse, config reload, and bogus RPCs.
+Added 'server.list', 'server.status', 'server.open', 'server.close'
+(including 'deny' and 'remove_denials'), paginated and foreign-host
+'server.browse', 'server.reload', 'server.upsert', 'server.copy',
+'server.remove', 'server.yank', 'server.compact', and 'group.bogus'
+RPCs plus unsolicited 'server.state' events.  Denied servers are
+persisted across restarts and skipped by 'sync.now' and description
+refreshes.
 
 *** Declarative configuration, pluggable credentials, and TLS NNTP stack.
 Added declarative '$XDG_CONFIG_HOME/nnus/config.toml' support to

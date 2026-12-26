@@ -50,6 +50,7 @@ Documentation License''.
 * Overview::                    Architecture and components.
 * Checking Your Environment::   Verifying Emacs, textui, and XDG paths.
 * Browsing Groups::             Navigating and listing groups in Emacs.
+* Managing Servers::            Server and paginated browse buffers.
 * NNTP Support::                Read-only NNTP transport and limits.
 * Invoking nnusd::              Running the background daemon.
 * Invoking nnusctl::            Command-line control utility.
@@ -392,6 +393,161 @@ Sort member groups inside the current topic by alphabet (@samp{a}),
 unread count (@samp{u}), level (@samp{l}), method (@samp{m}), server
 (@samp{e}), rank (@samp{r}), or the default criterion (@samp{s}).  With
 @kbd{C-u}, reverse the sort order.
+
+@item A T
+List known groups organized by topic (@code{nnus-topic-list-active}).
+With @kbd{C-u}, refresh server active lists before listing.
+@end table
+
+@node Managing Servers
+@chapter Managing Servers and Browsing Active Groups
+
+@cindex server buffer
+@cindex browse buffer
+@findex nnus-group-enter-server-mode
+@findex nnus-group-browse-foreign-server
+@findex nnus-group-list-active
+@findex nnus-group-find-new-groups
+@findex nnus-group-check-bogus-groups
+  From @file{*nnus-group*}, you can inspect upstream servers, discover
+new groups, and browse thousands of remote newsgroups without loading
+them all into your subscribed group list:
+
+@table @kbd
+@item ^
+Open the @file{*nnus-server*} buffer in @code{nnus-server-mode}
+(@code{nnus-group-enter-server-mode}).
+
+@item B
+Prompt for a read-only foreign @acronym{NNTP} host, port, and
+@acronym{TLS} mode and browse its active list in @file{*nnus-browse*}
+(@code{nnus-group-browse-foreign-server}).
+
+@item A A
+Open a configured server's active group list in @file{*nnus-browse*}
+(@code{nnus-group-list-active}).  With @kbd{C-u}, refresh @code{LIST
+ACTIVE} from the server first.
+
+@item F
+Scan non-denied @acronym{NNTP} servers for newly available groups via
+read-only @code{LIST ACTIVE}, inserting newly discovered groups at
+zombie level @code{8} without subscribing to them
+(@code{nnus-group-find-new-groups}).
+
+@item b
+Check subscribed groups for bogus or removed entries (groups missing
+from the server's active list or marked with status @samp{x}) and
+optionally mark them killed (@code{nnus-group-check-bogus-groups}).
+@end table
+
+  In @file{*nnus-server*} (@code{nnus-server-mode}), each line displays
+a server's protocol kind, live runtime state (@samp{opened},
+@samp{closed}, @samp{denied}, or @samp{error}), name, known group
+count, and negotiated capability summary.  State changes broadcast by
+@command{nnusd} update the buffer automatically.
+
+@table @kbd
+@item @key{RET}
+@itemx @key{SPC}
+@itemx <mouse-2>
+Browse the newsgroups available on the server at point in
+@file{*nnus-browse*}.
+
+@item O
+@itemx M-o
+@itemx C
+@itemx M-c
+@itemx D
+@itemx R
+Open (@kbd{O}) or close (@kbd{C}) the server at point, open (@kbd{M-o})
+or close (@kbd{M-c}) all non-local servers, deny a server (@kbd{D}) so
+synchronization and browsing will not contact it, or clear denials on
+all denied servers (@kbd{R}).
+
+@item S
+Display the server's redacted configuration (never containing
+passwords), connection count, and cached capabilities in
+@file{*nnus-server-info*}.
+
+@item l
+@itemx g
+@itemx s
+@itemx z
+Refresh the server list (@kbd{l}), refresh the server's active list
+(@kbd{g}), synchronize subscribed groups on the server (@kbd{s}), or
+run passive @acronym{WAL} checkpoint maintenance (@kbd{z}).
+
+@item a
+@itemx e
+@itemx c
+@itemx k
+@itemx y
+Manage declarative non-secret server definitions in @file{config.toml}:
+add a new server (@kbd{a}), open @file{config.toml} at the server's
+section with automatic daemon reload on save (@kbd{e}), copy the server
+to a new name (@kbd{c}), remove a server to the kill ring (@kbd{k},
+preserving existing groups in disabled state if present), or yank the
+most recently killed server back (@kbd{y}).
+
+@item n
+@itemx p
+@itemx q
+Move to the next (@kbd{n}) or previous (@kbd{p}) server row, or exit
+back to @file{*nnus-group*} (@kbd{q}).
+@end table
+
+  The @file{*nnus-browse*} buffer (@code{nnus-browse-mode}) displays a
+server's active list in fixed-size pages controlled by
+@code{nnus-browse-page-size} (default 500 rows), keeping redraws fast
+even for remote archives carrying tens of thousands of groups.  Each
+row shows the subscription flag (@samp{S} subscribed, @samp{U}
+unsubscribed, @samp{Z} zombie, @samp{K} killed), the @acronym{INN}
+posting status flag (@samp{y}, @samp{m}, @samp{n}, @samp{x}, or
+@samp{=}), estimated article count, group name, and cached description.
+
+@defopt nnus-browse-page-size
+Number of groups fetched per page in @file{*nnus-browse*}.  The default
+value is @code{500}.
+@end defopt
+
+@table @kbd
+@item u
+Toggle subscription (level @code{3} versus @code{6}) for the group at
+point, or for the next @var{n} groups when given a numeric prefix
+argument (@code{nnus-browse-toggle-subscription-at-point}).
+
+@item d
+Display and cache the description of the group at point via read-only
+@code{LIST NEWSGROUPS} (@code{nnus-browse-describe-group}).  With
+@kbd{C-u}, force a fresh server lookup.
+
+@item /
+@itemx g
+Filter groups by a case-insensitive substring or wildcard pattern
+(@kbd{/}) or refresh the server's active list (@kbd{g}).
+
+@item n
+@itemx p
+@itemx N
+@itemx P
+@itemx M-n
+@itemx M-p
+@itemx @key{DEL}
+@itemx [
+@itemx ]
+Move between group rows, stepping seamlessly across page boundaries, or
+jump directly to the previous (@kbd{[}, @kbd{<}) or next (@kbd{]},
+@kbd{>}) page.
+
+@item ?
+@itemx q
+@itemx Q
+@itemx l
+@itemx L
+@itemx C-c C-c
+Show a one-line key summary (@kbd{?}) or exit @file{*nnus-browse*}
+(@kbd{q}, @kbd{Q}, @kbd{l}, @kbd{L}, @kbd{C-c C-c}), automatically
+refreshing @file{*nnus-group*} if subscriptions changed.
 @end table
 
 @node NNTP Support
@@ -619,8 +775,9 @@ not yet implemented.
 
 @item
 @strong{Emacs interactive buffers:} Interactive @file{*nnus-group*}
-browsing and topic mode (@kbd{M-x nnus}) are implemented, while
-Summary, Article, Server, and Compose buffers are not yet implemented.
+browsing, topic mode, @file{*nnus-server*}, and paginated
+@file{*nnus-browse*} buffers (@kbd{M-x nnus}) are implemented, while
+Summary, Article, and Compose buffers are not yet implemented.
 @end itemize
 
 @node Invoking nnusd
