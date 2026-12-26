@@ -694,6 +694,87 @@ async fn crosspost_dedup_disconnect_resume_and_cli()
     Ok(())
 }
 
+#[tokio::test]
+async fn consumer_missing_dict_error_is_not_masked_by_channel_close()
+-> Result<(), String> {
+    let dir = temp_dir("missing-dict")?;
+    let db = dir.join("meta.sqlite");
+    let cache_dir = dir.join("cache");
+    let missing_dict = dir.join("does-not-exist.zdict");
+
+    let mut st = MockNntpState::default();
+    let mut g1 = BTreeMap::new();
+    for i in 1..=4u32 {
+        let mid = format!("<md-{i}@mock.ex>");
+        g1.insert(i, make_art(i, &mid, "", &format!("Post {i}"), i));
+        st.by_mid.insert(
+            mid.clone(),
+            format!(
+                concat!(
+                    "From: A <a@mock.ex>\r\n",
+                    "Message-ID: {mid}\r\n\r\nHi\r\n"
+                ),
+                mid = mid
+            )
+            .into_bytes(),
+        );
+    }
+    st.groups.insert(
+        "g.md".to_owned(),
+        MockGroup {
+            low: 1,
+            high: 4,
+            articles: g1,
+        },
+    );
+    let srv =
+        MockNntpServer::start(st).await.map_err(|e| e.to_string())?;
+
+    let scfg = SyncConfig::new(srv.endpoint(), "mock");
+    sync_nntp_overviews(&db, &scfg)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let fcfg = FetchConfig {
+        endpoint: srv.endpoint(),
+        folder: "g.md".to_owned(),
+        selector: FetchSelector::All,
+        cache_dir: cache_dir.clone(),
+        dict_path: Some(missing_dict.clone()),
+        max_conns: 2,
+        batch_size: 2,
+    };
+    let err = fetch_nntp_bodies(&db, &fcfg)
+        .await
+        .err()
+        .ok_or_else(|| "expected error on missing dict".to_owned())?;
+    assert!(
+        matches!(err, nnus_sync::SyncError::Io(_)),
+        "expected Io error from missing dict, got {err:?}"
+    );
+
+    let bench_err = bench_nntp_bodies_readonly(
+        &srv.endpoint(),
+        Some("g.md"),
+        Some(4),
+        &dir.join("bench-out"),
+        Some(&missing_dict),
+        2,
+    )
+    .await
+    .err()
+    .ok_or_else(|| {
+        "expected bench error on missing dict".to_owned()
+    })?;
+    assert!(
+        matches!(bench_err, nnus_sync::SyncError::Io(_)),
+        "expected Io error from bench missing dict, got {bench_err:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
 /// Live read-only bodies & heal benchmark against `:1119` (`make
 /// check-live`).
 #[tokio::test]

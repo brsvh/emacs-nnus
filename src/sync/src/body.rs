@@ -20,6 +20,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -44,6 +45,7 @@ use nnus_thread::{
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use xxhash_rust::xxh3::xxh3_128;
 
 use crate::SyncError;
@@ -545,16 +547,24 @@ async fn fetch_nntp_bodies_inner(
 
     // Concurrent NNTP article workers.
     let queue = Arc::new(Mutex::new(work_chunks));
+    let cancel = Arc::new(AtomicBool::new(false));
     let n_workers = cfg.max_conns.clamp(1, 8).min(planned.max(1));
-    let mut handles = Vec::with_capacity(n_workers);
+    let mut workers = JoinSet::new();
 
     for _ in 0..n_workers {
         let q = Arc::clone(&queue);
+        let c = Arc::clone(&cancel);
         let ep = cfg.endpoint.clone();
         let grp = cfg.folder.clone();
         let tx_c = tx.clone();
-        handles.push(tokio::spawn(async move {
+        workers.spawn(async move {
             let mut missing = 0usize;
+            if c.load(Ordering::Relaxed) {
+                return Ok::<(usize, VerbAudit), SyncError>((
+                    0,
+                    VerbAudit::default(),
+                ));
+            }
             let first = pop_chunk(&q);
             let Some(mut cur_chunk) = first else {
                 return Ok::<(usize, VerbAudit), SyncError>((
@@ -566,6 +576,9 @@ async fn fetch_nntp_bodies_inner(
             let _ = conn.select_group(&grp).await?;
 
             loop {
+                if c.load(Ordering::Relaxed) {
+                    break;
+                }
                 let nums: Vec<u32> =
                     cur_chunk.iter().map(|t| t.num).collect();
                 let res = conn
@@ -595,7 +608,7 @@ async fn fetch_nntp_bodies_inner(
             }
             let audit = conn.quit().await?;
             Ok((missing, audit))
-        }));
+        });
     }
     drop(tx);
 
@@ -603,27 +616,32 @@ async fn fetch_nntp_bodies_inner(
     let mut total_audit = VerbAudit::default();
     let mut worker_err: Option<SyncError> = None;
 
-    for h in handles {
-        match h.await {
+    while let Some(joined) = workers.join_next().await {
+        match joined {
             Ok(Ok((miss, aud))) => {
                 total_missing += miss;
                 total_audit.merge(&aud);
             }
             Ok(Err(e)) => {
+                cancel.store(true, Ordering::Relaxed);
                 if worker_err.is_none() {
                     worker_err = Some(e);
+                    workers.abort_all();
                 }
             }
             Err(e) => {
-                if worker_err.is_none() {
+                cancel.store(true, Ordering::Relaxed);
+                if worker_err.is_none() && !e.is_cancelled() {
                     worker_err = Some(SyncError::Task(e.to_string()));
+                    workers.abort_all();
                 }
             }
         }
     }
 
-    // Always wait for the pack/DB sink so completed batches commit
-    // cleanly before propagating any worker disconnect error.
+    // Always await the pack/DB sink first so completed batches commit
+    // and consumer errors (e.g., missing dict / pack I/O) are never
+    // masked by producer `channel closed` errors.
     let (fetched, raw_bytes, comp_bytes, packs_written) = sink_handle
         .await
         .map_err(|e| SyncError::Task(e.to_string()))??;
@@ -1075,14 +1093,21 @@ async fn bench_nntp_bodies_inner(
     });
 
     let queue = Arc::new(Mutex::new(work_items));
+    let cancel = Arc::new(AtomicBool::new(false));
     let n_workers = max_conns.clamp(1, 8);
-    let mut handles = Vec::with_capacity(n_workers);
+    let mut workers = JoinSet::new();
 
     for _ in 0..n_workers {
         let q = Arc::clone(&queue);
+        let c = Arc::clone(&cancel);
         let ep = endpoint.to_owned();
         let tx_c = tx.clone();
-        handles.push(tokio::spawn(async move {
+        workers.spawn(async move {
+            if c.load(Ordering::Relaxed) {
+                return Ok::<VerbAudit, SyncError>(
+                    VerbAudit::default(),
+                );
+            }
             let Some(mut item) = pop_chunk(&q) else {
                 return Ok::<VerbAudit, SyncError>(
                     VerbAudit::default(),
@@ -1091,6 +1116,9 @@ async fn bench_nntp_bodies_inner(
             let mut conn = NntpConn::connect_readonly(ep).await?;
             let mut cur_grp = String::new();
             loop {
+                if c.load(Ordering::Relaxed) {
+                    break;
+                }
                 let (grp, nums) = item;
                 if grp != cur_grp {
                     let _ = conn.select_group(&grp).await?;
@@ -1119,42 +1147,41 @@ async fn bench_nntp_bodies_inner(
                 }
             }
             Ok(conn.quit().await?)
-        }));
+        });
     }
     drop(tx);
 
     let mut worker_err: Option<SyncError> = None;
-    for i in 0..handles.len() {
-        match (&mut handles[i]).await {
+    while let Some(joined) = workers.join_next().await {
+        match joined {
             Ok(Ok(aud)) => total_audit.merge(&aud),
             Ok(Err(err)) => {
+                cancel.store(true, Ordering::Relaxed);
                 if worker_err.is_none() {
                     worker_err = Some(err);
-                    for h in &handles[i + 1..] {
-                        h.abort();
-                    }
+                    workers.abort_all();
                 }
             }
             Err(err) => {
+                cancel.store(true, Ordering::Relaxed);
                 if worker_err.is_none() && !err.is_cancelled() {
                     worker_err =
                         Some(SyncError::Task(err.to_string()));
-                    for h in &handles[i + 1..] {
-                        h.abort();
-                    }
+                    workers.abort_all();
                 }
             }
         }
     }
 
-    if let Some(err) = worker_err {
-        let _ = sink_handle.await;
-        return Err(err);
-    }
-
+    // Check consumer result BEFORE worker errors so missing `--dict`
+    // or pack/DB failures surface instead of `channel closed`.
     let (articles, raw_bytes, comp_bytes) = sink_handle
         .await
         .map_err(|e| SyncError::Task(e.to_string()))??;
+
+    if let Some(err) = worker_err {
+        return Err(err);
+    }
 
     let secs = started.elapsed().as_secs_f64().max(1e-9);
     let articles_per_sec = (articles as f64) / secs;

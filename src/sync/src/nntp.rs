@@ -18,6 +18,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -35,6 +36,7 @@ use nnus_thread::{
 use roaring::RoaringBitmap;
 use serde::Serialize;
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 
 use crate::SyncError;
 
@@ -488,25 +490,28 @@ async fn sync_nntp_overviews_inner(
     // 2. Spawn concurrent NNTP worker pool.
     let net_start = Instant::now();
     let queue = Arc::new(Mutex::new(VecDeque::from(groups)));
+    let cancel = Arc::new(AtomicBool::new(false));
     let n_workers = cfg.max_conns.clamp(1, 8);
     let over_batch = cfg.over_batch_size.clamp(100, 2_000);
     let max_in_flight =
         cfg.max_in_flight.clamp(1, MAX_IN_FLIGHT_DEFAULT);
     let db_batch = cfg.db_batch_size.max(100);
 
-    let mut handles = Vec::with_capacity(n_workers);
+    let mut workers = JoinSet::new();
     for _ in 0..n_workers {
         let q = Arc::clone(&queue);
+        let c = Arc::clone(&cancel);
         let w = Arc::clone(&writer);
         let tx_c = tx.clone();
         let ep = cfg.endpoint.clone();
         let db_p = db_owned.to_path_buf();
-        handles.push(tokio::spawn(async move {
+        workers.spawn(async move {
             run_sync_worker(
                 ep,
                 db_p,
                 acct_id,
                 q,
+                c,
                 w,
                 tx_c,
                 over_batch,
@@ -514,7 +519,7 @@ async fn sync_nntp_overviews_inner(
                 db_batch,
             )
             .await
-        }));
+        });
     }
     drop(tx);
 
@@ -525,8 +530,11 @@ async fn sync_nntp_overviews_inner(
     let mut epoch_remaps = Vec::new();
     let mut worker_err: Option<SyncError> = None;
 
-    for i in 0..handles.len() {
-        match (&mut handles[i]).await {
+    // Drain every worker cooperatively (never `abort_all()` while
+    // workers may hold in-flight `spawn_blocking` `Arc<StoreWriter>`
+    // handles) so `shutdown_writer` always owns the sole `Arc`.
+    while let Some(joined) = workers.join_next().await {
+        match joined {
             Ok(Ok(res)) => {
                 groups_synced += res.groups_synced;
                 rows_downloaded += res.rows_downloaded;
@@ -536,34 +544,31 @@ async fn sync_nntp_overviews_inner(
                 total_audit.merge(&res.audit);
             }
             Ok(Err(err)) => {
+                cancel.store(true, Ordering::Relaxed);
                 if worker_err.is_none() {
                     worker_err = Some(err);
-                    for h in &handles[i + 1..] {
-                        h.abort();
-                    }
                 }
             }
             Err(err) => {
+                cancel.store(true, Ordering::Relaxed);
                 if worker_err.is_none() && !err.is_cancelled() {
                     worker_err =
                         Some(SyncError::Task(err.to_string()));
-                    for h in &handles[i + 1..] {
-                        h.abort();
-                    }
                 }
             }
         }
     }
     let network_secs = net_start.elapsed().as_secs_f64();
 
-    if let Some(err) = worker_err {
-        let _ = writer_handle.await;
-        return Err(err);
-    }
-
+    // Check consumer result BEFORE worker errors so a real DB/store
+    // failure is never masked by a producer `channel closed` error.
     let writer_out = writer_handle
         .await
         .map_err(|e| SyncError::Task(e.to_string()))??;
+
+    if let Some(err) = worker_err {
+        return Err(err);
+    }
 
     // 3. Finalize bulk threading if bulk mode was used.
     if !writer_out.used_incremental_stitch {
@@ -642,6 +647,7 @@ async fn run_sync_worker(
     db_path: PathBuf,
     account: AccountId,
     queue: Arc<Mutex<VecDeque<String>>>,
+    cancel: Arc<AtomicBool>,
     writer: Arc<StoreWriter>,
     tx: mpsc::Sender<WriterMsg>,
     over_batch: u32,
@@ -657,6 +663,9 @@ async fn run_sync_worker(
         audit: VerbAudit::default(),
     };
 
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(outcome);
+    }
     let first_group = pop_next_group(&queue);
     let Some(mut cur_group) = first_group else {
         return Ok(outcome);
@@ -665,6 +674,9 @@ async fn run_sync_worker(
     let mut conn = NntpConn::connect_readonly(endpoint).await?;
 
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         let gi = conn.select_group(&cur_group).await?;
 
         // Ensure folder exists and read its current sync state.
@@ -754,6 +766,9 @@ async fn run_sync_worker(
 
         // Step 5: Pipelined OVER (or HDR fallback) in waves.
         for wave in chunks.chunks(max_in_flight) {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
             let out =
                 conn.fetch_overviews(wave, max_in_flight).await?;
             outcome.wire_bytes += out.wire_bytes;
@@ -806,6 +821,10 @@ async fn run_sync_worker(
             })
             .await
             .map_err(|e| SyncError::Task(e.to_string()))?;
+        }
+
+        if cancel.load(Ordering::Relaxed) {
+            break;
         }
 
         // Update folder server & overview watermarks.
@@ -1110,18 +1129,28 @@ pub async fn bench_nntp_overview_readonly(
 
     let started = Instant::now();
     let queue = Arc::new(Mutex::new(VecDeque::from(groups)));
+    let cancel = Arc::new(AtomicBool::new(false));
     let n_workers = max_conns.clamp(1, 8);
     let batch = over_batch.clamp(100, 2_000);
     let inflight = max_in_flight.clamp(1, MAX_IN_FLIGHT_DEFAULT);
 
-    let mut handles = Vec::with_capacity(n_workers);
+    let mut workers = JoinSet::new();
     for _ in 0..n_workers {
         let q = Arc::clone(&queue);
+        let c = Arc::clone(&cancel);
         let ep = endpoint.to_owned();
-        handles.push(tokio::spawn(async move {
+        workers.spawn(async move {
             let mut rows = 0usize;
             let mut wire_bytes = 0u64;
             let mut scanned = 0usize;
+            if c.load(Ordering::Relaxed) {
+                return Ok::<_, SyncError>((
+                    0usize,
+                    0u64,
+                    0usize,
+                    VerbAudit::default(),
+                ));
+            }
             let Some(mut item) = pop_next_group(&q) else {
                 return Ok::<_, SyncError>((
                     0usize,
@@ -1132,6 +1161,9 @@ pub async fn bench_nntp_overview_readonly(
             };
             let mut conn = NntpConn::connect_readonly(ep).await?;
             loop {
+                if c.load(Ordering::Relaxed) {
+                    break;
+                }
                 let (name, _low_hint, _high_hint) = item;
                 let gi = conn.select_group(&name).await?;
                 if gi.high > 0 && gi.high >= gi.low {
@@ -1141,6 +1173,9 @@ pub async fn bench_nntp_overview_readonly(
                         batch,
                     );
                     for wave in chunks.chunks(inflight) {
+                        if c.load(Ordering::Relaxed) {
+                            break;
+                        }
                         let out = conn
                             .fetch_overviews(wave, inflight)
                             .await?;
@@ -1156,15 +1191,15 @@ pub async fn bench_nntp_overview_readonly(
             }
             let audit = conn.quit().await?;
             Ok((rows, wire_bytes, scanned, audit))
-        }));
+        });
     }
 
     let mut total_rows = 0usize;
     let mut total_bytes = 0u64;
     let mut groups_scanned = 0usize;
     let mut worker_err: Option<SyncError> = None;
-    for i in 0..handles.len() {
-        match (&mut handles[i]).await {
+    while let Some(joined) = workers.join_next().await {
+        match joined {
             Ok(Ok((r, b, g, a))) => {
                 total_rows += r;
                 total_bytes += b;
@@ -1172,20 +1207,18 @@ pub async fn bench_nntp_overview_readonly(
                 total_audit.merge(&a);
             }
             Ok(Err(err)) => {
+                cancel.store(true, Ordering::Relaxed);
                 if worker_err.is_none() {
                     worker_err = Some(err);
-                    for h in &handles[i + 1..] {
-                        h.abort();
-                    }
+                    workers.abort_all();
                 }
             }
             Err(err) => {
+                cancel.store(true, Ordering::Relaxed);
                 if worker_err.is_none() && !err.is_cancelled() {
                     worker_err =
                         Some(SyncError::Task(err.to_string()));
-                    for h in &handles[i + 1..] {
-                        h.abort();
-                    }
+                    workers.abort_all();
                 }
             }
         }
