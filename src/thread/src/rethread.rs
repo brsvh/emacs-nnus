@@ -67,7 +67,7 @@ pub struct RethreadReport {
     /// Number of synthesized phantom rows inserted (only when missing
     /// from pre-stitched databases).
     pub phantoms_inserted: usize,
-    /// Number of orphaned `state = 0` phantoms deleted after replay.
+    /// Number of orphaned sparse rows deleted after replay.
     pub orphans_deleted: usize,
     /// Count of distinct missing endpoint references (`refs[0]` and
     /// `refs[last]`) across replayed messages.
@@ -889,7 +889,7 @@ fn rethread_in_tx(
             "WHERE id = ?4"
         ))?;
         let mut del_ph = tx.prepare_cached(
-            "DELETE FROM article WHERE id = ?1 AND state = 0",
+            "DELETE FROM article WHERE id = ?1 AND state = ?2",
         )?;
 
         for i in 0..graph.nodes.len() {
@@ -916,7 +916,10 @@ fn rethread_in_tx(
                 ))?;
                 phantoms_inserted += 1;
             } else if is_orphan_phantom {
-                orphans_deleted += del_ph.execute([n.aid])?;
+                orphans_deleted += del_ph.execute((
+                    n.aid,
+                    nnus_store::ArticleState::Sparse.as_i64(),
+                ))?;
             } else {
                 let par_aid = (n.parent != NONE_IDX)
                     .then(|| graph.nodes[n.parent as usize].aid);

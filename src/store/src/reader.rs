@@ -35,6 +35,7 @@ use crate::recovery::{
     rebuild_global_marks_from_truth,
 };
 use crate::schema::{EXPECTED_TABLES, apply_pragmas};
+use crate::state::{ArticleState, XFLAG_FORGOTTEN};
 
 /// Full metadata record for displaying one article (`article.get`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -144,8 +145,8 @@ pub struct GlobalMarkCounts {
     pub ticked_any: u64,
     /// Count of `aid`s in `dormant_any`.
     pub dormant_any: u64,
-    /// Count of `aid`s in `pinned`.
-    pub pinned: u64,
+    /// Count of `aid`s in `persistent`.
+    pub persistent: u64,
 }
 
 /// Full output of `nnusctl db stats`.
@@ -189,16 +190,16 @@ pub enum FetchSelector {
     Aids(Vec<Aid>),
 }
 
-/// Ancestor phantom candidate discovered along a `parent` chain.
+/// Ancestor sparse candidate discovered along a `parent` chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PhantomCandidate {
-    /// Phantom `message.id`.
+pub struct SparseCandidate {
+    /// Sparse `article.id`.
     pub aid: Aid,
     /// Normalized `Message-ID` (without angle brackets).
     pub mid: String,
-    /// `message.xflags` bitmask (`bit 0 = remote_absent`).
+    /// `article.xflags` bitmask (`XFLAG_REMOTE_ABSENT`, etc.).
     pub xflags: i64,
-    /// Last `430` check timestamp (stored in `arrived` for phantoms).
+    /// Last `430` check timestamp (stored in `arrived` for sparse).
     pub checked_at: Option<i64>,
 }
 
@@ -525,7 +526,9 @@ impl StoreReader {
                 dormant_any: gm
                     .bitmap(GlobalMarkKind::DormantAny)
                     .len(),
-                pinned: gm.bitmap(GlobalMarkKind::Pinned).len(),
+                persistent: gm
+                    .bitmap(GlobalMarkKind::Persistent)
+                    .len(),
             },
         })
     }
@@ -754,11 +757,13 @@ impl StoreReader {
             "JOIN group_info f ON f.id = mb.grp ",
             "AND f.epoch = mb.epoch ",
             "JOIN article m ON m.id = mb.aid ",
-            "WHERE mb.grp = ?1 AND (m.xflags & 4) <> 0 ",
+            "WHERE mb.grp = ?1 AND (m.xflags & ?2) <> 0 ",
             "ORDER BY mb.artnum"
         ))?;
-        let rows =
-            stmt.query_map([folder.get()], |r| r.get::<_, i64>(0))?;
+        let rows = stmt
+            .query_map((folder.get(), XFLAG_FORGOTTEN), |r| {
+                r.get::<_, i64>(0)
+            })?;
         let mut out = Vec::new();
         for r in rows {
             if let Ok(n32) = u32::try_from(r?) {
@@ -798,18 +803,25 @@ impl StoreReader {
         let mut seen_aids: HashSet<i64> = HashSet::new();
         let mut out = Vec::new();
 
+        let sparse = ArticleState::Sparse.as_i64();
         match selector {
             FetchSelector::Recent(limit) => {
                 let mut stmt = self.conn.prepare(concat!(
                     "SELECT mb.artnum, m.id FROM group_article mb ",
                     "JOIN article m ON m.id = mb.aid ",
                     "WHERE mb.grp = ?1 AND mb.epoch = ?2 ",
-                    "AND m.loc IS NULL AND m.state > 0 ",
-                    "AND (m.xflags & 4) = 0 ",
-                    "ORDER BY mb.artnum DESC LIMIT ?3"
+                    "AND m.loc IS NULL AND m.state > ?3 ",
+                    "AND (m.xflags & ?4) = 0 ",
+                    "ORDER BY mb.artnum DESC LIMIT ?5"
                 ))?;
                 let rows = stmt.query_map(
-                    (folder.get(), epoch, *limit as i64),
+                    (
+                        folder.get(),
+                        epoch,
+                        sparse,
+                        XFLAG_FORGOTTEN,
+                        *limit as i64,
+                    ),
                     |r| {
                         Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
                     },
@@ -832,14 +844,16 @@ impl StoreReader {
                     "SELECT mb.artnum, m.id FROM group_article mb ",
                     "JOIN article m ON m.id = mb.aid ",
                     "WHERE mb.grp = ?1 AND mb.epoch = ?2 ",
-                    "AND m.loc IS NULL AND m.state > 0 ",
-                    "AND (m.xflags & 4) = 0 ",
+                    "AND m.loc IS NULL AND m.state > ?3 ",
+                    "AND (m.xflags & ?4) = 0 ",
                     "ORDER BY mb.artnum ASC"
                 ))?;
-                let rows =
-                    stmt.query_map((folder.get(), epoch), |r| {
+                let rows = stmt.query_map(
+                    (folder.get(), epoch, sparse, XFLAG_FORGOTTEN),
+                    |r| {
                         Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
-                    })?;
+                    },
+                )?;
                 for row in rows {
                     let (num, aid) = row?;
                     if let Ok(n32) = u32::try_from(num)
@@ -858,7 +872,7 @@ impl StoreReader {
                     "JOIN article m ON m.id = mb.aid ",
                     "WHERE mb.grp = ?1 AND mb.epoch = ?2 ",
                     "AND mb.aid = ?3 AND m.loc IS NULL ",
-                    "AND m.state > 0 AND (m.xflags & 4) = 0 ",
+                    "AND m.state > ?4 AND (m.xflags & ?5) = 0 ",
                     "LIMIT 1"
                 ))?;
                 for &aid in aids {
@@ -867,7 +881,13 @@ impl StoreReader {
                     }
                     if let Some((num, id)) = stmt
                         .query_row(
-                            (folder.get(), epoch, aid.get()),
+                            (
+                                folder.get(),
+                                epoch,
+                                aid.get(),
+                                sparse,
+                                XFLAG_FORGOTTEN,
+                            ),
                             |r| {
                                 Ok((
                                     r.get::<_, i64>(0)?,
@@ -890,17 +910,17 @@ impl StoreReader {
         Ok(out)
     }
 
-    /// Walk `message.parent` upward from `start_aid` (up to
-    /// `max_depth` hops) and collect all `state = 0` phantoms.
+    /// Walk `article.parent` upward from `start_aid` (up to
+    /// `max_depth` hops) and collect all sparse/forgotten ancestors.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::Sqlite`] on query failure.
-    pub fn phantom_ancestor_chain(
+    pub fn sparse_ancestor_chain(
         &self,
         start_aid: Aid,
         max_depth: usize,
-    ) -> Result<Vec<PhantomCandidate>, StoreError> {
+    ) -> Result<Vec<SparseCandidate>, StoreError> {
         struct AncestorRow {
             aid: i64,
             state: i64,
@@ -939,10 +959,11 @@ impl StoreReader {
             let Some(row) = row else {
                 break;
             };
-            if row.state == 0
-                || (row.state == 1 && (row.xflags & (1 << 2)) != 0)
+            if row.state == ArticleState::Sparse.as_i64()
+                || (row.state == ArticleState::Overview.as_i64()
+                    && (row.xflags & XFLAG_FORGOTTEN) != 0)
             {
-                out.push(PhantomCandidate {
+                out.push(SparseCandidate {
                     aid: Aid::new(row.aid),
                     mid: row.mid,
                     xflags: row.xflags,

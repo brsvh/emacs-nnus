@@ -52,7 +52,7 @@ pub struct InvariantReport {
     pub i3_violations: i64,
     /// Total real (`state > 0`) messages.
     pub real_messages: i64,
-    /// Total live (`state = 0`) phantom ancestor rows.
+    /// Total live sparse ancestor rows (`ArticleState::Sparse`).
     pub phantoms: i64,
     /// Count of messages with `cycle_broken` set.
     pub cycles_broken: i64,
@@ -71,7 +71,7 @@ pub struct InvariantReport {
 pub struct StitchReport {
     /// Messages processed in this batch.
     pub messages_stitched: usize,
-    /// New `state = 0` phantom ancestor rows created.
+    /// New sparse ancestor rows (`ArticleState::Sparse`) created.
     pub phantoms_created: usize,
     /// Authoritative overrides of previously provisional edges.
     pub provisional_overrides: usize,
@@ -842,9 +842,9 @@ pub fn verify_thread_invariants(
     ) = conn.query_row(
         concat!(
             "SELECT ",
-            "COALESCE(SUM(CASE WHEN state > 0 ",
+            "COALESCE(SUM(CASE WHEN state > ?6 ",
             "THEN 1 ELSE 0 END), 0), ",
-            "COALESCE(SUM(CASE WHEN state = 0 ",
+            "COALESCE(SUM(CASE WHEN state = ?6 ",
             "THEN 1 ELSE 0 END), 0), ",
             "COALESCE(SUM(CASE WHEN (thread_flags & ?1) <> 0 ",
             "THEN 1 ELSE 0 END), 0), ",
@@ -864,6 +864,7 @@ pub fn verify_thread_invariants(
             THREAD_FLAG_REFS_INCONSISTENT,
             THREAD_FLAG_REFS_MALFORMED,
             THREAD_FLAG_PROVISIONAL_PARENT,
+            nnus_store::ArticleState::Sparse.as_i64(),
         ),
         |r| {
             Ok((

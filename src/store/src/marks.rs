@@ -73,8 +73,8 @@ pub enum GlobalMarkKind {
     TickedAny = 1,
     /// At least one active-epoch membership is dormant (`2`).
     DormantAny = 2,
-    /// `message.state == 3 (ArchivedPinned)` (`3`).
-    Pinned = 3,
+    /// `article.state == ArticleState::Persistent` (`3`).
+    Persistent = 3,
 }
 
 impl GlobalMarkKind {
@@ -83,7 +83,7 @@ impl GlobalMarkKind {
         Self::ReadAll,
         Self::TickedAny,
         Self::DormantAny,
-        Self::Pinned,
+        Self::Persistent,
     ];
 
     /// Return the SQLite integer key for `global_marks.kind`.
@@ -99,7 +99,7 @@ impl GlobalMarkKind {
             0 => Some(Self::ReadAll),
             1 => Some(Self::TickedAny),
             2 => Some(Self::DormantAny),
-            3 => Some(Self::Pinned),
+            3 => Some(Self::Persistent),
             _ => None,
         }
     }

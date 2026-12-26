@@ -1020,8 +1020,8 @@ fn load_raw_article_or_restore_hint(
         ));
     };
     let Some(loc) = rec.loc else {
-        if rec.state == 1
-            && (rec.xflags & (1 << 2)) != 0
+        if rec.state == nnus_store::ArticleState::Overview.as_i64()
+            && (rec.xflags & nnus_store::XFLAG_FORGOTTEN) != 0
             && let Some(endpoint) =
                 reader.article_nntp_endpoint(aid).map_err(|e| {
                     ("store_error", format!("endpoint lookup: {e}"))

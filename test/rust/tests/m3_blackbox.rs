@@ -247,10 +247,12 @@ fn global_marks_four_write_paths_and_snapshot_rebuild()
 
     // Path 4: pin / unpin toggles global_marks[Pinned].
     writer
-        .set_pinned(vec![aid], true)
+        .set_persistent(vec![aid], true)
         .map_err(|e| e.to_string())?;
     let gm4a = writer.global_marks().map_err(|e| e.to_string())?;
-    assert!(gm4a.bitmap(GlobalMarkKind::Pinned).contains(aid_u32));
+    assert!(
+        gm4a.bitmap(GlobalMarkKind::Persistent).contains(aid_u32)
+    );
 
     // Path 3b: deleting final active copy clears read/tick/dormant
     // while keeping pinned until unpinned.
@@ -262,13 +264,17 @@ fn global_marks_four_write_paths_and_snapshot_rebuild()
     assert!(
         !gm3b.bitmap(GlobalMarkKind::TickedAny).contains(aid_u32)
     );
-    assert!(gm3b.bitmap(GlobalMarkKind::Pinned).contains(aid_u32));
+    assert!(
+        gm3b.bitmap(GlobalMarkKind::Persistent).contains(aid_u32)
+    );
 
     writer
-        .set_pinned(vec![aid], false)
+        .set_persistent(vec![aid], false)
         .map_err(|e| e.to_string())?;
     let gm4b = writer.global_marks().map_err(|e| e.to_string())?;
-    assert!(!gm4b.bitmap(GlobalMarkKind::Pinned).contains(aid_u32));
+    assert!(
+        !gm4b.bitmap(GlobalMarkKind::Persistent).contains(aid_u32)
+    );
 
     // Re-add an active membership, mark read+dormant, pin, snapshot.
     writer
@@ -281,7 +287,7 @@ fn global_marks_four_write_paths_and_snapshot_rebuild()
         .apply_marks(fa, vec![11], MarkOp::Dormant)
         .map_err(|e| e.to_string())?;
     writer
-        .set_pinned(vec![aid], true)
+        .set_persistent(vec![aid], true)
         .map_err(|e| e.to_string())?;
     let before = writer.global_marks().map_err(|e| e.to_string())?;
     writer.shutdown().map_err(|e| e.to_string())?;

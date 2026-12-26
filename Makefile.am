@@ -101,6 +101,7 @@ EXTRA_DIST = \
 	src/store/src/recovery.rs \
 	src/store/src/schema.rs \
 	src/store/src/schema.sql \
+	src/store/src/state.rs \
 	src/store/src/writer.rs \
 	src/sync/Cargo.toml \
 	src/sync/src/body.rs \

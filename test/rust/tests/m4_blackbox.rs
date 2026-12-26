@@ -1094,7 +1094,7 @@ fn rethread_prunes_multi_hop_orphan_phantom_chain_in_single_pass()
         .import_overviews(acct, rows)
         .map_err(|e| e.to_string())?;
     writer
-        .ensure_phantoms(vec!["p1@oc".to_owned(), "p2@oc".to_owned()])
+        .ensure_sparse(vec!["p1@oc".to_owned(), "p2@oc".to_owned()])
         .map_err(|e| e.to_string())?;
 
     let rep1 = rethread(&writer, None).map_err(|e| e.to_string())?;

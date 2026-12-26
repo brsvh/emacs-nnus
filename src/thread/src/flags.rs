@@ -35,7 +35,7 @@ pub const THREAD_FLAG_REFS_INCONSISTENT: i64 = 1 << 2;
 pub const THREAD_FLAG_REFS_MALFORMED: i64 = 1 << 3;
 
 /// `message.thread_flags` bit 4: provisional parent inferred on a
-/// `state = 0` phantom during chain completion; overridable when the
+/// sparse placeholder during chain completion; overridable when the
 /// authoritative header arrives (§4.2 v1.2).
 pub const THREAD_FLAG_PROVISIONAL_PARENT: i64 = 1 << 4;
 

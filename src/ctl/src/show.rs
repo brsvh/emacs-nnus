@@ -31,7 +31,7 @@ use nnus_proto::{
     ArticleRawParams, ArticleRawResult, ArticleThreadWire,
     HelloParams, HelloResult, PROTOCOL_VERSION, StageStatsResult,
 };
-use nnus_store::StoreReader;
+use nnus_store::{ArticleState, StoreReader, XFLAG_FORGOTTEN};
 use serde::Serialize;
 
 use crate::ping::{
@@ -747,8 +747,8 @@ fn show_standalone(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("article {aid} not found"))?;
     if rec.loc.is_none()
-        && rec.state == 1
-        && (rec.xflags & (1 << 2)) != 0
+        && rec.state == ArticleState::Overview.as_i64()
+        && (rec.xflags & XFLAG_FORGOTTEN) != 0
         && let Some(endpoint) = reader
             .article_nntp_endpoint(Aid::new(aid))
             .map_err(|e| e.to_string())?

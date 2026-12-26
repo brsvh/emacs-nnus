@@ -445,13 +445,13 @@ fn run_stats(
             out,
             concat!(
                 "global_marks: seq={} read_all={} ticked={} ",
-                "dormant={} pinned={}"
+                "dormant={} persistent={}"
             ),
             stats.global_marks.marks_seq,
             stats.global_marks.read_all,
             stats.global_marks.ticked_any,
             stats.global_marks.dormant_any,
-            stats.global_marks.pinned
+            stats.global_marks.persistent
         );
     }
     ExitCode::SUCCESS

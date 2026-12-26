@@ -583,7 +583,7 @@ async fn sync_nntp_overviews_inner(
             let w = Arc::clone(&writer);
             move || -> Result<(), SyncError> {
                 if !missing.is_empty() {
-                    w.ensure_phantoms(missing)?;
+                    w.ensure_sparse(missing)?;
                 }
                 let gid = if let Some(ref fname) = single_folder {
                     let r = StoreReader::open(&db_p)?;

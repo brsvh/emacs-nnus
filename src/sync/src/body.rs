@@ -140,7 +140,7 @@ pub struct HealConfig {
 pub struct HealReport {
     /// Starting `aid`.
     pub start_aid: i64,
-    /// Phantoms healed (`220`) and upgraded to `state = 2`.
+    /// Sparse rows referred (`220`) and upgraded to `Fetched`.
     pub healed: usize,
     /// Phantoms marked `xflags.remote_absent` after `430`.
     pub marked_absent: usize,
@@ -735,7 +735,7 @@ async fn heal_ancestors_inner(
             let start = cfg.aid;
             move || -> Result<_, SyncError> {
                 let r = StoreReader::open(&p)?;
-                Ok(r.phantom_ancestor_chain(start, MAX_HEAL_DEPTH)?)
+                Ok(r.sparse_ancestor_chain(start, MAX_HEAL_DEPTH)?)
             }
         })
         .await
@@ -746,11 +746,12 @@ async fn heal_ancestors_inner(
             if !attempted.insert(cand.aid.get()) {
                 continue;
             }
-            let in_cooldown = (cand.xflags & 1) != 0
-                && cand.checked_at.is_some_and(|ts| {
-                    now.saturating_sub(ts)
-                        < REMOTE_ABSENT_COOLDOWN_SECS
-                });
+            let in_cooldown =
+                (cand.xflags & nnus_store::XFLAG_REMOTE_ABSENT) != 0
+                    && cand.checked_at.is_some_and(|ts| {
+                        now.saturating_sub(ts)
+                            < REMOTE_ABSENT_COOLDOWN_SECS
+                    });
             if in_cooldown {
                 skipped_cooldown += 1;
                 continue;
@@ -933,18 +934,21 @@ async fn heal_ancestors_inner(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForgottenRestoreOutcome {
     /// Article was fetched from NNTP, stored in cache `.nnpk`,
-    /// upgraded to `state = 2` (`xflags.forgotten = 0`), and queued
+    /// upgraded to `ArticleState::Fetched` (`XFLAG_FORGOTTEN`
+    /// cleared), and queued
     /// for indexing (`op = 2`).
     Restored(Vec<u8>),
     /// Row was absent or no longer in `Forgotten` state (for example
     /// already restored concurrently by another session).
     NotForgotten,
     /// Remote NNTP server returned `430`/`420`; `remote_absent` was
-    /// set while preserving `Forgotten` (`state = 1, xflags & 4`).
+    /// set while preserving `Forgotten`
+    /// (`Overview` + `XFLAG_FORGOTTEN`).
     RemoteAbsent,
 }
 
-/// Explicitly fetch a single `Forgotten` (`state = 1, xflags & 4`)
+/// Explicitly fetch a single `Forgotten`
+/// (`Overview` + `XFLAG_FORGOTTEN`)
 /// article by `Message-ID` over a read-only NNTP connection and
 /// restore headers and body into SQLite + cache `.nnpk` (§4.1
 /// Invariant 5).

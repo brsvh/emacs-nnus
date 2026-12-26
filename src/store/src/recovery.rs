@@ -30,6 +30,9 @@ use crate::marks::{
     GlobalMarkKind, GlobalMarks, JournalOp, MarkKind,
     decode_aids_blob, deserialize_bitmap, serialize_bitmap,
 };
+use crate::state::{
+    ArticleState, PACK_STATE_DEAD, PACK_STATE_OPEN, PACK_STATE_SEALED,
+};
 
 const SPOT_CHECK_LIMIT: usize = 1000;
 
@@ -134,7 +137,7 @@ pub(crate) fn compute_aid_global_state(
             |r| r.get(0),
         )
         .optional()?;
-    let pinned = state == Some(3);
+    let pinned = state == Some(ArticleState::Persistent.as_i64());
 
     let mut stmt = conn.prepare_cached(concat!(
         "SELECT m.grp, m.artnum ",
@@ -188,7 +191,7 @@ pub(crate) fn compute_aid_global_state(
 }
 
 /// Linear ground-truth rebuild of all 4 `GlobalMarks` bitmaps from
-/// active-epoch `membership`, `marks`, and `message.state == 3`.
+/// active-epoch `group_article`, `marks`, and persistent articles.
 ///
 /// # Errors
 ///
@@ -253,8 +256,11 @@ pub(crate) fn rebuild_global_marks_from_truth(
     let mut pinned = RoaringBitmap::new();
     {
         let mut stmt =
-            conn.prepare("SELECT id FROM article WHERE state = 3")?;
-        let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+            conn.prepare("SELECT id FROM article WHERE state = ?1")?;
+        let rows = stmt
+            .query_map([ArticleState::Persistent.as_i64()], |r| {
+                r.get::<_, i64>(0)
+            })?;
         for row in rows {
             if let Ok(aid) = u32::try_from(row?) {
                 pinned.insert(aid);
@@ -266,7 +272,7 @@ pub(crate) fn rebuild_global_marks_from_truth(
     *gm.bitmap_mut(GlobalMarkKind::ReadAll) = read_all;
     *gm.bitmap_mut(GlobalMarkKind::TickedAny) = ticked_any;
     *gm.bitmap_mut(GlobalMarkKind::DormantAny) = dormant_any;
-    *gm.bitmap_mut(GlobalMarkKind::Pinned) = pinned;
+    *gm.bitmap_mut(GlobalMarkKind::Persistent) = pinned;
     Ok(gm)
 }
 
@@ -428,9 +434,9 @@ pub fn recover_connection(
                 "SELECT p.id, p.path, p.dict, z.scope, z.path, ",
                 "p.frames, p.bytes ",
                 "FROM pack p JOIN zdict z ON z.id = p.dict ",
-                "WHERE p.state = 0"
+                "WHERE p.state = ?1"
             ))?;
-            stmt.query_map([], |r| {
+            stmt.query_map([PACK_STATE_OPEN], |r| {
                 Ok(OpenPackRow {
                     id: r.get(0)?,
                     path: r.get(1)?,
@@ -468,7 +474,12 @@ pub fn recover_connection(
                 if ref_count == 0 {
                     let _ = fs::remove_file(path);
                     report.open_packs_repaired += 1;
-                    repaired_rows.push((row.id, 0, 0, 3));
+                    repaired_rows.push((
+                        row.id,
+                        0,
+                        0,
+                        PACK_STATE_DEAD,
+                    ));
                     continue;
                 }
             }
@@ -528,7 +539,11 @@ pub fn recover_connection(
                 if rep.repaired {
                     report.open_packs_repaired += 1;
                 }
-                let next_state = if rep.sealed { 1 } else { 0 };
+                let next_state = if rep.sealed {
+                    PACK_STATE_SEALED
+                } else {
+                    PACK_STATE_OPEN
+                };
                 repaired_rows
                     .push((row.id, frames, new_len, next_state));
             }
@@ -655,7 +670,7 @@ fn spot_check_global_marks(
                 != t
             || gm.bitmap(GlobalMarkKind::DormantAny).contains(aid_u32)
                 != d
-            || gm.bitmap(GlobalMarkKind::Pinned).contains(aid_u32)
+            || gm.bitmap(GlobalMarkKind::Persistent).contains(aid_u32)
                 != p
         {
             return Ok((false, checked));

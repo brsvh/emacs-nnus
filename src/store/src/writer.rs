@@ -45,6 +45,9 @@ use crate::recovery::{
     recover_connection,
 };
 use crate::schema::init_or_migrate_schema;
+use crate::state::{
+    ArticleState, XFLAG_FORGOTTEN, XFLAG_REMOTE_ABSENT,
+};
 
 const WRITER_QUEUE_CAP: usize = 64;
 const JOURNAL_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
@@ -308,9 +311,9 @@ enum WriteCmd {
         nums: Vec<u32>,
         reply: Reply<usize>,
     },
-    SetPinned {
+    SetPersistent {
         aids: Vec<Aid>,
-        pinned: bool,
+        persistent: bool,
         reply: Reply<()>,
     },
     RotateFolderEpoch {
@@ -370,7 +373,7 @@ enum WriteCmd {
         rows: Vec<OverviewRow>,
         reply: Reply<usize>,
     },
-    EnsurePhantoms {
+    EnsureSparse {
         mids: Vec<String>,
         reply: Reply<usize>,
     },
@@ -639,20 +642,21 @@ impl StoreWriter {
         })
     }
 
-    /// Pin or unpin `aids` (`message.state = 3` vs `1`/`2`) and
-    /// update `global_marks[Pinned]`.
+    /// Mark or unmark `aids` as persistent
+    /// (`ArticleState::Persistent`) and update
+    /// `global_marks[Persistent]`.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError`] on SQLite or channel failure.
-    pub fn set_pinned(
+    pub fn set_persistent(
         &self,
         aids: Vec<Aid>,
-        pinned: bool,
+        persistent: bool,
     ) -> Result<(), StoreError> {
-        self.call(|reply| WriteCmd::SetPinned {
+        self.call(|reply| WriteCmd::SetPersistent {
             aids,
-            pinned,
+            persistent,
             reply,
         })
     }
@@ -842,17 +846,17 @@ impl StoreWriter {
         })
     }
 
-    /// Batch-ensure `state = 0` phantom rows exist for every
-    /// normalized `Message-ID` in `mids` (setting `root = id`).
+    /// Batch-ensure sparse (`ArticleState::Sparse`) rows exist for
+    /// every normalized `Message-ID` in `mids` (setting `root = id`).
     ///
     /// # Errors
     ///
     /// Returns [`StoreError`] on SQLite or channel failure.
-    pub fn ensure_phantoms(
+    pub fn ensure_sparse(
         &self,
         mids: Vec<String>,
     ) -> Result<usize, StoreError> {
-        self.call(|reply| WriteCmd::EnsurePhantoms { mids, reply })
+        self.call(|reply| WriteCmd::EnsureSparse { mids, reply })
     }
 
     /// Ensure a `zdict` row exists (including `dict_id = 0` sentinel
@@ -943,7 +947,8 @@ impl StoreWriter {
         })
     }
 
-    /// Upgrade healed phantom/header rows in-place to `state = 2`
+    /// Upgrade referred sparse/overview rows in-place to
+    /// [`ArticleState::Fetched`]
     /// (`W3`), populating headers, `loc`, `body_h`, clearing
     /// `remote_absent`/`forgotten`, and writing `index_queue` op 2.
     ///
@@ -963,7 +968,7 @@ impl StoreWriter {
     }
 
     /// Set `xflags.remote_absent` (`bit 0`) on `aids` after `430` and
-    /// record `checked_at` on `state = 0` phantoms for the 30-day
+    /// record `checked_at` on sparse rows for the 30-day
     /// cooldown window.
     ///
     /// # Errors
@@ -1145,13 +1150,13 @@ impl WriterEngine {
                         self.delete_memberships(folder, epoch, &nums),
                     );
                 }
-                WriteCmd::SetPinned {
+                WriteCmd::SetPersistent {
                     aids,
-                    pinned,
+                    persistent,
                     reply,
                 } => {
-                    let _ =
-                        reply.send(self.set_pinned(&aids, pinned));
+                    let _ = reply
+                        .send(self.set_persistent(&aids, persistent));
                 }
                 WriteCmd::RotateFolderEpoch {
                     folder,
@@ -1259,8 +1264,8 @@ impl WriterEngine {
                         self.restore_forgotten_overviews(&rows),
                     );
                 }
-                WriteCmd::EnsurePhantoms { mids, reply } => {
-                    let _ = reply.send(self.ensure_phantoms(&mids));
+                WriteCmd::EnsureSparse { mids, reply } => {
+                    let _ = reply.send(self.ensure_sparse(&mids));
                 }
                 WriteCmd::EnsureZdictRow {
                     dict_id,
@@ -1460,15 +1465,15 @@ impl WriterEngine {
                 "SELECT id, state, xflags FROM article ",
                 "WHERE mid_h = ?1 AND mid = ?2"
             ))?;
-            let mut upg_phantom = tx.prepare_cached(concat!(
+            let mut upg_sparse = tx.prepare_cached(concat!(
                 "UPDATE article SET ",
-                "state = 1, ",
-                "xflags = xflags & ?1, ",
-                "thread_flags = thread_flags | ?2, ",
-                "date = ?3, arrived = ?4, bytes = ?5, ",
-                "lines = ?6, subj_h = ?7, subject = ?8, ",
-                "author = ?9, refs = ?10 ",
-                "WHERE id = ?11 AND state = 0"
+                "state = ?1, ",
+                "xflags = xflags & ?2, ",
+                "thread_flags = thread_flags | ?3, ",
+                "date = ?4, arrived = ?5, bytes = ?6, ",
+                "lines = ?7, subj_h = ?8, subject = ?9, ",
+                "author = ?10, refs = ?11 ",
+                "WHERE id = ?12 AND state = ?13"
             ))?;
             let mut restore_forgotten =
                 tx.prepare_cached(concat!(
@@ -1480,8 +1485,8 @@ impl WriterEngine {
                     "lines = COALESCE(?5, lines), ",
                     "subj_h = ?6, subject = ?7, ",
                     "author = ?8, refs = ?9 ",
-                    "WHERE id = ?10 AND state = 1 ",
-                    "AND (xflags & 4) <> 0"
+                    "WHERE id = ?10 AND state = ?11 ",
+                    "AND (xflags & ?12) <> 0"
                 ))?;
             let mut ins_msg = tx.prepare_cached(concat!(
                 "INSERT INTO article(",
@@ -1532,12 +1537,15 @@ impl WriterEngine {
 
                 let malformed_bit: i64 =
                     if row.refs_malformed { 1 << 3 } else { 0 };
-                let clr_remote_absent = !1i64;
-                let clr_forgotten = !(1i64 << 2);
+                let clr_remote_absent = !XFLAG_REMOTE_ABSENT;
+                let clr_forgotten = !XFLAG_FORGOTTEN;
+                let sparse_st = ArticleState::Sparse.as_i64();
+                let overview_st = ArticleState::Overview.as_i64();
                 let existed = existing.is_some();
                 let (aid, post_mem_iq_state) = match existing {
-                    Some((id, 0, _)) => {
-                        upg_phantom.execute((
+                    Some((id, st, _)) if st == sparse_st => {
+                        upg_sparse.execute((
+                            overview_st,
                             clr_remote_absent,
                             malformed_bit,
                             row.date,
@@ -1549,13 +1557,15 @@ impl WriterEngine {
                             &row.author,
                             row.refs.as_deref(),
                             id,
+                            sparse_st,
                         ))?;
                         ins_iq.execute((id, 1i64))?;
                         messages_inserted += 1;
                         (id, None)
                     }
-                    Some((id, 1, xflags))
-                        if (xflags & (1 << 2)) != 0 =>
+                    Some((id, st, xflags))
+                        if st == overview_st
+                            && (xflags & XFLAG_FORGOTTEN) != 0 =>
                     {
                         restore_forgotten.execute((
                             clr_forgotten,
@@ -1568,6 +1578,8 @@ impl WriterEngine {
                             &row.author,
                             row.refs.as_deref(),
                             id,
+                            overview_st,
+                            XFLAG_FORGOTTEN,
                         ))?;
                         ins_iq.execute((id, 1i64))?;
                         (id, None)
@@ -2188,29 +2200,43 @@ impl WriterEngine {
         Ok(deleted)
     }
 
-    fn set_pinned(
+    fn set_persistent(
         &mut self,
         aids: &[Aid],
-        pinned: bool,
+        persistent: bool,
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
         let mut affected = HashSet::new();
+        let persist_st = ArticleState::Persistent.as_i64();
+        let fetched_st = ArticleState::Fetched.as_i64();
+        let overview_st = ArticleState::Overview.as_i64();
         {
-            let mut stmt = if pinned {
-                tx.prepare_cached(
-                    "UPDATE article SET state = 3 WHERE id = ?1",
-                )?
+            if persistent {
+                let mut stmt = tx.prepare_cached(
+                    "UPDATE article SET state = ?1 WHERE id = ?2",
+                )?;
+                for &aid in aids {
+                    if stmt.execute((persist_st, aid.get()))? > 0 {
+                        affected.insert(aid.get());
+                    }
+                }
             } else {
-                tx.prepare_cached(concat!(
+                let mut stmt = tx.prepare_cached(concat!(
                     "UPDATE article SET ",
                     "state = CASE WHEN loc IS NOT NULL ",
-                    "THEN 2 ELSE 1 END ",
-                    "WHERE id = ?1 AND state = 3"
-                ))?
-            };
-            for &aid in aids {
-                if stmt.execute([aid.get()])? > 0 {
-                    affected.insert(aid.get());
+                    "THEN ?1 ELSE ?2 END ",
+                    "WHERE id = ?3 AND state = ?4"
+                ))?;
+                for &aid in aids {
+                    if stmt.execute((
+                        fetched_st,
+                        overview_st,
+                        aid.get(),
+                        persist_st,
+                    ))? > 0
+                    {
+                        affected.insert(aid.get());
+                    }
                 }
             }
         }
@@ -2374,7 +2400,7 @@ impl WriterEngine {
         };
 
         let mut affected = HashSet::new();
-        if state == 3 {
+        if state == ArticleState::Persistent.as_i64() {
             affected.insert(aid);
         }
         let pending = recalc_global_marks_in_tx(
@@ -2781,12 +2807,13 @@ impl WriterEngine {
                 "bytes = COALESCE(?4, bytes), ",
                 "lines = COALESCE(?5, lines), ",
                 "subj_h = ?6, subject = ?7, author = ?8, refs = ?9 ",
-                "WHERE id = ?10 AND state = 1"
+                "WHERE id = ?10 AND state = ?11"
             ))?;
             let mut ins_iq = tx.prepare_cached(
                 "INSERT INTO index_queue(aid, op) VALUES (?1, 1)",
             )?;
-            let clr_forgotten = !(1i64 << 2);
+            let clr_forgotten = !XFLAG_FORGOTTEN;
+            let overview_st = ArticleState::Overview.as_i64();
             for row in rows {
                 let found: Option<(i64, i64, i64)> = sel
                     .query_row((row.mid_h, &row.mid), |r| {
@@ -2794,8 +2821,8 @@ impl WriterEngine {
                     })
                     .optional()?;
                 if let Some((aid, state, xflags)) = found
-                    && state == 1
-                    && (xflags & (1 << 2)) != 0
+                    && state == overview_st
+                    && (xflags & XFLAG_FORGOTTEN) != 0
                 {
                     let malformed_bit: i64 =
                         if row.refs_malformed { 1 << 3 } else { 0 };
@@ -2810,6 +2837,7 @@ impl WriterEngine {
                         &row.author,
                         row.refs.as_deref(),
                         aid,
+                        overview_st,
                     ))?;
                     if n > 0 {
                         ins_iq.execute([aid])?;
@@ -2822,7 +2850,7 @@ impl WriterEngine {
         Ok(restored)
     }
 
-    fn ensure_phantoms(
+    fn ensure_sparse(
         &mut self,
         mids: &[String],
     ) -> Result<usize, StoreError> {
@@ -2989,26 +3017,34 @@ impl WriterEngine {
         }
         let mut changed = 0usize;
         if !updates.is_empty() {
-            let clr_mask = !1i64;
+            let clr_mask = !XFLAG_REMOTE_ABSENT;
+            let persist_st = ArticleState::Persistent.as_i64();
+            let fetched_st = ArticleState::Fetched.as_i64();
+            let sparse_st = ArticleState::Sparse.as_i64();
             let mut upd = tx.prepare_cached(concat!(
                 "UPDATE article SET ",
-                "state = CASE WHEN state = 3 THEN 3 ELSE 2 END, ",
-                "loc = ?1, body_h = ?2, bytes = ?3, ",
-                "mime_class = COALESCE(?4, mime_class), ",
-                "xflags = xflags & ?5 ",
-                "WHERE id = ?6 AND state > 0 AND (xflags & 4) = 0"
+                "state = CASE WHEN state = ?1 THEN ?1 ELSE ?2 END, ",
+                "loc = ?3, body_h = ?4, bytes = ?5, ",
+                "mime_class = COALESCE(?6, mime_class), ",
+                "xflags = xflags & ?7 ",
+                "WHERE id = ?8 AND state > ?9 ",
+                "AND (xflags & ?10) = 0"
             ))?;
             let mut iq = tx.prepare_cached(
                 "INSERT INTO index_queue(aid, op) VALUES (?1, 2)",
             )?;
             for u in updates {
                 let n = upd.execute((
+                    persist_st,
+                    fetched_st,
                     u.loc.as_raw(),
                     u.body_h.as_slice(),
                     u.bytes,
                     u.mime_class,
                     clr_mask,
                     u.aid.get(),
+                    sparse_st,
+                    XFLAG_FORGOTTEN,
                 ))?;
                 if n > 0 {
                     iq.execute([u.aid.get()])?;
@@ -3032,21 +3068,25 @@ impl WriterEngine {
         }
         let mut upgraded = 0usize;
         if !updates.is_empty() {
-            let clr_mask = !((1i64 << 0) | (1i64 << 2));
+            let clr_mask = !(XFLAG_REMOTE_ABSENT | XFLAG_FORGOTTEN);
+            let persist_st = ArticleState::Persistent.as_i64();
+            let fetched_st = ArticleState::Fetched.as_i64();
             let mut upd = tx.prepare_cached(concat!(
                 "UPDATE article SET ",
-                "state = CASE WHEN state = 3 THEN 3 ELSE 2 END, ",
-                "loc = ?1, body_h = ?2, bytes = ?3, lines = ?4, ",
-                "mime_class = COALESCE(?5, mime_class), ",
-                "date = COALESCE(?6, date), arrived = ?7, ",
-                "subject = ?8, author = ?9, refs = ?10, ",
-                "subj_h = ?11, xflags = xflags & ?12 WHERE id = ?13"
+                "state = CASE WHEN state = ?1 THEN ?1 ELSE ?2 END, ",
+                "loc = ?3, body_h = ?4, bytes = ?5, lines = ?6, ",
+                "mime_class = COALESCE(?7, mime_class), ",
+                "date = COALESCE(?8, date), arrived = ?9, ",
+                "subject = ?10, author = ?11, refs = ?12, ",
+                "subj_h = ?13, xflags = xflags & ?14 WHERE id = ?15"
             ))?;
             let mut iq = tx.prepare_cached(
                 "INSERT INTO index_queue(aid, op) VALUES (?1, 2)",
             )?;
             for u in updates {
                 let n = upd.execute((
+                    persist_st,
+                    fetched_st,
                     u.loc.as_raw(),
                     u.body_h.as_slice(),
                     u.bytes,
@@ -3081,15 +3121,24 @@ impl WriterEngine {
         }
         let tx = self.conn.transaction()?;
         let mut marked = 0usize;
+        let sparse_st = ArticleState::Sparse.as_i64();
+        let overview_st = ArticleState::Overview.as_i64();
         {
             let mut upd = tx.prepare_cached(concat!(
-                "UPDATE article SET xflags = xflags | 1, ",
-                "arrived = CASE WHEN state = 0 ",
-                "OR (state = 1 AND (xflags & 4) != 0) ",
-                "THEN ?1 ELSE arrived END WHERE id = ?2"
+                "UPDATE article SET xflags = xflags | ?1, ",
+                "arrived = CASE WHEN state = ?2 ",
+                "OR (state = ?3 AND (xflags & ?4) != 0) ",
+                "THEN ?5 ELSE arrived END WHERE id = ?6"
             ))?;
             for &aid in aids {
-                marked += upd.execute((checked_at, aid.get()))?;
+                marked += upd.execute((
+                    XFLAG_REMOTE_ABSENT,
+                    sparse_st,
+                    overview_st,
+                    XFLAG_FORGOTTEN,
+                    checked_at,
+                    aid.get(),
+                ))?;
             }
         }
         tx.commit()?;
@@ -3142,14 +3191,20 @@ fn enqueue_folder_reindex_in_tx(
         else {
             continue;
         };
-        // Forgotten rows (`state = 1`, `xflags.forgotten` bit 2 set)
-        // have NULL headers and must never be resurrected in Tantivy
-        // until headers are restored (§4.1 Invariant 3).
-        if state == 1 && (xflags & (1 << 2)) != 0 {
+        // Forgotten rows (`ArticleState::Overview` with
+        // `XFLAG_FORGOTTEN` set) have NULL headers and must never be
+        // resurrected in Tantivy until headers are restored (§4.1).
+        if state == ArticleState::Overview.as_i64()
+            && (xflags & XFLAG_FORGOTTEN) != 0
+        {
             continue;
         }
-        if state >= 1 {
-            let op: i64 = if state >= 2 { 2 } else { 1 };
+        if state >= ArticleState::Overview.as_i64() {
+            let op: i64 = if state >= ArticleState::Fetched.as_i64() {
+                2
+            } else {
+                1
+            };
             ins_iq.execute((aid, op))?;
         }
     }
@@ -3859,7 +3914,7 @@ mod tests {
         let db = dir.join("meta.sqlite");
 
         // Pack 1: 0-byte unreferenced open file -> R2 must mark
-        // dead (state = 3) and remove from disk.
+        // dead (`PACK_STATE_DEAD`) and remove from disk.
         let p1 = dir.join("pk-000001.nnpk");
         fs::write(&p1, b"").map_err(|e| e.to_string())?;
         let pid1 = PackId::new(1).map_err(|e| e.to_string())?;
@@ -4430,7 +4485,7 @@ mod tests {
             .ensure_server("nntp", "local", "{}")
             .map_err(|e| e.to_string())?;
         let created = w
-            .ensure_phantoms(vec!["ph-upg@ex".to_owned()])
+            .ensure_sparse(vec!["ph-upg@ex".to_owned()])
             .map_err(|e| e.to_string())?;
         assert_eq!(created, 1);
 
@@ -4510,7 +4565,7 @@ mod tests {
             })
             .map_err(|e| e.to_string())?;
         assert_eq!(state, 1);
-        assert_eq!(xflags & 1, 0);
+        assert_eq!(xflags & XFLAG_REMOTE_ABSENT, 0);
         assert_eq!(subj.as_deref(), Some("Healed Phantom"));
         assert_eq!(author.as_deref(), Some("Bob <b@ex>"));
         assert_eq!(iq_ops, vec![1]);
@@ -4622,7 +4677,7 @@ mod tests {
 
         // Heal ancestor chain must include the forgotten row itself.
         let chain = reader
-            .phantom_ancestor_chain(fg_aid, 16)
+            .sparse_ancestor_chain(fg_aid, 16)
             .map_err(|e| e.to_string())?;
         assert_eq!(chain.len(), 1);
         assert_eq!(chain[0].aid, fg_aid);
@@ -4831,11 +4886,11 @@ mod tests {
             // restore_forgotten_overviews must ignore state != 1.
             tx.execute(
                 concat!(
-                    "UPDATE article SET state = 2, ",
-                    "xflags = xflags | 4 ",
+                    "UPDATE article SET state = ?1, ",
+                    "xflags = xflags | ?2 ",
                     "WHERE mid = 'cached-nonfg@ex'"
                 ),
-                [],
+                (ArticleState::Fetched.as_i64(), XFLAG_FORGOTTEN),
             )?;
             Ok(())
         })
@@ -4931,7 +4986,7 @@ mod tests {
             .import_overviews(acct, vec![r1])
             .map_err(|e| e.to_string())?;
         let _ = w
-            .ensure_phantoms(vec!["ghost-remap@ex".to_owned()])
+            .ensure_sparse(vec!["ghost-remap@ex".to_owned()])
             .map_err(|e| e.to_string())?;
 
         let gid: GroupId = w

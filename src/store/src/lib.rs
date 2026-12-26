@@ -22,6 +22,7 @@ mod marks;
 mod reader;
 mod recovery;
 mod schema;
+mod state;
 mod writer;
 
 pub use error::StoreError;
@@ -37,13 +38,18 @@ pub use marks::{
 pub use reader::{
     ArticleRecord, DbStats, FetchSelector, GlobalMarkCounts,
     GroupEpochInfo, GroupSyncState, MessageLookup, PackFileLocation,
-    PendingBodyTarget, PhantomCandidate, StoreReader, SummaryRow,
+    PendingBodyTarget, SparseCandidate, StoreReader, SummaryRow,
     TableStat, VerifyReport,
 };
 pub use recovery::{RecoveryReport, recover_connection};
 pub use schema::{
     EXPECTED_TABLES, SCHEMA_VERSION, apply_pragmas,
     init_or_migrate_schema, init_schema,
+};
+pub use state::{
+    ArticleState, PACK_STATE_COMPACTING, PACK_STATE_DEAD,
+    PACK_STATE_OPEN, PACK_STATE_SEALED, XFLAG_FORGOTTEN,
+    XFLAG_HAS_REVISIONS, XFLAG_REMOTE_ABSENT, XFLAG_SERVER_GONE,
 };
 pub use writer::{
     EpochRemapResult, FetchedBodyUpdate, HealedMessageUpdate,

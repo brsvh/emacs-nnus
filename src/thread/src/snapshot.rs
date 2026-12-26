@@ -40,9 +40,11 @@ pub const MFLAG_UNREAD: u16 = 1 << 0;
 pub const MFLAG_TICKED: u16 = 1 << 1;
 /// `mflags` bit 2: message is dormant in this folder.
 pub const MFLAG_DORMANT: u16 = 1 << 2;
-/// `mflags` bit 3: message is a `state = 0` phantom placeholder.
+/// `mflags` bit 3: article is a sparse placeholder
+/// (`ArticleState::Sparse`).
 pub const MFLAG_PHANTOM: u16 = 1 << 3;
-/// `mflags` bit 4: message is pinned (`state = 3`).
+/// `mflags` bit 4: article is persistent
+/// (`ArticleState::Persistent`).
 pub const MFLAG_PINNED: u16 = 1 << 4;
 
 const TREE_BIT_LAST_CHILD: u16 = 1 << 0;
