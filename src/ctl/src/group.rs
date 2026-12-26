@@ -422,58 +422,38 @@ fn run_group_level(
     ExitCode::SUCCESS
 }
 
-fn parse_endpoint_from_config(cfg_json: &str) -> Option<String> {
-    let val: serde_json::Value =
-        serde_json::from_str(cfg_json).ok()?;
-    val.get("endpoint")
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-}
-
 fn resolve_describe_target(
     reader: &StoreReader,
+    config_opt: Option<&Path>,
+    db: &Path,
     server_opt: Option<&str>,
     endpoint_opt: Option<&str>,
-) -> Result<(String, String), String> {
+) -> Result<nnus_sync::ResolvedNntpServer, String> {
     if let Some(srv) = server_opt {
-        if let Some(ep) = endpoint_opt {
-            return Ok((srv.to_owned(), ep.to_owned()));
-        }
-        if let Some((_, cfg)) =
-            reader.server_config(srv).map_err(|e| e.to_string())?
-            && let Some(ep) = parse_endpoint_from_config(&cfg)
-        {
-            return Ok((srv.to_owned(), ep));
-        }
-        return Err(format!(
-            concat!(
-                "no endpoint configured for server '{srv}'; ",
-                "pass --endpoint"
-            ),
-            srv = srv
-        ));
+        return crate::server::resolve_nntp_for_cli(
+            config_opt,
+            db,
+            srv,
+            endpoint_opt,
+        );
     }
 
     let servers = reader.nntp_servers().map_err(|e| e.to_string())?;
-    if let Some((_, name, cfg)) = servers.into_iter().next() {
-        let ep = endpoint_opt
-            .map(str::to_owned)
-            .or_else(|| parse_endpoint_from_config(&cfg))
-            .ok_or_else(|| {
-                format!(
-                    concat!(
-                        "no endpoint configured for server ",
-                        "'{name}'; pass --endpoint"
-                    ),
-                    name = name
-                )
-            })?;
-        return Ok((name, ep));
+    if let Some((_, name, _)) = servers.into_iter().next() {
+        return crate::server::resolve_nntp_for_cli(
+            config_opt,
+            db,
+            &name,
+            endpoint_opt,
+        );
     }
 
     if let Some(ep) = endpoint_opt {
-        return Ok(("local-nntp".to_owned(), ep.to_owned()));
+        return nnus_sync::ResolvedNntpServer::from_plain_endpoint(
+            "local-nntp",
+            ep,
+        )
+        .map_err(|e| e.to_string());
     }
     Err(concat!(
         "no NNTP server found in store; ",
@@ -490,6 +470,7 @@ fn run_group_describe(
     let mut server_name: Option<String> = None;
     let mut group_name: Option<String> = None;
     let mut endpoint: Option<String> = None;
+    let mut config_opt: Option<PathBuf> = None;
     let mut refresh = false;
     let mut db_path: Option<PathBuf> = None;
     let mut json = false;
@@ -503,8 +484,8 @@ fn run_group_describe(
                     concat!(
                         "Usage: nnusctl group describe ",
                         "[--server NAME] [--group GROUP] ",
-                        "[--endpoint HOST:PORT] [--refresh] ",
-                        "[--db FILE] [--json]"
+                        "[--endpoint HOST:PORT] [--config FILE] ",
+                        "[--refresh] [--db FILE] [--json]"
                     )
                 );
                 return ExitCode::SUCCESS;
@@ -546,6 +527,18 @@ fn run_group_describe(
                     return ExitCode::from(2);
                 };
                 endpoint = Some(v.clone());
+            }
+            "--config" => {
+                i += 1;
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
+                    let _ = writeln!(
+                        err,
+                        "group describe: --config requires path"
+                    );
+                    return ExitCode::from(2);
+                };
+                config_opt = Some(PathBuf::from(v));
             }
             "--db" => {
                 i += 1;
@@ -603,18 +596,20 @@ fn run_group_describe(
     let need_refresh = refresh || !has_cached;
 
     let output = if need_refresh {
-        let target = resolve_describe_target(
+        let resolved = match resolve_describe_target(
             &reader,
+            config_opt.as_deref(),
+            &db,
             server_name.as_deref(),
             endpoint.as_deref(),
-        );
-        let (eff_server, eff_endpoint) = match target {
-            Ok(pair) => pair,
+        ) {
+            Ok(r) => r,
             Err(e) => {
                 let _ = writeln!(err, "group describe: {e}");
                 return ExitCode::FAILURE;
             }
         };
+        let eff_server = resolved.server_name.clone();
         drop(reader);
 
         let rt = match tokio::runtime::Builder::new_current_thread()
@@ -627,19 +622,20 @@ fn run_group_describe(
                 return ExitCode::FAILURE;
             }
         };
-        let report =
-            match rt.block_on(nnus_sync::fetch_nntp_descriptions(
+        let report = match rt.block_on(
+            nnus_sync::fetch_nntp_descriptions_configured(
                 &db,
-                &eff_endpoint,
-                &eff_server,
+                &resolved,
+                None,
                 group_name.as_deref(),
-            )) {
-                Ok(rep) => rep,
-                Err(e) => {
-                    let _ = writeln!(err, "group describe: {e}");
-                    return ExitCode::FAILURE;
-                }
-            };
+            ),
+        ) {
+            Ok(rep) => rep,
+            Err(e) => {
+                let _ = writeln!(err, "group describe: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
 
         let reader2 = match StoreReader::open(&db) {
             Ok(r) => r,

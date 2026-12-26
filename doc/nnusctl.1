@@ -21,6 +21,45 @@ Pass
 .B \-\-json
 for machine-readable JSON output on stdout.
 .TP
+.B config check
+[\fB\-\-config\fR \fIFILE\fR] [\fB\-\-json\fR]
+Validate
+.I config.toml
+and display a redacted summary of defaults and servers without secrets.
+.TP
+.B auth check
+[\fB\-\-server\fR \fINAME\fR] [\fB\-\-config\fR \fIFILE\fR]
+[\fB\-\-json\fR]
+Verify pluggable credential providers (pass, command, authinfo, file)
+and report status with redacted usernames; never prints passwords or
+account names.
+.TP
+.B server list
+[\fB\-\-db\fR \fIFILE\fR] [\fB\-\-config\fR \fIFILE\fR]
+[\fB\-\-json\fR]
+List servers from
+.I config.toml
+and
+.I meta.sqlite
+with redacted transport settings and group counts.
+.TP
+.B server test
+[\fB\-\-server\fR] \fINAME\fR
+[\fB\-\-config\fR \fIFILE\fR] [\fB\-\-db\fR \fIFILE\fR]
+[\fB\-\-endpoint\fR \fIHOST:PORT\fR] [\fB\-\-json\fR]
+Test read-only NNTP connectivity, TLS/STARTTLS, AUTHINFO, COMPRESS
+DEFLATE, and OVERVIEW.FMT negotiation.
+.TP
+.B server browse
+[\fB\-\-server\fR] \fINAME\fR
+[\fB\-\-pattern\fR \fIPAT\fR] [\fB\-\-offset\fR \fIN\fR]
+[\fB\-\-limit\fR \fIN\fR] [\fB\-\-refresh\fR]
+[\fB\-\-config\fR \fIFILE\fR] [\fB\-\-db\fR \fIFILE\fR]
+[\fB\-\-endpoint\fR \fIHOST:PORT\fR] [\fB\-\-json\fR]
+Discover remote active groups at zombie level 8 via LIST ACTIVE and
+display paginated results matching
+.IR PAT .
+.TP
 .B ping
 [\fB\-\-bytes\fR \fIN\fR]
 [\fB\-\-stage\fR|\fB\-\-inband\fR]
@@ -188,11 +227,15 @@ topology in (COALESCE(date, 0), mid) order while preserving article IDs.
 [\fB\-\-server\fR \fINAME\fR]
 [\fB\-\-group\fR \fIGROUP\fR]
 [\fB\-\-endpoint\fR \fIHOST:PORT\fR]
+[\fB\-\-config\fR \fIFILE\fR]
+[\fB\-\-overview\-depth\fR \fIN\fR]
 [\fB\-\-conns\fR \fIN\fR]
 [\fB\-\-batch\fR \fIN\fR]
 [\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
-Synchronize NNTP overviews with OVERVIEW.FMT preflight, pipelined OVER
-(or HDR fallback), numbering-reset epoch remap, and thread stitching.
+Synchronize NNTP overviews for explicit or subscribed groups using
+config.toml transport/credentials, OVERVIEW.FMT preflight, pipelined
+OVER (or HDR fallback), overview_depth windowing, epoch remap, and
+thread stitching.
 .TP
 .B backfill
 .B \-\-group

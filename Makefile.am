@@ -43,6 +43,7 @@ EXTRA_DIST = \
 	Cargo.lock \
 	autogen.sh \
 	.dir-locals.el \
+	etc/config.toml.example \
 	flake.nix \
 	flake.lock \
 	tool/checks.nix \
@@ -54,9 +55,12 @@ EXTRA_DIST = \
 	build-aux/check-elisp.el \
 	build-aux/check-no-gnus.sh \
 	src/core/Cargo.toml \
+	src/core/src/auth.rs \
+	src/core/src/config.rs \
 	src/core/src/error.rs \
 	src/core/src/ids.rs \
 	src/core/src/lib.rs \
+	src/core/src/secret.rs \
 	src/core/src/xdg.rs \
 	src/ctl/Cargo.toml \
 	src/ctl/src/db.rs \
@@ -66,6 +70,7 @@ EXTRA_DIST = \
 	src/ctl/src/pack.rs \
 	src/ctl/src/ping.rs \
 	src/ctl/src/platform.rs \
+	src/ctl/src/server.rs \
 	src/ctl/src/show.rs \
 	src/ctl/src/sync.rs \
 	src/ctl/src/thread.rs \
@@ -91,6 +96,8 @@ EXTRA_DIST = \
 	src/nntp/src/lib.rs \
 	src/nntp/src/overview.rs \
 	src/nntp/src/platform.rs \
+	src/nntp/src/pool.rs \
+	src/nntp/src/tls.rs \
 	src/nntp/src/transport.rs \
 	src/pack/Cargo.toml \
 	src/pack/src/dict.rs \
@@ -118,10 +125,12 @@ EXTRA_DIST = \
 	src/store/src/state.rs \
 	src/store/src/writer.rs \
 	src/sync/Cargo.toml \
+	src/sync/src/auth.rs \
 	src/sync/src/body.rs \
 	src/sync/src/error.rs \
 	src/sync/src/lib.rs \
 	src/sync/src/nntp.rs \
+	src/sync/src/runtime.rs \
 	src/thread/Cargo.toml \
 	src/thread/src/error.rs \
 	src/thread/src/flags.rs \
@@ -147,11 +156,14 @@ EXTRA_DIST = \
 	test/rust/Cargo.toml \
 	test/rust/src/lib.rs \
 	test/rust/src/mock_nntp.rs \
+	test/rust/src/mock_tls_nntp.rs \
 	test/rust/tests/cli_env.rs \
 	test/rust/tests/daemon_ipc.rs \
 	test/rust/tests/mime_article.rs \
 	test/rust/tests/nntp_bodies.rs \
+	test/rust/tests/nntp_external_live.rs \
 	test/rust/tests/nntp_overview.rs \
+	test/rust/tests/nntp_transport.rs \
 	test/rust/tests/pack_storage.rs \
 	test/rust/tests/smoke.rs \
 	test/rust/tests/store_sqlite.rs \
@@ -163,6 +175,7 @@ EXTRA_DIST = \
 	bench-elisp \
 	bench-rust \
 	check-live \
+	check-live-external \
 	check-local \
 	clean-local \
 	elisp-check \
@@ -217,7 +230,15 @@ check-local: rust-check gnus-check elisp-check
 
 check-live:
 	$(CARGO) test $(CARGO_COMMON_FLAGS) $(CARGO_PROFILE_FLAG) \
-		-p nnus-testkit -- --ignored
+		-p nnus-testkit --test nntp_overview --test nntp_bodies \
+		-- --ignored
+
+check-live-external: rust-build
+	NNUS_LIVE_EXTERNAL=1 \
+	NNUSCTL_BIN="$(CARGO_BIN_DIR)/nnusctl" \
+	$(CARGO) test $(CARGO_COMMON_FLAGS) $(CARGO_PROFILE_FLAG) \
+	-p nnus-testkit --test nntp_external_live \
+	-- --ignored --nocapture
 
 bench-rust:
 	$(MKDIR_P) "$(abs_top_builddir)/bench-results"

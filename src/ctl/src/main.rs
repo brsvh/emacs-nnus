@@ -21,6 +21,7 @@ mod group;
 mod pack;
 mod ping;
 mod platform;
+mod server;
 mod show;
 mod sync;
 mod thread;
@@ -46,6 +47,18 @@ fn print_help(out: &mut impl Write) {
     let _ = writeln!(
         out,
         "  doctor [--json]  inspect XDG paths, tmpfs, and tools"
+    );
+    let _ = writeln!(
+        out,
+        "  config check     validate config.toml without secrets"
+    );
+    let _ = writeln!(
+        out,
+        "  auth check       verify configured credential providers"
+    );
+    let _ = writeln!(
+        out,
+        "  server COMMAND   list, test, or browse NNTP servers"
     );
     let _ = writeln!(
         out,
@@ -434,6 +447,9 @@ fn run(
             ExitCode::SUCCESS
         }
         Some("doctor") => run_doctor(&args[1..], out, err),
+        Some("config") => server::run_config(&args[1..], out, err),
+        Some("auth") => server::run_auth(&args[1..], out, err),
+        Some("server") => server::run_server(&args[1..], out, err),
         Some("ping") => run_ping(&args[1..], out, err),
         Some("rpc") => run_rpc(&args[1..], out, err),
         Some("pack") => pack::run(&args[1..], out, err),
@@ -522,6 +538,21 @@ mod tests {
         let cases: &[&[&str]] = &[
             &["ping", "--socket", ""],
             &["ping", "--socket="],
+            &["config", "check", "--config", ""],
+            &["config", "check", "--config="],
+            &["auth", "check", "--server", ""],
+            &["auth", "check", "--config", ""],
+            &["auth", "check", "--config="],
+            &["server", "list", "--db", ""],
+            &["server", "list", "--config", ""],
+            &["server", "test"],
+            &["server", "test", "--server", ""],
+            &["server", "test", "--config", ""],
+            &["server", "browse"],
+            &["server", "browse", "--server", ""],
+            &["server", "browse", "--config", ""],
+            &["server", "browse", "--db", ""],
+            &["server", "browse", "s", "--limit", "0"],
             &["rpc"],
             &["rpc", ""],
             &["rpc", "--socket", "", "ping"],
@@ -549,6 +580,7 @@ mod tests {
             &["group", "level", "g", "3", "--db", ""],
             &["group", "level", "g", "3", "--server", ""],
             &["group", "describe", "--db", ""],
+            &["group", "describe", "--config", ""],
             &["group", "describe", "--server", ""],
             &["group", "describe", "--group", ""],
             &["group", "describe", "--endpoint", ""],
@@ -565,13 +597,17 @@ mod tests {
             &["thread", "dump", "g", "--db", ""],
             &["fsck", "--rethread", "--db", ""],
             &["sync", "--overview", "--db", ""],
+            &["sync", "--overview", "--config", ""],
             &["backfill", "--group", "g", "--db", ""],
+            &["backfill", "--group", "g", "--config", ""],
             &["fetch", "--group", "g", "--cache-dir", ""],
             &["fetch", "--group", "g", "--dict", ""],
             &["fetch", "--group", "g", "--db", ""],
+            &["fetch", "--group", "g", "--config", ""],
             &["refer", "1", "--cache-dir", ""],
             &["refer", "1", "--dict", ""],
             &["refer", "1", "--db", ""],
+            &["refer", "1", "--config", ""],
             &["refer", "--mid", ""],
             &["refer", "--thread", "1", "--root"],
             &["refer", "--mid", "<a@b>", "1"],

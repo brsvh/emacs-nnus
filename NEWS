@@ -47,6 +47,16 @@ catch-up, sync, and topic-scoped sorting ('T S *').
 
 ** Daemon (nnusd)
 
+*** Declarative configuration, pluggable credentials, and TLS NNTP stack.
+Added declarative '$XDG_CONFIG_HOME/nnus/config.toml' support to
+'nnusd' ('--config') with startup server synchronization into
+'meta.sqlite' (redacted metadata only), shared single-flight
+credential caching ('pass' with auto-discovery, shell-free 'command',
+'.authinfo.gpg'/'.netrc', and restricted 'file' providers), per-server
+bounded NNTP connection pooling, implicit TLS (NNTPS) and fail-closed
+'STARTTLS', TLS-gated 'AUTHINFO USER/PASS', post-authentication
+RFC 8054 'COMPRESS DEFLATE', and the 'auth_failed' IPC error code.
+
 *** Topic management RPCs.
 Added 'topic.list', 'topic.create', 'topic.rename', 'topic.delete',
 'topic.move', 'topic.indent', and 'topic.hide' IPC handlers to 'nnusd'
@@ -128,6 +138,14 @@ tolerant charset decoding, RFC 3676 'format=flowed' unwrapping,
 'ammonia' HTML sanitization, structured part splitting, and 8-bit
 'mime_class' classification.
 
+*** Server inspection, credential checks, and remote group browsing.
+Added 'nnusctl config check', 'nnusctl auth check', and 'nnusctl
+server list|test|browse' subcommands, wired '--server' and '--config'
+across 'sync', 'backfill', 'fetch', 'refer', and 'group describe',
+decoupled zombie-only 'LIST ACTIVE' discovery from subscribed-only
+overview sync, added 'overview_depth' sliding windows on initial
+remote sync, and added 'etc/config.toml.example'.
+
 *** IPC RPC passthrough, group descriptions, and extended article marks.
 Added 'nnusctl rpc METHOD [JSON]' for raw Unix socket JSON-RPC calls,
 'nnusctl group describe [--refresh]' backed by read-only NNTP 'LIST
@@ -136,6 +154,11 @@ operations for 'seen', 'forwarded', 'saved', and 'downloadable' marks
 (and their negations).
 
 ** Build system and documentation
+
+*** Separate external live NNTP verification target.
+Kept 'make check-live' scoped to deterministic local NNTP checks and
+added 'make check-live-external' (gated by 'NNUS_LIVE_EXTERNAL=1') for
+opt-in read-only verification against public NNTP servers.
 
 ----------------------------------------------------------------------
 Permission is granted to copy, distribute and/or modify this document

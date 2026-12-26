@@ -403,8 +403,9 @@ checking out raw @acronym{RFC} 5322 article bodies, and referring
 missing parent or thread articles by @code{Message-ID}.
 
 @menu
-* NNTP Protocol Features::      Commands, status flags, and transport.
-* NNTP Command-Line Usage::     Syncing, fetching, and referring.
+* NNTP Protocol Features::      Commands, TLS, auth, and compression.
+* NNTP Configuration::          Server config and credential providers.
+* NNTP Command-Line Usage::     Testing, browsing, syncing, fetching.
 * NNTP Current Limitations::    Read-only scope and missing features.
 @end menu
 
@@ -412,15 +413,31 @@ missing parent or thread articles by @code{Message-ID}.
 @section Protocol Features and Transport
 
 @cindex NNTP, read-only commands
+@cindex TLS, NNTPS and STARTTLS
+@cindex COMPRESS DEFLATE
   The current @acronym{NNTP} engine is strictly read-only.  At both
 compile time (typestate read-only client) and transport level (a
 command-verb whitelist), it permits only read-only @acronym{RFC} 3977
-commands and rejects posting or peer-feeding verbs.  During normal
+commands, @code{STARTTLS}, @acronym{TLS}-gated @code{AUTHINFO
+USER}/@code{PASS}, and @acronym{RFC} 8054 @code{COMPRESS DEFLATE},
+while rejecting posting or peer-feeding verbs.  During normal
 synchronization and retrieval, @code{nnus} issues @code{CAPABILITIES},
-@code{MODE READER}, @code{LIST OVERVIEW.FMT}, @code{LIST ACTIVE},
-@code{LIST NEWSGROUPS}, @code{GROUP}, @code{OVER} (with @code{XOVER} /
-@code{HDR} / @code{XHDR} fallback), @code{ARTICLE} (by article number
-or @code{<Message-ID>}), and @code{QUIT}.
+@code{MODE READER}, @code{STARTTLS}, @code{AUTHINFO},
+@code{COMPRESS DEFLATE}, @code{LIST OVERVIEW.FMT}, @code{LIST ACTIVE},
+@code{LIST NEWSGROUPS}, @code{GROUP}, @code{OVER} (with
+@code{XOVER}/@code{HDR}/@code{XHDR} fallback), @code{ARTICLE} (by
+article number or @code{<Message-ID>}), and @code{QUIT}.
+
+  Transport security supports implicit @acronym{TLS} (@acronym{NNTPS},
+for example port 563) and fail-closed @code{STARTTLS} (port 119,
+aborting on missing capability or post-@code{382} plaintext
+injection).  Plaintext @code{AUTHINFO} over unencrypted @acronym{TCP}
+is refused by default.  When compression is enabled (@code{auto} or
+@code{on}), @code{COMPRESS DEFLATE} (@acronym{RFC} 1951 raw
+@code{DEFLATE} with @code{Z_SYNC_FLUSH}) is negotiated strictly after
+authentication to prevent compression oracle leaks.  Each server is
+bounded by a per-server connection pool with idle eviction and single
+transparent reconnect on stale disconnects.
 
 @cindex LIST OVERVIEW.FMT
 @cindex OVER fallback to HDR
@@ -460,13 +477,19 @@ is prohibited.
 @end table
 
   To avoid turning thousands of remote newsgroups into active
-subscriptions, groups newly discovered by a full-server @code{LIST
-ACTIVE} scan are inserted at Gnus-compatible level @code{8} (zombie)
-while preserving the existing level of any group already in
-@file{meta.sqlite}.  Explicitly targeted groups (for example via
-@option{--group}) default to subscribed level @code{3} (levels
-@code{1}--@code{5} subscribed, @code{6}--@code{7} unsubscribed,
-@code{8} zombie, @code{9} killed).
+subscriptions, active-list discovery (@command{nnusctl server browse
+--refresh}) is decoupled from overview synchronization: newly
+discovered remote groups are inserted in a single linear transaction at
+Gnus-compatible level @code{8} (zombie) while preserving the existing
+level and position of any known group.  Overview synchronization
+without @option{--group} pulls only subscribed groups (levels
+@code{1}--@code{5}) and never downloads overviews for zombie groups.
+On initial synchronization of a remote group, @code{overview_depth}
+caps the first download to the newest @var{N} articles and records
+@code{ov_low} for later historical @command{backfill}.  Explicitly
+targeted groups (for example via @option{--group}) default to
+subscribed level @code{3} (levels @code{1}--@code{5} subscribed,
+@code{6}--@code{7} unsubscribed, @code{8} zombie, @code{9} killed).
 
 @cindex numbering reset
 @cindex epoch remapping
@@ -482,18 +505,73 @@ user marks in the @code{mark} table, and resets @code{sync_range}
 reads to prevent delayed-@acronym{ACK} stalls during pipelined
 overview and body transfers.
 
+@node NNTP Configuration
+@section Configuration and Pluggable Credentials
+
+@cindex config.toml
+@cindex credentials, pluggable providers
+  Servers are declared in @file{$XDG_CONFIG_HOME/nnus/config.toml}
+(see @file{etc/config.toml.example} for a complete template).  On
+startup, @command{nnusd} synchronizes non-sensitive server definitions
+into @file{meta.sqlite} while preserving existing server IDs.
+Passwords and account names are never stored in @file{meta.sqlite},
+written to logs, or transmitted over the Unix domain socket
+@acronym{IPC} protocol.
+
+  Four pluggable credential providers are supported under
+@code{[servers.@var{name}.auth]}:
+
+@table @code
+@item pass
+Invoke @command{pass show -- @var{entry}} directly without a shell.
+When @code{entry} is omitted, @code{nnus} discovers a unique matching
+@file{.gpg} entry under @env{PASSWORD_STORE_DIR} (or
+@file{~/.password-store}) following Emacs @file{auth-source-pass.el}
+suffix precedence, extracting the username from @samp{user:} or
+@samp{login:} lines or the entry basename.
+
+@item command
+Execute an explicit @code{argv} array directly (shell wrappers such as
+@command{sh -c} are rejected), parsing either the first non-empty line
+(@code{first-line}) or password-store key/value lines
+(@code{pass-kv}).
+
+@item authinfo
+Decrypt @file{~/.authinfo.gpg} via @command{gpg --batch --decrypt} or
+read mode-@code{0600} plaintext @file{~/.authinfo} / @file{~/.netrc}
+using Emacs @code{auth-source} quoting and escape rules.
+
+@item file
+Read a password from a restricted file (mode @code{0600} or
+@code{0400}); paths under @file{/tmp} are rejected.
+@end table
+
+  Credentials are cached in daemon memory with single-flight lookup,
+zeroized on drop, and invalidated atomically on @code{481}/@code{482}
+authentication rejection with at most one fresh retry.
+
 @node NNTP Command-Line Usage
 @section Synchronizing, Fetching, and Referring Articles
 
-  Until the interactive Emacs buffers are implemented, @acronym{NNTP}
-operations are driven through @command{nnusctl} (@pxref{Invoking
-nnusctl}).  The following examples use a local @acronym{NNTP} server
-on @samp{127.0.0.1:1119}:
+  @acronym{NNTP} administration and synchronization can be driven
+through @command{nnusctl} (@pxref{Invoking nnusctl}) using either
+named servers from @file{config.toml} or an explicit
+@option{--endpoint}:
 
 @example
+# Validate config.toml and verify configured credential providers
+nnusctl config check --json
+nnusctl auth check --json
+
+# Test TLS, authentication, and compression on a configured server
+nnusctl server test --server gmane --json
+
+# Discover remote active groups (level 8 zombie) and browse pages
+nnusctl server browse --server gmane --refresh \
+  --pattern 'gmane.emacs.*' --limit 20
+
 # Synchronize overviews for a single group (subscribed level 3)
-nnusctl sync --overview --endpoint 127.0.0.1:1119 \
-  --server local-inn --group comp.security.ssh
+nnusctl sync --overview --server gmane --group gmane.emacs.devel
 
 # Inspect discovered groups, levels, and active_status flags
 nnusctl group list --max-level 8 --json
@@ -504,19 +582,18 @@ nnusctl group describe --refresh --server local-inn \
 
 # Pull older overview headers or restore forgotten headers
 nnusctl backfill --group comp.security.ssh --count 200 \
-  --endpoint 127.0.0.1:1119 --server local-inn
+  --server local-inn
 
 # Checkout raw RFC 5322 bodies into rolling cache .nnpk packfiles
 nnusctl fetch --group comp.security.ssh --recent 50 \
-  --endpoint 127.0.0.1:1119 --server local-inn
+  --server local-inn
 
 # Refer missing ancestors, a full thread, or an arbitrary Message-ID
-nnusctl refer 42 --parent 2 --endpoint 127.0.0.1:1119
-nnusctl refer 42 --root --endpoint 127.0.0.1:1119
+nnusctl refer 42 --parent 2 --server local-inn
+nnusctl refer 42 --root --server local-inn
 nnusctl refer --thread 42 --group comp.security.ssh --limit 500 \
-  --endpoint 127.0.0.1:1119
-nnusctl refer --mid '<example@@host.invalid>' \
-  --endpoint 127.0.0.1:1119
+  --server local-inn
+nnusctl refer --mid '<example@@host.invalid>' --server local-inn
 @end example
 
   You can also inspect decoded articles from the command line with
@@ -528,8 +605,9 @@ groups into topics with @command{nnusctl topic}.
 @section Current Limitations
 
   This version of @code{nnus} provides the offline storage, threading,
-@acronym{MIME} decoding, and read-only @acronym{NNTP} engine only.
-Keep the following boundaries in mind:
+@acronym{MIME} decoding, and read-only @acronym{NNTP} engine (with
+@acronym{TLS}, @code{STARTTLS}, @code{AUTHINFO}, and @code{COMPRESS
+DEFLATE}).  Keep the following boundaries in mind:
 
 @itemize @bullet
 @item
@@ -541,14 +619,8 @@ not yet implemented.
 
 @item
 @strong{Emacs interactive buffers:} Interactive @file{*nnus-group*}
-browsing (@kbd{M-x nnus}) is implemented, while Summary, Article,
-Server, and Compose buffers are not yet implemented.
-
-@item
-@strong{Authentication, TLS, and compression:} @code{AUTHINFO}
-authentication, @acronym{TLS} (@acronym{NNTPS} / @code{STARTTLS}), and
-@code{COMPRESS DEFLATE} wire compression are not yet implemented.
-Connections currently use plain @acronym{TCP} without authentication.
+browsing and topic mode (@kbd{M-x nnus}) are implemented, while
+Summary, Article, Server, and Compose buffers are not yet implemented.
 @end itemize
 
 @node Invoking nnusd
@@ -577,6 +649,10 @@ socket path.
 @item --db=@var{file}
 Use SQLite metadata database @var{file} instead of the default XDG data
 path.
+
+@item --config=@var{file}
+Read server and credential configuration from @var{file} instead of
+@file{$XDG_CONFIG_HOME/nnus/config.toml}.
 
 @item --stage-session-quota=@var{bytes}
 Override the per-session @code{tmpfs} @file{stage/} LRU quota ceiling
@@ -607,6 +683,41 @@ is not), probe @code{FS_NOCOMP_FL} support on pack directories, and
 report the linked SQLite library version (@code{STRICT} table support)
 along with @command{gpg} and @command{gpg-agent} availability.  Pass
 @option{--json} for machine-readable JSON output on standard output.
+
+@item config check [@option{--config} @var{file}] [@option{--json}]
+Parse and validate @file{config.toml} and output a strictly redacted
+summary of global defaults and server settings without revealing
+secrets or account names.
+
+@item auth check [@var{options}]
+Verify configured credential providers (for @option{--server
+@var{name}} or all authenticated servers, with optional
+@option{--config @var{file}} and @option{--json}) and report provider
+status with masked usernames (@samp{<redacted>}), never printing
+passwords or account names.
+
+@item server list [@var{options}]
+List servers merged from @file{config.toml} and @file{meta.sqlite}
+with redacted transport settings and total/subscribed group counts
+(supporting @option{--db @var{file}}, @option{--config @var{file}},
+and @option{--json}).
+
+@item server test @var{name} [@var{options}]
+Open a read-only @acronym{NNTP} connection to @var{name} (or
+@option{--server @var{name}}), negotiate @acronym{TLS}/@code{STARTTLS},
+@code{AUTHINFO}, @code{COMPRESS DEFLATE}, and @code{LIST OVERVIEW.FMT},
+and report negotiated capabilities and verb-audit compliance
+(supporting @option{--config @var{file}}, @option{--db @var{file}},
+@option{--endpoint @var{host:port}}, and @option{--json}).
+
+@item server browse @var{name} [@var{options}]
+Discover remote newsgroups via read-only @code{LIST ACTIVE} (writing
+new groups at zombie level @code{8} in a single linear transaction when
+@option{--refresh} is given or no cached groups exist) and return
+paginated results filtered by @option{--pattern @var{pat}},
+@option{--offset @var{n}}, and @option{--limit @var{n}} (default
+@code{50}, supporting @option{--config @var{file}}, @option{--db
+@var{file}}, @option{--endpoint @var{host:port}}, and @option{--json}).
 
 @item ping [@var{options}]
 Connect to @command{nnusd}, perform the protocol version 1
@@ -725,10 +836,13 @@ Synchronize NNTP overview headers into @file{meta.sqlite} using
 @code{LIST OVERVIEW.FMT} preflight, pipelined @code{OVER} (falling back
 to @code{HDR} over declared fields when @code{OVER} is unsupported),
 Linux @code{TCP_QUICKACK}, numbering-reset epoch remapping, and thread
-stitching (supporting @option{--server @var{name}}, @option{--group
-@var{group}}, @option{--endpoint @var{host:port}}, @option{--conns
-@var{n}}, @option{--batch @var{n}}, @option{--db @var{file}}, and
-@option{--json}).
+stitching.  Without @option{--group}, only subscribed groups (levels
+@code{1}--@code{5}) are synchronized.  Supports @option{--server
+@var{name}}, @option{--group @var{group}}, @option{--endpoint
+@var{host:port}}, @option{--config @var{file}},
+@option{--overview-depth @var{n}}, @option{--conns @var{n}},
+@option{--batch @var{n}}, @option{--db @var{file}}, and
+@option{--json}.
 
 @item backfill --group @var{group} [@var{options}]
 Pull historical NNTP overviews downward from @code{ov_low - 1}

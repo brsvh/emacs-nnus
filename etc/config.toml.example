@@ -1,0 +1,122 @@
+# Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>
+# Example declarative configuration for nnus.
+# Copy to $XDG_CONFIG_HOME/nnus/config.toml (default:
+# ~/.config/nnus/config.toml) and adjust server entries.
+#
+# Never place plaintext passwords in this file.  Use one of the
+# pluggable credential providers shown below (pass, command,
+# authinfo, or restricted 0600 file outside /tmp).
+
+[general]
+# Initial overview sliding window for remote servers (0 = unlimited).
+default_overview_depth = 5000
+# Idle connection eviction timeout in seconds.
+idle_timeout_secs = 120
+# Per-operation network I/O timeout in seconds.
+io_timeout_secs = 30
+
+# Local loopback INN archive (plain TCP, unlimited initial window).
+[servers.local-inn]
+kind = "nntp"
+host = "127.0.0.1"
+port = 1119
+tls = "none"
+compress = "off"
+read_only = true
+max_conns = 4
+overview_depth = 0
+
+# Public mailing-list bridge (anonymous STARTTLS + RFC 8054 DEFLATE).
+[servers.gmane]
+kind = "nntp"
+host = "news.gmane.io"
+port = 119
+tls = "starttls"
+compress = "auto"
+read_only = true
+max_conns = 2
+overview_depth = 5000
+
+# Authenticated public Usenet server using implicit TLS (NNTPS :563)
+# and password-store (pass).  Omit `entry` to auto-discover a unique
+# matching .gpg entry under $PASSWORD_STORE_DIR (or ~/.password-store)
+# following Emacs auth-source-pass.el suffix rules, or set `entry`
+# explicitly to "news.eternal-september.org/<account>".
+[servers.eternal-september]
+kind = "nntp"
+host = "news.eternal-september.org"
+port = 563
+tls = "implicit"
+compress = "auto"
+read_only = true
+max_conns = 2
+overview_depth = 5000
+
+[servers.eternal-september.auth]
+provider = "pass"
+# entry = "news.eternal-september.org/<account>"
+mode = "proactive"
+
+# Authenticated public Usenet server (NNTPS :563, pass provider).
+[servers.solani]
+kind = "nntp"
+host = "news.solani.org"
+port = 563
+tls = "implicit"
+compress = "auto"
+read_only = true
+max_conns = 2
+overview_depth = 5000
+
+[servers.solani.auth]
+provider = "pass"
+# entry = "news.solani.org/<account>"
+mode = "proactive"
+
+# -------------------------------------------------------------------
+# Alternative credential provider examples (commented out)
+# -------------------------------------------------------------------
+
+# 1. Generic external command invoked directly via argv (no shell):
+# [servers.example-cmd]
+# kind = "nntp"
+# host = "news.example.org"
+# port = 563
+# tls = "implicit"
+# read_only = true
+#
+# [servers.example-cmd.auth]
+# provider = "command"
+# argv = ["/usr/bin/secret-tool", "lookup", "service", "nntps"]
+# username = "<account>"
+# format = "first-line"   # or "pass-kv"
+# mode = "proactive"
+# timeout_secs = 30
+
+# 2. Emacs ~/.authinfo.gpg (or mode-0600 ~/.authinfo / ~/.netrc):
+# [servers.example-authinfo]
+# kind = "nntp"
+# host = "news.example.org"
+# port = 563
+# tls = "implicit"
+# read_only = true
+#
+# [servers.example-authinfo.auth]
+# provider = "authinfo"
+# file = "~/.authinfo.gpg"
+# port = "nntps"
+# mode = "on-demand"
+
+# 3. Restricted secret file (must be mode 0600 or 0400, never /tmp):
+# [servers.example-file]
+# kind = "nntp"
+# host = "news.example.org"
+# port = 563
+# tls = "implicit"
+# read_only = true
+#
+# [servers.example-file.auth]
+# provider = "file"
+# path = "~/.config/nnus/secrets/example.pass"
+# username = "<account>"
+# mode = "proactive"

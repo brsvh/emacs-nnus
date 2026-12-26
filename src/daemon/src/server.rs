@@ -399,11 +399,6 @@ pub(crate) async fn serve(
     );
 
     let _lock = InstanceLock::acquire(&paths)?;
-    let listener = UnixListener::bind(&paths.socket_file)?;
-    fs::set_permissions(
-        &paths.socket_file,
-        fs::Permissions::from_mode(0o600),
-    )?;
 
     if !nntp.config().servers.is_empty() {
         let db_for_sync = paths.meta_db_file.clone();
@@ -423,6 +418,12 @@ pub(crate) async fn serve(
             "synced server definitions to store"
         );
     }
+
+    let listener = UnixListener::bind(&paths.socket_file)?;
+    fs::set_permissions(
+        &paths.socket_file,
+        fs::Permissions::from_mode(0o600),
+    )?;
 
     let stage = Arc::new(StageManager::new(
         paths.stage_root.clone(),

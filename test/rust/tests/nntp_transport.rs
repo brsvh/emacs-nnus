@@ -396,3 +396,263 @@ async fn server_pool_limits_concurrency_reuses_and_reconnects_idle()
     assert!(srv.snapshot().peak_connections <= 2);
     Ok(())
 }
+
+#[tokio::test]
+async fn cli_config_auth_and_server_subcommands_redact_and_browse()
+-> TestResult {
+    use std::collections::BTreeMap;
+    use std::env;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    use nnus_testkit::mock_nntp::{
+        MockArticle, MockGroup, MockNntpServer, MockNntpState,
+    };
+
+    let nnusctl = if let Ok(p) = env::var("NNUSCTL_BIN") {
+        PathBuf::from(p)
+    } else {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .ok_or("missing workspace root")?;
+        root.join("target/debug/nnusctl")
+    };
+    if !nnusctl.is_file() {
+        return Ok(());
+    }
+
+    let mut st = MockNntpState::default();
+    for (idx, name) in [
+        "comp.emacs.devel",
+        "comp.lang.rust",
+        "comp.lang.c",
+        "rec.arts.sf",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut arts = BTreeMap::new();
+        arts.insert(
+            1,
+            MockArticle {
+                num: 1,
+                subject: format!("Post in {name}"),
+                from: "A <a@ex>".to_owned(),
+                date: "Fri, 26 Dec 2026 01:00:00 +0000".to_owned(),
+                message_id: format!("<cli-{idx}@ex>"),
+                references: String::new(),
+                bytes: 90,
+                lines: 2,
+                xref: None,
+            },
+        );
+        st.groups.insert(
+            (*name).to_owned(),
+            MockGroup {
+                low: 1,
+                high: 1,
+                status: Some("y".to_owned()),
+                description: Some(format!("Desc for {name}")),
+                articles: arts,
+            },
+        );
+    }
+    let srv = MockNntpServer::start(st).await?;
+    let (host, port_s) = srv
+        .endpoint()
+        .rsplit_once(':')
+        .map(|(h, p)| (h.to_owned(), p.to_owned()))
+        .ok_or("invalid mock endpoint")?;
+
+    let dir = env::temp_dir()
+        .join(format!("nnus-cli-srv-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    let db = dir.join("meta.sqlite");
+    let cfg_path = dir.join("config.toml");
+
+    let cfg_text = format!(
+        concat!(
+            "[servers.mock-plain]\n",
+            "kind = \"nntp\"\n",
+            "host = \"{host}\"\n",
+            "port = {port}\n",
+            "tls = \"none\"\n",
+            "compress = \"off\"\n",
+            "read_only = true\n",
+            "max_conns = 2\n",
+            "overview_depth = 50\n\n",
+            "[servers.secret-check]\n",
+            "kind = \"nntp\"\n",
+            "host = \"news.example.invalid\"\n",
+            "port = 563\n",
+            "tls = \"implicit\"\n",
+            "read_only = true\n",
+            "[servers.secret-check.auth]\n",
+            "provider = \"command\"\n",
+            "argv = [\"/usr/bin/env\", \"printf\", ",
+            "'SUPER-SECRET-PASS\\nuser: personal-acct-42\\n']\n",
+            "format = \"pass-kv\"\n"
+        ),
+        host = host,
+        port = port_s
+    );
+    fs::write(&cfg_path, cfg_text)?;
+
+    // 1. config check: valid, zero password or username leakage.
+    let cfg_out = tokio::task::spawn_blocking({
+        let bin = nnusctl.clone();
+        let cfg_p = cfg_path.clone();
+        move || {
+            Command::new(&bin)
+                .args(["config", "check", "--config"])
+                .arg(&cfg_p)
+                .arg("--json")
+                .output()
+        }
+    })
+    .await??;
+    assert!(
+        cfg_out.status.success(),
+        "config check stderr: {}",
+        String::from_utf8_lossy(&cfg_out.stderr)
+    );
+    let cfg_stdout = String::from_utf8(cfg_out.stdout)?;
+    assert!(!cfg_stdout.contains("SUPER-SECRET-PASS"));
+    assert!(!cfg_stdout.contains("personal-acct-42"));
+    let cfg_val: serde_json::Value =
+        serde_json::from_str(&cfg_stdout)?;
+    assert_eq!(cfg_val["ok"], true);
+    assert_eq!(cfg_val["servers"].as_array().map(Vec::len), Some(2));
+
+    // 2. auth check: resolves command provider, masks username,
+    //    never prints secret or personal account name.
+    let auth_out = tokio::task::spawn_blocking({
+        let bin = nnusctl.clone();
+        let cfg_p = cfg_path.clone();
+        move || {
+            Command::new(&bin)
+                .args(["auth", "check", "--config"])
+                .arg(&cfg_p)
+                .arg("--json")
+                .output()
+        }
+    })
+    .await??;
+    assert!(
+        auth_out.status.success(),
+        "auth check stderr: {}",
+        String::from_utf8_lossy(&auth_out.stderr)
+    );
+    let auth_stdout = String::from_utf8(auth_out.stdout)?;
+    let auth_stderr = String::from_utf8(auth_out.stderr)?;
+    assert!(!auth_stdout.contains("SUPER-SECRET-PASS"));
+    assert!(!auth_stdout.contains("personal-acct-42"));
+    assert!(!auth_stderr.contains("SUPER-SECRET-PASS"));
+    assert!(!auth_stderr.contains("personal-acct-42"));
+    let auth_val: serde_json::Value =
+        serde_json::from_str(&auth_stdout)?;
+    assert_eq!(auth_val["ok"], true);
+    assert_eq!(auth_val["checks"][0]["username_resolved"], true);
+    assert_eq!(auth_val["checks"][0]["username_mask"], "<redacted>");
+
+    // 3. server test via --server mock-plain.
+    let test_out = tokio::task::spawn_blocking({
+        let bin = nnusctl.clone();
+        let cfg_p = cfg_path.clone();
+        let db_p = db.clone();
+        move || {
+            Command::new(&bin)
+                .args(["server", "test", "--server", "mock-plain"])
+                .args(["--config"])
+                .arg(&cfg_p)
+                .args(["--db"])
+                .arg(&db_p)
+                .arg("--json")
+                .output()
+        }
+    })
+    .await??;
+    assert!(test_out.status.success());
+    let test_val: serde_json::Value =
+        serde_json::from_slice(&test_out.stdout)?;
+    assert_eq!(test_val["server"], "mock-plain");
+    assert_eq!(test_val["strictly_readonly"], true);
+
+    // 4. server browse --refresh discovers all 4 groups at level 8
+    //    and paginates pattern matches cleanly.
+    let browse_out = tokio::task::spawn_blocking({
+        let bin = nnusctl.clone();
+        let cfg_p = cfg_path.clone();
+        let db_p = db.clone();
+        move || {
+            Command::new(&bin)
+                .args([
+                    "server",
+                    "browse",
+                    "--server",
+                    "mock-plain",
+                    "--refresh",
+                    "--pattern",
+                    "comp.*",
+                    "--offset",
+                    "1",
+                    "--limit",
+                    "2",
+                    "--config",
+                ])
+                .arg(&cfg_p)
+                .args(["--db"])
+                .arg(&db_p)
+                .arg("--json")
+                .output()
+        }
+    })
+    .await??;
+    assert!(browse_out.status.success());
+    let browse_val: serde_json::Value =
+        serde_json::from_slice(&browse_out.stdout)?;
+    assert_eq!(browse_val["refreshed"], true);
+    assert_eq!(browse_val["discover"]["groups_discovered"], 4);
+    assert_eq!(browse_val["page"]["total"], 3);
+    assert_eq!(
+        browse_val["page"]["rows"].as_array().map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(browse_val["page"]["rows"][0]["level"], 8);
+
+    // 5. server list merges config + DB group counts.
+    let list_out = tokio::task::spawn_blocking({
+        let bin = nnusctl.clone();
+        let cfg_p = cfg_path.clone();
+        let db_p = db.clone();
+        move || {
+            Command::new(&bin)
+                .args(["server", "list", "--config"])
+                .arg(&cfg_p)
+                .args(["--db"])
+                .arg(&db_p)
+                .arg("--json")
+                .output()
+        }
+    })
+    .await??;
+    assert!(list_out.status.success());
+    let list_val: serde_json::Value =
+        serde_json::from_slice(&list_out.stdout)?;
+    let servers = list_val["servers"]
+        .as_array()
+        .ok_or("missing servers array")?;
+    let plain_srv = servers
+        .iter()
+        .find(|s| s["name"] == "mock-plain")
+        .ok_or("missing mock-plain")?;
+    assert_eq!(plain_srv["group_count"], 4);
+    assert_eq!(plain_srv["subscribed_count"], 0);
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

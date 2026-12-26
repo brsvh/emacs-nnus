@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use nnus_core::{Aid, XdgPaths};
-use nnus_store::{FetchSelector, StoreReader};
+use nnus_store::FetchSelector;
 use nnus_sync::{
     BackfillConfig, DEFAULT_REFER_THREAD_LIMIT, FetchConfig,
     ReferArticleConfig, ReferConfig, ReferDepth, ReferThreadConfig,
@@ -32,40 +32,8 @@ use nnus_sync::{
     fetch_nntp_bodies, refer_ancestors, refer_article, refer_thread,
     sync_nntp_overviews,
 };
-use serde_json::Value;
 
-const DEFAULT_NNTP_ENDPOINT: &str = "127.0.0.1:1119";
-
-fn resolve_db_path(
-    explicit: Option<&Path>,
-) -> Result<PathBuf, String> {
-    if let Some(p) = explicit {
-        return Ok(p.to_path_buf());
-    }
-    let xdg = XdgPaths::from_env().map_err(|e| e.to_string())?;
-    Ok(xdg.meta_db)
-}
-
-fn resolve_endpoint(
-    explicit: Option<&str>,
-    db: &Path,
-    server: &str,
-) -> String {
-    if let Some(ep) = explicit {
-        return ep.to_owned();
-    }
-    if db.is_file()
-        && let Ok(reader) = StoreReader::open(db)
-        && let Ok(Some((_id, cfg_str))) = reader.server_config(server)
-        && let Ok(Value::Object(map)) =
-            serde_json::from_str::<Value>(&cfg_str)
-        && let Some(ep) = map.get("endpoint").and_then(Value::as_str)
-        && !ep.is_empty()
-    {
-        return ep.to_owned();
-    }
-    DEFAULT_NNTP_ENDPOINT.to_owned()
-}
+use crate::server::{resolve_db_path, resolve_nntp_for_cli};
 
 fn build_runtime() -> Result<tokio::runtime::Runtime, String> {
     tokio::runtime::Builder::new_multi_thread()
@@ -84,8 +52,10 @@ pub(crate) fn run_sync(
     let mut server_name = "local-nntp".to_owned();
     let mut group: Option<String> = None;
     let mut endpoint_opt: Option<String> = None;
+    let mut config_opt: Option<PathBuf> = None;
     let mut db_path: Option<PathBuf> = None;
-    let mut conns = 4usize;
+    let mut conns_opt: Option<usize> = None;
+    let mut depth_opt: Option<u64> = None;
     let mut batch = 1_000u32;
     let mut json = false;
     let mut i = 0usize;
@@ -98,7 +68,8 @@ pub(crate) fn run_sync(
                     concat!(
                         "Usage: nnusctl sync --overview ",
                         "[--server NAME] [--group GROUP] ",
-                        "[--endpoint HOST:PORT] [--conns N] ",
+                        "[--endpoint HOST:PORT] [--config FILE] ",
+                        "[--overview-depth N] [--conns N] ",
                         "[--batch N] [--db FILE] [--json]"
                     )
                 );
@@ -108,7 +79,8 @@ pub(crate) fn run_sync(
             "--json" => json = true,
             "--server" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ = writeln!(
                         err,
                         "sync: --server requires a name"
@@ -119,7 +91,8 @@ pub(crate) fn run_sync(
             }
             "--group" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ = writeln!(
                         err,
                         "sync: --group requires a group name"
@@ -130,7 +103,8 @@ pub(crate) fn run_sync(
             }
             "--endpoint" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ = writeln!(
                         err,
                         "sync: --endpoint requires HOST:PORT"
@@ -138,6 +112,38 @@ pub(crate) fn run_sync(
                     return ExitCode::from(2);
                 };
                 endpoint_opt = Some(v.clone());
+            }
+            "--config" => {
+                i += 1;
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
+                    let _ = writeln!(
+                        err,
+                        "sync: --config requires a path"
+                    );
+                    return ExitCode::from(2);
+                };
+                config_opt = Some(PathBuf::from(v));
+            }
+            "--overview-depth" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    let _ = writeln!(
+                        err,
+                        "sync: --overview-depth requires an integer"
+                    );
+                    return ExitCode::from(2);
+                };
+                match v.parse::<u64>() {
+                    Ok(n) => depth_opt = Some(n),
+                    Err(_) => {
+                        let _ = writeln!(
+                            err,
+                            "sync: invalid --overview-depth '{v}'"
+                        );
+                        return ExitCode::from(2);
+                    }
+                }
             }
             "--db" => {
                 i += 1;
@@ -159,7 +165,7 @@ pub(crate) fn run_sync(
                     return ExitCode::from(2);
                 };
                 match v.parse::<usize>() {
-                    Ok(n) if n > 0 => conns = n,
+                    Ok(n) if n > 0 => conns_opt = Some(n),
                     _ => {
                         let _ = writeln!(
                             err,
@@ -199,10 +205,7 @@ pub(crate) fn run_sync(
     }
 
     if !overview {
-        let _ = writeln!(
-            err,
-            "sync: --overview is required in this milestone"
-        );
+        let _ = writeln!(err, "sync: --overview is required");
         return ExitCode::from(2);
     }
 
@@ -213,12 +216,27 @@ pub(crate) fn run_sync(
             return ExitCode::FAILURE;
         }
     };
-    let endpoint =
-        resolve_endpoint(endpoint_opt.as_deref(), &db, &server_name);
+    let resolved = match resolve_nntp_for_cli(
+        config_opt.as_deref(),
+        &db,
+        &server_name,
+        endpoint_opt.as_deref(),
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = writeln!(err, "sync: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
 
-    let mut cfg = SyncConfig::new(endpoint, server_name);
+    let mut cfg = SyncConfig::from_resolved(&resolved, None);
     cfg.group = group;
-    cfg.max_conns = conns;
+    if let Some(c) = conns_opt {
+        cfg.max_conns = c;
+    }
+    if let Some(d) = depth_opt {
+        cfg.overview_depth = d;
+    }
     cfg.over_batch_size = batch;
 
     let rt = match build_runtime() {
@@ -282,6 +300,7 @@ pub(crate) fn run_backfill(
     let mut refetch_forgotten = false;
     let mut server_name = "local-nntp".to_owned();
     let mut endpoint_opt: Option<String> = None;
+    let mut config_opt: Option<PathBuf> = None;
     let mut db_path: Option<PathBuf> = None;
     let mut batch = 1_000u32;
     let mut json = false;
@@ -296,7 +315,8 @@ pub(crate) fn run_backfill(
                         "Usage: nnusctl backfill --group GROUP ",
                         "[--count N] [--refetch-forgotten] ",
                         "[--server NAME] [--endpoint HOST:PORT] ",
-                        "[--batch N] [--db FILE] [--json]"
+                        "[--config FILE] [--batch N] [--db FILE] ",
+                        "[--json]"
                     )
                 );
                 return ExitCode::SUCCESS;
@@ -305,7 +325,8 @@ pub(crate) fn run_backfill(
             "--json" => json = true,
             "--group" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ = writeln!(
                         err,
                         "backfill: --group requires a group name"
@@ -336,7 +357,8 @@ pub(crate) fn run_backfill(
             }
             "--server" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ = writeln!(
                         err,
                         "backfill: --server requires a name"
@@ -347,7 +369,8 @@ pub(crate) fn run_backfill(
             }
             "--endpoint" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ = writeln!(
                         err,
                         "backfill: --endpoint requires HOST:PORT"
@@ -355,6 +378,18 @@ pub(crate) fn run_backfill(
                     return ExitCode::from(2);
                 };
                 endpoint_opt = Some(v.clone());
+            }
+            "--config" => {
+                i += 1;
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
+                    let _ = writeln!(
+                        err,
+                        "backfill: --config requires a path"
+                    );
+                    return ExitCode::from(2);
+                };
+                config_opt = Some(PathBuf::from(v));
             }
             "--batch" => {
                 i += 1;
@@ -418,19 +453,29 @@ pub(crate) fn run_backfill(
             return ExitCode::FAILURE;
         }
     };
-    let endpoint =
-        resolve_endpoint(endpoint_opt.as_deref(), &db, &server_name);
+    let resolved = match resolve_nntp_for_cli(
+        config_opt.as_deref(),
+        &db,
+        &server_name,
+        endpoint_opt.as_deref(),
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = writeln!(err, "backfill: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let cfg = BackfillConfig {
-        endpoint,
-        server_name,
+        endpoint: resolved.endpoint(),
+        server_name: resolved.server_name,
         group: group_name,
         count: count.unwrap_or(0),
         refetch_forgotten,
         over_batch_size: batch,
         max_in_flight: nnus_nntp::MAX_IN_FLIGHT_DEFAULT,
-        connect: None,
-        auth: None,
+        connect: Some(resolved.connect),
+        auth: resolved.auth,
         pool: None,
     };
 
@@ -495,10 +540,11 @@ pub(crate) fn run_fetch(
     let mut selector: Option<FetchSelector> = None;
     let mut server_name = "local-nntp".to_owned();
     let mut endpoint_opt: Option<String> = None;
+    let mut config_opt: Option<PathBuf> = None;
     let mut db_path: Option<PathBuf> = None;
     let mut cache_dir: Option<PathBuf> = None;
     let mut dict_path: Option<PathBuf> = None;
-    let mut conns = 4usize;
+    let mut conns_opt: Option<usize> = None;
     let mut batch = 400usize;
     let mut json = false;
     let mut i = 0usize;
@@ -512,9 +558,9 @@ pub(crate) fn run_fetch(
                         "Usage: nnusctl fetch --group GROUP ",
                         "[--recent N | --all | --aids ID,...] ",
                         "[--server NAME] [--endpoint HOST:PORT] ",
-                        "[--cache-dir DIR] [--dict FILE] ",
-                        "[--conns N] [--batch N] [--db FILE] ",
-                        "[--json]"
+                        "[--config FILE] [--cache-dir DIR] ",
+                        "[--dict FILE] [--conns N] [--batch N] ",
+                        "[--db FILE] [--json]"
                     )
                 );
                 return ExitCode::SUCCESS;
@@ -523,7 +569,8 @@ pub(crate) fn run_fetch(
             "--json" => json = true,
             "--group" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ = writeln!(
                         err,
                         "fetch: --group requires a group name"
@@ -580,7 +627,8 @@ pub(crate) fn run_fetch(
             }
             "--server" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ = writeln!(
                         err,
                         "fetch: --server requires a name"
@@ -591,7 +639,8 @@ pub(crate) fn run_fetch(
             }
             "--endpoint" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ = writeln!(
                         err,
                         "fetch: --endpoint requires HOST:PORT"
@@ -599,6 +648,18 @@ pub(crate) fn run_fetch(
                     return ExitCode::from(2);
                 };
                 endpoint_opt = Some(v.clone());
+            }
+            "--config" => {
+                i += 1;
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
+                    let _ = writeln!(
+                        err,
+                        "fetch: --config requires a path"
+                    );
+                    return ExitCode::from(2);
+                };
+                config_opt = Some(PathBuf::from(v));
             }
             "--cache-dir" => {
                 i += 1;
@@ -634,7 +695,7 @@ pub(crate) fn run_fetch(
                     return ExitCode::from(2);
                 };
                 match v.parse::<usize>() {
-                    Ok(n) if n > 0 => conns = n,
+                    Ok(n) if n > 0 => conns_opt = Some(n),
                     _ => {
                         let _ = writeln!(
                             err,
@@ -701,19 +762,29 @@ pub(crate) fn run_fetch(
             return ExitCode::FAILURE;
         }
     };
-    let endpoint =
-        resolve_endpoint(endpoint_opt.as_deref(), &db, &server_name);
+    let resolved = match resolve_nntp_for_cli(
+        config_opt.as_deref(),
+        &db,
+        &server_name,
+        endpoint_opt.as_deref(),
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = writeln!(err, "fetch: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let cfg = FetchConfig {
-        endpoint,
+        endpoint: resolved.endpoint(),
         group: group_name,
         selector: selector.unwrap_or(FetchSelector::Recent(500)),
         cache_dir: cdir,
         dict_path,
-        max_conns: conns,
+        max_conns: conns_opt.unwrap_or(resolved.max_conns),
         batch_size: batch,
-        connect: None,
-        auth: None,
+        connect: Some(resolved.connect),
+        auth: resolved.auth,
         pool: None,
     };
 
@@ -779,6 +850,7 @@ pub(crate) fn run_refer(
     let mut limit = DEFAULT_REFER_THREAD_LIMIT;
     let mut server_name = "local-nntp".to_owned();
     let mut endpoint_opt: Option<String> = None;
+    let mut config_opt: Option<PathBuf> = None;
     let mut db_path: Option<PathBuf> = None;
     let mut cache_dir: Option<PathBuf> = None;
     let mut dict_path: Option<PathBuf> = None;
@@ -796,8 +868,8 @@ pub(crate) fn run_refer(
                         "--thread AID [--group GROUP] [--limit N] | ",
                         "--mid MID) ",
                         "[--server NAME] [--endpoint HOST:PORT] ",
-                        "[--cache-dir DIR] [--dict FILE] ",
-                        "[--db FILE] [--json]"
+                        "[--config FILE] [--cache-dir DIR] ",
+                        "[--dict FILE] [--db FILE] [--json]"
                     )
                 );
                 return ExitCode::SUCCESS;
@@ -888,7 +960,8 @@ pub(crate) fn run_refer(
             }
             "--server" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ = writeln!(
                         err,
                         "refer: --server requires a name"
@@ -899,7 +972,8 @@ pub(crate) fn run_refer(
             }
             "--endpoint" => {
                 i += 1;
-                let Some(v) = args.get(i) else {
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
                     let _ = writeln!(
                         err,
                         "refer: --endpoint requires HOST:PORT"
@@ -907,6 +981,18 @@ pub(crate) fn run_refer(
                     return ExitCode::from(2);
                 };
                 endpoint_opt = Some(v.clone());
+            }
+            "--config" => {
+                i += 1;
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
+                    let _ = writeln!(
+                        err,
+                        "refer: --config requires a path"
+                    );
+                    return ExitCode::from(2);
+                };
+                config_opt = Some(PathBuf::from(v));
             }
             "--cache-dir" => {
                 i += 1;
@@ -994,8 +1080,19 @@ pub(crate) fn run_refer(
             return ExitCode::FAILURE;
         }
     };
-    let endpoint =
-        resolve_endpoint(endpoint_opt.as_deref(), &db, &server_name);
+    let resolved = match resolve_nntp_for_cli(
+        config_opt.as_deref(),
+        &db,
+        &server_name,
+        endpoint_opt.as_deref(),
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = writeln!(err, "refer: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let endpoint = resolved.endpoint();
     let rt = match build_runtime() {
         Ok(r) => r,
         Err(e) => {
@@ -1011,8 +1108,8 @@ pub(crate) fn run_refer(
             cache_dir: cdir,
             dict_path,
             now_secs: None,
-            connect: None,
-            auth: None,
+            connect: Some(resolved.connect),
+            auth: resolved.auth,
             pool: None,
         };
         let report = match rt.block_on(refer_article(&db, &cfg)) {
@@ -1070,8 +1167,8 @@ pub(crate) fn run_refer(
             cache_dir: cdir,
             dict_path,
             now_secs: None,
-            connect: None,
-            auth: None,
+            connect: Some(resolved.connect),
+            auth: resolved.auth,
             pool: None,
         };
         let report = match rt.block_on(refer_thread(&db, &cfg)) {
@@ -1122,8 +1219,8 @@ pub(crate) fn run_refer(
         cache_dir: cdir,
         dict_path,
         now_secs: None,
-        connect: None,
-        auth: None,
+        connect: Some(resolved.connect),
+        auth: resolved.auth,
         pool: None,
     };
 
