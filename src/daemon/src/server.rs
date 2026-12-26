@@ -78,8 +78,9 @@ use crate::topics::{
     handle_topic_rename,
 };
 use crate::views::{
-    ViewManager, handle_view_close, handle_view_next,
-    handle_view_open, handle_view_window,
+    ViewManager, handle_marks_apply, handle_view_close,
+    handle_view_next, handle_view_open, handle_view_process,
+    handle_view_window,
 };
 
 const MAX_CONCURRENT_SESSIONS: usize = 64;
@@ -182,6 +183,8 @@ impl MethodRegistry {
         reg.register("view.window", dispatch_view_window);
         reg.register("view.next", dispatch_view_next);
         reg.register("view.close", dispatch_view_close);
+        reg.register("view.process", dispatch_view_process);
+        reg.register("marks.apply", dispatch_marks_apply);
         reg
     }
 }
@@ -231,6 +234,32 @@ fn dispatch_view_close<'a>(
     _blob: Vec<u8>,
 ) -> HandlerFuture<'a> {
     Box::pin(handle_view_close(
+        ctx.id,
+        params,
+        ctx.state,
+        ctx.session_id,
+    ))
+}
+
+fn dispatch_view_process<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_view_process(
+        ctx.id,
+        params,
+        ctx.state,
+        ctx.session_id,
+    ))
+}
+
+fn dispatch_marks_apply<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_marks_apply(
         ctx.id,
         params,
         ctx.state,

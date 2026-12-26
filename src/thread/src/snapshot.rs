@@ -414,6 +414,37 @@ impl ViewSnapRing {
         self.current.as_ref().map(Arc::clone)
     }
 
+    /// Update live `mflags` across every retained snapshot in the
+    /// ring for `action`.
+    pub fn apply_mflags_action(
+        &self,
+        aids: &[u32],
+        action: MarkAction,
+    ) {
+        if let Some(ref cur) = self.current {
+            cur.apply_mflags_action(aids, action);
+        }
+        if let Some(ref prev) = self.previous {
+            prev.apply_mflags_action(aids, action);
+        }
+    }
+
+    /// Update live `mflags` across every retained snapshot in the
+    /// ring using raw bit masks.
+    pub fn apply_mflags_bits(
+        &self,
+        aids: &[u32],
+        set_bits: u16,
+        clear_bits: u16,
+    ) {
+        if let Some(ref cur) = self.current {
+            cur.apply_mflags_bits(aids, set_bits, clear_bits);
+        }
+        if let Some(ref prev) = self.previous {
+            prev.apply_mflags_bits(aids, set_bits, clear_bits);
+        }
+    }
+
     /// Fetch snapshot version `snap`, returning
     /// [`ThreadError::SnapExpired`] if evicted.
     ///

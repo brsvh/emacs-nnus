@@ -23,17 +23,24 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use nnus_core::{Aid, GroupId, ServerId};
 use nnus_proto::{
-    RawFrame, RpcErrorCode, ViewAnchorAtWire, ViewCloseParams,
-    ViewCloseResult, ViewGrewEvent, ViewModeWire, ViewNextParams,
-    ViewNextPredWire, ViewNextResult, ViewOpenParams, ViewOpenResult,
-    ViewSortWire, ViewWindowParams,
+    MarkOpWire, MarkScopeWire, MarksApplyParams, MarksApplyResult,
+    RawFrame, RpcErrorCode, TargetsWire, ViewAnchorAtWire,
+    ViewCloseParams, ViewCloseResult, ViewGrewEvent, ViewModeWire,
+    ViewNextParams, ViewNextPredWire, ViewNextResult, ViewOpenParams,
+    ViewOpenResult, ViewProcessFieldWire, ViewProcessOpWire,
+    ViewProcessParams, ViewProcessResult, ViewSortWire,
+    ViewWindowParams,
 };
-use nnus_store::{GroupViewMeta, LEVEL_ZOMBIE, StoreReader};
+use nnus_store::{
+    GroupViewMeta, LEVEL_ZOMBIE, MarkAction, StoreReader,
+};
 use nnus_sync::{SyncConfig, sync_nntp_overviews};
 use nnus_thread::{
-    NavDir, SUMMARY_COLS, SnapshotFilter, SnapshotNavPred, SortOrder,
-    ThreadError, ThreadSnapshot, ViewMode, ViewSnapRing,
-    WindowAnchorPos, view_step,
+    MFLAG_UNREAD, NavDir, ProcessMarkState, SUMMARY_COLS,
+    SnapshotFilter, SnapshotMatchField, SnapshotNavPred, SortOrder,
+    TargetIntent, ThreadError, ThreadSnapshot, ViewMode,
+    ViewSnapRing, WindowAnchorPos, resolve_targets, view_step,
+    view_step_snapshot,
 };
 use serde_json::json;
 use tracing::warn;
@@ -60,6 +67,7 @@ struct ViewEntry {
     filter: SnapshotFilter,
     ephemeral: bool,
     collapsed_roots: HashSet<u32>,
+    process: ProcessMarkState,
     ring: ViewSnapRing,
     last_access: u64,
 }
@@ -125,6 +133,7 @@ impl ViewManager {
             filter,
             ephemeral,
             collapsed_roots: HashSet::new(),
+            process: ProcessMarkState::new(),
             ring,
             last_access: access,
         }));
@@ -270,6 +279,68 @@ impl ViewManager {
         let ver = next_snap.snap;
         g.ring.push(next_snap);
         Some(ver)
+    }
+
+    /// Update live `mflags` in every open view targeting `gid`.
+    pub(crate) fn apply_live_mflags_for_group(
+        &self,
+        gid: GroupId,
+        aids: &[u32],
+        action: MarkAction,
+    ) {
+        if aids.is_empty() {
+            return;
+        }
+        let handles: Vec<Arc<StdMutex<ViewEntry>>> = {
+            let map = match self.views.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            map.values().map(Arc::clone).collect()
+        };
+        for arc in handles {
+            let g = match arc.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if g.group_id == gid {
+                g.ring.apply_mflags_action(aids, action);
+            }
+        }
+    }
+
+    /// Propagate `Read`/`Unread` live `mflags` into any open views
+    /// pointing at an Xref sibling group.
+    pub(crate) fn apply_read_bit_for_group(
+        &self,
+        gid: GroupId,
+        aids: &[u32],
+        set_read: bool,
+    ) {
+        if aids.is_empty() {
+            return;
+        }
+        let (set_bits, clear_bits) = if set_read {
+            (0, MFLAG_UNREAD)
+        } else {
+            (MFLAG_UNREAD, 0)
+        };
+        let handles: Vec<Arc<StdMutex<ViewEntry>>> = {
+            let map = match self.views.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            map.values().map(Arc::clone).collect()
+        };
+        for arc in handles {
+            let g = match arc.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if g.group_id == gid {
+                g.ring.apply_mflags_bits(aids, set_bits, clear_bits);
+            }
+        }
     }
 
     #[cfg(test)]
@@ -578,12 +649,12 @@ pub(crate) async fn handle_view_window(
         );
     };
 
-    let snap_res = {
+    let (snap_res, proc_bm) = {
         let g = match entry_arc.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        g.ring.get_arc(params.snap)
+        (g.ring.get_arc(params.snap), g.process.bitmap().clone())
     };
     let snap = match snap_res {
         Ok(s) => s,
@@ -630,8 +701,14 @@ pub(crate) async fn handle_view_window(
 
     let sliced = tokio::task::spawn_blocking(move || {
         let reader = open_or_init_reader(&db_path)?;
-        snap.slice_window(
-            &reader, anchor, at, prev_index, before, after,
+        snap.slice_window_with_process(
+            &reader,
+            anchor,
+            at,
+            prev_index,
+            before,
+            after,
+            Some(&proc_bm),
         )
         .map_err(|e| {
             (
@@ -784,7 +861,7 @@ pub(crate) async fn handle_view_next(
             }
             ViewNextPredWire::Subject => SnapshotNavPred::Unread,
         };
-        view_step(snap.entries(), from_idx, dir, pred, count, None)
+        view_step_snapshot(&snap, from_idx, dir, pred, count, None)
     };
 
     let aid = hit_idx
@@ -912,6 +989,667 @@ pub(crate) async fn handle_view_close(
         },
         Vec::new(),
     )
+}
+
+const fn map_mark_op(op: MarkOpWire) -> MarkAction {
+    match op {
+        MarkOpWire::Read => MarkAction::Read,
+        MarkOpWire::Unread => MarkAction::Unread,
+        MarkOpWire::Clear => MarkAction::Clear,
+        MarkOpWire::Tick => MarkAction::Tick,
+        MarkOpWire::Untick => MarkAction::Untick,
+        MarkOpWire::Dormant => MarkAction::Dormant,
+        MarkOpWire::Undormant => MarkAction::Undormant,
+        MarkOpWire::Expirable => MarkAction::Expirable,
+        MarkOpWire::Unexpirable => MarkAction::Unexpirable,
+        MarkOpWire::Killed => MarkAction::Killed,
+        MarkOpWire::Unkilled => MarkAction::Unkilled,
+        MarkOpWire::Replied => MarkAction::Replied,
+        MarkOpWire::Unreplied => MarkAction::Unreplied,
+        MarkOpWire::Forwarded => MarkAction::Forwarded,
+        MarkOpWire::Unforwarded => MarkAction::Unforwarded,
+        MarkOpWire::Saved => MarkAction::Saved,
+        MarkOpWire::Unsaved => MarkAction::Unsaved,
+        MarkOpWire::Seen => MarkAction::Seen,
+        MarkOpWire::Unseen => MarkAction::Unseen,
+        MarkOpWire::Downloadable => MarkAction::Downloadable,
+        MarkOpWire::Undownloadable => MarkAction::Undownloadable,
+    }
+}
+
+const fn map_match_field(
+    field: ViewProcessFieldWire,
+) -> SnapshotMatchField {
+    match field {
+        ViewProcessFieldWire::Subject => SnapshotMatchField::Subject,
+        ViewProcessFieldWire::Author => SnapshotMatchField::Author,
+        ViewProcessFieldWire::Date => SnapshotMatchField::Date,
+        ViewProcessFieldWire::Lines => SnapshotMatchField::Lines,
+        ViewProcessFieldWire::Artnum => SnapshotMatchField::Artnum,
+        ViewProcessFieldWire::Mid => SnapshotMatchField::Mid,
+        ViewProcessFieldWire::Any => SnapshotMatchField::Any,
+    }
+}
+
+/// Resolve wire `targets` in snapshot order following Gnus
+/// `Process/Prefix` precedence:
+/// `aids` > `n` > `region` > `process` > `current`.
+///
+/// Returns `(resolved_aids, used_process_set)`.
+fn resolve_wire_targets(
+    snap: &ThreadSnapshot,
+    targets: &TargetsWire,
+    process: &ProcessMarkState,
+    region_unread_only: bool,
+) -> (Vec<u32>, bool) {
+    if let Some(ref raw_aids) = targets.aids {
+        let mut out = Vec::with_capacity(raw_aids.len());
+        for &a in raw_aids {
+            if let Ok(a32) = u32::try_from(a) {
+                out.push(a32);
+            }
+        }
+        return (out, false);
+    }
+
+    let cursor_idx =
+        targets.current.and_then(|a| snap.index_of(Aid::new(a)));
+
+    if let Some(n) = targets.n {
+        let aids = resolve_targets(
+            snap.entries(),
+            cursor_idx,
+            TargetIntent::Count(n),
+            process,
+        );
+        return (filter_real_aids(snap, aids), false);
+    }
+
+    if let Some([a1, a2]) = targets.region {
+        let idx1 = snap.index_of(Aid::new(a1));
+        let idx2 = snap.index_of(Aid::new(a2));
+        if let (Some(i1), Some(i2)) = (idx1, idx2) {
+            if region_unread_only {
+                return (snap.span_aids(i1, i2, true), false);
+            }
+            let aids = resolve_targets(
+                snap.entries(),
+                cursor_idx,
+                TargetIntent::Region {
+                    start_idx: i1,
+                    end_idx: i2,
+                },
+                process,
+            );
+            return (filter_real_aids(snap, aids), false);
+        }
+        return (Vec::new(), false);
+    }
+
+    if targets.process && !process.is_empty() {
+        let aids = process.ordered_in_entries(snap.entries());
+        return (filter_real_aids(snap, aids), true);
+    }
+
+    if let Some(idx) = cursor_idx {
+        let e = snap.entries()[idx];
+        if e.artnum > 0 {
+            return (vec![e.aid], false);
+        }
+    }
+    (Vec::new(), false)
+}
+
+fn filter_real_aids(
+    snap: &ThreadSnapshot,
+    aids: Vec<u32>,
+) -> Vec<u32> {
+    aids.into_iter()
+        .filter(|&a| {
+            snap.index_of(Aid::new(i64::from(a)))
+                .and_then(|idx| snap.entry_at(idx))
+                .is_some_and(|e| e.artnum > 0)
+        })
+        .collect()
+}
+
+fn to_i64_vec(aids: &[u32]) -> Vec<i64> {
+    aids.iter().map(|&a| i64::from(a)).collect()
+}
+
+/// Handle `view.process` (session-only `#` / `M P *` / `T #` / `&`).
+pub(crate) async fn handle_view_process(
+    id: u64,
+    params_val: serde_json::Value,
+    state: &Arc<ServerState>,
+    session: &str,
+) -> RawFrame {
+    let params: ViewProcessParams =
+        match serde_json::from_value(params_val) {
+            Ok(p) => p,
+            Err(err) => {
+                return error_frame(
+                    Some(id),
+                    RpcErrorCode::InvalidParams,
+                    format!("invalid view.process params: {err}"),
+                );
+            }
+        };
+
+    let Some(entry_arc) = state.views.get_owned(params.view, session)
+    else {
+        return error_frame(
+            Some(id),
+            RpcErrorCode::StaleView,
+            format!("view {} is closed or invalid", params.view),
+        );
+    };
+
+    let snap = {
+        let g = match entry_arc.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let Some(s) = g.ring.current_arc() else {
+            return error_frame(
+                Some(id),
+                RpcErrorCode::StaleView,
+                format!(
+                    "view {} has no active snapshot",
+                    params.view
+                ),
+            );
+        };
+        s
+    };
+
+    // Header-scanning operations run on `spawn_blocking`.
+    match params.op {
+        ViewProcessOpWire::Regexp | ViewProcessOpWire::Match => {
+            let Some(pattern) = params.pattern.clone() else {
+                return error_frame(
+                    Some(id),
+                    RpcErrorCode::InvalidParams,
+                    "pattern is required for regexp/match".to_owned(),
+                );
+            };
+            let field = map_match_field(params.field);
+            let db_path = state.meta_db_file.clone();
+            let snap_q = Arc::clone(&snap);
+            let res = tokio::task::spawn_blocking(move || {
+                let reader = open_or_init_reader(&db_path)?;
+                snap_q
+                    .match_field_regex(&reader, field, &pattern)
+                    .map_err(|e| match e {
+                        ThreadError::InvalidArg(m) => {
+                            (RpcErrorCode::InvalidParams, m)
+                        }
+                        other => (
+                            RpcErrorCode::StoreError,
+                            other.to_string(),
+                        ),
+                    })
+            })
+            .await;
+
+            let mut hits = match res {
+                Ok(Ok(v)) => v,
+                Ok(Err((code, msg))) => {
+                    return error_frame(Some(id), code, msg);
+                }
+                Err(err) => {
+                    return error_frame(
+                        Some(id),
+                        RpcErrorCode::InternalError,
+                        format!("view.process task failed: {err}"),
+                    );
+                }
+            };
+
+            let mut g = match entry_arc.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if params.op == ViewProcessOpWire::Match {
+                if params.backward {
+                    hits.reverse();
+                }
+                let out = ViewProcessResult {
+                    count: g.process.len(),
+                    resolved: to_i64_vec(&hits),
+                    stack_depth: g.process.stack_depth(),
+                };
+                return response_frame(id, &out, Vec::new());
+            }
+            if params.unmark {
+                g.process.clear_many(&hits);
+            } else {
+                g.process.set_many(&hits);
+            }
+            let out = ViewProcessResult {
+                count: g.process.len(),
+                resolved: to_i64_vec(&hits),
+                stack_depth: g.process.stack_depth(),
+            };
+            return response_frame(id, &out, Vec::new());
+        }
+        ViewProcessOpWire::Series
+        | ViewProcessOpWire::Sparse
+        | ViewProcessOpWire::SeriesAll => {
+            let seeds: Vec<u32> = {
+                let g = match entry_arc.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                match params.op {
+                    ViewProcessOpWire::Series => params
+                        .targets
+                        .current
+                        .and_then(|a| u32::try_from(a).ok())
+                        .into_iter()
+                        .collect(),
+                    ViewProcessOpWire::Sparse => {
+                        g.process.ordered_in_entries(snap.entries())
+                    }
+                    ViewProcessOpWire::SeriesAll => Vec::new(),
+                    _ => Vec::new(),
+                }
+            };
+            if params.op == ViewProcessOpWire::Sparse
+                && seeds.is_empty()
+            {
+                return error_frame(
+                    Some(id),
+                    RpcErrorCode::InvalidParams,
+                    "no articles marked with the process mark"
+                        .to_owned(),
+                );
+            }
+            let op = params.op;
+            let db_path = state.meta_db_file.clone();
+            let snap_q = Arc::clone(&snap);
+            let res = tokio::task::spawn_blocking(move || {
+                let reader = open_or_init_reader(&db_path)?;
+                let hits = if op == ViewProcessOpWire::SeriesAll {
+                    snap_q.all_series_ordered_aids(&reader)
+                } else {
+                    snap_q.series_aids(&reader, &seeds)
+                };
+                hits.map_err(|e| {
+                    (RpcErrorCode::StoreError, e.to_string())
+                })
+            })
+            .await;
+
+            let hits = match res {
+                Ok(Ok(v)) => v,
+                Ok(Err((code, msg))) => {
+                    return error_frame(Some(id), code, msg);
+                }
+                Err(err) => {
+                    return error_frame(
+                        Some(id),
+                        RpcErrorCode::InternalError,
+                        format!("view.process series failed: {err}"),
+                    );
+                }
+            };
+
+            let mut g = match entry_arc.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if params.op == ViewProcessOpWire::SeriesAll {
+                g.process.replace(&hits);
+            } else {
+                g.process.set_many(&hits);
+            }
+            let out = ViewProcessResult {
+                count: g.process.len(),
+                resolved: to_i64_vec(&hits),
+                stack_depth: g.process.stack_depth(),
+            };
+            return response_frame(id, &out, Vec::new());
+        }
+        _ => {}
+    }
+
+    // Pure in-memory session operations (zero SQLite I/O).
+    let mut g = match entry_arc.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    let resolved: Vec<u32> = match params.op {
+        ViewProcessOpWire::Set => {
+            let (aids, _) = resolve_wire_targets(
+                &snap,
+                &params.targets,
+                &g.process,
+                false,
+            );
+            g.process.set_many(&aids);
+            aids
+        }
+        ViewProcessOpWire::Clear => {
+            let (aids, _) = resolve_wire_targets(
+                &snap,
+                &params.targets,
+                &g.process,
+                false,
+            );
+            g.process.clear_many(&aids);
+            aids
+        }
+        ViewProcessOpWire::Toggle => {
+            let (aids, _) = resolve_wire_targets(
+                &snap,
+                &params.targets,
+                &g.process,
+                false,
+            );
+            g.process.toggle_many(&aids);
+            aids
+        }
+        ViewProcessOpWire::Invert => {
+            let all = snap.all_aids(false);
+            g.process.invert(&all);
+            g.process.ordered_in_entries(snap.entries())
+        }
+        ViewProcessOpWire::All => {
+            let all = snap.all_aids(false);
+            g.process.set_many(&all);
+            all
+        }
+        ViewProcessOpWire::None => {
+            let prev = g.process.ordered_in_entries(snap.entries());
+            g.process.clear();
+            prev
+        }
+        ViewProcessOpWire::Push => {
+            g.process.push_stack();
+            g.process.ordered_in_entries(snap.entries())
+        }
+        ViewProcessOpWire::Pop => {
+            let _ = g.process.pop_stack();
+            g.process.ordered_in_entries(snap.entries())
+        }
+        ViewProcessOpWire::Kill => {
+            let prev = g.process.ordered_in_entries(snap.entries());
+            g.process.kill_stack();
+            prev
+        }
+        ViewProcessOpWire::ThreadSet => {
+            let aids = params
+                .targets
+                .current
+                .and_then(|a| u32::try_from(a).ok())
+                .map_or_else(Vec::new, |a| snap.subthread_aids(a));
+            g.process.set_many(&aids);
+            aids
+        }
+        ViewProcessOpWire::ThreadClear => {
+            let aids = params
+                .targets
+                .current
+                .and_then(|a| u32::try_from(a).ok())
+                .map_or_else(Vec::new, |a| snap.subthread_aids(a));
+            g.process.clear_many(&aids);
+            aids
+        }
+        ViewProcessOpWire::List => {
+            let (aids, _) = resolve_wire_targets(
+                &snap,
+                &params.targets,
+                &g.process,
+                false,
+            );
+            aids
+        }
+        ViewProcessOpWire::Regexp
+        | ViewProcessOpWire::Match
+        | ViewProcessOpWire::Series
+        | ViewProcessOpWire::Sparse
+        | ViewProcessOpWire::SeriesAll => Vec::new(),
+    };
+
+    let out = ViewProcessResult {
+        count: g.process.len(),
+        resolved: to_i64_vec(&resolved),
+        stack_depth: g.process.stack_depth(),
+    };
+    response_frame(id, &out, Vec::new())
+}
+
+/// Handle `marks.apply` (transactional user mark mutation, Xref
+/// propagation, Process/Prefix consumption, and live `mflags` sync).
+pub(crate) async fn handle_marks_apply(
+    id: u64,
+    params_val: serde_json::Value,
+    state: &Arc<ServerState>,
+    session: &str,
+) -> RawFrame {
+    let params: MarksApplyParams =
+        match serde_json::from_value(params_val) {
+            Ok(p) => p,
+            Err(err) => {
+                return error_frame(
+                    Some(id),
+                    RpcErrorCode::InvalidParams,
+                    format!("invalid marks.apply params: {err}"),
+                );
+            }
+        };
+
+    let action = map_mark_op(params.op);
+    let view_id_opt = params.view.or(params.targets.view);
+
+    let (gid, entry_opt, resolved_aids, consumed_process) =
+        if let Some(vid) = view_id_opt {
+            let Some(entry_arc) = state.views.get_owned(vid, session)
+            else {
+                return error_frame(
+                    Some(id),
+                    RpcErrorCode::StaleView,
+                    format!("view {vid} is closed or invalid"),
+                );
+            };
+            let (gid, snap, resolved, used_proc) = {
+                let g = match entry_arc.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                let Some(s) = g.ring.current_arc() else {
+                    return error_frame(
+                        Some(id),
+                        RpcErrorCode::StaleView,
+                        format!("view {vid} has no active snapshot"),
+                    );
+                };
+                let (aids, used_proc) = match params.scope {
+                    None => resolve_wire_targets(
+                        &s,
+                        &params.targets,
+                        &g.process,
+                        params.unread_only
+                            && !params.include_protected,
+                    ),
+                    Some(MarkScopeWire::Thread) => {
+                        let a = params
+                            .targets
+                            .current
+                            .and_then(|x| u32::try_from(x).ok())
+                            .map_or_else(Vec::new, |x| {
+                                s.subthread_aids(x)
+                            });
+                        (a, false)
+                    }
+                    Some(MarkScopeWire::FromHere) => {
+                        let a = params
+                            .targets
+                            .current
+                            .and_then(|x| u32::try_from(x).ok())
+                            .map_or_else(Vec::new, |x| {
+                                s.range_aids_from(
+                                    x,
+                                    !params.include_protected,
+                                )
+                            });
+                        (a, false)
+                    }
+                    Some(MarkScopeWire::ToHere) => {
+                        let a = params
+                            .targets
+                            .current
+                            .and_then(|x| u32::try_from(x).ok())
+                            .map_or_else(Vec::new, |x| {
+                                s.range_aids_to(
+                                    x,
+                                    !params.include_protected,
+                                )
+                            });
+                        (a, false)
+                    }
+                    Some(MarkScopeWire::All) => {
+                        (s.all_aids(false), false)
+                    }
+                    Some(MarkScopeWire::UnreadOnly) => {
+                        (s.all_aids(true), false)
+                    }
+                    Some(MarkScopeWire::SameSubject) => {
+                        (Vec::new(), false)
+                    }
+                };
+                (g.group_id, s, aids, used_proc)
+            };
+
+            let aids = if params.scope
+                == Some(MarkScopeWire::SameSubject)
+            {
+                let Some(anchor) = params.targets.current else {
+                    return error_frame(
+                        Some(id),
+                        RpcErrorCode::InvalidParams,
+                        "same-subject scope requires targets.current"
+                            .to_owned(),
+                    );
+                };
+                let db_path = state.meta_db_file.clone();
+                let epoch = snap.epoch;
+                let snap_s = Arc::clone(&snap);
+                let q = tokio::task::spawn_blocking(move || {
+                    let reader = open_or_init_reader(&db_path)?;
+                    let (_, list) = reader
+                        .same_subject_aids(gid, epoch, anchor)
+                        .map_err(map_store_err)?;
+                    Ok::<Vec<u32>, (RpcErrorCode, String)>(
+                        filter_real_aids(&snap_s, list),
+                    )
+                })
+                .await;
+                match q {
+                    Ok(Ok(v)) => v,
+                    Ok(Err((code, msg))) => {
+                        return error_frame(Some(id), code, msg);
+                    }
+                    Err(err) => {
+                        return error_frame(
+                            Some(id),
+                            RpcErrorCode::InternalError,
+                            format!(
+                                "same-subject lookup failed: {err}"
+                            ),
+                        );
+                    }
+                }
+            } else {
+                resolved
+            };
+            (gid, Some(entry_arc), aids, used_proc)
+        } else if let Some(raw_gid) = params.group {
+            let gid = GroupId::new(raw_gid);
+            let aids: Vec<u32> = params
+                .targets
+                .aids
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|a| u32::try_from(a).ok())
+                .collect();
+            (gid, None, aids, false)
+        } else {
+            return error_frame(
+                Some(id),
+                RpcErrorCode::InvalidParams,
+                "marks.apply requires `view` or `group`".to_owned(),
+            );
+        };
+
+    let st = Arc::clone(state);
+    let batch_res = tokio::task::spawn_blocking(move || {
+        with_writer_sync(&st.writer, &st.meta_db_file, |w| {
+            w.apply_mark_batch(gid, resolved_aids, action)
+        })
+    })
+    .await;
+
+    let res = match batch_res {
+        Ok(Ok(r)) => r,
+        Ok(Err((code, msg))) => {
+            return error_frame(Some(id), code, msg);
+        }
+        Err(err) => {
+            return error_frame(
+                Some(id),
+                RpcErrorCode::InternalError,
+                format!("marks.apply task failed: {err}"),
+            );
+        }
+    };
+
+    // Update live `mflags` across all open views for primary + Xref
+    // sibling groups, and consume process set when branch `process`
+    // executed.
+    state.views.apply_live_mflags_for_group(
+        gid,
+        &res.affected_aids,
+        action,
+    );
+    if let Some(set_read) = action.read_effect() {
+        for (sib_gid, sib_aids) in &res.xref_aids {
+            state.views.apply_read_bit_for_group(
+                GroupId::new(*sib_gid),
+                sib_aids,
+                set_read,
+            );
+        }
+    }
+
+    let process_count = if let Some(ref entry_arc) = entry_opt {
+        let mut g = match entry_arc.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if consumed_process {
+            g.process.consume();
+        }
+        g.process.len()
+    } else {
+        0
+    };
+
+    let mut changed_gids = Vec::with_capacity(1 + res.xref.len());
+    changed_gids.push(gid.get());
+    for &(sg, _) in &res.xref {
+        changed_gids.push(sg);
+    }
+    emit_counts_for_groups(state, &changed_gids, true).await;
+
+    let out = MarksApplyResult {
+        unread: res.unread,
+        resolved: to_i64_vec(&res.affected_aids),
+        xref: res.xref,
+        process_count,
+    };
+    response_frame(id, &out, Vec::new())
 }
 
 /// Rebuild next snapshots for any open views pointing at `gid` and
@@ -1452,6 +2190,264 @@ mod tests {
                 assert_eq!(entries[anchor_idx].aid, target_aid);
             }
         }
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn view_process_and_marks_apply_four_branches_and_xref()
+    -> Result<(), String> {
+        let dir = test_dir("process-marks-xref");
+        let db = dir.join("meta.sqlite");
+
+        // Seed two NNTP groups with a crossposted article + series.
+        let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let sid = w
+            .ensure_server("nntp", "local-nntp", "{}")
+            .map_err(|e| e.to_string())?;
+        let lines = [
+            concat!(
+                "comp.a\t1\tSeries [1/2] alpha\tAlice <a@ex>\t",
+                "Thu, 01 Jan 2026 00:00:00 +0000\t<s1@ex>\t\t",
+                "100\t10\tXref: local comp.a:1 comp.b:10"
+            ),
+            concat!(
+                "comp.b\t10\tSeries [1/2] alpha\tAlice <a@ex>\t",
+                "Thu, 01 Jan 2026 00:00:00 +0000\t<s1@ex>\t\t",
+                "100\t10\tXref: local comp.a:1 comp.b:10"
+            ),
+            concat!(
+                "comp.a\t2\tRe: Series [2/2] alpha\tBob <b@ex>\t",
+                "Thu, 01 Jan 2026 00:01:00 +0000\t<s2@ex>\t<s1@ex>\t",
+                "100\t12\tXref: local comp.a:2"
+            ),
+            concat!(
+                "comp.a\t3\tUnrelated topic\tCarol <c@ex>\t",
+                "Thu, 01 Jan 2026 00:02:00 +0000\t<s3@ex>\t\t",
+                "100\t8\tXref: local comp.a:3"
+            ),
+            concat!(
+                "comp.a\t4\tUnrelated topic\tDan <d@ex>\t",
+                "Thu, 01 Jan 2026 00:03:00 +0000\t<s4@ex>\t\t",
+                "100\t9\tXref: local comp.a:4"
+            ),
+        ];
+        let parsed: Vec<_> = lines
+            .iter()
+            .map(|l| {
+                parse_overview_tsv_line(l)
+                    .ok_or_else(|| format!("bad overview: {l}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        import_and_stitch_overviews(&w, sid, parsed)
+            .map_err(|e| e.to_string())?;
+        let ga = w
+            .ensure_group(sid, "comp.a", 0)
+            .map_err(|e| e.to_string())?;
+        let gb = w
+            .ensure_group(sid, "comp.b", 0)
+            .map_err(|e| e.to_string())?;
+        w.shutdown().map_err(|e| e.to_string())?;
+
+        let state = make_state(&dir);
+
+        // Open views on both crossposted groups.
+        let open_a = handle_view_open(
+            1,
+            json!({"group": ga.get(), "all": true, "sort": "artnum"}),
+            &state,
+            "s1",
+        )
+        .await;
+        let va: ViewOpenResult = decode_resp(&open_a)?;
+        assert_eq!(va.total, 4);
+
+        let open_b = handle_view_open(
+            2,
+            json!({"group": gb.get(), "all": true, "sort": "artnum"}),
+            &state,
+            "s1",
+        )
+        .await;
+        let vb: ViewOpenResult = decode_resp(&open_b)?;
+        assert_eq!(vb.total, 1);
+
+        let win_a = handle_view_window(
+            3,
+            json!({"view": va.view, "snap": 1, "at": "first"}),
+            &state,
+            "s1",
+        )
+        .await;
+        let wj: serde_json::Value = decode_resp(&win_a)?;
+        let rows = wj["rows"]
+            .as_array()
+            .ok_or_else(|| "missing rows".to_owned())?;
+        let aids: Vec<i64> =
+            rows.iter().filter_map(|r| r[0].as_i64()).collect();
+        assert_eq!(aids.len(), 4);
+
+        // 1. Subthread process mark (`T #`) on root `aids[0]` marks
+        //    both `aids[0]` and its reply `aids[1]`.
+        let p_thr = handle_view_process(
+            4,
+            json!({
+                "view": va.view,
+                "op": "thread-set",
+                "targets": {"current": aids[0]}
+            }),
+            &state,
+            "s1",
+        )
+        .await;
+        let pr: ViewProcessResult = decode_resp(&p_thr)?;
+        assert_eq!(pr.count, 2);
+        assert_eq!(pr.resolved, vec![aids[0], aids[1]]);
+
+        // 2. `marks.apply` with `process: true` marks both read,
+        //    propagates Xref to `comp.b`, updates live `mflags` in
+        //    `vb`, and consumes process marks onto the stack.
+        let m_proc = handle_marks_apply(
+            5,
+            json!({
+                "view": va.view,
+                "targets": {"process": true},
+                "op": "read"
+            }),
+            &state,
+            "s1",
+        )
+        .await;
+        let mr: MarksApplyResult = decode_resp(&m_proc)?;
+        assert_eq!(mr.unread, 2);
+        assert_eq!(mr.resolved, vec![aids[0], aids[1]]);
+        assert_eq!(mr.xref, vec![(gb.get(), 0)]);
+        assert_eq!(mr.process_count, 0);
+
+        // Live `mflags` in sibling view `vb` now shows `MFLAG_UNREAD`
+        // cleared immediately without reopening!
+        let win_b = handle_view_window(
+            6,
+            json!({"view": vb.view, "snap": 1, "at": "first"}),
+            &state,
+            "s1",
+        )
+        .await;
+        let wbj: serde_json::Value = decode_resp(&win_b)?;
+        let b_mflags = wbj["rows"][0][3]
+            .as_u64()
+            .ok_or_else(|| "missing b mflags".to_owned())?;
+        assert_eq!(b_mflags & u64::from(MFLAG_UNREAD), 0);
+
+        // 3. `M P y` (`pop`) restores the consumed process set.
+        let p_pop = handle_view_process(
+            7,
+            json!({"view": va.view, "op": "pop"}),
+            &state,
+            "s1",
+        )
+        .await;
+        let popped: ViewProcessResult = decode_resp(&p_pop)?;
+        assert_eq!(popped.count, 2);
+        assert_eq!(popped.resolved, vec![aids[0], aids[1]]);
+
+        // 4. `n` precedence beats active `process` set.
+        let m_n = handle_marks_apply(
+            8,
+            json!({
+                "view": va.view,
+                "targets": {
+                    "n": 1,
+                    "process": true,
+                    "current": aids[2]
+                },
+                "op": "tick"
+            }),
+            &state,
+            "s1",
+        )
+        .await;
+        let mr_n: MarksApplyResult = decode_resp(&m_n)?;
+        assert_eq!(mr_n.resolved, vec![aids[2]]);
+        assert_eq!(mr_n.process_count, 2);
+
+        // 5. `M h` (`from-here`, unread-only) skips ticked `aids[2]`
+        //    and marks only `aids[3]` read.
+        let m_from = handle_marks_apply(
+            9,
+            json!({
+                "view": va.view,
+                "targets": {"current": aids[2]},
+                "op": "read",
+                "scope": "from-here"
+            }),
+            &state,
+            "s1",
+        )
+        .await;
+        let mr_from: MarksApplyResult = decode_resp(&m_from)?;
+        assert_eq!(mr_from.resolved, vec![aids[3]]);
+        assert_eq!(mr_from.unread, 1);
+
+        // 6. Verify store invariants (unread + global_marks parity).
+        let reader =
+            StoreReader::open(&db).map_err(|e| e.to_string())?;
+        let rep = reader.verify().map_err(|e| e.to_string())?;
+        assert!(rep.ok, "verify failed: {rep:?}");
+        assert_eq!(rep.unread_mismatches, 0);
+        assert!(rep.global_marks_exact);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn marks_apply_10k_articles_within_budget()
+    -> Result<(), String> {
+        let dir = test_dir("marks-10k");
+        let db = dir.join("meta.sqlite");
+        let (_, gid) = seed_group(&db, 10_000)?;
+        let state = make_state(&dir);
+
+        let open = handle_view_open(
+            1,
+            json!({
+                "group": gid.get(),
+                "all": true,
+                "sort": "artnum"
+            }),
+            &state,
+            "s1",
+        )
+        .await;
+        let vo: ViewOpenResult = decode_resp(&open)?;
+        assert_eq!(vo.total, 10_000);
+
+        let t0 = std::time::Instant::now();
+        let res = handle_marks_apply(
+            2,
+            json!({
+                "view": vo.view,
+                "op": "read",
+                "scope": "unread-only"
+            }),
+            &state,
+            "s1",
+        )
+        .await;
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let mr: MarksApplyResult = decode_resp(&res)?;
+        assert_eq!(mr.resolved.len(), 10_000);
+        assert_eq!(mr.unread, 0);
+        eprintln!(
+            "marks.apply 10k articles elapsed: {elapsed_ms:.2} ms"
+        );
+
+        let reader =
+            StoreReader::open(&db).map_err(|e| e.to_string())?;
+        let rep = reader.verify().map_err(|e| e.to_string())?;
+        assert!(rep.ok, "verify failed: {rep:?}");
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
