@@ -258,6 +258,23 @@
               (nnus-summary-end-of-buffer)
               (should (= nnus-summary--snap 3))
               (should (= nnus-summary--anchor-index 119))
+              ;; Verify rows remain rendered after in-place viewport
+              ;; refreshes (adjacent `r-to'/`f-from' markers must not
+              ;; collide and erase the rows region).
+              (should (nnus-summary--refresh-viewport-in-place))
+              (should (= (count-lines (point-min) (point-max))
+                         (+ 2 (length nnus-summary--rows))))
+              (should (nnus-summary--first-row-pos))
+              (should (nnus-summary--goto-index-in-buffer 119))
+              (should (= (nnus-summary--aid-at-point) 1120))
+              (should (string-match-p "Subject #120"
+                                      (buffer-substring-no-properties
+                                       (point-min) (point-max))))
+              ;; Repeat in-place refresh a second time to verify stable
+              ;; markers across consecutive fast-path scrolls.
+              (should (nnus-summary--refresh-viewport-in-place))
+              (should (= (count-lines (point-min) (point-max))
+                         (+ 2 (length nnus-summary--rows))))
               ;; `M-p' navigates unread backward.
               (nnus-summary-prev-unread-subject 1)
               (should (= nnus-summary--anchor-index 117))

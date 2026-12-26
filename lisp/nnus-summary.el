@@ -207,6 +207,9 @@ Set to nil to open ephemeral groups without prompting."
 (defvar-local nnus-summary--footer-widget nil
   "Live `nnus-summary-footer' block widget for fast in-place footer updates.")
 
+(defvar-local nnus-summary--last-page-h nil
+  "Last visible row height used to render `*nnus-summary*'.")
+
 (defvar-local nnus-summary--closed nil
   "Non-nil once `view.close' has been sent for this buffer.")
 
@@ -746,19 +749,28 @@ Returns non-nil if the fast path succeeded; nil requests full refresh."
          (r-from (and rw (widget-get rw :from)))
          (r-to (and rw (widget-get rw :to)))
          (f-from (and fw (widget-get fw :from)))
-         (f-to (and fw (widget-get fw :to))))
+         (f-to (and fw (widget-get fw :to)))
+         (rbeg (and (markerp r-from)
+                    (eq (marker-buffer r-from) (current-buffer))
+                    (marker-position r-from)))
+         (rend-old (and (markerp r-to)
+                        (eq (marker-buffer r-to) (current-buffer))
+                        (marker-position r-to)))
+         (fbeg-old (and (markerp f-from)
+                        (eq (marker-buffer f-from) (current-buffer))
+                        (marker-position f-from)))
+         (fend-old (and (markerp f-to)
+                        (eq (marker-buffer f-to) (current-buffer))
+                        (marker-position f-to))))
     (when (and w
                (boundp 'textui--last-width)
                (eql w textui--last-width)
-               (markerp r-from) (markerp r-to)
-               (eq (marker-buffer r-from) (current-buffer))
-               (eq (marker-buffer r-to) (current-buffer))
-               (markerp f-from) (markerp f-to)
-               (eq (marker-buffer f-from) (current-buffer))
-               (eq (marker-buffer f-to) (current-buffer))
-               (<= r-from r-to)
-               (<= r-to f-from)
-               (<= f-from f-to))
+               rbeg rend-old fbeg-old fend-old
+               (<= (point-min) rbeg)
+               (<= rbeg rend-old)
+               (<= rend-old fbeg-old)
+               (<= fbeg-old fend-old)
+               (<= fend-old (point-max)))
       (widget-put rw :rows nnus-summary--rows)
       (widget-put rw :guides nnus-summary--guides)
       (widget-put rw :start-index nnus-summary--start-index)
@@ -769,27 +781,30 @@ Returns non-nil if the fast path succeeded; nil requests full refresh."
              (buffer-undo-list t)
              (rows-text (nnus-summary--rows-layout rw w))
              (foot-text (nnus-summary--footer-layout fw w))
-             (rbeg (marker-position r-from)))
-        ;; Replace rows span in place.
-        (delete-region rbeg (marker-position r-to))
+             (sep (if (> fbeg-old rend-old)
+                      (buffer-substring rend-old fbeg-old)
+                    "")))
+        ;; Replace rows, any separator, and footer in a single
+        ;; contiguous edit so adjacent `r-to' and `f-from' markers
+        ;; never collide.
+        (delete-region rbeg fend-old)
         (goto-char rbeg)
         (insert rows-text)
         (let ((rend (point)))
-          (set-marker r-from rbeg)
-          (set-marker r-to rend)
-          ;; Reuse existing markers inside attach (avoid leaking markers).
-          (nnus-summary--paint-rows rbeg rend))
-        ;; Replace footer span in place.
-        (let ((fbeg (marker-position f-from)))
-          (delete-region fbeg (marker-position f-to))
-          (goto-char fbeg)
-          (insert foot-text)
-          (let ((fend (point)))
-            (set-marker f-from fbeg)
-            (set-marker f-to fend)
-            (set-text-properties
-             fbeg fend
-             '(face nnus-header-status read-only t front-sticky t)))))
+          (when (> (length sep) 0)
+            (insert sep))
+          (let ((fbeg (point)))
+            (insert foot-text)
+            (let ((fend (point)))
+              (set-marker r-from rbeg)
+              (set-marker r-to rend)
+              (set-marker f-from fbeg)
+              (set-marker f-to fend)
+              (nnus-summary--paint-rows rbeg rend)
+              (set-text-properties
+               fbeg fend
+               '(face nnus-header-status
+                      read-only t front-sticky t))))))
       (buffer-disable-undo)
       t)))
 
@@ -897,6 +912,7 @@ Returns non-nil if TARGET-INDEX is currently rendered."
 
 (defun nnus-summary--restore-anchor (anchor)
   "Restore Summary point to ANCHOR `aid' after `textui-refresh'."
+  (buffer-disable-undo)
   (or (and anchor (nnus-summary--goto-aid-in-buffer anchor))
       (nnus-summary--goto-index-in-buffer
        nnus-summary--anchor-index)))
@@ -949,6 +965,7 @@ Returns non-nil if TARGET-INDEX is currently rendered."
           nnus-summary--start-index clamped-start
           nnus-summary--rows vis-rows
           nnus-summary--guides vis-guides
+          nnus-summary--last-page-h page-h
           nnus-summary--anchor-index clamped-target
           nnus-summary--anchor-aid
           (when (> vis-n 0)
@@ -1151,10 +1168,18 @@ screen row."
                  (setq nnus-summary--resize-timer nil)
                  (when (and nnus-summary--view
                             (> nnus-summary--total 0))
-                   (let ((row (max 0 (- nnus-summary--anchor-index
-                                        nnus-summary--start-index))))
-                     (nnus-summary--show-index
-                      nnus-summary--anchor-index row))))))))))
+                   (let* ((win (get-buffer-window buf t))
+                          (w (and (window-live-p win)
+                                  (max 0 (1- (window-body-width win)))))
+                          (page-h (nnus-summary--page-height)))
+                     (when (or (not (eql page-h
+                                         nnus-summary--last-page-h))
+                               (not (and (boundp 'textui--last-width)
+                                         (eql w textui--last-width))))
+                       (let ((row (max 0 (- nnus-summary--anchor-index
+                                            nnus-summary--start-index))))
+                         (nnus-summary--show-index
+                          nnus-summary--anchor-index row))))))))))))
 
 (defun nnus-summary--handle-event (topic payload)
   "Handle unsolicited `nnusd' TOPIC PAYLOAD for `*nnus-summary*'."
@@ -1305,6 +1330,7 @@ on exit; AUTO-SYNC controls on-demand sync for empty remote groups."
               nnus-summary--window-cache nil
               nnus-summary--rows-widget nil
               nnus-summary--footer-widget nil
+              nnus-summary--last-page-h nil
               nnus-summary--expanded-config nil
               nnus-summary--closed nil)
         (if (> total 0)
