@@ -33,6 +33,10 @@ use crate::format::{
     RecordHeader, speculative_window,
 };
 
+/// Upper bound on a single `.nnpk` record's uncompressed size
+/// (256 MiB), preventing unbounded allocation on corrupted headers.
+pub(crate) const MAX_RECORD_RAW_BYTES: usize = 256 * 1024 * 1024;
+
 struct Decoders {
     plain: zstd::bulk::Decompressor<'static>,
     with_dict: Option<zstd::bulk::Decompressor<'static>>,
@@ -207,7 +211,12 @@ impl PackReader {
             .map_err(|_| PackError::PayloadTooLarge(usize::MAX))?;
         let raw_len = usize::try_from(rec_hdr.raw_len)
             .map_err(|_| PackError::PayloadTooLarge(usize::MAX))?;
-        let needed = RECORD_HEADER_LEN.saturating_add(comp_len);
+        if raw_len > MAX_RECORD_RAW_BYTES {
+            return Err(PackError::PayloadTooLarge(raw_len));
+        }
+        let needed = RECORD_HEADER_LEN
+            .checked_add(comp_len)
+            .ok_or(PackError::PayloadTooLarge(comp_len))?;
 
         let (single_pread, raw) = if needed <= first_read {
             let payload_slice = &read_buf[RECORD_HEADER_LEN..needed];
@@ -221,6 +230,19 @@ impl PackReader {
             )?;
             (true, raw)
         } else {
+            let end_off = offset
+                .checked_add(needed as u64)
+                .ok_or(PackError::InvalidOffset(offset))?;
+            let live_len = self.file.metadata()?.len();
+            if end_off > live_len {
+                return Err(PackError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated record payload",
+                )));
+            }
+            let next_off = offset
+                .checked_add(first_read as u64)
+                .ok_or(PackError::InvalidOffset(offset))?;
             let already = first_read - RECORD_HEADER_LEN;
             let mut payload = vec![0u8; comp_len];
             payload[..already].copy_from_slice(
@@ -229,7 +251,7 @@ impl PackReader {
             pread_exact(
                 &self.file,
                 &mut payload[already..],
-                offset + (first_read as u64),
+                next_off,
             )?;
             let raw = decompress_payload(
                 plain,
@@ -342,24 +364,64 @@ fn decompress_payload(
     raw_len: usize,
     dict_id: u32,
 ) -> Result<Vec<u8>, PackError> {
+    if raw_len > MAX_RECORD_RAW_BYTES {
+        return Err(PackError::PayloadTooLarge(raw_len));
+    }
     match codec {
-        Codec::Stored => Ok(payload.to_vec()),
+        Codec::Stored => {
+            if payload.len() != raw_len {
+                return Err(PackError::Zstd(format!(
+                    "stored payload len {} != raw_len {raw_len}",
+                    payload.len()
+                )));
+            }
+            Ok(payload.to_vec())
+        }
         Codec::Zstd => {
+            verify_zstd_frame_size(payload, raw_len)?;
             let out = plain
                 .decompress(payload, raw_len)
                 .map_err(|e| PackError::Zstd(e.to_string()))?;
+            if out.len() != raw_len {
+                return Err(PackError::Zstd(format!(
+                    "decoded len {} != raw_len {raw_len}",
+                    out.len()
+                )));
+            }
             Ok(out)
         }
         Codec::ZstdDict => {
             let Some(dec) = with_dict else {
                 return Err(PackError::MissingDict { dict_id });
             };
+            verify_zstd_frame_size(payload, raw_len)?;
             let out = dec
                 .decompress(payload, raw_len)
                 .map_err(|e| PackError::Zstd(e.to_string()))?;
+            if out.len() != raw_len {
+                return Err(PackError::Zstd(format!(
+                    "decoded len {} != raw_len {raw_len}",
+                    out.len()
+                )));
+            }
             Ok(out)
         }
     }
+}
+
+fn verify_zstd_frame_size(
+    payload: &[u8],
+    raw_len: usize,
+) -> Result<(), PackError> {
+    if let Ok(Some(fcs)) =
+        zstd::zstd_safe::get_frame_content_size(payload)
+        && fcs != raw_len as u64
+    {
+        return Err(PackError::Zstd(format!(
+            "zstd frame content size {fcs} != raw_len {raw_len}"
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn pread_up_to(
@@ -369,7 +431,14 @@ pub(crate) fn pread_up_to(
 ) -> io::Result<usize> {
     let mut done = 0usize;
     while done < buf.len() {
-        match file.read_at(&mut buf[done..], offset + (done as u64)) {
+        let pos =
+            offset.checked_add(done as u64).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "packfile read offset overflow",
+                )
+            })?;
+        match file.read_at(&mut buf[done..], pos) {
             Ok(0) => break,
             Ok(n) => done += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {
@@ -394,4 +463,190 @@ pub(crate) fn pread_exact(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+
+    use nnus_core::{Aid, PackId};
+
+    use super::*;
+    use crate::dict::PackDict;
+    use crate::format::{Pool, RecordKind};
+    use crate::fsck::{FsckOptions, fsck_pack};
+    use crate::writer::PackWriter;
+
+    #[test]
+    fn corrupt_comp_len_and_raw_len_fail_cleanly_without_oom()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "nnus-pack-corrupt-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join("pack-00000001.nnpk");
+        let pid = PackId::new(1).map_err(|e| e.to_string())?;
+        let mut pw =
+            PackWriter::create(&path, Pool::Cache, pid, None)
+                .map_err(|e| e.to_string())?;
+        let good = b"From: good\r\n\r\nvalid record\r\n";
+        let rec = pw
+            .append(Aid::new(1), RecordKind::ArticleRaw, good)
+            .map_err(|e| e.to_string())?;
+        pw.sync().map_err(|e| e.to_string())?;
+        let corrupt_off = pw.current_offset();
+        drop(pw);
+
+        // Append a torn header claiming comp_len = u32::MAX (4 GiB)
+        // on a tiny file.
+        let bad_hdr = RecordHeader {
+            kind: RecordKind::ArticleRaw,
+            codec: Codec::Zstd,
+            rflags: 0,
+            aid: Aid::new(2),
+            raw_len: 1024,
+            comp_len: u32::MAX,
+            raw_xxh3: 0,
+        };
+        {
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .map_err(|e| e.to_string())?;
+            f.write_all(&bad_hdr.encode())
+                .map_err(|e| e.to_string())?;
+        }
+
+        let pr = PackReader::open(&path, None)
+            .map_err(|e| e.to_string())?;
+        assert!(pr.read_at(corrupt_off, None).is_err());
+
+        // Repair open pack truncates the torn 4 GiB header cleanly.
+        let rep =
+            fsck_pack(&path, None, FsckOptions { repair_open: true })
+                .map_err(|e| e.to_string())?;
+        assert!(rep.ok);
+        assert!(rep.repaired);
+        assert_eq!(rep.valid_records, 1);
+
+        // Append a header claiming raw_len = u32::MAX (4 GiB) with
+        // 4 bytes of payload.
+        let bad_raw_hdr = RecordHeader {
+            kind: RecordKind::ArticleRaw,
+            codec: Codec::Zstd,
+            rflags: 0,
+            aid: Aid::new(3),
+            raw_len: u32::MAX,
+            comp_len: 4,
+            raw_xxh3: 0,
+        };
+        {
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .map_err(|e| e.to_string())?;
+            f.write_all(&bad_raw_hdr.encode())
+                .map_err(|e| e.to_string())?;
+            f.write_all(&[0u8; 4]).map_err(|e| e.to_string())?;
+        }
+        let pr2 = PackReader::open(&path, None)
+            .map_err(|e| e.to_string())?;
+        assert!(matches!(
+            pr2.read_at(corrupt_off, None),
+            Err(PackError::PayloadTooLarge(_))
+        ));
+        assert_eq!(
+            pr2.read_at(rec.loc.offset(), None)
+                .map_err(|e| e.to_string())?
+                .raw,
+            good
+        );
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn second_pread_slow_path_and_codec_dict_validation()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "nnus-pack-slowpath-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join("pack-00000001.nnpk");
+        let pid = PackId::new(1).map_err(|e| e.to_string())?;
+
+        // Build > 24 KiB incompressible payload so comp_len > 16 KiB
+        // speculative window and triggers the second pread.
+        let mut big = Vec::with_capacity(28_000);
+        let mut x = 0x1234_5678_9abc_def0u64;
+        for _ in 0..3_500 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            big.extend_from_slice(&x.to_le_bytes());
+        }
+
+        let mut pw =
+            PackWriter::create(&path, Pool::Cache, pid, None)
+                .map_err(|e| e.to_string())?;
+        // Plain pack must reject Codec::ZstdDict.
+        assert!(matches!(
+            pw.append_with_codec(
+                Aid::new(9),
+                RecordKind::ArticleRaw,
+                Codec::ZstdDict,
+                &big,
+            ),
+            Err(PackError::MissingDict { .. })
+        ));
+        let rec = pw
+            .append(Aid::new(1), RecordKind::ArticleRaw, &big)
+            .map_err(|e| e.to_string())?;
+        pw.sync().map_err(|e| e.to_string())?;
+
+        let pr = PackReader::open(&path, None)
+            .map_err(|e| e.to_string())?;
+        // Deliberately under-hint raw_bytes = 64 (simulating the
+        // 3.2% under-reported :bytes articles) -> second pread.
+        let got = pr
+            .read_at(rec.loc.offset(), Some(64))
+            .map_err(|e| e.to_string())?;
+        assert!(!got.single_pread);
+        assert_eq!(got.raw, big);
+
+        // Dict pack must reject plain Codec::Zstd.
+        let samples: Vec<Vec<u8>> = (0..32)
+            .map(|i| {
+                format!("Header: {i}\r\n\r\nhello {i}\r\n")
+                    .into_bytes()
+            })
+            .collect();
+        let dict = PackDict::train(1, "t", &samples, 16_384)
+            .map_err(|e| e.to_string())?;
+        let dpath = dir.join("pack-00000002.nnpk");
+        let pid2 = PackId::new(2).map_err(|e| e.to_string())?;
+        let mut dpw = PackWriter::create(
+            &dpath,
+            Pool::Cache,
+            pid2,
+            Some(&dict),
+        )
+        .map_err(|e| e.to_string())?;
+        assert!(matches!(
+            dpw.append_with_codec(
+                Aid::new(10),
+                RecordKind::ArticleRaw,
+                Codec::Zstd,
+                b"hello",
+            ),
+            Err(PackError::Zstd(_))
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

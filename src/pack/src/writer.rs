@@ -263,6 +263,23 @@ impl PackWriter {
         if self.sealed {
             return Err(PackError::AlreadySealed);
         }
+        match codec {
+            Codec::ZstdDict if !self.has_dict => {
+                return Err(PackError::MissingDict {
+                    dict_id: self.header.dict_id,
+                });
+            }
+            Codec::Zstd if self.has_dict => {
+                return Err(PackError::Zstd(
+                    "cannot write plain Zstd frame in dictionary pack"
+                        .to_owned(),
+                ));
+            }
+            _ => {}
+        }
+        if raw.len() > crate::reader::MAX_RECORD_RAW_BYTES {
+            return Err(PackError::PayloadTooLarge(raw.len()));
+        }
         let raw_len = u32::try_from(raw.len())
             .map_err(|_| PackError::PayloadTooLarge(raw.len()))?;
         let raw_xxh3 = xxh3_64(raw);
