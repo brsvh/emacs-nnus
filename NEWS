@@ -56,7 +56,7 @@ and open-pack crash truncation recovery.
 Added 'nnusctl db import-tsv', 'nnusctl db stats', 'nnusctl db verify',
 'nnusctl group list|level', 'nnusctl topic list|create|rename|indent|
 move|delete', and 'nnusctl mark' backed by the 23-table STRICT WAL
-database (schema v3), separate user 'mark' and 'sync_range' tables,
+database, separate user 'mark' and 'sync_range' tables,
 Gnus-aligned 1-9 group levels, and dual-space RoaringBitmap marks.
 
 *** Thread stitching, tree dump, and rethread verification subcommands.

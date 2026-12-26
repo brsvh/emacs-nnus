@@ -24,9 +24,6 @@ use serde::{Deserialize, Serialize};
 use crate::StoreError;
 
 /// User-level group-local mark category stored in `mark(grp, kind)`.
-///
-/// Discriminants preserve `v1`/`v2` values (including `Replied = 7`)
-/// so chained `R0` migrations keep existing bitmaps bit-identical.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(i64)]
 pub enum ArticleMark {
@@ -40,8 +37,8 @@ pub enum ArticleMark {
     Expirable = 3,
     /// Article was killed (`4`).
     Killed = 4,
-    /// User replied to article (`7`).
-    Replied = 7,
+    /// User replied to article (`5`).
+    Replied = 5,
 }
 
 impl ArticleMark {
@@ -64,7 +61,7 @@ impl ArticleMark {
             2 => Some(Self::Dormant),
             3 => Some(Self::Expirable),
             4 => Some(Self::Killed),
-            7 => Some(Self::Replied),
+            5 => Some(Self::Replied),
             _ => None,
         }
     }
@@ -75,10 +72,10 @@ impl ArticleMark {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(i64)]
 pub enum SyncRange {
-    /// Overview header range already synchronized (`5`).
-    OvSynced = 5,
-    /// Article number fell below remote low watermark (`6`).
-    ServerGone = 6,
+    /// Overview header range already synchronized (`0`).
+    OvSynced = 0,
+    /// Article number fell below remote low watermark (`1`).
+    ServerGone = 1,
 }
 
 impl SyncRange {
@@ -89,8 +86,8 @@ impl SyncRange {
     #[must_use]
     pub const fn from_i64(val: i64) -> Option<Self> {
         match val {
-            5 => Some(Self::OvSynced),
-            6 => Some(Self::ServerGone),
+            0 => Some(Self::OvSynced),
+            1 => Some(Self::ServerGone),
             _ => None,
         }
     }

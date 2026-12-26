@@ -44,7 +44,7 @@ use crate::recovery::{
     load_sync_range_bitmap, persist_global_marks_snapshot,
     read_marks_seq, recover_connection,
 };
-use crate::schema::init_or_migrate_schema;
+use crate::schema::init_schema;
 use crate::state::{
     ArticleState, LEVEL_DEFAULT_SUBSCRIBED, LEVEL_KILLED,
     LEVEL_ZOMBIE, XFLAG_FORGOTTEN, XFLAG_REMOTE_ABSENT,
@@ -573,10 +573,7 @@ impl StoreWriter {
                         return;
                     }
                 };
-                if let Err(e) = init_or_migrate_schema(
-                    &mut conn,
-                    Some(&path_owned),
-                ) {
+                if let Err(e) = init_schema(&mut conn) {
                     let _ = init_tx.send(Err(e));
                     return;
                 }

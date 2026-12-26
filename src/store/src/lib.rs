@@ -44,8 +44,7 @@ pub use reader::{
 };
 pub use recovery::{RecoveryReport, recover_connection};
 pub use schema::{
-    EXPECTED_TABLES, SCHEMA_VERSION, apply_pragmas,
-    init_or_migrate_schema, init_schema,
+    EXPECTED_TABLES, SCHEMA_VERSION, apply_pragmas, init_schema,
 };
 pub use state::{
     ArticleState, LEVEL_DEFAULT_SUBSCRIBED,

@@ -1,5 +1,5 @@
 -- Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>
--- SQLite STRICT schema for nnus (schema_version = 3).
+-- Complete 23-table SQLite STRICT schema for nnus (schema_version = 1).
 
 CREATE TABLE IF NOT EXISTS meta(
   key   TEXT PRIMARY KEY,
