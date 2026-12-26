@@ -176,10 +176,19 @@ impl fmt::Display for Epoch {
     Ord,
     Hash,
     Serialize,
-    Deserialize,
 )]
 #[serde(transparent)]
 pub struct PackId(u32);
+
+impl<'de> Deserialize<'de> for PackId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = u32::deserialize(deserializer)?;
+        Self::new(raw).map_err(serde::de::Error::custom)
+    }
+}
 
 impl PackId {
     /// Largest valid pack identifier so `pack_id << 32` stays
@@ -223,10 +232,19 @@ impl fmt::Display for PackId {
     Ord,
     Hash,
     Serialize,
-    Deserialize,
 )]
 #[serde(transparent)]
 pub struct PackLoc(i64);
+
+impl<'de> Deserialize<'de> for PackLoc {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = i64::deserialize(deserializer)?;
+        Self::from_raw(raw).map_err(serde::de::Error::custom)
+    }
+}
 
 impl PackLoc {
     /// Required byte alignment of every `.nnpk` record offset.
@@ -324,6 +342,34 @@ mod tests {
         assert!(PackLoc::new(id, PackLoc::MAX_OFFSET + 8).is_err());
         assert!(PackLoc::from_raw(0).is_err());
         assert!(PackLoc::from_raw(-1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn serde_deserialize_enforces_pack_id_and_loc_invariants()
+    -> Result<(), CoreError> {
+        use serde::de::IntoDeserializer;
+        use serde::de::value::{
+            Error as DeError, I64Deserializer, U32Deserializer,
+        };
+
+        let de_u32 = |v: u32| -> Result<PackId, DeError> {
+            let d: U32Deserializer<DeError> = v.into_deserializer();
+            PackId::deserialize(d)
+        };
+        assert!(de_u32(0).is_err());
+        assert!(de_u32(PackId::MAX + 1).is_err());
+        assert_eq!(de_u32(7).ok(), Some(PackId::new(7)?));
+
+        let de_i64 = |v: i64| -> Result<PackLoc, DeError> {
+            let d: I64Deserializer<DeError> = v.into_deserializer();
+            PackLoc::deserialize(d)
+        };
+        assert!(de_i64(-1).is_err());
+        assert!(de_i64(0).is_err());
+        assert!(de_i64(42).is_err());
+        let valid = PackLoc::new(PackId::new(3)?, 64)?;
+        assert_eq!(de_i64(valid.as_raw()).ok(), Some(valid));
         Ok(())
     }
 }

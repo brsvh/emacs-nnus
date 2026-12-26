@@ -142,12 +142,24 @@ pub(crate) async fn serve(
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActiveSession {
+    id: String,
+    stage_owned: bool,
+}
+
+impl ActiveSession {
+    fn stage_id(&self) -> Option<&str> {
+        self.stage_owned.then_some(self.id.as_str())
+    }
+}
+
 async fn handle_connection(
     mut stream: UnixStream,
     state: Arc<ServerState>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let mut active_session: Option<String> = None;
+    let mut active_session: Option<ActiveSession> = None;
 
     loop {
         let frame_res = tokio::select! {
@@ -220,10 +232,12 @@ async fn handle_connection(
         }
     }
 
-    if let Some(sess) = active_session.take() {
+    if let Some(sess) = active_session.take()
+        && sess.stage_owned
+    {
         let mgr = Arc::clone(&state.stage);
         let _ = tokio::task::spawn_blocking(move || {
-            mgr.drop_session(&sess);
+            mgr.drop_session(&sess.id);
         })
         .await;
     }
@@ -233,7 +247,7 @@ async fn dispatch(
     req: RequestEnvelope,
     blob: Vec<u8>,
     state: &ServerState,
-    active_session: &mut Option<String>,
+    active_session: &mut Option<ActiveSession>,
 ) -> RawFrame {
     if req.m != "hello" && active_session.is_none() {
         return error_frame(
@@ -246,41 +260,25 @@ async fn dispatch(
         );
     }
 
+    let stage_sess =
+        active_session.as_ref().and_then(ActiveSession::stage_id);
+
     match req.m.as_str() {
         "hello" => {
             handle_hello(req.i, req.p, state, active_session).await
         }
         "ping" => {
-            handle_ping(
-                req.i,
-                req.p,
-                blob,
-                state,
-                active_session.as_deref(),
-            )
-            .await
+            handle_ping(req.i, req.p, blob, state, stage_sess).await
         }
         "stage.stats" => {
             let stats = state.stage.stats();
             response_frame(req.i, &stats, Vec::new())
         }
         "article.get" => {
-            handle_article_get(
-                req.i,
-                req.p,
-                state,
-                active_session.as_deref(),
-            )
-            .await
+            handle_article_get(req.i, req.p, state, stage_sess).await
         }
         "article.raw" => {
-            handle_article_raw(
-                req.i,
-                req.p,
-                state,
-                active_session.as_deref(),
-            )
-            .await
+            handle_article_raw(req.i, req.p, state, stage_sess).await
         }
         other => error_frame(
             Some(req.i),
@@ -294,7 +292,7 @@ async fn handle_hello(
     id: u64,
     params_val: serde_json::Value,
     state: &ServerState,
-    active_session: &mut Option<String>,
+    active_session: &mut Option<ActiveSession>,
 ) -> RawFrame {
     let params: HelloParams = match serde_json::from_value(params_val)
     {
@@ -332,8 +330,12 @@ async fn handle_hello(
     let mut caps = vec!["ping".to_owned(), "article".to_owned()];
 
     // Idempotent same-session re-hello: preserve live staged files
-    // and avoid any drop/recreate TOCTOU hijack window.
-    if active_session.as_deref() == Some(params.session.as_str()) {
+    // only when this connection actually owns the stage session,
+    // avoiding cross-session access or drop/recreate hijack windows.
+    if active_session
+        .as_ref()
+        .is_some_and(|s| s.id == params.session && s.stage_owned)
+    {
         if let Some(dir) = state.stage.session_dir(&params.session) {
             stage_path = Some(dir.to_string_lossy().into_owned());
             caps.push("stage".to_owned());
@@ -374,10 +376,16 @@ async fn handle_hello(
             }
         }
 
-        if let Some(prev) = active_session.replace(params.session) {
+        let next = ActiveSession {
+            id: params.session,
+            stage_owned: stage_path.is_some(),
+        };
+        if let Some(prev) = active_session.replace(next)
+            && prev.stage_owned
+        {
             let mgr = Arc::clone(&state.stage);
             let _ = tokio::task::spawn_blocking(move || {
-                mgr.drop_session(&prev);
+                mgr.drop_session(&prev.id);
             })
             .await;
         }
@@ -1222,5 +1230,91 @@ fn error_frame(id: Option<u64>, code: &str, msg: String) -> RawFrame {
         kind: FrameKind::Error,
         json,
         blob: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unowned_session_cannot_hijack_or_drop_other_stage()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "nnus-r9-03-stage-own-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+
+        let stage = Arc::new(StageManager::new(
+            Some(dir.clone()),
+            Some(1024 * 1024),
+            Some(512 * 1024),
+        ));
+        // Client B owns stage session "S1".
+        let b_dir = stage
+            .create_session("S1")
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "missing stage dir".to_owned())?;
+        assert!(b_dir.is_dir());
+
+        let state = ServerState {
+            meta_db_file: dir.join("meta.sqlite"),
+            cache_pack_dir: dir.join("cache"),
+            stage: Arc::clone(&stage),
+            restore_lock: Arc::new(AsyncMutex::new(())),
+        };
+
+        // Client A has unowned session "S1" (simulating prior
+        // transient create_session failure).
+        let mut a_sess = Some(ActiveSession {
+            id: "S1".to_owned(),
+            stage_owned: false,
+        });
+        assert_eq!(
+            a_sess.as_ref().and_then(ActiveSession::stage_id),
+            None
+        );
+
+        // Re-hello with "S1" must NOT reuse Client B's stage dir; it
+        // must fail with session_in_use.
+        let rehello = handle_hello(
+            1,
+            serde_json::json!({
+                "proto": PROTOCOL_VERSION,
+                "client": "test",
+                "session": "S1"
+            }),
+            &state,
+            &mut a_sess,
+        )
+        .await;
+        assert_eq!(rehello.kind, FrameKind::Error);
+        assert!(
+            String::from_utf8_lossy(&rehello.json)
+                .contains("session_in_use")
+        );
+
+        // Switching Client A to "S2" must NOT drop Client B's "S1".
+        let sw = handle_hello(
+            2,
+            serde_json::json!({
+                "proto": PROTOCOL_VERSION,
+                "client": "test",
+                "session": "S2"
+            }),
+            &state,
+            &mut a_sess,
+        )
+        .await;
+        assert_eq!(sw.kind, FrameKind::Response);
+        assert!(stage.has_session("S1"));
+        assert!(b_dir.is_dir());
+        assert!(stage.has_session("S2"));
+
+        stage.drop_all_sessions();
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }
