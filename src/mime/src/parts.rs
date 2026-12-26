@@ -151,6 +151,126 @@ pub fn split_text_into_parts(
     while idx < lines.len() {
         let line = lines[idx];
 
+        // Inline OpenPGP armor block: keep verbatim as a single part
+        // so embedded `-- `, quotes, or trailing whitespace stay
+        // intact.
+        if let Some((end_marker, is_encrypted)) =
+            inline_pgp_marker(line.trim_end())
+        {
+            let start = idx;
+            idx += 1;
+            while idx < lines.len() {
+                let cur = lines[idx];
+                idx += 1;
+                if cur.trim_end() == end_marker {
+                    break;
+                }
+            }
+            let block = lines[start..idx].join("\n");
+            if !is_encrypted {
+                append_noquote(noquote_out, &block);
+            }
+            parts.push(make_text_part(
+                next_id,
+                PartKind::Text,
+                mime,
+                charset_orig,
+                None,
+                false,
+                (idx - start) as u32,
+                block,
+            ));
+            continue;
+        }
+
+        // Inline yEnc binary payload: emit compact Notice and keep
+        // binary noise out of `plain_text_noquote`.
+        if line.starts_with("=ybegin ") {
+            let start = idx;
+            let name = parse_yenc_name(line);
+            let mut block_bytes = line.len();
+            idx += 1;
+            while idx < lines.len() {
+                let cur = lines[idx];
+                block_bytes += cur.len() + 1;
+                idx += 1;
+                if cur.starts_with("=yend") {
+                    break;
+                }
+            }
+            let line_count = (idx - start) as u32;
+            let label = name.as_deref().unwrap_or("unnamed");
+            let notice = format!(
+                concat!(
+                    "[Inline yEnc binary payload: ",
+                    "{label} ({line_count} lines, ",
+                    "{block_bytes} bytes)]"
+                ),
+                label = label,
+                line_count = line_count,
+                block_bytes = block_bytes,
+            );
+            let id = *next_id;
+            *next_id += 1;
+            parts.push(DecodedPart {
+                id,
+                kind: PartKind::Notice,
+                mime: "application/x-yenc".to_owned(),
+                charset_orig: None,
+                name,
+                depth: None,
+                fold: false,
+                lines: Some(1),
+                width: None,
+                height: None,
+                payload: PartPayload::Text(notice),
+            });
+            continue;
+        }
+
+        // Inline uuencode binary payload: emit compact Notice and
+        // keep binary noise out of `plain_text_noquote`.
+        if let Some(name) = parse_uuencode_start(line) {
+            let start = idx;
+            let mut block_bytes = line.len();
+            idx += 1;
+            while idx < lines.len() {
+                let cur = lines[idx];
+                block_bytes += cur.len() + 1;
+                idx += 1;
+                if cur.trim_end() == "end" {
+                    break;
+                }
+            }
+            let line_count = (idx - start) as u32;
+            let notice = format!(
+                concat!(
+                    "[Inline uuencode binary payload: ",
+                    "{name} ({line_count} lines, ",
+                    "{block_bytes} bytes)]"
+                ),
+                name = name,
+                line_count = line_count,
+                block_bytes = block_bytes,
+            );
+            let id = *next_id;
+            *next_id += 1;
+            parts.push(DecodedPart {
+                id,
+                kind: PartKind::Notice,
+                mime: "text/x-uuencode".to_owned(),
+                charset_orig: None,
+                name: Some(name),
+                depth: None,
+                fold: false,
+                lines: Some(1),
+                width: None,
+                height: None,
+                payload: PartPayload::Text(notice),
+            });
+            continue;
+        }
+
         // Signature separator (`-- `) near the end consumes the
         // rest of the text part.
         if line == "-- " || (line == "--" && idx + 1 < lines.len()) {
@@ -283,6 +403,9 @@ pub fn split_text_into_parts(
             let l = lines[idx];
             if l == "-- "
                 || (l == "--" && idx + 1 < lines.len())
+                || inline_pgp_marker(l.trim_end()).is_some()
+                || l.starts_with("=ybegin ")
+                || parse_uuencode_start(l).is_some()
                 || quote_depth(l) > 0
                 || l.trim_start().starts_with("```")
                 || is_diff_start(&lines, idx)
@@ -407,6 +530,50 @@ fn is_indented_code_start(lines: &[&str], idx: usize) -> bool {
         && idx + 1 < lines.len()
         && is_indented_line(lines[idx + 1])
         && !lines[idx + 1].trim().is_empty()
+}
+
+fn inline_pgp_marker(
+    trimmed_end: &str,
+) -> Option<(&'static str, bool)> {
+    match trimmed_end {
+        "-----BEGIN PGP SIGNED MESSAGE-----" => {
+            Some(("-----END PGP SIGNATURE-----", false))
+        }
+        "-----BEGIN PGP MESSAGE-----" => {
+            Some(("-----END PGP MESSAGE-----", true))
+        }
+        _ => None,
+    }
+}
+
+fn parse_yenc_name(line: &str) -> Option<String> {
+    let (_, rest) = line.split_once(" name=")?;
+    let name = rest.trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_owned())
+    }
+}
+
+fn parse_uuencode_start(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("begin ")?;
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 5
+        && bytes[0].is_ascii_digit()
+        && bytes[1].is_ascii_digit()
+        && bytes[2].is_ascii_digit()
+        && bytes[3] == b' '
+        && bytes[0] <= b'7'
+        && bytes[1] <= b'7'
+        && bytes[2] <= b'7'
+    {
+        let name = rest[4..].trim();
+        if !name.is_empty() {
+            return Some(name.to_owned());
+        }
+    }
+    None
 }
 
 /// Probe `(width, height)` from PNG, GIF, WebP, or JPEG headers

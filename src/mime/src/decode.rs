@@ -70,6 +70,13 @@ pub struct DecodedArticle {
     pub plain_text_noquote: String,
 }
 
+struct DecodeCtx<'a> {
+    opts: &'a DecodeOptions,
+    next_id: u32,
+    parts: Vec<DecodedPart>,
+    noquote: String,
+}
+
 /// Decode a raw RFC 5322 article into UTF-8 headers, structured
 /// parts, and its 8-bit [`MimeClass`].
 ///
@@ -81,8 +88,12 @@ pub fn decode_article(
     opts: &DecodeOptions,
 ) -> DecodedArticle {
     let mut mime_class = MimeClass::empty();
-    let mut next_id = 1u32;
-    let mut noquote = String::new();
+    let mut ctx = DecodeCtx {
+        opts,
+        next_id: 1,
+        parts: Vec::new(),
+        noquote: String::new(),
+    };
 
     let Some(msg) = MessageParser::new().parse(raw) else {
         let dt = decode_text_bytes(raw, None);
@@ -95,30 +106,27 @@ pub fn decode_article(
             "text/plain",
             dt.charset_orig.as_deref(),
             opts.quote_fold,
-            &mut next_id,
-            &mut noquote,
+            &mut ctx.next_id,
+            &mut ctx.noquote,
         );
         return DecodedArticle {
             headers: Vec::new(),
             parts,
             mime_class,
-            plain_text_noquote: noquote,
+            plain_text_noquote: ctx.noquote,
         };
     };
 
     let headers = extract_display_headers(&msg);
-    let mut parts: Vec<DecodedPart> = Vec::new();
-    let root = msg.root_part();
-    walk_part(
-        root,
-        opts,
+    let mut saw_leaf = false;
+    walk_tree(
+        msg.root_part(),
+        Some(&mut ctx),
         &mut mime_class,
-        &mut next_id,
-        &mut parts,
-        &mut noquote,
+        &mut saw_leaf,
     );
 
-    if parts.is_empty()
+    if !saw_leaf
         && let Some(raw_body) = split_raw_body(raw)
         && !raw_body.is_empty()
     {
@@ -132,22 +140,26 @@ pub fn decode_article(
             "text/plain",
             dt.charset_orig.as_deref(),
             opts.quote_fold,
-            &mut next_id,
-            &mut noquote,
+            &mut ctx.next_id,
+            &mut ctx.noquote,
         );
-        parts.extend(fallback);
+        ctx.parts.extend(fallback);
     }
 
     DecodedArticle {
         headers,
-        parts,
+        parts: ctx.parts,
         mime_class,
-        plain_text_noquote: noquote,
+        plain_text_noquote: ctx.noquote,
     }
 }
 
 /// Fast classification of a raw RFC 5322 message into its 8-bit
 /// [`MimeClass`] bitmask (without HTML-to-text rendering).
+///
+/// Shares the exact tree-walking classifier with [`decode_article`]
+/// so `classify_raw(raw) == decode_article(raw, opts).mime_class`
+/// always holds.
 #[must_use]
 pub fn classify_raw(raw: &[u8]) -> MimeClass {
     let mut cls = MimeClass::empty();
@@ -160,65 +172,32 @@ pub fn classify_raw(raw: &[u8]) -> MimeClass {
         return cls;
     };
 
-    for part in msg.parts() {
-        let (ctype, subtype) = part_mime_pair(&part);
-        if part.is_multipart() || ctype == "multipart" {
-            cls.insert(MimeClass::MULTIPART);
-            if subtype == "signed" {
-                cls.insert(MimeClass::SIGNED);
-            } else if subtype == "encrypted" {
-                cls.insert(MimeClass::ENCRYPTED);
-            }
-            continue;
-        }
-        if ctype == "text" && subtype == "html" {
-            cls.insert(MimeClass::HTML);
-        }
-        if ctype == "application"
-            && (subtype == "pkcs7-mime" || subtype == "pgp-encrypted")
-        {
-            cls.insert(MimeClass::ENCRYPTED);
-        }
-        if ctype == "application"
-            && (subtype == "pgp-signature"
-                || subtype == "pkcs7-signature")
-        {
-            cls.insert(MimeClass::SIGNED);
-        }
-        if is_attachment_part(&part, &ctype, &subtype) {
-            cls.insert(MimeClass::ATTACHMENT);
-        }
+    let mut saw_leaf = false;
+    walk_tree(msg.root_part(), None, &mut cls, &mut saw_leaf);
 
-        if let Some(charset) = declared_charset(&part) {
-            let norm = normalize_charset_label(charset);
-            if !is_utf8_or_ascii_label(&norm) {
-                cls.insert(MimeClass::NON_UTF8);
-            }
+    if !saw_leaf
+        && let Some(raw_body) = split_raw_body(raw)
+        && !raw_body.is_empty()
+    {
+        let dt = decode_text_bytes(raw_body, None);
+        if dt.non_utf8 {
+            cls.insert(MimeClass::NON_UTF8);
         }
-
-        if ctype == "text" || part.is_text() {
-            let dt = decode_part_text(&part);
-            if dt.non_utf8 {
-                cls.insert(MimeClass::NON_UTF8);
-            }
-            classify_text_flags(&dt.text, &mut cls);
-        }
+        classify_text_flags(&dt.text, &mut cls);
     }
 
     cls
 }
 
-fn walk_part(
+fn walk_tree(
     part: MessagePart<'_>,
-    opts: &DecodeOptions,
+    mut out: Option<&mut DecodeCtx<'_>>,
     mime_class: &mut MimeClass,
-    next_id: &mut u32,
-    out: &mut Vec<DecodedPart>,
-    noquote: &mut String,
+    saw_leaf: &mut bool,
 ) {
     let (ctype, subtype) = part_mime_pair(&part);
 
-    if part.is_multipart() {
+    if part.is_multipart() || ctype == "multipart" {
         mime_class.insert(MimeClass::MULTIPART);
         let children: Vec<MessagePart<'_>> =
             part.children().collect();
@@ -226,60 +205,72 @@ fn walk_part(
             "signed" => {
                 mime_class.insert(MimeClass::SIGNED);
                 if let Some(&first) = children.first() {
-                    walk_part(
-                        first, opts, mime_class, next_id, out,
-                        noquote,
-                    );
+                    walk_tree(first, out, mime_class, saw_leaf);
                 }
                 return;
             }
             "encrypted" => {
                 mime_class.insert(MimeClass::ENCRYPTED);
-                let id = *next_id;
-                *next_id += 1;
-                out.push(DecodedPart {
-                    id,
-                    kind: PartKind::Notice,
-                    mime: "multipart/encrypted".to_owned(),
-                    charset_orig: None,
-                    name: None,
-                    depth: None,
-                    fold: false,
-                    lines: Some(1),
-                    width: None,
-                    height: None,
-                    payload: PartPayload::Text(
-                        concat!(
-                            "[Encrypted MIME message; decryption ",
-                            "requires crypto engine]"
-                        )
-                        .to_owned(),
-                    ),
-                });
+                *saw_leaf = true;
+                if let Some(ctx) = out {
+                    let id = ctx.next_id;
+                    ctx.next_id += 1;
+                    ctx.parts.push(DecodedPart {
+                        id,
+                        kind: PartKind::Notice,
+                        mime: "multipart/encrypted".to_owned(),
+                        charset_orig: None,
+                        name: None,
+                        depth: None,
+                        fold: false,
+                        lines: Some(1),
+                        width: None,
+                        height: None,
+                        payload: PartPayload::Text(
+                            concat!(
+                                "[Encrypted MIME message; ",
+                                "decryption requires crypto engine]"
+                            )
+                            .to_owned(),
+                        ),
+                    });
+                }
                 return;
             }
             "alternative" => {
-                for child in &children {
-                    let (ct, st) = part_mime_pair(child);
-                    if ct == "text" && st == "html" {
-                        mime_class.insert(MimeClass::HTML);
-                    }
-                }
-                if let Some(chosen) =
-                    pick_alternative(&children, &opts.prefer)
-                {
-                    walk_part(
-                        chosen, opts, mime_class, next_id, out,
-                        noquote,
+                if let Some(ctx) = out {
+                    let chosen_idx = pick_alternative_index(
+                        &children,
+                        &ctx.opts.prefer,
                     );
+                    for (i, &child) in children.iter().enumerate() {
+                        if Some(i) == chosen_idx {
+                            walk_tree(
+                                child,
+                                Some(ctx),
+                                mime_class,
+                                saw_leaf,
+                            );
+                        } else {
+                            walk_tree(
+                                child, None, mime_class, saw_leaf,
+                            );
+                        }
+                    }
+                } else {
+                    for &child in &children {
+                        walk_tree(child, None, mime_class, saw_leaf);
+                    }
                 }
                 return;
             }
             _ => {
                 for child in children {
-                    walk_part(
-                        child, opts, mime_class, next_id, out,
-                        noquote,
+                    walk_tree(
+                        child,
+                        out.as_deref_mut(),
+                        mime_class,
+                        saw_leaf,
                     );
                 }
                 return;
@@ -299,27 +290,37 @@ fn walk_part(
         && (subtype == "pkcs7-mime" || subtype == "pgp-encrypted")
     {
         mime_class.insert(MimeClass::ENCRYPTED);
-        let id = *next_id;
-        *next_id += 1;
-        out.push(DecodedPart {
-            id,
-            kind: PartKind::Notice,
-            mime: format!("{ctype}/{subtype}"),
-            charset_orig: None,
-            name: part.attachment_name().map(str::to_owned),
-            depth: None,
-            fold: false,
-            lines: Some(1),
-            width: None,
-            height: None,
-            payload: PartPayload::Text(
-                concat!(
-                    "[Encrypted payload; decryption ",
-                    "requires crypto engine]"
-                )
-                .to_owned(),
-            ),
-        });
+        *saw_leaf = true;
+        if let Some(ctx) = out {
+            let id = ctx.next_id;
+            ctx.next_id += 1;
+            ctx.parts.push(DecodedPart {
+                id,
+                kind: PartKind::Notice,
+                mime: format!("{ctype}/{subtype}"),
+                charset_orig: None,
+                name: part.attachment_name().map(str::to_owned),
+                depth: None,
+                fold: false,
+                lines: Some(1),
+                width: None,
+                height: None,
+                payload: PartPayload::Text(
+                    concat!(
+                        "[Encrypted payload; decryption ",
+                        "requires crypto engine]"
+                    )
+                    .to_owned(),
+                ),
+            });
+        }
+        return;
+    }
+
+    // Handle forwarded message/rfc822 before attachment check so
+    // nested messages are decoded rather than swallowed as binary.
+    if let MpPartKind::Message(nested) = part.kind() {
+        walk_tree(nested.root_part(), out, mime_class, saw_leaf);
         return;
     }
 
@@ -330,77 +331,89 @@ fn walk_part(
         if attach {
             mime_class.insert(MimeClass::ATTACHMENT);
         }
-        let bytes = part.decoded().into_owned();
-        let dims = probe_image_dimensions(&bytes);
-        let id = *next_id;
-        *next_id += 1;
-        out.push(DecodedPart {
-            id,
-            kind: PartKind::Image,
-            mime: full_mime,
-            charset_orig: None,
-            name: part.attachment_name().map(str::to_owned),
-            depth: None,
-            fold: false,
-            lines: None,
-            width: dims.map(|(w, _)| w),
-            height: dims.map(|(_, h)| h),
-            payload: PartPayload::Binary(bytes),
-        });
+        *saw_leaf = true;
+        if let Some(ctx) = out {
+            let bytes = part.decoded().into_owned();
+            let dims = probe_image_dimensions(&bytes);
+            let id = ctx.next_id;
+            ctx.next_id += 1;
+            ctx.parts.push(DecodedPart {
+                id,
+                kind: PartKind::Image,
+                mime: full_mime,
+                charset_orig: None,
+                name: part.attachment_name().map(str::to_owned),
+                depth: None,
+                fold: false,
+                lines: None,
+                width: dims.map(|(w, _)| w),
+                height: dims.map(|(_, h)| h),
+                payload: PartPayload::Binary(bytes),
+            });
+        }
         return;
     }
 
     if attach && ctype != "text" {
         mime_class.insert(MimeClass::ATTACHMENT);
-        let bytes = part.decoded().into_owned();
-        let id = *next_id;
-        *next_id += 1;
-        out.push(DecodedPart {
-            id,
-            kind: PartKind::Attachment,
-            mime: full_mime,
-            charset_orig: None,
-            name: part.attachment_name().map(str::to_owned),
-            depth: None,
-            fold: false,
-            lines: None,
-            width: None,
-            height: None,
-            payload: PartPayload::Binary(bytes),
-        });
+        *saw_leaf = true;
+        if let Some(ctx) = out {
+            let bytes = part.decoded().into_owned();
+            let id = ctx.next_id;
+            ctx.next_id += 1;
+            ctx.parts.push(DecodedPart {
+                id,
+                kind: PartKind::Attachment,
+                mime: full_mime,
+                charset_orig: None,
+                name: part.attachment_name().map(str::to_owned),
+                depth: None,
+                fold: false,
+                lines: None,
+                width: None,
+                height: None,
+                payload: PartPayload::Binary(bytes),
+            });
+        }
         return;
     }
 
     if ctype == "text" && subtype == "html" {
         mime_class.insert(MimeClass::HTML);
-        let dt = decode_part_text(&part);
-        if dt.non_utf8 {
+        *saw_leaf = true;
+        if let Some(ctx) = out {
+            let dt = decode_part_text(&part);
+            if dt.non_utf8 {
+                mime_class.insert(MimeClass::NON_UTF8);
+            }
+            let rendered = sanitize_and_render_html(&dt.text)
+                .unwrap_or_else(|_| String::new());
+            if !rendered.is_empty() {
+                if !ctx.noquote.is_empty() {
+                    ctx.noquote.push('\n');
+                }
+                ctx.noquote.push_str(&rendered);
+            }
+            let line_count =
+                rendered.split('\n').count().max(1) as u32;
+            let id = ctx.next_id;
+            ctx.next_id += 1;
+            ctx.parts.push(DecodedPart {
+                id,
+                kind: PartKind::HtmlText,
+                mime: full_mime,
+                charset_orig: dt.charset_orig,
+                name: part.attachment_name().map(str::to_owned),
+                depth: None,
+                fold: false,
+                lines: Some(line_count),
+                width: None,
+                height: None,
+                payload: PartPayload::Text(rendered),
+            });
+        } else if is_non_utf8_text_part(&part) {
             mime_class.insert(MimeClass::NON_UTF8);
         }
-        let rendered = sanitize_and_render_html(&dt.text)
-            .unwrap_or_else(|_| String::new());
-        if !rendered.is_empty() {
-            if !noquote.is_empty() {
-                noquote.push('\n');
-            }
-            noquote.push_str(&rendered);
-        }
-        let line_count = rendered.split('\n').count().max(1) as u32;
-        let id = *next_id;
-        *next_id += 1;
-        out.push(DecodedPart {
-            id,
-            kind: PartKind::HtmlText,
-            mime: full_mime,
-            charset_orig: dt.charset_orig,
-            name: part.attachment_name().map(str::to_owned),
-            depth: None,
-            fold: false,
-            lines: Some(line_count),
-            width: None,
-            height: None,
-            payload: PartPayload::Text(rendered),
-        });
         return;
     }
 
@@ -408,27 +421,35 @@ fn walk_part(
         if attach {
             mime_class.insert(MimeClass::ATTACHMENT);
         }
+        if subtype == "x-diff" || subtype == "x-patch" {
+            mime_class.insert(MimeClass::PATCH);
+        }
+        *saw_leaf = true;
         let dt = decode_part_text(&part);
         if dt.non_utf8 {
             mime_class.insert(MimeClass::NON_UTF8);
         }
+        classify_text_flags(&dt.text, mime_class);
+
+        let Some(ctx) = out else {
+            return;
+        };
+
         let mut text = dt.text;
         let (is_flowed, delsp) = flowed_params(&part);
         if is_flowed && subtype == "plain" {
             text = unflow_rfc3676(&text, delsp);
         }
-        classify_text_flags(&text, mime_class);
 
         if subtype == "x-diff" || subtype == "x-patch" {
-            mime_class.insert(MimeClass::PATCH);
-            if !noquote.is_empty() {
-                noquote.push('\n');
+            if !ctx.noquote.is_empty() {
+                ctx.noquote.push('\n');
             }
-            noquote.push_str(&text);
+            ctx.noquote.push_str(&text);
             let lines = text.split('\n').count().max(1) as u32;
-            let id = *next_id;
-            *next_id += 1;
-            out.push(DecodedPart {
+            let id = ctx.next_id;
+            ctx.next_id += 1;
+            ctx.parts.push(DecodedPart {
                 id,
                 kind: PartKind::Diff,
                 mime: full_mime,
@@ -448,43 +469,34 @@ fn walk_part(
             &text,
             &full_mime,
             dt.charset_orig.as_deref(),
-            opts.quote_fold,
-            next_id,
-            noquote,
+            ctx.opts.quote_fold,
+            &mut ctx.next_id,
+            &mut ctx.noquote,
         );
-        out.extend(split);
-        return;
-    }
-
-    if let MpPartKind::Message(nested) = part.kind() {
-        walk_part(
-            nested.root_part(),
-            opts,
-            mime_class,
-            next_id,
-            out,
-            noquote,
-        );
+        ctx.parts.extend(split);
         return;
     }
 
     mime_class.insert(MimeClass::ATTACHMENT);
-    let bytes = part.decoded().into_owned();
-    let id = *next_id;
-    *next_id += 1;
-    out.push(DecodedPart {
-        id,
-        kind: PartKind::Attachment,
-        mime: full_mime,
-        charset_orig: None,
-        name: part.attachment_name().map(str::to_owned),
-        depth: None,
-        fold: false,
-        lines: None,
-        width: None,
-        height: None,
-        payload: PartPayload::Binary(bytes),
-    });
+    *saw_leaf = true;
+    if let Some(ctx) = out {
+        let bytes = part.decoded().into_owned();
+        let id = ctx.next_id;
+        ctx.next_id += 1;
+        ctx.parts.push(DecodedPart {
+            id,
+            kind: PartKind::Attachment,
+            mime: full_mime,
+            charset_orig: None,
+            name: part.attachment_name().map(str::to_owned),
+            depth: None,
+            fold: false,
+            lines: None,
+            width: None,
+            height: None,
+            payload: PartPayload::Binary(bytes),
+        });
+    }
 }
 
 fn classify_text_flags(text: &str, cls: &mut MimeClass) {
@@ -502,27 +514,40 @@ fn classify_text_flags(text: &str, cls: &mut MimeClass) {
     }
 }
 
-fn pick_alternative<'m>(
-    children: &[MessagePart<'m>],
+fn pick_alternative_index(
+    children: &[MessagePart<'_>],
     prefer: &[String],
-) -> Option<MessagePart<'m>> {
+) -> Option<usize> {
     for want in prefer {
         let want_lower = want.to_ascii_lowercase();
-        for &child in children {
-            let (ct, st) = part_mime_pair(&child);
+        for (i, child) in children.iter().enumerate() {
+            let (ct, st) = part_mime_pair(child);
             let full = format!("{ct}/{st}");
             if full == want_lower {
-                return Some(child);
+                return Some(i);
             }
             if ct == "multipart"
                 && st == "related"
                 && want_lower == "text/html"
             {
-                return Some(child);
+                return Some(i);
             }
         }
     }
-    children.last().copied()
+    children.len().checked_sub(1)
+}
+
+fn is_non_utf8_text_part(part: &MessagePart<'_>) -> bool {
+    if let Some(raw_label) = declared_charset(part)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let norm = normalize_charset_label(raw_label);
+        if !is_utf8_or_ascii_label(&norm) {
+            return true;
+        }
+    }
+    std::str::from_utf8(part.decoded().as_ref()).is_err()
 }
 
 fn part_mime_pair(part: &MessagePart<'_>) -> (String, String) {
@@ -558,6 +583,22 @@ fn is_attachment_part(
     ctype: &str,
     subtype: &str,
 ) -> bool {
+    if ctype == "multipart"
+        || matches!(part.kind(), MpPartKind::Message(_))
+    {
+        return false;
+    }
+    if ctype == "application"
+        && matches!(
+            subtype,
+            "pgp-signature"
+                | "pkcs7-signature"
+                | "pgp-encrypted"
+                | "pkcs7-mime"
+        )
+    {
+        return false;
+    }
     if let Some(cd) = part.content_disposition()
         && cd.ctype().eq_ignore_ascii_case("attachment")
     {
@@ -566,9 +607,6 @@ fn is_attachment_part(
     if ctype == "text"
         && matches!(subtype, "plain" | "html" | "enriched")
     {
-        return false;
-    }
-    if ctype == "multipart" {
         return false;
     }
     part.attachment_name().is_some()

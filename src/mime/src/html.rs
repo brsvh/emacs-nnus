@@ -39,6 +39,11 @@ pub fn sanitize_html(html: &str) -> String {
     let mut builder = ammonia::Builder::default();
     builder
         .rm_tags(["img", "picture", "source", "iframe", "script"])
+        .add_clean_content_tags([
+            "iframe", "noscript", "noframes", "noembed", "object",
+            "embed", "svg", "math", "template", "title", "xmp",
+            "textarea",
+        ])
         .url_schemes(schemes)
         .link_rel(None);
     builder.clean(html).to_string()
@@ -113,5 +118,38 @@ mod tests {
         );
         assert!(!text.contains("alert"));
         assert!(!text.contains("track.example"));
+    }
+
+    #[test]
+    fn strips_rawtext_and_subtree_content_tags() {
+        let evil = concat!(
+            "<html><head><title>LEAK_TITLE</title></head><body>",
+            "<iframe><script>LEAK_IFRAME</script></iframe>",
+            "<noscript><img src=\"https://track.invalid/x\">",
+            "LEAK_NS</noscript>",
+            "<svg><desc>LEAK_SVG</desc></svg>",
+            "<math><mtext>LEAK_MATH</mtext></math>",
+            "<textarea>LEAK_TA</textarea>",
+            "<template>LEAK_TPL</template>",
+            "<p>Visible body</p>",
+            "</body></html>"
+        );
+        let clean = sanitize_html(evil);
+        for leak in [
+            "LEAK_TITLE",
+            "LEAK_IFRAME",
+            "LEAK_NS",
+            "LEAK_SVG",
+            "LEAK_MATH",
+            "LEAK_TA",
+            "LEAK_TPL",
+            "track.invalid",
+        ] {
+            assert!(
+                !clean.contains(leak),
+                "clean HTML leaked {leak}: {clean:?}"
+            );
+        }
+        assert!(clean.contains("Visible body"));
     }
 }

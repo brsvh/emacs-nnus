@@ -265,6 +265,130 @@ fn mime_charsets_flowed_html_binary_and_patch_fixtures() {
     )
     .as_bytes();
     assert!(classify_raw(uu).contains(MimeClass::BINARY));
+    let d_uu = decode_article(uu, &DecodeOptions::default());
+    assert_eq!(classify_raw(uu), d_uu.mime_class);
+    assert!(
+        d_uu.parts.iter().any(|p| p.kind == PartKind::Notice
+            && p.name.as_deref() == Some("demo.bin")),
+        "expected Notice part for inline uuencode: {:?}",
+        d_uu.parts
+    );
+    assert!(
+        !d_uu.plain_text_noquote.contains("$=&5S=`"),
+        "uuencode body must not pollute plain_text_noquote"
+    );
+
+    // 5. Parity of classify_raw and decode_article across signed,
+    //    encrypted, text/x-patch, and forwarded message/rfc822.
+    let signed_msg = concat!(
+        "From: Alice <a@example.org>\r\n",
+        "Subject: Signed\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: multipart/signed; ",
+        "protocol=\"application/pgp-signature\"; ",
+        "boundary=\"SIG\"\r\n\r\n",
+        "--SIG\r\n",
+        "Content-Type: text/x-patch; charset=utf-8\r\n\r\n",
+        "plain body without diff header\r\n",
+        "--SIG\r\n",
+        "Content-Type: application/pgp-signature; ",
+        "name=\"signature.asc\"\r\n\r\n",
+        "-----BEGIN PGP SIGNATURE-----\r\n",
+        "abc\r\n-----END PGP SIGNATURE-----\r\n",
+        "--SIG--\r\n"
+    )
+    .as_bytes();
+    let d_sig = decode_article(signed_msg, &DecodeOptions::default());
+    assert_eq!(classify_raw(signed_msg), d_sig.mime_class);
+    assert!(d_sig.mime_class.contains(MimeClass::SIGNED));
+    assert!(d_sig.mime_class.contains(MimeClass::PATCH));
+    assert!(
+        !d_sig.mime_class.contains(MimeClass::ATTACHMENT),
+        "pgp-signature must not set ATTACHMENT"
+    );
+
+    let enc_msg = concat!(
+        "From: Bob <b@example.org>\r\n",
+        "Subject: Encrypted\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: multipart/encrypted; ",
+        "protocol=\"application/pgp-encrypted\"; ",
+        "boundary=\"ENC\"\r\n\r\n",
+        "--ENC\r\n",
+        "Content-Type: application/pgp-encrypted\r\n\r\n",
+        "Version: 1\r\n",
+        "--ENC\r\n",
+        "Content-Type: application/octet-stream; ",
+        "name=\"encrypted.asc\"\r\n\r\n",
+        "-----BEGIN PGP MESSAGE-----\r\n",
+        "xyz\r\n-----END PGP MESSAGE-----\r\n",
+        "--ENC--\r\n"
+    )
+    .as_bytes();
+    let d_enc = decode_article(enc_msg, &DecodeOptions::default());
+    assert_eq!(classify_raw(enc_msg), d_enc.mime_class);
+    assert!(d_enc.mime_class.contains(MimeClass::ENCRYPTED));
+    assert!(
+        !d_enc.mime_class.contains(MimeClass::ATTACHMENT),
+        "multipart/encrypted payload must not set ATTACHMENT"
+    );
+
+    let fwd_msg = concat!(
+        "From: Carol <c@example.org>\r\n",
+        "Subject: Fwd: inner\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: multipart/mixed; boundary=\"FWD\"\r\n\r\n",
+        "--FWD\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+        "See forwarded message below.\r\n",
+        "--FWD\r\n",
+        "Content-Type: message/rfc822\r\n\r\n",
+        "From: Inner <i@example.org>\r\n",
+        "Subject: Inner\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+        "Forwarded secret text.\r\n",
+        "--FWD--\r\n"
+    )
+    .as_bytes();
+    let d_fwd = decode_article(fwd_msg, &DecodeOptions::default());
+    assert_eq!(classify_raw(fwd_msg), d_fwd.mime_class);
+    assert!(
+        d_fwd.parts.iter().any(|p| p.kind == PartKind::Text
+            && p.payload.as_text().is_some_and(
+                |t| t.contains("Forwarded secret text.")
+            )),
+        "forwarded message/rfc822 must decode nested text: {:?}",
+        d_fwd.parts
+    );
+
+    // 6. Large synthetic yEnc payload (10 MiB) stays bounded in
+    //    plain_text_noquote and emits a Notice without panicking.
+    let mut big_yenc = Vec::with_capacity(10 * 1024 * 1024 + 256);
+    big_yenc.extend_from_slice(
+        concat!(
+            "From: Big <big@example.org>\r\n",
+            "Subject: Huge yEnc\r\n\r\n",
+            "Header text.\r\n",
+            "=ybegin line=128 size=10485760 name=huge.bin\r\n"
+        )
+        .as_bytes(),
+    );
+    let line = vec![b'A'; 128];
+    for _ in 0..(10 * 1024 * 1024 / 128) {
+        big_yenc.extend_from_slice(&line);
+        big_yenc.extend_from_slice(b"\r\n");
+    }
+    big_yenc.extend_from_slice(b"=yend size=10485760\r\n");
+    let d_big = decode_article(&big_yenc, &DecodeOptions::default());
+    assert_eq!(classify_raw(&big_yenc), d_big.mime_class);
+    assert!(d_big.mime_class.contains(MimeClass::BINARY));
+    assert!(
+        d_big.plain_text_noquote.len() < 1024,
+        "10 MiB yEnc leaked into plain_text_noquote ({} bytes)",
+        d_big.plain_text_noquote.len()
+    );
+    assert!(d_big.parts.iter().any(|p| p.kind == PartKind::Notice
+        && p.name.as_deref() == Some("huge.bin")));
 }
 
 #[test]

@@ -23,10 +23,25 @@
 /// before concatenating the next flowed line.
 #[must_use]
 pub fn unflow_rfc3676(text: &str, delsp: bool) -> String {
+    let lines: Vec<&str> = text.split('\n').collect();
     let mut out = String::with_capacity(text.len());
     let mut pending_depth: Option<usize> = None;
     let mut pending = String::new();
     let mut first_line = true;
+    let mut pgp_end: Option<&'static str> = None;
+    let mut in_diff = false;
+
+    fn push_verbatim(
+        out: &mut String,
+        first_line: &mut bool,
+        line: &str,
+    ) {
+        if !*first_line {
+            out.push('\n');
+        }
+        *first_line = false;
+        out.push_str(line);
+    }
 
     fn flush(
         out: &mut String,
@@ -50,7 +65,50 @@ pub fn unflow_rfc3676(text: &str, delsp: bool) -> String {
         }
     }
 
-    for raw_line in text.split('\n') {
+    for (idx, &raw_line) in lines.iter().enumerate() {
+        // Keep inline OpenPGP armor blocks verbatim so signature
+        // whitespace and line breaks are never altered.
+        if let Some(end_marker) = pgp_end {
+            push_verbatim(&mut out, &mut first_line, raw_line);
+            if raw_line.trim_end() == end_marker {
+                pgp_end = None;
+            }
+            continue;
+        }
+        if let Some(end_marker) = pgp_armor_end(raw_line.trim_end()) {
+            flush(
+                &mut out,
+                &mut pending_depth,
+                &mut pending,
+                &mut first_line,
+            );
+            in_diff = false;
+            push_verbatim(&mut out, &mut first_line, raw_line);
+            pgp_end = Some(end_marker);
+            continue;
+        }
+
+        // Keep inline unified/git diff patches verbatim (no
+        // space-unstuffing of context lines or soft-break joining).
+        if in_diff {
+            if raw_line != "-- " && is_diff_continuation(raw_line) {
+                push_verbatim(&mut out, &mut first_line, raw_line);
+                continue;
+            }
+            in_diff = false;
+        }
+        if is_diff_start(&lines, idx) {
+            flush(
+                &mut out,
+                &mut pending_depth,
+                &mut pending,
+                &mut first_line,
+            );
+            push_verbatim(&mut out, &mut first_line, raw_line);
+            in_diff = true;
+            continue;
+        }
+
         let depth =
             raw_line.bytes().take_while(|&b| b == b'>').count();
         let after_quotes = &raw_line[depth..];
@@ -121,6 +179,50 @@ pub fn unflow_rfc3676(text: &str, delsp: bool) -> String {
     out
 }
 
+fn pgp_armor_end(trimmed_end: &str) -> Option<&'static str> {
+    match trimmed_end {
+        "-----BEGIN PGP SIGNED MESSAGE-----" => {
+            Some("-----END PGP SIGNATURE-----")
+        }
+        "-----BEGIN PGP MESSAGE-----" => {
+            Some("-----END PGP MESSAGE-----")
+        }
+        _ => None,
+    }
+}
+
+fn is_diff_start(lines: &[&str], idx: usize) -> bool {
+    let line = lines[idx];
+    if line.starts_with("diff --git ") {
+        return true;
+    }
+    if line.starts_with("--- ")
+        && idx + 1 < lines.len()
+        && lines[idx + 1].starts_with("+++ ")
+    {
+        return true;
+    }
+    line.starts_with("@@ -") && line.contains(" @@")
+}
+
+fn is_diff_continuation(line: &str) -> bool {
+    line.is_empty()
+        || line.starts_with(' ')
+        || line.starts_with('+')
+        || line.starts_with('-')
+        || line.starts_with('@')
+        || line.starts_with('\\')
+        || line.starts_with("diff ")
+        || line.starts_with("index ")
+        || line.starts_with("new file ")
+        || line.starts_with("deleted file ")
+        || line.starts_with("old mode ")
+        || line.starts_with("new mode ")
+        || line.starts_with("similarity ")
+        || line.starts_with("rename ")
+        || line.starts_with("Binary files ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,5 +258,37 @@ mod tests {
         let src = "你好 \n世界\n";
         assert_eq!(unflow_rfc3676(src, true), "你好世界\n");
         assert_eq!(unflow_rfc3676(src, false), "你好 世界\n");
+    }
+
+    #[test]
+    fn preserves_inline_patch_and_inline_pgp_verbatim() {
+        let src = concat!(
+            "Intro flowed \n",
+            "line.\n",
+            "diff --git a/foo.c b/foo.c\n",
+            "--- a/foo.c\n",
+            "+++ b/foo.c\n",
+            "@@ -1,2 +1,2 @@\n",
+            " context trailing \n",
+            "-old line \n",
+            "+new line \n",
+            "\n",
+            "-----BEGIN PGP SIGNED MESSAGE-----\n",
+            "Hash: SHA256\n",
+            "\n",
+            " signed line with trailing space \n",
+            "next line\n",
+            "-----BEGIN PGP SIGNATURE-----\n",
+            "iQIzBAEBCAAd\n",
+            "-----END PGP SIGNATURE-----\n"
+        );
+        let out = unflow_rfc3676(src, true);
+        assert!(out.starts_with("Intro flowedline.\n"));
+        assert!(out.contains(
+            " context trailing \n-old line \n+new line \n"
+        ));
+        assert!(out.contains(
+            " signed line with trailing space \nnext line\n"
+        ));
     }
 }
