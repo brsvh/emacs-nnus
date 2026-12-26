@@ -603,7 +603,60 @@ fn show_via_daemon(
         .map_err(|e| format!("invalid article.get reply: {e}"))?;
 
     if json {
-        serde_json::to_writer_pretty(&mut *out, &res)
+        let mut parts = Vec::with_capacity(res.parts.len());
+        for p in res.parts {
+            let text = match p.kind.as_str() {
+                "image" | "attachment" => None,
+                _ => {
+                    if let Some(ref fpath) = p.file {
+                        let data = fs::read(fpath).map_err(|e| {
+                            format!("read {fpath}: {e}")
+                        })?;
+                        Some(
+                            String::from_utf8_lossy(&data)
+                                .into_owned(),
+                        )
+                    } else if let Some([off, len]) = p.blob {
+                        let end = off.checked_add(len).ok_or_else(
+                            || "blob slice overflow".to_owned(),
+                        )?;
+                        let slice =
+                            blob.get(off..end).ok_or_else(|| {
+                                "blob slice out of range".to_owned()
+                            })?;
+                        Some(
+                            String::from_utf8_lossy(slice)
+                                .into_owned(),
+                        )
+                    } else {
+                        None
+                    }
+                }
+            };
+            parts.push(StandalonePartJson {
+                id: p.id,
+                kind: p.kind,
+                mime: p.mime,
+                charset_orig: p.charset_orig,
+                name: p.name,
+                depth: p.depth,
+                fold: p.fold,
+                bytes: p.bytes,
+                lines: p.lines,
+                w: p.w,
+                h: p.h,
+                text,
+            });
+        }
+        let obj = StandaloneShowJson {
+            aid: res.aid,
+            state: res.state,
+            mime_class: res.mime_class,
+            headers: res.headers,
+            parts,
+            thread: res.thread,
+        };
+        serde_json::to_writer_pretty(&mut *out, &obj)
             .map_err(|e| e.to_string())?;
         writeln!(out).map_err(|e| e.to_string())?;
         return Ok(());

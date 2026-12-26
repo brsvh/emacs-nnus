@@ -767,6 +767,51 @@ fn daemon_show_stage_lru_quota_and_no_tmpfs_degrade()
         return Err("degraded nnusd socket did not appear".to_owned());
     }
 
+    // Direct RPC check: degraded daemon delivers > 32 KiB diff
+    // in-band with zero staged files.
+    let mut deg_stream =
+        UnixStream::connect(&sock_deg).map_err(|e| e.to_string())?;
+    let _ = rpc_roundtrip(
+        &mut deg_stream,
+        1,
+        "hello",
+        serde_json::to_value(&HelloParams {
+            proto: PROTOCOL_VERSION,
+            client: "m7-deg".to_owned(),
+            emacs: None,
+            session: "m7-deg-sess".to_owned(),
+        })
+        .map_err(|e| e.to_string())?,
+    )?;
+    let (deg_val, deg_blob) = rpc_roundtrip(
+        &mut deg_stream,
+        2,
+        "article.get",
+        serde_json::to_value(&ArticleGetParams {
+            aid: a1.get(),
+            prefer: vec!["text/plain".to_owned()],
+            raw: false,
+            quote_fold: true,
+        })
+        .map_err(|e| e.to_string())?,
+    )?;
+    let deg_wire: ArticleGetResult =
+        serde_json::from_value(deg_val).map_err(|e| e.to_string())?;
+    assert!(
+        deg_wire.parts.iter().all(|p| p.file.is_none()),
+        "degraded mode must never stage files"
+    );
+    assert!(
+        deg_wire.parts.iter().any(|p| p.kind == "diff"
+            && p.blob.is_some()
+            && p.bytes > 32_768),
+        "expected >32 KiB diff delivered in-band"
+    );
+    assert!(deg_blob.len() > 32_768);
+    drop(deg_stream);
+
+    // CLI `nnusctl show --socket --json` must return self-contained
+    // JSON with materialized text and no dangling stage file paths.
     let deg_show = Command::new(&nnusctl)
         .env_remove("XDG_RUNTIME_DIR")
         .args([
@@ -784,18 +829,19 @@ fn daemon_show_stage_lru_quota_and_no_tmpfs_degrade()
             String::from_utf8_lossy(&deg_show.stderr)
         ));
     }
-    let deg_res: ArticleGetResult =
-        serde_json::from_slice(&deg_show.stdout)
-            .map_err(|e| e.to_string())?;
+    let deg_json: Value = serde_json::from_slice(&deg_show.stdout)
+        .map_err(|e| e.to_string())?;
+    let deg_parts = deg_json["parts"]
+        .as_array()
+        .ok_or_else(|| "missing parts in show --json".to_owned())?;
     assert!(
-        deg_res.parts.iter().all(|p| p.file.is_none()),
-        "degraded mode must never stage files"
+        deg_parts.iter().all(|p| p.get("file").is_none()),
+        "show --json must not expose dangling stage file paths"
     );
     assert!(
-        deg_res.parts.iter().any(|p| p.kind == "diff"
-            && p.blob.is_some()
-            && p.bytes > 32_768),
-        "expected >32 KiB diff delivered in-band"
+        deg_parts.iter().any(|p| p["kind"] == "diff"
+            && p["text"].as_str().is_some_and(|t| t.len() > 32_768)),
+        "expected materialized >32 KiB diff text in show --json"
     );
 
     let deg_stats_out = Command::new(&nnusctl)

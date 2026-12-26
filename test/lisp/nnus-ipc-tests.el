@@ -54,7 +54,8 @@
   (let* ((buf (nnus-ipc--make-process-buffer " *nnus-ipc-test*"))
          (proc (make-pipe-process :name "nnus-ipc-test"
                                   :noquery t
-                                  :buffer buf)))
+                                  :buffer buf
+                                  :sentinel #'ignore)))
     (set-process-filter proc #'ignore)
     (unwind-protect
         (funcall fn proc buf)
@@ -214,6 +215,65 @@
         proc (nnus-ipc-test--frame ?r "{\"i\":1,\"r\":{}}" blob) 4096)
        (should (equal got blob))
        (should-not (multibyte-string-p got))))))
+
+(ert-deftest nnus-ipc-outbound-multibyte-frame-byte-length-p ()
+  "Verify outbound multibyte JSON uses UTF-8 byte length in JLEN."
+  (nnus-ipc-test--with-pipe
+   (lambda (proc _buf)
+     (let* ((blob (unibyte-string #xff #x00 #x80))
+            (wire (nnus-ipc--encode-frame
+                   ?q
+                   (list :i 7 :m "ping" :p (list :text "你好世界 café"))
+                   blob))
+            (jlen (string-to-number (substring wire 0 8) 16))
+            (blen (string-to-number (substring wire 8 16) 16))
+            (got-msg nil)
+            (got-blob nil)
+            (nnus-ipc--dispatch-function
+             (lambda (_p _k msg b bb e)
+               (setq got-msg msg
+                     got-blob
+                     (with-current-buffer b
+                       (buffer-substring-no-properties bb e))))))
+       (should-not (multibyte-string-p wire))
+       (should (= (+ 18 jlen blen) (length wire)))
+       (should (= blen 3))
+       (nnus-ipc-test--feed proc wire 7)
+       (should (equal (plist-get (plist-get got-msg :p) :text)
+                      "你好世界 café"))
+       (should (equal got-blob blob))))))
+
+(ert-deftest nnus-ipc-corrupt-json-triggers-protocol-error-p ()
+  "Verify invalid JSON invokes protocol error and clears pending."
+  (nnus-ipc-test--with-pipe
+   (lambda (proc buf)
+     (let* ((perr nil)
+            (entry (cons 1 (list :done nil)))
+            (nnus-ipc--protocol-error-function
+             (lambda (p pos)
+               (setq perr pos)
+               (nnus-ipc--default-protocol-error p pos))))
+       (process-put proc 'nnus-ipc-pending (list entry))
+       (nnus-ipc--filter proc "0000000300000000r\n{{{")
+       (should (eql perr 1))
+       (should (plist-get (cdr entry) :done))
+       (should (null (process-get proc 'nnus-ipc-pending)))
+       (should (= (with-current-buffer buf (buffer-size)) 0))))))
+
+(ert-deftest nnus-ipc-sentinel-clears-pending-on-disconnect-p ()
+  "Verify sentinel wakes and clears pending requests on disconnect."
+  (nnus-ipc-test--with-pipe
+   (lambda (proc _buf)
+     (let ((entry (cons 42 (list :done nil))))
+       (process-put proc 'nnus-ipc-pending (list entry))
+       (delete-process proc)
+       (nnus-ipc--sentinel proc "deleted\n")
+       (should (plist-get (cdr entry) :done))
+       (should (equal (plist-get (plist-get (plist-get (cdr entry) :msg)
+                                            :e)
+                                 :code)
+                      "disconnected"))
+       (should (null (process-get proc 'nnus-ipc-pending)))))))
 
 (ert-deftest nnus-ipc-live-daemon-ping-p ()
   "Verify live `nnusd' handshake and 40 KiB echo when NNUSD_BIN is set."

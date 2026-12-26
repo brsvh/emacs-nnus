@@ -165,6 +165,10 @@ Caller owns the batch-tail `delete-region' cleanup."
                              (json-error
                               (message "nnus-ipc: bad JSON frame: %S"
                                        err)
+                              (setq nnus-ipc--rx-cursor (point-max)
+                                    more nil)
+                              (funcall nnus-ipc--protocol-error-function
+                                       proc c)
                               nil))))
                       (when msg
                         (condition-case-unless-debug err
@@ -239,6 +243,7 @@ Copies raw blob `[BBEG, END)' out of BUF while still valid."
 (defun nnus-ipc--default-protocol-error (proc pos)
   "Handle a framing or wire-limit violation on PROC at POS."
   (let ((pending (process-get proc 'nnus-ipc-pending)))
+    (process-put proc 'nnus-ipc-pending nil)
     (dolist (item pending)
       (unless (plist-get (cdr item) :done)
         (setcdr item
@@ -256,6 +261,7 @@ Copies raw blob `[BBEG, END)' out of BUF while still valid."
   "Wake pending synchronous requests when PROC closes."
   (unless (process-live-p proc)
     (let ((pending (process-get proc 'nnus-ipc-pending)))
+      (process-put proc 'nnus-ipc-pending nil)
       (dolist (item pending)
         (unless (plist-get (cdr item) :done)
           (setcdr item
@@ -291,6 +297,8 @@ Waits up to TIMEOUT seconds (default 10) and returns a cons cell
              proc (max 0.01 (min 0.2 (- deadline (float-time))))))
           (let ((res (cdr entry)))
             (unless (plist-get res :done)
+              (unless (process-live-p proc)
+                (error "Daemon disconnected waiting for `%s'" method))
               (error "Timed out waiting for nnusd reply to `%s'"
                      method))
             (let ((kind (plist-get res :kind))

@@ -182,7 +182,7 @@ pub(crate) fn try_enable_dir_nocomp(dir: &Path) -> io::Result<bool> {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::ffi::{CString, c_int, c_long, c_ulong};
+    use std::ffi::{CString, c_int};
     use std::fs::File;
     use std::io;
     use std::mem::MaybeUninit;
@@ -194,18 +194,18 @@ mod linux {
 
     // Linux ext2/btrfs inode flag ioctls (`linux/fs.h`).
     #[cfg(test)]
-    const FS_COMPR_FL: c_long = 0x0000_0004;
-    const FS_NOCOMP_FL: c_long = 0x0000_0400;
+    const FS_COMPR_FL: c_int = 0x0000_0004;
+    const FS_NOCOMP_FL: c_int = 0x0000_0400;
 
     #[cfg(target_pointer_width = "64")]
-    const FS_IOC_GETFLAGS: c_ulong = 0x8008_6601;
+    const FS_IOC_GETFLAGS: libc::Ioctl = 0x8008_6601 as libc::Ioctl;
     #[cfg(target_pointer_width = "32")]
-    const FS_IOC_GETFLAGS: c_ulong = 0x8004_6601;
+    const FS_IOC_GETFLAGS: libc::Ioctl = 0x8004_6601 as libc::Ioctl;
 
     #[cfg(all(test, target_pointer_width = "64"))]
-    const FS_IOC_SETFLAGS: c_ulong = 0x4008_6602;
+    const FS_IOC_SETFLAGS: libc::Ioctl = 0x4008_6602 as libc::Ioctl;
     #[cfg(all(test, target_pointer_width = "32"))]
-    const FS_IOC_SETFLAGS: c_ulong = 0x4004_6602;
+    const FS_IOC_SETFLAGS: libc::Ioctl = 0x4004_6602 as libc::Ioctl;
 
     fn fs_type_name(magic: i64) -> String {
         match magic {
@@ -303,20 +303,20 @@ mod linux {
         )
     }
 
-    fn get_inode_flags(file: &File) -> io::Result<c_long> {
-        let mut flags: c_long = 0;
+    fn get_inode_flags(file: &File) -> io::Result<c_int> {
+        let mut flags: c_int = 0;
         #[expect(
             unsafe_code,
             reason = "Linux FS_IOC_GETFLAGS ioctl for FS_NOCOMP_FL"
         )]
         let rc: c_int = unsafe {
             // SAFETY: `file.as_raw_fd()` is a live open descriptor
-            // and `&mut flags` is valid writable `c_long` storage for
-            // `FS_IOC_GETFLAGS`.
+            // and `&mut flags` is valid writable `c_int` storage for
+            // Linux `fs/ioctl.c` `FS_IOC_GETFLAGS`.
             libc::ioctl(
                 file.as_raw_fd(),
                 FS_IOC_GETFLAGS,
-                &mut flags as *mut c_long,
+                &mut flags as *mut c_int,
             )
         };
         if rc != 0 {
@@ -414,18 +414,19 @@ mod linux {
             Err(err) => return Err(err),
         };
 
-        let mut next_flags = (flags & !FS_COMPR_FL) | FS_NOCOMP_FL;
+        let mut next_flags: c_int =
+            (flags & !FS_COMPR_FL) | FS_NOCOMP_FL;
         #[expect(
             unsafe_code,
             reason = "Linux FS_IOC_SETFLAGS ioctl for FS_NOCOMP_FL"
         )]
         let rc: c_int = unsafe {
             // SAFETY: `file.as_raw_fd()` is a live open directory fd
-            // and `&mut next_flags` points to valid `c_long` storage.
+            // and `&mut next_flags` points to valid `c_int` storage.
             libc::ioctl(
                 file.as_raw_fd(),
                 FS_IOC_SETFLAGS,
-                &mut next_flags as *mut c_long,
+                &mut next_flags as *mut c_int,
             )
         };
 
