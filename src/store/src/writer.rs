@@ -2554,6 +2554,12 @@ impl WriterEngine {
                     folder.get()
                 ))
             })?;
+        if new_epoch.get() == old_epoch {
+            return Err(StoreError::InvalidInput(
+                "new_epoch must differ from current folder epoch"
+                    .to_owned(),
+            ));
+        }
 
         // 1. Load old_num -> aid mapping from old_epoch memberships.
         let mut old_num_to_aid: HashMap<u32, i64> = HashMap::new();
@@ -2582,7 +2588,7 @@ impl WriterEngine {
         {
             let mut sel_msg = tx.prepare_cached(concat!(
                 "SELECT id FROM message ",
-                "WHERE mid_h = ?1 AND mid = ?2"
+                "WHERE mid_h = ?1 AND mid = ?2 AND state > 0"
             ))?;
             let mut ins_mem = tx.prepare_cached(concat!(
                 "INSERT OR IGNORE INTO membership(",
@@ -4886,6 +4892,86 @@ mod tests {
         assert_eq!(subj2.as_deref(), Some("S2"));
 
         w.shutdown().map_err(|e| e.to_string())?;
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn remap_folder_epoch_rejects_same_epoch_and_skips_phantoms()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir()
+            .join(format!("nnus-r9-02-remap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let db = dir.join("meta.sqlite");
+
+        let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let acct = w
+            .ensure_account("nntp", "local", "{}")
+            .map_err(|e| e.to_string())?;
+        let r1 = OverviewRow::from_fields(
+            "g.rm",
+            10,
+            "Forgotten Real".to_owned(),
+            "A <a@ex>".to_owned(),
+            "Fri, 26 Dec 2026 07:00:00 +0000",
+            "<real-fg@ex>",
+            "",
+            Some(100),
+            Some(4),
+        )
+        .ok_or_else(|| "bad row".to_owned())?;
+        let _ = w
+            .import_overviews(acct, vec![r1])
+            .map_err(|e| e.to_string())?;
+        let _ = w
+            .ensure_phantoms(vec!["ghost-remap@ex".to_owned()])
+            .map_err(|e| e.to_string())?;
+
+        let fid: FolderId = w
+            .with_write_tx(|tx| {
+                tx.execute(
+                    concat!(
+                        "UPDATE message SET xflags = xflags | 4, ",
+                        "subject = NULL, author = NULL, refs = NULL ",
+                        "WHERE mid = 'real-fg@ex'"
+                    ),
+                    [],
+                )?;
+                let id: i64 = tx.query_row(
+                    "SELECT id FROM folder WHERE name = 'g.rm'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok(FolderId::new(id))
+            })
+            .map_err(|e| e.to_string())?;
+
+        // Same-epoch remap must be rejected.
+        let same_err = w.remap_folder_epoch(
+            fid,
+            Epoch::new(0),
+            vec![(1, "<real-fg@ex>".to_owned())],
+        );
+        assert!(matches!(same_err, Err(StoreError::InvalidInput(_))));
+
+        // Epoch 1 remap skips state=0 phantom, remaps state=1 row.
+        let rep = w
+            .remap_folder_epoch(
+                fid,
+                Epoch::new(1),
+                vec![
+                    (1, "<ghost-remap@ex>".to_owned()),
+                    (2, "<real-fg@ex>".to_owned()),
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(rep.remapped_memberships, 1);
+
+        w.shutdown().map_err(|e| e.to_string())?;
+        let r = StoreReader::open(&db).map_err(|e| e.to_string())?;
+        let v = r.verify().map_err(|e| e.to_string())?;
+        assert!(v.ok, "verify failed: {:?}", v.errors);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
