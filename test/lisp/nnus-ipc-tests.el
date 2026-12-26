@@ -260,6 +260,44 @@
        (should (null (process-get proc 'nnus-ipc-pending)))
        (should (= (with-current-buffer buf (buffer-size)) 0))))))
 
+(ert-deftest nnus-ipc-non-object-json-triggers-protocol-error-p ()
+  "Verify non-object or trailing JSON triggers protocol error."
+  (dolist (bad '("null" "123" "[1,2]" "\"str\"" "true" "{\"i\":1}x"))
+    (nnus-ipc-test--with-pipe
+     (lambda (proc buf)
+       (let* ((perr nil)
+              (dispatched 0)
+              (entry (cons 1 (list :done nil)))
+              (nnus-ipc--protocol-error-function
+               (lambda (p pos)
+                 (setq perr pos)
+                 (nnus-ipc--default-protocol-error p pos)))
+              (nnus-ipc--dispatch-function
+               (lambda (&rest _) (setq dispatched (1+ dispatched)))))
+         (process-put proc 'nnus-ipc-pending (list entry))
+         (nnus-ipc--filter proc (nnus-ipc-test--frame ?r bad))
+         (should (eql perr 1))
+         (should (= dispatched 0))
+         (should (plist-get (cdr entry) :done))
+         (should (null (process-get proc 'nnus-ipc-pending)))
+         (should (= (with-current-buffer buf (buffer-size)) 0)))))))
+
+(ert-deftest nnus-ipc-disconnect-in-dispatch-does-not-error-p ()
+  "Verify disconnecting inside a callback stops draining cleanly."
+  (nnus-ipc-test--with-pipe
+   (lambda (proc buf)
+     (let* ((seen nil)
+            (nnus-ipc--dispatch-function
+             (lambda (p _k msg _b _bb _e)
+               (push (plist-get msg :i) seen)
+               (nnus-ipc-disconnect p)))
+            (data (concat
+                   (nnus-ipc-test--frame ?e "{\"i\":1,\"m\":\"a\"}")
+                   (nnus-ipc-test--frame ?e "{\"i\":2,\"m\":\"b\"}"))))
+       (nnus-ipc--filter proc data)
+       (should (equal seen '(1)))
+       (should-not (buffer-live-p buf))))))
+
 (ert-deftest nnus-ipc-sentinel-clears-pending-on-disconnect-p ()
   "Verify sentinel wakes and clears pending requests on disconnect."
   (nnus-ipc-test--with-pipe

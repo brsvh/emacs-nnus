@@ -118,7 +118,7 @@ NAME defaults to \" *nnus-ipc*\"."
          (string-to-number s 16))))
 
 (defun nnus-ipc--parse-json (beg end)
-  "Decode UTF-8 JSON in [BEG, END) of the current unibyte buffer."
+  "Decode UTF-8 JSON object in [BEG, END) of current unibyte buffer."
   (let ((src (current-buffer))
         (dst (nnus-ipc--scratch)))
     (with-current-buffer dst
@@ -127,16 +127,25 @@ NAME defaults to \" *nnus-ipc*\"."
       (decode-coding-region beg end 'utf-8-unix dst))
     (with-current-buffer dst
       (goto-char (point-min))
-      (json-parse-buffer :object-type 'plist
-                         :array-type 'array
-                         :null-object nil
-                         :false-object :false))))
+      (skip-chars-forward " \t\r\n")
+      (unless (eq (char-after) ?{)
+        (signal 'json-parse-error
+                (list "IPC frame JSON must be an object" (point))))
+      (let ((obj (json-parse-buffer :object-type 'plist
+                                    :array-type 'array
+                                    :null-object nil
+                                    :false-object :false)))
+        (skip-chars-forward " \t\r\n")
+        (unless (eobp)
+          (signal 'json-trailing-content
+                  (list "trailing data in IPC JSON frame" (point))))
+        obj))))
 
 (defun nnus-ipc--drain (proc buf)
   "Dispatch every complete frame in BUF for PROC.
 Caller owns the batch-tail `delete-region' cleanup."
   (let ((more t))
-    (while more
+    (while (and more (buffer-live-p buf))
       (setq more nil)
       (with-current-buffer buf
         (let ((c nnus-ipc--rx-cursor))
@@ -159,18 +168,18 @@ Caller owns the batch-tail `delete-region' cleanup."
                   (when (<= end (point-max))
                     (setq nnus-ipc--rx-cursor end
                           more t)
-                    (let ((msg
-                           (condition-case err
-                               (nnus-ipc--parse-json jbeg bbeg)
-                             (json-error
-                              (message "nnus-ipc: bad JSON frame: %S"
-                                       err)
-                              (setq nnus-ipc--rx-cursor (point-max)
-                                    more nil)
-                              (funcall nnus-ipc--protocol-error-function
-                                       proc c)
-                              nil))))
-                      (when msg
+                    (let ((parsed-ok nil)
+                          (msg nil))
+                      (condition-case err
+                          (setq msg (nnus-ipc--parse-json jbeg bbeg)
+                                parsed-ok t)
+                        (json-error
+                         (message "nnus-ipc: bad JSON frame: %S" err)
+                         (setq nnus-ipc--rx-cursor (point-max)
+                               more nil)
+                         (funcall nnus-ipc--protocol-error-function
+                                  proc c)))
+                      (when parsed-ok
                         (condition-case-unless-debug err
                             (funcall nnus-ipc--dispatch-function
                                      proc kind msg buf bbeg end)
