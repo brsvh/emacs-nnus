@@ -1410,6 +1410,25 @@ impl NntpConn<ReadOnly> {
         self.write_wire(&wire).await
     }
 
+    /// Re-query `CAPABILITIES` on an open connection to verify wire
+    /// liveness and refresh advertised server extensions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NntpError`] on I/O, timeout, or protocol failure.
+    pub async fn refresh_capabilities(
+        &mut self,
+    ) -> Result<Capabilities, NntpError> {
+        if self.is_poisoned() {
+            return Err(NntpError::ConnectionPoisoned);
+        }
+        self.in_flight = true;
+        let res = self.query_capabilities().await;
+        self.in_flight = false;
+        let _ = res?;
+        Ok(self.caps.clone())
+    }
+
     /// List active newsgroups via `LIST ACTIVE`.
     ///
     /// # Errors

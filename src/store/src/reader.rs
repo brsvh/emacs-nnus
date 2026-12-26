@@ -148,6 +148,10 @@ pub struct ServerRow {
     pub caps: Option<String>,
     /// Server state code (`server.state`).
     pub state: i64,
+    /// UTC timestamp of the last successful `LIST ACTIVE` sync.
+    pub active_fetched: Option<i64>,
+    /// True when this server is an unpromoted ad-hoc foreign server.
+    pub ephemeral: bool,
     /// Total groups associated with this server.
     pub group_count: i64,
     /// Subscribed (`level <= 5`) groups on this server.
@@ -1387,7 +1391,7 @@ impl StoreReader {
     pub fn server_list(&self) -> Result<Vec<ServerRow>, StoreError> {
         let mut stmt = self.conn.prepare(concat!(
             "SELECT s.id, s.kind, s.name, s.config, s.caps, ",
-            "s.state, COUNT(g.id), ",
+            "s.state, s.active_fetched, s.ephemeral, COUNT(g.id), ",
             "COALESCE(SUM(CASE WHEN g.level <= ?1 ",
             "THEN 1 ELSE 0 END), 0) ",
             "FROM server s ",
@@ -1403,8 +1407,10 @@ impl StoreReader {
                 config: r.get(3)?,
                 caps: r.get(4)?,
                 state: r.get(5)?,
-                group_count: r.get(6)?,
-                subscribed_count: r.get(7)?,
+                active_fetched: r.get(6)?,
+                ephemeral: r.get::<_, i64>(7)? != 0,
+                group_count: r.get(8)?,
+                subscribed_count: r.get(9)?,
             })
         })?;
         let mut out = Vec::new();
@@ -1427,7 +1433,8 @@ impl StoreReader {
             .query_row(
                 concat!(
                     "SELECT s.id, s.kind, s.name, s.config, s.caps, ",
-                    "s.state, COUNT(g.id), ",
+                    "s.state, s.active_fetched, s.ephemeral, ",
+                    "COUNT(g.id), ",
                     "COALESCE(SUM(CASE WHEN g.level <= ?1 ",
                     "THEN 1 ELSE 0 END), 0) ",
                     "FROM server s ",
@@ -1444,8 +1451,10 @@ impl StoreReader {
                         config: r.get(3)?,
                         caps: r.get(4)?,
                         state: r.get(5)?,
-                        group_count: r.get(6)?,
-                        subscribed_count: r.get(7)?,
+                        active_fetched: r.get(6)?,
+                        ephemeral: r.get::<_, i64>(7)? != 0,
+                        group_count: r.get(8)?,
+                        subscribed_count: r.get(9)?,
                     })
                 },
             )
@@ -1466,7 +1475,8 @@ impl StoreReader {
             .query_row(
                 concat!(
                     "SELECT s.id, s.kind, s.name, s.config, s.caps, ",
-                    "s.state, COUNT(g.id), ",
+                    "s.state, s.active_fetched, s.ephemeral, ",
+                    "COUNT(g.id), ",
                     "COALESCE(SUM(CASE WHEN g.level <= ?1 ",
                     "THEN 1 ELSE 0 END), 0) ",
                     "FROM server s ",
@@ -1483,13 +1493,71 @@ impl StoreReader {
                         config: r.get(3)?,
                         caps: r.get(4)?,
                         state: r.get(5)?,
-                        group_count: r.get(6)?,
-                        subscribed_count: r.get(7)?,
+                        active_fetched: r.get(6)?,
+                        ephemeral: r.get::<_, i64>(7)? != 0,
+                        group_count: r.get(8)?,
+                        subscribed_count: r.get(9)?,
                     })
                 },
             )
             .optional()
             .map_err(StoreError::from)
+    }
+
+    /// Return subscribed (`level <= 5`) groups whose active status is
+    /// `'x'` or which were absent from the owning server's latest
+    /// `LIST ACTIVE` refresh (`active_seen < server.active_fetched`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn bogus_subscribed_groups(
+        &self,
+        server: Option<ServerId>,
+    ) -> Result<Vec<(i64, String, String)>, StoreError> {
+        let mut out = Vec::new();
+        if let Some(sid) = server {
+            let mut stmt = self.conn.prepare(concat!(
+                "SELECT g.id, s.name, g.name ",
+                "FROM group_info g ",
+                "JOIN server s ON s.id = g.server ",
+                "WHERE g.level <= ?1 AND s.id = ?2 ",
+                "AND s.kind != 'local' ",
+                "AND (TRIM(COALESCE(g.active_status, '')) = 'x' ",
+                "OR (s.active_fetched IS NOT NULL ",
+                "AND COALESCE(g.active_seen, 0) ",
+                "< s.active_fetched)) ",
+                "ORDER BY g.pos ASC, g.id ASC"
+            ))?;
+            let rows = stmt.query_map(
+                (LEVEL_SUBSCRIBED_MAX, sid.get()),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(concat!(
+                "SELECT g.id, s.name, g.name ",
+                "FROM group_info g ",
+                "JOIN server s ON s.id = g.server ",
+                "WHERE g.level <= ?1 ",
+                "AND s.kind != 'local' ",
+                "AND (TRIM(COALESCE(g.active_status, '')) = 'x' ",
+                "OR (s.active_fetched IS NOT NULL ",
+                "AND COALESCE(g.active_seen, 0) ",
+                "< s.active_fetched)) ",
+                "ORDER BY g.pos ASC, g.id ASC"
+            ))?;
+            let rows = stmt
+                .query_map([LEVEL_SUBSCRIBED_MAX], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
     }
 
     /// Browse groups belonging to `server` with optional case-

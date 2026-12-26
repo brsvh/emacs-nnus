@@ -395,14 +395,82 @@ struct WriterOutcome {
 pub async fn test_nntp_server(
     resolved: &ResolvedNntpServer,
 ) -> Result<ServerTestReport, SyncError> {
+    probe_nntp_server(resolved, None).await
+}
+
+/// Probe connectivity, TLS/`STARTTLS`, authentication, and
+/// `COMPRESS DEFLATE` negotiation against one NNTP server in
+/// read-only mode.
+///
+/// When `pool` is `Some`, acquires through the server pool so an
+/// opened connection warms the pool (verifying live responsiveness
+/// via `CAPABILITIES` when an idle socket is reused).
+///
+/// # Errors
+///
+/// Returns [`SyncError`] on connection, TLS, authentication, or
+/// protocol failure.
+pub async fn probe_nntp_server(
+    resolved: &ResolvedNntpServer,
+    pool: Option<&ServerPool>,
+) -> Result<ServerTestReport, SyncError> {
     let started = Instant::now();
-    let conn = NntpConn::connect_readonly_configured(
-        resolved.connect.clone(),
-        resolved.auth.clone(),
-    )
-    .await?;
-    let caps = conn.capabilities().clone();
-    let audit = conn.quit().await?;
+    let (caps, audit) = if let Some(p) = pool {
+        let mut pooled = p.acquire().await?;
+        let reused = pooled.was_reused();
+        if reused {
+            let probe = match pooled.conn_mut() {
+                Some(c) => c.refresh_capabilities().await,
+                None => Err(nnus_nntp::NntpError::ConnectionPoisoned),
+            };
+            match probe {
+                Ok(caps) => {
+                    let audit = pooled.conn_mut().map_or_else(
+                        VerbAudit::default,
+                        NntpConn::take_audit,
+                    );
+                    (caps, audit)
+                }
+                Err(_) => {
+                    pooled.discard();
+                    drop(pooled);
+                    let mut fresh = p.acquire_fresh().await?;
+                    let caps = fresh
+                        .conn_mut()
+                        .ok_or(
+                            nnus_nntp::NntpError::ConnectionPoisoned,
+                        )?
+                        .capabilities()
+                        .clone();
+                    let audit = fresh.conn_mut().map_or_else(
+                        VerbAudit::default,
+                        NntpConn::take_audit,
+                    );
+                    (caps, audit)
+                }
+            }
+        } else {
+            let caps = pooled
+                .conn_mut()
+                .ok_or(nnus_nntp::NntpError::ConnectionPoisoned)?
+                .capabilities()
+                .clone();
+            let audit = pooled.conn_mut().map_or_else(
+                VerbAudit::default,
+                NntpConn::take_audit,
+            );
+            (caps, audit)
+        }
+    } else {
+        let conn = NntpConn::connect_readonly_configured(
+            resolved.connect.clone(),
+            resolved.auth.clone(),
+        )
+        .await?;
+        let caps = conn.capabilities().clone();
+        let audit = conn.quit().await?;
+        (caps, audit)
+    };
 
     Ok(ServerTestReport {
         server: resolved.server_name.clone(),
@@ -480,15 +548,24 @@ pub async fn sync_nntp_active_list(
     let db_owned = db_path.to_path_buf();
     let srv_name = resolved.server_name.clone();
     let srv_cfg_json = resolved.redacted_config_json.clone();
+    let from_cfg = resolved.from_config_file;
 
     let groups_discovered = tokio::task::spawn_blocking(
         move || -> Result<usize, SyncError> {
             let writer = StoreWriter::open(&db_owned)?;
-            let sid = writer.upsert_server_config(
-                "nntp",
-                &srv_name,
-                &srv_cfg_json,
-            )?;
+            let sid = if from_cfg {
+                writer.upsert_server_config(
+                    "nntp",
+                    &srv_name,
+                    &srv_cfg_json,
+                )?
+            } else {
+                writer.ensure_server(
+                    "nntp",
+                    &srv_name,
+                    &srv_cfg_json,
+                )?
+            };
             writer.update_server_caps(sid, &caps_json)?;
             let count =
                 writer.upsert_active_groups(sid, entries, now)?;

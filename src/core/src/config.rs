@@ -31,6 +31,12 @@ pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 120;
 /// Default network I/O timeout in seconds.
 pub const DEFAULT_IO_TIMEOUT_SECS: u64 = 30;
 
+/// Default TTL for cached server active lists (24 hours).
+pub const DEFAULT_ACTIVE_TTL_SECS: u64 = 86_400;
+
+/// Default TTL for cached newsgroup descriptions (7 days).
+pub const DEFAULT_DESCRIPTION_TTL_SECS: u64 = 604_800;
+
 /// Default external credential command timeout in seconds.
 pub const DEFAULT_AUTH_TIMEOUT_SECS: u64 = 30;
 
@@ -91,6 +97,17 @@ impl NnusConfig {
                 "general.io_timeout_secs must be >= 1".to_owned(),
             ));
         }
+        if self.general.active_ttl_secs == 0 {
+            return Err(CoreError::InvalidConfig(
+                "general.active_ttl_secs must be >= 1".to_owned(),
+            ));
+        }
+        if self.general.description_ttl_secs == 0 {
+            return Err(CoreError::InvalidConfig(
+                "general.description_ttl_secs must be >= 1"
+                    .to_owned(),
+            ));
+        }
         for (name, srv) in &self.servers {
             validate_server_name(name)?;
             srv.validate(name, &self.general)?;
@@ -120,6 +137,70 @@ impl NnusConfig {
     }
 }
 
+/// On-demand cache revalidation strategy for server active lists and
+/// newsgroup descriptions.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RefreshPolicy {
+    /// Serve cached rows immediately and silently revalidate in the
+    /// background when uncached or older than the configured TTL.
+    #[default]
+    Ttl,
+    /// Serve cached rows immediately and never auto-refresh except
+    /// for first-time cold loads; refresh only on explicit commands.
+    Manual,
+    /// Serve cached rows immediately and always revalidate in the
+    /// background.
+    Always,
+}
+
+impl RefreshPolicy {
+    /// Return the canonical TOML/JSON value string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ttl => "ttl",
+            Self::Manual => "manual",
+            Self::Always => "always",
+        }
+    }
+}
+
+/// Credential gate applied to silent background tasks (periodic
+/// pre-warm timers and TTL/always silent revalidation).
+///
+/// Explicit user-initiated refreshes always bypass this gate.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BackgroundAuthPolicy {
+    /// Allow silent refreshes for anonymous servers, non-interactive
+    /// secret files, and servers whose credentials are already warm
+    /// in memory; skip cold interactive credential helpers.
+    #[default]
+    WarmOrNoninteractive,
+    /// Allow silent refreshes for anonymous servers only.
+    AnonymousOnly,
+    /// Allow silent refreshes to invoke external credential helpers
+    /// even when credentials are cold.
+    AllowCold,
+}
+
+impl BackgroundAuthPolicy {
+    /// Return the canonical TOML/JSON value string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WarmOrNoninteractive => "warm-or-noninteractive",
+            Self::AnonymousOnly => "anonymous-only",
+            Self::AllowCold => "allow-cold",
+        }
+    }
+}
+
 /// Global configuration defaults under `[general]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -133,6 +214,29 @@ pub struct GeneralConfig {
     /// Default network I/O timeout in seconds.
     #[serde(default = "default_io_timeout_secs")]
     pub io_timeout_secs: u64,
+    /// On-demand revalidation policy for `LIST ACTIVE` caches.
+    #[serde(default)]
+    pub active_refresh: RefreshPolicy,
+    /// Freshness TTL in seconds for `LIST ACTIVE` caches.
+    #[serde(default = "default_active_ttl_secs")]
+    pub active_ttl_secs: u64,
+    /// On-demand revalidation policy for `LIST NEWSGROUPS` caches.
+    #[serde(default)]
+    pub description_refresh: RefreshPolicy,
+    /// Freshness TTL in seconds for `LIST NEWSGROUPS` caches.
+    #[serde(default = "default_description_ttl_secs")]
+    pub description_ttl_secs: u64,
+    /// Credential gate for silent background and TTL refreshes.
+    #[serde(default)]
+    pub background_auth: BackgroundAuthPolicy,
+    /// Periodic subscribed-group overview sync interval in seconds
+    /// (`0` disables periodic sync).
+    #[serde(default)]
+    pub auto_sync_interval_secs: u64,
+    /// Periodic `LIST ACTIVE` refresh interval in seconds
+    /// (`0` disables periodic active-list refresh).
+    #[serde(default)]
+    pub auto_active_interval_secs: u64,
 }
 
 impl Default for GeneralConfig {
@@ -141,6 +245,13 @@ impl Default for GeneralConfig {
             default_overview_depth: DEFAULT_OVERVIEW_DEPTH,
             idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
             io_timeout_secs: DEFAULT_IO_TIMEOUT_SECS,
+            active_refresh: RefreshPolicy::default(),
+            active_ttl_secs: DEFAULT_ACTIVE_TTL_SECS,
+            description_refresh: RefreshPolicy::default(),
+            description_ttl_secs: DEFAULT_DESCRIPTION_TTL_SECS,
+            background_auth: BackgroundAuthPolicy::default(),
+            auto_sync_interval_secs: 0,
+            auto_active_interval_secs: 0,
         }
     }
 }
@@ -155,6 +266,14 @@ const fn default_idle_timeout_secs() -> u64 {
 
 const fn default_io_timeout_secs() -> u64 {
     DEFAULT_IO_TIMEOUT_SECS
+}
+
+const fn default_active_ttl_secs() -> u64 {
+    DEFAULT_ACTIVE_TTL_SECS
+}
+
+const fn default_description_ttl_secs() -> u64 {
+    DEFAULT_DESCRIPTION_TTL_SECS
 }
 
 const fn default_read_only() -> bool {
@@ -381,6 +500,21 @@ impl AuthConfig {
         }
     }
 
+    /// Return whether resolving this provider is guaranteed not to
+    /// invoke an interactive `pinentry` prompt.
+    #[must_use]
+    pub fn is_noninteractive(&self) -> bool {
+        match self {
+            Self::File { .. } => true,
+            Self::Authinfo { file: Some(p), .. } => {
+                p.extension().and_then(|e| e.to_str()) != Some("gpg")
+            }
+            Self::Pass { .. }
+            | Self::Command { .. }
+            | Self::Authinfo { file: None, .. } => false,
+        }
+    }
+
     /// Return the effective subprocess timeout in seconds.
     #[must_use]
     pub fn timeout_secs(&self) -> u64 {
@@ -545,6 +679,29 @@ pub struct ServerConfig {
     /// Per-server I/O timeout in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub io_timeout_secs: Option<u64>,
+    /// Per-server on-demand `LIST ACTIVE` refresh policy override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_refresh: Option<RefreshPolicy>,
+    /// Per-server `LIST ACTIVE` cache TTL override in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_ttl_secs: Option<u64>,
+    /// Per-server `LIST NEWSGROUPS` refresh policy override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description_refresh: Option<RefreshPolicy>,
+    /// Per-server `LIST NEWSGROUPS` cache TTL override in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description_ttl_secs: Option<u64>,
+    /// Per-server background credential gate override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_auth: Option<BackgroundAuthPolicy>,
+    /// Per-server periodic overview sync interval override (`0` =
+    /// disabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_sync_interval_secs: Option<u64>,
+    /// Per-server periodic active-list refresh interval override
+    /// (`0` = disabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_active_interval_secs: Option<u64>,
     /// Optional pluggable credential source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<AuthConfig>,
@@ -670,6 +827,75 @@ impl ServerConfig {
         self.io_timeout_secs.unwrap_or(general.io_timeout_secs)
     }
 
+    /// Return the effective `LIST ACTIVE` refresh policy.
+    #[must_use]
+    pub fn effective_active_refresh(
+        &self,
+        general: &GeneralConfig,
+    ) -> RefreshPolicy {
+        self.active_refresh.unwrap_or(general.active_refresh)
+    }
+
+    /// Return the effective `LIST ACTIVE` TTL in seconds.
+    #[must_use]
+    pub fn effective_active_ttl_secs(
+        &self,
+        general: &GeneralConfig,
+    ) -> u64 {
+        self.active_ttl_secs.unwrap_or(general.active_ttl_secs)
+    }
+
+    /// Return the effective `LIST NEWSGROUPS` refresh policy.
+    #[must_use]
+    pub fn effective_description_refresh(
+        &self,
+        general: &GeneralConfig,
+    ) -> RefreshPolicy {
+        self.description_refresh
+            .unwrap_or(general.description_refresh)
+    }
+
+    /// Return the effective `LIST NEWSGROUPS` TTL in seconds.
+    #[must_use]
+    pub fn effective_description_ttl_secs(
+        &self,
+        general: &GeneralConfig,
+    ) -> u64 {
+        self.description_ttl_secs
+            .unwrap_or(general.description_ttl_secs)
+    }
+
+    /// Return the effective silent background credential gate.
+    #[must_use]
+    pub fn effective_background_auth(
+        &self,
+        general: &GeneralConfig,
+    ) -> BackgroundAuthPolicy {
+        self.background_auth.unwrap_or(general.background_auth)
+    }
+
+    /// Return the effective periodic overview sync interval (`0` =
+    /// disabled).
+    #[must_use]
+    pub fn effective_auto_sync_interval_secs(
+        &self,
+        general: &GeneralConfig,
+    ) -> u64 {
+        self.auto_sync_interval_secs
+            .unwrap_or(general.auto_sync_interval_secs)
+    }
+
+    /// Return the effective periodic active-list refresh interval
+    /// (`0` = disabled).
+    #[must_use]
+    pub fn effective_auto_active_interval_secs(
+        &self,
+        general: &GeneralConfig,
+    ) -> u64 {
+        self.auto_active_interval_secs
+            .unwrap_or(general.auto_active_interval_secs)
+    }
+
     /// Validate all invariants for this server definition.
     ///
     /// # Errors
@@ -714,6 +940,16 @@ impl ServerConfig {
                 "servers.{name}.io_timeout_secs must be >= 1"
             )));
         }
+        if self.effective_active_ttl_secs(general) == 0 {
+            return Err(CoreError::InvalidConfig(format!(
+                "servers.{name}.active_ttl_secs must be >= 1"
+            )));
+        }
+        if self.effective_description_ttl_secs(general) == 0 {
+            return Err(CoreError::InvalidConfig(format!(
+                "servers.{name}.description_ttl_secs must be >= 1"
+            )));
+        }
         if let Some(auth) = &self.auth {
             auth.validate(name)?;
             if self.effective_tls() == TlsMode::None
@@ -755,6 +991,17 @@ impl ServerConfig {
             idle_timeout_secs: self
                 .effective_idle_timeout_secs(general),
             io_timeout_secs: self.effective_io_timeout_secs(general),
+            active_refresh: self.effective_active_refresh(general),
+            active_ttl_secs: self.effective_active_ttl_secs(general),
+            description_refresh: self
+                .effective_description_refresh(general),
+            description_ttl_secs: self
+                .effective_description_ttl_secs(general),
+            background_auth: self.effective_background_auth(general),
+            auto_sync_interval_secs: self
+                .effective_auto_sync_interval_secs(general),
+            auto_active_interval_secs: self
+                .effective_auto_active_interval_secs(general),
             auth: self.auth.as_ref().map(|a| RedactedAuthConfig {
                 provider: a.provider_name().to_owned(),
                 mode: a.mode(),
@@ -836,6 +1083,27 @@ pub struct RedactedServerConfig {
     pub idle_timeout_secs: u64,
     /// Per-operation I/O timeout in seconds.
     pub io_timeout_secs: u64,
+    /// Effective `LIST ACTIVE` refresh policy.
+    #[serde(default)]
+    pub active_refresh: RefreshPolicy,
+    /// Effective `LIST ACTIVE` TTL in seconds.
+    #[serde(default = "default_active_ttl_secs")]
+    pub active_ttl_secs: u64,
+    /// Effective `LIST NEWSGROUPS` refresh policy.
+    #[serde(default)]
+    pub description_refresh: RefreshPolicy,
+    /// Effective `LIST NEWSGROUPS` TTL in seconds.
+    #[serde(default = "default_description_ttl_secs")]
+    pub description_ttl_secs: u64,
+    /// Effective silent background credential gate.
+    #[serde(default)]
+    pub background_auth: BackgroundAuthPolicy,
+    /// Effective periodic overview sync interval in seconds.
+    #[serde(default)]
+    pub auto_sync_interval_secs: u64,
+    /// Effective periodic active-list refresh interval in seconds.
+    #[serde(default)]
+    pub auto_active_interval_secs: u64,
     /// Redacted authentication summary when configured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth: Option<RedactedAuthConfig>,
@@ -1160,6 +1428,96 @@ read_only = true
             &cfg.general,
         )?;
         assert_eq!(&restored, gmane);
+        Ok(())
+    }
+
+    #[test]
+    fn parses_refresh_ttl_background_auth_and_timers()
+    -> Result<(), CoreError> {
+        let raw = r#"
+[general]
+active_refresh = "manual"
+active_ttl_secs = 3600
+description_refresh = "always"
+description_ttl_secs = 7200
+background_auth = "anonymous-only"
+auto_sync_interval_secs = 600
+auto_active_interval_secs = 1800
+
+[servers.s1]
+kind = "nntp"
+host = "news.example.org"
+active_refresh = "ttl"
+active_ttl_secs = 120
+background_auth = "allow-cold"
+auto_active_interval_secs = 0
+
+[servers.s2]
+kind = "nntp"
+host = "news.example.net"
+[servers.s2.auth]
+provider = "file"
+path = "/etc/nnus/secret"
+username = "alice"
+"#;
+        let cfg = NnusConfig::parse_toml(raw)?;
+        assert_eq!(cfg.general.active_refresh, RefreshPolicy::Manual);
+        assert_eq!(cfg.general.active_ttl_secs, 3600);
+        assert_eq!(
+            cfg.general.description_refresh,
+            RefreshPolicy::Always
+        );
+        assert_eq!(cfg.general.description_ttl_secs, 7200);
+        assert_eq!(
+            cfg.general.background_auth,
+            BackgroundAuthPolicy::AnonymousOnly
+        );
+        assert_eq!(cfg.general.auto_sync_interval_secs, 600);
+        assert_eq!(cfg.general.auto_active_interval_secs, 1800);
+
+        let s1 = cfg.server("s1").ok_or_else(|| {
+            CoreError::InvalidConfig("missing s1".to_owned())
+        })?;
+        assert_eq!(
+            s1.effective_active_refresh(&cfg.general),
+            RefreshPolicy::Ttl
+        );
+        assert_eq!(s1.effective_active_ttl_secs(&cfg.general), 120);
+        assert_eq!(
+            s1.effective_background_auth(&cfg.general),
+            BackgroundAuthPolicy::AllowCold
+        );
+        assert_eq!(
+            s1.effective_auto_active_interval_secs(&cfg.general),
+            0
+        );
+        assert_eq!(
+            s1.effective_auto_sync_interval_secs(&cfg.general),
+            600
+        );
+
+        let s2 = cfg.server("s2").ok_or_else(|| {
+            CoreError::InvalidConfig("missing s2".to_owned())
+        })?;
+        assert!(
+            s2.auth
+                .as_ref()
+                .is_some_and(AuthConfig::is_noninteractive)
+        );
+        assert_eq!(
+            s2.effective_active_refresh(&cfg.general),
+            RefreshPolicy::Manual
+        );
+
+        // Zero TTLs must be rejected both globally and per-server.
+        let bad_global = "[general]\nactive_ttl_secs = 0\n";
+        assert!(NnusConfig::parse_toml(bad_global).is_err());
+        let bad_srv = concat!(
+            "[servers.x]\nkind = \"nntp\"\n",
+            "host = \"news.example.org\"\n",
+            "description_ttl_secs = 0\n"
+        );
+        assert!(NnusConfig::parse_toml(bad_srv).is_err());
         Ok(())
     }
 }

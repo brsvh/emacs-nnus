@@ -308,6 +308,13 @@ enum WriteCmd {
         config: String,
         reply: Reply<ServerId>,
     },
+    UpsertEphemeralServer {
+        kind: String,
+        name: String,
+        config: String,
+        ephemeral: bool,
+        reply: Reply<ServerId>,
+    },
     EnsureGroup {
         server: ServerId,
         name: String,
@@ -522,6 +529,13 @@ enum WriteCmd {
     DeleteServerIfUnused {
         server: ServerId,
         reply: Reply<bool>,
+    },
+    DeleteEphemeralServerIfUnsubscribed {
+        server: ServerId,
+        reply: Reply<bool>,
+    },
+    SweepEphemeralServers {
+        reply: Reply<usize>,
     },
     CompactStore {
         reply: Reply<i64>,
@@ -835,6 +849,29 @@ impl StoreWriter {
             kind: kind.to_owned(),
             name: name.to_owned(),
             config: config.to_owned(),
+            reply,
+        })
+    }
+
+    /// Upsert an ad-hoc foreign server, setting `ephemeral = 1` on
+    /// initial insert when `ephemeral` is `true` without downgrading
+    /// an already-promoted permanent server.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on invalid name or SQLite failure.
+    pub fn upsert_ephemeral_server(
+        &self,
+        kind: &str,
+        name: &str,
+        config: &str,
+        ephemeral: bool,
+    ) -> Result<ServerId, StoreError> {
+        self.call(|reply| WriteCmd::UpsertEphemeralServer {
+            kind: kind.to_owned(),
+            name: name.to_owned(),
+            config: config.to_owned(),
+            ephemeral,
             reply,
         })
     }
@@ -1654,6 +1691,40 @@ impl StoreWriter {
         })
     }
 
+    /// Cascade-delete an ephemeral server and its unsubscribed cached
+    /// rows in strict foreign-key order when it has zero kept groups
+    /// (`level <= 7`) and zero `send_queue` entries.
+    ///
+    /// If the server owns any kept group (`level <= 7`), promotes it
+    /// to permanent (`ephemeral = 0`) and returns `Ok(false)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or channel failure.
+    pub fn delete_ephemeral_server_if_unsubscribed(
+        &self,
+        server: ServerId,
+    ) -> Result<bool, StoreError> {
+        self.call(|reply| {
+            WriteCmd::DeleteEphemeralServerIfUnsubscribed {
+                server,
+                reply,
+            }
+        })
+    }
+
+    /// Sweep all unpromoted `ephemeral = 1` servers that have zero
+    /// kept groups (`level <= 7`) and zero `send_queue` entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or channel failure.
+    pub fn sweep_ephemeral_servers(
+        &self,
+    ) -> Result<usize, StoreError> {
+        self.call(|reply| WriteCmd::SweepEphemeralServers { reply })
+    }
+
     /// Run a passive WAL checkpoint and `PRAGMA optimize`, returning
     /// the checkpointed frame count.
     ///
@@ -2013,6 +2084,17 @@ impl WriterEngine {
                             &kind, &name, &config,
                         ));
                 }
+                WriteCmd::UpsertEphemeralServer {
+                    kind,
+                    name,
+                    config,
+                    ephemeral,
+                    reply,
+                } => {
+                    let _ = reply.send(self.upsert_ephemeral_server(
+                        &kind, &name, &config, ephemeral,
+                    ));
+                }
                 WriteCmd::EnsureGroup {
                     server,
                     name,
@@ -2366,6 +2448,20 @@ impl WriterEngine {
                     let _ = reply
                         .send(self.delete_server_if_unused(server));
                 }
+                WriteCmd::DeleteEphemeralServerIfUnsubscribed {
+                    server,
+                    reply,
+                } => {
+                    let _ = reply.send(
+                        self.delete_ephemeral_server_if_unsubscribed(
+                            server,
+                        ),
+                    );
+                }
+                WriteCmd::SweepEphemeralServers { reply } => {
+                    let _ =
+                        reply.send(self.sweep_ephemeral_servers());
+                }
                 WriteCmd::CompactStore { reply } => {
                     let _ = reply.send(self.compact_store());
                 }
@@ -2589,14 +2685,53 @@ impl WriterEngine {
         let tx = self.conn.transaction()?;
         let id: i64 = tx.query_row(
             concat!(
-                "INSERT INTO server(kind, name, config) ",
-                "VALUES (?1, ?2, ?3) ",
+                "INSERT INTO server(kind, name, config, ephemeral) ",
+                "VALUES (?1, ?2, ?3, 0) ",
                 "ON CONFLICT(name) DO UPDATE SET ",
                 "kind = excluded.kind, ",
-                "config = excluded.config ",
+                "config = excluded.config, ",
+                "ephemeral = 0 ",
                 "RETURNING id"
             ),
             (kind, name, config),
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        Ok(ServerId::new(id))
+    }
+
+    fn upsert_ephemeral_server(
+        &mut self,
+        kind: &str,
+        name: &str,
+        config: &str,
+        ephemeral: bool,
+    ) -> Result<ServerId, StoreError> {
+        if name.trim().is_empty() {
+            return Err(StoreError::InvalidInput(
+                "server name must not be empty".to_owned(),
+            ));
+        }
+        if name == BUILTIN_LOCAL_SERVER {
+            return Err(StoreError::InvalidInput(
+                "cannot mark built-in local server ephemeral"
+                    .to_owned(),
+            ));
+        }
+        let eph_i64 = i64::from(ephemeral);
+        let tx = self.conn.transaction()?;
+        let id: i64 = tx.query_row(
+            concat!(
+                "INSERT INTO server(kind, name, config, ephemeral) ",
+                "VALUES (?1, ?2, ?3, ?4) ",
+                "ON CONFLICT(name) DO UPDATE SET ",
+                "kind = excluded.kind, ",
+                "config = excluded.config, ",
+                "ephemeral = CASE WHEN excluded.ephemeral = 0 ",
+                "THEN 0 ELSE server.ephemeral END ",
+                "RETURNING id"
+            ),
+            (kind, name, config, eph_i64),
             |r| r.get(0),
         )?;
         tx.commit()?;
@@ -2644,6 +2779,16 @@ impl WriterEngine {
             "UPDATE group_info SET level = ?1 WHERE id = ?2",
             (lv, group.get()),
         )?;
+        if lv <= 7 {
+            tx.execute(
+                concat!(
+                    "UPDATE server SET ephemeral = 0 ",
+                    "WHERE id = (SELECT server FROM group_info ",
+                    "WHERE id = ?1) AND ephemeral = 1"
+                ),
+                [group.get()],
+            )?;
+        }
         tx.commit()?;
         Ok(prev)
     }
@@ -2659,6 +2804,7 @@ impl WriterEngine {
         }
         let tx = self.conn.transaction()?;
         let mut out = Vec::with_capacity(groups.len());
+        let mut promote_groups: Vec<i64> = Vec::new();
         {
             let mut sel = tx.prepare_cached(
                 "SELECT level FROM group_info WHERE id = ?1",
@@ -2688,7 +2834,20 @@ impl WriterEngine {
                     )?
                 };
                 upd.execute((next, gid.get()))?;
+                if next <= 7 {
+                    promote_groups.push(gid.get());
+                }
                 out.push((gid, next));
+            }
+        }
+        if !promote_groups.is_empty() {
+            let mut promo = tx.prepare_cached(concat!(
+                "UPDATE server SET ephemeral = 0 ",
+                "WHERE id = (SELECT server FROM group_info ",
+                "WHERE id = ?1) AND ephemeral = 1"
+            ))?;
+            for gid in promote_groups {
+                promo.execute([gid])?;
             }
         }
         tx.commit()?;
@@ -2726,6 +2885,15 @@ impl WriterEngine {
                 (lv, gid),
             )?;
             out.push((GroupId::new(gid), name.to_owned(), lv));
+        }
+        if !out.is_empty() && lv <= 7 {
+            tx.execute(
+                concat!(
+                    "UPDATE server SET ephemeral = 0 ",
+                    "WHERE id = ?1 AND ephemeral = 1"
+                ),
+                [sid],
+            )?;
         }
         tx.commit()?;
         Ok(out)
@@ -3046,63 +3214,76 @@ impl WriterEngine {
         entries: &[ActiveGroupEntry],
         now: i64,
     ) -> Result<usize, StoreError> {
-        if entries.is_empty() {
-            return Ok(0);
-        }
         let tx = self.conn.transaction()?;
-        let mut next_pos: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(pos), 0) FROM group_info",
-            [],
-            |r| r.get(0),
+        tx.execute(
+            concat!(
+                "UPDATE group_info SET active_seen = NULL ",
+                "WHERE server = ?1"
+            ),
+            [server.get()],
         )?;
-        let mut existing: HashSet<String> = HashSet::new();
-        {
-            let mut sel = tx.prepare(
-                "SELECT name FROM group_info WHERE server = ?1",
+        if !entries.is_empty() {
+            let mut next_pos: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(pos), 0) FROM group_info",
+                [],
+                |r| r.get(0),
             )?;
-            let rows = sel.query_map([server.get()], |r| {
-                r.get::<_, String>(0)
-            })?;
-            for row in rows {
-                existing.insert(row?);
+            let mut existing: HashSet<String> = HashSet::new();
+            {
+                let mut sel = tx.prepare(
+                    "SELECT name FROM group_info WHERE server = ?1",
+                )?;
+                let rows = sel.query_map([server.get()], |r| {
+                    r.get::<_, String>(0)
+                })?;
+                for row in rows {
+                    existing.insert(row?);
+                }
             }
-        }
-        let mut seen_new: HashSet<&str> =
-            HashSet::with_capacity(entries.len());
-        {
-            let mut stmt = tx.prepare_cached(concat!(
-                "INSERT INTO group_info(",
-                "server, name, kind, level, active_low, ",
-                "active_high, active_status, first_seen, pos",
-                ") VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, ?7, ?8) ",
-                "ON CONFLICT(server, name) DO UPDATE SET ",
-                "active_low = excluded.active_low, ",
-                "active_high = excluded.active_high, ",
-                "active_status = excluded.active_status, ",
-                "first_seen = COALESCE(",
-                "group_info.first_seen, excluded.first_seen)"
-            ))?;
-            for entry in entries {
-                let pos = if !existing.contains(&entry.name)
-                    && seen_new.insert(entry.name.as_str())
-                {
-                    next_pos += 1;
-                    next_pos
-                } else {
-                    0
-                };
-                stmt.execute((
-                    server.get(),
-                    entry.name.as_str(),
-                    LEVEL_ZOMBIE,
-                    entry.low,
-                    entry.high,
-                    entry.status.as_str(),
-                    now,
-                    pos,
+            let mut seen_new: HashSet<&str> =
+                HashSet::with_capacity(entries.len());
+            {
+                let mut stmt = tx.prepare_cached(concat!(
+                    "INSERT INTO group_info(",
+                    "server, name, kind, level, active_low, ",
+                    "active_high, active_status, first_seen, ",
+                    "active_seen, pos",
+                    ") VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, ",
+                    "?7, ?7, ?8) ",
+                    "ON CONFLICT(server, name) DO UPDATE SET ",
+                    "active_low = excluded.active_low, ",
+                    "active_high = excluded.active_high, ",
+                    "active_status = excluded.active_status, ",
+                    "first_seen = COALESCE(",
+                    "group_info.first_seen, excluded.first_seen), ",
+                    "active_seen = excluded.active_seen"
                 ))?;
+                for entry in entries {
+                    let pos = if !existing.contains(&entry.name)
+                        && seen_new.insert(entry.name.as_str())
+                    {
+                        next_pos += 1;
+                        next_pos
+                    } else {
+                        0
+                    };
+                    stmt.execute((
+                        server.get(),
+                        entry.name.as_str(),
+                        LEVEL_ZOMBIE,
+                        entry.low,
+                        entry.high,
+                        entry.status.as_str(),
+                        now,
+                        pos,
+                    ))?;
+                }
             }
         }
+        tx.execute(
+            "UPDATE server SET active_fetched = ?1 WHERE id = ?2",
+            (now, server.get()),
+        )?;
         tx.commit()?;
         Ok(entries.len())
     }
@@ -5418,6 +5599,111 @@ impl WriterEngine {
         };
         tx.commit()?;
         Ok(deleted)
+    }
+
+    fn delete_ephemeral_server_if_unsubscribed(
+        &mut self,
+        server: ServerId,
+    ) -> Result<bool, StoreError> {
+        let tx = self.conn.transaction()?;
+        let row: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT kind, ephemeral FROM server WHERE id = ?1",
+                [server.get()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((kind, eph)) = row else {
+            return Ok(false);
+        };
+        if kind == BUILTIN_LOCAL_SERVER_KIND || eph == 0 {
+            return Ok(false);
+        }
+        let kept_groups: i64 = tx.query_row(
+            concat!(
+                "SELECT COUNT(*) FROM group_info ",
+                "WHERE server = ?1 AND level <= 7"
+            ),
+            [server.get()],
+            |r| r.get(0),
+        )?;
+        let queued: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM send_queue WHERE server = ?1",
+            [server.get()],
+            |r| r.get(0),
+        )?;
+        if kept_groups > 0 || queued > 0 {
+            tx.execute(
+                "UPDATE server SET ephemeral = 0 WHERE id = ?1",
+                [server.get()],
+            )?;
+            tx.commit()?;
+            return Ok(false);
+        }
+        // Cascade-delete in strict foreign-key dependency order.
+        let sid = server.get();
+        for sql in [
+            concat!(
+                "DELETE FROM group_topic WHERE grp IN ",
+                "(SELECT id FROM group_info WHERE server = ?1)"
+            ),
+            concat!(
+                "DELETE FROM mark WHERE grp IN ",
+                "(SELECT id FROM group_info WHERE server = ?1)"
+            ),
+            concat!(
+                "DELETE FROM sync_range WHERE grp IN ",
+                "(SELECT id FROM group_info WHERE server = ?1)"
+            ),
+            concat!(
+                "DELETE FROM group_article_kw WHERE grp IN ",
+                "(SELECT id FROM group_info WHERE server = ?1)"
+            ),
+            concat!(
+                "DELETE FROM group_article WHERE grp IN ",
+                "(SELECT id FROM group_info WHERE server = ?1)"
+            ),
+            concat!(
+                "DELETE FROM feed_item WHERE grp IN ",
+                "(SELECT id FROM group_info WHERE server = ?1)"
+            ),
+            concat!(
+                "DELETE FROM feed_state WHERE grp IN ",
+                "(SELECT id FROM group_info WHERE server = ?1)"
+            ),
+            concat!(
+                "DELETE FROM sync_oplog WHERE grp IN ",
+                "(SELECT id FROM group_info WHERE server = ?1)"
+            ),
+            "DELETE FROM keyword WHERE server = ?1",
+            "DELETE FROM group_info WHERE server = ?1",
+            "DELETE FROM server WHERE id = ?1",
+        ] {
+            tx.execute(sql, [sid])?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    fn sweep_ephemeral_servers(
+        &mut self,
+    ) -> Result<usize, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM server WHERE ephemeral = 1")?;
+        let ids: Vec<i64> = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        let mut removed = 0usize;
+        for id in ids {
+            if self.delete_ephemeral_server_if_unsubscribed(
+                ServerId::new(id),
+            )? {
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     fn compact_store(&mut self) -> Result<i64, StoreError> {
@@ -9471,6 +9757,225 @@ mod tests {
         );
 
         let _ = w.compact_store().map_err(|e| e.to_string())?;
+        w.shutdown().map_err(|e| e.to_string())?;
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn ephemeral_server_cascade_delete_and_promotion()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "nnus-ephemeral-gc-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let db = dir.join("meta.sqlite");
+        let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+
+        // 1. Create ephemeral foreign server with zombie groups,
+        //    marks, sync ranges, and topic membership, then cascade
+        //    delete it cleanly.
+        let eph1 = w
+            .upsert_ephemeral_server(
+                "nntp",
+                "foreign-a",
+                r#"{"host":"a.example"}"#,
+                true,
+            )
+            .map_err(|e| e.to_string())?;
+        let entries = vec![
+            ActiveGroupEntry {
+                name: "comp.a".to_owned(),
+                low: 1,
+                high: 10,
+                status: "y".to_owned(),
+            },
+            ActiveGroupEntry {
+                name: "comp.b".to_owned(),
+                low: 1,
+                high: 20,
+                status: "m".to_owned(),
+            },
+        ];
+        w.upsert_active_groups(eph1, entries.clone(), 1_700_000_000)
+            .map_err(|e| e.to_string())?;
+        let tid = w
+            .topic_create("TempTopic", None, 1)
+            .map_err(|e| e.to_string())?;
+        let r = StoreReader::open(&db).map_err(|e| e.to_string())?;
+        let srv_row = r
+            .server_by_id(eph1)
+            .map_err(|e| e.to_string())?
+            .ok_or("missing eph1")?;
+        assert!(srv_row.ephemeral);
+        assert_eq!(srv_row.active_fetched, Some(1_700_000_000));
+        let gids: Vec<GroupId> = r
+            .group_list_wire(1, 9)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|g| g.server_id == eph1.get())
+            .map(|g| GroupId::new(g.gid))
+            .collect();
+        assert_eq!(gids.len(), 2);
+        w.topic_move_group(gids[0], Some(tid), 1)
+            .map_err(|e| e.to_string())?;
+        w.mark_group_ranges(
+            gids[0],
+            SyncRange::OvSynced,
+            vec![(1, 5)],
+        )
+        .map_err(|e| e.to_string())?;
+
+        assert!(
+            w.delete_ephemeral_server_if_unsubscribed(eph1)
+                .map_err(|e| e.to_string())?
+        );
+        assert!(
+            r.server_by_id(eph1)
+                .map_err(|e| e.to_string())?
+                .is_none()
+        );
+        assert!(r.verify().map_err(|e| e.to_string())?.ok);
+
+        // 2. Subscribing any group auto-promotes ephemeral -> 0.
+        let eph2 = w
+            .upsert_ephemeral_server(
+                "nntp",
+                "foreign-b",
+                r#"{"host":"b.example"}"#,
+                true,
+            )
+            .map_err(|e| e.to_string())?;
+        w.upsert_active_groups(eph2, entries.clone(), 1_700_000_001)
+            .map_err(|e| e.to_string())?;
+        w.subscribe_groups("foreign-b", &["comp.a".to_owned()], 3)
+            .map_err(|e| e.to_string())?;
+        let promoted = r
+            .server_by_id(eph2)
+            .map_err(|e| e.to_string())?
+            .ok_or("missing eph2")?;
+        assert!(!promoted.ephemeral);
+        assert!(
+            !w.delete_ephemeral_server_if_unsubscribed(eph2)
+                .map_err(|e| e.to_string())?
+        );
+
+        // 3. Startup sweep deletes unsubscribed ephemeral servers
+        //    only and preserves promoted/normal ones.
+        let eph3 = w
+            .upsert_ephemeral_server(
+                "nntp",
+                "foreign-c",
+                r#"{"host":"c.example"}"#,
+                true,
+            )
+            .map_err(|e| e.to_string())?;
+        w.upsert_active_groups(eph3, entries, 1_700_000_002)
+            .map_err(|e| e.to_string())?;
+        let swept =
+            w.sweep_ephemeral_servers().map_err(|e| e.to_string())?;
+        assert_eq!(swept, 1);
+        assert!(
+            r.server_by_id(eph3)
+                .map_err(|e| e.to_string())?
+                .is_none()
+        );
+        assert!(
+            r.server_by_id(eph2)
+                .map_err(|e| e.to_string())?
+                .is_some()
+        );
+        assert!(r.verify().map_err(|e| e.to_string())?.ok);
+
+        w.shutdown().map_err(|e| e.to_string())?;
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn bogus_subscribed_groups_detects_x_and_same_second_vanished()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "nnus-bogus-same-sec-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let db = dir.join("meta.sqlite");
+        let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let sid = w
+            .upsert_server_config("nntp", "srv", "{}")
+            .map_err(|e| e.to_string())?;
+
+        // Pass 1 at t = 1_700_000_100: all three groups exist.
+        w.upsert_active_groups(
+            sid,
+            vec![
+                ActiveGroupEntry {
+                    name: "comp.live".to_owned(),
+                    low: 1,
+                    high: 10,
+                    status: "y".to_owned(),
+                },
+                ActiveGroupEntry {
+                    name: "comp.gone".to_owned(),
+                    low: 1,
+                    high: 10,
+                    status: "y".to_owned(),
+                },
+                ActiveGroupEntry {
+                    name: "comp.x".to_owned(),
+                    low: 1,
+                    high: 10,
+                    status: "x".to_owned(),
+                },
+            ],
+            1_700_000_100,
+        )
+        .map_err(|e| e.to_string())?;
+        w.subscribe_groups(
+            "srv",
+            &[
+                "comp.live".to_owned(),
+                "comp.gone".to_owned(),
+                "comp.x".to_owned(),
+            ],
+            3,
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Pass 2 within the EXACT SAME wall-clock second: comp.gone
+        // disappeared from LIST ACTIVE.
+        w.upsert_active_groups(
+            sid,
+            vec![
+                ActiveGroupEntry {
+                    name: "comp.live".to_owned(),
+                    low: 1,
+                    high: 10,
+                    status: "y".to_owned(),
+                },
+                ActiveGroupEntry {
+                    name: "comp.x".to_owned(),
+                    low: 1,
+                    high: 10,
+                    status: "x".to_owned(),
+                },
+            ],
+            1_700_000_100,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let r = StoreReader::open(&db).map_err(|e| e.to_string())?;
+        let bogus = r
+            .bogus_subscribed_groups(Some(sid))
+            .map_err(|e| e.to_string())?;
+        let names: Vec<&str> =
+            bogus.iter().map(|(_, _, n)| n.as_str()).collect();
+        assert_eq!(names, vec!["comp.gone", "comp.x"]);
+
         w.shutdown().map_err(|e| e.to_string())?;
         let _ = fs::remove_dir_all(&dir);
         Ok(())

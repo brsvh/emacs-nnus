@@ -25,9 +25,10 @@ use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nnus_core::{
-    AuthError, CredentialSource, DEFAULT_IDLE_TIMEOUT_SECS,
-    DEFAULT_LOCAL_MAX_CONNS, GeneralConfig, NnusConfig,
-    RedactedServerConfig, ServerConfig, ServerKind,
+    AuthError, BackgroundAuthPolicy, CredentialSource,
+    DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_LOCAL_MAX_CONNS,
+    GeneralConfig, NnusConfig, RedactedServerConfig, RefreshPolicy,
+    ServerConfig, ServerKind,
 };
 use nnus_nntp::{
     DEFAULT_IO_TIMEOUT, NntpConn, NntpConnectConfig, PooledConn,
@@ -36,6 +37,26 @@ use nnus_nntp::{
 use nnus_store::StoreWriter;
 
 use crate::{CredentialCache, SyncError, load_config_file};
+
+/// Effective refresh, TTL, cold-auth, and periodic timer policies
+/// resolved for a single server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerRefreshPolicies {
+    /// On-demand `LIST ACTIVE` refresh policy.
+    pub active_refresh: RefreshPolicy,
+    /// `LIST ACTIVE` cache TTL in seconds.
+    pub active_ttl_secs: u64,
+    /// On-demand `LIST NEWSGROUPS` refresh policy.
+    pub description_refresh: RefreshPolicy,
+    /// `LIST NEWSGROUPS` cache TTL in seconds.
+    pub description_ttl_secs: u64,
+    /// Cold-credential gate for silent background refreshes.
+    pub background_auth: BackgroundAuthPolicy,
+    /// Periodic overview auto-sync interval (`0` = disabled).
+    pub auto_sync_interval_secs: u64,
+    /// Periodic active-list auto-refresh interval (`0` = disabled).
+    pub auto_active_interval_secs: u64,
+}
 
 /// Resolved transport, auth, and pool settings for one NNTP server.
 #[derive(Clone)]
@@ -300,17 +321,17 @@ impl NntpRuntime {
         }
     }
 
-    /// Atomically replace the active configuration and rebuild the
-    /// credential cache, evicting stale pooled connections.
+    /// Atomically replace the active configuration, refreshing the
+    /// credential cache (preserving warm entries for unchanged
+    /// servers) and evicting stale pooled connections.
     pub fn replace_config(&self, config: NnusConfig) {
-        let creds = Arc::new(CredentialCache::from_config(&config));
         {
             let mut guard = match self.inner.write() {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
             };
+            guard.creds.reload(&config);
             guard.config = config;
-            guard.creds = creds;
         }
         let mut pools = match self.pools.lock() {
             Ok(g) => g,
@@ -320,6 +341,92 @@ impl NntpRuntime {
             pool.evict_all_idle();
         }
         pools.clear();
+    }
+
+    /// Return the effective refresh, TTL, cold-auth, and periodic
+    /// timer policies for `server_name`.
+    #[must_use]
+    pub fn effective_policies(
+        &self,
+        server_name: &str,
+    ) -> ServerRefreshPolicies {
+        let cfg = self.config();
+        if let Some(srv) = cfg.server(server_name) {
+            ServerRefreshPolicies {
+                active_refresh: srv
+                    .effective_active_refresh(&cfg.general),
+                active_ttl_secs: srv
+                    .effective_active_ttl_secs(&cfg.general),
+                description_refresh: srv
+                    .effective_description_refresh(&cfg.general),
+                description_ttl_secs: srv
+                    .effective_description_ttl_secs(&cfg.general),
+                background_auth: srv
+                    .effective_background_auth(&cfg.general),
+                auto_sync_interval_secs: srv
+                    .effective_auto_sync_interval_secs(&cfg.general),
+                auto_active_interval_secs: srv
+                    .effective_auto_active_interval_secs(
+                        &cfg.general,
+                    ),
+            }
+        } else {
+            ServerRefreshPolicies {
+                active_refresh: cfg.general.active_refresh,
+                active_ttl_secs: cfg.general.active_ttl_secs,
+                description_refresh: cfg.general.description_refresh,
+                description_ttl_secs: cfg
+                    .general
+                    .description_ttl_secs,
+                background_auth: cfg.general.background_auth,
+                auto_sync_interval_secs: cfg
+                    .general
+                    .auto_sync_interval_secs,
+                auto_active_interval_secs: cfg
+                    .general
+                    .auto_active_interval_secs,
+            }
+        }
+    }
+
+    /// Return true when a silent background task (periodic timer or
+    /// TTL/always revalidation) is permitted to touch `server_name`
+    /// under its effective `background_auth` policy without risking
+    /// an unexpected interactive credential prompt.
+    #[must_use]
+    pub fn allows_background_auth(
+        &self,
+        server_name: &str,
+        fallback_db_config: Option<&str>,
+    ) -> bool {
+        let (cfg, creds) = {
+            let guard = match self.inner.read() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            (guard.config.clone(), Arc::clone(&guard.creds))
+        };
+        if let Some(srv) = cfg.server(server_name) {
+            let Some(ref auth_cfg) = srv.auth else {
+                return true;
+            };
+            match srv.effective_background_auth(&cfg.general) {
+                BackgroundAuthPolicy::AllowCold => true,
+                BackgroundAuthPolicy::WarmOrNoninteractive => {
+                    auth_cfg.is_noninteractive()
+                        || creds.is_warm(server_name)
+                }
+                BackgroundAuthPolicy::AnonymousOnly | _ => false,
+            }
+        } else if let Some(raw) = fallback_db_config
+            && let Ok(redacted) =
+                serde_json::from_str::<RedactedServerConfig>(raw)
+            && redacted.auth.is_some()
+        {
+            false
+        } else {
+            true
+        }
     }
 
     /// Reload `config.toml` from `path`, replacing in-memory state
@@ -636,6 +743,13 @@ mod tests {
                 overview_depth: Some(200),
                 idle_timeout_secs: None,
                 io_timeout_secs: None,
+                active_refresh: None,
+                active_ttl_secs: None,
+                description_refresh: None,
+                description_ttl_secs: None,
+                background_auth: None,
+                auto_sync_interval_secs: None,
+                auto_active_interval_secs: None,
                 auth: None,
             },
         );
@@ -661,6 +775,13 @@ mod tests {
                 overview_depth: Some(0),
                 idle_timeout_secs: None,
                 io_timeout_secs: None,
+                active_refresh: None,
+                active_ttl_secs: None,
+                description_refresh: None,
+                description_ttl_secs: None,
+                background_auth: None,
+                auto_sync_interval_secs: None,
+                auto_active_interval_secs: None,
                 auth: None,
             },
         );

@@ -20,8 +20,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use nnus_proto::{
-    EventEnvelope, FrameKind, GroupCountsEvent, JobStateEvent,
-    RawFrame, ServerStateEvent, SyncProgressEvent,
+    EventEnvelope, FrameKind, GroupCountsEvent,
+    GroupDescriptionsEvent, JobStateEvent, RawFrame,
+    ServerStateEvent, SyncProgressEvent,
 };
 use serde::Serialize;
 use tokio::sync::broadcast;
@@ -145,6 +146,15 @@ impl EventHub {
     /// by rate limiting).
     pub(crate) fn emit_server_state(&self, ev: ServerStateEvent) {
         self.emit("server.state", &ev);
+    }
+
+    /// Broadcast a `group.descriptions` update (never dropped by rate
+    /// limiting).
+    pub(crate) fn emit_group_descriptions(
+        &self,
+        ev: GroupDescriptionsEvent,
+    ) {
+        self.emit("group.descriptions", &ev);
     }
 }
 

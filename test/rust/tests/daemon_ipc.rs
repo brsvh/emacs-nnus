@@ -586,7 +586,9 @@ async fn daemon_group_rpcs_and_duplex_events_work_end_to_end()
     assert_eq!(list_json["cols"].as_array().map(Vec::len), Some(11));
     assert_eq!(list_json["rows"].as_array().map(Vec::len), Some(2));
 
-    // 2. group.describe --refresh via nnusctl rpc
+    // 2. group.describe --refresh via nnusctl rpc returns cached
+    //    rows immediately plus background job IDs; wait briefly for
+    //    the job to persist descriptions and re-query cached rows.
     let desc_out = tokio::task::spawn_blocking({
         let ctl = nnusctl.clone();
         let sk = sock.clone();
@@ -613,7 +615,39 @@ async fn daemon_group_rpcs_and_duplex_events_work_end_to_end()
         serde_json::from_slice(&desc_out.stdout)
             .map_err(|e| e.to_string())?;
     assert_eq!(desc_json["rows"].as_array().map(Vec::len), Some(2));
-    assert_eq!(desc_json["rows"][0][1], "Rust systems newsgroup");
+    assert!(
+        !desc_json["jobs"].as_array().is_none_or(Vec::is_empty),
+        "expected async describe job: {desc_json}"
+    );
+    let mut described = false;
+    for _ in 0..40 {
+        let check_out = tokio::task::spawn_blocking({
+            let ctl = nnusctl.clone();
+            let sk = sock.clone();
+            move || {
+                Command::new(&ctl)
+                    .args(["rpc", "--socket"])
+                    .arg(&sk)
+                    .args([
+                        "group.describe",
+                        r#"{"groups":"all","refresh":false}"#,
+                    ])
+                    .output()
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        let check_v: serde_json::Value =
+            serde_json::from_slice(&check_out.stdout)
+                .map_err(|e| e.to_string())?;
+        if check_v["rows"][0][1] == "Rust systems newsgroup" {
+            described = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(described, "background group.describe did not finish");
 
     // 3. Persistent UDS client invokes sync.now and receives
     //    unsolicited job.state + sync.progress + group.counts events.
@@ -1438,35 +1472,103 @@ async fn daemon_server_lifecycle_browse_pagination_and_config_edit()
     sub.write_all(&wire).map_err(|e| e.to_string())?;
     let _ = read_frame(&mut sub)?;
 
-    // 2. server.open -> emits server.state=opened and caches caps.
+    fn wait_job_done(
+        stream: &mut UnixStream,
+        target_job: u64,
+    ) -> Result<(), String> {
+        use std::io::Read as _;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let mut hdr = [0u8; nnus_proto::HEADER_LEN];
+            stream.read_exact(&mut hdr).map_err(|e| e.to_string())?;
+            let parsed = nnus_proto::FrameHeader::decode(&hdr)
+                .map_err(|e| e.to_string())?;
+            let mut json = vec![0u8; parsed.json_len];
+            stream
+                .read_exact(&mut json)
+                .map_err(|e| e.to_string())?;
+            let mut blob = vec![0u8; parsed.blob_len];
+            stream
+                .read_exact(&mut blob)
+                .map_err(|e| e.to_string())?;
+            if parsed.kind != FrameKind::Event {
+                continue;
+            }
+            let v: serde_json::Value = serde_json::from_slice(&json)
+                .map_err(|e| e.to_string())?;
+            if v["m"] == "job.state"
+                && v["p"]["job"].as_u64() == Some(target_job)
+            {
+                match v["p"]["state"].as_str() {
+                    Some("done") => return Ok(()),
+                    Some("failed") => {
+                        return Err(format!(
+                            "job {target_job} failed: {}",
+                            v["p"]["error"]
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Err(format!("timed out waiting for job {target_job}"))
+    }
+
+    // 2. server.open returns immediately with state=opening + jobs,
+    //    then background job emits server.state=opened & job done.
     let opened =
         rpc_ok("server.open", &format!(r#"{{"sid":{sid}}}"#))?;
-    assert_eq!(opened["state"], "opened");
-
-    let ev_open = read_frame(&mut sub)?;
-    assert_eq!(ev_open.kind, FrameKind::Event);
-    let ev_open_v: serde_json::Value =
-        serde_json::from_slice(&ev_open.json)
+    assert_eq!(opened["state"], "opening");
+    let open_job = opened["jobs"][0]
+        .as_u64()
+        .ok_or("missing server.open job id")?;
+    let mut saw_opened_ev = false;
+    let mut saw_open_done = false;
+    while !(saw_opened_ev && saw_open_done) {
+        let f = read_frame(&mut sub)?;
+        if f.kind != FrameKind::Event {
+            continue;
+        }
+        let v: serde_json::Value = serde_json::from_slice(&f.json)
             .map_err(|e| e.to_string())?;
-    assert_eq!(ev_open_v["m"], "server.state");
-    assert_eq!(ev_open_v["p"]["sid"], sid);
-    assert_eq!(ev_open_v["p"]["state"], "opened");
+        if v["m"] == "server.state"
+            && v["p"]["sid"] == sid
+            && v["p"]["state"] == "opened"
+        {
+            saw_opened_ev = true;
+        } else if v["m"] == "job.state"
+            && v["p"]["job"].as_u64() == Some(open_job)
+            && v["p"]["state"] == "done"
+        {
+            saw_open_done = true;
+        }
+    }
 
     let st = rpc_ok("server.status", &format!(r#"{{"sid":{sid}}}"#))?;
     assert_eq!(st["state"], "opened");
     assert_eq!(st["name"], "mock-nntp");
     assert!(st["caps"].is_object());
 
-    // 3. server.browse with refresh=true discovers 4 zombie groups,
-    //    paginates, filters by pattern, and returns active_status.
-    let br = rpc_ok(
+    // 3. server.browse with refresh=true dispatches async job; after
+    //    job completes, cached browse paginates, filters by pattern,
+    //    and returns active_status & active_fetched.
+    let br_init = rpc_ok(
         "server.browse",
         &format!(
             r#"{{"sid":{sid},"refresh":true,"offset":0,"limit":2}}"#
         ),
     )?;
+    let browse_job =
+        br_init["job"].as_u64().ok_or("missing server.browse job")?;
+    wait_job_done(&mut sub, browse_job)?;
+
+    let br = rpc_ok(
+        "server.browse",
+        &format!(r#"{{"sid":{sid},"offset":0,"limit":2}}"#),
+    )?;
     assert_eq!(br["total"], 4);
-    assert_eq!(br["discovered"], 4);
+    assert!(br["active_fetched"].as_i64().is_some());
+    assert!(br["job"].is_null());
     assert_eq!(br["rows"].as_array().map(Vec::len), Some(2));
     assert_eq!(br["rows"][0][0], "comp.emacs");
     assert_eq!(br["rows"][0][1], "y");
@@ -1491,7 +1593,8 @@ async fn daemon_server_lifecycle_browse_pagination_and_config_edit()
     assert_eq!(br_p2["rows"][1][1], "x");
 
     // 4. Subscribe comp.emacs, comp.removed ('x'), and a nonexistent
-    //    group, then run group.bogus {refresh:true, kill:true}.
+    //    group, then run group.bogus {refresh:true}, wait for job,
+    //    and verify fresh cache reuse with max_cache_age_secs=300.
     let _ = rpc_ok(
         "group.subscribe",
         &serde_json::json!({
@@ -1501,10 +1604,30 @@ async fn daemon_server_lifecycle_browse_pagination_and_config_edit()
         })
         .to_string(),
     )?;
+    let bogus_refresh = rpc_ok(
+        "group.bogus",
+        &format!(r#"{{"sid":{sid},"refresh":true}}"#),
+    )?;
+    let bogus_job = bogus_refresh["jobs"][0]
+        .as_u64()
+        .ok_or("missing group.bogus job")?;
+    wait_job_done(&mut sub, bogus_job)?;
+
     let bogus = rpc_ok(
         "group.bogus",
-        &format!(r#"{{"sid":{sid},"refresh":true,"kill":true}}"#),
+        &format!(
+            concat!(
+                r#"{{"sid":{sid},"max_cache_age_secs":300,"#,
+                r#""kill":true}}"#
+            ),
+            sid = sid,
+        ),
     )?;
+    assert!(
+        bogus["jobs"].is_null()
+            || bogus["jobs"].as_array().is_some_and(Vec::is_empty),
+        "cached group.bogus must not dispatch jobs: {bogus}"
+    );
     let bogus_names: Vec<&str> = bogus["bogus"]
         .as_array()
         .ok_or("bogus array")?
@@ -1538,8 +1661,8 @@ async fn daemon_server_lifecycle_browse_pagination_and_config_edit()
         rpc_ok("server.browse", &format!(r#"{{"sid":{sid}}}"#))?;
     assert_eq!(br_ok["total"], 5);
 
-    // 6. Foreign ad-hoc browse (`B`).
-    let foreign = rpc_ok(
+    // 6. Foreign ad-hoc browse (`B`) returns ephemeral=true + job.
+    let foreign_init = rpc_ok(
         "server.browse",
         &serde_json::json!({
             "foreign_host": "127.0.0.1",
@@ -1548,6 +1671,17 @@ async fn daemon_server_lifecycle_browse_pagination_and_config_edit()
             "limit": 10
         })
         .to_string(),
+    )?;
+    assert_eq!(foreign_init["ephemeral"], true);
+    let foreign_sid =
+        foreign_init["sid"].as_i64().ok_or("foreign sid")?;
+    let foreign_job = foreign_init["job"]
+        .as_u64()
+        .ok_or("missing foreign browse job")?;
+    wait_job_done(&mut sub, foreign_job)?;
+    let foreign = rpc_ok(
+        "server.browse",
+        &format!(r#"{{"sid":{foreign_sid},"limit":10}}"#),
     )?;
     assert_eq!(foreign["total"], 4);
 
@@ -1846,6 +1980,377 @@ async fn single_connection_concurrent_dispatch_avoids_hol_blocking()
     slow_srv.abort();
     let code = daemon.stop_gracefully()?;
     assert_eq!(code, 0);
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_singleflight_policies_timers_and_ephemeral_gc()
+-> Result<(), String> {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let Some(nnusd) = find_bin("NNUSD_BIN", "nnusd") else {
+        return Ok(());
+    };
+    let Some(nnusctl) = find_bin("NNUSCTL_BIN", "nnusctl") else {
+        return Ok(());
+    };
+
+    // Custom read-only mock NNTP server that counts LIST ACTIVE calls
+    // and optionally adds a small delay to exercise singleflight.
+    let active_hits = Arc::new(AtomicUsize::new(0));
+    let active_delay_ms = Arc::new(AtomicU64::new(180));
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| e.to_string())?;
+    let port =
+        listener.local_addr().map_err(|e| e.to_string())?.port();
+
+    let hits_srv = Arc::clone(&active_hits);
+    let delay_srv = Arc::clone(&active_delay_ms);
+    let mock_task = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let hits = Arc::clone(&hits_srv);
+            let delay = Arc::clone(&delay_srv);
+            tokio::spawn(async move {
+                let (rd, mut wr) = socket.into_split();
+                let mut reader = BufReader::new(rd);
+                let _ = wr.write_all(b"200 policy-mock\r\n").await;
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap_or(0)
+                    > 0
+                {
+                    let cmd = line.trim().to_ascii_uppercase();
+                    line.clear();
+                    if cmd.starts_with("MODE READER") {
+                        let _ = wr.write_all(b"200 ok\r\n").await;
+                    } else if cmd.starts_with("CAPABILITIES") {
+                        let _ = wr
+                            .write_all(
+                                concat!(
+                                    "101 caps\r\nVERSION 2\r\n",
+                                    "READER\r\nOVER\r\n",
+                                    "AUTHINFO USER\r\n",
+                                    "LIST ACTIVE OVERVIEW.FMT\r\n",
+                                    ".\r\n"
+                                )
+                                .as_bytes(),
+                            )
+                            .await;
+                    } else if cmd.starts_with("AUTHINFO USER") {
+                        let _ = wr.write_all(b"381 pass\r\n").await;
+                    } else if cmd.starts_with("AUTHINFO PASS") {
+                        let _ = wr.write_all(b"281 ok\r\n").await;
+                    } else if cmd.starts_with("LIST OVERVIEW.FMT") {
+                        let _ = wr
+                            .write_all(
+                                concat!(
+                                    "215 fmt\r\nSubject:\r\n",
+                                    "From:\r\nDate:\r\n",
+                                    "Message-ID:\r\nReferences:\r\n",
+                                    ":bytes\r\n:lines\r\n.\r\n"
+                                )
+                                .as_bytes(),
+                            )
+                            .await;
+                    } else if cmd.starts_with("LIST ACTIVE") {
+                        let d = delay.load(Ordering::Relaxed);
+                        if d > 0 {
+                            tokio::time::sleep(
+                                Duration::from_millis(d),
+                            )
+                            .await;
+                        }
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        let _ = wr
+                            .write_all(
+                                concat!(
+                                    "215 list\r\n",
+                                    "comp.alpha 10 1 y\r\n",
+                                    "comp.beta 20 1 y\r\n",
+                                    ".\r\n"
+                                )
+                                .as_bytes(),
+                            )
+                            .await;
+                    } else if cmd.starts_with("QUIT") {
+                        let _ = wr.write_all(b"205 bye\r\n").await;
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let root = make_temp_dir(&env::temp_dir(), "pol-sf")?;
+    let db = root.join("meta.sqlite");
+    let sock = root.join("nnusd.sock");
+    let cfg_file = root.join("config.toml");
+    let helper_log = root.join("helper.calls");
+    let helper_bin = root.join("cred-helper.sh");
+    fs::write(
+        &helper_bin,
+        format!(
+            "#!/bin/sh\necho called >> '{}'\necho dummy-pass\n",
+            helper_log.display()
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+    fs::set_permissions(
+        &helper_bin,
+        fs::Permissions::from_mode(0o700),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let write_cfg = |auto_active: u64, bg_auth: &str| -> String {
+        format!(
+            concat!(
+                "[general]\n",
+                "active_refresh = \"always\"\n",
+                "background_auth = \"{bg_auth}\"\n\n",
+                "[servers.anon-srv]\n",
+                "kind = \"nntp\"\n",
+                "host = \"127.0.0.1\"\n",
+                "port = {port}\n",
+                "tls = \"none\"\n",
+                "compress = \"off\"\n",
+                "active_refresh = \"manual\"\n",
+                "auto_active_interval_secs = {auto_active}\n\n",
+                "[servers.auth-srv]\n",
+                "kind = \"nntp\"\n",
+                "host = \"127.0.0.1\"\n",
+                "port = {port}\n",
+                "tls = \"none\"\n",
+                "compress = \"off\"\n",
+                "allow_insecure_auth = true\n",
+                "active_refresh = \"always\"\n",
+                "[servers.auth-srv.auth]\n",
+                "provider = \"command\"\n",
+                "argv = [\"{helper}\"]\n",
+                "username = \"tester\"\n"
+            ),
+            bg_auth = bg_auth,
+            port = port,
+            auto_active = auto_active,
+            helper = helper_bin.display(),
+        )
+    };
+    fs::write(&cfg_file, write_cfg(0, "warm-or-noninteractive"))
+        .map_err(|e| e.to_string())?;
+
+    let mut daemon = DaemonGuard::spawn_with_config(
+        &nnusd,
+        &sock,
+        Some(&db),
+        Some(&cfg_file),
+        None,
+        &root,
+        root.clone(),
+    )?;
+
+    let rpc_ok = |method: &str, params: &str| {
+        let out = Command::new(&nnusctl)
+            .args(["rpc", "--socket"])
+            .arg(&sock)
+            .args([method, params])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(format!(
+                "rpc {method} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        serde_json::from_slice::<serde_json::Value>(&out.stdout)
+            .map_err(|e| e.to_string())
+    };
+
+    // Seed auth-srv with one cached group so normal browse is warm
+    // cache (not cold_empty) and exercises background_auth gate.
+    {
+        let w = nnus_store::StoreWriter::open(&db)
+            .map_err(|e| e.to_string())?;
+        let r = nnus_store::StoreReader::open(&db)
+            .map_err(|e| e.to_string())?;
+        let auth_sid = r
+            .server_by_name("auth-srv")
+            .map_err(|e| e.to_string())?
+            .ok_or("missing auth-srv")?
+            .id;
+        w.upsert_active_groups(
+            nnus_core::ServerId::new(auth_sid),
+            vec![nnus_store::ActiveGroupEntry {
+                name: "comp.alpha".to_owned(),
+                low: 1,
+                high: 10,
+                status: "y".to_owned(),
+            }],
+            1_700_000_000,
+        )
+        .map_err(|e| e.to_string())?;
+        w.shutdown().map_err(|e| e.to_string())?;
+    }
+
+    // 1. Singleflight deduplication: two concurrent refresh calls on
+    //    anon-srv return the same job ID and hit LIST ACTIVE once.
+    let j1 = rpc_ok(
+        "server.browse",
+        r#"{"name":"anon-srv","refresh":true}"#,
+    )?;
+    let j2 = rpc_ok(
+        "server.browse",
+        r#"{"name":"anon-srv","refresh":true}"#,
+    )?;
+    let job_a = j1["job"].as_u64().ok_or("missing j1 job")?;
+    let job_b = j2["job"].as_u64().ok_or("missing j2 job")?;
+    assert_eq!(job_a, job_b, "singleflight must reuse job id");
+
+    // Wait for singleflight job to finish.
+    for _ in 0..40 {
+        if active_hits.load(Ordering::Relaxed) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(active_hits.load(Ordering::Relaxed), 1);
+
+    // Manual policy on anon-srv must NOT trigger silent refresh.
+    let manual = rpc_ok("server.browse", r#"{"name":"anon-srv"}"#)?;
+    assert!(manual["job"].is_null());
+
+    // 2. Cold interactive auth under warm-or-noninteractive MUST skip
+    //    silent revalidation without invoking the helper script.
+    let skipped = rpc_ok("server.browse", r#"{"name":"auth-srv"}"#)?;
+    assert!(skipped["job"].is_null());
+    assert_eq!(skipped["refresh_skipped"], "cold_auth");
+    assert!(
+        !helper_log.exists(),
+        "cold helper must not run under warm-or-noninteractive"
+    );
+
+    // Explicit refresh bypasses background_auth, warms cache, and
+    // subsequent silent always-revalidation succeeds.
+    active_delay_ms.store(10, Ordering::Relaxed);
+    let warmed = rpc_ok(
+        "server.browse",
+        r#"{"name":"auth-srv","refresh":true}"#,
+    )?;
+    assert!(warmed["job"].as_u64().is_some());
+    for _ in 0..40 {
+        if active_hits.load(Ordering::Relaxed) >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(helper_log.exists(), "explicit refresh must run helper");
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let warm_silent =
+        rpc_ok("server.browse", r#"{"name":"auth-srv"}"#)?;
+    assert!(
+        warm_silent["job"].as_u64().is_some(),
+        "warm credentials must allow silent revalidation"
+    );
+    assert!(warm_silent["refresh_skipped"].is_null());
+
+    // Switching to anonymous-only blocks even warm auth-srv!
+    fs::write(&cfg_file, write_cfg(0, "anonymous-only"))
+        .map_err(|e| e.to_string())?;
+    let _ = rpc_ok("server.reload", "{}")?;
+    let anon_only =
+        rpc_ok("server.browse", r#"{"name":"auth-srv"}"#)?;
+    assert!(anon_only["job"].is_null());
+    assert_eq!(anon_only["refresh_skipped"], "cold_auth");
+
+    // 3. Periodic auto_active_interval_secs = 1 fires automatically
+    //    after hot reload, and stops once reloaded back to 0.
+    let before_timer = active_hits.load(Ordering::Relaxed);
+    fs::write(&cfg_file, write_cfg(1, "warm-or-noninteractive"))
+        .map_err(|e| e.to_string())?;
+    let _ = rpc_ok("server.reload", "{}")?;
+    for _ in 0..50 {
+        if active_hits.load(Ordering::Relaxed) > before_timer {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        active_hits.load(Ordering::Relaxed) > before_timer,
+        "periodic auto_active timer did not trigger"
+    );
+    fs::write(&cfg_file, write_cfg(0, "warm-or-noninteractive"))
+        .map_err(|e| e.to_string())?;
+    let _ = rpc_ok("server.reload", "{}")?;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let after_disable = active_hits.load(Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(1_150)).await;
+    assert_eq!(
+        active_hits.load(Ordering::Relaxed),
+        after_disable,
+        "disabled periodic timer must not fire"
+    );
+
+    // 4. Ephemeral foreign server GC via server.remove(if_ephemeral)
+    //    vs promotion upon subscribing a group.
+    let eph = rpc_ok(
+        "server.browse",
+        &serde_json::json!({
+            "foreign_host": "127.0.0.1",
+            "foreign_port": port,
+            "foreign_tls": "none",
+            "ephemeral": true
+        })
+        .to_string(),
+    )?;
+    let eph_sid = eph["sid"].as_i64().ok_or("eph sid")?;
+    assert_eq!(eph["ephemeral"], true);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let rm1 = rpc_ok(
+        "server.remove",
+        &format!(r#"{{"sid":{eph_sid},"if_ephemeral":true}}"#),
+    )?;
+    assert_eq!(rm1["deleted_row"], true);
+
+    // Browse again, subscribe a group -> auto-promotes ephemeral=0 ->
+    // if_ephemeral removal preserves it.
+    let eph2 = rpc_ok(
+        "server.browse",
+        &serde_json::json!({
+            "foreign_host": "127.0.0.1",
+            "foreign_port": port,
+            "foreign_tls": "none",
+            "ephemeral": true
+        })
+        .to_string(),
+    )?;
+    let eph2_sid = eph2["sid"].as_i64().ok_or("eph2 sid")?;
+    let eph2_name =
+        eph2["server"].as_str().ok_or("eph2 server")?.to_owned();
+    let _ = rpc_ok(
+        "group.subscribe",
+        &serde_json::json!({
+            "server": eph2_name,
+            "names": ["comp.alpha"],
+            "level": 3
+        })
+        .to_string(),
+    )?;
+    let rm2 = rpc_ok(
+        "server.remove",
+        &format!(r#"{{"sid":{eph2_sid},"if_ephemeral":true}}"#),
+    )?;
+    assert_eq!(rm2["deleted_row"], false);
+
+    mock_task.abort();
+    let code = daemon.stop_gracefully()?;
+    assert_eq!(code, 0);
+    let reader = nnus_store::StoreReader::open(&db)
+        .map_err(|e| e.to_string())?;
+    assert!(reader.verify().map_err(|e| e.to_string())?.ok);
     let _ = fs::remove_dir_all(&root);
     Ok(())
 }

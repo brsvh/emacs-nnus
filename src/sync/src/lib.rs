@@ -44,8 +44,10 @@ pub use nntp::{
     ServerTestReport, SyncConfig, backfill_nntp_group,
     bench_nntp_overview_readonly, fetch_nntp_active_entries,
     fetch_nntp_descriptions, fetch_nntp_descriptions_configured,
-    sync_nntp_active_list, sync_nntp_overviews, test_nntp_server,
+    probe_nntp_server, sync_nntp_active_list, sync_nntp_overviews,
+    test_nntp_server,
 };
 pub use runtime::{
-    NntpRuntime, ResolvedNntpServer, write_config_atomic,
+    NntpRuntime, ResolvedNntpServer, ServerRefreshPolicies,
+    write_config_atomic,
 };

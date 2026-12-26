@@ -26,14 +26,15 @@ pub use auth::{
     AuthError, AuthFuture, CredentialSource, pass_candidate_suffixes,
 };
 pub use config::{
-    AuthConfig, AuthMode, CommandOutputFormat, CompressMode,
-    DEFAULT_AUTH_TIMEOUT_SECS, DEFAULT_IDLE_TIMEOUT_SECS,
+    AuthConfig, AuthMode, BackgroundAuthPolicy, CommandOutputFormat,
+    CompressMode, DEFAULT_ACTIVE_TTL_SECS, DEFAULT_AUTH_TIMEOUT_SECS,
+    DEFAULT_DESCRIPTION_TTL_SECS, DEFAULT_IDLE_TIMEOUT_SECS,
     DEFAULT_IO_TIMEOUT_SECS, DEFAULT_LOCAL_MAX_CONNS,
     DEFAULT_OVERVIEW_DEPTH, DEFAULT_REMOTE_MAX_CONNS, GeneralConfig,
     MAX_AUTH_TIMEOUT_SECS, MAX_SERVER_CONNS, NnusConfig,
-    RedactedAuthConfig, RedactedServerConfig, ServerConfig,
-    ServerKind, TlsMode, is_disallowed_tmp_path, is_loopback_host,
-    validate_server_name,
+    RedactedAuthConfig, RedactedServerConfig, RefreshPolicy,
+    ServerConfig, ServerKind, TlsMode, is_disallowed_tmp_path,
+    is_loopback_host, validate_server_name,
 };
 pub use error::CoreError;
 pub use ids::{Aid, Epoch, GroupId, PackId, PackLoc, ServerId};

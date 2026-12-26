@@ -7,12 +7,16 @@ CREATE TABLE IF NOT EXISTS meta(
 ) WITHOUT ROWID, STRICT;
 
 CREATE TABLE IF NOT EXISTS server(
-  id      INTEGER PRIMARY KEY,
-  kind    TEXT NOT NULL CHECK (kind IN ('nntp','imap','rss','smtp','local')),
-  name    TEXT NOT NULL UNIQUE,
-  config  TEXT NOT NULL,
-  caps    TEXT,
-  state   INTEGER NOT NULL DEFAULT 0
+  id             INTEGER PRIMARY KEY,
+  kind           TEXT NOT NULL CHECK (
+    kind IN ('nntp','imap','rss','smtp','local')
+  ),
+  name           TEXT NOT NULL UNIQUE,
+  config         TEXT NOT NULL,
+  caps           TEXT,
+  state          INTEGER NOT NULL DEFAULT 0,
+  active_fetched INTEGER,
+  ephemeral      INTEGER NOT NULL DEFAULT 0 CHECK (ephemeral IN (0, 1))
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS group_info(
@@ -26,6 +30,7 @@ CREATE TABLE IF NOT EXISTS group_info(
   active_count   INTEGER,
   active_status  TEXT,
   first_seen     INTEGER,
+  active_seen    INTEGER,
   ov_low         INTEGER,
   ov_high        INTEGER NOT NULL DEFAULT 0,
   highest_modseq INTEGER,

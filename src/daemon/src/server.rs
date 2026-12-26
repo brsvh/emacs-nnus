@@ -23,7 +23,7 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -63,6 +63,7 @@ use crate::groups::{
     handle_group_subscribe, handle_group_yank, handle_sync_now,
     map_sync_err_code,
 };
+use crate::jobs::{JobCoordinator, spawn_periodic_scheduler};
 use crate::runtime::{DaemonPaths, InstanceLock};
 use crate::servers::{
     handle_group_bogus, handle_server_browse, handle_server_close,
@@ -493,9 +494,9 @@ pub(crate) struct ServerState {
     pub(crate) config_file: PathBuf,
     pub(crate) stage: Arc<StageManager>,
     pub(crate) restore_lock: Arc<AsyncMutex<()>>,
-    pub(crate) sync_lock: Arc<AsyncMutex<()>>,
+    pub(crate) jobs: Arc<JobCoordinator>,
+    pub(crate) config_reload_tx: watch::Sender<u64>,
     pub(crate) events: Arc<EventHub>,
-    pub(crate) next_job_id: Arc<AtomicU64>,
     pub(crate) writer: Arc<StdMutex<Option<StoreWriter>>>,
     pub(crate) kill_ring: KillRing,
     pub(crate) show_empty_topics: Arc<AtomicBool>,
@@ -506,6 +507,11 @@ pub(crate) struct ServerState {
 }
 
 impl ServerState {
+    pub(crate) fn notify_config_reload(&self) {
+        self.config_reload_tx.send_modify(|v| {
+            *v = v.wrapping_add(1);
+        });
+    }
     pub(crate) fn effective_server_state(
         &self,
         sid: i64,
@@ -551,6 +557,20 @@ impl ServerState {
         state: &str,
         last_error: Option<String>,
     ) {
+        self.set_server_runtime_state_with_meta(
+            sid, state, last_error, None, None, None,
+        );
+    }
+
+    pub(crate) fn set_server_runtime_state_with_meta(
+        &self,
+        sid: i64,
+        state: &str,
+        last_error: Option<String>,
+        groups: Option<i64>,
+        caps: Option<serde_json::Value>,
+        active_fetched: Option<i64>,
+    ) {
         {
             let mut guard = match self.server_rt.lock() {
                 Ok(g) => g,
@@ -568,6 +588,9 @@ impl ServerState {
             sid,
             state: state.to_owned(),
             error: last_error,
+            groups,
+            caps,
+            active_fetched,
         });
     }
 
@@ -602,23 +625,33 @@ pub(crate) async fn serve(
 
     let _lock = InstanceLock::acquire(&paths)?;
 
-    if !nntp.config().servers.is_empty() {
+    let has_cfg_servers = !nntp.config().servers.is_empty();
+    if has_cfg_servers || paths.meta_db_file.exists() {
         let db_for_sync = paths.meta_db_file.clone();
         let rt_for_sync = Arc::clone(&nntp);
-        let synced = tokio::task::spawn_blocking(move || {
-            let w = StoreWriter::open(&db_for_sync)?;
-            let n = rt_for_sync.sync_servers_to_store(&w)?;
-            w.shutdown()?;
-            Ok::<usize, nnus_sync::SyncError>(n)
-        })
-        .await
-        .map_err(|e| io::Error::other(e.to_string()))?
-        .map_err(|e| io::Error::other(e.to_string()))?;
-        info!(
-            servers = synced,
-            config = %paths.config_file.display(),
-            "synced server definitions to store"
-        );
+        let (synced, swept) =
+            tokio::task::spawn_blocking(move || {
+                let w = StoreWriter::open(&db_for_sync)?;
+                let n = if has_cfg_servers {
+                    rt_for_sync.sync_servers_to_store(&w)?
+                } else {
+                    0
+                };
+                let swept = w.sweep_ephemeral_servers()?;
+                w.shutdown()?;
+                Ok::<(usize, usize), nnus_sync::SyncError>((n, swept))
+            })
+            .await
+            .map_err(|e| io::Error::other(e.to_string()))?
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        if synced > 0 || swept > 0 {
+            info!(
+                servers = synced,
+                swept_ephemeral = swept,
+                config = %paths.config_file.display(),
+                "synced server definitions to store"
+            );
+        }
     }
 
     let listener = UnixListener::bind(&paths.socket_file)?;
@@ -642,15 +675,16 @@ pub(crate) async fn serve(
         "nnusd listening"
     );
 
+    let (config_reload_tx, config_reload_rx) = watch::channel(0u64);
     let state = Arc::new(ServerState {
         meta_db_file: paths.meta_db_file.clone(),
         cache_pack_dir: paths.cache_pack_dir.clone(),
         config_file: paths.config_file.clone(),
         stage,
         restore_lock: Arc::new(AsyncMutex::new(())),
-        sync_lock: Arc::new(AsyncMutex::new(())),
+        jobs: Arc::new(JobCoordinator::new()),
+        config_reload_tx,
         events: Arc::new(EventHub::new()),
-        next_job_id: Arc::new(AtomicU64::new(1)),
         writer: Arc::new(StdMutex::new(None)),
         kill_ring: Arc::new(StdMutex::new(Vec::new())),
         show_empty_topics: Arc::new(AtomicBool::new(true)),
@@ -658,6 +692,11 @@ pub(crate) async fn serve(
         server_rt: Arc::new(StdMutex::new(HashMap::new())),
         registry: MethodRegistry::default_registry(),
     });
+    let scheduler_task = spawn_periodic_scheduler(
+        Arc::clone(&state),
+        config_reload_rx,
+        shutdown_rx.clone(),
+    );
     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_SESSIONS));
     let mut tasks = JoinSet::new();
 
@@ -695,6 +734,9 @@ pub(crate) async fn serve(
     }
 
     info!("nnusd shutting down");
+    let _ =
+        tokio::time::timeout(Duration::from_secs(1), scheduler_task)
+            .await;
     let drain = async { while tasks.join_next().await.is_some() {} };
     if tokio::time::timeout(Duration::from_secs(2), drain)
         .await
@@ -1937,15 +1979,16 @@ mod tests {
         dir: &Path,
         stage: Arc<StageManager>,
     ) -> Arc<ServerState> {
+        let (config_reload_tx, _) = watch::channel(0u64);
         Arc::new(ServerState {
             meta_db_file: dir.join("meta.sqlite"),
             cache_pack_dir: dir.join("cache"),
             config_file: dir.join("config.toml"),
             stage,
             restore_lock: Arc::new(AsyncMutex::new(())),
-            sync_lock: Arc::new(AsyncMutex::new(())),
+            jobs: Arc::new(JobCoordinator::new()),
+            config_reload_tx,
             events: Arc::new(EventHub::new()),
-            next_job_id: Arc::new(AtomicU64::new(1)),
             writer: Arc::new(StdMutex::new(None)),
             kill_ring: Arc::new(StdMutex::new(Vec::new())),
             show_empty_topics: Arc::new(AtomicBool::new(true)),
@@ -2153,6 +2196,133 @@ mod tests {
         assert!(stage.has_session("S2"));
 
         stage.drop_all_sessions();
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    fn dispatch_test_slow<'a>(
+        ctx: RequestContext<'a>,
+        _params: serde_json::Value,
+        _blob: Vec<u8>,
+    ) -> HandlerFuture<'a> {
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            response_frame(
+                ctx.id,
+                &serde_json::json!({"slow": true}),
+                Vec::new(),
+            )
+        })
+    }
+
+    #[tokio::test]
+    async fn connection_dispatches_slow_and_fast_concurrently()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir()
+            .join(format!("nnus-conn-conc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+
+        let stage = Arc::new(StageManager::new(None, None, None));
+        let mut reg = MethodRegistry::default_registry();
+        reg.register("test.slow", dispatch_test_slow);
+        let (config_reload_tx, _) = watch::channel(0u64);
+        let state = Arc::new(ServerState {
+            meta_db_file: dir.join("meta.sqlite"),
+            cache_pack_dir: dir.join("cache"),
+            config_file: dir.join("config.toml"),
+            stage,
+            restore_lock: Arc::new(AsyncMutex::new(())),
+            jobs: Arc::new(JobCoordinator::new()),
+            config_reload_tx,
+            events: Arc::new(EventHub::new()),
+            writer: Arc::new(StdMutex::new(None)),
+            kill_ring: Arc::new(StdMutex::new(Vec::new())),
+            show_empty_topics: Arc::new(AtomicBool::new(true)),
+            nntp: Arc::new(NntpRuntime::new(
+                nnus_core::NnusConfig::default(),
+            )),
+            server_rt: Arc::new(StdMutex::new(HashMap::new())),
+            registry: reg,
+        });
+
+        let (server_sock, client_sock) =
+            UnixStream::pair().map_err(|e| e.to_string())?;
+        let (tx_shut, rx_shut) = watch::channel(false);
+        let conn_task = tokio::spawn(handle_connection(
+            server_sock,
+            state,
+            rx_shut,
+        ));
+
+        let (mut rd, mut wr) = client_sock.into_split();
+        async fn send_req(
+            w: &mut OwnedWriteHalf,
+            id: u64,
+            m: &str,
+            p: serde_json::Value,
+        ) -> Result<(), String> {
+            let f = RawFrame::from_json(
+                FrameKind::Request,
+                &serde_json::json!({"i": id, "m": m, "p": p}),
+                Vec::new(),
+            )
+            .map_err(|e| e.to_string())?;
+            write_frame(w, &f).await.map_err(|e| e.to_string())
+        }
+
+        send_req(
+            &mut wr,
+            1,
+            "hello",
+            serde_json::json!({
+                "proto": PROTOCOL_VERSION,
+                "client": "unit",
+                "session": "conc-1"
+            }),
+        )
+        .await?;
+        let _ =
+            read_frame(&mut rd).await.map_err(|e| e.to_string())?;
+
+        let started = std::time::Instant::now();
+        send_req(&mut wr, 10, "test.slow", serde_json::json!({}))
+            .await?;
+        send_req(
+            &mut wr,
+            11,
+            "ping",
+            serde_json::json!({"bytes": 0}),
+        )
+        .await?;
+
+        let first = read_frame(&mut rd)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("eof waiting for first reply")?;
+        let first_v: serde_json::Value =
+            serde_json::from_slice(&first.json)
+                .map_err(|e| e.to_string())?;
+        assert_eq!(
+            first_v["i"].as_u64(),
+            Some(11),
+            "fast ping must overtake slow handler"
+        );
+        assert!(started.elapsed() < Duration::from_millis(150));
+
+        let second = read_frame(&mut rd)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("eof waiting for second reply")?;
+        let second_v: serde_json::Value =
+            serde_json::from_slice(&second.json)
+                .map_err(|e| e.to_string())?;
+        assert_eq!(second_v["i"].as_u64(), Some(10));
+
+        drop(wr);
+        drop(rd);
+        let _ = tx_shut.send(true);
+        let _ = conn_task.await;
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

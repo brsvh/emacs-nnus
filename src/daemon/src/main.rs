@@ -17,6 +17,7 @@
 
 mod events;
 mod groups;
+mod jobs;
 mod runtime;
 mod server;
 mod servers;

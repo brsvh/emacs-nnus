@@ -17,12 +17,14 @@
 //! `config.toml` server management, and bogus-group RPC handlers for
 //! `nnusd`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use nnus_core::{
-    AuthConfig, AuthMode, CompressMode, GroupId, ServerConfig,
-    ServerId, ServerKind, TlsMode, validate_server_name,
+    AuthConfig, AuthMode, CompressMode, GroupId, RefreshPolicy,
+    ServerConfig, ServerId, ServerKind, TlsMode,
+    validate_server_name,
 };
 use nnus_proto::{
     BROWSE_COLS, BrowseRowWire, GroupBogusParams, GroupBogusResult,
@@ -40,8 +42,8 @@ use nnus_store::{
     SERVER_STATE_ERROR, SERVER_STATE_OK, ServerRow,
 };
 use nnus_sync::{
-    ResolvedNntpServer, fetch_nntp_active_entries,
-    sync_nntp_active_list, test_nntp_server, write_config_atomic,
+    ResolvedNntpServer, probe_nntp_server, sync_nntp_active_list,
+    write_config_atomic,
 };
 use serde_json::{Value, json};
 use tracing::warn;
@@ -49,9 +51,17 @@ use tracing::warn;
 use crate::groups::{
     map_sync_err_code, open_or_init_reader, with_writer_sync,
 };
+use crate::jobs::ServerJobKind;
 use crate::server::{ServerState, error_frame, response_frame};
 
 const MAX_BROWSE_LIMIT: usize = 2_000;
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
+        .unwrap_or(0)
+}
 
 fn run_writer<F, T>(
     state: &ServerState,
@@ -217,6 +227,8 @@ pub(crate) async fn handle_server_list(
                         st,
                         s.group_count,
                         parse_caps_value(s.caps.as_deref()),
+                        s.active_fetched,
+                        s.ephemeral,
                     )
                 })
                 .collect();
@@ -282,6 +294,8 @@ pub(crate) async fn handle_server_status(
                 config_file: Some(
                     state.config_file.display().to_string(),
                 ),
+                active_fetched: row.active_fetched,
+                ephemeral: row.ephemeral,
             };
             response_frame(id, &payload, Vec::new())
         }
@@ -294,84 +308,201 @@ pub(crate) async fn handle_server_status(
     }
 }
 
-async fn open_single_server(
-    row: &ServerRow,
-    state: &Arc<ServerState>,
-) -> Result<String, (RpcErrorCode, String)> {
-    let sid = ServerId::new(row.id);
-    if row.kind == "local" {
-        state.set_server_runtime_state(row.id, "opened", None);
-        return Ok("opened".to_owned());
-    }
+fn submit_server_open_job(
+    state: Arc<ServerState>,
+    row: ServerRow,
+    resolved: ResolvedNntpServer,
+) -> u64 {
+    let sid_i64 = row.id;
+    let jobs = Arc::clone(&state.jobs);
+    let events = Arc::clone(&state.events);
+    jobs.submit_singleflight(
+        sid_i64,
+        ServerJobKind::ServerOpen,
+        None,
+        events,
+        move |_job| async move {
+            let sid = ServerId::new(sid_i64);
+            let pool = state.nntp.pool_for(&resolved);
+            match probe_nntp_server(&resolved, Some(&pool)).await {
+                Ok(rep) => {
+                    let caps_val = json!({
+                        "implementation": rep.implementation,
+                        "tls_mode": rep.tls_mode,
+                        "tls_version": rep.tls_version,
+                        "authenticated": rep.authenticated,
+                        "compression_active": rep.compression_active,
+                        "has_over": rep.has_over,
+                        "has_hdr": rep.has_hdr,
+                        "has_xref": rep.has_xref,
+                        "has_starttls": rep.has_starttls,
+                        "has_compress_deflate":
+                            rep.has_compress_deflate,
+                    });
+                    let caps_json = caps_val.to_string();
+                    let state_c = Arc::clone(&state);
+                    let db = state.meta_db_file.clone();
+                    let fresh =
+                        tokio::task::spawn_blocking(move || {
+                            let _ = run_writer(&state_c, |w| {
+                                w.update_server_state(
+                                    sid,
+                                    SERVER_STATE_OK,
+                                )?;
+                                w.update_server_caps(sid, &caps_json)
+                            });
+                            open_or_init_reader(&db).ok().and_then(
+                                |r| {
+                                    r.server_by_id(sid).ok().flatten()
+                                },
+                            )
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                    let groups = fresh
+                        .as_ref()
+                        .map_or(row.group_count, |r| r.group_count);
+                    let active_fetched = fresh
+                        .as_ref()
+                        .map_or(row.active_fetched, |r| {
+                            r.active_fetched
+                        });
+                    state.set_server_runtime_state_with_meta(
+                        sid_i64,
+                        "opened",
+                        None,
+                        Some(groups),
+                        Some(caps_val),
+                        active_fetched,
+                    );
+                    Ok(Some(groups as u64))
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    let state_e = Arc::clone(&state);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        run_writer(&state_e, |w| {
+                            w.update_server_state(
+                                sid,
+                                SERVER_STATE_ERROR,
+                            )
+                        })
+                    })
+                    .await;
+                    state.set_server_runtime_state(
+                        sid_i64,
+                        "error",
+                        Some(msg.clone()),
+                    );
+                    Err(msg)
+                }
+            }
+        },
+    )
+}
 
-    // Clear persisted disabled/error state before probing.
-    let state_w = Arc::clone(state);
-    tokio::task::spawn_blocking(move || {
-        run_writer(&state_w, |w| {
-            w.update_server_state(sid, SERVER_STATE_OK)
-        })
-    })
-    .await
-    .map_err(|e| {
-        (
-            RpcErrorCode::InternalError,
-            format!("server.open state task failed: {e}"),
-        )
-    })??;
-
-    if row.kind != "nntp" {
-        state.set_server_runtime_state(row.id, "opened", None);
-        return Ok("opened".to_owned());
-    }
-
-    let resolved = state
-        .nntp
-        .resolve_nntp_server(&row.name, Some(&row.config))
-        .map_err(|e| (map_sync_err_code(&e), e.to_string()))?;
-
-    match test_nntp_server(&resolved).await {
-        Ok(rep) => {
-            let caps_json = json!({
-                "implementation": rep.implementation,
-                "tls_mode": rep.tls_mode,
-                "tls_version": rep.tls_version,
-                "authenticated": rep.authenticated,
-                "compression_active": rep.compression_active,
-                "has_over": rep.has_over,
-                "has_hdr": rep.has_hdr,
-                "has_xref": rep.has_xref,
-                "has_starttls": rep.has_starttls,
-                "has_compress_deflate": rep.has_compress_deflate,
-            })
-            .to_string();
-            let state_c = Arc::clone(state);
-            let _ = tokio::task::spawn_blocking(move || {
-                run_writer(&state_c, |w| {
-                    w.update_server_caps(sid, &caps_json)
-                })
-            })
-            .await;
-            state.set_server_runtime_state(row.id, "opened", None);
-            Ok("opened".to_owned())
-        }
-        Err(err) => {
-            let code = map_sync_err_code(&err);
-            let msg = err.to_string();
-            let state_e = Arc::clone(state);
-            let _ = tokio::task::spawn_blocking(move || {
-                run_writer(&state_e, |w| {
-                    w.update_server_state(sid, SERVER_STATE_ERROR)
-                })
-            })
-            .await;
-            state.set_server_runtime_state(
-                row.id,
-                "error",
-                Some(msg.clone()),
+/// Submit a singleflight `LIST ACTIVE` refresh job for `row`.
+pub(crate) fn submit_server_active_job(
+    state: Arc<ServerState>,
+    row: ServerRow,
+    resolved_override: Option<ResolvedNntpServer>,
+) -> Result<u64, (RpcErrorCode, String)> {
+    let resolved = match resolved_override {
+        Some(r) => r,
+        None => state
+            .nntp
+            .resolve_nntp_server(&row.name, Some(&row.config))
+            .map_err(|e| (map_sync_err_code(&e), e.to_string()))?,
+    };
+    let sid_i64 = row.id;
+    let srv_name = row.name.clone();
+    let jobs = Arc::clone(&state.jobs);
+    let events = Arc::clone(&state.events);
+    let job = jobs.submit_singleflight(
+        sid_i64,
+        ServerJobKind::ServerActive,
+        None,
+        events,
+        move |_job| async move {
+            let pool = state.nntp.pool_for(&resolved);
+            state.events.emit_sync_progress(
+                SyncProgressEvent {
+                    server: srv_name.clone(),
+                    group: "*".to_owned(),
+                    phase: "active".to_owned(),
+                    done: 0,
+                    total: 0,
+                },
+                true,
             );
-            Err((code, msg))
-        }
-    }
+            match sync_nntp_active_list(
+                &state.meta_db_file,
+                &resolved,
+                Some(&pool),
+            )
+            .await
+            {
+                Ok(rep) => {
+                    let discovered = rep.groups_discovered;
+                    let db = state.meta_db_file.clone();
+                    let fresh =
+                        tokio::task::spawn_blocking(move || {
+                            open_or_init_reader(&db).ok().and_then(
+                                |r| {
+                                    r.server_by_id(ServerId::new(
+                                        sid_i64,
+                                    ))
+                                    .ok()
+                                    .flatten()
+                                },
+                            )
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                    let groups = fresh.as_ref().map_or(
+                        i64::try_from(discovered).unwrap_or(0),
+                        |r| r.group_count,
+                    );
+                    let caps = fresh.as_ref().and_then(|r| {
+                        parse_caps_value(r.caps.as_deref())
+                    });
+                    let active_fetched =
+                        fresh.as_ref().and_then(|r| r.active_fetched);
+                    state.set_server_runtime_state_with_meta(
+                        sid_i64,
+                        "opened",
+                        None,
+                        Some(groups),
+                        caps,
+                        active_fetched,
+                    );
+                    state.events.emit_sync_progress(
+                        SyncProgressEvent {
+                            server: srv_name,
+                            group: "*".to_owned(),
+                            phase: "active".to_owned(),
+                            done: discovered as u64,
+                            total: discovered as u64,
+                        },
+                        true,
+                    );
+                    Ok(Some(discovered as u64))
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    state.set_server_runtime_state(
+                        sid_i64,
+                        "error",
+                        Some(msg.clone()),
+                    );
+                    Err(msg)
+                }
+            }
+        },
+    );
+    Ok(job)
 }
 
 pub(crate) async fn handle_server_open(
@@ -403,7 +534,7 @@ pub(crate) async fn handle_server_open(
             })?;
             Ok::<_, (RpcErrorCode, String)>(
                 all.into_iter()
-                    .filter(|s| s.kind != "local")
+                    .filter(|s| s.kind != "local" && !s.ephemeral)
                     .collect::<Vec<_>>(),
             )
         })
@@ -432,26 +563,72 @@ pub(crate) async fn handle_server_open(
     };
 
     let mut out_rows = Vec::with_capacity(targets.len());
+    let mut jobs = Vec::new();
     let mut last_state = "opened".to_owned();
-    for row in &targets {
-        match open_single_server(row, state).await {
-            Ok(st) => {
-                last_state.clone_from(&st);
-                out_rows.push((row.id, st));
+
+    for row in targets {
+        if row.kind == "local" {
+            state.set_server_runtime_state(row.id, "opened", None);
+            out_rows.push((row.id, "opened".to_owned()));
+            last_state = "opened".to_owned();
+            continue;
+        }
+        if row.state != SERVER_STATE_OK {
+            let sid = ServerId::new(row.id);
+            let state_w = Arc::clone(state);
+            let clear_res = tokio::task::spawn_blocking(move || {
+                run_writer(&state_w, |w| {
+                    w.update_server_state(sid, SERVER_STATE_OK)
+                })
+            })
+            .await;
+            if let Ok(Err((code, msg))) = clear_res
+                && !params.all
+            {
+                return error_frame(Some(id), code, msg);
             }
-            Err((code, msg)) => {
+        }
+        if row.kind != "nntp" {
+            state.set_server_runtime_state(row.id, "opened", None);
+            out_rows.push((row.id, "opened".to_owned()));
+            last_state = "opened".to_owned();
+            continue;
+        }
+        let resolved = match state
+            .nntp
+            .resolve_nntp_server(&row.name, Some(&row.config))
+        {
+            Ok(r) => r,
+            Err(err) => {
+                let code = map_sync_err_code(&err);
+                let msg = err.to_string();
+                state.set_server_runtime_state(
+                    row.id,
+                    "error",
+                    Some(msg.clone()),
+                );
                 if !params.all {
                     return error_frame(Some(id), code, msg);
                 }
                 warn!(
                     server = %row.name,
                     error = %msg,
-                    "server.open(all) failed for server"
+                    "server.open(all) failed resolving server"
                 );
                 last_state = "error".to_owned();
                 out_rows.push((row.id, "error".to_owned()));
+                continue;
             }
-        }
+        };
+        state.set_server_runtime_state(row.id, "opening", None);
+        let job = submit_server_open_job(
+            Arc::clone(state),
+            row.clone(),
+            resolved,
+        );
+        jobs.push(job);
+        last_state = "opening".to_owned();
+        out_rows.push((row.id, "opening".to_owned()));
     }
 
     response_frame(
@@ -459,6 +636,7 @@ pub(crate) async fn handle_server_open(
         &ServerOpenResult {
             state: last_state,
             rows: out_rows,
+            jobs,
         },
         Vec::new(),
     )
@@ -650,7 +828,7 @@ pub(crate) async fn handle_server_browse(
         };
 
     let limit = params.limit.clamp(1, MAX_BROWSE_LIMIT);
-    let mut refresh = params.refresh;
+    let mut explicit_refresh = params.refresh;
     let mut resolved_override: Option<ResolvedNntpServer> = None;
 
     let row: ServerRow = if let Some(host_raw) = params
@@ -678,6 +856,13 @@ pub(crate) async fn handle_server_browse(
             overview_depth: None,
             idle_timeout_secs: None,
             io_timeout_secs: None,
+            active_refresh: None,
+            active_ttl_secs: None,
+            description_refresh: None,
+            description_ttl_secs: None,
+            background_auth: None,
+            auto_sync_interval_secs: None,
+            auto_active_interval_secs: None,
             auth: None,
         };
         let general = state.nntp.config().general;
@@ -690,25 +875,33 @@ pub(crate) async fn handle_server_browse(
                 err.to_string(),
             );
         }
-        let resolved = match ResolvedNntpServer::from_server_config(
-            &fname, &srv_cfg, &general, None,
-        ) {
-            Ok(r) => r,
-            Err(err) => {
-                return error_frame(
-                    Some(id),
-                    map_sync_err_code(&err),
-                    err.to_string(),
-                );
-            }
-        };
+        let mut resolved =
+            match ResolvedNntpServer::from_server_config(
+                &fname, &srv_cfg, &general, None,
+            ) {
+                Ok(r) => r,
+                Err(err) => {
+                    return error_frame(
+                        Some(id),
+                        map_sync_err_code(&err),
+                        err.to_string(),
+                    );
+                }
+            };
+        resolved.from_config_file = false;
         let redacted = resolved.redacted_config_json.clone();
+        let ephemeral_flag = params.ephemeral.unwrap_or(true);
         let state_w = Arc::clone(state);
         let db_read = state.meta_db_file.clone();
         let fname_c = fname.clone();
         let created = tokio::task::spawn_blocking(move || {
             let sid = run_writer(&state_w, |w| {
-                w.upsert_server_config("nntp", &fname_c, &redacted)
+                w.upsert_ephemeral_server(
+                    "nntp",
+                    &fname_c,
+                    &redacted,
+                    ephemeral_flag,
+                )
             })?;
             let reader = open_or_init_reader(&db_read)?;
             reader
@@ -731,7 +924,7 @@ pub(crate) async fn handle_server_browse(
         match created {
             Ok(Ok(r)) => {
                 if r.group_count == 0 {
-                    refresh = true;
+                    explicit_refresh = true;
                 }
                 r
             }
@@ -777,76 +970,60 @@ pub(crate) async fn handle_server_browse(
         );
     }
 
-    let need_refresh = refresh
-        || (row.kind == "nntp"
-            && row.group_count == 0
-            && params.offset == 0
-            && params
-                .pattern
-                .as_deref()
-                .map(str::trim)
-                .is_none_or(str::is_empty));
+    let cold_empty = row.group_count == 0
+        && params.offset == 0
+        && params
+            .pattern
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty);
 
-    let mut discovered = 0usize;
-    if need_refresh && row.kind == "nntp" {
-        let resolved = match resolved_override {
-            Some(r) => r,
-            None => match state
-                .nntp
-                .resolve_nntp_server(&row.name, Some(&row.config))
-            {
-                Ok(r) => r,
-                Err(err) => {
-                    return error_frame(
-                        Some(id),
-                        map_sync_err_code(&err),
-                        err.to_string(),
-                    );
+    let mut job: Option<u64> = None;
+    let mut refresh_skipped: Option<String> = None;
+
+    if row.kind == "nntp" {
+        if explicit_refresh || cold_empty {
+            match submit_server_active_job(
+                Arc::clone(state),
+                row.clone(),
+                resolved_override,
+            ) {
+                Ok(jid) => job = Some(jid),
+                Err((code, msg)) => {
+                    return error_frame(Some(id), code, msg);
                 }
-            },
-        };
-        let pool = state.nntp.pool_for(&resolved);
-        state.events.emit_sync_progress(
-            SyncProgressEvent {
-                server: row.name.clone(),
-                group: "*".to_owned(),
-                phase: "active".to_owned(),
-                done: 0,
-                total: 0,
-            },
-            true,
-        );
-        match sync_nntp_active_list(
-            &state.meta_db_file,
-            &resolved,
-            Some(&pool),
-        )
-        .await
-        {
-            Ok(rep) => {
-                discovered = rep.groups_discovered;
-                state
-                    .set_server_runtime_state(row.id, "opened", None);
-                state.events.emit_sync_progress(
-                    SyncProgressEvent {
-                        server: row.name.clone(),
-                        group: "*".to_owned(),
-                        phase: "active".to_owned(),
-                        done: discovered as u64,
-                        total: discovered as u64,
-                    },
-                    true,
-                );
             }
-            Err(err) => {
-                let code = map_sync_err_code(&err);
-                let msg = err.to_string();
-                state.set_server_runtime_state(
-                    row.id,
-                    "error",
-                    Some(msg.clone()),
-                );
-                return error_frame(Some(id), code, msg);
+        } else if !params.no_revalidate {
+            let pol = state.nntp.effective_policies(&row.name);
+            let now_secs = now_unix_secs();
+            let should_revalidate = match pol.active_refresh {
+                RefreshPolicy::Manual => false,
+                RefreshPolicy::Always => true,
+                RefreshPolicy::Ttl => match row.active_fetched {
+                    None => true,
+                    Some(ts) => {
+                        let ttl = i64::try_from(pol.active_ttl_secs)
+                            .unwrap_or(i64::MAX);
+                        now_secs.saturating_sub(ts) >= ttl
+                    }
+                },
+                _ => false,
+            };
+            if should_revalidate {
+                if state.nntp.allows_background_auth(
+                    &row.name,
+                    Some(&row.config),
+                ) {
+                    if let Ok(jid) = submit_server_active_job(
+                        Arc::clone(state),
+                        row.clone(),
+                        resolved_override,
+                    ) {
+                        job = Some(jid);
+                    }
+                } else {
+                    refresh_skipped = Some("cold_auth".to_owned());
+                }
             }
         }
     }
@@ -895,7 +1072,11 @@ pub(crate) async fn handle_server_browse(
                 rows,
                 total: page.total,
                 offset: page.offset,
-                discovered,
+                discovered: 0,
+                active_fetched: row.active_fetched,
+                ephemeral: row.ephemeral,
+                job,
+                refresh_skipped,
             };
             response_frame(id, &payload, Vec::new())
         }
@@ -929,6 +1110,7 @@ pub(crate) async fn handle_server_reload(
                 nnus_store::StoreError::InvalidInput(e.to_string())
             })
         })?;
+        state_c.notify_config_reload();
         Ok::<_, (RpcErrorCode, String)>(ServerReloadResult {
             config_file: cfg_path.display().to_string(),
             servers: synced,
@@ -1061,6 +1243,13 @@ pub(crate) async fn handle_server_upsert(
         overview_depth: params.overview_depth,
         idle_timeout_secs: None,
         io_timeout_secs: None,
+        active_refresh: None,
+        active_ttl_secs: None,
+        description_refresh: None,
+        description_ttl_secs: None,
+        background_auth: None,
+        auto_sync_interval_secs: None,
+        auto_active_interval_secs: None,
         auth,
     };
 
@@ -1094,6 +1283,7 @@ pub(crate) async fn handle_server_upsert(
             Ok(sid)
         })?;
         state_c.set_server_runtime_state(sid.get(), "closed", None);
+        state_c.notify_config_reload();
         Ok::<_, (RpcErrorCode, String)>(ServerUpsertResult {
             sid: sid.get(),
             name,
@@ -1182,6 +1372,13 @@ pub(crate) async fn handle_server_copy(
                 overview_depth: Some(resolved.overview_depth),
                 idle_timeout_secs: None,
                 io_timeout_secs: None,
+                active_refresh: None,
+                active_ttl_secs: None,
+                description_refresh: None,
+                description_ttl_secs: None,
+                background_auth: None,
+                auto_sync_interval_secs: None,
+                auto_active_interval_secs: None,
                 auth: None,
             }
         };
@@ -1207,6 +1404,7 @@ pub(crate) async fn handle_server_copy(
             Ok(sid)
         })?;
         state_c.set_server_runtime_state(sid.get(), "closed", None);
+        state_c.notify_config_reload();
         Ok::<_, (RpcErrorCode, String)>(ServerUpsertResult {
             sid: sid.get(),
             name: dest,
@@ -1246,6 +1444,7 @@ pub(crate) async fn handle_server_remove(
     let state_c = Arc::clone(state);
     let sid_opt = params.sid;
     let name_opt = params.name;
+    let if_ephemeral = params.if_ephemeral;
     let res = tokio::task::spawn_blocking(move || {
         let row = resolve_server_row(
             &state_c.meta_db_file,
@@ -1257,6 +1456,32 @@ pub(crate) async fn handle_server_remove(
                 RpcErrorCode::InvalidParams,
                 "cannot kill built-in local server".to_owned(),
             ));
+        }
+
+        let sid = ServerId::new(row.id);
+        if if_ephemeral {
+            if !row.ephemeral {
+                return Ok(ServerRemoveResult {
+                    sid: row.id,
+                    name: row.name,
+                    removed_toml: None,
+                    deleted_row: false,
+                });
+            }
+            let deleted_row = run_writer(&state_c, |w| {
+                w.delete_ephemeral_server_if_unsubscribed(sid)
+            })?;
+            if deleted_row {
+                state_c.nntp.evict_server(&row.name);
+                state_c.clear_server_runtime_state(row.id);
+                state_c.notify_config_reload();
+            }
+            return Ok(ServerRemoveResult {
+                sid: row.id,
+                name: row.name,
+                removed_toml: None,
+                deleted_row,
+            });
         }
 
         let mut cfg = state_c.nntp.config();
@@ -1280,7 +1505,6 @@ pub(crate) async fn handle_server_remove(
             None
         };
 
-        let sid = ServerId::new(row.id);
         let deleted_row =
             run_writer(&state_c, |w| w.delete_server_if_unused(sid))?;
         if deleted_row {
@@ -1288,6 +1512,7 @@ pub(crate) async fn handle_server_remove(
         } else {
             state_c.set_server_runtime_state(row.id, "denied", None);
         }
+        state_c.notify_config_reload();
 
         Ok::<_, (RpcErrorCode, String)>(ServerRemoveResult {
             sid: row.id,
@@ -1365,6 +1590,7 @@ pub(crate) async fn handle_server_yank(
             Ok(sid)
         })?;
         state_c.set_server_runtime_state(sid.get(), "closed", None);
+        state_c.notify_config_reload();
         Ok::<_, (RpcErrorCode, String)>(ServerUpsertResult {
             sid: sid.get(),
             name,
@@ -1468,12 +1694,24 @@ pub(crate) async fn handle_group_bogus(
             .into_iter()
             .filter(|g| sid_filter.is_none_or(|s| g.server_id == s))
             .collect();
-        Ok::<_, (RpcErrorCode, String)>((servers, groups))
+        let local_bogus = reader
+            .bogus_subscribed_groups(sid_filter.map(ServerId::new))
+            .map_err(|e| {
+                (
+                    RpcErrorCode::StoreError,
+                    format!("bogus group query failed: {e}"),
+                )
+            })?;
+        Ok::<_, (RpcErrorCode, String)>((
+            servers,
+            groups,
+            local_bogus,
+        ))
     })
     .await;
 
-    let (servers, groups) = match loaded {
-        Ok(Ok(pair)) => pair,
+    let (servers, groups, bogus) = match loaded {
+        Ok(Ok(triple)) => triple,
         Ok(Err((code, msg))) => {
             return error_frame(Some(id), code, msg);
         }
@@ -1489,80 +1727,56 @@ pub(crate) async fn handle_group_bogus(
     let srv_by_id: BTreeMap<i64, ServerRow> =
         servers.into_iter().map(|s| (s.id, s)).collect();
 
-    let mut active_sets: BTreeMap<i64, HashSet<String>> =
-        BTreeMap::new();
-    let mut x_sets: BTreeMap<i64, HashSet<String>> = BTreeMap::new();
-
-    if params.refresh {
-        let needed_sids: HashSet<i64> =
+    let mut jobs = Vec::new();
+    let want_check =
+        params.refresh || params.max_cache_age_secs.is_some();
+    if want_check {
+        let now_secs = now_unix_secs();
+        let needed_sids: BTreeSet<i64> =
             groups.iter().map(|g| g.server_id).collect();
         for sid_i64 in needed_sids {
             let Some(srv) = srv_by_id.get(&sid_i64) else {
                 continue;
             };
             if srv.kind != "nntp"
+                || srv.ephemeral
                 || state.is_server_denied(srv.id, srv.state)
             {
                 continue;
             }
-            let resolved = match state
-                .nntp
-                .resolve_nntp_server(&srv.name, Some(&srv.config))
-            {
-                Ok(r) => r,
-                Err(_) => continue,
+            let stale = if params.refresh {
+                true
+            } else if let Some(max_age) = params.max_cache_age_secs {
+                let limit =
+                    i64::try_from(max_age).unwrap_or(i64::MAX);
+                srv.active_fetched.is_none_or(|ts| {
+                    now_secs.saturating_sub(ts) > limit
+                })
+            } else {
+                false
             };
-            let pool = state.nntp.pool_for(&resolved);
-            match fetch_nntp_active_entries(&resolved, Some(&pool))
-                .await
-            {
-                Ok(entries) => {
-                    let mut present =
-                        HashSet::with_capacity(entries.len());
-                    let mut removed = HashSet::new();
-                    for e in entries {
-                        if e.status.trim() == "x" {
-                            removed.insert(e.name.clone());
-                        }
-                        present.insert(e.name);
+            if !stale {
+                continue;
+            }
+            match submit_server_active_job(
+                Arc::clone(state),
+                srv.clone(),
+                None,
+            ) {
+                Ok(jid) => {
+                    if !jobs.contains(&jid) {
+                        jobs.push(jid);
                     }
-                    active_sets.insert(sid_i64, present);
-                    x_sets.insert(sid_i64, removed);
                 }
-                Err(err) => {
-                    return error_frame(
-                        Some(id),
-                        map_sync_err_code(&err),
-                        format!(
-                            "group.bogus active refresh failed: {err}"
-                        ),
-                    );
+                Err((code, msg)) => {
+                    return error_frame(Some(id), code, msg);
                 }
             }
         }
     }
 
-    let mut bogus: Vec<(i64, String, String)> = Vec::new();
-    for g in groups {
-        let srv_name = srv_by_id
-            .get(&g.server_id)
-            .map_or_else(String::new, |s| s.name.clone());
-        let is_bogus =
-            if let Some(present) = active_sets.get(&g.server_id) {
-                !present.contains(&g.name)
-                    || x_sets
-                        .get(&g.server_id)
-                        .is_some_and(|xs| xs.contains(&g.name))
-            } else {
-                g.active_status.as_deref().map(str::trim) == Some("x")
-            };
-        if is_bogus {
-            bogus.push((g.gid, srv_name, g.name));
-        }
-    }
-
     let mut killed = Vec::new();
-    if params.kill && !bogus.is_empty() {
+    if jobs.is_empty() && params.kill && !bogus.is_empty() {
         let gids: Vec<GroupId> = bogus
             .iter()
             .map(|(gid, _, _)| GroupId::new(*gid))
@@ -1596,7 +1810,12 @@ pub(crate) async fn handle_group_bogus(
 
     response_frame(
         id,
-        &GroupBogusResult { bogus, killed },
+        &GroupBogusResult {
+            bogus,
+            killed,
+            jobs,
+            refresh_skipped: None,
+        },
         Vec::new(),
     )
 }

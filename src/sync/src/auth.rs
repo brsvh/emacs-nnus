@@ -23,6 +23,7 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -140,6 +141,7 @@ struct CacheEntry {
 struct ServerSlot {
     config: ServerConfig,
     state: AsyncMutex<CacheEntry>,
+    warm: AtomicBool,
 }
 
 /// Process-wide single-flight credential cache implementing
@@ -175,6 +177,7 @@ impl CredentialCache {
                         generation: 0,
                         cached: None,
                     }),
+                    warm: AtomicBool::new(false),
                 }),
             );
         }
@@ -207,6 +210,7 @@ impl CredentialCache {
                         generation: 0,
                         cached: None,
                     }),
+                    warm: AtomicBool::new(false),
                 }),
             );
         }
@@ -243,7 +247,16 @@ impl CredentialCache {
         let creds =
             Credentials::new(username, password, entry.generation);
         entry.cached = Some(creds.clone());
+        slot.warm.store(true, Ordering::Release);
         Ok(creds)
+    }
+
+    /// Return true when credentials for `server` are currently warm
+    /// in memory without invoking any external helper or blocking.
+    #[must_use]
+    pub fn is_warm(&self, server: &str) -> bool {
+        self.lookup_slot(server)
+            .is_ok_and(|slot| slot.warm.load(Ordering::Acquire))
     }
 
     /// Invalidate cached credentials for `server` if the stored
@@ -263,6 +276,7 @@ impl CredentialCache {
             .is_some_and(|c| c.generation() == failed_generation)
         {
             entry.cached = None;
+            slot.warm.store(false, Ordering::Release);
         }
     }
 

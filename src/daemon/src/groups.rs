@@ -18,32 +18,44 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use nnus_core::GroupId;
+use nnus_core::{GroupId, RefreshPolicy};
 use nnus_proto::{
     GROUP_COLS, GroupBackfillParams, GroupBackfillResult,
     GroupCatchupParams, GroupCatchupResult, GroupDescribeParams,
-    GroupDescribeResult, GroupKillParams, GroupKillResult,
-    GroupLevelParams, GroupLevelResult, GroupListParams,
-    GroupListResult, GroupMoveParams, GroupMoveResult, GroupRowWire,
-    GroupSelector, GroupSortKeyWire, GroupSortParams,
-    GroupSortResult, GroupSubscribeParams, GroupSubscribeResult,
-    GroupYankParams, GroupYankResult, JobStateEvent, RawFrame,
-    RpcErrorCode, SyncNowParams, SyncNowResult, SyncProgressEvent,
+    GroupDescribeResult, GroupDescriptionsEvent, GroupKillParams,
+    GroupKillResult, GroupLevelParams, GroupLevelResult,
+    GroupListParams, GroupListResult, GroupMoveParams,
+    GroupMoveResult, GroupRowWire, GroupSelector, GroupSortKeyWire,
+    GroupSortParams, GroupSortResult, GroupSubscribeParams,
+    GroupSubscribeResult, GroupYankParams, GroupYankResult,
+    JobStateEvent, RawFrame, RpcErrorCode, SyncNowParams,
+    SyncNowResult, SyncProgressEvent,
 };
 use nnus_store::{
-    GroupSortKey, GroupSyncTarget, LEVEL_SUBSCRIBED_MAX, StoreError,
-    StoreReader, StoreWriter, validate_group_level,
+    GroupSortKey, GroupSyncTarget, LEVEL_SUBSCRIBED_MAX, ServerRow,
+    StoreError, StoreReader, StoreWriter, validate_group_level,
 };
 use nnus_sync::{
     BackfillConfig, SyncConfig, SyncError, backfill_nntp_group,
     fetch_nntp_descriptions_configured, sync_nntp_overviews,
 };
+use tokio::task::JoinSet;
 use tracing::warn;
 
+use crate::jobs::ServerJobKind;
 use crate::server::{ServerState, error_frame, response_frame};
+
+const MAX_DESC_EVENT_ROWS: usize = 500;
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
+        .unwrap_or(0)
+}
 
 pub(crate) fn map_sync_err_code(err: &SyncError) -> RpcErrorCode {
     if err.is_auth_error() {
@@ -245,7 +257,7 @@ pub(crate) async fn handle_group_list(
 pub(crate) async fn handle_group_describe(
     id: u64,
     params_val: serde_json::Value,
-    state: &ServerState,
+    state: &Arc<ServerState>,
 ) -> RawFrame {
     let params: GroupDescribeParams =
         match serde_json::from_value(params_val) {
@@ -283,12 +295,18 @@ pub(crate) async fn handle_group_describe(
                     format!("description query failed: {e}"),
                 )
             })?;
-        Ok::<_, (RpcErrorCode, String)>((targets, descs))
+        let servers = reader.server_list().map_err(|e| {
+            (
+                RpcErrorCode::StoreError,
+                format!("server.list failed: {e}"),
+            )
+        })?;
+        Ok::<_, (RpcErrorCode, String)>((targets, descs, servers))
     })
     .await;
 
-    let (targets, descs) = match initial {
-        Ok(Ok(pair)) => pair,
+    let (targets, descs, servers) = match initial {
+        Ok(Ok(triple)) => triple,
         Ok(Err((code, msg))) => {
             return error_frame(Some(id), code, msg);
         }
@@ -306,71 +324,107 @@ pub(crate) async fn handle_group_describe(
             .into_iter()
             .map(|d| (d.group_id, (d.description, d.desc_fetched)))
             .collect();
+    let srv_by_id: BTreeMap<i64, ServerRow> =
+        servers.into_iter().map(|s| (s.id, s)).collect();
 
-    let need_refresh = params.refresh
-        || targets.iter().any(|t| {
-            t.server_kind == "nntp"
-                && desc_map
-                    .get(&t.group_id.get())
-                    .is_none_or(|(_, fetched)| fetched.is_none())
+    struct DescribeBatch {
+        srv_name: String,
+        srv_cfg: String,
+        gnames: Vec<String>,
+        gids: Vec<i64>,
+    }
+
+    let mut by_server: BTreeMap<i64, DescribeBatch> = BTreeMap::new();
+    for t in &targets {
+        if t.server_kind != "nntp" {
+            continue;
+        }
+        let sid_i64 = t.server_id.get();
+        let Some(srv) = srv_by_id.get(&sid_i64) else {
+            continue;
+        };
+        if state.is_server_denied(sid_i64, srv.state) {
+            continue;
+        }
+        if target_ids.is_none() && srv.ephemeral {
+            continue;
+        }
+        let entry = by_server.entry(sid_i64).or_insert_with(|| {
+            DescribeBatch {
+                srv_name: t.server_name.clone(),
+                srv_cfg: t.server_config.clone(),
+                gnames: Vec::new(),
+                gids: Vec::new(),
+            }
         });
+        entry.gnames.push(t.group_name.clone());
+        entry.gids.push(t.group_id.get());
+    }
 
-    if need_refresh {
-        // Group NNTP targets by (server_id, server_name, config) so
-        // we skip denied servers and send one LIST NEWSGROUPS each.
-        let db_check = state.meta_db_file.clone();
-        let db_states: BTreeMap<i64, i64> =
-            tokio::task::spawn_blocking(move || {
-                open_or_init_reader(&db_check)
-                    .and_then(|r| {
-                        r.server_list().map_err(|e| {
-                            (
-                                RpcErrorCode::StoreError,
-                                format!("server.list failed: {e}"),
-                            )
+    let now_secs = now_unix_secs();
+    let mut jobs: Vec<u64> = Vec::new();
+    let mut refresh_skipped: Option<String> = None;
+
+    for (sid_i64, batch) in by_server {
+        let DescribeBatch {
+            srv_name,
+            srv_cfg,
+            gnames,
+            gids,
+        } = batch;
+        let cold_missing = gids.iter().any(|gid| {
+            desc_map
+                .get(gid)
+                .is_none_or(|(_, fetched)| fetched.is_none())
+        });
+        let explicit_or_cold = params.refresh || cold_missing;
+
+        let should_fetch = if explicit_or_cold {
+            true
+        } else {
+            let pol = state.nntp.effective_policies(&srv_name);
+            let revalidate = match pol.description_refresh {
+                RefreshPolicy::Manual => false,
+                RefreshPolicy::Always => true,
+                RefreshPolicy::Ttl => {
+                    let ttl = i64::try_from(pol.description_ttl_secs)
+                        .unwrap_or(i64::MAX);
+                    gids.iter().any(|gid| {
+                        desc_map.get(gid).is_none_or(|(_, f)| {
+                            f.is_none_or(|ts| {
+                                now_secs.saturating_sub(ts) >= ttl
+                            })
                         })
                     })
-                    .map(|rows| {
-                        rows.into_iter()
-                            .map(|s| (s.id, s.state))
-                            .collect()
-                    })
-            })
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_default();
+                }
+                _ => false,
+            };
+            if revalidate {
+                if state
+                    .nntp
+                    .allows_background_auth(&srv_name, Some(&srv_cfg))
+                {
+                    true
+                } else {
+                    refresh_skipped = Some("cold_auth".to_owned());
+                    false
+                }
+            } else {
+                false
+            }
+        };
 
-        let mut by_server: BTreeMap<
-            (i64, String, String),
-            Vec<String>,
-        > = BTreeMap::new();
-        for t in &targets {
-            if t.server_kind != "nntp" {
-                continue;
-            }
-            let sid_i64 = t.server_id.get();
-            let db_st = db_states.get(&sid_i64).copied().unwrap_or(0);
-            if state.is_server_denied(sid_i64, db_st) {
-                continue;
-            }
-            by_server
-                .entry((
-                    sid_i64,
-                    t.server_name.clone(),
-                    t.server_config.clone(),
-                ))
-                .or_default()
-                .push(t.group_name.clone());
+        if !should_fetch {
+            continue;
         }
 
-        for ((_sid_i64, srv_name, srv_cfg), gnames) in by_server {
-            let resolved = match state
-                .nntp
-                .resolve_nntp_server(&srv_name, Some(&srv_cfg))
-            {
-                Ok(r) => r,
-                Err(err) => {
+        let resolved = match state
+            .nntp
+            .resolve_nntp_server(&srv_name, Some(&srv_cfg))
+        {
+            Ok(r) => r,
+            Err(err) => {
+                if explicit_or_cold {
                     return error_frame(
                         Some(id),
                         map_sync_err_code(&err),
@@ -379,93 +433,110 @@ pub(crate) async fn handle_group_describe(
                         ),
                     );
                 }
-            };
-            let pool = state.nntp.pool_for(&resolved);
-            let wildmat = if target_ids.is_some() && gnames.len() == 1
-            {
-                Some(gnames[0].as_str())
-            } else {
-                None
-            };
-            let grp_label = wildmat.unwrap_or("*").to_owned();
-            state.events.emit_sync_progress(
-                SyncProgressEvent {
-                    server: srv_name.clone(),
-                    group: grp_label.clone(),
-                    phase: "describe".to_owned(),
-                    done: 0,
-                    total: gnames.len() as u64,
-                },
-                true,
-            );
-            match fetch_nntp_descriptions_configured(
-                &state.meta_db_file,
-                &resolved,
-                Some(&pool),
-                wildmat,
-            )
-            .await
-            {
-                Ok(rep) => {
-                    state.events.emit_sync_progress(
-                        SyncProgressEvent {
-                            server: srv_name,
-                            group: grp_label,
-                            phase: "describe".to_owned(),
-                            done: rep.updated as u64,
-                            total: gnames.len() as u64,
-                        },
-                        true,
-                    );
-                }
-                Err(err) => {
-                    return error_frame(
-                        Some(id),
-                        map_sync_err_code(&err),
-                        format!(
-                            "group.describe refresh failed: {err}"
-                        ),
-                    );
-                }
+                continue;
             }
-        }
+        };
 
-        let db_reload = state.meta_db_file.clone();
-        let reloaded = tokio::task::spawn_blocking(move || {
-            let reader =
-                StoreReader::open(&db_reload).map_err(|e| {
-                    (
-                        RpcErrorCode::StoreError,
-                        format!("failed reopening store: {e}"),
-                    )
-                })?;
-            reader.group_descriptions(None, None).map_err(|e| {
-                (
-                    RpcErrorCode::StoreError,
-                    format!("description reload failed: {e}"),
-                )
-            })
-        })
-        .await;
-        match reloaded {
-            Ok(Ok(fresh)) => {
-                desc_map = fresh
-                    .into_iter()
-                    .map(|d| {
-                        (d.group_id, (d.description, d.desc_fetched))
-                    })
-                    .collect();
-            }
-            Ok(Err((code, msg))) => {
-                return error_frame(Some(id), code, msg);
-            }
-            Err(err) => {
-                return error_frame(
-                    Some(id),
-                    RpcErrorCode::InternalError,
-                    format!("group.describe reload failed: {err}"),
+        let wildmat = if target_ids.is_some() && gnames.len() == 1 {
+            Some(gnames[0].clone())
+        } else {
+            None
+        };
+        let scope = wildmat.clone();
+        let st = Arc::clone(state);
+        let events = Arc::clone(&state.events);
+        let target_gids = gids;
+        let gcount = gnames.len() as u64;
+        let jid = state.jobs.submit_singleflight(
+            sid_i64,
+            ServerJobKind::GroupDescribe,
+            scope,
+            events,
+            move |_job| async move {
+                let pool = st.nntp.pool_for(&resolved);
+                let grp_label =
+                    wildmat.as_deref().unwrap_or("*").to_owned();
+                st.events.emit_sync_progress(
+                    SyncProgressEvent {
+                        server: srv_name.clone(),
+                        group: grp_label.clone(),
+                        phase: "describe".to_owned(),
+                        done: 0,
+                        total: gcount,
+                    },
+                    true,
                 );
-            }
+                let rep = fetch_nntp_descriptions_configured(
+                    &st.meta_db_file,
+                    &resolved,
+                    Some(&pool),
+                    wildmat.as_deref(),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+
+                st.events.emit_sync_progress(
+                    SyncProgressEvent {
+                        server: srv_name.clone(),
+                        group: grp_label,
+                        phase: "describe".to_owned(),
+                        done: rep.updated as u64,
+                        total: gcount,
+                    },
+                    true,
+                );
+
+                let db_reload = st.meta_db_file.clone();
+                let filter_gids = target_gids;
+                let single_scope = wildmat.is_some();
+                let loaded = tokio::task::spawn_blocking(move || {
+                    let reader =
+                        StoreReader::open(&db_reload).ok()?;
+                    let all = reader
+                        .group_descriptions(Some(&srv_name), None)
+                        .ok()?;
+                    let mut rows: Vec<(
+                        i64,
+                        Option<String>,
+                        Option<i64>,
+                    )> = all
+                        .into_iter()
+                        .filter(|d| {
+                            !single_scope
+                                || filter_gids.contains(&d.group_id)
+                        })
+                        .map(|d| {
+                            (
+                                d.group_id,
+                                d.description,
+                                d.desc_fetched,
+                            )
+                        })
+                        .collect();
+                    let truncated = rows.len() > MAX_DESC_EVENT_ROWS;
+                    if truncated {
+                        rows.truncate(MAX_DESC_EVENT_ROWS);
+                    }
+                    Some((rows, truncated))
+                })
+                .await
+                .ok()
+                .flatten();
+
+                if let Some((ev_rows, truncated)) = loaded {
+                    st.events.emit_group_descriptions(
+                        GroupDescriptionsEvent {
+                            sid: sid_i64,
+                            rows: ev_rows,
+                            truncated,
+                        },
+                    );
+                }
+                Ok(Some(rep.updated as u64))
+            },
+        );
+        if !jobs.contains(&jid) {
+            jobs.push(jid);
         }
     }
 
@@ -479,7 +550,63 @@ pub(crate) async fn handle_group_describe(
         })
         .collect();
 
-    response_frame(id, &GroupDescribeResult { rows }, Vec::new())
+    response_frame(
+        id,
+        &GroupDescribeResult {
+            rows,
+            jobs,
+            refresh_skipped,
+        },
+        Vec::new(),
+    )
+}
+
+/// Submit a singleflight overview sync job for subscribed groups on
+/// a single server (used by the optional periodic scheduler).
+pub(crate) fn submit_server_sync_job(
+    state: Arc<ServerState>,
+    srv: ServerRow,
+) -> u64 {
+    let sid_i64 = srv.id;
+    let jobs = Arc::clone(&state.jobs);
+    let events = Arc::clone(&state.events);
+    jobs.submit_singleflight(
+        sid_i64,
+        ServerJobKind::SyncOverview,
+        None,
+        events,
+        move |job| async move {
+            let db = state.meta_db_file.clone();
+            let targets = tokio::task::spawn_blocking(move || {
+                open_or_init_reader(&db)
+                    .ok()
+                    .and_then(|r| {
+                        r.group_sync_targets(
+                            None,
+                            Some(LEVEL_SUBSCRIBED_MAX),
+                        )
+                        .ok()
+                    })
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|t| t.server_id.get() == sid_i64)
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default();
+            if targets.is_empty() {
+                return Ok(Some(0));
+            }
+            let (done, err) = run_server_sync_targets(
+                job, sid_i64, targets, &state,
+            )
+            .await;
+            match err {
+                Some(e) => Err(e),
+                None => Ok(Some(done)),
+            }
+        },
+    )
 }
 
 pub(crate) async fn handle_sync_now(
@@ -513,23 +640,31 @@ pub(crate) async fn handle_sync_now(
         );
     }
 
+    let is_all = target_ids.is_none();
     let db_path = state.meta_db_file.clone();
     let lv_max = params.level_max.or(Some(LEVEL_SUBSCRIBED_MAX));
     let targets_res = tokio::task::spawn_blocking(move || {
         let reader = open_or_init_reader(&db_path)?;
-        reader
+        let targets = reader
             .group_sync_targets(target_ids.as_deref(), lv_max)
             .map_err(|e| {
                 (
                     RpcErrorCode::StoreError,
                     format!("target query failed: {e}"),
                 )
-            })
+            })?;
+        let servers = reader.server_list().map_err(|e| {
+            (
+                RpcErrorCode::StoreError,
+                format!("server.list failed: {e}"),
+            )
+        })?;
+        Ok::<_, (RpcErrorCode, String)>((targets, servers))
     })
     .await;
 
-    let targets: Vec<GroupSyncTarget> = match targets_res {
-        Ok(Ok(t)) => t,
+    let (targets, servers) = match targets_res {
+        Ok(Ok(pair)) => pair,
         Ok(Err((code, msg))) => {
             return error_frame(Some(id), code, msg);
         }
@@ -542,72 +677,151 @@ pub(crate) async fn handle_sync_now(
         }
     };
 
-    let job = state.next_job_id.fetch_add(1, Ordering::Relaxed);
-    let st = Arc::clone(state);
-    st.events.emit_job_state(JobStateEvent {
-        job,
-        kind: "sync".to_owned(),
-        state: "queued".to_owned(),
-        error: None,
-    });
+    let srv_by_id: BTreeMap<i64, ServerRow> =
+        servers.into_iter().map(|s| (s.id, s)).collect();
+    let filtered: Vec<GroupSyncTarget> = targets
+        .into_iter()
+        .filter(|t| {
+            let sid_i64 = t.server_id.get();
+            let Some(srv) = srv_by_id.get(&sid_i64) else {
+                return false;
+            };
+            t.server_kind == "nntp"
+                && !state.is_server_denied(sid_i64, srv.state)
+                && (!is_all || !srv.ephemeral)
+        })
+        .collect();
 
-    tokio::spawn(async move {
-        run_sync_job(job, targets, st).await;
-    });
+    let st = Arc::clone(state);
+    let job = if is_all {
+        let events = Arc::clone(&state.events);
+        state.jobs.submit_singleflight(
+            0,
+            ServerJobKind::SyncOverview,
+            None,
+            events,
+            move |job| async move {
+                run_parallel_sync_targets(job, filtered, st).await
+            },
+        )
+    } else {
+        let job = state.jobs.next_id();
+        let single_sid = filtered
+            .first()
+            .filter(|first| {
+                filtered
+                    .iter()
+                    .all(|t| t.server_id == first.server_id)
+            })
+            .map(|t| t.server_id.get());
+        st.events.emit_job_state(JobStateEvent {
+            job,
+            kind: "sync".to_owned(),
+            state: "queued".to_owned(),
+            error: None,
+            sid: single_sid,
+            count: None,
+        });
+        tokio::spawn(async move {
+            st.events.emit_job_state(JobStateEvent {
+                job,
+                kind: "sync".to_owned(),
+                state: "running".to_owned(),
+                error: None,
+                sid: single_sid,
+                count: None,
+            });
+            match run_parallel_sync_targets(
+                job,
+                filtered,
+                Arc::clone(&st),
+            )
+            .await
+            {
+                Ok(count) => {
+                    st.events.emit_job_state(JobStateEvent {
+                        job,
+                        kind: "sync".to_owned(),
+                        state: "done".to_owned(),
+                        error: None,
+                        sid: single_sid,
+                        count,
+                    });
+                }
+                Err(err) => {
+                    st.events.emit_job_state(JobStateEvent {
+                        job,
+                        kind: "sync".to_owned(),
+                        state: "failed".to_owned(),
+                        error: Some(err),
+                        sid: single_sid,
+                        count: None,
+                    });
+                }
+            }
+        });
+        job
+    };
 
     response_frame(id, &SyncNowResult { job }, Vec::new())
 }
 
-async fn run_sync_job(
+async fn run_parallel_sync_targets(
     job: u64,
     targets: Vec<GroupSyncTarget>,
     state: Arc<ServerState>,
-) {
-    let _guard = state.sync_lock.lock().await;
-    state.events.emit_job_state(JobStateEvent {
-        job,
-        kind: "sync".to_owned(),
-        state: "running".to_owned(),
-        error: None,
-    });
+) -> Result<Option<u64>, String> {
+    let mut by_server: BTreeMap<i64, Vec<GroupSyncTarget>> =
+        BTreeMap::new();
+    for t in targets {
+        by_server.entry(t.server_id.get()).or_default().push(t);
+    }
 
-    let db_check = state.meta_db_file.clone();
-    let db_states: BTreeMap<i64, i64> =
-        tokio::task::spawn_blocking(move || {
-            open_or_init_reader(&db_check)
-                .and_then(|r| {
-                    r.server_list().map_err(|e| {
-                        (
-                            RpcErrorCode::StoreError,
-                            format!("server.list failed: {e}"),
-                        )
-                    })
-                })
-                .map(|rows| {
-                    rows.into_iter()
-                        .map(|s| (s.id, s.state))
-                        .collect()
-                })
-        })
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
+    let mut set = JoinSet::new();
+    for (sid_i64, grp_targets) in by_server {
+        let st = Arc::clone(&state);
+        set.spawn(async move {
+            run_server_sync_targets(job, sid_i64, grp_targets, &st)
+                .await
+        });
+    }
 
-    let nntp_targets: Vec<GroupSyncTarget> = targets
-        .into_iter()
-        .filter(|t| {
-            let sid_i64 = t.server_id.get();
-            let db_st = db_states.get(&sid_i64).copied().unwrap_or(0);
-            t.server_kind == "nntp"
-                && !state.is_server_denied(sid_i64, db_st)
-        })
-        .collect();
-    let total = nntp_targets.len() as u64;
+    let mut total_done = 0u64;
+    let mut last_err: Option<String> = None;
+    while let Some(res) = set.join_next().await {
+        match res {
+            Ok((done, err)) => {
+                total_done += done;
+                if err.is_some() {
+                    last_err = err;
+                }
+            }
+            Err(err) => {
+                last_err = Some(err.to_string());
+            }
+        }
+    }
+
+    match last_err {
+        Some(err) => Err(err),
+        None => Ok(Some(total_done)),
+    }
+}
+
+async fn run_server_sync_targets(
+    job: u64,
+    sid_i64: i64,
+    targets: Vec<GroupSyncTarget>,
+    state: &Arc<ServerState>,
+) -> (u64, Option<String>) {
+    let lock = state.jobs.server_sync_lock(sid_i64);
+    let _guard = lock.lock().await;
+
+    let total = targets.len() as u64;
     let mut done = 0u64;
     let mut last_err: Option<String> = None;
 
-    for t in nntp_targets {
+    for t in targets {
         let resolved = match state.nntp.resolve_nntp_server(
             &t.server_name,
             Some(&t.server_config),
@@ -622,7 +836,7 @@ async fn run_sync_job(
                     "sync.now server resolution failed"
                 );
                 state.set_server_runtime_state(
-                    t.server_id.get(),
+                    sid_i64,
                     "error",
                     Some(err.to_string()),
                 );
@@ -639,9 +853,7 @@ async fn run_sync_job(
         match sync_nntp_overviews(&state.meta_db_file, &cfg).await {
             Ok(_rep) => {
                 state.set_server_runtime_state(
-                    t.server_id.get(),
-                    "opened",
-                    None,
+                    sid_i64, "opened", None,
                 );
                 done += 1;
                 state.events.emit_sync_progress(
@@ -655,7 +867,7 @@ async fn run_sync_job(
                     done == total,
                 );
                 emit_counts_for_groups(
-                    &state,
+                    state,
                     &[t.group_id.get()],
                     true,
                 )
@@ -669,7 +881,7 @@ async fn run_sync_job(
                     "sync.now group failed"
                 );
                 state.set_server_runtime_state(
-                    t.server_id.get(),
+                    sid_i64,
                     "error",
                     Some(err.to_string()),
                 );
@@ -678,21 +890,7 @@ async fn run_sync_job(
         }
     }
 
-    if let Some(err) = last_err {
-        state.events.emit_job_state(JobStateEvent {
-            job,
-            kind: "sync".to_owned(),
-            state: "failed".to_owned(),
-            error: Some(err),
-        });
-    } else {
-        state.events.emit_job_state(JobStateEvent {
-            job,
-            kind: "sync".to_owned(),
-            state: "done".to_owned(),
-            error: None,
-        });
-    }
+    (done, last_err)
 }
 
 pub(crate) async fn handle_group_backfill(
@@ -794,15 +992,8 @@ pub(crate) async fn handle_group_backfill(
         (None, None)
     };
 
-    let job = state.next_job_id.fetch_add(1, Ordering::Relaxed);
-    let st = Arc::clone(state);
-    st.events.emit_job_state(JobStateEvent {
-        job,
-        kind: "backfill".to_owned(),
-        state: "queued".to_owned(),
-        error: None,
-    });
-
+    let target_sid = target.server_id.get();
+    let target_gid = target.group_id.get();
     let cfg = BackfillConfig {
         endpoint: resolved.endpoint(),
         server_name: target.server_name.clone(),
@@ -815,47 +1006,33 @@ pub(crate) async fn handle_group_backfill(
         auth: resolved.auth,
         pool: Some(pool),
     };
-    let target_gid = target.group_id.get();
-
-    tokio::spawn(async move {
-        let _guard = st.sync_lock.lock().await;
-        st.events.emit_job_state(JobStateEvent {
-            job,
-            kind: "backfill".to_owned(),
-            state: "running".to_owned(),
-            error: None,
-        });
-        match backfill_nntp_group(&st.meta_db_file, &cfg).await {
-            Ok(rep) => {
-                st.events.emit_sync_progress(
-                    SyncProgressEvent {
-                        server: cfg.server_name,
-                        group: cfg.group,
-                        phase: "backfill".to_owned(),
-                        done: rep.rows_fetched as u64,
-                        total: rep.rows_fetched as u64,
-                    },
-                    true,
-                );
-                emit_counts_for_groups(&st, &[target_gid], true)
-                    .await;
-                st.events.emit_job_state(JobStateEvent {
-                    job,
-                    kind: "backfill".to_owned(),
-                    state: "done".to_owned(),
-                    error: None,
-                });
-            }
-            Err(err) => {
-                st.events.emit_job_state(JobStateEvent {
-                    job,
-                    kind: "backfill".to_owned(),
-                    state: "failed".to_owned(),
-                    error: Some(err.to_string()),
-                });
-            }
-        }
-    });
+    let st = Arc::clone(state);
+    let events = Arc::clone(&state.events);
+    let job = state.jobs.submit_singleflight(
+        target_sid,
+        ServerJobKind::GroupBackfill,
+        Some(target.group_name),
+        events,
+        move |_job| async move {
+            let lock = st.jobs.server_sync_lock(target_sid);
+            let _guard = lock.lock().await;
+            let rep = backfill_nntp_group(&st.meta_db_file, &cfg)
+                .await
+                .map_err(|e| e.to_string())?;
+            st.events.emit_sync_progress(
+                SyncProgressEvent {
+                    server: cfg.server_name,
+                    group: cfg.group,
+                    phase: "backfill".to_owned(),
+                    done: rep.rows_fetched as u64,
+                    total: rep.rows_fetched as u64,
+                },
+                true,
+            );
+            emit_counts_for_groups(&st, &[target_gid], true).await;
+            Ok(Some(rep.rows_fetched as u64))
+        },
+    );
 
     response_frame(
         id,

@@ -587,6 +587,13 @@ pub struct GroupDescribeParams {
 pub struct GroupDescribeResult {
     /// Positional rows `[gid, description, desc_fetched]`.
     pub rows: Vec<(i64, Option<String>, Option<i64>)>,
+    /// Singleflight background job IDs dispatched for refresh.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<u64>,
+    /// Reason when an automatic background refresh was skipped
+    /// (for example `"cold_auth"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_skipped: Option<String>,
 }
 
 /// Parameters for the `sync.now` RPC.
@@ -970,13 +977,29 @@ pub struct TopicHideResult {
 }
 
 /// Positional column labels returned by `server.list`.
-pub const SERVER_COLS: [&str; 6] =
-    ["sid", "kind", "name", "state", "groups", "caps"];
+pub const SERVER_COLS: [&str; 8] = [
+    "sid",
+    "kind",
+    "name",
+    "state",
+    "groups",
+    "caps",
+    "active_fetched",
+    "ephemeral",
+];
 
 /// Positional wire tuple for one `server.list` row matching
 /// [`SERVER_COLS`].
-pub type ServerRowWire =
-    (i64, String, String, String, i64, Option<Value>);
+pub type ServerRowWire = (
+    i64,
+    String,
+    String,
+    String,
+    i64,
+    Option<Value>,
+    Option<i64>,
+    bool,
+);
 
 /// Result returned by the `server.list` RPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1029,6 +1052,12 @@ pub struct ServerStatusResult {
     /// Path to the daemon's active `config.toml` file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_file: Option<String>,
+    /// UTC timestamp of the last successful `LIST ACTIVE` refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_fetched: Option<i64>,
+    /// Whether this server is an unpromoted ad-hoc foreign server.
+    #[serde(default)]
+    pub ephemeral: bool,
 }
 
 /// Parameters for the `server.open` RPC.
@@ -1056,6 +1085,9 @@ pub struct ServerOpenResult {
     /// Resulting `(sid, state)` pairs for all affected servers.
     #[serde(default)]
     pub rows: Vec<(i64, String)>,
+    /// Singleflight background probe job IDs dispatched.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<u64>,
 }
 
 /// Parameters for the `server.close` RPC.
@@ -1136,6 +1168,10 @@ pub struct ServerBrowseParams {
     /// `starttls`, or `none`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foreign_tls: Option<String>,
+    /// When `foreign_host` is provided, mark newly created foreign
+    /// servers ephemeral (`true` by default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ephemeral: Option<bool>,
     /// Optional case-insensitive substring or wildcard (`*`, `?`)
     /// filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1146,10 +1182,13 @@ pub struct ServerBrowseParams {
     /// Maximum rows returned per page (defaults to 500).
     #[serde(default = "default_browse_limit")]
     pub limit: usize,
-    /// Refresh the server's active list via read-only `LIST ACTIVE`
-    /// before reading the requested page.
+    /// Force a background `LIST ACTIVE` refresh via singleflight job.
     #[serde(default)]
     pub refresh: bool,
+    /// Skip automatic TTL/`always` background revalidation on this
+    /// pure local page query.
+    #[serde(default)]
+    pub no_revalidate: bool,
 }
 
 /// Result returned by the `server.browse` RPC.
@@ -1167,10 +1206,23 @@ pub struct ServerBrowseResult {
     pub total: usize,
     /// Zero-based page offset returned.
     pub offset: usize,
-    /// Number of groups discovered during a refresh (`0` on cache
-    /// hits).
+    /// Number of groups discovered synchronously (`0` when refresh is
+    /// dispatched via background job).
     #[serde(default)]
     pub discovered: usize,
+    /// UTC timestamp of the last successful `LIST ACTIVE` refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_fetched: Option<i64>,
+    /// Whether this server is an unpromoted ad-hoc foreign server.
+    #[serde(default)]
+    pub ephemeral: bool,
+    /// Singleflight background `server-active` job ID, when running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<u64>,
+    /// Reason when an automatic TTL/`always` refresh was skipped
+    /// (for example `"cold_auth"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_skipped: Option<String>,
 }
 
 /// Result returned by the `server.reload` RPC.
@@ -1269,6 +1321,10 @@ pub struct ServerRemoveParams {
     /// Optional server name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// When `true`, cascade-delete only if the server is still marked
+    /// ephemeral with zero kept groups (`level <= 7`).
+    #[serde(default)]
+    pub if_ephemeral: bool,
 }
 
 /// Result returned by the `server.remove` RPC (`k`).
@@ -1327,11 +1383,16 @@ pub struct GroupBogusParams {
     /// Optional numeric `server.id` to scope the check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sid: Option<i64>,
-    /// Refresh `LIST ACTIVE` before identifying missing/bogus groups.
+    /// Force a fresh `LIST ACTIVE` refresh via singleflight job.
     #[serde(default)]
     pub refresh: bool,
+    /// Maximum acceptable cache age in seconds before triggering a
+    /// `LIST ACTIVE` refresh job (`None` uses cached data only unless
+    /// `refresh` is `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cache_age_secs: Option<u64>,
     /// Mark detected bogus groups as killed (`level = 9`) when
-    /// `true`.
+    /// `true` and no refresh job is pending.
     #[serde(default)]
     pub kill: bool,
 }
@@ -1343,6 +1404,13 @@ pub struct GroupBogusResult {
     pub bogus: Vec<(i64, String, String)>,
     /// Group IDs marked killed when `kill` was `true`.
     pub killed: Vec<i64>,
+    /// Singleflight `server-active` job IDs dispatched when active
+    /// caches needed refreshing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<u64>,
+    /// Optional reason when refresh was skipped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_skipped: Option<String>,
 }
 
 /// Unsolicited `server.state` event payload.
@@ -1350,12 +1418,33 @@ pub struct GroupBogusResult {
 pub struct ServerStateEvent {
     /// Numeric `server.id`.
     pub sid: i64,
-    /// New server state (`opened`, `closed`, `denied`, `offline`,
-    /// `error`).
+    /// New server state (`opening`, `opened`, `closed`, `denied`,
+    /// `offline`, `error`).
     pub state: String,
+    /// Updated total known group count when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups: Option<i64>,
+    /// Updated capability JSON snapshot when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caps: Option<Value>,
+    /// Updated `active_fetched` UTC timestamp when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_fetched: Option<i64>,
     /// Optional error detail when `state == "error"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// Unsolicited `group.descriptions` event payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupDescriptionsEvent {
+    /// Owning numeric `server.id`.
+    pub sid: i64,
+    /// Updated `[gid, description, desc_fetched]` tuples.
+    pub rows: Vec<(i64, Option<String>, Option<i64>)>,
+    /// True when more descriptions were updated than included inline.
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// Unsolicited `group.counts` event payload.
@@ -1386,11 +1475,18 @@ pub struct SyncProgressEvent {
 pub struct JobStateEvent {
     /// Monotonic background job identifier.
     pub job: u64,
-    /// Job category (`sync`, `backfill`, `describe`, ...).
+    /// Job category (`sync`, `backfill`, `server-open`,
+    /// `server-active`, `group-describe`, ...).
     pub kind: String,
     /// Lifecycle state (`queued`, `running`, `done`, `failed`,
     /// `cancelled`).
     pub state: String,
+    /// Optional owning numeric `server.id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sid: Option<i64>,
+    /// Optional completion item count (groups, rows, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u64>,
     /// Optional error message when `state == "failed"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
