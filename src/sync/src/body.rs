@@ -33,10 +33,10 @@ use nnus_pack::{
     Pool, RecordKind, init_pack_dir,
 };
 use nnus_store::{
-    FetchSelector, FetchedBodyUpdate, HealedMessageUpdate,
-    PackMetaUpdate, PendingBodyTarget, StoreReader, StoreWriter,
-    mid_hash, normalize_mid, parse_refs_tokens,
-    parse_rfc2822_timestamp, subj_hash,
+    ArticleState, FetchSelector, FetchedBodyUpdate,
+    HealedMessageUpdate, PackMetaUpdate, PendingBodyTarget,
+    StoreReader, StoreWriter, mid_hash, normalize_mid,
+    parse_refs_tokens, parse_rfc2822_timestamp, subj_hash,
 };
 use nnus_thread::{
     HealedStitchItem, stitch_healed_messages,
@@ -58,6 +58,9 @@ pub const MAX_REFER_DEPTH: usize = 74;
 /// Cooldown window (30 days) before retrying a `430`
 /// `xflags.remote_absent` `Message-ID`.
 pub const REMOTE_ABSENT_COOLDOWN_SECS: i64 = 30 * 86_400;
+
+/// Default article cap for [`refer_thread`] (`A T`).
+pub const DEFAULT_REFER_THREAD_LIMIT: usize = 500;
 
 const DEFAULT_ARTICLE_BATCH: usize = 400;
 const BODY_CHANNEL_CAP: usize = 8;
@@ -152,6 +155,91 @@ pub struct ReferReport {
     /// Number of pipelined RTT waves executed.
     pub rounds: usize,
     /// Post-heal I1–I3 invariant check result.
+    pub invariants_ok: bool,
+    /// Combined transmitted NNTP verb audit.
+    pub audit: VerbAudit,
+}
+
+/// Configuration for [`refer_thread`] (`A T`).
+#[derive(Debug, Clone)]
+pub struct ReferThreadConfig {
+    /// NNTP server `host:port` endpoint.
+    pub endpoint: String,
+    /// Starting article ID inside the thread.
+    pub aid: Aid,
+    /// Optional group scope for reporting `group_articles`.
+    pub group: Option<String>,
+    /// Maximum articles to fetch/refer in one thread (default 500).
+    pub limit: usize,
+    /// Cache pool root directory (`$XDG_CACHE_HOME/nnus/cache`).
+    pub cache_dir: PathBuf,
+    /// Optional 64 KiB Zstd dictionary file path.
+    pub dict_path: Option<PathBuf>,
+    /// Optional Unix timestamp override for cooldown evaluation.
+    pub now_secs: Option<i64>,
+}
+
+/// Summary returned by [`refer_thread`].
+#[derive(Debug, Clone, Serialize)]
+pub struct ReferThreadReport {
+    /// Starting `aid`.
+    pub start_aid: i64,
+    /// Resolved thread root `aid`.
+    pub root_aid: i64,
+    /// Optional requested group scope.
+    pub group: Option<String>,
+    /// Effective per-call fetch limit.
+    pub limit: usize,
+    /// Total articles belonging to `root_aid` after referral.
+    pub thread_articles: usize,
+    /// Articles in `group` belonging to `root_aid` (or
+    /// `thread_articles` when `group` is `None`).
+    pub group_articles: usize,
+    /// Sparse/forgotten articles newly fetched (`220`) and upgraded.
+    pub referred: usize,
+    /// Articles marked `remote_absent` after `430`.
+    pub marked_absent: usize,
+    /// Candidates skipped due to 30-day `remote_absent` cooldown.
+    pub skipped_cooldown: usize,
+    /// Whether `limit` truncated further referrals.
+    pub truncated: bool,
+    /// Post-refer I1–I3 thread invariant status.
+    pub invariants_ok: bool,
+    /// Combined transmitted NNTP verb audit.
+    pub audit: VerbAudit,
+}
+
+/// Configuration for [`refer_article`] (`M-^`).
+#[derive(Debug, Clone)]
+pub struct ReferArticleConfig {
+    /// NNTP server `host:port` endpoint.
+    pub endpoint: String,
+    /// Target RFC 5322 `Message-ID` (with or without `<>`).
+    pub mid: String,
+    /// Cache pool root directory (`$XDG_CACHE_HOME/nnus/cache`).
+    pub cache_dir: PathBuf,
+    /// Optional 64 KiB Zstd dictionary file path.
+    pub dict_path: Option<PathBuf>,
+    /// Optional Unix timestamp override for cooldown evaluation.
+    pub now_secs: Option<i64>,
+}
+
+/// Summary returned by [`refer_article`].
+#[derive(Debug, Clone, Serialize)]
+pub struct ReferArticleReport {
+    /// Normalized `Message-ID` (without angle brackets).
+    pub mid: String,
+    /// Local `article.id` (existing or newly created).
+    pub aid: Option<i64>,
+    /// Whether the article body is now locally present.
+    pub found: bool,
+    /// True if already locally stored with zero network RTTs.
+    pub already_local: bool,
+    /// True if fetched (`220`) from NNTP during this call.
+    pub fetched: bool,
+    /// True if server returned `430` or cooldown blocked fetch.
+    pub remote_absent: bool,
+    /// Post-refer I1–I3 thread invariant status.
     pub invariants_ok: bool,
     /// Combined transmitted NNTP verb audit.
     pub audit: VerbAudit,
@@ -928,6 +1016,602 @@ async fn refer_ancestors_inner(
         invariants_ok: true,
         audit,
     })
+}
+
+/// Refer an entire thread rooted above `cfg.aid` (`A T`), healing
+/// ancestors up to root and then iteratively fetching remaining
+/// `Sparse` or `Forgotten` members in the thread up to `cfg.limit`
+/// (default `500`), including cross-group thread members.
+///
+/// # Errors
+///
+/// Returns [`SyncError`] on network, pack, store, or thread failure.
+pub async fn refer_thread(
+    db_path: &Path,
+    cfg: &ReferThreadConfig,
+) -> Result<ReferThreadReport, SyncError> {
+    let db_owned = db_path.to_path_buf();
+    let limit = cfg.limit.max(1);
+    let now = cfg.now_secs.unwrap_or_else(now_unix_secs);
+
+    // 1. Heal ancestors up to root first so truncated `References`
+    //    chains discover the true thread root.
+    let anc_cfg = ReferConfig {
+        endpoint: cfg.endpoint.clone(),
+        aid: cfg.aid,
+        depth: ReferDepth::Root,
+        cache_dir: cfg.cache_dir.clone(),
+        dict_path: cfg.dict_path.clone(),
+        now_secs: Some(now),
+    };
+    let anc_rep = refer_ancestors(&db_owned, &anc_cfg).await?;
+
+    let mut total_audit = anc_rep.audit;
+    let mut referred = anc_rep.referred;
+    let mut marked_absent = anc_rep.marked_absent;
+    let mut skipped_cooldown = anc_rep.skipped_cooldown;
+    let mut truncated = false;
+
+    let writer = Arc::new(
+        tokio::task::spawn_blocking({
+            let p = db_owned.clone();
+            move || StoreWriter::open(&p)
+        })
+        .await
+        .map_err(|e| SyncError::Task(e.to_string()))??,
+    );
+
+    let loop_res: Result<i64, SyncError> = async {
+        let mut conn: Option<NntpConn> = None;
+        let mut roller: Option<CachePackRoller> = None;
+        let mut attempted: HashSet<i64> = HashSet::new();
+
+        loop {
+            type ThreadCand = (Aid, String, i64, Option<i64>);
+            let remaining = limit.saturating_sub(referred);
+            let (root_id, candidates) =
+                tokio::task::spawn_blocking({
+                    let p = db_owned.clone();
+                    let start = cfg.aid;
+                    move || -> Result<
+                        (i64, Vec<ThreadCand>),
+                        SyncError,
+                    > {
+                    let r = StoreReader::open(&p)?;
+                    r.with_conn(|c| {
+                        let mut root_stmt = c.prepare(concat!(
+                            "SELECT COALESCE(root, id) ",
+                            "FROM article WHERE id = ?1"
+                        ))?;
+                        let root_opt = root_stmt
+                            .query_map([start.get()], |row| {
+                                row.get::<_, i64>(0)
+                            })?
+                            .next()
+                            .transpose()?;
+                        let root_id = root_opt.ok_or_else(|| {
+                            nnus_store::StoreError::NotFound(format!(
+                                "article {}",
+                                start.get()
+                            ))
+                        })?;
+                        let mut stmt = c.prepare(concat!(
+                            "SELECT id, mid, xflags, arrived ",
+                            "FROM article ",
+                            "WHERE (root = ?1 OR id = ?1) ",
+                            "AND (state = ?2 OR (state = ?3 ",
+                            "AND (xflags & ?4) <> 0)) ",
+                            "ORDER BY id"
+                        ))?;
+                        let rows = stmt
+                            .query_map(
+                                (
+                                    root_id,
+                                    ArticleState::Sparse.as_i64(),
+                                    ArticleState::Overview.as_i64(),
+                                    nnus_store::XFLAG_FORGOTTEN,
+                                ),
+                                |row| {
+                                    Ok((
+                                        Aid::new(row.get(0)?),
+                                        row.get::<_, String>(1)?,
+                                        row.get::<_, i64>(2)?,
+                                        row.get::<_, Option<i64>>(3)?,
+                                    ))
+                                },
+                            )?
+                            .collect::<Result<Vec<_>, _>>()?;
+                        Ok((root_id, rows))
+                    })
+                    .map_err(SyncError::from)
+                }
+                })
+                .await
+                .map_err(|e| SyncError::Task(e.to_string()))??;
+
+            let mut wave = Vec::new();
+            for (aid, mid, xflags, checked_at) in candidates {
+                if !attempted.insert(aid.get()) {
+                    continue;
+                }
+                let in_cooldown =
+                    (xflags & nnus_store::XFLAG_REMOTE_ABSENT) != 0
+                        && checked_at.is_some_and(|ts| {
+                            now.saturating_sub(ts)
+                                < REMOTE_ABSENT_COOLDOWN_SECS
+                        });
+                if in_cooldown {
+                    skipped_cooldown += 1;
+                    continue;
+                }
+                if wave.len() >= remaining {
+                    truncated = true;
+                    break;
+                }
+                wave.push((aid, mid));
+            }
+
+            if wave.is_empty() {
+                if let Some(c) = conn {
+                    total_audit.merge(&c.quit().await?);
+                }
+                return Ok(root_id);
+            }
+
+            if conn.is_none() {
+                conn = Some(
+                    NntpConn::connect_readonly(cfg.endpoint.clone())
+                        .await?,
+                );
+            }
+            let Some(ref mut active_conn) = conn else {
+                return Ok(root_id);
+            };
+
+            let mids: Vec<String> =
+                wave.iter().map(|(_, m)| m.clone()).collect();
+            let results = active_conn
+                .article_by_mid_pipelined(
+                    &mids,
+                    MAX_IN_FLIGHT_DEFAULT,
+                )
+                .await?;
+
+            let mut found_raw = Vec::new();
+            let mut absent_aids = Vec::new();
+            for ((aid, mid), (_m, res)) in
+                wave.into_iter().zip(results)
+            {
+                match res {
+                    ArticleResult::Found { raw, .. } => {
+                        found_raw.push((aid, mid, raw));
+                    }
+                    ArticleResult::NotFound { .. } => {
+                        absent_aids.push(aid);
+                    }
+                }
+            }
+
+            let (w_ref, w_abs, ret_roller) =
+                tokio::task::spawn_blocking({
+                    let w = Arc::clone(&writer);
+                    let cdir = cfg.cache_dir.clone();
+                    let dpath = cfg.dict_path.clone();
+                    let mut slot = roller.take();
+                    move || -> Result<
+                        (usize, usize, Option<CachePackRoller>),
+                        SyncError,
+                    > {
+                        let mut n_ref = 0usize;
+                        if !found_raw.is_empty() {
+                            if slot.is_none() {
+                                slot = Some(CachePackRoller::open(
+                                    &w,
+                                    &cdir,
+                                    dpath.as_deref(),
+                                )?);
+                            }
+                            let Some(ref mut rlr) = slot else {
+                                return Err(SyncError::Task(
+                                    "missing pack roller".to_owned(),
+                                ));
+                            };
+                            let mut updates =
+                                Vec::with_capacity(found_raw.len());
+                            let mut stitches =
+                                Vec::with_capacity(found_raw.len());
+                            for (aid, mid, raw) in found_raw {
+                                if rlr.needs_roll()
+                                    && let Some(sm) =
+                                        rlr.seal_active()?
+                                {
+                                    if !updates.is_empty() {
+                                        let u = std::mem::take(
+                                            &mut updates,
+                                        );
+                                        n_ref += w
+                                            .upgrade_healed_messages(
+                                                u,
+                                                Some(sm),
+                                            )?;
+                                    } else {
+                                        w.upsert_pack_meta(sm)?;
+                                    }
+                                }
+                                let body_h =
+                                    xxh3_128(&raw).to_le_bytes();
+                                let parsed =
+                                    parse_rfc5322_headers(&raw, &mid);
+                                let rec = rlr.append(&w, aid, &raw)?;
+                                let mime_class = Some(
+                                    nnus_mime::classify_raw(&raw)
+                                        .as_i64(),
+                                );
+                                updates.push(HealedMessageUpdate {
+                                    aid,
+                                    loc: rec.loc,
+                                    body_h,
+                                    bytes: i64::from(rec.raw_len),
+                                    lines: parsed.lines,
+                                    mime_class,
+                                    date: parsed.date,
+                                    subject: parsed.subject,
+                                    author: parsed.author,
+                                    refs: parsed.refs_blob,
+                                    subj_h: parsed.subj_h,
+                                });
+                                stitches.push(HealedStitchItem {
+                                    aid,
+                                    ref_mids: parsed.ref_mids,
+                                    refs_malformed: parsed
+                                        .refs_malformed,
+                                });
+                            }
+                            if !updates.is_empty() {
+                                let meta = rlr.sync_current()?;
+                                n_ref += w.upgrade_healed_messages(
+                                    updates, meta,
+                                )?;
+                            }
+                            let _ = stitch_healed_messages(
+                                &w, &stitches,
+                            )?;
+                        }
+                        let n_abs = if !absent_aids.is_empty() {
+                            w.mark_remote_absent(absent_aids, now)?
+                        } else {
+                            0
+                        };
+                        Ok((n_ref, n_abs, slot))
+                    }
+                })
+                .await
+                .map_err(|e| SyncError::Task(e.to_string()))??;
+
+            roller = ret_roller;
+            referred += w_ref;
+            marked_absent += w_abs;
+        }
+    }
+    .await;
+
+    let shutdown_res = shutdown_writer(writer).await;
+    let root_aid = loop_res?;
+    shutdown_res?;
+
+    let (thread_articles, group_articles, invariants_ok) =
+        tokio::task::spawn_blocking({
+            let p = db_owned;
+            let grp = cfg.group.clone();
+            move || -> Result<(usize, usize, bool), SyncError> {
+                let r = StoreReader::open(&p)?;
+                r.with_conn(|c| {
+                    let tot: i64 = c.query_row(
+                        concat!(
+                            "SELECT COUNT(*) FROM article ",
+                            "WHERE root = ?1 OR id = ?1"
+                        ),
+                        [root_aid],
+                        |row| row.get(0),
+                    )?;
+                    let gcnt: i64 = if let Some(ref gname) = grp {
+                        c.query_row(
+                            concat!(
+                                "SELECT COUNT(DISTINCT ga.aid) ",
+                                "FROM group_article ga ",
+                                "JOIN group_info g ON g.id = ga.grp ",
+                                "AND g.epoch = ga.epoch ",
+                                "JOIN article a ON a.id = ga.aid ",
+                                "WHERE g.name = ?1 ",
+                                "AND (a.root = ?2 OR a.id = ?2)"
+                            ),
+                            (gname, root_aid),
+                            |row| row.get(0),
+                        )?
+                    } else {
+                        tot
+                    };
+                    let inv =
+                        verify_thread_invariants(c).map_err(|e| {
+                            nnus_store::StoreError::InvalidInput(
+                                e.to_string(),
+                            )
+                        })?;
+                    Ok((
+                        usize::try_from(tot).unwrap_or(0),
+                        usize::try_from(gcnt).unwrap_or(0),
+                        inv.ok,
+                    ))
+                })
+                .map_err(SyncError::from)
+            }
+        })
+        .await
+        .map_err(|e| SyncError::Task(e.to_string()))??;
+
+    Ok(ReferThreadReport {
+        start_aid: cfg.aid.get(),
+        root_aid,
+        group: cfg.group.clone(),
+        limit,
+        thread_articles,
+        group_articles,
+        referred,
+        marked_absent,
+        skipped_cooldown,
+        truncated,
+        invariants_ok,
+        audit: total_audit,
+    })
+}
+
+/// Fetch and stitch a single article by RFC 5322 `Message-ID`
+/// (`M-^`).  Returns immediately with zero network traffic when the
+/// body is already stored locally.
+///
+/// # Errors
+///
+/// Returns [`SyncError`] on invalid `mid`, network, pack, or store
+/// error.
+pub async fn refer_article(
+    db_path: &Path,
+    cfg: &ReferArticleConfig,
+) -> Result<ReferArticleReport, SyncError> {
+    let norm = normalize_mid(&cfg.mid).to_owned();
+    if norm.is_empty() {
+        return Err(SyncError::Store(
+            nnus_store::StoreError::InvalidInput(
+                "Message-ID must not be empty".to_owned(),
+            ),
+        ));
+    }
+    let mh = mid_hash(&norm);
+    let now = cfg.now_secs.unwrap_or_else(now_unix_secs);
+    let db_owned = db_path.to_path_buf();
+
+    let writer = Arc::new(
+        tokio::task::spawn_blocking({
+            let p = db_owned.clone();
+            move || StoreWriter::open(&p)
+        })
+        .await
+        .map_err(|e| SyncError::Task(e.to_string()))??,
+    );
+
+    let res: Result<ReferArticleReport, SyncError> = async {
+        // Lookup or create Sparse row so we always have a stable Aid.
+        type ExistingArtRow =
+            (i64, i64, i64, Option<i64>, Option<i64>);
+        let existing: Option<ExistingArtRow> =
+            tokio::task::spawn_blocking({
+                let p = db_owned.clone();
+                let m = norm.clone();
+                move || -> Result<_, SyncError> {
+                    let r = StoreReader::open(&p)?;
+                    r.with_conn(|c| {
+                        let mut stmt = c.prepare(concat!(
+                            "SELECT id, state, xflags, ",
+                            "arrived, loc FROM article ",
+                            "WHERE mid_h = ?1 AND mid = ?2"
+                        ))?;
+                        let found = stmt
+                            .query_map((mh, &m), |row| {
+                                Ok((
+                                    row.get(0)?,
+                                    row.get(1)?,
+                                    row.get(2)?,
+                                    row.get(3)?,
+                                    row.get(4)?,
+                                ))
+                            })?
+                            .next()
+                            .transpose()?;
+                        Ok(found)
+                    })
+                    .map_err(SyncError::from)
+                }
+            })
+            .await
+            .map_err(|e| SyncError::Task(e.to_string()))??;
+
+        let (aid, state, xflags, checked_at) = match existing {
+            Some((id, st, _, _, Some(_)))
+                if st >= ArticleState::Fetched.as_i64() =>
+            {
+                return Ok(ReferArticleReport {
+                    mid: norm.clone(),
+                    aid: Some(id),
+                    found: true,
+                    already_local: true,
+                    fetched: false,
+                    remote_absent: false,
+                    invariants_ok: true,
+                    audit: VerbAudit::default(),
+                });
+            }
+            Some((id, st, xf, arr, _)) => (Aid::new(id), st, xf, arr),
+            None => {
+                let aid = tokio::task::spawn_blocking({
+                    let w = Arc::clone(&writer);
+                    let m = norm.clone();
+                    move || {
+                        w.insert_message_with_hash(
+                            mh,
+                            &m,
+                            None,
+                            None,
+                            None,
+                            ArticleState::Sparse.as_i64(),
+                        )
+                    }
+                })
+                .await
+                .map_err(|e| SyncError::Task(e.to_string()))??;
+                (aid, ArticleState::Sparse.as_i64(), 0, None)
+            }
+        };
+
+        let in_cooldown = (xflags & nnus_store::XFLAG_REMOTE_ABSENT)
+            != 0
+            && checked_at.is_some_and(|ts| {
+                now.saturating_sub(ts) < REMOTE_ABSENT_COOLDOWN_SECS
+            });
+        if in_cooldown {
+            return Ok(ReferArticleReport {
+                mid: norm.clone(),
+                aid: Some(aid.get()),
+                found: false,
+                already_local: false,
+                fetched: false,
+                remote_absent: true,
+                invariants_ok: true,
+                audit: VerbAudit::default(),
+            });
+        }
+
+        let mut conn =
+            NntpConn::connect_readonly(cfg.endpoint.clone()).await?;
+        let fetched = conn.article_by_mid(&norm).await?;
+        let audit = conn.quit().await?;
+
+        match fetched {
+            ArticleResult::Found { raw, .. } => {
+                tokio::task::spawn_blocking({
+                    let w = Arc::clone(&writer);
+                    let cdir = cfg.cache_dir.clone();
+                    let dpath = cfg.dict_path.clone();
+                    let m = norm.clone();
+                    move || -> Result<(), SyncError> {
+                        let mut roller = CachePackRoller::open(
+                            &w,
+                            &cdir,
+                            dpath.as_deref(),
+                        )?;
+                        let body_h = xxh3_128(&raw).to_le_bytes();
+                        let parsed = parse_rfc5322_headers(&raw, &m);
+                        let rec = roller.append(&w, aid, &raw)?;
+                        let meta = roller.sync_current()?;
+                        let mime_class = Some(
+                            nnus_mime::classify_raw(&raw).as_i64(),
+                        );
+                        let needs_heal = state
+                            == ArticleState::Sparse.as_i64()
+                            || (xflags & nnus_store::XFLAG_FORGOTTEN)
+                                != 0;
+                        if needs_heal {
+                            w.upgrade_healed_messages(
+                                vec![HealedMessageUpdate {
+                                    aid,
+                                    loc: rec.loc,
+                                    body_h,
+                                    bytes: i64::from(rec.raw_len),
+                                    lines: parsed.lines,
+                                    mime_class,
+                                    date: parsed.date,
+                                    subject: parsed.subject,
+                                    author: parsed.author,
+                                    refs: parsed.refs_blob,
+                                    subj_h: parsed.subj_h,
+                                }],
+                                meta,
+                            )?;
+                            let _ = stitch_healed_messages(
+                                &w,
+                                &[HealedStitchItem {
+                                    aid,
+                                    ref_mids: parsed.ref_mids,
+                                    refs_malformed: parsed
+                                        .refs_malformed,
+                                }],
+                            )?;
+                        } else {
+                            w.record_fetched_bodies(
+                                vec![FetchedBodyUpdate {
+                                    aid,
+                                    loc: rec.loc,
+                                    body_h,
+                                    bytes: i64::from(rec.raw_len),
+                                    mime_class,
+                                }],
+                                meta,
+                            )?;
+                        }
+                        Ok(())
+                    }
+                })
+                .await
+                .map_err(|e| SyncError::Task(e.to_string()))??;
+
+                Ok(ReferArticleReport {
+                    mid: norm,
+                    aid: Some(aid.get()),
+                    found: true,
+                    already_local: false,
+                    fetched: true,
+                    remote_absent: false,
+                    invariants_ok: true,
+                    audit,
+                })
+            }
+            ArticleResult::NotFound { .. } => {
+                tokio::task::spawn_blocking({
+                    let w = Arc::clone(&writer);
+                    move || w.mark_remote_absent(vec![aid], now)
+                })
+                .await
+                .map_err(|e| SyncError::Task(e.to_string()))??;
+                Ok(ReferArticleReport {
+                    mid: norm,
+                    aid: Some(aid.get()),
+                    found: false,
+                    already_local: false,
+                    fetched: false,
+                    remote_absent: true,
+                    invariants_ok: true,
+                    audit,
+                })
+            }
+        }
+    }
+    .await;
+
+    let shutdown_res = shutdown_writer(writer).await;
+    let mut report = res?;
+    shutdown_res?;
+
+    let inv_ok = tokio::task::spawn_blocking(move || {
+        let r = StoreReader::open(&db_owned)?;
+        let inv = r.with_conn(|c| {
+            verify_thread_invariants(c).map_err(|e| {
+                nnus_store::StoreError::InvalidInput(e.to_string())
+            })
+        })?;
+        Ok::<bool, SyncError>(inv.ok)
+    })
+    .await
+    .map_err(|e| SyncError::Task(e.to_string()))??;
+    report.invariants_ok = inv_ok;
+    Ok(report)
 }
 
 /// Outcome of [`restore_forgotten_nntp_article`].

@@ -25,10 +25,12 @@ use std::process::ExitCode;
 use nnus_core::{Aid, XdgPaths};
 use nnus_store::{FetchSelector, StoreReader};
 use nnus_sync::{
-    BackfillConfig, FetchConfig, ReferConfig, ReferDepth, SyncConfig,
-    backfill_nntp_group, bench_nntp_bodies_readonly,
+    BackfillConfig, DEFAULT_REFER_THREAD_LIMIT, FetchConfig,
+    ReferArticleConfig, ReferConfig, ReferDepth, ReferThreadConfig,
+    SyncConfig, backfill_nntp_group, bench_nntp_bodies_readonly,
     bench_nntp_overview_readonly, bench_nntp_refer_readonly,
-    fetch_nntp_bodies, refer_ancestors, sync_nntp_overviews,
+    fetch_nntp_bodies, refer_ancestors, refer_article, refer_thread,
+    sync_nntp_overviews,
 };
 use serde_json::Value;
 
@@ -755,14 +757,18 @@ pub(crate) fn run_fetch(
     }
 }
 
-/// Dispatch `nnusctl refer AID [--parent [N] | --root] [OPTIONS]`.
+/// Dispatch `nnusctl refer` (`AID`, `--thread AID`, or `--mid MID`).
 pub(crate) fn run_refer(
     args: &[String],
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> ExitCode {
     let mut aid: Option<Aid> = None;
-    let mut depth = ReferDepth::Root;
+    let mut depth: Option<ReferDepth> = None;
+    let mut thread_mode = false;
+    let mut mid_spec: Option<String> = None;
+    let mut group_scope: Option<String> = None;
+    let mut limit = DEFAULT_REFER_THREAD_LIMIT;
     let mut account = "local".to_owned();
     let mut server: Option<String> = None;
     let mut db_path: Option<PathBuf> = None;
@@ -777,8 +783,10 @@ pub(crate) fn run_refer(
                 let _ = writeln!(
                     out,
                     concat!(
-                        "Usage: nnusctl refer AID ",
-                        "[--parent [N] | --root] ",
+                        "Usage: nnusctl refer ",
+                        "(AID [--parent [N] | --root] | ",
+                        "--thread AID [--group GROUP] [--limit N] | ",
+                        "--mid MID) ",
                         "[--server NAME] [--endpoint HOST:PORT] ",
                         "[--cache-dir DIR] [--dict FILE] ",
                         "[--db FILE] [--json]"
@@ -787,7 +795,68 @@ pub(crate) fn run_refer(
                 return ExitCode::SUCCESS;
             }
             "--json" => json = true,
-            "--root" => depth = ReferDepth::Root,
+            "--root" => depth = Some(ReferDepth::Root),
+            "--thread" => {
+                thread_mode = true;
+                if let Some(next) = args.get(i + 1)
+                    && !next.starts_with('-')
+                    && aid.is_none()
+                {
+                    match next.parse::<i64>() {
+                        Ok(n) if n > 0 => {
+                            i += 1;
+                            aid = Some(Aid::new(n));
+                        }
+                        _ => {
+                            let _ = writeln!(
+                                err,
+                                "refer: invalid --thread aid '{next}'"
+                            );
+                            return ExitCode::from(2);
+                        }
+                    }
+                }
+            }
+            "--mid" => {
+                i += 1;
+                let Some(v) =
+                    args.get(i).filter(|v| !v.trim().is_empty())
+                else {
+                    let _ = writeln!(
+                        err,
+                        "refer: --mid requires a Message-ID"
+                    );
+                    return ExitCode::from(2);
+                };
+                mid_spec = Some(v.clone());
+            }
+            "--group" => {
+                i += 1;
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
+                    let _ = writeln!(
+                        err,
+                        "refer: --group requires a group name"
+                    );
+                    return ExitCode::from(2);
+                };
+                group_scope = Some(v.clone());
+            }
+            "--limit" => {
+                i += 1;
+                let Some(v) = args
+                    .get(i)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|&n| n > 0)
+                else {
+                    let _ = writeln!(
+                        err,
+                        "refer: --limit requires a positive integer"
+                    );
+                    return ExitCode::from(2);
+                };
+                limit = v;
+            }
             "--parent" => {
                 if let Some(next) = args.get(i + 1)
                     && !next.starts_with('-')
@@ -795,7 +864,7 @@ pub(crate) fn run_refer(
                     match next.parse::<usize>() {
                         Ok(n) if n > 0 => {
                             i += 1;
-                            depth = ReferDepth::Parent(n);
+                            depth = Some(ReferDepth::Parent(n));
                         }
                         _ => {
                             let _ = writeln!(
@@ -806,7 +875,7 @@ pub(crate) fn run_refer(
                         }
                     }
                 } else {
-                    depth = ReferDepth::Parent(1);
+                    depth = Some(ReferDepth::Parent(1));
                 }
             }
             "--server" => {
@@ -886,10 +955,23 @@ pub(crate) fn run_refer(
         i += 1;
     }
 
-    let Some(target_aid) = aid else {
-        let _ = writeln!(err, "refer: AID is required");
+    if mid_spec.is_some()
+        && (thread_mode || depth.is_some() || aid.is_some())
+    {
+        let _ = writeln!(
+            err,
+            "refer: --mid cannot be combined with AID or --thread"
+        );
         return ExitCode::from(2);
-    };
+    }
+    if thread_mode && depth.is_some() {
+        let _ = writeln!(
+            err,
+            "refer: --thread cannot be combined with --parent/--root"
+        );
+        return ExitCode::from(2);
+    }
+
     let db = match resolve_db_path(db_path.as_deref()) {
         Ok(p) => p,
         Err(e) => {
@@ -905,16 +987,6 @@ pub(crate) fn run_refer(
         }
     };
     let endpoint = resolve_endpoint(server.as_deref(), &db, &account);
-
-    let cfg = ReferConfig {
-        endpoint,
-        aid: target_aid,
-        depth,
-        cache_dir: cdir,
-        dict_path,
-        now_secs: None,
-    };
-
     let rt = match build_runtime() {
         Ok(r) => r,
         Err(e) => {
@@ -922,6 +994,121 @@ pub(crate) fn run_refer(
             return ExitCode::FAILURE;
         }
     };
+
+    if let Some(mid) = mid_spec {
+        let cfg = ReferArticleConfig {
+            endpoint,
+            mid,
+            cache_dir: cdir,
+            dict_path,
+            now_secs: None,
+        };
+        let report = match rt.block_on(refer_article(&db, &cfg)) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = writeln!(err, "refer: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if json {
+            if let Err(e) =
+                serde_json::to_writer_pretty(&mut *out, &report)
+            {
+                let _ = writeln!(err, "refer: {e}");
+                return ExitCode::FAILURE;
+            }
+            let _ = writeln!(out);
+        } else {
+            let _ = writeln!(
+                out,
+                concat!(
+                    "refer mid={} aid={:?} found={} ",
+                    "already_local={} fetched={} absent={} ",
+                    "invariants_ok={}"
+                ),
+                report.mid,
+                report.aid,
+                report.found,
+                report.already_local,
+                report.fetched,
+                report.remote_absent,
+                report.invariants_ok,
+            );
+        }
+        return if report.invariants_ok
+            && report.audit.is_strictly_readonly()
+        {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+
+    let Some(target_aid) = aid else {
+        let _ = writeln!(err, "refer: AID or --mid is required");
+        return ExitCode::from(2);
+    };
+
+    if thread_mode {
+        let cfg = ReferThreadConfig {
+            endpoint,
+            aid: target_aid,
+            group: group_scope,
+            limit,
+            cache_dir: cdir,
+            dict_path,
+            now_secs: None,
+        };
+        let report = match rt.block_on(refer_thread(&db, &cfg)) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = writeln!(err, "refer: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if json {
+            if let Err(e) =
+                serde_json::to_writer_pretty(&mut *out, &report)
+            {
+                let _ = writeln!(err, "refer: {e}");
+                return ExitCode::FAILURE;
+            }
+            let _ = writeln!(out);
+        } else {
+            let _ = writeln!(
+                out,
+                concat!(
+                    "refer thread start={} root={} total={} ",
+                    "referred={} absent={} truncated={} ",
+                    "invariants_ok={}"
+                ),
+                report.start_aid,
+                report.root_aid,
+                report.thread_articles,
+                report.referred,
+                report.marked_absent,
+                report.truncated,
+                report.invariants_ok,
+            );
+        }
+        return if report.invariants_ok
+            && report.audit.is_strictly_readonly()
+        {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+
+    let cfg = ReferConfig {
+        endpoint,
+        aid: target_aid,
+        depth: depth.unwrap_or(ReferDepth::Root),
+        cache_dir: cdir,
+        dict_path,
+        now_secs: None,
+    };
+
     let report = match rt.block_on(refer_ancestors(&db, &cfg)) {
         Ok(r) => r,
         Err(e) => {

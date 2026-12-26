@@ -21,11 +21,13 @@ mod error;
 mod nntp;
 
 pub use body::{
-    BodyBenchReport, BodyFetchReport, FetchConfig,
-    ForgottenRestoreOutcome, MAX_REFER_DEPTH,
-    REMOTE_ABSENT_COOLDOWN_SECS, ReferBenchReport, ReferConfig,
-    ReferDepth, ReferReport, bench_nntp_bodies_readonly,
-    bench_nntp_refer_readonly, fetch_nntp_bodies, refer_ancestors,
+    BodyBenchReport, BodyFetchReport, DEFAULT_REFER_THREAD_LIMIT,
+    FetchConfig, ForgottenRestoreOutcome, MAX_REFER_DEPTH,
+    REMOTE_ABSENT_COOLDOWN_SECS, ReferArticleConfig,
+    ReferArticleReport, ReferBenchReport, ReferConfig, ReferDepth,
+    ReferReport, ReferThreadConfig, ReferThreadReport,
+    bench_nntp_bodies_readonly, bench_nntp_refer_readonly,
+    fetch_nntp_bodies, refer_ancestors, refer_article, refer_thread,
     restore_forgotten_nntp_article,
 };
 pub use error::SyncError;

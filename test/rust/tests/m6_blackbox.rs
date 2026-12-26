@@ -826,3 +826,191 @@ async fn live_1119_bodies_and_heal_bench() -> Result<(), String> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn refer_thread_and_article_handle_truncated_refs_and_430()
+-> Result<(), String> {
+    use nnus_sync::{
+        DEFAULT_REFER_THREAD_LIMIT, ReferArticleConfig,
+        ReferThreadConfig, refer_article, refer_thread,
+    };
+
+    let dir = temp_dir("refer-thread-mid")?;
+    let db = dir.join("meta.sqlite");
+    let cache = dir.join("cache");
+
+    // Truncated References chain: X (430 absent) <- A <- B <- C,
+    // where C is synced in g.one with only B in References; A & B
+    // live on the NNTP server; D is a cross-group reply to B in
+    // g.two.
+    let mut g1 = BTreeMap::new();
+    g1.insert(
+        10,
+        MockArticle {
+            num: 10,
+            subject: "Re: Deep thread".to_owned(),
+            from: "C <c@ex>".to_owned(),
+            date: "Fri, 26 Dec 2026 03:00:00 +0000".to_owned(),
+            message_id: "<rt-c@ex>".to_owned(),
+            references: "<rt-b@ex>".to_owned(),
+            bytes: 120,
+            lines: 3,
+            xref: None,
+        },
+    );
+    let mut g2 = BTreeMap::new();
+    g2.insert(
+        20,
+        MockArticle {
+            num: 20,
+            subject: "Re: Deep thread".to_owned(),
+            from: "D <d@ex>".to_owned(),
+            date: "Fri, 26 Dec 2026 04:00:00 +0000".to_owned(),
+            message_id: "<rt-d@ex>".to_owned(),
+            references: "<rt-b@ex>".to_owned(),
+            bytes: 120,
+            lines: 3,
+            xref: None,
+        },
+    );
+
+    let mut st = MockNntpState::default();
+    st.groups.insert(
+        "g.one".to_owned(),
+        MockGroup {
+            low: 10,
+            high: 10,
+            status: None,
+            articles: g1,
+        },
+    );
+    st.groups.insert(
+        "g.two".to_owned(),
+        MockGroup {
+            low: 20,
+            high: 20,
+            status: None,
+            articles: g2,
+        },
+    );
+    st.by_mid.insert(
+        "<rt-b@ex>".to_owned(),
+        concat!(
+            "From: B <b@ex>\r\n",
+            "Subject: Re: Deep thread\r\n",
+            "Date: Fri, 26 Dec 2026 02:00:00 +0000\r\n",
+            "Message-ID: <rt-b@ex>\r\n",
+            "References: <rt-a@ex>\r\n",
+            "\r\n",
+            "Body B\r\n"
+        )
+        .as_bytes()
+        .to_vec(),
+    );
+    st.by_mid.insert(
+        "<rt-a@ex>".to_owned(),
+        concat!(
+            "From: A <a@ex>\r\n",
+            "Subject: Deep thread\r\n",
+            "Date: Fri, 26 Dec 2026 01:00:00 +0000\r\n",
+            "Message-ID: <rt-a@ex>\r\n",
+            "References: <rt-missing@ex>\r\n",
+            "\r\n",
+            "Body A\r\n"
+        )
+        .as_bytes()
+        .to_vec(),
+    );
+    st.by_mid.insert(
+        "<standalone@ex>".to_owned(),
+        concat!(
+            "From: S <s@ex>\r\n",
+            "Subject: Standalone\r\n",
+            "Date: Fri, 26 Dec 2026 05:00:00 +0000\r\n",
+            "Message-ID: <standalone@ex>\r\n",
+            "\r\n",
+            "Standalone body\r\n"
+        )
+        .as_bytes()
+        .to_vec(),
+    );
+
+    let srv =
+        MockNntpServer::start(st).await.map_err(|e| e.to_string())?;
+    let mut scfg = SyncConfig::new(srv.endpoint(), "mock");
+    scfg.max_conns = 1;
+    sync_nntp_overviews(&db, &scfg)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let aid_c: Aid = {
+        let r = StoreReader::open(&db).map_err(|e| e.to_string())?;
+        let id: i64 = r
+            .with_conn(|c| {
+                Ok(c.query_row(
+                    "SELECT id FROM article WHERE mid = 'rt-c@ex'",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .map_err(|e| e.to_string())?;
+        Aid::new(id)
+    };
+
+    let tcfg = ReferThreadConfig {
+        endpoint: srv.endpoint(),
+        aid: aid_c,
+        group: Some("g.one".to_owned()),
+        limit: DEFAULT_REFER_THREAD_LIMIT,
+        cache_dir: cache.clone(),
+        dict_path: None,
+        now_secs: Some(1_766_700_000),
+    };
+    let trep =
+        refer_thread(&db, &tcfg).await.map_err(|e| e.to_string())?;
+    assert!(trep.invariants_ok);
+    assert!(trep.audit.is_strictly_readonly());
+    // Healed B and A; marked rt-missing@ex as 430 remote_absent.
+    assert_eq!(trep.referred, 2);
+    assert_eq!(trep.marked_absent, 1);
+    // Thread spans X + A + B + C + D = 5 articles across both groups.
+    assert_eq!(trep.thread_articles, 5);
+    assert_eq!(trep.group_articles, 1);
+    assert!(!trep.truncated);
+
+    // refer_article (`M-^`) fetches <standalone@ex> on first call,
+    // hits local cache on second call with 0 network traffic, and
+    // marks <no-such-430@ex> remote_absent.
+    let mcfg = ReferArticleConfig {
+        endpoint: srv.endpoint(),
+        mid: "<standalone@ex>".to_owned(),
+        cache_dir: cache.clone(),
+        dict_path: None,
+        now_secs: Some(1_766_700_000),
+    };
+    let r1 =
+        refer_article(&db, &mcfg).await.map_err(|e| e.to_string())?;
+    assert!(r1.found && r1.fetched && !r1.already_local);
+    assert!(r1.invariants_ok && r1.audit.is_strictly_readonly());
+
+    let r2 =
+        refer_article(&db, &mcfg).await.map_err(|e| e.to_string())?;
+    assert!(r2.found && r2.already_local && !r2.fetched);
+    assert!(r2.audit.counts.is_empty());
+
+    let mcfg430 = ReferArticleConfig {
+        endpoint: srv.endpoint(),
+        mid: "<no-such-430@ex>".to_owned(),
+        cache_dir: cache,
+        dict_path: None,
+        now_secs: Some(1_766_700_000),
+    };
+    let r430 = refer_article(&db, &mcfg430)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert!(!r430.found && r430.remote_absent && !r430.fetched);
+    assert!(r430.invariants_ok && r430.audit.is_strictly_readonly());
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
