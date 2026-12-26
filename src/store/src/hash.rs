@@ -333,7 +333,8 @@ fn parse_tz(tok: &str) -> i64 {
     match tok.to_ascii_uppercase().as_str() {
         "UTC" | "GMT" | "UT" | "Z" => 0,
         "EST" => -5 * 3600,
-        "EDT" | "CST" => -4 * 3600,
+        "EDT" => -4 * 3600,
+        "CST" => -6 * 3600,
         "CDT" => -5 * 3600,
         "MST" => -7 * 3600,
         "MDT" => -6 * 3600,
@@ -369,6 +370,12 @@ mod tests {
         assert_eq!(
             parse_rfc2822_timestamp("07 Feb 2002 00:25:16 +0100"),
             Some(1_013_037_916)
+        );
+        assert_eq!(
+            parse_rfc2822_timestamp("Mon, 12 Jan 1998 10:00:00 CST"),
+            parse_rfc2822_timestamp(
+                "Mon, 12 Jan 1998 10:00:00 -0600"
+            )
         );
     }
 

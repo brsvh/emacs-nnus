@@ -608,15 +608,16 @@ impl ThreadSnapshot {
 fn load_mark_bitmap(
     conn: &Connection,
     folder_id: i64,
+    epoch: i64,
     kind: MarkKind,
 ) -> Result<RoaringBitmap, nnus_store::StoreError> {
     let blob: Option<Vec<u8>> = conn
         .query_row(
             concat!(
                 "SELECT bitmap FROM marks ",
-                "WHERE folder = ?1 AND kind = ?2"
+                "WHERE folder = ?1 AND kind = ?2 AND epoch = ?3"
             ),
-            (folder_id, kind as i64),
+            (folder_id, kind as i64, epoch),
             |r| r.get(0),
         )
         .optional()?;
@@ -648,12 +649,24 @@ fn build_snapshot_in_conn(
             ))
         })?;
 
-    let read_bm =
-        load_mark_bitmap(conn, folder_id.get(), MarkKind::Read)?;
-    let ticked_bm =
-        load_mark_bitmap(conn, folder_id.get(), MarkKind::Ticked)?;
-    let dormant_bm =
-        load_mark_bitmap(conn, folder_id.get(), MarkKind::Dormant)?;
+    let read_bm = load_mark_bitmap(
+        conn,
+        folder_id.get(),
+        epoch,
+        MarkKind::Read,
+    )?;
+    let ticked_bm = load_mark_bitmap(
+        conn,
+        folder_id.get(),
+        epoch,
+        MarkKind::Ticked,
+    )?;
+    let dormant_bm = load_mark_bitmap(
+        conn,
+        folder_id.get(),
+        epoch,
+        MarkKind::Dormant,
+    )?;
 
     let mut raw: Vec<RawRow> = Vec::new();
     let mut aid_to_raw: HashMap<u32, usize> = HashMap::new();

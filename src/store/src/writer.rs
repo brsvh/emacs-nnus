@@ -2000,6 +2000,10 @@ impl WriterEngine {
                 "DELETE FROM membership ",
                 "WHERE folder = ?1 AND epoch = ?2 AND num = ?3"
             ))?;
+            let mut del_kw = tx.prepare_cached(concat!(
+                "DELETE FROM membership_kw ",
+                "WHERE folder = ?1 AND epoch = ?2 AND num = ?3"
+            ))?;
             for &n in nums {
                 if let Some(aid) = sel
                     .query_row(
@@ -2010,6 +2014,11 @@ impl WriterEngine {
                 {
                     affected.insert(aid);
                 }
+                let _ = del_kw.execute((
+                    folder.get(),
+                    epoch.get(),
+                    i64::from(n),
+                ))?;
                 deleted += del.execute((
                     folder.get(),
                     epoch.get(),
@@ -2121,6 +2130,19 @@ impl WriterEngine {
             "UPDATE folder SET epoch = ?1 WHERE id = ?2",
             (new_epoch.get(), folder.get()),
         )?;
+        // Clear old-epoch active mark bitmaps so numbering resets
+        // never leak stale Read/Ticked/OvSynced bits into the new
+        // epoch (§2.4).
+        if new_epoch.get() != old_epoch {
+            tx.execute(
+                concat!(
+                    "DELETE FROM marks ",
+                    "WHERE folder = ?1 AND kind < 100 ",
+                    "AND epoch != ?2"
+                ),
+                (folder.get(), new_epoch.get()),
+            )?;
+        }
 
         let (_, _, read_bm) = load_folder_mark_bitmap(
             &tx,
@@ -2460,6 +2482,8 @@ impl WriterEngine {
             MarkKind::Ticked,
             MarkKind::Dormant,
             MarkKind::Expirable,
+            MarkKind::Killed,
+            MarkKind::Replied,
         ];
         let mut marks_migrated = 0usize;
         let mut marks_dropped = 0usize;
@@ -3491,6 +3515,114 @@ mod tests {
             "R2 must reconcile sealed pack to state=1"
         );
         w2.shutdown().map_err(|e| e.to_string())?;
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn epoch_rotation_isolates_marks_and_delete_cleans_keywords()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir()
+            .join(format!("nnus-epoch-marks-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let db = dir.join("meta.sqlite");
+
+        let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let acct = w
+            .ensure_account("imap", "mail", "{}")
+            .map_err(|e| e.to_string())?;
+        let fid = w
+            .ensure_folder(acct, "INBOX", 0)
+            .map_err(|e| e.to_string())?;
+        let a1 = w
+            .insert_message_with_hash(
+                101,
+                "m1@ex",
+                Some("One"),
+                Some("A"),
+                Some(1000),
+                1,
+            )
+            .map_err(|e| e.to_string())?;
+        w.add_membership(fid, Epoch::new(0), 1, a1, 0)
+            .map_err(|e| e.to_string())?;
+        w.with_write_tx(move |tx| {
+            tx.execute(
+                concat!(
+                    "INSERT INTO keyword(id, account, name) ",
+                    "VALUES (1, ?1, '$Important')"
+                ),
+                [acct.get()],
+            )?;
+            tx.execute(
+                concat!(
+                    "INSERT INTO membership_kw(",
+                    "folder, epoch, num, kw",
+                    ") VALUES (?1, 0, 1, 1)"
+                ),
+                [fid.get()],
+            )?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+        w.apply_marks(fid, vec![1], MarkOp::Read)
+            .map_err(|e| e.to_string())?;
+        assert!(
+            w.global_marks()
+                .map_err(|e| e.to_string())?
+                .bitmap(GlobalMarkKind::ReadAll)
+                .contains(a1.get() as u32)
+        );
+
+        let del_n = w
+            .delete_memberships(fid, Epoch::new(0), vec![1])
+            .map_err(|e| e.to_string())?;
+        assert_eq!(del_n, 1);
+        let kw_left: i64 = w
+            .with_write_tx(|tx| {
+                Ok(tx.query_row(
+                    "SELECT COUNT(*) FROM membership_kw",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .map_err(|e| e.to_string())?;
+        assert_eq!(kw_left, 0);
+
+        w.rotate_folder_epoch(fid, Epoch::new(1))
+            .map_err(|e| e.to_string())?;
+        let a2 = w
+            .insert_message_with_hash(
+                102,
+                "m2@ex",
+                Some("Two"),
+                Some("B"),
+                Some(2000),
+                1,
+            )
+            .map_err(|e| e.to_string())?;
+        w.add_membership(fid, Epoch::new(1), 1, a2, 0)
+            .map_err(|e| e.to_string())?;
+        assert!(
+            !w.global_marks()
+                .map_err(|e| e.to_string())?
+                .bitmap(GlobalMarkKind::ReadAll)
+                .contains(a2.get() as u32),
+            "old epoch Read mark leaked into new epoch"
+        );
+        let unread: i64 = w
+            .with_write_tx(move |tx| {
+                Ok(tx.query_row(
+                    "SELECT unread FROM folder WHERE id = ?1",
+                    [fid.get()],
+                    |r| r.get(0),
+                )?)
+            })
+            .map_err(|e| e.to_string())?;
+        assert_eq!(unread, 1);
+        w.shutdown().map_err(|e| e.to_string())?;
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

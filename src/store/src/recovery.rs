@@ -64,7 +64,8 @@ pub(crate) fn read_marks_seq(
     Ok(seq.unwrap_or(0))
 }
 
-/// Load a single folder mark bitmap from SQLite (empty if absent).
+/// Load a single active-epoch folder mark bitmap from SQLite
+/// (empty if absent or if the stored row belongs to an older epoch).
 pub(crate) fn load_folder_mark_bitmap(
     conn: &Connection,
     folder_id: i64,
@@ -73,8 +74,11 @@ pub(crate) fn load_folder_mark_bitmap(
     let row: Option<(i64, i64, Vec<u8>)> = conn
         .query_row(
             concat!(
-                "SELECT epoch, version, bitmap FROM marks ",
-                "WHERE folder = ?1 AND kind = ?2"
+                "SELECT m.epoch, m.version, m.bitmap ",
+                "FROM marks m ",
+                "JOIN folder f ON f.id = m.folder ",
+                "AND m.epoch = f.epoch ",
+                "WHERE m.folder = ?1 AND m.kind = ?2"
             ),
             (folder_id, kind as i64),
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -88,15 +92,16 @@ pub(crate) fn load_folder_mark_bitmap(
     }
 }
 
-/// Load all `(folder_id, kind)` bitmaps for `Read`, `Ticked`,
-/// and `Dormant`.
+/// Load all active-epoch `(folder_id, kind)` bitmaps for `Read`,
+/// `Ticked`, and `Dormant`.
 pub(crate) fn load_all_agg_folder_marks(
     conn: &Connection,
 ) -> Result<HashMap<(i64, MarkKind), RoaringBitmap>, StoreError> {
     let mut map = HashMap::new();
     let mut stmt = conn.prepare(concat!(
-        "SELECT folder, kind, bitmap FROM marks ",
-        "WHERE kind IN (0, 1, 2)"
+        "SELECT m.folder, m.kind, m.bitmap FROM marks m ",
+        "JOIN folder f ON f.id = m.folder AND m.epoch = f.epoch ",
+        "WHERE m.kind IN (0, 1, 2)"
     ))?;
     let rows = stmt.query_map([], |r| {
         Ok((
