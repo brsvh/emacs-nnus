@@ -80,8 +80,8 @@ pub struct PackFileLocation {
 /// Single row returned by a 70-row Summary window query.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SummaryRow {
-    /// Folder article number (`membership.num`).
-    pub num: i64,
+    /// Group article number (`group_article.artnum`).
+    pub artnum: i64,
     /// Global article identifier (`message.id`).
     pub aid: i64,
     /// Article state (`0..=3`).
@@ -122,7 +122,7 @@ pub struct TableStat {
 
 /// Active epoch summary for a folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct FolderEpochInfo {
+pub struct GroupEpochInfo {
     /// Folder identifier.
     pub id: i64,
     /// Folder name.
@@ -163,8 +163,8 @@ pub struct DbStats {
     pub bytes_per_row: f64,
     /// Per-table and per-index size breakdown from `dbstat`.
     pub objects: Vec<TableStat>,
-    /// Active folder epochs and unread counts.
-    pub folders: Vec<FolderEpochInfo>,
+    /// Active group epochs and unread counts.
+    pub groups: Vec<GroupEpochInfo>,
     /// Aggregated `global_marks` cardinalities.
     pub global_marks: GlobalMarkCounts,
 }
@@ -172,8 +172,8 @@ pub struct DbStats {
 /// Pending article target needing body fetch (`loc IS NULL`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PendingBodyTarget {
-    /// Active-epoch folder article number.
-    pub num: u32,
+    /// Active-epoch group article number.
+    pub artnum: u32,
     /// Deduplicated global article identifier.
     pub aid: Aid,
 }
@@ -202,23 +202,23 @@ pub struct PhantomCandidate {
     pub checked_at: Option<i64>,
 }
 
-/// Sync watermark and bitmap snapshot for one folder.
+/// Sync watermark and bitmap snapshot for one group.
 #[derive(Debug, Clone)]
-pub struct FolderSyncState {
-    /// Folder identifier.
+pub struct GroupSyncState {
+    /// Group identifier.
     pub id: GroupId,
-    /// Owning account identifier.
-    pub account: ServerId,
+    /// Owning server identifier.
+    pub server: ServerId,
     /// Folder / newsgroup name.
     pub name: String,
     /// Active epoch.
     pub epoch: i64,
     /// Last observed server low watermark.
-    pub srv_low: Option<i64>,
+    pub active_low: Option<i64>,
     /// Last observed server high watermark.
-    pub srv_high: Option<i64>,
+    pub active_high: Option<i64>,
     /// Last observed server article count.
-    pub srv_count: Option<i64>,
+    pub active_count: Option<i64>,
     /// Lowest synced overview number in the active epoch.
     pub ov_low: Option<i64>,
     /// Highest synced overview number in the active epoch.
@@ -306,7 +306,7 @@ impl StoreReader {
     /// # Errors
     ///
     /// Returns [`StoreError::Sqlite`] on query failure.
-    pub fn resolve_folder(
+    pub fn resolve_group(
         &self,
         spec: &str,
     ) -> Result<Option<GroupId>, StoreError> {
@@ -314,7 +314,7 @@ impl StoreReader {
             let found: Option<i64> = self
                 .conn
                 .query_row(
-                    "SELECT id FROM folder WHERE id = ?1",
+                    "SELECT id FROM group_info WHERE id = ?1",
                     [id],
                     |r| r.get(0),
                 )
@@ -326,7 +326,7 @@ impl StoreReader {
         let found: Option<i64> = self
             .conn
             .query_row(
-                "SELECT id FROM folder WHERE name = ?1 LIMIT 1",
+                "SELECT id FROM group_info WHERE name = ?1 LIMIT 1",
                 [spec],
                 |r| r.get(0),
             )
@@ -350,7 +350,7 @@ impl StoreReader {
         let epoch: i64 = self
             .conn
             .query_row(
-                "SELECT epoch FROM folder WHERE id = ?1",
+                "SELECT epoch FROM group_info WHERE id = ?1",
                 [folder.get()],
                 |r| r.get(0),
             )
@@ -363,12 +363,12 @@ impl StoreReader {
             })?;
 
         let mut stmt = self.conn.prepare_cached(concat!(
-            "SELECT m.num, msg.id, msg.state, msg.date, msg.lines, ",
-            "msg.author, msg.subject ",
-            "FROM membership m ",
-            "JOIN message msg ON msg.id = m.aid ",
-            "WHERE m.folder = ?1 AND m.epoch = ?2 AND m.num > ?3 ",
-            "ORDER BY m.num ASC ",
+            "SELECT m.artnum, msg.id, msg.state, msg.date, ",
+            "msg.lines, msg.author, msg.subject ",
+            "FROM group_article m ",
+            "JOIN article msg ON msg.id = m.aid ",
+            "WHERE m.grp = ?1 AND m.epoch = ?2 AND m.artnum > ?3 ",
+            "ORDER BY m.artnum ASC ",
             "LIMIT ?4"
         ))?;
         let rows = stmt
@@ -376,7 +376,7 @@ impl StoreReader {
                 (folder.get(), epoch, after_num, limit),
                 |r| {
                     Ok(SummaryRow {
-                        num: r.get(0)?,
+                        artnum: r.get(0)?,
                         aid: r.get(1)?,
                         state: r.get(2)?,
                         date: r.get(3)?,
@@ -415,7 +415,7 @@ impl StoreReader {
         norm_mid: &str,
     ) -> Result<Option<MessageLookup>, StoreError> {
         let mut stmt = self.conn.prepare_cached(concat!(
-            "SELECT id, state, mid, subject FROM message ",
+            "SELECT id, state, mid, subject FROM article ",
             "WHERE mid_h = ?1 AND mid = ?2"
         ))?;
         let row = stmt
@@ -457,12 +457,12 @@ impl StoreReader {
     pub fn db_stats(&self) -> Result<DbStats, StoreError> {
         let file_bytes = fs::metadata(&self.path)?.len();
         let messages: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM message",
+            "SELECT COUNT(*) FROM article",
             [],
             |r| r.get(0),
         )?;
         let memberships: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM membership",
+            "SELECT COUNT(*) FROM group_article",
             [],
             |r| r.get(0),
         )?;
@@ -484,12 +484,13 @@ impl StoreReader {
             }
         }
 
-        let mut fstmt = self.conn.prepare(
-            "SELECT id, name, epoch, unread FROM folder ORDER BY id",
-        )?;
-        let folders = fstmt
+        let mut fstmt = self.conn.prepare(concat!(
+            "SELECT id, name, epoch, unread ",
+            "FROM group_info ORDER BY id",
+        ))?;
+        let groups = fstmt
             .query_map([], |r| {
-                Ok(FolderEpochInfo {
+                Ok(GroupEpochInfo {
                     id: r.get(0)?,
                     name: r.get(1)?,
                     epoch: r.get(2)?,
@@ -514,7 +515,7 @@ impl StoreReader {
             memberships,
             bytes_per_row,
             objects,
-            folders,
+            groups,
             global_marks: GlobalMarkCounts {
                 marks_seq,
                 read_all: gm.bitmap(GlobalMarkKind::ReadAll).len(),
@@ -576,7 +577,7 @@ impl StoreReader {
 
         let mut fstmt = self
             .conn
-            .prepare("SELECT id, epoch, unread FROM folder")?;
+            .prepare("SELECT id, epoch, unread FROM group_info")?;
         let folders: Vec<(i64, i64, i64)> = fstmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<Vec<_>, _>>()?;
@@ -638,14 +639,14 @@ impl StoreReader {
     /// # Errors
     ///
     /// Returns [`StoreError::Sqlite`] on query failure.
-    pub fn account_config(
+    pub fn server_config(
         &self,
         name: &str,
     ) -> Result<Option<(ServerId, String)>, StoreError> {
         let row: Option<(i64, String)> = self
             .conn
             .query_row(
-                "SELECT id, config FROM account WHERE name = ?1",
+                "SELECT id, config FROM server WHERE name = ?1",
                 [name],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -660,10 +661,10 @@ impl StoreReader {
     ///
     /// Returns [`StoreError`] if `folder` does not exist or query
     /// fails.
-    pub fn folder_sync_state(
+    pub fn group_sync_state(
         &self,
         folder: GroupId,
-    ) -> Result<FolderSyncState, StoreError> {
+    ) -> Result<GroupSyncState, StoreError> {
         type SyncRow = (
             i64,
             String,
@@ -678,9 +679,9 @@ impl StoreReader {
             .conn
             .query_row(
                 concat!(
-                    "SELECT account, name, epoch, srv_low, ",
-                    "srv_high, srv_count, ov_low, ov_high ",
-                    "FROM folder WHERE id = ?1"
+                    "SELECT server, name, epoch, active_low, ",
+                    "active_high, active_count, ov_low, ov_high ",
+                    "FROM group_info WHERE id = ?1"
                 ),
                 [folder.get()],
                 |r| {
@@ -701,9 +702,9 @@ impl StoreReader {
             account,
             name,
             epoch,
-            srv_low,
-            srv_high,
-            srv_count,
+            active_low,
+            active_high,
+            active_count,
             ov_low,
             ov_high,
         )) = row
@@ -723,14 +724,14 @@ impl StoreReader {
             folder.get(),
             MarkKind::ServerGone,
         )?;
-        Ok(FolderSyncState {
+        Ok(GroupSyncState {
             id: folder,
-            account: ServerId::new(account),
+            server: ServerId::new(account),
             name,
             epoch,
-            srv_low,
-            srv_high,
-            srv_count,
+            active_low,
+            active_high,
+            active_count,
             ov_low,
             ov_high,
             ov_synced,
@@ -749,12 +750,12 @@ impl StoreReader {
         folder: GroupId,
     ) -> Result<Vec<u32>, StoreError> {
         let mut stmt = self.conn.prepare(concat!(
-            "SELECT mb.num FROM membership mb ",
-            "JOIN folder f ON f.id = mb.folder ",
+            "SELECT mb.artnum FROM group_article mb ",
+            "JOIN group_info f ON f.id = mb.grp ",
             "AND f.epoch = mb.epoch ",
-            "JOIN message m ON m.id = mb.aid ",
-            "WHERE mb.folder = ?1 AND (m.xflags & 4) <> 0 ",
-            "ORDER BY mb.num"
+            "JOIN article m ON m.id = mb.aid ",
+            "WHERE mb.grp = ?1 AND (m.xflags & 4) <> 0 ",
+            "ORDER BY mb.artnum"
         ))?;
         let rows =
             stmt.query_map([folder.get()], |r| r.get::<_, i64>(0))?;
@@ -782,7 +783,7 @@ impl StoreReader {
         let epoch: i64 = self
             .conn
             .query_row(
-                "SELECT epoch FROM folder WHERE id = ?1",
+                "SELECT epoch FROM group_info WHERE id = ?1",
                 [folder.get()],
                 |r| r.get(0),
             )
@@ -800,12 +801,12 @@ impl StoreReader {
         match selector {
             FetchSelector::Recent(limit) => {
                 let mut stmt = self.conn.prepare(concat!(
-                    "SELECT mb.num, m.id FROM membership mb ",
-                    "JOIN message m ON m.id = mb.aid ",
-                    "WHERE mb.folder = ?1 AND mb.epoch = ?2 ",
+                    "SELECT mb.artnum, m.id FROM group_article mb ",
+                    "JOIN article m ON m.id = mb.aid ",
+                    "WHERE mb.grp = ?1 AND mb.epoch = ?2 ",
                     "AND m.loc IS NULL AND m.state > 0 ",
                     "AND (m.xflags & 4) = 0 ",
-                    "ORDER BY mb.num DESC LIMIT ?3"
+                    "ORDER BY mb.artnum DESC LIMIT ?3"
                 ))?;
                 let rows = stmt.query_map(
                     (folder.get(), epoch, *limit as i64),
@@ -819,21 +820,21 @@ impl StoreReader {
                         && seen_aids.insert(aid)
                     {
                         out.push(PendingBodyTarget {
-                            num: n32,
+                            artnum: n32,
                             aid: Aid::new(aid),
                         });
                     }
                 }
-                out.sort_unstable_by_key(|t| t.num);
+                out.sort_unstable_by_key(|t| t.artnum);
             }
             FetchSelector::All => {
                 let mut stmt = self.conn.prepare(concat!(
-                    "SELECT mb.num, m.id FROM membership mb ",
-                    "JOIN message m ON m.id = mb.aid ",
-                    "WHERE mb.folder = ?1 AND mb.epoch = ?2 ",
+                    "SELECT mb.artnum, m.id FROM group_article mb ",
+                    "JOIN article m ON m.id = mb.aid ",
+                    "WHERE mb.grp = ?1 AND mb.epoch = ?2 ",
                     "AND m.loc IS NULL AND m.state > 0 ",
                     "AND (m.xflags & 4) = 0 ",
-                    "ORDER BY mb.num ASC"
+                    "ORDER BY mb.artnum ASC"
                 ))?;
                 let rows =
                     stmt.query_map((folder.get(), epoch), |r| {
@@ -845,7 +846,7 @@ impl StoreReader {
                         && seen_aids.insert(aid)
                     {
                         out.push(PendingBodyTarget {
-                            num: n32,
+                            artnum: n32,
                             aid: Aid::new(aid),
                         });
                     }
@@ -853,9 +854,9 @@ impl StoreReader {
             }
             FetchSelector::Aids(aids) => {
                 let mut stmt = self.conn.prepare_cached(concat!(
-                    "SELECT mb.num, m.id FROM membership mb ",
-                    "JOIN message m ON m.id = mb.aid ",
-                    "WHERE mb.folder = ?1 AND mb.epoch = ?2 ",
+                    "SELECT mb.artnum, m.id FROM group_article mb ",
+                    "JOIN article m ON m.id = mb.aid ",
+                    "WHERE mb.grp = ?1 AND mb.epoch = ?2 ",
                     "AND mb.aid = ?3 AND m.loc IS NULL ",
                     "AND m.state > 0 AND (m.xflags & 4) = 0 ",
                     "LIMIT 1"
@@ -878,12 +879,12 @@ impl StoreReader {
                         && let Ok(n32) = u32::try_from(num)
                     {
                         out.push(PendingBodyTarget {
-                            num: n32,
+                            artnum: n32,
                             aid: Aid::new(id),
                         });
                     }
                 }
-                out.sort_unstable_by_key(|t| t.num);
+                out.sort_unstable_by_key(|t| t.artnum);
             }
         }
         Ok(out)
@@ -910,7 +911,7 @@ impl StoreReader {
         }
         let mut stmt = self.conn.prepare_cached(concat!(
             "SELECT id, state, parent, mid, xflags, arrived ",
-            "FROM message WHERE id = ?1"
+            "FROM article WHERE id = ?1"
         ))?;
         let mut out = Vec::new();
         let mut visited: HashSet<i64> = HashSet::new();
@@ -965,7 +966,7 @@ impl StoreReader {
         let row: Option<(i64, Option<i64>)> = self
             .conn
             .query_row(
-                "SELECT state, loc FROM message WHERE id = ?1",
+                "SELECT state, loc FROM article WHERE id = ?1",
                 [aid.get()],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -1008,7 +1009,7 @@ impl StoreReader {
                 concat!(
                     "SELECT state, xflags, mid, loc, bytes, ",
                     "mime_class, parent, root ",
-                    "FROM message WHERE id = ?1"
+                    "FROM article WHERE id = ?1"
                 ),
                 [aid.get()],
                 |r| {
@@ -1041,7 +1042,7 @@ impl StoreReader {
         let mut seen = HashSet::new();
         seen.insert(aid.get());
         let mut p_stmt = self.conn.prepare_cached(
-            "SELECT parent FROM message WHERE id = ?1",
+            "SELECT parent FROM article WHERE id = ?1",
         )?;
         while let Some(pid) = cur {
             if !seen.insert(pid) || depth >= 65_536 {
@@ -1080,11 +1081,11 @@ impl StoreReader {
         aid: Aid,
     ) -> Result<Option<String>, StoreError> {
         let mut stmt = self.conn.prepare_cached(concat!(
-            "SELECT a.config FROM membership mb ",
-            "JOIN folder f ON f.id = mb.folder ",
-            "JOIN account a ON a.id = f.account ",
+            "SELECT a.config FROM group_article mb ",
+            "JOIN group_info f ON f.id = mb.grp ",
+            "JOIN server a ON a.id = f.server ",
             "WHERE mb.aid = ?1 AND a.kind = 'nntp' ",
-            "ORDER BY mb.folder ASC"
+            "ORDER BY mb.grp ASC"
         ))?;
         let rows =
             stmt.query_map([aid.get()], |r| r.get::<_, String>(0))?;

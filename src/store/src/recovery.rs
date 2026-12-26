@@ -76,9 +76,9 @@ pub(crate) fn load_folder_mark_bitmap(
             concat!(
                 "SELECT m.epoch, m.version, m.bitmap ",
                 "FROM marks m ",
-                "JOIN folder f ON f.id = m.folder ",
+                "JOIN group_info f ON f.id = m.grp ",
                 "AND m.epoch = f.epoch ",
-                "WHERE m.folder = ?1 AND m.kind = ?2"
+                "WHERE m.grp = ?1 AND m.kind = ?2"
             ),
             (folder_id, kind as i64),
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -99,8 +99,8 @@ pub(crate) fn load_all_agg_folder_marks(
 ) -> Result<HashMap<(i64, MarkKind), RoaringBitmap>, StoreError> {
     let mut map = HashMap::new();
     let mut stmt = conn.prepare(concat!(
-        "SELECT m.folder, m.kind, m.bitmap FROM marks m ",
-        "JOIN folder f ON f.id = m.folder AND m.epoch = f.epoch ",
+        "SELECT m.grp, m.kind, m.bitmap FROM marks m ",
+        "JOIN group_info f ON f.id = m.grp AND m.epoch = f.epoch ",
         "WHERE m.kind IN (0, 1, 2)"
     ))?;
     let rows = stmt.query_map([], |r| {
@@ -129,7 +129,7 @@ pub(crate) fn compute_aid_global_state(
 ) -> Result<(bool, bool, bool, bool), StoreError> {
     let state: Option<i64> = conn
         .query_row(
-            "SELECT state FROM message WHERE id = ?1",
+            "SELECT state FROM article WHERE id = ?1",
             [aid],
             |r| r.get(0),
         )
@@ -137,9 +137,9 @@ pub(crate) fn compute_aid_global_state(
     let pinned = state == Some(3);
 
     let mut stmt = conn.prepare_cached(concat!(
-        "SELECT m.folder, m.num ",
-        "FROM membership m ",
-        "JOIN folder f ON f.id = m.folder AND f.epoch = m.epoch ",
+        "SELECT m.grp, m.artnum ",
+        "FROM group_article m ",
+        "JOIN group_info f ON f.id = m.grp AND f.epoch = m.epoch ",
         "WHERE m.aid = ?1"
     ))?;
     let rows = stmt.query_map([aid], |r| {
@@ -206,9 +206,9 @@ pub(crate) fn rebuild_global_marks_from_truth(
 
     {
         let mut stmt = conn.prepare(concat!(
-            "SELECT m.folder, m.num, m.aid ",
-            "FROM membership m ",
-            "JOIN folder f ON f.id = m.folder AND f.epoch = m.epoch"
+            "SELECT m.grp, m.artnum, m.aid ",
+            "FROM group_article m ",
+            "JOIN group_info f ON f.id = m.grp AND f.epoch = m.epoch"
         ))?;
         let rows = stmt.query_map([], |r| {
             Ok((
@@ -253,7 +253,7 @@ pub(crate) fn rebuild_global_marks_from_truth(
     let mut pinned = RoaringBitmap::new();
     {
         let mut stmt =
-            conn.prepare("SELECT id FROM message WHERE state = 3")?;
+            conn.prepare("SELECT id FROM article WHERE state = 3")?;
         let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
         for row in rows {
             if let Ok(aid) = u32::try_from(row?) {
@@ -381,8 +381,8 @@ pub(crate) fn compute_folder_unread(
     read_bm: &RoaringBitmap,
 ) -> Result<i64, StoreError> {
     let mut stmt = conn.prepare_cached(concat!(
-        "SELECT num FROM membership ",
-        "WHERE folder = ?1 AND epoch = ?2"
+        "SELECT artnum FROM group_article ",
+        "WHERE grp = ?1 AND epoch = ?2"
     ))?;
     let rows =
         stmt.query_map((folder_id, epoch), |r| r.get::<_, i64>(0))?;
@@ -458,7 +458,7 @@ pub fn recover_connection(
             if file_len == 0 {
                 let ref_count: i64 = conn.query_row(
                     concat!(
-                        "SELECT COUNT(*) FROM message ",
+                        "SELECT COUNT(*) FROM article ",
                         "WHERE loc IS NOT NULL ",
                         "AND (loc >> 32) = ?1"
                     ),
@@ -560,9 +560,10 @@ pub fn recover_connection(
     // R5: reconcile folder.unread against active membership + marks.
     {
         let folders: Vec<(i64, i64, i64)> = {
-            let mut fstmt = conn.prepare(
-                "SELECT id, epoch, unread FROM folder ORDER BY id",
-            )?;
+            let mut fstmt = conn.prepare(concat!(
+                "SELECT id, epoch, unread FROM group_info ",
+                "ORDER BY id",
+            ))?;
             fstmt
                 .query_map([], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -583,7 +584,7 @@ pub fn recover_connection(
             let tx = conn.transaction()?;
             for (gid, unread) in updates {
                 tx.execute(
-                    "UPDATE folder SET unread = ?1 WHERE id = ?2",
+                    "UPDATE group_info SET unread = ?1 WHERE id = ?2",
                     (unread, gid),
                 )?;
                 report.unread_fixed += 1;
@@ -624,7 +625,7 @@ fn spot_check_global_marks(
     gm: &GlobalMarks,
 ) -> Result<(bool, usize), StoreError> {
     let total: i64 =
-        conn.query_row("SELECT COUNT(*) FROM message", [], |r| {
+        conn.query_row("SELECT COUNT(*) FROM article", [], |r| {
             r.get(0)
         })?;
     if total == 0 {
@@ -633,7 +634,7 @@ fn spot_check_global_marks(
 
     let step = (total / (SPOT_CHECK_LIMIT as i64)).max(1);
     let mut stmt = conn.prepare(
-        "SELECT id FROM message WHERE (id % ?1) = 0 LIMIT ?2",
+        "SELECT id FROM article WHERE (id % ?1) = 0 LIMIT ?2",
     )?;
     let aids: Vec<i64> = stmt
         .query_map((step, SPOT_CHECK_LIMIT as i64), |r| r.get(0))?

@@ -85,7 +85,7 @@ fn run_bench() -> Result<String, String> {
     let writer =
         StoreWriter::open(&db_path).map_err(|e| e.to_string())?;
     let acct = writer
-        .ensure_account("nntp", "local", "{}")
+        .ensure_server("nntp", "local", "{}")
         .map_err(|e| e.to_string())?;
 
     let mut total_rows = 0usize;
@@ -171,7 +171,7 @@ fn run_bench() -> Result<String, String> {
         StoreReader::open(&db_path).map_err(|e| e.to_string())?;
     let stats = reader.db_stats().map_err(|e| e.to_string())?;
     let target_fid = stats
-        .folders
+        .groups
         .first()
         .map_or(GroupId::new(1), |f| GroupId::new(f.id));
 

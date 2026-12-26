@@ -94,7 +94,7 @@ pub fn link_parent(
     provisional: bool,
 ) -> Result<bool, StoreError> {
     let mut sel_child = tx.prepare_cached(
-        "SELECT parent, thread_flags FROM message WHERE id = ?1",
+        "SELECT parent, thread_flags FROM article WHERE id = ?1",
     )?;
     let (cur_parent, cur_flags): (Option<i64>, i64) = sel_child
         .query_row([child_aid], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -103,13 +103,13 @@ pub fn link_parent(
     }
 
     let mut sel_root = tx.prepare_cached(
-        "SELECT COALESCE(root, id) FROM message WHERE id = ?1",
+        "SELECT COALESCE(root, id) FROM article WHERE id = ?1",
     )?;
     let parent_root: i64 =
         sel_root.query_row([parent_aid], |r| r.get(0))?;
     if parent_root == child_aid {
         let mut set_cyc = tx.prepare_cached(concat!(
-            "UPDATE message SET thread_flags = thread_flags | ?1 ",
+            "UPDATE article SET thread_flags = thread_flags | ?1 ",
             "WHERE id = ?2"
         ))?;
         set_cyc.execute((THREAD_FLAG_CYCLE_BROKEN, child_aid))?;
@@ -122,13 +122,13 @@ pub fn link_parent(
         cur_flags
     };
     let mut upd_par = tx.prepare_cached(concat!(
-        "UPDATE message SET parent = ?1, thread_flags = ?2 ",
+        "UPDATE article SET parent = ?1, thread_flags = ?2 ",
         "WHERE id = ?3"
     ))?;
     upd_par.execute((parent_aid, new_flags, child_aid))?;
 
     let mut upd_root = tx.prepare_cached(
-        "UPDATE message SET root = ?1 WHERE root = ?2",
+        "UPDATE article SET root = ?1 WHERE root = ?2",
     )?;
     upd_root.execute((parent_root, child_aid))?;
     Ok(true)
@@ -145,15 +145,15 @@ pub fn unlink_parent(
     child_aid: i64,
 ) -> Result<(), StoreError> {
     let mut clr = tx.prepare_cached(
-        "UPDATE message SET parent = NULL WHERE id = ?1",
+        "UPDATE article SET parent = NULL WHERE id = ?1",
     )?;
     clr.execute([child_aid])?;
 
     let mut cte = tx.prepare_cached(concat!(
         "WITH RECURSIVE sub(id) AS (",
         "SELECT ?1 UNION ALL ",
-        "SELECT m.id FROM message m JOIN sub ON m.parent = sub.id",
-        ") UPDATE message SET root = ?1 WHERE id IN sub"
+        "SELECT m.id FROM article m JOIN sub ON m.parent = sub.id",
+        ") UPDATE article SET root = ?1 WHERE id IN sub"
     ))?;
     cte.execute([child_aid])?;
     Ok(())
@@ -171,7 +171,7 @@ pub fn is_in_subtree(
     ancestor_aid: i64,
 ) -> Result<bool, StoreError> {
     let mut sel = tx
-        .prepare_cached("SELECT parent FROM message WHERE id = ?1")?;
+        .prepare_cached("SELECT parent FROM article WHERE id = ?1")?;
     let mut cur = Some(cand_aid);
     for _ in 0..MAX_SUBTREE_WALK {
         let Some(node) = cur else {
@@ -189,7 +189,7 @@ pub fn is_in_subtree(
 }
 
 struct StitchItem {
-    folder_name: String,
+    group_name: String,
     mid: String,
     mid_h: i64,
     ref_mids: Vec<String>,
@@ -218,7 +218,7 @@ pub fn stitch_overview_batch(
     let items: Vec<StitchItem> = rows
         .iter()
         .map(|r| StitchItem {
-            folder_name: r.folder_name.clone(),
+            group_name: r.group_name.clone(),
             mid: r.mid.clone(),
             mid_h: r.mid_h,
             ref_mids: r.ref_mids.clone(),
@@ -250,7 +250,7 @@ pub fn import_and_stitch_overviews(
     let items: Vec<StitchItem> = rows
         .iter()
         .map(|r| StitchItem {
-            folder_name: r.folder_name.clone(),
+            group_name: r.group_name.clone(),
             mid: r.mid.clone(),
             mid_h: r.mid_h,
             ref_mids: r.ref_mids.clone(),
@@ -276,7 +276,7 @@ fn stitch_items_in_tx(
 ) -> Result<StitchReport, StoreError> {
     let mut report = StitchReport::default();
     let mut next_aid: i64 = tx.query_row(
-        "SELECT COALESCE(MAX(id), 0) + 1 FROM message",
+        "SELECT COALESCE(MAX(id), 0) + 1 FROM article",
         [],
         |r| r.get(0),
     )?;
@@ -292,7 +292,7 @@ fn stitch_items_in_tx(
         HashSet::with_capacity(items.len());
     {
         let mut sel = tx.prepare_cached(concat!(
-            "SELECT id FROM message ",
+            "SELECT id FROM article ",
             "WHERE mid_h = ?1 AND mid = ?2"
         ))?;
         for item in items {
@@ -317,7 +317,7 @@ fn stitch_items_in_tx(
         // Ensure root is initialized for I2 before linking.
         {
             let mut fix_root = tx.prepare_cached(concat!(
-                "UPDATE message SET root = id ",
+                "UPDATE article SET root = id ",
                 "WHERE id = ?1 AND root IS NULL"
             ))?;
             fix_root.execute([aid])?;
@@ -325,7 +325,7 @@ fn stitch_items_in_tx(
 
         if item.refs_malformed {
             let mut set_malf = tx.prepare_cached(concat!(
-                "UPDATE message ",
+                "UPDATE article ",
                 "SET thread_flags = thread_flags | ?1 ",
                 "WHERE id = ?2"
             ))?;
@@ -354,7 +354,7 @@ fn stitch_items_in_tx(
             let child_a = pair[1];
             let (child_state, child_xflags): (i64, i64) = {
                 let mut sel_st = tx.prepare_cached(
-                    "SELECT state, xflags FROM message WHERE id = ?1",
+                    "SELECT state, xflags FROM article WHERE id = ?1",
                 )?;
                 sel_st.query_row([child_a], |r| {
                     Ok((r.get(0)?, r.get(1)?))
@@ -372,7 +372,7 @@ fn stitch_items_in_tx(
         // Step 3: authoritative parent attachment + v1.2 override.
         let (cur_par, cur_tf): (Option<i64>, i64) = {
             let mut sel = tx.prepare_cached(concat!(
-                "SELECT parent, thread_flags FROM message ",
+                "SELECT parent, thread_flags FROM article ",
                 "WHERE id = ?1"
             ))?;
             sel.query_row([aid], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -388,7 +388,7 @@ fn stitch_items_in_tx(
                     break;
                 }
                 let mut set_cyc = tx.prepare_cached(concat!(
-                    "UPDATE message ",
+                    "UPDATE article ",
                     "SET thread_flags = thread_flags | ?1 ",
                     "WHERE id = ?2"
                 ))?;
@@ -399,7 +399,7 @@ fn stitch_items_in_tx(
                 let clr_mask = !THREAD_FLAG_PROVISIONAL_PARENT;
                 if target == prev_par {
                     let mut clr = tx.prepare_cached(concat!(
-                        "UPDATE message ",
+                        "UPDATE article ",
                         "SET thread_flags = thread_flags & ?1 ",
                         "WHERE id = ?2"
                     ))?;
@@ -407,7 +407,7 @@ fn stitch_items_in_tx(
                 } else {
                     unlink_parent(tx, aid)?;
                     let mut clr = tx.prepare_cached(concat!(
-                        "UPDATE message ",
+                        "UPDATE article ",
                         "SET thread_flags = thread_flags & ?1 ",
                         "WHERE id = ?2"
                     ))?;
@@ -420,7 +420,7 @@ fn stitch_items_in_tx(
             for &cand in ref_aids.iter().rev() {
                 let before_cyc = {
                     let mut sel = tx.prepare_cached(concat!(
-                        "SELECT thread_flags FROM message ",
+                        "SELECT thread_flags FROM article ",
                         "WHERE id = ?1"
                     ))?;
                     sel.query_row([aid], |r| r.get::<_, i64>(0))?
@@ -430,7 +430,7 @@ fn stitch_items_in_tx(
                 }
                 let after_cyc = {
                     let mut sel = tx.prepare_cached(concat!(
-                        "SELECT thread_flags FROM message ",
+                        "SELECT thread_flags FROM article ",
                         "WHERE id = ?1"
                     ))?;
                     sel.query_row([aid], |r| r.get::<_, i64>(0))?
@@ -446,7 +446,7 @@ fn stitch_items_in_tx(
         // Step 4: bounded 30-day subject fallback.
         let final_par: Option<i64> = {
             let mut sel = tx.prepare_cached(
-                "SELECT parent FROM message WHERE id = ?1",
+                "SELECT parent FROM article WHERE id = ?1",
             )?;
             sel.query_row([aid], |r| r.get(0))?
         };
@@ -459,7 +459,7 @@ fn stitch_items_in_tx(
                 resolve_folder_policy_cached(
                     tx,
                     account_id,
-                    &item.folder_name,
+                    &item.group_name,
                     &mut folder_cache,
                 )?;
             if allow_fb {
@@ -467,9 +467,9 @@ fn stitch_items_in_tx(
                     dt.saturating_sub(SUBJECT_FALLBACK_WINDOW_SECS);
                 let cand: Option<i64> = {
                     let mut sel_fb = tx.prepare_cached(concat!(
-                        "SELECT m.id FROM message m ",
-                        "JOIN membership mb ON mb.aid = m.id ",
-                        "WHERE mb.folder = ?1 AND mb.epoch = ?2 ",
+                        "SELECT m.id FROM article m ",
+                        "JOIN group_article mb ON mb.aid = m.id ",
+                        "WHERE mb.grp = ?1 AND mb.epoch = ?2 ",
                         "AND m.refs IS NULL AND m.subj_h = ?3 ",
                         "AND m.date >= ?4 AND m.date < ?5 ",
                         "AND m.id <> ?6 ",
@@ -486,7 +486,7 @@ fn stitch_items_in_tx(
                     && link_parent(tx, aid, par_cand, false)?
                 {
                     let mut set_fb = tx.prepare_cached(concat!(
-                        "UPDATE message ",
+                        "UPDATE article ",
                         "SET thread_flags = thread_flags | ?1 ",
                         "WHERE id = ?2"
                     ))?;
@@ -503,14 +503,14 @@ fn stitch_items_in_tx(
         if !ref_hashes.is_empty()
             && let Some(par_aid) = {
                 let mut sel = tx.prepare_cached(
-                    "SELECT parent FROM message WHERE id = ?1",
+                    "SELECT parent FROM article WHERE id = ?1",
                 )?;
                 sel.query_row([aid], |r| r.get::<_, Option<i64>>(0))?
             }
         {
             let (p_state, p_refs): (i64, Option<Vec<u8>>) = {
                 let mut sel = tx.prepare_cached(
-                    "SELECT state, refs FROM message WHERE id = ?1",
+                    "SELECT state, refs FROM article WHERE id = ?1",
                 )?;
                 sel.query_row([par_aid], |r| {
                     Ok((r.get(0)?, r.get(1)?))
@@ -524,7 +524,7 @@ fn stitch_items_in_tx(
                     &ref_hashes[..ref_hashes.len() - 1];
                 if parent_hashes.as_slice() != expected_prefix {
                     let mut set_inc = tx.prepare_cached(concat!(
-                        "UPDATE message ",
+                        "UPDATE article ",
                         "SET thread_flags = thread_flags | ?1 ",
                         "WHERE id = ?2"
                     ))?;
@@ -580,7 +580,7 @@ fn stitch_healed_in_tx(
 ) -> Result<StitchReport, StoreError> {
     let mut report = StitchReport::default();
     let mut next_aid: i64 = tx.query_row(
-        "SELECT COALESCE(MAX(id), 0) + 1 FROM message",
+        "SELECT COALESCE(MAX(id), 0) + 1 FROM article",
         [],
         |r| r.get(0),
     )?;
@@ -597,7 +597,7 @@ fn stitch_healed_in_tx(
 
         if item.refs_malformed {
             let mut set_malf = tx.prepare_cached(concat!(
-                "UPDATE message ",
+                "UPDATE article ",
                 "SET thread_flags = thread_flags | ?1 ",
                 "WHERE id = ?2"
             ))?;
@@ -628,7 +628,7 @@ fn stitch_healed_in_tx(
             let child_a = pair[1];
             let (child_state, child_xflags): (i64, i64) = {
                 let mut sel_st = tx.prepare_cached(
-                    "SELECT state, xflags FROM message WHERE id = ?1",
+                    "SELECT state, xflags FROM article WHERE id = ?1",
                 )?;
                 sel_st.query_row([child_a], |r| {
                     Ok((r.get(0)?, r.get(1)?))
@@ -646,7 +646,7 @@ fn stitch_healed_in_tx(
         // Step 3: authoritative parent attachment + v1.2 override.
         let (cur_par, cur_tf): (Option<i64>, i64) = {
             let mut sel = tx.prepare_cached(concat!(
-                "SELECT parent, thread_flags FROM message ",
+                "SELECT parent, thread_flags FROM article ",
                 "WHERE id = ?1"
             ))?;
             sel.query_row([aid], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -662,7 +662,7 @@ fn stitch_healed_in_tx(
                     break;
                 }
                 let mut set_cyc = tx.prepare_cached(concat!(
-                    "UPDATE message ",
+                    "UPDATE article ",
                     "SET thread_flags = thread_flags | ?1 ",
                     "WHERE id = ?2"
                 ))?;
@@ -673,7 +673,7 @@ fn stitch_healed_in_tx(
                 let clr_mask = !THREAD_FLAG_PROVISIONAL_PARENT;
                 if target == prev_par {
                     let mut clr = tx.prepare_cached(concat!(
-                        "UPDATE message ",
+                        "UPDATE article ",
                         "SET thread_flags = thread_flags & ?1 ",
                         "WHERE id = ?2"
                     ))?;
@@ -681,7 +681,7 @@ fn stitch_healed_in_tx(
                 } else {
                     unlink_parent(tx, aid)?;
                     let mut clr = tx.prepare_cached(concat!(
-                        "UPDATE message ",
+                        "UPDATE article ",
                         "SET thread_flags = thread_flags & ?1 ",
                         "WHERE id = ?2"
                     ))?;
@@ -702,14 +702,14 @@ fn stitch_healed_in_tx(
         if !ref_hashes.is_empty()
             && let Some(par_aid) = {
                 let mut sel = tx.prepare_cached(
-                    "SELECT parent FROM message WHERE id = ?1",
+                    "SELECT parent FROM article WHERE id = ?1",
                 )?;
                 sel.query_row([aid], |r| r.get::<_, Option<i64>>(0))?
             }
         {
             let (p_state, p_refs): (i64, Option<Vec<u8>>) = {
                 let mut sel = tx.prepare_cached(
-                    "SELECT state, refs FROM message WHERE id = ?1",
+                    "SELECT state, refs FROM article WHERE id = ?1",
                 )?;
                 sel.query_row([par_aid], |r| {
                     Ok((r.get(0)?, r.get(1)?))
@@ -723,7 +723,7 @@ fn stitch_healed_in_tx(
                     &ref_hashes[..ref_hashes.len() - 1];
                 if parent_hashes.as_slice() != expected_prefix {
                     let mut set_inc = tx.prepare_cached(concat!(
-                        "UPDATE message ",
+                        "UPDATE article ",
                         "SET thread_flags = thread_flags | ?1 ",
                         "WHERE id = ?2"
                     ))?;
@@ -747,7 +747,7 @@ fn resolve_or_insert_phantom(
 ) -> Result<(i64, bool), StoreError> {
     let existing: Option<i64> = {
         let mut sel = tx.prepare_cached(concat!(
-            "SELECT id FROM message ",
+            "SELECT id FROM article ",
             "WHERE mid_h = ?1 AND mid = ?2"
         ))?;
         sel.query_row((mh, mid), |r| r.get(0)).optional()?
@@ -758,7 +758,7 @@ fn resolve_or_insert_phantom(
     let assigned = *next_aid;
     *next_aid += 1;
     let mut ins = tx.prepare_cached(concat!(
-        "INSERT INTO message(",
+        "INSERT INTO article(",
         "id, mid_h, state, xflags, thread_flags, root, mid",
         ") VALUES (?1, ?2, 0, 0, 0, ?1, ?3)"
     ))?;
@@ -776,8 +776,8 @@ fn resolve_folder_policy_cached(
         return Ok(triple);
     }
     let mut sel = tx.prepare_cached(concat!(
-        "SELECT id, epoch, policy FROM folder ",
-        "WHERE account = ?1 AND name = ?2"
+        "SELECT id, epoch, params FROM group_info ",
+        "WHERE server = ?1 AND name = ?2"
     ))?;
     let row: Option<(i64, i64, Option<String>)> = sel
         .query_row((account_id, folder_name), |r| {
@@ -805,8 +805,8 @@ pub fn verify_thread_invariants(
 ) -> Result<InvariantReport, ThreadError> {
     let i1_violations: i64 = conn.query_row(
         concat!(
-            "SELECT count(*) FROM message c ",
-            "JOIN message p ON c.parent = p.id ",
+            "SELECT count(*) FROM article c ",
+            "JOIN article p ON c.parent = p.id ",
             "WHERE c.root IS NULL OR p.root IS NULL ",
             "OR c.root <> p.root"
         ),
@@ -815,7 +815,7 @@ pub fn verify_thread_invariants(
     )?;
     let i2_violations: i64 = conn.query_row(
         concat!(
-            "SELECT count(*) FROM message ",
+            "SELECT count(*) FROM article ",
             "WHERE parent IS NULL AND (root IS NULL OR root <> id)"
         ),
         [],
@@ -823,8 +823,8 @@ pub fn verify_thread_invariants(
     )?;
     let i3_violations: i64 = conn.query_row(
         concat!(
-            "SELECT count(*) FROM message m ",
-            "LEFT JOIN message r ON m.root = r.id ",
+            "SELECT count(*) FROM article m ",
+            "LEFT JOIN article r ON m.root = r.id ",
             "WHERE r.id IS NULL OR r.parent IS NOT NULL"
         ),
         [],
@@ -856,7 +856,7 @@ pub fn verify_thread_invariants(
             "THEN 1 ELSE 0 END), 0), ",
             "COALESCE(SUM(CASE WHEN (thread_flags & ?5) <> 0 ",
             "THEN 1 ELSE 0 END), 0) ",
-            "FROM message"
+            "FROM article"
         ),
         (
             THREAD_FLAG_CYCLE_BROKEN,

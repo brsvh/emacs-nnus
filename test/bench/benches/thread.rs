@@ -100,7 +100,7 @@ fn run_bench() -> Result<String, String> {
     let writer =
         StoreWriter::open(&db_path).map_err(|e| e.to_string())?;
     let acct = writer
-        .ensure_account("nntp", "local", "{}")
+        .ensure_server("nntp", "local", "{}")
         .map_err(|e| e.to_string())?;
 
     let corpus_label: &str;
@@ -163,7 +163,7 @@ fn run_bench() -> Result<String, String> {
     let reader =
         StoreReader::open(&db_path).map_err(|e| e.to_string())?;
     let target_fid = reader
-        .resolve_folder(target_group)
+        .resolve_group(target_group)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("missing folder {target_group}"))?;
 

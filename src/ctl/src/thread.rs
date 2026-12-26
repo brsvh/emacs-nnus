@@ -275,7 +275,7 @@ fn run_thread_dump(
         }
     };
 
-    let folder_id = match reader.resolve_folder(&spec) {
+    let folder_id = match reader.resolve_group(&spec) {
         Ok(Some(gid)) => gid,
         Ok(None) => {
             let _ = writeln!(
@@ -401,7 +401,7 @@ pub(crate) fn run_fsck(
                         return ExitCode::FAILURE;
                     }
                 };
-                match reader.resolve_folder(spec) {
+                match reader.resolve_group(spec) {
                     Ok(Some(gid)) => Some(gid),
                     Ok(None) => {
                         let _ = writeln!(

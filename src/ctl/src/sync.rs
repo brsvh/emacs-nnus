@@ -55,7 +55,7 @@ fn resolve_endpoint(
     if db.is_file()
         && let Ok(reader) = StoreReader::open(db)
         && let Ok(Some((_id, cfg_str))) =
-            reader.account_config(account)
+            reader.server_config(account)
         && let Ok(Value::Object(map)) =
             serde_json::from_str::<Value>(&cfg_str)
         && let Some(ep) = map.get("endpoint").and_then(Value::as_str)

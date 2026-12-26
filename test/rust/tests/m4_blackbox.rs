@@ -116,7 +116,7 @@ fn provisional_parent_override_updates_subtree_root()
     // W.root changes from P to X!
     let writer = StoreWriter::open(&db).map_err(|e| e.to_string())?;
     let acct = writer
-        .ensure_account("nntp", "local", "{}")
+        .ensure_server("nntp", "local", "{}")
         .map_err(|e| e.to_string())?;
 
     let rows = vec![
@@ -342,7 +342,7 @@ fn twenty_random_shuffles_produce_identical_rethread_topology()
         let writer =
             StoreWriter::open(&db).map_err(|e| e.to_string())?;
         let acct = writer
-            .ensure_account("nntp", "local", "{}")
+            .ensure_server("nntp", "local", "{}")
             .map_err(|e| e.to_string())?;
 
         let mut rows = Vec::new();
@@ -366,7 +366,7 @@ fn twenty_random_shuffles_produce_identical_rethread_topology()
         let aids_before: HashMap<String, i64> = reader
             .with_conn(|c| {
                 let mut st = c.prepare(
-                    "SELECT mid, id FROM message WHERE state > 0",
+                    "SELECT mid, id FROM article WHERE state > 0",
                 )?;
                 let mut m = HashMap::new();
                 for r in st.query_map([], |row| {
@@ -392,7 +392,7 @@ fn twenty_random_shuffles_produce_identical_rethread_topology()
         let aids_after: HashMap<String, i64> = reader
             .with_conn(|c| {
                 let mut st = c.prepare(
-                    "SELECT mid, id FROM message WHERE state > 0",
+                    "SELECT mid, id FROM article WHERE state > 0",
                 )?;
                 let mut m = HashMap::new();
                 for r in st.query_map([], |row| {
@@ -458,16 +458,16 @@ fn subject_fallback_respects_30d_window_and_folder_policy()
 
     let writer = StoreWriter::open(&db).map_err(|e| e.to_string())?;
     let acct = writer
-        .ensure_account("nntp", "local", "{}")
+        .ensure_server("nntp", "local", "{}")
         .map_err(|e| e.to_string())?;
     let f_on = writer
-        .ensure_folder(acct, "net.unix-wizards", 0)
+        .ensure_group(acct, "net.unix-wizards", 0)
         .map_err(|e| e.to_string())?;
     let f_off = writer
-        .ensure_folder(acct, "net.no-fallback", 0)
+        .ensure_group(acct, "net.no-fallback", 0)
         .map_err(|e| e.to_string())?;
     writer
-        .set_folder_policy(
+        .set_group_params(
             f_off,
             Some(r#"{"subject_fallback":false}"#),
         )
@@ -646,7 +646,7 @@ fn snapshot_ring_anchor_fallback_and_cli_thread_dump_fsck()
         let writer =
             StoreWriter::open(&db).map_err(|e| e.to_string())?;
         let acct = writer
-            .ensure_account("nntp", "local", "{}")
+            .ensure_server("nntp", "local", "{}")
             .map_err(|e| e.to_string())?;
         let rows: Vec<OverviewRow> = tsv_data
             .lines()
@@ -660,7 +660,7 @@ fn snapshot_ring_anchor_fallback_and_cli_thread_dump_fsck()
     // Verify 2-version ViewSnapRing & anchor_fallback on collapse.
     let reader = StoreReader::open(&db).map_err(|e| e.to_string())?;
     let gid = reader
-        .resolve_folder("g.demo")
+        .resolve_group("g.demo")
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "missing g.demo".to_owned())?;
     let r1_aid = reader
@@ -744,7 +744,7 @@ fn single_folder_rethread_preserves_cross_folder_and_flags()
     let db = dir.join("meta.sqlite");
     let writer = StoreWriter::open(&db).map_err(|e| e.to_string())?;
     let acct = writer
-        .ensure_account("nntp", "local", "{}")
+        .ensure_server("nntp", "local", "{}")
         .map_err(|e| e.to_string())?;
 
     let rows = vec![
@@ -787,7 +787,7 @@ fn single_folder_rethread_preserves_cross_folder_and_flags()
 
     let reader = StoreReader::open(&db).map_err(|e| e.to_string())?;
     let fid_a = reader
-        .resolve_folder("g.a")
+        .resolve_group("g.a")
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "missing g.a".to_owned())?;
 
@@ -804,7 +804,7 @@ fn single_folder_rethread_preserves_cross_folder_and_flags()
                 conn.query_row(
                     concat!(
                         "SELECT id, parent, root, thread_flags ",
-                        "FROM message WHERE mid = ?1"
+                        "FROM article WHERE mid = ?1"
                     ),
                     [mid],
                     |r| {
@@ -865,7 +865,7 @@ fn resolve_anchor_walks_chains_deeper_than_128() -> Result<(), String>
     let db = dir.join("meta.sqlite");
     let writer = StoreWriter::open(&db).map_err(|e| e.to_string())?;
     let acct = writer
-        .ensure_account("nntp", "local", "{}")
+        .ensure_server("nntp", "local", "{}")
         .map_err(|e| e.to_string())?;
 
     let mut rows = Vec::with_capacity(255);
@@ -911,7 +911,7 @@ fn resolve_anchor_walks_chains_deeper_than_128() -> Result<(), String>
 
     let reader = StoreReader::open(&db).map_err(|e| e.to_string())?;
     let gid = reader
-        .resolve_folder("g.deep")
+        .resolve_group("g.deep")
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "missing g.deep".to_owned())?;
     let d0_aid = reader
@@ -986,7 +986,7 @@ fn batch_stitch_overrides_provisional_parent_for_later_batch_member()
     let db = dir.join("meta.sqlite");
     let writer = StoreWriter::open(&db).map_err(|e| e.to_string())?;
     let acct = writer
-        .ensure_account("nntp", "local", "{}")
+        .ensure_server("nntp", "local", "{}")
         .map_err(|e| e.to_string())?;
 
     // Single batch [C, B, A] where C has truncated Refs "<A> <B>"
@@ -1028,7 +1028,7 @@ fn batch_stitch_overrides_provisional_parent_for_later_batch_member()
     let (b_par, b_root): (Option<i64>, Option<i64>) = reader
         .with_conn(|c| {
             Ok(c.query_row(
-                "SELECT parent, root FROM message WHERE mid = 'b@bp'",
+                "SELECT parent, root FROM article WHERE mid = 'b@bp'",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?)
@@ -1037,7 +1037,7 @@ fn batch_stitch_overrides_provisional_parent_for_later_batch_member()
     let x_id: i64 = reader
         .with_conn(|c| {
             Ok(c.query_row(
-                "SELECT id FROM message WHERE mid = 'x@bp'",
+                "SELECT id FROM article WHERE mid = 'x@bp'",
                 [],
                 |r| r.get(0),
             )?)
@@ -1058,7 +1058,7 @@ fn rethread_prunes_multi_hop_orphan_phantom_chain_in_single_pass()
     let db = dir.join("meta.sqlite");
     let writer = StoreWriter::open(&db).map_err(|e| e.to_string())?;
     let acct = writer
-        .ensure_account("nntp", "local", "{}")
+        .ensure_server("nntp", "local", "{}")
         .map_err(|e| e.to_string())?;
 
     // R (t=50), B (t=100, refs=[p1, p2, a]), A (t=200, refs=[r]).
@@ -1105,7 +1105,7 @@ fn rethread_prunes_multi_hop_orphan_phantom_chain_in_single_pass()
     let left_phantoms: i64 = reader
         .with_conn(|c| {
             Ok(c.query_row(
-                "SELECT COUNT(*) FROM message WHERE state = 0",
+                "SELECT COUNT(*) FROM article WHERE state = 0",
                 [],
                 |r| r.get(0),
             )?)

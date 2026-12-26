@@ -439,7 +439,7 @@ async fn fetch_nntp_bodies_inner(
             let sel = cfg.selector.clone();
             move || -> Result<Vec<PendingBodyTarget>, SyncError> {
                 let reader = StoreReader::open(&p)?;
-                let Some(gid) = reader.resolve_folder(&fname)? else {
+                let Some(gid) = reader.resolve_group(&fname)? else {
                     return Err(SyncError::InvalidArg(format!(
                         "folder '{fname}' not found"
                     )));
@@ -580,7 +580,7 @@ async fn fetch_nntp_bodies_inner(
                     break;
                 }
                 let nums: Vec<u32> =
-                    cur_chunk.iter().map(|t| t.num).collect();
+                    cur_chunk.iter().map(|t| t.artnum).collect();
                 let res = conn
                     .article_by_num_pipelined(&nums, batch_size)
                     .await?;
@@ -1362,7 +1362,7 @@ fn flush_bench_rows(
     }
     writer.with_write_tx(move |tx| {
         let mut ins = tx.prepare_cached(concat!(
-            "INSERT INTO message(",
+            "INSERT INTO article(",
             "id, mid_h, state, xflags, thread_flags, root, ",
             "loc, body_h, bytes, mid",
             ") VALUES (?1, ?1, 2, 0, 0, ?1, ?2, ?3, ?4, ?5)"

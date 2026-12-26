@@ -220,8 +220,7 @@ fn run_import_tsv(
         }
     };
 
-    let acct_id = match writer.ensure_account("nntp", &account, "{}")
-    {
+    let acct_id = match writer.ensure_server("nntp", &account, "{}") {
         Ok(id) => id,
         Err(e) => {
             let _ = writeln!(err, "db import-tsv: {e}");

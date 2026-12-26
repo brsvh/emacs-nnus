@@ -89,9 +89,9 @@ pub enum WindowAnchorPos {
 pub struct SnapshotEntry {
     /// Global article identifier (`message.id`).
     pub aid: u32,
-    /// Folder article number (`0` for phantom ancestors outside the
-    /// folder).
-    pub num: u32,
+    /// Group article number (`0` for sparse ancestors outside the
+    /// group).
+    pub artnum: u32,
     /// Thread root `aid`.
     pub root: u32,
     /// Direct parent `aid` (`0` for roots).
@@ -129,13 +129,13 @@ impl SnapshotEntry {
     }
 }
 
-/// Immutable versioned DFS snapshot of one folder.
+/// Immutable versioned DFS snapshot of one group.
 #[derive(Debug, Clone)]
 pub struct ThreadSnapshot {
     /// Monotonic snapshot version number.
     pub snap: u64,
-    /// Target folder identifier.
-    pub folder_id: GroupId,
+    /// Target group identifier.
+    pub group_id: GroupId,
     /// Active folder epoch when built.
     pub epoch: i64,
     /// Layout mode (`Threaded` or `Flat`).
@@ -420,7 +420,7 @@ impl ThreadSnapshot {
             let mut stmt = conn.prepare_cached(concat!(
                 "SELECT COALESCE(lines, 0), COALESCE(author, ''), ",
                 "COALESCE(subject, ''), mid, state ",
-                "FROM message WHERE id = ?1"
+                "FROM article WHERE id = ?1"
             ))?;
             for (offset, &entry) in slice.iter().enumerate() {
                 let (lines, author, subject, mid, state): (
@@ -517,7 +517,7 @@ impl ThreadSnapshot {
                     reader.with_conn(|conn| {
                         let mut sel =
                             conn.prepare_cached(concat!(
-                                "SELECT parent FROM message ",
+                                "SELECT parent FROM article ",
                                 "WHERE id = ?1"
                             ))?;
                         let mut visited_db: HashSet<i64> =
@@ -615,7 +615,7 @@ fn load_mark_bitmap(
         .query_row(
             concat!(
                 "SELECT bitmap FROM marks ",
-                "WHERE folder = ?1 AND kind = ?2 AND epoch = ?3"
+                "WHERE grp = ?1 AND kind = ?2 AND epoch = ?3"
             ),
             (folder_id, kind as i64, epoch),
             |r| r.get(0),
@@ -637,7 +637,7 @@ fn build_snapshot_in_conn(
 ) -> Result<ThreadSnapshot, nnus_store::StoreError> {
     let epoch: i64 = conn
         .query_row(
-            "SELECT epoch FROM folder WHERE id = ?1",
+            "SELECT epoch FROM group_info WHERE id = ?1",
             [folder_id.get()],
             |r| r.get(0),
         )
@@ -672,12 +672,12 @@ fn build_snapshot_in_conn(
     let mut aid_to_raw: HashMap<u32, usize> = HashMap::new();
     {
         let mut stmt = conn.prepare(concat!(
-            "SELECT mb.num, m.id, COALESCE(m.parent, 0), ",
+            "SELECT mb.artnum, m.id, COALESCE(m.parent, 0), ",
             "COALESCE(m.root, m.id), COALESCE(m.date, 0), ",
             "m.thread_flags, m.state ",
-            "FROM membership mb ",
-            "JOIN message m ON m.id = mb.aid ",
-            "WHERE mb.folder = ?1 AND mb.epoch = ?2"
+            "FROM group_article mb ",
+            "JOIN article m ON m.id = mb.aid ",
+            "WHERE mb.grp = ?1 AND mb.epoch = ?2"
         ))?;
         let rows = stmt.query_map((folder_id.get(), epoch), |r| {
             let num: i64 = r.get(0)?;
@@ -748,7 +748,7 @@ fn build_snapshot_in_conn(
         let mut sel = conn.prepare_cached(concat!(
             "SELECT id, COALESCE(parent, 0), COALESCE(root, id), ",
             "COALESCE(date, 0), thread_flags, state ",
-            "FROM message WHERE id = ?1"
+            "FROM article WHERE id = ?1"
         ))?;
         let mut cursor = 0usize;
         while cursor < missing.len() {
@@ -950,7 +950,7 @@ fn build_snapshot_in_conn(
                 aid_to_index.insert(r.aid, pos);
                 entries.push(SnapshotEntry {
                     aid: r.aid,
-                    num: r.num,
+                    artnum: r.num,
                     root: root_aid,
                     parent: r.parent,
                     date: r.date,
@@ -974,7 +974,7 @@ fn build_snapshot_in_conn(
 
     Ok(ThreadSnapshot {
         snap,
-        folder_id,
+        group_id: folder_id,
         epoch,
         mode,
         sort,
@@ -1006,7 +1006,7 @@ fn build_flat_snapshot(
         aid_to_index.insert(r.aid, i as u32);
         entries.push(SnapshotEntry {
             aid: r.aid,
-            num: r.num,
+            artnum: r.num,
             root: r.root,
             parent: r.parent,
             date: r.date,
@@ -1019,7 +1019,7 @@ fn build_flat_snapshot(
 
     ThreadSnapshot {
         snap,
-        folder_id,
+        group_id: folder_id,
         epoch,
         mode: ViewMode::Flat,
         sort,

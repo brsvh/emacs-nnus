@@ -149,11 +149,12 @@ pub struct BackfillReport {
     pub rows_fetched: usize,
     /// Forgotten headers restored (when `refetch_forgotten = true`).
     pub restored_forgotten: usize,
-    /// Count of article numbers marked `server_gone` (< `srv_low`).
+    /// Count of article numbers marked `server_gone`
+    /// (`< active_low`).
     pub server_gone_marked: u64,
     /// Updated `folder.ov_low` after backfill.
     pub new_ov_low: Option<i64>,
-    /// True if backfill reached or crossed `srv_low`.
+    /// True if backfill reached or crossed `active_low`.
     pub reached_srv_low: bool,
     /// Transmitted NNTP verb audit.
     pub audit: VerbAudit,
@@ -195,9 +196,9 @@ enum WriterMsg {
     },
     Watermarks {
         folder: GroupId,
-        srv_low: Option<i64>,
-        srv_high: Option<i64>,
-        srv_count: Option<i64>,
+        active_low: Option<i64>,
+        active_high: Option<i64>,
+        active_count: Option<i64>,
         ov_low: Option<i64>,
         ov_high: Option<i64>,
     },
@@ -286,7 +287,7 @@ async fn sync_nntp_overviews_inner(
     let acct_id = tokio::task::spawn_blocking({
         let w = Arc::clone(&writer);
         let name = cfg.account_name.clone();
-        move || w.ensure_account("nntp", &name, &acct_cfg)
+        move || w.ensure_server("nntp", &name, &acct_cfg)
     })
     .await
     .map_err(|e| SyncError::Task(e.to_string()))??;
@@ -299,7 +300,7 @@ async fn sync_nntp_overviews_inner(
     let has_xref = ctrl.capabilities().overview_fmt.has_xref();
     tokio::task::spawn_blocking({
         let w = Arc::clone(&writer);
-        move || w.update_account_caps(acct_id, &caps_json)
+        move || w.update_server_caps(acct_id, &caps_json)
     })
     .await
     .map_err(|e| SyncError::Task(e.to_string()))??;
@@ -349,7 +350,7 @@ async fn sync_nntp_overviews_inner(
             let r = StoreReader::open(&p)?;
             let cnt: i64 = r.with_conn(|c| {
                 Ok(c.query_row(
-                    "SELECT COUNT(*) FROM message",
+                    "SELECT COUNT(*) FROM article",
                     [],
                     |row| row.get(0),
                 )?)
@@ -444,16 +445,19 @@ async fn sync_nntp_overviews_inner(
                     }
                     WriterMsg::Watermarks {
                         folder,
-                        srv_low,
-                        srv_high,
-                        srv_count,
+                        active_low,
+                        active_high,
+                        active_count,
                         ov_low,
                         ov_high,
                     } => {
                         pending_watermarks.insert(
                             folder,
                             (
-                                srv_low, srv_high, srv_count, ov_low,
+                                active_low,
+                                active_high,
+                                active_count,
+                                ov_low,
                                 ov_high,
                             ),
                         );
@@ -583,7 +587,7 @@ async fn sync_nntp_overviews_inner(
                 }
                 let gid = if let Some(ref fname) = single_folder {
                     let r = StoreReader::open(&db_p)?;
-                    r.resolve_folder(fname)?
+                    r.resolve_group(fname)?
                 } else {
                     None
                 };
@@ -669,10 +673,10 @@ async fn flush_marks_and_watermarks(
     let w = Arc::clone(writer);
     tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
         for ((folder, kind), ranges) in marks {
-            w.mark_folder_ranges(folder, kind, ranges)?;
+            w.mark_group_ranges(folder, kind, ranges)?;
         }
         for (folder, (sl, sh, sc, ol, oh)) in wms {
-            w.update_folder_watermarks(folder, sl, sh, sc, ol, oh)?;
+            w.update_group_watermarks(folder, sl, sh, sc, ol, oh)?;
         }
         Ok(())
     })
@@ -728,9 +732,9 @@ async fn run_sync_worker(
             let p = db_path.clone();
             let gname = cur_group.clone();
             move || -> Result<_, SyncError> {
-                let gid = w.ensure_folder(account, &gname, 0)?;
+                let gid = w.ensure_group(account, &gname, 0)?;
                 let r = StoreReader::open(&p)?;
-                let st = r.folder_sync_state(gid)?;
+                let st = r.group_sync_state(gid)?;
                 Ok((gid, st))
             }
         })
@@ -760,25 +764,25 @@ async fn run_sync_worker(
 
             let remap = tokio::task::spawn_blocking({
                 let w = Arc::clone(&writer);
-                move || w.remap_folder_epoch(gid, new_epoch, pairs)
+                move || w.remap_group_epoch(gid, new_epoch, pairs)
             })
             .await
             .map_err(|e| SyncError::Task(e.to_string()))??;
             outcome.epoch_remaps.push(remap);
 
             // Refresh state after epoch rotation (including
-            // clearing stale `srv_low` so Step 3 never marks
+            // clearing stale `active_low` so Step 3 never marks
             // old-epoch numbers as ServerGone in the new epoch).
             state.epoch = new_epoch.get();
-            state.srv_low = None;
+            state.active_low = None;
             state.ov_low = None;
             state.ov_high = 0;
             state.ov_synced = RoaringBitmap::new();
             state.server_gone = RoaringBitmap::new();
         }
 
-        // Step 3: Rising srv_low -> marks[ServerGone].
-        if let Some(prev_low) = state.srv_low
+        // Step 3: Rising active_low -> marks[ServerGone].
+        if let Some(prev_low) = state.active_low
             && gi.low > prev_low as u64
             && gi.low > 1
         {
@@ -876,9 +880,9 @@ async fn run_sync_worker(
         // Update folder server & overview watermarks.
         tx.send(WriterMsg::Watermarks {
             folder: gid,
-            srv_low: Some(gi.low as i64),
-            srv_high: Some(gi.high as i64),
-            srv_count: Some(gi.count as i64),
+            active_low: Some(gi.low as i64),
+            active_high: Some(gi.high as i64),
+            active_count: Some(gi.count as i64),
             ov_low: min_synced,
             ov_high: Some(max_synced.max(gi.high as i64)),
         })
@@ -953,10 +957,10 @@ async fn backfill_nntp_folder_inner(
             let want_fg = cfg.refetch_forgotten;
             move || -> Result<_, SyncError> {
                 let acct =
-                    w.ensure_account("nntp", &aname, &acct_cfg)?;
-                let gid = w.ensure_folder(acct, &gname, 0)?;
+                    w.ensure_server("nntp", &aname, &acct_cfg)?;
+                let gid = w.ensure_group(acct, &gname, 0)?;
                 let r = StoreReader::open(&p)?;
-                let st = r.folder_sync_state(gid)?;
+                let st = r.group_sync_state(gid)?;
                 let fg = if want_fg {
                     r.forgotten_nums(gid)?
                 } else {
@@ -1027,7 +1031,7 @@ async fn backfill_nntp_folder_inner(
                     tokio::task::spawn_blocking({
                         let w = Arc::clone(&writer);
                         move || {
-                            w.mark_folder_ranges(
+                            w.mark_group_ranges(
                                 gid,
                                 MarkKind::ServerGone,
                                 vec![(gone_lo, gone_hi)],
@@ -1050,7 +1054,7 @@ async fn backfill_nntp_folder_inner(
                     tokio::task::spawn_blocking({
                         let w = Arc::clone(&writer);
                         move || {
-                            w.mark_folder_ranges(
+                            w.mark_group_ranges(
                                 gid,
                                 MarkKind::ServerGone,
                                 vec![(gone_lo, gone_hi)],
@@ -1096,7 +1100,7 @@ async fn backfill_nntp_folder_inner(
                                     &w, acct_id, &converted,
                                 )?;
                             }
-                            w.mark_folder_ranges(
+                            w.mark_group_ranges(
                                 gid,
                                 MarkKind::OvSynced,
                                 wave_vec,
@@ -1117,7 +1121,7 @@ async fn backfill_nntp_folder_inner(
                 tokio::task::spawn_blocking({
                     let w = Arc::clone(&writer);
                     move || {
-                        w.update_folder_watermarks(
+                        w.update_group_watermarks(
                             gid,
                             Some(gi.low as i64),
                             Some(gi.high as i64),
@@ -1354,19 +1358,19 @@ fn chunk_range(lo: u32, hi: u32, batch: u32) -> Vec<(u32, u32)> {
 }
 
 fn compute_missing_chunks(
-    srv_low: u64,
-    srv_high: u64,
+    active_low: u64,
+    active_high: u64,
     ov_low: Option<i64>,
     ov_high: i64,
     ov_synced: &RoaringBitmap,
     server_gone: &RoaringBitmap,
     batch: u32,
 ) -> Vec<(u32, u32)> {
-    if srv_high == 0 || srv_low > srv_high {
+    if active_high == 0 || active_low > active_high {
         return Vec::new();
     }
-    let lo_u32 = srv_low.max(1) as u32;
-    let hi_u32 = srv_high as u32;
+    let lo_u32 = active_low.max(1) as u32;
+    let hi_u32 = active_high as u32;
 
     let mut out = Vec::new();
 

@@ -44,7 +44,7 @@ use crate::recovery::{
     persist_global_marks_snapshot, read_marks_seq,
     recover_connection,
 };
-use crate::schema::init_schema;
+use crate::schema::init_or_migrate_schema;
 
 const WRITER_QUEUE_CAP: usize = 64;
 const JOURNAL_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
@@ -52,10 +52,10 @@ const JOURNAL_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
 /// Parsed NNTP/overview metadata row ready for batched import.
 #[derive(Debug, Clone)]
 pub struct OverviewRow {
-    /// Target folder/newsgroup name.
-    pub folder_name: String,
-    /// Article number inside the folder's active epoch.
-    pub num: u32,
+    /// Target group/newsgroup name.
+    pub group_name: String,
+    /// Article number inside the group's active epoch.
+    pub artnum: u32,
     /// Decoded UTF-8 subject line.
     pub subject: String,
     /// Decoded UTF-8 author line.
@@ -224,8 +224,8 @@ impl OverviewRow {
         };
 
         Some(Self {
-            folder_name: group.to_owned(),
-            num,
+            group_name: group.to_owned(),
+            artnum: num,
             subject,
             author,
             date: parse_rfc2822_timestamp(date_raw),
@@ -347,9 +347,9 @@ enum WriteCmd {
     },
     UpdateFolderWatermarks {
         folder: GroupId,
-        srv_low: Option<i64>,
-        srv_high: Option<i64>,
-        srv_count: Option<i64>,
+        active_low: Option<i64>,
+        active_high: Option<i64>,
+        active_count: Option<i64>,
         ov_low: Option<i64>,
         ov_high: Option<i64>,
         reply: Reply<()>,
@@ -479,7 +479,10 @@ impl StoreWriter {
                         return;
                     }
                 };
-                if let Err(e) = init_schema(&conn) {
+                if let Err(e) = init_or_migrate_schema(
+                    &mut conn,
+                    Some(&path_owned),
+                ) {
                     let _ = init_tx.send(Err(e));
                     return;
                 }
@@ -519,7 +522,7 @@ impl StoreWriter {
     /// # Errors
     ///
     /// Returns [`StoreError`] on SQLite or channel failure.
-    pub fn ensure_account(
+    pub fn ensure_server(
         &self,
         kind: &str,
         name: &str,
@@ -539,7 +542,7 @@ impl StoreWriter {
     /// # Errors
     ///
     /// Returns [`StoreError`] on SQLite or channel failure.
-    pub fn ensure_folder(
+    pub fn ensure_group(
         &self,
         account: ServerId,
         name: &str,
@@ -660,7 +663,7 @@ impl StoreWriter {
     /// # Errors
     ///
     /// Returns [`StoreError`] on SQLite or channel failure.
-    pub fn rotate_folder_epoch(
+    pub fn rotate_group_epoch(
         &self,
         folder: GroupId,
         new_epoch: Epoch,
@@ -726,7 +729,7 @@ impl StoreWriter {
     /// # Errors
     ///
     /// Returns [`StoreError`] on SQLite or channel failure.
-    pub fn set_folder_policy(
+    pub fn set_group_params(
         &self,
         folder: GroupId,
         policy: Option<&str>,
@@ -744,7 +747,7 @@ impl StoreWriter {
     /// # Errors
     ///
     /// Returns [`StoreError`] on SQLite or channel failure.
-    pub fn update_account_caps(
+    pub fn update_server_caps(
         &self,
         account: ServerId,
         caps_json: &str,
@@ -761,20 +764,20 @@ impl StoreWriter {
     /// # Errors
     ///
     /// Returns [`StoreError`] on SQLite or channel failure.
-    pub fn update_folder_watermarks(
+    pub fn update_group_watermarks(
         &self,
         folder: GroupId,
-        srv_low: Option<i64>,
-        srv_high: Option<i64>,
-        srv_count: Option<i64>,
+        active_low: Option<i64>,
+        active_high: Option<i64>,
+        active_count: Option<i64>,
         ov_low: Option<i64>,
         ov_high: Option<i64>,
     ) -> Result<(), StoreError> {
         self.call(|reply| WriteCmd::UpdateFolderWatermarks {
             folder,
-            srv_low,
-            srv_high,
-            srv_count,
+            active_low,
+            active_high,
+            active_count,
             ov_low,
             ov_high,
             reply,
@@ -787,7 +790,7 @@ impl StoreWriter {
     /// # Errors
     ///
     /// Returns [`StoreError`] on SQLite or channel failure.
-    pub fn mark_folder_ranges(
+    pub fn mark_group_ranges(
         &self,
         folder: GroupId,
         kind: MarkKind,
@@ -809,7 +812,7 @@ impl StoreWriter {
     /// # Errors
     ///
     /// Returns [`StoreError`] on SQLite or channel failure.
-    pub fn remap_folder_epoch(
+    pub fn remap_group_epoch(
         &self,
         folder: GroupId,
         new_epoch: Epoch,
@@ -1090,7 +1093,7 @@ impl WriterEngine {
                     reply,
                 } => {
                     let _ = reply.send(
-                        self.ensure_account(&kind, &name, &config),
+                        self.ensure_server(&kind, &name, &config),
                     );
                 }
                 WriteCmd::EnsureFolder {
@@ -1100,7 +1103,7 @@ impl WriterEngine {
                     reply,
                 } => {
                     let _ = reply.send(
-                        self.ensure_folder(account, &name, kind),
+                        self.ensure_group(account, &name, kind),
                     );
                 }
                 WriteCmd::ImportOverviews {
@@ -1156,7 +1159,7 @@ impl WriterEngine {
                     reply,
                 } => {
                     let _ = reply.send(
-                        self.rotate_folder_epoch(folder, new_epoch),
+                        self.rotate_group_epoch(folder, new_epoch),
                     );
                 }
                 WriteCmd::InsertMessageExplicitHash {
@@ -1195,10 +1198,11 @@ impl WriterEngine {
                     policy,
                     reply,
                 } => {
-                    let _ = reply.send(self.set_folder_policy(
-                        folder,
-                        policy.as_deref(),
-                    ));
+                    let _ =
+                        reply.send(self.set_group_params(
+                            folder,
+                            policy.as_deref(),
+                        ));
                 }
                 WriteCmd::UpdateAccountCaps {
                     account,
@@ -1206,23 +1210,26 @@ impl WriterEngine {
                     reply,
                 } => {
                     let _ = reply.send(
-                        self.update_account_caps(account, &caps),
+                        self.update_server_caps(account, &caps),
                     );
                 }
                 WriteCmd::UpdateFolderWatermarks {
                     folder,
-                    srv_low,
-                    srv_high,
-                    srv_count,
+                    active_low,
+                    active_high,
+                    active_count,
                     ov_low,
                     ov_high,
                     reply,
                 } => {
-                    let _ =
-                        reply.send(self.update_folder_watermarks(
-                            folder, srv_low, srv_high, srv_count,
-                            ov_low, ov_high,
-                        ));
+                    let _ = reply.send(self.update_group_watermarks(
+                        folder,
+                        active_low,
+                        active_high,
+                        active_count,
+                        ov_low,
+                        ov_high,
+                    ));
                 }
                 WriteCmd::MarkFolderRanges {
                     folder,
@@ -1230,10 +1237,9 @@ impl WriterEngine {
                     ranges,
                     reply,
                 } => {
-                    let _ =
-                        reply.send(self.mark_folder_ranges(
-                            folder, kind, &ranges,
-                        ));
+                    let _ = reply.send(
+                        self.mark_group_ranges(folder, kind, &ranges),
+                    );
                 }
                 WriteCmd::RemapFolderEpoch {
                     folder,
@@ -1241,7 +1247,7 @@ impl WriterEngine {
                     num_mids,
                     reply,
                 } => {
-                    let _ = reply.send(self.remap_folder_epoch(
+                    let _ = reply.send(self.remap_group_epoch(
                         folder, new_epoch, &num_mids,
                     ));
                 }
@@ -1343,7 +1349,7 @@ impl WriterEngine {
         }
     }
 
-    fn ensure_account(
+    fn ensure_server(
         &mut self,
         kind: &str,
         name: &str,
@@ -1353,7 +1359,7 @@ impl WriterEngine {
         let existing: Option<(i64, String, String)> = tx
             .query_row(
                 concat!(
-                    "SELECT id, kind, config FROM account ",
+                    "SELECT id, kind, config FROM server ",
                     "WHERE name = ?1"
                 ),
                 [name],
@@ -1378,7 +1384,7 @@ impl WriterEngine {
                 {
                     tx.execute(
                         concat!(
-                            "UPDATE account SET config = ?1 ",
+                            "UPDATE server SET config = ?1 ",
                             "WHERE id = ?2"
                         ),
                         (config, id),
@@ -1389,7 +1395,7 @@ impl WriterEngine {
             None => {
                 tx.execute(
                     concat!(
-                        "INSERT INTO account(kind, name, config) ",
+                        "INSERT INTO server(kind, name, config) ",
                         "VALUES (?1, ?2, ?3)"
                     ),
                     (kind, name, config),
@@ -1401,14 +1407,14 @@ impl WriterEngine {
         Ok(ServerId::new(id))
     }
 
-    fn ensure_folder(
+    fn ensure_group(
         &mut self,
         account: ServerId,
         name: &str,
         kind: i64,
     ) -> Result<GroupId, StoreError> {
         let tx = self.conn.transaction()?;
-        let id = ensure_folder_in_tx(&tx, account.get(), name, kind)?;
+        let id = ensure_group_in_tx(&tx, account.get(), name, kind)?;
         tx.commit()?;
         Ok(GroupId::new(id))
     }
@@ -1440,7 +1446,7 @@ impl WriterEngine {
         let mut messages_inserted = 0usize;
         let mut memberships_inserted = 0usize;
         let mut next_aid: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(id), 0) + 1 FROM message",
+            "SELECT COALESCE(MAX(id), 0) + 1 FROM article",
             [],
             |r| r.get(0),
         )?;
@@ -1451,11 +1457,11 @@ impl WriterEngine {
                 (RoaringBitmap, RoaringBitmap, RoaringBitmap),
             > = HashMap::new();
             let mut sel_msg = tx.prepare_cached(concat!(
-                "SELECT id, state, xflags FROM message ",
+                "SELECT id, state, xflags FROM article ",
                 "WHERE mid_h = ?1 AND mid = ?2"
             ))?;
             let mut upg_phantom = tx.prepare_cached(concat!(
-                "UPDATE message SET ",
+                "UPDATE article SET ",
                 "state = 1, ",
                 "xflags = xflags & ?1, ",
                 "thread_flags = thread_flags | ?2, ",
@@ -1466,7 +1472,7 @@ impl WriterEngine {
             ))?;
             let mut restore_forgotten =
                 tx.prepare_cached(concat!(
-                    "UPDATE message SET ",
+                    "UPDATE article SET ",
                     "xflags = xflags & ?1, ",
                     "thread_flags = thread_flags | ?2, ",
                     "date = COALESCE(?3, date), ",
@@ -1478,7 +1484,7 @@ impl WriterEngine {
                     "AND (xflags & 4) <> 0"
                 ))?;
             let mut ins_msg = tx.prepare_cached(concat!(
-                "INSERT INTO message(",
+                "INSERT INTO article(",
                 "id, mid_h, state, xflags, thread_flags, date, ",
                 "arrived, root, bytes, lines, subj_h, mid, subject, ",
                 "author, refs",
@@ -1491,30 +1497,30 @@ impl WriterEngine {
                 "INSERT INTO index_queue(aid, op) VALUES (?1, ?2)",
             )?;
             let mut ins_mem = tx.prepare_cached(concat!(
-                "INSERT OR IGNORE INTO membership(",
-                "folder, epoch, num, aid, sflags",
+                "INSERT OR IGNORE INTO group_article(",
+                "grp, epoch, artnum, aid, sflags",
                 ") VALUES (?1, ?2, ?3, ?4, ?5)"
             ))?;
 
             for row in rows {
                 let (folder_id, epoch) = if let Some(&pair) =
-                    folder_cache.get(&row.folder_name)
+                    folder_cache.get(&row.group_name)
                 {
                     pair
                 } else {
-                    let gid = ensure_folder_in_tx(
+                    let gid = ensure_group_in_tx(
                         &tx,
                         account.get(),
-                        &row.folder_name,
+                        &row.group_name,
                         0,
                     )?;
                     let ep: i64 = tx.query_row(
-                        "SELECT epoch FROM folder WHERE id = ?1",
+                        "SELECT epoch FROM group_info WHERE id = ?1",
                         [gid],
                         |r| r.get(0),
                     )?;
                     folder_cache
-                        .insert(row.folder_name.clone(), (gid, ep));
+                        .insert(row.group_name.clone(), (gid, ep));
                     (gid, ep)
                 };
 
@@ -1600,7 +1606,7 @@ impl WriterEngine {
                 let inserted = ins_mem.execute((
                     folder_id,
                     epoch,
-                    i64::from(row.num),
+                    i64::from(row.artnum),
                     aid,
                     row.sflags,
                 ))?;
@@ -1616,7 +1622,7 @@ impl WriterEngine {
                         .entry(folder_id)
                         .or_insert_with(|| (epoch, Vec::new()))
                         .1
-                        .push(row.num);
+                        .push(row.artnum);
                     if let std::collections::hash_map::Entry::Vacant(
                         entry,
                     ) = folder_existing_marks.entry(folder_id)
@@ -1643,9 +1649,9 @@ impl WriterEngine {
                             (false, false, false),
                             |(r, t, d)| {
                                 (
-                                    r.contains(row.num),
-                                    t.contains(row.num),
-                                    d.contains(row.num),
+                                    r.contains(row.artnum),
+                                    t.contains(row.artnum),
+                                    d.contains(row.artnum),
                                 )
                             },
                         );
@@ -1656,7 +1662,7 @@ impl WriterEngine {
                             .entry((folder_id, MarkKind::Read))
                             .or_insert_with(|| (epoch, Vec::new()))
                             .1
-                            .push(row.num);
+                            .push(row.artnum);
                     } else if !pre_read {
                         *folder_new_unread
                             .entry(folder_id)
@@ -1667,7 +1673,7 @@ impl WriterEngine {
                             .entry((folder_id, MarkKind::Ticked))
                             .or_insert_with(|| (epoch, Vec::new()))
                             .1
-                            .push(row.num);
+                            .push(row.artnum);
                     }
                     let may_clear_read_all = existed
                         && (u32::try_from(aid).is_ok_and(|id| {
@@ -1716,7 +1722,7 @@ impl WriterEngine {
                 .unwrap_or(0);
             tx.execute(
                 concat!(
-                    "UPDATE folder SET ",
+                    "UPDATE group_info SET ",
                     "ov_low = CASE WHEN ov_low IS NULL ",
                     "OR ?1 < ov_low THEN ?1 ELSE ov_low END, ",
                     "ov_high = CASE WHEN ?2 > ov_high ",
@@ -1769,9 +1775,9 @@ impl WriterEngine {
         let (account_id, account_kind, epoch): (i64, String, i64) =
             tx.query_row(
                 concat!(
-                    "SELECT f.account, a.kind, f.epoch ",
-                    "FROM folder f JOIN account a ",
-                    "ON a.id = f.account WHERE f.id = ?1"
+                    "SELECT f.server, a.kind, f.epoch ",
+                    "FROM group_info f JOIN server a ",
+                    "ON a.id = f.server WHERE f.id = ?1"
                 ),
                 [folder.get()],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -1809,13 +1815,13 @@ impl WriterEngine {
             let new_unread =
                 compute_folder_unread(&tx, folder.get(), epoch, &bm)?;
             tx.execute(
-                "UPDATE folder SET unread = ?1 WHERE id = ?2",
+                "UPDATE group_info SET unread = ?1 WHERE id = ?2",
                 (new_unread, folder.get()),
             )?;
             new_unread
         } else {
             tx.query_row(
-                "SELECT unread FROM folder WHERE id = ?1",
+                "SELECT unread FROM group_info WHERE id = ?1",
                 [folder.get()],
                 |r| r.get(0),
             )?
@@ -1827,8 +1833,8 @@ impl WriterEngine {
             MarkKind::Read | MarkKind::Ticked | MarkKind::Dormant
         ) {
             let mut stmt = tx.prepare_cached(concat!(
-                "SELECT aid FROM membership ",
-                "WHERE folder = ?1 AND epoch = ?2 AND num = ?3"
+                "SELECT aid FROM group_article ",
+                "WHERE grp = ?1 AND epoch = ?2 AND artnum = ?3"
             ))?;
             for &n in nums {
                 if let Some(aid) = stmt
@@ -1854,12 +1860,12 @@ impl WriterEngine {
                 HashMap::new();
             {
                 let mut sib_stmt = tx.prepare_cached(concat!(
-                    "SELECT m.folder, f.epoch, m.num ",
-                    "FROM membership m ",
-                    "JOIN folder f ON f.id = m.folder ",
+                    "SELECT m.grp, f.epoch, m.artnum ",
+                    "FROM group_article m ",
+                    "JOIN group_info f ON f.id = m.grp ",
                     "AND f.epoch = m.epoch ",
-                    "WHERE m.aid = ?1 AND f.account = ?2 ",
-                    "AND m.folder <> ?3"
+                    "WHERE m.aid = ?1 AND f.server = ?2 ",
+                    "AND m.grp <> ?3"
                 ))?;
                 for &aid in &affected_aids {
                     let rows = sib_stmt.query_map(
@@ -1912,7 +1918,7 @@ impl WriterEngine {
                 let sib_unread =
                     compute_folder_unread(&tx, sfid, sepoch, &sbm)?;
                 tx.execute(
-                    "UPDATE folder SET unread = ?1 WHERE id = ?2",
+                    "UPDATE group_info SET unread = ?1 WHERE id = ?2",
                     (sib_unread, sfid),
                 )?;
             }
@@ -1945,7 +1951,7 @@ impl WriterEngine {
         let tx = self.conn.transaction()?;
         let active_epoch: i64 = tx
             .query_row(
-                "SELECT epoch FROM folder WHERE id = ?1",
+                "SELECT epoch FROM group_info WHERE id = ?1",
                 [folder.get()],
                 |r| r.get(0),
             )
@@ -1960,8 +1966,8 @@ impl WriterEngine {
         let displaced_aid: Option<i64> = tx
             .query_row(
                 concat!(
-                    "SELECT aid FROM membership ",
-                    "WHERE folder = ?1 AND epoch = ?2 AND num = ?3"
+                    "SELECT aid FROM group_article ",
+                    "WHERE grp = ?1 AND epoch = ?2 AND artnum = ?3"
                 ),
                 (folder.get(), epoch.get(), i64::from(num)),
                 |r| r.get(0),
@@ -1970,10 +1976,10 @@ impl WriterEngine {
 
         tx.execute(
             concat!(
-                "INSERT INTO membership(",
-                "folder, epoch, num, aid, sflags",
+                "INSERT INTO group_article(",
+                "grp, epoch, artnum, aid, sflags",
                 ") VALUES (?1, ?2, ?3, ?4, ?5) ",
-                "ON CONFLICT(folder, epoch, num) DO UPDATE SET ",
+                "ON CONFLICT(grp, epoch, artnum) DO UPDATE SET ",
                 "aid = excluded.aid, sflags = excluded.sflags",
             ),
             (
@@ -1990,8 +1996,8 @@ impl WriterEngine {
         if displaced {
             tx.execute(
                 concat!(
-                    "DELETE FROM membership_kw ",
-                    "WHERE folder = ?1 AND epoch = ?2 AND num = ?3"
+                    "DELETE FROM group_article_kw ",
+                    "WHERE grp = ?1 AND epoch = ?2 AND artnum = ?3"
                 ),
                 (folder.get(), epoch.get(), i64::from(num)),
             )?;
@@ -2073,7 +2079,7 @@ impl WriterEngine {
                 &read_bm,
             )?;
             tx.execute(
-                "UPDATE folder SET unread = ?1 WHERE id = ?2",
+                "UPDATE group_info SET unread = ?1 WHERE id = ?2",
                 (unread, folder.get()),
             )?;
         }
@@ -2103,7 +2109,7 @@ impl WriterEngine {
         let tx = self.conn.transaction()?;
         let active_epoch: i64 = tx
             .query_row(
-                "SELECT epoch FROM folder WHERE id = ?1",
+                "SELECT epoch FROM group_info WHERE id = ?1",
                 [folder.get()],
                 |r| r.get(0),
             )
@@ -2119,16 +2125,16 @@ impl WriterEngine {
         let mut deleted = 0usize;
         {
             let mut sel = tx.prepare_cached(concat!(
-                "SELECT aid FROM membership ",
-                "WHERE folder = ?1 AND epoch = ?2 AND num = ?3"
+                "SELECT aid FROM group_article ",
+                "WHERE grp = ?1 AND epoch = ?2 AND artnum = ?3"
             ))?;
             let mut del = tx.prepare_cached(concat!(
-                "DELETE FROM membership ",
-                "WHERE folder = ?1 AND epoch = ?2 AND num = ?3"
+                "DELETE FROM group_article ",
+                "WHERE grp = ?1 AND epoch = ?2 AND artnum = ?3"
             ))?;
             let mut del_kw = tx.prepare_cached(concat!(
-                "DELETE FROM membership_kw ",
-                "WHERE folder = ?1 AND epoch = ?2 AND num = ?3"
+                "DELETE FROM group_article_kw ",
+                "WHERE grp = ?1 AND epoch = ?2 AND artnum = ?3"
             ))?;
             for &n in nums {
                 if let Some(aid) = sel
@@ -2166,7 +2172,7 @@ impl WriterEngine {
                 &read_bm,
             )?;
             tx.execute(
-                "UPDATE folder SET unread = ?1 WHERE id = ?2",
+                "UPDATE group_info SET unread = ?1 WHERE id = ?2",
                 (unread, folder.get()),
             )?;
         }
@@ -2192,11 +2198,11 @@ impl WriterEngine {
         {
             let mut stmt = if pinned {
                 tx.prepare_cached(
-                    "UPDATE message SET state = 3 WHERE id = ?1",
+                    "UPDATE article SET state = 3 WHERE id = ?1",
                 )?
             } else {
                 tx.prepare_cached(concat!(
-                    "UPDATE message SET ",
+                    "UPDATE article SET ",
                     "state = CASE WHEN loc IS NOT NULL ",
                     "THEN 2 ELSE 1 END ",
                     "WHERE id = ?1 AND state = 3"
@@ -2218,7 +2224,7 @@ impl WriterEngine {
         Ok(())
     }
 
-    fn rotate_folder_epoch(
+    fn rotate_group_epoch(
         &mut self,
         folder: GroupId,
         new_epoch: Epoch,
@@ -2226,7 +2232,7 @@ impl WriterEngine {
         let tx = self.conn.transaction()?;
         let old_epoch: i64 = tx
             .query_row(
-                "SELECT epoch FROM folder WHERE id = ?1",
+                "SELECT epoch FROM group_info WHERE id = ?1",
                 [folder.get()],
                 |r| r.get(0),
             )
@@ -2241,8 +2247,8 @@ impl WriterEngine {
         let mut affected = HashSet::new();
         {
             let mut stmt = tx.prepare(concat!(
-                "SELECT aid FROM membership ",
-                "WHERE folder = ?1 AND epoch IN (?2, ?3)"
+                "SELECT aid FROM group_article ",
+                "WHERE grp = ?1 AND epoch IN (?2, ?3)"
             ))?;
             let rows = stmt.query_map(
                 (folder.get(), old_epoch, new_epoch.get()),
@@ -2259,9 +2265,9 @@ impl WriterEngine {
         if new_epoch.get() != old_epoch {
             tx.execute(
                 concat!(
-                    "UPDATE folder SET epoch = ?1, ",
-                    "srv_low = NULL, srv_high = NULL, ",
-                    "srv_count = NULL, ov_low = NULL, ",
+                    "UPDATE group_info SET epoch = ?1, ",
+                    "active_low = NULL, active_high = NULL, ",
+                    "active_count = NULL, ov_low = NULL, ",
                     "ov_high = 0, highest_modseq = NULL ",
                     "WHERE id = ?2"
                 ),
@@ -2270,7 +2276,7 @@ impl WriterEngine {
             tx.execute(
                 concat!(
                     "DELETE FROM marks ",
-                    "WHERE folder = ?1 AND kind < 100 ",
+                    "WHERE grp = ?1 AND kind < 100 ",
                     "AND epoch != ?2"
                 ),
                 (folder.get(), new_epoch.get()),
@@ -2278,7 +2284,7 @@ impl WriterEngine {
             enqueue_folder_reindex_in_tx(&tx, &affected)?;
         } else {
             tx.execute(
-                "UPDATE folder SET epoch = ?1 WHERE id = ?2",
+                "UPDATE group_info SET epoch = ?1 WHERE id = ?2",
                 (new_epoch.get(), folder.get()),
             )?;
         }
@@ -2295,7 +2301,7 @@ impl WriterEngine {
             &read_bm,
         )?;
         tx.execute(
-            "UPDATE folder SET unread = ?1 WHERE id = ?2",
+            "UPDATE group_info SET unread = ?1 WHERE id = ?2",
             (unread, folder.get()),
         )?;
 
@@ -2322,7 +2328,7 @@ impl WriterEngine {
         let existing: Option<i64> = tx
             .query_row(
                 concat!(
-                    "SELECT id FROM message ",
+                    "SELECT id FROM article ",
                     "WHERE mid_h = ?1 AND mid = ?2",
                 ),
                 (mid_h, mid),
@@ -2334,7 +2340,7 @@ impl WriterEngine {
         } else {
             tx.execute(
                 concat!(
-                    "INSERT INTO message(",
+                    "INSERT INTO article(",
                     "mid_h, state, date, arrived, mid, subject, ",
                     "author) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 ),
@@ -2355,7 +2361,7 @@ impl WriterEngine {
                 )));
             }
             tx.execute(
-                "UPDATE message SET root = ?1 WHERE id = ?1",
+                "UPDATE article SET root = ?1 WHERE id = ?1",
                 [new_id],
             )?;
             if state >= 1 {
@@ -2392,20 +2398,20 @@ impl WriterEngine {
         let tx = self.conn.transaction()?;
         tx.execute(
             concat!(
-                "INSERT OR IGNORE INTO keyword(account, name) ",
+                "INSERT OR IGNORE INTO keyword(server, name) ",
                 "VALUES (?1, ?2)"
             ),
             (account.get(), keyword),
         )?;
         let kw_id: i64 = tx.query_row(
-            "SELECT id FROM keyword WHERE account = ?1 AND name = ?2",
+            "SELECT id FROM keyword WHERE server = ?1 AND name = ?2",
             (account.get(), keyword),
             |r| r.get(0),
         )?;
         tx.execute(
             concat!(
-                "INSERT OR IGNORE INTO membership_kw(",
-                "folder, epoch, num, kw",
+                "INSERT OR IGNORE INTO group_article_kw(",
+                "grp, epoch, artnum, kw",
                 ") VALUES (?1, ?2, ?3, ?4)"
             ),
             (folder.get(), epoch.get(), i64::from(num), kw_id),
@@ -2414,14 +2420,14 @@ impl WriterEngine {
         Ok(())
     }
 
-    fn set_folder_policy(
+    fn set_group_params(
         &mut self,
         folder: GroupId,
         policy: Option<&str>,
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
         let changed = tx.execute(
-            "UPDATE folder SET policy = ?1 WHERE id = ?2",
+            "UPDATE group_info SET params = ?1 WHERE id = ?2",
             (policy, folder.get()),
         )?;
         if changed == 0 {
@@ -2434,44 +2440,44 @@ impl WriterEngine {
         Ok(())
     }
 
-    fn update_account_caps(
+    fn update_server_caps(
         &mut self,
         account: ServerId,
         caps: &str,
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
         tx.execute(
-            "UPDATE account SET caps = ?1 WHERE id = ?2",
+            "UPDATE server SET caps = ?1 WHERE id = ?2",
             (caps, account.get()),
         )?;
         tx.commit()?;
         Ok(())
     }
 
-    fn update_folder_watermarks(
+    fn update_group_watermarks(
         &mut self,
         folder: GroupId,
-        srv_low: Option<i64>,
-        srv_high: Option<i64>,
-        srv_count: Option<i64>,
+        active_low: Option<i64>,
+        active_high: Option<i64>,
+        active_count: Option<i64>,
         ov_low: Option<i64>,
         ov_high: Option<i64>,
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
         tx.execute(
             concat!(
-                "UPDATE folder SET ",
-                "srv_low = COALESCE(?1, srv_low), ",
-                "srv_high = COALESCE(?2, srv_high), ",
-                "srv_count = COALESCE(?3, srv_count), ",
+                "UPDATE group_info SET ",
+                "active_low = COALESCE(?1, active_low), ",
+                "active_high = COALESCE(?2, active_high), ",
+                "active_count = COALESCE(?3, active_count), ",
                 "ov_low = COALESCE(?4, ov_low), ",
                 "ov_high = COALESCE(?5, ov_high) ",
                 "WHERE id = ?6"
             ),
             (
-                srv_low,
-                srv_high,
-                srv_count,
+                active_low,
+                active_high,
+                active_count,
                 ov_low,
                 ov_high,
                 folder.get(),
@@ -2481,7 +2487,7 @@ impl WriterEngine {
         Ok(())
     }
 
-    fn mark_folder_ranges(
+    fn mark_group_ranges(
         &mut self,
         folder: GroupId,
         kind: MarkKind,
@@ -2491,7 +2497,7 @@ impl WriterEngine {
         {
             return Err(StoreError::InvalidInput(
                 concat!(
-                    "mark_folder_ranges only supports ",
+                    "mark_group_ranges only supports ",
                     "OvSynced and ServerGone"
                 )
                 .to_owned(),
@@ -2503,7 +2509,7 @@ impl WriterEngine {
         let tx = self.conn.transaction()?;
         let epoch: i64 = tx
             .query_row(
-                "SELECT epoch FROM folder WHERE id = ?1",
+                "SELECT epoch FROM group_info WHERE id = ?1",
                 [folder.get()],
                 |r| r.get(0),
             )
@@ -2534,7 +2540,7 @@ impl WriterEngine {
         Ok(())
     }
 
-    fn remap_folder_epoch(
+    fn remap_group_epoch(
         &mut self,
         folder: GroupId,
         new_epoch: Epoch,
@@ -2543,7 +2549,7 @@ impl WriterEngine {
         let tx = self.conn.transaction()?;
         let old_epoch: i64 = tx
             .query_row(
-                "SELECT epoch FROM folder WHERE id = ?1",
+                "SELECT epoch FROM group_info WHERE id = ?1",
                 [folder.get()],
                 |r| r.get(0),
             )
@@ -2566,8 +2572,8 @@ impl WriterEngine {
         let mut affected: HashSet<i64> = HashSet::new();
         {
             let mut stmt = tx.prepare(concat!(
-                "SELECT num, aid FROM membership ",
-                "WHERE folder = ?1 AND epoch = ?2"
+                "SELECT artnum, aid FROM group_article ",
+                "WHERE grp = ?1 AND epoch = ?2"
             ))?;
             let rows = stmt
                 .query_map((folder.get(), old_epoch), |r| {
@@ -2587,12 +2593,12 @@ impl WriterEngine {
         let mut remapped_memberships = 0usize;
         {
             let mut sel_msg = tx.prepare_cached(concat!(
-                "SELECT id FROM message ",
+                "SELECT id FROM article ",
                 "WHERE mid_h = ?1 AND mid = ?2 AND state > 0"
             ))?;
             let mut ins_mem = tx.prepare_cached(concat!(
-                "INSERT OR IGNORE INTO membership(",
-                "folder, epoch, num, aid, sflags",
+                "INSERT OR IGNORE INTO group_article(",
+                "grp, epoch, artnum, aid, sflags",
                 ") VALUES (?1, ?2, ?3, ?4, 0)"
             ))?;
             for (new_num, raw_mid) in num_mids {
@@ -2643,9 +2649,9 @@ impl WriterEngine {
                 tx.execute(
                     concat!(
                         "INSERT INTO marks(",
-                        "folder, kind, epoch, bitmap, version",
+                        "grp, kind, epoch, bitmap, version",
                         ") VALUES (?1, ?2, ?3, ?4, ?5) ",
-                        "ON CONFLICT(folder, kind) DO UPDATE SET ",
+                        "ON CONFLICT(grp, kind) DO UPDATE SET ",
                         "epoch = excluded.epoch, ",
                         "bitmap = excluded.bitmap, ",
                         "version = excluded.version"
@@ -2712,8 +2718,9 @@ impl WriterEngine {
         )?;
         tx.execute(
             concat!(
-                "UPDATE folder SET epoch = ?1, ",
-                "srv_low = NULL, srv_high = NULL, srv_count = NULL, ",
+                "UPDATE group_info SET epoch = ?1, ",
+                "active_low = NULL, active_high = NULL, ",
+                "active_count = NULL, ",
                 "ov_low = NULL, ov_high = 0, highest_modseq = NULL, ",
                 "unread = ?2 WHERE id = ?3"
             ),
@@ -2763,11 +2770,11 @@ impl WriterEngine {
         let mut restored = 0usize;
         {
             let mut sel = tx.prepare_cached(concat!(
-                "SELECT id, state, xflags FROM message ",
+                "SELECT id, state, xflags FROM article ",
                 "WHERE mid_h = ?1 AND mid = ?2"
             ))?;
             let mut upd = tx.prepare_cached(concat!(
-                "UPDATE message SET ",
+                "UPDATE article SET ",
                 "xflags = xflags & ?1, ",
                 "thread_flags = thread_flags | ?2, ",
                 "date = COALESCE(?3, date), ",
@@ -2824,18 +2831,18 @@ impl WriterEngine {
         }
         let tx = self.conn.transaction()?;
         let mut next_aid: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(id), 0) + 1 FROM message",
+            "SELECT COALESCE(MAX(id), 0) + 1 FROM article",
             [],
             |r| r.get(0),
         )?;
         let mut inserted = 0usize;
         {
             let mut sel = tx.prepare_cached(concat!(
-                "SELECT id FROM message ",
+                "SELECT id FROM article ",
                 "WHERE mid_h = ?1 AND mid = ?2"
             ))?;
             let mut ins = tx.prepare_cached(concat!(
-                "INSERT INTO message(",
+                "INSERT INTO article(",
                 "id, mid_h, state, xflags, thread_flags, root, mid",
                 ") VALUES (?1, ?2, 0, 0, 0, ?1, ?3)"
             ))?;
@@ -2984,7 +2991,7 @@ impl WriterEngine {
         if !updates.is_empty() {
             let clr_mask = !1i64;
             let mut upd = tx.prepare_cached(concat!(
-                "UPDATE message SET ",
+                "UPDATE article SET ",
                 "state = CASE WHEN state = 3 THEN 3 ELSE 2 END, ",
                 "loc = ?1, body_h = ?2, bytes = ?3, ",
                 "mime_class = COALESCE(?4, mime_class), ",
@@ -3027,7 +3034,7 @@ impl WriterEngine {
         if !updates.is_empty() {
             let clr_mask = !((1i64 << 0) | (1i64 << 2));
             let mut upd = tx.prepare_cached(concat!(
-                "UPDATE message SET ",
+                "UPDATE article SET ",
                 "state = CASE WHEN state = 3 THEN 3 ELSE 2 END, ",
                 "loc = ?1, body_h = ?2, bytes = ?3, lines = ?4, ",
                 "mime_class = COALESCE(?5, mime_class), ",
@@ -3076,7 +3083,7 @@ impl WriterEngine {
         let mut marked = 0usize;
         {
             let mut upd = tx.prepare_cached(concat!(
-                "UPDATE message SET xflags = xflags | 1, ",
+                "UPDATE article SET xflags = xflags | 1, ",
                 "arrived = CASE WHEN state = 0 ",
                 "OR (state = 1 AND (xflags & 4) != 0) ",
                 "THEN ?1 ELSE arrived END WHERE id = ?2"
@@ -3121,7 +3128,7 @@ fn enqueue_folder_reindex_in_tx(
         affected_aids.iter().copied().collect();
     sorted.sort_unstable();
     let mut sel_state = tx.prepare_cached(
-        "SELECT state, xflags FROM message WHERE id = ?1",
+        "SELECT state, xflags FROM article WHERE id = ?1",
     )?;
     let mut ins_iq = tx.prepare_cached(
         "INSERT INTO index_queue(aid, op) VALUES (?1, ?2)",
@@ -3244,7 +3251,7 @@ fn recalc_global_marks_in_tx(
     Ok(pending)
 }
 
-fn ensure_folder_in_tx(
+fn ensure_group_in_tx(
     tx: &Transaction<'_>,
     account_id: i64,
     name: &str,
@@ -3252,13 +3259,13 @@ fn ensure_folder_in_tx(
 ) -> Result<i64, StoreError> {
     tx.execute(
         concat!(
-            "INSERT OR IGNORE INTO folder(account, name, kind) ",
+            "INSERT OR IGNORE INTO group_info(server, name, kind) ",
             "VALUES (?1, ?2, ?3)"
         ),
         (account_id, name, kind),
     )?;
     let id: i64 = tx.query_row(
-        "SELECT id FROM folder WHERE account = ?1 AND name = ?2",
+        "SELECT id FROM group_info WHERE server = ?1 AND name = ?2",
         (account_id, name),
         |r| r.get(0),
     )?;
@@ -3277,9 +3284,9 @@ fn write_folder_mark_bitmap(
     tx.execute(
         concat!(
             "INSERT INTO marks(",
-            "folder, kind, epoch, bitmap, version",
+            "grp, kind, epoch, bitmap, version",
             ") VALUES (?1, ?2, ?3, ?4, ?5) ",
-            "ON CONFLICT(folder, kind) DO UPDATE SET ",
+            "ON CONFLICT(grp, kind) DO UPDATE SET ",
             "epoch = excluded.epoch, ",
             "bitmap = excluded.bitmap, ",
             "version = excluded.version",
@@ -3359,7 +3366,7 @@ mod tests {
 
         // 1. NNTP account: crossposted article across g.a and g.b.
         let nntp_acc = w
-            .ensure_account("nntp", "nntp-local", "{}")
+            .ensure_server("nntp", "nntp-local", "{}")
             .map_err(|e| e.to_string())?;
         let row_a = OverviewRow::from_fields(
             "g.a",
@@ -3402,10 +3409,10 @@ mod tests {
         assert!(iq_count >= 1);
 
         let fa = w
-            .ensure_folder(nntp_acc, "g.a", 0)
+            .ensure_group(nntp_acc, "g.a", 0)
             .map_err(|e| e.to_string())?;
         let fb = w
-            .ensure_folder(nntp_acc, "g.b", 0)
+            .ensure_group(nntp_acc, "g.b", 0)
             .map_err(|e| e.to_string())?;
 
         // Marking read in g.a must propagate to g.b and set ReadAll.
@@ -3417,13 +3424,13 @@ mod tests {
 
         // 2. IMAP account: same aid in INBOX and Archive stays local.
         let imap_acc = w
-            .ensure_account("imap", "imap-main", "{}")
+            .ensure_server("imap", "imap-main", "{}")
             .map_err(|e| e.to_string())?;
         let fin = w
-            .ensure_folder(imap_acc, "INBOX", 1)
+            .ensure_group(imap_acc, "INBOX", 1)
             .map_err(|e| e.to_string())?;
         let far = w
-            .ensure_folder(imap_acc, "Archive", 1)
+            .ensure_group(imap_acc, "Archive", 1)
             .map_err(|e| e.to_string())?;
         let aid_im = w
             .insert_message_with_hash(
@@ -3449,9 +3456,9 @@ mod tests {
                 .contains(aid_im.get() as u32)
         );
 
-        // 3. mark_folder_ranges rejects MarkKind::Read.
+        // 3. mark_group_ranges rejects MarkKind::Read.
         assert!(
-            w.mark_folder_ranges(fa, MarkKind::Read, vec![(1, 5)])
+            w.mark_group_ranges(fa, MarkKind::Read, vec![(1, 5)])
                 .is_err()
         );
 
@@ -3496,7 +3503,7 @@ mod tests {
         let fb_unread: i64 = w
             .with_write_tx(move |tx| {
                 Ok(tx.query_row(
-                    "SELECT unread FROM folder WHERE id = ?1",
+                    "SELECT unread FROM group_info WHERE id = ?1",
                     [fb.get()],
                     |r| r.get(0),
                 )?)
@@ -3743,10 +3750,10 @@ mod tests {
 
         let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
         let acct = w
-            .ensure_account("imap", "mail", "{}")
+            .ensure_server("imap", "mail", "{}")
             .map_err(|e| e.to_string())?;
         let gid = w
-            .ensure_folder(acct, "INBOX", 0)
+            .ensure_group(acct, "INBOX", 0)
             .map_err(|e| e.to_string())?;
         let a1 = w
             .insert_message_with_hash(
@@ -3763,15 +3770,15 @@ mod tests {
         w.with_write_tx(move |tx| {
             tx.execute(
                 concat!(
-                    "INSERT INTO keyword(id, account, name) ",
+                    "INSERT INTO keyword(id, server, name) ",
                     "VALUES (1, ?1, '$Important')"
                 ),
                 [acct.get()],
             )?;
             tx.execute(
                 concat!(
-                    "INSERT INTO membership_kw(",
-                    "folder, epoch, num, kw",
+                    "INSERT INTO group_article_kw(",
+                    "grp, epoch, artnum, kw",
                     ") VALUES (?1, 0, 1, 1)"
                 ),
                 [gid.get()],
@@ -3795,7 +3802,7 @@ mod tests {
         let kw_left: i64 = w
             .with_write_tx(|tx| {
                 Ok(tx.query_row(
-                    "SELECT COUNT(*) FROM membership_kw",
+                    "SELECT COUNT(*) FROM group_article_kw",
                     [],
                     |r| r.get(0),
                 )?)
@@ -3803,7 +3810,7 @@ mod tests {
             .map_err(|e| e.to_string())?;
         assert_eq!(kw_left, 0);
 
-        w.rotate_folder_epoch(gid, Epoch::new(1))
+        w.rotate_group_epoch(gid, Epoch::new(1))
             .map_err(|e| e.to_string())?;
         let a2 = w
             .insert_message_with_hash(
@@ -3827,7 +3834,7 @@ mod tests {
         let unread: i64 = w
             .with_write_tx(move |tx| {
                 Ok(tx.query_row(
-                    "SELECT unread FROM folder WHERE id = ?1",
+                    "SELECT unread FROM group_info WHERE id = ?1",
                     [gid.get()],
                     |r| r.get(0),
                 )?)
@@ -3946,10 +3953,10 @@ mod tests {
 
         let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
         let acct = w
-            .ensure_account("imap", "mail", "{}")
+            .ensure_server("imap", "mail", "{}")
             .map_err(|e| e.to_string())?;
         let gid = w
-            .ensure_folder(acct, "INBOX", 0)
+            .ensure_group(acct, "INBOX", 0)
             .map_err(|e| e.to_string())?;
         let a_old = w
             .insert_message_with_hash(
@@ -3980,15 +3987,15 @@ mod tests {
         w.with_write_tx(move |tx| {
             tx.execute(
                 concat!(
-                    "INSERT INTO keyword(id, account, name) ",
+                    "INSERT INTO keyword(id, server, name) ",
                     "VALUES (1, ?1, '$Star')"
                 ),
                 [acct.get()],
             )?;
             tx.execute(
                 concat!(
-                    "INSERT INTO membership_kw(",
-                    "folder, epoch, num, kw",
+                    "INSERT INTO group_article_kw(",
+                    "grp, epoch, artnum, kw",
                     ") VALUES (?1, 0, 99, 1)"
                 ),
                 [gid.get()],
@@ -4016,12 +4023,12 @@ mod tests {
         ) = w
             .with_write_tx(move |tx| {
                 let u: i64 = tx.query_row(
-                    "SELECT unread FROM folder WHERE id = ?1",
+                    "SELECT unread FROM group_info WHERE id = ?1",
                     [gid.get()],
                     |r| r.get(0),
                 )?;
                 let k: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM membership_kw",
+                    "SELECT COUNT(*) FROM group_article_kw",
                     [],
                     |r| r.get(0),
                 )?;
@@ -4045,7 +4052,7 @@ mod tests {
 
         // Rotating epoch clears server/overview watermarks and
         // enqueues index_queue updates for deactivated memberships.
-        w.update_folder_watermarks(
+        w.update_group_watermarks(
             gid,
             Some(1),
             Some(100),
@@ -4059,7 +4066,7 @@ mod tests {
             Ok(())
         })
         .map_err(|e| e.to_string())?;
-        w.rotate_folder_epoch(gid, Epoch::new(1))
+        w.rotate_group_epoch(gid, Epoch::new(1))
             .map_err(|e| e.to_string())?;
         let (srv_lo, srv_hi, srv_cnt, ov_low, ov_high, iq_rot): (
             Option<i64>,
@@ -4072,8 +4079,9 @@ mod tests {
             .with_write_tx(move |tx| {
                 let (sl, sh, sc, ol, oh) = tx.query_row(
                     concat!(
-                        "SELECT srv_low, srv_high, srv_count, ",
-                        "ov_low, ov_high FROM folder WHERE id = ?1"
+                        "SELECT active_low, active_high, ",
+                        "active_count, ov_low, ov_high ",
+                        "FROM group_info WHERE id = ?1"
                     ),
                     [gid.get()],
                     |r| {
@@ -4099,16 +4107,13 @@ mod tests {
         assert_eq!(srv_cnt, None);
         assert_eq!(ov_low, None);
         assert_eq!(ov_high, 0);
-        assert!(
-            iq_rot >= 1,
-            "rotate_folder_epoch missed index_queue"
-        );
+        assert!(iq_rot >= 1, "rotate_group_epoch missed index_queue");
 
         // Remap epoch clears server/overview watermarks and enqueues
         // index_queue for dropped/added memberships.
         w.add_membership(gid, Epoch::new(1), 5, a_old, 0)
             .map_err(|e| e.to_string())?;
-        w.update_folder_watermarks(
+        w.update_group_watermarks(
             gid,
             Some(5),
             Some(50),
@@ -4123,7 +4128,7 @@ mod tests {
         })
         .map_err(|e| e.to_string())?;
         let _ = w
-            .remap_folder_epoch(
+            .remap_group_epoch(
                 gid,
                 Epoch::new(2),
                 vec![(1, "<new@ex>".to_owned())],
@@ -4138,8 +4143,9 @@ mod tests {
             .with_write_tx(move |tx| {
                 let (sl, sh, sc) = tx.query_row(
                     concat!(
-                        "SELECT srv_low, srv_high, srv_count ",
-                        "FROM folder WHERE id = ?1"
+                        "SELECT active_low, active_high, ",
+                        "active_count ",
+                        "FROM group_info WHERE id = ?1"
                     ),
                     [gid.get()],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -4175,7 +4181,7 @@ mod tests {
 
         let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
         let acct = w
-            .ensure_account("nntp", "local", "{}")
+            .ensure_server("nntp", "local", "{}")
             .map_err(|e| e.to_string())?;
         let row1 = OverviewRow::from_fields(
             "g.one",
@@ -4199,7 +4205,7 @@ mod tests {
             .with_write_tx(|tx| {
                 tx.execute(
                     concat!(
-                        "UPDATE message SET xflags = xflags | 4, ",
+                        "UPDATE article SET xflags = xflags | 4, ",
                         "subject = NULL, author = NULL, refs = NULL ",
                         "WHERE mid = 'fg@ex'"
                     ),
@@ -4207,7 +4213,7 @@ mod tests {
                 )?;
                 tx.execute("DELETE FROM index_queue", [])?;
                 let id: i64 = tx.query_row(
-                    "SELECT id FROM folder WHERE name = 'g.one'",
+                    "SELECT id FROM group_info WHERE name = 'g.one'",
                     [],
                     |r| r.get(0),
                 )?;
@@ -4217,7 +4223,7 @@ mod tests {
 
         // Epoch rotation touching a forgotten row must NOT enqueue
         // `index_queue(op = 1)` with NULL headers.
-        w.rotate_folder_epoch(gid1, Epoch::new(1))
+        w.rotate_group_epoch(gid1, Epoch::new(1))
             .map_err(|e| e.to_string())?;
         let iq_after_rot: i64 = w
             .with_write_tx(|tx| {
@@ -4258,7 +4264,7 @@ mod tests {
             .with_write_tx(move |tx| {
                 let (xf, sj): (i64, Option<String>) = tx.query_row(
                     concat!(
-                        "SELECT xflags, subject FROM message ",
+                        "SELECT xflags, subject FROM article ",
                         "WHERE mid = 'fg@ex'"
                     ),
                     [],
@@ -4292,7 +4298,7 @@ mod tests {
 
         let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
         let acct = w
-            .ensure_account("nntp", "local", "{}")
+            .ensure_server("nntp", "local", "{}")
             .map_err(|e| e.to_string())?;
         let row1 = OverviewRow::from_fields(
             "g.one",
@@ -4313,12 +4319,12 @@ mod tests {
         let (gid1, aid): (GroupId, Aid) = w
             .with_write_tx(|tx| {
                 let gid: i64 = tx.query_row(
-                    "SELECT id FROM folder WHERE name = 'g.one'",
+                    "SELECT id FROM group_info WHERE name = 'g.one'",
                     [],
                     |r| r.get(0),
                 )?;
                 let id: i64 = tx.query_row(
-                    "SELECT id FROM message WHERE mid = 'fg-read@ex'",
+                    "SELECT id FROM article WHERE mid = 'fg-read@ex'",
                     [],
                     |r| r.get(0),
                 )?;
@@ -4341,7 +4347,7 @@ mod tests {
         w.with_write_tx(move |tx| {
             tx.execute(
                 concat!(
-                    "UPDATE message SET xflags = xflags | 4, ",
+                    "UPDATE article SET xflags = xflags | 4, ",
                     "subject = NULL, author = NULL, refs = NULL ",
                     "WHERE id = ?1"
                 ),
@@ -4381,7 +4387,7 @@ mod tests {
             w.with_write_tx(move |tx| {
                 let (xf, sj): (i64, Option<String>) = tx.query_row(
                     concat!(
-                        "SELECT xflags, subject FROM message ",
+                        "SELECT xflags, subject FROM article ",
                         "WHERE id = ?1"
                     ),
                     [aid.get()],
@@ -4421,7 +4427,7 @@ mod tests {
 
         let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
         let acct = w
-            .ensure_account("nntp", "local", "{}")
+            .ensure_server("nntp", "local", "{}")
             .map_err(|e| e.to_string())?;
         let created = w
             .ensure_phantoms(vec!["ph-upg@ex".to_owned()])
@@ -4432,13 +4438,13 @@ mod tests {
             .with_write_tx(|tx| {
                 tx.execute(
                     concat!(
-                        "UPDATE message SET xflags = xflags | 1 ",
+                        "UPDATE article SET xflags = xflags | 1 ",
                         "WHERE mid = 'ph-upg@ex'"
                     ),
                     [],
                 )?;
                 let id: i64 = tx.query_row(
-                    "SELECT id FROM message WHERE mid = 'ph-upg@ex'",
+                    "SELECT id FROM article WHERE mid = 'ph-upg@ex'",
                     [],
                     |r| r.get(0),
                 )?;
@@ -4481,7 +4487,7 @@ mod tests {
                     tx.query_row(
                         concat!(
                             "SELECT state, xflags, subject, author ",
-                            "FROM message WHERE id = ?1"
+                            "FROM article WHERE id = ?1"
                         ),
                         [aid.get()],
                         |r| {
@@ -4533,7 +4539,7 @@ mod tests {
 
         let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
         let acct = w
-            .ensure_account("nntp", "local", "{}")
+            .ensure_server("nntp", "local", "{}")
             .map_err(|e| e.to_string())?;
         let r1 = OverviewRow::from_fields(
             "g.one",
@@ -4566,18 +4572,18 @@ mod tests {
         let (gid, fg_aid, norm_aid): (GroupId, Aid, Aid) = w
             .with_write_tx(|tx| {
                 let gid: i64 = tx.query_row(
-                    "SELECT id FROM folder WHERE name = 'g.one'",
+                    "SELECT id FROM group_info WHERE name = 'g.one'",
                     [],
                     |r| r.get(0),
                 )?;
                 let fg: i64 = tx.query_row(
-                    "SELECT id FROM message WHERE mid = 'fg-body@ex'",
+                    "SELECT id FROM article WHERE mid = 'fg-body@ex'",
                     [],
                     |r| r.get(0),
                 )?;
                 let nm: i64 = tx.query_row(
                     concat!(
-                        "SELECT id FROM message ",
+                        "SELECT id FROM article ",
                         "WHERE mid = 'norm-body@ex'"
                     ),
                     [],
@@ -4585,7 +4591,7 @@ mod tests {
                 )?;
                 tx.execute(
                     concat!(
-                        "UPDATE message SET xflags = xflags | 4, ",
+                        "UPDATE article SET xflags = xflags | 4, ",
                         "subject = NULL, author = NULL, refs = NULL ",
                         "WHERE id = ?1"
                     ),
@@ -4652,7 +4658,7 @@ mod tests {
                     .query_row(
                         concat!(
                             "SELECT state, xflags, loc ",
-                            "FROM message WHERE id = ?1"
+                            "FROM article WHERE id = ?1"
                         ),
                         [fg_aid.get()],
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -4737,24 +4743,24 @@ mod tests {
 
         let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
         let id1 = w
-            .ensure_account("nntp", "local", "{}")
+            .ensure_server("nntp", "local", "{}")
             .map_err(|e| e.to_string())?;
         let cfg = r#"{"endpoint":"127.0.0.1:1119"}"#;
         let id2 = w
-            .ensure_account("nntp", "local", cfg)
+            .ensure_server("nntp", "local", cfg)
             .map_err(|e| e.to_string())?;
         assert_eq!(id1, id2);
 
         // Placeholder "{}" later must NOT wipe real config.
         let id3 = w
-            .ensure_account("nntp", "local", "{}")
+            .ensure_server("nntp", "local", "{}")
             .map_err(|e| e.to_string())?;
         assert_eq!(id1, id3);
 
         let stored_cfg: String = w
             .with_write_tx(move |tx| {
                 Ok(tx.query_row(
-                    "SELECT config FROM account WHERE id = ?1",
+                    "SELECT config FROM server WHERE id = ?1",
                     [id1.get()],
                     |r| r.get(0),
                 )?)
@@ -4763,7 +4769,7 @@ mod tests {
         assert_eq!(stored_cfg, cfg);
 
         // Mismatched kind for existing account name must error.
-        let bad = w.ensure_account("imap", "local", "{}");
+        let bad = w.ensure_server("imap", "local", "{}");
         assert!(matches!(bad, Err(StoreError::InvalidInput(_))));
 
         w.shutdown().map_err(|e| e.to_string())?;
@@ -4782,7 +4788,7 @@ mod tests {
 
         let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
         let acct = w
-            .ensure_account("nntp", "local", "{}")
+            .ensure_server("nntp", "local", "{}")
             .map_err(|e| e.to_string())?;
         let r1 = OverviewRow::from_fields(
             "g.one",
@@ -4815,7 +4821,7 @@ mod tests {
         w.with_write_tx(|tx| {
             tx.execute(
                 concat!(
-                    "UPDATE message SET xflags = xflags | 4, ",
+                    "UPDATE article SET xflags = xflags | 4, ",
                     "subject = NULL, author = NULL, refs = NULL, ",
                     "thread_flags = 0 WHERE mid = 'fg-malf@ex'"
                 ),
@@ -4825,7 +4831,7 @@ mod tests {
             // restore_forgotten_overviews must ignore state != 1.
             tx.execute(
                 concat!(
-                    "UPDATE message SET state = 2, ",
+                    "UPDATE article SET state = 2, ",
                     "xflags = xflags | 4 ",
                     "WHERE mid = 'cached-nonfg@ex'"
                 ),
@@ -4870,7 +4876,7 @@ mod tests {
             .with_write_tx(|tx| {
                 let (tf, xf): (i64, i64) = tx.query_row(
                     concat!(
-                        "SELECT thread_flags, xflags FROM message ",
+                        "SELECT thread_flags, xflags FROM article ",
                         "WHERE mid = 'fg-malf@ex'"
                     ),
                     [],
@@ -4878,7 +4884,7 @@ mod tests {
                 )?;
                 let s2: Option<String> = tx.query_row(
                     concat!(
-                        "SELECT subject FROM message ",
+                        "SELECT subject FROM article ",
                         "WHERE mid = 'cached-nonfg@ex'"
                     ),
                     [],
@@ -4907,7 +4913,7 @@ mod tests {
 
         let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
         let acct = w
-            .ensure_account("nntp", "local", "{}")
+            .ensure_server("nntp", "local", "{}")
             .map_err(|e| e.to_string())?;
         let r1 = OverviewRow::from_fields(
             "g.rm",
@@ -4932,14 +4938,14 @@ mod tests {
             .with_write_tx(|tx| {
                 tx.execute(
                     concat!(
-                        "UPDATE message SET xflags = xflags | 4, ",
+                        "UPDATE article SET xflags = xflags | 4, ",
                         "subject = NULL, author = NULL, refs = NULL ",
                         "WHERE mid = 'real-fg@ex'"
                     ),
                     [],
                 )?;
                 let id: i64 = tx.query_row(
-                    "SELECT id FROM folder WHERE name = 'g.rm'",
+                    "SELECT id FROM group_info WHERE name = 'g.rm'",
                     [],
                     |r| r.get(0),
                 )?;
@@ -4948,7 +4954,7 @@ mod tests {
             .map_err(|e| e.to_string())?;
 
         // Same-epoch remap must be rejected.
-        let same_err = w.remap_folder_epoch(
+        let same_err = w.remap_group_epoch(
             gid,
             Epoch::new(0),
             vec![(1, "<real-fg@ex>".to_owned())],
@@ -4957,7 +4963,7 @@ mod tests {
 
         // Epoch 1 remap skips state=0 phantom, remaps state=1 row.
         let rep = w
-            .remap_folder_epoch(
+            .remap_group_epoch(
                 gid,
                 Epoch::new(1),
                 vec![

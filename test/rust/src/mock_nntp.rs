@@ -15,7 +15,7 @@
 
 //! In-process programmable mock NNTP server for offline fault
 //! injection (missing `Xref:full`, `500` on `OVER`, 30% holes,
-//! out-of-order responses, rising `srv_low`, and numbering reset).
+//! out-of-order responses, rising `active_low`, and numbering reset).
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -168,7 +168,7 @@ impl MockNntpServer {
         self.addr.to_string()
     }
 
-    /// Mutate live server state (e.g. simulate rising `srv_low` or
+    /// Mutate live server state (e.g. simulate rising `active_low` or
     /// numbering reset between two sync runs).
     pub fn mutate<F>(&self, f: F)
     where

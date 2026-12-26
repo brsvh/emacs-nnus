@@ -254,7 +254,7 @@ async fn mock_holes_out_of_order_rising_low_and_epoch_reset()
         let reader =
             StoreReader::open(&db).map_err(|e| e.to_string())?;
         let gid = reader
-            .resolve_folder("g.holes")
+            .resolve_group("g.holes")
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "missing g.holes".to_owned())?;
         writer
@@ -263,7 +263,7 @@ async fn mock_holes_out_of_order_rising_low_and_epoch_reset()
         writer.shutdown().map_err(|e| e.to_string())?;
     }
 
-    // 2. Simulate rising srv_low (101 -> 120): marks[ServerGone] set.
+    // 2. Simulate rising active_low (101 -> 120): ServerGone set.
     srv.mutate(|s| {
         if let Some(g) = s.groups.get_mut("g.holes") {
             g.low = 120;
@@ -277,11 +277,11 @@ async fn mock_holes_out_of_order_rising_low_and_epoch_reset()
         let reader =
             StoreReader::open(&db).map_err(|e| e.to_string())?;
         let gid = reader
-            .resolve_folder("g.holes")
+            .resolve_group("g.holes")
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "missing g.holes".to_owned())?;
         let fs = reader
-            .folder_sync_state(gid)
+            .group_sync_state(gid)
             .map_err(|e| e.to_string())?;
         assert!(fs.server_gone.contains(101));
         assert!(fs.server_gone.contains(119));
@@ -289,8 +289,8 @@ async fn mock_holes_out_of_order_rising_low_and_epoch_reset()
     }
 
     // 3. Simulate server numbering reset (high drops from 200 -> 144,
-    //    with new low=130 > old srv_low=120 to verify stale old-epoch
-    //    `srv_low` does NOT pollute new-epoch `ServerGone`).
+    //    with new low=130 > old active_low=120 to verify stale
+    //    old-epoch `active_low` never pollutes new `ServerGone`).
     //    Renumber articles 121, 131, 141 to 130, 131, 132 plus new
     //    articles 133..=144 (15 total).
     srv.mutate(|s| {
@@ -337,12 +337,12 @@ async fn mock_holes_out_of_order_rising_low_and_epoch_reset()
     let (old_cnt, new_cnt, archived_cnt): (i64, i64, i64) = reader
         .with_conn(|c| {
             let o: i64 = c.query_row(
-                "SELECT count(*) FROM membership WHERE epoch = 0",
+                "SELECT count(*) FROM group_article WHERE epoch = 0",
                 [],
                 |r| r.get(0),
             )?;
             let n: i64 = c.query_row(
-                "SELECT count(*) FROM membership WHERE epoch = 1",
+                "SELECT count(*) FROM group_article WHERE epoch = 1",
                 [],
                 |r| r.get(0),
             )?;
@@ -360,14 +360,14 @@ async fn mock_holes_out_of_order_rising_low_and_epoch_reset()
 
     // New epoch 1 must NOT inherit old-epoch ServerGone [120..=129].
     let gid = reader
-        .resolve_folder("g.holes")
+        .resolve_group("g.holes")
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "missing g.holes".to_owned())?;
     let fs_new =
-        reader.folder_sync_state(gid).map_err(|e| e.to_string())?;
+        reader.group_sync_state(gid).map_err(|e| e.to_string())?;
     assert!(
         fs_new.server_gone.is_empty(),
-        "stale srv_low polluted new epoch ServerGone: {:?}",
+        "stale active_low polluted new epoch ServerGone: {:?}",
         fs_new.server_gone
     );
 
@@ -402,10 +402,10 @@ async fn mock_backfill_past_srv_low_and_refetch_forgotten()
         let writer =
             StoreWriter::open(&db).map_err(|e| e.to_string())?;
         let acct = writer
-            .ensure_account("nntp", "mock", "{}")
+            .ensure_server("nntp", "mock", "{}")
             .map_err(|e| e.to_string())?;
         let gid = writer
-            .ensure_folder(acct, "g.hist", 0)
+            .ensure_group(acct, "g.hist", 0)
             .map_err(|e| e.to_string())?;
         let rows: Vec<_> = (81..=100u32)
             .filter_map(|n| {
@@ -427,7 +427,7 @@ async fn mock_backfill_past_srv_low_and_refetch_forgotten()
             .import_overviews(acct, rows)
             .map_err(|e| e.to_string())?;
         writer
-            .update_folder_watermarks(
+            .update_group_watermarks(
                 gid,
                 Some(50),
                 Some(100),
@@ -439,7 +439,7 @@ async fn mock_backfill_past_srv_low_and_refetch_forgotten()
         writer.shutdown().map_err(|e| e.to_string())?;
     }
 
-    // Backfill 40 downward from 80 -> crosses srv_low=50 (41..=49
+    // Backfill 40 downward from 80 -> crosses active_low=50 (41..=49
     // marked server_gone, 50..=80 fetched).
     let bf_cfg = BackfillConfig {
         endpoint: srv.endpoint(),
@@ -475,7 +475,7 @@ async fn mock_backfill_past_srv_low_and_refetch_forgotten()
             .with_write_tx(|tx| {
                 tx.execute(
                     concat!(
-                        "UPDATE message SET xflags = xflags | 4, ",
+                        "UPDATE article SET xflags = xflags | 4, ",
                         "subject = NULL, author = NULL, refs = NULL ",
                         "WHERE mid IN ('art-90@mock.ex', ",
                         "'art-91@mock.ex', 'art-92@mock.ex')"
@@ -522,7 +522,7 @@ async fn mock_backfill_past_srv_low_and_refetch_forgotten()
         .with_conn(|c| {
             let fg: i64 = c.query_row(
                 concat!(
-                    "SELECT count(*) FROM message ",
+                    "SELECT count(*) FROM article ",
                     "WHERE (xflags & 4) <> 0"
                 ),
                 [],
@@ -546,21 +546,21 @@ async fn mock_backfill_past_srv_low_and_refetch_forgotten()
             StoreWriter::open(&db).map_err(|e| e.to_string())?;
         let gid = StoreReader::open(&db)
             .map_err(|e| e.to_string())?
-            .resolve_folder("g.hist")
+            .resolve_group("g.hist")
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "missing g.hist".to_owned())?;
         writer
             .with_write_tx(move |tx| {
                 tx.execute(
                     concat!(
-                        "UPDATE message SET xflags = xflags | 4, ",
+                        "UPDATE article SET xflags = xflags | 4, ",
                         "subject = NULL, author = NULL, refs = NULL ",
                         "WHERE mid = 'art-95@mock.ex'"
                     ),
                     [],
                 )?;
                 tx.execute(
-                    "UPDATE folder SET ov_low = 70 WHERE id = ?1",
+                    "UPDATE group_info SET ov_low = 70 WHERE id = ?1",
                     [gid.get()],
                 )?;
                 Ok(())
@@ -682,13 +682,13 @@ async fn partial_bulk_sync_failure_still_threads_committed_groups()
     ) = reader
         .with_conn(|c| {
             let id1: i64 = c.query_row(
-                "SELECT id FROM message WHERE mid = 'art-1@mock.ex'",
+                "SELECT id FROM article WHERE mid = 'art-1@mock.ex'",
                 [],
                 |r| r.get(0),
             )?;
             let p2: Option<i64> = c.query_row(
                 concat!(
-                    "SELECT parent FROM message ",
+                    "SELECT parent FROM article ",
                     "WHERE mid = 'art-2@mock.ex'"
                 ),
                 [],
@@ -696,7 +696,7 @@ async fn partial_bulk_sync_failure_still_threads_committed_groups()
             )?;
             let (p3, r3): (Option<i64>, Option<i64>) = c.query_row(
                 concat!(
-                    "SELECT parent, root FROM message ",
+                    "SELECT parent, root FROM article ",
                     "WHERE mid = 'art-3@mock.ex'"
                 ),
                 [],
@@ -807,7 +807,7 @@ async fn backfill_refetch_forgotten_stitches_provisional_override()
                     .with_write_tx(|tx| {
                         let g_id: i64 = tx.query_row(
                             concat!(
-                                "SELECT id FROM message ",
+                                "SELECT id FROM article ",
                                 "WHERE mid = 'bf-g@ex'"
                             ),
                             [],
@@ -815,7 +815,7 @@ async fn backfill_refetch_forgotten_stitches_provisional_override()
                         )?;
                         let p_id: i64 = tx.query_row(
                             concat!(
-                                "SELECT id FROM message ",
+                                "SELECT id FROM article ",
                                 "WHERE mid = 'bf-p@ex'"
                             ),
                             [],
@@ -823,7 +823,7 @@ async fn backfill_refetch_forgotten_stitches_provisional_override()
                         )?;
                         let f_id: i64 = tx.query_row(
                             concat!(
-                                "SELECT id FROM message ",
+                                "SELECT id FROM article ",
                                 "WHERE mid = 'bf-f@ex'"
                             ),
                             [],
@@ -831,7 +831,7 @@ async fn backfill_refetch_forgotten_stitches_provisional_override()
                         )?;
                         tx.execute(
                             concat!(
-                                "UPDATE message ",
+                                "UPDATE article ",
                                 "SET xflags = xflags | 4, ",
                                 "subject = NULL, author = NULL, ",
                                 "refs = NULL WHERE id = ?1"
@@ -856,7 +856,7 @@ async fn backfill_refetch_forgotten_stitches_provisional_override()
     let pre_par: Option<i64> = reader
         .with_conn(|c| {
             Ok(c.query_row(
-                "SELECT parent FROM message WHERE id = ?1",
+                "SELECT parent FROM article WHERE id = ?1",
                 [aid_f],
                 |r| r.get(0),
             )?)
@@ -887,7 +887,7 @@ async fn backfill_refetch_forgotten_stitches_provisional_override()
         .with_conn(|c| {
             Ok(c.query_row(
                 concat!(
-                    "SELECT parent, thread_flags FROM message ",
+                    "SELECT parent, thread_flags FROM article ",
                     "WHERE id = ?1"
                 ),
                 [aid_f],

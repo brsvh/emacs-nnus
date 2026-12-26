@@ -1,12 +1,12 @@
 -- Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>
--- Complete 20-table SQLite STRICT schema for nnus (schema_version = 1).
+-- Complete 20-table SQLite STRICT schema for nnus (schema_version = 2).
 
 CREATE TABLE IF NOT EXISTS meta(
   key   TEXT PRIMARY KEY,
   value ANY
 ) WITHOUT ROWID, STRICT;
 
-CREATE TABLE IF NOT EXISTS account(
+CREATE TABLE IF NOT EXISTS server(
   id      INTEGER PRIMARY KEY,
   kind    TEXT NOT NULL CHECK (kind IN ('nntp','imap','rss','smtp','local')),
   name    TEXT NOT NULL UNIQUE,
@@ -15,27 +15,27 @@ CREATE TABLE IF NOT EXISTS account(
   state   INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
-CREATE TABLE IF NOT EXISTS folder(
+CREATE TABLE IF NOT EXISTS group_info(
   id             INTEGER PRIMARY KEY,
-  account        INTEGER NOT NULL REFERENCES account(id),
+  server         INTEGER NOT NULL REFERENCES server(id),
   name           TEXT NOT NULL,
   kind           INTEGER NOT NULL,
   epoch          INTEGER NOT NULL DEFAULT 0,
-  srv_low        INTEGER,
-  srv_high       INTEGER,
-  srv_count      INTEGER,
+  active_low     INTEGER,
+  active_high    INTEGER,
+  active_count   INTEGER,
   ov_low         INTEGER,
   ov_high        INTEGER NOT NULL DEFAULT 0,
   highest_modseq INTEGER,
   next_num       INTEGER NOT NULL DEFAULT 1,
-  policy         TEXT,
+  params         TEXT,
   level          INTEGER NOT NULL DEFAULT 3,
   subscribed     INTEGER NOT NULL DEFAULT 1,
   unread         INTEGER NOT NULL DEFAULT 0,
-  UNIQUE (account, name)
+  UNIQUE (server, name)
 ) STRICT;
 
-CREATE TABLE IF NOT EXISTS message(
+CREATE TABLE IF NOT EXISTS article(
   id           INTEGER PRIMARY KEY,
   mid_h        INTEGER NOT NULL,
   state        INTEGER NOT NULL,
@@ -57,50 +57,50 @@ CREATE TABLE IF NOT EXISTS message(
   refs         BLOB
 ) STRICT;
 
-CREATE INDEX IF NOT EXISTS message_mid_h
-  ON message(mid_h);
-CREATE INDEX IF NOT EXISTS message_parent
-  ON message(parent) WHERE parent IS NOT NULL;
-CREATE INDEX IF NOT EXISTS message_root_date
-  ON message(root, date);
-CREATE INDEX IF NOT EXISTS message_subjfb
-  ON message(subj_h, date) WHERE refs IS NULL AND subj_h IS NOT NULL;
+CREATE INDEX IF NOT EXISTS article_mid_h
+  ON article(mid_h);
+CREATE INDEX IF NOT EXISTS article_parent
+  ON article(parent) WHERE parent IS NOT NULL;
+CREATE INDEX IF NOT EXISTS article_root_date
+  ON article(root, date);
+CREATE INDEX IF NOT EXISTS article_subjfb
+  ON article(subj_h, date) WHERE refs IS NULL AND subj_h IS NOT NULL;
 
-CREATE TABLE IF NOT EXISTS membership(
-  folder  INTEGER NOT NULL,
+CREATE TABLE IF NOT EXISTS group_article(
+  grp     INTEGER NOT NULL,
   epoch   INTEGER NOT NULL DEFAULT 0,
-  num     INTEGER NOT NULL,
+  artnum  INTEGER NOT NULL,
   aid     INTEGER NOT NULL,
   sflags  INTEGER NOT NULL DEFAULT 0,
   modseq  INTEGER,
-  PRIMARY KEY (folder, epoch, num)
+  PRIMARY KEY (grp, epoch, artnum)
 ) WITHOUT ROWID, STRICT;
 
-CREATE INDEX IF NOT EXISTS membership_aid
-  ON membership(aid);
+CREATE INDEX IF NOT EXISTS group_article_aid
+  ON group_article(aid);
 
 CREATE TABLE IF NOT EXISTS keyword(
-  id      INTEGER PRIMARY KEY,
-  account INTEGER NOT NULL,
-  name    TEXT NOT NULL,
-  UNIQUE (account, name)
+  id     INTEGER PRIMARY KEY,
+  server INTEGER NOT NULL,
+  name   TEXT NOT NULL,
+  UNIQUE (server, name)
 ) STRICT;
 
-CREATE TABLE IF NOT EXISTS membership_kw(
-  folder INTEGER NOT NULL,
+CREATE TABLE IF NOT EXISTS group_article_kw(
+  grp    INTEGER NOT NULL,
   epoch  INTEGER NOT NULL DEFAULT 0,
-  num    INTEGER NOT NULL,
+  artnum INTEGER NOT NULL,
   kw     INTEGER NOT NULL,
-  PRIMARY KEY (folder, epoch, num, kw)
+  PRIMARY KEY (grp, epoch, artnum, kw)
 ) WITHOUT ROWID, STRICT;
 
 CREATE TABLE IF NOT EXISTS marks(
-  folder  INTEGER NOT NULL,
+  grp     INTEGER NOT NULL,
   kind    INTEGER NOT NULL,
   epoch   INTEGER NOT NULL,
   bitmap  BLOB NOT NULL,
   version INTEGER NOT NULL,
-  PRIMARY KEY (folder, kind)
+  PRIMARY KEY (grp, kind)
 ) WITHOUT ROWID, STRICT;
 
 CREATE TABLE IF NOT EXISTS global_marks(
@@ -154,17 +154,17 @@ CREATE TABLE IF NOT EXISTS article_rev(
 ) WITHOUT ROWID, STRICT;
 
 CREATE TABLE IF NOT EXISTS feed_item(
-  folder    INTEGER NOT NULL,
+  grp       INTEGER NOT NULL,
   guid_h    INTEGER NOT NULL,
   guid      TEXT NOT NULL,
   aid       INTEGER NOT NULL,
   content_h BLOB,
   updated   INTEGER,
-  PRIMARY KEY (folder, guid_h, guid)
+  PRIMARY KEY (grp, guid_h, guid)
 ) WITHOUT ROWID, STRICT;
 
 CREATE TABLE IF NOT EXISTS feed_state(
-  folder        INTEGER PRIMARY KEY,
+  grp           INTEGER PRIMARY KEY,
   etag          TEXT,
   last_modified TEXT,
   last_fetch    INTEGER,
@@ -175,9 +175,9 @@ CREATE TABLE IF NOT EXISTS feed_state(
 
 CREATE TABLE IF NOT EXISTS sync_oplog(
   seq         INTEGER PRIMARY KEY,
-  folder      INTEGER NOT NULL,
+  grp         INTEGER NOT NULL,
   epoch       INTEGER NOT NULL,
-  num         INTEGER NOT NULL,
+  artnum      INTEGER NOT NULL,
   op          INTEGER NOT NULL,
   arg         TEXT,
   base_modseq INTEGER,
@@ -188,7 +188,7 @@ CREATE TABLE IF NOT EXISTS sync_oplog(
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS sync_oplog_pending
-  ON sync_oplog(folder, state) WHERE state IN (0, 1);
+  ON sync_oplog(grp, state) WHERE state IN (0, 1);
 
 CREATE TABLE IF NOT EXISTS draft(
   id          INTEGER PRIMARY KEY,
@@ -199,10 +199,10 @@ CREATE TABLE IF NOT EXISTS draft(
   updated     INTEGER NOT NULL
 ) STRICT;
 
-CREATE TABLE IF NOT EXISTS outbox_job(
+CREATE TABLE IF NOT EXISTS send_queue(
   id         INTEGER PRIMARY KEY,
   kind       INTEGER NOT NULL,
-  account    INTEGER NOT NULL REFERENCES account(id),
+  server     INTEGER NOT NULL REFERENCES server(id),
   mid        TEXT NOT NULL UNIQUE,
   loc        INTEGER NOT NULL,
   envelope   TEXT NOT NULL,
@@ -211,13 +211,13 @@ CREATE TABLE IF NOT EXISTS outbox_job(
   next_try   INTEGER,
   last_error TEXT,
   reply      TEXT,
-  fcc        TEXT,
+  gcc        TEXT,
   created    INTEGER NOT NULL,
   updated    INTEGER NOT NULL
 ) STRICT;
 
-CREATE INDEX IF NOT EXISTS outbox_due
-  ON outbox_job(state, next_try);
+CREATE INDEX IF NOT EXISTS send_queue_due
+  ON send_queue(state, next_try);
 
 CREATE TABLE IF NOT EXISTS crypto_status(
   aid       INTEGER NOT NULL,

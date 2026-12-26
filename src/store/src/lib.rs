@@ -35,14 +35,15 @@ pub use marks::{
     deserialize_bitmap, parse_num_ranges, serialize_bitmap,
 };
 pub use reader::{
-    ArticleRecord, DbStats, FetchSelector, FolderEpochInfo,
-    FolderSyncState, GlobalMarkCounts, MessageLookup,
-    PackFileLocation, PendingBodyTarget, PhantomCandidate,
-    StoreReader, SummaryRow, TableStat, VerifyReport,
+    ArticleRecord, DbStats, FetchSelector, GlobalMarkCounts,
+    GroupEpochInfo, GroupSyncState, MessageLookup, PackFileLocation,
+    PendingBodyTarget, PhantomCandidate, StoreReader, SummaryRow,
+    TableStat, VerifyReport,
 };
 pub use recovery::{RecoveryReport, recover_connection};
 pub use schema::{
-    EXPECTED_TABLES, SCHEMA_VERSION, apply_pragmas, init_schema,
+    EXPECTED_TABLES, SCHEMA_VERSION, apply_pragmas,
+    init_or_migrate_schema, init_schema,
 };
 pub use writer::{
     EpochRemapResult, FetchedBodyUpdate, HealedMessageUpdate,

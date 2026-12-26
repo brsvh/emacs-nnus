@@ -1148,7 +1148,7 @@ fn forgotten_batch_fetch_skips_and_explicit_show_restores()
     let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
     let acct_cfg = serde_json::json!({ "endpoint": ep }).to_string();
     let acct = w
-        .ensure_account("nntp", "mock", &acct_cfg)
+        .ensure_server("nntp", "mock", &acct_cfg)
         .map_err(|e| e.to_string())?;
     let mut rows = Vec::new();
     for (num, mid) in [
@@ -1178,7 +1178,7 @@ fn forgotten_batch_fetch_skips_and_explicit_show_restores()
         .with_write_tx(|tx| {
             tx.execute(
                 concat!(
-                    "UPDATE message SET xflags = xflags | 4, ",
+                    "UPDATE article SET xflags = xflags | 4, ",
                     "subject = NULL, author = NULL, refs = NULL"
                 ),
                 [],
@@ -1186,7 +1186,7 @@ fn forgotten_batch_fetch_skips_and_explicit_show_restores()
             tx.execute("DELETE FROM index_queue", [])?;
             let a1: i64 = tx.query_row(
                 concat!(
-                    "SELECT id FROM message ",
+                    "SELECT id FROM article ",
                     "WHERE mid = 'fg-standalone@test.local'"
                 ),
                 [],
@@ -1194,7 +1194,7 @@ fn forgotten_batch_fetch_skips_and_explicit_show_restores()
             )?;
             let a2: i64 = tx.query_row(
                 concat!(
-                    "SELECT id FROM message ",
+                    "SELECT id FROM article ",
                     "WHERE mid = 'fg-daemon@test.local'"
                 ),
                 [],
@@ -1202,7 +1202,7 @@ fn forgotten_batch_fetch_skips_and_explicit_show_restores()
             )?;
             let a3: i64 = tx.query_row(
                 concat!(
-                    "SELECT id FROM message ",
+                    "SELECT id FROM article ",
                     "WHERE mid = 'fg-gone@test.local'"
                 ),
                 [],
@@ -1340,7 +1340,7 @@ fn forgotten_batch_fetch_skips_and_explicit_show_restores()
                 ) = c.query_row(
                     concat!(
                         "SELECT state, xflags, subject, author, ",
-                        "refs IS NOT NULL, loc FROM message ",
+                        "refs IS NOT NULL, loc FROM article ",
                         "WHERE id = ?1"
                     ),
                     [aid],
@@ -1380,7 +1380,7 @@ fn forgotten_batch_fetch_skips_and_explicit_show_restores()
             ) = c.query_row(
                 concat!(
                     "SELECT state, xflags, subject, loc ",
-                    "FROM message WHERE id = ?1"
+                    "FROM article WHERE id = ?1"
                 ),
                 [aid_gone],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
@@ -1521,7 +1521,7 @@ fn concurrent_daemon_forgotten_restores_do_not_race_or_corrupt()
     let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
     let acct_cfg = serde_json::json!({ "endpoint": ep }).to_string();
     let acct = w
-        .ensure_account("nntp", "mock", &acct_cfg)
+        .ensure_server("nntp", "mock", &acct_cfg)
         .map_err(|e| e.to_string())?;
     let rows = vec![
         OverviewRow::from_fields(
@@ -1555,14 +1555,14 @@ fn concurrent_daemon_forgotten_restores_do_not_race_or_corrupt()
         .with_write_tx(|tx| {
             tx.execute(
                 concat!(
-                    "UPDATE message SET xflags = xflags | 4, ",
+                    "UPDATE article SET xflags = xflags | 4, ",
                     "subject = NULL, author = NULL, refs = NULL"
                 ),
                 [],
             )?;
             let a: i64 = tx.query_row(
                 concat!(
-                    "SELECT id FROM message ",
+                    "SELECT id FROM article ",
                     "WHERE mid = 'conc-a@test.local'"
                 ),
                 [],
@@ -1570,7 +1570,7 @@ fn concurrent_daemon_forgotten_restores_do_not_race_or_corrupt()
             )?;
             let b: i64 = tx.query_row(
                 concat!(
-                    "SELECT id FROM message ",
+                    "SELECT id FROM article ",
                     "WHERE mid = 'conc-b@test.local'"
                 ),
                 [],

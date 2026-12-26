@@ -58,8 +58,8 @@ pub struct LogicalTuple {
 /// Summary produced by [`rethread`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RethreadReport {
-    /// Scope folder (`None` for whole database).
-    pub folder_id: Option<i64>,
+    /// Scope group (`None` for whole database).
+    pub group_id: Option<i64>,
     /// Number of `state > 0` messages replayed.
     pub replayed_messages: usize,
     /// Number of `message` rows updated in SQLite.
@@ -384,7 +384,8 @@ fn rethread_in_tx(
     // 1. Load folder subject_fallback policies and memberships.
     let mut folder_policy: HashMap<i64, bool> = HashMap::new();
     {
-        let mut stmt = tx.prepare("SELECT id, policy FROM folder")?;
+        let mut stmt =
+            tx.prepare("SELECT id, params FROM group_info")?;
         let rows = stmt.query_map([], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
         })?;
@@ -402,8 +403,8 @@ fn rethread_in_tx(
     let mut member_hi: HashSet<i64> = HashSet::new();
     {
         let mut stmt = tx.prepare(concat!(
-            "SELECT m.aid, m.folder FROM membership m ",
-            "JOIN folder f ON f.id = m.folder AND f.epoch = m.epoch"
+            "SELECT m.aid, m.grp FROM group_article m ",
+            "JOIN group_info f ON f.id = m.grp AND f.epoch = m.epoch"
         ))?;
         let rows = stmt.query_map([], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
@@ -423,7 +424,7 @@ fn rethread_in_tx(
     // orphan-phantom cleanup never drops a referenced aid.
     {
         let mut stmt =
-            tx.prepare("SELECT DISTINCT aid FROM membership")?;
+            tx.prepare("SELECT DISTINCT aid FROM group_article")?;
         let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
         for r in rows {
             let aid = r?;
@@ -438,7 +439,7 @@ fn rethread_in_tx(
     // 2. Load all message rows into compact flat arenas (zero
     //    per-node String/Vec heap allocations).
     let row_hint: usize = tx
-        .query_row("SELECT COUNT(*) FROM message", [], |r| {
+        .query_row("SELECT COUNT(*) FROM article", [], |r| {
             r.get::<_, i64>(0)
         })
         .unwrap_or(0)
@@ -454,7 +455,7 @@ fn rethread_in_tx(
         let mut stmt = tx.prepare(concat!(
             "SELECT id, mid_h, state, xflags, date, subj_h, mid, ",
             "subject, refs, parent, root, thread_flags ",
-            "FROM message ORDER BY id"
+            "FROM article ORDER BY id"
         ))?;
         let rows = stmt.query_map([], |r| {
             let aid: i64 = r.get(0)?;
@@ -877,18 +878,18 @@ fn rethread_in_tx(
 
     {
         let mut ins_ph = tx.prepare_cached(concat!(
-            "INSERT INTO message(",
+            "INSERT INTO article(",
             "id, mid_h, state, xflags, thread_flags, ",
             "parent, root, mid",
             ") VALUES (?1, ?2, 0, 0, ?3, ?4, ?5, ?6)"
         ))?;
         let mut upd_msg = tx.prepare_cached(concat!(
-            "UPDATE message ",
+            "UPDATE article ",
             "SET parent = ?1, root = ?2, thread_flags = ?3 ",
             "WHERE id = ?4"
         ))?;
         let mut del_ph = tx.prepare_cached(
-            "DELETE FROM message WHERE id = ?1 AND state = 0",
+            "DELETE FROM article WHERE id = ?1 AND state = 0",
         )?;
 
         for i in 0..graph.nodes.len() {
@@ -943,7 +944,7 @@ fn rethread_in_tx(
         .map_err(|e| StoreError::InvalidInput(e.to_string()))?;
 
     Ok(RethreadReport {
-        folder_id: folder_filter,
+        group_id: folder_filter,
         replayed_messages: replay_order.len(),
         rows_updated,
         phantoms_inserted,
@@ -964,9 +965,9 @@ pub fn logical_topology_tuples(
 ) -> Result<Vec<LogicalTuple>, ThreadError> {
     let mut stmt = conn.prepare(concat!(
         "SELECT m.mid, p.mid, r.mid, m.thread_flags ",
-        "FROM message m ",
-        "LEFT JOIN message p ON m.parent = p.id ",
-        "JOIN message r ON m.root = r.id ",
+        "FROM article m ",
+        "LEFT JOIN article p ON m.parent = p.id ",
+        "JOIN article r ON m.root = r.id ",
         "ORDER BY m.mid"
     ))?;
     let rows = stmt.query_map([], |r| {
@@ -1007,7 +1008,7 @@ mod tests {
 
         let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
         let acct = w
-            .ensure_account("nntp", "local", "{}")
+            .ensure_server("nntp", "local", "{}")
             .map_err(|e| e.to_string())?;
 
         // G (100) <- P (200) <- F (300, Forgotten)
@@ -1068,23 +1069,23 @@ mod tests {
         let (aid_g, aid_p, aid_f): (i64, i64, i64) = w
             .with_write_tx(|tx| {
                 let g: i64 = tx.query_row(
-                    "SELECT id FROM message WHERE mid = 'g@ex'",
+                    "SELECT id FROM article WHERE mid = 'g@ex'",
                     [],
                     |r| r.get(0),
                 )?;
                 let p: i64 = tx.query_row(
-                    "SELECT id FROM message WHERE mid = 'p@ex'",
+                    "SELECT id FROM article WHERE mid = 'p@ex'",
                     [],
                     |r| r.get(0),
                 )?;
                 let f: i64 = tx.query_row(
-                    "SELECT id FROM message WHERE mid = 'f@ex'",
+                    "SELECT id FROM article WHERE mid = 'f@ex'",
                     [],
                     |r| r.get(0),
                 )?;
                 tx.execute(
                     concat!(
-                        "UPDATE message SET xflags = xflags | 4, ",
+                        "UPDATE article SET xflags = xflags | 4, ",
                         "subject = NULL, author = NULL, refs = NULL ",
                         "WHERE id = ?1"
                     ),
@@ -1102,7 +1103,7 @@ mod tests {
             .with_write_tx(move |tx| {
                 Ok(tx.query_row(
                     concat!(
-                        "SELECT parent, thread_flags FROM message ",
+                        "SELECT parent, thread_flags FROM article ",
                         "WHERE id = ?1"
                     ),
                     [aid_f],
@@ -1129,7 +1130,7 @@ mod tests {
             .with_write_tx(move |tx| {
                 Ok(tx.query_row(
                     concat!(
-                        "SELECT parent, thread_flags FROM message ",
+                        "SELECT parent, thread_flags FROM article ",
                         "WHERE id = ?1"
                     ),
                     [aid_f],

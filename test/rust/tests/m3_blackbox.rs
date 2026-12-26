@@ -75,10 +75,10 @@ fn epoch_coexistence_query_plan_and_mid_hash_collision()
 
     let writer = StoreWriter::open(&db).map_err(|e| e.to_string())?;
     let acct = writer
-        .ensure_account("imap", "work", "{}")
+        .ensure_server("imap", "work", "{}")
         .map_err(|e| e.to_string())?;
     let folder = writer
-        .ensure_folder(acct, "INBOX", 1)
+        .ensure_group(acct, "INBOX", 1)
         .map_err(|e| e.to_string())?;
 
     // Synthetic 64-bit mid_h collision: same hash, distinct mid.
@@ -122,7 +122,7 @@ fn epoch_coexistence_query_plan_and_mid_hash_collision()
     let ep100 = Epoch::new(100);
     let ep200 = Epoch::new(200);
     writer
-        .rotate_folder_epoch(folder, ep100)
+        .rotate_group_epoch(folder, ep100)
         .map_err(|e| e.to_string())?;
     writer
         .add_membership(folder, ep100, 1, aid1, 0)
@@ -132,7 +132,7 @@ fn epoch_coexistence_query_plan_and_mid_hash_collision()
         .map_err(|e| e.to_string())?;
 
     writer
-        .rotate_folder_epoch(folder, ep200)
+        .rotate_group_epoch(folder, ep200)
         .map_err(|e| e.to_string())?;
     writer
         .add_membership(folder, ep200, 1, aid2, 0)
@@ -157,8 +157,8 @@ fn epoch_coexistence_query_plan_and_mid_hash_collision()
     // EXPLAIN QUERY PLAN must hit primary key prefixes.
     let plan_mem = reader
         .explain_query_plan(concat!(
-            "SELECT num, aid FROM membership ",
-            "WHERE folder = 1 AND epoch = 200 AND num > 0"
+            "SELECT artnum, aid FROM group_article ",
+            "WHERE grp = 1 AND epoch = 200 AND artnum > 0"
         ))
         .map_err(|e| e.to_string())?;
     assert!(
@@ -167,8 +167,8 @@ fn epoch_coexistence_query_plan_and_mid_hash_collision()
     );
     let plan_kw = reader
         .explain_query_plan(concat!(
-            "SELECT kw FROM membership_kw ",
-            "WHERE folder = 1 AND epoch = 200 AND num = 1"
+            "SELECT kw FROM group_article_kw ",
+            "WHERE grp = 1 AND epoch = 200 AND artnum = 1"
         ))
         .map_err(|e| e.to_string())?;
     assert!(
@@ -191,13 +191,13 @@ fn global_marks_four_write_paths_and_snapshot_rebuild()
 
     let writer = StoreWriter::open(&db).map_err(|e| e.to_string())?;
     let acct = writer
-        .ensure_account("nntp", "local", "{}")
+        .ensure_server("nntp", "local", "{}")
         .map_err(|e| e.to_string())?;
     let fa = writer
-        .ensure_folder(acct, "gmane.a", 0)
+        .ensure_group(acct, "gmane.a", 0)
         .map_err(|e| e.to_string())?;
     let fb = writer
-        .ensure_folder(acct, "gmane.b", 0)
+        .ensure_group(acct, "gmane.b", 0)
         .map_err(|e| e.to_string())?;
 
     let row = parse_overview_tsv_line(concat!(
