@@ -493,7 +493,7 @@ async fn cli_config_auth_and_server_subcommands_redact_and_browse()
             "read_only = true\n",
             "[servers.secret-check.auth]\n",
             "provider = \"command\"\n",
-            "argv = [\"/usr/bin/env\", \"printf\", ",
+            "argv = [\"printf\", ",
             "'SUPER-SECRET-PASS\\nuser: personal-acct-42\\n']\n",
             "format = \"pass-kv\"\n"
         ),

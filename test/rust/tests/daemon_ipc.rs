@@ -1211,7 +1211,7 @@ fn daemon_startup_syncs_config_and_maps_auth_failed()
         "overview_depth = 200\n",
         "[servers.ext-ro.auth]\n",
         "provider = \"command\"\n",
-        "argv = [\"/usr/bin/env\", \"false\"]\n",
+        "argv = [\"false\"]\n",
         "username = \"secret-user-should-not-leak\"\n"
     );
     fs::write(&cfg_file, cfg_toml).map_err(|e| e.to_string())?;
