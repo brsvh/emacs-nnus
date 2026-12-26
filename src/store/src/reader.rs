@@ -32,7 +32,7 @@ use crate::marks::{
     ArticleMark, GlobalMarkKind, SyncRange, deserialize_bitmap,
 };
 use crate::recovery::{
-    compute_folder_unread, load_and_replay_global_marks,
+    compute_group_unread, load_and_replay_global_marks,
     load_group_mark_bitmap, load_sync_range_bitmap, read_marks_seq,
     rebuild_global_marks_from_truth,
 };
@@ -52,7 +52,7 @@ pub struct ArticleRecord {
     pub aid: Aid,
     /// Storage residency state (`0..=3`).
     pub state: i64,
-    /// `message.xflags` bitmask (`bit 0 = remote_absent`,
+    /// `article.xflags` bitmask (`bit 0 = remote_absent`,
     /// `bit 2 = forgotten`).
     pub xflags: i64,
     /// Normalized `Message-ID` (without angle brackets).
@@ -61,7 +61,7 @@ pub struct ArticleRecord {
     pub loc: Option<PackLoc>,
     /// Raw RFC 5322 byte length hint, if recorded.
     pub bytes: Option<u64>,
-    /// Stored 8-bit `message.mime_class`, if classified.
+    /// Stored 8-bit `article.mime_class`, if classified.
     pub mime_class: Option<u32>,
     /// Parent article ID, if any.
     pub parent: Option<i64>,
@@ -94,7 +94,7 @@ pub struct PackFileLocation {
 pub struct SummaryRow {
     /// Group article number (`group_article.artnum`).
     pub artnum: i64,
-    /// Global article identifier (`message.id`).
+    /// Global article identifier (`article.id`).
     pub aid: i64,
     /// Article state (`0..=3`).
     pub state: i64,
@@ -111,7 +111,7 @@ pub struct SummaryRow {
 /// Exact `Message-ID` lookup result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MessageLookup {
-    /// Article identifier (`message.id`).
+    /// Article identifier (`article.id`).
     pub aid: i64,
     /// Article state (`0..=3`).
     pub state: i64,
@@ -209,12 +209,12 @@ pub struct TopicRecord {
     pub group_ids: Vec<i64>,
 }
 
-/// Active epoch summary for a folder.
+/// Active epoch summary for a group.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GroupEpochInfo {
-    /// Folder identifier.
+    /// Group identifier.
     pub id: i64,
-    /// Folder name.
+    /// Group name.
     pub name: String,
     /// Active epoch.
     pub epoch: i64,
@@ -244,11 +244,11 @@ pub struct DbStats {
     pub path: PathBuf,
     /// Main SQLite file size on disk in bytes.
     pub file_bytes: u64,
-    /// Total `message` rows.
+    /// Total `article` rows.
     pub messages: i64,
-    /// Total `membership` rows.
-    pub memberships: i64,
-    /// Amortized database bytes per `membership` row (or `message`).
+    /// Total `group_article` rows.
+    pub group_articles: i64,
+    /// Amortized database bytes per `group_article` (or `article`).
     pub bytes_per_row: f64,
     /// Per-table and per-index size breakdown from `dbstat`.
     pub objects: Vec<TableStat>,
@@ -270,11 +270,11 @@ pub struct PendingBodyTarget {
 /// Selector for [`StoreReader::pending_body_targets`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FetchSelector {
-    /// Most recent `N` articles in the folder (by `num DESC`).
+    /// Most recent `N` articles in the group (by `num DESC`).
     Recent(usize),
-    /// All articles in the folder lacking a cached body.
+    /// All articles in the group lacking a cached body.
     All,
-    /// Specific explicit `aid`s in the folder.
+    /// Specific explicit `aid`s in the group.
     Aids(Vec<Aid>),
 }
 
@@ -298,7 +298,7 @@ pub struct GroupSyncState {
     pub id: GroupId,
     /// Owning server identifier.
     pub server: ServerId,
-    /// Folder / newsgroup name.
+    /// Group / newsgroup name.
     pub name: String,
     /// Active epoch.
     pub epoch: i64,
@@ -329,7 +329,7 @@ pub struct VerifyReport {
     pub strict_tables: usize,
     /// Whether all 20 expected tables exist and are `STRICT`.
     pub all_strict: bool,
-    /// Number of folders whose cached `unread` differed from truth.
+    /// Number of groups whose cached `unread` differed from truth.
     pub unread_mismatches: usize,
     /// Whether persisted `global_marks` + journal match ground truth
     /// bit-for-bit.
@@ -389,8 +389,8 @@ impl StoreReader {
         f(&self.conn)
     }
 
-    /// Resolve a folder specifier (either numeric folder ID or exact
-    /// folder name) to its [`GroupId`].
+    /// Resolve a group specifier (either numeric group ID or exact
+    /// group name) to its [`GroupId`].
     ///
     /// # Errors
     ///
@@ -730,7 +730,7 @@ impl StoreReader {
     }
 
     /// Fetch up to `limit` Summary rows starting at `num > after_num`
-    /// in `folder`'s active epoch (hitting the `(folder, epoch, num)`
+    /// in `group_info`'s active epoch (hitting `(grp, epoch, artnum)`
     /// primary key prefix).
     ///
     /// # Errors
@@ -738,7 +738,7 @@ impl StoreReader {
     /// Returns [`StoreError`] on SQLite query failure.
     pub fn summary_window(
         &self,
-        folder: GroupId,
+        group: GroupId,
         after_num: i64,
         limit: i64,
     ) -> Result<Vec<SummaryRow>, StoreError> {
@@ -746,15 +746,12 @@ impl StoreReader {
             .conn
             .query_row(
                 "SELECT epoch FROM group_info WHERE id = ?1",
-                [folder.get()],
+                [group.get()],
                 |r| r.get(0),
             )
             .optional()?
             .ok_or_else(|| {
-                StoreError::NotFound(format!(
-                    "folder {}",
-                    folder.get()
-                ))
+                StoreError::NotFound(format!("group {}", group.get()))
             })?;
 
         let mut stmt = self.conn.prepare_cached(concat!(
@@ -767,20 +764,17 @@ impl StoreReader {
             "LIMIT ?4"
         ))?;
         let rows = stmt
-            .query_map(
-                (folder.get(), epoch, after_num, limit),
-                |r| {
-                    Ok(SummaryRow {
-                        artnum: r.get(0)?,
-                        aid: r.get(1)?,
-                        state: r.get(2)?,
-                        date: r.get(3)?,
-                        lines: r.get(4)?,
-                        author: r.get(5)?,
-                        subject: r.get(6)?,
-                    })
-                },
-            )?
+            .query_map((group.get(), epoch, after_num, limit), |r| {
+                Ok(SummaryRow {
+                    artnum: r.get(0)?,
+                    aid: r.get(1)?,
+                    state: r.get(2)?,
+                    date: r.get(3)?,
+                    lines: r.get(4)?,
+                    author: r.get(5)?,
+                    subject: r.get(6)?,
+                })
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -856,7 +850,7 @@ impl StoreReader {
             [],
             |r| r.get(0),
         )?;
-        let memberships: i64 = self.conn.query_row(
+        let group_articles: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM group_article",
             [],
             |r| r.get(0),
@@ -900,14 +894,14 @@ impl StoreReader {
         };
         let marks_seq = read_marks_seq(&self.conn)?;
 
-        let denom = memberships.max(messages).max(1) as f64;
+        let denom = group_articles.max(messages).max(1) as f64;
         let bytes_per_row = (file_bytes as f64) / denom;
 
         Ok(DbStats {
             path: self.path.clone(),
             file_bytes,
             messages,
-            memberships,
+            group_articles,
             bytes_per_row,
             objects,
             groups,
@@ -927,9 +921,10 @@ impl StoreReader {
         })
     }
 
-    /// Run `PRAGMA integrity_check`, check all 20 `STRICT` tables,
-    /// check `folder.unread`, and verify `global_marks` bit-for-bit
-    /// against `marks` + `membership` + `message.state == 3`.
+    /// Run `PRAGMA integrity_check`, check all 23 `STRICT` tables,
+    /// check `group_info.unread`, and verify `global_marks`
+    /// bit-for-bit against `mark` + `group_article` +
+    /// `article.state == 3`.
     ///
     /// # Errors
     ///
@@ -994,23 +989,23 @@ impl StoreReader {
         let mut fstmt = self
             .conn
             .prepare("SELECT id, epoch, unread FROM group_info")?;
-        let folders: Vec<(i64, i64, i64)> = fstmt
+        let groups: Vec<(i64, i64, i64)> = fstmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<Vec<_>, _>>()?;
         let mut unread_mismatches = 0usize;
-        for (gid, epoch, cached) in folders {
+        for (gid, epoch, cached) in groups {
             let (_, _, read_bm) = load_group_mark_bitmap(
                 &self.conn,
                 gid,
                 ArticleMark::Read,
             )?;
-            let truth = compute_folder_unread(
+            let truth = compute_group_unread(
                 &self.conn, gid, epoch, &read_bm,
             )?;
             if truth != cached {
                 unread_mismatches += 1;
                 errors.push(format!(
-                    "folder {gid} unread {cached} != {truth}"
+                    "group {gid} unread {cached} != {truth}"
                 ));
             }
         }
@@ -1050,7 +1045,7 @@ impl StoreReader {
         })
     }
 
-    /// Look up an account's `(ServerId, config_json)` by name.
+    /// Look up an server's `(ServerId, config_json)` by name.
     ///
     /// # Errors
     ///
@@ -1096,15 +1091,15 @@ impl StoreReader {
     }
 
     /// Load sync watermarks and `OvSynced`/`ServerGone` bitmaps for
-    /// `folder`.
+    /// `group_info`.
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError`] if `folder` does not exist or query
+    /// Returns [`StoreError`] if `group_info` does not exist or query
     /// fails.
     pub fn group_sync_state(
         &self,
-        folder: GroupId,
+        group: GroupId,
     ) -> Result<GroupSyncState, StoreError> {
         type SyncRow = (
             i64,
@@ -1124,7 +1119,7 @@ impl StoreReader {
                     "active_high, active_count, ov_low, ov_high ",
                     "FROM group_info WHERE id = ?1"
                 ),
-                [folder.get()],
+                [group.get()],
                 |r| {
                     Ok((
                         r.get(0)?,
@@ -1140,7 +1135,7 @@ impl StoreReader {
             )
             .optional()?;
         let Some((
-            account,
+            server,
             name,
             epoch,
             active_low,
@@ -1151,23 +1146,23 @@ impl StoreReader {
         )) = row
         else {
             return Err(StoreError::NotFound(format!(
-                "folder {}",
-                folder.get()
+                "group {}",
+                group.get()
             )));
         };
         let (_, _, ov_synced) = load_sync_range_bitmap(
             &self.conn,
-            folder.get(),
+            group.get(),
             SyncRange::OvSynced,
         )?;
         let (_, _, server_gone) = load_sync_range_bitmap(
             &self.conn,
-            folder.get(),
+            group.get(),
             SyncRange::ServerGone,
         )?;
         Ok(GroupSyncState {
-            id: folder,
-            server: ServerId::new(account),
+            id: group,
+            server: ServerId::new(server),
             name,
             epoch,
             active_low,
@@ -1180,15 +1175,15 @@ impl StoreReader {
         })
     }
 
-    /// Return sorted active-epoch article numbers in `folder` whose
-    /// `message` carries `xflags.forgotten` (`bit 2`).
+    /// Return sorted active-epoch article numbers in `group_info`
+    /// whose `article` carries `xflags.forgotten` (`bit 2`).
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::Sqlite`] on query failure.
     pub fn forgotten_nums(
         &self,
-        folder: GroupId,
+        group: GroupId,
     ) -> Result<Vec<u32>, StoreError> {
         let mut stmt = self.conn.prepare(concat!(
             "SELECT mb.artnum FROM group_article mb ",
@@ -1199,7 +1194,7 @@ impl StoreReader {
             "ORDER BY mb.artnum"
         ))?;
         let rows = stmt
-            .query_map((folder.get(), XFLAG_FORGOTTEN), |r| {
+            .query_map((group.get(), XFLAG_FORGOTTEN), |r| {
                 r.get::<_, i64>(0)
             })?;
         let mut out = Vec::new();
@@ -1211,31 +1206,29 @@ impl StoreReader {
         Ok(out)
     }
 
-    /// Return deduplicated `(num, aid)` targets in `folder`'s active
-    /// epoch whose `message.loc IS NULL` (already cached/pinned and
-    /// crossposted duplicates are excluded).
+    /// Return deduplicated `(num, aid)` targets in `group_info`'s
+    /// active epoch whose `article.loc IS NULL` (already fetched,
+    /// persistent, and crossposted duplicates are excluded).
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError`] if `folder` is missing or SQL fails.
+    /// Returns [`StoreError`] if `group_info` is missing or SQL
+    /// fails.
     pub fn pending_body_targets(
         &self,
-        folder: GroupId,
+        group: GroupId,
         selector: &FetchSelector,
     ) -> Result<Vec<PendingBodyTarget>, StoreError> {
         let epoch: i64 = self
             .conn
             .query_row(
                 "SELECT epoch FROM group_info WHERE id = ?1",
-                [folder.get()],
+                [group.get()],
                 |r| r.get(0),
             )
             .optional()?
             .ok_or_else(|| {
-                StoreError::NotFound(format!(
-                    "folder {}",
-                    folder.get()
-                ))
+                StoreError::NotFound(format!("group {}", group.get()))
             })?;
 
         let mut seen_aids: HashSet<i64> = HashSet::new();
@@ -1254,7 +1247,7 @@ impl StoreReader {
                 ))?;
                 let rows = stmt.query_map(
                     (
-                        folder.get(),
+                        group.get(),
                         epoch,
                         sparse,
                         XFLAG_FORGOTTEN,
@@ -1287,7 +1280,7 @@ impl StoreReader {
                     "ORDER BY mb.artnum ASC"
                 ))?;
                 let rows = stmt.query_map(
-                    (folder.get(), epoch, sparse, XFLAG_FORGOTTEN),
+                    (group.get(), epoch, sparse, XFLAG_FORGOTTEN),
                     |r| {
                         Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
                     },
@@ -1320,7 +1313,7 @@ impl StoreReader {
                     if let Some((num, id)) = stmt
                         .query_row(
                             (
-                                folder.get(),
+                                group.get(),
                                 epoch,
                                 aid.get(),
                                 sparse,
@@ -1533,7 +1526,7 @@ impl StoreReader {
     }
 
     /// Resolve the configured NNTP endpoint (`"host:port"`) for an
-    /// article via `membership -> folder -> account.config`.
+    /// article via `group_article -> group -> server.config`.
     ///
     /// # Errors
     ///

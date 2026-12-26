@@ -14,7 +14,7 @@
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
 //! NNTP batch body checkout (`nnusctl fetch`), `<Message-ID>` online
-//! ancestor healing (`nnusctl heal`), cache `.nnpk` rolling writer,
+//! ancestor referral (`nnusctl refer`), cache `.nnpk` rolling writer,
 //! and read-only body/refer benchmarks.
 
 use std::collections::{HashSet, VecDeque};
@@ -33,13 +33,13 @@ use nnus_pack::{
     Pool, RecordKind, init_pack_dir,
 };
 use nnus_store::{
-    ArticleState, FetchSelector, FetchedBodyUpdate,
-    HealedMessageUpdate, PackMetaUpdate, PendingBodyTarget,
-    StoreReader, StoreWriter, mid_hash, normalize_mid,
-    parse_refs_tokens, parse_rfc2822_timestamp, subj_hash,
+    ArticleState, FetchSelector, FetchedBodyUpdate, PackMetaUpdate,
+    PendingBodyTarget, ReferredArticleUpdate, StoreReader,
+    StoreWriter, mid_hash, normalize_mid, parse_refs_tokens,
+    parse_rfc2822_timestamp, subj_hash,
 };
 use nnus_thread::{
-    HealedStitchItem, stitch_healed_messages,
+    ReferredStitchItem, stitch_referred_articles,
     verify_thread_invariants,
 };
 use serde::Serialize;
@@ -124,9 +124,9 @@ pub struct BodyFetchReport {
 pub struct ReferConfig {
     /// NNTP server `host:port` endpoint.
     pub endpoint: String,
-    /// Starting article ID whose ancestor chain should be healed.
+    /// Starting article ID whose ancestor chain should be referred.
     pub aid: Aid,
-    /// Healing depth (`One` or `Root`).
+    /// Referral depth (`One` or `Root`).
     pub depth: ReferDepth,
     /// Cache pool root directory (`$XDG_CACHE_HOME/nnus/cache`).
     pub cache_dir: PathBuf,
@@ -144,16 +144,16 @@ pub struct ReferReport {
     pub start_aid: i64,
     /// Sparse rows referred (`220`) and upgraded to `Fetched`.
     pub referred: usize,
-    /// Phantoms marked `xflags.remote_absent` after `430`.
+    /// Sparse marked `xflags.remote_absent` after `430`.
     pub marked_absent: usize,
-    /// Phantoms skipped due to active 30-day `remote_absent`
+    /// Sparse skipped due to active 30-day `remote_absent`
     /// cooldown (zero network requests issued).
     pub skipped_cooldown: usize,
     /// `provisional_parent` edges overridden during stitching.
     pub provisional_overrides: usize,
     /// Number of pipelined RTT waves executed.
     pub rounds: usize,
-    /// Post-heal I1–I3 invariant check result.
+    /// Post-refer I1–I3 invariant check result.
     pub invariants_ok: bool,
     /// Combined transmitted NNTP verb audit.
     pub audit: VerbAudit,
@@ -276,7 +276,7 @@ pub struct BodyBenchReport {
 pub struct ReferBenchReport {
     /// Target NNTP endpoint.
     pub endpoint: String,
-    /// Suite name (`"heal"`).
+    /// Suite name (`"refer"`).
     pub suite: String,
     /// Serial `ARTICLE <Message-ID>` probes attempted.
     pub samples: usize,
@@ -473,6 +473,21 @@ impl CachePackRoller {
     }
 }
 
+fn flush_referred_pack(
+    writer: &StoreWriter,
+    updates: &mut Vec<ReferredArticleUpdate>,
+    pack_meta: PackMetaUpdate,
+) -> Result<usize, SyncError> {
+    if updates.is_empty() {
+        writer.upsert_pack_meta(pack_meta)?;
+        Ok(0)
+    } else {
+        let batch = std::mem::take(updates);
+        Ok(writer
+            .upgrade_referred_articles(batch, Some(pack_meta))?)
+    }
+}
+
 fn classify_extra(raw: &[u8]) -> (Option<i64>, Option<String>) {
     let (cls, extra_hdrs) =
         nnus_mime::classify_and_extract_extra(raw);
@@ -536,7 +551,7 @@ async fn fetch_nntp_bodies_inner(
                 let reader = StoreReader::open(&p)?;
                 let Some(gid) = reader.resolve_group(&fname)? else {
                     return Err(SyncError::InvalidArg(format!(
-                        "folder '{fname}' not found"
+                        "group '{fname}' not found"
                     )));
                 };
                 Ok(reader.pending_body_targets(gid, &sel)?)
@@ -762,7 +777,7 @@ async fn fetch_nntp_bodies_inner(
     })
 }
 
-/// Heal missing `Phantom` ancestors along `cfg.aid`'s parent chain
+/// Refer missing `Sparse` ancestors along `cfg.aid`'s parent chain
 /// via pipelined `ARTICLE <Message-ID>` waves (depth cap 74, 30-day
 /// `430` `remote_absent` cooldown, `provisional_parent` override).
 ///
@@ -816,8 +831,8 @@ async fn refer_ancestors_inner(
     let now = cfg.now_secs.unwrap_or_else(now_unix_secs);
 
     let mut conn: Option<NntpConn> = None;
-    let mut heal_roller: Option<CachePackRoller> = None;
-    let mut healed = 0usize;
+    let mut refer_roller: Option<CachePackRoller> = None;
+    let mut referred = 0usize;
     let mut marked_absent = 0usize;
     let mut skipped_cooldown = 0usize;
     let mut provisional_overrides = 0usize;
@@ -897,7 +912,7 @@ async fn refer_ancestors_inner(
         }
 
         let (
-            wave_healed,
+            wave_referred,
             wave_absent,
             wave_overrides,
             returned_roller,
@@ -905,12 +920,12 @@ async fn refer_ancestors_inner(
             let w = Arc::clone(&writer);
             let cache_dir = cfg.cache_dir.clone();
             let dict_path = cfg.dict_path.clone();
-            let mut roller_slot = heal_roller.take();
+            let mut roller_slot = refer_roller.take();
             move || -> Result<
                 (usize, usize, usize, Option<CachePackRoller>),
                 SyncError,
             > {
-                let mut n_healed = 0usize;
+                let mut n_referred = 0usize;
                 let mut n_overrides = 0usize;
 
                 if !found_raw.is_empty() {
@@ -923,7 +938,7 @@ async fn refer_ancestors_inner(
                     }
                     let Some(ref mut roller) = roller_slot else {
                         return Err(SyncError::Task(
-                            "missing heal pack roller".to_owned(),
+                            "missing refer pack roller".to_owned(),
                         ));
                     };
                     let mut updates =
@@ -938,8 +953,8 @@ async fn refer_ancestors_inner(
                             if !updates.is_empty() {
                                 let u =
                                     std::mem::take(&mut updates);
-                                n_healed +=
-                                    w.upgrade_healed_messages(
+                                n_referred +=
+                                    w.upgrade_referred_articles(
                                         u,
                                         Some(sm),
                                     )?;
@@ -953,7 +968,7 @@ async fn refer_ancestors_inner(
                         let rec = roller.append(&w, aid, &raw)?;
                         let (mime_class, extra) =
                             classify_extra(&raw);
-                        updates.push(HealedMessageUpdate {
+                        updates.push(ReferredArticleUpdate {
                             aid,
                             loc: rec.loc,
                             body_h,
@@ -967,7 +982,7 @@ async fn refer_ancestors_inner(
                             refs: parsed.refs_blob,
                             subj_h: parsed.subj_h,
                         });
-                        stitch_items.push(HealedStitchItem {
+                        stitch_items.push(ReferredStitchItem {
                             aid,
                             ref_mids: parsed.ref_mids,
                             refs_malformed: parsed.refs_malformed,
@@ -976,12 +991,12 @@ async fn refer_ancestors_inner(
 
                     if !updates.is_empty() {
                         let meta = roller.sync_current()?;
-                        n_healed += w.upgrade_healed_messages(
+                        n_referred += w.upgrade_referred_articles(
                             updates, meta,
                         )?;
                     }
                     let st =
-                        stitch_healed_messages(&w, &stitch_items)?;
+                        stitch_referred_articles(&w, &stitch_items)?;
                     n_overrides = st.provisional_overrides;
                 }
 
@@ -991,7 +1006,7 @@ async fn refer_ancestors_inner(
                     0
                 };
                 Ok((
-                    n_healed,
+                    n_referred,
                     n_absent,
                     n_overrides,
                     roller_slot,
@@ -1001,8 +1016,8 @@ async fn refer_ancestors_inner(
         .await
         .map_err(|e| SyncError::Task(e.to_string()))??;
 
-        heal_roller = returned_roller;
-        healed += wave_healed;
+        refer_roller = returned_roller;
+        referred += wave_referred;
         marked_absent += wave_absent;
         provisional_overrides += wave_overrides;
     }
@@ -1015,7 +1030,7 @@ async fn refer_ancestors_inner(
 
     Ok(ReferReport {
         start_aid: cfg.aid.get(),
-        referred: healed,
+        referred,
         marked_absent,
         skipped_cooldown,
         provisional_overrides,
@@ -1025,7 +1040,7 @@ async fn refer_ancestors_inner(
     })
 }
 
-/// Refer an entire thread rooted above `cfg.aid` (`A T`), healing
+/// Refer an entire thread rooted above `cfg.aid` (`A T`), referral
 /// ancestors up to root and then iteratively fetching remaining
 /// `Sparse` or `Forgotten` members in the thread up to `cfg.limit`
 /// (default `500`), including cross-group thread members.
@@ -1041,7 +1056,7 @@ pub async fn refer_thread(
     let limit = cfg.limit.max(1);
     let now = cfg.now_secs.unwrap_or_else(now_unix_secs);
 
-    // 1. Heal ancestors up to root first so truncated `References`
+    // 1. Refer ancestors up to root first so truncated `References`
     //    chains discover the true thread root.
     let anc_cfg = ReferConfig {
         endpoint: cfg.endpoint.clone(),
@@ -1232,18 +1247,11 @@ pub async fn refer_thread(
                                     && let Some(sm) =
                                         rlr.seal_active()?
                                 {
-                                    if !updates.is_empty() {
-                                        let u = std::mem::take(
-                                            &mut updates,
-                                        );
-                                        n_ref += w
-                                            .upgrade_healed_messages(
-                                                u,
-                                                Some(sm),
-                                            )?;
-                                    } else {
-                                        w.upsert_pack_meta(sm)?;
-                                    }
+                                    n_ref += flush_referred_pack(
+                                        &w,
+                                        &mut updates,
+                                        sm,
+                                    )?;
                                 }
                                 let body_h =
                                     xxh3_128(&raw).to_le_bytes();
@@ -1252,7 +1260,7 @@ pub async fn refer_thread(
                                 let rec = rlr.append(&w, aid, &raw)?;
                                 let (mime_class, extra) =
                                     classify_extra(&raw);
-                                updates.push(HealedMessageUpdate {
+                                updates.push(ReferredArticleUpdate {
                                     aid,
                                     loc: rec.loc,
                                     body_h,
@@ -1266,7 +1274,7 @@ pub async fn refer_thread(
                                     refs: parsed.refs_blob,
                                     subj_h: parsed.subj_h,
                                 });
-                                stitches.push(HealedStitchItem {
+                                stitches.push(ReferredStitchItem {
                                     aid,
                                     ref_mids: parsed.ref_mids,
                                     refs_malformed: parsed
@@ -1275,11 +1283,11 @@ pub async fn refer_thread(
                             }
                             if !updates.is_empty() {
                                 let meta = rlr.sync_current()?;
-                                n_ref += w.upgrade_healed_messages(
+                                n_ref += w.upgrade_referred_articles(
                                     updates, meta,
                                 )?;
                             }
-                            let _ = stitch_healed_messages(
+                            let _ = stitch_referred_articles(
                                 &w, &stitches,
                             )?;
                         }
@@ -1519,13 +1527,13 @@ pub async fn refer_article(
                         let meta = roller.sync_current()?;
                         let (mime_class, extra) =
                             classify_extra(&raw);
-                        let needs_heal = state
+                        let needs_refer = state
                             == ArticleState::Sparse.as_i64()
                             || (xflags & nnus_store::XFLAG_FORGOTTEN)
                                 != 0;
-                        if needs_heal {
-                            w.upgrade_healed_messages(
-                                vec![HealedMessageUpdate {
+                        if needs_refer {
+                            w.upgrade_referred_articles(
+                                vec![ReferredArticleUpdate {
                                     aid,
                                     loc: rec.loc,
                                     body_h,
@@ -1541,9 +1549,9 @@ pub async fn refer_article(
                                 }],
                                 meta,
                             )?;
-                            let _ = stitch_healed_messages(
+                            let _ = stitch_referred_articles(
                                 &w,
-                                &[HealedStitchItem {
+                                &[ReferredStitchItem {
                                     aid,
                                     ref_mids: parsed.ref_mids,
                                     refs_malformed: parsed
@@ -1716,8 +1724,8 @@ pub async fn restore_forgotten_nntp_article(
                         let (mime_class, extra) =
                             classify_extra(&raw);
                         let meta = roller.sync_current()?;
-                        let _ = w.upgrade_healed_messages(
-                            vec![HealedMessageUpdate {
+                        let _ = w.upgrade_referred_articles(
+                            vec![ReferredArticleUpdate {
                                 aid,
                                 loc: rec.loc,
                                 body_h,
@@ -1733,9 +1741,9 @@ pub async fn restore_forgotten_nntp_article(
                             }],
                             meta,
                         )?;
-                        let _ = stitch_healed_messages(
+                        let _ = stitch_referred_articles(
                             &w,
-                            &[HealedStitchItem {
+                            &[ReferredStitchItem {
                                 aid,
                                 ref_mids: parsed.ref_mids,
                                 refs_malformed: parsed.refs_malformed,
@@ -1788,7 +1796,7 @@ const P7A_BODY_PLAN: [(&str, usize); 5] = [
 /// Returns [`SyncError`] on network, pack, or store failure.
 pub async fn bench_nntp_bodies_readonly(
     endpoint: &str,
-    folder: Option<&str>,
+    group: Option<&str>,
     limit: Option<usize>,
     work_dir: &Path,
     dict_path: Option<&Path>,
@@ -1797,7 +1805,7 @@ pub async fn bench_nntp_bodies_readonly(
     let db_path = work_dir.join("meta.sqlite");
     let cache_dir = work_dir.join("cache");
 
-    let plan: Vec<(String, usize)> = if let Some(g) = folder {
+    let plan: Vec<(String, usize)> = if let Some(g) = group {
         vec![(g.to_owned(), limit.unwrap_or(5_000))]
     } else if let Some(lim) = limit {
         vec![("gmane.emacs.devel".to_owned(), lim)]
@@ -2070,7 +2078,7 @@ fn flush_bench_rows(
     Ok(())
 }
 
-/// Read-only serial `ARTICLE <Message-ID>` healing latency benchmark
+/// Read-only serial `ARTICLE <Message-ID>` referral latency benchmark
 /// (target P50 <= 1 ms with Linux `TCP_QUICKACK`).
 ///
 /// # Errors
@@ -2078,10 +2086,10 @@ fn flush_bench_rows(
 /// Returns [`SyncError`] on connection or protocol failure.
 pub async fn bench_nntp_refer_readonly(
     endpoint: &str,
-    folder: Option<&str>,
+    group: Option<&str>,
     samples: usize,
 ) -> Result<ReferBenchReport, SyncError> {
-    let target_group = folder.unwrap_or("gmane.emacs.devel");
+    let target_group = group.unwrap_or("gmane.emacs.devel");
     let want = samples.clamp(1, 2_000);
 
     let mut conn =

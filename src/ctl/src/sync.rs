@@ -49,15 +49,14 @@ fn resolve_db_path(
 fn resolve_endpoint(
     explicit: Option<&str>,
     db: &Path,
-    account: &str,
+    server: &str,
 ) -> String {
     if let Some(ep) = explicit {
         return ep.to_owned();
     }
     if db.is_file()
         && let Ok(reader) = StoreReader::open(db)
-        && let Ok(Some((_id, cfg_str))) =
-            reader.server_config(account)
+        && let Ok(Some((_id, cfg_str))) = reader.server_config(server)
         && let Ok(Value::Object(map)) =
             serde_json::from_str::<Value>(&cfg_str)
         && let Some(ep) = map.get("endpoint").and_then(Value::as_str)
@@ -82,9 +81,9 @@ pub(crate) fn run_sync(
     err: &mut impl Write,
 ) -> ExitCode {
     let mut overview = false;
-    let mut account = "local-nntp".to_owned();
-    let mut folder: Option<String> = None;
-    let mut server: Option<String> = None;
+    let mut server_name = "local-nntp".to_owned();
+    let mut group: Option<String> = None;
+    let mut endpoint_opt: Option<String> = None;
     let mut db_path: Option<PathBuf> = None;
     let mut conns = 4usize;
     let mut batch = 1_000u32;
@@ -116,7 +115,7 @@ pub(crate) fn run_sync(
                     );
                     return ExitCode::from(2);
                 };
-                account = v.clone();
+                server_name = v.clone();
             }
             "--group" => {
                 i += 1;
@@ -127,7 +126,7 @@ pub(crate) fn run_sync(
                     );
                     return ExitCode::from(2);
                 };
-                folder = Some(v.clone());
+                group = Some(v.clone());
             }
             "--endpoint" => {
                 i += 1;
@@ -138,7 +137,7 @@ pub(crate) fn run_sync(
                     );
                     return ExitCode::from(2);
                 };
-                server = Some(v.clone());
+                endpoint_opt = Some(v.clone());
             }
             "--db" => {
                 i += 1;
@@ -214,10 +213,11 @@ pub(crate) fn run_sync(
             return ExitCode::FAILURE;
         }
     };
-    let endpoint = resolve_endpoint(server.as_deref(), &db, &account);
+    let endpoint =
+        resolve_endpoint(endpoint_opt.as_deref(), &db, &server_name);
 
-    let mut cfg = SyncConfig::new(endpoint, account);
-    cfg.group = folder;
+    let mut cfg = SyncConfig::new(endpoint, server_name);
+    cfg.group = group;
     cfg.max_conns = conns;
     cfg.over_batch_size = batch;
 
@@ -250,13 +250,13 @@ pub(crate) fn run_sync(
             out,
             concat!(
                 "synced groups={} rows={} messages={} ",
-                "memberships={} remaps={} hdr_fallback={} ",
+                "group_articles={} remaps={} hdr_fallback={} ",
                 "net={:.2}s total={:.2}s invariants_ok={}"
             ),
             report.groups_synced,
             report.rows_downloaded,
             report.messages_inserted,
-            report.memberships_inserted,
+            report.group_articles_inserted,
             report.epoch_remaps.len(),
             report.used_hdr_fallback,
             report.network_secs,
@@ -277,11 +277,11 @@ pub(crate) fn run_backfill(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> ExitCode {
-    let mut folder: Option<String> = None;
+    let mut group: Option<String> = None;
     let mut count: Option<u32> = None;
     let mut refetch_forgotten = false;
-    let mut account = "local-nntp".to_owned();
-    let mut server: Option<String> = None;
+    let mut server_name = "local-nntp".to_owned();
+    let mut endpoint_opt: Option<String> = None;
     let mut db_path: Option<PathBuf> = None;
     let mut batch = 1_000u32;
     let mut json = false;
@@ -312,7 +312,7 @@ pub(crate) fn run_backfill(
                     );
                     return ExitCode::from(2);
                 };
-                folder = Some(v.clone());
+                group = Some(v.clone());
             }
             "--count" => {
                 i += 1;
@@ -343,7 +343,7 @@ pub(crate) fn run_backfill(
                     );
                     return ExitCode::from(2);
                 };
-                account = v.clone();
+                server_name = v.clone();
             }
             "--endpoint" => {
                 i += 1;
@@ -354,7 +354,7 @@ pub(crate) fn run_backfill(
                     );
                     return ExitCode::from(2);
                 };
-                server = Some(v.clone());
+                endpoint_opt = Some(v.clone());
             }
             "--batch" => {
                 i += 1;
@@ -399,7 +399,7 @@ pub(crate) fn run_backfill(
         i += 1;
     }
 
-    let Some(folder_name) = folder else {
+    let Some(group_name) = group else {
         let _ = writeln!(err, "backfill: --group is required");
         return ExitCode::from(2);
     };
@@ -418,12 +418,13 @@ pub(crate) fn run_backfill(
             return ExitCode::FAILURE;
         }
     };
-    let endpoint = resolve_endpoint(server.as_deref(), &db, &account);
+    let endpoint =
+        resolve_endpoint(endpoint_opt.as_deref(), &db, &server_name);
 
     let cfg = BackfillConfig {
         endpoint,
-        server_name: account,
-        group: folder_name,
+        server_name,
+        group: group_name,
         count: count.unwrap_or(0),
         refetch_forgotten,
         over_batch_size: batch,
@@ -487,10 +488,10 @@ pub(crate) fn run_fetch(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> ExitCode {
-    let mut folder: Option<String> = None;
+    let mut group: Option<String> = None;
     let mut selector: Option<FetchSelector> = None;
-    let mut account = "local-nntp".to_owned();
-    let mut server: Option<String> = None;
+    let mut server_name = "local-nntp".to_owned();
+    let mut endpoint_opt: Option<String> = None;
     let mut db_path: Option<PathBuf> = None;
     let mut cache_dir: Option<PathBuf> = None;
     let mut dict_path: Option<PathBuf> = None;
@@ -526,7 +527,7 @@ pub(crate) fn run_fetch(
                     );
                     return ExitCode::from(2);
                 };
-                folder = Some(v.clone());
+                group = Some(v.clone());
             }
             "--recent" => {
                 i += 1;
@@ -583,7 +584,7 @@ pub(crate) fn run_fetch(
                     );
                     return ExitCode::from(2);
                 };
-                account = v.clone();
+                server_name = v.clone();
             }
             "--endpoint" => {
                 i += 1;
@@ -594,7 +595,7 @@ pub(crate) fn run_fetch(
                     );
                     return ExitCode::from(2);
                 };
-                server = Some(v.clone());
+                endpoint_opt = Some(v.clone());
             }
             "--cache-dir" => {
                 i += 1;
@@ -679,7 +680,7 @@ pub(crate) fn run_fetch(
         i += 1;
     }
 
-    let Some(folder_name) = folder else {
+    let Some(group_name) = group else {
         let _ = writeln!(err, "fetch: --group is required");
         return ExitCode::from(2);
     };
@@ -697,11 +698,12 @@ pub(crate) fn run_fetch(
             return ExitCode::FAILURE;
         }
     };
-    let endpoint = resolve_endpoint(server.as_deref(), &db, &account);
+    let endpoint =
+        resolve_endpoint(endpoint_opt.as_deref(), &db, &server_name);
 
     let cfg = FetchConfig {
         endpoint,
-        group: folder_name,
+        group: group_name,
         selector: selector.unwrap_or(FetchSelector::Recent(500)),
         cache_dir: cdir,
         dict_path,
@@ -769,8 +771,8 @@ pub(crate) fn run_refer(
     let mut mid_spec: Option<String> = None;
     let mut group_scope: Option<String> = None;
     let mut limit = DEFAULT_REFER_THREAD_LIMIT;
-    let mut account = "local-nntp".to_owned();
-    let mut server: Option<String> = None;
+    let mut server_name = "local-nntp".to_owned();
+    let mut endpoint_opt: Option<String> = None;
     let mut db_path: Option<PathBuf> = None;
     let mut cache_dir: Option<PathBuf> = None;
     let mut dict_path: Option<PathBuf> = None;
@@ -887,7 +889,7 @@ pub(crate) fn run_refer(
                     );
                     return ExitCode::from(2);
                 };
-                account = v.clone();
+                server_name = v.clone();
             }
             "--endpoint" => {
                 i += 1;
@@ -898,7 +900,7 @@ pub(crate) fn run_refer(
                     );
                     return ExitCode::from(2);
                 };
-                server = Some(v.clone());
+                endpoint_opt = Some(v.clone());
             }
             "--cache-dir" => {
                 i += 1;
@@ -986,7 +988,8 @@ pub(crate) fn run_refer(
             return ExitCode::FAILURE;
         }
     };
-    let endpoint = resolve_endpoint(server.as_deref(), &db, &account);
+    let endpoint =
+        resolve_endpoint(endpoint_opt.as_deref(), &db, &server_name);
     let rt = match build_runtime() {
         Ok(r) => r,
         Err(e) => {
@@ -1196,7 +1199,7 @@ fn run_bench_nntp(
     let mut endpoint: Option<String> = None;
     let mut read_only = false;
     let mut suite: Option<String> = None;
-    let mut folder: Option<String> = None;
+    let mut group: Option<String> = None;
     let mut limit: Option<usize> = None;
     let mut dict_path: Option<PathBuf> = None;
     let mut conns = 4usize;
@@ -1240,7 +1243,7 @@ fn run_bench_nntp(
                     );
                     return ExitCode::from(2);
                 };
-                folder = Some(v.clone());
+                group = Some(v.clone());
             }
             "--limit" => {
                 i += 1;
@@ -1355,7 +1358,7 @@ fn run_bench_nntp(
             let report =
                 match rt.block_on(bench_nntp_overview_readonly(
                     &ep,
-                    folder.as_deref(),
+                    group.as_deref(),
                     conns,
                     batch,
                     nnus_nntp::MAX_IN_FLIGHT_DEFAULT,
@@ -1405,7 +1408,7 @@ fn run_bench_nntp(
             let _ = fs::create_dir_all(&work);
             let res = rt.block_on(bench_nntp_bodies_readonly(
                 &ep,
-                folder.as_deref(),
+                group.as_deref(),
                 limit,
                 &work,
                 dict_path.as_deref(),
@@ -1454,7 +1457,7 @@ fn run_bench_nntp(
             let samples = limit.unwrap_or(200);
             let report = match rt.block_on(bench_nntp_refer_readonly(
                 &ep,
-                folder.as_deref(),
+                group.as_deref(),
                 samples,
             )) {
                 Ok(r) => r,
@@ -1475,7 +1478,7 @@ fn run_bench_nntp(
                 let _ = writeln!(
                     out,
                     concat!(
-                        "nntp heal bench endpoint={} samples={} ",
+                        "nntp refer bench endpoint={} samples={} ",
                         "found={} p50={:.3}ms p95={:.3}ms ",
                         "p99={:.3}ms readonly={}"
                     ),
@@ -1499,7 +1502,7 @@ fn run_bench_nntp(
                 err,
                 concat!(
                     "bench nntp: --suite must be one of ",
-                    "'overview', 'bodies', or 'heal'"
+                    "'overview', 'bodies', or 'refer'"
                 )
             );
             ExitCode::from(2)

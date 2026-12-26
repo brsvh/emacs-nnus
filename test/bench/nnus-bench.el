@@ -97,7 +97,7 @@
   (let* ((n 10000)
          (one (nnus-bench--make-frame
                ?e
-               "{\"m\":\"folder.counts\",\"p\":{\"rows\":[[12,341,2,347361]]}}"))
+               "{\"m\":\"group.counts\",\"p\":{\"rows\":[[12,341,2,347361]]}}"))
          (data (apply #'concat (make-list n one)))
          (len (length data))
          (buf (nnus-ipc--make-process-buffer " *nnus-bench-notify*"))

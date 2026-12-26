@@ -53,7 +53,7 @@ pub enum SyncError {
     #[error("sync task failed: {0}")]
     Task(String),
 
-    /// Invalid configuration or missing folder.
+    /// Invalid configuration or missing group.
     #[error("invalid sync argument: {0}")]
     InvalidArg(String),
 }

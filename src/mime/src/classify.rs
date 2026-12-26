@@ -13,11 +13,11 @@
 // You should have received a copy of the GNU General Public License
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
-//! 8-bit `message.mime_class` bitmask definitions and detection.
+//! 8-bit `article.mime_class` bitmask definitions and detection.
 
 use serde::{Deserialize, Serialize};
 
-/// 8-bit classification bitmask matching SQLite `message.mime_class`
+/// 8-bit classification bitmask matching SQLite `article.mime_class`
 /// and multi-value search index classification.
 #[derive(
     Debug,
@@ -69,7 +69,7 @@ impl MimeClass {
         self.0
     }
 
-    /// Return the bitmask as `i64` for SQLite `message.mime_class`.
+    /// Return the bitmask as `i64` for SQLite `article.mime_class`.
     #[must_use]
     pub const fn as_i64(self) -> i64 {
         self.0 as i64

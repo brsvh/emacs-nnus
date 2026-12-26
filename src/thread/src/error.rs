@@ -43,9 +43,9 @@ pub enum ThreadError {
         current: u64,
     },
 
-    /// Target folder identifier or name was not found.
-    #[error("folder not found: {0}")]
-    FolderNotFound(String),
+    /// Target group identifier or name was not found.
+    #[error("group not found: {0}")]
+    GroupNotFound(String),
 
     /// Caller supplied an invalid CLI or API argument.
     #[error("invalid argument: {0}")]

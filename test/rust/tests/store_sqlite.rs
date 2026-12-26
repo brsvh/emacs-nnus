@@ -79,7 +79,7 @@ fn epoch_coexistence_query_plan_and_mid_hash_collision()
     let acct = writer
         .ensure_server("imap", "work", "{}")
         .map_err(|e| e.to_string())?;
-    let folder = writer
+    let group = writer
         .ensure_group(acct, "INBOX", 1)
         .map_err(|e| e.to_string())?;
 
@@ -124,23 +124,35 @@ fn epoch_coexistence_query_plan_and_mid_hash_collision()
     let ep100 = Epoch::new(100);
     let ep200 = Epoch::new(200);
     writer
-        .rotate_group_epoch(folder, ep100)
+        .rotate_group_epoch(group, ep100)
         .map_err(|e| e.to_string())?;
     writer
-        .add_membership(folder, ep100, 1, aid1, 0)
+        .add_group_article(group, ep100, 1, aid1, 0)
         .map_err(|e| e.to_string())?;
     writer
-        .add_membership_keyword(acct, folder, ep100, 1, "$Important")
+        .add_group_article_keyword(
+            acct,
+            group,
+            ep100,
+            1,
+            "$Important",
+        )
         .map_err(|e| e.to_string())?;
 
     writer
-        .rotate_group_epoch(folder, ep200)
+        .rotate_group_epoch(group, ep200)
         .map_err(|e| e.to_string())?;
     writer
-        .add_membership(folder, ep200, 1, aid2, 0)
+        .add_group_article(group, ep200, 1, aid2, 0)
         .map_err(|e| e.to_string())?;
     writer
-        .add_membership_keyword(acct, folder, ep200, 1, "$Important")
+        .add_group_article_keyword(
+            acct,
+            group,
+            ep200,
+            1,
+            "$Important",
+        )
         .map_err(|e| e.to_string())?;
     writer.shutdown().map_err(|e| e.to_string())?;
 
@@ -165,7 +177,7 @@ fn epoch_coexistence_query_plan_and_mid_hash_collision()
         .map_err(|e| e.to_string())?;
     assert!(
         plan_mem.iter().any(|l| l.contains("PRIMARY KEY")),
-        "unexpected membership plan: {plan_mem:?}"
+        "unexpected group_article plan: {plan_mem:?}"
     );
     let plan_kw = reader
         .explain_query_plan(concat!(
@@ -175,7 +187,7 @@ fn epoch_coexistence_query_plan_and_mid_hash_collision()
         .map_err(|e| e.to_string())?;
     assert!(
         plan_kw.iter().any(|l| l.contains("PRIMARY KEY")),
-        "unexpected membership_kw plan: {plan_kw:?}"
+        "unexpected group_article_kw plan: {plan_kw:?}"
     );
 
     let rep = reader.verify().map_err(|e| e.to_string())?;
@@ -222,7 +234,7 @@ fn global_marks_four_write_paths_and_snapshot_rebuild()
     let aid_u32 =
         u32::try_from(aid_i64).map_err(|e| e.to_string())?;
 
-    // Path 1: marks(folder, kind) updates -> read_all & ticked_any.
+    // Path 1: marks(group, kind) updates -> read_all & ticked_any.
     writer
         .apply_marks(fa, vec![10], MarkOp::Read)
         .map_err(|e| e.to_string())?;
@@ -233,21 +245,21 @@ fn global_marks_four_write_paths_and_snapshot_rebuild()
     assert!(gm1.bitmap(GlobalMarkKind::ReadAll).contains(aid_u32));
     assert!(gm1.bitmap(GlobalMarkKind::TickedAny).contains(aid_u32));
 
-    // Path 2: adding unread membership in fb clears read_all.
+    // Path 2: adding unread group_article in fb clears read_all.
     writer
-        .add_membership(fb, Epoch::new(0), 20, aid, 0)
+        .add_group_article(fb, Epoch::new(0), 20, aid, 0)
         .map_err(|e| e.to_string())?;
     let gm2 = writer.global_marks().map_err(|e| e.to_string())?;
     assert!(!gm2.bitmap(GlobalMarkKind::ReadAll).contains(aid_u32));
 
     // Path 3a: deleting unique unread copy in fb restores read_all.
     writer
-        .delete_memberships(fb, Epoch::new(0), vec![20])
+        .delete_group_articles(fb, Epoch::new(0), vec![20])
         .map_err(|e| e.to_string())?;
     let gm3a = writer.global_marks().map_err(|e| e.to_string())?;
     assert!(gm3a.bitmap(GlobalMarkKind::ReadAll).contains(aid_u32));
 
-    // Path 4: pin / unpin toggles global_marks[Pinned].
+    // Path 4: pin / unpin toggles global_marks[Persistent].
     writer
         .set_persistent(vec![aid], true)
         .map_err(|e| e.to_string())?;
@@ -257,9 +269,9 @@ fn global_marks_four_write_paths_and_snapshot_rebuild()
     );
 
     // Path 3b: deleting final active copy clears read/tick/dormant
-    // while keeping pinned until unpinned.
+    // while keeping persistent until unpersisted.
     writer
-        .delete_memberships(fa, Epoch::new(0), vec![10])
+        .delete_group_articles(fa, Epoch::new(0), vec![10])
         .map_err(|e| e.to_string())?;
     let gm3b = writer.global_marks().map_err(|e| e.to_string())?;
     assert!(!gm3b.bitmap(GlobalMarkKind::ReadAll).contains(aid_u32));
@@ -278,9 +290,9 @@ fn global_marks_four_write_paths_and_snapshot_rebuild()
         !gm4b.bitmap(GlobalMarkKind::Persistent).contains(aid_u32)
     );
 
-    // Re-add an active membership, mark read+dormant, pin, snapshot.
+    // Re-add an active group_article, mark read+dormant, snapshot.
     writer
-        .add_membership(fa, Epoch::new(0), 11, aid, 0)
+        .add_group_article(fa, Epoch::new(0), 11, aid, 0)
         .map_err(|e| e.to_string())?;
     writer
         .apply_marks(fa, vec![11], MarkOp::Read)
@@ -396,7 +408,7 @@ fn cli_import_mark_stats_verify_and_100x_sigkill_recovery()
     let stats_val: serde_json::Value =
         serde_json::from_slice(&stats.stdout)
             .map_err(|e| e.to_string())?;
-    assert_eq!(stats_val["memberships"], 1500);
+    assert_eq!(stats_val["group_articles"], 1500);
 
     let verify = Command::new(&nnusctl)
         .args(["db", "verify", "--db"])

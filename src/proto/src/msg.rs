@@ -410,9 +410,9 @@ pub struct ArticleThreadWire {
 pub struct ArticleGetResult {
     /// Article identifier.
     pub aid: i64,
-    /// Storage residency state (`2` cached, `3` archived/pinned).
+    /// Storage residency state (`2` fetched, `3` persistent).
     pub state: i64,
-    /// 8-bit `message.mime_class` bitmask.
+    /// 8-bit `article.mime_class` bitmask.
     pub mime_class: u32,
     /// Ordered UTF-8 decoded display headers `[name, value]`.
     pub headers: Vec<[String; 2]>,

@@ -37,6 +37,28 @@ or tmpfs
 .I stage/
 bypass files.
 .TP
+.B rpc
+[\fB\-\-socket\fR \fIPATH\fR]
+.I METHOD
+[\fIJSON_PARAMS\fR]
+Connect to
+.BR nnusd (1),
+complete the
+.B hello
+handshake (unless
+.I METHOD
+is
+.BR hello ),
+invoke
+.I METHOD
+with the JSON object
+.I JSON_PARAMS
+(default
+.BR {} ),
+and print the raw JSON result on stdout.
+Exits with status 0 on success, 1 on RPC error, 2 on invalid arguments,
+and 3 when the daemon is not running.
+.TP
 .B pack dict-train
 .B \-\-scope
 .I SCOPE
@@ -109,6 +131,20 @@ Set the subscription level (1\-5 subscribed, 6\-7 unsubscribed, 8
 zombie, 9 killed) of
 .IR GROUP .
 .TP
+.B group describe
+[\fB\-\-server\fR \fINAME\fR]
+[\fB\-\-group\fR \fIGROUP\fR]
+[\fB\-\-endpoint\fR \fIHOST:PORT\fR]
+[\fB\-\-refresh\fR]
+[\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
+Display cached newsgroup descriptions from
+.I meta.sqlite
+or fetch and persist them via read-only NNTP
+.B LIST NEWSGROUPS
+on first query or when
+.B \-\-refresh
+is specified.
+.TP
 .B topic
 \fBlist\fR|\fBcreate\fR|\fBrename\fR|\fBindent\fR|\fBmove\fR|\fBdelete\fR
 [\fIARGS\fR]
@@ -124,8 +160,9 @@ cycle checking.
 .I OP
 [\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
 Update group marks (read, unread, tick, untick, dormant, undormant,
-expirable, unexpirable, kill, unkill, replied, unreplied) and keep
-global_marks synchronized.
+expirable, unexpirable, kill, unkill, replied, unreplied, seen, unseen,
+forwarded, unforwarded, saved, unsaved, downloadable, undownloadable)
+and keep global_marks synchronized.
 .TP
 .B thread dump
 .I GROUP
@@ -133,7 +170,7 @@ global_marks synchronized.
 [\fB\-\-at\fR first|last|unread-first]
 [\fB\-\-before\fR \fIN\fR]
 [\fB\-\-after\fR \fIM\fR]
-[\fB\-\-sort\fR activity|date|num]
+[\fB\-\-sort\fR activity|date|artnum]
 [\fB\-\-mode\fR threaded|flat]
 [\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
 Render an ASCII discussion tree slice or versioned JSON snapshot for

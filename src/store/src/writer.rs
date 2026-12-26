@@ -39,7 +39,7 @@ use crate::marks::{
     SyncRange, encode_aids_blob, serialize_bitmap,
 };
 use crate::recovery::{
-    RecoveryReport, compute_aid_global_state, compute_folder_unread,
+    RecoveryReport, compute_aid_global_state, compute_group_unread,
     load_all_agg_group_marks, load_group_mark_bitmap,
     load_sync_range_bitmap, persist_global_marks_snapshot,
     read_marks_seq, recover_connection,
@@ -92,10 +92,10 @@ pub struct OverviewRow {
 pub struct ImportBatchResult {
     /// Total rows processed in this batch.
     pub rows_processed: usize,
-    /// Newly created `message` rows.
+    /// Newly created `article` rows.
     pub messages_inserted: usize,
-    /// Newly created `membership` rows.
-    pub memberships_inserted: usize,
+    /// Newly created `group_article` rows.
+    pub group_articles_inserted: usize,
 }
 
 /// Entry from NNTP `LIST ACTIVE` to upsert into `group_info`.
@@ -111,12 +111,12 @@ pub struct ActiveGroupEntry {
     pub status: String,
 }
 
-/// Summary returned after mutating folder marks.
+/// Summary returned after mutating group marks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MarkUpdateResult {
     /// Group identifier updated.
     pub group_id: i64,
-    /// New cached `folder.unread` count.
+    /// New cached `group_info.unread` count.
     pub unread: i64,
     /// New `marks.version` counter.
     pub version: i64,
@@ -172,7 +172,7 @@ pub struct FetchedBodyUpdate {
 
 /// Referred sparse/header update applied after packfile `fdatasync`.
 #[derive(Debug, Clone)]
-pub struct HealedMessageUpdate {
+pub struct ReferredArticleUpdate {
     /// Target article identifier upgraded in place.
     pub aid: Aid,
     /// Packed `.nnpk` location.
@@ -202,12 +202,12 @@ pub struct HealedMessageUpdate {
 /// Summary returned after an NNTP numbering-reset epoch remap.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct EpochRemapResult {
-    /// Previous folder epoch preserved for 30-day orphan audit.
+    /// Previous group epoch preserved for 30-day orphan audit.
     pub old_epoch: i64,
-    /// Newly active folder epoch.
+    /// Newly active group epoch.
     pub new_epoch: i64,
-    /// New-epoch memberships matched to existing `message` rows.
-    pub remapped_memberships: usize,
+    /// New-epoch group_articles matched to existing `article` rows.
+    pub remapped_articles: usize,
     /// Total mark bits migrated across read/ticked/dormant/expirable.
     pub marks_migrated: usize,
     /// Total mark bits that could not be matched in the new epoch.
@@ -222,7 +222,7 @@ impl OverviewRow {
         reason = "mirrors the 9-column RFC 3977 overview row"
     )]
     pub fn from_fields(
-        folder_name: &str,
+        group_name: &str,
         num: u32,
         subject: String,
         author: String,
@@ -232,7 +232,7 @@ impl OverviewRow {
         bytes: Option<i64>,
         lines: Option<i64>,
     ) -> Option<Self> {
-        let group = folder_name.trim();
+        let group = group_name.trim();
         let norm_mid = normalize_mid(mid_raw);
         if group.is_empty() || norm_mid.is_empty() {
             return None;
@@ -293,14 +293,14 @@ type WriteTxJob = Box<
 >;
 
 enum WriteCmd {
-    EnsureAccount {
+    EnsureServer {
         kind: String,
         name: String,
         config: String,
         reply: Reply<ServerId>,
     },
-    EnsureFolder {
-        account: ServerId,
+    EnsureGroup {
+        server: ServerId,
         name: String,
         kind: i64,
         level: i64,
@@ -371,12 +371,12 @@ enum WriteCmd {
         reply: Reply<()>,
     },
     ImportOverviews {
-        account: ServerId,
+        server: ServerId,
         rows: Vec<OverviewRow>,
         reply: Reply<ImportBatchResult>,
     },
     ApplyMarks {
-        folder: GroupId,
+        group: GroupId,
         nums: Vec<u32>,
         op: MarkOp,
         reply: Reply<MarkUpdateResult>,
@@ -398,16 +398,16 @@ enum WriteCmd {
         op: MarkOp,
         reply: Reply<MarkUpdateResult>,
     },
-    AddMembership {
-        folder: GroupId,
+    AddGroupArticle {
+        group: GroupId,
         epoch: Epoch,
         num: u32,
         aid: Aid,
         sflags: i64,
         reply: Reply<()>,
     },
-    DeleteMemberships {
-        folder: GroupId,
+    DeleteGroupArticles {
+        group: GroupId,
         epoch: Epoch,
         nums: Vec<u32>,
         reply: Reply<usize>,
@@ -417,8 +417,8 @@ enum WriteCmd {
         persistent: bool,
         reply: Reply<()>,
     },
-    RotateFolderEpoch {
-        folder: GroupId,
+    RotateGroupEpoch {
+        group: GroupId,
         new_epoch: Epoch,
         reply: Reply<()>,
     },
@@ -431,26 +431,26 @@ enum WriteCmd {
         state: i64,
         reply: Reply<Aid>,
     },
-    AddMembershipKeyword {
-        account: ServerId,
-        folder: GroupId,
+    AddGroupArticleKeyword {
+        server: ServerId,
+        group: GroupId,
         epoch: Epoch,
         num: u32,
         keyword: String,
         reply: Reply<()>,
     },
-    SetFolderPolicy {
-        folder: GroupId,
+    SetGroupParams {
+        group: GroupId,
         policy: Option<String>,
         reply: Reply<()>,
     },
-    UpdateAccountCaps {
-        account: ServerId,
+    UpdateServerCaps {
+        server: ServerId,
         caps: String,
         reply: Reply<()>,
     },
-    UpdateFolderWatermarks {
-        folder: GroupId,
+    UpdateGroupWatermarks {
+        group: GroupId,
         active_low: Option<i64>,
         active_high: Option<i64>,
         active_count: Option<i64>,
@@ -458,14 +458,14 @@ enum WriteCmd {
         ov_high: Option<i64>,
         reply: Reply<()>,
     },
-    MarkFolderRanges {
-        folder: GroupId,
+    MarkGroupRanges {
+        group: GroupId,
         kind: SyncRange,
         ranges: Vec<(u32, u32)>,
         reply: Reply<()>,
     },
-    RemapFolderEpoch {
-        folder: GroupId,
+    RemapGroupEpoch {
+        group: GroupId,
         new_epoch: Epoch,
         num_mids: Vec<(u32, String)>,
         reply: Reply<EpochRemapResult>,
@@ -505,8 +505,8 @@ enum WriteCmd {
         pack_meta: Option<PackMetaUpdate>,
         reply: Reply<usize>,
     },
-    UpgradeHealedMessages {
-        updates: Vec<HealedMessageUpdate>,
+    UpgradeReferredArticles {
+        updates: Vec<ReferredArticleUpdate>,
         pack_meta: Option<PackMetaUpdate>,
         reply: Reply<usize>,
     },
@@ -618,7 +618,7 @@ impl StoreWriter {
         &self.recovery
     }
 
-    /// Ensure an `account` row exists and return its [`ServerId`].
+    /// Ensure an `server` row exists and return its [`ServerId`].
     ///
     /// # Errors
     ///
@@ -629,7 +629,7 @@ impl StoreWriter {
         name: &str,
         config: &str,
     ) -> Result<ServerId, StoreError> {
-        self.call(|reply| WriteCmd::EnsureAccount {
+        self.call(|reply| WriteCmd::EnsureServer {
             kind: kind.to_owned(),
             name: name.to_owned(),
             config: config.to_owned(),
@@ -637,7 +637,7 @@ impl StoreWriter {
         })
     }
 
-    /// Ensure a `group_info` row exists under `account` with default
+    /// Ensure a `group_info` row exists under `server` with default
     /// subscribed level (`3`) and return its [`GroupId`].
     ///
     /// # Errors
@@ -645,19 +645,19 @@ impl StoreWriter {
     /// Returns [`StoreError`] on SQLite or channel failure.
     pub fn ensure_group(
         &self,
-        account: ServerId,
+        server: ServerId,
         name: &str,
         kind: i64,
     ) -> Result<GroupId, StoreError> {
         self.ensure_group_with_level(
-            account,
+            server,
             name,
             kind,
             LEVEL_DEFAULT_SUBSCRIBED,
         )
     }
 
-    /// Ensure a `group_info` row exists under `account`, inserting
+    /// Ensure a `group_info` row exists under `server`, inserting
     /// with `level` (`1..=9`) if newly created (does not overwrite
     /// an existing group's level).
     ///
@@ -667,14 +667,14 @@ impl StoreWriter {
     /// SQLite fails.
     pub fn ensure_group_with_level(
         &self,
-        account: ServerId,
+        server: ServerId,
         name: &str,
         kind: i64,
         level: i64,
     ) -> Result<GroupId, StoreError> {
         let lv = validate_group_level(level)?;
-        self.call(|reply| WriteCmd::EnsureFolder {
-            account,
+        self.call(|reply| WriteCmd::EnsureGroup {
+            server,
             name: name.to_owned(),
             kind,
             level: lv,
@@ -843,7 +843,7 @@ impl StoreWriter {
     }
 
     /// Delete a topic, re-parenting its child topics to its own
-    /// parent and clearing its `group_topic` memberships.
+    /// parent and clearing its `group_topic` group_articles.
     ///
     /// # Errors
     ///
@@ -921,32 +921,32 @@ impl StoreWriter {
     /// Returns [`StoreError`] on SQLite or channel failure.
     pub fn import_overviews(
         &self,
-        account: ServerId,
+        server: ServerId,
         rows: Vec<OverviewRow>,
     ) -> Result<ImportBatchResult, StoreError> {
         self.call(|reply| WriteCmd::ImportOverviews {
-            account,
+            server,
             rows,
             reply,
         })
     }
 
     /// Apply a mark operation (`read`/`unread`/`tick`/...) to `nums`
-    /// inside `folder`, updating `mark`, `group_info.unread`, and
+    /// inside `group_info`, updating `mark`, `group_info.unread`, and
     /// `global_marks` atomically.
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError`] if `folder` does not exist or write
+    /// Returns [`StoreError`] if `group_info` does not exist or write
     /// fails.
     pub fn apply_marks(
         &self,
-        folder: GroupId,
+        group: GroupId,
         nums: Vec<u32>,
         op: MarkOp,
     ) -> Result<MarkUpdateResult, StoreError> {
         self.call(|reply| WriteCmd::ApplyMarks {
-            folder,
+            group,
             nums,
             op,
             reply,
@@ -1022,22 +1022,22 @@ impl StoreWriter {
         })
     }
 
-    /// Insert a single `membership` row for an existing `aid` and run
-    /// `recalc_global_marks`.
+    /// Insert a single `group_article` row for an existing `aid` and
+    /// run `recalc_global_marks`.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError`] on SQLite or channel failure.
-    pub fn add_membership(
+    pub fn add_group_article(
         &self,
-        folder: GroupId,
+        group: GroupId,
         epoch: Epoch,
         num: u32,
         aid: Aid,
         sflags: i64,
     ) -> Result<(), StoreError> {
-        self.call(|reply| WriteCmd::AddMembership {
-            folder,
+        self.call(|reply| WriteCmd::AddGroupArticle {
+            group,
             epoch,
             num,
             aid,
@@ -1046,20 +1046,20 @@ impl StoreWriter {
         })
     }
 
-    /// Delete `membership` rows in `(folder, epoch, nums)` and run
+    /// Delete `group_article` rows in `(group, epoch, nums)` and run
     /// `recalc_global_marks` for all affected `aid`s.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError`] on SQLite or channel failure.
-    pub fn delete_memberships(
+    pub fn delete_group_articles(
         &self,
-        folder: GroupId,
+        group: GroupId,
         epoch: Epoch,
         nums: Vec<u32>,
     ) -> Result<usize, StoreError> {
-        self.call(|reply| WriteCmd::DeleteMemberships {
-            folder,
+        self.call(|reply| WriteCmd::DeleteGroupArticles {
+            group,
             epoch,
             nums,
             reply,
@@ -1085,25 +1085,25 @@ impl StoreWriter {
         })
     }
 
-    /// Advance `folder.epoch` to `new_epoch`, preserving older-epoch
-    /// `membership` rows without PK conflicts.
+    /// Advance `group_info.epoch` to `new_epoch`, preserving
+    /// older-epoch `group_article` rows without PK conflicts.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError`] on SQLite or channel failure.
     pub fn rotate_group_epoch(
         &self,
-        folder: GroupId,
+        group: GroupId,
         new_epoch: Epoch,
     ) -> Result<(), StoreError> {
-        self.call(|reply| WriteCmd::RotateFolderEpoch {
-            folder,
+        self.call(|reply| WriteCmd::RotateGroupEpoch {
+            group,
             new_epoch,
             reply,
         })
     }
 
-    /// Insert a `message` row using an explicit `mid_h` while still
+    /// Insert a `article` row using an explicit `mid_h` while still
     /// enforcing the single-writer `(mid_h, mid)` deduplication rule.
     ///
     /// # Errors
@@ -1129,22 +1129,22 @@ impl StoreWriter {
         })
     }
 
-    /// Attach an IMAP/Gmail keyword to `(folder, epoch, num)`.
+    /// Attach an IMAP/Gmail keyword to `(group, epoch, num)`.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError`] on SQLite or channel failure.
-    pub fn add_membership_keyword(
+    pub fn add_group_article_keyword(
         &self,
-        account: ServerId,
-        folder: GroupId,
+        server: ServerId,
+        group: GroupId,
         epoch: Epoch,
         num: u32,
         keyword: &str,
     ) -> Result<(), StoreError> {
-        self.call(|reply| WriteCmd::AddMembershipKeyword {
-            account,
-            folder,
+        self.call(|reply| WriteCmd::AddGroupArticleKeyword {
+            server,
+            group,
             epoch,
             num,
             keyword: keyword.to_owned(),
@@ -1152,57 +1152,57 @@ impl StoreWriter {
         })
     }
 
-    /// Set or clear the JSON `policy` string for `folder`.
+    /// Set or clear the JSON `policy` string for `group_info`.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError`] on SQLite or channel failure.
     pub fn set_group_params(
         &self,
-        folder: GroupId,
+        group: GroupId,
         policy: Option<&str>,
     ) -> Result<(), StoreError> {
-        self.call(|reply| WriteCmd::SetFolderPolicy {
-            folder,
+        self.call(|reply| WriteCmd::SetGroupParams {
+            group,
             policy: policy.map(str::to_owned),
             reply,
         })
     }
 
     /// Cache the latest server `CAPABILITIES`/`OVERVIEW.FMT` JSON
-    /// snapshot on `account.caps`.
+    /// snapshot on `server.caps`.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError`] on SQLite or channel failure.
     pub fn update_server_caps(
         &self,
-        account: ServerId,
+        server: ServerId,
         caps_json: &str,
     ) -> Result<(), StoreError> {
-        self.call(|reply| WriteCmd::UpdateAccountCaps {
-            account,
+        self.call(|reply| WriteCmd::UpdateServerCaps {
+            server,
             caps: caps_json.to_owned(),
             reply,
         })
     }
 
-    /// Update server and overview watermarks on `folder`.
+    /// Update server and overview watermarks on `group_info`.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError`] on SQLite or channel failure.
     pub fn update_group_watermarks(
         &self,
-        folder: GroupId,
+        group: GroupId,
         active_low: Option<i64>,
         active_high: Option<i64>,
         active_count: Option<i64>,
         ov_low: Option<i64>,
         ov_high: Option<i64>,
     ) -> Result<(), StoreError> {
-        self.call(|reply| WriteCmd::UpdateFolderWatermarks {
-            folder,
+        self.call(|reply| WriteCmd::UpdateGroupWatermarks {
+            group,
             active_low,
             active_high,
             active_count,
@@ -1220,12 +1220,12 @@ impl StoreWriter {
     /// Returns [`StoreError`] on SQLite or channel failure.
     pub fn mark_group_ranges(
         &self,
-        folder: GroupId,
+        group: GroupId,
         kind: SyncRange,
         ranges: Vec<(u32, u32)>,
     ) -> Result<(), StoreError> {
-        self.call(|reply| WriteCmd::MarkFolderRanges {
-            folder,
+        self.call(|reply| WriteCmd::MarkGroupRanges {
+            group,
             kind,
             ranges,
             reply,
@@ -1234,20 +1234,20 @@ impl StoreWriter {
 
     /// Execute NNTP numbering-reset epoch remap atomically:
     /// archive old mark bitmaps under `kind = 100 + old_kind`, insert
-    /// new-epoch memberships matched by `(mid_h, mid)`, migrate
-    /// marks, advance `folder.epoch`, and update `global_marks`.
+    /// new-epoch group_articles matched by `(mid_h, mid)`, migrate
+    /// marks, advance `group_info.epoch`, and update `global_marks`.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError`] on SQLite or channel failure.
     pub fn remap_group_epoch(
         &self,
-        folder: GroupId,
+        group: GroupId,
         new_epoch: Epoch,
         num_mids: Vec<(u32, String)>,
     ) -> Result<EpochRemapResult, StoreError> {
-        self.call(|reply| WriteCmd::RemapFolderEpoch {
-            folder,
+        self.call(|reply| WriteCmd::RemapGroupEpoch {
+            group,
             new_epoch,
             num_mids,
             reply,
@@ -1353,7 +1353,7 @@ impl StoreWriter {
     }
 
     /// Commit fetched body locations strictly after packfile
-    /// `fdatasync`), updating `message`, `pack`, and
+    /// `fdatasync`), updating `article`, `pack`, and
     /// `index_queue(op = 2)`.
     ///
     /// # Errors
@@ -1379,12 +1379,12 @@ impl StoreWriter {
     /// # Errors
     ///
     /// Returns [`StoreError`] on SQLite or channel failure.
-    pub fn upgrade_healed_messages(
+    pub fn upgrade_referred_articles(
         &self,
-        updates: Vec<HealedMessageUpdate>,
+        updates: Vec<ReferredArticleUpdate>,
         pack_meta: Option<PackMetaUpdate>,
     ) -> Result<usize, StoreError> {
-        self.call(|reply| WriteCmd::UpgradeHealedMessages {
+        self.call(|reply| WriteCmd::UpgradeReferredArticles {
             updates,
             pack_meta,
             reply,
@@ -1414,7 +1414,7 @@ impl StoreWriter {
     /// single-writer thread.
     ///
     /// Intended for higher-layer engines (`nnus-thread`, `nnus-sync`)
-    /// that mutate `message` topology or auxiliary tables while
+    /// that mutate `article` topology or auxiliary tables while
     /// preserving the single-writer SQLite invariant without cyclic
     /// crate dependencies.
     ///
@@ -1515,7 +1515,7 @@ impl WriterEngine {
     fn run(&mut self, rx: mpsc::Receiver<WriteCmd>) {
         for cmd in rx {
             match cmd {
-                WriteCmd::EnsureAccount {
+                WriteCmd::EnsureServer {
                     kind,
                     name,
                     config,
@@ -1525,15 +1525,15 @@ impl WriterEngine {
                         self.ensure_server(&kind, &name, &config),
                     );
                 }
-                WriteCmd::EnsureFolder {
-                    account,
+                WriteCmd::EnsureGroup {
+                    server,
                     name,
                     kind,
                     level,
                     reply,
                 } => {
                     let _ = reply.send(self.ensure_group_with_level(
-                        account, &name, kind, level,
+                        server, &name, kind, level,
                     ));
                 }
                 WriteCmd::SetGroupLevel {
@@ -1641,21 +1641,21 @@ impl WriterEngine {
                     );
                 }
                 WriteCmd::ImportOverviews {
-                    account,
+                    server,
                     rows,
                     reply,
                 } => {
                     let _ = reply
-                        .send(self.import_overviews(account, &rows));
+                        .send(self.import_overviews(server, &rows));
                 }
                 WriteCmd::ApplyMarks {
-                    folder,
+                    group,
                     nums,
                     op,
                     reply,
                 } => {
                     let _ = reply
-                        .send(self.apply_marks(folder, &nums, op));
+                        .send(self.apply_marks(group, &nums, op));
                 }
                 WriteCmd::CatchupGroup { group, all, reply } => {
                     let _ =
@@ -1679,27 +1679,28 @@ impl WriterEngine {
                     let _ = reply
                         .send(self.mark_same_subject(group, aid, op));
                 }
-                WriteCmd::AddMembership {
-                    folder,
+                WriteCmd::AddGroupArticle {
+                    group,
                     epoch,
                     num,
                     aid,
                     sflags,
                     reply,
                 } => {
-                    let _ = reply.send(self.add_membership(
-                        folder, epoch, num, aid, sflags,
+                    let _ = reply.send(self.add_group_article(
+                        group, epoch, num, aid, sflags,
                     ));
                 }
-                WriteCmd::DeleteMemberships {
-                    folder,
+                WriteCmd::DeleteGroupArticles {
+                    group,
                     epoch,
                     nums,
                     reply,
                 } => {
-                    let _ = reply.send(
-                        self.delete_memberships(folder, epoch, &nums),
-                    );
+                    let _ =
+                        reply.send(self.delete_group_articles(
+                            group, epoch, &nums,
+                        ));
                 }
                 WriteCmd::SetPersistent {
                     aids,
@@ -1709,13 +1710,13 @@ impl WriterEngine {
                     let _ = reply
                         .send(self.set_persistent(&aids, persistent));
                 }
-                WriteCmd::RotateFolderEpoch {
-                    folder,
+                WriteCmd::RotateGroupEpoch {
+                    group,
                     new_epoch,
                     reply,
                 } => {
                     let _ = reply.send(
-                        self.rotate_group_epoch(folder, new_epoch),
+                        self.rotate_group_epoch(group, new_epoch),
                     );
                 }
                 WriteCmd::InsertMessageExplicitHash {
@@ -1737,40 +1738,40 @@ impl WriterEngine {
                             state,
                         ));
                 }
-                WriteCmd::AddMembershipKeyword {
-                    account,
-                    folder,
+                WriteCmd::AddGroupArticleKeyword {
+                    server,
+                    group,
                     epoch,
                     num,
                     keyword,
                     reply,
                 } => {
-                    let _ = reply.send(self.add_membership_keyword(
-                        account, folder, epoch, num, &keyword,
-                    ));
+                    let _ =
+                        reply.send(self.add_group_article_keyword(
+                            server, group, epoch, num, &keyword,
+                        ));
                 }
-                WriteCmd::SetFolderPolicy {
-                    folder,
+                WriteCmd::SetGroupParams {
+                    group,
                     policy,
                     reply,
                 } => {
                     let _ =
                         reply.send(self.set_group_params(
-                            folder,
+                            group,
                             policy.as_deref(),
                         ));
                 }
-                WriteCmd::UpdateAccountCaps {
-                    account,
+                WriteCmd::UpdateServerCaps {
+                    server,
                     caps,
                     reply,
                 } => {
-                    let _ = reply.send(
-                        self.update_server_caps(account, &caps),
-                    );
+                    let _ = reply
+                        .send(self.update_server_caps(server, &caps));
                 }
-                WriteCmd::UpdateFolderWatermarks {
-                    folder,
+                WriteCmd::UpdateGroupWatermarks {
+                    group,
                     active_low,
                     active_high,
                     active_count,
@@ -1779,7 +1780,7 @@ impl WriterEngine {
                     reply,
                 } => {
                     let _ = reply.send(self.update_group_watermarks(
-                        folder,
+                        group,
                         active_low,
                         active_high,
                         active_count,
@@ -1787,24 +1788,24 @@ impl WriterEngine {
                         ov_high,
                     ));
                 }
-                WriteCmd::MarkFolderRanges {
-                    folder,
+                WriteCmd::MarkGroupRanges {
+                    group,
                     kind,
                     ranges,
                     reply,
                 } => {
                     let _ = reply.send(
-                        self.mark_group_ranges(folder, kind, &ranges),
+                        self.mark_group_ranges(group, kind, &ranges),
                     );
                 }
-                WriteCmd::RemapFolderEpoch {
-                    folder,
+                WriteCmd::RemapGroupEpoch {
+                    group,
                     new_epoch,
                     num_mids,
                     reply,
                 } => {
                     let _ = reply.send(self.remap_group_epoch(
-                        folder, new_epoch, &num_mids,
+                        group, new_epoch, &num_mids,
                     ));
                 }
                 WriteCmd::RestoreForgottenOverviews {
@@ -1857,15 +1858,16 @@ impl WriterEngine {
                         pack_meta.as_ref(),
                     ));
                 }
-                WriteCmd::UpgradeHealedMessages {
+                WriteCmd::UpgradeReferredArticles {
                     updates,
                     pack_meta,
                     reply,
                 } => {
-                    let _ = reply.send(self.upgrade_healed_messages(
-                        &updates,
-                        pack_meta.as_ref(),
-                    ));
+                    let _ =
+                        reply.send(self.upgrade_referred_articles(
+                            &updates,
+                            pack_meta.as_ref(),
+                        ));
                 }
                 WriteCmd::MarkRemoteAbsent {
                     aids,
@@ -1927,7 +1929,7 @@ impl WriterEngine {
                 if existing_kind != kind {
                     return Err(StoreError::InvalidInput(format!(
                         concat!(
-                            "account '{}' already exists with ",
+                            "server '{}' already exists with ",
                             "kind '{}', not '{}'"
                         ),
                         name, existing_kind, kind
@@ -1965,7 +1967,7 @@ impl WriterEngine {
 
     fn ensure_group_with_level(
         &mut self,
-        account: ServerId,
+        server: ServerId,
         name: &str,
         kind: i64,
         level: i64,
@@ -1974,7 +1976,7 @@ impl WriterEngine {
         let tx = self.conn.transaction()?;
         let id = ensure_group_with_level_in_tx(
             &tx,
-            account.get(),
+            server.get(),
             name,
             kind,
             lv,
@@ -2354,7 +2356,7 @@ impl WriterEngine {
 
     fn import_overviews(
         &mut self,
-        account: ServerId,
+        server: ServerId,
         rows: &[OverviewRow],
     ) -> Result<ImportBatchResult, StoreError> {
         if rows.is_empty() {
@@ -2363,12 +2365,12 @@ impl WriterEngine {
 
         let now = now_unix_secs();
         let tx = self.conn.transaction()?;
-        let mut folder_cache: HashMap<String, (i64, i64)> =
+        let mut group_cache: HashMap<String, (i64, i64)> =
             HashMap::new();
-        let mut folder_added_nums: HashMap<i64, (i64, Vec<u32>)> =
+        let mut group_added_nums: HashMap<i64, (i64, Vec<u32>)> =
             HashMap::new();
-        let mut folder_new_unread: HashMap<i64, i64> = HashMap::new();
-        let mut folder_sflags: HashMap<
+        let mut group_new_unread: HashMap<i64, i64> = HashMap::new();
+        let mut group_sflags: HashMap<
             (i64, ArticleMark),
             (i64, Vec<u32>),
         > = HashMap::new();
@@ -2377,7 +2379,7 @@ impl WriterEngine {
             self.global_marks.bitmap(GlobalMarkKind::ReadAll);
 
         let mut messages_inserted = 0usize;
-        let mut memberships_inserted = 0usize;
+        let mut group_articles_inserted = 0usize;
         let mut next_aid: i64 = tx.query_row(
             "SELECT COALESCE(MAX(id), 0) + 1 FROM article",
             [],
@@ -2385,7 +2387,7 @@ impl WriterEngine {
         )?;
 
         {
-            let mut folder_existing_marks: HashMap<
+            let mut group_existing_marks: HashMap<
                 i64,
                 (RoaringBitmap, RoaringBitmap, RoaringBitmap),
             > = HashMap::new();
@@ -2436,14 +2438,14 @@ impl WriterEngine {
             ))?;
 
             for row in rows {
-                let (folder_id, epoch) = if let Some(&pair) =
-                    folder_cache.get(&row.group_name)
+                let (group_id, epoch) = if let Some(&pair) =
+                    group_cache.get(&row.group_name)
                 {
                     pair
                 } else {
                     let gid = ensure_group_in_tx(
                         &tx,
-                        account.get(),
+                        server.get(),
                         &row.group_name,
                         0,
                     )?;
@@ -2452,7 +2454,7 @@ impl WriterEngine {
                         [gid],
                         |r| r.get(0),
                     )?;
-                    folder_cache
+                    group_cache
                         .insert(row.group_name.clone(), (gid, ep));
                     (gid, ep)
                 };
@@ -2544,7 +2546,7 @@ impl WriterEngine {
                 };
 
                 let inserted = ins_mem.execute((
-                    folder_id,
+                    group_id,
                     epoch,
                     i64::from(row.artnum),
                     aid,
@@ -2557,35 +2559,35 @@ impl WriterEngine {
                         let op: i64 = if st >= 2 { 2 } else { 1 };
                         ins_iq.execute((aid, op))?;
                     }
-                    memberships_inserted += 1;
-                    folder_added_nums
-                        .entry(folder_id)
+                    group_articles_inserted += 1;
+                    group_added_nums
+                        .entry(group_id)
                         .or_insert_with(|| (epoch, Vec::new()))
                         .1
                         .push(row.artnum);
                     if let std::collections::hash_map::Entry::Vacant(
                         entry,
-                    ) = folder_existing_marks.entry(folder_id)
+                    ) = group_existing_marks.entry(group_id)
                     {
                         let (_, _, rbm) = load_group_mark_bitmap(
                             &tx,
-                            folder_id,
+                            group_id,
                             ArticleMark::Read,
                         )?;
                         let (_, _, tbm) = load_group_mark_bitmap(
                             &tx,
-                            folder_id,
+                            group_id,
                             ArticleMark::Ticked,
                         )?;
                         let (_, _, dbm) = load_group_mark_bitmap(
                             &tx,
-                            folder_id,
+                            group_id,
                             ArticleMark::Dormant,
                         )?;
                         entry.insert((rbm, tbm, dbm));
                     }
                     let (pre_read, pre_tick, pre_dorm) =
-                        folder_existing_marks.get(&folder_id).map_or(
+                        group_existing_marks.get(&group_id).map_or(
                             (false, false, false),
                             |(r, t, d)| {
                                 (
@@ -2598,19 +2600,19 @@ impl WriterEngine {
                     let seen = (row.sflags & 1) != 0;
                     let flagged = (row.sflags & 4) != 0;
                     if seen {
-                        folder_sflags
-                            .entry((folder_id, ArticleMark::Read))
+                        group_sflags
+                            .entry((group_id, ArticleMark::Read))
                             .or_insert_with(|| (epoch, Vec::new()))
                             .1
                             .push(row.artnum);
                     } else if !pre_read {
-                        *folder_new_unread
-                            .entry(folder_id)
+                        *group_new_unread
+                            .entry(group_id)
                             .or_insert(0) += 1;
                     }
                     if flagged {
-                        folder_sflags
-                            .entry((folder_id, ArticleMark::Ticked))
+                        group_sflags
+                            .entry((group_id, ArticleMark::Ticked))
                             .or_insert_with(|| (epoch, Vec::new()))
                             .1
                             .push(row.artnum);
@@ -2634,12 +2636,12 @@ impl WriterEngine {
 
         // Update sync ranges (OvSynced), user marks (sflags), and
         // group metadata.
-        for (&folder_id, (epoch, nums)) in &folder_added_nums {
+        for (&group_id, (epoch, nums)) in &group_added_nums {
             let mut min_n = u32::MAX;
             let mut max_n = 0u32;
             let (_, mut ver, mut ov_bm) = load_sync_range_bitmap(
                 &tx,
-                folder_id,
+                group_id,
                 SyncRange::OvSynced,
             )?;
             for &n in nums {
@@ -2650,17 +2652,15 @@ impl WriterEngine {
             ver += 1;
             write_sync_range_bitmap(
                 &tx,
-                folder_id,
+                group_id,
                 SyncRange::OvSynced,
                 *epoch,
                 ver,
                 &ov_bm,
             )?;
 
-            let add_unread = folder_new_unread
-                .get(&folder_id)
-                .copied()
-                .unwrap_or(0);
+            let add_unread =
+                group_new_unread.get(&group_id).copied().unwrap_or(0);
             tx.execute(
                 concat!(
                     "UPDATE group_info SET ",
@@ -2674,20 +2674,20 @@ impl WriterEngine {
                     i64::from(min_n),
                     i64::from(max_n),
                     add_unread,
-                    folder_id,
+                    group_id,
                 ),
             )?;
         }
 
-        for ((folder_id, kind), (epoch, nums)) in folder_sflags {
+        for ((group_id, kind), (epoch, nums)) in group_sflags {
             let (_, mut ver, mut bm) =
-                load_group_mark_bitmap(&tx, folder_id, kind)?;
+                load_group_mark_bitmap(&tx, group_id, kind)?;
             for n in nums {
                 bm.insert(n);
             }
             ver += 1;
             write_group_mark_bitmap(
-                &tx, folder_id, kind, epoch, ver, &bm,
+                &tx, group_id, kind, epoch, ver, &bm,
             )?;
         }
 
@@ -2702,19 +2702,19 @@ impl WriterEngine {
         Ok(ImportBatchResult {
             rows_processed: rows.len(),
             messages_inserted,
-            memberships_inserted,
+            group_articles_inserted,
         })
     }
 
     fn apply_marks(
         &mut self,
-        folder: GroupId,
+        group: GroupId,
         nums: &[u32],
         op: MarkOp,
     ) -> Result<MarkUpdateResult, StoreError> {
         let tx = self.conn.transaction()?;
         let (res, affected_aids) =
-            apply_marks_in_tx(&tx, folder, nums, op)?;
+            apply_marks_in_tx(&tx, group, nums, op)?;
         let pending = recalc_global_marks_in_tx(
             &tx,
             &self.global_marks,
@@ -3014,9 +3014,9 @@ impl WriterEngine {
         Ok(res)
     }
 
-    fn add_membership(
+    fn add_group_article(
         &mut self,
-        folder: GroupId,
+        group: GroupId,
         epoch: Epoch,
         num: u32,
         aid: Aid,
@@ -3026,15 +3026,12 @@ impl WriterEngine {
         let active_epoch: i64 = tx
             .query_row(
                 "SELECT epoch FROM group_info WHERE id = ?1",
-                [folder.get()],
+                [group.get()],
                 |r| r.get(0),
             )
             .optional()?
             .ok_or_else(|| {
-                StoreError::NotFound(format!(
-                    "folder {}",
-                    folder.get()
-                ))
+                StoreError::NotFound(format!("group {}", group.get()))
             })?;
 
         let displaced_aid: Option<i64> = tx
@@ -3043,7 +3040,7 @@ impl WriterEngine {
                     "SELECT aid FROM group_article ",
                     "WHERE grp = ?1 AND epoch = ?2 AND artnum = ?3"
                 ),
-                (folder.get(), epoch.get(), i64::from(num)),
+                (group.get(), epoch.get(), i64::from(num)),
                 |r| r.get(0),
             )
             .optional()?;
@@ -3057,7 +3054,7 @@ impl WriterEngine {
                 "aid = excluded.aid, sflags = excluded.sflags",
             ),
             (
-                folder.get(),
+                group.get(),
                 epoch.get(),
                 i64::from(num),
                 aid.get(),
@@ -3073,7 +3070,7 @@ impl WriterEngine {
                     "DELETE FROM group_article_kw ",
                     "WHERE grp = ?1 AND epoch = ?2 AND artnum = ?3"
                 ),
-                (folder.get(), epoch.get(), i64::from(num)),
+                (group.get(), epoch.get(), i64::from(num)),
             )?;
         }
 
@@ -3081,16 +3078,12 @@ impl WriterEngine {
             if displaced {
                 for mk in ArticleMark::ALL {
                     let (_, mut ver, mut bm) =
-                        load_group_mark_bitmap(
-                            &tx,
-                            folder.get(),
-                            mk,
-                        )?;
+                        load_group_mark_bitmap(&tx, group.get(), mk)?;
                     if bm.remove(num) {
                         ver += 1;
                         write_group_mark_bitmap(
                             &tx,
-                            folder.get(),
+                            group.get(),
                             mk,
                             active_epoch,
                             ver,
@@ -3102,14 +3095,14 @@ impl WriterEngine {
             if (sflags & 1) != 0 {
                 let (_, mut ver, mut bm) = load_group_mark_bitmap(
                     &tx,
-                    folder.get(),
+                    group.get(),
                     ArticleMark::Read,
                 )?;
                 bm.insert(num);
                 ver += 1;
                 write_group_mark_bitmap(
                     &tx,
-                    folder.get(),
+                    group.get(),
                     ArticleMark::Read,
                     active_epoch,
                     ver,
@@ -3119,14 +3112,14 @@ impl WriterEngine {
             if (sflags & 4) != 0 {
                 let (_, mut ver, mut bm) = load_group_mark_bitmap(
                     &tx,
-                    folder.get(),
+                    group.get(),
                     ArticleMark::Ticked,
                 )?;
                 bm.insert(num);
                 ver += 1;
                 write_group_mark_bitmap(
                     &tx,
-                    folder.get(),
+                    group.get(),
                     ArticleMark::Ticked,
                     active_epoch,
                     ver,
@@ -3136,18 +3129,18 @@ impl WriterEngine {
 
             let (_, _, read_bm) = load_group_mark_bitmap(
                 &tx,
-                folder.get(),
+                group.get(),
                 ArticleMark::Read,
             )?;
-            let unread = compute_folder_unread(
+            let unread = compute_group_unread(
                 &tx,
-                folder.get(),
+                group.get(),
                 active_epoch,
                 &read_bm,
             )?;
             tx.execute(
                 "UPDATE group_info SET unread = ?1 WHERE id = ?2",
-                (unread, folder.get()),
+                (unread, group.get()),
             )?;
         }
 
@@ -3156,7 +3149,7 @@ impl WriterEngine {
         if let Some(prev) = displaced_aid {
             affected.insert(prev);
         }
-        enqueue_folder_reindex_in_tx(&tx, &affected)?;
+        enqueue_group_reindex_in_tx(&tx, &affected)?;
         let pending = recalc_global_marks_in_tx(
             &tx,
             &self.global_marks,
@@ -3167,9 +3160,9 @@ impl WriterEngine {
         Ok(())
     }
 
-    fn delete_memberships(
+    fn delete_group_articles(
         &mut self,
-        folder: GroupId,
+        group: GroupId,
         epoch: Epoch,
         nums: &[u32],
     ) -> Result<usize, StoreError> {
@@ -3177,15 +3170,12 @@ impl WriterEngine {
         let active_epoch: i64 = tx
             .query_row(
                 "SELECT epoch FROM group_info WHERE id = ?1",
-                [folder.get()],
+                [group.get()],
                 |r| r.get(0),
             )
             .optional()?
             .ok_or_else(|| {
-                StoreError::NotFound(format!(
-                    "folder {}",
-                    folder.get()
-                ))
+                StoreError::NotFound(format!("group {}", group.get()))
             })?;
 
         let mut affected = HashSet::new();
@@ -3206,7 +3196,7 @@ impl WriterEngine {
             for &n in nums {
                 if let Some(aid) = sel
                     .query_row(
-                        (folder.get(), epoch.get(), i64::from(n)),
+                        (group.get(), epoch.get(), i64::from(n)),
                         |r| r.get::<_, i64>(0),
                     )
                     .optional()?
@@ -3214,12 +3204,12 @@ impl WriterEngine {
                     affected.insert(aid);
                 }
                 let _ = del_kw.execute((
-                    folder.get(),
+                    group.get(),
                     epoch.get(),
                     i64::from(n),
                 ))?;
                 deleted += del.execute((
-                    folder.get(),
+                    group.get(),
                     epoch.get(),
                     i64::from(n),
                 ))?;
@@ -3229,22 +3219,22 @@ impl WriterEngine {
         if epoch.get() == active_epoch {
             let (_, _, read_bm) = load_group_mark_bitmap(
                 &tx,
-                folder.get(),
+                group.get(),
                 ArticleMark::Read,
             )?;
-            let unread = compute_folder_unread(
+            let unread = compute_group_unread(
                 &tx,
-                folder.get(),
+                group.get(),
                 active_epoch,
                 &read_bm,
             )?;
             tx.execute(
                 "UPDATE group_info SET unread = ?1 WHERE id = ?2",
-                (unread, folder.get()),
+                (unread, group.get()),
             )?;
         }
 
-        enqueue_folder_reindex_in_tx(&tx, &affected)?;
+        enqueue_group_reindex_in_tx(&tx, &affected)?;
         let pending = recalc_global_marks_in_tx(
             &tx,
             &self.global_marks,
@@ -3307,22 +3297,19 @@ impl WriterEngine {
 
     fn rotate_group_epoch(
         &mut self,
-        folder: GroupId,
+        group: GroupId,
         new_epoch: Epoch,
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
         let old_epoch: i64 = tx
             .query_row(
                 "SELECT epoch FROM group_info WHERE id = ?1",
-                [folder.get()],
+                [group.get()],
                 |r| r.get(0),
             )
             .optional()?
             .ok_or_else(|| {
-                StoreError::NotFound(format!(
-                    "folder {}",
-                    folder.get()
-                ))
+                StoreError::NotFound(format!("group {}", group.get()))
             })?;
 
         let mut affected = HashSet::new();
@@ -3332,7 +3319,7 @@ impl WriterEngine {
                 "WHERE grp = ?1 AND epoch IN (?2, ?3)"
             ))?;
             let rows = stmt.query_map(
-                (folder.get(), old_epoch, new_epoch.get()),
+                (group.get(), old_epoch, new_epoch.get()),
                 |r| r.get::<_, i64>(0),
             )?;
             for r in rows {
@@ -3352,7 +3339,7 @@ impl WriterEngine {
                     "ov_high = 0, highest_modseq = NULL ",
                     "WHERE id = ?2"
                 ),
-                (new_epoch.get(), folder.get()),
+                (new_epoch.get(), group.get()),
             )?;
             tx.execute(
                 concat!(
@@ -3360,37 +3347,37 @@ impl WriterEngine {
                     "WHERE grp = ?1 AND kind < 100 ",
                     "AND epoch != ?2"
                 ),
-                (folder.get(), new_epoch.get()),
+                (group.get(), new_epoch.get()),
             )?;
             tx.execute(
                 concat!(
                     "DELETE FROM sync_range ",
                     "WHERE grp = ?1 AND epoch != ?2"
                 ),
-                (folder.get(), new_epoch.get()),
+                (group.get(), new_epoch.get()),
             )?;
-            enqueue_folder_reindex_in_tx(&tx, &affected)?;
+            enqueue_group_reindex_in_tx(&tx, &affected)?;
         } else {
             tx.execute(
                 "UPDATE group_info SET epoch = ?1 WHERE id = ?2",
-                (new_epoch.get(), folder.get()),
+                (new_epoch.get(), group.get()),
             )?;
         }
 
         let (_, _, read_bm) = load_group_mark_bitmap(
             &tx,
-            folder.get(),
+            group.get(),
             ArticleMark::Read,
         )?;
-        let unread = compute_folder_unread(
+        let unread = compute_group_unread(
             &tx,
-            folder.get(),
+            group.get(),
             new_epoch.get(),
             &read_bm,
         )?;
         tx.execute(
             "UPDATE group_info SET unread = ?1 WHERE id = ?2",
-            (unread, folder.get()),
+            (unread, group.get()),
         )?;
 
         let pending = recalc_global_marks_in_tx(
@@ -3475,10 +3462,10 @@ impl WriterEngine {
         Ok(Aid::new(aid))
     }
 
-    fn add_membership_keyword(
+    fn add_group_article_keyword(
         &mut self,
-        account: ServerId,
-        folder: GroupId,
+        server: ServerId,
+        group: GroupId,
         epoch: Epoch,
         num: u32,
         keyword: &str,
@@ -3489,11 +3476,11 @@ impl WriterEngine {
                 "INSERT OR IGNORE INTO keyword(server, name) ",
                 "VALUES (?1, ?2)"
             ),
-            (account.get(), keyword),
+            (server.get(), keyword),
         )?;
         let kw_id: i64 = tx.query_row(
             "SELECT id FROM keyword WHERE server = ?1 AND name = ?2",
-            (account.get(), keyword),
+            (server.get(), keyword),
             |r| r.get(0),
         )?;
         tx.execute(
@@ -3502,7 +3489,7 @@ impl WriterEngine {
                 "grp, epoch, artnum, kw",
                 ") VALUES (?1, ?2, ?3, ?4)"
             ),
-            (folder.get(), epoch.get(), i64::from(num), kw_id),
+            (group.get(), epoch.get(), i64::from(num), kw_id),
         )?;
         tx.commit()?;
         Ok(())
@@ -3510,18 +3497,18 @@ impl WriterEngine {
 
     fn set_group_params(
         &mut self,
-        folder: GroupId,
+        group: GroupId,
         policy: Option<&str>,
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
         let changed = tx.execute(
             "UPDATE group_info SET params = ?1 WHERE id = ?2",
-            (policy, folder.get()),
+            (policy, group.get()),
         )?;
         if changed == 0 {
             return Err(StoreError::NotFound(format!(
-                "folder {}",
-                folder.get()
+                "group {}",
+                group.get()
             )));
         }
         tx.commit()?;
@@ -3530,13 +3517,13 @@ impl WriterEngine {
 
     fn update_server_caps(
         &mut self,
-        account: ServerId,
+        server: ServerId,
         caps: &str,
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
         tx.execute(
             "UPDATE server SET caps = ?1 WHERE id = ?2",
-            (caps, account.get()),
+            (caps, server.get()),
         )?;
         tx.commit()?;
         Ok(())
@@ -3544,7 +3531,7 @@ impl WriterEngine {
 
     fn update_group_watermarks(
         &mut self,
-        folder: GroupId,
+        group: GroupId,
         active_low: Option<i64>,
         active_high: Option<i64>,
         active_count: Option<i64>,
@@ -3568,7 +3555,7 @@ impl WriterEngine {
                 active_count,
                 ov_low,
                 ov_high,
-                folder.get(),
+                group.get(),
             ),
         )?;
         tx.commit()?;
@@ -3577,7 +3564,7 @@ impl WriterEngine {
 
     fn mark_group_ranges(
         &mut self,
-        folder: GroupId,
+        group: GroupId,
         kind: SyncRange,
         ranges: &[(u32, u32)],
     ) -> Result<(), StoreError> {
@@ -3588,18 +3575,15 @@ impl WriterEngine {
         let epoch: i64 = tx
             .query_row(
                 "SELECT epoch FROM group_info WHERE id = ?1",
-                [folder.get()],
+                [group.get()],
                 |r| r.get(0),
             )
             .optional()?
             .ok_or_else(|| {
-                StoreError::NotFound(format!(
-                    "folder {}",
-                    folder.get()
-                ))
+                StoreError::NotFound(format!("group {}", group.get()))
             })?;
         let (_, mut ver, mut bm) =
-            load_sync_range_bitmap(&tx, folder.get(), kind)?;
+            load_sync_range_bitmap(&tx, group.get(), kind)?;
         for &(lo, hi) in ranges {
             if lo <= hi {
                 bm.insert_range(lo..=hi);
@@ -3608,7 +3592,7 @@ impl WriterEngine {
         ver += 1;
         write_sync_range_bitmap(
             &tx,
-            folder.get(),
+            group.get(),
             kind,
             epoch,
             ver,
@@ -3620,7 +3604,7 @@ impl WriterEngine {
 
     fn remap_group_epoch(
         &mut self,
-        folder: GroupId,
+        group: GroupId,
         new_epoch: Epoch,
         num_mids: &[(u32, String)],
     ) -> Result<EpochRemapResult, StoreError> {
@@ -3628,24 +3612,21 @@ impl WriterEngine {
         let old_epoch: i64 = tx
             .query_row(
                 "SELECT epoch FROM group_info WHERE id = ?1",
-                [folder.get()],
+                [group.get()],
                 |r| r.get(0),
             )
             .optional()?
             .ok_or_else(|| {
-                StoreError::NotFound(format!(
-                    "folder {}",
-                    folder.get()
-                ))
+                StoreError::NotFound(format!("group {}", group.get()))
             })?;
         if new_epoch.get() == old_epoch {
             return Err(StoreError::InvalidInput(
-                "new_epoch must differ from current folder epoch"
+                "new_epoch must differ from current group epoch"
                     .to_owned(),
             ));
         }
 
-        // 1. Load old_num -> aid mapping from old_epoch memberships.
+        // 1. Load old_num -> aid from old_epoch group_articles.
         let mut old_num_to_aid: HashMap<u32, i64> = HashMap::new();
         let mut affected: HashSet<i64> = HashSet::new();
         {
@@ -3654,7 +3635,7 @@ impl WriterEngine {
                 "WHERE grp = ?1 AND epoch = ?2"
             ))?;
             let rows = stmt
-                .query_map((folder.get(), old_epoch), |r| {
+                .query_map((group.get(), old_epoch), |r| {
                     Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
                 })?;
             for row in rows {
@@ -3668,7 +3649,7 @@ impl WriterEngine {
 
         // 2. Match new_epoch (num, mid) against existing messages.
         let mut aid_to_new_num: HashMap<i64, u32> = HashMap::new();
-        let mut remapped_memberships = 0usize;
+        let mut remapped_articles = 0usize;
         {
             let mut sel_msg = tx.prepare_cached(concat!(
                 "SELECT id FROM article ",
@@ -3690,13 +3671,13 @@ impl WriterEngine {
                     .optional()?
                 {
                     let inserted = ins_mem.execute((
-                        folder.get(),
+                        group.get(),
                         new_epoch.get(),
                         i64::from(*new_num),
                         aid,
                     ))?;
                     if inserted > 0 {
-                        remapped_memberships += 1;
+                        remapped_articles += 1;
                     }
                     aid_to_new_num.insert(aid, *new_num);
                     affected.insert(aid);
@@ -3712,7 +3693,7 @@ impl WriterEngine {
 
         for kind in ArticleMark::ALL {
             let (bm_epoch, old_ver, old_bm) =
-                load_group_mark_bitmap(&tx, folder.get(), kind)?;
+                load_group_mark_bitmap(&tx, group.get(), kind)?;
             if !old_bm.is_empty() {
                 let archive_kind = 100 + kind as i64;
                 let blob = serialize_bitmap(&old_bm)?;
@@ -3727,7 +3708,7 @@ impl WriterEngine {
                         "version = excluded.version"
                     ),
                     (
-                        folder.get(),
+                        group.get(),
                         archive_kind,
                         bm_epoch,
                         blob,
@@ -3752,7 +3733,7 @@ impl WriterEngine {
             }
             write_group_mark_bitmap(
                 &tx,
-                folder.get(),
+                group.get(),
                 kind,
                 new_epoch.get(),
                 old_ver + 1,
@@ -3762,14 +3743,11 @@ impl WriterEngine {
 
         // 4. Reset OvSynced and ServerGone for the new epoch.
         for reset_kind in SyncRange::ALL {
-            let (_, ver, _) = load_sync_range_bitmap(
-                &tx,
-                folder.get(),
-                reset_kind,
-            )?;
+            let (_, ver, _) =
+                load_sync_range_bitmap(&tx, group.get(), reset_kind)?;
             write_sync_range_bitmap(
                 &tx,
-                folder.get(),
+                group.get(),
                 reset_kind,
                 new_epoch.get(),
                 ver + 1,
@@ -3777,12 +3755,12 @@ impl WriterEngine {
             )?;
         }
 
-        // 5. Advance folder.epoch, reset server/overview watermarks,
-        //    recompute unread, enqueue folder re-index for changed
-        //    memberships, and update global_marks atomically.
-        let unread = compute_folder_unread(
+        // 5. Advance group.epoch, reset server/overview watermarks,
+        //    recompute unread, enqueue group re-index for changed
+        //    group_articles, and update global_marks atomically.
+        let unread = compute_group_unread(
             &tx,
-            folder.get(),
+            group.get(),
             new_epoch.get(),
             &new_read_bm,
         )?;
@@ -3794,7 +3772,7 @@ impl WriterEngine {
                 "ov_low = NULL, ov_high = 0, highest_modseq = NULL, ",
                 "unread = ?2 WHERE id = ?3"
             ),
-            (new_epoch.get(), unread, folder.get()),
+            (new_epoch.get(), unread, group.get()),
         )?;
 
         let old_aids: HashSet<i64> =
@@ -3810,7 +3788,7 @@ impl WriterEngine {
                 reindex_aids.insert(aid);
             }
         }
-        enqueue_folder_reindex_in_tx(&tx, &reindex_aids)?;
+        enqueue_group_reindex_in_tx(&tx, &reindex_aids)?;
 
         let pending = recalc_global_marks_in_tx(
             &tx,
@@ -3823,7 +3801,7 @@ impl WriterEngine {
         Ok(EpochRemapResult {
             old_epoch,
             new_epoch: new_epoch.get(),
-            remapped_memberships,
+            remapped_articles,
             marks_migrated,
             marks_dropped,
         })
@@ -4102,9 +4080,9 @@ impl WriterEngine {
         Ok(changed)
     }
 
-    fn upgrade_healed_messages(
+    fn upgrade_referred_articles(
         &mut self,
-        updates: &[HealedMessageUpdate],
+        updates: &[ReferredArticleUpdate],
         pack_meta: Option<&PackMetaUpdate>,
     ) -> Result<usize, StoreError> {
         let now = now_unix_secs();
@@ -4217,7 +4195,7 @@ impl WriterEngine {
 /// Computes changed `global_marks` bits for `affected_aids` in `tx`
 /// and writes `global_marks_journal` + `meta.marks_seq` without
 /// mutating `global_marks` until after `COMMIT`.
-fn enqueue_folder_reindex_in_tx(
+fn enqueue_group_reindex_in_tx(
     tx: &rusqlite::Transaction<'_>,
     affected_aids: &HashSet<i64>,
 ) -> Result<(), StoreError> {
@@ -4359,13 +4337,13 @@ fn recalc_global_marks_in_tx(
 
 fn ensure_group_in_tx(
     tx: &Transaction<'_>,
-    account_id: i64,
+    server_id: i64,
     name: &str,
     kind: i64,
 ) -> Result<i64, StoreError> {
     ensure_group_with_level_in_tx(
         tx,
-        account_id,
+        server_id,
         name,
         kind,
         LEVEL_DEFAULT_SUBSCRIBED,
@@ -4374,7 +4352,7 @@ fn ensure_group_in_tx(
 
 fn ensure_group_with_level_in_tx(
     tx: &Transaction<'_>,
-    account_id: i64,
+    server_id: i64,
     name: &str,
     kind: i64,
     level: i64,
@@ -4385,11 +4363,11 @@ fn ensure_group_with_level_in_tx(
             "server, name, kind, level",
             ") VALUES (?1, ?2, ?3, ?4)"
         ),
-        (account_id, name, kind, level),
+        (server_id, name, kind, level),
     )?;
     let id: i64 = tx.query_row(
         "SELECT id FROM group_info WHERE server = ?1 AND name = ?2",
-        (account_id, name),
+        (server_id, name),
         |r| r.get(0),
     )?;
     Ok(id)
@@ -4397,28 +4375,28 @@ fn ensure_group_with_level_in_tx(
 
 fn apply_marks_in_tx(
     tx: &Transaction<'_>,
-    folder: GroupId,
+    group: GroupId,
     nums: &[u32],
     op: MarkOp,
 ) -> Result<(MarkUpdateResult, HashSet<i64>), StoreError> {
-    let (account_id, account_kind, epoch): (i64, String, i64) = tx
+    let (server_id, server_kind, epoch): (i64, String, i64) = tx
         .query_row(
             concat!(
                 "SELECT f.server, a.kind, f.epoch ",
                 "FROM group_info f JOIN server a ",
                 "ON a.id = f.server WHERE f.id = ?1"
             ),
-            [folder.get()],
+            [group.get()],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?
         .ok_or_else(|| {
-            StoreError::NotFound(format!("group {}", folder.get()))
+            StoreError::NotFound(format!("group {}", group.get()))
         })?;
 
     let (kind, set_bit) = op.target();
     let (_, mut version, mut bm) =
-        load_group_mark_bitmap(tx, folder.get(), kind)?;
+        load_group_mark_bitmap(tx, group.get(), kind)?;
 
     for &n in nums {
         if set_bit {
@@ -4430,7 +4408,7 @@ fn apply_marks_in_tx(
     version += 1;
     write_group_mark_bitmap(
         tx,
-        folder.get(),
+        group.get(),
         kind,
         epoch,
         version,
@@ -4439,16 +4417,16 @@ fn apply_marks_in_tx(
 
     let unread = if kind == ArticleMark::Read {
         let new_unread =
-            compute_folder_unread(tx, folder.get(), epoch, &bm)?;
+            compute_group_unread(tx, group.get(), epoch, &bm)?;
         tx.execute(
             "UPDATE group_info SET unread = ?1 WHERE id = ?2",
-            (new_unread, folder.get()),
+            (new_unread, group.get()),
         )?;
         new_unread
     } else {
         tx.query_row(
             "SELECT unread FROM group_info WHERE id = ?1",
-            [folder.get()],
+            [group.get()],
             |r| r.get(0),
         )?
     };
@@ -4466,7 +4444,7 @@ fn apply_marks_in_tx(
         ))?;
         for &n in nums {
             if let Some(aid) = stmt
-                .query_row((folder.get(), epoch, i64::from(n)), |r| {
+                .query_row((group.get(), epoch, i64::from(n)), |r| {
                     r.get::<_, i64>(0)
                 })
                 .optional()?
@@ -4478,8 +4456,8 @@ fn apply_marks_in_tx(
 
     // Propagate Read/Unread marks across sibling NNTP groups sharing
     // an `aid` (crossposted via Xref), while keeping
-    // IMAP and other accounts strictly group-local.
-    if account_kind == "nntp"
+    // IMAP and other servers strictly group-local.
+    if server_kind == "nntp"
         && kind == ArticleMark::Read
         && !affected_aids.is_empty()
     {
@@ -4496,7 +4474,7 @@ fn apply_marks_in_tx(
             ))?;
             for &aid in &affected_aids {
                 let rows = sib_stmt.query_map(
-                    (aid, account_id, folder.get()),
+                    (aid, server_id, group.get()),
                     |r| {
                         Ok((
                             r.get::<_, i64>(0)?,
@@ -4538,7 +4516,7 @@ fn apply_marks_in_tx(
                 &sbm,
             )?;
             let sib_unread =
-                compute_folder_unread(tx, sfid, sepoch, &sbm)?;
+                compute_group_unread(tx, sfid, sepoch, &sbm)?;
             tx.execute(
                 "UPDATE group_info SET unread = ?1 WHERE id = ?2",
                 (sib_unread, sfid),
@@ -4548,7 +4526,7 @@ fn apply_marks_in_tx(
 
     Ok((
         MarkUpdateResult {
-            group_id: folder.get(),
+            group_id: group.get(),
             unread,
             version,
             affected_nums: nums.len(),
@@ -4661,7 +4639,7 @@ mod tests {
     use crate::StoreReader;
 
     #[test]
-    fn nntp_xref_read_propagates_while_imap_stays_folder_local()
+    fn nntp_xref_read_propagates_while_imap_stays_group_local()
     -> Result<(), String> {
         let dir = std::env::temp_dir().join(format!(
             "nnus-store-xref-prop-{}",
@@ -4673,7 +4651,7 @@ mod tests {
 
         let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
 
-        // 1. NNTP account: crossposted article across g.a and g.b.
+        // 1. NNTP server: crossposted article across g.a and g.b.
         let nntp_acc = w
             .ensure_server("nntp", "nntp-local", "{}")
             .map_err(|e| e.to_string())?;
@@ -4731,7 +4709,7 @@ mod tests {
         let gm = w.global_marks().map_err(|e| e.to_string())?;
         assert_eq!(gm.bitmap(GlobalMarkKind::ReadAll).len(), 1);
 
-        // 2. IMAP account: same aid in INBOX and Archive stays local.
+        // 2. IMAP server: same aid in INBOX and Archive stays local.
         let imap_acc = w
             .ensure_server("imap", "imap-main", "{}")
             .map_err(|e| e.to_string())?;
@@ -4751,9 +4729,9 @@ mod tests {
                 1,
             )
             .map_err(|e| e.to_string())?;
-        w.add_membership(fin, Epoch::new(0), 1, aid_im, 0)
+        w.add_group_article(fin, Epoch::new(0), 1, aid_im, 0)
             .map_err(|e| e.to_string())?;
-        w.add_membership(far, Epoch::new(0), 2, aid_im, 0)
+        w.add_group_article(far, Epoch::new(0), 2, aid_im, 0)
             .map_err(|e| e.to_string())?;
         let _ = w
             .apply_marks(fin, vec![1], MarkOp::Read)
@@ -4770,7 +4748,7 @@ mod tests {
         w.mark_group_ranges(fa, SyncRange::OvSynced, vec![(1, 5)])
             .map_err(|e| e.to_string())?;
 
-        // 4. add_membership ON CONFLICT updates displaced old_aid.
+        // 4. add_group_article ON CONFLICT updates displaced old_aid.
         let aid_old = w
             .insert_message_with_hash(
                 mid_hash("old@imap"),
@@ -4791,7 +4769,7 @@ mod tests {
                 1,
             )
             .map_err(|e| e.to_string())?;
-        w.add_membership(fin, Epoch::new(0), 99, aid_old, 1)
+        w.add_group_article(fin, Epoch::new(0), 99, aid_old, 1)
             .map_err(|e| e.to_string())?;
         assert!(
             w.global_marks()
@@ -4799,7 +4777,7 @@ mod tests {
                 .bitmap(GlobalMarkKind::ReadAll)
                 .contains(aid_old.get() as u32)
         );
-        w.add_membership(fin, Epoch::new(0), 99, aid_new, 0)
+        w.add_group_article(fin, Epoch::new(0), 99, aid_new, 0)
             .map_err(|e| e.to_string())?;
         assert!(
             !w.global_marks()
@@ -5075,7 +5053,7 @@ mod tests {
                 1,
             )
             .map_err(|e| e.to_string())?;
-        w.add_membership(gid, Epoch::new(0), 1, a1, 0)
+        w.add_group_article(gid, Epoch::new(0), 1, a1, 0)
             .map_err(|e| e.to_string())?;
         w.with_write_tx(move |tx| {
             tx.execute(
@@ -5106,7 +5084,7 @@ mod tests {
         );
 
         let del_n = w
-            .delete_memberships(gid, Epoch::new(0), vec![1])
+            .delete_group_articles(gid, Epoch::new(0), vec![1])
             .map_err(|e| e.to_string())?;
         assert_eq!(del_n, 1);
         let kw_left: i64 = w
@@ -5132,7 +5110,7 @@ mod tests {
                 1,
             )
             .map_err(|e| e.to_string())?;
-        w.add_membership(gid, Epoch::new(1), 1, a2, 0)
+        w.add_group_article(gid, Epoch::new(1), 1, a2, 0)
             .map_err(|e| e.to_string())?;
         assert!(
             !w.global_marks()
@@ -5255,7 +5233,7 @@ mod tests {
     }
 
     #[test]
-    fn membership_displacement_clears_marks_and_enqueues_reindex()
+    fn group_article_displacement_clears_marks_and_enqueues_reindex()
     -> Result<(), String> {
         let dir = std::env::temp_dir()
             .join(format!("nnus-disp-idx-{}", std::process::id()));
@@ -5292,7 +5270,7 @@ mod tests {
             .map_err(|e| e.to_string())?;
 
         // Attach a_old as Read + Expirable + keyword at num=99.
-        w.add_membership(gid, Epoch::new(0), 99, a_old, 1)
+        w.add_group_article(gid, Epoch::new(0), 99, a_old, 1)
             .map_err(|e| e.to_string())?;
         w.apply_marks(gid, vec![99], MarkOp::Expirable)
             .map_err(|e| e.to_string())?;
@@ -5318,7 +5296,7 @@ mod tests {
         .map_err(|e| e.to_string())?;
 
         // Displace num=99 with a_new (sflags=0, unread).
-        w.add_membership(gid, Epoch::new(0), 99, a_new, 0)
+        w.add_group_article(gid, Epoch::new(0), 99, a_new, 0)
             .map_err(|e| e.to_string())?;
 
         let gm = w.global_marks().map_err(|e| e.to_string())?;
@@ -5363,7 +5341,7 @@ mod tests {
         assert!(iq_cnt >= 2, "expected index_queue for both aids");
 
         // Rotating epoch clears server/overview watermarks and
-        // enqueues index_queue updates for deactivated memberships.
+        // enqueues index_queue updates for deactivated rows.
         w.update_group_watermarks(
             gid,
             Some(1),
@@ -5422,8 +5400,8 @@ mod tests {
         assert!(iq_rot >= 1, "rotate_group_epoch missed index_queue");
 
         // Remap epoch clears server/overview watermarks and enqueues
-        // index_queue for dropped/added memberships.
-        w.add_membership(gid, Epoch::new(1), 5, a_old, 0)
+        // index_queue for dropped/added group_articles.
+        w.add_group_article(gid, Epoch::new(1), 5, a_old, 0)
             .map_err(|e| e.to_string())?;
         w.update_group_watermarks(
             gid,
@@ -5731,7 +5709,7 @@ mod tests {
     }
 
     #[test]
-    fn import_overviews_phantom_upgrade_enqueues_and_keeps_unread()
+    fn import_overviews_sparse_upgrade_enqueues_and_keeps_unread()
     -> Result<(), String> {
         let dir = std::env::temp_dir()
             .join(format!("nnus-sparse-iq-{}", std::process::id()));
@@ -5769,7 +5747,7 @@ mod tests {
         let row = OverviewRow::from_fields(
             "g.one",
             3,
-            "Healed Phantom".to_owned(),
+            "Referred Sparse".to_owned(),
             "Bob <b@ex>".to_owned(),
             "Fri, 26 Dec 2026 07:05:00 +0000",
             "<ph-upg@ex>",
@@ -5787,7 +5765,7 @@ mod tests {
                 .map_err(|e| e.to_string())?
                 .bitmap(GlobalMarkKind::ReadAll)
                 .contains(aid.get() as u32),
-            "upgraded unread phantom must not be in ReadAll"
+            "upgraded unread sparse must not be in ReadAll"
         );
         let (state, xflags, subj, author, iq_ops): (
             i64,
@@ -5825,7 +5803,7 @@ mod tests {
             .map_err(|e| e.to_string())?;
         assert_eq!(state, 1);
         assert_eq!(xflags & XFLAG_REMOTE_ABSENT, 0);
-        assert_eq!(subj.as_deref(), Some("Healed Phantom"));
+        assert_eq!(subj.as_deref(), Some("Referred Sparse"));
         assert_eq!(author.as_deref(), Some("Bob <b@ex>"));
         assert_eq!(iq_ops, vec![1]);
 
@@ -5839,7 +5817,7 @@ mod tests {
     }
 
     #[test]
-    fn forgotten_excluded_from_batch_fetch_and_included_in_heal()
+    fn forgotten_excluded_from_batch_fetch_and_included_in_refer()
     -> Result<(), String> {
         use crate::reader::FetchSelector;
 
@@ -5934,7 +5912,7 @@ mod tests {
             assert_eq!(targets[0].aid, norm_aid);
         }
 
-        // Heal ancestor chain must include the forgotten row itself.
+        // Refer ancestor chain must include the forgotten row itself.
         let chain = reader
             .sparse_ancestor_chain(fg_aid, 16)
             .map_err(|e| e.to_string())?;
@@ -6046,7 +6024,7 @@ mod tests {
     }
 
     #[test]
-    fn ensure_account_updates_config_and_rejects_kind_mismatch()
+    fn ensure_server_updates_config_and_rejects_kind_mismatch()
     -> Result<(), String> {
         let dir = std::env::temp_dir()
             .join(format!("nnus-server-kind-{}", std::process::id()));
@@ -6081,7 +6059,7 @@ mod tests {
             .map_err(|e| e.to_string())?;
         assert_eq!(stored_cfg, cfg);
 
-        // Mismatched kind for existing account name must error.
+        // Mismatched kind for existing server name must error.
         let bad = w.ensure_server("imap", "local-nntp", "{}");
         assert!(matches!(bad, Err(StoreError::InvalidInput(_))));
 
@@ -6216,7 +6194,7 @@ mod tests {
     }
 
     #[test]
-    fn remap_folder_epoch_rejects_same_epoch_and_skips_phantoms()
+    fn remap_group_epoch_rejects_same_epoch_and_skips_sparse()
     -> Result<(), String> {
         let dir = std::env::temp_dir()
             .join(format!("nnus-epoch-remap-{}", std::process::id()));
@@ -6274,7 +6252,7 @@ mod tests {
         );
         assert!(matches!(same_err, Err(StoreError::InvalidInput(_))));
 
-        // Epoch 1 remap skips state=0 phantom, remaps state=1 row.
+        // Epoch 1 remap skips state=0 sparse, remaps state=1 row.
         let rep = w
             .remap_group_epoch(
                 gid,
@@ -6285,7 +6263,7 @@ mod tests {
                 ],
             )
             .map_err(|e| e.to_string())?;
-        assert_eq!(rep.remapped_memberships, 1);
+        assert_eq!(rep.remapped_articles, 1);
 
         w.shutdown().map_err(|e| e.to_string())?;
         let r = StoreReader::open(&db).map_err(|e| e.to_string())?;
@@ -6359,9 +6337,9 @@ mod tests {
                 1,
             )
             .map_err(|e| e.to_string())?;
-        w.add_membership(g_sub, Epoch::new(0), 1, a1, 0)
+        w.add_group_article(g_sub, Epoch::new(0), 1, a1, 0)
             .map_err(|e| e.to_string())?;
-        w.add_membership(g_sub, Epoch::new(0), 2, a2, 0)
+        w.add_group_article(g_sub, Epoch::new(0), 2, a2, 0)
             .map_err(|e| e.to_string())?;
         w.apply_marks(g_sub, vec![1], MarkOp::Tick)
             .map_err(|e| e.to_string())?;
@@ -6577,7 +6555,7 @@ mod tests {
                 Ok((a1, a2, a3, a4, a5))
             })
             .map_err(|e| e.to_string())?;
-        w.add_membership(gb, Epoch::new(0), 20, Aid::new(a2), 0)
+        w.add_group_article(gb, Epoch::new(0), 20, Aid::new(a2), 0)
             .map_err(|e| e.to_string())?;
 
         // 1. mark_thread on subnode a2 marks {2, 3} read and Xref-
@@ -6679,7 +6657,7 @@ mod tests {
                 1,
             )
             .map_err(|e| e.to_string())?;
-        w.add_membership(grp, Epoch::new(0), 1, aid, 0)
+        w.add_group_article(grp, Epoch::new(0), 1, aid, 0)
             .map_err(|e| e.to_string())?;
 
         let gm_before =

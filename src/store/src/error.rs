@@ -35,7 +35,7 @@ pub enum StoreError {
     #[error("invalid argument: {0}")]
     InvalidInput(String),
 
-    /// Requested account or folder does not exist.
+    /// Requested server or group does not exist.
     #[error("entity not found: {0}")]
     NotFound(String),
 

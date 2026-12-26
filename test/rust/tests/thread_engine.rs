@@ -110,7 +110,7 @@ fn provisional_parent_override_updates_subtree_root()
 
     // Provisional parent overridden when the true parent arrives.
     // A -> B (refs=[A]) -> C (refs=[A, B]) -> D (truncated [A, C]).
-    // D arrives BEFORE C: creates phantoms A & C, sets C->A
+    // D arrives BEFORE C: creates sparse A & C, sets C->A
     // provisional, D->C.  Then B arrives, then C arrives with
     // authoritative [A, B]: C unlinks A, clears bit 4, links to B.
     // Also test cross-root reparenting: X (root) -> Y -> Z, and W
@@ -173,7 +173,7 @@ fn provisional_parent_override_updates_subtree_root()
     ];
     let (_, st1) = import_and_stitch_overviews(&writer, acct, rows)
         .map_err(|e| e.to_string())?;
-    assert!(st1.phantoms_created >= 3);
+    assert!(st1.sparse_created >= 3);
 
     // Before C and Z arrive, verify C and Z carry provisional_parent.
     let reader = StoreReader::open(&db).map_err(|e| e.to_string())?;
@@ -271,7 +271,7 @@ fn twenty_random_shuffles_produce_identical_rethread_topology()
     let dir = temp_dir("shuffles")?;
 
     // Corpus with same-second ties, truncated chain, mutual cycle,
-    // self-reference, phantom ancestor, and subject fallback.
+    // self-reference, sparse ancestor, and subject fallback.
     let base_specs = vec![
         ("Root A", "Thu, 01 Jan 2026 00:00:10 +0000", "<A@ex>", ""),
         (
@@ -305,7 +305,7 @@ fn twenty_random_shuffles_produce_identical_rethread_topology()
             "<Y@ex>",
             "<X@ex>",
         ),
-        // Phantom ancestor
+        // Sparse ancestor
         (
             "Ghost reply",
             "Thu, 01 Jan 2026 00:01:00 +0000",
@@ -453,7 +453,7 @@ fn twenty_random_shuffles_produce_identical_rethread_topology()
 }
 
 #[test]
-fn subject_fallback_respects_30d_window_and_folder_policy()
+fn subject_fallback_respects_30d_window_and_group_params()
 -> Result<(), String> {
     let dir = temp_dir("subj-fb")?;
     let db = dir.join("meta.sqlite");
@@ -476,7 +476,7 @@ fn subject_fallback_respects_30d_window_and_folder_policy()
         .map_err(|e| e.to_string())?;
 
     let rows = vec![
-        // Folder with subject fallback enabled (default):
+        // Group with subject fallback enabled (default):
         make_row(
             "net.unix-wizards",
             1,
@@ -512,7 +512,7 @@ fn subject_fallback_respects_30d_window_and_folder_policy()
             "<u4@ex>",
             "",
         )?,
-        // Folder with subject_fallback: false -> MUST NOT link
+        // Group with subject_fallback: false -> MUST NOT link
         make_row(
             "net.no-fallback",
             1,
@@ -740,7 +740,7 @@ fn snapshot_ring_anchor_fallback_and_cli_thread_dump_fsck()
 }
 
 #[test]
-fn single_folder_rethread_preserves_cross_folder_and_flags()
+fn single_group_rethread_preserves_cross_group_and_flags()
 -> Result<(), String> {
     let dir = temp_dir("rethread-scope")?;
     let db = dir.join("meta.sqlite");
@@ -753,7 +753,7 @@ fn single_folder_rethread_preserves_cross_folder_and_flags()
         make_row(
             "g.a",
             1,
-            "Cross folder root",
+            "Cross group root",
             "Mon, 01 Jan 2024 00:00:00 +0000",
             "<r1@cf>",
             "",
@@ -761,7 +761,7 @@ fn single_folder_rethread_preserves_cross_folder_and_flags()
         make_row(
             "g.b",
             1,
-            "Re: Cross folder root",
+            "Re: Cross group root",
             "Mon, 01 Jan 2024 00:01:00 +0000",
             "<c1@cf>",
             "<r1@cf>",
@@ -769,7 +769,7 @@ fn single_folder_rethread_preserves_cross_folder_and_flags()
         make_row(
             "g.a",
             2,
-            "Re: Cross folder root",
+            "Re: Cross group root",
             "Mon, 01 Jan 2024 00:02:00 +0000",
             "<m1@cf>",
             "malformed-token <r1@cf>",
@@ -831,7 +831,7 @@ fn single_folder_rethread_preserves_cross_folder_and_flags()
     assert_eq!(
         c1_par,
         Some(r1_id),
-        "cross-folder child must stay linked"
+        "cross-group child must stay linked"
     );
     assert_eq!(c1_root, Some(r1_id));
     assert_ne!(
@@ -1054,7 +1054,7 @@ fn batch_stitch_overrides_provisional_parent_for_later_batch_member()
 }
 
 #[test]
-fn rethread_prunes_multi_hop_orphan_phantom_chain_in_single_pass()
+fn rethread_prunes_multi_hop_orphan_sparse_chain_in_single_pass()
 -> Result<(), String> {
     let dir = temp_dir("orphan-chain")?;
     let db = dir.join("meta.sqlite");
@@ -1104,7 +1104,7 @@ fn rethread_prunes_multi_hop_orphan_phantom_chain_in_single_pass()
     assert_eq!(rep1.orphans_deleted, 2);
 
     let reader = StoreReader::open(&db).map_err(|e| e.to_string())?;
-    let left_phantoms: i64 = reader
+    let left_sparse: i64 = reader
         .with_conn(|c| {
             Ok(c.query_row(
                 "SELECT COUNT(*) FROM article WHERE state = 0",
@@ -1113,7 +1113,7 @@ fn rethread_prunes_multi_hop_orphan_phantom_chain_in_single_pass()
             )?)
         })
         .map_err(|e| e.to_string())?;
-    assert_eq!(left_phantoms, 0, "multi-hop orphan phantoms left");
+    assert_eq!(left_sparse, 0, "multi-hop orphan sparse left");
 
     // Second rethread must be a strict no-op.
     let rep2 = rethread(&writer, None).map_err(|e| e.to_string())?;

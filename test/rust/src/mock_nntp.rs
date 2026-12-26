@@ -83,7 +83,7 @@ pub struct MockNntpState {
     /// Hosted newsgroups keyed by group name.
     pub groups: BTreeMap<String, MockGroup>,
     /// Optional raw RFC 5322 articles keyed by `<Message-ID>` (for
-    /// `ARTICLE <mid>` healing or explicit raw body payloads).
+    /// `ARTICLE <mid>` referral or explicit raw body payloads).
     pub by_mid: BTreeMap<String, Vec<u8>>,
     /// When `Some(n)`, drop the TCP connection after serving `n`
     /// `ARTICLE` responses (simulating mid-fetch disconnect).

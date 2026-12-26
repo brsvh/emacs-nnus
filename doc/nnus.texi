@@ -126,9 +126,9 @@ command-verb whitelist), it permits only read-only @acronym{RFC} 3977
 commands and rejects posting or peer-feeding verbs.  During normal
 synchronization and retrieval, @code{nnus} issues @code{CAPABILITIES},
 @code{MODE READER}, @code{LIST OVERVIEW.FMT}, @code{LIST ACTIVE},
-@code{GROUP}, @code{OVER} (with @code{XOVER} / @code{HDR} /
-@code{XHDR} fallback), @code{ARTICLE} (by article number or
-@code{<Message-ID>}), and @code{QUIT}.
+@code{LIST NEWSGROUPS}, @code{GROUP}, @code{OVER} (with @code{XOVER} /
+@code{HDR} / @code{XHDR} fallback), @code{ARTICLE} (by article number
+or @code{<Message-ID>}), and @code{QUIT}.
 
 @cindex LIST OVERVIEW.FMT
 @cindex OVER fallback to HDR
@@ -205,6 +205,10 @@ nnusctl sync --overview --endpoint 127.0.0.1:1119 \
 
 # Inspect discovered groups, levels, and active_status flags
 nnusctl group list --max-level 8 --json
+
+# Fetch and cache newsgroup descriptions via LIST NEWSGROUPS
+nnusctl group describe --refresh --server local-inn \
+  --endpoint 127.0.0.1:1119 --json
 
 # Pull older overview headers or restore forgotten headers
 nnusctl backfill --group comp.security.ssh --count 200 \
@@ -322,6 +326,14 @@ byte-for-byte fidelity.  Supported options are @option{--bytes @var{n}},
 @option{--json}.  By default payloads above 32 KiB use @file{stage/}
 when available and fall back to in-band blobs otherwise.
 
+@item rpc [@option{--socket} @var{file}] @var{method} [@var{json}]
+Connect to @command{nnusd}, perform the @code{hello} handshake (unless
+@var{method} is @code{hello}), invoke @var{method} with the optional
+@acronym{JSON} object @var{json} (default @samp{@{@}}), and write the
+raw @acronym{JSON} response to standard output.  Exits with status
+@code{0} on success, @code{1} on @acronym{RPC} error, @code{2} on
+invalid arguments, and @code{3} if the daemon is not running.
+
 @item pack dict-train [@var{options}]
 Train a 64 KiB Zstd dictionary from a directory of raw RFC 5322 files
 or an mbox archive (@option{--scope @var{scope}} and
@@ -378,6 +390,14 @@ Set the Gnus-aligned level (@code{1}--@code{5} subscribed,
 @var{group} (numeric ID or name, with optional @option{--server
 @var{name}}, @option{--db @var{file}}, and @option{--json}).
 
+@item group describe [@var{options}]
+Display cached newsgroup descriptions from @file{meta.sqlite} or fetch
+and persist them via read-only @code{LIST NEWSGROUPS} on first query or
+when @option{--refresh} is given (supporting @option{--server
+@var{name}}, @option{--group @var{group}}, @option{--endpoint
+@var{host:port}}, @option{--refresh}, @option{--db @var{file}}, and
+@option{--json}).
+
 @item topic @var{subcommand} [@var{options}]
 Manage the hierarchical group topic tree (@code{list}, @code{create},
 @code{rename}, @code{indent}, @code{move}, and @code{delete}) with
@@ -390,15 +410,17 @@ Update group-local @code{RoaringBitmap} user marks in @code{mark}
 and @option{--op @var{op}} such as @code{read}, @code{unread},
 @code{tick}, @code{untick}, @code{dormant}, @code{undormant},
 @code{expirable}, @code{unexpirable}, @code{kill}, @code{unkill},
-@code{replied}, or @code{unreplied}) and atomically maintain cached
-@code{group_info.unread} and global @code{aid}-space bitmaps.
+@code{replied}, @code{unreplied}, @code{seen}, @code{unseen},
+@code{forwarded}, @code{unforwarded}, @code{saved}, @code{unsaved},
+@code{downloadable}, or @code{undownloadable}) and atomically maintain
+cached @code{group_info.unread} and global @code{aid}-space bitmaps.
 
 @item thread dump @var{group} [@var{options}]
 Build a versioned DFS or flat snapshot for @var{group} (numeric ID or
 name) and render an ASCII discussion tree slice around @option{--anchor
 @var{aid}} (or @option{--at first|last|unread-first}, with
 @option{--before @var{n}}, @option{--after @var{m}}, @option{--sort
-activity|date|num}, @option{--mode threaded|flat}, @option{--db
+activity|date|artnum}, @option{--mode threaded|flat}, @option{--db
 @var{file}}, and @option{--json} positional wire output).
 
 @item fsck [@option{--rethread}] [@var{options}]

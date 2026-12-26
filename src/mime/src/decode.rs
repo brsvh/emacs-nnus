@@ -65,7 +65,7 @@ pub struct DecodedArticle {
     pub headers: Vec<(String, String)>,
     /// Structured rendering parts.
     pub parts: Vec<DecodedPart>,
-    /// Computed 8-bit `message.mime_class` bitmask.
+    /// Computed 8-bit `article.mime_class` bitmask.
     pub mime_class: MimeClass,
     /// Unquoted plain text accumulated across visible text parts.
     pub plain_text_noquote: String,

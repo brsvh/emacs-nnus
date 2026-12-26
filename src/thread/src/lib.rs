@@ -28,7 +28,7 @@ pub use flags::{
     SUBJECT_FALLBACK_WINDOW_SECS, THREAD_FLAG_CYCLE_BROKEN,
     THREAD_FLAG_PROVISIONAL_PARENT, THREAD_FLAG_REFS_INCONSISTENT,
     THREAD_FLAG_REFS_MALFORMED, THREAD_FLAG_SUBJECT_FALLBACK,
-    decode_refs_hashes, folder_allows_subject_fallback,
+    decode_refs_hashes, group_allows_subject_fallback,
 };
 pub use rethread::{
     LogicalTuple, RethreadReport, logical_topology_tuples, rethread,
@@ -44,9 +44,9 @@ pub use snapshot::{
     WindowSliceJson, WireSummaryRow, render_ascii_tree,
 };
 pub use stitch::{
-    HealedStitchItem, InvariantReport, StitchReport,
+    InvariantReport, ReferredStitchItem, StitchReport,
     import_and_stitch_overviews, is_in_subtree, link_parent,
-    stitch_healed_messages, stitch_overview_batch, unlink_parent,
+    stitch_overview_batch, stitch_referred_articles, unlink_parent,
     verify_thread_invariants,
 };
 pub use view::{

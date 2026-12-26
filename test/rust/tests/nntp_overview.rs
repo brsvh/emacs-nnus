@@ -328,7 +328,7 @@ async fn mock_holes_out_of_order_rising_low_and_epoch_reset()
     let remap = &rep_reset.epoch_remaps[0];
     assert_eq!(remap.old_epoch, 0);
     assert_eq!(remap.new_epoch, 1);
-    assert_eq!(remap.remapped_memberships, 3);
+    assert_eq!(remap.remapped_articles, 3);
     // 121 & 131 migrated Read; 111 was pruned -> dropped.
     assert_eq!(remap.marks_migrated, 2);
     assert_eq!(remap.marks_dropped, 1);
@@ -344,7 +344,7 @@ async fn mock_holes_out_of_order_rising_low_and_epoch_reset()
     let reader = StoreReader::open(&db).map_err(|e| e.to_string())?;
     let ver = reader.verify().map_err(|e| e.to_string())?;
     assert!(ver.ok, "db verify failed after reset: {:?}", ver.errors);
-    let (old_cnt, new_cnt, archived_cnt): (i64, i64, i64) = reader
+    let (old_cnt, new_cnt, old_epoch_cnt): (i64, i64, i64) = reader
         .with_conn(|c| {
             let o: i64 = c.query_row(
                 "SELECT count(*) FROM group_article WHERE epoch = 0",
@@ -366,7 +366,7 @@ async fn mock_holes_out_of_order_rising_low_and_epoch_reset()
         .map_err(|e| e.to_string())?;
     assert!(old_cnt > 0);
     assert_eq!(new_cnt, 15);
-    assert_eq!(archived_cnt, 1);
+    assert_eq!(old_epoch_cnt, 1);
 
     // New epoch 1 must NOT inherit old-epoch ServerGone [120..=129].
     let gid = reader

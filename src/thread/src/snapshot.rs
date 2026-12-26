@@ -116,7 +116,7 @@ pub enum WindowAnchorPos {
 /// [`ThreadSnapshot`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SnapshotEntry {
-    /// Global article identifier (`message.id`).
+    /// Global article identifier (`article.id`).
     pub aid: u32,
     /// Group article number (`0` for sparse ancestors outside the
     /// group).
@@ -125,11 +125,11 @@ pub struct SnapshotEntry {
     pub root: u32,
     /// Direct parent `aid` (`0` for roots).
     pub parent: u32,
-    /// Message UTC timestamp (`0` for phantoms).
+    /// Message UTC timestamp (`0` for sparse).
     pub date: i64,
     /// Nesting depth (`0` for thread roots).
     pub depth: u16,
-    /// Low 16 bits of `message.thread_flags`.
+    /// Low 16 bits of `article.thread_flags`.
     pub tflags: u16,
     /// Display/mark flags (`MFLAG_*`).
     pub mflags: u16,
@@ -165,7 +165,7 @@ pub struct ThreadSnapshot {
     pub snap: u64,
     /// Target group identifier.
     pub group_id: GroupId,
-    /// Active folder epoch when built.
+    /// Active group epoch when built.
     pub epoch: i64,
     /// Layout mode (`Threaded` or `Flat`).
     pub mode: ViewMode,
@@ -340,16 +340,16 @@ struct RawRow {
 }
 
 impl ThreadSnapshot {
-    /// Build a versioned DFS or flat snapshot for `folder_id` using
+    /// Build a versioned DFS or flat snapshot for `group_id` using
     /// a read-only WAL [`StoreReader`].
     ///
     /// # Errors
     ///
-    /// Returns [`ThreadError`] if the folder does not exist or any
+    /// Returns [`ThreadError`] if the group does not exist or any
     /// SQLite query fails.
     pub fn build(
         reader: &StoreReader,
-        folder_id: GroupId,
+        group_id: GroupId,
         snap: u64,
         mode: ViewMode,
         sort: SortOrder,
@@ -359,7 +359,7 @@ impl ThreadSnapshot {
             .with_conn(|conn| {
                 build_snapshot_in_conn(
                     conn,
-                    folder_id,
+                    group_id,
                     snap,
                     mode,
                     sort,
@@ -481,7 +481,7 @@ impl ThreadSnapshot {
 
                 let (disp_author, disp_subject) = if state == 0 {
                     (
-                        "<phantom>".to_owned(),
+                        "<sparse>".to_owned(),
                         format!("[missing <{mid}>]"),
                     )
                 } else {
@@ -540,7 +540,7 @@ impl ThreadSnapshot {
                     }
                     cur = p;
                 }
-                // Fallback 2: walk SQLite message.parent chain for
+                // Fallback 2: walk SQLite article.parent chain for
                 // nearest visible ancestor in the same thread.
                 let db_anc: Option<usize> =
                     reader.with_conn(|conn| {
@@ -659,7 +659,7 @@ fn load_all_group_marks(
 
 fn build_snapshot_in_conn(
     conn: &Connection,
-    folder_id: GroupId,
+    group_id: GroupId,
     snap: u64,
     mode: ViewMode,
     sort: SortOrder,
@@ -668,18 +668,18 @@ fn build_snapshot_in_conn(
     let epoch: i64 = conn
         .query_row(
             "SELECT epoch FROM group_info WHERE id = ?1",
-            [folder_id.get()],
+            [group_id.get()],
             |r| r.get(0),
         )
         .optional()?
         .ok_or_else(|| {
             nnus_store::StoreError::NotFound(format!(
                 "group {}",
-                folder_id.get()
+                group_id.get()
             ))
         })?;
 
-    let marks = load_all_group_marks(conn, folder_id.get(), epoch)?;
+    let marks = load_all_group_marks(conn, group_id.get(), epoch)?;
     let read_bm = &marks[ArticleMark::Read as usize];
     let ticked_bm = &marks[ArticleMark::Ticked as usize];
     let dormant_bm = &marks[ArticleMark::Dormant as usize];
@@ -702,7 +702,7 @@ fn build_snapshot_in_conn(
             "JOIN article m ON m.id = mb.aid ",
             "WHERE mb.grp = ?1 AND mb.epoch = ?2"
         ))?;
-        let rows = stmt.query_map((folder_id.get(), epoch), |r| {
+        let rows = stmt.query_map((group_id.get(), epoch), |r| {
             let num: i64 = r.get(0)?;
             let aid: i64 = r.get(1)?;
             let parent: i64 = r.get(2)?;
@@ -778,12 +778,12 @@ fn build_snapshot_in_conn(
 
     if mode == ViewMode::Flat {
         return Ok(build_flat_snapshot(
-            folder_id, epoch, snap, sort, raw,
+            group_id, epoch, snap, sort, raw,
         ));
     }
 
-    // Pull in any missing ancestor nodes (e.g. state=0 phantoms or
-    // cross-posted parents outside this folder) so DFS stays intact.
+    // Pull in any missing ancestor nodes (e.g. state=0 sparse or
+    // cross-posted parents outside this group) so DFS stays intact.
     let mut missing: Vec<u32> = Vec::new();
     for r in &raw {
         if r.parent != 0 && !aid_to_raw.contains_key(&r.parent) {
@@ -1026,7 +1026,7 @@ fn build_snapshot_in_conn(
 
     Ok(ThreadSnapshot {
         snap,
-        group_id: folder_id,
+        group_id,
         epoch,
         mode,
         sort,
@@ -1037,7 +1037,7 @@ fn build_snapshot_in_conn(
 }
 
 fn build_flat_snapshot(
-    folder_id: GroupId,
+    group_id: GroupId,
     epoch: i64,
     snap: u64,
     sort: SortOrder,
@@ -1071,7 +1071,7 @@ fn build_flat_snapshot(
 
     ThreadSnapshot {
         snap,
-        group_id: folder_id,
+        group_id,
         epoch,
         mode: ViewMode::Flat,
         sort,

@@ -80,11 +80,11 @@ fn print_help(out: &mut impl Write) {
     );
     let _ = writeln!(
         out,
-        "  mark OPTIONS     update folder marks and global_marks"
+        "  mark OPTIONS     update group marks and global_marks"
     );
     let _ = writeln!(
         out,
-        "  thread COMMAND   render folder thread trees and slices"
+        "  thread COMMAND   render group thread trees and slices"
     );
     let _ = writeln!(
         out,
@@ -575,7 +575,7 @@ mod tests {
             &["refer", "--mid", ""],
             &["refer", "--thread", "1", "--root"],
             &["refer", "--mid", "<a@b>", "1"],
-            &["heal", "1"],
+            &["unknown-cmd", "1"],
             &["bench", "nntp", "127.0.0.1:1", "--dict", ""],
             &["pack", "dict-train", "--input", ""],
             &["pack", "dict-train", "--out", ""],

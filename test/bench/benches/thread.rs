@@ -165,7 +165,7 @@ fn run_bench() -> Result<String, String> {
     let target_fid = reader
         .resolve_group(target_group)
         .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("missing folder {target_group}"))?;
+        .ok_or_else(|| format!("missing group {target_group}"))?;
 
     let empty = HashSet::new();
     let t_snap = Instant::now();
@@ -229,10 +229,10 @@ fn run_bench() -> Result<String, String> {
             "\"replayed\":{replayed},\"rethread_secs\":{rsecs:.3},",
             "\"invariants_ok\":{inv_ok},",
             "\"i1\":{i1},\"i2\":{i2},\"i3\":{i3},",
-            "\"phantoms\":{ph},\"endpoint_phantoms\":{eph},",
+            "\"sparse\":{ph},\"endpoint_sparse\":{eph},",
             "\"cycles_broken\":{cyc},",
             "\"subject_fallbacks\":{sfb},",
-            "\"snapshot_folder\":\"{folder}\",",
+            "\"snapshot_group\":\"{group}\",",
             "\"snapshot_rows\":{srows},",
             "\"snapshot_ms\":{sms:.2},",
             "\"snapshot_heap_mib\":{smib:.2},",
@@ -245,11 +245,11 @@ fn run_bench() -> Result<String, String> {
         i1 = inv.i1_violations,
         i2 = inv.i2_violations,
         i3 = inv.i3_violations,
-        ph = inv.phantoms,
-        eph = reth.endpoint_phantoms,
+        ph = inv.sparse,
+        eph = reth.endpoint_sparse,
         cyc = inv.cycles_broken,
         sfb = inv.subject_fallbacks,
-        folder = target_group,
+        group = target_group,
         srows = snap.len(),
         sms = snap_ms,
         smib = snap_heap_mib,

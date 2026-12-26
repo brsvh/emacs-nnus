@@ -52,7 +52,7 @@ const BULK_RETHREAD_THRESHOLD: usize = 10_000;
 pub struct SyncConfig {
     /// NNTP server `host:port` endpoint.
     pub endpoint: String,
-    /// Account name in `meta.sqlite`.
+    /// Server name in `meta.sqlite`.
     pub server_name: String,
     /// Optional single newsgroup name (`None` syncs all non-empty
     /// active groups).
@@ -97,17 +97,17 @@ pub struct OverviewSyncReport {
     pub groups_synced: usize,
     /// Total overview rows downloaded from the server.
     pub rows_downloaded: usize,
-    /// Newly inserted `message` rows.
+    /// Newly inserted `article` rows.
     pub messages_inserted: usize,
-    /// Newly inserted `membership` rows.
-    pub memberships_inserted: usize,
+    /// Newly inserted `group_article` rows.
+    pub group_articles_inserted: usize,
     /// Total raw wire payload bytes received.
     pub wire_bytes: u64,
     /// Whether any connection fell back from `OVER` to `HDR`.
     pub used_hdr_fallback: bool,
     /// Whether `OVERVIEW.FMT` advertised `Xref`.
     pub has_xref: bool,
-    /// Number of folder numbering resets (`epoch += 1`) executed.
+    /// Number of group numbering resets (`epoch += 1`) executed.
     pub epoch_remaps: Vec<EpochRemapResult>,
     /// Pure network worker completion time (seconds).
     pub network_secs: f64,
@@ -124,7 +124,7 @@ pub struct OverviewSyncReport {
 pub struct BackfillConfig {
     /// NNTP server `host:port` endpoint.
     pub endpoint: String,
-    /// Account name in `meta.sqlite`.
+    /// Server name in `meta.sqlite`.
     pub server_name: String,
     /// Newsgroup name to backfill.
     pub group: String,
@@ -152,7 +152,7 @@ pub struct BackfillReport {
     /// Count of article numbers marked `server_gone`
     /// (`< active_low`).
     pub server_gone_marked: u64,
-    /// Updated `folder.ov_low` after backfill.
+    /// Updated `group_info.ov_low` after backfill.
     pub new_ov_low: Option<i64>,
     /// True if backfill reached or crossed `active_low`.
     pub reached_srv_low: bool,
@@ -209,12 +209,12 @@ enum WriterMsg {
         rows: Vec<OverviewRow>,
     },
     MarkRanges {
-        folder: GroupId,
+        group: GroupId,
         kind: SyncRange,
         ranges: Vec<(u32, u32)>,
     },
     Watermarks {
-        folder: GroupId,
+        group: GroupId,
         active_low: Option<i64>,
         active_high: Option<i64>,
         active_count: Option<i64>,
@@ -234,10 +234,10 @@ struct WorkerOutcome {
 
 struct WriterOutcome {
     messages_inserted: usize,
-    memberships_inserted: usize,
+    group_articles_inserted: usize,
     total_rows: usize,
     used_incremental_stitch: bool,
-    missing_phantoms: Vec<String>,
+    missing_sparse: Vec<String>,
 }
 
 /// Synchronize NNTP overview headers into `db_path` using pipelined
@@ -312,7 +312,7 @@ async fn sync_nntp_overviews_inner(
     .map_err(|e| SyncError::Task(e.to_string()))??;
 
     // 1. Control connection: preflight CAPABILITIES + OVERVIEW.FMT
-    //    and discover active groups when --folder is omitted.
+    //    and discover active groups when --group is omitted.
     let mut ctrl =
         NntpConn::connect_readonly(cfg.endpoint.clone()).await?;
     let caps_json = serde_json::to_string(ctrl.capabilities())?;
@@ -393,7 +393,7 @@ async fn sync_nntp_overviews_inner(
             groups_synced: 0,
             rows_downloaded: 0,
             messages_inserted: 0,
-            memberships_inserted: 0,
+            group_articles_inserted: 0,
             wire_bytes: 0,
             used_hdr_fallback: false,
             has_xref,
@@ -406,7 +406,7 @@ async fn sync_nntp_overviews_inner(
     }
 
     // Estimate whether this sync is small (incremental stitch) or
-    // bulk (pre-insert phantoms + one fast memory rethread).  Only
+    // bulk (pre-insert sparse + one fast memory rethread).  Only
     // start in bulk mode for fresh multi-group databases; existing
     // databases stay incremental unless > BULK_RETHREAD_THRESHOLD
     // rows arrive.
@@ -436,10 +436,10 @@ async fn sync_nntp_overviews_inner(
         async move {
             let mut out = WriterOutcome {
                 messages_inserted: 0,
-                memberships_inserted: 0,
+                group_articles_inserted: 0,
                 total_rows: 0,
                 used_incremental_stitch: !bulk_mode,
-                missing_phantoms: Vec::new(),
+                missing_sparse: Vec::new(),
             };
             let mut seen_real_h: HashSet<i64> = HashSet::new();
             let mut missing_ph: HashMap<i64, String> = HashMap::new();
@@ -499,17 +499,17 @@ async fn sync_nntp_overviews_inner(
                         }
                     }
                     WriterMsg::MarkRanges {
-                        folder,
+                        group,
                         kind,
                         ranges,
                     } => {
                         pending_marks
-                            .entry((folder, kind))
+                            .entry((group, kind))
                             .or_default()
                             .extend(ranges);
                     }
                     WriterMsg::Watermarks {
-                        folder,
+                        group,
                         active_low,
                         active_high,
                         active_count,
@@ -517,7 +517,7 @@ async fn sync_nntp_overviews_inner(
                         ov_high,
                     } => {
                         pending_watermarks.insert(
-                            folder,
+                            group,
                             (
                                 active_low,
                                 active_high,
@@ -547,7 +547,7 @@ async fn sync_nntp_overviews_inner(
             )
             .await?;
             if !out.used_incremental_stitch {
-                out.missing_phantoms =
+                out.missing_sparse =
                     missing_ph.into_values().collect();
             }
             Ok::<WriterOutcome, SyncError>(out)
@@ -641,8 +641,8 @@ async fn sync_nntp_overviews_inner(
     if !writer_out.used_incremental_stitch
         && writer_out.total_rows > 0
     {
-        let missing = writer_out.missing_phantoms;
-        let single_folder = cfg.group.clone();
+        let missing = writer_out.missing_sparse;
+        let single_group = cfg.group.clone();
         let db_p = db_owned.to_path_buf();
         tokio::task::spawn_blocking({
             let w = Arc::clone(&writer);
@@ -650,7 +650,7 @@ async fn sync_nntp_overviews_inner(
                 if !missing.is_empty() {
                     w.ensure_sparse(missing)?;
                 }
-                let gid = if let Some(ref fname) = single_folder {
+                let gid = if let Some(ref fname) = single_group {
                     let r = StoreReader::open(&db_p)?;
                     r.resolve_group(fname)?
                 } else {
@@ -674,7 +674,7 @@ async fn sync_nntp_overviews_inner(
         groups_synced,
         rows_downloaded,
         messages_inserted: writer_out.messages_inserted,
-        memberships_inserted: writer_out.memberships_inserted,
+        group_articles_inserted: writer_out.group_articles_inserted,
         wire_bytes,
         used_hdr_fallback,
         has_xref,
@@ -688,7 +688,7 @@ async fn sync_nntp_overviews_inner(
 
 async fn flush_rows_batch(
     writer: &Arc<StoreWriter>,
-    account: ServerId,
+    server: ServerId,
     rows: Vec<OverviewRow>,
     incremental_stitch: bool,
     out: &mut WriterOutcome,
@@ -696,21 +696,21 @@ async fn flush_rows_batch(
     let w = Arc::clone(writer);
     let (msgs, mems) = tokio::task::spawn_blocking(move || {
         if incremental_stitch {
-            let imp = w.import_overviews(account, rows.clone())?;
-            let _ = stitch_overview_batch(&w, account, &rows)?;
+            let imp = w.import_overviews(server, rows.clone())?;
+            let _ = stitch_overview_batch(&w, server, &rows)?;
             Ok::<(usize, usize), SyncError>((
                 imp.messages_inserted,
-                imp.memberships_inserted,
+                imp.group_articles_inserted,
             ))
         } else {
-            let imp = w.import_overviews(account, rows)?;
-            Ok((imp.messages_inserted, imp.memberships_inserted))
+            let imp = w.import_overviews(server, rows)?;
+            Ok((imp.messages_inserted, imp.group_articles_inserted))
         }
     })
     .await
     .map_err(|e| SyncError::Task(e.to_string()))??;
     out.messages_inserted += msgs;
-    out.memberships_inserted += mems;
+    out.group_articles_inserted += mems;
     Ok(())
 }
 
@@ -740,11 +740,11 @@ async fn flush_marks_and_watermarks(
     let wms = std::mem::take(pending_watermarks);
     let w = Arc::clone(writer);
     tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
-        for ((folder, kind), ranges) in marks {
-            w.mark_group_ranges(folder, kind, ranges)?;
+        for ((group, kind), ranges) in marks {
+            w.mark_group_ranges(group, kind, ranges)?;
         }
-        for (folder, (sl, sh, sc, ol, oh)) in wms {
-            w.update_group_watermarks(folder, sl, sh, sc, ol, oh)?;
+        for (group, (sl, sh, sc, ol, oh)) in wms {
+            w.update_group_watermarks(group, sl, sh, sc, ol, oh)?;
         }
         Ok(())
     })
@@ -760,7 +760,7 @@ async fn flush_marks_and_watermarks(
 async fn run_sync_worker(
     endpoint: String,
     db_path: PathBuf,
-    account: ServerId,
+    server: ServerId,
     queue: Arc<Mutex<VecDeque<String>>>,
     cancel: Arc<AtomicBool>,
     writer: Arc<StoreWriter>,
@@ -794,13 +794,13 @@ async fn run_sync_worker(
         }
         let gi = conn.select_group(&cur_group).await?;
 
-        // Ensure folder exists and read its current sync state.
+        // Ensure group exists and read its current sync state.
         let (gid, mut state) = tokio::task::spawn_blocking({
             let w = Arc::clone(&writer);
             let p = db_path.clone();
             let gname = cur_group.clone();
             move || -> Result<_, SyncError> {
-                let gid = w.ensure_group(account, &gname, 0)?;
+                let gid = w.ensure_group(server, &gname, 0)?;
                 let r = StoreReader::open(&p)?;
                 let st = r.group_sync_state(gid)?;
                 Ok((gid, st))
@@ -858,7 +858,7 @@ async fn run_sync_worker(
             let gone_hi = (gi.low - 1) as u32;
             if gone_lo <= gone_hi {
                 tx.send(WriterMsg::MarkRanges {
-                    folder: gid,
+                    group: gid,
                     kind: SyncRange::ServerGone,
                     ranges: vec![(gone_lo, gone_hi)],
                 })
@@ -933,7 +933,7 @@ async fn run_sync_worker(
             }
             // Mark entire scanned range in OvSynced (incl. holes).
             tx.send(WriterMsg::MarkRanges {
-                folder: gid,
+                group: gid,
                 kind: SyncRange::OvSynced,
                 ranges: wave.to_vec(),
             })
@@ -945,9 +945,9 @@ async fn run_sync_worker(
             break;
         }
 
-        // Update folder server & overview watermarks.
+        // Update group server & overview watermarks.
         tx.send(WriterMsg::Watermarks {
-            folder: gid,
+            group: gid,
             active_low: Some(gi.low as i64),
             active_high: Some(gi.high as i64),
             active_count: Some(gi.count as i64),
@@ -1227,14 +1227,14 @@ async fn backfill_nntp_group_inner(
 /// Returns [`SyncError`] on connection or protocol failure.
 pub async fn bench_nntp_overview_readonly(
     endpoint: &str,
-    folder: Option<&str>,
+    group: Option<&str>,
     max_conns: usize,
     over_batch: u32,
     max_in_flight: usize,
 ) -> Result<NntpBenchReport, SyncError> {
     let mut ctrl =
         NntpConn::connect_readonly(endpoint.to_owned()).await?;
-    let groups: Vec<(String, u64, u64)> = if let Some(g) = folder {
+    let groups: Vec<(String, u64, u64)> = if let Some(g) = group {
         let gi = ctrl.select_group(g).await?;
         vec![(gi.name, gi.low, gi.high)]
     } else {

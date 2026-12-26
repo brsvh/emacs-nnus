@@ -50,7 +50,7 @@ pub(crate) fn run_thread(
             let _ = writeln!(out, "Commands:");
             let _ = writeln!(
                 out,
-                "  dump  render a threaded DFS slice for a folder"
+                "  dump  render a threaded DFS slice for a group"
             );
             ExitCode::SUCCESS
         }
@@ -70,7 +70,7 @@ fn run_thread_dump(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> ExitCode {
-    let mut folder_spec: Option<String> = None;
+    let mut group_spec: Option<String> = None;
     let mut db_path: Option<PathBuf> = None;
     let mut anchor: Option<Aid> = None;
     let mut at = WindowAnchorPos::UnreadFirst;
@@ -87,7 +87,7 @@ fn run_thread_dump(
                 let _ = writeln!(
                     out,
                     concat!(
-                        "Usage: nnusctl thread dump FOLDER ",
+                        "Usage: nnusctl thread dump GROUP ",
                         "[--db FILE] [--anchor AID] ",
                         "[--at first|last|unread-first] ",
                         "[--before N] [--after M] ",
@@ -239,9 +239,9 @@ fn run_thread_dump(
             }
             other
                 if !other.starts_with('-')
-                    && folder_spec.is_none() =>
+                    && group_spec.is_none() =>
             {
-                folder_spec = Some(other.to_owned());
+                group_spec = Some(other.to_owned());
             }
             other => {
                 let _ = writeln!(
@@ -254,8 +254,8 @@ fn run_thread_dump(
         i += 1;
     }
 
-    let Some(spec) = folder_spec else {
-        let _ = writeln!(err, "thread dump: FOLDER is required");
+    let Some(spec) = group_spec else {
+        let _ = writeln!(err, "thread dump: GROUP is required");
         return ExitCode::from(2);
     };
 
@@ -275,12 +275,12 @@ fn run_thread_dump(
         }
     };
 
-    let folder_id = match reader.resolve_group(&spec) {
+    let group_id = match reader.resolve_group(&spec) {
         Ok(Some(gid)) => gid,
         Ok(None) => {
             let _ = writeln!(
                 err,
-                "thread dump: folder '{spec}' not found"
+                "thread dump: group '{spec}' not found"
             );
             return ExitCode::FAILURE;
         }
@@ -292,7 +292,7 @@ fn run_thread_dump(
 
     let empty = HashSet::new();
     let snap = match ThreadSnapshot::build(
-        &reader, folder_id, 1, mode, sort, &empty,
+        &reader, group_id, 1, mode, sort, &empty,
     ) {
         Ok(s) => s,
         Err(e) => {
@@ -334,7 +334,7 @@ pub(crate) fn run_fsck(
     err: &mut impl Write,
 ) -> ExitCode {
     let mut do_rethread = false;
-    let mut folder_spec: Option<String> = None;
+    let mut group_spec: Option<String> = None;
     let mut db_path: Option<PathBuf> = None;
     let mut json = false;
     let mut i = 0usize;
@@ -362,7 +362,7 @@ pub(crate) fn run_fsck(
                     );
                     return ExitCode::from(2);
                 };
-                folder_spec = Some(v.clone());
+                group_spec = Some(v.clone());
             }
             "--db" => {
                 i += 1;
@@ -392,8 +392,8 @@ pub(crate) fn run_fsck(
     };
 
     if do_rethread {
-        let folder_id: Option<GroupId> =
-            if let Some(ref spec) = folder_spec {
+        let group_id: Option<GroupId> =
+            if let Some(ref spec) = group_spec {
                 let reader = match StoreReader::open(&db) {
                     Ok(r) => r,
                     Err(e) => {
@@ -406,7 +406,7 @@ pub(crate) fn run_fsck(
                     Ok(None) => {
                         let _ = writeln!(
                             err,
-                            "fsck: folder '{spec}' not found"
+                            "fsck: group '{spec}' not found"
                         );
                         return ExitCode::FAILURE;
                     }
@@ -426,7 +426,7 @@ pub(crate) fn run_fsck(
                 return ExitCode::FAILURE;
             }
         };
-        let report = match rethread(&writer, folder_id) {
+        let report = match rethread(&writer, group_id) {
             Ok(r) => r,
             Err(e) => {
                 let _ = writeln!(err, "fsck --rethread: {e}");
@@ -452,15 +452,15 @@ pub(crate) fn run_fsck(
                 out,
                 concat!(
                     "rethread ok={} replayed={} updated={} ",
-                    "phantoms={} (endpoints={}) orphans_deleted={} ",
+                    "sparse={} (endpoints={}) orphans_deleted={} ",
                     "cycles_broken={} subject_fallbacks={} ",
                     "i1={} i2={} i3={}"
                 ),
                 inv.ok,
                 report.replayed_messages,
                 report.rows_updated,
-                inv.phantoms,
-                report.endpoint_phantoms,
+                inv.sparse,
+                report.endpoint_sparse,
                 report.orphans_deleted,
                 inv.cycles_broken,
                 inv.subject_fallbacks,
@@ -507,12 +507,12 @@ pub(crate) fn run_fsck(
         let _ = writeln!(
             out,
             concat!(
-                "fsck ok={} real={} phantoms={} cycles_broken={} ",
+                "fsck ok={} real={} sparse={} cycles_broken={} ",
                 "subject_fallbacks={} i1={} i2={} i3={}"
             ),
             inv.ok,
             inv.real_messages,
-            inv.phantoms,
+            inv.sparse,
             inv.cycles_broken,
             inv.subject_fallbacks,
             inv.i1_violations,

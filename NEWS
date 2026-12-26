@@ -90,6 +90,13 @@ tolerant charset decoding, RFC 3676 'format=flowed' unwrapping,
 'ammonia' HTML sanitization, structured part splitting, and 8-bit
 'mime_class' classification.
 
+*** IPC RPC passthrough, group descriptions, and extended article marks.
+Added 'nnusctl rpc METHOD [JSON]' for raw Unix socket JSON-RPC calls,
+'nnusctl group describe [--refresh]' backed by read-only NNTP 'LIST
+NEWSGROUPS' with SQLite caching, and group-local 'nnusctl mark --op'
+operations for 'seen', 'forwarded', 'saved', and 'downloadable' marks
+(and their negations).
+
 ** Build system and documentation
 
 ----------------------------------------------------------------------

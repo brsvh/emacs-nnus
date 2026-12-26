@@ -104,7 +104,7 @@ impl VerbAudit {
     }
 }
 
-/// Parsed server `CAPABILITIES` snapshot (cached in `account.caps`).
+/// Parsed server `CAPABILITIES` snapshot (cached in `server.caps`).
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
@@ -1027,7 +1027,7 @@ impl NntpConn<ReadOnly> {
     }
 
     /// Fetch multiple raw RFC 5322 articles by `Message-ID` in
-    /// pipelined waves (e.g. one RTT per depth level during `heal`).
+    /// pipelined waves (e.g. one RTT per depth level during `refer`).
     ///
     /// # Errors
     ///

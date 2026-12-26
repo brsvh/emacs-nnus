@@ -31,13 +31,13 @@ use crate::flags::{
     SUBJECT_FALLBACK_WINDOW_SECS, THREAD_FLAG_CYCLE_BROKEN,
     THREAD_FLAG_PROVISIONAL_PARENT, THREAD_FLAG_REFS_INCONSISTENT,
     THREAD_FLAG_REFS_MALFORMED, THREAD_FLAG_SUBJECT_FALLBACK,
-    decode_refs_hashes, folder_allows_subject_fallback,
+    decode_refs_hashes, group_allows_subject_fallback,
 };
 
 const MAX_SUBTREE_WALK: usize = 100_000;
 
 /// Result of checking thread invariants I1, I2, and I3 across
-/// `message`.
+/// `article`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct InvariantReport {
     /// True iff all three invariants (`i1 == 0`, `i2 == 0`,
@@ -53,7 +53,7 @@ pub struct InvariantReport {
     /// Total real (`state > 0`) messages.
     pub real_messages: i64,
     /// Total live sparse ancestor rows (`ArticleState::Sparse`).
-    pub phantoms: i64,
+    pub sparse: i64,
     /// Count of messages with `cycle_broken` set.
     pub cycles_broken: i64,
     /// Count of messages linked via 30-day subject fallback.
@@ -72,7 +72,7 @@ pub struct StitchReport {
     /// Messages processed in this batch.
     pub messages_stitched: usize,
     /// New sparse ancestor rows (`ArticleState::Sparse`) created.
-    pub phantoms_created: usize,
+    pub sparse_created: usize,
     /// Authoritative overrides of previously provisional edges.
     pub provisional_overrides: usize,
     /// Cyclic candidates dropped.
@@ -81,7 +81,7 @@ pub struct StitchReport {
     pub subject_fallbacks: usize,
 }
 
-/// Sole write entry point that transitions `message.parent` from
+/// Sole write entry point that transitions `article.parent` from
 /// `NULL` to `parent_aid`, maintaining tree invariants.
 ///
 /// # Errors
@@ -200,7 +200,7 @@ struct StitchItem {
 }
 
 /// Incrementally stitch a batch of already-imported [`OverviewRow`]s
-/// through the single-writer SQLite engine, creating `Phantom`
+/// through the single-writer SQLite engine, creating `Sparse`
 /// ancestors as needed and maintaining invariants I1–I3.
 ///
 /// # Errors
@@ -208,7 +208,7 @@ struct StitchItem {
 /// Returns [`ThreadError`] if SQLite or channel execution fails.
 pub fn stitch_overview_batch(
     writer: &StoreWriter,
-    account: ServerId,
+    server: ServerId,
     rows: &[OverviewRow],
 ) -> Result<StitchReport, ThreadError> {
     if rows.is_empty() {
@@ -228,7 +228,7 @@ pub fn stitch_overview_batch(
             date: r.date,
         })
         .collect();
-    let acct_id = account.get();
+    let acct_id = server.get();
 
     let report = writer.with_write_tx(move |tx| {
         stitch_items_in_tx(tx, acct_id, &items)
@@ -244,7 +244,7 @@ pub fn stitch_overview_batch(
 /// Returns [`ThreadError`] if either import or stitching fails.
 pub fn import_and_stitch_overviews(
     writer: &StoreWriter,
-    account: ServerId,
+    server: ServerId,
     rows: Vec<OverviewRow>,
 ) -> Result<(ImportBatchResult, StitchReport), ThreadError> {
     let items: Vec<StitchItem> = rows
@@ -261,8 +261,8 @@ pub fn import_and_stitch_overviews(
         })
         .collect();
 
-    let import_res = writer.import_overviews(account, rows)?;
-    let acct_id = account.get();
+    let import_res = writer.import_overviews(server, rows)?;
+    let acct_id = server.get();
     let stitch_res = writer.with_write_tx(move |tx| {
         stitch_items_in_tx(tx, acct_id, &items)
     })?;
@@ -271,7 +271,7 @@ pub fn import_and_stitch_overviews(
 
 fn stitch_items_in_tx(
     tx: &Transaction<'_>,
-    account_id: i64,
+    server_id: i64,
     items: &[StitchItem],
 ) -> Result<StitchReport, StoreError> {
     let mut report = StitchReport::default();
@@ -280,7 +280,7 @@ fn stitch_items_in_tx(
         [],
         |r| r.get(0),
     )?;
-    let mut folder_cache: HashMap<String, (i64, i64, bool)> =
+    let mut group_cache: HashMap<String, (i64, i64, bool)> =
         HashMap::new();
 
     // Resolve all batch aids upfront so not-yet-stitched `state > 0`
@@ -332,22 +332,22 @@ fn stitch_items_in_tx(
             set_malf.execute((THREAD_FLAG_REFS_MALFORMED, aid))?;
         }
 
-        // Step 1: resolve/create Phantom rows for all valid refs.
+        // Step 1: resolve/create Sparse rows for all valid refs.
         let mut ref_aids = Vec::with_capacity(item.ref_mids.len());
         let mut ref_hashes = Vec::with_capacity(item.ref_mids.len());
         for rm in &item.ref_mids {
             let rh = mid_hash(rm);
             let (ra, created) =
-                resolve_or_insert_phantom(tx, rh, rm, &mut next_aid)?;
+                resolve_or_insert_sparse(tx, rh, rm, &mut next_aid)?;
             if created {
-                report.phantoms_created += 1;
+                report.sparse_created += 1;
             }
             ref_aids.push(ra);
             ref_hashes.push(rh);
         }
 
         // Step 2: chain completion with provisional flag on
-        // headerless nodes (phantoms, forgotten) and not-yet-stitched
+        // headerless nodes (sparse, forgotten) and not-yet-stitched
         // members of this batch.
         for pair in ref_aids.windows(2) {
             let par_a = pair[0];
@@ -455,12 +455,12 @@ fn stitch_items_in_tx(
             && is_reply_subject(&item.subject)
             && let (Some(sh), Some(dt)) = (item.subj_h, item.date)
         {
-            let (folder_id, epoch, allow_fb) =
-                resolve_folder_policy_cached(
+            let (group_id, epoch, allow_fb) =
+                resolve_group_params_cached(
                     tx,
-                    account_id,
+                    server_id,
                     &item.group_name,
-                    &mut folder_cache,
+                    &mut group_cache,
                 )?;
             if allow_fb {
                 let min_dt =
@@ -477,7 +477,7 @@ fn stitch_items_in_tx(
                     ))?;
                     sel_fb
                         .query_row(
-                            (folder_id, epoch, sh, min_dt, dt, aid),
+                            (group_id, epoch, sh, min_dt, dt, aid),
                             |r| r.get(0),
                         )
                         .optional()?
@@ -541,10 +541,10 @@ fn stitch_items_in_tx(
 }
 
 /// Referred article payload for incremental thread stitching.
-/// re-stitching (creating new upper phantoms and overriding
+/// re-stitching (creating new upper sparse and overriding
 /// `provisional_parent`).
 #[derive(Debug, Clone)]
-pub struct HealedStitchItem {
+pub struct ReferredStitchItem {
     /// Upgraded article identifier.
     pub aid: Aid,
     /// Ordered, deduplicated normalized `References ∪ In-Reply-To`
@@ -561,22 +561,22 @@ pub struct HealedStitchItem {
 /// # Errors
 ///
 /// Returns [`ThreadError`] if SQLite or channel execution fails.
-pub fn stitch_healed_messages(
+pub fn stitch_referred_articles(
     writer: &StoreWriter,
-    items: &[HealedStitchItem],
+    items: &[ReferredStitchItem],
 ) -> Result<StitchReport, ThreadError> {
     if items.is_empty() {
         return Ok(StitchReport::default());
     }
     let owned = items.to_vec();
     let rep = writer
-        .with_write_tx(move |tx| stitch_healed_in_tx(tx, &owned))?;
+        .with_write_tx(move |tx| stitch_referred_in_tx(tx, &owned))?;
     Ok(rep)
 }
 
-fn stitch_healed_in_tx(
+fn stitch_referred_in_tx(
     tx: &Transaction<'_>,
-    items: &[HealedStitchItem],
+    items: &[ReferredStitchItem],
 ) -> Result<StitchReport, StoreError> {
     let mut report = StitchReport::default();
     let mut next_aid: i64 = tx.query_row(
@@ -604,15 +604,15 @@ fn stitch_healed_in_tx(
             set_malf.execute((THREAD_FLAG_REFS_MALFORMED, aid))?;
         }
 
-        // Step 1: resolve/insert Phantom rows for all valid refs.
+        // Step 1: resolve/insert Sparse rows for all valid refs.
         let mut ref_aids = Vec::with_capacity(item.ref_mids.len());
         let mut ref_hashes = Vec::with_capacity(item.ref_mids.len());
         for rm in &item.ref_mids {
             let rh = mid_hash(rm);
             let (ra, created) =
-                resolve_or_insert_phantom(tx, rh, rm, &mut next_aid)?;
+                resolve_or_insert_sparse(tx, rh, rm, &mut next_aid)?;
             if created {
-                report.phantoms_created += 1;
+                report.sparse_created += 1;
             }
             if ra != aid {
                 ref_aids.push(ra);
@@ -621,7 +621,7 @@ fn stitch_healed_in_tx(
         }
 
         // Step 2: chain completion with provisional flag on
-        // headerless nodes (phantoms, forgotten) and not-yet-stitched
+        // headerless nodes (sparse, forgotten) and not-yet-stitched
         // members of this batch.
         for pair in ref_aids.windows(2) {
             let par_a = pair[0];
@@ -739,7 +739,7 @@ fn stitch_healed_in_tx(
     Ok(report)
 }
 
-fn resolve_or_insert_phantom(
+fn resolve_or_insert_sparse(
     tx: &Transaction<'_>,
     mh: i64,
     mid: &str,
@@ -766,13 +766,13 @@ fn resolve_or_insert_phantom(
     Ok((assigned, true))
 }
 
-fn resolve_folder_policy_cached(
+fn resolve_group_params_cached(
     tx: &Transaction<'_>,
-    account_id: i64,
-    folder_name: &str,
+    server_id: i64,
+    group_name: &str,
     cache: &mut HashMap<String, (i64, i64, bool)>,
 ) -> Result<(i64, i64, bool), StoreError> {
-    if let Some(&triple) = cache.get(folder_name) {
+    if let Some(&triple) = cache.get(group_name) {
         return Ok(triple);
     }
     let mut sel = tx.prepare_cached(concat!(
@@ -780,17 +780,17 @@ fn resolve_folder_policy_cached(
         "WHERE server = ?1 AND name = ?2"
     ))?;
     let row: Option<(i64, i64, Option<String>)> = sel
-        .query_row((account_id, folder_name), |r| {
+        .query_row((server_id, group_name), |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })
         .optional()?;
     let triple = match row {
         Some((gid, ep, pol)) => {
-            (gid, ep, folder_allows_subject_fallback(pol.as_deref()))
+            (gid, ep, group_allows_subject_fallback(pol.as_deref()))
         }
         None => (0, 0, false),
     };
-    cache.insert(folder_name.to_owned(), triple);
+    cache.insert(group_name.to_owned(), triple);
     Ok(triple)
 }
 
@@ -833,7 +833,7 @@ pub fn verify_thread_invariants(
 
     let (
         real_messages,
-        phantoms,
+        sparse,
         cycles_broken,
         subject_fallbacks,
         refs_inconsistent,
@@ -887,7 +887,7 @@ pub fn verify_thread_invariants(
         i2_violations,
         i3_violations,
         real_messages,
-        phantoms,
+        sparse,
         cycles_broken,
         subject_fallbacks,
         refs_inconsistent,

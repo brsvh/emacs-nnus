@@ -113,11 +113,11 @@ impl SyncRange {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(usize)]
 pub enum GlobalMarkKind {
-    /// Every active-epoch membership of `aid` is read (`0`).
+    /// Every active-epoch group_article of `aid` is read (`0`).
     ReadAll = 0,
-    /// At least one active-epoch membership is ticked (`1`).
+    /// At least one active-epoch group_article is ticked (`1`).
     TickedAny = 1,
-    /// At least one active-epoch membership is dormant (`2`).
+    /// At least one active-epoch group_article is dormant (`2`).
     DormantAny = 2,
     /// `article.state == ArticleState::Persistent` (`3`).
     Persistent = 3,

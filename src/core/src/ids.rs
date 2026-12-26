@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::CoreError;
 
-/// Global article identifier (`message.aid`).
+/// Global article identifier (`article.id`).
 #[derive(
     Debug,
     Clone,
@@ -57,7 +57,7 @@ impl fmt::Display for Aid {
     }
 }
 
-/// Account identifier (`account.id`).
+/// Server identifier (`server.id`).
 #[derive(
     Debug,
     Clone,
@@ -93,7 +93,7 @@ impl fmt::Display for ServerId {
     }
 }
 
-/// Folder identifier (`folder.id`).
+/// Group identifier (`group_info.id`).
 #[derive(
     Debug,
     Clone,
@@ -129,7 +129,8 @@ impl fmt::Display for GroupId {
     }
 }
 
-/// Folder numbering generation (`folder.epoch` / IMAP `UIDVALIDITY`).
+/// Group numbering generation (`group_info.epoch` / IMAP
+/// `UIDVALIDITY`).
 #[derive(
     Debug,
     Clone,
@@ -273,7 +274,7 @@ impl PackLoc {
         Ok(Self(raw))
     }
 
-    /// Decode a raw SQLite signed 64-bit `message.loc` value.
+    /// Decode a raw SQLite signed 64-bit `article.loc` value.
     ///
     /// # Errors
     ///

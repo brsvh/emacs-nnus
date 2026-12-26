@@ -37,7 +37,7 @@ struct ImportTsvSummary {
     server: String,
     rows: usize,
     messages_inserted: usize,
-    memberships_inserted: usize,
+    group_articles_inserted: usize,
     elapsed_secs: f64,
     rows_per_sec: f64,
 }
@@ -188,7 +188,7 @@ fn run_import_tsv(
         i += 1;
     }
 
-    let (Some(tsv), Some(account)) = (tsv_path, server_name) else {
+    let (Some(tsv), Some(server)) = (tsv_path, server_name) else {
         let _ = writeln!(
             err,
             "db import-tsv: FILE and --server are required"
@@ -220,7 +220,7 @@ fn run_import_tsv(
         }
     };
 
-    let acct_id = match writer.ensure_server("nntp", &account, "{}") {
+    let acct_id = match writer.ensure_server("nntp", &server, "{}") {
         Ok(id) => id,
         Err(e) => {
             let _ = writeln!(err, "db import-tsv: {e}");
@@ -266,7 +266,7 @@ fn run_import_tsv(
                                 total_rows += res.rows_processed;
                                 total_msgs += res.messages_inserted;
                                 total_mems +=
-                                    res.memberships_inserted;
+                                    res.group_articles_inserted;
                             }
                             Err(e) => {
                                 let _ = writeln!(
@@ -300,7 +300,7 @@ fn run_import_tsv(
             Ok(res) => {
                 total_rows += res.rows_processed;
                 total_msgs += res.messages_inserted;
-                total_mems += res.memberships_inserted;
+                total_mems += res.group_articles_inserted;
             }
             Err(e) => {
                 let _ = writeln!(err, "db import-tsv: {e}");
@@ -323,10 +323,10 @@ fn run_import_tsv(
 
     let summary = ImportTsvSummary {
         db,
-        server: account,
+        server,
         rows: total_rows,
         messages_inserted: total_msgs,
-        memberships_inserted: total_mems,
+        group_articles_inserted: total_mems,
         elapsed_secs,
         rows_per_sec,
     };
@@ -343,12 +343,12 @@ fn run_import_tsv(
         let _ = writeln!(
             out,
             concat!(
-                "imported rows={} messages={} memberships={} ",
+                "imported rows={} messages={} group_articles={} ",
                 "elapsed={:.2}s rate={:.0} rows/s"
             ),
             summary.rows,
             summary.messages_inserted,
-            summary.memberships_inserted,
+            summary.group_articles_inserted,
             summary.elapsed_secs,
             summary.rows_per_sec
         );
@@ -438,8 +438,8 @@ fn run_stats(
         );
         let _ = writeln!(
             out,
-            "rows:         messages={} memberships={}",
-            stats.messages, stats.memberships
+            "rows:         messages={} group_articles={}",
+            stats.messages, stats.group_articles
         );
         let _ = writeln!(
             out,
@@ -563,7 +563,7 @@ pub(crate) fn run_mark(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> ExitCode {
-    let mut folder_id: Option<i64> = None;
+    let mut group_id: Option<i64> = None;
     let mut nums_spec: Option<String> = None;
     let mut op: Option<MarkOp> = None;
     let mut db_path: Option<PathBuf> = None;
@@ -591,11 +591,11 @@ pub(crate) fn run_mark(
                     return ExitCode::from(2);
                 };
                 match v.parse::<i64>() {
-                    Ok(n) if n > 0 => folder_id = Some(n),
+                    Ok(n) if n > 0 => group_id = Some(n),
                     _ => {
                         let _ = writeln!(
                             err,
-                            "mark: invalid folder id '{v}'"
+                            "mark: invalid group id '{v}'"
                         );
                         return ExitCode::from(2);
                     }
@@ -644,7 +644,7 @@ pub(crate) fn run_mark(
     }
 
     let (Some(gid), Some(spec), Some(mark_op)) =
-        (folder_id, nums_spec, op)
+        (group_id, nums_spec, op)
     else {
         let _ = writeln!(
             err,

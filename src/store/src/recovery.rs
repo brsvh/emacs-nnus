@@ -165,7 +165,7 @@ pub(crate) fn compute_aid_global_state(
             |r| r.get(0),
         )
         .optional()?;
-    let pinned = state == Some(ArticleState::Persistent.as_i64());
+    let persistent = state == Some(ArticleState::Persistent.as_i64());
 
     let mut stmt = conn.prepare_cached(concat!(
         "SELECT m.grp, m.artnum ",
@@ -183,27 +183,27 @@ pub(crate) fn compute_aid_global_state(
     let mut dormant_any = false;
 
     for row in rows {
-        let (folder, num_i64) = row?;
+        let (group, num_i64) = row?;
         let Ok(num) = u32::try_from(num_i64) else {
             continue;
         };
         has_active = true;
         let is_read = group_marks
-            .get(&(folder, ArticleMark::Read))
+            .get(&(group, ArticleMark::Read))
             .is_some_and(|bm| bm.contains(num));
         if !is_read {
             all_read = false;
         }
         if !ticked_any
             && group_marks
-                .get(&(folder, ArticleMark::Ticked))
+                .get(&(group, ArticleMark::Ticked))
                 .is_some_and(|bm| bm.contains(num))
         {
             ticked_any = true;
         }
         if !dormant_any
             && group_marks
-                .get(&(folder, ArticleMark::Dormant))
+                .get(&(group, ArticleMark::Dormant))
                 .is_some_and(|bm| bm.contains(num))
         {
             dormant_any = true;
@@ -214,7 +214,7 @@ pub(crate) fn compute_aid_global_state(
         has_active && all_read,
         has_active && ticked_any,
         has_active && dormant_any,
-        pinned,
+        persistent,
     ))
 }
 
@@ -250,7 +250,7 @@ pub(crate) fn rebuild_global_marks_from_truth(
         })?;
 
         for row in rows {
-            let (folder, num_i64, aid_i64) = row?;
+            let (group, num_i64, aid_i64) = row?;
             let (Ok(num), Ok(aid)) =
                 (u32::try_from(num_i64), u32::try_from(aid_i64))
             else {
@@ -259,19 +259,19 @@ pub(crate) fn rebuild_global_marks_from_truth(
             active_aids.insert(aid);
 
             let is_read = group_marks
-                .get(&(folder, ArticleMark::Read))
+                .get(&(group, ArticleMark::Read))
                 .is_some_and(|bm| bm.contains(num));
             if !is_read {
                 unread_aids.insert(aid);
             }
             if group_marks
-                .get(&(folder, ArticleMark::Ticked))
+                .get(&(group, ArticleMark::Ticked))
                 .is_some_and(|bm| bm.contains(num))
             {
                 ticked_any.insert(aid);
             }
             if group_marks
-                .get(&(folder, ArticleMark::Dormant))
+                .get(&(group, ArticleMark::Dormant))
                 .is_some_and(|bm| bm.contains(num))
             {
                 dormant_any.insert(aid);
@@ -281,7 +281,7 @@ pub(crate) fn rebuild_global_marks_from_truth(
 
     let read_all = active_aids - unread_aids;
 
-    let mut pinned = RoaringBitmap::new();
+    let mut persistent = RoaringBitmap::new();
     {
         let mut stmt =
             conn.prepare("SELECT id FROM article WHERE state = ?1")?;
@@ -291,7 +291,7 @@ pub(crate) fn rebuild_global_marks_from_truth(
             })?;
         for row in rows {
             if let Ok(aid) = u32::try_from(row?) {
-                pinned.insert(aid);
+                persistent.insert(aid);
             }
         }
     }
@@ -300,7 +300,7 @@ pub(crate) fn rebuild_global_marks_from_truth(
     *gm.bitmap_mut(GlobalMarkKind::ReadAll) = read_all;
     *gm.bitmap_mut(GlobalMarkKind::TickedAny) = ticked_any;
     *gm.bitmap_mut(GlobalMarkKind::DormantAny) = dormant_any;
-    *gm.bitmap_mut(GlobalMarkKind::Persistent) = pinned;
+    *gm.bitmap_mut(GlobalMarkKind::Persistent) = persistent;
     Ok(gm)
 }
 
@@ -407,10 +407,10 @@ pub(crate) fn load_and_replay_global_marks(
     Ok(Some((gm, replayed)))
 }
 
-/// Compute exact unread count for one folder's active epoch.
-pub(crate) fn compute_folder_unread(
+/// Compute exact unread count for one group's active epoch.
+pub(crate) fn compute_group_unread(
     conn: &Connection,
-    folder_id: i64,
+    group_id: i64,
     epoch: i64,
     read_bm: &RoaringBitmap,
 ) -> Result<i64, StoreError> {
@@ -419,7 +419,7 @@ pub(crate) fn compute_folder_unread(
         "WHERE grp = ?1 AND epoch = ?2"
     ))?;
     let rows =
-        stmt.query_map((folder_id, epoch), |r| r.get::<_, i64>(0))?;
+        stmt.query_map((group_id, epoch), |r| r.get::<_, i64>(0))?;
     let mut unread = 0i64;
     for row in rows {
         let num_i64 = row?;
@@ -606,7 +606,7 @@ pub fn recover_connection(
 
     // Reconcile group_info.unread against active rows and marks.
     {
-        let folders: Vec<(i64, i64, i64)> = {
+        let groups: Vec<(i64, i64, i64)> = {
             let mut fstmt = conn.prepare(concat!(
                 "SELECT id, epoch, unread FROM group_info ",
                 "ORDER BY id",
@@ -618,11 +618,11 @@ pub fn recover_connection(
                 .collect::<Result<Vec<_>, _>>()?
         };
         let mut updates = Vec::new();
-        for (gid, epoch, cached_unread) in folders {
+        for (gid, epoch, cached_unread) in groups {
             let (_, _, read_bm) =
                 load_group_mark_bitmap(conn, gid, ArticleMark::Read)?;
             let truth_unread =
-                compute_folder_unread(conn, gid, epoch, &read_bm)?;
+                compute_group_unread(conn, gid, epoch, &read_bm)?;
             if truth_unread != cached_unread {
                 updates.push((gid, truth_unread));
             }

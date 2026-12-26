@@ -15,7 +15,7 @@
 
 //! Integration tests: batch `ARTICLE` body checkout, crosspost
 //! deduplication, disconnect/resume zero-duplicate frames, `430`
-//! 30-day `remote_absent` cooldown, `provisional_parent` healing
+//! 30-day `remote_absent` cooldown, `provisional_parent` referral
 //! override, CLI commands, and opt-in live `:1119` bench.
 
 use std::collections::{BTreeMap, HashMap};
@@ -102,14 +102,14 @@ fn make_art(
 }
 
 #[tokio::test]
-async fn heal_430_cooldown_and_provisional_parent_override()
+async fn refer_430_cooldown_and_provisional_parent_override()
 -> Result<(), String> {
-    let dir = temp_dir("heal")?;
+    let dir = temp_dir("refer")?;
     let db = dir.join("meta.sqlite");
     let cache_dir = dir.join("cache");
 
     // 1. Setup group containing:
-    //    - W (refs=[<P@ex>, <Z@ex>]) -> Z is Phantom with provisional
+    //    - W (refs=[<P@ex>, <Z@ex>]) -> Z is Sparse with provisional
     //      parent P (truncated chain omitting X -> Y).
     //    - M (refs=[<GONE@ex>]) -> GONE returns 430.
     //    Put real RFC 5322 articles for Z ([X, Y]), Y ([X]), and X
@@ -125,7 +125,7 @@ async fn heal_430_cooldown_and_provisional_parent_override()
         make_art(2, "<M@ex>", "<GONE@ex>", "Re: Missing", 50),
     );
     st.groups.insert(
-        "g.heal".to_owned(),
+        "g.refer".to_owned(),
         MockGroup {
             low: 1,
             high: 2,
@@ -175,7 +175,7 @@ async fn heal_430_cooldown_and_provisional_parent_override()
         MockNntpServer::start(st).await.map_err(|e| e.to_string())?;
 
     let mut scfg = SyncConfig::new(srv.endpoint(), "mock");
-    scfg.group = Some("g.heal".to_owned());
+    scfg.group = Some("g.refer".to_owned());
     sync_nntp_overviews(&db, &scfg)
         .await
         .map_err(|e| e.to_string())?;
@@ -195,7 +195,7 @@ async fn heal_430_cooldown_and_provisional_parent_override()
         (Aid::new(w), Aid::new(m))
     };
 
-    // Part A: Heal W recursively -> heals Z, Y, X; overrides Z's
+    // Part A: Refer W recursively -> refers Z, Y, X; overrides Z's
     // provisional parent P to Y; updates W's root from P to X!
     let h_w = refer_ancestors(
         &db,
@@ -249,7 +249,7 @@ async fn heal_430_cooldown_and_provisional_parent_override()
         );
         assert_eq!(by_mid["W@ex"].root_mid, "X@ex");
 
-        // Verify healed Z raw bytes round-trip from .nnpk.
+        // Verify referred Z raw bytes round-trip from .nnpk.
         let z_aid = r
             .lookup_by_mid("<Z@ex>")
             .map_err(|e| e.to_string())?
@@ -273,7 +273,7 @@ async fn heal_430_cooldown_and_provisional_parent_override()
         assert_eq!(rec.raw, raw_z);
     }
 
-    // Part B: Heal M -> GONE returns 430 -> remote_absent set.
+    // Part B: Refer M -> GONE returns 430 -> remote_absent set.
     let base_now = 1_766_700_000i64;
     let h_m1 = refer_ancestors(
         &db,
@@ -290,7 +290,7 @@ async fn heal_430_cooldown_and_provisional_parent_override()
     .map_err(|e| e.to_string())?;
     assert_eq!(h_m1.marked_absent, 1);
 
-    // Repeat heal within 30d cooldown -> ZERO network ARTICLE cmds!
+    // Repeat refer within 30d cooldown -> ZERO network ARTICLE cmds!
     srv.clear_commands();
     let h_m2 = refer_ancestors(
         &db,
@@ -491,7 +491,7 @@ async fn crosspost_dedup_disconnect_resume_and_cli()
         );
     }
 
-    // Exercise nnusctl bench nntp --suite bodies and --suite heal.
+    // Exercise nnusctl bench nntp --suite bodies and --suite refer.
     if let Some(nnusctl) = find_nnusctl() {
         let ep = srv.endpoint();
         let out_b = tokio::task::spawn_blocking({
@@ -551,7 +551,7 @@ async fn crosspost_dedup_disconnect_resume_and_cli()
         .map_err(|e| e.to_string())?;
         assert!(
             out_h.status.success(),
-            "bench heal failed: {}",
+            "bench refer failed: {}",
             String::from_utf8_lossy(&out_h.stderr)
         );
         let vh: serde_json::Value =
@@ -791,11 +791,11 @@ async fn consumer_missing_dict_error_is_not_masked_by_channel_close()
     Ok(())
 }
 
-/// Live read-only bodies & heal benchmark against `:1119` (`make
+/// Live read-only bodies & refer benchmark against `:1119` (`make
 /// check-live`).
 #[tokio::test]
 #[ignore = "requires local read-only INN archive at 127.0.0.1:1119"]
-async fn live_1119_bodies_and_heal_bench() -> Result<(), String> {
+async fn live_1119_bodies_and_refer_bench() -> Result<(), String> {
     let dir = temp_dir("live-bodies")?;
     let hrep = bench_nntp_refer_readonly(
         "127.0.0.1:1119",
@@ -808,7 +808,7 @@ async fn live_1119_bodies_and_heal_bench() -> Result<(), String> {
     assert_eq!(hrep.found, 200);
     assert!(
         hrep.p50_ms <= 1.0,
-        "heal P50 {:.3}ms > 1.0ms",
+        "refer P50 {:.3}ms > 1.0ms",
         hrep.p50_ms
     );
 
@@ -978,7 +978,7 @@ async fn refer_thread_and_article_handle_truncated_refs_and_430()
         refer_thread(&db, &tcfg).await.map_err(|e| e.to_string())?;
     assert!(trep.invariants_ok);
     assert!(trep.audit.is_strictly_readonly());
-    // Healed B and A; marked rt-missing@ex as 430 remote_absent.
+    // Referred B and A; marked rt-missing@ex as 430 remote_absent.
     assert_eq!(trep.referred, 2);
     assert_eq!(trep.marked_absent, 1);
     // Thread spans X + A + B + C + D = 5 articles across both groups.

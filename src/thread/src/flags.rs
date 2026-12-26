@@ -13,28 +13,28 @@
 // You should have received a copy of the GNU General Public License
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
-//! Threading flag bit definitions, folder policy parsing, and
+//! Threading flag bit definitions, group policy parsing, and
 //! reference BLOB decoding.
 
 use serde_json::Value;
 
-/// `message.thread_flags` bit 0: parent linked via 30-day bounded
+/// `article.thread_flags` bit 0: parent linked via 30-day bounded
 /// subject fallback.
 pub const THREAD_FLAG_SUBJECT_FALLBACK: i64 = 1 << 0;
 
-/// `message.thread_flags` bit 1: one or more cyclic `References`
+/// `article.thread_flags` bit 1: one or more cyclic `References`
 /// candidates were dropped to preserve invariant I3.
 pub const THREAD_FLAG_CYCLE_BROKEN: i64 = 1 << 1;
 
-/// `message.thread_flags` bit 2: message's `References` prefix
+/// `article.thread_flags` bit 2: message's `References` prefix
 /// disagreed with its parent's own `References`.
 pub const THREAD_FLAG_REFS_INCONSISTENT: i64 = 1 << 2;
 
-/// `message.thread_flags` bit 3: raw `References` header contained
+/// `article.thread_flags` bit 3: raw `References` header contained
 /// at least one malformed token.
 pub const THREAD_FLAG_REFS_MALFORMED: i64 = 1 << 3;
 
-/// `message.thread_flags` bit 4: provisional parent inferred on a
+/// `article.thread_flags` bit 4: provisional parent inferred on a
 /// sparse placeholder during chain completion; overridable when the
 /// authoritative header arrives.
 pub const THREAD_FLAG_PROVISIONAL_PARENT: i64 = 1 << 4;
@@ -43,10 +43,10 @@ pub const THREAD_FLAG_PROVISIONAL_PARENT: i64 = 1 << 4;
 /// threading (30 days).
 pub const SUBJECT_FALLBACK_WINDOW_SECS: i64 = 30 * 86_400;
 
-/// Parse `folder.policy` JSON to determine whether bounded subject
+/// Parse `group_info.params` JSON to check whether bounded subject
 /// fallback is enabled (defaults to `true`).
 #[must_use]
-pub fn folder_allows_subject_fallback(
+pub fn group_allows_subject_fallback(
     policy_json: Option<&str>,
 ) -> bool {
     let Some(raw) = policy_json else {
@@ -61,7 +61,7 @@ pub fn folder_allows_subject_fallback(
         .unwrap_or(true)
 }
 
-/// Decode a packed little-endian `u64` `mid_h` BLOB (`message.refs`)
+/// Decode a packed little-endian `u64` `mid_h` BLOB (`article.refs`)
 /// into signed `i64` hashes matching SQLite `INTEGER` storage.
 #[must_use]
 pub fn decode_refs_hashes(blob: Option<&[u8]>) -> Vec<i64> {
@@ -82,12 +82,12 @@ mod tests {
 
     #[test]
     fn policy_defaults_true_and_honors_explicit_false() {
-        assert!(folder_allows_subject_fallback(None));
-        assert!(folder_allows_subject_fallback(Some("{}")));
-        assert!(folder_allows_subject_fallback(Some(
+        assert!(group_allows_subject_fallback(None));
+        assert!(group_allows_subject_fallback(Some("{}")));
+        assert!(group_allows_subject_fallback(Some(
             r#"{"subject_fallback":true}"#
         )));
-        assert!(!folder_allows_subject_fallback(Some(
+        assert!(!group_allows_subject_fallback(Some(
             r#"{"subject_fallback":false}"#
         )));
     }
