@@ -640,6 +640,78 @@ fn daemon_show_stage_lru_quota_and_no_tmpfs_degrade()
             "LRU should have evicted oldest staged file {f1}"
         );
 
+        // Verify `article.get(raw=true)` returns ArticleGetResult
+        // (single `message/rfc822` part), not ArticleRawResult.
+        let (gr_val, _) = rpc_roundtrip(
+            &mut stream,
+            4,
+            "article.get",
+            serde_json::to_value(&ArticleGetParams {
+                aid: a1.get(),
+                prefer: vec!["text/plain".to_owned()],
+                raw: true,
+                quote_fold: true,
+            })
+            .map_err(|e| e.to_string())?,
+        )?;
+        let gr: ArticleGetResult = serde_json::from_value(gr_val)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(gr.aid, a1.get());
+        assert_eq!(gr.parts.len(), 1);
+        assert_eq!(gr.parts[0].mime, "message/rfc822");
+
+        // Second connection without hello must get `hello_required`.
+        let mut s_unauth =
+            UnixStream::connect(&sock).map_err(|e| e.to_string())?;
+        let env = RequestEnvelope {
+            i: 1,
+            m: "stage.stats".to_owned(),
+            p: serde_json::json!({}),
+        };
+        let frame =
+            RawFrame::from_json(FrameKind::Request, &env, Vec::new())
+                .map_err(|e| e.to_string())?;
+        frame.write_to(&mut s_unauth).map_err(|e| e.to_string())?;
+        let err_reply = RawFrame::read_from(&mut s_unauth)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| {
+                "EOF waiting for hello_required".to_owned()
+            })?;
+        assert_eq!(err_reply.kind, FrameKind::Error);
+        assert!(
+            String::from_utf8_lossy(&err_reply.json)
+                .contains("hello_required")
+        );
+
+        // Duplicate active session ID must be rejected
+        // (`session_in_use`).
+        let dup_env = RequestEnvelope {
+            i: 2,
+            m: "hello".to_owned(),
+            p: serde_json::to_value(&HelloParams {
+                proto: PROTOCOL_VERSION,
+                client: "m7-dup".to_owned(),
+                emacs: None,
+                session: "m7-lru-sess".to_owned(),
+            })
+            .map_err(|e| e.to_string())?,
+        };
+        RawFrame::from_json(FrameKind::Request, &dup_env, Vec::new())
+            .map_err(|e| e.to_string())?
+            .write_to(&mut s_unauth)
+            .map_err(|e| e.to_string())?;
+        let dup_reply = RawFrame::read_from(&mut s_unauth)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| {
+                "EOF waiting for session_in_use".to_owned()
+            })?;
+        assert_eq!(dup_reply.kind, FrameKind::Error);
+        assert!(
+            String::from_utf8_lossy(&dup_reply.json)
+                .contains("session_in_use")
+        );
+        drop(s_unauth);
+
         // Verify `nnusctl stage stats --json` reports the eviction.
         let st_out = Command::new(&nnusctl)
             .env("XDG_RUNTIME_DIR", &rt_sub)

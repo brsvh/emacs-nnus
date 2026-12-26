@@ -15,6 +15,7 @@
 
 //! Async Unix domain socket IPC server for `nnusd`.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -23,7 +24,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nnus_core::Aid;
-use nnus_mime::{DecodeOptions, PartKind, decode_article};
+use nnus_mime::{
+    DecodeOptions, PartKind, classify_raw, decode_article,
+};
 use nnus_pack::{PackDict, PackReader};
 use nnus_proto::{
     ArticleGetParams, ArticleGetResult, ArticlePartWire,
@@ -69,6 +72,7 @@ pub(crate) async fn serve(
         paths.stage_global_quota_bytes,
         paths.stage_session_quota_override,
     ));
+    stage.sweep_stale_sessions();
 
     info!(
         socket = %paths.socket_file.display(),
@@ -119,9 +123,19 @@ pub(crate) async fn serve(
     }
 
     info!("nnusd shutting down");
-    tasks.abort_all();
     let drain = async { while tasks.join_next().await.is_some() {} };
-    let _ = tokio::time::timeout(Duration::from_secs(2), drain).await;
+    if tokio::time::timeout(Duration::from_secs(2), drain)
+        .await
+        .is_err()
+    {
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+    }
+    let stage_cleanup = Arc::clone(&state.stage);
+    let _ = tokio::task::spawn_blocking(move || {
+        stage_cleanup.drop_all_sessions();
+    })
+    .await;
     Ok(())
 }
 
@@ -218,6 +232,17 @@ async fn dispatch(
     state: &ServerState,
     active_session: &mut Option<String>,
 ) -> RawFrame {
+    if req.m != "hello" && active_session.is_none() {
+        return error_frame(
+            Some(req.i),
+            "hello_required",
+            format!(
+                "must complete hello handshake before '{}'",
+                req.m
+            ),
+        );
+    }
+
     match req.m.as_str() {
         "hello" => {
             handle_hello(req.i, req.p, state, active_session).await
@@ -324,12 +349,25 @@ async fn handle_hello(
                 *active_session = Some(params.session);
                 caps.push("stage".to_owned());
             }
-            Ok(Ok(None)) => {}
+            Ok(Ok(None)) => {
+                *active_session = Some(params.session);
+            }
+            Ok(Err(err))
+                if err.kind() == io::ErrorKind::AlreadyExists =>
+            {
+                return error_frame(
+                    Some(id),
+                    "session_in_use",
+                    err.to_string(),
+                );
+            }
             Ok(Err(err)) => {
                 warn!(error = %err, "failed to create session stage");
+                *active_session = Some(params.session);
             }
             Err(err) => {
                 warn!(error = %err, "stage init task failed");
+                *active_session = Some(params.session);
             }
         }
     } else {
@@ -512,12 +550,6 @@ async fn handle_article_raw(
         let loaded = load_raw_article(&db_path, Aid::new(aid))?;
         let raw = loaded.raw;
         let len = raw.len();
-        if len > MAX_BLOB_BYTES {
-            return Err((
-                "payload_too_large",
-                format!("article raw size {len} exceeds 64 MiB"),
-            ));
-        }
 
         let stage_ready = mgr.is_enabled() && sess.is_some();
         if stage_ready
@@ -538,6 +570,13 @@ async fn handle_article_raw(
                     Vec::new(),
                 ));
             }
+        }
+
+        if len > MAX_BLOB_BYTES {
+            return Err((
+                "payload_too_large",
+                format!("article raw size {len} exceeds 64 MiB"),
+            ));
         }
 
         Ok((
@@ -581,15 +620,11 @@ async fn handle_article_get(
             }
         };
 
-    if params.raw {
-        let raw_val = serde_json::json!({ "aid": params.aid });
-        return handle_article_raw(id, raw_val, state, session).await;
-    }
-
     let db_path = state.meta_db_file.clone();
     let mgr = Arc::clone(&state.stage);
     let sess = session.map(str::to_owned);
     let aid = params.aid;
+    let raw_mode = params.raw;
     let opts = DecodeOptions {
         prefer: params.prefer,
         quote_fold: params.quote_fold,
@@ -597,16 +632,90 @@ async fn handle_article_get(
 
     let res = tokio::task::spawn_blocking(move || {
         let loaded = load_raw_article(&db_path, Aid::new(aid))?;
-        let decoded = decode_article(&loaded.raw, &opts);
         let stage_ready = mgr.is_enabled() && sess.is_some();
+
+        if raw_mode {
+            let mime_class = classify_raw(&loaded.raw).bits();
+            let raw = loaded.raw;
+            let byte_len = raw.len();
+            let line_count =
+                raw.iter().filter(|&&b| b == b'\n').count().max(1)
+                    as u32;
+            let mut blob_buf = Vec::new();
+            let mut part_file = None;
+            let mut part_blob = None;
+            let mut part_kind = "text".to_owned();
+
+            if stage_ready
+                && byte_len > STAGE_THRESHOLD_BYTES
+                && let Some(ref s) = sess
+            {
+                let fname = format!("a{aid}-raw.eml");
+                if let Ok(path) = mgr.write_file(s, &fname, &raw) {
+                    part_file =
+                        Some(path.to_string_lossy().into_owned());
+                }
+            }
+            if part_file.is_none() {
+                if byte_len <= MAX_BLOB_BYTES {
+                    blob_buf = raw;
+                    part_blob = Some([0, byte_len]);
+                } else {
+                    part_kind = "notice".to_owned();
+                    let notice = format!(
+                        concat!(
+                            "[Raw article omitted: {byte_len} bytes ",
+                            "exceeds 64 MiB transfer limit]"
+                        ),
+                        byte_len = byte_len
+                    );
+                    let nb = notice.into_bytes();
+                    let nlen = nb.len();
+                    blob_buf = nb;
+                    part_blob = Some([0, nlen]);
+                }
+            }
+            let result = ArticleGetResult {
+                aid,
+                state: loaded.state,
+                mime_class,
+                headers: Vec::new(),
+                parts: vec![ArticlePartWire {
+                    id: 1,
+                    kind: part_kind,
+                    mime: "message/rfc822".to_owned(),
+                    charset_orig: None,
+                    name: None,
+                    depth: None,
+                    fold: false,
+                    bytes: byte_len,
+                    lines: Some(line_count),
+                    w: None,
+                    h: None,
+                    blob: part_blob,
+                    file: part_file,
+                }],
+                crypto: Vec::new(),
+                thread: ArticleThreadWire {
+                    parent: loaded.parent,
+                    root: loaded.root,
+                    depth: loaded.depth,
+                },
+            };
+            return Ok((result, blob_buf));
+        }
+
+        let decoded = decode_article(&loaded.raw, &opts);
 
         let mut blob_buf: Vec<u8> = Vec::new();
         let mut wire_parts: Vec<ArticlePartWire> =
             Vec::with_capacity(decoded.parts.len());
+        let mut pinned_stage_names: HashSet<String> = HashSet::new();
 
         for part in decoded.parts {
             let bytes = part.payload.as_bytes();
             let byte_len = bytes.len();
+            let mut part_kind = part.kind.as_str().to_owned();
             let mut part_file: Option<String> = None;
             let mut part_blob: Option<[usize; 2]> = None;
 
@@ -620,21 +729,31 @@ async fn handle_article_get(
                         let ext = image_ext_for_mime(&part.mime);
                         let fname =
                             format!("a{aid}-p{}.{ext}", part.id);
-                        if let Ok(path) =
-                            mgr.write_file(s, &fname, bytes)
-                        {
+                        if let Ok(path) = mgr.write_file_pinned(
+                            s,
+                            &fname,
+                            bytes,
+                            &pinned_stage_names,
+                        ) {
+                            pinned_stage_names.insert(fname);
                             part_file = Some(
                                 path.to_string_lossy().into_owned(),
                             );
                         }
                     }
-                    if part_file.is_none()
-                        && blob_buf.len().saturating_add(byte_len)
+                    if part_file.is_none() {
+                        if blob_buf.len().saturating_add(byte_len)
                             <= MAX_BLOB_BYTES
-                    {
-                        let off = blob_buf.len();
-                        blob_buf.extend_from_slice(bytes);
-                        part_blob = Some([off, byte_len]);
+                        {
+                            let off = blob_buf.len();
+                            blob_buf.extend_from_slice(bytes);
+                            part_blob = Some([off, byte_len]);
+                        } else {
+                            // Deterministic downgrade when image
+                            // exceeds both stage quota and 64 MiB
+                            // frame budget.
+                            part_kind = "attachment".to_owned();
+                        }
                     }
                 }
                 _ => {
@@ -643,9 +762,13 @@ async fn handle_article_get(
                         && let Some(ref s) = sess
                     {
                         let fname = format!("a{aid}-p{}", part.id);
-                        if let Ok(path) =
-                            mgr.write_file(s, &fname, bytes)
-                        {
+                        if let Ok(path) = mgr.write_file_pinned(
+                            s,
+                            &fname,
+                            bytes,
+                            &pinned_stage_names,
+                        ) {
+                            pinned_stage_names.insert(fname);
                             part_file = Some(
                                 path.to_string_lossy().into_owned(),
                             );
@@ -653,24 +776,38 @@ async fn handle_article_get(
                     }
                     if part_file.is_none() {
                         if blob_buf.len().saturating_add(byte_len)
-                            > MAX_BLOB_BYTES
+                            <= MAX_BLOB_BYTES
                         {
-                            return Err((
-                                "payload_too_large",
-                                "decoded article exceeds 64 MiB limit"
-                                    .to_owned(),
-                            ));
+                            let off = blob_buf.len();
+                            blob_buf.extend_from_slice(bytes);
+                            part_blob = Some([off, byte_len]);
+                        } else {
+                            let notice = format!(
+                                concat!(
+                                    "[Part omitted: {byte_len} ",
+                                    "bytes exceeds transfer limit]"
+                                ),
+                                byte_len = byte_len
+                            );
+                            let nb = notice.as_bytes();
+                            if blob_buf.len().saturating_add(nb.len())
+                                <= MAX_BLOB_BYTES
+                            {
+                                part_kind = "notice".to_owned();
+                                let off = blob_buf.len();
+                                blob_buf.extend_from_slice(nb);
+                                part_blob = Some([off, nb.len()]);
+                            } else {
+                                part_kind = "attachment".to_owned();
+                            }
                         }
-                        let off = blob_buf.len();
-                        blob_buf.extend_from_slice(bytes);
-                        part_blob = Some([off, byte_len]);
                     }
                 }
             }
 
             wire_parts.push(ArticlePartWire {
                 id: part.id,
-                kind: part.kind.as_str().to_owned(),
+                kind: part_kind,
                 mime: part.mime,
                 charset_orig: part.charset_orig,
                 name: part.name,
