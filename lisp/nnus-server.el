@@ -1,0 +1,1325 @@
+;;; nnus-server.el --- Server and browse buffers for nnus -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>
+
+;; This file is not part of GNU Emacs.
+
+;; This file is free software: you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published
+;; by the Free Software Foundation, either version 3 of the License,
+;; or (at your option) any later version.
+
+;; This file is distributed in the hope that it will be useful, but
+;; WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+;; General Public License for more details.
+
+;; You should have received a copy of the GNU General Public License
+;; along with this file.  If not, see <https://www.gnu.org/licenses/>.
+
+;;; Commentary:
+
+;; Major modes and TextUI block-widget views for `*nnus-server*' and
+;; `*nnus-browse*'.  Supports server open/close/deny lifecycle,
+;; paginated active-list browsing for large remote servers, batch
+;; subscription toggling, group description lookup, bogus-group
+;; checks, and declarative non-secret `config.toml' editing.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'nnus-faces)
+(require 'nnus-group)
+(require 'nnus-ipc)
+(require 'nnus-window)
+(require 'seq)
+(require 'subr-x)
+(require 'textui)
+(require 'wid-edit)
+
+(defvar nnus-server-buffer-name "*nnus-server*"
+  "Name of the nnus server list buffer.")
+
+(defvar nnus-browse-buffer-name "*nnus-browse*"
+  "Name of the nnus server browse buffer.")
+
+(defvar nnus-server-info-buffer-name "*nnus-server-info*"
+  "Name of the read-only buffer showing one server definition.")
+
+(defcustom nnus-browse-page-size 500
+  "Number of groups fetched per page in `*nnus-browse*'."
+  :type 'integer
+  :group 'nnus)
+
+(defvar nnus-server--kill-ring nil
+  "Stack of `(NAME . TOML-SNIPPET)' pairs killed from `*nnus-server*'.")
+
+(defvar-local nnus-server--rows nil
+  "List of positional server row vectors in `*nnus-server*'.")
+
+(defvar-local nnus-server--index nil
+  "Hash table mapping `sid' to its mutable row vector.")
+
+(defvar-local nnus-server--status nil
+  "Optional transient status text displayed in `*nnus-server*'.")
+
+(defvar-local nnus-server--pending-spans nil
+  "Span descriptors produced by server layout for `:textui-attach'.")
+
+(defvar-local nnus-browse--sid nil
+  "Numeric server ID currently browsed in `*nnus-browse*'.")
+
+(defvar-local nnus-browse--server-name nil
+  "Server name currently browsed in `*nnus-browse*'.")
+
+(defvar-local nnus-browse--rows nil
+  "List of positional browse row vectors on the current page.")
+
+(defvar-local nnus-browse--pattern nil
+  "Active wildcard or substring filter pattern in `*nnus-browse*'.")
+
+(defvar-local nnus-browse--offset 0
+  "Zero-based page offset currently displayed in `*nnus-browse*'.")
+
+(defvar-local nnus-browse--total 0
+  "Total matching groups across all pages in `*nnus-browse*'.")
+
+(defvar-local nnus-browse--return-to 'server
+  "Buffer role (`server' or `group') restored when exiting browse.")
+
+(defvar-local nnus-browse--dirty-groups nil
+  "Non-nil when subscriptions changed during this browse session.")
+
+(defvar-local nnus-browse--pending-spans nil
+  "Span descriptors produced by browse layout for `:textui-attach'.")
+
+(defvar-local nnus-server--config-reload-p nil
+  "Non-nil in a `config.toml' buffer opened by `nnus-server-edit-server'.")
+
+;;;; Positional row accessors
+
+(defsubst nnus-server--row-sid (row)
+  "Return the integer server ID from positional server ROW."
+  (aref row 0))
+
+(defsubst nnus-server--row-kind (row)
+  "Return the protocol kind string from positional server ROW."
+  (aref row 1))
+
+(defsubst nnus-server--row-name (row)
+  "Return the server name string from positional server ROW."
+  (aref row 2))
+
+(defsubst nnus-server--row-state (row)
+  "Return the runtime state string from positional server ROW."
+  (aref row 3))
+
+(defsubst nnus-server--row-groups (row)
+  "Return the total known group count from positional server ROW."
+  (aref row 4))
+
+(defsubst nnus-server--row-caps (row)
+  "Return the parsed capability plist from positional server ROW."
+  (aref row 5))
+
+(defsubst nnus-browse--row-name (row)
+  "Return the newsgroup name string from positional browse ROW."
+  (aref row 0))
+
+(defsubst nnus-browse--row-status (row)
+  "Return the INN active status string from positional browse ROW."
+  (aref row 1))
+
+(defsubst nnus-browse--row-count (row)
+  "Return the estimated article count from positional browse ROW."
+  (aref row 4))
+
+(defsubst nnus-browse--row-level (row)
+  "Return the subscription level (1..9) from positional browse ROW."
+  (aref row 5))
+
+(defsubst nnus-browse--row-desc (row)
+  "Return the cached description string from positional browse ROW."
+  (aref row 6))
+
+;;;; Shared formatting helpers
+
+(defun nnus-server--state-face (state)
+  "Return the semantic face corresponding to server STATE."
+  (pcase state
+    ("opened" 'nnus-server-opened)
+    ("denied" 'nnus-server-denied)
+    ("error" 'nnus-server-error)
+    (_ 'nnus-server-closed)))
+
+(defun nnus-server--caps-summary (caps)
+  "Return a concise capability summary string for CAPS plist."
+  (if (not (listp caps))
+      ""
+    (let ((parts nil)
+          (tls (plist-get caps :tls_version))
+          (comp (plist-get caps :compression_active))
+          (auth (plist-get caps :authenticated))
+          (impl (plist-get caps :implementation)))
+      (when (and (stringp tls) (not (string-empty-p tls)))
+        (push tls parts))
+      (when (eq comp t)
+        (push "deflate" parts))
+      (when (eq auth t)
+        (push "auth" parts))
+      (when (and (stringp impl) (not (string-empty-p impl)))
+        (push impl parts))
+      (string-join (nreverse parts) " "))))
+
+(defun nnus-server--fit-width (str max-width)
+  "Truncate STR to MAX-WIDTH columns with an ASCII fast path."
+  (if (and (<= (string-bytes str) max-width)
+           (= (string-bytes str) (length str)))
+      str
+    (truncate-string-to-width str max-width nil nil t)))
+
+(defsubst nnus-server--str-width (str)
+  "Return display column width of STR with an ASCII fast path."
+  (if (= (string-bytes str) (length str))
+      (length str)
+    (string-width str)))
+
+;;;; `*nnus-server*' two-phase block widget
+
+(defun nnus-server--rows-layout (_widget width)
+  "Lay out server rows as plain text and span descriptors for WIDTH."
+  (let* ((rows nnus-server--rows)
+         (w (max 40 width))
+         (parts nil)
+         (spans nil)
+         (offset 0))
+    (if (null rows)
+        (progn
+          (setq nnus-server--pending-spans nil)
+          "  (No servers configured; press `a' to add one)\n")
+      (let* ((name-col 24)
+             (meta-col (min 50 (max 36 (/ (* w 55) 100))))
+             (name-max (max 8 (- meta-col name-col 1)))
+             (caps-max (max 8 (- w meta-col 1))))
+        (dolist (row rows)
+          (let* ((sid (nnus-server--row-sid row))
+                 (kind (nnus-server--row-kind row))
+                 (name (nnus-server--row-name row))
+                 (state (nnus-server--row-state row))
+                 (groups (nnus-server--row-groups row))
+                 (caps (nnus-server--caps-summary
+                        (nnus-server--row-caps row)))
+                 (prefix (format "  %-7s (%-6s) "
+                                 (format "{%s}" kind)
+                                 state))
+                 (pad1 (make-string
+                        (max 1 (- name-col (length prefix)))
+                        ?\s))
+                 (fit-name (nnus-server--fit-width name name-max))
+                 (meta-str (if (string-empty-p caps)
+                               (format "%d groups" groups)
+                             (format "%d groups  %s" groups caps)))
+                 (fit-meta (nnus-server--fit-width meta-str caps-max))
+                 (pad2 (make-string
+                        (max 1 (- meta-col
+                                  (+ (length prefix)
+                                     (length pad1)
+                                     (nnus-server--str-width
+                                      fit-name))))
+                        ?\s))
+                 (line (concat prefix pad1 fit-name pad2 fit-meta "\n"))
+                 (state-beg (+ offset 10))
+                 (state-end (+ state-beg (length state) 2))
+                 (name-beg (+ offset (length prefix) (length pad1)))
+                 (name-end (+ name-beg (length fit-name)))
+                 (meta-beg (+ name-end (length pad2)))
+                 (line-end (+ offset (length line))))
+            (push line parts)
+            (push (vector offset state-beg state-end
+                          name-beg name-end meta-beg line-end
+                          sid (nnus-server--state-face state))
+                  spans)
+            (setq offset line-end)))
+        (setq nnus-server--pending-spans (nreverse spans))
+        (apply #'concat (nreverse parts))))))
+
+(defun nnus-server--rows-attach (widget from to)
+  "Apply read-only markers and faces to server block WIDGET FROM..TO."
+  (nnus-group--block-attach widget from to)
+  (let ((inhibit-read-only t))
+    (add-text-properties from to '(read-only t front-sticky t))
+    (dolist (sp nnus-server--pending-spans)
+      (let ((beg (+ from (aref sp 0)))
+            (st-beg (+ from (aref sp 1)))
+            (st-end (+ from (aref sp 2)))
+            (nm-beg (+ from (aref sp 3)))
+            (nm-end (+ from (aref sp 4)))
+            (mt-beg (+ from (aref sp 5)))
+            (end (+ from (aref sp 6)))
+            (sid (aref sp 7))
+            (st-face (aref sp 8)))
+        (put-text-property beg (1+ beg) 'nnus-sid sid)
+        (put-text-property beg st-beg 'face 'nnus-server-meta)
+        (put-text-property st-beg st-end 'face st-face)
+        (put-text-property nm-beg nm-end 'face 'nnus-server-name)
+        (put-text-property nm-beg nm-end 'mouse-face 'highlight)
+        (put-text-property nm-beg nm-end 'follow-link t)
+        (put-text-property mt-beg end 'face 'nnus-server-meta)))
+    (setq nnus-server--pending-spans nil)))
+
+(define-widget 'nnus-server-rows 'default
+  "Top-level block widget rendering `*nnus-server*' rows."
+  :textui-layout #'nnus-server--rows-layout
+  :textui-attach #'nnus-server--rows-attach)
+
+(defun nnus-server--header-text ()
+  "Build header text for `*nnus-server*'."
+  (let ((base (format "Servers [%d]" (length nnus-server--rows))))
+    (if (and nnus-server--status
+             (not (string-empty-p nnus-server--status)))
+        (format "%s  --  %s" base nnus-server--status)
+      (format "%s  (RET browse, O open, C close, D deny, q back)"
+              base))))
+
+(defun nnus-server--render (_state)
+  "Render `*nnus-server*' into TextUI widgets."
+  (list
+   (list :type :text
+         :value (propertize (nnus-server--header-text)
+                            'face 'nnus-header)
+         :wrap 'greedy
+         :align 'left)
+   (list :type 'nnus-group-newline)
+   (list :type 'nnus-server-rows)))
+
+;;;; `*nnus-server*' state, navigation, and actions
+
+(defun nnus-server--sid-at-point (&optional pos)
+  "Return the server ID at POS (or point), or nil."
+  (save-excursion
+    (when pos (goto-char pos))
+    (get-text-property (line-beginning-position) 'nnus-sid)))
+
+(defun nnus-server--require-sid ()
+  "Return the server ID at point or signal `user-error'."
+  (or (nnus-server--sid-at-point)
+      (user-error "No server on current line")))
+
+(defun nnus-server--goto-sid (sid)
+  "Move point to the row for server SID, returning non-nil if found."
+  (let ((pos (text-property-any (point-min) (point-max)
+                                'nnus-sid sid)))
+    (when pos
+      (goto-char pos)
+      t)))
+
+(defun nnus-server--goto-first ()
+  "Move point to the first server row if any."
+  (let ((pos (next-single-property-change
+              (point-min) 'nnus-sid)))
+    (cond
+     ((get-text-property (point-min) 'nnus-sid)
+      (goto-char (point-min))
+      t)
+     (pos
+      (goto-char pos)
+      t)
+     (t nil))))
+
+(defun nnus-server--set-rows (rows)
+  "Install server ROWS into `*nnus-server*' and refresh display."
+  (let ((cur-sid (nnus-server--sid-at-point))
+        (tbl (make-hash-table :test 'eql)))
+    (dolist (row rows)
+      (puthash (nnus-server--row-sid row) row tbl))
+    (setq nnus-server--rows rows
+          nnus-server--index tbl)
+    (when (derived-mode-p 'textui-mode)
+      (textui-refresh (current-buffer))
+      (unless (and cur-sid (nnus-server--goto-sid cur-sid))
+        (nnus-server--goto-first)))))
+
+(defun nnus-server--query-rows ()
+  "Fetch server rows from `nnusd' via `server.list'."
+  (let* ((res (car (nnus-ipc-call "server.list" nil)))
+         (raw (plist-get res :rows)))
+    (if (vectorp raw)
+        (append raw nil)
+      nil)))
+
+(defun nnus-server-next-server (&optional arg)
+  "Move point down ARG server rows in `*nnus-server*'."
+  (interactive "p")
+  (let* ((n (or arg 1))
+         (step (if (< n 0) -1 1))
+         (count (abs n))
+         (moved nil))
+    (dotimes (_ count)
+      (let ((start (point))
+            (found nil))
+        (while (and (not found) (= (forward-line step) 0))
+          (when (nnus-server--sid-at-point)
+            (setq found t moved t)))
+        (unless found
+          (goto-char start))))
+    (unless moved
+      (message "No more servers"))))
+
+(defun nnus-server-prev-server (&optional arg)
+  "Move point up ARG server rows in `*nnus-server*'."
+  (interactive "p")
+  (nnus-server-next-server (- (or arg 1))))
+
+(defun nnus-server-list-servers ()
+  "Refresh the server list in `*nnus-server*'."
+  (interactive)
+  (setq nnus-server--status nil)
+  (nnus-server--set-rows (nnus-server--query-rows))
+  (message "Listed %d server%s"
+           (length nnus-server--rows)
+           (if (= (length nnus-server--rows) 1) "" "s")))
+
+(defun nnus-server-open-server ()
+  "Open the server at point and probe its capabilities."
+  (interactive)
+  (let* ((sid (nnus-server--require-sid))
+         (res (car (nnus-ipc-call "server.open" (list :sid sid))))
+         (st (plist-get res :state)))
+    (nnus-server-list-servers)
+    (message "Server %d state: %s" sid st)))
+
+(defun nnus-server-open-all-servers ()
+  "Open all non-local servers."
+  (interactive)
+  (let* ((res (car (nnus-ipc-call "server.open" (list :all t))))
+         (rows (plist-get res :rows)))
+    (nnus-server-list-servers)
+    (message "Opened %d server%s"
+             (if (vectorp rows) (length rows) 0)
+             (if (and (vectorp rows) (= (length rows) 1)) "" "s"))))
+
+(defun nnus-server-close-server ()
+  "Close the server at point and evict its pooled connections."
+  (interactive)
+  (let* ((sid (nnus-server--require-sid))
+         (res (car (nnus-ipc-call "server.close" (list :sid sid))))
+         (st (plist-get res :state)))
+    (nnus-server-list-servers)
+    (message "Server %d state: %s" sid st)))
+
+(defun nnus-server-close-all-servers ()
+  "Close all non-local servers."
+  (interactive)
+  (let* ((res (car (nnus-ipc-call "server.close" (list :all t))))
+         (rows (plist-get res :rows)))
+    (nnus-server-list-servers)
+    (message "Closed %d server%s"
+             (if (vectorp rows) (length rows) 0)
+             (if (and (vectorp rows) (= (length rows) 1)) "" "s"))))
+
+(defun nnus-server-deny-server ()
+  "Mark the server at point denied so nnus will not open it."
+  (interactive)
+  (let* ((sid (nnus-server--require-sid))
+         (res (car (nnus-ipc-call
+                    "server.close"
+                    (list :sid sid :deny t))))
+         (st (plist-get res :state)))
+    (nnus-server-list-servers)
+    (message "Server %d state: %s" sid st)))
+
+(defun nnus-server-remove-denials ()
+  "Clear denied status from all denied servers."
+  (interactive)
+  (let* ((res (car (nnus-ipc-call
+                    "server.close"
+                    (list :remove_denials t))))
+         (rows (plist-get res :rows))
+         (n (if (vectorp rows) (length rows) 0)))
+    (nnus-server-list-servers)
+    (message "Cleared denial on %d server%s"
+             n (if (= n 1) "" "s"))))
+
+(defun nnus-server-show-server ()
+  "Display the redacted configuration and capabilities of server."
+  (interactive)
+  (let* ((sid (nnus-server--require-sid))
+         (res (car (nnus-ipc-call "server.status" (list :sid sid))))
+         (buf (get-buffer-create nnus-server-info-buffer-name)))
+    (with-current-buffer buf
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (insert (format "Server:      %s (sid=%d, kind=%s)\n"
+                        (plist-get res :name)
+                        (plist-get res :sid)
+                        (plist-get res :kind)))
+        (insert (format "State:       %s (active conns=%d)\n"
+                        (plist-get res :state)
+                        (or (plist-get res :conns) 0)))
+        (insert (format "Groups:      %d total (%d subscribed)\n"
+                        (or (plist-get res :groups) 0)
+                        (or (plist-get res :subscribed) 0)))
+        (when-let* ((cfg-file (plist-get res :config_file)))
+          (insert (format "Config file: %s\n" cfg-file)))
+        (when-let* ((err (plist-get res :last_error)))
+          (insert (format "Last error:  %s\n" err)))
+        (insert "\nRedacted configuration:\n")
+        (insert (pp-to-string (plist-get res :config)))
+        (when-let* ((caps (plist-get res :caps)))
+          (insert "\nCapabilities:\n")
+          (insert (pp-to-string caps)))
+        (goto-char (point-min)))
+      (special-mode))
+    (display-buffer buf)))
+
+(defun nnus-server-scan-server ()
+  "Scan subscribed groups on the server at point via `sync.now'."
+  (interactive)
+  (let* ((sid (nnus-server--require-sid))
+         (gres (car (nnus-ipc-call
+                     "group.list"
+                     (list :min_level 1
+                           :max_level 5
+                           :server sid))))
+         (grows (plist-get gres :rows))
+         (gids nil))
+    (when (vectorp grows)
+      (dotimes (i (length grows))
+        (push (aref (aref grows i) 0) gids)))
+    (if (null gids)
+        (message "No subscribed groups on server %d" sid)
+      (let* ((sres (car (nnus-ipc-call
+                         "sync.now"
+                         (list :groups (vconcat (nreverse gids))))))
+             (job (plist-get sres :job)))
+        (setq nnus-server--status (format "sync job #%d" job))
+        (nnus-window-request-refresh (current-buffer) 0.01)
+        (message "Started sync job #%d for %d group%s"
+                 job (length gids)
+                 (if (= (length gids) 1) "" "s"))))))
+
+(defun nnus-server-regenerate-server ()
+  "Refresh the active group list of the server at point."
+  (interactive)
+  (let* ((sid (nnus-server--require-sid))
+         (res (car (nnus-ipc-call
+                    "server.browse"
+                    (list :sid sid :limit 1 :refresh t))))
+         (disc (or (plist-get res :discovered) 0)))
+    (nnus-server-list-servers)
+    (message "Refreshed %d groups on server %s"
+             disc (plist-get res :server))))
+
+(defun nnus-server-compact-server ()
+  "Run store maintenance for the server at point."
+  (interactive)
+  (let* ((sid (nnus-server--require-sid))
+         (res (car (nnus-ipc-call
+                    "server.compact"
+                    (list :sid sid))))
+         (pages (or (plist-get res :pages_checkpointed) 0)))
+    (message "Compacted store for server %d (%d WAL frames)"
+             sid pages)))
+
+(defun nnus-server-add-server
+    (name host port tls compress auth-provider)
+  "Add a non-secret server definition NAME in `config.toml'.
+HOST, PORT, TLS, COMPRESS, and AUTH-PROVIDER define the server
+without passing any passwords over IPC."
+  (interactive
+   (let* ((nm (read-string "Server name: "))
+          (h (read-string "Host: "))
+          (tl (completing-read
+               "TLS mode: " '("implicit" "starttls" "none")
+               nil t nil nil
+               (if (member h '("127.0.0.1" "localhost" "::1"))
+                   "none" "implicit")))
+          (def-port (cond
+                     ((equal tl "implicit") "563")
+                     ((member h '("127.0.0.1" "localhost")) "1119")
+                     (t "119")))
+          (p-str (read-string (format "Port (%s): " def-port)
+                              nil nil def-port))
+          (p (string-to-number p-str))
+          (comp (completing-read
+                 "Compression: " '("auto" "off" "on")
+                 nil t nil nil
+                 (if (equal tl "none") "off" "auto")))
+          (ap (completing-read
+               "Credential provider: " '("none" "pass" "authinfo")
+               nil t nil nil "none")))
+     (list nm h p tl comp ap)))
+  (let* ((params (list :name name
+                       :kind "nntp"
+                       :host host
+                       :port port
+                       :tls tls
+                       :compress compress
+                       :read_only t))
+         (params (if (and auth-provider
+                          (not (equal auth-provider "none")))
+                     (append params
+                             (list :auth_provider auth-provider))
+                   params))
+         (res (car (nnus-ipc-call "server.upsert" params))))
+    (nnus-server-list-servers)
+    (nnus-server--goto-sid (plist-get res :sid))
+    (message "Saved server %s to %s"
+             (plist-get res :name)
+             (plist-get res :config_file))))
+
+(defun nnus-server--after-config-save ()
+  "Reload `nnusd' configuration after saving `config.toml'."
+  (when (and nnus-server--config-reload-p (nnus-ipc-connected-p))
+    (condition-case err
+        (let ((res (car (nnus-ipc-call "server.reload" nil))))
+          (when-let* ((sbuf (get-buffer nnus-server-buffer-name)))
+            (when (buffer-live-p sbuf)
+              (with-current-buffer sbuf
+                (nnus-server--set-rows (nnus-server--query-rows)))))
+          (message "Reloaded %d server%s from %s"
+                   (or (plist-get res :servers) 0)
+                   (if (= (or (plist-get res :servers) 0) 1) "" "s")
+                   (plist-get res :config_file)))
+      (error
+       (message "nnus: server.reload failed: %s"
+                (error-message-string err))))))
+
+(defun nnus-server-edit-server ()
+  "Open `config.toml' positioned at the server definition at point.
+Saving the file automatically invokes `server.reload' in `nnusd'."
+  (interactive)
+  (let* ((sid (nnus-server--require-sid))
+         (st (car (nnus-ipc-call "server.status" (list :sid sid))))
+         (name (plist-get st :name))
+         (cfg-file (plist-get st :config_file)))
+    (unless (and (stringp cfg-file) (not (string-empty-p cfg-file)))
+      (user-error "Daemon did not report a config.toml path"))
+    (let ((buf (find-file-other-window cfg-file)))
+      (with-current-buffer buf
+        (setq-local nnus-server--config-reload-p t)
+        (add-hook 'after-save-hook
+                  #'nnus-server--after-config-save nil t)
+        (goto-char (point-min))
+        (when (re-search-forward
+               (format "^\\[servers\\.%s\\]" (regexp-quote name))
+               nil t)
+          (beginning-of-line)))
+      (message "Edit [servers.%s] and save (C-x C-s) to reload nnusd"
+               name))))
+
+(defun nnus-server-copy-server (new-name)
+  "Copy the server definition at point to NEW-NAME in `config.toml'."
+  (interactive "sCopy server to new name: ")
+  (let* ((sid (nnus-server--require-sid))
+         (res (car (nnus-ipc-call
+                    "server.copy"
+                    (list :sid sid :to new-name)))))
+    (nnus-server-list-servers)
+    (nnus-server--goto-sid (plist-get res :sid))
+    (message "Copied server to %s" (plist-get res :name))))
+
+(defun nnus-server-kill-server ()
+  "Remove the server at point from `config.toml' and push to kill ring."
+  (interactive)
+  (let* ((sid (nnus-server--require-sid))
+         (res (car (nnus-ipc-call "server.remove" (list :sid sid))))
+         (name (plist-get res :name))
+         (toml (plist-get res :removed_toml)))
+    (when (and (stringp toml) (not (string-empty-p toml)))
+      (push (cons name toml) nnus-server--kill-ring))
+    (nnus-server-list-servers)
+    (message "Killed server %s%s"
+             name
+             (if (eq (plist-get res :deleted_row) t)
+                 ""
+               " (preserved existing groups in disabled state)"))))
+
+(defun nnus-server-yank-server ()
+  "Restore the most recently killed server into `config.toml'."
+  (interactive)
+  (unless nnus-server--kill-ring
+    (user-error "Server kill ring is empty"))
+  (let* ((entry (car nnus-server--kill-ring))
+         (name (car entry))
+         (toml (cdr entry))
+         (res (car (nnus-ipc-call
+                    "server.yank"
+                    (list :name name :toml toml)))))
+    (pop nnus-server--kill-ring)
+    (nnus-server-list-servers)
+    (nnus-server--goto-sid (plist-get res :sid))
+    (message "Yanked server %s" (plist-get res :name))))
+
+(defun nnus-server-read-server ()
+  "Browse newsgroups on the server at point in `*nnus-browse*'."
+  (interactive)
+  (let ((sid (nnus-server--require-sid)))
+    (nnus-browse-open sid nil nil 'server)))
+
+(defun nnus-server-read-server-in-server-buffer ()
+  "Browse newsgroups on the server at point."
+  (interactive)
+  (nnus-server-read-server))
+
+(defun nnus-server-pick-server (event)
+  "Select and browse the server clicked by mouse EVENT."
+  (interactive "e")
+  (mouse-set-point event)
+  (nnus-server-read-server))
+
+(defun nnus-server-exit ()
+  "Exit `*nnus-server*' and return to `*nnus-group*'."
+  (interactive)
+  (let ((sbuf (current-buffer))
+        (gbuf (get-buffer nnus-group-buffer-name)))
+    (when (buffer-live-p gbuf)
+      (let ((win (nnus-window--display-in-role gbuf nil)))
+        (select-window win)))
+    (when (buffer-live-p sbuf)
+      (kill-buffer sbuf))))
+
+(defun nnus-server--handle-event (topic payload)
+  "Handle daemon push event TOPIC with PAYLOAD for `*nnus-server*'."
+  (when (equal topic "server.state")
+    (when-let* ((buf (get-buffer nnus-server-buffer-name)))
+      (when (buffer-live-p buf)
+        (with-current-buffer buf
+          (let* ((sid (plist-get payload :sid))
+                 (st (plist-get payload :state))
+                 (row (and nnus-server--index
+                           (gethash sid nnus-server--index))))
+            (when (and row (stringp st))
+              (aset row 3 st)
+              (nnus-window-request-refresh buf 0.02))))))))
+
+(defun nnus-server--on-kill ()
+  "Remove server event hook when `*nnus-server*' is killed."
+  (let ((others
+         (seq-filter
+          (lambda (b)
+            (and (not (eq b (current-buffer)))
+                 (with-current-buffer b
+                   (derived-mode-p 'nnus-server-mode))))
+          (buffer-list))))
+    (unless others
+      (remove-hook 'nnus-ipc-event-functions
+                   #'nnus-server--handle-event))))
+
+(defvar-keymap nnus-server-mode-map
+  :doc "Keymap for `nnus-server-mode'."
+  "<remap> <self-insert-command>" #'undefined
+  "0" #'digit-argument
+  "1" #'digit-argument
+  "2" #'digit-argument
+  "3" #'digit-argument
+  "4" #'digit-argument
+  "5" #'digit-argument
+  "6" #'digit-argument
+  "7" #'digit-argument
+  "8" #'digit-argument
+  "9" #'digit-argument
+  "-" #'negative-argument
+  "RET" #'nnus-server-read-server
+  "SPC" #'nnus-server-read-server-in-server-buffer
+  "<mouse-2>" #'nnus-server-pick-server
+  "n" #'nnus-server-next-server
+  "p" #'nnus-server-prev-server
+  "O" #'nnus-server-open-server
+  "M-o" #'nnus-server-open-all-servers
+  "C" #'nnus-server-close-server
+  "M-c" #'nnus-server-close-all-servers
+  "D" #'nnus-server-deny-server
+  "R" #'nnus-server-remove-denials
+  "S" #'nnus-server-show-server
+  "l" #'nnus-server-list-servers
+  "g" #'nnus-server-regenerate-server
+  "s" #'nnus-server-scan-server
+  "z" #'nnus-server-compact-server
+  "a" #'nnus-server-add-server
+  "e" #'nnus-server-edit-server
+  "c" #'nnus-server-copy-server
+  "k" #'nnus-server-kill-server
+  "y" #'nnus-server-yank-server
+  "q" #'nnus-server-exit
+  "C-c C-b" #'nnus-bug
+  "C-c TAB" #'nnus-info-find-node)
+
+;;;###autoload
+(define-derived-mode nnus-server-mode textui-mode "nnus-Server"
+  "Major mode for managing nnus upstream servers."
+  (setq-local truncate-lines t)
+  (setq-local cursor-type 'bar)
+  (add-hook 'nnus-ipc-event-functions #'nnus-server--handle-event)
+  (add-hook 'kill-buffer-hook #'nnus-server--on-kill nil t))
+
+;;;; `*nnus-browse*' two-phase paginated block widget
+
+(defun nnus-browse--rows-layout (_widget width)
+  "Lay out one browse page as plain text and spans for WIDTH."
+  (let* ((rows nnus-browse--rows)
+         (w (max 44 width))
+         (parts nil)
+         (spans nil)
+         (offset 0)
+         (idx 0))
+    (if (null rows)
+        (progn
+          (setq nnus-browse--pending-spans nil)
+          "  (No matching groups on this server)\n")
+      (let* ((desc-on (>= w 64))
+             (name-col 15)
+             (desc-col (if desc-on
+                           (min (+ name-col 38)
+                                (max (+ name-col 20)
+                                     (/ (* w 60) 100)))
+                         w))
+             (name-max (max 10 (- desc-col name-col 1)))
+             (desc-max (if desc-on (max 8 (- w desc-col 1)) 0))
+             (col-span (- desc-col name-col)))
+        (dolist (row rows)
+          (let* ((name (nnus-browse--row-name row))
+                 (status (or (nnus-browse--row-status row) "-"))
+                 (st-ch (if (> (length status) 0)
+                            (substring status 0 1)
+                          "-"))
+                 (cnt (or (nnus-browse--row-count row) 0))
+                 (lvl (or (nnus-browse--row-level row) 8))
+                 (sub-p (<= lvl 5))
+                 (flag (cond
+                        (sub-p "S")
+                        ((= lvl 8) "Z")
+                        ((>= lvl 9) "K")
+                        (t "U")))
+                 (desc (nnus-browse--row-desc row))
+                 (has-desc (and desc-on (stringp desc)
+                                (not (string-empty-p desc))))
+                 (prefix (format "%s [%s] %8d " flag st-ch cnt))
+                 (fit-name (nnus-server--fit-width name name-max))
+                 (fit-desc (and has-desc
+                                (nnus-server--fit-width
+                                 desc desc-max)))
+                 (gap (if has-desc
+                          (make-string
+                           (max 1 (1+ (- col-span
+                                         (nnus-server--str-width
+                                          fit-name))))
+                           ?\s)
+                        ""))
+                 (line (if has-desc
+                           (concat prefix fit-name gap fit-desc "\n")
+                         (concat prefix fit-name "\n")))
+                 (name-beg (+ offset (length prefix)))
+                 (name-end (+ name-beg (length fit-name)))
+                 (desc-beg (+ name-end (length gap)))
+                 (line-end (+ offset (length line)))
+                 (nm-face (if sub-p
+                              'nnus-browse-subscribed
+                            'nnus-browse-unsubscribed)))
+            (push line parts)
+            (push (vector offset name-beg name-end desc-beg line-end
+                          idx nm-face has-desc)
+                  spans)
+            (setq offset line-end
+                  idx (1+ idx))))
+        (setq nnus-browse--pending-spans (nreverse spans))
+        (apply #'concat (nreverse parts))))))
+
+(defun nnus-browse--rows-attach (widget from to)
+  "Apply read-only markers and faces to browse block WIDGET FROM..TO."
+  (nnus-group--block-attach widget from to)
+  (let ((inhibit-read-only t))
+    (add-text-properties from to '(read-only t front-sticky t))
+    (dolist (sp nnus-browse--pending-spans)
+      (let ((beg (+ from (aref sp 0)))
+            (nm-beg (+ from (aref sp 1)))
+            (nm-end (+ from (aref sp 2)))
+            (ds-beg (+ from (aref sp 3)))
+            (end (+ from (aref sp 4)))
+            (idx (aref sp 5))
+            (nm-face (aref sp 6))
+            (has-desc (aref sp 7)))
+        (put-text-property beg (1+ beg) 'nnus-browse-idx idx)
+        (put-text-property beg nm-beg 'face 'nnus-browse-status)
+        (put-text-property nm-beg nm-end 'face nm-face)
+        (when has-desc
+          (put-text-property ds-beg end
+                             'face 'nnus-group-description))))
+    (setq nnus-browse--pending-spans nil)))
+
+(define-widget 'nnus-browse-rows 'default
+  "Top-level block widget rendering `*nnus-browse*' rows."
+  :textui-layout #'nnus-browse--rows-layout
+  :textui-attach #'nnus-browse--rows-attach)
+
+(defun nnus-browse--header-text ()
+  "Build header text for `*nnus-browse*'."
+  (let* ((shown (length nnus-browse--rows))
+         (start (if (> shown 0) (1+ nnus-browse--offset) 0))
+         (end (+ nnus-browse--offset shown))
+         (pat (if (and nnus-browse--pattern
+                       (not (string-empty-p nnus-browse--pattern)))
+                  (format "  filter=%s" nnus-browse--pattern)
+                "")))
+    (format "Browse %s  [%d-%d / %d]%s  (u sub, d desc, / filter, q back)"
+            (or nnus-browse--server-name "?")
+            start end nnus-browse--total pat)))
+
+(defun nnus-browse--render (_state)
+  "Render `*nnus-browse*' into TextUI widgets."
+  (list
+   (list :type :text
+         :value (propertize (nnus-browse--header-text)
+                            'face 'nnus-header)
+         :wrap 'greedy
+         :align 'left)
+   (list :type 'nnus-group-newline)
+   (list :type 'nnus-browse-rows)))
+
+;;;; `*nnus-browse*' pagination, navigation, and actions
+
+(defun nnus-browse--idx-at-point (&optional pos)
+  "Return the zero-based page row index at POS (or point), or nil."
+  (save-excursion
+    (when pos (goto-char pos))
+    (get-text-property (line-beginning-position) 'nnus-browse-idx)))
+
+(defun nnus-browse--goto-idx (idx)
+  "Move point to browse row index IDX on the current page."
+  (let ((pos (text-property-any (point-min) (point-max)
+                                'nnus-browse-idx idx)))
+    (when pos
+      (goto-char pos)
+      t)))
+
+(defun nnus-browse--apply-page (res &optional goto-last)
+  "Install `server.browse' response RES into `*nnus-browse*'.
+When GOTO-LAST is non-nil, move point to the final row of the page."
+  (let* ((raw (plist-get res :rows))
+         (rows (if (vectorp raw) (append raw nil) nil)))
+    (setq nnus-browse--sid (plist-get res :sid)
+          nnus-browse--server-name (plist-get res :server)
+          nnus-browse--rows rows
+          nnus-browse--offset (or (plist-get res :offset) 0)
+          nnus-browse--total (or (plist-get res :total) 0))
+    (when (derived-mode-p 'textui-mode)
+      (textui-refresh (current-buffer))
+      (when rows
+        (nnus-browse--goto-idx
+         (if goto-last (1- (length rows)) 0))))))
+
+(defun nnus-browse--load-page (offset &optional refresh goto-last)
+  "Load page at OFFSET in `*nnus-browse*' (REFRESH when non-nil).
+When GOTO-LAST is non-nil, place point on the last row of the page."
+  (let* ((params (list :sid nnus-browse--sid
+                       :offset (max 0 offset)
+                       :limit nnus-browse-page-size
+                       :refresh (if refresh t :false)))
+         (params (if (and nnus-browse--pattern
+                          (not (string-empty-p nnus-browse--pattern)))
+                     (append params
+                             (list :pattern nnus-browse--pattern))
+                   params))
+         (res (car (nnus-ipc-call "server.browse" params))))
+    (nnus-browse--apply-page res goto-last)))
+
+(defun nnus-browse-next-page ()
+  "Advance to the next page in `*nnus-browse*'."
+  (interactive)
+  (let ((next-off (+ nnus-browse--offset nnus-browse-page-size)))
+    (if (< next-off nnus-browse--total)
+        (nnus-browse--load-page next-off nil nil)
+      (message "Already on last page"))))
+
+(defun nnus-browse-prev-page ()
+  "Move to the previous page in `*nnus-browse*'."
+  (interactive)
+  (if (> nnus-browse--offset 0)
+      (nnus-browse--load-page
+       (max 0 (- nnus-browse--offset nnus-browse-page-size))
+       nil t)
+    (message "Already on first page")))
+
+(defun nnus-browse-next-group (&optional arg)
+  "Move point down ARG groups in `*nnus-browse*', stepping pages."
+  (interactive "p")
+  (let* ((n (or arg 1))
+         (step (if (< n 0) -1 1))
+         (rem (abs n)))
+    (while (> rem 0)
+      (let* ((cur (nnus-browse--idx-at-point))
+             (len (length nnus-browse--rows)))
+        (cond
+         ((zerop len)
+          (setq rem 0))
+         ((null cur)
+          (nnus-browse--goto-idx (if (> step 0) 0 (1- len)))
+          (setq rem (1- rem)))
+         ((and (> step 0) (< (1+ cur) len))
+          (nnus-browse--goto-idx (1+ cur))
+          (setq rem (1- rem)))
+         ((and (< step 0) (> cur 0))
+          (nnus-browse--goto-idx (1- cur))
+          (setq rem (1- rem)))
+         ((and (> step 0)
+               (< (+ nnus-browse--offset len) nnus-browse--total))
+          (nnus-browse--load-page (+ nnus-browse--offset len) nil nil)
+          (setq rem (1- rem)))
+         ((and (< step 0) (> nnus-browse--offset 0))
+          (nnus-browse--load-page
+           (max 0 (- nnus-browse--offset nnus-browse-page-size))
+           nil t)
+          (setq rem (1- rem)))
+         (t
+          (setq rem 0)))))))
+
+(defun nnus-browse-prev-group (&optional arg)
+  "Move point up ARG groups in `*nnus-browse*', stepping pages."
+  (interactive "p")
+  (nnus-browse-next-group (- (or arg 1))))
+
+(defun nnus-browse-filter (pattern)
+  "Filter `*nnus-browse*' groups by substring or wildcard PATTERN."
+  (interactive
+   (list (read-string "Filter groups (empty clears): "
+                      nnus-browse--pattern)))
+  (setq nnus-browse--pattern
+        (unless (string-empty-p (string-trim pattern))
+          (string-trim pattern)))
+  (nnus-browse--load-page 0 nil nil))
+
+(defun nnus-browse-refresh ()
+  "Refresh the server active list and reload the current browse page."
+  (interactive)
+  (nnus-browse--load-page nnus-browse--offset t nil)
+  (message "Refreshed %d groups on %s"
+           nnus-browse--total nnus-browse--server-name))
+
+(defun nnus-browse-toggle-subscription-at-point (&optional arg)
+  "Toggle subscription for ARG groups starting at point in browse."
+  (interactive "p")
+  (let* ((n (max 1 (abs (or arg 1))))
+         (start-idx (or (nnus-browse--idx-at-point)
+                        (user-error "No group on current line")))
+         (end-idx (min (length nnus-browse--rows) (+ start-idx n)))
+         (to-sub nil)
+         (to-unsub nil)
+         (targets nil))
+    (cl-loop for i from start-idx below end-idx
+             for row = (nth i nnus-browse--rows)
+             do (push (cons i row) targets)
+             (if (<= (or (nnus-browse--row-level row) 8) 5)
+                 (push (nnus-browse--row-name row) to-unsub)
+               (push (nnus-browse--row-name row) to-sub)))
+    (when to-sub
+      (nnus-ipc-call "group.subscribe"
+                     (list :server nnus-browse--server-name
+                           :names (vconcat (nreverse to-sub))
+                           :level 3)))
+    (when to-unsub
+      (let* ((gres (car (nnus-ipc-call
+                         "group.list"
+                         (list :min_level 1
+                               :max_level 9
+                               :server nnus-browse--sid))))
+             (grows (plist-get gres :rows))
+             (want (make-hash-table :test 'equal))
+             (gids nil))
+        (dolist (nm to-unsub)
+          (puthash nm t want))
+        (when (vectorp grows)
+          (dotimes (i (length grows))
+            (let ((gr (aref grows i)))
+              (when (gethash (aref gr 5) want)
+                (push (aref gr 0) gids)))))
+        (when gids
+          (nnus-ipc-call "group.level"
+                         (list :targets (vconcat gids)
+                               :level 6)))))
+    (dolist (pair targets)
+      (let ((row (cdr pair)))
+        (aset row 5 (if (<= (or (nnus-browse--row-level row) 8) 5)
+                        6
+                      3))))
+    (setq nnus-browse--dirty-groups t)
+    (when (derived-mode-p 'textui-mode)
+      (textui-refresh (current-buffer)))
+    (nnus-browse--goto-idx
+     (min (1- (length nnus-browse--rows)) end-idx))
+    (message "Toggled subscription on %d group%s"
+             (length targets)
+             (if (= (length targets) 1) "" "s"))))
+
+(defun nnus-browse-describe-group (&optional refresh)
+  "Display the description of the group at point in `*nnus-browse*'.
+With prefix argument REFRESH, re-fetch from the server."
+  (interactive "P")
+  (let* ((idx (or (nnus-browse--idx-at-point)
+                  (user-error "No group on current line")))
+         (row (nth idx nnus-browse--rows))
+         (name (nnus-browse--row-name row))
+         (desc (nnus-browse--row-desc row)))
+    (when (or refresh (null desc))
+      (let* ((gres (car (nnus-ipc-call
+                         "group.list"
+                         (list :min_level 1
+                               :max_level 9
+                               :server nnus-browse--sid
+                               :pattern name))))
+             (grows (plist-get gres :rows))
+             (gid nil))
+        (when (vectorp grows)
+          (dotimes (i (length grows))
+            (let ((gr (aref grows i)))
+              (when (equal (aref gr 5) name)
+                (setq gid (aref gr 0))))))
+        (when gid
+          (let* ((dres (car (nnus-ipc-call
+                             "group.describe"
+                             (list :groups (vector gid)
+                                   :refresh t))))
+                 (drows (plist-get dres :rows)))
+            (when (and (vectorp drows) (> (length drows) 0))
+              (setq desc (aref (aref drows 0) 1))
+              (aset row 6 desc)
+              (when (derived-mode-p 'textui-mode)
+                (textui-refresh (current-buffer))
+                (nnus-browse--goto-idx idx)))))))
+    (message "%s: %s" name (or desc "(no description)"))))
+
+(defun nnus-browse-describe-briefly ()
+  "Display a one-line summary of `*nnus-browse*' keys."
+  (interactive)
+  (message
+   "u:sub/unsub  d:desc  /:filter  g:refresh  n/p:move  [/]:page  q:exit"))
+
+(defun nnus-browse-exit ()
+  "Exit `*nnus-browse*' and return to `*nnus-server*' or `*nnus-group*'."
+  (interactive)
+  (let ((bbuf (current-buffer))
+        (dirty nnus-browse--dirty-groups)
+        (ret nnus-browse--return-to))
+    (when (and dirty (get-buffer nnus-group-buffer-name))
+      (with-current-buffer (get-buffer nnus-group-buffer-name)
+        (ignore-errors (nnus-group-restart))))
+    (let ((target (or (and (eq ret 'server)
+                           (get-buffer nnus-server-buffer-name))
+                      (get-buffer nnus-group-buffer-name))))
+      (when (buffer-live-p target)
+        (let ((win (nnus-window--display-in-role target nil)))
+          (select-window win))))
+    (when (buffer-live-p bbuf)
+      (kill-buffer bbuf))))
+
+(defvar-keymap nnus-browse-mode-map
+  :doc "Keymap for `nnus-browse-mode'."
+  "<remap> <self-insert-command>" #'undefined
+  "0" #'digit-argument
+  "1" #'digit-argument
+  "2" #'digit-argument
+  "3" #'digit-argument
+  "4" #'digit-argument
+  "5" #'digit-argument
+  "6" #'digit-argument
+  "7" #'digit-argument
+  "8" #'digit-argument
+  "9" #'digit-argument
+  "-" #'negative-argument
+  "n" #'nnus-browse-next-group
+  "N" #'nnus-browse-next-group
+  "M-n" #'nnus-browse-next-group
+  "p" #'nnus-browse-prev-group
+  "P" #'nnus-browse-prev-group
+  "M-p" #'nnus-browse-prev-group
+  "DEL" #'nnus-browse-prev-group
+  "<delete>" #'nnus-browse-prev-group
+  "u" #'nnus-browse-toggle-subscription-at-point
+  "d" #'nnus-browse-describe-group
+  "?" #'nnus-browse-describe-briefly
+  "/" #'nnus-browse-filter
+  "g" #'nnus-browse-refresh
+  "]" #'nnus-browse-next-page
+  ">" #'nnus-browse-next-page
+  "[" #'nnus-browse-prev-page
+  "<" #'nnus-browse-prev-page
+  "q" #'nnus-browse-exit
+  "Q" #'nnus-browse-exit
+  "l" #'nnus-browse-exit
+  "L" #'nnus-browse-exit
+  "C-c C-c" #'nnus-browse-exit
+  "C-c C-b" #'nnus-bug
+  "C-c TAB" #'nnus-info-find-node)
+
+;;;###autoload
+(define-derived-mode nnus-browse-mode textui-mode "nnus-Browse"
+  "Major mode for browsing available newsgroups on a server."
+  (setq-local truncate-lines t)
+  (setq-local cursor-type 'bar))
+
+;;;###autoload
+(defun nnus-browse-open (sid &optional pattern refresh return-to)
+  "Open `*nnus-browse*' for server SID.
+Optional PATTERN filters group names, REFRESH fetches a fresh
+active list, and RETURN-TO chooses `server' or `group' on exit."
+  (nnus-ipc-ensure-connection)
+  (let* ((params (list :sid sid
+                       :offset 0
+                       :limit nnus-browse-page-size
+                       :refresh (if refresh t :false)))
+         (params (if (and pattern (not (string-empty-p pattern)))
+                     (append params (list :pattern pattern))
+                   params))
+         (res (car (nnus-ipc-call "server.browse" params)))
+         (buf (nnus-window-open-role
+               'browse nnus-browse-buffer-name
+               #'nnus-browse-mode #'nnus-browse--render nil)))
+    (with-current-buffer buf
+      (setq nnus-browse--pattern pattern
+            nnus-browse--return-to (or return-to 'server)
+            nnus-browse--dirty-groups nil)
+      (nnus-browse--apply-page res nil))
+    buf))
+
+;;;; Group buffer entry points (`^', `B', `A A', `F', `b')
+
+;;;###autoload
+(defun nnus-group-enter-server-mode ()
+  "Open the `*nnus-server*' server management buffer."
+  (interactive)
+  (nnus-ipc-ensure-connection)
+  (let* ((rows (nnus-server--query-rows))
+         (buf (nnus-window-open-role
+               'server nnus-server-buffer-name
+               #'nnus-server-mode #'nnus-server--render nil)))
+    (with-current-buffer buf
+      (setq nnus-server--status nil)
+      (nnus-server--set-rows rows))
+    buf))
+
+;;;###autoload
+(defun nnus-group-browse-foreign-server (host port tls)
+  "Browse a foreign read-only NNTP server at HOST, PORT, and TLS."
+  (interactive
+   (let* ((h (read-string "Foreign NNTP host: "))
+          (tl (completing-read
+               "TLS mode: " '("implicit" "starttls" "none")
+               nil t nil nil
+               (if (member h '("127.0.0.1" "localhost" "::1"))
+                   "none" "implicit")))
+          (def-port (cond
+                     ((equal tl "implicit") "563")
+                     ((member h '("127.0.0.1" "localhost")) "1119")
+                     (t "119")))
+          (p (string-to-number
+              (read-string (format "Port (%s): " def-port)
+                           nil nil def-port))))
+     (list h p tl)))
+  (nnus-ipc-ensure-connection)
+  (let* ((res (car (nnus-ipc-call
+                    "server.browse"
+                    (list :foreign_host host
+                          :foreign_port port
+                          :foreign_tls tls
+                          :offset 0
+                          :limit nnus-browse-page-size
+                          :refresh t))))
+         (buf (nnus-window-open-role
+               'browse nnus-browse-buffer-name
+               #'nnus-browse-mode #'nnus-browse--render nil)))
+    (with-current-buffer buf
+      (setq nnus-browse--pattern nil
+            nnus-browse--return-to 'group
+            nnus-browse--dirty-groups nil)
+      (nnus-browse--apply-page res nil))
+    buf))
+
+;;;###autoload
+(defun nnus-group-list-active (&optional refresh)
+  "Browse active groups from a configured server in `*nnus-browse*'.
+With prefix argument REFRESH, re-fetch `LIST ACTIVE' from the server."
+  (interactive "P")
+  (nnus-ipc-ensure-connection)
+  (let* ((rows (seq-filter
+                (lambda (r)
+                  (not (equal (nnus-server--row-kind r) "local")))
+                (nnus-server--query-rows)))
+         (target
+          (cond
+           ((null rows)
+            (user-error "No upstream servers configured"))
+           ((= (length rows) 1)
+            (car rows))
+           (t
+            (let* ((names (mapcar #'nnus-server--row-name rows))
+                   (choice (completing-read "Browse server: "
+                                            names nil t)))
+              (seq-find (lambda (r)
+                          (equal (nnus-server--row-name r) choice))
+                        rows))))))
+    (nnus-browse-open (nnus-server--row-sid target)
+                      nil (and refresh t) 'group)))
+
+;;;###autoload
+(defun nnus-group-find-new-groups ()
+  "Scan non-denied NNTP servers for newly available groups."
+  (interactive)
+  (nnus-ipc-ensure-connection)
+  (let* ((rows (nnus-server--query-rows))
+         (checked 0)
+         (discovered 0))
+    (dolist (row rows)
+      (when (and (equal (nnus-server--row-kind row) "nntp")
+                 (not (equal (nnus-server--row-state row) "denied")))
+        (let ((res (car (nnus-ipc-call
+                         "server.browse"
+                         (list :sid (nnus-server--row-sid row)
+                               :limit 1
+                               :refresh t)))))
+          (setq checked (1+ checked)
+                discovered (+ discovered
+                              (or (plist-get res :discovered) 0))))))
+    (message "Scanned %d server%s (%d active groups known; use A A)"
+             checked (if (= checked 1) "" "s") discovered)))
+
+;;;###autoload
+(defun nnus-group-check-bogus-groups (&optional no-refresh)
+  "Check subscribed groups for bogus or removed server entries.
+Unless prefix argument NO-REFRESH is non-nil, refresh active lists
+first.  Prompts before marking bogus groups as killed."
+  (interactive "P")
+  (nnus-ipc-ensure-connection)
+  (let* ((res (car (nnus-ipc-call
+                    "group.bogus"
+                    (list :refresh (if no-refresh :false t)
+                          :kill :false))))
+         (bogus (plist-get res :bogus))
+         (count (if (vectorp bogus) (length bogus) 0)))
+    (if (zerop count)
+        (message "No bogus subscribed groups found")
+      (let ((names (cl-loop for i below count
+                            collect (aref (aref bogus i) 2))))
+        (if (or (not (called-interactively-p 'interactive))
+                (y-or-n-p
+                 (format "Kill %d bogus group%s (%s)? "
+                         count (if (= count 1) "" "s")
+                         (string-join
+                          (seq-take names 3) ", "))))
+            (let* ((kres (car (nnus-ipc-call
+                               "group.bogus"
+                               (list :refresh (if no-refresh :false t)
+                                     :kill t))))
+                   (killed (plist-get kres :killed)))
+              (when (get-buffer nnus-group-buffer-name)
+                (with-current-buffer (get-buffer
+                                      nnus-group-buffer-name)
+                  (ignore-errors (nnus-group-restart))))
+              (message "Killed %d bogus group%s"
+                       (if (vectorp killed) (length killed) 0)
+                       (if (and (vectorp killed)
+                                (= (length killed) 1))
+                           "" "s")))
+          (message "Found %d bogus group%s (unchanged)"
+                   count (if (= count 1) "" "s")))))))
+
+(provide 'nnus-server)
+;;; nnus-server.el ends here

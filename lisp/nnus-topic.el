@@ -749,6 +749,34 @@ With prefix argument REVERSE, invert the sort order."
   (interactive "P")
   (nnus-topic--sort-by "rank" reverse))
 
+(defun nnus-topic-list-active (&optional arg)
+  "List known groups organized by topics in `*nnus-group*'.
+With prefix argument ARG, refresh server active lists first."
+  (interactive "P")
+  (when arg
+    (nnus-group-find-new-groups))
+  (let* ((srv-res (car (nnus-ipc-call "server.list" nil)))
+         (srows (plist-get srv-res :rows))
+         (total 0))
+    (when (vectorp srows)
+      (dotimes (i (length srows))
+        (setq total (+ total (or (aref (aref srows i) 4) 0)))))
+    (let* ((max-lv (if (<= total 2000) 8 7))
+           (params (list :min_level 1
+                         :max_level max-lv
+                         :with_desc t))
+           (rows (nnus-group--query-rows params)))
+      (nnus-group--set-rows
+       rows
+       (if (= max-lv 8) "active (topics)" "active <=7 (topics)")
+       (list :params params))
+      (nnus-topic--reload)
+      (if (= max-lv 8)
+          (message "Listed %d active groups by topic" (length rows))
+        (message
+         "Listed %d groups by topic (%d total; use A A to browse)"
+         (length rows) total)))))
+
 ;;;; Keymap and minor mode
 
 (defvar-keymap nnus-topic-mode-map
@@ -768,7 +796,8 @@ With prefix argument REVERSE, invert the sort order."
   "C-y" #'nnus-topic-yank-group
   "c" #'nnus-topic-catchup-articles
   "M-g" #'nnus-topic-get-new-news-this-topic
-  ;; Topic management (`T' prefix).
+  ;; Topic management (`T' prefix) and active listing.
+  "A T" #'nnus-topic-list-active
   "T n" #'nnus-topic-create-topic
   "T r" #'nnus-topic-rename
   "T DEL" #'nnus-topic-delete

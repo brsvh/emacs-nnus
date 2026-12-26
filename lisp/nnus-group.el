@@ -39,6 +39,16 @@
 
 (autoload 'nnus-topic-mode "nnus-topic"
   "Minor mode for organizing `*nnus-group*' into foldable topics." t)
+(autoload 'nnus-group-enter-server-mode "nnus-server"
+  "Open the `*nnus-server*' buffer." t)
+(autoload 'nnus-group-browse-foreign-server "nnus-server"
+  "Browse a foreign read-only NNTP server." t)
+(autoload 'nnus-group-list-active "nnus-server"
+  "List active groups from a server in `*nnus-browse*'." t)
+(autoload 'nnus-group-find-new-groups "nnus-server"
+  "Scan servers for newly available groups." t)
+(autoload 'nnus-group-check-bogus-groups "nnus-server"
+  "Check subscribed groups for bogus or removed entries." t)
 
 (defconst nnus-group-buffer-name "*nnus-group*"
   "Name of the nnus group list buffer.")
@@ -1746,8 +1756,13 @@ Optional prefix ARG selects target groups via process/prefix rules."
   "M-c" #'nnus-group-clear-data
   ;; Read-only listing and composable set operations (`A' prefix).
   "t" #'nnus-topic-mode
+  "^" #'nnus-group-enter-server-mode
+  "B" #'nnus-group-browse-foreign-server
+  "F" #'nnus-group-find-new-groups
+  "b" #'nnus-group-check-bogus-groups
   "l" #'nnus-group-list-groups
   "L" #'nnus-group-list-all-groups
+  "A A" #'nnus-group-list-active
   "A s" #'nnus-group-list-groups
   "A u" #'nnus-group-list-all-groups
   "A l" #'nnus-group-list-level

@@ -91,9 +91,22 @@
   (or (nnus-window-find-role role)
       (pcase role
         ('group
-         (delete-other-windows)
-         (let ((win (selected-window)))
-           (set-window-parameter win 'nnus-role 'group)
+         (let ((reuse (or (nnus-window-find-role 'server)
+                          (nnus-window-find-role 'browse))))
+           (if reuse
+               (progn
+                 (set-window-parameter reuse 'nnus-role 'group)
+                 reuse)
+             (delete-other-windows)
+             (let ((win (selected-window)))
+               (set-window-parameter win 'nnus-role 'group)
+               win))))
+        ((or 'server 'browse)
+         (let ((win (or (nnus-window-find-role 'browse)
+                        (nnus-window-find-role 'server)
+                        (nnus-window-find-role 'group)
+                        (selected-window))))
+           (set-window-parameter win 'nnus-role role)
            win))
         ('summary
          (let* ((gwin (nnus-window-find-role 'group))

@@ -121,5 +121,50 @@
   "Face for topic unread and collapsed counts in `*nnus-group*'."
   :group 'nnus-faces)
 
+(defface nnus-server-name
+  '((t :inherit bold))
+  "Face for server names in `*nnus-server*'."
+  :group 'nnus-faces)
+
+(defface nnus-server-opened
+  '((t :inherit success))
+  "Face for opened servers in `*nnus-server*'."
+  :group 'nnus-faces)
+
+(defface nnus-server-closed
+  '((t :inherit shadow))
+  "Face for closed servers in `*nnus-server*'."
+  :group 'nnus-faces)
+
+(defface nnus-server-denied
+  '((t :inherit (bold warning)))
+  "Face for denied servers in `*nnus-server*'."
+  :group 'nnus-faces)
+
+(defface nnus-server-error
+  '((t :inherit error))
+  "Face for errored servers in `*nnus-server*'."
+  :group 'nnus-faces)
+
+(defface nnus-server-meta
+  '((t :inherit shadow))
+  "Face for server protocol kind and group counts."
+  :group 'nnus-faces)
+
+(defface nnus-browse-subscribed
+  '((t :inherit bold))
+  "Face for subscribed groups in `*nnus-browse*'."
+  :group 'nnus-faces)
+
+(defface nnus-browse-unsubscribed
+  '((t :inherit default))
+  "Face for unsubscribed or zombie groups in `*nnus-browse*'."
+  :group 'nnus-faces)
+
+(defface nnus-browse-status
+  '((t :inherit shadow))
+  "Face for active status and article counts in `*nnus-browse*'."
+  :group 'nnus-faces)
+
 (provide 'nnus-faces)
 ;;; nnus-faces.el ends here
