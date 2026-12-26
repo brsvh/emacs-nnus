@@ -439,14 +439,26 @@ With prefix argument TOGGLE, toggle its folded state instead."
     (nnus-topic--refresh)
     (message "%s empty topics" (if show "Showing" "Hiding"))))
 
-(defun nnus-topic-select-group ()
-  "Toggle fold when on a topic header, or select the group at point."
-  (interactive)
+(defun nnus-topic-select-group (&optional all)
+  "Toggle fold when on a topic header, or select the group at point.
+Optional prefix argument ALL is forwarded to
+`nnus-group-select-group'."
+  (interactive "P")
   (if-let* ((tid (nnus-topic--tid-at-point)))
       (progn
         (nnus-ipc-call "topic.hide" (list :tid tid :hidden "toggle"))
         (nnus-topic--reload tid nil))
-    (nnus-group-select-group)))
+    (nnus-group-select-group all)))
+
+(defun nnus-topic-read-group (&optional all)
+  "Toggle fold when on a topic header, or read the group at point.
+Optional prefix argument ALL is forwarded to `nnus-group-read-group'."
+  (interactive "P")
+  (if-let* ((tid (nnus-topic--tid-at-point)))
+      (progn
+        (nnus-ipc-call "topic.hide" (list :tid tid :hidden "toggle"))
+        (nnus-topic--reload tid nil))
+    (nnus-group-read-group all)))
 
 (defun nnus-mouse-pick-topic (event)
   "Toggle a clicked topic header or select a clicked group on EVENT."
@@ -788,7 +800,8 @@ With prefix argument ARG, refresh server active lists first."
   "C-M-i" #'nnus-topic-unindent
   ;; Topic-aware overrides on `*nnus-group*'.
   "RET" #'nnus-topic-select-group
-  "SPC" #'nnus-topic-select-group
+  "=" #'nnus-topic-select-group
+  "SPC" #'nnus-topic-read-group
   "<mouse-2>" #'nnus-mouse-pick-topic
   "#" #'nnus-topic-mark-topic
   "M-#" #'nnus-topic-unmark-topic

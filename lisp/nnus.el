@@ -35,6 +35,7 @@
 (require 'json)
 (require 'nnus-group)
 (require 'nnus-ipc)
+(require 'nnus-summary)
 (require 'package)
 (require 'seq)
 (require 'subr-x)

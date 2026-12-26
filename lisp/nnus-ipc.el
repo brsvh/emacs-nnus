@@ -286,6 +286,9 @@ Caller owns the batch-tail `delete-region' cleanup."
 (define-error 'nnus-ipc-disconnected
               "Connection to nnusd closed" 'error)
 
+(define-error 'nnus-ipc-rpc-error
+              "Daemon RPC error" 'error)
+
 (defun nnus-ipc--invoke-async-cb (fn args label)
   "Invoke asynchronous callback FN with ARGS, logging LABEL on error."
   (condition-case-unless-debug err
@@ -560,10 +563,12 @@ if called re-entrantly from inside the IPC filter or on failure."
                   (let* ((err (plist-get msg :e))
                          (code (or (plist-get err :code) "unknown"))
                          (emsg (or (plist-get err :msg)
-                                   "request failed")))
+                                   "request failed"))
+                         (edata (plist-get err :data)))
                     (if (equal code "disconnected")
                         (signal 'nnus-ipc-disconnected (list emsg))
-                      (error "Daemon error (%s): %s" code emsg)))
+                      (signal 'nnus-ipc-rpc-error
+                              (list code emsg edata))))
                 (cons (plist-get msg :r) rblob)))))
       (process-put proc 'nnus-ipc-pending
                    (delq entry (process-get proc 'nnus-ipc-pending))))))

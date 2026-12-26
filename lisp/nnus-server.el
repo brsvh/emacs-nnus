@@ -37,6 +37,11 @@
 (require 'textui)
 (require 'wid-edit)
 
+(autoload 'nnus-summary-open "nnus-summary"
+  "Open `*nnus-summary*' for a newsgroup." nil)
+(autoload 'nnus-summary-resolve-selection "nnus-summary"
+  "Resolve article selection counts for entering a newsgroup." nil)
+
 (defvar nnus-server-buffer-name "*nnus-server*"
   "Name of the nnus server list buffer.")
 
@@ -1440,11 +1445,43 @@ With prefix argument REFRESH, re-fetch from the server."
                  name (or desc "(fetching...)"))
       (message "%s: %s" name (or desc "(no description)")))))
 
+(defun nnus-browse--open-group-at-point (&optional all)
+  "Open `*nnus-summary*' for the browsed group at point with ALL."
+  (let* ((idx (nnus-browse--idx-at-point))
+         (row (and idx (nth idx nnus-browse--rows))))
+    (unless row
+      (user-error "No group on current line"))
+    (let* ((name (nnus-browse--row-name row))
+           (cnt (or (nnus-browse--row-count row) 0))
+           (lvl (or (nnus-browse--row-level row) 8))
+           (eph (> lvl 5))
+           (sel (nnus-summary-resolve-selection
+                 name cnt 0 cnt (or all '(4)) eph)))
+      (when sel
+        (nnus-summary-open :server-id nnus-browse--sid
+                           :group-name name
+                           :all (plist-get sel :all)
+                           :last (plist-get sel :last)
+                           :ephemeral eph
+                           :return-to 'browse)))))
+
+(defun nnus-browse-select-group (&optional all)
+  "Select the browsed newsgroup at point in `*nnus-summary*'.
+Optional prefix argument ALL controls article selection."
+  (interactive "P")
+  (nnus-browse--open-group-at-point all))
+
+(defun nnus-browse-read-group (&optional all)
+  "Enter the browsed newsgroup at point in `*nnus-summary*'.
+Optional prefix argument ALL controls article selection."
+  (interactive "P")
+  (nnus-browse--open-group-at-point all))
+
 (defun nnus-browse-describe-briefly ()
   "Display a one-line summary of `*nnus-browse*' keys."
   (interactive)
   (message
-   "u:sub/unsub  d:desc  /:filter  g:refresh  n/p:move  [/]:page  q:exit"))
+   "RET:read u:sub/unsub d:desc /:filter g:refresh [/]:page q:exit"))
 
 (defun nnus-browse-exit ()
   "Exit `*nnus-browse*' and return to `*nnus-server*' or `*nnus-group*'."
@@ -1494,6 +1531,9 @@ With prefix argument REFRESH, re-fetch from the server."
   "DEL" #'nnus-browse-prev-group
   "<delete>" #'nnus-browse-prev-group
   "u" #'nnus-browse-toggle-subscription-at-point
+  "RET" #'nnus-browse-select-group
+  "=" #'nnus-browse-select-group
+  "SPC" #'nnus-browse-read-group
   "d" #'nnus-browse-describe-group
   "?" #'nnus-browse-describe-briefly
   "/" #'nnus-browse-filter

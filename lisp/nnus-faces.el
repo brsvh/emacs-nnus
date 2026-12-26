@@ -166,5 +166,70 @@
   "Face for active status and article counts in `*nnus-browse*'."
   :group 'nnus-faces)
 
+(defface nnus-summary-unread
+  '((t :inherit bold))
+  "Face for unread article subjects in `*nnus-summary*'."
+  :group 'nnus-faces)
+
+(defface nnus-summary-read
+  '((t :inherit default))
+  "Face for read article subjects in `*nnus-summary*'."
+  :group 'nnus-faces)
+
+(defface nnus-summary-ticked
+  '((t :inherit (bold warning)))
+  "Face for ticked article lines in `*nnus-summary*'."
+  :group 'nnus-faces)
+
+(defface nnus-summary-dormant
+  '((t :inherit (italic shadow)))
+  "Face for dormant article lines in `*nnus-summary*'."
+  :group 'nnus-faces)
+
+(defface nnus-summary-sparse
+  '((t :inherit (italic shadow)))
+  "Face for sparse placeholder rows in `*nnus-summary*'."
+  :group 'nnus-faces)
+
+(defface nnus-summary-persistent
+  '((t :inherit success))
+  "Face for persistent article markers in `*nnus-summary*'."
+  :group 'nnus-faces)
+
+(defface nnus-summary-killed
+  '((t :inherit (italic shadow)))
+  "Face for killed article lines in `*nnus-summary*'."
+  :group 'nnus-faces)
+
+(defface nnus-summary-mark
+  '((t :inherit warning))
+  "Face for status mark indicators in `*nnus-summary*'."
+  :group 'nnus-faces)
+
+(defface nnus-summary-date
+  '((t :inherit shadow))
+  "Face for article dates in `*nnus-summary*'."
+  :group 'nnus-faces)
+
+(defface nnus-summary-lines
+  '((t :inherit shadow))
+  "Face for article line counts in `*nnus-summary*'."
+  :group 'nnus-faces)
+
+(defface nnus-summary-author
+  '((t :inherit default))
+  "Face for article authors in `*nnus-summary*'."
+  :group 'nnus-faces)
+
+(defface nnus-summary-tree
+  '((t :inherit shadow))
+  "Face for thread tree guide characters in `*nnus-summary*'."
+  :group 'nnus-faces)
+
+(defface nnus-summary-pending
+  '((t :inherit (bold warning)))
+  "Face for the pending new-article badge in `*nnus-summary*'."
+  :group 'nnus-faces)
+
 (provide 'nnus-faces)
 ;;; nnus-faces.el ends here

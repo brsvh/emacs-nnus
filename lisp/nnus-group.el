@@ -49,6 +49,11 @@
   "Scan servers for newly available groups." t)
 (autoload 'nnus-group-check-bogus-groups "nnus-server"
   "Check subscribed groups for bogus or removed entries." t)
+(autoload 'nnus-summary-open "nnus-summary"
+  "Open `*nnus-summary*' for a newsgroup." nil)
+(autoload 'nnus-summary-resolve-selection "nnus-summary"
+  "Resolve Gnus-compatible article count selection for group entry."
+  nil)
 
 (defconst nnus-group-buffer-name "*nnus-group*"
   "Name of the nnus group list buffer.")
@@ -1066,14 +1071,107 @@ With prefix argument REFRESH, force a server `LIST NEWSGROUPS' query."
       (user-error "%s is undefined" (key-description keys)))
     (call-interactively cmd)))
 
-(defun nnus-group-select-group ()
-  "Enter the group at point (placeholder until summary view exists)."
-  (interactive)
+(defun nnus-group--open-row-summary
+    (row &optional all ephemeral no-switch)
+  "Enter `*nnus-summary*' for group ROW with prefix ALL and EPHEMERAL.
+When NO-SWITCH is nil and `*nnus-summary*' is already open for ROW
+without an explicit ALL prefix, simply switch to the existing buffer."
+  (let* ((gid (nnus-group--row-gid row))
+         (name (nnus-group--row-name row))
+         (unread (nnus-group--row-unread row))
+         (ticked (nnus-group--row-ticked row))
+         (total (nnus-group--row-total row))
+         (existing (get-buffer "*nnus-summary*")))
+    (if (and (not no-switch)
+             (not all)
+             (not ephemeral)
+             (buffer-live-p existing)
+             (eql (buffer-local-value 'nnus-summary--gid existing)
+                  gid))
+        (let ((win (nnus-window--display-in-role existing nil)))
+          (select-window win)
+          existing)
+      (let ((sel (nnus-summary-resolve-selection
+                  name unread ticked total all ephemeral)))
+        (when sel
+          (nnus-summary-open :group gid
+                             :all (plist-get sel :all)
+                             :last (plist-get sel :last)
+                             :ephemeral ephemeral
+                             :return-to 'group))))))
+
+(defun nnus-group-select-group (&optional all)
+  "Select the newsgroup at point without auto-selecting an article.
+With prefix argument ALL, include already-read articles; a positive
+numeric ALL fetches the latest N articles and a negative numeric ALL
+fetches the oldest N articles."
+  (interactive "P")
   (let ((row (nnus-group--row-at-point)))
     (unless row
       (user-error "No group on current line"))
-    (user-error "Summary view for `%s' is not yet implemented"
-                (nnus-group--row-name row))))
+    (nnus-group--open-row-summary row all nil nil)))
+
+(defun nnus-group-read-group (&optional all _no-article)
+  "Read news in the newsgroup at point.
+Prefix argument ALL follows the same rules as
+`nnus-group-select-group'."
+  (interactive "P")
+  (let ((row (nnus-group--row-at-point)))
+    (unless row
+      (user-error "No group on current line"))
+    (nnus-group--open-row-summary row all nil t)))
+
+(defun nnus-group-visible-select-group (&optional all)
+  "Select the current group without hiding already-read articles.
+Optional numeric prefix ALL limits to the N latest or oldest articles."
+  (interactive "P")
+  (let ((row (nnus-group--row-at-point)))
+    (unless row
+      (user-error "No group on current line"))
+    (nnus-group--open-row-summary row (or all '(4)) nil t)))
+
+(defun nnus-group-quick-select-group (&optional all)
+  "Select the current group quickly, skipping extra hooks.
+Optional prefix argument ALL selects read or N articles."
+  (interactive "P")
+  (let ((row (nnus-group--row-at-point)))
+    (unless row
+      (user-error "No group on current line"))
+    (nnus-group--open-row-summary row all nil t)))
+
+(defun nnus-group-select-group-ephemerally (&optional all)
+  "Select the current group ephemerally without updating marks.
+Optional prefix argument ALL selects read or N articles."
+  (interactive "P")
+  (let ((row (nnus-group--row-at-point)))
+    (unless row
+      (user-error "No group on current line"))
+    (nnus-group--open-row-summary row all t t)))
+
+(defun nnus-group-read-ephemeral-group (server group &optional all)
+  "Open GROUP on SERVER as an ephemeral Summary view.
+With prefix argument ALL, include already-read articles or select N
+articles."
+  (interactive
+   (let* ((sres (car (nnus-ipc-call "server.list")))
+          (srows (plist-get sres :rows))
+          (snames (if (vectorp srows)
+                      (cl-loop for i below (length srows)
+                               collect (aref (aref srows i) 2))
+                    nil))
+          (srv (completing-read "Server: " snames nil nil nil nil
+                                (car snames)))
+          (grp (read-string (format "Ephemeral group on %s: " srv))))
+     (list srv grp current-prefix-arg)))
+  (when (string-empty-p (string-trim group))
+    (user-error "Group name must not be empty"))
+  (let ((last (and (integerp all) (/= all 0) all)))
+    (nnus-summary-open :server (string-trim server)
+                       :group-name (string-trim group)
+                       :all (or (not (null all)) t)
+                       :last last
+                       :ephemeral t
+                       :return-to 'group)))
 
 (defun nnus-mouse-pick-group (event)
   "Select the newsgroup clicked by mouse EVENT."
@@ -1881,7 +1979,12 @@ Optional prefix ARG selects target groups via process/prefix rules."
   "R" #'nnus-group-restart
   ;; Group selection and mouse links.
   "RET" #'nnus-group-select-group
-  "SPC" #'nnus-group-select-group
+  "=" #'nnus-group-select-group
+  "SPC" #'nnus-group-read-group
+  "M-SPC" #'nnus-group-visible-select-group
+  "M-RET" #'nnus-group-quick-select-group
+  "C-M-<return>" #'nnus-group-select-group-ephemerally
+  "G M" #'nnus-group-read-ephemeral-group
   "<mouse-2>" #'nnus-mouse-pick-group
   "<follow-link>" 'mouse-face)
 
