@@ -474,7 +474,7 @@ fn resolve_cache_dir(
         return Ok(p.to_path_buf());
     }
     let xdg = XdgPaths::from_env().map_err(|e| e.to_string())?;
-    Ok(xdg.cache_dir)
+    Ok(xdg.cache_pack_dir)
 }
 
 /// Dispatch `nnusctl fetch --folder GROUP [OPTIONS]`.

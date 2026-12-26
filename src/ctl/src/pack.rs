@@ -945,13 +945,18 @@ fn parse_i64(raw: &str) -> Result<i64, std::num::ParseIntError> {
 fn next_pack_id(dir: &Path) -> Result<PackId, String> {
     let mut max_id = 0u32;
     if dir.is_dir() {
-        let rd = fs::read_dir(dir).map_err(|e| e.to_string())?;
-        for entry in rd.flatten() {
-            let name = entry.file_name();
+        let mut files = Vec::new();
+        walk_nnpk(dir, &mut files);
+        for path in files {
+            let Some(name) = path.file_name() else {
+                continue;
+            };
             let s = name.to_string_lossy();
-            if let Some(rest) = s
+            let num_str = s
                 .strip_prefix("pk-")
-                .and_then(|x| x.strip_suffix(".nnpk"))
+                .or_else(|| s.strip_prefix("pack-"))
+                .and_then(|x| x.strip_suffix(".nnpk"));
+            if let Some(rest) = num_str
                 && let Ok(n) = rest.parse::<u32>()
             {
                 max_id = max_id.max(n);
@@ -968,7 +973,8 @@ fn find_pack_file(
     explicit_dir: Option<&Path>,
     pack_id: PackId,
 ) -> Result<PathBuf, String> {
-    let expected = format!("pk-{:06}.nnpk", pack_id.get());
+    let primary = format!("pk-{:06}.nnpk", pack_id.get());
+    let legacy = format!("pack-{:08}.nnpk", pack_id.get());
     let roots = if let Some(d) = explicit_dir {
         if d.is_file() {
             return Ok(d.to_path_buf());
@@ -979,16 +985,19 @@ fn find_pack_file(
         vec![xdg.archive_dir, xdg.cache_pack_dir]
     };
 
-    for root in roots {
-        let direct = root.join(&expected);
-        if direct.is_file() {
-            return Ok(direct);
-        }
-        if let Some(found) = find_named_recursive(&root, &expected) {
-            return Ok(found);
+    for expected in [&primary, &legacy] {
+        for root in &roots {
+            let direct = root.join(expected);
+            if direct.is_file() {
+                return Ok(direct);
+            }
+            if let Some(found) = find_named_recursive(root, expected)
+            {
+                return Ok(found);
+            }
         }
     }
-    Err(format!("packfile {expected} not found"))
+    Err(format!("packfile {primary} not found"))
 }
 
 fn find_named_recursive(root: &Path, name: &str) -> Option<PathBuf> {

@@ -259,7 +259,7 @@ async fn heal_430_cooldown_and_provisional_parent_override()
             loc_opt.ok_or_else(|| "Z loc was None".to_owned())?;
         let pack_file = cache_dir
             .join("g1")
-            .join(format!("pack-{:08}.nnpk", loc.pack_id().get()));
+            .join(format!("pk-{:06}.nnpk", loc.pack_id().get()));
         let reader = PackReader::open(&pack_file, None)
             .map_err(|e| e.to_string())?;
         let rec = reader
@@ -470,7 +470,7 @@ async fn crosspost_dedup_disconnect_resume_and_cli()
         assert_eq!(state, 2);
         let loc = loc_opt.ok_or_else(|| "loc None".to_owned())?;
         let pack_file = g1_dir
-            .join(format!("pack-{:08}.nnpk", loc.pack_id().get()));
+            .join(format!("pk-{:06}.nnpk", loc.pack_id().get()));
         let pr = PackReader::open(&pack_file, None)
             .map_err(|e| e.to_string())?;
         let rec = pr
@@ -550,6 +550,144 @@ async fn crosspost_dedup_disconnect_resume_and_cli()
                 .map_err(|e| e.to_string())?;
         assert_eq!(vh["found"], 10);
         assert_eq!(vh["strictly_readonly"], true);
+
+        // Verify `nnusctl fetch` with default XDG paths writes
+        // `pk-XXXXXX.nnpk` under `$XDG_CACHE_HOME/nnus/cache/g1/`
+        // where `nnusctl pack fsck` and `nnusctl pack cat` find it
+        // automatically without explicit `--dir`.
+        let xdg_work = temp_dir("xdg-interop")?;
+        let xdg_data = xdg_work.join("data");
+        let xdg_cache = xdg_work.join("cache");
+        let xdg_state = xdg_work.join("state");
+        let xdg_cfg = xdg_work.join("config");
+        let xdg_db = xdg_data.join("nnus").join("meta.sqlite");
+        let ep2 = srv.endpoint();
+        let ctl_path = find_nnusctl()
+            .ok_or_else(|| "missing nnusctl".to_owned())?;
+        let sync_xdg = tokio::task::spawn_blocking({
+            let ctl = ctl_path.clone();
+            let e = ep2.clone();
+            let xd = xdg_data.clone();
+            let xc = xdg_cache.clone();
+            let xs = xdg_state.clone();
+            let xg = xdg_cfg.clone();
+            move || {
+                Command::new(&ctl)
+                    .env("XDG_DATA_HOME", &xd)
+                    .env("XDG_CACHE_HOME", &xc)
+                    .env("XDG_STATE_HOME", &xs)
+                    .env("XDG_CONFIG_HOME", &xg)
+                    .args([
+                        "sync",
+                        "--overview",
+                        "--server",
+                        &e,
+                        "--folder",
+                        "g.two",
+                    ])
+                    .output()
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        assert!(
+            sync_xdg.status.success(),
+            "xdg sync failed: {}",
+            String::from_utf8_lossy(&sync_xdg.stderr)
+        );
+        let fetch_xdg = tokio::task::spawn_blocking({
+            let ctl = ctl_path.clone();
+            let e = ep2.clone();
+            let xd = xdg_data.clone();
+            let xc = xdg_cache.clone();
+            let xs = xdg_state.clone();
+            let xg = xdg_cfg.clone();
+            move || {
+                Command::new(&ctl)
+                    .env("XDG_DATA_HOME", &xd)
+                    .env("XDG_CACHE_HOME", &xc)
+                    .env("XDG_STATE_HOME", &xs)
+                    .env("XDG_CONFIG_HOME", &xg)
+                    .args([
+                        "fetch", "--folder", "g.two", "--recent",
+                        "2", "--server", &e,
+                    ])
+                    .output()
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        assert!(
+            fetch_xdg.status.success(),
+            "xdg fetch failed: {}",
+            String::from_utf8_lossy(&fetch_xdg.stderr)
+        );
+        let fsck_xdg = tokio::task::spawn_blocking({
+            let ctl = ctl_path.clone();
+            let xd = xdg_data.clone();
+            let xc = xdg_cache.clone();
+            let xs = xdg_state.clone();
+            let xg = xdg_cfg.clone();
+            move || {
+                Command::new(&ctl)
+                    .env("XDG_DATA_HOME", &xd)
+                    .env("XDG_CACHE_HOME", &xc)
+                    .env("XDG_STATE_HOME", &xs)
+                    .env("XDG_CONFIG_HOME", &xg)
+                    .args(["pack", "fsck", "--json"])
+                    .output()
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        assert!(
+            fsck_xdg.status.success(),
+            "xdg pack fsck failed: {}",
+            String::from_utf8_lossy(&fsck_xdg.stderr)
+        );
+        let fjson: serde_json::Value =
+            serde_json::from_slice(&fsck_xdg.stdout)
+                .map_err(|e| e.to_string())?;
+        assert_eq!(fjson["ok"], true);
+        assert_eq!(fjson["checked"], 1);
+        assert_eq!(fjson["files"][0]["valid_records"], 2);
+
+        let xr =
+            StoreReader::open(&xdg_db).map_err(|e| e.to_string())?;
+        let xinfo = xr
+            .lookup_by_mid("<cp-10@mock.ex>")
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "missing cp-10 in xdg db".to_owned())?;
+        let (_, xloc_opt) = xr
+            .message_body_loc(Aid::new(xinfo.aid))
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "missing xloc".to_owned())?;
+        let xloc = xloc_opt.ok_or_else(|| "xloc None".to_owned())?;
+        let cat_xdg = tokio::task::spawn_blocking(move || {
+            Command::new(&ctl_path)
+                .env("XDG_DATA_HOME", &xdg_data)
+                .env("XDG_CACHE_HOME", &xdg_cache)
+                .env("XDG_STATE_HOME", &xdg_state)
+                .env("XDG_CONFIG_HOME", &xdg_cfg)
+                .args(["pack", "cat", &xloc.as_raw().to_string()])
+                .output()
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        assert!(
+            cat_xdg.status.success(),
+            "xdg pack cat failed: {}",
+            String::from_utf8_lossy(&cat_xdg.stderr)
+        );
+        assert_eq!(
+            Sha256::digest(&cat_xdg.stdout).as_slice(),
+            expected_sha["<cp-10@mock.ex>"].as_slice()
+        );
+        let _ = fs::remove_dir_all(&xdg_work);
     }
 
     let _ = fs::remove_dir_all(&dir);

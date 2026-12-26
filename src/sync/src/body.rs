@@ -310,7 +310,7 @@ impl CachePackRoller {
         }
         let pid: PackId = writer.allocate_next_pack_id()?;
         let path =
-            self.gen_dir.join(format!("pack-{:08}.nnpk", pid.get()));
+            self.gen_dir.join(format!("pk-{:06}.nnpk", pid.get()));
         let pw = PackWriter::create(
             &path,
             Pool::Cache,
