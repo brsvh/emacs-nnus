@@ -173,6 +173,24 @@ pub struct GroupSummary {
     pub desc_fetched: Option<i64>,
 }
 
+/// Group description record returned by
+/// [`StoreReader::group_descriptions`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GroupDescription {
+    /// Group primary key (`group_info.id`).
+    pub group_id: i64,
+    /// Owning server ID (`group_info.server`).
+    pub server_id: i64,
+    /// Owning server name (`server.name`).
+    pub server_name: String,
+    /// Canonical group name (`group_info.name`).
+    pub name: String,
+    /// Cached description text, if available.
+    pub description: Option<String>,
+    /// Unix UTC timestamp when the description was last fetched.
+    pub desc_fetched: Option<i64>,
+}
+
 /// Topic node and its ordered member group IDs (`topic` +
 /// `group_topic`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -589,6 +607,46 @@ impl StoreReader {
             for row in rows {
                 out.push(row?);
             }
+        }
+        Ok(out)
+    }
+
+    /// Query cached group descriptions filtered by optional server
+    /// name and optional group specifier (exact name or numeric ID).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn group_descriptions(
+        &self,
+        server: Option<&str>,
+        group: Option<&str>,
+    ) -> Result<Vec<GroupDescription>, StoreError> {
+        let mut out = Vec::new();
+        let group_id_filter =
+            group.and_then(|g| g.parse::<i64>().ok());
+        let mut stmt = self.conn.prepare(concat!(
+            "SELECT g.id, g.server, s.name, g.name, ",
+            "g.description, g.desc_fetched ",
+            "FROM group_info g ",
+            "JOIN server s ON s.id = g.server ",
+            "WHERE (?1 IS NULL OR s.name = ?1) ",
+            "AND (?2 IS NULL OR g.name = ?2 OR g.id = ?3) ",
+            "ORDER BY g.level, g.pos, g.id"
+        ))?;
+        let rows =
+            stmt.query_map((server, group, group_id_filter), |r| {
+                Ok(GroupDescription {
+                    group_id: r.get(0)?,
+                    server_id: r.get(1)?,
+                    server_name: r.get(2)?,
+                    name: r.get(3)?,
+                    description: r.get(4)?,
+                    desc_fetched: r.get(5)?,
+                })
+            })?;
+        for row in rows {
+            out.push(row?);
         }
         Ok(out)
     }
@@ -1010,6 +1068,31 @@ impl StoreReader {
             )
             .optional()?;
         Ok(row.map(|(id, cfg)| (ServerId::new(id), cfg)))
+    }
+
+    /// List configured NNTP servers as `(ServerId, name, config)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn nntp_servers(
+        &self,
+    ) -> Result<Vec<(ServerId, String, String)>, StoreError> {
+        let mut stmt = self.conn.prepare(concat!(
+            "SELECT id, name, config FROM server ",
+            "WHERE kind = 'nntp' ORDER BY id"
+        ))?;
+        let rows = stmt.query_map([], |r| {
+            let id: i64 = r.get(0)?;
+            let name: String = r.get(1)?;
+            let config: String = r.get(2)?;
+            Ok((ServerId::new(id), name, config))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     /// Load sync watermarks and `OvSynced`/`ServerGone` bitmaps for

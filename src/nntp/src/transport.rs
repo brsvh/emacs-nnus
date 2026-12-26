@@ -151,6 +151,16 @@ pub struct ActiveGroup {
     pub status: String,
 }
 
+/// Single newsgroup description returned by RFC 3977
+/// `LIST NEWSGROUPS`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewsgroupDescription {
+    /// Canonical newsgroup name.
+    pub name: String,
+    /// Short human-readable newsgroup description.
+    pub description: String,
+}
+
 /// Output of one pipelined overview fetch call.
 #[derive(Debug, Clone, Default)]
 pub struct OverBatchOutput {
@@ -610,6 +620,54 @@ impl NntpConn<ReadOnly> {
         })
         .await?;
         Ok(groups)
+    }
+
+    /// Fetch newsgroup descriptions via RFC 3977 §7.6.6
+    /// `LIST NEWSGROUPS [wildmat]`.
+    ///
+    /// Never issues non-whitelisted legacy `XGTITLE` on a
+    /// [`ReadOnly`] connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NntpError`] on invalid wildmat argument, I/O error,
+    /// or non-`215` status response.
+    pub async fn list_newsgroups(
+        &mut self,
+        wildmat: Option<&str>,
+    ) -> Result<Vec<NewsgroupDescription>, NntpError> {
+        let cmd = match wildmat {
+            Some(pat) => {
+                validate_token_arg(pat)?;
+                format!("LIST NEWSGROUPS {pat}")
+            }
+            None => "LIST NEWSGROUPS".to_owned(),
+        };
+        self.send_readonly_one(&cmd).await?;
+        let (code, line, _) = self.read_status_line().await?;
+        if code != 215 {
+            return Err(NntpError::Protocol { code, line });
+        }
+        let mut out = Vec::new();
+        self.read_multiline_lines(|raw| {
+            let text = String::from_utf8_lossy(raw);
+            let trimmed = text.trim_start_matches([' ', '\t']);
+            if trimmed.is_empty() {
+                return;
+            }
+            let (name, desc) = match trimmed.find([' ', '\t']) {
+                Some(idx) => (&trimmed[..idx], trimmed[idx..].trim()),
+                None => (trimmed, ""),
+            };
+            if !name.is_empty() {
+                out.push(NewsgroupDescription {
+                    name: name.to_owned(),
+                    description: desc.to_owned(),
+                });
+            }
+        })
+        .await?;
+        Ok(out)
     }
 
     /// Select a newsgroup via `GROUP <group>`.
@@ -1421,6 +1479,103 @@ mod tests {
         let reuse = conn.select_group("comp.lang.rust").await;
         assert!(matches!(reuse, Err(NntpError::ConnectionPoisoned)));
         let _ = conn.quit().await;
+        let _ = srv.await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn list_newsgroups_parses_descriptions_and_rejects_bad_arg()
+    -> Result<(), String> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| e.to_string())?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| e.to_string())?
+            .to_string();
+
+        let srv = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            if handshake_ok(&mut sock).await.is_err() {
+                return;
+            }
+            let mut reader = BufReader::new(&mut sock);
+            let mut line = String::new();
+            // 1. LIST NEWSGROUPS
+            line.clear();
+            let _ = reader.read_line(&mut line).await;
+            assert_eq!(line.trim(), "LIST NEWSGROUPS");
+            let _ = reader
+                .get_mut()
+                .write_all(
+                    concat!(
+                        "215 Descriptions follow\r\n",
+                        "comp.lang.rust\tRust language\r\n",
+                        "gnu.emacs.help   GNU Emacs help  \r\n",
+                        "empty.desc\r\n",
+                        ".\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await;
+            // 2. LIST NEWSGROUPS comp.*
+            line.clear();
+            let _ = reader.read_line(&mut line).await;
+            assert_eq!(line.trim(), "LIST NEWSGROUPS comp.*");
+            let _ = reader
+                .get_mut()
+                .write_all(
+                    concat!(
+                        "215 Descriptions follow\r\n",
+                        "comp.lang.rust Rust language discussion\r\n",
+                        ".\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await;
+            // 3. QUIT
+            line.clear();
+            let _ = reader.read_line(&mut line).await;
+            let _ = reader.get_mut().write_all(b"205 bye\r\n").await;
+        });
+
+        let mut conn = NntpConn::connect_readonly_with_timeout(
+            addr,
+            Duration::from_secs(2),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+        // Whitespace in wildmat must be rejected locally.
+        assert!(matches!(
+            conn.list_newsgroups(Some("comp.* POST")).await,
+            Err(NntpError::MalformedCommand)
+        ));
+
+        let all = conn
+            .list_newsgroups(None)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].name, "comp.lang.rust");
+        assert_eq!(all[0].description, "Rust language");
+        assert_eq!(all[1].name, "gnu.emacs.help");
+        assert_eq!(all[1].description, "GNU Emacs help");
+        assert_eq!(all[2].name, "empty.desc");
+        assert_eq!(all[2].description, "");
+
+        let filtered = conn
+            .list_newsgroups(Some("comp.*"))
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].name, "comp.lang.rust");
+
+        let audit = conn.quit().await.map_err(|e| e.to_string())?;
+        assert!(audit.is_strictly_readonly());
+        assert_eq!(audit.counts.get("LIST NEWSGROUPS"), Some(&2));
         let _ = srv.await;
         Ok(())
     }

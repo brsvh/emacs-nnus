@@ -32,7 +32,8 @@ pub use body::{
 };
 pub use error::SyncError;
 pub use nntp::{
-    BackfillConfig, BackfillReport, NntpBenchReport,
-    OverviewSyncReport, SyncConfig, backfill_nntp_group,
-    bench_nntp_overview_readonly, sync_nntp_overviews,
+    BackfillConfig, BackfillReport, DescribeGroupsReport,
+    NntpBenchReport, OverviewSyncReport, SyncConfig,
+    backfill_nntp_group, bench_nntp_overview_readonly,
+    fetch_nntp_descriptions, sync_nntp_overviews,
 };

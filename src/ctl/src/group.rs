@@ -13,15 +13,17 @@
 // You should have received a copy of the GNU General Public License
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
-//! `nnusctl group` subcommands (`list`, `level`).
+//! `nnusctl group` subcommands (`list`, `level`, `describe`).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Instant;
 
 use nnus_core::XdgPaths;
+use nnus_nntp::VerbAudit;
 use nnus_store::{
-    LEVEL_SUBSCRIBED_MAX, StoreReader, StoreWriter,
+    GroupDescription, LEVEL_SUBSCRIBED_MAX, StoreReader, StoreWriter,
     is_group_subscribed, validate_group_level,
 };
 use serde::Serialize;
@@ -54,6 +56,13 @@ fn print_group_help(out: &mut impl Write) {
             "[--json]"
         )
     );
+    let _ = writeln!(
+        out,
+        concat!(
+            "  describe [--server NAME] [--group GROUP] ",
+            "[--endpoint HOST:PORT] [--refresh] [--db FILE] [--json]"
+        )
+    );
 }
 
 #[derive(Serialize)]
@@ -62,6 +71,23 @@ struct GroupLevelResult {
     previous_level: i64,
     level: i64,
     subscribed: bool,
+}
+
+#[derive(Serialize)]
+struct GroupDescribeOutput {
+    from_cache: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fetched_rows: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    updated: Option<usize>,
+    elapsed_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strictly_readonly: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audit: Option<VerbAudit>,
+    groups: Vec<GroupDescription>,
 }
 
 /// Dispatch `nnusctl group COMMAND [ARGS]`.
@@ -77,6 +103,7 @@ pub(crate) fn run_group(
         }
         Some("list") => run_group_list(&args[1..], out, err),
         Some("level") => run_group_level(&args[1..], out, err),
+        Some("describe") => run_group_describe(&args[1..], out, err),
         Some(other) => {
             let _ = writeln!(
                 err,
@@ -391,6 +418,286 @@ fn run_group_level(
             res.previous_level,
             res.subscribed
         );
+    }
+    ExitCode::SUCCESS
+}
+
+fn parse_endpoint_from_config(cfg_json: &str) -> Option<String> {
+    let val: serde_json::Value =
+        serde_json::from_str(cfg_json).ok()?;
+    val.get("endpoint")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn resolve_describe_target(
+    reader: &StoreReader,
+    server_opt: Option<&str>,
+    endpoint_opt: Option<&str>,
+) -> Result<(String, String), String> {
+    if let Some(srv) = server_opt {
+        if let Some(ep) = endpoint_opt {
+            return Ok((srv.to_owned(), ep.to_owned()));
+        }
+        if let Some((_, cfg)) =
+            reader.server_config(srv).map_err(|e| e.to_string())?
+            && let Some(ep) = parse_endpoint_from_config(&cfg)
+        {
+            return Ok((srv.to_owned(), ep));
+        }
+        return Err(format!(
+            concat!(
+                "no endpoint configured for server '{srv}'; ",
+                "pass --endpoint"
+            ),
+            srv = srv
+        ));
+    }
+
+    let servers = reader.nntp_servers().map_err(|e| e.to_string())?;
+    if let Some((_, name, cfg)) = servers.into_iter().next() {
+        let ep = endpoint_opt
+            .map(str::to_owned)
+            .or_else(|| parse_endpoint_from_config(&cfg))
+            .ok_or_else(|| {
+                format!(
+                    concat!(
+                        "no endpoint configured for server ",
+                        "'{name}'; pass --endpoint"
+                    ),
+                    name = name
+                )
+            })?;
+        return Ok((name, ep));
+    }
+
+    if let Some(ep) = endpoint_opt {
+        return Ok(("local-nntp".to_owned(), ep.to_owned()));
+    }
+    Err(concat!(
+        "no NNTP server found in store; ",
+        "sync first or pass --server and --endpoint"
+    )
+    .to_owned())
+}
+
+fn run_group_describe(
+    args: &[String],
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> ExitCode {
+    let mut server_name: Option<String> = None;
+    let mut group_name: Option<String> = None;
+    let mut endpoint: Option<String> = None;
+    let mut refresh = false;
+    let mut db_path: Option<PathBuf> = None;
+    let mut json = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                let _ = writeln!(
+                    out,
+                    concat!(
+                        "Usage: nnusctl group describe ",
+                        "[--server NAME] [--group GROUP] ",
+                        "[--endpoint HOST:PORT] [--refresh] ",
+                        "[--db FILE] [--json]"
+                    )
+                );
+                return ExitCode::SUCCESS;
+            }
+            "--json" => json = true,
+            "--refresh" => refresh = true,
+            "--server" => {
+                i += 1;
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
+                    let _ = writeln!(
+                        err,
+                        "group describe: --server requires name"
+                    );
+                    return ExitCode::from(2);
+                };
+                server_name = Some(v.clone());
+            }
+            "--group" => {
+                i += 1;
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
+                    let _ = writeln!(
+                        err,
+                        "group describe: --group requires name"
+                    );
+                    return ExitCode::from(2);
+                };
+                group_name = Some(v.clone());
+            }
+            "--endpoint" => {
+                i += 1;
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
+                    let _ = writeln!(
+                        err,
+                        "group describe: --endpoint requires value"
+                    );
+                    return ExitCode::from(2);
+                };
+                endpoint = Some(v.clone());
+            }
+            "--db" => {
+                i += 1;
+                let Some(v) = args.get(i).filter(|v| !v.is_empty())
+                else {
+                    let _ = writeln!(
+                        err,
+                        "group describe: --db requires path"
+                    );
+                    return ExitCode::from(2);
+                };
+                db_path = Some(PathBuf::from(v));
+            }
+            other => {
+                let _ = writeln!(
+                    err,
+                    "group describe: unknown option '{other}'"
+                );
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let started = Instant::now();
+    let db = match resolve_db_path(db_path.as_deref()) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = writeln!(err, "group describe: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let reader = match StoreReader::open(&db) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = writeln!(err, "group describe: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let cached_rows = match reader.group_descriptions(
+        server_name.as_deref(),
+        group_name.as_deref(),
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = writeln!(err, "group describe: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let has_cached =
+        cached_rows.iter().any(|r| r.desc_fetched.is_some());
+    let need_refresh = refresh || !has_cached;
+
+    let output = if need_refresh {
+        let target = resolve_describe_target(
+            &reader,
+            server_name.as_deref(),
+            endpoint.as_deref(),
+        );
+        let (eff_server, eff_endpoint) = match target {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = writeln!(err, "group describe: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        drop(reader);
+
+        let rt = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = writeln!(err, "group describe: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let report =
+            match rt.block_on(nnus_sync::fetch_nntp_descriptions(
+                &db,
+                &eff_endpoint,
+                &eff_server,
+                group_name.as_deref(),
+            )) {
+                Ok(rep) => rep,
+                Err(e) => {
+                    let _ = writeln!(err, "group describe: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+
+        let reader2 = match StoreReader::open(&db) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = writeln!(err, "group describe: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let rows = match reader2.group_descriptions(
+            Some(&eff_server),
+            group_name.as_deref(),
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = writeln!(err, "group describe: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        GroupDescribeOutput {
+            from_cache: false,
+            endpoint: Some(report.endpoint),
+            fetched_rows: Some(report.fetched_rows),
+            updated: Some(report.updated),
+            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+            strictly_readonly: Some(report.strictly_readonly),
+            audit: Some(report.audit),
+            groups: rows,
+        }
+    } else {
+        GroupDescribeOutput {
+            from_cache: true,
+            endpoint: None,
+            fetched_rows: None,
+            updated: None,
+            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+            strictly_readonly: None,
+            audit: None,
+            groups: cached_rows,
+        }
+    };
+
+    if json {
+        if let Err(e) =
+            serde_json::to_writer_pretty(&mut *out, &output)
+        {
+            let _ = writeln!(err, "group describe: {e}");
+            return ExitCode::FAILURE;
+        }
+        let _ = writeln!(out);
+    } else {
+        for g in &output.groups {
+            let desc = g
+                .description
+                .as_deref()
+                .unwrap_or("(no description)");
+            let _ =
+                writeln!(out, "{}:{}\t{desc}", g.server_name, g.name);
+        }
     }
     ExitCode::SUCCESS
 }

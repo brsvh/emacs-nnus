@@ -60,6 +60,8 @@ pub struct MockGroup {
     /// Optional INN `LIST ACTIVE` 4th-column posting status flag
     /// (defaults to `"y"` when `None`).
     pub status: Option<String>,
+    /// Optional `LIST NEWSGROUPS` short description.
+    pub description: Option<String>,
     /// Stored articles keyed by article number (missing = holes).
     pub articles: BTreeMap<u32, MockArticle>,
 }
@@ -267,7 +269,9 @@ async fn handle_client(
                     writer.write_all(b"OVER\r\n").await?;
                 }
                 writer
-                    .write_all(b"LIST ACTIVE OVERVIEW.FMT\r\n")
+                    .write_all(
+                        b"LIST ACTIVE NEWSGROUPS OVERVIEW.FMT\r\n",
+                    )
                     .await?;
                 writer.write_all(b".\r\n").await?;
             }
@@ -283,6 +287,27 @@ async fn handle_client(
                     for f in &snapshot.overview_fmt {
                         writer.write_all(f.as_bytes()).await?;
                         writer.write_all(b"\r\n").await?;
+                    }
+                    writer.write_all(b".\r\n").await?;
+                } else if sub == "NEWSGROUPS" {
+                    let wildmat = parts.next();
+                    writer
+                        .write_all(
+                            b"215 Newsgroup descriptions follow:\r\n",
+                        )
+                        .await?;
+                    for (name, grp) in &snapshot.groups {
+                        let Some(ref desc) = grp.description else {
+                            continue;
+                        };
+                        if let Some(pat) = wildmat
+                            && pat != "*"
+                            && name != pat
+                        {
+                            continue;
+                        }
+                        let row = format!("{name}\t{desc}\r\n");
+                        writer.write_all(row.as_bytes()).await?;
                     }
                     writer.write_all(b".\r\n").await?;
                 } else {

@@ -38,9 +38,10 @@ pub use marks::{
 };
 pub use reader::{
     ArticleRecord, DbStats, FetchSelector, GlobalMarkCounts,
-    GroupEpochInfo, GroupSummary, GroupSyncState, MessageLookup,
-    PackFileLocation, PendingBodyTarget, SparseCandidate,
-    StoreReader, SummaryRow, TableStat, TopicRecord, VerifyReport,
+    GroupDescription, GroupEpochInfo, GroupSummary, GroupSyncState,
+    MessageLookup, PackFileLocation, PendingBodyTarget,
+    SparseCandidate, StoreReader, SummaryRow, TableStat, TopicRecord,
+    VerifyReport,
 };
 pub use recovery::{RecoveryReport, recover_connection};
 pub use schema::{

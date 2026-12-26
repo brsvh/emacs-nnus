@@ -130,6 +130,7 @@ async fn heal_430_cooldown_and_provisional_parent_override()
             low: 1,
             high: 2,
             status: None,
+            description: None,
             articles: arts,
         },
     );
@@ -384,6 +385,7 @@ async fn crosspost_dedup_disconnect_resume_and_cli()
             low: 1,
             high: 20,
             status: None,
+            description: None,
             articles: g1,
         },
     );
@@ -393,6 +395,7 @@ async fn crosspost_dedup_disconnect_resume_and_cli()
             low: 1,
             high: 10,
             status: None,
+            description: None,
             articles: g2,
         },
     );
@@ -736,6 +739,7 @@ async fn consumer_missing_dict_error_is_not_masked_by_channel_close()
             low: 1,
             high: 4,
             status: None,
+            description: None,
             articles: g1,
         },
     );
@@ -883,6 +887,7 @@ async fn refer_thread_and_article_handle_truncated_refs_and_430()
             low: 10,
             high: 10,
             status: None,
+            description: None,
             articles: g1,
         },
     );
@@ -892,6 +897,7 @@ async fn refer_thread_and_article_handle_truncated_refs_and_430()
             low: 20,
             high: 20,
             status: None,
+            description: None,
             articles: g2,
         },
     );

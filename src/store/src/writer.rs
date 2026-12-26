@@ -332,6 +332,12 @@ enum WriteCmd {
         now: i64,
         reply: Reply<()>,
     },
+    UpdateGroupDescriptions {
+        server: ServerId,
+        descriptions: Vec<(String, String)>,
+        fetched_at: i64,
+        reply: Reply<usize>,
+    },
     TopicCreate {
         name: String,
         parent: Option<i64>,
@@ -772,6 +778,27 @@ impl StoreWriter {
             group,
             status: status.to_owned(),
             now,
+            reply,
+        })
+    }
+
+    /// Batch-update `group_info.description` and `desc_fetched` for
+    /// matching `(server, name)` rows, returning the number of rows
+    /// updated.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or channel failure.
+    pub fn update_group_descriptions(
+        &self,
+        server: ServerId,
+        descriptions: Vec<(String, String)>,
+        fetched_at: i64,
+    ) -> Result<usize, StoreError> {
+        self.call(|reply| WriteCmd::UpdateGroupDescriptions {
+            server,
+            descriptions,
+            fetched_at,
             reply,
         })
     }
@@ -1550,6 +1577,19 @@ impl WriterEngine {
                             group, &status, now,
                         ));
                 }
+                WriteCmd::UpdateGroupDescriptions {
+                    server,
+                    descriptions,
+                    fetched_at,
+                    reply,
+                } => {
+                    let _ =
+                        reply.send(self.update_group_descriptions(
+                            server,
+                            &descriptions,
+                            fetched_at,
+                        ));
+                }
                 WriteCmd::TopicCreate {
                     name,
                     parent,
@@ -2049,6 +2089,37 @@ impl WriterEngine {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    fn update_group_descriptions(
+        &mut self,
+        server: ServerId,
+        descriptions: &[(String, String)],
+        fetched_at: i64,
+    ) -> Result<usize, StoreError> {
+        if descriptions.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        let mut updated = 0usize;
+        {
+            let mut stmt = tx.prepare_cached(concat!(
+                "UPDATE group_info ",
+                "SET description = ?1, desc_fetched = ?2 ",
+                "WHERE server = ?3 AND name = ?4"
+            ))?;
+            for (name, desc) in descriptions {
+                let changed = stmt.execute((
+                    desc.as_str(),
+                    fetched_at,
+                    server.get(),
+                    name.as_str(),
+                ))?;
+                updated += changed;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
     }
 
     fn topic_create(

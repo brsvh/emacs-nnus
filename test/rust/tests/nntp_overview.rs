@@ -121,6 +121,7 @@ async fn mock_missing_xref_and_over_500_hdr_fallback()
             low: 1,
             high: 20,
             status: None,
+            description: None,
             articles: arts.clone(),
         },
     );
@@ -168,6 +169,7 @@ async fn mock_missing_xref_and_over_500_hdr_fallback()
             low: 1,
             high: 20,
             status: None,
+            description: None,
             articles: arts,
         },
     );
@@ -221,6 +223,7 @@ async fn mock_holes_out_of_order_rising_low_and_epoch_reset()
             low: 101,
             high: 200,
             status: None,
+            description: None,
             articles: arts,
         },
     );
@@ -312,6 +315,7 @@ async fn mock_holes_out_of_order_rising_low_and_epoch_reset()
                 low: 130,
                 high: 144,
                 status: None,
+                description: None,
                 articles: new_arts,
             },
         );
@@ -398,6 +402,7 @@ async fn mock_backfill_past_srv_low_and_refetch_forgotten()
             low: 50,
             high: 100,
             status: None,
+            description: None,
             articles: arts,
         },
     );
@@ -651,6 +656,7 @@ async fn partial_bulk_sync_failure_still_threads_committed_groups()
             low: 1,
             high: 3,
             status: None,
+            description: None,
             articles: ga,
         },
     );
@@ -660,6 +666,7 @@ async fn partial_bulk_sync_failure_still_threads_committed_groups()
             low: 1,
             high: 2,
             status: None,
+            description: None,
             articles: gb,
         },
     );
@@ -732,8 +739,7 @@ async fn backfill_refetch_forgotten_stitches_provisional_override()
     let mut g = MockGroup {
         low: 1,
         high: 4,
-        status: None,
-        articles: Default::default(),
+        ..Default::default()
     };
     g.articles.insert(
         1,
@@ -1084,6 +1090,143 @@ async fn list_active_persists_all_six_status_flags_and_zombie_level()
             other => return Err(format!("unexpected group {other}")),
         }
     }
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn list_newsgroups_describe_refresh_and_offline_cache()
+-> Result<(), String> {
+    let dir = temp_dir("group-describe")?;
+    let db = dir.join("meta.sqlite");
+
+    let mut st = MockNntpState::default();
+    for (idx, (name, desc)) in [
+        ("g.alpha", Some("Alpha discussion group")),
+        ("g.beta", Some("Beta announcements")),
+        ("g.nodesc", None),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut g = MockGroup {
+            low: 1,
+            high: 1,
+            description: desc.map(str::to_owned),
+            ..Default::default()
+        };
+        g.articles.insert(
+            1,
+            MockArticle {
+                num: 1,
+                subject: format!("Welcome {name}"),
+                from: "A <a@ex>".to_owned(),
+                date: "Fri, 26 Dec 2026 01:00:00 +0000".to_owned(),
+                message_id: format!("<desc-{idx}@ex>"),
+                references: String::new(),
+                bytes: 60,
+                lines: 2,
+                xref: None,
+            },
+        );
+        st.groups.insert((*name).to_owned(), g);
+    }
+
+    let srv =
+        MockNntpServer::start(st).await.map_err(|e| e.to_string())?;
+    let mut cfg = SyncConfig::new(srv.endpoint(), "mock");
+    cfg.max_conns = 1;
+    sync_nntp_overviews(&db, &cfg)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let nnusctl = {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .ok_or_else(|| "missing workspace root".to_owned())?;
+        let candidate = root.join("target/debug/nnusctl");
+        if candidate.is_file() {
+            candidate
+        } else {
+            let _ = fs::remove_dir_all(&dir);
+            return Ok(());
+        }
+    };
+
+    srv.clear_commands();
+    let out_refresh = tokio::task::spawn_blocking({
+        let bin = nnusctl.clone();
+        let db_arg = db.clone();
+        move || {
+            std::process::Command::new(&bin)
+                .args([
+                    "group",
+                    "describe",
+                    "--refresh",
+                    "--json",
+                    "--db",
+                ])
+                .arg(&db_arg)
+                .output()
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    assert!(
+        out_refresh.status.success(),
+        "describe --refresh failed: {}",
+        String::from_utf8_lossy(&out_refresh.stderr)
+    );
+    assert!(out_refresh.stderr.is_empty());
+    let val: serde_json::Value =
+        serde_json::from_slice(&out_refresh.stdout)
+            .map_err(|e| e.to_string())?;
+    assert_eq!(val["from_cache"], false);
+    assert_eq!(val["fetched_rows"], 2);
+    assert_eq!(val["updated"], 2);
+    assert_eq!(val["strictly_readonly"], true);
+
+    let cmds = srv.commands();
+    assert!(
+        cmds.iter().any(|c| c == "LIST NEWSGROUPS"),
+        "expected LIST NEWSGROUPS in {cmds:?}"
+    );
+    assert!(
+        !cmds.iter().any(|c| c.starts_with("XGTITLE")),
+        "XGTITLE must never be sent on ReadOnly connection: {cmds:?}"
+    );
+
+    // Stop server completely to prove non-refresh reads pure cache.
+    drop(srv);
+    let out_cached = std::process::Command::new(&nnusctl)
+        .args(["group", "describe", "--json", "--db"])
+        .arg(&db)
+        .output()
+        .map_err(|e| e.to_string())?;
+    assert!(
+        out_cached.status.success(),
+        "offline describe failed: {}",
+        String::from_utf8_lossy(&out_cached.stderr)
+    );
+    assert!(out_cached.stderr.is_empty());
+    let cached: serde_json::Value =
+        serde_json::from_slice(&out_cached.stdout)
+            .map_err(|e| e.to_string())?;
+    assert_eq!(cached["from_cache"], true);
+    let groups = cached["groups"]
+        .as_array()
+        .ok_or_else(|| "missing groups array".to_owned())?;
+    assert_eq!(groups.len(), 3);
+    let alpha = groups
+        .iter()
+        .find(|g| g["name"] == "g.alpha")
+        .ok_or_else(|| "missing g.alpha".to_owned())?;
+    assert_eq!(alpha["description"], "Alpha discussion group");
+    assert!(alpha["desc_fetched"].as_i64().is_some());
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())

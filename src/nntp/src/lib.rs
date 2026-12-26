@@ -47,8 +47,8 @@ pub use overview::{
 };
 pub use transport::{
     ActiveGroup, ArticleResult, Capabilities, DEFAULT_IO_TIMEOUT,
-    GroupInfo, MAX_IN_FLIGHT_DEFAULT, NntpConn, OverBatchOutput,
-    VerbAudit,
+    GroupInfo, MAX_IN_FLIGHT_DEFAULT, NewsgroupDescription, NntpConn,
+    OverBatchOutput, VerbAudit,
 };
 
 mod private {
@@ -276,6 +276,8 @@ mod tests {
             "CAPABILITIES",
             "mode reader",
             "LIST ACTIVE",
+            "LIST NEWSGROUPS",
+            "LIST NEWSGROUPS comp.*",
             "LIST OVERVIEW.FMT",
             "GROUP comp.lang.rust",
             "OVER 1-500",

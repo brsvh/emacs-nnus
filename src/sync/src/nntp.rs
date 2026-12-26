@@ -160,6 +160,25 @@ pub struct BackfillReport {
     pub audit: VerbAudit,
 }
 
+/// Summary returned by [`fetch_nntp_descriptions`].
+#[derive(Debug, Clone, Serialize)]
+pub struct DescribeGroupsReport {
+    /// Target NNTP endpoint.
+    pub endpoint: String,
+    /// Server name in `meta.sqlite`.
+    pub server: String,
+    /// Total description rows returned by `LIST NEWSGROUPS`.
+    pub fetched_rows: usize,
+    /// Number of matching `group_info` rows updated in SQLite.
+    pub updated: usize,
+    /// Wall clock seconds for fetch and persistence.
+    pub elapsed_secs: f64,
+    /// True iff zero write/transfer verbs were emitted.
+    pub strictly_readonly: bool,
+    /// Transmitted NNTP verb audit.
+    pub audit: VerbAudit,
+}
+
 /// Summary returned by [`bench_nntp_overview_readonly`].
 #[derive(Debug, Clone, Serialize)]
 pub struct NntpBenchReport {
@@ -1516,6 +1535,63 @@ fn compress_nums_to_ranges(
     }
     out.push((run_start, run_end));
     out
+}
+
+/// Fetch newsgroup descriptions via read-only `LIST NEWSGROUPS` and
+/// persist them into `group_info.{description, desc_fetched}`.
+///
+/// # Errors
+///
+/// Returns [`SyncError`] on network, protocol, or store failure.
+pub async fn fetch_nntp_descriptions(
+    db_path: &Path,
+    endpoint: &str,
+    server_name: &str,
+    wildmat: Option<&str>,
+) -> Result<DescribeGroupsReport, SyncError> {
+    let started = Instant::now();
+    let mut conn =
+        NntpConn::connect_readonly(endpoint.to_owned()).await?;
+    let descs = conn.list_newsgroups(wildmat).await?;
+    let audit = conn.quit().await?;
+    let fetched_rows = descs.len();
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
+        .unwrap_or(0);
+    let pairs: Vec<(String, String)> =
+        descs.into_iter().map(|d| (d.name, d.description)).collect();
+
+    let db_owned = db_path.to_path_buf();
+    let srv_owned = server_name.to_owned();
+    let cfg_json = serde_json::json!({
+        "endpoint": endpoint,
+    })
+    .to_string();
+    let updated = tokio::task::spawn_blocking(move || {
+        let writer = StoreWriter::open(&db_owned)?;
+        let sid = writer.ensure_server("nntp", &srv_owned, &cfg_json);
+        let res = sid.and_then(|s| {
+            writer.update_group_descriptions(s, pairs, now)
+        });
+        let shutdown_res = writer.shutdown();
+        let count = res?;
+        shutdown_res?;
+        Ok::<usize, SyncError>(count)
+    })
+    .await
+    .map_err(|e| SyncError::Task(e.to_string()))??;
+
+    Ok(DescribeGroupsReport {
+        endpoint: endpoint.to_owned(),
+        server: server_name.to_owned(),
+        fetched_rows,
+        updated,
+        elapsed_secs: started.elapsed().as_secs_f64(),
+        strictly_readonly: audit.is_strictly_readonly(),
+        audit,
+    })
 }
 
 #[cfg(test)]
