@@ -1431,7 +1431,7 @@ impl WriterEngine {
                 ")"
             ))?;
             let mut ins_iq = tx.prepare_cached(
-                "INSERT INTO index_queue(aid, op) VALUES (?1, 1)",
+                "INSERT INTO index_queue(aid, op) VALUES (?1, ?2)",
             )?;
             let mut ins_mem = tx.prepare_cached(concat!(
                 "INSERT OR IGNORE INTO membership(",
@@ -1469,7 +1469,7 @@ impl WriterEngine {
 
                 let malformed_bit: i64 =
                     if row.refs_malformed { 1 << 3 } else { 0 };
-                let (aid, existed) = match existing {
+                let (aid, existed_state) = match existing {
                     Some((id, 0)) => {
                         upg_phantom.execute((
                             malformed_bit,
@@ -1483,11 +1483,11 @@ impl WriterEngine {
                             row.refs.as_deref(),
                             id,
                         ))?;
-                        ins_iq.execute([id])?;
+                        ins_iq.execute((id, 1i64))?;
                         messages_inserted += 1;
-                        (id, false)
+                        (id, None)
                     }
-                    Some((id, _)) => (id, true),
+                    Some((id, st)) => (id, Some(st)),
                     None => {
                         let assigned = next_aid;
                         if u32::try_from(assigned).is_err() {
@@ -1512,11 +1512,12 @@ impl WriterEngine {
                             &row.author,
                             row.refs.as_deref(),
                         ))?;
-                        ins_iq.execute([assigned])?;
+                        ins_iq.execute((assigned, 1i64))?;
                         messages_inserted += 1;
-                        (assigned, false)
+                        (assigned, None)
                     }
                 };
+                let existed = existed_state.is_some();
 
                 let inserted = ins_mem.execute((
                     folder_id,
@@ -1526,6 +1527,12 @@ impl WriterEngine {
                     row.sflags,
                 ))?;
                 if inserted > 0 {
+                    if let Some(st) = existed_state
+                        && st >= 1
+                    {
+                        let op: i64 = if st >= 2 { 2 } else { 1 };
+                        ins_iq.execute((aid, op))?;
+                    }
                     memberships_inserted += 1;
                     folder_added_nums
                         .entry(folder_id)
@@ -1900,7 +1907,46 @@ impl WriterEngine {
             ),
         )?;
 
+        let displaced =
+            displaced_aid.is_some_and(|prev| prev != aid.get());
+        if displaced {
+            tx.execute(
+                concat!(
+                    "DELETE FROM membership_kw ",
+                    "WHERE folder = ?1 AND epoch = ?2 AND num = ?3"
+                ),
+                (folder.get(), epoch.get(), i64::from(num)),
+            )?;
+        }
+
         if epoch.get() == active_epoch {
+            if displaced {
+                for mk in [
+                    MarkKind::Read,
+                    MarkKind::Ticked,
+                    MarkKind::Dormant,
+                    MarkKind::Killed,
+                    MarkKind::Replied,
+                ] {
+                    let (_, mut ver, mut bm) =
+                        load_folder_mark_bitmap(
+                            &tx,
+                            folder.get(),
+                            mk,
+                        )?;
+                    if bm.remove(num) {
+                        ver += 1;
+                        write_folder_mark_bitmap(
+                            &tx,
+                            folder.get(),
+                            mk,
+                            active_epoch,
+                            ver,
+                            &bm,
+                        )?;
+                    }
+                }
+            }
             if (sflags & 1) != 0 {
                 let (_, mut ver, mut bm) = load_folder_mark_bitmap(
                     &tx,
@@ -1958,6 +2004,7 @@ impl WriterEngine {
         if let Some(prev) = displaced_aid {
             affected.insert(prev);
         }
+        enqueue_folder_reindex_in_tx(&tx, &affected)?;
         let pending = recalc_global_marks_in_tx(
             &tx,
             &self.global_marks,
@@ -2045,6 +2092,7 @@ impl WriterEngine {
             )?;
         }
 
+        enqueue_folder_reindex_in_tx(&tx, &affected)?;
         let pending = recalc_global_marks_in_tx(
             &tx,
             &self.global_marks,
@@ -2126,14 +2174,19 @@ impl WriterEngine {
             }
         }
 
-        tx.execute(
-            "UPDATE folder SET epoch = ?1 WHERE id = ?2",
-            (new_epoch.get(), folder.get()),
-        )?;
-        // Clear old-epoch active mark bitmaps so numbering resets
-        // never leak stale Read/Ticked/OvSynced bits into the new
+        // Clear old-epoch active mark bitmaps and overview watermarks
+        // so numbering resets never leak stale state into the new
         // epoch (§2.4).
         if new_epoch.get() != old_epoch {
+            tx.execute(
+                concat!(
+                    "UPDATE folder SET epoch = ?1, ",
+                    "ov_low = NULL, ov_high = 0, ",
+                    "highest_modseq = NULL ",
+                    "WHERE id = ?2"
+                ),
+                (new_epoch.get(), folder.get()),
+            )?;
             tx.execute(
                 concat!(
                     "DELETE FROM marks ",
@@ -2141,6 +2194,11 @@ impl WriterEngine {
                     "AND epoch != ?2"
                 ),
                 (folder.get(), new_epoch.get()),
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE folder SET epoch = ?1 WHERE id = ?2",
+                (new_epoch.get(), folder.get()),
             )?;
         }
 
@@ -2937,6 +2995,36 @@ impl WriterEngine {
 /// Computes changed `global_marks` bits for `affected_aids` in `tx`
 /// and writes `global_marks_journal` + `meta.marks_seq` without
 /// mutating `global_marks` until `COMMIT` (W4).
+fn enqueue_folder_reindex_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    affected_aids: &HashSet<i64>,
+) -> Result<(), StoreError> {
+    if affected_aids.is_empty() {
+        return Ok(());
+    }
+    let mut sorted: Vec<i64> =
+        affected_aids.iter().copied().collect();
+    sorted.sort_unstable();
+    let mut sel_state =
+        tx.prepare_cached("SELECT state FROM message WHERE id = ?1")?;
+    let mut ins_iq = tx.prepare_cached(
+        "INSERT INTO index_queue(aid, op) VALUES (?1, ?2)",
+    )?;
+    for aid in sorted {
+        let Some(state) = sel_state
+            .query_row([aid], |r| r.get::<_, i64>(0))
+            .optional()?
+        else {
+            continue;
+        };
+        if state >= 1 {
+            let op: i64 = if state >= 2 { 2 } else { 1 };
+            ins_iq.execute((aid, op))?;
+        }
+    }
+    Ok(())
+}
+
 fn recalc_global_marks_in_tx(
     tx: &Transaction<'_>,
     global_marks: &GlobalMarks,
@@ -3624,6 +3712,228 @@ mod tests {
         assert_eq!(unread, 1);
         w.shutdown().map_err(|e| e.to_string())?;
 
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn r2_marks_zero_byte_pack_dead_and_reconciles_w2_frames()
+    -> Result<(), String> {
+        use nnus_pack::{PackWriter, Pool, RecordKind};
+
+        let dir = std::env::temp_dir()
+            .join(format!("nnus-r2-w2-dead-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let db = dir.join("meta.sqlite");
+
+        // Pack 1: 0-byte unreferenced open file -> R2 must mark
+        // dead (state = 3) and remove from disk.
+        let p1 = dir.join("pk-000001.nnpk");
+        fs::write(&p1, b"").map_err(|e| e.to_string())?;
+        let pid1 = PackId::new(1).map_err(|e| e.to_string())?;
+
+        // Pack 2: valid open pack with 2 W2-synced frames whose
+        // SQLite row was still at frames=0, bytes=64 before crash.
+        let p2 = dir.join("pk-000002.nnpk");
+        let pid2 = PackId::new(2).map_err(|e| e.to_string())?;
+        let mut pw2 =
+            PackWriter::create(&p2, Pool::Cache, pid2, None)
+                .map_err(|e| e.to_string())?;
+        let _ = pw2
+            .append(Aid::new(1), RecordKind::ArticleRaw, b"a\r\n")
+            .map_err(|e| e.to_string())?;
+        let _ = pw2
+            .append(Aid::new(2), RecordKind::ArticleRaw, b"b\r\n")
+            .map_err(|e| e.to_string())?;
+        pw2.sync().map_err(|e| e.to_string())?;
+        let disk_len2 = pw2.current_offset() as i64;
+        drop(pw2);
+
+        let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        w.ensure_zdict_row(0, "none", &[0u8; 32], "", 0)
+            .map_err(|e| e.to_string())?;
+        w.upsert_pack_meta(PackMetaUpdate {
+            pack_id: pid1,
+            pool: Pool::Cache as i64,
+            generation: 1,
+            path: p1.display().to_string(),
+            dict_id: 0,
+            level: 3,
+            state: 0,
+            frames: 0,
+            bytes: 0,
+            live_frames: 0,
+            live_bytes: 0,
+            sealed: None,
+        })
+        .map_err(|e| e.to_string())?;
+        w.upsert_pack_meta(PackMetaUpdate {
+            pack_id: pid2,
+            pool: Pool::Cache as i64,
+            generation: 1,
+            path: p2.display().to_string(),
+            dict_id: 0,
+            level: 3,
+            state: 0,
+            frames: 0,
+            bytes: 64,
+            live_frames: 0,
+            live_bytes: 0,
+            sealed: None,
+        })
+        .map_err(|e| e.to_string())?;
+        w.shutdown().map_err(|e| e.to_string())?;
+
+        let w2 = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        assert!(!p1.exists(), "0-byte unreferenced pack not removed");
+        let (st1, frames2, bytes2): (i64, i64, i64) = w2
+            .with_write_tx(|tx| {
+                let s1: i64 = tx.query_row(
+                    "SELECT state FROM pack WHERE id = 1",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let (f2, b2): (i64, i64) = tx.query_row(
+                    "SELECT frames, bytes FROM pack WHERE id = 2",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                Ok((s1, f2, b2))
+            })
+            .map_err(|e| e.to_string())?;
+        assert_eq!(st1, 3, "0-byte pack must be marked dead (3)");
+        assert_eq!(frames2, 2, "W2-synced frames not reconciled");
+        assert_eq!(bytes2, disk_len2, "W2 bytes not reconciled");
+        w2.shutdown().map_err(|e| e.to_string())?;
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn membership_displacement_clears_marks_and_enqueues_reindex()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir()
+            .join(format!("nnus-disp-idx-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let db = dir.join("meta.sqlite");
+
+        let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let acct = w
+            .ensure_account("imap", "mail", "{}")
+            .map_err(|e| e.to_string())?;
+        let fid = w
+            .ensure_folder(acct, "INBOX", 0)
+            .map_err(|e| e.to_string())?;
+        let a_old = w
+            .insert_message_with_hash(
+                201,
+                "old@ex",
+                Some("Old"),
+                Some("A"),
+                Some(1000),
+                1,
+            )
+            .map_err(|e| e.to_string())?;
+        let a_new = w
+            .insert_message_with_hash(
+                202,
+                "new@ex",
+                Some("New"),
+                Some("B"),
+                Some(2000),
+                1,
+            )
+            .map_err(|e| e.to_string())?;
+
+        // Attach a_old as Read + keyword at num=99.
+        w.add_membership(fid, Epoch::new(0), 99, a_old, 1)
+            .map_err(|e| e.to_string())?;
+        w.with_write_tx(move |tx| {
+            tx.execute(
+                concat!(
+                    "INSERT INTO keyword(id, account, name) ",
+                    "VALUES (1, ?1, '$Star')"
+                ),
+                [acct.get()],
+            )?;
+            tx.execute(
+                concat!(
+                    "INSERT INTO membership_kw(",
+                    "folder, epoch, num, kw",
+                    ") VALUES (?1, 0, 99, 1)"
+                ),
+                [fid.get()],
+            )?;
+            tx.execute("DELETE FROM index_queue", [])?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+
+        // Displace num=99 with a_new (sflags=0, unread).
+        w.add_membership(fid, Epoch::new(0), 99, a_new, 0)
+            .map_err(|e| e.to_string())?;
+
+        let gm = w.global_marks().map_err(|e| e.to_string())?;
+        assert!(
+            !gm.bitmap(GlobalMarkKind::ReadAll)
+                .contains(a_new.get() as u32),
+            "displaced Read mark leaked onto a_new"
+        );
+        let (unread, kw_cnt, iq_cnt): (i64, i64, i64) = w
+            .with_write_tx(move |tx| {
+                let u: i64 = tx.query_row(
+                    "SELECT unread FROM folder WHERE id = ?1",
+                    [fid.get()],
+                    |r| r.get(0),
+                )?;
+                let k: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM membership_kw",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let q: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM index_queue",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((u, k, q))
+            })
+            .map_err(|e| e.to_string())?;
+        assert_eq!(unread, 1);
+        assert_eq!(kw_cnt, 0);
+        assert!(iq_cnt >= 2, "expected index_queue for both aids");
+
+        // Rotating epoch clears ov_low and ov_high.
+        w.update_folder_watermarks(
+            fid,
+            Some(1),
+            Some(100),
+            Some(100),
+            Some(1),
+            Some(100),
+        )
+        .map_err(|e| e.to_string())?;
+        w.rotate_folder_epoch(fid, Epoch::new(1))
+            .map_err(|e| e.to_string())?;
+        let (ov_low, ov_high): (Option<i64>, i64) = w
+            .with_write_tx(move |tx| {
+                Ok(tx.query_row(
+                    concat!(
+                        "SELECT ov_low, ov_high FROM folder ",
+                        "WHERE id = ?1"
+                    ),
+                    [fid.get()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .map_err(|e| e.to_string())?;
+        assert_eq!(ov_low, None);
+        assert_eq!(ov_high, 0);
+
+        w.shutdown().map_err(|e| e.to_string())?;
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

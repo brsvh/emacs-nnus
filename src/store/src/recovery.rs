@@ -420,10 +420,13 @@ pub fn recover_connection(
             dict_id: i64,
             dict_scope: String,
             dict_path: String,
+            frames: i64,
+            bytes: i64,
         }
         let open_packs: Vec<OpenPackRow> = {
             let mut stmt = conn.prepare(concat!(
-                "SELECT p.id, p.path, p.dict, z.scope, z.path ",
+                "SELECT p.id, p.path, p.dict, z.scope, z.path, ",
+                "p.frames, p.bytes ",
                 "FROM pack p JOIN zdict z ON z.id = p.dict ",
                 "WHERE p.state = 0"
             ))?;
@@ -434,6 +437,8 @@ pub fn recover_connection(
                     dict_id: r.get(2)?,
                     dict_scope: r.get(3)?,
                     dict_path: r.get(4)?,
+                    frames: r.get(5)?,
+                    bytes: r.get(6)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?
@@ -447,7 +452,7 @@ pub fn recover_connection(
             report.open_packs_checked += 1;
 
             // Defense-in-depth: if an unreferenced open packfile is
-            // 0 bytes on disk, remove it and mark the pack dead.
+            // 0 bytes on disk, remove it and mark the pack dead (3).
             let file_len =
                 fs::metadata(path).map(|m| m.len()).unwrap_or(0);
             if file_len == 0 {
@@ -463,7 +468,7 @@ pub fn recover_connection(
                 if ref_count == 0 {
                     let _ = fs::remove_file(path);
                     report.open_packs_repaired += 1;
-                    repaired_rows.push((row.id, 0, 0, 2));
+                    repaired_rows.push((row.id, 0, 0, 3));
                     continue;
                 }
             }
@@ -510,15 +515,19 @@ pub fn recover_connection(
                     row.path, rep.first_corrupt_offset
                 )));
             }
-            if rep.repaired || rep.sealed {
+            let new_len = fs::metadata(path)
+                .map(|m| i64::try_from(m.len()).unwrap_or(0))
+                .unwrap_or(0);
+            let frames =
+                i64::try_from(rep.valid_records).unwrap_or(0);
+            if rep.repaired
+                || rep.sealed
+                || frames != row.frames
+                || new_len != row.bytes
+            {
                 if rep.repaired {
                     report.open_packs_repaired += 1;
                 }
-                let new_len = fs::metadata(path)
-                    .map(|m| i64::try_from(m.len()).unwrap_or(0))
-                    .unwrap_or(0);
-                let frames =
-                    i64::try_from(rep.valid_records).unwrap_or(0);
                 let next_state = if rep.sealed { 1 } else { 0 };
                 repaired_rows
                     .push((row.id, frames, new_len, next_state));
