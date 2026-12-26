@@ -805,6 +805,166 @@ pub struct GroupCatchupResult {
     pub rows: Vec<(i64, i64)>,
 }
 
+/// Positional column labels returned by `topic.list`.
+pub const TOPIC_COLS: [&str; 5] =
+    ["tid", "parent", "name", "pos", "hidden"];
+
+/// Positional wire tuple for one `topic.list` row matching
+/// [`TOPIC_COLS`].
+pub type TopicRowWire = (i64, Option<i64>, String, i64, bool);
+
+/// Result returned by the `topic.list` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicListResult {
+    /// Column labels matching [`TOPIC_COLS`].
+    pub cols: Vec<String>,
+    /// Positional topic rows.
+    pub rows: Vec<TopicRowWire>,
+    /// Ordered topic membership triples `[tid, gid, pos]`.
+    pub members: Vec<(i64, i64, i64)>,
+    /// Whether empty topics are displayed in the current session.
+    #[serde(default = "default_true")]
+    pub show_empty: bool,
+}
+
+/// Parameters for the `topic.create` RPC.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct TopicCreateParams {
+    /// Unique topic name.
+    pub name: String,
+    /// Optional parent topic ID (`None` for top-level topic).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<i64>,
+    /// Optional explicit sibling position (`<= 0` appends).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pos: Option<i64>,
+}
+
+/// Result returned by the `topic.create` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicCreateResult {
+    /// Identifier of the newly created topic.
+    pub tid: i64,
+}
+
+/// Parameters for the `topic.rename` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicRenameParams {
+    /// Target topic identifier.
+    pub tid: i64,
+    /// New unique topic name.
+    pub name: String,
+}
+
+/// Parameters for the `topic.delete` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicDeleteParams {
+    /// Target topic identifier.
+    pub tid: i64,
+}
+
+/// Parameters for the `topic.move` RPC.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct TopicMoveParams {
+    /// Explicit group IDs to move, copy, or remove.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targets: Option<Vec<i64>>,
+    /// Case-insensitive wildcard or substring pattern selecting
+    /// groups when `targets` is omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+    /// Optional source topic ID when removing from a single topic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<i64>,
+    /// Destination topic ID (`None` removes memberships).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<i64>,
+    /// Keep existing topic memberships when `true` (`T c`/`T C`).
+    #[serde(default)]
+    pub copy: bool,
+}
+
+/// Result returned by the `topic.move` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicMoveResult {
+    /// Group IDs affected by the operation.
+    pub moved: Vec<i64>,
+}
+
+/// Parameters for the `topic.indent` RPC.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct TopicIndentParams {
+    /// Target topic identifier.
+    pub tid: i64,
+    /// Relative indent direction (`1` indent under previous sibling,
+    /// `-1` unindent to grandparent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<i64>,
+    /// Optional explicit parent topic ID (`Some(None)` moves to top
+    /// level when explicitly serialized as `null`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_explicit_option"
+    )]
+    pub parent: Option<Option<i64>>,
+}
+
+/// Result returned by the `topic.indent` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicIndentResult {
+    /// Target topic identifier.
+    pub tid: i64,
+    /// Resulting parent topic identifier (`None` for top-level).
+    pub parent: Option<i64>,
+}
+
+/// Boolean or `"toggle"` action accepted by `topic.hide`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum TopicHideMode {
+    /// Explicit boolean value.
+    Bool(bool),
+    /// Action string (`"toggle"`).
+    Action(String),
+}
+
+/// Parameters for the `topic.hide` RPC.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct TopicHideParams {
+    /// Optional target topic identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tid: Option<i64>,
+    /// Explicit boolean or `"toggle"` for the target topic's fold
+    /// state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<TopicHideMode>,
+    /// Explicit boolean or `"toggle"` for displaying empty topics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_empty: Option<TopicHideMode>,
+}
+
+/// Result returned by the `topic.hide` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicHideResult {
+    /// Updated topic identifier, when `tid` was provided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tid: Option<i64>,
+    /// Resulting `hidden` state of `tid`, when updated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<bool>,
+    /// Resulting session setting for displaying empty topics.
+    pub show_empty: bool,
+}
+
 /// Unsolicited `group.counts` event payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupCountsEvent {
@@ -884,6 +1044,16 @@ const fn default_subscribe_level() -> i64 {
 
 const fn default_yank_count() -> usize {
     1
+}
+
+fn deserialize_explicit_option<'de, D, T>(
+    deserializer: D,
+) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 #[cfg(test)]
@@ -972,6 +1142,28 @@ mod tests {
         assert_eq!(gc.targets, vec![1, 2]);
         assert!(gc.clear);
         assert!(!gc.all);
+
+        let ti_dir: TopicIndentParams =
+            serde_json::from_str(r#"{"tid":4,"dir":1}"#)
+                .map_err(|e| e.to_string())?;
+        assert_eq!(ti_dir.dir, Some(1));
+        assert_eq!(ti_dir.parent, None);
+
+        let ti_root: TopicIndentParams =
+            serde_json::from_str(r#"{"tid":4,"parent":null}"#)
+                .map_err(|e| e.to_string())?;
+        assert_eq!(ti_root.parent, Some(None));
+
+        let th: TopicHideParams = serde_json::from_str(
+            r#"{"tid":2,"hidden":"toggle","show_empty":false}"#,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(th.tid, Some(2));
+        assert_eq!(
+            th.hidden,
+            Some(TopicHideMode::Action("toggle".to_owned()))
+        );
+        assert_eq!(th.show_empty, Some(TopicHideMode::Bool(false)));
         Ok(())
     }
 }

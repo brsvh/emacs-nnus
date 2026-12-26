@@ -41,7 +41,8 @@ pub use reader::{
     GroupDescription, GroupEpochInfo, GroupSummary, GroupSyncState,
     GroupSyncTarget, GroupWireRow, MessageLookup, PackFileLocation,
     PendingBodyTarget, SparseCandidate, StoreReader, SummaryRow,
-    TableStat, TopicRecord, VerifyReport,
+    TableStat, TopicMemberRecord, TopicRecord, TopicWireList,
+    VerifyReport,
 };
 pub use recovery::{RecoveryReport, recover_connection};
 pub use schema::{

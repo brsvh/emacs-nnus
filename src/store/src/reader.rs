@@ -267,6 +267,21 @@ pub struct TopicRecord {
     pub group_ids: Vec<i64>,
 }
 
+/// Topics and ordered memberships returned by
+/// [`StoreReader::topic_list_wire`].
+pub type TopicWireList = (Vec<TopicRecord>, Vec<TopicMemberRecord>);
+
+/// Ordered topic membership entry from `group_topic`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TopicMemberRecord {
+    /// Owning topic identifier (`topic.id`).
+    pub topic_id: i64,
+    /// Member group identifier (`group_info.id`).
+    pub group_id: i64,
+    /// Ordering position of the group within the topic.
+    pub pos: i64,
+}
+
 /// Active epoch summary for a group.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GroupEpochInfo {
@@ -927,6 +942,19 @@ impl StoreReader {
     ///
     /// Returns [`StoreError::Sqlite`] on query failure.
     pub fn topic_list(&self) -> Result<Vec<TopicRecord>, StoreError> {
+        let (topics, _) = self.topic_list_wire()?;
+        Ok(topics)
+    }
+
+    /// List all topics and explicit `(topic_id, group_id, pos)`
+    /// membership rows for wire serialization.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn topic_list_wire(
+        &self,
+    ) -> Result<TopicWireList, StoreError> {
         let mut stmt = self.conn.prepare(concat!(
             "SELECT id, name, parent, pos, hidden FROM topic ",
             "ORDER BY parent IS NOT NULL, parent, pos, id"
@@ -945,24 +973,33 @@ impl StoreReader {
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut gstmt = self.conn.prepare(concat!(
-            "SELECT topic, grp FROM group_topic ",
+            "SELECT topic, grp, pos FROM group_topic ",
             "ORDER BY topic, pos, grp"
         ))?;
         let mut by_topic: std::collections::HashMap<i64, Vec<i64>> =
             std::collections::HashMap::new();
+        let mut members = Vec::new();
         let grows = gstmt.query_map([], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            Ok(TopicMemberRecord {
+                topic_id: r.get(0)?,
+                group_id: r.get(1)?,
+                pos: r.get(2)?,
+            })
         })?;
         for row in grows {
-            let (tid, gid) = row?;
-            by_topic.entry(tid).or_default().push(gid);
+            let entry = row?;
+            by_topic
+                .entry(entry.topic_id)
+                .or_default()
+                .push(entry.group_id);
+            members.push(entry);
         }
         for topic in &mut topics {
             if let Some(gids) = by_topic.remove(&topic.id) {
                 topic.group_ids = gids;
             }
         }
-        Ok(topics)
+        Ok((topics, members))
     }
 
     /// Fetch up to `limit` Summary rows starting at `num > after_num`

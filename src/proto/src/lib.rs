@@ -39,5 +39,10 @@ pub use msg::{
     GroupYankResult, HelloParams, HelloResult, JobStateEvent,
     PingMode, PingParams, PingResult, RequestEnvelope,
     ResponseEnvelope, RpcErrorCode, StageStatsResult, SyncNowParams,
-    SyncNowResult, SyncProgressEvent, is_valid_session_id,
+    SyncNowResult, SyncProgressEvent, TOPIC_COLS, TopicCreateParams,
+    TopicCreateResult, TopicDeleteParams, TopicHideMode,
+    TopicHideParams, TopicHideResult, TopicIndentParams,
+    TopicIndentResult, TopicListResult, TopicMoveParams,
+    TopicMoveResult, TopicRenameParams, TopicRowWire,
+    is_valid_session_id,
 };
