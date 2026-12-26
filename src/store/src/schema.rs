@@ -121,6 +121,8 @@ const MIGRATE_V2_TO_V3_SQL: &str = concat!(
     "UPDATE group_info SET level = 6 ",
     "WHERE subscribed = 0 AND level <= 5;",
     "ALTER TABLE group_info DROP COLUMN subscribed;",
+    "ALTER TABLE group_info ADD COLUMN active_status TEXT;",
+    "ALTER TABLE group_info ADD COLUMN first_seen INTEGER;",
 );
 
 /// Configure WAL, page size, cache, and foreign keys on `conn`.
@@ -795,6 +797,17 @@ mod tests {
         )?;
         assert_eq!(lv1, 3);
         assert_eq!(lv2, 6);
+
+        let has_active_cols: i64 = conn.query_row(
+            concat!(
+                "SELECT COUNT(*) FROM ",
+                "pragma_table_info('group_info') ",
+                "WHERE name IN ('active_status', 'first_seen')",
+            ),
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(has_active_cols, 2);
 
         let p1: String = conn.query_row(
             "SELECT path FROM pack WHERE id = 1",

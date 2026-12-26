@@ -57,6 +57,9 @@ pub struct MockGroup {
     pub low: u32,
     /// High watermark reported by `GROUP` / `LIST ACTIVE`.
     pub high: u32,
+    /// Optional INN `LIST ACTIVE` 4th-column posting status flag
+    /// (defaults to `"y"` when `None`).
+    pub status: Option<String>,
     /// Stored articles keyed by article number (missing = holes).
     pub articles: BTreeMap<u32, MockArticle>,
 }
@@ -287,8 +290,9 @@ async fn handle_client(
                         .write_all(b"215 Newsgroups follow:\r\n")
                         .await?;
                     for (name, grp) in &snapshot.groups {
+                        let st = grp.status.as_deref().unwrap_or("y");
                         let row = format!(
-                            "{name} {} {} y\r\n",
+                            "{name} {} {} {st}\r\n",
                             grp.high, grp.low
                         );
                         writer.write_all(row.as_bytes()).await?;

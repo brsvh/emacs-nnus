@@ -24,6 +24,8 @@ CREATE TABLE IF NOT EXISTS group_info(
   active_low     INTEGER,
   active_high    INTEGER,
   active_count   INTEGER,
+  active_status  TEXT,
+  first_seen     INTEGER,
   ov_low         INTEGER,
   ov_high        INTEGER NOT NULL DEFAULT 0,
   highest_modseq INTEGER,

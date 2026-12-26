@@ -195,11 +195,13 @@ fn run_group_list(
         let _ = writeln!(out);
     } else {
         for g in &groups {
+            let status = g.active_status.as_deref().unwrap_or("-");
             let _ = writeln!(
                 out,
-                "{:>4} L{} unread={:<6} ticked={:<5} {}:{}",
+                "{:>4} L{} [{}] unread={:<6} ticked={:<5} {}:{}",
                 g.id,
                 g.level,
+                status,
                 g.unread,
                 g.ticked,
                 g.server_name,

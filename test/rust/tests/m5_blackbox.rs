@@ -118,6 +118,7 @@ async fn mock_missing_xref_and_over_500_hdr_fallback()
         MockGroup {
             low: 1,
             high: 20,
+            status: None,
             articles: arts.clone(),
         },
     );
@@ -164,6 +165,7 @@ async fn mock_missing_xref_and_over_500_hdr_fallback()
         MockGroup {
             low: 1,
             high: 20,
+            status: None,
             articles: arts,
         },
     );
@@ -216,6 +218,7 @@ async fn mock_holes_out_of_order_rising_low_and_epoch_reset()
         MockGroup {
             low: 101,
             high: 200,
+            status: None,
             articles: arts,
         },
     );
@@ -306,6 +309,7 @@ async fn mock_holes_out_of_order_rising_low_and_epoch_reset()
             MockGroup {
                 low: 130,
                 high: 144,
+                status: None,
                 articles: new_arts,
             },
         );
@@ -391,6 +395,7 @@ async fn mock_backfill_past_srv_low_and_refetch_forgotten()
         MockGroup {
             low: 50,
             high: 100,
+            status: None,
             articles: arts,
         },
     );
@@ -643,6 +648,7 @@ async fn partial_bulk_sync_failure_still_threads_committed_groups()
         MockGroup {
             low: 1,
             high: 3,
+            status: None,
             articles: ga,
         },
     );
@@ -651,6 +657,7 @@ async fn partial_bulk_sync_failure_still_threads_committed_groups()
         MockGroup {
             low: 1,
             high: 2,
+            status: None,
             articles: gb,
         },
     );
@@ -723,6 +730,7 @@ async fn backfill_refetch_forgotten_stitches_provisional_override()
     let mut g = MockGroup {
         low: 1,
         high: 4,
+        status: None,
         articles: Default::default(),
     };
     g.articles.insert(
@@ -924,5 +932,157 @@ async fn live_1119_readonly_bench_and_audit() -> Result<(), String> {
         "live overview bench should use OVER, not HDR: {:?}",
         rep.audit
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn list_active_persists_all_six_status_flags_and_zombie_level()
+-> Result<(), String> {
+    use nnus_store::{
+        LEVEL_DEFAULT_SUBSCRIBED, LEVEL_KILLED, LEVEL_SUBSCRIBED_MAX,
+        LEVEL_ZOMBIE, PostingPolicy,
+    };
+
+    let dir = temp_dir("active-status-zombie")?;
+    let db = dir.join("meta.sqlite");
+
+    // Pre-subscribe one group before full-server LIST ACTIVE sync.
+    tokio::task::spawn_blocking({
+        let p = db.clone();
+        move || -> Result<(), String> {
+            let w =
+                StoreWriter::open(&p).map_err(|e| e.to_string())?;
+            let s = w
+                .ensure_server("nntp", "mock", "{}")
+                .map_err(|e| e.to_string())?;
+            w.ensure_group(s, "g.open", 0)
+                .map_err(|e| e.to_string())?;
+            w.shutdown().map_err(|e| e.to_string())?;
+            Ok(())
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let mut st = MockNntpState::default();
+    let specs = [
+        ("g.open", "y"),
+        ("g.mod", "m"),
+        ("g.ro", "n"),
+        ("g.unavail", "x"),
+        ("g.junk", "j"),
+        ("g.alias", "=g.open"),
+        ("g.explicit", "m"),
+    ];
+    for (idx, (name, flag)) in specs.iter().enumerate() {
+        let mut g = MockGroup {
+            low: 1,
+            high: 1,
+            status: Some((*flag).to_owned()),
+            ..Default::default()
+        };
+        g.articles.insert(
+            1,
+            MockArticle {
+                num: 1,
+                subject: format!("Subj {name}"),
+                from: "A <a@ex>".to_owned(),
+                date: "Fri, 26 Dec 2026 01:00:00 +0000".to_owned(),
+                message_id: format!("<act-{idx}@ex>"),
+                references: String::new(),
+                bytes: 80,
+                lines: 2,
+                xref: None,
+            },
+        );
+        st.groups.insert((*name).to_owned(), g);
+    }
+
+    let srv =
+        MockNntpServer::start(st).await.map_err(|e| e.to_string())?;
+
+    // 1. Explicit `--group g.explicit` creates at level 3 and
+    //    and records its `active_status = "m"`.
+    let mut exp_cfg = SyncConfig::new(srv.endpoint(), "mock");
+    exp_cfg.group = Some("g.explicit".to_owned());
+    exp_cfg.max_conns = 1;
+    sync_nntp_overviews(&db, &exp_cfg)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    // 2. Full-server `LIST ACTIVE` sync discovers the other 5 unknown
+    //    groups as level 8 (zombie), preserving g.open and g.explicit
+    //    at level 3.
+    let mut full_cfg = SyncConfig::new(srv.endpoint(), "mock");
+    full_cfg.max_conns = 1;
+    sync_nntp_overviews(&db, &full_cfg)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let reader = StoreReader::open(&db).map_err(|e| e.to_string())?;
+    let sub = reader
+        .group_list(LEVEL_SUBSCRIBED_MAX, true)
+        .map_err(|e| e.to_string())?;
+    let sub_names: Vec<&str> =
+        sub.iter().map(|g| g.name.as_str()).collect();
+    assert_eq!(sub_names, vec!["g.open", "g.explicit"]);
+
+    let all = reader
+        .group_list(LEVEL_KILLED, true)
+        .map_err(|e| e.to_string())?;
+    assert_eq!(all.len(), 7);
+    for g in &all {
+        assert!(
+            g.first_seen.is_some(),
+            "missing first_seen on {}",
+            g.name
+        );
+        match g.name.as_str() {
+            "g.open" => {
+                assert_eq!(g.level, LEVEL_DEFAULT_SUBSCRIBED);
+                assert_eq!(g.active_status.as_deref(), Some("y"));
+                assert_eq!(g.posting, PostingPolicy::Allowed);
+            }
+            "g.explicit" => {
+                assert_eq!(g.level, LEVEL_DEFAULT_SUBSCRIBED);
+                assert_eq!(g.active_status.as_deref(), Some("m"));
+                assert_eq!(g.posting, PostingPolicy::Moderated);
+            }
+            "g.mod" => {
+                assert_eq!(g.level, LEVEL_ZOMBIE);
+                assert_eq!(g.active_status.as_deref(), Some("m"));
+                assert_eq!(g.posting, PostingPolicy::Moderated);
+            }
+            "g.ro" => {
+                assert_eq!(g.level, LEVEL_ZOMBIE);
+                assert_eq!(g.active_status.as_deref(), Some("n"));
+                assert_eq!(g.posting, PostingPolicy::Prohibited);
+            }
+            "g.unavail" => {
+                assert_eq!(g.level, LEVEL_ZOMBIE);
+                assert_eq!(g.active_status.as_deref(), Some("x"));
+                assert_eq!(g.posting, PostingPolicy::Prohibited);
+            }
+            "g.junk" => {
+                assert_eq!(g.level, LEVEL_ZOMBIE);
+                assert_eq!(g.active_status.as_deref(), Some("j"));
+                assert_eq!(g.posting, PostingPolicy::Prohibited);
+            }
+            "g.alias" => {
+                assert_eq!(g.level, LEVEL_ZOMBIE);
+                assert_eq!(
+                    g.active_status.as_deref(),
+                    Some("=g.open")
+                );
+                assert_eq!(
+                    g.posting,
+                    PostingPolicy::Alias("g.open".to_owned())
+                );
+            }
+            other => return Err(format!("unexpected group {other}")),
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
     Ok(())
 }

@@ -38,8 +38,8 @@ use crate::recovery::{
 };
 use crate::schema::{EXPECTED_TABLES, apply_pragmas};
 use crate::state::{
-    ArticleState, XFLAG_FORGOTTEN, is_group_subscribed,
-    validate_group_level,
+    ArticleState, PostingPolicy, XFLAG_FORGOTTEN,
+    is_group_subscribed, posting_allowed, validate_group_level,
 };
 
 /// Full metadata record for displaying one article (`article.get`).
@@ -153,6 +153,12 @@ pub struct GroupSummary {
     pub active_high: Option<i64>,
     /// Remote active article count estimate.
     pub active_count: Option<i64>,
+    /// INN `LIST ACTIVE` 4th-column posting status flag.
+    pub active_status: Option<String>,
+    /// Derived posting permission from `active_status`.
+    pub posting: PostingPolicy,
+    /// Unix timestamp when this group was first discovered.
+    pub first_seen: Option<i64>,
 }
 
 /// Active epoch summary for a folder.
@@ -431,10 +437,26 @@ impl StoreReader {
         let max_lv = validate_group_level(max_level)?;
         let mut out = Vec::new();
         if with_counts {
+            type ListRow = (
+                i64,
+                i64,
+                String,
+                String,
+                i64,
+                i64,
+                i64,
+                Option<i64>,
+                Option<i64>,
+                Option<i64>,
+                Option<String>,
+                Option<i64>,
+                Option<Vec<u8>>,
+            );
             let mut stmt = self.conn.prepare(concat!(
                 "SELECT g.id, g.server, s.name, g.name, g.kind, ",
                 "g.level, g.unread, g.active_low, g.active_high, ",
-                "g.active_count, m.bitmap ",
+                "g.active_count, g.active_status, g.first_seen, ",
+                "m.bitmap ",
                 "FROM group_info g ",
                 "JOIN server s ON s.id = g.server ",
                 "LEFT JOIN mark m ON m.grp = g.id ",
@@ -443,19 +465,21 @@ impl StoreReader {
             ))?;
             let rows = stmt.query_map(
                 (ArticleMark::Ticked as i64, max_lv),
-                |r| {
+                |r| -> rusqlite::Result<ListRow> {
                     Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, i64>(4)?,
-                        r.get::<_, i64>(5)?,
-                        r.get::<_, i64>(6)?,
-                        r.get::<_, Option<i64>>(7)?,
-                        r.get::<_, Option<i64>>(8)?,
-                        r.get::<_, Option<i64>>(9)?,
-                        r.get::<_, Option<Vec<u8>>>(10)?,
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                        r.get(10)?,
+                        r.get(11)?,
+                        r.get(12)?,
                     ))
                 },
             )?;
@@ -471,12 +495,16 @@ impl StoreReader {
                     active_low,
                     active_high,
                     active_count,
+                    active_status,
+                    first_seen,
                     tick_blob,
                 ) = row?;
                 let ticked = match tick_blob {
                     Some(b) => deserialize_bitmap(&b)?.len(),
                     None => 0,
                 };
+                let posting =
+                    posting_allowed(active_status.as_deref());
                 out.push(GroupSummary {
                     id,
                     server_id,
@@ -490,19 +518,25 @@ impl StoreReader {
                     active_low,
                     active_high,
                     active_count,
+                    active_status,
+                    posting,
+                    first_seen,
                 });
             }
         } else {
             let mut stmt = self.conn.prepare(concat!(
                 "SELECT g.id, g.server, s.name, g.name, g.kind, ",
                 "g.level, g.unread, g.active_low, g.active_high, ",
-                "g.active_count ",
+                "g.active_count, g.active_status, g.first_seen ",
                 "FROM group_info g ",
                 "JOIN server s ON s.id = g.server ",
                 "WHERE g.level <= ?1 ORDER BY g.id"
             ))?;
             let rows = stmt.query_map([max_lv], |r| {
                 let level: i64 = r.get(5)?;
+                let active_status: Option<String> = r.get(10)?;
+                let posting =
+                    posting_allowed(active_status.as_deref());
                 Ok(GroupSummary {
                     id: r.get(0)?,
                     server_id: r.get(1)?,
@@ -516,6 +550,9 @@ impl StoreReader {
                     active_low: r.get(7)?,
                     active_high: r.get(8)?,
                     active_count: r.get(9)?,
+                    active_status,
+                    posting,
+                    first_seen: r.get(11)?,
                 })
             })?;
             for row in rows {

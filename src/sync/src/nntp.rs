@@ -27,8 +27,8 @@ use nnus_nntp::{
     MAX_IN_FLIGHT_DEFAULT, NntpConn, RawOverview, VerbAudit,
 };
 use nnus_store::{
-    EpochRemapResult, OverviewRow, StoreReader, StoreWriter,
-    SyncRange, mid_hash,
+    ActiveGroupEntry, EpochRemapResult, OverviewRow, StoreReader,
+    StoreWriter, SyncRange, mid_hash,
 };
 use nnus_thread::{
     rethread, stitch_overview_batch, verify_thread_invariants,
@@ -305,10 +305,57 @@ async fn sync_nntp_overviews_inner(
     .await
     .map_err(|e| SyncError::Task(e.to_string()))??;
 
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
+        .unwrap_or(0);
+
     let groups: Vec<String> = if let Some(ref g) = cfg.group {
+        // Explicit `--group` creates the group at subscribed level 3
+        // and records its `active_status` / `first_seen` if present.
+        let gid = tokio::task::spawn_blocking({
+            let w = Arc::clone(&writer);
+            let name = g.clone();
+            move || w.ensure_group(acct_id, &name, 0)
+        })
+        .await
+        .map_err(|e| SyncError::Task(e.to_string()))??;
+        if let Ok(active) = ctrl.list_active().await
+            && let Some(entry) =
+                active.into_iter().find(|a| a.name == *g)
+        {
+            tokio::task::spawn_blocking({
+                let w = Arc::clone(&writer);
+                let st = entry.status;
+                move || w.update_group_active_status(gid, &st, now)
+            })
+            .await
+            .map_err(|e| SyncError::Task(e.to_string()))??;
+        }
         vec![g.clone()]
     } else {
         let mut active = ctrl.list_active().await?;
+        // Persist all discovered remote groups with `level = 8`
+        // (zombie) for unknown groups while preserving existing
+        // groups' levels.
+        let active_entries: Vec<ActiveGroupEntry> = active
+            .iter()
+            .map(|g| ActiveGroupEntry {
+                name: g.name.clone(),
+                low: i64::try_from(g.low).unwrap_or(i64::MAX),
+                high: i64::try_from(g.high).unwrap_or(i64::MAX),
+                status: g.status.clone(),
+            })
+            .collect();
+        tokio::task::spawn_blocking({
+            let w = Arc::clone(&writer);
+            move || {
+                w.upsert_active_groups(acct_id, active_entries, now)
+            }
+        })
+        .await
+        .map_err(|e| SyncError::Task(e.to_string()))??;
+
         active.retain(|g| g.high > 0 && g.high >= g.low);
         // Largest groups first for balanced parallel scheduling.
         active.sort_by(|a, b| {

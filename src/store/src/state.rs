@@ -14,7 +14,10 @@
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Named article residency states (`article.state`), extended flag
-//! bitmasks (`article.xflags`), and pack lifecycle state constants.
+//! bitmasks (`article.xflags`), pack lifecycle states, group levels,
+//! and INN `active_status` posting policy helpers.
+
+use serde::Serialize;
 
 /// Storage residency state of a row in `article` (`article.state`).
 #[derive(
@@ -117,5 +120,94 @@ pub fn validate_group_level(
         Err(crate::StoreError::InvalidInput(format!(
             "group level {level} outside valid range 1..=9"
         )))
+    }
+}
+
+/// Posting permission derived from INN `LIST ACTIVE` status flag
+/// (`y`, `m`, `n`, `x`, `j`, or `=target.group`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "policy", content = "target", rename_all = "lowercase")]
+pub enum PostingPolicy {
+    /// Open posting allowed (`y`).
+    Allowed,
+    /// Moderated newsgroup (`m`; submission goes to moderator).
+    Moderated,
+    /// Direct posting prohibited (`n`, `x`, or `j`).
+    Prohibited,
+    /// Group is an alias to another newsgroup (`=target.group`).
+    Alias(String),
+    /// Unknown or non-NNTP group without active status metadata.
+    Unknown,
+}
+
+impl PostingPolicy {
+    /// Return whether a client may compose/submit a post directly
+    /// (open `y` or moderated `m`).
+    #[must_use]
+    pub const fn can_post(&self) -> bool {
+        matches!(self, Self::Allowed | Self::Moderated)
+    }
+}
+
+/// Interpret an INN `LIST ACTIVE` 4th-column `active_status` string.
+#[must_use]
+pub fn posting_allowed(active_status: Option<&str>) -> PostingPolicy {
+    match active_status.map(str::trim) {
+        Some("y") => PostingPolicy::Allowed,
+        Some("m") => PostingPolicy::Moderated,
+        Some("n" | "x" | "j") => PostingPolicy::Prohibited,
+        Some(raw) => {
+            if let Some(target) = raw.strip_prefix('=')
+                && !target.is_empty()
+            {
+                PostingPolicy::Alias(target.to_owned())
+            } else {
+                PostingPolicy::Unknown
+            }
+        }
+        None => PostingPolicy::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn posting_allowed_covers_all_six_inn_active_status_flags() {
+        assert_eq!(
+            posting_allowed(Some("y")),
+            PostingPolicy::Allowed
+        );
+        assert!(posting_allowed(Some("y")).can_post());
+
+        assert_eq!(
+            posting_allowed(Some("m")),
+            PostingPolicy::Moderated
+        );
+        assert!(posting_allowed(Some("m")).can_post());
+
+        for flag in ["n", "x", "j"] {
+            let p = posting_allowed(Some(flag));
+            assert_eq!(p, PostingPolicy::Prohibited, "flag={flag}");
+            assert!(!p.can_post(), "flag={flag}");
+        }
+
+        let alias = posting_allowed(Some("=comp.lang.rust"));
+        assert_eq!(
+            alias,
+            PostingPolicy::Alias("comp.lang.rust".to_owned())
+        );
+        assert!(!alias.can_post());
+
+        assert_eq!(
+            posting_allowed(Some("=")),
+            PostingPolicy::Unknown
+        );
+        assert_eq!(posting_allowed(None), PostingPolicy::Unknown);
+        assert_eq!(
+            posting_allowed(Some("z")),
+            PostingPolicy::Unknown
+        );
     }
 }

@@ -47,7 +47,8 @@ use crate::recovery::{
 use crate::schema::init_or_migrate_schema;
 use crate::state::{
     ArticleState, LEVEL_DEFAULT_SUBSCRIBED, LEVEL_KILLED,
-    XFLAG_FORGOTTEN, XFLAG_REMOTE_ABSENT, validate_group_level,
+    LEVEL_ZOMBIE, XFLAG_FORGOTTEN, XFLAG_REMOTE_ABSENT,
+    validate_group_level,
 };
 
 const WRITER_QUEUE_CAP: usize = 64;
@@ -95,6 +96,19 @@ pub struct ImportBatchResult {
     pub messages_inserted: usize,
     /// Newly created `membership` rows.
     pub memberships_inserted: usize,
+}
+
+/// Entry from NNTP `LIST ACTIVE` to upsert into `group_info`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveGroupEntry {
+    /// Newsgroup name.
+    pub name: String,
+    /// Remote low watermark.
+    pub low: i64,
+    /// Remote high watermark.
+    pub high: i64,
+    /// INN posting status flag (`y`, `m`, `n`, `x`, `j`, `=target`).
+    pub status: String,
 }
 
 /// Summary returned after mutating folder marks.
@@ -301,6 +315,18 @@ enum WriteCmd {
         group: GroupId,
         restore_level: Option<i64>,
         reply: Reply<i64>,
+    },
+    UpsertActiveGroups {
+        server: ServerId,
+        entries: Vec<ActiveGroupEntry>,
+        now: i64,
+        reply: Reply<usize>,
+    },
+    UpdateGroupActiveStatus {
+        group: GroupId,
+        status: String,
+        now: i64,
+        reply: Reply<()>,
     },
     ImportOverviews {
         account: ServerId,
@@ -651,6 +677,51 @@ impl StoreWriter {
         self.call(|reply| WriteCmd::YankGroup {
             group,
             restore_level,
+            reply,
+        })
+    }
+
+    /// Upsert groups discovered via NNTP `LIST ACTIVE`.
+    ///
+    /// Unknown remote groups are inserted with `level = 8` (zombie)
+    /// and `first_seen = now`, never auto-subscribed (`level = 3`).
+    /// Existing groups keep their current `level` and `first_seen`
+    /// while updating `active_low`, `active_high`, and
+    /// `active_status`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or channel failure.
+    pub fn upsert_active_groups(
+        &self,
+        server: ServerId,
+        entries: Vec<ActiveGroupEntry>,
+        now: i64,
+    ) -> Result<usize, StoreError> {
+        self.call(|reply| WriteCmd::UpsertActiveGroups {
+            server,
+            entries,
+            now,
+            reply,
+        })
+    }
+
+    /// Update `active_status` (and `first_seen` if unset) on one
+    /// existing group without changing its level.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or channel failure.
+    pub fn update_group_active_status(
+        &self,
+        group: GroupId,
+        status: &str,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        self.call(|reply| WriteCmd::UpdateGroupActiveStatus {
+            group,
+            status: status.to_owned(),
+            now,
             reply,
         })
     }
@@ -1227,6 +1298,28 @@ impl WriterEngine {
                     let _ = reply
                         .send(self.yank_group(group, restore_level));
                 }
+                WriteCmd::UpsertActiveGroups {
+                    server,
+                    entries,
+                    now,
+                    reply,
+                } => {
+                    let _ =
+                        reply.send(self.upsert_active_groups(
+                            server, &entries, now,
+                        ));
+                }
+                WriteCmd::UpdateGroupActiveStatus {
+                    group,
+                    status,
+                    now,
+                    reply,
+                } => {
+                    let _ =
+                        reply.send(self.update_group_active_status(
+                            group, &status, now,
+                        ));
+                }
                 WriteCmd::ImportOverviews {
                     account,
                     rows,
@@ -1590,6 +1683,70 @@ impl WriterEngine {
         )?;
         let _prev = self.set_group_level(group, target)?;
         Ok(target)
+    }
+
+    fn upsert_active_groups(
+        &mut self,
+        server: ServerId,
+        entries: &[ActiveGroupEntry],
+        now: i64,
+    ) -> Result<usize, StoreError> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(concat!(
+                "INSERT INTO group_info(",
+                "server, name, kind, level, active_low, ",
+                "active_high, active_status, first_seen",
+                ") VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, ?7) ",
+                "ON CONFLICT(server, name) DO UPDATE SET ",
+                "active_low = excluded.active_low, ",
+                "active_high = excluded.active_high, ",
+                "active_status = excluded.active_status, ",
+                "first_seen = COALESCE(",
+                "group_info.first_seen, excluded.first_seen)"
+            ))?;
+            for entry in entries {
+                stmt.execute((
+                    server.get(),
+                    &entry.name,
+                    LEVEL_ZOMBIE,
+                    entry.low,
+                    entry.high,
+                    &entry.status,
+                    now,
+                ))?;
+            }
+        }
+        tx.commit()?;
+        Ok(entries.len())
+    }
+
+    fn update_group_active_status(
+        &mut self,
+        group: GroupId,
+        status: &str,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute(
+            concat!(
+                "UPDATE group_info SET active_status = ?1, ",
+                "first_seen = COALESCE(first_seen, ?2) ",
+                "WHERE id = ?3"
+            ),
+            (status, now, group.get()),
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(format!(
+                "group {}",
+                group.get()
+            )));
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     fn import_overviews(
