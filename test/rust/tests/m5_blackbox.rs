@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use nnus_store::{MarkOp, StoreReader, StoreWriter};
 use nnus_sync::{
-    BackfillConfig, SyncConfig, backfill_nntp_folder,
+    BackfillConfig, SyncConfig, backfill_nntp_group,
     bench_nntp_overview_readonly, sync_nntp_overviews,
 };
 use nnus_testkit::mock_nntp::{
@@ -223,7 +223,7 @@ async fn mock_holes_out_of_order_rising_low_and_epoch_reset()
     let srv =
         MockNntpServer::start(st).await.map_err(|e| e.to_string())?;
     let mut cfg = SyncConfig::new(srv.endpoint(), "mock");
-    cfg.folder = Some("g.holes".to_owned());
+    cfg.group = Some("g.holes".to_owned());
 
     // 1. Initial sync with 30% holes & out-of-order rows.
     let rep1 = sync_nntp_overviews(&db, &cfg)
@@ -443,14 +443,14 @@ async fn mock_backfill_past_srv_low_and_refetch_forgotten()
     // marked server_gone, 50..=80 fetched).
     let bf_cfg = BackfillConfig {
         endpoint: srv.endpoint(),
-        account_name: "mock".to_owned(),
-        folder: "g.hist".to_owned(),
+        server_name: "mock".to_owned(),
+        group: "g.hist".to_owned(),
         count: 40,
         refetch_forgotten: false,
         over_batch_size: 100,
         max_in_flight: 16,
     };
-    let rep1 = backfill_nntp_folder(&db, &bf_cfg)
+    let rep1 = backfill_nntp_group(&db, &bf_cfg)
         .await
         .map_err(|e| e.to_string())?;
     assert_eq!(rep1.rows_fetched, 31);
@@ -459,7 +459,7 @@ async fn mock_backfill_past_srv_low_and_refetch_forgotten()
     assert_eq!(rep1.new_ov_low, Some(50));
 
     // Second backfill from ov_low=50 -> must not loop, 0 fetched.
-    let rep2 = backfill_nntp_folder(&db, &bf_cfg)
+    let rep2 = backfill_nntp_group(&db, &bf_cfg)
         .await
         .map_err(|e| e.to_string())?;
     assert_eq!(rep2.rows_fetched, 0);
@@ -489,7 +489,7 @@ async fn mock_backfill_past_srv_low_and_refetch_forgotten()
     }
 
     let mut sync_cfg = SyncConfig::new(srv.endpoint(), "mock");
-    sync_cfg.folder = Some("g.hist".to_owned());
+    sync_cfg.group = Some("g.hist".to_owned());
     let reg = sync_nntp_overviews(&db, &sync_cfg)
         .await
         .map_err(|e| e.to_string())?;
@@ -512,7 +512,7 @@ async fn mock_backfill_past_srv_low_and_refetch_forgotten()
         count: 0,
         ..bf_cfg
     };
-    let fg_rep = backfill_nntp_folder(&db, &fg_cfg)
+    let fg_rep = backfill_nntp_group(&db, &fg_cfg)
         .await
         .map_err(|e| e.to_string())?;
     assert_eq!(fg_rep.restored_forgotten, 3);
@@ -573,7 +573,7 @@ async fn mock_backfill_past_srv_low_and_refetch_forgotten()
         count: 5,
         ..fg_cfg
     };
-    let combo_rep = backfill_nntp_folder(&db, &combo_cfg)
+    let combo_rep = backfill_nntp_group(&db, &combo_cfg)
         .await
         .map_err(|e| e.to_string())?;
     assert_eq!(combo_rep.restored_forgotten, 1);
@@ -788,7 +788,7 @@ async fn backfill_refetch_forgotten_stitches_provisional_override()
         MockNntpServer::start(st).await.map_err(|e| e.to_string())?;
 
     let mut cfg = SyncConfig::new(srv.endpoint(), "mock");
-    cfg.folder = Some("g.bf".to_owned());
+    cfg.group = Some("g.bf".to_owned());
     cfg.max_conns = 1;
     let rep = sync_nntp_overviews(&db, &cfg)
         .await
@@ -869,14 +869,14 @@ async fn backfill_refetch_forgotten_stitches_provisional_override()
     // onto its authoritative parent P.
     let bf_cfg = BackfillConfig {
         endpoint: srv.endpoint(),
-        account_name: "mock".to_owned(),
-        folder: "g.bf".to_owned(),
+        server_name: "mock".to_owned(),
+        group: "g.bf".to_owned(),
         count: 0,
         refetch_forgotten: true,
         over_batch_size: 100,
         max_in_flight: 4,
     };
-    let bf_rep = backfill_nntp_folder(&db, &bf_cfg)
+    let bf_rep = backfill_nntp_group(&db, &bf_cfg)
         .await
         .map_err(|e| e.to_string())?;
     assert_eq!(bf_rep.restored_forgotten, 1);

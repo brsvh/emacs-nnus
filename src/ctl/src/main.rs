@@ -90,7 +90,7 @@ fn print_help(out: &mut impl Write) {
     );
     let _ = writeln!(
         out,
-        "  heal AID         heal Phantom ancestors via ARTICLE <mid>"
+        "  refer AID        refer sparse ancestors via ARTICLE <mid>"
     );
     let _ = writeln!(
         out,
@@ -317,7 +317,7 @@ fn run(
         Some("sync") => sync::run_sync(&args[1..], out, err),
         Some("backfill") => sync::run_backfill(&args[1..], out, err),
         Some("fetch") => sync::run_fetch(&args[1..], out, err),
-        Some("heal") => sync::run_heal(&args[1..], out, err),
+        Some("refer") => sync::run_refer(&args[1..], out, err),
         Some("show") => show::run_show(&args[1..], out, err),
         Some("stage") => show::run_stage(&args[1..], out, err),
         Some("bench") => sync::run_bench(&args[1..], out, err),
@@ -397,12 +397,12 @@ mod tests {
             &["show", "1", "--db", ""],
             &["stage", "stats", "--socket", ""],
             &["bench", "mime", ""],
-            &["db", "import-tsv", "", "--account", "local"],
+            &["db", "import-tsv", "", "--server", "local"],
             &[
                 "db",
                 "import-tsv",
                 "x.tsv",
-                "--account",
+                "--server",
                 "a",
                 "--db",
                 "",
@@ -410,19 +410,20 @@ mod tests {
             &["db", "stats", "--db", ""],
             &["db", "verify", "--db", ""],
             &[
-                "mark", "--folder", "1", "--nums", "1", "--op",
+                "mark", "--group", "1", "--nums", "1", "--op",
                 "read", "--db", "",
             ],
             &["thread", "dump", "g", "--db", ""],
             &["fsck", "--rethread", "--db", ""],
             &["sync", "--overview", "--db", ""],
-            &["backfill", "--folder", "g", "--db", ""],
-            &["fetch", "--folder", "g", "--cache-dir", ""],
-            &["fetch", "--folder", "g", "--dict", ""],
-            &["fetch", "--folder", "g", "--db", ""],
-            &["heal", "1", "--cache-dir", ""],
-            &["heal", "1", "--dict", ""],
-            &["heal", "1", "--db", ""],
+            &["backfill", "--group", "g", "--db", ""],
+            &["fetch", "--group", "g", "--cache-dir", ""],
+            &["fetch", "--group", "g", "--dict", ""],
+            &["fetch", "--group", "g", "--db", ""],
+            &["refer", "1", "--cache-dir", ""],
+            &["refer", "1", "--dict", ""],
+            &["refer", "1", "--db", ""],
+            &["heal", "1"],
             &["bench", "nntp", "127.0.0.1:1", "--dict", ""],
             &["pack", "dict-train", "--input", ""],
             &["pack", "dict-train", "--out", ""],

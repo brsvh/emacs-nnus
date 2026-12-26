@@ -353,7 +353,7 @@ fn cli_import_mark_stats_verify_and_100x_sigkill_recovery()
     let imp = Command::new(&nnusctl)
         .args(["db", "import-tsv"])
         .arg(&tsv)
-        .args(["--account", "local", "--batch", "500", "--db"])
+        .args(["--server", "local", "--batch", "500", "--db"])
         .arg(&db)
         .arg("--json")
         .output()
@@ -371,7 +371,7 @@ fn cli_import_mark_stats_verify_and_100x_sigkill_recovery()
     // 2. CLI mark + db stats + db verify
     let mk = Command::new(&nnusctl)
         .args([
-            "mark", "--folder", "1", "--nums", "1-300", "--op",
+            "mark", "--group", "1", "--nums", "1-300", "--op",
             "read", "--db",
         ])
         .arg(&db)
@@ -431,7 +431,7 @@ fn cli_import_mark_stats_verify_and_100x_sigkill_recovery()
             Command::new(&nnusctl)
                 .args(["db", "import-tsv"])
                 .arg(&small_tsv)
-                .args(["--account", "local", "--batch", "15", "--db"])
+                .args(["--server", "local", "--batch", "15", "--db"])
                 .arg(&db)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -445,7 +445,7 @@ fn cli_import_mark_stats_verify_and_100x_sigkill_recovery()
             };
             Command::new(&nnusctl)
                 .args([
-                    "mark", "--folder", "1", "--nums", "1-500",
+                    "mark", "--group", "1", "--nums", "1-500",
                     "--op", op, "--db",
                 ])
                 .arg(&db)

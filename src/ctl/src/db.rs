@@ -34,7 +34,7 @@ const DEFAULT_BATCH_SIZE: usize = 5000;
 #[derive(Debug, Serialize)]
 struct ImportTsvSummary {
     db: PathBuf,
-    account: String,
+    server: String,
     rows: usize,
     messages_inserted: usize,
     memberships_inserted: usize,
@@ -100,7 +100,7 @@ fn run_import_tsv(
     err: &mut impl Write,
 ) -> ExitCode {
     let mut tsv_path: Option<PathBuf> = None;
-    let mut account_name: Option<String> = None;
+    let mut server_name: Option<String> = None;
     let mut db_path: Option<PathBuf> = None;
     let mut batch_size = DEFAULT_BATCH_SIZE;
     let mut stitch = true;
@@ -114,7 +114,7 @@ fn run_import_tsv(
                     out,
                     concat!(
                         "Usage: nnusctl db import-tsv FILE ",
-                        "--account NAME [--db FILE] [--batch N] ",
+                        "--server NAME [--db FILE] [--batch N] ",
                         "[--no-stitch] [--json]"
                     )
                 );
@@ -122,16 +122,16 @@ fn run_import_tsv(
             }
             "--json" => json = true,
             "--no-stitch" => stitch = false,
-            "--account" => {
+            "--server" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
                     let _ = writeln!(
                         err,
-                        "db import-tsv: --account requires a name"
+                        "db import-tsv: --server requires a name"
                     );
                     return ExitCode::from(2);
                 };
-                account_name = Some(v.clone());
+                server_name = Some(v.clone());
             }
             "--db" => {
                 i += 1;
@@ -188,10 +188,10 @@ fn run_import_tsv(
         i += 1;
     }
 
-    let (Some(tsv), Some(account)) = (tsv_path, account_name) else {
+    let (Some(tsv), Some(account)) = (tsv_path, server_name) else {
         let _ = writeln!(
             err,
-            "db import-tsv: FILE and --account are required"
+            "db import-tsv: FILE and --server are required"
         );
         return ExitCode::from(2);
     };
@@ -323,7 +323,7 @@ fn run_import_tsv(
 
     let summary = ImportTsvSummary {
         db,
-        account,
+        server: account,
         rows: total_rows,
         messages_inserted: total_msgs,
         memberships_inserted: total_mems,
@@ -557,7 +557,7 @@ fn run_verify(
     }
 }
 
-/// Dispatch `nnusctl mark --folder ID --nums RANGES --op OP`.
+/// Dispatch `nnusctl mark --group ID --nums RANGES --op OP`.
 pub(crate) fn run_mark(
     args: &[String],
     out: &mut impl Write,
@@ -576,18 +576,18 @@ pub(crate) fn run_mark(
                 let _ = writeln!(
                     out,
                     concat!(
-                        "Usage: nnusctl mark --folder ID ",
+                        "Usage: nnusctl mark --group ID ",
                         "--nums RANGES --op OP [--db FILE] [--json]"
                     )
                 );
                 return ExitCode::SUCCESS;
             }
             "--json" => json = true,
-            "--folder" => {
+            "--group" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
                     let _ =
-                        writeln!(err, "mark: --folder requires id");
+                        writeln!(err, "mark: --group requires id");
                     return ExitCode::from(2);
                 };
                 match v.parse::<i64>() {
@@ -648,7 +648,7 @@ pub(crate) fn run_mark(
     else {
         let _ = writeln!(
             err,
-            "mark: --folder, --nums, and --op are required"
+            "mark: --group, --nums, and --op are required"
         );
         return ExitCode::from(2);
     };
@@ -701,8 +701,8 @@ pub(crate) fn run_mark(
     } else {
         let _ = writeln!(
             out,
-            "folder={} unread={} version={} affected={}",
-            res.folder_id, res.unread, res.version, res.affected_nums
+            "group={} unread={} version={} affected={}",
+            res.group_id, res.unread, res.version, res.affected_nums
         );
     }
     ExitCode::SUCCESS

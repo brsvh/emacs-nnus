@@ -326,7 +326,7 @@ fn run_thread_dump(
     ExitCode::SUCCESS
 }
 
-/// Dispatch `nnusctl fsck [--rethread] [--folder ID|NAME] [--db FILE]
+/// Dispatch `nnusctl fsck [--rethread] [--group ID|NAME] [--db FILE]
 /// [--json]`.
 pub(crate) fn run_fsck(
     args: &[String],
@@ -346,19 +346,19 @@ pub(crate) fn run_fsck(
                     out,
                     concat!(
                         "Usage: nnusctl fsck [--rethread] ",
-                        "[--folder ID|NAME] [--db FILE] [--json]"
+                        "[--group ID|NAME] [--db FILE] [--json]"
                     )
                 );
                 return ExitCode::SUCCESS;
             }
             "--rethread" => do_rethread = true,
             "--json" => json = true,
-            "--folder" => {
+            "--group" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
                     let _ = writeln!(
                         err,
-                        "fsck: --folder requires an id or name"
+                        "fsck: --group requires an id or name"
                     );
                     return ExitCode::from(2);
                 };

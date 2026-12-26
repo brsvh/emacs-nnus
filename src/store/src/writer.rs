@@ -99,8 +99,8 @@ pub struct ImportBatchResult {
 /// Summary returned after mutating folder marks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MarkUpdateResult {
-    /// Folder identifier updated.
-    pub folder_id: i64,
+    /// Group identifier updated.
+    pub group_id: i64,
     /// New cached `folder.unread` count.
     pub unread: i64,
     /// New `marks.version` counter.
@@ -1945,7 +1945,7 @@ impl WriterEngine {
         self.apply_pending_w4(pending);
 
         Ok(MarkUpdateResult {
-            folder_id: folder.get(),
+            group_id: folder.get(),
             unread,
             version,
             affected_nums: nums.len(),

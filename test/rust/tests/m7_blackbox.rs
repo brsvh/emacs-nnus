@@ -1219,7 +1219,7 @@ fn forgotten_batch_fetch_skips_and_explicit_show_restores()
             &db,
             &FetchConfig {
                 endpoint: ep.clone(),
-                folder: "g.fg".to_owned(),
+                group: "g.fg".to_owned(),
                 selector: FetchSelector::All,
                 cache_dir: cache_dir.clone(),
                 dict_path: None,

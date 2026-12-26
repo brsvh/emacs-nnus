@@ -53,10 +53,10 @@ pub struct SyncConfig {
     /// NNTP server `host:port` endpoint.
     pub endpoint: String,
     /// Account name in `meta.sqlite`.
-    pub account_name: String,
+    pub server_name: String,
     /// Optional single newsgroup name (`None` syncs all non-empty
     /// active groups).
-    pub folder: Option<String>,
+    pub group: Option<String>,
     /// Maximum concurrent NNTP connections (default 4, capped 1..=8).
     pub max_conns: usize,
     /// Articles per `OVER` / `HDR` range command (default 1,000).
@@ -72,12 +72,12 @@ impl SyncConfig {
     #[must_use]
     pub fn new(
         endpoint: impl Into<String>,
-        account_name: impl Into<String>,
+        server_name: impl Into<String>,
     ) -> Self {
         Self {
             endpoint: endpoint.into(),
-            account_name: account_name.into(),
-            folder: None,
+            server_name: server_name.into(),
+            group: None,
             max_conns: DEFAULT_MAX_CONNS,
             over_batch_size: DEFAULT_OVER_BATCH,
             max_in_flight: MAX_IN_FLIGHT_DEFAULT,
@@ -91,8 +91,8 @@ impl SyncConfig {
 pub struct OverviewSyncReport {
     /// Target NNTP endpoint.
     pub endpoint: String,
-    /// Account name in `meta.sqlite`.
-    pub account: String,
+    /// Server name in `meta.sqlite`.
+    pub server: String,
     /// Number of groups synchronized.
     pub groups_synced: usize,
     /// Total overview rows downloaded from the server.
@@ -119,15 +119,15 @@ pub struct OverviewSyncReport {
     pub audit: VerbAudit,
 }
 
-/// Configuration for [`backfill_nntp_folder`].
+/// Configuration for [`backfill_nntp_group`].
 #[derive(Debug, Clone)]
 pub struct BackfillConfig {
     /// NNTP server `host:port` endpoint.
     pub endpoint: String,
     /// Account name in `meta.sqlite`.
-    pub account_name: String,
+    pub server_name: String,
     /// Newsgroup name to backfill.
-    pub folder: String,
+    pub group: String,
     /// Maximum historical article numbers to pull downward from
     /// `ov_low - 1`.
     pub count: u32,
@@ -140,11 +140,11 @@ pub struct BackfillConfig {
     pub max_in_flight: usize,
 }
 
-/// Summary returned by [`backfill_nntp_folder`].
+/// Summary returned by [`backfill_nntp_group`].
 #[derive(Debug, Clone, Serialize)]
 pub struct BackfillReport {
     /// Target newsgroup name.
-    pub folder: String,
+    pub group: String,
     /// Overview rows fetched from the server.
     pub rows_fetched: usize,
     /// Forgotten headers restored (when `refetch_forgotten = true`).
@@ -286,7 +286,7 @@ async fn sync_nntp_overviews_inner(
     .to_string();
     let acct_id = tokio::task::spawn_blocking({
         let w = Arc::clone(&writer);
-        let name = cfg.account_name.clone();
+        let name = cfg.server_name.clone();
         move || w.ensure_server("nntp", &name, &acct_cfg)
     })
     .await
@@ -305,7 +305,7 @@ async fn sync_nntp_overviews_inner(
     .await
     .map_err(|e| SyncError::Task(e.to_string()))??;
 
-    let groups: Vec<String> = if let Some(ref g) = cfg.folder {
+    let groups: Vec<String> = if let Some(ref g) = cfg.group {
         vec![g.clone()]
     } else {
         let mut active = ctrl.list_active().await?;
@@ -323,7 +323,7 @@ async fn sync_nntp_overviews_inner(
     if groups.is_empty() {
         return Ok(OverviewSyncReport {
             endpoint: cfg.endpoint.clone(),
-            account: cfg.account_name.clone(),
+            server: cfg.server_name.clone(),
             groups_synced: 0,
             rows_downloaded: 0,
             messages_inserted: 0,
@@ -360,9 +360,8 @@ async fn sync_nntp_overviews_inner(
     })
     .await
     .map_err(|e| SyncError::Task(e.to_string()))??;
-    let bulk_mode = cfg.folder.is_none()
-        && groups.len() > 1
-        && existing_msgs == 0;
+    let bulk_mode =
+        cfg.group.is_none() && groups.len() > 1 && existing_msgs == 0;
 
     let (tx, mut rx) = mpsc::channel::<WriterMsg>(WRITER_CHAN_CAP);
     let writer_handle = tokio::spawn({
@@ -577,7 +576,7 @@ async fn sync_nntp_overviews_inner(
         && writer_out.total_rows > 0
     {
         let missing = writer_out.missing_phantoms;
-        let single_folder = cfg.folder.clone();
+        let single_folder = cfg.group.clone();
         let db_p = db_owned.to_path_buf();
         tokio::task::spawn_blocking({
             let w = Arc::clone(&writer);
@@ -605,7 +604,7 @@ async fn sync_nntp_overviews_inner(
 
     Ok(OverviewSyncReport {
         endpoint: cfg.endpoint.clone(),
-        account: cfg.account_name.clone(),
+        server: cfg.server_name.clone(),
         groups_synced,
         rows_downloaded,
         messages_inserted: writer_out.messages_inserted,
@@ -907,7 +906,7 @@ async fn run_sync_worker(
 /// # Errors
 ///
 /// Returns [`SyncError`] on network, protocol, or store failure.
-pub async fn backfill_nntp_folder(
+pub async fn backfill_nntp_group(
     db_path: &Path,
     cfg: &BackfillConfig,
 ) -> Result<BackfillReport, SyncError> {
@@ -922,7 +921,7 @@ pub async fn backfill_nntp_folder(
         .map_err(|e| SyncError::Task(e.to_string()))??,
     );
 
-    let res = backfill_nntp_folder_inner(
+    let res = backfill_nntp_group_inner(
         &db_owned,
         cfg,
         Arc::clone(&writer),
@@ -935,7 +934,7 @@ pub async fn backfill_nntp_folder(
     Ok(report)
 }
 
-async fn backfill_nntp_folder_inner(
+async fn backfill_nntp_group_inner(
     db_owned: &Path,
     cfg: &BackfillConfig,
     writer: Arc<StoreWriter>,
@@ -952,8 +951,8 @@ async fn backfill_nntp_folder_inner(
         tokio::task::spawn_blocking({
             let w = Arc::clone(&writer);
             let p = db_owned.to_path_buf();
-            let aname = cfg.account_name.clone();
-            let gname = cfg.folder.clone();
+            let aname = cfg.server_name.clone();
+            let gname = cfg.group.clone();
             let want_fg = cfg.refetch_forgotten;
             move || -> Result<_, SyncError> {
                 let acct =
@@ -974,7 +973,7 @@ async fn backfill_nntp_folder_inner(
 
     let mut conn =
         NntpConn::connect_readonly(cfg.endpoint.clone()).await?;
-    let gi = conn.select_group(&cfg.folder).await?;
+    let gi = conn.select_group(&cfg.group).await?;
 
     let mut rows_fetched = 0usize;
     let mut restored_forgotten = 0usize;
@@ -991,7 +990,7 @@ async fn backfill_nntp_folder_inner(
             let converted: Vec<OverviewRow> = out
                 .rows
                 .into_iter()
-                .filter_map(|r| convert_raw_overview(&cfg.folder, r))
+                .filter_map(|r| convert_raw_overview(&cfg.group, r))
                 .collect();
             if !converted.is_empty() {
                 let n = tokio::task::spawn_blocking({
@@ -1084,7 +1083,7 @@ async fn backfill_nntp_folder_inner(
                         .rows
                         .into_iter()
                         .filter_map(|r| {
-                            convert_raw_overview(&cfg.folder, r)
+                            convert_raw_overview(&cfg.group, r)
                         })
                         .collect();
                     let wave_vec = wave.to_vec();
@@ -1140,7 +1139,7 @@ async fn backfill_nntp_folder_inner(
     let audit = conn.quit().await?;
 
     Ok(BackfillReport {
-        folder: cfg.folder.clone(),
+        group: cfg.group.clone(),
         rows_fetched,
         restored_forgotten,
         server_gone_marked,

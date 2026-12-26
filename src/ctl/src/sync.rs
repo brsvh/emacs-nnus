@@ -25,10 +25,10 @@ use std::process::ExitCode;
 use nnus_core::{Aid, XdgPaths};
 use nnus_store::{FetchSelector, StoreReader};
 use nnus_sync::{
-    BackfillConfig, FetchConfig, HealConfig, HealDepth, SyncConfig,
-    backfill_nntp_folder, bench_nntp_bodies_readonly,
-    bench_nntp_heal_readonly, bench_nntp_overview_readonly,
-    fetch_nntp_bodies, heal_ancestors, sync_nntp_overviews,
+    BackfillConfig, FetchConfig, ReferConfig, ReferDepth, SyncConfig,
+    backfill_nntp_group, bench_nntp_bodies_readonly,
+    bench_nntp_overview_readonly, bench_nntp_refer_readonly,
+    fetch_nntp_bodies, refer_ancestors, sync_nntp_overviews,
 };
 use serde_json::Value;
 
@@ -96,8 +96,8 @@ pub(crate) fn run_sync(
                     out,
                     concat!(
                         "Usage: nnusctl sync --overview ",
-                        "[--account NAME] [--folder GROUP] ",
-                        "[--server HOST:PORT] [--conns N] ",
+                        "[--server NAME] [--group GROUP] ",
+                        "[--endpoint HOST:PORT] [--conns N] ",
                         "[--batch N] [--db FILE] [--json]"
                     )
                 );
@@ -105,34 +105,34 @@ pub(crate) fn run_sync(
             }
             "--overview" => overview = true,
             "--json" => json = true,
-            "--account" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = writeln!(
-                        err,
-                        "sync: --account requires a name"
-                    );
-                    return ExitCode::from(2);
-                };
-                account = v.clone();
-            }
-            "--folder" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = writeln!(
-                        err,
-                        "sync: --folder requires a group name"
-                    );
-                    return ExitCode::from(2);
-                };
-                folder = Some(v.clone());
-            }
             "--server" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
                     let _ = writeln!(
                         err,
-                        "sync: --server requires HOST:PORT"
+                        "sync: --server requires a name"
+                    );
+                    return ExitCode::from(2);
+                };
+                account = v.clone();
+            }
+            "--group" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    let _ = writeln!(
+                        err,
+                        "sync: --group requires a group name"
+                    );
+                    return ExitCode::from(2);
+                };
+                folder = Some(v.clone());
+            }
+            "--endpoint" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    let _ = writeln!(
+                        err,
+                        "sync: --endpoint requires HOST:PORT"
                     );
                     return ExitCode::from(2);
                 };
@@ -215,7 +215,7 @@ pub(crate) fn run_sync(
     let endpoint = resolve_endpoint(server.as_deref(), &db, &account);
 
     let mut cfg = SyncConfig::new(endpoint, account);
-    cfg.folder = folder;
+    cfg.group = folder;
     cfg.max_conns = conns;
     cfg.over_batch_size = batch;
 
@@ -269,7 +269,7 @@ pub(crate) fn run_sync(
     }
 }
 
-/// Dispatch `nnusctl backfill --folder GROUP --count N [OPTIONS]`.
+/// Dispatch `nnusctl backfill --group GROUP --count N [OPTIONS]`.
 pub(crate) fn run_backfill(
     args: &[String],
     out: &mut impl Write,
@@ -291,9 +291,9 @@ pub(crate) fn run_backfill(
                 let _ = writeln!(
                     out,
                     concat!(
-                        "Usage: nnusctl backfill --folder GROUP ",
+                        "Usage: nnusctl backfill --group GROUP ",
                         "[--count N] [--refetch-forgotten] ",
-                        "[--account NAME] [--server HOST:PORT] ",
+                        "[--server NAME] [--endpoint HOST:PORT] ",
                         "[--batch N] [--db FILE] [--json]"
                     )
                 );
@@ -301,12 +301,12 @@ pub(crate) fn run_backfill(
             }
             "--refetch-forgotten" => refetch_forgotten = true,
             "--json" => json = true,
-            "--folder" => {
+            "--group" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
                     let _ = writeln!(
                         err,
-                        "backfill: --folder requires a group name"
+                        "backfill: --group requires a group name"
                     );
                     return ExitCode::from(2);
                 };
@@ -332,23 +332,23 @@ pub(crate) fn run_backfill(
                     }
                 }
             }
-            "--account" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = writeln!(
-                        err,
-                        "backfill: --account requires a name"
-                    );
-                    return ExitCode::from(2);
-                };
-                account = v.clone();
-            }
             "--server" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
                     let _ = writeln!(
                         err,
-                        "backfill: --server requires HOST:PORT"
+                        "backfill: --server requires a name"
+                    );
+                    return ExitCode::from(2);
+                };
+                account = v.clone();
+            }
+            "--endpoint" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    let _ = writeln!(
+                        err,
+                        "backfill: --endpoint requires HOST:PORT"
                     );
                     return ExitCode::from(2);
                 };
@@ -398,7 +398,7 @@ pub(crate) fn run_backfill(
     }
 
     let Some(folder_name) = folder else {
-        let _ = writeln!(err, "backfill: --folder is required");
+        let _ = writeln!(err, "backfill: --group is required");
         return ExitCode::from(2);
     };
     if !refetch_forgotten && count.is_none() {
@@ -420,8 +420,8 @@ pub(crate) fn run_backfill(
 
     let cfg = BackfillConfig {
         endpoint,
-        account_name: account,
-        folder: folder_name,
+        server_name: account,
+        group: folder_name,
         count: count.unwrap_or(0),
         refetch_forgotten,
         over_batch_size: batch,
@@ -435,7 +435,7 @@ pub(crate) fn run_backfill(
             return ExitCode::FAILURE;
         }
     };
-    let report = match rt.block_on(backfill_nntp_folder(&db, &cfg)) {
+    let report = match rt.block_on(backfill_nntp_group(&db, &cfg)) {
         Ok(r) => r,
         Err(e) => {
             let _ = writeln!(err, "backfill: {e}");
@@ -455,10 +455,10 @@ pub(crate) fn run_backfill(
         let _ = writeln!(
             out,
             concat!(
-                "backfill folder={} rows={} restored_forgotten={} ",
+                "backfill group={} rows={} restored_forgotten={} ",
                 "server_gone={} new_ov_low={:?} reached_srv_low={}"
             ),
-            report.folder,
+            report.group,
             report.rows_fetched,
             report.restored_forgotten,
             report.server_gone_marked,
@@ -479,7 +479,7 @@ fn resolve_cache_dir(
     Ok(xdg.cache_pack_dir)
 }
 
-/// Dispatch `nnusctl fetch --folder GROUP [OPTIONS]`.
+/// Dispatch `nnusctl fetch --group GROUP [OPTIONS]`.
 pub(crate) fn run_fetch(
     args: &[String],
     out: &mut impl Write,
@@ -503,9 +503,9 @@ pub(crate) fn run_fetch(
                 let _ = writeln!(
                     out,
                     concat!(
-                        "Usage: nnusctl fetch --folder GROUP ",
+                        "Usage: nnusctl fetch --group GROUP ",
                         "[--recent N | --all | --aids ID,...] ",
-                        "[--account NAME] [--server HOST:PORT] ",
+                        "[--server NAME] [--endpoint HOST:PORT] ",
                         "[--cache-dir DIR] [--dict FILE] ",
                         "[--conns N] [--batch N] [--db FILE] ",
                         "[--json]"
@@ -515,12 +515,12 @@ pub(crate) fn run_fetch(
             }
             "--all" => selector = Some(FetchSelector::All),
             "--json" => json = true,
-            "--folder" => {
+            "--group" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
                     let _ = writeln!(
                         err,
-                        "fetch: --folder requires a group name"
+                        "fetch: --group requires a group name"
                     );
                     return ExitCode::from(2);
                 };
@@ -572,23 +572,23 @@ pub(crate) fn run_fetch(
                 }
                 selector = Some(FetchSelector::Aids(aids));
             }
-            "--account" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = writeln!(
-                        err,
-                        "fetch: --account requires a name"
-                    );
-                    return ExitCode::from(2);
-                };
-                account = v.clone();
-            }
             "--server" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
                     let _ = writeln!(
                         err,
-                        "fetch: --server requires HOST:PORT"
+                        "fetch: --server requires a name"
+                    );
+                    return ExitCode::from(2);
+                };
+                account = v.clone();
+            }
+            "--endpoint" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    let _ = writeln!(
+                        err,
+                        "fetch: --endpoint requires HOST:PORT"
                     );
                     return ExitCode::from(2);
                 };
@@ -678,7 +678,7 @@ pub(crate) fn run_fetch(
     }
 
     let Some(folder_name) = folder else {
-        let _ = writeln!(err, "fetch: --folder is required");
+        let _ = writeln!(err, "fetch: --group is required");
         return ExitCode::from(2);
     };
     let db = match resolve_db_path(db_path.as_deref()) {
@@ -699,7 +699,7 @@ pub(crate) fn run_fetch(
 
     let cfg = FetchConfig {
         endpoint,
-        folder: folder_name,
+        group: folder_name,
         selector: selector.unwrap_or(FetchSelector::Recent(500)),
         cache_dir: cdir,
         dict_path,
@@ -734,11 +734,11 @@ pub(crate) fn run_fetch(
         let _ = writeln!(
             out,
             concat!(
-                "fetched folder={} planned={} fetched={} ",
+                "fetched group={} planned={} fetched={} ",
                 "missing={} raw_bytes={} comp_bytes={} ",
                 "packs={} rate={:.0} art/s"
             ),
-            report.folder,
+            report.group,
             report.planned,
             report.fetched,
             report.missing,
@@ -755,14 +755,14 @@ pub(crate) fn run_fetch(
     }
 }
 
-/// Dispatch `nnusctl heal AID [--depth 1|root] [OPTIONS]`.
-pub(crate) fn run_heal(
+/// Dispatch `nnusctl refer AID [--parent [N] | --root] [OPTIONS]`.
+pub(crate) fn run_refer(
     args: &[String],
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> ExitCode {
     let mut aid: Option<Aid> = None;
-    let mut depth = HealDepth::Root;
+    let mut depth = ReferDepth::Root;
     let mut account = "local".to_owned();
     let mut server: Option<String> = None;
     let mut db_path: Option<PathBuf> = None;
@@ -777,8 +777,9 @@ pub(crate) fn run_heal(
                 let _ = writeln!(
                     out,
                     concat!(
-                        "Usage: nnusctl heal AID [--depth 1|root] ",
-                        "[--account NAME] [--server HOST:PORT] ",
+                        "Usage: nnusctl refer AID ",
+                        "[--parent [N] | --root] ",
+                        "[--server NAME] [--endpoint HOST:PORT] ",
                         "[--cache-dir DIR] [--dict FILE] ",
                         "[--db FILE] [--json]"
                     )
@@ -786,44 +787,45 @@ pub(crate) fn run_heal(
                 return ExitCode::SUCCESS;
             }
             "--json" => json = true,
-            "--depth" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = writeln!(
-                        err,
-                        "heal: --depth requires '1' or 'root'"
-                    );
-                    return ExitCode::from(2);
-                };
-                depth = match v.as_str() {
-                    "1" => HealDepth::One,
-                    "root" => HealDepth::Root,
-                    other => {
-                        let _ = writeln!(
-                            err,
-                            "heal: invalid --depth '{other}'"
-                        );
-                        return ExitCode::from(2);
+            "--root" => depth = ReferDepth::Root,
+            "--parent" => {
+                if let Some(next) = args.get(i + 1)
+                    && !next.starts_with('-')
+                {
+                    match next.parse::<usize>() {
+                        Ok(n) if n > 0 => {
+                            i += 1;
+                            depth = ReferDepth::Parent(n);
+                        }
+                        _ => {
+                            let _ = writeln!(
+                                err,
+                                "refer: invalid --parent '{next}'"
+                            );
+                            return ExitCode::from(2);
+                        }
                     }
-                };
-            }
-            "--account" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = writeln!(
-                        err,
-                        "heal: --account requires a name"
-                    );
-                    return ExitCode::from(2);
-                };
-                account = v.clone();
+                } else {
+                    depth = ReferDepth::Parent(1);
+                }
             }
             "--server" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
                     let _ = writeln!(
                         err,
-                        "heal: --server requires HOST:PORT"
+                        "refer: --server requires a name"
+                    );
+                    return ExitCode::from(2);
+                };
+                account = v.clone();
+            }
+            "--endpoint" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    let _ = writeln!(
+                        err,
+                        "refer: --endpoint requires HOST:PORT"
                     );
                     return ExitCode::from(2);
                 };
@@ -835,7 +837,7 @@ pub(crate) fn run_heal(
                 else {
                     let _ = writeln!(
                         err,
-                        "heal: --cache-dir requires a path"
+                        "refer: --cache-dir requires a path"
                     );
                     return ExitCode::from(2);
                 };
@@ -845,8 +847,10 @@ pub(crate) fn run_heal(
                 i += 1;
                 let Some(v) = args.get(i).filter(|v| !v.is_empty())
                 else {
-                    let _ =
-                        writeln!(err, "heal: --dict requires a path");
+                    let _ = writeln!(
+                        err,
+                        "refer: --dict requires a path"
+                    );
                     return ExitCode::from(2);
                 };
                 dict_path = Some(PathBuf::from(v));
@@ -856,7 +860,7 @@ pub(crate) fn run_heal(
                 let Some(v) = args.get(i).filter(|v| !v.is_empty())
                 else {
                     let _ =
-                        writeln!(err, "heal: --db requires a path");
+                        writeln!(err, "refer: --db requires a path");
                     return ExitCode::from(2);
                 };
                 db_path = Some(PathBuf::from(v));
@@ -867,7 +871,7 @@ pub(crate) fn run_heal(
                     _ => {
                         let _ = writeln!(
                             err,
-                            "heal: invalid aid '{other}'"
+                            "refer: invalid aid '{other}'"
                         );
                         return ExitCode::from(2);
                     }
@@ -875,7 +879,7 @@ pub(crate) fn run_heal(
             }
             other => {
                 let _ =
-                    writeln!(err, "heal: unknown option '{other}'");
+                    writeln!(err, "refer: unknown option '{other}'");
                 return ExitCode::from(2);
             }
         }
@@ -883,26 +887,26 @@ pub(crate) fn run_heal(
     }
 
     let Some(target_aid) = aid else {
-        let _ = writeln!(err, "heal: AID is required");
+        let _ = writeln!(err, "refer: AID is required");
         return ExitCode::from(2);
     };
     let db = match resolve_db_path(db_path.as_deref()) {
         Ok(p) => p,
         Err(e) => {
-            let _ = writeln!(err, "heal: {e}");
+            let _ = writeln!(err, "refer: {e}");
             return ExitCode::FAILURE;
         }
     };
     let cdir = match resolve_cache_dir(cache_dir.as_deref()) {
         Ok(p) => p,
         Err(e) => {
-            let _ = writeln!(err, "heal: {e}");
+            let _ = writeln!(err, "refer: {e}");
             return ExitCode::FAILURE;
         }
     };
     let endpoint = resolve_endpoint(server.as_deref(), &db, &account);
 
-    let cfg = HealConfig {
+    let cfg = ReferConfig {
         endpoint,
         aid: target_aid,
         depth,
@@ -914,14 +918,14 @@ pub(crate) fn run_heal(
     let rt = match build_runtime() {
         Ok(r) => r,
         Err(e) => {
-            let _ = writeln!(err, "heal: {e}");
+            let _ = writeln!(err, "refer: {e}");
             return ExitCode::FAILURE;
         }
     };
-    let report = match rt.block_on(heal_ancestors(&db, &cfg)) {
+    let report = match rt.block_on(refer_ancestors(&db, &cfg)) {
         Ok(r) => r,
         Err(e) => {
-            let _ = writeln!(err, "heal: {e}");
+            let _ = writeln!(err, "refer: {e}");
             return ExitCode::FAILURE;
         }
     };
@@ -930,7 +934,7 @@ pub(crate) fn run_heal(
         if let Err(e) =
             serde_json::to_writer_pretty(&mut *out, &report)
         {
-            let _ = writeln!(err, "heal: {e}");
+            let _ = writeln!(err, "refer: {e}");
             return ExitCode::FAILURE;
         }
         let _ = writeln!(out);
@@ -938,11 +942,12 @@ pub(crate) fn run_heal(
         let _ = writeln!(
             out,
             concat!(
-                "heal aid={} healed={} absent={} cooldown_skip={} ",
-                "overrides={} rounds={} invariants_ok={}"
+                "refer aid={} referred={} absent={} ",
+                "cooldown_skip={} overrides={} rounds={} ",
+                "invariants_ok={}"
             ),
             report.start_aid,
-            report.healed,
+            report.referred,
             report.marked_absent,
             report.skipped_cooldown,
             report.provisional_overrides,
@@ -970,7 +975,7 @@ pub(crate) fn run_bench(
                 concat!(
                     "Usage:\n",
                     "  nnusctl bench nntp HOST:PORT --read-only ",
-                    "--suite overview|bodies|heal [--folder GROUP] ",
+                    "--suite overview|bodies|refer [--group GROUP] ",
                     "[--limit N] [--dict FILE] [--conns N] ",
                     "[--batch N] [--json]\n",
                     "  nnusctl bench mime DIR [--json]"
@@ -1019,8 +1024,8 @@ fn run_bench_nntp(
                     out,
                     concat!(
                         "Usage: nnusctl bench nntp HOST:PORT ",
-                        "--read-only --suite overview|bodies|heal ",
-                        "[--folder GROUP] [--limit N] [--dict FILE] ",
+                        "--read-only --suite overview|bodies|refer ",
+                        "[--group GROUP] [--limit N] [--dict FILE] ",
                         "[--conns N] [--batch N] [--json]"
                     )
                 );
@@ -1039,12 +1044,12 @@ fn run_bench_nntp(
                 };
                 suite = Some(v.clone());
             }
-            "--folder" => {
+            "--group" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
                     let _ = writeln!(
                         err,
-                        "bench nntp: --folder requires a group name"
+                        "bench nntp: --group requires a group name"
                     );
                     return ExitCode::from(2);
                 };
@@ -1258,9 +1263,9 @@ fn run_bench_nntp(
                 ExitCode::FAILURE
             }
         }
-        Some("heal") => {
+        Some("refer") => {
             let samples = limit.unwrap_or(200);
-            let report = match rt.block_on(bench_nntp_heal_readonly(
+            let report = match rt.block_on(bench_nntp_refer_readonly(
                 &ep,
                 folder.as_deref(),
                 samples,

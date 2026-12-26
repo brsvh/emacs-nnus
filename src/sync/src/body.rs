@@ -53,7 +53,7 @@ use crate::nntp::shutdown_writer;
 
 /// Maximum recursive ancestor healing depth (full-server max
 /// `References` depth, §4.2).
-pub const MAX_HEAL_DEPTH: usize = 74;
+pub const MAX_REFER_DEPTH: usize = 74;
 
 /// Cooldown window (30 days) before retrying a `430`
 /// `xflags.remote_absent` `Message-ID`.
@@ -63,12 +63,12 @@ const DEFAULT_ARTICLE_BATCH: usize = 400;
 const BODY_CHANNEL_CAP: usize = 8;
 const BODY_FLUSH_THRESHOLD: usize = 1000;
 
-/// Depth selector for [`heal_ancestors`].
+/// Depth selector for [`refer_ancestors`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum HealDepth {
-    /// Heal only the immediate missing ancestor along the chain.
-    One,
-    /// Recursively heal missing ancestors up to [`MAX_HEAL_DEPTH`].
+pub enum ReferDepth {
+    /// Refer up to `n` parent hops along the ancestor chain.
+    Parent(usize),
+    /// Recursively refer missing ancestors up to [`MAX_REFER_DEPTH`].
     #[default]
     Root,
 }
@@ -79,7 +79,7 @@ pub struct FetchConfig {
     /// NNTP server `host:port` endpoint.
     pub endpoint: String,
     /// Newsgroup name to fetch from.
-    pub folder: String,
+    pub group: String,
     /// Selection strategy (`Recent`, `All`, or explicit `Aids`).
     pub selector: FetchSelector,
     /// Cache pool root directory (`$XDG_CACHE_HOME/nnus/cache`).
@@ -96,7 +96,7 @@ pub struct FetchConfig {
 #[derive(Debug, Clone, Serialize)]
 pub struct BodyFetchReport {
     /// Target newsgroup name.
-    pub folder: String,
+    pub group: String,
     /// Deduplicated `loc IS NULL` candidates scheduled.
     pub planned: usize,
     /// Articles fetched (`220`) and durably written to `.nnpk` + DB.
@@ -117,15 +117,15 @@ pub struct BodyFetchReport {
     pub audit: VerbAudit,
 }
 
-/// Configuration for [`heal_ancestors`].
+/// Configuration for [`refer_ancestors`].
 #[derive(Debug, Clone)]
-pub struct HealConfig {
+pub struct ReferConfig {
     /// NNTP server `host:port` endpoint.
     pub endpoint: String,
     /// Starting article ID whose ancestor chain should be healed.
     pub aid: Aid,
     /// Healing depth (`One` or `Root`).
-    pub depth: HealDepth,
+    pub depth: ReferDepth,
     /// Cache pool root directory (`$XDG_CACHE_HOME/nnus/cache`).
     pub cache_dir: PathBuf,
     /// Optional 64 KiB Zstd dictionary file path.
@@ -135,13 +135,13 @@ pub struct HealConfig {
     pub now_secs: Option<i64>,
 }
 
-/// Summary returned by [`heal_ancestors`].
+/// Summary returned by [`refer_ancestors`].
 #[derive(Debug, Clone, Serialize)]
-pub struct HealReport {
+pub struct ReferReport {
     /// Starting `aid`.
     pub start_aid: i64,
     /// Sparse rows referred (`220`) and upgraded to `Fetched`.
-    pub healed: usize,
+    pub referred: usize,
     /// Phantoms marked `xflags.remote_absent` after `430`.
     pub marked_absent: usize,
     /// Phantoms skipped due to active 30-day `remote_absent`
@@ -184,9 +184,9 @@ pub struct BodyBenchReport {
     pub audit: VerbAudit,
 }
 
-/// Summary returned by [`bench_nntp_heal_readonly`].
+/// Summary returned by [`bench_nntp_refer_readonly`].
 #[derive(Debug, Clone, Serialize)]
-pub struct HealBenchReport {
+pub struct ReferBenchReport {
     /// Target NNTP endpoint.
     pub endpoint: String,
     /// Suite name (`"heal"`).
@@ -435,7 +435,7 @@ async fn fetch_nntp_bodies_inner(
     let targets: Vec<PendingBodyTarget> =
         tokio::task::spawn_blocking({
             let p = db_owned.to_path_buf();
-            let fname = cfg.folder.clone();
+            let fname = cfg.group.clone();
             let sel = cfg.selector.clone();
             move || -> Result<Vec<PendingBodyTarget>, SyncError> {
                 let reader = StoreReader::open(&p)?;
@@ -453,7 +453,7 @@ async fn fetch_nntp_bodies_inner(
     let planned = targets.len();
     if planned == 0 {
         return Ok(BodyFetchReport {
-            folder: cfg.folder.clone(),
+            group: cfg.group.clone(),
             planned: 0,
             fetched: 0,
             missing: 0,
@@ -555,7 +555,7 @@ async fn fetch_nntp_bodies_inner(
         let q = Arc::clone(&queue);
         let c = Arc::clone(&cancel);
         let ep = cfg.endpoint.clone();
-        let grp = cfg.folder.clone();
+        let grp = cfg.group.clone();
         let tx_c = tx.clone();
         workers.spawn(async move {
             let mut missing = 0usize;
@@ -654,7 +654,7 @@ async fn fetch_nntp_bodies_inner(
     let articles_per_sec = (fetched as f64) / secs;
 
     Ok(BodyFetchReport {
-        folder: cfg.folder.clone(),
+        group: cfg.group.clone(),
         planned,
         fetched,
         missing: total_missing,
@@ -674,10 +674,10 @@ async fn fetch_nntp_bodies_inner(
 /// # Errors
 ///
 /// Returns [`SyncError`] on network, pack, store, or thread failure.
-pub async fn heal_ancestors(
+pub async fn refer_ancestors(
     db_path: &Path,
-    cfg: &HealConfig,
-) -> Result<HealReport, SyncError> {
+    cfg: &ReferConfig,
+) -> Result<ReferReport, SyncError> {
     let db_owned = db_path.to_path_buf();
 
     let writer = Arc::new(
@@ -690,7 +690,7 @@ pub async fn heal_ancestors(
     );
 
     let res =
-        heal_ancestors_inner(&db_owned, cfg, Arc::clone(&writer))
+        refer_ancestors_inner(&db_owned, cfg, Arc::clone(&writer))
             .await;
 
     let shutdown_res = shutdown_writer(writer).await;
@@ -713,11 +713,11 @@ pub async fn heal_ancestors(
     Ok(report)
 }
 
-async fn heal_ancestors_inner(
+async fn refer_ancestors_inner(
     db_owned: &Path,
-    cfg: &HealConfig,
+    cfg: &ReferConfig,
     writer: Arc<StoreWriter>,
-) -> Result<HealReport, SyncError> {
+) -> Result<ReferReport, SyncError> {
     let now = cfg.now_secs.unwrap_or_else(now_unix_secs);
 
     let mut conn: Option<NntpConn> = None;
@@ -729,13 +729,17 @@ async fn heal_ancestors_inner(
     let mut rounds = 0usize;
     let mut attempted: HashSet<i64> = HashSet::new();
 
-    for _round in 0..MAX_HEAL_DEPTH {
+    let max_rounds = match cfg.depth {
+        ReferDepth::Parent(n) => n.clamp(1, MAX_REFER_DEPTH),
+        ReferDepth::Root => MAX_REFER_DEPTH,
+    };
+    for _round in 0..max_rounds {
         let chain = tokio::task::spawn_blocking({
             let p = db_owned.to_path_buf();
             let start = cfg.aid;
             move || -> Result<_, SyncError> {
                 let r = StoreReader::open(&p)?;
-                Ok(r.sparse_ancestor_chain(start, MAX_HEAL_DEPTH)?)
+                Ok(r.sparse_ancestor_chain(start, MAX_REFER_DEPTH)?)
             }
         })
         .await
@@ -757,7 +761,7 @@ async fn heal_ancestors_inner(
                 continue;
             }
             wave.push(cand);
-            if cfg.depth == HealDepth::One {
+            if matches!(cfg.depth, ReferDepth::Parent(_)) {
                 break;
             }
         }
@@ -906,10 +910,6 @@ async fn heal_ancestors_inner(
         healed += wave_healed;
         marked_absent += wave_absent;
         provisional_overrides += wave_overrides;
-
-        if cfg.depth == HealDepth::One {
-            break;
-        }
     }
 
     let audit = if let Some(c) = conn {
@@ -918,9 +918,9 @@ async fn heal_ancestors_inner(
         VerbAudit::default()
     };
 
-    Ok(HealReport {
+    Ok(ReferReport {
         start_aid: cfg.aid.get(),
-        healed,
+        referred: healed,
         marked_absent,
         skipped_cooldown,
         provisional_overrides,
@@ -1386,11 +1386,11 @@ fn flush_bench_rows(
 /// # Errors
 ///
 /// Returns [`SyncError`] on connection or protocol failure.
-pub async fn bench_nntp_heal_readonly(
+pub async fn bench_nntp_refer_readonly(
     endpoint: &str,
     folder: Option<&str>,
     samples: usize,
-) -> Result<HealBenchReport, SyncError> {
+) -> Result<ReferBenchReport, SyncError> {
     let target_group = folder.unwrap_or("gmane.emacs.devel");
     let want = samples.clamp(1, 2_000);
 
@@ -1436,9 +1436,9 @@ pub async fn bench_nntp_heal_readonly(
         latencies_ms[idx]
     };
 
-    Ok(HealBenchReport {
+    Ok(ReferBenchReport {
         endpoint: endpoint.to_owned(),
-        suite: "heal".to_owned(),
+        suite: "refer".to_owned(),
         samples: mids.len(),
         found,
         p50_ms: pct(50),

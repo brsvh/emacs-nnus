@@ -29,9 +29,10 @@ use nnus_core::Aid;
 use nnus_pack::{FsckOptions, PackReader, fsck_pack};
 use nnus_store::{FetchSelector, StoreReader};
 use nnus_sync::{
-    FetchConfig, HealConfig, HealDepth, REMOTE_ABSENT_COOLDOWN_SECS,
-    SyncConfig, bench_nntp_bodies_readonly, bench_nntp_heal_readonly,
-    fetch_nntp_bodies, heal_ancestors, sync_nntp_overviews,
+    FetchConfig, REMOTE_ABSENT_COOLDOWN_SECS, ReferConfig,
+    ReferDepth, SyncConfig, bench_nntp_bodies_readonly,
+    bench_nntp_refer_readonly, fetch_nntp_bodies, refer_ancestors,
+    sync_nntp_overviews,
 };
 use nnus_testkit::mock_nntp::{
     MockArticle, MockGroup, MockNntpServer, MockNntpState,
@@ -170,7 +171,7 @@ async fn heal_430_cooldown_and_provisional_parent_override()
         MockNntpServer::start(st).await.map_err(|e| e.to_string())?;
 
     let mut scfg = SyncConfig::new(srv.endpoint(), "mock");
-    scfg.folder = Some("g.heal".to_owned());
+    scfg.group = Some("g.heal".to_owned());
     sync_nntp_overviews(&db, &scfg)
         .await
         .map_err(|e| e.to_string())?;
@@ -192,12 +193,12 @@ async fn heal_430_cooldown_and_provisional_parent_override()
 
     // Part A: Heal W recursively -> heals Z, Y, X; overrides Z's
     // provisional parent P to Y; updates W's root from P to X!
-    let h_w = heal_ancestors(
+    let h_w = refer_ancestors(
         &db,
-        &HealConfig {
+        &ReferConfig {
             endpoint: srv.endpoint(),
             aid: w_aid,
-            depth: HealDepth::Root,
+            depth: ReferDepth::Root,
             cache_dir: cache_dir.clone(),
             dict_path: None,
             now_secs: Some(1_766_700_000),
@@ -205,7 +206,7 @@ async fn heal_430_cooldown_and_provisional_parent_override()
     )
     .await
     .map_err(|e| e.to_string())?;
-    assert_eq!(h_w.healed, 3);
+    assert_eq!(h_w.referred, 3);
     assert_eq!(h_w.provisional_overrides, 1);
     assert!(h_w.invariants_ok);
 
@@ -270,12 +271,12 @@ async fn heal_430_cooldown_and_provisional_parent_override()
 
     // Part B: Heal M -> GONE returns 430 -> remote_absent set.
     let base_now = 1_766_700_000i64;
-    let h_m1 = heal_ancestors(
+    let h_m1 = refer_ancestors(
         &db,
-        &HealConfig {
+        &ReferConfig {
             endpoint: srv.endpoint(),
             aid: m_aid,
-            depth: HealDepth::Root,
+            depth: ReferDepth::Root,
             cache_dir: cache_dir.clone(),
             dict_path: None,
             now_secs: Some(base_now),
@@ -287,12 +288,12 @@ async fn heal_430_cooldown_and_provisional_parent_override()
 
     // Repeat heal within 30d cooldown -> ZERO network ARTICLE cmds!
     srv.clear_commands();
-    let h_m2 = heal_ancestors(
+    let h_m2 = refer_ancestors(
         &db,
-        &HealConfig {
+        &ReferConfig {
             endpoint: srv.endpoint(),
             aid: m_aid,
-            depth: HealDepth::Root,
+            depth: ReferDepth::Root,
             cache_dir: cache_dir.clone(),
             dict_path: None,
             now_secs: Some(base_now + 10 * 86_400),
@@ -309,12 +310,12 @@ async fn heal_430_cooldown_and_provisional_parent_override()
     );
 
     // After 30-day cooldown expires -> retries ARTICLE <GONE@ex>.
-    let h_m3 = heal_ancestors(
+    let h_m3 = refer_ancestors(
         &db,
-        &HealConfig {
+        &ReferConfig {
             endpoint: srv.endpoint(),
             aid: m_aid,
-            depth: HealDepth::Root,
+            depth: ReferDepth::Root,
             cache_dir,
             dict_path: None,
             now_secs: Some(
@@ -406,7 +407,7 @@ async fn crosspost_dedup_disconnect_resume_and_cli()
     // articles), then disconnects mid batch 2.
     let fcfg1 = FetchConfig {
         endpoint: srv.endpoint(),
-        folder: "g.one".to_owned(),
+        group: "g.one".to_owned(),
         selector: FetchSelector::All,
         cache_dir: cache_dir.clone(),
         dict_path: None,
@@ -429,7 +430,7 @@ async fn crosspost_dedup_disconnect_resume_and_cli()
     // Fetching g.two (10 crossposts already stored via g.one) must
     // schedule 0 articles -> zero duplicate downloads or frames!
     let fcfg2 = FetchConfig {
-        folder: "g.two".to_owned(),
+        group: "g.two".to_owned(),
         ..fcfg1
     };
     let cp_rep = fetch_nntp_bodies(&db, &fcfg2)
@@ -497,7 +498,7 @@ async fn crosspost_dedup_disconnect_resume_and_cli()
                         "--read-only",
                         "--suite",
                         "bodies",
-                        "--folder",
+                        "--group",
                         "g.one",
                         "--limit",
                         "10",
@@ -528,8 +529,8 @@ async fn crosspost_dedup_disconnect_resume_and_cli()
                     &ep,
                     "--read-only",
                     "--suite",
-                    "heal",
-                    "--folder",
+                    "refer",
+                    "--group",
                     "g.one",
                     "--limit",
                     "10",
@@ -580,9 +581,9 @@ async fn crosspost_dedup_disconnect_resume_and_cli()
                     .args([
                         "sync",
                         "--overview",
-                        "--server",
+                        "--endpoint",
                         &e,
-                        "--folder",
+                        "--group",
                         "g.two",
                     ])
                     .output()
@@ -610,8 +611,13 @@ async fn crosspost_dedup_disconnect_resume_and_cli()
                     .env("XDG_STATE_HOME", &xs)
                     .env("XDG_CONFIG_HOME", &xg)
                     .args([
-                        "fetch", "--folder", "g.two", "--recent",
-                        "2", "--server", &e,
+                        "fetch",
+                        "--group",
+                        "g.two",
+                        "--recent",
+                        "2",
+                        "--endpoint",
+                        &e,
                     ])
                     .output()
             }
@@ -737,7 +743,7 @@ async fn consumer_missing_dict_error_is_not_masked_by_channel_close()
 
     let fcfg = FetchConfig {
         endpoint: srv.endpoint(),
-        folder: "g.md".to_owned(),
+        group: "g.md".to_owned(),
         selector: FetchSelector::All,
         cache_dir: cache_dir.clone(),
         dict_path: Some(missing_dict.clone()),
@@ -781,7 +787,7 @@ async fn consumer_missing_dict_error_is_not_masked_by_channel_close()
 #[ignore = "requires local read-only INN archive at 127.0.0.1:1119"]
 async fn live_1119_bodies_and_heal_bench() -> Result<(), String> {
     let dir = temp_dir("live-bodies")?;
-    let hrep = bench_nntp_heal_readonly(
+    let hrep = bench_nntp_refer_readonly(
         "127.0.0.1:1119",
         Some("gmane.emacs.devel"),
         200,

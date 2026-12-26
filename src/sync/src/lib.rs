@@ -22,15 +22,15 @@ mod nntp;
 
 pub use body::{
     BodyBenchReport, BodyFetchReport, FetchConfig,
-    ForgottenRestoreOutcome, HealBenchReport, HealConfig, HealDepth,
-    HealReport, MAX_HEAL_DEPTH, REMOTE_ABSENT_COOLDOWN_SECS,
-    bench_nntp_bodies_readonly, bench_nntp_heal_readonly,
-    fetch_nntp_bodies, heal_ancestors,
+    ForgottenRestoreOutcome, MAX_REFER_DEPTH,
+    REMOTE_ABSENT_COOLDOWN_SECS, ReferBenchReport, ReferConfig,
+    ReferDepth, ReferReport, bench_nntp_bodies_readonly,
+    bench_nntp_refer_readonly, fetch_nntp_bodies, refer_ancestors,
     restore_forgotten_nntp_article,
 };
 pub use error::SyncError;
 pub use nntp::{
     BackfillConfig, BackfillReport, NntpBenchReport,
-    OverviewSyncReport, SyncConfig, backfill_nntp_folder,
+    OverviewSyncReport, SyncConfig, backfill_nntp_group,
     bench_nntp_overview_readonly, sync_nntp_overviews,
 };
