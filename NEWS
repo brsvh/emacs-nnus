@@ -11,6 +11,19 @@ interfaces.
 
 ** Emacs frontend (nnus.el)
 
+*** Summary article marking, Process/Prefix (`#`), and catch-up.
+Extended 'nnus-summary.el' with 82 marking, workset, and catch-up
+bindings aligned with Gnus defaults: forward/backward/region/subject
+marks ('d', 'D', '!', 'u', 'U', '?', 'E', 'M-u', 'M-U', 'C-w', 'C-k',
+'M *'), the 25-command 'M M <mark> <move>' precision matrix, session
+'#' process marks and undo stack ('#', 'M-#', 'M P *', 'T #', 'T M-#'),
+batched universal and header-regexp command execution ('M-&', '&'),
+group and positional catch-up ('c', 'Z c', 'Z C', 'Z n', 'Z p', 'M C',
+'M C-c', 'M h', 'M H'), ticked and dormant insertion ('Y t', 'Y d'),
+single-row optimistic in-place repainting, and user options
+'nnus-summary-goto-unread', 'nnus-interactive-catchup', and
+'nnus-process-mark-toggle'.
+
 *** Anchored virtual-scrolling Summary buffer and group entry.
 Added 'nnus-summary.el' implementing '*nnus-summary*'
 ('nnus-summary-mode') backed by daemon snapshot rings, a TextUI block
@@ -74,6 +87,15 @@ navigation ('T j', 'T M-n', 'T M-p'), subtree process marks, kill/yank,
 catch-up, sync, and topic-scoped sorting ('T S *').
 
 ** Daemon (nnusd)
+
+*** Session process marks and batched atomic mark mutations.
+Added 'view.process' (in-memory per-view '#' process marks, undo stack,
+subthread, regexp, and series resolution) and 'marks.apply' (single-
+transaction primary/secondary 'ArticleMark' mutations compile-time
+isolated from 'SyncRange', four-branch Process/Prefix resolution, NNTP
+Xref propagation with live sibling-view flag sync, and 'group.counts'
+broadcasts).  Unread-only snapshots now follow Gnus dormant visibility
+defaults, revealing standalone dormant articles on 'Y d'.
 
 *** Versioned Summary view manager, view RPCs, and growth events.
 Added session-scoped Summary view handles (bounded to 8 views and 2

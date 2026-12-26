@@ -704,6 +704,24 @@ Format string passed to @code{format-time-string} for the fixed-width
 Summary date column.  The default value is @code{"%Y-%m-%d"}.
 @end defopt
 
+@defopt nnus-summary-goto-unread
+Controls cursor movement after marking articles read or expirable.  When
+@code{t} (the default), advance to the next unread article; when
+@code{never} or @code{nil}, move to the immediately adjacent row.
+@end defopt
+
+@defopt nnus-interactive-catchup
+When non-@code{nil} (the default), prompt with @code{y-or-n-p} before
+catching up a whole group with @kbd{c}, @kbd{Z c}, @kbd{Z C}, @kbd{M C},
+or @kbd{M C-c}.
+@end defopt
+
+@defopt nnus-process-mark-toggle
+When non-@code{nil}, pressing @kbd{#} on an already process-marked
+article removes the process mark instead of leaving it set.  The default
+value is @code{nil}.
+@end defopt
+
   When background synchronization inserts new articles while
 @file{*nnus-summary*} is open, @command{nnusd} retains the previous
 snapshot read-only and pushes a @code{view.grew} event so the header
@@ -746,11 +764,88 @@ frame (@kbd{=}, @code{nnus-summary-expand-window}).
 @itemx C-x C-s
 @itemx Z R
 @itemx Y g
+@itemx Y t
+@itemx Y d
 @itemx Z s
 Adopt pending new articles and rescan the group from the server
 (@kbd{M-g}, @kbd{Z G}), close and reselect the current group
 (@kbd{C-x C-s}, @kbd{Z R}), regenerate the current snapshot in place
-(@kbd{Y g}), or confirm durable database persistence (@kbd{Z s}).
+(@kbd{Y g}), insert all ticked (@kbd{Y t}) or dormant (@kbd{Y d})
+articles for the group into the current view, or confirm durable
+database persistence (@kbd{Z s}).
+
+@item d
+@itemx D
+@itemx !
+@itemx u
+@itemx U
+@itemx ?
+@itemx E
+@itemx M-u
+@itemx M-U
+@itemx C-w
+@itemx C-k
+@itemx M K
+Mark @var{n} articles forward or backward as read (@kbd{d}, @kbd{D},
+@kbd{M d}, @kbd{M r}), ticked (@kbd{!}, @kbd{u}, @kbd{U}, @kbd{M !},
+@kbd{M t}), dormant (@kbd{?}, @kbd{M ?}), expirable (@kbd{E}, @kbd{M e},
+@kbd{M x}), or clear primary marks (@kbd{M-u}, @kbd{M-U}, @kbd{M c},
+@kbd{M @key{SPC}}).  @kbd{C-w} marks unread articles in the active
+region as read (with @kbd{C-u}, includes ticked and dormant articles).
+@kbd{C-k} and @kbd{M K} mark all articles sharing the current normalized
+subject as read (positive prefix clears marks; negative prefix ticks).
+Primary marks are mutually exclusive and propagate @code{Read} and
+@code{Unread} across crossposted @acronym{NNTP} groups via @code{Xref}.
+
+@item M M @var{mark} @var{move}
+Precision mark-and-move matrix combining five primary marks (@kbd{d}
+read, @kbd{u} unread, @kbd{!} ticked, @kbd{?} dormant, @kbd{e}
+expirable) with five post-mark movements (repeating the mark stays in
+place; @kbd{n}/@kbd{p} move to the adjacent row; @kbd{N}/@kbd{P} jump
+to the next or previous unread row).
+
+@item #
+@itemx M-#
+@itemx M P @var{op}
+@itemx T #
+@itemx T M-#
+@itemx M-&
+@itemx &
+Manage session-local @samp{#} process marks without touching
+@file{meta.sqlite}.  @kbd{#} (@kbd{M #}, @kbd{M P p}) and @kbd{M-#}
+(@kbd{M M-#}, @kbd{M P u}) mark or unmark @var{n} articles or the active
+region; @kbd{T #} (@kbd{M P t}) and @kbd{T M-#} (@kbd{M P T}) mark or
+unmark the current subthread downwards; @kbd{M P b}, @kbd{M P U}, and
+@kbd{M P i} mark all, clear all, or invert process marks; @kbd{M P r}
+and @kbd{M P g} mark or unmark the active region; @kbd{M P R} and
+@kbd{M P G} mark or unmark by subject regexp; @kbd{M P s}, @kbd{M P S},
+and @kbd{M P a} operate on normalized subject series; @kbd{M P w},
+@kbd{M P k}, and @kbd{M P y} push, kill, and pop saved process-mark
+sets.  @kbd{M-&} (@code{nnus-summary-universal-argument}) applies any
+Summary command over targets selected with @code{n} > active region >
+@samp{#} process marks > current article (batching mark commands into a
+single @code{marks.apply} @acronym{RPC} and saving the consumed process
+set onto the undo stack).  @kbd{&} (@code{nnus-summary-execute-command})
+matches snapshot headers on @command{nnusd} by regexp and runs a Summary
+command on every match.
+
+@item c
+@itemx Z c
+@itemx Z C
+@itemx Z n
+@itemx Z p
+@itemx M C
+@itemx M C-c
+@itemx M h
+@itemx M H
+Catch up unread articles in the current view as read while preserving
+ticked and dormant articles (@kbd{M C}), or mark every article read
+including ticked and dormant (@kbd{M C-c}, or with @kbd{C-u}).
+@kbd{M h} catches up from point (inclusive) to the end of the view and
+@kbd{M H} catches up strictly before point, both without prompting.
+@kbd{c} (@kbd{Z c}) and @kbd{Z C} catch up and exit; @kbd{Z n} and
+@kbd{Z p} catch up and immediately enter the next or previous unread
+group.
 
 @item C-c C-d
 @itemx H d
