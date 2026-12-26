@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use nnus_core::{Aid, GroupId};
-use nnus_store::{MarkKind, StoreReader, deserialize_bitmap};
+use nnus_store::{ArticleMark, StoreReader, deserialize_bitmap};
 use roaring::RoaringBitmap;
 use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
@@ -611,12 +611,12 @@ fn load_mark_bitmap(
     conn: &Connection,
     folder_id: i64,
     epoch: i64,
-    kind: MarkKind,
+    kind: ArticleMark,
 ) -> Result<RoaringBitmap, nnus_store::StoreError> {
     let blob: Option<Vec<u8>> = conn
         .query_row(
             concat!(
-                "SELECT bitmap FROM marks ",
+                "SELECT bitmap FROM mark ",
                 "WHERE grp = ?1 AND kind = ?2 AND epoch = ?3"
             ),
             (folder_id, kind as i64, epoch),
@@ -655,19 +655,19 @@ fn build_snapshot_in_conn(
         conn,
         folder_id.get(),
         epoch,
-        MarkKind::Read,
+        ArticleMark::Read,
     )?;
     let ticked_bm = load_mark_bitmap(
         conn,
         folder_id.get(),
         epoch,
-        MarkKind::Ticked,
+        ArticleMark::Ticked,
     )?;
     let dormant_bm = load_mark_bitmap(
         conn,
         folder_id.get(),
         epoch,
-        MarkKind::Dormant,
+        ArticleMark::Dormant,
     )?;
 
     let mut raw: Vec<RawRow> = Vec::new();

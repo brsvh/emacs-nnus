@@ -35,14 +35,14 @@ use crate::hash::{
     parse_rfc2822_timestamp, subj_hash,
 };
 use crate::marks::{
-    GlobalMarkKind, GlobalMarks, JournalOp, MarkKind, MarkOp,
-    encode_aids_blob, serialize_bitmap,
+    ArticleMark, GlobalMarkKind, GlobalMarks, JournalOp, MarkOp,
+    SyncRange, encode_aids_blob, serialize_bitmap,
 };
 use crate::recovery::{
     RecoveryReport, compute_aid_global_state, compute_folder_unread,
-    load_all_agg_folder_marks, load_folder_mark_bitmap,
-    persist_global_marks_snapshot, read_marks_seq,
-    recover_connection,
+    load_all_agg_group_marks, load_group_mark_bitmap,
+    load_sync_range_bitmap, persist_global_marks_snapshot,
+    read_marks_seq, recover_connection,
 };
 use crate::schema::init_or_migrate_schema;
 use crate::state::{
@@ -359,7 +359,7 @@ enum WriteCmd {
     },
     MarkFolderRanges {
         folder: GroupId,
-        kind: MarkKind,
+        kind: SyncRange,
         ranges: Vec<(u32, u32)>,
         reply: Reply<()>,
     },
@@ -788,8 +788,8 @@ impl StoreWriter {
         })
     }
 
-    /// Insert inclusive ranges `[lo..=hi]` into `marks(folder, kind)`
-    /// (used for `OvSynced` including holes and `ServerGone`).
+    /// Insert inclusive ranges `[lo..=hi]` into
+    /// `sync_range(grp, kind)` (`OvSynced` or `ServerGone`).
     ///
     /// # Errors
     ///
@@ -797,7 +797,7 @@ impl StoreWriter {
     pub fn mark_group_ranges(
         &self,
         folder: GroupId,
-        kind: MarkKind,
+        kind: SyncRange,
         ranges: Vec<(u32, u32)>,
     ) -> Result<(), StoreError> {
         self.call(|reply| WriteCmd::MarkFolderRanges {
@@ -1441,7 +1441,7 @@ impl WriterEngine {
             HashMap::new();
         let mut folder_new_unread: HashMap<i64, i64> = HashMap::new();
         let mut folder_sflags: HashMap<
-            (i64, MarkKind),
+            (i64, ArticleMark),
             (i64, Vec<u32>),
         > = HashMap::new();
         let mut affected_aids: HashSet<i64> = HashSet::new();
@@ -1639,20 +1639,20 @@ impl WriterEngine {
                         entry,
                     ) = folder_existing_marks.entry(folder_id)
                     {
-                        let (_, _, rbm) = load_folder_mark_bitmap(
+                        let (_, _, rbm) = load_group_mark_bitmap(
                             &tx,
                             folder_id,
-                            MarkKind::Read,
+                            ArticleMark::Read,
                         )?;
-                        let (_, _, tbm) = load_folder_mark_bitmap(
+                        let (_, _, tbm) = load_group_mark_bitmap(
                             &tx,
                             folder_id,
-                            MarkKind::Ticked,
+                            ArticleMark::Ticked,
                         )?;
-                        let (_, _, dbm) = load_folder_mark_bitmap(
+                        let (_, _, dbm) = load_group_mark_bitmap(
                             &tx,
                             folder_id,
-                            MarkKind::Dormant,
+                            ArticleMark::Dormant,
                         )?;
                         entry.insert((rbm, tbm, dbm));
                     }
@@ -1671,7 +1671,7 @@ impl WriterEngine {
                     let flagged = (row.sflags & 4) != 0;
                     if seen {
                         folder_sflags
-                            .entry((folder_id, MarkKind::Read))
+                            .entry((folder_id, ArticleMark::Read))
                             .or_insert_with(|| (epoch, Vec::new()))
                             .1
                             .push(row.artnum);
@@ -1682,7 +1682,7 @@ impl WriterEngine {
                     }
                     if flagged {
                         folder_sflags
-                            .entry((folder_id, MarkKind::Ticked))
+                            .entry((folder_id, ArticleMark::Ticked))
                             .or_insert_with(|| (epoch, Vec::new()))
                             .1
                             .push(row.artnum);
@@ -1704,14 +1704,15 @@ impl WriterEngine {
             }
         }
 
-        // Update folder marks (OvSynced + any sflags) and metadata.
+        // Update sync ranges (OvSynced), user marks (sflags), and
+        // group metadata.
         for (&folder_id, (epoch, nums)) in &folder_added_nums {
             let mut min_n = u32::MAX;
             let mut max_n = 0u32;
-            let (_, mut ver, mut ov_bm) = load_folder_mark_bitmap(
+            let (_, mut ver, mut ov_bm) = load_sync_range_bitmap(
                 &tx,
                 folder_id,
-                MarkKind::OvSynced,
+                SyncRange::OvSynced,
             )?;
             for &n in nums {
                 min_n = min_n.min(n);
@@ -1719,10 +1720,10 @@ impl WriterEngine {
                 ov_bm.insert(n);
             }
             ver += 1;
-            write_folder_mark_bitmap(
+            write_sync_range_bitmap(
                 &tx,
                 folder_id,
-                MarkKind::OvSynced,
+                SyncRange::OvSynced,
                 *epoch,
                 ver,
                 &ov_bm,
@@ -1752,12 +1753,12 @@ impl WriterEngine {
 
         for ((folder_id, kind), (epoch, nums)) in folder_sflags {
             let (_, mut ver, mut bm) =
-                load_folder_mark_bitmap(&tx, folder_id, kind)?;
+                load_group_mark_bitmap(&tx, folder_id, kind)?;
             for n in nums {
                 bm.insert(n);
             }
             ver += 1;
-            write_folder_mark_bitmap(
+            write_group_mark_bitmap(
                 &tx, folder_id, kind, epoch, ver, &bm,
             )?;
         }
@@ -1804,7 +1805,7 @@ impl WriterEngine {
 
         let (kind, set_bit) = op.target();
         let (_, mut version, mut bm) =
-            load_folder_mark_bitmap(&tx, folder.get(), kind)?;
+            load_group_mark_bitmap(&tx, folder.get(), kind)?;
 
         for &n in nums {
             if set_bit {
@@ -1814,7 +1815,7 @@ impl WriterEngine {
             }
         }
         version += 1;
-        write_folder_mark_bitmap(
+        write_group_mark_bitmap(
             &tx,
             folder.get(),
             kind,
@@ -1823,7 +1824,7 @@ impl WriterEngine {
             &bm,
         )?;
 
-        let unread = if kind == MarkKind::Read {
+        let unread = if kind == ArticleMark::Read {
             let new_unread =
                 compute_folder_unread(&tx, folder.get(), epoch, &bm)?;
             tx.execute(
@@ -1842,7 +1843,9 @@ impl WriterEngine {
         let mut affected_aids = HashSet::new();
         if matches!(
             kind,
-            MarkKind::Read | MarkKind::Ticked | MarkKind::Dormant
+            ArticleMark::Read
+                | ArticleMark::Ticked
+                | ArticleMark::Dormant
         ) {
             let mut stmt = tx.prepare_cached(concat!(
                 "SELECT aid FROM group_article ",
@@ -1865,7 +1868,7 @@ impl WriterEngine {
         // sharing an `aid` (crossposted via Xref, §2.3 & §3.5), while
         // keeping IMAP and other accounts strictly folder-local.
         if account_kind == "nntp"
-            && kind == MarkKind::Read
+            && kind == ArticleMark::Read
             && !affected_aids.is_empty()
         {
             let mut sib_nums: HashMap<i64, (i64, Vec<u32>)> =
@@ -1906,10 +1909,10 @@ impl WriterEngine {
             }
 
             for (sfid, (sepoch, snums)) in sib_nums {
-                let (_, mut sver, mut sbm) = load_folder_mark_bitmap(
+                let (_, mut sver, mut sbm) = load_group_mark_bitmap(
                     &tx,
                     sfid,
-                    MarkKind::Read,
+                    ArticleMark::Read,
                 )?;
                 for snum in snums {
                     if set_bit {
@@ -1919,10 +1922,10 @@ impl WriterEngine {
                     }
                 }
                 sver += 1;
-                write_folder_mark_bitmap(
+                write_group_mark_bitmap(
                     &tx,
                     sfid,
-                    MarkKind::Read,
+                    ArticleMark::Read,
                     sepoch,
                     sver,
                     &sbm,
@@ -2017,23 +2020,16 @@ impl WriterEngine {
 
         if epoch.get() == active_epoch {
             if displaced {
-                for mk in [
-                    MarkKind::Read,
-                    MarkKind::Ticked,
-                    MarkKind::Dormant,
-                    MarkKind::Expirable,
-                    MarkKind::Killed,
-                    MarkKind::Replied,
-                ] {
+                for mk in ArticleMark::ALL {
                     let (_, mut ver, mut bm) =
-                        load_folder_mark_bitmap(
+                        load_group_mark_bitmap(
                             &tx,
                             folder.get(),
                             mk,
                         )?;
                     if bm.remove(num) {
                         ver += 1;
-                        write_folder_mark_bitmap(
+                        write_group_mark_bitmap(
                             &tx,
                             folder.get(),
                             mk,
@@ -2045,44 +2041,44 @@ impl WriterEngine {
                 }
             }
             if (sflags & 1) != 0 {
-                let (_, mut ver, mut bm) = load_folder_mark_bitmap(
+                let (_, mut ver, mut bm) = load_group_mark_bitmap(
                     &tx,
                     folder.get(),
-                    MarkKind::Read,
+                    ArticleMark::Read,
                 )?;
                 bm.insert(num);
                 ver += 1;
-                write_folder_mark_bitmap(
+                write_group_mark_bitmap(
                     &tx,
                     folder.get(),
-                    MarkKind::Read,
+                    ArticleMark::Read,
                     active_epoch,
                     ver,
                     &bm,
                 )?;
             }
             if (sflags & 4) != 0 {
-                let (_, mut ver, mut bm) = load_folder_mark_bitmap(
+                let (_, mut ver, mut bm) = load_group_mark_bitmap(
                     &tx,
                     folder.get(),
-                    MarkKind::Ticked,
+                    ArticleMark::Ticked,
                 )?;
                 bm.insert(num);
                 ver += 1;
-                write_folder_mark_bitmap(
+                write_group_mark_bitmap(
                     &tx,
                     folder.get(),
-                    MarkKind::Ticked,
+                    ArticleMark::Ticked,
                     active_epoch,
                     ver,
                     &bm,
                 )?;
             }
 
-            let (_, _, read_bm) = load_folder_mark_bitmap(
+            let (_, _, read_bm) = load_group_mark_bitmap(
                 &tx,
                 folder.get(),
-                MarkKind::Read,
+                ArticleMark::Read,
             )?;
             let unread = compute_folder_unread(
                 &tx,
@@ -2172,10 +2168,10 @@ impl WriterEngine {
         }
 
         if epoch.get() == active_epoch {
-            let (_, _, read_bm) = load_folder_mark_bitmap(
+            let (_, _, read_bm) = load_group_mark_bitmap(
                 &tx,
                 folder.get(),
-                MarkKind::Read,
+                ArticleMark::Read,
             )?;
             let unread = compute_folder_unread(
                 &tx,
@@ -2301,9 +2297,16 @@ impl WriterEngine {
             )?;
             tx.execute(
                 concat!(
-                    "DELETE FROM marks ",
+                    "DELETE FROM mark ",
                     "WHERE grp = ?1 AND kind < 100 ",
                     "AND epoch != ?2"
+                ),
+                (folder.get(), new_epoch.get()),
+            )?;
+            tx.execute(
+                concat!(
+                    "DELETE FROM sync_range ",
+                    "WHERE grp = ?1 AND epoch != ?2"
                 ),
                 (folder.get(), new_epoch.get()),
             )?;
@@ -2315,10 +2318,10 @@ impl WriterEngine {
             )?;
         }
 
-        let (_, _, read_bm) = load_folder_mark_bitmap(
+        let (_, _, read_bm) = load_group_mark_bitmap(
             &tx,
             folder.get(),
-            MarkKind::Read,
+            ArticleMark::Read,
         )?;
         let unread = compute_folder_unread(
             &tx,
@@ -2516,19 +2519,9 @@ impl WriterEngine {
     fn mark_group_ranges(
         &mut self,
         folder: GroupId,
-        kind: MarkKind,
+        kind: SyncRange,
         ranges: &[(u32, u32)],
     ) -> Result<(), StoreError> {
-        if !matches!(kind, MarkKind::OvSynced | MarkKind::ServerGone)
-        {
-            return Err(StoreError::InvalidInput(
-                concat!(
-                    "mark_group_ranges only supports ",
-                    "OvSynced and ServerGone"
-                )
-                .to_owned(),
-            ));
-        }
         if ranges.is_empty() {
             return Ok(());
         }
@@ -2547,14 +2540,14 @@ impl WriterEngine {
                 ))
             })?;
         let (_, mut ver, mut bm) =
-            load_folder_mark_bitmap(&tx, folder.get(), kind)?;
+            load_sync_range_bitmap(&tx, folder.get(), kind)?;
         for &(lo, hi) in ranges {
             if lo <= hi {
                 bm.insert_range(lo..=hi);
             }
         }
         ver += 1;
-        write_folder_mark_bitmap(
+        write_sync_range_bitmap(
             &tx,
             folder.get(),
             kind,
@@ -2654,27 +2647,19 @@ impl WriterEngine {
 
         // 3. Archive old mark bitmaps at kind = 100 + old_kind and
         //    translate active marks via old_num -> aid -> new_num.
-        let user_kinds = [
-            MarkKind::Read,
-            MarkKind::Ticked,
-            MarkKind::Dormant,
-            MarkKind::Expirable,
-            MarkKind::Killed,
-            MarkKind::Replied,
-        ];
         let mut marks_migrated = 0usize;
         let mut marks_dropped = 0usize;
         let mut new_read_bm = RoaringBitmap::new();
 
-        for kind in user_kinds {
+        for kind in ArticleMark::ALL {
             let (bm_epoch, old_ver, old_bm) =
-                load_folder_mark_bitmap(&tx, folder.get(), kind)?;
+                load_group_mark_bitmap(&tx, folder.get(), kind)?;
             if !old_bm.is_empty() {
                 let archive_kind = 100 + kind as i64;
                 let blob = serialize_bitmap(&old_bm)?;
                 tx.execute(
                     concat!(
-                        "INSERT INTO marks(",
+                        "INSERT INTO mark(",
                         "grp, kind, epoch, bitmap, version",
                         ") VALUES (?1, ?2, ?3, ?4, ?5) ",
                         "ON CONFLICT(grp, kind) DO UPDATE SET ",
@@ -2703,10 +2688,10 @@ impl WriterEngine {
                     marks_dropped += 1;
                 }
             }
-            if kind == MarkKind::Read {
+            if kind == ArticleMark::Read {
                 new_read_bm = migrated_bm.clone();
             }
-            write_folder_mark_bitmap(
+            write_group_mark_bitmap(
                 &tx,
                 folder.get(),
                 kind,
@@ -2717,13 +2702,13 @@ impl WriterEngine {
         }
 
         // 4. Reset OvSynced and ServerGone for the new epoch.
-        for reset_kind in [MarkKind::OvSynced, MarkKind::ServerGone] {
-            let (_, ver, _) = load_folder_mark_bitmap(
+        for reset_kind in SyncRange::ALL {
+            let (_, ver, _) = load_sync_range_bitmap(
                 &tx,
                 folder.get(),
                 reset_kind,
             )?;
-            write_folder_mark_bitmap(
+            write_sync_range_bitmap(
                 &tx,
                 folder.get(),
                 reset_kind,
@@ -3220,7 +3205,7 @@ fn recalc_global_marks_in_tx(
         return Ok(Vec::new());
     }
 
-    let folder_marks = load_all_agg_folder_marks(tx)?;
+    let group_marks = load_all_agg_group_marks(tx)?;
     let mut sets: [Vec<u32>; 4] = Default::default();
     let mut clears: [Vec<u32>; 4] = Default::default();
 
@@ -3233,7 +3218,7 @@ fn recalc_global_marks_in_tx(
             continue;
         };
         let (r, t, d, p) =
-            compute_aid_global_state(tx, aid, &folder_marks)?;
+            compute_aid_global_state(tx, aid, &group_marks)?;
         let desired = [r, t, d, p];
         for kind in GlobalMarkKind::ALL {
             let idx = kind as usize;
@@ -3327,10 +3312,10 @@ fn ensure_group_in_tx(
     Ok(id)
 }
 
-fn write_folder_mark_bitmap(
+fn write_group_mark_bitmap(
     tx: &Transaction<'_>,
-    folder_id: i64,
-    kind: MarkKind,
+    group_id: i64,
+    kind: ArticleMark,
     epoch: i64,
     version: i64,
     bm: &RoaringBitmap,
@@ -3338,7 +3323,7 @@ fn write_folder_mark_bitmap(
     let blob = serialize_bitmap(bm)?;
     tx.execute(
         concat!(
-            "INSERT INTO marks(",
+            "INSERT INTO mark(",
             "grp, kind, epoch, bitmap, version",
             ") VALUES (?1, ?2, ?3, ?4, ?5) ",
             "ON CONFLICT(grp, kind) DO UPDATE SET ",
@@ -3346,7 +3331,31 @@ fn write_folder_mark_bitmap(
             "bitmap = excluded.bitmap, ",
             "version = excluded.version",
         ),
-        (folder_id, kind as i64, epoch, blob, version),
+        (group_id, kind as i64, epoch, blob, version),
+    )?;
+    Ok(())
+}
+
+fn write_sync_range_bitmap(
+    tx: &Transaction<'_>,
+    group_id: i64,
+    kind: SyncRange,
+    epoch: i64,
+    version: i64,
+    bm: &RoaringBitmap,
+) -> Result<(), StoreError> {
+    let blob = serialize_bitmap(bm)?;
+    tx.execute(
+        concat!(
+            "INSERT INTO sync_range(",
+            "grp, kind, epoch, bitmap, version",
+            ") VALUES (?1, ?2, ?3, ?4, ?5) ",
+            "ON CONFLICT(grp, kind) DO UPDATE SET ",
+            "epoch = excluded.epoch, ",
+            "bitmap = excluded.bitmap, ",
+            "version = excluded.version",
+        ),
+        (group_id, kind as i64, epoch, blob, version),
     )?;
     Ok(())
 }
@@ -3511,11 +3520,10 @@ mod tests {
                 .contains(aid_im.get() as u32)
         );
 
-        // 3. mark_group_ranges rejects MarkKind::Read.
-        assert!(
-            w.mark_group_ranges(fa, MarkKind::Read, vec![(1, 5)])
-                .is_err()
-        );
+        // 3. mark_group_ranges writes to sync_range independently of
+        //    user article marks (ArticleMark vs SyncRange split).
+        w.mark_group_ranges(fa, SyncRange::OvSynced, vec![(1, 5)])
+            .map_err(|e| e.to_string())?;
 
         // 4. add_membership ON CONFLICT updates displaced old_aid.
         let aid_old = w
@@ -4092,10 +4100,10 @@ mod tests {
                     [],
                     |r| r.get(0),
                 )?;
-                let (_, _, exp_bm) = load_folder_mark_bitmap(
+                let (_, _, exp_bm) = load_group_mark_bitmap(
                     tx,
                     gid.get(),
-                    MarkKind::Expirable,
+                    ArticleMark::Expirable,
                 )?;
                 Ok((u, k, q, exp_bm.contains(99)))
             })

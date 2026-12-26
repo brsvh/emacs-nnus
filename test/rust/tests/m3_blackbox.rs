@@ -407,7 +407,10 @@ fn cli_import_mark_stats_verify_and_100x_sigkill_recovery()
         serde_json::from_slice(&verify.stdout)
             .map_err(|e| e.to_string())?;
     assert_eq!(ver_val["ok"], true);
-    assert_eq!(ver_val["strict_tables"], 20);
+    assert_eq!(
+        ver_val["strict_tables"],
+        nnus_store::EXPECTED_TABLES.len()
+    );
     assert_eq!(ver_val["global_marks_exact"], true);
 
     // 3. 100x SIGKILL crash injection across write paths W1-W4.

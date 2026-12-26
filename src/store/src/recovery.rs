@@ -27,7 +27,7 @@ use serde::Serialize;
 
 use crate::StoreError;
 use crate::marks::{
-    GlobalMarkKind, GlobalMarks, JournalOp, MarkKind,
+    ArticleMark, GlobalMarkKind, GlobalMarks, JournalOp, SyncRange,
     decode_aids_blob, deserialize_bitmap, serialize_bitmap,
 };
 use crate::state::{
@@ -67,23 +67,23 @@ pub(crate) fn read_marks_seq(
     Ok(seq.unwrap_or(0))
 }
 
-/// Load a single active-epoch folder mark bitmap from SQLite
+/// Load a single active-epoch group user mark bitmap from `mark`
 /// (empty if absent or if the stored row belongs to an older epoch).
-pub(crate) fn load_folder_mark_bitmap(
+pub(crate) fn load_group_mark_bitmap(
     conn: &Connection,
-    folder_id: i64,
-    kind: MarkKind,
+    group_id: i64,
+    kind: ArticleMark,
 ) -> Result<(i64, i64, RoaringBitmap), StoreError> {
     let row: Option<(i64, i64, Vec<u8>)> = conn
         .query_row(
             concat!(
                 "SELECT m.epoch, m.version, m.bitmap ",
-                "FROM marks m ",
+                "FROM mark m ",
                 "JOIN group_info f ON f.id = m.grp ",
                 "AND m.epoch = f.epoch ",
                 "WHERE m.grp = ?1 AND m.kind = ?2"
             ),
-            (folder_id, kind as i64),
+            (group_id, kind as i64),
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
@@ -95,14 +95,42 @@ pub(crate) fn load_folder_mark_bitmap(
     }
 }
 
-/// Load all active-epoch `(folder_id, kind)` bitmaps for `Read`,
-/// `Ticked`, and `Dormant`.
-pub(crate) fn load_all_agg_folder_marks(
+/// Load a single active-epoch sync range bitmap from `sync_range`
+/// (empty if absent or if the stored row belongs to an older epoch).
+pub(crate) fn load_sync_range_bitmap(
     conn: &Connection,
-) -> Result<HashMap<(i64, MarkKind), RoaringBitmap>, StoreError> {
+    group_id: i64,
+    kind: SyncRange,
+) -> Result<(i64, i64, RoaringBitmap), StoreError> {
+    let row: Option<(i64, i64, Vec<u8>)> = conn
+        .query_row(
+            concat!(
+                "SELECT s.epoch, s.version, s.bitmap ",
+                "FROM sync_range s ",
+                "JOIN group_info f ON f.id = s.grp ",
+                "AND s.epoch = f.epoch ",
+                "WHERE s.grp = ?1 AND s.kind = ?2"
+            ),
+            (group_id, kind as i64),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    match row {
+        Some((epoch, version, blob)) => {
+            Ok((epoch, version, deserialize_bitmap(&blob)?))
+        }
+        None => Ok((0, 0, RoaringBitmap::new())),
+    }
+}
+
+/// Load all active-epoch `(group_id, kind)` bitmaps for `Read`,
+/// `Ticked`, and `Dormant`.
+pub(crate) fn load_all_agg_group_marks(
+    conn: &Connection,
+) -> Result<HashMap<(i64, ArticleMark), RoaringBitmap>, StoreError> {
     let mut map = HashMap::new();
     let mut stmt = conn.prepare(concat!(
-        "SELECT m.grp, m.kind, m.bitmap FROM marks m ",
+        "SELECT m.grp, m.kind, m.bitmap FROM mark m ",
         "JOIN group_info f ON f.id = m.grp AND m.epoch = f.epoch ",
         "WHERE m.kind IN (0, 1, 2)"
     ))?;
@@ -114,21 +142,21 @@ pub(crate) fn load_all_agg_folder_marks(
         ))
     })?;
     for row in rows {
-        let (folder, kind_raw, blob) = row?;
-        if let Some(kind) = MarkKind::from_i64(kind_raw) {
-            map.insert((folder, kind), deserialize_bitmap(&blob)?);
+        let (group, kind_raw, blob) = row?;
+        if let Some(kind) = ArticleMark::from_i64(kind_raw) {
+            map.insert((group, kind), deserialize_bitmap(&blob)?);
         }
     }
     Ok(map)
 }
 
 /// Compute the 4 global mark bits `(read_all, ticked_any,
-/// pinned)` for a single `aid` directly from `membership`, `marks`,
-/// and `message.state`.
+/// dormant_any, persistent)` for a single `aid` directly from
+/// `group_article`, `mark`, and `article.state`.
 pub(crate) fn compute_aid_global_state(
     conn: &Connection,
     aid: i64,
-    folder_marks: &HashMap<(i64, MarkKind), RoaringBitmap>,
+    group_marks: &HashMap<(i64, ArticleMark), RoaringBitmap>,
 ) -> Result<(bool, bool, bool, bool), StoreError> {
     let state: Option<i64> = conn
         .query_row(
@@ -160,22 +188,22 @@ pub(crate) fn compute_aid_global_state(
             continue;
         };
         has_active = true;
-        let is_read = folder_marks
-            .get(&(folder, MarkKind::Read))
+        let is_read = group_marks
+            .get(&(folder, ArticleMark::Read))
             .is_some_and(|bm| bm.contains(num));
         if !is_read {
             all_read = false;
         }
         if !ticked_any
-            && folder_marks
-                .get(&(folder, MarkKind::Ticked))
+            && group_marks
+                .get(&(folder, ArticleMark::Ticked))
                 .is_some_and(|bm| bm.contains(num))
         {
             ticked_any = true;
         }
         if !dormant_any
-            && folder_marks
-                .get(&(folder, MarkKind::Dormant))
+            && group_marks
+                .get(&(folder, ArticleMark::Dormant))
                 .is_some_and(|bm| bm.contains(num))
         {
             dormant_any = true;
@@ -200,7 +228,7 @@ pub(crate) fn rebuild_global_marks_from_truth(
     conn: &Connection,
 ) -> Result<GlobalMarks, StoreError> {
     let seq = read_marks_seq(conn)?;
-    let folder_marks = load_all_agg_folder_marks(conn)?;
+    let group_marks = load_all_agg_group_marks(conn)?;
 
     let mut active_aids = RoaringBitmap::new();
     let mut unread_aids = RoaringBitmap::new();
@@ -230,20 +258,20 @@ pub(crate) fn rebuild_global_marks_from_truth(
             };
             active_aids.insert(aid);
 
-            let is_read = folder_marks
-                .get(&(folder, MarkKind::Read))
+            let is_read = group_marks
+                .get(&(folder, ArticleMark::Read))
                 .is_some_and(|bm| bm.contains(num));
             if !is_read {
                 unread_aids.insert(aid);
             }
-            if folder_marks
-                .get(&(folder, MarkKind::Ticked))
+            if group_marks
+                .get(&(folder, ArticleMark::Ticked))
                 .is_some_and(|bm| bm.contains(num))
             {
                 ticked_any.insert(aid);
             }
-            if folder_marks
-                .get(&(folder, MarkKind::Dormant))
+            if group_marks
+                .get(&(folder, ArticleMark::Dormant))
                 .is_some_and(|bm| bm.contains(num))
             {
                 dormant_any.insert(aid);
@@ -588,7 +616,7 @@ pub fn recover_connection(
         let mut updates = Vec::new();
         for (gid, epoch, cached_unread) in folders {
             let (_, _, read_bm) =
-                load_folder_mark_bitmap(conn, gid, MarkKind::Read)?;
+                load_group_mark_bitmap(conn, gid, ArticleMark::Read)?;
             let truth_unread =
                 compute_folder_unread(conn, gid, epoch, &read_bm)?;
             if truth_unread != cached_unread {
@@ -655,7 +683,7 @@ fn spot_check_global_marks(
         .query_map((step, SPOT_CHECK_LIMIT as i64), |r| r.get(0))?
         .collect::<Result<Vec<_>, _>>()?;
 
-    let folder_marks = load_all_agg_folder_marks(conn)?;
+    let group_marks = load_all_agg_group_marks(conn)?;
     let mut checked = 0usize;
 
     for aid in aids {
@@ -663,7 +691,7 @@ fn spot_check_global_marks(
             continue;
         };
         let (r, t, d, p) =
-            compute_aid_global_state(conn, aid, &folder_marks)?;
+            compute_aid_global_state(conn, aid, &group_marks)?;
         checked += 1;
         if gm.bitmap(GlobalMarkKind::ReadAll).contains(aid_u32) != r
             || gm.bitmap(GlobalMarkKind::TickedAny).contains(aid_u32)

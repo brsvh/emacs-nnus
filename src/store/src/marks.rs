@@ -13,8 +13,8 @@
 // You should have received a copy of the GNU General Public License
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
-//! Dual-space `RoaringBitmap` types for folder `marks` and global
-//! `aid` state (`global_marks`).
+//! Dual-space `RoaringBitmap` types for group `mark`, `sync_range`,
+//! and global `aid` state (`global_marks`).
 
 use std::io::Cursor;
 
@@ -23,10 +23,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::StoreError;
 
-/// Folder-local bitmap category stored in `marks(folder, kind)`.
+/// User-level group-local mark category stored in `mark(grp, kind)`.
+///
+/// Discriminants preserve `v1`/`v2` values (including `Replied = 7`)
+/// so chained `R0` migrations keep existing bitmaps bit-identical.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(i64)]
-pub enum MarkKind {
+pub enum ArticleMark {
     /// Article has been read (`0`).
     Read = 0,
     /// Article is ticked/flagged (`1`).
@@ -37,16 +40,22 @@ pub enum MarkKind {
     Expirable = 3,
     /// Article was killed (`4`).
     Killed = 4,
-    /// Overview header range already synchronized (`5`).
-    OvSynced = 5,
-    /// Article number fell below remote low watermark (`6`).
-    ServerGone = 6,
     /// User replied to article (`7`).
     Replied = 7,
 }
 
-impl MarkKind {
-    /// Convert SQLite integer code to [`MarkKind`].
+impl ArticleMark {
+    /// All six user article mark kinds.
+    pub const ALL: [Self; 6] = [
+        Self::Read,
+        Self::Ticked,
+        Self::Dormant,
+        Self::Expirable,
+        Self::Killed,
+        Self::Replied,
+    ];
+
+    /// Convert SQLite integer code to [`ArticleMark`].
     #[must_use]
     pub const fn from_i64(val: i64) -> Option<Self> {
         match val {
@@ -55,9 +64,33 @@ impl MarkKind {
             2 => Some(Self::Dormant),
             3 => Some(Self::Expirable),
             4 => Some(Self::Killed),
+            7 => Some(Self::Replied),
+            _ => None,
+        }
+    }
+}
+
+/// Internal protocol synchronization range stored in
+/// `sync_range(grp, kind)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(i64)]
+pub enum SyncRange {
+    /// Overview header range already synchronized (`5`).
+    OvSynced = 5,
+    /// Article number fell below remote low watermark (`6`).
+    ServerGone = 6,
+}
+
+impl SyncRange {
+    /// All internal synchronization range kinds.
+    pub const ALL: [Self; 2] = [Self::OvSynced, Self::ServerGone];
+
+    /// Convert SQLite integer code to [`SyncRange`].
+    #[must_use]
+    pub const fn from_i64(val: i64) -> Option<Self> {
+        match val {
             5 => Some(Self::OvSynced),
             6 => Some(Self::ServerGone),
-            7 => Some(Self::Replied),
             _ => None,
         }
     }
@@ -126,21 +159,33 @@ pub enum MarkOp {
     Expirable,
     /// Clear `Expirable` bit.
     Unexpirable,
+    /// Set `Killed` bit.
+    Kill,
+    /// Clear `Killed` bit.
+    Unkill,
+    /// Set `Replied` bit.
+    Replied,
+    /// Clear `Replied` bit.
+    Unreplied,
 }
 
 impl MarkOp {
-    /// Return `(MarkKind, set_bit)` pair for this operation.
+    /// Return `(ArticleMark, set_bit)` pair for this operation.
     #[must_use]
-    pub const fn target(self) -> (MarkKind, bool) {
+    pub const fn target(self) -> (ArticleMark, bool) {
         match self {
-            Self::Read => (MarkKind::Read, true),
-            Self::Unread => (MarkKind::Read, false),
-            Self::Tick => (MarkKind::Ticked, true),
-            Self::Untick => (MarkKind::Ticked, false),
-            Self::Dormant => (MarkKind::Dormant, true),
-            Self::Undormant => (MarkKind::Dormant, false),
-            Self::Expirable => (MarkKind::Expirable, true),
-            Self::Unexpirable => (MarkKind::Expirable, false),
+            Self::Read => (ArticleMark::Read, true),
+            Self::Unread => (ArticleMark::Read, false),
+            Self::Tick => (ArticleMark::Ticked, true),
+            Self::Untick => (ArticleMark::Ticked, false),
+            Self::Dormant => (ArticleMark::Dormant, true),
+            Self::Undormant => (ArticleMark::Dormant, false),
+            Self::Expirable => (ArticleMark::Expirable, true),
+            Self::Unexpirable => (ArticleMark::Expirable, false),
+            Self::Kill => (ArticleMark::Killed, true),
+            Self::Unkill => (ArticleMark::Killed, false),
+            Self::Replied => (ArticleMark::Replied, true),
+            Self::Unreplied => (ArticleMark::Replied, false),
         }
     }
 
@@ -156,6 +201,10 @@ impl MarkOp {
             "undormant" => Some(Self::Undormant),
             "expirable" => Some(Self::Expirable),
             "unexpirable" => Some(Self::Unexpirable),
+            "kill" => Some(Self::Kill),
+            "unkill" => Some(Self::Unkill),
+            "replied" => Some(Self::Replied),
+            "unreplied" => Some(Self::Unreplied),
             _ => None,
         }
     }

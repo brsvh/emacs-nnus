@@ -28,10 +28,10 @@ use serde::Serialize;
 
 use crate::StoreError;
 use crate::hash::{mid_hash, normalize_mid};
-use crate::marks::{GlobalMarkKind, MarkKind};
+use crate::marks::{ArticleMark, GlobalMarkKind, SyncRange};
 use crate::recovery::{
     compute_folder_unread, load_and_replay_global_marks,
-    load_folder_mark_bitmap, read_marks_seq,
+    load_group_mark_bitmap, load_sync_range_bitmap, read_marks_seq,
     rebuild_global_marks_from_truth,
 };
 use crate::schema::{EXPECTED_TABLES, apply_pragmas};
@@ -568,11 +568,13 @@ impl StoreReader {
             tables.iter().filter(|(_, s)| *s == 1).count();
         let names: Vec<&str> =
             tables.iter().map(|(n, _)| n.as_str()).collect();
-        let all_strict =
-            names == EXPECTED_TABLES && strict_tables == 20;
+        let expected_tables = EXPECTED_TABLES.len();
+        let all_strict = names == EXPECTED_TABLES
+            && strict_tables == expected_tables;
         if !all_strict {
             errors.push(format!(
-                "expected 20 STRICT tables, got {} ({} STRICT)",
+                "expected {} STRICT tables, got {} ({} STRICT)",
+                expected_tables,
                 tables.len(),
                 strict_tables
             ));
@@ -586,10 +588,10 @@ impl StoreReader {
             .collect::<Result<Vec<_>, _>>()?;
         let mut unread_mismatches = 0usize;
         for (gid, epoch, cached) in folders {
-            let (_, _, read_bm) = load_folder_mark_bitmap(
+            let (_, _, read_bm) = load_group_mark_bitmap(
                 &self.conn,
                 gid,
-                MarkKind::Read,
+                ArticleMark::Read,
             )?;
             let truth = compute_folder_unread(
                 &self.conn, gid, epoch, &read_bm,
@@ -717,15 +719,15 @@ impl StoreReader {
                 folder.get()
             )));
         };
-        let (_, _, ov_synced) = load_folder_mark_bitmap(
+        let (_, _, ov_synced) = load_sync_range_bitmap(
             &self.conn,
             folder.get(),
-            MarkKind::OvSynced,
+            SyncRange::OvSynced,
         )?;
-        let (_, _, server_gone) = load_folder_mark_bitmap(
+        let (_, _, server_gone) = load_sync_range_bitmap(
             &self.conn,
             folder.get(),
-            MarkKind::ServerGone,
+            SyncRange::ServerGone,
         )?;
         Ok(GroupSyncState {
             id: folder,

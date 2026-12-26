@@ -32,8 +32,9 @@ pub use hash::{
     parse_rfc2822_timestamp, subj_hash,
 };
 pub use marks::{
-    GlobalMarkKind, GlobalMarks, JournalOp, MarkKind, MarkOp,
-    deserialize_bitmap, parse_num_ranges, serialize_bitmap,
+    ArticleMark, GlobalMarkKind, GlobalMarks, JournalOp, MarkOp,
+    SyncRange, deserialize_bitmap, parse_num_ranges,
+    serialize_bitmap,
 };
 pub use reader::{
     ArticleRecord, DbStats, FetchSelector, GlobalMarkCounts,

@@ -1,5 +1,5 @@
 -- Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>
--- Complete 20-table SQLite STRICT schema for nnus (schema_version = 2).
+-- SQLite STRICT schema for nnus (schema_version = 3).
 
 CREATE TABLE IF NOT EXISTS meta(
   key   TEXT PRIMARY KEY,
@@ -94,7 +94,16 @@ CREATE TABLE IF NOT EXISTS group_article_kw(
   PRIMARY KEY (grp, epoch, artnum, kw)
 ) WITHOUT ROWID, STRICT;
 
-CREATE TABLE IF NOT EXISTS marks(
+CREATE TABLE IF NOT EXISTS mark(
+  grp     INTEGER NOT NULL,
+  kind    INTEGER NOT NULL,
+  epoch   INTEGER NOT NULL,
+  bitmap  BLOB NOT NULL,
+  version INTEGER NOT NULL,
+  PRIMARY KEY (grp, kind)
+) WITHOUT ROWID, STRICT;
+
+CREATE TABLE IF NOT EXISTS sync_range(
   grp     INTEGER NOT NULL,
   kind    INTEGER NOT NULL,
   epoch   INTEGER NOT NULL,

@@ -27,8 +27,8 @@ use nnus_nntp::{
     MAX_IN_FLIGHT_DEFAULT, NntpConn, RawOverview, VerbAudit,
 };
 use nnus_store::{
-    EpochRemapResult, MarkKind, OverviewRow, StoreReader,
-    StoreWriter, mid_hash,
+    EpochRemapResult, OverviewRow, StoreReader, StoreWriter,
+    SyncRange, mid_hash,
 };
 use nnus_thread::{
     rethread, stitch_overview_batch, verify_thread_invariants,
@@ -191,7 +191,7 @@ enum WriterMsg {
     },
     MarkRanges {
         folder: GroupId,
-        kind: MarkKind,
+        kind: SyncRange,
         ranges: Vec<(u32, u32)>,
     },
     Watermarks {
@@ -380,7 +380,7 @@ async fn sync_nntp_overviews_inner(
             let mut pending: Vec<OverviewRow> =
                 Vec::with_capacity(db_batch);
             let mut pending_marks: HashMap<
-                (GroupId, MarkKind),
+                (GroupId, SyncRange),
                 Vec<(u32, u32)>,
             > = HashMap::new();
             let mut pending_watermarks: PendingWatermarkMap =
@@ -661,7 +661,10 @@ type PendingWatermarkMap = HashMap<
 
 async fn flush_marks_and_watermarks(
     writer: &Arc<StoreWriter>,
-    pending_marks: &mut HashMap<(GroupId, MarkKind), Vec<(u32, u32)>>,
+    pending_marks: &mut HashMap<
+        (GroupId, SyncRange),
+        Vec<(u32, u32)>,
+    >,
     pending_watermarks: &mut PendingWatermarkMap,
 ) -> Result<(), SyncError> {
     if pending_marks.is_empty() && pending_watermarks.is_empty() {
@@ -790,7 +793,7 @@ async fn run_sync_worker(
             if gone_lo <= gone_hi {
                 tx.send(WriterMsg::MarkRanges {
                     folder: gid,
-                    kind: MarkKind::ServerGone,
+                    kind: SyncRange::ServerGone,
                     ranges: vec![(gone_lo, gone_hi)],
                 })
                 .await
@@ -865,7 +868,7 @@ async fn run_sync_worker(
             // Mark entire scanned range in OvSynced (incl. holes).
             tx.send(WriterMsg::MarkRanges {
                 folder: gid,
-                kind: MarkKind::OvSynced,
+                kind: SyncRange::OvSynced,
                 ranges: wave.to_vec(),
             })
             .await
@@ -1032,7 +1035,7 @@ async fn backfill_nntp_group_inner(
                         move || {
                             w.mark_group_ranges(
                                 gid,
-                                MarkKind::ServerGone,
+                                SyncRange::ServerGone,
                                 vec![(gone_lo, gone_hi)],
                             )
                         }
@@ -1055,7 +1058,7 @@ async fn backfill_nntp_group_inner(
                         move || {
                             w.mark_group_ranges(
                                 gid,
-                                MarkKind::ServerGone,
+                                SyncRange::ServerGone,
                                 vec![(gone_lo, gone_hi)],
                             )
                         }
@@ -1101,7 +1104,7 @@ async fn backfill_nntp_group_inner(
                             }
                             w.mark_group_ranges(
                                 gid,
-                                MarkKind::OvSynced,
+                                SyncRange::OvSynced,
                                 wave_vec,
                             )?;
                             Ok(())

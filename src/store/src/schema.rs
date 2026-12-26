@@ -24,10 +24,10 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use crate::StoreError;
 
 /// Current `meta.sqlite` schema version.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
-/// All 20 `STRICT` tables defined by §3.3 (schema version 2).
-pub const EXPECTED_TABLES: [&str; 20] = [
+/// All `STRICT` tables defined by §3.3 (schema version 3).
+pub const EXPECTED_TABLES: [&str; 21] = [
     "article",
     "article_rev",
     "crypto_status",
@@ -41,12 +41,13 @@ pub const EXPECTED_TABLES: [&str; 20] = [
     "group_info",
     "index_queue",
     "keyword",
-    "marks",
+    "mark",
     "meta",
     "pack",
     "send_queue",
     "server",
     "sync_oplog",
+    "sync_range",
     "zdict",
 ];
 
@@ -93,6 +94,30 @@ const MIGRATE_V1_TO_V2_SQL: &str = concat!(
     "CREATE INDEX sync_oplog_pending ON sync_oplog(grp, state) ",
     "WHERE state IN (0, 1);",
     "CREATE INDEX send_queue_due ON send_queue(state, next_try);",
+);
+
+const MIGRATE_V2_TO_V3_SQL: &str = concat!(
+    "CREATE TABLE IF NOT EXISTS mark(",
+    "grp INTEGER NOT NULL, ",
+    "kind INTEGER NOT NULL, ",
+    "epoch INTEGER NOT NULL, ",
+    "bitmap BLOB NOT NULL, ",
+    "version INTEGER NOT NULL, ",
+    "PRIMARY KEY (grp, kind)) WITHOUT ROWID, STRICT;",
+    "CREATE TABLE IF NOT EXISTS sync_range(",
+    "grp INTEGER NOT NULL, ",
+    "kind INTEGER NOT NULL, ",
+    "epoch INTEGER NOT NULL, ",
+    "bitmap BLOB NOT NULL, ",
+    "version INTEGER NOT NULL, ",
+    "PRIMARY KEY (grp, kind)) WITHOUT ROWID, STRICT;",
+    "INSERT INTO mark(grp, kind, epoch, bitmap, version) ",
+    "SELECT grp, kind, epoch, bitmap, version FROM marks ",
+    "WHERE kind IN (0, 1, 2, 3, 4, 7) OR kind >= 100;",
+    "INSERT INTO sync_range(grp, kind, epoch, bitmap, version) ",
+    "SELECT grp, kind, epoch, bitmap, version FROM marks ",
+    "WHERE kind IN (5, 6);",
+    "DROP TABLE marks;",
 );
 
 /// Configure WAL, page size, cache, and foreign keys on `conn`.
@@ -204,6 +229,10 @@ pub fn init_or_migrate_schema(
     if version == 1 {
         migrate_v1_to_v2(conn, db_path)?;
         version = 2;
+    }
+    if version == 2 {
+        migrate_v2_to_v3(conn)?;
+        version = 3;
     }
 
     debug_assert_eq!(version, SCHEMA_VERSION);
@@ -359,6 +388,32 @@ fn migrate_v1_to_v2(
         }
         return Err(err);
     }
+    Ok(())
+}
+
+fn migrate_v2_to_v3(conn: &mut Connection) -> Result<(), StoreError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(MIGRATE_V2_TO_V3_SQL)?;
+    tx.execute(
+        "UPDATE meta SET value = 3 WHERE key = 'schema_version'",
+        [],
+    )?;
+    let fk_violations: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM pragma_foreign_key_check",
+        [],
+        |r| r.get(0),
+    )?;
+    if fk_violations != 0 {
+        return Err(StoreError::VerificationFailed(format!(
+            concat!(
+                "v2->v3 migration detected {} ",
+                "foreign key violations",
+            ),
+            fk_violations,
+        )));
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -599,6 +654,34 @@ mod tests {
             [&abs_old],
         )?;
 
+        // Insert representative user marks (incl. Replied = 7 and
+        // archived epoch mark = 100) plus sync ranges (5, 6) into
+        // v1 `marks` to verify v1 -> v2 -> v3 split fidelity.
+        let mut bm_replied = roaring::RoaringBitmap::new();
+        bm_replied.insert(42);
+        let mut bm_arch = roaring::RoaringBitmap::new();
+        bm_arch.insert(7);
+        let mut bm_ov = roaring::RoaringBitmap::new();
+        bm_ov.insert_range(1..=100);
+        let mut bm_gone = roaring::RoaringBitmap::new();
+        bm_gone.insert_range(1..=5);
+        conn.execute(
+            concat!(
+                "INSERT INTO marks(folder, kind, epoch, bitmap, ",
+                "version) VALUES ",
+                "(1, 7, 0, ?1, 3), ",
+                "(1, 100, 0, ?2, 1), ",
+                "(1, 5, 0, ?3, 2), ",
+                "(1, 6, 0, ?4, 1)",
+            ),
+            (
+                crate::marks::serialize_bitmap(&bm_replied)?,
+                crate::marks::serialize_bitmap(&bm_arch)?,
+                crate::marks::serialize_bitmap(&bm_ov)?,
+                crate::marks::serialize_bitmap(&bm_gone)?,
+            ),
+        )?;
+
         // Simulate crash AFTER fs::rename(archive -> persistent)
         // succeeded but BEFORE SQLite COMMIT: archive/ is already
         // gone and persistent/ already exists while schema is v1.
@@ -614,7 +697,60 @@ mod tests {
             [],
             |r| r.get(0),
         )?;
-        assert_eq!(ver, 2);
+        assert_eq!(ver, SCHEMA_VERSION);
+
+        // Verify v1 `marks` split cleanly into `mark` + `sync_range`.
+        let replied_blob: Vec<u8> = conn.query_row(
+            "SELECT bitmap FROM mark WHERE grp = 1 AND kind = 7",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(
+            crate::marks::deserialize_bitmap(&replied_blob)?,
+            bm_replied
+        );
+        let arch_blob: Vec<u8> = conn.query_row(
+            "SELECT bitmap FROM mark WHERE grp = 1 AND kind = 100",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(
+            crate::marks::deserialize_bitmap(&arch_blob)?,
+            bm_arch
+        );
+        let ov_blob: Vec<u8> = conn.query_row(
+            concat!(
+                "SELECT bitmap FROM sync_range ",
+                "WHERE grp = 1 AND kind = 5",
+            ),
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(
+            crate::marks::deserialize_bitmap(&ov_blob)?,
+            bm_ov
+        );
+        let gone_blob: Vec<u8> = conn.query_row(
+            concat!(
+                "SELECT bitmap FROM sync_range ",
+                "WHERE grp = 1 AND kind = 6",
+            ),
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(
+            crate::marks::deserialize_bitmap(&gone_blob)?,
+            bm_gone
+        );
+        let old_marks_exists: i64 = conn.query_row(
+            concat!(
+                "SELECT COUNT(*) FROM sqlite_master ",
+                "WHERE type = 'table' AND name = 'marks'",
+            ),
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(old_marks_exists, 0);
 
         let p1: String = conn.query_row(
             "SELECT path FROM pack WHERE id = 1",
@@ -646,10 +782,10 @@ mod tests {
         )?;
         assert_eq!(p3, "/tmp/archive/cache/pk-000003.nnpk");
 
-        // Re-running init_or_migrate_schema on v2 is a no-op.
+        // Re-running init_or_migrate_schema on v3 is a no-op.
         let prev2 =
             init_or_migrate_schema(&mut conn, Some(&db_path))?;
-        assert_eq!(prev2, 2);
+        assert_eq!(prev2, SCHEMA_VERSION);
 
         drop(conn);
         let _ = fs::remove_dir_all(&base);

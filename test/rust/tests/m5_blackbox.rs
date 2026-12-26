@@ -347,7 +347,7 @@ async fn mock_holes_out_of_order_rising_low_and_epoch_reset()
                 |r| r.get(0),
             )?;
             let a: i64 = c.query_row(
-                "SELECT count(*) FROM marks WHERE kind = 100",
+                "SELECT count(*) FROM mark WHERE kind = 100",
                 [],
                 |r| r.get(0),
             )?;
