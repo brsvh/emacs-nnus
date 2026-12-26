@@ -29,16 +29,21 @@ Added 'nnus-faces.el', 'nnus-window.el', and 'nnus-group.el' backing
 role-based window management with window-configuration restore on
 'z'/'q'/'Q', coalesced background redraws, pure-cursor group
 navigation, composable set-based group listings ('A p', 'A f', 'A /'),
-live group descriptions ('C-c C-d', 'M-d'), and background overview
-sync ('g', 'M-g', 'C-c M-g').
+live group descriptions ('C-c C-d', 'M-d'), background overview sync
+('g', 'M-g', 'C-c M-g'), session process marks ('#', 'M-*', 'M-&'),
+subscription/level/kill/yank/transpose/sort management ('u', 'U',
+'S *', 'C-k', 'C-y', 'C-x C-t', 'G S *', 'G P *'), and catch-up /
+clear-data commands ('c', 'C', 'M-c').
 
 ** Daemon (nnusd)
 
 *** Group RPCs and full-duplex event streaming.
 Upgraded the 'nnusd' connection handler to full-duplex framed I/O with
 rate-limited unsolicited events ('group.counts', 'sync.progress',
-'job.state') and added 'group.list', 'group.describe', 'sync.now', and
-'group.backfill' RPC handlers.
+'job.state'), a persistent single-writer store handle, a bounded kill
+ring, and 'group.list', 'group.describe', 'sync.now', 'group.backfill',
+'group.level', 'group.subscribe', 'group.kill', 'group.yank',
+'group.move', 'group.sort', and 'group.catchup' RPC handlers.
 
 *** Foreground Unix socket listener and handshake.
 Added 'nnusd --foreground [--socket PATH]' with 'flock' single-instance

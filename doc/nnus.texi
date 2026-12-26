@@ -131,6 +131,16 @@ When non-@code{nil} (the default), display cached newsgroup
 descriptions alongside group names whenever the window is wide enough.
 @end defopt
 
+@defopt nnus-group-sort-default
+Default sort criterion used by @kbd{C-c C-s}, @kbd{G S s}, and
+@kbd{G P s}.  The default value is @code{"alphabet"}.
+@end defopt
+
+@defopt nnus-group-confirm-clear-data
+When non-@code{nil} (the default), prompt interactively before
+@kbd{M-c} clears all marks and read ranges for a group.
+@end defopt
+
 @defopt nnus-window-group-width
 Column width reserved for the left @file{*nnus-group*} pane when split
 next to additional views.  The default value is @code{32}.
@@ -247,6 +257,65 @@ Reconnect to @command{nnusd} and reload the current group listing.
 Show a one-line command summary (@kbd{?}), display the @code{nnus}
 version (@kbd{H v}, @kbd{V}), or open this Info manual
 (@kbd{C-c TAB}).
+@end table
+
+@cindex group subscription, levels, ordering, and catch-up
+  Group management, session process marks, flat-mode ordering, and
+catch-up commands persist changes to @command{nnusd}:
+
+@table @kbd
+@item u
+@itemx S t
+@itemx U
+@itemx S s
+@itemx S l
+Toggle subscription between subscribed level 3 and unsubscribed level 6
+for process/prefix target groups (@kbd{u}, @kbd{S t}) or a prompted
+group (@kbd{U}, @kbd{S s}), or set an explicit level 1--9 (@kbd{S l}).
+
+@item C-k
+@itemx S k
+@itemx C-w
+@itemx S w
+@itemx S z
+@itemx S C-k
+@itemx C-y
+@itemx S y
+@itemx C-x C-t
+Kill target groups (@kbd{C-k}, @kbd{S k}), groups in region
+(@kbd{C-w}, @kbd{S w}), all zombie groups (@kbd{S z}), or all groups on
+a level (@kbd{S C-k}) onto the daemon kill ring; yank killed groups
+back before point (@kbd{C-y}, @kbd{S y}); or transpose the current
+group upward by @var{N} lines (@kbd{C-x C-t}).
+
+@item C-c C-s
+@itemx G S @var{key}
+@itemx G P @var{key}
+Sort all groups (@kbd{G S}) or only process/prefix selected groups in
+place (@kbd{G P}) by alphabet (@samp{a}), real name (@samp{n}), unread
+count (@samp{u}), level (@samp{l}), server method (@samp{m}), rank
+(@samp{r}), or the default criterion (@samp{s}, @kbd{C-c C-s}).  With
+@kbd{C-u}, reverse the sort order.
+
+@item #
+@itemx M m
+@itemx M-#
+@itemx M u
+@itemx M U
+@itemx M b
+@itemx M r
+@itemx M w
+@itemx M-&
+Manage session-only process marks on groups (never written to SQLite)
+and apply the next command across marked groups with @kbd{M-&}.
+
+@item c
+@itemx C
+@itemx M-c
+Catch up target groups by marking unread articles read while keeping
+ticked and dormant marks (@kbd{c}), mark all articles including ticked
+and dormant read (@kbd{C}), or clear all user marks and read ranges
+(@kbd{M-c}).
 @end table
 
 @node NNTP Support

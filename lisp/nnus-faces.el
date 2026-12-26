@@ -56,6 +56,11 @@
   "Face for groups containing ticked articles."
   :group 'nnus-faces)
 
+(defface nnus-group-process
+  '((t :inherit (bold warning)))
+  "Face for session process mark indicators in the group buffer."
+  :group 'nnus-faces)
+
 (defface nnus-group-empty
   '((t :inherit shadow))
   "Face for empty groups."

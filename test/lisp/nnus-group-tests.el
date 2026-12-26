@@ -89,11 +89,18 @@
                    (kbd (format "C-c %c" (upcase ch))))))
     ;; Core single/prefix/navigation/listing/help/sync/session bindings.
     (dolist (key '("C-c C-b" "C-c TAB" "C-c C-l" "C-c M-g"
-                   "C-c C-M-a" "C-c C-a" "C-c C-d"
-                   "M-i" "M-d" "M-g" "M-p" "M-n" "," "-" "."
-                   "<" ">" "?" "H v" "H d" "L" "N" "P" "Q" "R"
-                   "V" "g" "j" "l" "n" "p" "q" "s" "z" "DEL"
-                   "<delete>"
+                   "C-c C-M-a" "C-c C-a" "C-c C-d" "C-c C-s"
+                   "M-i" "M-d" "M-g" "M-p" "M-n" "M-c" "M-#" "M-&"
+                   "#" "," "-" "." "<" ">" "?" "H v" "H d"
+                   "L" "N" "P" "Q" "R" "V" "c" "C" "g" "j" "l"
+                   "n" "p" "q" "s" "u" "U" "z" "DEL" "<delete>"
+                   "C-k" "C-w" "C-y" "C-x C-t"
+                   "S t" "S s" "S l" "S k" "S w" "S y" "S z" "S C-k"
+                   "M m" "M u" "M U" "M b" "M r" "M w"
+                   "G S a" "G S n" "G S u" "G S l" "G S m"
+                   "G S r" "G S s"
+                   "G P a" "G P n" "G P u" "G P l" "G P m"
+                   "G P r" "G P s"
                    "A !" "A ?" "A l" "A M" "A m" "A d" "A a"
                    "A u" "A s" "A z" "A k"))
       (should (commandp (key-binding (kbd key)))))
@@ -319,6 +326,138 @@
             (when (process-live-p daemon)
               (delete-process daemon)))
           (ignore-errors (delete-directory dir t)))))))
+
+(ert-deftest nnus-group-process-marks-and-management-commands-p ()
+  "Verify process marks, level toggle, kill/yank, sort, and catch-up."
+  (let* ((rows (nnus-group-test--sample-rows))
+         (orig-alist display-buffer-alist)
+         (nnus-window--saved-config nil)
+         (kill-ring nil)
+         (calls nil))
+    (cl-letf (((symbol-function 'nnus-ipc-ensure-connection) #'ignore)
+              ((symbol-function 'nnus-ipc-call)
+               (lambda (method &optional params _blob _timeout)
+                 (push (cons method params) calls)
+                 (pcase method
+                   ("group.list"
+                    (funcall (nnus-group-test--fake-call rows)
+                             method params))
+                   ("group.level"
+                    (let* ((targets (append (plist-get params :targets)
+                                            nil))
+                           (toggle (plist-get params :toggle))
+                           (lv (plist-get params :level))
+                           (out nil))
+                      (dolist (gid targets)
+                        (when-let* ((r (seq-find
+                                        (lambda (x) (= (aref x 0) gid))
+                                        rows)))
+                          (let ((nlv (if toggle
+                                         (if (<= (aref r 1) 5) 6 3)
+                                       lv)))
+                            (aset r 1 nlv)
+                            (push (vector gid nlv) out))))
+                      (cons (list :rows (vconcat (nreverse out))) "")))
+                   ("group.kill"
+                    (let* ((targets (append (plist-get params :targets)
+                                            nil))
+                           (batch nil))
+                      (dolist (gid targets)
+                        (when-let* ((r (seq-find
+                                        (lambda (x) (= (aref x 0) gid))
+                                        rows)))
+                          (push (cons gid (aref r 1)) batch)
+                          (aset r 1 9)))
+                      (push (nreverse batch) kill-ring)
+                      (cons (list :killed (vconcat targets)) "")))
+                   ("group.yank"
+                    (let ((batch (pop kill-ring))
+                          (out nil))
+                      (dolist (pair batch)
+                        (when-let* ((r (seq-find
+                                        (lambda (x)
+                                          (= (aref x 0) (car pair)))
+                                        rows)))
+                          (aset r 1 (cdr pair))
+                          (push (vector (car pair) (cdr pair) 1) out)))
+                      (cons (list :rows (vconcat (nreverse out))) "")))
+                   ("group.move"
+                    (cons (list :rows
+                                (vector (vector 2 1)
+                                        (vector 1 2)
+                                        (vector 3 3)
+                                        (vector 4 4)))
+                          ""))
+                   ("group.sort"
+                    (cons (list :rows
+                                (vector (vector 1 1)
+                                        (vector 4 2)
+                                        (vector 2 3)
+                                        (vector 3 4)))
+                          ""))
+                   ("group.catchup"
+                    (let* ((targets (append (plist-get params :targets)
+                                            nil))
+                           (all (eq (plist-get params :all) t))
+                           (clear (eq (plist-get params :clear) t))
+                           (out nil))
+                      (dolist (gid targets)
+                        (let ((u (cond (clear 10)
+                                       (all 0)
+                                       (t 1))))
+                          (push (vector gid u) out)))
+                      (cons (list :rows (vconcat (nreverse out))) "")))
+                   (_ (error "Unexpected RPC %s" method))))))
+      (unwind-protect
+          (let ((buf (nnus-group-open t)))
+            (with-current-buffer buf
+              ;; Process mark gid 1 and gid 2 (`#').
+              (nnus-group-mark-group 2)
+              (should (= (hash-table-count nnus-group--process-marks)
+                         2))
+              (should (string-match-p "^#" (buffer-string)))
+              ;; Toggle subscription on marked groups (`u').
+              (nnus-group-toggle-subscription-at-point)
+              (should (= (hash-table-count nnus-group--process-marks)
+                         0))
+              (should (= (nnus-group--row-level
+                          (gethash 1 nnus-group--index))
+                         6))
+              ;; Kill gid 3 (`C-k') and yank before gid 1 (`C-y').
+              (nnus-group--goto-gid 3)
+              (nnus-group-kill-group)
+              (should-not (gethash 3 nnus-group--index))
+              (nnus-group--goto-gid 1)
+              (nnus-group-yank-group 1)
+              (should (= (nnus-group--row-gid (car nnus-group--rows))
+                         3))
+              ;; Transpose (`C-x C-t') and sort (`G S a').
+              (nnus-group--goto-gid 2)
+              (nnus-group-transpose-groups 1)
+              (should (= (nnus-group--row-gid (car nnus-group--rows))
+                         2))
+              (nnus-group-sort-groups-by-alphabet)
+              (should (equal (mapcar #'nnus-group--row-gid
+                                     nnus-group--rows)
+                             '(1 4 2 3)))
+              ;; Catch-up `c', `C', and clear `M-c'.
+              (nnus-group--goto-gid 1)
+              (nnus-group-catchup-current)
+              (should (= (nnus-group--row-unread
+                          (gethash 1 nnus-group--index))
+                         1))
+              (nnus-group-catchup-current-all)
+              (should (= (nnus-group--row-unread
+                          (gethash 1 nnus-group--index))
+                         0))
+              (nnus-group-clear-data)
+              (should (= (nnus-group--row-unread
+                          (gethash 1 nnus-group--index))
+                         10)))
+            (nnus-window-quit t))
+        (setq display-buffer-alist orig-alist)
+        (when (get-buffer nnus-group-buffer-name)
+          (kill-buffer nnus-group-buffer-name))))))
 
 (provide 'nnus-group-tests)
 ;;; nnus-group-tests.el ends here
