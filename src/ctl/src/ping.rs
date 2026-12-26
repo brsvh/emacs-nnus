@@ -318,35 +318,40 @@ pub(crate) fn rpc_call<T: Serialize>(
         .map_err(|e| e.to_string())?;
     frame.write_to(stream).map_err(|e| e.to_string())?;
 
-    let reply = RawFrame::read_from(stream)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| {
-            "daemon closed connection unexpectedly".to_owned()
-        })?;
+    loop {
+        let reply = RawFrame::read_from(stream)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| {
+                "daemon closed connection unexpectedly".to_owned()
+            })?;
 
-    match reply.kind {
-        FrameKind::Response => {
-            let env: ResponseEnvelope =
-                serde_json::from_slice(&reply.json).map_err(|e| {
-                    format!("invalid response JSON: {e}")
-                })?;
-            if env.i != id {
+        match reply.kind {
+            FrameKind::Event => continue,
+            FrameKind::Response => {
+                let env: ResponseEnvelope = serde_json::from_slice(
+                    &reply.json,
+                )
+                .map_err(|e| format!("invalid response JSON: {e}"))?;
+                if env.i != id {
+                    return Err(format!(
+                        "mismatched reply id {} (expected {id})",
+                        env.i
+                    ));
+                }
+                return Ok((env.r, reply.blob));
+            }
+            FrameKind::Error => {
+                let env: ErrorEnvelope = serde_json::from_slice(
+                    &reply.json,
+                )
+                .map_err(|e| format!("invalid error JSON: {e}"))?;
+                return Err(format!("{}: {}", env.e.code, env.e.msg));
+            }
+            other => {
                 return Err(format!(
-                    "mismatched reply id {} (expected {id})",
-                    env.i
+                    "unexpected reply frame kind {other:?}"
                 ));
             }
-            Ok((env.r, reply.blob))
-        }
-        FrameKind::Error => {
-            let env: ErrorEnvelope =
-                serde_json::from_slice(&reply.json).map_err(|e| {
-                    format!("invalid error JSON: {e}")
-                })?;
-            Err(format!("{}: {}", env.e.code, env.e.msg))
-        }
-        other => {
-            Err(format!("unexpected reply frame kind {other:?}"))
         }
     }
 }

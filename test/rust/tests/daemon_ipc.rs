@@ -84,11 +84,30 @@ impl DaemonGuard {
         state_dir: &Path,
         cleanup_dir: PathBuf,
     ) -> Result<Self, String> {
+        Self::spawn_with_db(
+            nnusd,
+            sock,
+            None,
+            runtime_dir,
+            state_dir,
+            cleanup_dir,
+        )
+    }
+
+    fn spawn_with_db(
+        nnusd: &Path,
+        sock: &Path,
+        db: Option<&Path>,
+        runtime_dir: Option<&Path>,
+        state_dir: &Path,
+        cleanup_dir: PathBuf,
+    ) -> Result<Self, String> {
         let mut cmd = Command::new(nnusd);
-        cmd.arg("--foreground")
-            .arg("--socket")
-            .arg(sock)
-            .env("XDG_STATE_HOME", state_dir)
+        cmd.arg("--foreground").arg("--socket").arg(sock);
+        if let Some(db_path) = db {
+            cmd.arg("--db").arg(db_path);
+        }
+        cmd.env("XDG_STATE_HOME", state_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -388,6 +407,331 @@ fn cli_rpc_passthrough_handles_success_errors_and_exit_codes()
         .map_err(|e| e.to_string())?;
     assert_eq!(bad.status.code(), Some(2));
     assert!(bad.stdout.is_empty());
+
+    let code = daemon.stop_gracefully()?;
+    assert_eq!(code, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_group_rpcs_and_duplex_events_work_end_to_end()
+-> Result<(), String> {
+    use nnus_proto::{
+        EventEnvelope, HelloParams, PROTOCOL_VERSION,
+        RequestEnvelope, ResponseEnvelope,
+    };
+    use nnus_store::{MarkOp, StoreWriter};
+    use nnus_testkit::mock_nntp::{
+        MockArticle, MockGroup, MockNntpServer, MockNntpState,
+    };
+
+    let Some(nnusd) = find_bin("NNUSD_BIN", "nnusd") else {
+        return Ok(());
+    };
+    let Some(nnusctl) = find_bin("NNUSCTL_BIN", "nnusctl") else {
+        return Ok(());
+    };
+
+    let mut st = MockNntpState::default();
+    let mut g1 = MockGroup {
+        low: 1,
+        high: 3,
+        status: Some("y".to_owned()),
+        description: Some("Rust systems newsgroup".to_owned()),
+        ..Default::default()
+    };
+    for n in 1..=3u32 {
+        g1.articles.insert(
+            n,
+            MockArticle {
+                num: n,
+                subject: format!("Post {n}"),
+                from: "Alice <a@ex>".to_owned(),
+                date: "Fri, 26 Dec 2026 01:00:00 +0000".to_owned(),
+                message_id: format!("<g1-{n}@ex>"),
+                references: String::new(),
+                bytes: 120,
+                lines: 4,
+                xref: None,
+            },
+        );
+    }
+    st.groups.insert("comp.lang.rust".to_owned(), g1);
+
+    let mut g2 = MockGroup {
+        low: 1,
+        high: 1,
+        status: Some("m".to_owned()),
+        description: Some("Emacs development".to_owned()),
+        ..Default::default()
+    };
+    g2.articles.insert(
+        1,
+        MockArticle {
+            num: 1,
+            subject: "Emacs 32".to_owned(),
+            from: "Bob <b@ex>".to_owned(),
+            date: "Fri, 26 Dec 2026 02:00:00 +0000".to_owned(),
+            message_id: "<g2-1@ex>".to_owned(),
+            references: String::new(),
+            bytes: 100,
+            lines: 3,
+            xref: None,
+        },
+    );
+    st.groups.insert("gmane.emacs.devel".to_owned(), g2);
+
+    let mock =
+        MockNntpServer::start(st).await.map_err(|e| e.to_string())?;
+    let endpoint = mock.endpoint();
+
+    let root = make_temp_dir(&env::temp_dir(), "group-rpc")?;
+    let db = root.join("meta.sqlite");
+    let sock = root.join("nnusd.sock");
+
+    let (gid1, gid2) = tokio::task::spawn_blocking({
+        let db_p = db.clone();
+        let ep = endpoint.clone();
+        move || -> Result<(i64, i64), String> {
+            let w = StoreWriter::open(&db_p)
+                .map_err(|e| e.to_string())?;
+            let cfg =
+                serde_json::json!({ "endpoint": ep }).to_string();
+            let sid = w
+                .ensure_server("nntp", "mock", &cfg)
+                .map_err(|e| e.to_string())?;
+            let g1 = w
+                .ensure_group(sid, "comp.lang.rust", 0)
+                .map_err(|e| e.to_string())?;
+            let g2 = w
+                .ensure_group(sid, "gmane.emacs.devel", 0)
+                .map_err(|e| e.to_string())?;
+            w.apply_marks(g2, vec![1], MarkOp::Dormant)
+                .map_err(|e| e.to_string())?;
+            w.shutdown().map_err(|e| e.to_string())?;
+            Ok((g1.get(), g2.get()))
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let mut daemon = DaemonGuard::spawn_with_db(
+        &nnusd,
+        &sock,
+        Some(&db),
+        None,
+        &root,
+        root.clone(),
+    )?;
+
+    // 1. group.list via nnusctl rpc
+    let list_out = tokio::task::spawn_blocking({
+        let ctl = nnusctl.clone();
+        let sk = sock.clone();
+        move || {
+            Command::new(&ctl)
+                .args(["rpc", "--socket"])
+                .arg(&sk)
+                .args(["group.list", r#"{"max_level":5}"#])
+                .output()
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    assert!(
+        list_out.status.success(),
+        "group.list failed: {}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
+    let list_json: serde_json::Value =
+        serde_json::from_slice(&list_out.stdout)
+            .map_err(|e| e.to_string())?;
+    assert_eq!(list_json["cols"].as_array().map(Vec::len), Some(11));
+    assert_eq!(list_json["rows"].as_array().map(Vec::len), Some(2));
+
+    // 2. group.describe --refresh via nnusctl rpc
+    let desc_out = tokio::task::spawn_blocking({
+        let ctl = nnusctl.clone();
+        let sk = sock.clone();
+        move || {
+            Command::new(&ctl)
+                .args(["rpc", "--socket"])
+                .arg(&sk)
+                .args([
+                    "group.describe",
+                    r#"{"groups":"all","refresh":true}"#,
+                ])
+                .output()
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    assert!(
+        desc_out.status.success(),
+        "group.describe failed: {}",
+        String::from_utf8_lossy(&desc_out.stderr)
+    );
+    let desc_json: serde_json::Value =
+        serde_json::from_slice(&desc_out.stdout)
+            .map_err(|e| e.to_string())?;
+    assert_eq!(desc_json["rows"].as_array().map(Vec::len), Some(2));
+    assert_eq!(desc_json["rows"][0][1], "Rust systems newsgroup");
+
+    // 3. Persistent UDS client invokes sync.now and receives
+    //    unsolicited job.state + sync.progress + group.counts events.
+    let (saw_done, saw_counts, saw_progress) =
+        tokio::task::spawn_blocking({
+            let sk = sock.clone();
+            move || -> Result<(bool, bool, bool), String> {
+                let mut stream = UnixStream::connect(&sk)
+                    .map_err(|e| e.to_string())?;
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .map_err(|e| e.to_string())?;
+                let hello = RequestEnvelope {
+                    i: 1,
+                    m: "hello".to_owned(),
+                    p: serde_json::to_value(HelloParams {
+                        proto: PROTOCOL_VERSION,
+                        client: "test".to_owned(),
+                        emacs: None,
+                        session: "evt-test-1".to_owned(),
+                    })
+                    .map_err(|e| e.to_string())?,
+                };
+                RawFrame::from_json(
+                    FrameKind::Request,
+                    &hello,
+                    Vec::new(),
+                )
+                .map_err(|e| e.to_string())?
+                .write_to(&mut stream)
+                .map_err(|e| e.to_string())?;
+                let hr = RawFrame::read_from(&mut stream)
+                    .map_err(|e| e.to_string())?
+                    .ok_or("eof on hello")?;
+                assert_eq!(hr.kind, FrameKind::Response);
+
+                let sync_req = RequestEnvelope {
+                    i: 2,
+                    m: "sync.now".to_owned(),
+                    p: serde_json::json!({"groups": [gid1, gid2]}),
+                };
+                RawFrame::from_json(
+                    FrameKind::Request,
+                    &sync_req,
+                    Vec::new(),
+                )
+                .map_err(|e| e.to_string())?
+                .write_to(&mut stream)
+                .map_err(|e| e.to_string())?;
+
+                let mut got_reply = false;
+                let mut saw_done = false;
+                let mut saw_counts = false;
+                let mut saw_progress = false;
+                let deadline =
+                    Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline
+                    && !(got_reply && saw_done && saw_counts)
+                {
+                    let f = RawFrame::read_from(&mut stream)
+                        .map_err(|e| e.to_string())?
+                        .ok_or("eof waiting events")?;
+                    match f.kind {
+                        FrameKind::Response => {
+                            let r: ResponseEnvelope =
+                                serde_json::from_slice(&f.json)
+                                    .map_err(|e| e.to_string())?;
+                            if r.i == 2 {
+                                got_reply = true;
+                            }
+                        }
+                        FrameKind::Event => {
+                            let ev: EventEnvelope =
+                                serde_json::from_slice(&f.json)
+                                    .map_err(|e| e.to_string())?;
+                            if ev.m == "job.state"
+                                && ev.p["state"] == "done"
+                            {
+                                saw_done = true;
+                            } else if ev.m == "group.counts" {
+                                saw_counts = true;
+                            } else if ev.m == "sync.progress" {
+                                saw_progress = true;
+                            }
+                        }
+                        other => {
+                            return Err(format!(
+                                "unexpected frame {other:?}"
+                            ));
+                        }
+                    }
+                }
+                Ok((saw_done, saw_counts, saw_progress))
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+    assert!(saw_done, "expected job.state=done event");
+    assert!(saw_counts, "expected group.counts event");
+    assert!(saw_progress, "expected sync.progress event");
+
+    // 4. Verify group.list reflects synced unread=3 and dormant_only
+    let post_list = tokio::task::spawn_blocking({
+        let ctl = nnusctl.clone();
+        let sk = sock.clone();
+        move || {
+            Command::new(&ctl)
+                .args(["rpc", "--socket"])
+                .arg(&sk)
+                .args([
+                    "group.list",
+                    r#"{"max_level":5,"with_desc":true}"#,
+                ])
+                .output()
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    assert!(post_list.status.success());
+    let pj: serde_json::Value =
+        serde_json::from_slice(&post_list.stdout)
+            .map_err(|e| e.to_string())?;
+    assert_eq!(pj["rows"][0][2], 3);
+    assert_eq!(pj["rows"][0][4], 3);
+    assert_eq!(pj["rows"][0][10], "Rust systems newsgroup");
+
+    // 5. group.backfill returns job handle cleanly
+    let bf_out = tokio::task::spawn_blocking({
+        let ctl = nnusctl.clone();
+        let sk = sock.clone();
+        move || {
+            Command::new(&ctl)
+                .args(["rpc", "--socket"])
+                .arg(&sk)
+                .args([
+                    "group.backfill",
+                    &format!(r#"{{"group":{gid1},"count":10}}"#),
+                ])
+                .output()
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    assert!(
+        bf_out.status.success(),
+        "group.backfill failed: {}",
+        String::from_utf8_lossy(&bf_out.stderr)
+    );
+    let bfj: serde_json::Value =
+        serde_json::from_slice(&bf_out.stdout)
+            .map_err(|e| e.to_string())?;
+    assert!(bfj["job"].as_u64().is_some());
 
     let code = daemon.stop_gracefully()?;
     assert_eq!(code, 0);

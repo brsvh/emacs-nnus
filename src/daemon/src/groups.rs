@@ -1,0 +1,774 @@
+// Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>
+
+// nnus is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+
+// nnus is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+// General Public License for more details.
+
+// You should have received a copy of the GNU General Public License
+// along with nnus.  If not, see <https://www.gnu.org/licenses/>.
+
+//! Group listing, description refresh, sync, and backfill RPC
+//! handlers for `nnusd`.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use nnus_core::GroupId;
+use nnus_proto::{
+    GROUP_COLS, GroupBackfillParams, GroupBackfillResult,
+    GroupDescribeParams, GroupDescribeResult, GroupListParams,
+    GroupListResult, GroupRowWire, GroupSelector, JobStateEvent,
+    RawFrame, RpcErrorCode, SyncNowParams, SyncNowResult,
+    SyncProgressEvent,
+};
+use nnus_store::{
+    GroupSyncTarget, LEVEL_SUBSCRIBED_MAX, StoreReader,
+    validate_group_level,
+};
+use nnus_sync::{
+    BackfillConfig, SyncConfig, backfill_nntp_group,
+    fetch_nntp_descriptions, sync_nntp_overviews,
+};
+use tracing::warn;
+
+use crate::server::{ServerState, error_frame, response_frame};
+
+fn parse_endpoint(cfg_json: &str) -> Option<String> {
+    let val: serde_json::Value =
+        serde_json::from_str(cfg_json).ok()?;
+    val.get("endpoint")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn selector_ids(
+    sel: &GroupSelector,
+) -> Result<Option<&[i64]>, (RpcErrorCode, String)> {
+    match sel {
+        GroupSelector::All(s) if s == "all" => Ok(None),
+        GroupSelector::All(other) => Err((
+            RpcErrorCode::InvalidParams,
+            format!(
+                "groups must be \"all\" or [gid, ...], got '{other}'"
+            ),
+        )),
+        GroupSelector::Ids(ids) => Ok(Some(ids.as_slice())),
+    }
+}
+
+/// Case-insensitive wildcard (`*`, `?`) or substring matcher.
+pub(crate) fn pattern_matches(pattern: &str, text: &str) -> bool {
+    let pat = pattern.to_ascii_lowercase();
+    let txt = text.to_ascii_lowercase();
+    if !pat.contains('*') && !pat.contains('?') {
+        return txt.contains(&pat);
+    }
+    wildcard_match(pat.as_bytes(), txt.as_bytes())
+}
+
+fn wildcard_match(p: &[u8], s: &[u8]) -> bool {
+    let (mut pi, mut si) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_si = 0usize;
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_si = si;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_si += 1;
+            si = star_si;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+pub(crate) async fn handle_group_list(
+    id: u64,
+    params_val: serde_json::Value,
+    state: &ServerState,
+) -> RawFrame {
+    let params: GroupListParams =
+        match serde_json::from_value(params_val) {
+            Ok(p) => p,
+            Err(err) => {
+                return error_frame(
+                    Some(id),
+                    RpcErrorCode::InvalidParams,
+                    format!("invalid group.list params: {err}"),
+                );
+            }
+        };
+
+    if validate_group_level(params.min_level).is_err()
+        || validate_group_level(params.max_level).is_err()
+    {
+        return error_frame(
+            Some(id),
+            RpcErrorCode::InvalidParams,
+            "min_level and max_level must be within 1..=9".to_owned(),
+        );
+    }
+
+    let db_path = state.meta_db_file.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let reader = StoreReader::open(&db_path).map_err(|e| {
+            (
+                RpcErrorCode::StoreError,
+                format!("failed opening store: {e}"),
+            )
+        })?;
+        let raw_rows = reader
+            .group_list_wire(params.min_level, params.max_level)
+            .map_err(|e| {
+                (
+                    RpcErrorCode::StoreError,
+                    format!("group.list failed: {e}"),
+                )
+            })?;
+
+        let mut rows: Vec<GroupRowWire> =
+            Vec::with_capacity(raw_rows.len());
+        for g in raw_rows {
+            if let Some(ref srv) = params.server
+                && g.server_name != *srv
+            {
+                continue;
+            }
+            if let Some(tid) = params.topic
+                && g.topic != Some(tid)
+            {
+                continue;
+            }
+            if let Some(ref kinds) = params.kinds
+                && !kinds.contains(&g.kind)
+            {
+                continue;
+            }
+            if let Some(ref pat) = params.pattern
+                && !pat.is_empty()
+                && !pattern_matches(pat, &g.name)
+            {
+                continue;
+            }
+            if params.unread_only && g.unread <= 0 {
+                continue;
+            }
+            if params.ticked_only && g.ticked == 0 {
+                continue;
+            }
+            if params.dormant_only && g.dormant == 0 {
+                continue;
+            }
+            let desc = if params.with_desc {
+                g.description
+            } else {
+                None
+            };
+            rows.push((
+                g.gid,
+                g.level,
+                g.unread,
+                g.ticked,
+                g.total,
+                g.name,
+                g.active_status,
+                g.kind,
+                g.topic,
+                g.pos,
+                desc,
+            ));
+        }
+
+        let cols =
+            GROUP_COLS.iter().map(|s| (*s).to_owned()).collect();
+        Ok::<GroupListResult, (RpcErrorCode, String)>(
+            GroupListResult { cols, rows },
+        )
+    })
+    .await;
+
+    match res {
+        Ok(Ok(body)) => response_frame(id, &body, Vec::new()),
+        Ok(Err((code, msg))) => error_frame(Some(id), code, msg),
+        Err(err) => error_frame(
+            Some(id),
+            RpcErrorCode::InternalError,
+            format!("group.list task failed: {err}"),
+        ),
+    }
+}
+
+pub(crate) async fn handle_group_describe(
+    id: u64,
+    params_val: serde_json::Value,
+    state: &ServerState,
+) -> RawFrame {
+    let params: GroupDescribeParams =
+        match serde_json::from_value(params_val) {
+            Ok(p) => p,
+            Err(err) => {
+                return error_frame(
+                    Some(id),
+                    RpcErrorCode::InvalidParams,
+                    format!("invalid group.describe params: {err}"),
+                );
+            }
+        };
+
+    let target_ids = match selector_ids(&params.groups) {
+        Ok(ids) => ids.map(<[i64]>::to_vec),
+        Err((code, msg)) => return error_frame(Some(id), code, msg),
+    };
+
+    let db_path = state.meta_db_file.clone();
+    let ids_for_load = target_ids.clone();
+    let initial = tokio::task::spawn_blocking(move || {
+        let reader = StoreReader::open(&db_path).map_err(|e| {
+            (
+                RpcErrorCode::StoreError,
+                format!("failed opening store: {e}"),
+            )
+        })?;
+        let targets = reader
+            .group_sync_targets(ids_for_load.as_deref(), Some(9))
+            .map_err(|e| {
+                (
+                    RpcErrorCode::StoreError,
+                    format!("target query failed: {e}"),
+                )
+            })?;
+        let descs =
+            reader.group_descriptions(None, None).map_err(|e| {
+                (
+                    RpcErrorCode::StoreError,
+                    format!("description query failed: {e}"),
+                )
+            })?;
+        Ok::<_, (RpcErrorCode, String)>((targets, descs))
+    })
+    .await;
+
+    let (targets, descs) = match initial {
+        Ok(Ok(pair)) => pair,
+        Ok(Err((code, msg))) => {
+            return error_frame(Some(id), code, msg);
+        }
+        Err(err) => {
+            return error_frame(
+                Some(id),
+                RpcErrorCode::InternalError,
+                format!("group.describe task failed: {err}"),
+            );
+        }
+    };
+
+    let mut desc_map: BTreeMap<i64, (Option<String>, Option<i64>)> =
+        descs
+            .into_iter()
+            .map(|d| (d.group_id, (d.description, d.desc_fetched)))
+            .collect();
+
+    let need_refresh = params.refresh
+        || targets.iter().any(|t| {
+            t.server_kind == "nntp"
+                && desc_map
+                    .get(&t.group_id.get())
+                    .is_none_or(|(_, fetched)| fetched.is_none())
+        });
+
+    if need_refresh {
+        // Group NNTP targets by (server_name, endpoint) so we send
+        // one LIST NEWSGROUPS per server (or wildmat for 1 group).
+        let mut by_server: BTreeMap<(String, String), Vec<String>> =
+            BTreeMap::new();
+        for t in &targets {
+            if t.server_kind != "nntp" {
+                continue;
+            }
+            if let Some(ep) = parse_endpoint(&t.server_config) {
+                by_server
+                    .entry((t.server_name.clone(), ep))
+                    .or_default()
+                    .push(t.group_name.clone());
+            }
+        }
+
+        for ((srv_name, ep), gnames) in by_server {
+            let wildmat = if target_ids.is_some() && gnames.len() == 1
+            {
+                Some(gnames[0].as_str())
+            } else {
+                None
+            };
+            let grp_label = wildmat.unwrap_or("*").to_owned();
+            state.events.emit_sync_progress(
+                SyncProgressEvent {
+                    server: srv_name.clone(),
+                    group: grp_label.clone(),
+                    phase: "describe".to_owned(),
+                    done: 0,
+                    total: gnames.len() as u64,
+                },
+                true,
+            );
+            match fetch_nntp_descriptions(
+                &state.meta_db_file,
+                &ep,
+                &srv_name,
+                wildmat,
+            )
+            .await
+            {
+                Ok(rep) => {
+                    state.events.emit_sync_progress(
+                        SyncProgressEvent {
+                            server: srv_name,
+                            group: grp_label,
+                            phase: "describe".to_owned(),
+                            done: rep.updated as u64,
+                            total: gnames.len() as u64,
+                        },
+                        true,
+                    );
+                }
+                Err(err) => {
+                    return error_frame(
+                        Some(id),
+                        RpcErrorCode::SyncError,
+                        format!(
+                            "group.describe refresh failed: {err}"
+                        ),
+                    );
+                }
+            }
+        }
+
+        let db_reload = state.meta_db_file.clone();
+        let reloaded = tokio::task::spawn_blocking(move || {
+            let reader =
+                StoreReader::open(&db_reload).map_err(|e| {
+                    (
+                        RpcErrorCode::StoreError,
+                        format!("failed reopening store: {e}"),
+                    )
+                })?;
+            reader.group_descriptions(None, None).map_err(|e| {
+                (
+                    RpcErrorCode::StoreError,
+                    format!("description reload failed: {e}"),
+                )
+            })
+        })
+        .await;
+        match reloaded {
+            Ok(Ok(fresh)) => {
+                desc_map = fresh
+                    .into_iter()
+                    .map(|d| {
+                        (d.group_id, (d.description, d.desc_fetched))
+                    })
+                    .collect();
+            }
+            Ok(Err((code, msg))) => {
+                return error_frame(Some(id), code, msg);
+            }
+            Err(err) => {
+                return error_frame(
+                    Some(id),
+                    RpcErrorCode::InternalError,
+                    format!("group.describe reload failed: {err}"),
+                );
+            }
+        }
+    }
+
+    let rows = targets
+        .into_iter()
+        .map(|t| {
+            let gid = t.group_id.get();
+            let (desc, fetched) =
+                desc_map.remove(&gid).unwrap_or((None, None));
+            (gid, desc, fetched)
+        })
+        .collect();
+
+    response_frame(id, &GroupDescribeResult { rows }, Vec::new())
+}
+
+pub(crate) async fn handle_sync_now(
+    id: u64,
+    params_val: serde_json::Value,
+    state: &Arc<ServerState>,
+) -> RawFrame {
+    let params: SyncNowParams =
+        match serde_json::from_value(params_val) {
+            Ok(p) => p,
+            Err(err) => {
+                return error_frame(
+                    Some(id),
+                    RpcErrorCode::InvalidParams,
+                    format!("invalid sync.now params: {err}"),
+                );
+            }
+        };
+
+    let target_ids = match selector_ids(&params.groups) {
+        Ok(ids) => ids.map(<[i64]>::to_vec),
+        Err((code, msg)) => return error_frame(Some(id), code, msg),
+    };
+    if let Some(lv) = params.level_max
+        && validate_group_level(lv).is_err()
+    {
+        return error_frame(
+            Some(id),
+            RpcErrorCode::InvalidParams,
+            "level_max must be within 1..=9".to_owned(),
+        );
+    }
+
+    let db_path = state.meta_db_file.clone();
+    let lv_max = params.level_max.or(Some(LEVEL_SUBSCRIBED_MAX));
+    let targets_res = tokio::task::spawn_blocking(move || {
+        let reader = StoreReader::open(&db_path).map_err(|e| {
+            (
+                RpcErrorCode::StoreError,
+                format!("failed opening store: {e}"),
+            )
+        })?;
+        reader
+            .group_sync_targets(target_ids.as_deref(), lv_max)
+            .map_err(|e| {
+                (
+                    RpcErrorCode::StoreError,
+                    format!("target query failed: {e}"),
+                )
+            })
+    })
+    .await;
+
+    let targets: Vec<GroupSyncTarget> = match targets_res {
+        Ok(Ok(t)) => t,
+        Ok(Err((code, msg))) => {
+            return error_frame(Some(id), code, msg);
+        }
+        Err(err) => {
+            return error_frame(
+                Some(id),
+                RpcErrorCode::InternalError,
+                format!("sync.now lookup failed: {err}"),
+            );
+        }
+    };
+
+    let job = state.next_job_id.fetch_add(1, Ordering::Relaxed);
+    let st = Arc::clone(state);
+    st.events.emit_job_state(JobStateEvent {
+        job,
+        kind: "sync".to_owned(),
+        state: "queued".to_owned(),
+        error: None,
+    });
+
+    tokio::spawn(async move {
+        run_sync_job(job, targets, st).await;
+    });
+
+    response_frame(id, &SyncNowResult { job }, Vec::new())
+}
+
+async fn run_sync_job(
+    job: u64,
+    targets: Vec<GroupSyncTarget>,
+    state: Arc<ServerState>,
+) {
+    let _guard = state.sync_lock.lock().await;
+    state.events.emit_job_state(JobStateEvent {
+        job,
+        kind: "sync".to_owned(),
+        state: "running".to_owned(),
+        error: None,
+    });
+
+    let nntp_targets: Vec<GroupSyncTarget> = targets
+        .into_iter()
+        .filter(|t| t.server_kind == "nntp")
+        .collect();
+    let total = nntp_targets.len() as u64;
+    let mut done = 0u64;
+    let mut last_err: Option<String> = None;
+
+    for t in nntp_targets {
+        let Some(ep) = parse_endpoint(&t.server_config) else {
+            continue;
+        };
+        let mut cfg = SyncConfig::new(ep, t.server_name.clone());
+        cfg.group = Some(t.group_name.clone());
+        cfg.max_conns = 2;
+
+        match sync_nntp_overviews(&state.meta_db_file, &cfg).await {
+            Ok(_rep) => {
+                done += 1;
+                state.events.emit_sync_progress(
+                    SyncProgressEvent {
+                        server: t.server_name.clone(),
+                        group: t.group_name.clone(),
+                        phase: "overview".to_owned(),
+                        done,
+                        total,
+                    },
+                    done == total,
+                );
+                emit_counts_for_groups(
+                    &state,
+                    &[t.group_id.get()],
+                    true,
+                )
+                .await;
+            }
+            Err(err) => {
+                warn!(
+                    job,
+                    group = %t.group_name,
+                    error = %err,
+                    "sync.now group failed"
+                );
+                last_err = Some(err.to_string());
+            }
+        }
+    }
+
+    if let Some(err) = last_err {
+        state.events.emit_job_state(JobStateEvent {
+            job,
+            kind: "sync".to_owned(),
+            state: "failed".to_owned(),
+            error: Some(err),
+        });
+    } else {
+        state.events.emit_job_state(JobStateEvent {
+            job,
+            kind: "sync".to_owned(),
+            state: "done".to_owned(),
+            error: None,
+        });
+    }
+}
+
+pub(crate) async fn handle_group_backfill(
+    id: u64,
+    params_val: serde_json::Value,
+    state: &Arc<ServerState>,
+) -> RawFrame {
+    let params: GroupBackfillParams =
+        match serde_json::from_value(params_val) {
+            Ok(p) => p,
+            Err(err) => {
+                return error_frame(
+                    Some(id),
+                    RpcErrorCode::InvalidParams,
+                    format!("invalid group.backfill params: {err}"),
+                );
+            }
+        };
+
+    let gid = GroupId::new(params.group);
+    let db_path = state.meta_db_file.clone();
+    let target_res = tokio::task::spawn_blocking(move || {
+        let reader = StoreReader::open(&db_path).map_err(|e| {
+            (
+                RpcErrorCode::StoreError,
+                format!("failed opening store: {e}"),
+            )
+        })?;
+        let mut list = reader
+            .group_sync_targets(Some(&[gid.get()]), Some(9))
+            .map_err(|e| {
+                (
+                    RpcErrorCode::StoreError,
+                    format!("group lookup failed: {e}"),
+                )
+            })?;
+        let Some(target) = list.pop() else {
+            return Err((
+                RpcErrorCode::NotFound,
+                format!("group {} not found", gid.get()),
+            ));
+        };
+        Ok(target)
+    })
+    .await;
+
+    let target = match target_res {
+        Ok(Ok(t)) => t,
+        Ok(Err((code, msg))) => {
+            return error_frame(Some(id), code, msg);
+        }
+        Err(err) => {
+            return error_frame(
+                Some(id),
+                RpcErrorCode::InternalError,
+                format!("group.backfill lookup failed: {err}"),
+            );
+        }
+    };
+
+    if target.server_kind != "nntp" {
+        return error_frame(
+            Some(id),
+            RpcErrorCode::Unsupported,
+            format!(
+                "backfill unsupported for server kind '{}'",
+                target.server_kind
+            ),
+        );
+    }
+    let Some(endpoint) = parse_endpoint(&target.server_config) else {
+        return error_frame(
+            Some(id),
+            RpcErrorCode::InvalidParams,
+            format!(
+                "no endpoint configured for server '{}'",
+                target.server_name
+            ),
+        );
+    };
+
+    let (from, to) = if params.refetch_forgotten {
+        (None, None)
+    } else if let Some(ov_low) = target.ov_low
+        && ov_low > 1
+    {
+        let hi = ov_low - 1;
+        let span = i64::from(params.count.max(1));
+        let lo = hi.saturating_sub(span - 1).max(1);
+        (Some(lo), Some(hi))
+    } else {
+        (None, None)
+    };
+
+    let job = state.next_job_id.fetch_add(1, Ordering::Relaxed);
+    let st = Arc::clone(state);
+    st.events.emit_job_state(JobStateEvent {
+        job,
+        kind: "backfill".to_owned(),
+        state: "queued".to_owned(),
+        error: None,
+    });
+
+    let cfg = BackfillConfig {
+        endpoint,
+        server_name: target.server_name.clone(),
+        group: target.group_name.clone(),
+        count: params.count,
+        refetch_forgotten: params.refetch_forgotten,
+        over_batch_size: 1_000,
+        max_in_flight: 64,
+    };
+    let target_gid = target.group_id.get();
+
+    tokio::spawn(async move {
+        let _guard = st.sync_lock.lock().await;
+        st.events.emit_job_state(JobStateEvent {
+            job,
+            kind: "backfill".to_owned(),
+            state: "running".to_owned(),
+            error: None,
+        });
+        match backfill_nntp_group(&st.meta_db_file, &cfg).await {
+            Ok(rep) => {
+                st.events.emit_sync_progress(
+                    SyncProgressEvent {
+                        server: cfg.server_name,
+                        group: cfg.group,
+                        phase: "backfill".to_owned(),
+                        done: rep.rows_fetched as u64,
+                        total: rep.rows_fetched as u64,
+                    },
+                    true,
+                );
+                emit_counts_for_groups(&st, &[target_gid], true)
+                    .await;
+                st.events.emit_job_state(JobStateEvent {
+                    job,
+                    kind: "backfill".to_owned(),
+                    state: "done".to_owned(),
+                    error: None,
+                });
+            }
+            Err(err) => {
+                st.events.emit_job_state(JobStateEvent {
+                    job,
+                    kind: "backfill".to_owned(),
+                    state: "failed".to_owned(),
+                    error: Some(err.to_string()),
+                });
+            }
+        }
+    });
+
+    response_frame(
+        id,
+        &GroupBackfillResult { job, from, to },
+        Vec::new(),
+    )
+}
+
+async fn emit_counts_for_groups(
+    state: &ServerState,
+    gids: &[i64],
+    force: bool,
+) {
+    let db_path: PathBuf = state.meta_db_file.clone();
+    let want: Vec<i64> = gids.to_vec();
+    let loaded = tokio::task::spawn_blocking(move || {
+        let reader = StoreReader::open(&db_path).ok()?;
+        let all = reader.group_list_wire(1, 9).ok()?;
+        let rows: Vec<(i64, i64, u64, u64)> = all
+            .into_iter()
+            .filter(|g| want.contains(&g.gid))
+            .map(|g| (g.gid, g.unread, g.ticked, g.total))
+            .collect();
+        Some(rows)
+    })
+    .await;
+
+    if let Ok(Some(rows)) = loaded {
+        state.events.emit_group_counts(rows, force);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wildcard_and_substring_matching_is_case_insensitive() {
+        assert!(pattern_matches("emacs", "gmane.Emacs.Devel"));
+        assert!(pattern_matches(
+            "gmane.*.devel",
+            "gmane.emacs.devel"
+        ));
+        assert!(pattern_matches("comp.?.c", "comp.x.c"));
+        assert!(!pattern_matches("comp.?.c", "comp.lang.c"));
+        assert!(!pattern_matches("rust", "gmane.emacs.devel"));
+    }
+}

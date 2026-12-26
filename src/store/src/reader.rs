@@ -41,8 +41,9 @@ use crate::schema::{
     apply_pragmas,
 };
 use crate::state::{
-    ArticleState, PostingPolicy, XFLAG_FORGOTTEN,
-    is_group_subscribed, posting_allowed, validate_group_level,
+    ArticleState, LEVEL_SUBSCRIBED_MAX, PostingPolicy,
+    XFLAG_FORGOTTEN, is_group_subscribed, posting_allowed,
+    validate_group_level,
 };
 
 /// Full metadata record for displaying one article (`article.get`).
@@ -171,6 +172,63 @@ pub struct GroupSummary {
     pub description: Option<String>,
     /// Unix timestamp when `description` was last fetched.
     pub desc_fetched: Option<i64>,
+}
+
+/// Full group metadata row for IPC `group.list` positional encoding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupWireRow {
+    /// Group database ID (`group_info.id`).
+    pub gid: i64,
+    /// Owning server ID (`group_info.server`).
+    pub server_id: i64,
+    /// Owning server name (`server.name`).
+    pub server_name: String,
+    /// Subscription level (`1..=9`).
+    pub level: i64,
+    /// Cached active-epoch unread article count.
+    pub unread: i64,
+    /// Active-epoch ticked article count.
+    pub ticked: u64,
+    /// Active-epoch dormant article count.
+    pub dormant: u64,
+    /// Active-epoch total article count (`unread + read` or active
+    /// estimate).
+    pub total: u64,
+    /// Canonical group name (`group_info.name`).
+    pub name: String,
+    /// INN `LIST ACTIVE` 4th-column posting status flag.
+    pub active_status: Option<String>,
+    /// Group kind code (`0..=6`).
+    pub kind: i64,
+    /// Assigned topic ID, if any (`group_topic.topic`).
+    pub topic: Option<i64>,
+    /// Flat-mode display ordering position (`group_info.pos`).
+    pub pos: i64,
+    /// Cached short description (`group_info.description`).
+    pub description: Option<String>,
+    /// Unix timestamp when `description` was last fetched.
+    pub desc_fetched: Option<i64>,
+}
+
+/// Target metadata for background `sync.now` / `group.backfill` jobs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupSyncTarget {
+    /// Group database ID (`group_info.id`).
+    pub group_id: GroupId,
+    /// Canonical group name.
+    pub group_name: String,
+    /// Owning server ID.
+    pub server_id: ServerId,
+    /// Owning server name.
+    pub server_name: String,
+    /// Owning server kind (`nntp`, `imap`, `rss`, `local`, ...).
+    pub server_kind: String,
+    /// Owning server JSON config string.
+    pub server_config: String,
+    /// Current subscription level (`1..=9`).
+    pub level: i64,
+    /// Lowest synced overview number in active epoch, if any.
+    pub ov_low: Option<i64>,
 }
 
 /// Group description record returned by
@@ -606,6 +664,184 @@ impl StoreReader {
             })?;
             for row in rows {
                 out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Query groups within `min_level..=max_level` with O(1) mark
+    /// cardinalities (`read`, `ticked`, `dormant`) and topic linkage
+    /// for IPC `group.list`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if levels are out of range or SQL
+    /// fails.
+    pub fn group_list_wire(
+        &self,
+        min_level: i64,
+        max_level: i64,
+    ) -> Result<Vec<GroupWireRow>, StoreError> {
+        let min_lv = validate_group_level(min_level)?;
+        let max_lv = validate_group_level(max_level)?;
+        if min_lv > max_lv {
+            return Ok(Vec::new());
+        }
+        struct RawWire {
+            gid: i64,
+            server_id: i64,
+            server_name: String,
+            level: i64,
+            unread: i64,
+            active_count: Option<i64>,
+            name: String,
+            active_status: Option<String>,
+            kind: i64,
+            topic: Option<i64>,
+            pos: i64,
+            description: Option<String>,
+            desc_fetched: Option<i64>,
+            read_blob: Option<Vec<u8>>,
+            tick_blob: Option<Vec<u8>>,
+            dorm_blob: Option<Vec<u8>>,
+        }
+        let mut stmt = self.conn.prepare(concat!(
+            "SELECT g.id, g.server, s.name, g.level, g.unread, ",
+            "g.active_count, g.name, g.active_status, g.kind, ",
+            "(SELECT gt.topic FROM group_topic gt ",
+            " WHERE gt.grp = g.id LIMIT 1), ",
+            "g.pos, g.description, g.desc_fetched, ",
+            "mr.bitmap, mt.bitmap, md.bitmap ",
+            "FROM group_info g ",
+            "JOIN server s ON s.id = g.server ",
+            "LEFT JOIN mark mr ON mr.grp = g.id ",
+            "  AND mr.kind = ?1 AND mr.epoch = g.epoch ",
+            "LEFT JOIN mark mt ON mt.grp = g.id ",
+            "  AND mt.kind = ?2 AND mt.epoch = g.epoch ",
+            "LEFT JOIN mark md ON md.grp = g.id ",
+            "  AND md.kind = ?3 AND md.epoch = g.epoch ",
+            "WHERE g.level >= ?4 AND g.level <= ?5 ",
+            "ORDER BY g.level, g.pos, g.id"
+        ))?;
+        let rows = stmt.query_map(
+            (
+                ArticleMark::Read as i64,
+                ArticleMark::Ticked as i64,
+                ArticleMark::Dormant as i64,
+                min_lv,
+                max_lv,
+            ),
+            |r| -> rusqlite::Result<RawWire> {
+                Ok(RawWire {
+                    gid: r.get(0)?,
+                    server_id: r.get(1)?,
+                    server_name: r.get(2)?,
+                    level: r.get(3)?,
+                    unread: r.get(4)?,
+                    active_count: r.get(5)?,
+                    name: r.get(6)?,
+                    active_status: r.get(7)?,
+                    kind: r.get(8)?,
+                    topic: r.get(9)?,
+                    pos: r.get(10)?,
+                    description: r.get(11)?,
+                    desc_fetched: r.get(12)?,
+                    read_blob: r.get(13)?,
+                    tick_blob: r.get(14)?,
+                    dorm_blob: r.get(15)?,
+                })
+            },
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            let row = row?;
+            let read_cnt = match row.read_blob {
+                Some(b) => deserialize_bitmap(&b)?.len(),
+                None => 0,
+            };
+            let ticked = match row.tick_blob {
+                Some(b) => deserialize_bitmap(&b)?.len(),
+                None => 0,
+            };
+            let dormant = match row.dorm_blob {
+                Some(b) => deserialize_bitmap(&b)?.len(),
+                None => 0,
+            };
+            let unread_u64 = u64::try_from(row.unread).unwrap_or(0);
+            let local_total = unread_u64.saturating_add(read_cnt);
+            let total = if local_total > 0 {
+                local_total
+            } else {
+                row.active_count
+                    .and_then(|c| u64::try_from(c).ok())
+                    .unwrap_or(0)
+            };
+            out.push(GroupWireRow {
+                gid: row.gid,
+                server_id: row.server_id,
+                server_name: row.server_name,
+                level: row.level,
+                unread: row.unread,
+                ticked,
+                dormant,
+                total,
+                name: row.name,
+                active_status: row.active_status,
+                kind: row.kind,
+                topic: row.topic,
+                pos: row.pos,
+                description: row.description,
+                desc_fetched: row.desc_fetched,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Resolve target groups with owning server metadata for sync,
+    /// backfill, or description refresh jobs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on invalid level or SQL failure.
+    pub fn group_sync_targets(
+        &self,
+        gids: Option<&[i64]>,
+        level_max: Option<i64>,
+    ) -> Result<Vec<GroupSyncTarget>, StoreError> {
+        let max_lv = match level_max {
+            Some(lv) => validate_group_level(lv)?,
+            None => LEVEL_SUBSCRIBED_MAX,
+        };
+        let mut stmt = self.conn.prepare(concat!(
+            "SELECT g.id, g.name, g.server, s.name, s.kind, ",
+            "s.config, g.level, g.ov_low ",
+            "FROM group_info g ",
+            "JOIN server s ON s.id = g.server ",
+            "ORDER BY g.level, g.pos, g.id"
+        ))?;
+        let rows = stmt.query_map([], |r| {
+            let gid: i64 = r.get(0)?;
+            let sid: i64 = r.get(2)?;
+            Ok(GroupSyncTarget {
+                group_id: GroupId::new(gid),
+                group_name: r.get(1)?,
+                server_id: ServerId::new(sid),
+                server_name: r.get(3)?,
+                server_kind: r.get(4)?,
+                server_config: r.get(5)?,
+                level: r.get(6)?,
+                ov_low: r.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let t = row?;
+            let matched = match gids {
+                Some(ids) => ids.contains(&t.group_id.get()),
+                None => t.level <= max_lv,
+            };
+            if matched {
+                out.push(t);
             }
         }
         Ok(out)

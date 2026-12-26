@@ -28,7 +28,11 @@ pub use frame::{
 pub use msg::{
     ArticleGetParams, ArticleGetResult, ArticlePartWire,
     ArticleRawParams, ArticleRawResult, ArticleThreadWire, ErrorBody,
-    ErrorEnvelope, EventEnvelope, HelloParams, HelloResult, PingMode,
-    PingParams, PingResult, RequestEnvelope, ResponseEnvelope,
-    RpcErrorCode, StageStatsResult, is_valid_session_id,
+    ErrorEnvelope, EventEnvelope, GROUP_COLS, GroupBackfillParams,
+    GroupBackfillResult, GroupCountsEvent, GroupDescribeParams,
+    GroupDescribeResult, GroupListParams, GroupListResult,
+    GroupRowWire, GroupSelector, HelloParams, HelloResult,
+    JobStateEvent, PingMode, PingParams, PingResult, RequestEnvelope,
+    ResponseEnvelope, RpcErrorCode, StageStatsResult, SyncNowParams,
+    SyncNowResult, SyncProgressEvent, is_valid_session_id,
 };

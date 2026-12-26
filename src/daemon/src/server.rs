@@ -24,6 +24,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use nnus_core::Aid;
@@ -42,11 +43,19 @@ use nnus_proto::{
 };
 use nnus_store::StoreReader;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Mutex as AsyncMutex, Semaphore, watch};
+use tokio::sync::{
+    Mutex as AsyncMutex, Semaphore, broadcast, mpsc, watch,
+};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
+use crate::events::EventHub;
+use crate::groups::{
+    handle_group_backfill, handle_group_describe, handle_group_list,
+    handle_sync_now,
+};
 use crate::runtime::{DaemonPaths, InstanceLock};
 use crate::stage::{StageManager, StagePinGuard};
 
@@ -63,7 +72,7 @@ type MethodHandler = for<'a> fn(
 
 struct RequestContext<'a> {
     id: u64,
-    state: &'a ServerState,
+    state: &'a Arc<ServerState>,
     active_session: &'a mut Option<ActiveSession>,
 }
 
@@ -116,8 +125,44 @@ impl MethodRegistry {
         reg.register("stage.stats", dispatch_stage_stats);
         reg.register("article.get", dispatch_article_get);
         reg.register("article.raw", dispatch_article_raw);
+        reg.register("group.list", dispatch_group_list);
+        reg.register("group.describe", dispatch_group_describe);
+        reg.register("sync.now", dispatch_sync_now);
+        reg.register("group.backfill", dispatch_group_backfill);
         reg
     }
+}
+
+fn dispatch_group_list<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_group_list(ctx.id, params, ctx.state))
+}
+
+fn dispatch_group_describe<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_group_describe(ctx.id, params, ctx.state))
+}
+
+fn dispatch_sync_now<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_sync_now(ctx.id, params, ctx.state))
+}
+
+fn dispatch_group_backfill<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_group_backfill(ctx.id, params, ctx.state))
 }
 
 fn dispatch_hello<'a>(
@@ -181,11 +226,14 @@ fn dispatch_article_raw<'a>(
 }
 
 #[derive(Debug)]
-struct ServerState {
-    meta_db_file: PathBuf,
-    cache_pack_dir: PathBuf,
-    stage: Arc<StageManager>,
-    restore_lock: Arc<AsyncMutex<()>>,
+pub(crate) struct ServerState {
+    pub(crate) meta_db_file: PathBuf,
+    pub(crate) cache_pack_dir: PathBuf,
+    pub(crate) stage: Arc<StageManager>,
+    pub(crate) restore_lock: Arc<AsyncMutex<()>>,
+    pub(crate) sync_lock: Arc<AsyncMutex<()>>,
+    pub(crate) events: Arc<EventHub>,
+    pub(crate) next_job_id: Arc<AtomicU64>,
     registry: MethodRegistry,
 }
 
@@ -222,6 +270,9 @@ pub(crate) async fn serve(
         cache_pack_dir: paths.cache_pack_dir.clone(),
         stage,
         restore_lock: Arc::new(AsyncMutex::new(())),
+        sync_lock: Arc::new(AsyncMutex::new(())),
+        events: Arc::new(EventHub::new()),
+        next_job_id: Arc::new(AtomicU64::new(1)),
         registry: MethodRegistry::default_registry(),
     });
     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_SESSIONS));
@@ -290,10 +341,49 @@ impl ActiveSession {
 }
 
 async fn handle_connection(
-    mut stream: UnixStream,
+    stream: UnixStream,
     state: Arc<ServerState>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let (mut rd, mut wr) = stream.into_split();
+    let (reply_tx, mut reply_rx) = mpsc::channel::<RawFrame>(64);
+    let handshaked = Arc::new(AtomicBool::new(false));
+    let handshaked_wr = Arc::clone(&handshaked);
+    let mut event_rx = state.events.subscribe();
+
+    let writer_task = tokio::spawn(async move {
+        use broadcast::error::RecvError;
+        loop {
+            tokio::select! {
+                biased;
+                maybe_reply = reply_rx.recv() => {
+                    let Some(frame) = maybe_reply else {
+                        break;
+                    };
+                    if write_frame(&mut wr, &frame).await.is_err() {
+                        break;
+                    }
+                }
+                ev = event_rx.recv(),
+                    if handshaked_wr.load(Ordering::Acquire) =>
+                {
+                    match ev {
+                        Ok(frame) => {
+                            if write_frame(&mut wr, &frame)
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(RecvError::Lagged(_)) => {}
+                        Err(RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    });
+
     let mut active_session: Option<ActiveSession> = None;
 
     loop {
@@ -304,7 +394,7 @@ async fn handle_connection(
                 }
                 continue;
             }
-            res = read_frame(&mut stream) => res,
+            res = read_frame(&mut rd) => res,
         };
 
         let frame = match frame_res {
@@ -324,25 +414,21 @@ async fn handle_connection(
                     }
                     _ => RpcErrorCode::ProtocolError,
                 };
-                let _ = write_error(
-                    &mut stream,
-                    None,
-                    code,
-                    &err.to_string(),
-                )
-                .await;
+                let _ = reply_tx
+                    .send(error_frame(None, code, err.to_string()))
+                    .await;
                 break;
             }
         };
 
         if frame.kind != FrameKind::Request {
-            let _ = write_error(
-                &mut stream,
-                None,
-                RpcErrorCode::InvalidKind,
-                "expected request frame ('q')",
-            )
-            .await;
+            let _ = reply_tx
+                .send(error_frame(
+                    None,
+                    RpcErrorCode::InvalidKind,
+                    "expected request frame ('q')".to_owned(),
+                ))
+                .await;
             break;
         }
 
@@ -350,26 +436,34 @@ async fn handle_connection(
             match serde_json::from_slice(&frame.json) {
                 Ok(r) => r,
                 Err(err) => {
-                    let _ = write_error(
-                        &mut stream,
-                        None,
-                        RpcErrorCode::InvalidJson,
-                        &err.to_string(),
-                    )
-                    .await;
+                    let _ = reply_tx
+                        .send(error_frame(
+                            None,
+                            RpcErrorCode::InvalidJson,
+                            err.to_string(),
+                        ))
+                        .await;
                     break;
                 }
             };
 
+        let is_hello = req.m == "hello";
         let reply =
             dispatch(req, frame.blob, &state, &mut active_session)
                 .await;
+        let reply_ok = reply.kind == FrameKind::Response;
 
-        if let Err(err) = write_frame(&mut stream, &reply).await {
-            debug!(error = %err, "failed writing reply frame");
+        if reply_tx.send(reply).await.is_err() {
+            debug!("failed enqueueing reply frame");
             break;
         }
+        if is_hello && reply_ok {
+            handshaked.store(true, Ordering::Release);
+        }
     }
+
+    drop(reply_tx);
+    let _ = writer_task.await;
 
     if let Some(sess) = active_session.take()
         && sess.stage_owned
@@ -385,7 +479,7 @@ async fn handle_connection(
 async fn dispatch(
     req: RequestEnvelope,
     blob: Vec<u8>,
-    state: &ServerState,
+    state: &Arc<ServerState>,
     active_session: &mut Option<ActiveSession>,
 ) -> RawFrame {
     if req.m != "hello" && active_session.is_none() {
@@ -454,7 +548,13 @@ async fn handle_hello(
     }
 
     let mut stage_path = None;
-    let mut caps = vec!["ping".to_owned(), "article".to_owned()];
+    let mut caps = vec![
+        "ping".to_owned(),
+        "article".to_owned(),
+        "group".to_owned(),
+        "sync".to_owned(),
+        "events".to_owned(),
+    ];
 
     // Idempotent same-session re-hello: preserve live staged files
     // only when this connection actually owns the stage session,
@@ -1285,7 +1385,7 @@ fn image_ext_for_mime(mime: &str) -> &'static str {
 }
 
 async fn read_frame(
-    stream: &mut UnixStream,
+    stream: &mut OwnedReadHalf,
 ) -> Result<Option<RawFrame>, ProtoError> {
     let mut hdr_buf = [0u8; HEADER_LEN];
     let mut read = 0usize;
@@ -1322,7 +1422,7 @@ fn map_eof(err: io::Error) -> ProtoError {
 }
 
 async fn write_frame(
-    stream: &mut UnixStream,
+    stream: &mut OwnedWriteHalf,
     frame: &RawFrame,
 ) -> Result<(), ProtoError> {
     let hdr = frame.header()?.encode()?;
@@ -1335,17 +1435,7 @@ async fn write_frame(
     Ok(())
 }
 
-async fn write_error(
-    stream: &mut UnixStream,
-    id: Option<u64>,
-    code: RpcErrorCode,
-    msg: &str,
-) -> Result<(), ProtoError> {
-    let frame = error_frame(id, code, msg.to_owned());
-    write_frame(stream, &frame).await
-}
-
-fn response_frame<T: serde::Serialize>(
+pub(crate) fn response_frame<T: serde::Serialize>(
     id: u64,
     result: &T,
     blob: Vec<u8>,
@@ -1371,7 +1461,7 @@ fn response_frame<T: serde::Serialize>(
         })
 }
 
-fn error_frame(
+pub(crate) fn error_frame(
     id: Option<u64>,
     code: RpcErrorCode,
     msg: String,
@@ -1402,14 +1492,17 @@ mod tests {
     fn test_state(
         dir: &Path,
         stage: Arc<StageManager>,
-    ) -> ServerState {
-        ServerState {
+    ) -> Arc<ServerState> {
+        Arc::new(ServerState {
             meta_db_file: dir.join("meta.sqlite"),
             cache_pack_dir: dir.join("cache"),
             stage,
             restore_lock: Arc::new(AsyncMutex::new(())),
+            sync_lock: Arc::new(AsyncMutex::new(())),
+            events: Arc::new(EventHub::new()),
+            next_job_id: Arc::new(AtomicU64::new(1)),
             registry: MethodRegistry::default_registry(),
-        }
+        })
     }
 
     #[tokio::test]
