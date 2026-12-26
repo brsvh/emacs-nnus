@@ -316,6 +316,82 @@ Catch up target groups by marking unread articles read while keeping
 ticked and dormant marks (@kbd{c}), mark all articles including ticked
 and dormant read (@kbd{C}), or clear all user marks and read ranges
 (@kbd{M-c}).
+
+@item t
+Toggle @code{nnus-topic-mode}, organizing @file{*nnus-group*} into a
+nested, foldable topic hierarchy persisted in @command{nnusd}.
+@end table
+
+@cindex topic mode
+@cindex foldable topics
+  When @code{nnus-topic-mode} is active in @file{*nnus-group*}, cursor
+commands (@kbd{n}, @kbd{p}, @kbd{N}, @kbd{P}) automatically skip topic
+header lines and land only on visible group lines, while topic fold
+states persist across restarts:
+
+@table @kbd
+@item T n
+@itemx T r
+@itemx T DEL
+Create a child topic under the current topic (or a top-level topic with
+@kbd{C-u}), rename the current topic (@kbd{T r}), or delete it
+(@kbd{T DEL}, @kbd{T <delete>}), migrating child topics and member
+groups back to its parent topic.
+
+@item TAB
+@itemx T TAB
+@itemx M-TAB
+@itemx C-M-i
+Indent the current topic under its preceding sibling (@kbd{TAB},
+@kbd{T TAB}) or unindent it one level toward top level (@kbd{M-TAB},
+@kbd{C-M-i}, or @kbd{C-u TAB}).  Cycles are rejected by @command{nnusd}.
+
+@item T h
+@itemx T s
+@itemx T H
+@itemx RET
+@itemx SPC
+@itemx <mouse-2>
+Fold (@kbd{T h}) or expand (@kbd{T s}) the current topic, toggle fold
+when point is on a topic header (@kbd{RET}, @kbd{SPC},
+@kbd{<mouse-2>}), or toggle display of empty topics (@kbd{T H}).
+
+@item T m
+@itemx T c
+@itemx T D
+@itemx T M
+@itemx T C
+Move (@kbd{T m}) or copy (@kbd{T c}) target groups into a prompted
+topic, remove groups from the current topic (@kbd{T D}), or bulk-move
+(@kbd{T M}) and bulk-copy (@kbd{T C}) groups matching a regular
+expression.
+
+@item T j
+@itemx T M-n
+@itemx T M-p
+Jump to a topic by name, expanding collapsed ancestors (@kbd{T j}), or
+move to the next or previous visible topic header (@kbd{T M-n},
+@kbd{T M-p}).
+
+@item #
+@itemx T #
+@itemx M-#
+@itemx T M-#
+@itemx C-k
+@itemx C-y
+@itemx c
+@itemx M-g
+When point is on a topic header, process-mark (@kbd{#}, @kbd{T #}) or
+unmark (@kbd{M-#}, @kbd{T M-#}) the topic subtree, kill groups in the
+topic or delete an empty topic (@kbd{C-k}), yank killed groups into the
+current topic (@kbd{C-y}), catch up the topic subtree (@kbd{c}), or
+synchronize the topic subtree (@kbd{M-g}).
+
+@item T S @var{key}
+Sort member groups inside the current topic by alphabet (@samp{a}),
+unread count (@samp{u}), level (@samp{l}), method (@samp{m}), server
+(@samp{e}), rank (@samp{r}), or the default criterion (@samp{s}).  With
+@kbd{C-u}, reverse the sort order.
 @end table
 
 @node NNTP Support

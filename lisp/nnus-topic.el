@@ -1,0 +1,823 @@
+;;; nnus-topic.el --- Topic minor mode for nnus -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>
+
+;; This file is not part of GNU Emacs.
+
+;; This file is free software: you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published
+;; by the Free Software Foundation, either version 3 of the License,
+;; or (at your option) any later version.
+
+;; This file is distributed in the hope that it will be useful, but
+;; WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+;; General Public License for more details.
+
+;; You should have received a copy of the GNU General Public License
+;; along with this file.  If not, see <https://www.gnu.org/licenses/>.
+
+;;; Commentary:
+
+;; Hierarchical topic minor mode for `*nnus-group*'.  Organizes
+;; displayed groups into nested foldable topics persisted in `nnusd'
+;; while rendering the entire tree in one block widget without calling
+;; `string-pixel-width'.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'nnus-faces)
+(require 'nnus-group)
+(require 'nnus-ipc)
+(require 'nnus-window)
+(require 'seq)
+(require 'subr-x)
+(require 'textui)
+
+(defvar-local nnus-topic--topics nil
+  "List of topic row vectors `[TID PARENT NAME POS HIDDEN]'.")
+
+(defvar-local nnus-topic--members nil
+  "List of topic membership vectors `[TID GID POS]'.")
+
+(defvar-local nnus-topic--by-id nil
+  "Hash table mapping topic ID to its row vector.")
+
+(defvar-local nnus-topic--children nil
+  "Hash table mapping parent topic ID (or nil) to child topic IDs.")
+
+(defvar-local nnus-topic--member-gids nil
+  "Hash table mapping topic ID to ordered member group IDs.")
+
+(defvar-local nnus-topic--assigned-gids nil
+  "Hash table of group IDs belonging to at least one topic.")
+
+(defvar-local nnus-topic--show-empty t
+  "When non-nil, display topics with zero visible member groups.")
+
+(defsubst nnus-topic--row-tid (row)
+  "Return topic ID from positional ROW."
+  (aref row 0))
+
+(defsubst nnus-topic--row-parent (row)
+  "Return parent topic ID (or nil) from positional ROW."
+  (aref row 1))
+
+(defsubst nnus-topic--row-name (row)
+  "Return topic name string from positional ROW."
+  (aref row 2))
+
+(defsubst nnus-topic--row-pos (row)
+  "Return sibling order position from positional ROW."
+  (aref row 3))
+
+(defsubst nnus-topic--row-hidden-p (row)
+  "Return non-nil when topic ROW is folded/hidden."
+  (let ((v (aref row 4)))
+    (and v (not (eq v :false)))))
+
+(defun nnus-topic--tid-at-point ()
+  "Return topic ID if point is on a topic header line, else nil."
+  (get-text-property (line-beginning-position) 'nnus-tid))
+
+(defun nnus-topic--owner-at-point ()
+  "Return owning topic ID if point is on a topic member group line."
+  (get-text-property (line-beginning-position) 'nnus-topic-owner))
+
+(defun nnus-topic--current-topic ()
+  "Return topic ID at point or owning the group at point, or nil."
+  (or (nnus-topic--tid-at-point)
+      (nnus-topic--owner-at-point)))
+
+(defun nnus-topic--require-topic ()
+  "Return current topic ID, or signal a user error if none."
+  (or (nnus-topic--current-topic)
+      (user-error "No topic at point")))
+
+(defun nnus-topic--rebuild-indexes ()
+  "Rebuild hash-table tree indexes from `nnus-topic--topics'."
+  (let ((by-id (make-hash-table
+                :test 'eql :size (max 16 (length nnus-topic--topics))))
+        (children (make-hash-table
+                   :test 'eql
+                   :size (max 16 (length nnus-topic--topics))))
+        (members (make-hash-table
+                  :test 'eql
+                  :size (max 16 (length nnus-topic--topics))))
+        (assigned (make-hash-table
+                   :test 'eql
+                   :size (max 32 (length nnus-topic--members)))))
+    (dolist (row nnus-topic--topics)
+      (let ((tid (nnus-topic--row-tid row))
+            (parent (nnus-topic--row-parent row)))
+        (puthash tid row by-id)
+        (puthash parent (cons tid (gethash parent children)) children)))
+    (maphash (lambda (parent list)
+               (puthash parent (nreverse list) children))
+             children)
+    (dolist (m nnus-topic--members)
+      (let ((tid (aref m 0))
+            (gid (aref m 1)))
+        (puthash tid (cons gid (gethash tid members)) members)
+        (puthash gid t assigned)))
+    (maphash (lambda (tid list)
+               (puthash tid (nreverse list) members))
+             members)
+    (setq nnus-topic--by-id by-id
+          nnus-topic--children children
+          nnus-topic--member-gids members
+          nnus-topic--assigned-gids assigned)))
+
+(defun nnus-topic--refresh ()
+  "Synchronously refresh `*nnus-group*' if TextUI has a width."
+  (when (and (derived-mode-p 'textui-mode)
+             (or (get-buffer-window (current-buffer) t)
+                 (bound-and-true-p textui--last-width)))
+    (textui-refresh (current-buffer))))
+
+(defun nnus-topic--reload (&optional keep-tid keep-gid)
+  "Fetch topic tree from `nnusd', rebuild indexes, and refresh view.
+KEEP-TID or KEEP-GID restores point after redrawing."
+  (let* ((prev-tid (or keep-tid (nnus-topic--tid-at-point)))
+         (prev-gid (or keep-gid (nnus-group--gid-at-point)))
+         (res (car (nnus-ipc-call "topic.list" '())))
+         (raw-rows (plist-get res :rows))
+         (raw-members (plist-get res :members))
+         (show-empty (plist-get res :show_empty)))
+    (setq nnus-topic--topics
+          (if (vectorp raw-rows) (append raw-rows nil) raw-rows)
+          nnus-topic--members
+          (if (vectorp raw-members) (append raw-members nil) raw-members)
+          nnus-topic--show-empty
+          (if (eq show-empty :false) nil t))
+    (nnus-topic--rebuild-indexes)
+    (nnus-topic--refresh)
+    (cond
+     ((and prev-tid (nnus-group--goto-tid prev-tid)) t)
+     ((and prev-gid (nnus-group--goto-gid prev-gid)) t)
+     (t (nnus-group--goto-first-row)))))
+
+(defun nnus-topic--ordered-member-rows (tid)
+  "Return displayed group row vectors for topic TID in persisted order."
+  (let ((gids (and nnus-topic--member-gids
+                   (gethash tid nnus-topic--member-gids)))
+        (out nil)
+        (prev-pos most-negative-fixnum)
+        (sorted-p t))
+    (when (and gids nnus-group--index)
+      (dolist (gid gids)
+        (when-let* ((row (gethash gid nnus-group--index)))
+          (let ((p (aref row 9)))
+            (when (< p prev-pos)
+              (setq sorted-p nil))
+            (setq prev-pos p)
+            (push row out))))
+      (setq out (nreverse out))
+      (when (and (not sorted-p) (cdr out))
+        (setq out (sort out (lambda (a b)
+                              (< (aref a 9) (aref b 9)))))))
+    out))
+
+(defun nnus-topic--subtree-gids (tid &optional displayed-only)
+  "Return deduplicated group IDs under topic TID and its descendants.
+When DISPLAYED-ONLY is non-nil, include only groups currently in
+`nnus-group--index'."
+  (let ((seen-tids (make-hash-table :test 'eql))
+        (seen-gids (make-hash-table :test 'eql))
+        (acc nil))
+    (cl-labels
+        ((walk (node)
+           (unless (gethash node seen-tids)
+             (puthash node t seen-tids)
+             (dolist (gid (and nnus-topic--member-gids
+                               (gethash node nnus-topic--member-gids)))
+               (when (and (not (gethash gid seen-gids))
+                          (or (not displayed-only)
+                              (and nnus-group--index
+                                   (gethash gid nnus-group--index))))
+                 (puthash gid t seen-gids)
+                 (push gid acc)))
+             (dolist (child (and nnus-topic--children
+                                 (gethash node nnus-topic--children)))
+               (walk child)))))
+      (walk tid))
+    (nreverse acc)))
+
+(defun nnus-topic--compute-stats ()
+  "Compute `(GROUPS . UNREAD)' displayed totals for every topic ID."
+  (let ((stats (make-hash-table
+                :test 'eql :size (max 16 (length nnus-topic--topics))))
+        (visiting (make-hash-table :test 'eql)))
+    (cl-labels
+        ((calc (tid)
+           (or (gethash tid stats)
+               (if (gethash tid visiting)
+                   (cons 0 0)
+                 (puthash tid t visiting)
+                 (let ((gcount 0)
+                       (ucount 0))
+                   (dolist (gid (and nnus-topic--member-gids
+                                     (gethash tid
+                                              nnus-topic--member-gids)))
+                     (when-let* ((row (and nnus-group--index
+                                           (gethash gid
+                                                    nnus-group--index))))
+                       (setq gcount (1+ gcount)
+                             ucount (+ ucount
+                                       (nnus-group--row-unread row)))))
+                   (dolist (child (and nnus-topic--children
+                                       (gethash tid
+                                                nnus-topic--children)))
+                     (let ((sub (calc child)))
+                       (setq gcount (+ gcount (car sub))
+                             ucount (+ ucount (cdr sub)))))
+                   (let ((pair (cons gcount ucount)))
+                     (puthash tid pair stats)
+                     pair))))))
+      (dolist (row nnus-topic--topics)
+        (calc (nnus-topic--row-tid row))))
+    stats))
+
+(defun nnus-topic--build-header-entry (row depth gcount ucount offset)
+  "Build plain text and span descriptor for topic ROW at OFFSET.
+DEPTH is the nesting level, while GCOUNT and UCOUNT give the subtree
+displayed group and unread counts."
+  (let* ((tid (nnus-topic--row-tid row))
+         (name (nnus-topic--row-name row))
+         (hidden (nnus-topic--row-hidden-p row))
+         (indent (if (> depth 0) (make-string (* 2 depth) ?\s) ""))
+         (marker (if hidden "▶ " "▼ "))
+         (face (if (> gcount 0) 'nnus-topic 'nnus-topic-empty))
+         (suffix (cond
+                  ((and hidden (> gcount 0))
+                   (format "  (%d unread, +%d hidden)\n" ucount gcount))
+                  (hidden "  (collapsed)\n")
+                  ((= gcount 0) "  (empty)\n")
+                  (t (format "  (%d)\n" ucount))))
+         (line (concat indent marker name suffix))
+         (name-start (+ offset (length indent)))
+         (name-end (+ name-start (length marker) (length name)))
+         (line-end (+ offset (length line))))
+    (cons line
+          (vector 'topic offset name-start name-end line-end
+                  tid depth face))))
+
+(defun nnus-topic--format-tree (rows metrics process-marks)
+  "Render ROWS into `(PLAIN-TEXT . SPANS)' for `*nnus-group*'.
+METRICS holds column widths and PROCESS-MARKS is the session table."
+  (if (and (null nnus-topic--topics) (null rows))
+      (propertize
+       "  (No topics or groups shown.  Press T n or L.)\n"
+       'face 'nnus-group-empty
+       'read-only t
+       'front-sticky t)
+    (let ((stats (nnus-topic--compute-stats))
+          (visited (make-hash-table :test 'eql))
+          (lines nil)
+          (spans nil)
+          (offset 0))
+      (cl-labels
+          ((emit-topic (tid depth)
+             (unless (gethash tid visited)
+               (puthash tid t visited)
+               (when-let* ((trow (and nnus-topic--by-id
+                                      (gethash tid nnus-topic--by-id))))
+                 (let* ((st (or (gethash tid stats) '(0 . 0)))
+                        (gcount (car st))
+                        (ucount (cdr st))
+                        (hidden (nnus-topic--row-hidden-p trow)))
+                   (when (or nnus-topic--show-empty (> gcount 0))
+                     (let ((hdr (nnus-topic--build-header-entry
+                                 trow depth gcount ucount offset)))
+                       (push (car hdr) lines)
+                       (push (cdr hdr) spans)
+                       (setq offset (+ offset (length (car hdr)))))
+                     (unless hidden
+                       (let ((g-pad (make-string (* 2 (1+ depth)) ?\s)))
+                         (dolist (grow (nnus-topic--ordered-member-rows
+                                        tid))
+                           (let ((entry
+                                  (nnus-group--build-row-entry
+                                   grow metrics process-marks
+                                   offset g-pad tid)))
+                             (push (car entry) lines)
+                             (push (cdr entry) spans)
+                             (setq offset
+                                   (+ offset (length (car entry)))))))
+                       (dolist (child (and nnus-topic--children
+                                           (gethash tid
+                                                    nnus-topic--children)))
+                         (emit-topic child (1+ depth))))))))))
+        (dolist (root (and nnus-topic--children
+                           (gethash nil nnus-topic--children)))
+          (emit-topic root 0)))
+      ;; Append displayed groups not assigned to any topic.
+      (let ((ungrouped
+             (seq-remove
+              (lambda (row)
+                (and nnus-topic--assigned-gids
+                     (gethash (nnus-group--row-gid row)
+                              nnus-topic--assigned-gids)))
+              rows)))
+        (when ungrouped
+          (when nnus-topic--topics
+            (let ((banner "(Ungrouped)\n"))
+              (push banner lines)
+              (push (vector 'topic offset offset
+                            (+ offset (length banner))
+                            (+ offset (length banner))
+                            nil 0 'nnus-topic-empty)
+                    spans)
+              (setq offset (+ offset (length banner)))))
+          (dolist (row ungrouped)
+            (let ((entry (nnus-group--build-row-entry
+                          row metrics process-marks offset)))
+              (push (car entry) lines)
+              (push (cdr entry) spans)
+              (setq offset (+ offset (length (car entry))))))))
+      (if (null lines)
+          (propertize
+           "  (All topics hidden.  Press T H to show empty topics.)\n"
+           'face 'nnus-topic-empty
+           'read-only t
+           'front-sticky t)
+        (cons (apply #'concat (nreverse lines))
+              (nreverse spans))))))
+
+(defun nnus-topic--read-topic-id (prompt &optional allow-empty)
+  "Prompt for a topic name with PROMPT and return its topic ID.
+When ALLOW-EMPTY is non-nil, an empty string returns nil."
+  (let* ((names (mapcar #'nnus-topic--row-name nnus-topic--topics))
+         (choice (completing-read prompt names nil (not allow-empty))))
+    (if (and allow-empty (string-empty-p choice))
+        nil
+      (let ((row (seq-find (lambda (r)
+                             (equal (nnus-topic--row-name r) choice))
+                           nnus-topic--topics)))
+        (unless row
+          (user-error "No such topic: %s" choice))
+        (nnus-topic--row-tid row)))))
+
+;;;; Interactive topic commands
+
+(defun nnus-topic-create-topic (name &optional top-level)
+  "Create a new topic named NAME under the current topic.
+With prefix argument TOP-LEVEL, create a top-level topic."
+  (interactive
+   (list (read-string "New topic name: ")
+         current-prefix-arg))
+  (let* ((parent (if top-level nil (nnus-topic--current-topic)))
+         (params (if parent
+                     (list :name name :parent parent)
+                   (list :name name)))
+         (res (car (nnus-ipc-call "topic.create" params)))
+         (tid (plist-get res :tid)))
+    (nnus-topic--reload tid nil)
+    (message "Created topic `%s'" name)))
+
+(defun nnus-topic-rename (new-name)
+  "Rename the current topic to NEW-NAME."
+  (interactive
+   (let* ((tid (nnus-topic--require-topic))
+          (cur (and nnus-topic--by-id (gethash tid nnus-topic--by-id)))
+          (old (if cur (nnus-topic--row-name cur) "")))
+     (list (read-string (format "Rename topic `%s' to: " old) old))))
+  (let ((tid (nnus-topic--require-topic)))
+    (nnus-ipc-call "topic.rename" (list :tid tid :name new-name))
+    (nnus-topic--reload tid nil)
+    (message "Renamed topic to `%s'" new-name)))
+
+(defun nnus-topic-delete ()
+  "Delete the current topic, moving its children and groups to parent."
+  (interactive)
+  (let* ((tid (nnus-topic--require-topic))
+         (row (and nnus-topic--by-id (gethash tid nnus-topic--by-id)))
+         (parent (and row (nnus-topic--row-parent row)))
+         (name (if row (nnus-topic--row-name row) "")))
+    (nnus-ipc-call "topic.delete" (list :tid tid))
+    (nnus-topic--reload parent nil)
+    (message "Deleted topic `%s'" name)))
+
+(defun nnus-topic-indent (&optional unindent)
+  "Indent the current topic under its preceding sibling.
+With prefix argument UNINDENT, unindent to its grandparent instead."
+  (interactive "P")
+  (let* ((tid (nnus-topic--require-topic))
+         (dir (if unindent -1 1)))
+    (nnus-ipc-call "topic.indent" (list :tid tid :dir dir))
+    (nnus-topic--reload tid nil)))
+
+(defun nnus-topic-unindent ()
+  "Unindent the current topic by one level toward top level."
+  (interactive)
+  (nnus-topic-indent t))
+
+(defun nnus-topic-hide-topic (&optional toggle)
+  "Fold (hide) the current topic.
+With prefix argument TOGGLE, toggle its folded state instead."
+  (interactive "P")
+  (let* ((tid (nnus-topic--require-topic))
+         (mode (if toggle "toggle" t)))
+    (nnus-ipc-call "topic.hide" (list :tid tid :hidden mode))
+    (nnus-topic--reload tid nil)))
+
+(defun nnus-topic-show-topic ()
+  "Expand (show) the current topic."
+  (interactive)
+  (let ((tid (nnus-topic--require-topic)))
+    (nnus-ipc-call "topic.hide" (list :tid tid :hidden :false))
+    (nnus-topic--reload tid nil)))
+
+(defun nnus-topic-toggle-display-empty-topics ()
+  "Toggle display of empty topics in `*nnus-group*'."
+  (interactive)
+  (let* ((res (car (nnus-ipc-call
+                    "topic.hide" '(:show_empty "toggle"))))
+         (show (not (eq (plist-get res :show_empty) :false))))
+    (setq nnus-topic--show-empty show)
+    (nnus-topic--refresh)
+    (message "%s empty topics" (if show "Showing" "Hiding"))))
+
+(defun nnus-topic-select-group ()
+  "Toggle fold when on a topic header, or select the group at point."
+  (interactive)
+  (if-let* ((tid (nnus-topic--tid-at-point)))
+      (progn
+        (nnus-ipc-call "topic.hide" (list :tid tid :hidden "toggle"))
+        (nnus-topic--reload tid nil))
+    (nnus-group-select-group)))
+
+(defun nnus-mouse-pick-topic (event)
+  "Toggle a clicked topic header or select a clicked group on EVENT."
+  (interactive "e")
+  (mouse-set-point event)
+  (nnus-topic-select-group))
+
+(defun nnus-topic-move-group (&optional arg)
+  "Move process/prefix target groups to a prompted topic.
+Optional prefix ARG selects groups via process/prefix rules."
+  (interactive "P")
+  (let* ((gids (nnus-group--work-groups arg))
+         (from (nnus-topic--owner-at-point))
+         (to (nnus-topic--read-topic-id
+              "Move group(s) to topic (empty = ungrouped): " t))
+         (params (list :targets (vconcat gids)
+                       :to to
+                       :copy :false)))
+    (when from
+      (setq params (plist-put params :from from)))
+    (nnus-ipc-call "topic.move" params)
+    (nnus-group--clear-process-marks gids)
+    (nnus-topic--reload nil (car gids))
+    (message "Moved %d group%s"
+             (length gids) (if (= (length gids) 1) "" "s"))))
+
+(defun nnus-topic-copy-group (&optional arg)
+  "Copy process/prefix target groups into another topic.
+Optional prefix ARG selects groups via process/prefix rules."
+  (interactive "P")
+  (let* ((gids (nnus-group--work-groups arg))
+         (to (nnus-topic--read-topic-id "Copy group(s) to topic: ")))
+    (nnus-ipc-call "topic.move"
+                   (list :targets (vconcat gids) :to to :copy t))
+    (nnus-group--clear-process-marks gids)
+    (nnus-topic--reload nil (car gids))
+    (message "Copied %d group%s"
+             (length gids) (if (= (length gids) 1) "" "s"))))
+
+(defun nnus-topic-remove-group (&optional arg)
+  "Remove process/prefix target groups from the topic at point.
+Optional prefix ARG selects groups via process/prefix rules."
+  (interactive "P")
+  (let* ((gids (nnus-group--work-groups arg))
+         (from (nnus-topic--owner-at-point))
+         (params (if from
+                     (list :targets (vconcat gids)
+                           :from from :to nil :copy :false)
+                   (list :targets (vconcat gids)
+                         :to nil :copy :false))))
+    (nnus-ipc-call "topic.move" params)
+    (nnus-group--clear-process-marks gids)
+    (nnus-topic--reload nil (car gids))
+    (message "Removed %d group%s from topic"
+             (length gids) (if (= (length gids) 1) "" "s"))))
+
+(defun nnus-topic--move-or-copy-matching (regexp to copy)
+  "Move or copy groups matching REGEXP into topic TO when COPY."
+  (let* ((all (nnus-group--query-rows '(:min_level 1 :max_level 9)))
+         (gids (cl-loop for row in all
+                        when (string-match-p
+                              regexp (nnus-group--row-name row))
+                        collect (nnus-group--row-gid row))))
+    (unless gids
+      (user-error "No groups match `%s'" regexp))
+    (nnus-ipc-call "topic.move"
+                   (list :targets (vconcat gids)
+                         :to to
+                         :copy (if copy t :false)))
+    (nnus-topic--reload to nil)
+    (message "%s %d matching group%s"
+             (if copy "Copied" "Moved")
+             (length gids) (if (= (length gids) 1) "" "s"))))
+
+(defun nnus-topic-move-matching (regexp)
+  "Move all groups whose names match REGEXP into a prompted topic."
+  (interactive "sMove groups matching regexp: ")
+  (let ((to (nnus-topic--read-topic-id
+             "Move matching groups to topic (empty = ungrouped): " t)))
+    (nnus-topic--move-or-copy-matching regexp to nil)))
+
+(defun nnus-topic-copy-matching (regexp)
+  "Copy all groups whose names match REGEXP into a prompted topic."
+  (interactive "sCopy groups matching regexp: ")
+  (let ((to (nnus-topic--read-topic-id
+             "Copy matching groups to topic: ")))
+    (nnus-topic--move-or-copy-matching regexp to t)))
+
+(defun nnus-topic-jump-to-topic (tid)
+  "Move point to topic TID, unfolding any collapsed ancestors."
+  (interactive
+   (list (nnus-topic--read-topic-id "Jump to topic: ")))
+  (let ((ancestors nil)
+        (cur (and nnus-topic--by-id
+                  (when-let* ((r (gethash tid nnus-topic--by-id)))
+                    (nnus-topic--row-parent r)))))
+    (while cur
+      (when-let* ((arow (gethash cur nnus-topic--by-id)))
+        (when (nnus-topic--row-hidden-p arow)
+          (push cur ancestors))
+        (setq cur (nnus-topic--row-parent arow))))
+    (when ancestors
+      (dolist (aid ancestors)
+        (nnus-ipc-call "topic.hide" (list :tid aid :hidden :false)))
+      (nnus-topic--reload tid nil))
+    (unless (nnus-group--goto-tid tid)
+      (setq nnus-topic--show-empty t)
+      (nnus-topic--refresh)
+      (nnus-group--goto-tid tid))))
+
+(defun nnus-topic--move-topic (n)
+  "Move point by N visible topic header lines."
+  (let ((dir (if (< n 0) -1 1))
+        (steps (abs n))
+        (found nil))
+    (save-excursion
+      (beginning-of-line)
+      (while (and (> steps 0) (= (forward-line dir) 0))
+        (when (nnus-topic--tid-at-point)
+          (setq found (line-beginning-position)
+                steps (1- steps)))))
+    (if found
+        (progn
+          (goto-char found)
+          t)
+      (message "No more topics")
+      nil)))
+
+(defun nnus-topic-goto-next-topic (&optional n)
+  "Move cursor to the Nth next visible topic header."
+  (interactive "p")
+  (nnus-topic--move-topic (or n 1)))
+
+(defun nnus-topic-goto-previous-topic (&optional n)
+  "Move cursor to the Nth previous visible topic header."
+  (interactive "p")
+  (nnus-topic--move-topic (- (or n 1))))
+
+(defun nnus-topic-mark-topic (&optional n)
+  "Process-mark all displayed groups in the topic, or N groups.
+When point is on a topic header line (or invoked with `T #'), mark
+every displayed group in that topic subtree."
+  (interactive "p")
+  (let ((tid (nnus-topic--tid-at-point))
+        (via-topic-prefix
+         (and (> (length (this-command-keys-vector)) 1)
+              (eq (aref (this-command-keys-vector) 0) ?T))))
+    (if (or tid via-topic-prefix)
+        (let* ((target-tid (or tid (nnus-topic--require-topic)))
+               (gids (nnus-topic--subtree-gids target-tid t))
+               (tbl (nnus-group--ensure-process-marks)))
+          (dolist (gid gids)
+            (puthash gid t tbl))
+          (nnus-topic--refresh)
+          (message "Marked %d group%s in topic"
+                   (length gids) (if (= (length gids) 1) "" "s")))
+      (nnus-group-mark-group n))))
+
+(defun nnus-topic-unmark-topic (&optional n)
+  "Remove process marks from all groups in the topic, or N groups.
+When point is on a topic header line (or invoked with `T M-#'),
+unmark every group in that topic subtree."
+  (interactive "p")
+  (let ((tid (nnus-topic--tid-at-point))
+        (via-topic-prefix
+         (and (> (length (this-command-keys-vector)) 1)
+              (eq (aref (this-command-keys-vector) 0) ?T))))
+    (if (or tid via-topic-prefix)
+        (let* ((target-tid (or tid (nnus-topic--require-topic)))
+               (gids (nnus-topic--subtree-gids target-tid nil)))
+          (nnus-group--clear-process-marks gids)
+          (nnus-topic--refresh)
+          (message "Unmarked %d group%s in topic"
+                   (length gids) (if (= (length gids) 1) "" "s")))
+      (nnus-group-unmark-group n))))
+
+(defun nnus-topic-kill-group (&optional arg)
+  "Kill group(s) at point, or kill/delete the topic at point.
+Optional prefix ARG selects groups via process/prefix rules."
+  (interactive "P")
+  (if-let* ((tid (nnus-topic--tid-at-point)))
+      (let ((gids (nnus-topic--subtree-gids tid nil)))
+        (if (null gids)
+            (nnus-topic-delete)
+          (let* ((res (car (nnus-ipc-call
+                            "group.kill"
+                            (list :targets (vconcat gids)))))
+                 (killed (plist-get res :killed)))
+            (nnus-group--remove-killed-rows killed)
+            (message "Killed %d group%s in topic"
+                     (length killed)
+                     (if (= (length killed) 1) "" "s")))))
+    (nnus-group-kill-group arg)))
+
+(defun nnus-topic-yank-group (&optional count)
+  "Yank COUNT recently killed groups into the current topic."
+  (interactive "p")
+  (let* ((tid (nnus-topic--current-topic))
+         (before-gids (mapcar #'nnus-group--row-gid nnus-group--rows)))
+    (nnus-group-yank-group count)
+    (when tid
+      (let* ((had (make-hash-table :test 'eql))
+             (added nil))
+        (dolist (g before-gids)
+          (puthash g t had))
+        (dolist (row nnus-group--rows)
+          (let ((g (nnus-group--row-gid row)))
+            (unless (gethash g had)
+              (push g added))))
+        (when added
+          (nnus-ipc-call "topic.move"
+                         (list :targets (vconcat (nreverse added))
+                               :to tid
+                               :copy :false))
+          (nnus-topic--reload tid nil))))))
+
+(defun nnus-topic-catchup-articles (&optional arg)
+  "Catch up the topic subtree at point, or the group(s) at point.
+Optional prefix ARG selects groups via process/prefix rules."
+  (interactive "P")
+  (if-let* ((tid (nnus-topic--tid-at-point)))
+      (let ((gids (nnus-topic--subtree-gids tid t)))
+        (unless gids
+          (user-error "Topic has no displayed groups to catch up"))
+        (let ((n (nnus-group--run-catchup gids nil nil)))
+          (message "Caught up %d group%s in topic"
+                   n (if (= n 1) "" "s"))))
+    (nnus-group-catchup-current arg)))
+
+(defun nnus-topic-get-new-news-this-topic (&optional n)
+  "Sync the topic subtree at point, or N groups starting at point."
+  (interactive "p")
+  (if-let* ((tid (nnus-topic--tid-at-point)))
+      (let ((gids (nnus-topic--subtree-gids tid nil)))
+        (unless gids
+          (user-error "Topic has no groups to synchronize"))
+        (let* ((res (car (nnus-ipc-call
+                          "sync.now"
+                          (list :groups (vconcat gids)))))
+               (job (plist-get res :job)))
+          (setq nnus-group--status (format "sync job #%d" job))
+          (nnus-window-request-refresh (current-buffer) 0.01)
+          (message "Started sync job #%d for %d group%s in topic"
+                   job (length gids)
+                   (if (= (length gids) 1) "" "s"))))
+    (nnus-group-get-new-news-this-group n)))
+
+(defun nnus-topic--sort-by (by reverse)
+  "Sort groups in the current topic by key BY (REVERSE if non-nil)."
+  (let* ((tid (nnus-topic--require-topic))
+         (gids (and nnus-topic--member-gids
+                    (gethash tid nnus-topic--member-gids))))
+    (unless gids
+      (user-error "Topic has no direct member groups to sort"))
+    (let* ((res (car (nnus-ipc-call
+                      "group.sort"
+                      (list :by by
+                            :reverse (if reverse t :false)
+                            :targets (vconcat gids)))))
+           (order (plist-get res :rows)))
+      (nnus-group--apply-order order)
+      (message "Sorted %d topic group%s by %s%s"
+               (length gids)
+               (if (= (length gids) 1) "" "s")
+               by (if reverse " (reversed)" "")))))
+
+(defun nnus-topic-sort-groups (&optional reverse)
+  "Sort groups in the current topic using `nnus-group-sort-default'.
+With prefix argument REVERSE, invert the sort order."
+  (interactive "P")
+  (nnus-topic--sort-by nnus-group-sort-default reverse))
+
+(defun nnus-topic-sort-groups-by-alphabet (&optional reverse)
+  "Sort groups in the current topic alphabetically (REVERSE prefix)."
+  (interactive "P")
+  (nnus-topic--sort-by "alphabet" reverse))
+
+(defun nnus-topic-sort-groups-by-unread (&optional reverse)
+  "Sort groups in the current topic by unread count (REVERSE prefix)."
+  (interactive "P")
+  (nnus-topic--sort-by "unread" reverse))
+
+(defun nnus-topic-sort-groups-by-level (&optional reverse)
+  "Sort groups in the current topic by level (REVERSE prefix)."
+  (interactive "P")
+  (nnus-topic--sort-by "level" reverse))
+
+(defun nnus-topic-sort-groups-by-method (&optional reverse)
+  "Sort groups in the current topic by method (REVERSE prefix)."
+  (interactive "P")
+  (nnus-topic--sort-by "method" reverse))
+
+(defun nnus-topic-sort-groups-by-server (&optional reverse)
+  "Sort groups in the current topic by server (REVERSE prefix)."
+  (interactive "P")
+  (nnus-topic--sort-by "method" reverse))
+
+(defun nnus-topic-sort-groups-by-rank (&optional reverse)
+  "Sort groups in the current topic by rank (REVERSE prefix)."
+  (interactive "P")
+  (nnus-topic--sort-by "rank" reverse))
+
+;;;; Keymap and minor mode
+
+(defvar-keymap nnus-topic-mode-map
+  :doc "Keymap for `nnus-topic-mode' in `*nnus-group*'."
+  ;; Topic indentation (explicitly overriding widget TAB).
+  "TAB" #'nnus-topic-indent
+  "<tab>" #'nnus-topic-indent
+  "M-<tab>" #'nnus-topic-unindent
+  "C-M-i" #'nnus-topic-unindent
+  ;; Topic-aware overrides on `*nnus-group*'.
+  "RET" #'nnus-topic-select-group
+  "SPC" #'nnus-topic-select-group
+  "<mouse-2>" #'nnus-mouse-pick-topic
+  "#" #'nnus-topic-mark-topic
+  "M-#" #'nnus-topic-unmark-topic
+  "C-k" #'nnus-topic-kill-group
+  "C-y" #'nnus-topic-yank-group
+  "c" #'nnus-topic-catchup-articles
+  "M-g" #'nnus-topic-get-new-news-this-topic
+  ;; Topic management (`T' prefix).
+  "T n" #'nnus-topic-create-topic
+  "T r" #'nnus-topic-rename
+  "T DEL" #'nnus-topic-delete
+  "T <delete>" #'nnus-topic-delete
+  "T TAB" #'nnus-topic-indent
+  "T <tab>" #'nnus-topic-indent
+  "T h" #'nnus-topic-hide-topic
+  "T s" #'nnus-topic-show-topic
+  "T H" #'nnus-topic-toggle-display-empty-topics
+  "T m" #'nnus-topic-move-group
+  "T c" #'nnus-topic-copy-group
+  "T D" #'nnus-topic-remove-group
+  "T M" #'nnus-topic-move-matching
+  "T C" #'nnus-topic-copy-matching
+  "T j" #'nnus-topic-jump-to-topic
+  "T M-n" #'nnus-topic-goto-next-topic
+  "T M-p" #'nnus-topic-goto-previous-topic
+  "T #" #'nnus-topic-mark-topic
+  "T M-#" #'nnus-topic-unmark-topic
+  ;; Topic-scoped group sorting (`T S *').
+  "T S s" #'nnus-topic-sort-groups
+  "T S a" #'nnus-topic-sort-groups-by-alphabet
+  "T S u" #'nnus-topic-sort-groups-by-unread
+  "T S l" #'nnus-topic-sort-groups-by-level
+  "T S m" #'nnus-topic-sort-groups-by-method
+  "T S e" #'nnus-topic-sort-groups-by-server
+  "T S r" #'nnus-topic-sort-groups-by-rank)
+
+;;;###autoload
+(define-minor-mode nnus-topic-mode
+  "Minor mode for organizing `*nnus-group*' into foldable topics."
+  :lighter " Topic"
+  :keymap nnus-topic-mode-map
+  (unless (derived-mode-p 'nnus-group-mode)
+    (setq nnus-topic-mode nil)
+    (user-error "`nnus-topic-mode' can only be used in `*nnus-group*'"))
+  (if nnus-topic-mode
+      (progn
+        (setq nnus-group--rows-formatter #'nnus-topic--format-tree)
+        (add-hook 'nnus-group-after-reload-hook
+                  #'nnus-topic--reload nil t)
+        (if (nnus-ipc-connected-p)
+            (nnus-topic--reload)
+          (nnus-topic--rebuild-indexes)
+          (nnus-topic--refresh)))
+    (setq nnus-group--rows-formatter nil)
+    (remove-hook 'nnus-group-after-reload-hook
+                 #'nnus-topic--reload t)
+    (nnus-topic--refresh)))
+
+(provide 'nnus-topic)
+;;; nnus-topic.el ends here

@@ -106,5 +106,20 @@
   "Face for newsgroup descriptions."
   :group 'nnus-faces)
 
+(defface nnus-topic
+  '((t :inherit bold))
+  "Face for non-empty topic headers in `*nnus-group*'."
+  :group 'nnus-faces)
+
+(defface nnus-topic-empty
+  '((t :inherit shadow))
+  "Face for empty topic headers in `*nnus-group*'."
+  :group 'nnus-faces)
+
+(defface nnus-topic-count
+  '((t :inherit shadow))
+  "Face for topic unread and collapsed counts in `*nnus-group*'."
+  :group 'nnus-faces)
+
 (provide 'nnus-faces)
 ;;; nnus-faces.el ends here

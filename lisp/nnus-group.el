@@ -37,6 +37,9 @@
 (require 'textui)
 (require 'wid-edit)
 
+(autoload 'nnus-topic-mode "nnus-topic"
+  "Minor mode for organizing `*nnus-group*' into foldable topics." t)
+
 (defconst nnus-group-buffer-name "*nnus-group*"
   "Name of the nnus group list buffer.")
 
@@ -85,6 +88,19 @@
 
 (defvar-local nnus-group--spacer-cache nil
   "Cached aligned spacer strings keyed by `(WIDTH . SHOW-DESC)'.")
+
+(defvar-local nnus-group--rows-formatter nil
+  "Optional formatter `(ROWS METRICS PROCESS-MARKS)' for group rows.
+When non-nil, `nnus-group--rows-layout' delegates formatting to this
+function (used by `nnus-topic-mode').  It returns `(TEXT . SPANS)'
+where TEXT is a plain string and SPANS is a list of descriptors
+applied in-place by `nnus-group--rows-attach'.")
+
+(defvar-local nnus-group--pending-spans nil
+  "Span descriptors produced by layout for `nnus-group--rows-attach'.")
+
+(defvar-local nnus-group-after-reload-hook nil
+  "Hook run in `*nnus-group*' after `nnus-group-restart' reloads rows.")
 
 (defvar nnus-group--symbolic-arg nil
   "Symbolic prefix argument set by `nnus-symbolic-argument'.")
@@ -171,8 +187,29 @@
       (substring status 0 1)
     " "))
 
-(defun nnus-group--format-row (row metrics process-marks)
-  "Format positional group ROW using METRICS and PROCESS-MARKS."
+(defconst nnus-group--level-strings
+  ["0" "1" "2" "3" "4" "5" "6" "7" "8" "9"]
+  "Pre-allocated digit strings for group levels 0..9.")
+
+(defun nnus-group--fit-width (str max-width)
+  "Truncate STR to MAX-WIDTH columns with an ASCII fast path."
+  (if (and (<= (string-bytes str) max-width)
+           (= (string-bytes str) (length str)))
+      str
+    (truncate-string-to-width str max-width nil nil t)))
+
+(defsubst nnus-group--str-width (str)
+  "Return display column width of STR with an ASCII fast path."
+  (if (= (string-bytes str) (length str))
+      (length str)
+    (string-width str)))
+
+(defun nnus-group--build-row-entry
+    (row metrics process-marks offset &optional pad topic-owner)
+  "Build plain text and span descriptor for ROW at byte OFFSET.
+METRICS holds column widths, PROCESS-MARKS is the session hash table,
+PAD is an optional indentation string before the group name, and
+TOPIC-OWNER is the owning topic ID.  Returns `(LINE . SPAN)'."
   (let* ((gid (nnus-group--row-gid row))
          (level (nnus-group--row-level row))
          (unread (nnus-group--row-unread row))
@@ -182,47 +219,110 @@
                   (nnus-group--row-status row)))
          (desc (nnus-group--row-desc row))
          (proc-p (and process-marks (gethash gid process-marks)))
-         (mark (cond
-                (proc-p
-                 (propertize "#" 'face 'nnus-group-process))
-                ((> ticked 0)
-                 (propertize "*" 'face 'nnus-group-ticked))
-                (t " ")))
-         (lvl (propertize (number-to-string level)
-                          'face 'nnus-group-level))
-         (flg (propertize status 'face 'nnus-group-status))
-         (cnt (propertize (format "%6d:" unread)
-                          'face (if (> unread 0)
-                                    'nnus-group-count
-                                  'nnus-group-count-zero)))
-         (nm (propertize
-              (truncate-string-to-width
-               name (plist-get metrics :name-max) nil nil t)
-              'face (nnus-group--name-face row)))
-         (tail
-          (if (and (plist-get metrics :desc-on)
-                   (stringp desc)
-                   (not (string-empty-p desc)))
-              (concat
-               (plist-get metrics :sp-desc)
-               (propertize
-                (truncate-string-to-width
-                 desc (plist-get metrics :desc-max) nil nil t)
-                'face 'nnus-group-description))
-            ""))
-         (line (concat mark lvl flg
-                       (plist-get metrics :sp-count)
-                       cnt
-                       (plist-get metrics :sp-name)
-                       nm tail "\n")))
-    (add-text-properties 0 (length line)
-                         (list 'nnus-gid gid
-                               'read-only t
-                               'front-sticky t
-                               'mouse-face 'highlight
-                               'follow-link t)
-                         line)
-    line))
+         (pad-str (or pad ""))
+         (pad-len (length pad-str))
+         (col-span (plist-get metrics :name-max))
+         (name-max (max 6 (- col-span pad-len)))
+         (lvl-str (if (and (<= 0 level) (<= level 9))
+                      (aref nnus-group--level-strings level)
+                    (number-to-string level)))
+         (mark-ch (cond (proc-p "#") ((> ticked 0) "*") (t " ")))
+         (mark-face (cond (proc-p 'nnus-group-process)
+                          ((> ticked 0) 'nnus-group-ticked)
+                          (t nil)))
+         (cnt-str (format " %6d:  " unread))
+         (cnt-face (if (> unread 0) 'nnus-group-count 'nnus-group-level))
+         (fit-name (nnus-group--fit-width name name-max))
+         (has-desc (and (plist-get metrics :desc-on)
+                        (stringp desc)
+                        (not (string-empty-p desc))))
+         (fit-desc (and has-desc
+                        (nnus-group--fit-width
+                         desc (plist-get metrics :desc-max))))
+         (gap-str (if has-desc
+                      (make-string
+                       (max 1 (1+ (- col-span
+                                     (+ pad-len
+                                        (nnus-group--str-width
+                                         fit-name)))))
+                       ?\s)
+                    ""))
+         (line (if has-desc
+                   (concat mark-ch lvl-str status cnt-str
+                           pad-str fit-name gap-str fit-desc "\n")
+                 (concat mark-ch lvl-str status cnt-str
+                         pad-str fit-name "\n")))
+         (prefix-end (+ offset 3))
+         (cnt-end (+ prefix-end (length cnt-str)))
+         (name-end (+ cnt-end pad-len (length fit-name)
+                      (length gap-str)))
+         (line-end (+ offset (length line))))
+    (cons line
+          (vector 'group offset prefix-end cnt-end name-end line-end
+                  gid topic-owner mark-face cnt-face
+                  (nnus-group--name-face row) has-desc))))
+
+(defun nnus-group--apply-spans (from spans)
+  "Apply layout SPANS directly to current buffer starting at FROM."
+  (dolist (sp spans)
+    (if (eq (aref sp 0) 'group)
+        (let ((beg (+ from (aref sp 1)))
+              (pref-end (+ from (aref sp 2)))
+              (cnt-end (+ from (aref sp 3)))
+              (name-end (+ from (aref sp 4)))
+              (line-end (+ from (aref sp 5)))
+              (gid (aref sp 6))
+              (owner (aref sp 7))
+              (mark-face (aref sp 8))
+              (cnt-face (aref sp 9))
+              (name-face (aref sp 10))
+              (has-desc (aref sp 11)))
+          (put-text-property beg (1+ beg) 'nnus-gid gid)
+          (when owner
+            (put-text-property beg (1+ beg) 'nnus-topic-owner owner))
+          (if mark-face
+              (progn
+                (put-text-property beg (1+ beg) 'face mark-face)
+                (put-text-property (1+ beg) pref-end
+                                   'face 'nnus-group-level))
+            (put-text-property beg pref-end 'face 'nnus-group-level))
+          (put-text-property pref-end cnt-end 'face cnt-face)
+          (put-text-property cnt-end name-end 'face name-face)
+          (put-text-property cnt-end name-end 'mouse-face 'highlight)
+          (put-text-property cnt-end name-end 'follow-link t)
+          (when has-desc
+            (put-text-property name-end line-end
+                               'face 'nnus-group-description)))
+      ;; Topic header or ungrouped banner span.
+      (let ((beg (+ from (aref sp 1)))
+            (name-start (+ from (aref sp 2)))
+            (name-end (+ from (aref sp 3)))
+            (line-end (+ from (aref sp 4)))
+            (tid (aref sp 5))
+            (depth (aref sp 6))
+            (face (aref sp 7)))
+        (when tid
+          (put-text-property beg (1+ beg) 'nnus-tid tid)
+          (put-text-property beg (1+ beg) 'nnus-topic-depth depth)
+          (put-text-property name-start name-end 'mouse-face 'highlight)
+          (put-text-property name-start name-end 'follow-link t))
+        (put-text-property name-start name-end 'face face)
+        (when (< name-end line-end)
+          (put-text-property name-end line-end
+                             'face 'nnus-topic-count))))))
+
+(defun nnus-group--format-row
+    (row metrics process-marks &optional pad topic-owner)
+  "Format positional group ROW using METRICS and PROCESS-MARKS.
+Optional PAD is a pre-allocated indentation string prepended before
+the group name, and TOPIC-OWNER records the owning topic ID."
+  (let ((entry (nnus-group--build-row-entry
+                row metrics process-marks 0 pad topic-owner)))
+    (with-temp-buffer
+      (buffer-disable-undo)
+      (insert (car entry))
+      (nnus-group--apply-spans (point-min) (list (cdr entry)))
+      (buffer-string))))
 
 (defun nnus-group--newline-layout (_widget _width)
   "Return a single read-only newline separator for TextUI."
@@ -246,28 +346,53 @@
   :textui-layout #'nnus-group--newline-layout
   :textui-attach #'nnus-group--block-attach)
 
+(defun nnus-group--rows-attach (widget from to)
+  "Attach `nnus-group-rows' WIDGET to FROM..TO and paint spans."
+  (nnus-group--block-attach widget from to)
+  (when nnus-group--pending-spans
+    (nnus-group--apply-spans from nnus-group--pending-spans)
+    (setq nnus-group--pending-spans nil)))
+
 (defun nnus-group--rows-layout (widget width)
   "Format all group rows for WIDGET at column WIDTH."
   (let* ((rows (widget-get widget :rows))
          (show-desc (widget-get widget :show-desc))
          (process-marks (widget-get widget :process-marks))
+         (formatter (widget-get widget :formatter))
          (metrics (nnus-group--layout-metrics (max 24 width)
                                               show-desc)))
-    (if (null rows)
-        (propertize
-         "  (No groups shown.  Press L to list all groups.)\n"
-         'face 'nnus-group-empty
-         'read-only t
-         'front-sticky t)
-      (mapconcat (lambda (row)
-                   (nnus-group--format-row row metrics process-marks))
-                 rows
-                 ""))))
+    (setq nnus-group--pending-spans nil)
+    (cond
+     ((functionp formatter)
+      (let ((res (funcall formatter rows metrics process-marks)))
+        (if (consp res)
+            (progn
+              (setq nnus-group--pending-spans (cdr res))
+              (car res))
+          res)))
+     ((null rows)
+      (propertize
+       "  (No groups shown.  Press L to list all groups.)\n"
+       'face 'nnus-group-empty
+       'read-only t
+       'front-sticky t))
+     (t
+      (let ((lines nil)
+            (spans nil)
+            (offset 0))
+        (dolist (row rows)
+          (let ((entry (nnus-group--build-row-entry
+                        row metrics process-marks offset)))
+            (push (car entry) lines)
+            (push (cdr entry) spans)
+            (setq offset (+ offset (length (car entry))))))
+        (setq nnus-group--pending-spans (nreverse spans))
+        (apply #'concat (nreverse lines)))))))
 
 (define-widget 'nnus-group-rows 'default
   "Top-level block widget rendering `*nnus-group*' rows."
   :textui-layout #'nnus-group--rows-layout
-  :textui-attach #'nnus-group--block-attach)
+  :textui-attach #'nnus-group--rows-attach)
 
 (defun nnus-group--header-text ()
   "Build the single-line header string for `*nnus-group*'."
@@ -305,7 +430,8 @@
    (list :type 'nnus-group-rows
          :rows nnus-group--rows
          :show-desc nnus-group-show-descriptions
-         :process-marks nnus-group--process-marks)))
+         :process-marks nnus-group--process-marks
+         :formatter nnus-group--rows-formatter)))
 
 (defun nnus-group--rebuild-index (rows)
   "Build a `gid' hash table index over ROWS."
@@ -344,11 +470,25 @@ Returns non-nil when found."
       (goto-char pos)
       (beginning-of-line)))))
 
+(defun nnus-group--goto-tid (tid)
+  "Move point to the topic header line carrying `nnus-tid' TID.
+Returns non-nil when found."
+  (when tid
+    (let ((pos (text-property-any (point-min) (point-max)
+                                  'nnus-tid tid)))
+      (when pos
+        (goto-char pos)
+        (beginning-of-line)
+        t))))
+
 (defun nnus-group--set-rows (rows &optional label query keep-gid)
   "Replace displayed ROWS in `*nnus-group*' and refresh synchronously.
 LABEL updates the header filter label, QUERY records the reload
 spec, and KEEP-GID restores point to that group when present."
-  (let ((target (or keep-gid (nnus-group--gid-at-point))))
+  (let ((target-gid (or keep-gid (nnus-group--gid-at-point)))
+        (target-tid (and (null keep-gid)
+                         (get-text-property
+                          (line-beginning-position) 'nnus-tid))))
     (setq nnus-group--rows rows
           nnus-group--index (nnus-group--rebuild-index rows))
     (when label
@@ -357,8 +497,10 @@ spec, and KEEP-GID restores point to that group when present."
       (setq nnus-group--last-query query))
     (when (derived-mode-p 'textui-mode)
       (textui-refresh (current-buffer)))
-    (unless (nnus-group--goto-gid target)
-      (nnus-group--goto-first-row))))
+    (cond
+     ((and target-tid (nnus-group--goto-tid target-tid)) t)
+     ((nnus-group--goto-gid target-gid) t)
+     (t (nnus-group--goto-first-row)))))
 
 (defun nnus-group--query-rows (params &optional name-rx desc-rx)
   "Call `group.list' with PARAMS and optional NAME-RX / DESC-RX.
@@ -470,32 +612,55 @@ OP is one of `plus' (union), `flush' (difference), or `limit'
                :key #'nnus-group--row-gid
                :test #'eql))
 
+(defun nnus-group--move-matching-buffer (n pred)
+  "Move by N visible group lines matching PRED, skipping topic rows."
+  (let ((dir (if (< n 0) -1 1))
+        (steps (abs n))
+        (found nil))
+    (save-excursion
+      (beginning-of-line)
+      (while (and (> steps 0) (= (forward-line dir) 0))
+        (when-let* ((gid (nnus-group--gid-at-point))
+                    (row (and nnus-group--index
+                              (gethash gid nnus-group--index))))
+          (when (funcall pred row)
+            (setq found (line-beginning-position)
+                  steps (1- steps))))))
+    (if found
+        (progn
+          (goto-char found)
+          t)
+      (message "No more matching groups")
+      nil)))
+
 (defun nnus-group--move-matching (n pred)
   "Move cursor by N rows satisfying PRED without entering any group.
 Returns non-nil when point moved."
-  (let* ((rows nnus-group--rows)
-         (len (length rows)))
-    (when (> len 0)
-      (let* ((dir (if (< n 0) -1 1))
-             (steps (abs n))
-             (cur (nnus-group--row-index (nnus-group--gid-at-point)))
-             (idx (cond
-                   (cur cur)
-                   ((> dir 0) -1)
-                   (t len)))
-             (found nil))
-        (while (and (> steps 0)
-                    (progn
-                      (setq idx (+ idx dir))
-                      (and (>= idx 0) (< idx len))))
-          (when (funcall pred (nth idx rows))
-            (setq found idx
-                  steps (1- steps))))
-        (if found
-            (nnus-group--goto-gid
-             (nnus-group--row-gid (nth found rows)))
-          (message "No more matching groups")
-          nil)))))
+  (if nnus-group--rows-formatter
+      (nnus-group--move-matching-buffer n pred)
+    (let* ((rows nnus-group--rows)
+           (len (length rows)))
+      (when (> len 0)
+        (let* ((dir (if (< n 0) -1 1))
+               (steps (abs n))
+               (cur (nnus-group--row-index (nnus-group--gid-at-point)))
+               (idx (cond
+                     (cur cur)
+                     ((> dir 0) -1)
+                     (t len)))
+               (found nil))
+          (while (and (> steps 0)
+                      (progn
+                        (setq idx (+ idx dir))
+                        (and (>= idx 0) (< idx len))))
+            (when (funcall pred (nth idx rows))
+              (setq found idx
+                    steps (1- steps))))
+          (if found
+              (nnus-group--goto-gid
+               (nnus-group--row-gid (nth found rows)))
+            (message "No more matching groups")
+            nil))))))
 
 (defun nnus-group-next-group (&optional n)
   "Move cursor to the Nth next group without entering it."
@@ -545,11 +710,26 @@ Returns non-nil when point moved."
        (and (> (nnus-group--row-unread r) 0)
             (= (nnus-group--row-level r) lvl))))))
 
+(defun nnus-group--visible-rows ()
+  "Return displayed group row vectors visible in the current buffer."
+  (if (not nnus-group--rows-formatter)
+      nnus-group--rows
+    (let ((out nil))
+      (save-excursion
+        (goto-char (point-min))
+        (while (not (eobp))
+          (when-let* ((gid (nnus-group--gid-at-point))
+                      (row (and nnus-group--index
+                                (gethash gid nnus-group--index))))
+            (push row out))
+          (forward-line 1)))
+      (nreverse out))))
+
 (defun nnus-group-first-unread-group ()
   "Move cursor to the first displayed group with unread articles."
   (interactive)
   (let ((row (seq-find (lambda (r) (> (nnus-group--row-unread r) 0))
-                       nnus-group--rows)))
+                       (nnus-group--visible-rows))))
     (if row
         (nnus-group--goto-gid (nnus-group--row-gid row))
       (message "No unread groups"))))
@@ -558,7 +738,7 @@ Returns non-nil when point moved."
   "Move cursor to the highest-priority (lowest-level) unread group."
   (interactive)
   (let ((best nil))
-    (dolist (row nnus-group--rows)
+    (dolist (row (nnus-group--visible-rows))
       (when (> (nnus-group--row-unread row) 0)
         (when (or (null best)
                   (< (nnus-group--row-level row)
@@ -895,6 +1075,7 @@ With prefix argument REFRESH, force a server `LIST NEWSGROUPS' query."
                 (plist-get query :name-rx)
                 (plist-get query :desc-rx))))
     (nnus-group--set-rows rows nil query)
+    (run-hooks 'nnus-group-after-reload-hook)
     (message "Reconnected to nnusd and reloaded %d groups"
              (length rows))))
 
@@ -1564,6 +1745,7 @@ Optional prefix ARG selects target groups via process/prefix rules."
   "C" #'nnus-group-catchup-current-all
   "M-c" #'nnus-group-clear-data
   ;; Read-only listing and composable set operations (`A' prefix).
+  "t" #'nnus-topic-mode
   "l" #'nnus-group-list-groups
   "L" #'nnus-group-list-all-groups
   "A s" #'nnus-group-list-groups

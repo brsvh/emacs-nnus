@@ -14,6 +14,7 @@ dist_lisp_LISP = \
 	lisp/nnus-faces.el \
 	lisp/nnus-group.el \
 	lisp/nnus-ipc.el \
+	lisp/nnus-topic.el \
 	lisp/nnus-window.el \
 	lisp/nnus.el
 AM_ELCFLAGS = -L "$(srcdir)/lisp" $(EMACS_TEXTUI_FLAG)
@@ -26,6 +27,7 @@ ELISP_CHECK_FILES = \
 	test/lisp/nnus-ipc-tests.el \
 	test/lisp/nnus-window-tests.el \
 	test/lisp/nnus-group-tests.el \
+	test/lisp/nnus-topic-tests.el \
 	test/bench/nnus-bench.el
 
 # GNU Texinfo & man documentation
@@ -139,6 +141,7 @@ EXTRA_DIST = \
 	test/lisp/nnus-group-tests.el \
 	test/lisp/nnus-ipc-tests.el \
 	test/lisp/nnus-tests.el \
+	test/lisp/nnus-topic-tests.el \
 	test/lisp/nnus-window-tests.el \
 	test/lisp/run-tests.el \
 	test/rust/Cargo.toml \

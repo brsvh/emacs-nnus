@@ -35,7 +35,23 @@ subscription/level/kill/yank/transpose/sort management ('u', 'U',
 'S *', 'C-k', 'C-y', 'C-x C-t', 'G S *', 'G P *'), and catch-up /
 clear-data commands ('c', 'C', 'M-c').
 
+*** Topic minor mode for `*nnus-group*'.
+Added 'nnus-topic.el' implementing 'nnus-topic-mode' (toggled with 't')
+for nested, foldable topics backed by 'nnusd'.  Supports creating,
+renaming, deleting (migrating member groups to parent), indenting and
+unindenting ('TAB', 'M-TAB', 'C-M-i'), folding with restart persistence
+('T h', 'T s', 'T H', 'RET', 'SPC', '<mouse-2>'), moving/copying/removing
+groups across topics ('T m', 'T c', 'T D', 'T M', 'T C'), topic
+navigation ('T j', 'T M-n', 'T M-p'), subtree process marks, kill/yank,
+catch-up, sync, and topic-scoped sorting ('T S *').
+
 ** Daemon (nnusd)
+
+*** Topic management RPCs.
+Added 'topic.list', 'topic.create', 'topic.rename', 'topic.delete',
+'topic.move', 'topic.indent', and 'topic.hide' IPC handlers to 'nnusd'
+with cycle rejection, parent group migration on topic deletion, and
+persistent fold state.
 
 *** Group RPCs and full-duplex event streaming.
 Upgraded the 'nnusd' connection handler to full-duplex framed I/O with
