@@ -1925,6 +1925,7 @@ impl WriterEngine {
                     MarkKind::Read,
                     MarkKind::Ticked,
                     MarkKind::Dormant,
+                    MarkKind::Expirable,
                     MarkKind::Killed,
                     MarkKind::Replied,
                 ] {
@@ -2174,15 +2175,16 @@ impl WriterEngine {
             }
         }
 
-        // Clear old-epoch active mark bitmaps and overview watermarks
-        // so numbering resets never leak stale state into the new
-        // epoch (§2.4).
+        // Clear old-epoch active mark bitmaps and server/overview
+        // watermarks so numbering resets never leak stale state into
+        // the new epoch (§2.4).
         if new_epoch.get() != old_epoch {
             tx.execute(
                 concat!(
                     "UPDATE folder SET epoch = ?1, ",
-                    "ov_low = NULL, ov_high = 0, ",
-                    "highest_modseq = NULL ",
+                    "srv_low = NULL, srv_high = NULL, ",
+                    "srv_count = NULL, ov_low = NULL, ",
+                    "ov_high = 0, highest_modseq = NULL ",
                     "WHERE id = ?2"
                 ),
                 (new_epoch.get(), folder.get()),
@@ -2195,6 +2197,7 @@ impl WriterEngine {
                 ),
                 (folder.get(), new_epoch.get()),
             )?;
+            enqueue_folder_reindex_in_tx(&tx, &affected)?;
         } else {
             tx.execute(
                 "UPDATE folder SET epoch = ?1 WHERE id = ?2",
@@ -2614,8 +2617,9 @@ impl WriterEngine {
             )?;
         }
 
-        // 5. Advance folder.epoch, reset ov_low/ov_high, recompute
-        //    unread and global_marks atomically.
+        // 5. Advance folder.epoch, reset server/overview watermarks,
+        //    recompute unread, enqueue folder re-index for changed
+        //    memberships, and update global_marks atomically.
         let unread = compute_folder_unread(
             &tx,
             folder.get(),
@@ -2624,11 +2628,28 @@ impl WriterEngine {
         )?;
         tx.execute(
             concat!(
-                "UPDATE folder SET epoch = ?1, ov_low = NULL, ",
-                "ov_high = 0, unread = ?2 WHERE id = ?3"
+                "UPDATE folder SET epoch = ?1, ",
+                "srv_low = NULL, srv_high = NULL, srv_count = NULL, ",
+                "ov_low = NULL, ov_high = 0, highest_modseq = NULL, ",
+                "unread = ?2 WHERE id = ?3"
             ),
             (new_epoch.get(), unread, folder.get()),
         )?;
+
+        let old_aids: HashSet<i64> =
+            old_num_to_aid.values().copied().collect();
+        let mut reindex_aids = HashSet::new();
+        for &aid in &old_aids {
+            if !aid_to_new_num.contains_key(&aid) {
+                reindex_aids.insert(aid);
+            }
+        }
+        for &aid in aid_to_new_num.keys() {
+            if !old_aids.contains(&aid) {
+                reindex_aids.insert(aid);
+            }
+        }
+        enqueue_folder_reindex_in_tx(&tx, &reindex_aids)?;
 
         let pending = recalc_global_marks_in_tx(
             &tx,
@@ -3829,7 +3850,7 @@ mod tests {
             .map_err(|e| e.to_string())?;
         let a_old = w
             .insert_message_with_hash(
-                201,
+                mid_hash("old@ex"),
                 "old@ex",
                 Some("Old"),
                 Some("A"),
@@ -3839,7 +3860,7 @@ mod tests {
             .map_err(|e| e.to_string())?;
         let a_new = w
             .insert_message_with_hash(
-                202,
+                mid_hash("new@ex"),
                 "new@ex",
                 Some("New"),
                 Some("B"),
@@ -3848,8 +3869,10 @@ mod tests {
             )
             .map_err(|e| e.to_string())?;
 
-        // Attach a_old as Read + keyword at num=99.
+        // Attach a_old as Read + Expirable + keyword at num=99.
         w.add_membership(fid, Epoch::new(0), 99, a_old, 1)
+            .map_err(|e| e.to_string())?;
+        w.apply_marks(fid, vec![99], MarkOp::Expirable)
             .map_err(|e| e.to_string())?;
         w.with_write_tx(move |tx| {
             tx.execute(
@@ -3882,7 +3905,12 @@ mod tests {
                 .contains(a_new.get() as u32),
             "displaced Read mark leaked onto a_new"
         );
-        let (unread, kw_cnt, iq_cnt): (i64, i64, i64) = w
+        let (unread, kw_cnt, iq_cnt, exp_still_set): (
+            i64,
+            i64,
+            i64,
+            bool,
+        ) = w
             .with_write_tx(move |tx| {
                 let u: i64 = tx.query_row(
                     "SELECT unread FROM folder WHERE id = ?1",
@@ -3899,14 +3927,21 @@ mod tests {
                     [],
                     |r| r.get(0),
                 )?;
-                Ok((u, k, q))
+                let (_, _, exp_bm) = load_folder_mark_bitmap(
+                    tx,
+                    fid.get(),
+                    MarkKind::Expirable,
+                )?;
+                Ok((u, k, q, exp_bm.contains(99)))
             })
             .map_err(|e| e.to_string())?;
         assert_eq!(unread, 1);
         assert_eq!(kw_cnt, 0);
+        assert!(!exp_still_set, "displaced Expirable mark leaked");
         assert!(iq_cnt >= 2, "expected index_queue for both aids");
 
-        // Rotating epoch clears ov_low and ov_high.
+        // Rotating epoch clears server/overview watermarks and
+        // enqueues index_queue updates for deactivated memberships.
         w.update_folder_watermarks(
             fid,
             Some(1),
@@ -3916,22 +3951,108 @@ mod tests {
             Some(100),
         )
         .map_err(|e| e.to_string())?;
+        w.with_write_tx(|tx| {
+            tx.execute("DELETE FROM index_queue", [])?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
         w.rotate_folder_epoch(fid, Epoch::new(1))
             .map_err(|e| e.to_string())?;
-        let (ov_low, ov_high): (Option<i64>, i64) = w
+        let (srv_lo, srv_hi, srv_cnt, ov_low, ov_high, iq_rot): (
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+            i64,
+            i64,
+        ) = w
             .with_write_tx(move |tx| {
-                Ok(tx.query_row(
+                let (sl, sh, sc, ol, oh) = tx.query_row(
                     concat!(
-                        "SELECT ov_low, ov_high FROM folder ",
-                        "WHERE id = ?1"
+                        "SELECT srv_low, srv_high, srv_count, ",
+                        "ov_low, ov_high FROM folder WHERE id = ?1"
                     ),
                     [fid.get()],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?)
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                        ))
+                    },
+                )?;
+                let iq: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM index_queue",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((sl, sh, sc, ol, oh, iq))
             })
             .map_err(|e| e.to_string())?;
+        assert_eq!(srv_lo, None);
+        assert_eq!(srv_hi, None);
+        assert_eq!(srv_cnt, None);
         assert_eq!(ov_low, None);
         assert_eq!(ov_high, 0);
+        assert!(
+            iq_rot >= 1,
+            "rotate_folder_epoch missed index_queue"
+        );
+
+        // Remap epoch clears server/overview watermarks and enqueues
+        // index_queue for dropped/added memberships.
+        w.add_membership(fid, Epoch::new(1), 5, a_old, 0)
+            .map_err(|e| e.to_string())?;
+        w.update_folder_watermarks(
+            fid,
+            Some(5),
+            Some(50),
+            Some(46),
+            Some(5),
+            Some(50),
+        )
+        .map_err(|e| e.to_string())?;
+        w.with_write_tx(|tx| {
+            tx.execute("DELETE FROM index_queue", [])?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+        let _ = w
+            .remap_folder_epoch(
+                fid,
+                Epoch::new(2),
+                vec![(1, "<new@ex>".to_owned())],
+            )
+            .map_err(|e| e.to_string())?;
+        let (r_sl, r_sh, r_sc, r_iq): (
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+            i64,
+        ) = w
+            .with_write_tx(move |tx| {
+                let (sl, sh, sc) = tx.query_row(
+                    concat!(
+                        "SELECT srv_low, srv_high, srv_count ",
+                        "FROM folder WHERE id = ?1"
+                    ),
+                    [fid.get()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
+                let iq: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM index_queue",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((sl, sh, sc, iq))
+            })
+            .map_err(|e| e.to_string())?;
+        assert_eq!(r_sl, None);
+        assert_eq!(r_sh, None);
+        assert_eq!(r_sc, None);
+        assert_eq!(r_iq, 2, "remap missed dropped/added index_queue");
 
         w.shutdown().map_err(|e| e.to_string())?;
         let _ = fs::remove_dir_all(&dir);
