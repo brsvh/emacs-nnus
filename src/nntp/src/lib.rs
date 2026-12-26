@@ -43,6 +43,7 @@ use thiserror::Error;
 
 pub use overview::{
     OverviewField, OverviewFmt, RawOverview, parse_over_line,
+    parse_xref,
 };
 pub use transport::{
     ActiveGroup, ArticleResult, Capabilities, GroupInfo,

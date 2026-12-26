@@ -86,11 +86,12 @@ impl OverviewFmt {
         let mut xref_col = None;
         let mut xref_full = false;
 
-        for (idx, line) in lines.iter().enumerate() {
+        for line in lines {
             let raw = line.as_ref().trim();
             if raw.is_empty() {
                 continue;
             }
+            let idx = fields.len();
             let lower = raw.to_ascii_lowercase();
             let (hdr_name, full, canon) = if let Some(meta) =
                 lower.strip_prefix(':')
@@ -206,13 +207,46 @@ fn decode_cell(raw: &[u8], strip_prefix: Option<&str>) -> String {
     let text = String::from_utf8_lossy(raw);
     if let Some(pfx) = strip_prefix {
         let trimmed = text.trim_start();
-        if trimmed.len() >= pfx.len()
-            && trimmed[..pfx.len()].eq_ignore_ascii_case(pfx)
+        if trimmed
+            .as_bytes()
+            .get(..pfx.len())
+            .is_some_and(|b| b.eq_ignore_ascii_case(pfx.as_bytes()))
         {
             return trimmed[pfx.len()..].trim_start().to_owned();
         }
     }
     text.into_owned()
+}
+
+/// Parse an NNTP `Xref` value from either `OVER` (`Xref: host g:1`)
+/// or `HDR Xref` (`host g:1`) format, skipping the server hostname
+/// and returning all valid `(group, num)` crosspost pairs.
+#[must_use]
+pub fn parse_xref(raw: &str) -> Vec<(String, u32)> {
+    let trimmed = raw.trim();
+    let body = if trimmed
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"xref:"))
+    {
+        trimmed[5..].trim_start()
+    } else {
+        trimmed
+    };
+    let mut tokens = body.split_whitespace();
+    // Skip the leading server hostname token per RFC 5536 §3.2.14.
+    let _host = tokens.next();
+    let mut out = Vec::new();
+    for tok in tokens {
+        if let Some((grp, num_str)) = tok.rsplit_once(':')
+            && !grp.is_empty()
+            && let Ok(num) = num_str.parse::<u32>()
+            && num > 0
+        {
+            out.push((grp.to_owned(), num));
+        }
+    }
+    out
 }
 
 /// Parse one raw `OVER` response line (without trailing CRLF) using
@@ -227,19 +261,28 @@ pub fn parse_over_line(
     let num_str = std::str::from_utf8(num_bytes).ok()?.trim();
     let num: u32 = num_str.parse().ok()?;
 
-    let mut cols: [&[u8]; 16] = [b""; 16];
+    let mut stack_cols: [&[u8]; 16] = [b""; 16];
     let mut col_len = 0usize;
+    let mut overflow: Option<Vec<&[u8]>> = None;
     for cell in iter {
-        if col_len < cols.len() {
-            cols[col_len] = cell;
+        if let Some(ref mut v) = overflow {
+            v.push(cell);
+        } else if col_len < stack_cols.len() {
+            stack_cols[col_len] = cell;
             col_len += 1;
         } else {
-            break;
+            let mut v = Vec::with_capacity(24);
+            v.extend_from_slice(&stack_cols);
+            v.push(cell);
+            overflow = Some(v);
         }
     }
+    let cols: &[&[u8]] = match &overflow {
+        Some(v) => v.as_slice(),
+        None => &stack_cols[..col_len],
+    };
     let get = |col: Option<usize>| -> &[u8] {
-        col.filter(|&i| i < col_len)
-            .map_or(b"" as &[u8], |i| cols[i])
+        col.and_then(|i| cols.get(i).copied()).unwrap_or(b"")
     };
 
     let subject = decode_cell(get(fmt.subject_col), None);
@@ -256,13 +299,11 @@ pub fn parse_over_line(
         .and_then(|s| s.trim().parse::<i64>().ok());
 
     let xref = fmt.xref_col.and_then(|i| {
-        let raw = if i < col_len { cols[i] } else { b"" };
+        let raw = cols.get(i).copied().unwrap_or(b"");
         if raw.is_empty() {
             None
         } else {
-            let pfx =
-                if fmt.xref_full { Some("xref:") } else { None };
-            let val = decode_cell(raw, pfx);
+            let val = decode_cell(raw, Some("xref:"));
             if val.is_empty() { None } else { Some(val) }
         }
     });
@@ -330,6 +371,63 @@ mod tests {
                 .fallback_hdr_fields()
                 .iter()
                 .any(|f| f.eq_ignore_ascii_case("xref"))
+        );
+    }
+
+    #[test]
+    fn handles_non_ascii_xref_blank_fmt_lines_and_over_16_cols() {
+        // Non-ASCII bytes spanning byte index 5 must never panic.
+        let fmt = OverviewFmt::parse(&[
+            "",
+            "Subject:",
+            "From:",
+            "Date:",
+            "Message-ID:",
+            "References:",
+            ":bytes",
+            ":lines",
+            "X-Extra1:",
+            "X-Extra2:",
+            "X-Extra3:",
+            "X-Extra4:",
+            "X-Extra5:",
+            "X-Extra6:",
+            "X-Extra7:",
+            "X-Extra8:",
+            "X-Extra9:",
+            "X-Extra10:",
+            "Xref:full",
+        ]);
+        assert_eq!(fmt.subject_col, Some(0));
+        assert_eq!(fmt.xref_col, Some(17));
+
+        let mut line = Vec::new();
+        line.extend_from_slice(
+            b"99\tSub\tFrom\tDate\t<m99@ex>\t\t10\t2",
+        );
+        for _ in 0..10 {
+            line.extend_from_slice(b"\tx");
+        }
+        // Invalid UTF-8 bytes producing two U+FFFD (6 bytes total).
+        line.extend_from_slice(b"\t\xff\xff");
+        let ov = parse_over_line(&line, &fmt);
+        assert!(ov.is_some());
+        if let Some(r) = ov {
+            assert_eq!(r.num, 99);
+            assert!(r.xref.is_some());
+        }
+
+        // Dual-format Xref parsing (OVER vs HDR).
+        assert_eq!(
+            parse_xref("Xref: news.local g.a:42 g.b:9"),
+            vec![("g.a".to_owned(), 42), ("g.b".to_owned(), 9)]
+        );
+        assert_eq!(
+            parse_xref("news.local comp.lang.c:100 rec.sf:7"),
+            vec![
+                ("comp.lang.c".to_owned(), 100),
+                ("rec.sf".to_owned(), 7)
+            ]
         );
     }
 }
