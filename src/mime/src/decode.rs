@@ -379,6 +379,9 @@ fn walk_tree(
     }
 
     if ctype == "text" && subtype == "html" {
+        if attach {
+            mime_class.insert(MimeClass::ATTACHMENT);
+        }
         mime_class.insert(MimeClass::HTML);
         *saw_leaf = true;
         if let Some(ctx) = out {

@@ -137,12 +137,15 @@ pub fn has_inline_pgp_encrypted(text: &str) -> bool {
         .any(|l| l.trim_end() == "-----BEGIN PGP MESSAGE-----")
 }
 
-/// Detect `yEnc` (`=ybegin `) or `uuencode` (`begin 644 name`)
-/// inline binary payloads.
+/// Detect anchored `yEnc` (`=ybegin `..`=yend`) or `uuencode`
+/// (`begin 644 name`..`end`) inline binary payloads.
 #[must_use]
 pub fn has_binary_encoding(text: &str) -> bool {
-    for line in text.split('\n') {
-        if line.starts_with("=ybegin ") {
+    let lines: Vec<&str> = text.split('\n').collect();
+    for (idx, &line) in lines.iter().enumerate() {
+        if line.starts_with("=ybegin ")
+            && lines[idx + 1..].iter().any(|l| l.starts_with("=yend"))
+        {
             return true;
         }
         if let Some(rest) = line.strip_prefix("begin ") {
@@ -156,6 +159,9 @@ pub fn has_binary_encoding(text: &str) -> bool {
                 && bytes[0] <= b'7'
                 && bytes[1] <= b'7'
                 && bytes[2] <= b'7'
+                && lines[idx + 1..]
+                    .iter()
+                    .any(|l| l.trim_end() == "end")
             {
                 return true;
             }
@@ -177,11 +183,18 @@ mod tests {
             "--- a/foo.c\n+++ b/foo.c\n@@ -1,2 +1,2 @@\n-x\n+y\n"
         ));
         assert!(!has_patch_lines("normal prose without diffs\n"));
-        assert!(has_binary_encoding(
-            "=ybegin line=128 size=1234 name=test.bin\n"
+        assert!(has_binary_encoding(concat!(
+            "=ybegin line=128 size=1234 name=test.bin\n",
+            "data\n=yend size=1234\n"
+        )));
+        assert!(!has_binary_encoding(
+            "=ybegin line=128 size=1234 name=test.bin\njust prose\n"
         ));
         assert!(has_binary_encoding(
             "begin 644 archive.tar.gz\nM0123\nend\n"
+        ));
+        assert!(!has_binary_encoding(
+            "begin 644 archive.tar.gz\nprose without close\n"
         ));
         assert!(!has_binary_encoding("begin the discussion now\n"));
         assert!(has_inline_pgp_signed(

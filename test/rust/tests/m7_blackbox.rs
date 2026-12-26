@@ -389,6 +389,29 @@ fn mime_charsets_flowed_html_binary_and_patch_fixtures() {
     );
     assert!(d_big.parts.iter().any(|p| p.kind == PartKind::Notice
         && p.name.as_deref() == Some("huge.bin")));
+
+    // 7. HTML attachment sets both HTML and ATTACHMENT bits in both
+    //    `classify_raw` and `decode_article`.
+    let html_att = concat!(
+        "From: H <h@example.org>\r\n",
+        "Subject: HTML attachment\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: multipart/mixed; boundary=\"HA\"\r\n\r\n",
+        "--HA\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+        "See attached report.\r\n",
+        "--HA\r\n",
+        "Content-Type: text/html; charset=utf-8\r\n",
+        "Content-Disposition: attachment; ",
+        "filename=\"report.html\"\r\n\r\n",
+        "<p>Report body</p>\r\n",
+        "--HA--\r\n"
+    )
+    .as_bytes();
+    let d_ha = decode_article(html_att, &DecodeOptions::default());
+    assert_eq!(classify_raw(html_att), d_ha.mime_class);
+    assert!(d_ha.mime_class.contains(MimeClass::HTML));
+    assert!(d_ha.mime_class.contains(MimeClass::ATTACHMENT));
 }
 
 #[test]

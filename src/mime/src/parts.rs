@@ -183,9 +183,10 @@ pub fn split_text_into_parts(
             continue;
         }
 
-        // Inline yEnc binary payload: emit compact Notice and keep
-        // binary noise out of `plain_text_noquote`.
-        if line.starts_with("=ybegin ") {
+        // Inline yEnc binary payload (anchored with `=yend`): emit
+        // compact Notice and keep binary noise out of
+        // `plain_text_noquote`.
+        if is_anchored_yenc_start(&lines, idx) {
             let start = idx;
             let name = parse_yenc_name(line);
             let mut block_bytes = line.len();
@@ -228,9 +229,10 @@ pub fn split_text_into_parts(
             continue;
         }
 
-        // Inline uuencode binary payload: emit compact Notice and
-        // keep binary noise out of `plain_text_noquote`.
-        if let Some(name) = parse_uuencode_start(line) {
+        // Inline uuencode binary payload (anchored with `end`): emit
+        // compact Notice and keep binary noise out of
+        // `plain_text_noquote`.
+        if let Some(name) = anchored_uuencode_start(&lines, idx) {
             let start = idx;
             let mut block_bytes = line.len();
             idx += 1;
@@ -295,6 +297,8 @@ pub fn split_text_into_parts(
             idx += 1;
             while idx < lines.len()
                 && lines[idx] != "-- "
+                && !(lines[idx] == "--" && idx + 1 < lines.len())
+                && inline_pgp_marker(lines[idx].trim_end()).is_none()
                 && is_diff_continuation(lines[idx])
             {
                 idx += 1;
@@ -404,8 +408,8 @@ pub fn split_text_into_parts(
             if l == "-- "
                 || (l == "--" && idx + 1 < lines.len())
                 || inline_pgp_marker(l.trim_end()).is_some()
-                || l.starts_with("=ybegin ")
-                || parse_uuencode_start(l).is_some()
+                || is_anchored_yenc_start(&lines, idx)
+                || anchored_uuencode_start(&lines, idx).is_some()
                 || quote_depth(l) > 0
                 || l.trim_start().starts_with("```")
                 || is_diff_start(&lines, idx)
@@ -543,6 +547,23 @@ fn inline_pgp_marker(
             Some(("-----END PGP MESSAGE-----", true))
         }
         _ => None,
+    }
+}
+
+fn is_anchored_yenc_start(lines: &[&str], idx: usize) -> bool {
+    lines[idx].starts_with("=ybegin ")
+        && lines[idx + 1..].iter().any(|l| l.starts_with("=yend"))
+}
+
+fn anchored_uuencode_start(
+    lines: &[&str],
+    idx: usize,
+) -> Option<String> {
+    let name = parse_uuencode_start(lines[idx])?;
+    if lines[idx + 1..].iter().any(|l| l.trim_end() == "end") {
+        Some(name)
+    } else {
+        None
     }
 }
 
@@ -740,5 +761,68 @@ mod tests {
 
         let gif = b"GIF89a\x20\x01\xf0\x00";
         assert_eq!(probe_image_dimensions(gif), Some((288, 240)));
+    }
+
+    #[test]
+    fn diff_stops_at_pgp_and_bare_sig_and_unclosed_binary_stays_text()
+    {
+        let body = concat!(
+            "diff --git a/x.c b/x.c\n",
+            "--- a/x.c\n",
+            "+++ b/x.c\n",
+            "@@ -1 +1 @@\n",
+            "-a\n",
+            "+b\n",
+            "-----BEGIN PGP SIGNED MESSAGE-----\n",
+            "Hash: SHA256\n",
+            "\n",
+            "Signed note.\n",
+            "-----BEGIN PGP SIGNATURE-----\n",
+            "abc\n",
+            "-----END PGP SIGNATURE-----\n",
+            "--\n",
+            "Footer sig\n"
+        );
+        let mut id = 1;
+        let mut noq = String::new();
+        let parts = split_text_into_parts(
+            body,
+            "text/plain",
+            Some("utf-8"),
+            true,
+            &mut id,
+            &mut noq,
+        );
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0].kind, PartKind::Diff);
+        assert_eq!(parts[1].kind, PartKind::Text);
+        assert!(
+            parts[1]
+                .payload
+                .as_text()
+                .is_some_and(|t| t.contains("Signed note."))
+        );
+        assert_eq!(parts[2].kind, PartKind::Signature);
+
+        // Unclosed yEnc/uuencode markers stay plain text.
+        let unclosed = concat!(
+            "Discussing =ybegin syntax:\n",
+            "=ybegin line=128 size=10 name=doc.txt\n",
+            "begin 644 sample.txt\n",
+            "Regular follow-up prose.\n"
+        );
+        let mut id2 = 1;
+        let mut noq2 = String::new();
+        let p2 = split_text_into_parts(
+            unclosed,
+            "text/plain",
+            Some("utf-8"),
+            true,
+            &mut id2,
+            &mut noq2,
+        );
+        assert_eq!(p2.len(), 1);
+        assert_eq!(p2[0].kind, PartKind::Text);
+        assert!(noq2.contains("Regular follow-up prose."));
     }
 }

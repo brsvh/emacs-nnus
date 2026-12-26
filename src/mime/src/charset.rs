@@ -127,7 +127,8 @@ pub fn normalize_lf(input: &str) -> String {
 /// Decode arbitrary message bytes into valid UTF-8 with LF newlines.
 ///
 /// Never panics on malformed charset names or raw 8-bit invalid
-/// UTF-8 sequences.
+/// UTF-8 sequences.  Honors UTF-8 / UTF-16 BOMs and strips leading
+/// BOM codepoints.
 #[must_use]
 pub fn decode_text_bytes(
     bytes: &[u8],
@@ -139,13 +140,23 @@ pub fn decode_text_bytes(
         .map(str::to_owned);
 
     let Some(ref raw_label) = orig else {
-        // No charset declared: try UTF-8 first, then fall back to
-        // windows-1252 for bare 8-bit legacy text.
+        // No charset declared: try UTF-8 first, then UTF-16 BOM,
+        // then fall back to windows-1252 for bare 8-bit legacy text.
         if let Ok(s) = std::str::from_utf8(bytes) {
+            let trimmed = s.strip_prefix('\u{FEFF}').unwrap_or(s);
             return DecodedText {
-                text: normalize_lf(s),
+                text: normalize_lf(trimmed),
                 charset_orig: None,
                 non_utf8: false,
+            };
+        }
+        if let Some((bom_enc, bom_len)) = Encoding::for_bom(bytes) {
+            let (cow, _) = bom_enc
+                .decode_without_bom_handling(&bytes[bom_len..]);
+            return DecodedText {
+                text: normalize_lf(&cow),
+                charset_orig: Some(bom_enc.name().to_owned()),
+                non_utf8: bom_enc != UTF_8,
             };
         }
         let (cow, _) =
@@ -162,10 +173,20 @@ pub fn decode_text_bytes(
 
     if !declared_non_utf8 {
         if let Ok(s) = std::str::from_utf8(bytes) {
+            let trimmed = s.strip_prefix('\u{FEFF}').unwrap_or(s);
             return DecodedText {
-                text: normalize_lf(s),
+                text: normalize_lf(trimmed),
                 charset_orig: orig,
                 non_utf8: false,
+            };
+        }
+        if let Some((bom_enc, bom_len)) = Encoding::for_bom(bytes) {
+            let (cow, _) = bom_enc
+                .decode_without_bom_handling(&bytes[bom_len..]);
+            return DecodedText {
+                text: normalize_lf(&cow),
+                charset_orig: orig,
+                non_utf8: true,
             };
         }
         // Declared UTF-8/ASCII but actually contains invalid 8-bit
@@ -181,8 +202,10 @@ pub fn decode_text_bytes(
     }
 
     if let Some(enc) = Encoding::for_label(norm.as_bytes()) {
-        let (cow, had_errors) =
-            enc.decode_without_bom_handling(bytes);
+        // Use BOM-aware `Encoding::decode` so `charset=utf-16` with
+        // a big-endian BOM (`FE FF`) decodes as UTF-16BE without
+        // leaving a leading U+FEFF.
+        let (cow, _used, had_errors) = enc.decode(bytes);
         let non_utf8 = declared_non_utf8 || had_errors;
         return DecodedText {
             text: normalize_lf(&cow),
@@ -191,19 +214,25 @@ pub fn decode_text_bytes(
         };
     }
 
-    // Unknown label: try UTF-8, otherwise windows-1252.
+    // Unknown label: try UTF-8, otherwise BOM or windows-1252.
     if let Ok(s) = std::str::from_utf8(bytes) {
+        let trimmed = s.strip_prefix('\u{FEFF}').unwrap_or(s);
         return DecodedText {
-            text: normalize_lf(s),
+            text: normalize_lf(trimmed),
             charset_orig: orig,
             non_utf8: true,
         };
     }
-    let (cow, _) = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        UTF_8.decode_with_bom_removal(bytes)
-    } else {
-        WINDOWS_1252.decode_without_bom_handling(bytes)
-    };
+    if let Some((bom_enc, bom_len)) = Encoding::for_bom(bytes) {
+        let (cow, _) =
+            bom_enc.decode_without_bom_handling(&bytes[bom_len..]);
+        return DecodedText {
+            text: normalize_lf(&cow),
+            charset_orig: orig,
+            non_utf8: true,
+        };
+    }
+    let (cow, _) = WINDOWS_1252.decode_without_bom_handling(bytes);
     DecodedText {
         text: normalize_lf(&cow),
         charset_orig: orig,
@@ -245,5 +274,20 @@ mod tests {
         let res2 = decode_text_bytes(latin, None);
         assert_eq!(res2.text, "café\n");
         assert!(res2.non_utf8);
+
+        // UTF-16BE BOM under generic `charset=utf-16`.
+        let utf16be = [
+            0xFEu8, 0xFF, 0x00, b'H', 0x00, b'i', 0x00, b'\r', 0x00,
+            b'\n',
+        ];
+        let res3 = decode_text_bytes(&utf16be, Some("utf-16"));
+        assert_eq!(res3.text, "Hi\n");
+        assert!(res3.non_utf8);
+
+        // Leading UTF-8 BOM stripped cleanly.
+        let utf8_bom = b"\xEF\xBB\xBFHello\r\n";
+        let res4 = decode_text_bytes(utf8_bom, Some("utf-8"));
+        assert_eq!(res4.text, "Hello\n");
+        assert!(!res4.non_utf8);
     }
 }

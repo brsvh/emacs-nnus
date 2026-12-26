@@ -91,7 +91,9 @@ pub fn unflow_rfc3676(text: &str, delsp: bool) -> String {
         // Keep inline unified/git diff patches verbatim (no
         // space-unstuffing of context lines or soft-break joining).
         if in_diff {
-            if raw_line != "-- " && is_diff_continuation(raw_line) {
+            let is_sig = raw_line == "-- "
+                || (raw_line == "--" && idx + 1 < lines.len());
+            if !is_sig && is_diff_continuation(&lines, idx) {
                 push_verbatim(&mut out, &mut first_line, raw_line);
                 continue;
             }
@@ -205,9 +207,36 @@ fn is_diff_start(lines: &[&str], idx: usize) -> bool {
     line.starts_with("@@ -") && line.contains(" @@")
 }
 
-fn is_diff_continuation(line: &str) -> bool {
-    line.is_empty()
-        || line.starts_with(' ')
+fn is_diff_continuation(lines: &[&str], idx: usize) -> bool {
+    let line = lines[idx];
+    if line.is_empty() {
+        // Stay in diff across a blank line only if the next
+        // non-empty line is unmistakably another diff header or
+        // hunk line (not space-stuffed flowed prose).
+        let Some(next_idx) =
+            (idx + 1..lines.len()).find(|&i| !lines[i].is_empty())
+        else {
+            return false;
+        };
+        let next = lines[next_idx];
+        if next == "-- "
+            || (next == "--" && next_idx + 1 < lines.len())
+            || pgp_armor_end(next.trim_end()).is_some()
+        {
+            return false;
+        }
+        return is_diff_start(lines, next_idx)
+            || next.starts_with("index ")
+            || next.starts_with("diff ")
+            || next.starts_with("new file ")
+            || next.starts_with("deleted file ")
+            || next.starts_with("old mode ")
+            || next.starts_with("new mode ")
+            || next.starts_with("similarity ")
+            || next.starts_with("rename ")
+            || next.starts_with("Binary files ");
+    }
+    line.starts_with(' ')
         || line.starts_with('+')
         || line.starts_with('-')
         || line.starts_with('@')
@@ -290,5 +319,24 @@ mod tests {
         assert!(out.contains(
             " signed line with trailing space \nnext line\n"
         ));
+
+        // Space-stuffed prose after a blank line following a diff
+        // must still be unflowed normally.
+        let diff_then_prose = concat!(
+            "diff --git a/x.c b/x.c\n",
+            "--- a/x.c\n",
+            "+++ b/x.c\n",
+            "@@ -1 +1 @@\n",
+            "-a\n",
+            "+b\n",
+            "\n",
+            " From space-stuffed \n",
+            "continuation.\n"
+        );
+        let out2 = unflow_rfc3676(diff_then_prose, false);
+        assert!(
+            out2.ends_with("\nFrom space-stuffed continuation.\n"),
+            "post-diff space-stuffed prose was not unflowed: {out2:?}"
+        );
     }
 }
