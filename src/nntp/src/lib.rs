@@ -46,8 +46,9 @@ pub use overview::{
     parse_xref,
 };
 pub use transport::{
-    ActiveGroup, ArticleResult, Capabilities, GroupInfo,
-    MAX_IN_FLIGHT_DEFAULT, NntpConn, OverBatchOutput, VerbAudit,
+    ActiveGroup, ArticleResult, Capabilities, DEFAULT_IO_TIMEOUT,
+    GroupInfo, MAX_IN_FLIGHT_DEFAULT, NntpConn, OverBatchOutput,
+    VerbAudit,
 };
 
 mod private {
@@ -95,6 +96,24 @@ pub enum NntpError {
     #[error("unexpected EOF from NNTP server")]
     UnexpectedEof,
 
+    /// TCP connect, read, or write exceeded the configured I/O
+    /// deadline.
+    #[error("NNTP I/O operation timed out")]
+    Timeout,
+
+    /// Server response exceeded the safety cap on status-line or
+    /// multiline payload length.
+    #[error("NNTP response exceeded {limit}-byte limit")]
+    ResponseTooLarge {
+        /// Hard cap in bytes that was exceeded.
+        limit: usize,
+    },
+
+    /// Connection suffered a mid-pipeline or framing error and can
+    /// no longer be reused safely.
+    #[error("NNTP connection poisoned by earlier framing error")]
+    ConnectionPoisoned,
+
     /// Server rejected `OVER` (`500`/`501`), triggering fallback.
     #[error("NNTP server does not support OVER")]
     OverUnsupported,
@@ -139,7 +158,8 @@ const READONLY_VERBS: &[&str] = &[
 pub fn validate_readonly_command(
     line: &str,
 ) -> Result<(), NntpError> {
-    if line.is_empty() || line.contains(['\r', '\n']) {
+    if line.is_empty() || line.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
         return Err(NntpError::MalformedCommand);
     }
 
@@ -291,6 +311,8 @@ mod tests {
             "MODE STREAM",
             "COMPRESS ZSTD",
             "CAPABILITIES\r\nPOST",
+            "GROUP a\0b",
+            "GROUP a\x7fb",
             "",
         ];
         for cmd in blocked {

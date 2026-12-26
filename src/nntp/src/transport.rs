@@ -19,6 +19,7 @@
 
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -31,8 +32,13 @@ use crate::{Mode, NntpError, ReadOnly, validate_readonly_command};
 /// Default maximum in-flight pipelined commands (§4.2 step 5).
 pub const MAX_IN_FLIGHT_DEFAULT: usize = 64;
 
+/// Default connect/read/write timeout for NNTP sockets.
+pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(30);
+
 const READ_CHUNK_BYTES: usize = 256 * 1024;
 const COMPACT_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
+const MAX_STATUS_LINE_BYTES: usize = 4 * 1024;
+const MAX_MULTILINE_BYTES: usize = 128 * 1024 * 1024;
 
 /// Per-session verb audit counters proving read-only compliance.
 #[derive(
@@ -186,6 +192,8 @@ pub struct NntpConn<M: Mode = ReadOnly> {
     pos: usize,
     caps: Capabilities,
     audit: VerbAudit,
+    io_timeout: Duration,
+    poisoned: bool,
     _mode: PhantomData<M>,
 }
 
@@ -208,6 +216,18 @@ impl<M: Mode> NntpConn<M> {
         &self.audit
     }
 
+    /// Update the per-operation socket I/O timeout.
+    pub const fn set_io_timeout(&mut self, timeout: Duration) {
+        self.io_timeout = timeout;
+    }
+
+    /// True if a prior framing, timeout, or mid-pipeline error left
+    /// the stream unusable.
+    #[must_use]
+    pub const fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
     fn compact_if_needed(&mut self) {
         if self.pos == self.buf.len() {
             self.buf.clear();
@@ -222,10 +242,28 @@ impl<M: Mode> NntpConn<M> {
         enable_quickack(&self.stream);
         let old_len = self.buf.len();
         self.buf.resize(old_len + READ_CHUNK_BYTES, 0);
-        let n = self.stream.read(&mut self.buf[old_len..]).await?;
+        let read_res = tokio::time::timeout(
+            self.io_timeout,
+            self.stream.read(&mut self.buf[old_len..]),
+        )
+        .await;
+        let n = match read_res {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => {
+                self.buf.truncate(old_len);
+                self.poisoned = true;
+                return Err(NntpError::Io(e));
+            }
+            Err(_) => {
+                self.buf.truncate(old_len);
+                self.poisoned = true;
+                return Err(NntpError::Timeout);
+            }
+        };
         self.buf.truncate(old_len + n);
         enable_quickack(&self.stream);
         if n == 0 {
+            self.poisoned = true;
             return Err(NntpError::UnexpectedEof);
         }
         Ok(n)
@@ -240,13 +278,29 @@ impl<M: Mode> NntpConn<M> {
         loop {
             if let Some(rel) = find_crlf(&self.buf[scan..]) {
                 let end = scan + rel;
-                let bytes_len = (end + 2 - self.pos) as u64;
+                let line_bytes = end + 2 - self.pos;
+                if line_bytes > MAX_STATUS_LINE_BYTES {
+                    self.poisoned = true;
+                    return Err(NntpError::ResponseTooLarge {
+                        limit: MAX_STATUS_LINE_BYTES,
+                    });
+                }
+                let bytes_len = line_bytes as u64;
                 let line =
                     String::from_utf8_lossy(&self.buf[self.pos..end])
                         .into_owned();
                 self.pos = end + 2;
-                let code = parse_status_code(&line)?;
+                let code =
+                    parse_status_code(&line).inspect_err(|_| {
+                        self.poisoned = true;
+                    })?;
                 return Ok((code, line, bytes_len));
+            }
+            if self.buf.len() - self.pos > MAX_STATUS_LINE_BYTES {
+                self.poisoned = true;
+                return Err(NntpError::ResponseTooLarge {
+                    limit: MAX_STATUS_LINE_BYTES,
+                });
             }
             scan = self.buf.len().saturating_sub(1);
             self.read_more().await?;
@@ -277,7 +331,14 @@ impl<M: Mode> NntpConn<M> {
             {
                 let term_at = search_from + rel;
                 let content_end = term_at + 2;
-                let consumed = (term_at + 5 - start) as u64;
+                let consumed_len = term_at + 5 - start;
+                if consumed_len > MAX_MULTILINE_BYTES {
+                    self.poisoned = true;
+                    return Err(NntpError::ResponseTooLarge {
+                        limit: MAX_MULTILINE_BYTES,
+                    });
+                }
+                let consumed = consumed_len as u64;
                 visit_unstuffed_lines(
                     &self.buf[start..content_end],
                     &mut visit,
@@ -285,6 +346,12 @@ impl<M: Mode> NntpConn<M> {
                 self.pos = term_at + 5;
                 self.compact_if_needed();
                 return Ok(consumed);
+            }
+            if self.buf.len() - start > MAX_MULTILINE_BYTES {
+                self.poisoned = true;
+                return Err(NntpError::ResponseTooLarge {
+                    limit: MAX_MULTILINE_BYTES,
+                });
             }
             scan = self.buf.len();
             self.read_more().await?;
@@ -311,12 +378,25 @@ impl<M: Mode> NntpConn<M> {
             {
                 let term_at = search_from + rel;
                 let content_end = term_at + 2;
-                let consumed = (term_at + 5 - start) as u64;
+                let consumed_len = term_at + 5 - start;
+                if consumed_len > MAX_MULTILINE_BYTES {
+                    self.poisoned = true;
+                    return Err(NntpError::ResponseTooLarge {
+                        limit: MAX_MULTILINE_BYTES,
+                    });
+                }
+                let consumed = consumed_len as u64;
                 let raw =
                     unstuff_raw_block(&self.buf[start..content_end]);
                 self.pos = term_at + 5;
                 self.compact_if_needed();
                 return Ok((raw, consumed));
+            }
+            if self.buf.len() - start > MAX_MULTILINE_BYTES {
+                self.poisoned = true;
+                return Err(NntpError::ResponseTooLarge {
+                    limit: MAX_MULTILINE_BYTES,
+                });
             }
             scan = self.buf.len();
             self.read_more().await?;
@@ -335,8 +415,29 @@ impl NntpConn<ReadOnly> {
     pub async fn connect_readonly(
         endpoint: impl Into<String>,
     ) -> Result<Self, NntpError> {
+        Self::connect_readonly_with_timeout(
+            endpoint,
+            DEFAULT_IO_TIMEOUT,
+        )
+        .await
+    }
+
+    /// Connect to `endpoint` in strict read-only mode with an
+    /// explicit per-operation I/O timeout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NntpError`] if TCP connect, timeout, handshake, or
+    /// protocol validation fails.
+    pub async fn connect_readonly_with_timeout(
+        endpoint: impl Into<String>,
+        io_timeout: Duration,
+    ) -> Result<Self, NntpError> {
         let ep = endpoint.into();
-        let stream = TcpStream::connect(&ep).await?;
+        let stream =
+            tokio::time::timeout(io_timeout, TcpStream::connect(&ep))
+                .await
+                .map_err(|_| NntpError::Timeout)??;
         stream.set_nodelay(true)?;
         enable_quickack(&stream);
 
@@ -347,6 +448,8 @@ impl NntpConn<ReadOnly> {
             pos: 0,
             caps: Capabilities::default(),
             audit: VerbAudit::default(),
+            io_timeout,
+            poisoned: false,
             _mode: PhantomData,
         };
 
@@ -405,19 +508,39 @@ impl NntpConn<ReadOnly> {
         &mut self,
         cmd: &str,
     ) -> Result<(), NntpError> {
+        if self.poisoned {
+            return Err(NntpError::ConnectionPoisoned);
+        }
         validate_readonly_command(cmd)?;
         self.audit.record(cmd);
         let mut wire = Vec::with_capacity(cmd.len() + 2);
         wire.extend_from_slice(cmd.as_bytes());
         wire.extend_from_slice(b"\r\n");
-        self.stream.write_all(&wire).await?;
-        Ok(())
+        match tokio::time::timeout(
+            self.io_timeout,
+            self.stream.write_all(&wire),
+        )
+        .await
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => {
+                self.poisoned = true;
+                Err(NntpError::Io(e))
+            }
+            Err(_) => {
+                self.poisoned = true;
+                Err(NntpError::Timeout)
+            }
+        }
     }
 
     async fn send_readonly_batch(
         &mut self,
         cmds: &[String],
     ) -> Result<(), NntpError> {
+        if self.poisoned {
+            return Err(NntpError::ConnectionPoisoned);
+        }
         let mut total_len = 0usize;
         for cmd in cmds {
             validate_readonly_command(cmd)?;
@@ -429,8 +552,22 @@ impl NntpConn<ReadOnly> {
             wire.extend_from_slice(cmd.as_bytes());
             wire.extend_from_slice(b"\r\n");
         }
-        self.stream.write_all(&wire).await?;
-        Ok(())
+        match tokio::time::timeout(
+            self.io_timeout,
+            self.stream.write_all(&wire),
+        )
+        .await
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => {
+                self.poisoned = true;
+                Err(NntpError::Io(e))
+            }
+            Err(_) => {
+                self.poisoned = true;
+                Err(NntpError::Timeout)
+            }
+        }
     }
 
     /// List active newsgroups via `LIST ACTIVE`.
@@ -485,6 +622,7 @@ impl NntpConn<ReadOnly> {
         &mut self,
         group: &str,
     ) -> Result<GroupInfo, NntpError> {
+        validate_token_arg(group)?;
         let cmd = format!("GROUP {group}");
         self.send_readonly_one(&cmd).await?;
         let (code, line, _) = self.read_status_line().await?;
@@ -592,6 +730,7 @@ impl NntpConn<ReadOnly> {
                         over_unsupported = true;
                     }
                     _ => {
+                        self.poisoned = true;
                         return Err(NntpError::Protocol {
                             code,
                             line,
@@ -620,6 +759,7 @@ impl NntpConn<ReadOnly> {
         ranges: &[(u32, u32)],
         max_in_flight: usize,
     ) -> Result<(Vec<(u32, String)>, u64), NntpError> {
+        validate_token_arg(field)?;
         let window = max_in_flight.clamp(1, MAX_IN_FLIGHT_DEFAULT);
         let mut pairs = Vec::new();
         let mut wire_bytes = 0u64;
@@ -648,8 +788,9 @@ impl NntpConn<ReadOnly> {
                             .await?;
                         wire_bytes += mlen;
                     }
-                    420 | 423 => {}
+                    420 | 423 | 430 => {}
                     _ => {
+                        self.poisoned = true;
                         return Err(NntpError::Protocol {
                             code,
                             line,
@@ -781,6 +922,7 @@ impl NntpConn<ReadOnly> {
                         ));
                     }
                     _ => {
+                        self.poisoned = true;
                         return Err(NntpError::Protocol {
                             code,
                             line,
@@ -815,11 +957,14 @@ impl NntpConn<ReadOnly> {
                     wire_bytes: slen + mlen,
                 })
             }
-            423 | 430 => Ok(ArticleResult::NotFound {
+            420 | 423 | 430 => Ok(ArticleResult::NotFound {
                 code,
                 wire_bytes: slen,
             }),
-            _ => Err(NntpError::Protocol { code, line }),
+            _ => {
+                self.poisoned = true;
+                Err(NntpError::Protocol { code, line })
+            }
         }
     }
 
@@ -863,7 +1008,7 @@ impl NntpConn<ReadOnly> {
                             },
                         ));
                     }
-                    423 | 430 => {
+                    420 | 423 | 430 => {
                         out.push((
                             mid.clone(),
                             ArticleResult::NotFound {
@@ -873,6 +1018,7 @@ impl NntpConn<ReadOnly> {
                         ));
                     }
                     _ => {
+                        self.poisoned = true;
                         return Err(NntpError::Protocol {
                             code,
                             line,
@@ -890,10 +1036,19 @@ impl NntpConn<ReadOnly> {
     ///
     /// Returns [`NntpError`] if writing `QUIT` fails.
     pub async fn quit(mut self) -> Result<VerbAudit, NntpError> {
-        let _ = self.send_readonly_one("QUIT").await;
-        let _ = self.read_status_line().await;
+        if !self.poisoned {
+            let _ = self.send_readonly_one("QUIT").await;
+            let _ = self.read_status_line().await;
+        }
         Ok(self.audit)
     }
+}
+
+fn validate_token_arg(arg: &str) -> Result<(), NntpError> {
+    if arg.is_empty() || arg.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(NntpError::MalformedCommand);
+    }
+    Ok(())
 }
 
 fn format_bracketed_mid(raw: &str) -> Result<String, NntpError> {
@@ -904,9 +1059,9 @@ fn format_bracketed_mid(raw: &str) -> Result<String, NntpError> {
         .unwrap_or(trimmed)
         .trim();
     if inner.is_empty()
-        || inner.bytes().any(|b| {
-            b == b'<' || b == b'>' || b.is_ascii_whitespace()
-        })
+        || inner
+            .bytes()
+            .any(|b| b == b'<' || b == b'>' || b <= 0x20 || b == 0x7f)
     {
         return Err(NntpError::MalformedCommand);
     }
@@ -1049,5 +1204,224 @@ fn parse_capabilities(lines: &[String], caps: &mut Capabilities) {
             _ => {}
         }
         caps.raw.push(text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    async fn handshake_ok(
+        sock: &mut tokio::net::TcpStream,
+    ) -> Result<(), std::io::Error> {
+        sock.write_all(b"200 mock ready\r\n").await?;
+        let mut reader = BufReader::new(sock);
+        let mut line = String::new();
+        for _ in 0..3 {
+            line.clear();
+            let _ = reader.read_line(&mut line).await?;
+            let up = line.trim().to_ascii_uppercase();
+            if up == "MODE READER" {
+                reader
+                    .get_mut()
+                    .write_all(b"200 reader ok\r\n")
+                    .await?;
+            } else if up == "CAPABILITIES" {
+                reader
+                    .get_mut()
+                    .write_all(
+                        concat!(
+                            "101 caps\r\nVERSION 2\r\n",
+                            "OVER\r\nHDR\r\n.\r\n"
+                        )
+                        .as_bytes(),
+                    )
+                    .await?;
+            } else if up == "LIST OVERVIEW.FMT" {
+                reader
+                    .get_mut()
+                    .write_all(b"215 fmt\r\nSubject:\r\n.\r\n")
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stalled_server_times_out_and_poisons_conn()
+    -> Result<(), String> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| e.to_string())?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| e.to_string())?
+            .to_string();
+
+        let srv = tokio::spawn(async move {
+            let Ok((_sock, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+
+        let err = NntpConn::connect_readonly_with_timeout(
+            addr,
+            Duration::from_millis(80),
+        )
+        .await;
+        assert!(matches!(err, Err(NntpError::Timeout)));
+        srv.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn oversized_status_line_rejected_without_oom()
+    -> Result<(), String> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| e.to_string())?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| e.to_string())?
+            .to_string();
+
+        let srv = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut junk = vec![b'A'; MAX_STATUS_LINE_BYTES + 256];
+            junk.extend_from_slice(b"\r\n");
+            let _ = sock.write_all(&junk).await;
+        });
+
+        let err = NntpConn::connect_readonly_with_timeout(
+            addr,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(matches!(
+            err,
+            Err(NntpError::ResponseTooLarge {
+                limit: MAX_STATUS_LINE_BYTES
+            })
+        ));
+        let _ = srv.await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pipeline_430_and_unexpected_error_poisons_stream()
+    -> Result<(), String> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| e.to_string())?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| e.to_string())?
+            .to_string();
+
+        let srv = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            if handshake_ok(&mut sock).await.is_err() {
+                return;
+            }
+            let mut reader = BufReader::new(&mut sock);
+            let mut line = String::new();
+            // 1. HDR returns 430 -> accepted as empty.
+            line.clear();
+            let _ = reader.read_line(&mut line).await;
+            let _ = reader
+                .get_mut()
+                .write_all(b"430 no such article\r\n")
+                .await;
+            // 2. Two pipelined ARTICLE <mid>: first 420, second 220.
+            line.clear();
+            let _ = reader.read_line(&mut line).await;
+            line.clear();
+            let _ = reader.read_line(&mut line).await;
+            let _ = reader
+                .get_mut()
+                .write_all(
+                    concat!(
+                        "420 no current article\r\n",
+                        "220 0 <ok@ex>\r\nFrom: a@b\r\n\r\n",
+                        "hi\r\n.\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await;
+            // 3. Two pipelined ARTICLE <mid>: first 503 error ->
+            //    poisons connection before reading second reply.
+            line.clear();
+            let _ = reader.read_line(&mut line).await;
+            line.clear();
+            let _ = reader.read_line(&mut line).await;
+            let _ = reader
+                .get_mut()
+                .write_all(b"503 server fault\r\n430 leftover\r\n")
+                .await;
+        });
+
+        let mut conn = NntpConn::connect_readonly_with_timeout(
+            addr,
+            Duration::from_secs(2),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+        // Whitespace injection in group/field must fail locally.
+        assert!(matches!(
+            conn.select_group("comp.lang POST").await,
+            Err(NntpError::MalformedCommand)
+        ));
+        assert!(matches!(
+            conn.hdr_field_pipelined("Subject POST", &[(1, 1)], 1)
+                .await,
+            Err(NntpError::MalformedCommand)
+        ));
+
+        let (hdrs, _) = conn
+            .hdr_field_pipelined("Message-ID", &[(1, 5)], 4)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert!(hdrs.is_empty());
+
+        let arts = conn
+            .article_by_mid_pipelined(
+                &["<miss@ex>".to_owned(), "<ok@ex>".to_owned()],
+                4,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(arts.len(), 2);
+        assert!(matches!(
+            arts[0].1,
+            ArticleResult::NotFound { code: 420, .. }
+        ));
+        assert!(matches!(arts[1].1, ArticleResult::Found { .. }));
+
+        let fail = conn
+            .article_by_mid_pipelined(
+                &["<bad1@ex>".to_owned(), "<bad2@ex>".to_owned()],
+                4,
+            )
+            .await;
+        assert!(matches!(
+            fail,
+            Err(NntpError::Protocol { code: 503, .. })
+        ));
+        assert!(conn.is_poisoned());
+
+        let reuse = conn.select_group("comp.lang.rust").await;
+        assert!(matches!(reuse, Err(NntpError::ConnectionPoisoned)));
+        let _ = conn.quit().await;
+        let _ = srv.await;
+        Ok(())
     }
 }
