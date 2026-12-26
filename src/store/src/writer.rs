@@ -1347,18 +1347,53 @@ impl WriterEngine {
         config: &str,
     ) -> Result<AccountId, StoreError> {
         let tx = self.conn.transaction()?;
-        tx.execute(
-            concat!(
-                "INSERT OR IGNORE INTO account(kind, name, config) ",
-                "VALUES (?1, ?2, ?3)"
-            ),
-            (kind, name, config),
-        )?;
-        let id: i64 = tx.query_row(
-            "SELECT id FROM account WHERE name = ?1",
-            [name],
-            |r| r.get(0),
-        )?;
+        let existing: Option<(i64, String, String)> = tx
+            .query_row(
+                concat!(
+                    "SELECT id, kind, config FROM account ",
+                    "WHERE name = ?1"
+                ),
+                [name],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let id = match existing {
+            Some((id, existing_kind, existing_config)) => {
+                if existing_kind != kind {
+                    return Err(StoreError::InvalidInput(format!(
+                        concat!(
+                            "account '{}' already exists with ",
+                            "kind '{}', not '{}'"
+                        ),
+                        name, existing_kind, kind
+                    )));
+                }
+                let trimmed = config.trim();
+                if !trimmed.is_empty()
+                    && trimmed != "{}"
+                    && config != existing_config
+                {
+                    tx.execute(
+                        concat!(
+                            "UPDATE account SET config = ?1 ",
+                            "WHERE id = ?2"
+                        ),
+                        (config, id),
+                    )?;
+                }
+                id
+            }
+            None => {
+                tx.execute(
+                    concat!(
+                        "INSERT INTO account(kind, name, config) ",
+                        "VALUES (?1, ?2, ?3)"
+                    ),
+                    (kind, name, config),
+                )?;
+                tx.last_insert_rowid()
+            }
+        };
         tx.commit()?;
         Ok(AccountId::new(id))
     }
@@ -4670,6 +4705,51 @@ mod tests {
             Some(cache_root)
         );
         drop(r);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn ensure_account_updates_config_and_rejects_kind_mismatch()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir()
+            .join(format!("nnus-r8-05-acct-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let db = dir.join("meta.sqlite");
+
+        let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let id1 = w
+            .ensure_account("nntp", "local", "{}")
+            .map_err(|e| e.to_string())?;
+        let cfg = r#"{"endpoint":"127.0.0.1:1119"}"#;
+        let id2 = w
+            .ensure_account("nntp", "local", cfg)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(id1, id2);
+
+        // Placeholder "{}" later must NOT wipe real config.
+        let id3 = w
+            .ensure_account("nntp", "local", "{}")
+            .map_err(|e| e.to_string())?;
+        assert_eq!(id1, id3);
+
+        let stored_cfg: String = w
+            .with_write_tx(move |tx| {
+                Ok(tx.query_row(
+                    "SELECT config FROM account WHERE id = ?1",
+                    [id1.get()],
+                    |r| r.get(0),
+                )?)
+            })
+            .map_err(|e| e.to_string())?;
+        assert_eq!(stored_cfg, cfg);
+
+        // Mismatched kind for existing account name must error.
+        let bad = w.ensure_account("imap", "local", "{}");
+        assert!(matches!(bad, Err(StoreError::InvalidInput(_))));
+
+        w.shutdown().map_err(|e| e.to_string())?;
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
