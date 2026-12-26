@@ -1408,18 +1408,32 @@ impl WriterEngine {
                 (RoaringBitmap, RoaringBitmap, RoaringBitmap),
             > = HashMap::new();
             let mut sel_msg = tx.prepare_cached(concat!(
-                "SELECT id, state FROM message ",
+                "SELECT id, state, xflags FROM message ",
                 "WHERE mid_h = ?1 AND mid = ?2"
             ))?;
             let mut upg_phantom = tx.prepare_cached(concat!(
                 "UPDATE message SET ",
                 "state = 1, ",
-                "thread_flags = thread_flags | ?1, ",
-                "date = ?2, arrived = ?3, bytes = ?4, ",
-                "lines = ?5, subj_h = ?6, subject = ?7, ",
-                "author = ?8, refs = ?9 ",
-                "WHERE id = ?10 AND state = 0"
+                "xflags = xflags & ?1, ",
+                "thread_flags = thread_flags | ?2, ",
+                "date = ?3, arrived = ?4, bytes = ?5, ",
+                "lines = ?6, subj_h = ?7, subject = ?8, ",
+                "author = ?9, refs = ?10 ",
+                "WHERE id = ?11 AND state = 0"
             ))?;
+            let mut restore_forgotten =
+                tx.prepare_cached(concat!(
+                    "UPDATE message SET ",
+                    "xflags = xflags & ?1, ",
+                    "thread_flags = thread_flags | ?2, ",
+                    "date = COALESCE(?3, date), ",
+                    "bytes = COALESCE(?4, bytes), ",
+                    "lines = COALESCE(?5, lines), ",
+                    "subj_h = ?6, subject = ?7, ",
+                    "author = ?8, refs = ?9 ",
+                    "WHERE id = ?10 AND state = 1 ",
+                    "AND (xflags & 4) <> 0"
+                ))?;
             let mut ins_msg = tx.prepare_cached(concat!(
                 "INSERT INTO message(",
                 "id, mid_h, state, xflags, thread_flags, date, ",
@@ -1461,17 +1475,20 @@ impl WriterEngine {
                     (fid, ep)
                 };
 
-                let existing: Option<(i64, i64)> = sel_msg
+                let existing: Option<(i64, i64, i64)> = sel_msg
                     .query_row((row.mid_h, &row.mid), |r| {
-                        Ok((r.get(0)?, r.get(1)?))
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                     })
                     .optional()?;
 
                 let malformed_bit: i64 =
                     if row.refs_malformed { 1 << 3 } else { 0 };
+                let clr_remote_absent = !1i64;
+                let clr_forgotten = !(1i64 << 2);
                 let (aid, existed_state) = match existing {
-                    Some((id, 0)) => {
+                    Some((id, 0, _)) => {
                         upg_phantom.execute((
+                            clr_remote_absent,
                             malformed_bit,
                             row.date,
                             now,
@@ -1487,7 +1504,25 @@ impl WriterEngine {
                         messages_inserted += 1;
                         (id, None)
                     }
-                    Some((id, st)) => (id, Some(st)),
+                    Some((id, 1, xflags))
+                        if (xflags & (1 << 2)) != 0 =>
+                    {
+                        restore_forgotten.execute((
+                            clr_forgotten,
+                            malformed_bit,
+                            row.date,
+                            row.bytes,
+                            row.lines,
+                            row.subj_h,
+                            &row.subject,
+                            &row.author,
+                            row.refs.as_deref(),
+                            id,
+                        ))?;
+                        ins_iq.execute((id, 1i64))?;
+                        (id, None)
+                    }
+                    Some((id, st, _)) => (id, Some(st)),
                     None => {
                         let assigned = next_aid;
                         if u32::try_from(assigned).is_err() {
@@ -3026,18 +3061,27 @@ fn enqueue_folder_reindex_in_tx(
     let mut sorted: Vec<i64> =
         affected_aids.iter().copied().collect();
     sorted.sort_unstable();
-    let mut sel_state =
-        tx.prepare_cached("SELECT state FROM message WHERE id = ?1")?;
+    let mut sel_state = tx.prepare_cached(
+        "SELECT state, xflags FROM message WHERE id = ?1",
+    )?;
     let mut ins_iq = tx.prepare_cached(
         "INSERT INTO index_queue(aid, op) VALUES (?1, ?2)",
     )?;
     for aid in sorted {
-        let Some(state) = sel_state
-            .query_row([aid], |r| r.get::<_, i64>(0))
+        let Some((state, xflags)) = sel_state
+            .query_row([aid], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })
             .optional()?
         else {
             continue;
         };
+        // Forgotten rows (`state = 1`, `xflags.forgotten` bit 2 set)
+        // have NULL headers and must never be resurrected in Tantivy
+        // until headers are restored (§4.1 Invariant 3).
+        if state == 1 && (xflags & (1 << 2)) != 0 {
+            continue;
+        }
         if state >= 1 {
             let op: i64 = if state >= 2 { 2 } else { 1 };
             ins_iq.execute((aid, op))?;
@@ -4053,6 +4097,125 @@ mod tests {
         assert_eq!(r_sh, None);
         assert_eq!(r_sc, None);
         assert_eq!(r_iq, 2, "remap missed dropped/added index_queue");
+
+        w.shutdown().map_err(|e| e.to_string())?;
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn forgotten_messages_skip_reindex_and_restore_on_reimport()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "nnus-forgotten-iq-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let db = dir.join("meta.sqlite");
+
+        let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let acct = w
+            .ensure_account("nntp", "local", "{}")
+            .map_err(|e| e.to_string())?;
+        let row1 = OverviewRow::from_fields(
+            "g.one",
+            1,
+            "Original Subject".to_owned(),
+            "Alice <a@ex>".to_owned(),
+            "Fri, 26 Dec 2026 07:00:00 +0000",
+            "<fg@ex>",
+            "",
+            Some(100),
+            Some(5),
+        )
+        .ok_or_else(|| "bad overview row1".to_owned())?;
+        let _ = w
+            .import_overviews(acct, vec![row1])
+            .map_err(|e| e.to_string())?;
+
+        // Transition message to Forgotten (xflags |= 4, NULL headers)
+        // and drain index_queue.
+        let fid1: FolderId = w
+            .with_write_tx(|tx| {
+                tx.execute(
+                    concat!(
+                        "UPDATE message SET xflags = xflags | 4, ",
+                        "subject = NULL, author = NULL, refs = NULL ",
+                        "WHERE mid = 'fg@ex'"
+                    ),
+                    [],
+                )?;
+                tx.execute("DELETE FROM index_queue", [])?;
+                let id: i64 = tx.query_row(
+                    "SELECT id FROM folder WHERE name = 'g.one'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok(FolderId::new(id))
+            })
+            .map_err(|e| e.to_string())?;
+
+        // Epoch rotation touching a forgotten row must NOT enqueue
+        // `index_queue(op = 1)` with NULL headers.
+        w.rotate_folder_epoch(fid1, Epoch::new(1))
+            .map_err(|e| e.to_string())?;
+        let iq_after_rot: i64 = w
+            .with_write_tx(|tx| {
+                Ok(tx.query_row(
+                    "SELECT COUNT(*) FROM index_queue",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            iq_after_rot, 0,
+            "forgotten row with NULL headers leaked into index_queue"
+        );
+
+        // Crossposted overview re-import restores headers, clears
+        // xflags.forgotten, and enqueues exactly one op=1 entry.
+        let row2 = OverviewRow::from_fields(
+            "g.two",
+            7,
+            "Restored Subject".to_owned(),
+            "Alice <a@ex>".to_owned(),
+            "Fri, 26 Dec 2026 07:00:00 +0000",
+            "<fg@ex>",
+            "",
+            Some(100),
+            Some(5),
+        )
+        .ok_or_else(|| "bad overview row2".to_owned())?;
+        let _ = w
+            .import_overviews(acct, vec![row2])
+            .map_err(|e| e.to_string())?;
+        let (xflags, subj, iq_after_reimport): (
+            i64,
+            Option<String>,
+            i64,
+        ) = w
+            .with_write_tx(|tx| {
+                let (xf, sj): (i64, Option<String>) = tx.query_row(
+                    concat!(
+                        "SELECT xflags, subject FROM message ",
+                        "WHERE mid = 'fg@ex'"
+                    ),
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let iq: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM index_queue WHERE op = 1",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((xf, sj, iq))
+            })
+            .map_err(|e| e.to_string())?;
+        assert_eq!(xflags & (1 << 2), 0);
+        assert_eq!(subj.as_deref(), Some("Restored Subject"));
+        assert_eq!(iq_after_reimport, 1);
 
         w.shutdown().map_err(|e| e.to_string())?;
         let _ = fs::remove_dir_all(&dir);
