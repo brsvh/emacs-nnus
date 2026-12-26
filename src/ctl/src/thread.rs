@@ -20,7 +20,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use nnus_core::{Aid, FolderId, XdgPaths};
+use nnus_core::{Aid, GroupId, XdgPaths};
 use nnus_store::{StoreReader, StoreWriter};
 use nnus_thread::{
     SortOrder, ThreadSnapshot, ViewMode, WindowAnchorPos,
@@ -276,7 +276,7 @@ fn run_thread_dump(
     };
 
     let folder_id = match reader.resolve_folder(&spec) {
-        Ok(Some(fid)) => fid,
+        Ok(Some(gid)) => gid,
         Ok(None) => {
             let _ = writeln!(
                 err,
@@ -392,7 +392,7 @@ pub(crate) fn run_fsck(
     };
 
     if do_rethread {
-        let folder_id: Option<FolderId> =
+        let folder_id: Option<GroupId> =
             if let Some(ref spec) = folder_spec {
                 let reader = match StoreReader::open(&db) {
                     Ok(r) => r,
@@ -402,7 +402,7 @@ pub(crate) fn run_fsck(
                     }
                 };
                 match reader.resolve_folder(spec) {
-                    Ok(Some(fid)) => Some(fid),
+                    Ok(Some(gid)) => Some(gid),
                     Ok(None) => {
                         let _ = writeln!(
                             err,

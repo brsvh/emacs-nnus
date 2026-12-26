@@ -18,7 +18,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use nnus_core::{AccountId, Aid};
+use nnus_core::{Aid, ServerId};
 use nnus_store::{
     ImportBatchResult, OverviewRow, StoreError, StoreWriter,
     is_reply_subject, mid_hash,
@@ -208,7 +208,7 @@ struct StitchItem {
 /// Returns [`ThreadError`] if SQLite or channel execution fails.
 pub fn stitch_overview_batch(
     writer: &StoreWriter,
-    account: AccountId,
+    account: ServerId,
     rows: &[OverviewRow],
 ) -> Result<StitchReport, ThreadError> {
     if rows.is_empty() {
@@ -244,7 +244,7 @@ pub fn stitch_overview_batch(
 /// Returns [`ThreadError`] if either import or stitching fails.
 pub fn import_and_stitch_overviews(
     writer: &StoreWriter,
-    account: AccountId,
+    account: ServerId,
     rows: Vec<OverviewRow>,
 ) -> Result<(ImportBatchResult, StitchReport), ThreadError> {
     let items: Vec<StitchItem> = rows
@@ -785,8 +785,8 @@ fn resolve_folder_policy_cached(
         })
         .optional()?;
     let triple = match row {
-        Some((fid, ep, pol)) => {
-            (fid, ep, folder_allows_subject_fallback(pol.as_deref()))
+        Some((gid, ep, pol)) => {
+            (gid, ep, folder_allows_subject_fallback(pol.as_deref()))
         }
         None => (0, 0, false),
     };

@@ -439,12 +439,12 @@ async fn fetch_nntp_bodies_inner(
             let sel = cfg.selector.clone();
             move || -> Result<Vec<PendingBodyTarget>, SyncError> {
                 let reader = StoreReader::open(&p)?;
-                let Some(fid) = reader.resolve_folder(&fname)? else {
+                let Some(gid) = reader.resolve_folder(&fname)? else {
                     return Err(SyncError::InvalidArg(format!(
                         "folder '{fname}' not found"
                     )));
                 };
-                Ok(reader.pending_body_targets(fid, &sel)?)
+                Ok(reader.pending_body_targets(gid, &sel)?)
             }
         })
         .await

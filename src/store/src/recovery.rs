@@ -570,21 +570,21 @@ pub fn recover_connection(
                 .collect::<Result<Vec<_>, _>>()?
         };
         let mut updates = Vec::new();
-        for (fid, epoch, cached_unread) in folders {
+        for (gid, epoch, cached_unread) in folders {
             let (_, _, read_bm) =
-                load_folder_mark_bitmap(conn, fid, MarkKind::Read)?;
+                load_folder_mark_bitmap(conn, gid, MarkKind::Read)?;
             let truth_unread =
-                compute_folder_unread(conn, fid, epoch, &read_bm)?;
+                compute_folder_unread(conn, gid, epoch, &read_bm)?;
             if truth_unread != cached_unread {
-                updates.push((fid, truth_unread));
+                updates.push((gid, truth_unread));
             }
         }
         if !updates.is_empty() {
             let tx = conn.transaction()?;
-            for (fid, unread) in updates {
+            for (gid, unread) in updates {
                 tx.execute(
                     "UPDATE folder SET unread = ?1 WHERE id = ?2",
-                    (unread, fid),
+                    (unread, gid),
                 )?;
                 report.unread_fixed += 1;
             }

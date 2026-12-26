@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use nnus_core::{AccountId, Epoch, FolderId};
+use nnus_core::{Epoch, GroupId, ServerId};
 use nnus_nntp::{
     MAX_IN_FLIGHT_DEFAULT, NntpConn, RawOverview, VerbAudit,
 };
@@ -189,12 +189,12 @@ enum WriterMsg {
         rows: Vec<OverviewRow>,
     },
     MarkRanges {
-        folder: FolderId,
+        folder: GroupId,
         kind: MarkKind,
         ranges: Vec<(u32, u32)>,
     },
     Watermarks {
-        folder: FolderId,
+        folder: GroupId,
         srv_low: Option<i64>,
         srv_high: Option<i64>,
         srv_count: Option<i64>,
@@ -380,7 +380,7 @@ async fn sync_nntp_overviews_inner(
             let mut pending: Vec<OverviewRow> =
                 Vec::with_capacity(db_batch);
             let mut pending_marks: HashMap<
-                (FolderId, MarkKind),
+                (GroupId, MarkKind),
                 Vec<(u32, u32)>,
             > = HashMap::new();
             let mut pending_watermarks: PendingWatermarkMap =
@@ -581,13 +581,13 @@ async fn sync_nntp_overviews_inner(
                 if !missing.is_empty() {
                     w.ensure_phantoms(missing)?;
                 }
-                let fid = if let Some(ref fname) = single_folder {
+                let gid = if let Some(ref fname) = single_folder {
                     let r = StoreReader::open(&db_p)?;
                     r.resolve_folder(fname)?
                 } else {
                     None
                 };
-                let _ = rethread(&w, fid)?;
+                let _ = rethread(&w, gid)?;
                 Ok(())
             }
         })
@@ -619,7 +619,7 @@ async fn sync_nntp_overviews_inner(
 
 async fn flush_rows_batch(
     writer: &Arc<StoreWriter>,
-    account: AccountId,
+    account: ServerId,
     rows: Vec<OverviewRow>,
     incremental_stitch: bool,
     out: &mut WriterOutcome,
@@ -646,7 +646,7 @@ async fn flush_rows_batch(
 }
 
 type PendingWatermarkMap = HashMap<
-    FolderId,
+    GroupId,
     (
         Option<i64>,
         Option<i64>,
@@ -658,10 +658,7 @@ type PendingWatermarkMap = HashMap<
 
 async fn flush_marks_and_watermarks(
     writer: &Arc<StoreWriter>,
-    pending_marks: &mut HashMap<
-        (FolderId, MarkKind),
-        Vec<(u32, u32)>,
-    >,
+    pending_marks: &mut HashMap<(GroupId, MarkKind), Vec<(u32, u32)>>,
     pending_watermarks: &mut PendingWatermarkMap,
 ) -> Result<(), SyncError> {
     if pending_marks.is_empty() && pending_watermarks.is_empty() {
@@ -691,7 +688,7 @@ async fn flush_marks_and_watermarks(
 async fn run_sync_worker(
     endpoint: String,
     db_path: PathBuf,
-    account: AccountId,
+    account: ServerId,
     queue: Arc<Mutex<VecDeque<String>>>,
     cancel: Arc<AtomicBool>,
     writer: Arc<StoreWriter>,
@@ -726,15 +723,15 @@ async fn run_sync_worker(
         let gi = conn.select_group(&cur_group).await?;
 
         // Ensure folder exists and read its current sync state.
-        let (fid, mut state) = tokio::task::spawn_blocking({
+        let (gid, mut state) = tokio::task::spawn_blocking({
             let w = Arc::clone(&writer);
             let p = db_path.clone();
             let gname = cur_group.clone();
             move || -> Result<_, SyncError> {
-                let fid = w.ensure_folder(account, &gname, 0)?;
+                let gid = w.ensure_folder(account, &gname, 0)?;
                 let r = StoreReader::open(&p)?;
-                let st = r.folder_sync_state(fid)?;
-                Ok((fid, st))
+                let st = r.folder_sync_state(gid)?;
+                Ok((gid, st))
             }
         })
         .await
@@ -763,7 +760,7 @@ async fn run_sync_worker(
 
             let remap = tokio::task::spawn_blocking({
                 let w = Arc::clone(&writer);
-                move || w.remap_folder_epoch(fid, new_epoch, pairs)
+                move || w.remap_folder_epoch(gid, new_epoch, pairs)
             })
             .await
             .map_err(|e| SyncError::Task(e.to_string()))??;
@@ -789,7 +786,7 @@ async fn run_sync_worker(
             let gone_hi = (gi.low - 1) as u32;
             if gone_lo <= gone_hi {
                 tx.send(WriterMsg::MarkRanges {
-                    folder: fid,
+                    folder: gid,
                     kind: MarkKind::ServerGone,
                     ranges: vec![(gone_lo, gone_hi)],
                 })
@@ -864,7 +861,7 @@ async fn run_sync_worker(
             }
             // Mark entire scanned range in OvSynced (incl. holes).
             tx.send(WriterMsg::MarkRanges {
-                folder: fid,
+                folder: gid,
                 kind: MarkKind::OvSynced,
                 ranges: wave.to_vec(),
             })
@@ -878,7 +875,7 @@ async fn run_sync_worker(
 
         // Update folder server & overview watermarks.
         tx.send(WriterMsg::Watermarks {
-            folder: fid,
+            folder: gid,
             srv_low: Some(gi.low as i64),
             srv_high: Some(gi.high as i64),
             srv_count: Some(gi.count as i64),
@@ -947,7 +944,7 @@ async fn backfill_nntp_folder_inner(
         "endpoint": cfg.endpoint,
     })
     .to_string();
-    let (acct_id, fid, state, forgotten) =
+    let (acct_id, gid, state, forgotten) =
         tokio::task::spawn_blocking({
             let w = Arc::clone(&writer);
             let p = db_owned.to_path_buf();
@@ -957,15 +954,15 @@ async fn backfill_nntp_folder_inner(
             move || -> Result<_, SyncError> {
                 let acct =
                     w.ensure_account("nntp", &aname, &acct_cfg)?;
-                let fid = w.ensure_folder(acct, &gname, 0)?;
+                let gid = w.ensure_folder(acct, &gname, 0)?;
                 let r = StoreReader::open(&p)?;
-                let st = r.folder_sync_state(fid)?;
+                let st = r.folder_sync_state(gid)?;
                 let fg = if want_fg {
-                    r.forgotten_nums(fid)?
+                    r.forgotten_nums(gid)?
                 } else {
                     Vec::new()
                 };
-                Ok((acct, fid, st, fg))
+                Ok((acct, gid, st, fg))
             }
         })
         .await
@@ -1031,7 +1028,7 @@ async fn backfill_nntp_folder_inner(
                         let w = Arc::clone(&writer);
                         move || {
                             w.mark_folder_ranges(
-                                fid,
+                                gid,
                                 MarkKind::ServerGone,
                                 vec![(gone_lo, gone_hi)],
                             )
@@ -1054,7 +1051,7 @@ async fn backfill_nntp_folder_inner(
                         let w = Arc::clone(&writer);
                         move || {
                             w.mark_folder_ranges(
-                                fid,
+                                gid,
                                 MarkKind::ServerGone,
                                 vec![(gone_lo, gone_hi)],
                             )
@@ -1100,7 +1097,7 @@ async fn backfill_nntp_folder_inner(
                                 )?;
                             }
                             w.mark_folder_ranges(
-                                fid,
+                                gid,
                                 MarkKind::OvSynced,
                                 wave_vec,
                             )?;
@@ -1121,7 +1118,7 @@ async fn backfill_nntp_folder_inner(
                     let w = Arc::clone(&writer);
                     move || {
                         w.update_folder_watermarks(
-                            fid,
+                            gid,
                             Some(gi.low as i64),
                             Some(gi.high as i64),
                             Some(gi.count as i64),

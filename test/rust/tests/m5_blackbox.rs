@@ -253,12 +253,12 @@ async fn mock_holes_out_of_order_rising_low_and_epoch_reset()
             StoreWriter::open(&db).map_err(|e| e.to_string())?;
         let reader =
             StoreReader::open(&db).map_err(|e| e.to_string())?;
-        let fid = reader
+        let gid = reader
             .resolve_folder("g.holes")
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "missing g.holes".to_owned())?;
         writer
-            .apply_marks(fid, vec![111, 121, 131], MarkOp::Read)
+            .apply_marks(gid, vec![111, 121, 131], MarkOp::Read)
             .map_err(|e| e.to_string())?;
         writer.shutdown().map_err(|e| e.to_string())?;
     }
@@ -276,12 +276,12 @@ async fn mock_holes_out_of_order_rising_low_and_epoch_reset()
     {
         let reader =
             StoreReader::open(&db).map_err(|e| e.to_string())?;
-        let fid = reader
+        let gid = reader
             .resolve_folder("g.holes")
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "missing g.holes".to_owned())?;
         let fs = reader
-            .folder_sync_state(fid)
+            .folder_sync_state(gid)
             .map_err(|e| e.to_string())?;
         assert!(fs.server_gone.contains(101));
         assert!(fs.server_gone.contains(119));
@@ -359,12 +359,12 @@ async fn mock_holes_out_of_order_rising_low_and_epoch_reset()
     assert_eq!(archived_cnt, 1);
 
     // New epoch 1 must NOT inherit old-epoch ServerGone [120..=129].
-    let fid = reader
+    let gid = reader
         .resolve_folder("g.holes")
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "missing g.holes".to_owned())?;
     let fs_new =
-        reader.folder_sync_state(fid).map_err(|e| e.to_string())?;
+        reader.folder_sync_state(gid).map_err(|e| e.to_string())?;
     assert!(
         fs_new.server_gone.is_empty(),
         "stale srv_low polluted new epoch ServerGone: {:?}",
@@ -404,7 +404,7 @@ async fn mock_backfill_past_srv_low_and_refetch_forgotten()
         let acct = writer
             .ensure_account("nntp", "mock", "{}")
             .map_err(|e| e.to_string())?;
-        let fid = writer
+        let gid = writer
             .ensure_folder(acct, "g.hist", 0)
             .map_err(|e| e.to_string())?;
         let rows: Vec<_> = (81..=100u32)
@@ -428,7 +428,7 @@ async fn mock_backfill_past_srv_low_and_refetch_forgotten()
             .map_err(|e| e.to_string())?;
         writer
             .update_folder_watermarks(
-                fid,
+                gid,
                 Some(50),
                 Some(100),
                 Some(51),
@@ -544,7 +544,7 @@ async fn mock_backfill_past_srv_low_and_refetch_forgotten()
     {
         let writer =
             StoreWriter::open(&db).map_err(|e| e.to_string())?;
-        let fid = StoreReader::open(&db)
+        let gid = StoreReader::open(&db)
             .map_err(|e| e.to_string())?
             .resolve_folder("g.hist")
             .map_err(|e| e.to_string())?
@@ -561,7 +561,7 @@ async fn mock_backfill_past_srv_low_and_refetch_forgotten()
                 )?;
                 tx.execute(
                     "UPDATE folder SET ov_low = 70 WHERE id = ?1",
-                    [fid.get()],
+                    [gid.get()],
                 )?;
                 Ok(())
             })

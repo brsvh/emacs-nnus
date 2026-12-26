@@ -24,7 +24,7 @@ use std::sync::mpsc::{self, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use nnus_core::{AccountId, Aid, Epoch, FolderId, PackId, PackLoc};
+use nnus_core::{Aid, Epoch, GroupId, PackId, PackLoc, ServerId};
 use roaring::RoaringBitmap;
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde::Serialize;
@@ -275,27 +275,27 @@ enum WriteCmd {
         kind: String,
         name: String,
         config: String,
-        reply: Reply<AccountId>,
+        reply: Reply<ServerId>,
     },
     EnsureFolder {
-        account: AccountId,
+        account: ServerId,
         name: String,
         kind: i64,
-        reply: Reply<FolderId>,
+        reply: Reply<GroupId>,
     },
     ImportOverviews {
-        account: AccountId,
+        account: ServerId,
         rows: Vec<OverviewRow>,
         reply: Reply<ImportBatchResult>,
     },
     ApplyMarks {
-        folder: FolderId,
+        folder: GroupId,
         nums: Vec<u32>,
         op: MarkOp,
         reply: Reply<MarkUpdateResult>,
     },
     AddMembership {
-        folder: FolderId,
+        folder: GroupId,
         epoch: Epoch,
         num: u32,
         aid: Aid,
@@ -303,7 +303,7 @@ enum WriteCmd {
         reply: Reply<()>,
     },
     DeleteMemberships {
-        folder: FolderId,
+        folder: GroupId,
         epoch: Epoch,
         nums: Vec<u32>,
         reply: Reply<usize>,
@@ -314,7 +314,7 @@ enum WriteCmd {
         reply: Reply<()>,
     },
     RotateFolderEpoch {
-        folder: FolderId,
+        folder: GroupId,
         new_epoch: Epoch,
         reply: Reply<()>,
     },
@@ -328,25 +328,25 @@ enum WriteCmd {
         reply: Reply<Aid>,
     },
     AddMembershipKeyword {
-        account: AccountId,
-        folder: FolderId,
+        account: ServerId,
+        folder: GroupId,
         epoch: Epoch,
         num: u32,
         keyword: String,
         reply: Reply<()>,
     },
     SetFolderPolicy {
-        folder: FolderId,
+        folder: GroupId,
         policy: Option<String>,
         reply: Reply<()>,
     },
     UpdateAccountCaps {
-        account: AccountId,
+        account: ServerId,
         caps: String,
         reply: Reply<()>,
     },
     UpdateFolderWatermarks {
-        folder: FolderId,
+        folder: GroupId,
         srv_low: Option<i64>,
         srv_high: Option<i64>,
         srv_count: Option<i64>,
@@ -355,13 +355,13 @@ enum WriteCmd {
         reply: Reply<()>,
     },
     MarkFolderRanges {
-        folder: FolderId,
+        folder: GroupId,
         kind: MarkKind,
         ranges: Vec<(u32, u32)>,
         reply: Reply<()>,
     },
     RemapFolderEpoch {
-        folder: FolderId,
+        folder: GroupId,
         new_epoch: Epoch,
         num_mids: Vec<(u32, String)>,
         reply: Reply<EpochRemapResult>,
@@ -514,7 +514,7 @@ impl StoreWriter {
         &self.recovery
     }
 
-    /// Ensure an `account` row exists and return its [`AccountId`].
+    /// Ensure an `account` row exists and return its [`ServerId`].
     ///
     /// # Errors
     ///
@@ -524,7 +524,7 @@ impl StoreWriter {
         kind: &str,
         name: &str,
         config: &str,
-    ) -> Result<AccountId, StoreError> {
+    ) -> Result<ServerId, StoreError> {
         self.call(|reply| WriteCmd::EnsureAccount {
             kind: kind.to_owned(),
             name: name.to_owned(),
@@ -534,17 +534,17 @@ impl StoreWriter {
     }
 
     /// Ensure a `folder` row exists under `account` and return its
-    /// [`FolderId`].
+    /// [`GroupId`].
     ///
     /// # Errors
     ///
     /// Returns [`StoreError`] on SQLite or channel failure.
     pub fn ensure_folder(
         &self,
-        account: AccountId,
+        account: ServerId,
         name: &str,
         kind: i64,
-    ) -> Result<FolderId, StoreError> {
+    ) -> Result<GroupId, StoreError> {
         self.call(|reply| WriteCmd::EnsureFolder {
             account,
             name: name.to_owned(),
@@ -560,7 +560,7 @@ impl StoreWriter {
     /// Returns [`StoreError`] on SQLite or channel failure.
     pub fn import_overviews(
         &self,
-        account: AccountId,
+        account: ServerId,
         rows: Vec<OverviewRow>,
     ) -> Result<ImportBatchResult, StoreError> {
         self.call(|reply| WriteCmd::ImportOverviews {
@@ -580,7 +580,7 @@ impl StoreWriter {
     /// fails.
     pub fn apply_marks(
         &self,
-        folder: FolderId,
+        folder: GroupId,
         nums: Vec<u32>,
         op: MarkOp,
     ) -> Result<MarkUpdateResult, StoreError> {
@@ -600,7 +600,7 @@ impl StoreWriter {
     /// Returns [`StoreError`] on SQLite or channel failure.
     pub fn add_membership(
         &self,
-        folder: FolderId,
+        folder: GroupId,
         epoch: Epoch,
         num: u32,
         aid: Aid,
@@ -624,7 +624,7 @@ impl StoreWriter {
     /// Returns [`StoreError`] on SQLite or channel failure.
     pub fn delete_memberships(
         &self,
-        folder: FolderId,
+        folder: GroupId,
         epoch: Epoch,
         nums: Vec<u32>,
     ) -> Result<usize, StoreError> {
@@ -662,7 +662,7 @@ impl StoreWriter {
     /// Returns [`StoreError`] on SQLite or channel failure.
     pub fn rotate_folder_epoch(
         &self,
-        folder: FolderId,
+        folder: GroupId,
         new_epoch: Epoch,
     ) -> Result<(), StoreError> {
         self.call(|reply| WriteCmd::RotateFolderEpoch {
@@ -705,8 +705,8 @@ impl StoreWriter {
     /// Returns [`StoreError`] on SQLite or channel failure.
     pub fn add_membership_keyword(
         &self,
-        account: AccountId,
-        folder: FolderId,
+        account: ServerId,
+        folder: GroupId,
         epoch: Epoch,
         num: u32,
         keyword: &str,
@@ -728,7 +728,7 @@ impl StoreWriter {
     /// Returns [`StoreError`] on SQLite or channel failure.
     pub fn set_folder_policy(
         &self,
-        folder: FolderId,
+        folder: GroupId,
         policy: Option<&str>,
     ) -> Result<(), StoreError> {
         self.call(|reply| WriteCmd::SetFolderPolicy {
@@ -746,7 +746,7 @@ impl StoreWriter {
     /// Returns [`StoreError`] on SQLite or channel failure.
     pub fn update_account_caps(
         &self,
-        account: AccountId,
+        account: ServerId,
         caps_json: &str,
     ) -> Result<(), StoreError> {
         self.call(|reply| WriteCmd::UpdateAccountCaps {
@@ -763,7 +763,7 @@ impl StoreWriter {
     /// Returns [`StoreError`] on SQLite or channel failure.
     pub fn update_folder_watermarks(
         &self,
-        folder: FolderId,
+        folder: GroupId,
         srv_low: Option<i64>,
         srv_high: Option<i64>,
         srv_count: Option<i64>,
@@ -789,7 +789,7 @@ impl StoreWriter {
     /// Returns [`StoreError`] on SQLite or channel failure.
     pub fn mark_folder_ranges(
         &self,
-        folder: FolderId,
+        folder: GroupId,
         kind: MarkKind,
         ranges: Vec<(u32, u32)>,
     ) -> Result<(), StoreError> {
@@ -811,7 +811,7 @@ impl StoreWriter {
     /// Returns [`StoreError`] on SQLite or channel failure.
     pub fn remap_folder_epoch(
         &self,
-        folder: FolderId,
+        folder: GroupId,
         new_epoch: Epoch,
         num_mids: Vec<(u32, String)>,
     ) -> Result<EpochRemapResult, StoreError> {
@@ -1348,7 +1348,7 @@ impl WriterEngine {
         kind: &str,
         name: &str,
         config: &str,
-    ) -> Result<AccountId, StoreError> {
+    ) -> Result<ServerId, StoreError> {
         let tx = self.conn.transaction()?;
         let existing: Option<(i64, String, String)> = tx
             .query_row(
@@ -1398,24 +1398,24 @@ impl WriterEngine {
             }
         };
         tx.commit()?;
-        Ok(AccountId::new(id))
+        Ok(ServerId::new(id))
     }
 
     fn ensure_folder(
         &mut self,
-        account: AccountId,
+        account: ServerId,
         name: &str,
         kind: i64,
-    ) -> Result<FolderId, StoreError> {
+    ) -> Result<GroupId, StoreError> {
         let tx = self.conn.transaction()?;
         let id = ensure_folder_in_tx(&tx, account.get(), name, kind)?;
         tx.commit()?;
-        Ok(FolderId::new(id))
+        Ok(GroupId::new(id))
     }
 
     fn import_overviews(
         &mut self,
-        account: AccountId,
+        account: ServerId,
         rows: &[OverviewRow],
     ) -> Result<ImportBatchResult, StoreError> {
         if rows.is_empty() {
@@ -1502,7 +1502,7 @@ impl WriterEngine {
                 {
                     pair
                 } else {
-                    let fid = ensure_folder_in_tx(
+                    let gid = ensure_folder_in_tx(
                         &tx,
                         account.get(),
                         &row.folder_name,
@@ -1510,12 +1510,12 @@ impl WriterEngine {
                     )?;
                     let ep: i64 = tx.query_row(
                         "SELECT epoch FROM folder WHERE id = ?1",
-                        [fid],
+                        [gid],
                         |r| r.get(0),
                     )?;
                     folder_cache
-                        .insert(row.folder_name.clone(), (fid, ep));
-                    (fid, ep)
+                        .insert(row.folder_name.clone(), (gid, ep));
+                    (gid, ep)
                 };
 
                 let existing: Option<(i64, i64, i64)> = sel_msg
@@ -1761,7 +1761,7 @@ impl WriterEngine {
 
     fn apply_marks(
         &mut self,
-        folder: FolderId,
+        folder: GroupId,
         nums: &[u32],
         op: MarkOp,
     ) -> Result<MarkUpdateResult, StoreError> {
@@ -1936,7 +1936,7 @@ impl WriterEngine {
 
     fn add_membership(
         &mut self,
-        folder: FolderId,
+        folder: GroupId,
         epoch: Epoch,
         num: u32,
         aid: Aid,
@@ -2096,7 +2096,7 @@ impl WriterEngine {
 
     fn delete_memberships(
         &mut self,
-        folder: FolderId,
+        folder: GroupId,
         epoch: Epoch,
         nums: &[u32],
     ) -> Result<usize, StoreError> {
@@ -2220,7 +2220,7 @@ impl WriterEngine {
 
     fn rotate_folder_epoch(
         &mut self,
-        folder: FolderId,
+        folder: GroupId,
         new_epoch: Epoch,
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
@@ -2383,8 +2383,8 @@ impl WriterEngine {
 
     fn add_membership_keyword(
         &mut self,
-        account: AccountId,
-        folder: FolderId,
+        account: ServerId,
+        folder: GroupId,
         epoch: Epoch,
         num: u32,
         keyword: &str,
@@ -2416,7 +2416,7 @@ impl WriterEngine {
 
     fn set_folder_policy(
         &mut self,
-        folder: FolderId,
+        folder: GroupId,
         policy: Option<&str>,
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
@@ -2436,7 +2436,7 @@ impl WriterEngine {
 
     fn update_account_caps(
         &mut self,
-        account: AccountId,
+        account: ServerId,
         caps: &str,
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
@@ -2450,7 +2450,7 @@ impl WriterEngine {
 
     fn update_folder_watermarks(
         &mut self,
-        folder: FolderId,
+        folder: GroupId,
         srv_low: Option<i64>,
         srv_high: Option<i64>,
         srv_count: Option<i64>,
@@ -2483,7 +2483,7 @@ impl WriterEngine {
 
     fn mark_folder_ranges(
         &mut self,
-        folder: FolderId,
+        folder: GroupId,
         kind: MarkKind,
         ranges: &[(u32, u32)],
     ) -> Result<(), StoreError> {
@@ -2536,7 +2536,7 @@ impl WriterEngine {
 
     fn remap_folder_epoch(
         &mut self,
-        folder: FolderId,
+        folder: GroupId,
         new_epoch: Epoch,
         num_mids: &[(u32, String)],
     ) -> Result<EpochRemapResult, StoreError> {
@@ -3745,7 +3745,7 @@ mod tests {
         let acct = w
             .ensure_account("imap", "mail", "{}")
             .map_err(|e| e.to_string())?;
-        let fid = w
+        let gid = w
             .ensure_folder(acct, "INBOX", 0)
             .map_err(|e| e.to_string())?;
         let a1 = w
@@ -3758,7 +3758,7 @@ mod tests {
                 1,
             )
             .map_err(|e| e.to_string())?;
-        w.add_membership(fid, Epoch::new(0), 1, a1, 0)
+        w.add_membership(gid, Epoch::new(0), 1, a1, 0)
             .map_err(|e| e.to_string())?;
         w.with_write_tx(move |tx| {
             tx.execute(
@@ -3774,12 +3774,12 @@ mod tests {
                     "folder, epoch, num, kw",
                     ") VALUES (?1, 0, 1, 1)"
                 ),
-                [fid.get()],
+                [gid.get()],
             )?;
             Ok(())
         })
         .map_err(|e| e.to_string())?;
-        w.apply_marks(fid, vec![1], MarkOp::Read)
+        w.apply_marks(gid, vec![1], MarkOp::Read)
             .map_err(|e| e.to_string())?;
         assert!(
             w.global_marks()
@@ -3789,7 +3789,7 @@ mod tests {
         );
 
         let del_n = w
-            .delete_memberships(fid, Epoch::new(0), vec![1])
+            .delete_memberships(gid, Epoch::new(0), vec![1])
             .map_err(|e| e.to_string())?;
         assert_eq!(del_n, 1);
         let kw_left: i64 = w
@@ -3803,7 +3803,7 @@ mod tests {
             .map_err(|e| e.to_string())?;
         assert_eq!(kw_left, 0);
 
-        w.rotate_folder_epoch(fid, Epoch::new(1))
+        w.rotate_folder_epoch(gid, Epoch::new(1))
             .map_err(|e| e.to_string())?;
         let a2 = w
             .insert_message_with_hash(
@@ -3815,7 +3815,7 @@ mod tests {
                 1,
             )
             .map_err(|e| e.to_string())?;
-        w.add_membership(fid, Epoch::new(1), 1, a2, 0)
+        w.add_membership(gid, Epoch::new(1), 1, a2, 0)
             .map_err(|e| e.to_string())?;
         assert!(
             !w.global_marks()
@@ -3828,7 +3828,7 @@ mod tests {
             .with_write_tx(move |tx| {
                 Ok(tx.query_row(
                     "SELECT unread FROM folder WHERE id = ?1",
-                    [fid.get()],
+                    [gid.get()],
                     |r| r.get(0),
                 )?)
             })
@@ -3948,7 +3948,7 @@ mod tests {
         let acct = w
             .ensure_account("imap", "mail", "{}")
             .map_err(|e| e.to_string())?;
-        let fid = w
+        let gid = w
             .ensure_folder(acct, "INBOX", 0)
             .map_err(|e| e.to_string())?;
         let a_old = w
@@ -3973,9 +3973,9 @@ mod tests {
             .map_err(|e| e.to_string())?;
 
         // Attach a_old as Read + Expirable + keyword at num=99.
-        w.add_membership(fid, Epoch::new(0), 99, a_old, 1)
+        w.add_membership(gid, Epoch::new(0), 99, a_old, 1)
             .map_err(|e| e.to_string())?;
-        w.apply_marks(fid, vec![99], MarkOp::Expirable)
+        w.apply_marks(gid, vec![99], MarkOp::Expirable)
             .map_err(|e| e.to_string())?;
         w.with_write_tx(move |tx| {
             tx.execute(
@@ -3991,7 +3991,7 @@ mod tests {
                     "folder, epoch, num, kw",
                     ") VALUES (?1, 0, 99, 1)"
                 ),
-                [fid.get()],
+                [gid.get()],
             )?;
             tx.execute("DELETE FROM index_queue", [])?;
             Ok(())
@@ -3999,7 +3999,7 @@ mod tests {
         .map_err(|e| e.to_string())?;
 
         // Displace num=99 with a_new (sflags=0, unread).
-        w.add_membership(fid, Epoch::new(0), 99, a_new, 0)
+        w.add_membership(gid, Epoch::new(0), 99, a_new, 0)
             .map_err(|e| e.to_string())?;
 
         let gm = w.global_marks().map_err(|e| e.to_string())?;
@@ -4017,7 +4017,7 @@ mod tests {
             .with_write_tx(move |tx| {
                 let u: i64 = tx.query_row(
                     "SELECT unread FROM folder WHERE id = ?1",
-                    [fid.get()],
+                    [gid.get()],
                     |r| r.get(0),
                 )?;
                 let k: i64 = tx.query_row(
@@ -4032,7 +4032,7 @@ mod tests {
                 )?;
                 let (_, _, exp_bm) = load_folder_mark_bitmap(
                     tx,
-                    fid.get(),
+                    gid.get(),
                     MarkKind::Expirable,
                 )?;
                 Ok((u, k, q, exp_bm.contains(99)))
@@ -4046,7 +4046,7 @@ mod tests {
         // Rotating epoch clears server/overview watermarks and
         // enqueues index_queue updates for deactivated memberships.
         w.update_folder_watermarks(
-            fid,
+            gid,
             Some(1),
             Some(100),
             Some(100),
@@ -4059,7 +4059,7 @@ mod tests {
             Ok(())
         })
         .map_err(|e| e.to_string())?;
-        w.rotate_folder_epoch(fid, Epoch::new(1))
+        w.rotate_folder_epoch(gid, Epoch::new(1))
             .map_err(|e| e.to_string())?;
         let (srv_lo, srv_hi, srv_cnt, ov_low, ov_high, iq_rot): (
             Option<i64>,
@@ -4075,7 +4075,7 @@ mod tests {
                         "SELECT srv_low, srv_high, srv_count, ",
                         "ov_low, ov_high FROM folder WHERE id = ?1"
                     ),
-                    [fid.get()],
+                    [gid.get()],
                     |r| {
                         Ok((
                             r.get(0)?,
@@ -4106,10 +4106,10 @@ mod tests {
 
         // Remap epoch clears server/overview watermarks and enqueues
         // index_queue for dropped/added memberships.
-        w.add_membership(fid, Epoch::new(1), 5, a_old, 0)
+        w.add_membership(gid, Epoch::new(1), 5, a_old, 0)
             .map_err(|e| e.to_string())?;
         w.update_folder_watermarks(
-            fid,
+            gid,
             Some(5),
             Some(50),
             Some(46),
@@ -4124,7 +4124,7 @@ mod tests {
         .map_err(|e| e.to_string())?;
         let _ = w
             .remap_folder_epoch(
-                fid,
+                gid,
                 Epoch::new(2),
                 vec![(1, "<new@ex>".to_owned())],
             )
@@ -4141,7 +4141,7 @@ mod tests {
                         "SELECT srv_low, srv_high, srv_count ",
                         "FROM folder WHERE id = ?1"
                     ),
-                    [fid.get()],
+                    [gid.get()],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )?;
                 let iq: i64 = tx.query_row(
@@ -4195,7 +4195,7 @@ mod tests {
 
         // Transition message to Forgotten (xflags |= 4, NULL headers)
         // and drain index_queue.
-        let fid1: FolderId = w
+        let gid1: GroupId = w
             .with_write_tx(|tx| {
                 tx.execute(
                     concat!(
@@ -4211,13 +4211,13 @@ mod tests {
                     [],
                     |r| r.get(0),
                 )?;
-                Ok(FolderId::new(id))
+                Ok(GroupId::new(id))
             })
             .map_err(|e| e.to_string())?;
 
         // Epoch rotation touching a forgotten row must NOT enqueue
         // `index_queue(op = 1)` with NULL headers.
-        w.rotate_folder_epoch(fid1, Epoch::new(1))
+        w.rotate_folder_epoch(gid1, Epoch::new(1))
             .map_err(|e| e.to_string())?;
         let iq_after_rot: i64 = w
             .with_write_tx(|tx| {
@@ -4310,9 +4310,9 @@ mod tests {
             .import_overviews(acct, vec![row1])
             .map_err(|e| e.to_string())?;
 
-        let (fid1, aid): (FolderId, Aid) = w
+        let (gid1, aid): (GroupId, Aid) = w
             .with_write_tx(|tx| {
-                let fid: i64 = tx.query_row(
+                let gid: i64 = tx.query_row(
                     "SELECT id FROM folder WHERE name = 'g.one'",
                     [],
                     |r| r.get(0),
@@ -4322,13 +4322,13 @@ mod tests {
                     [],
                     |r| r.get(0),
                 )?;
-                Ok((FolderId::new(fid), Aid::new(id)))
+                Ok((GroupId::new(gid), Aid::new(id)))
             })
             .map_err(|e| e.to_string())?;
 
         // Mark read in g.one -> ReadAll must contain aid.
         let _ = w
-            .apply_marks(fid1, vec![1], MarkOp::Read)
+            .apply_marks(gid1, vec![1], MarkOp::Read)
             .map_err(|e| e.to_string())?;
         assert!(
             w.global_marks()
@@ -4563,9 +4563,9 @@ mod tests {
             .import_overviews(acct, vec![r1, r2])
             .map_err(|e| e.to_string())?;
 
-        let (fid, fg_aid, norm_aid): (FolderId, Aid, Aid) = w
+        let (gid, fg_aid, norm_aid): (GroupId, Aid, Aid) = w
             .with_write_tx(|tx| {
-                let fid: i64 = tx.query_row(
+                let gid: i64 = tx.query_row(
                     "SELECT id FROM folder WHERE name = 'g.one'",
                     [],
                     |r| r.get(0),
@@ -4592,7 +4592,7 @@ mod tests {
                     [fg],
                 )?;
                 tx.execute("DELETE FROM index_queue", [])?;
-                Ok((FolderId::new(fid), Aid::new(fg), Aid::new(nm)))
+                Ok((GroupId::new(gid), Aid::new(fg), Aid::new(nm)))
             })
             .map_err(|e| e.to_string())?;
 
@@ -4604,7 +4604,7 @@ mod tests {
             FetchSelector::Aids(vec![fg_aid, norm_aid]),
         ] {
             let targets = reader
-                .pending_body_targets(fid, &sel)
+                .pending_body_targets(gid, &sel)
                 .map_err(|e| e.to_string())?;
             assert_eq!(
                 targets.len(),
@@ -4928,7 +4928,7 @@ mod tests {
             .ensure_phantoms(vec!["ghost-remap@ex".to_owned()])
             .map_err(|e| e.to_string())?;
 
-        let fid: FolderId = w
+        let gid: GroupId = w
             .with_write_tx(|tx| {
                 tx.execute(
                     concat!(
@@ -4943,13 +4943,13 @@ mod tests {
                     [],
                     |r| r.get(0),
                 )?;
-                Ok(FolderId::new(id))
+                Ok(GroupId::new(id))
             })
             .map_err(|e| e.to_string())?;
 
         // Same-epoch remap must be rejected.
         let same_err = w.remap_folder_epoch(
-            fid,
+            gid,
             Epoch::new(0),
             vec![(1, "<real-fg@ex>".to_owned())],
         );
@@ -4958,7 +4958,7 @@ mod tests {
         // Epoch 1 remap skips state=0 phantom, remaps state=1 row.
         let rep = w
             .remap_folder_epoch(
-                fid,
+                gid,
                 Epoch::new(1),
                 vec![
                     (1, "<ghost-remap@ex>".to_owned()),

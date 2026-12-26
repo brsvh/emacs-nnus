@@ -19,7 +19,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use nnus_core::FolderId;
+use nnus_core::GroupId;
 use nnus_store::{StoreError, StoreWriter, is_reply_subject};
 use roaring::RoaringBitmap;
 use rusqlite::{Connection, Transaction};
@@ -327,32 +327,32 @@ impl FolderMap {
         }
     }
 
-    fn insert(&mut self, aid: i64, fid: i64) {
+    fn insert(&mut self, aid: i64, gid: i64) {
         if let Some(&prev) = self.first.get(&aid) {
-            if prev != fid {
+            if prev != gid {
                 let v = self.extra.entry(aid).or_default();
-                if !v.contains(&fid) {
-                    v.push(fid);
+                if !v.contains(&gid) {
+                    v.push(gid);
                 }
             }
         } else {
-            self.first.insert(aid, fid);
+            self.first.insert(aid, gid);
         }
     }
 
-    fn contains(&self, aid: i64, fid: i64) -> bool {
-        if self.first.get(&aid) == Some(&fid) {
+    fn contains(&self, aid: i64, gid: i64) -> bool {
+        if self.first.get(&aid) == Some(&gid) {
             return true;
         }
-        self.extra.get(&aid).is_some_and(|v| v.contains(&fid))
+        self.extra.get(&aid).is_some_and(|v| v.contains(&gid))
     }
 
     fn for_each<F: FnMut(i64)>(&self, aid: i64, mut f: F) {
         if let Some(&first) = self.first.get(&aid) {
             f(first);
             if let Some(ex) = self.extra.get(&aid) {
-                for &fid in ex {
-                    f(fid);
+                for &gid in ex {
+                    f(gid);
                 }
             }
         }
@@ -369,9 +369,9 @@ impl FolderMap {
 /// cannot be verified.
 pub fn rethread(
     writer: &StoreWriter,
-    folder: Option<FolderId>,
+    folder: Option<GroupId>,
 ) -> Result<RethreadReport, ThreadError> {
-    let fid_opt = folder.map(FolderId::get);
+    let fid_opt = folder.map(GroupId::get);
     let report = writer
         .with_write_tx(move |tx| rethread_in_tx(tx, fid_opt))?;
     Ok(report)
@@ -389,9 +389,9 @@ fn rethread_in_tx(
             Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
         })?;
         for row in rows {
-            let (fid, pol) = row?;
+            let (gid, pol) = row?;
             folder_policy.insert(
-                fid,
+                gid,
                 folder_allows_subject_fallback(pol.as_deref()),
             );
         }
@@ -409,13 +409,13 @@ fn rethread_in_tx(
             Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
         })?;
         for row in rows {
-            let (aid, fid) = row?;
+            let (aid, gid) = row?;
             if let Ok(a32) = u32::try_from(aid) {
                 member_bm.insert(a32);
             } else {
                 member_hi.insert(aid);
             }
-            aid_folders.insert(aid, fid);
+            aid_folders.insert(aid, gid);
         }
     }
 
@@ -558,7 +558,7 @@ fn rethread_in_tx(
     // (sharing old_root or old_parent edges) intersecting the folder
     // so cross-folder children are never detached.
     let in_scope_set: Option<HashSet<u32>> =
-        folder_filter.map(|fid| {
+        folder_filter.map(|gid| {
             let mut aid_to_idx: HashMap<i64, u32> =
                 HashMap::with_capacity(nodes.len());
             for (i, n) in nodes.iter().enumerate() {
@@ -582,7 +582,7 @@ fn rethread_in_tx(
             let mut scope: HashSet<u32> = HashSet::new();
             let mut queue: Vec<u32> = Vec::new();
             for (i, n) in nodes.iter().enumerate() {
-                if aid_folders.contains(n.aid, fid)
+                if aid_folders.contains(n.aid, gid)
                     && scope.insert(i as u32)
                 {
                     queue.push(i as u32);
@@ -766,11 +766,11 @@ fn rethread_in_tx(
             let min_dt =
                 dt.saturating_sub(SUBJECT_FALLBACK_WINDOW_SECS);
             let mut best: Option<(i64, u32)> = None;
-            aid_folders.for_each(aid, |fid| {
-                if !folder_policy.get(&fid).copied().unwrap_or(true) {
+            aid_folders.for_each(aid, |gid| {
+                if !folder_policy.get(&gid).copied().unwrap_or(true) {
                     return;
                 }
-                if let Some(entries) = subj_index.get(&(fid, sh)) {
+                if let Some(entries) = subj_index.get(&(gid, sh)) {
                     for &(ed, eidx) in entries.iter().rev() {
                         if ed >= dt {
                             continue;
@@ -811,9 +811,9 @@ fn rethread_in_tx(
             let sh = graph.nodes[idx as usize].subj_h;
             let dt = graph.nodes[idx as usize].date;
             let aid = graph.nodes[idx as usize].aid;
-            aid_folders.for_each(aid, |fid| {
+            aid_folders.for_each(aid, |gid| {
                 subj_index
-                    .entry((fid, sh))
+                    .entry((gid, sh))
                     .or_default()
                     .push((dt, idx));
             });

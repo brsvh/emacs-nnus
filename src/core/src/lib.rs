@@ -20,7 +20,7 @@ pub mod ids;
 pub mod xdg;
 
 pub use error::CoreError;
-pub use ids::{AccountId, Aid, Epoch, FolderId, PackId, PackLoc};
+pub use ids::{Aid, Epoch, GroupId, PackId, PackLoc, ServerId};
 pub use xdg::{RuntimePaths, XdgPaths};
 
 /// Package name.

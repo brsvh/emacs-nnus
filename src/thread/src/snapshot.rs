@@ -20,7 +20,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
-use nnus_core::{Aid, FolderId};
+use nnus_core::{Aid, GroupId};
 use nnus_store::{MarkKind, StoreReader, deserialize_bitmap};
 use roaring::RoaringBitmap;
 use rusqlite::{Connection, OptionalExtension};
@@ -135,7 +135,7 @@ pub struct ThreadSnapshot {
     /// Monotonic snapshot version number.
     pub snap: u64,
     /// Target folder identifier.
-    pub folder_id: FolderId,
+    pub folder_id: GroupId,
     /// Active folder epoch when built.
     pub epoch: i64,
     /// Layout mode (`Threaded` or `Flat`).
@@ -320,7 +320,7 @@ impl ThreadSnapshot {
     /// SQLite query fails.
     pub fn build(
         reader: &StoreReader,
-        folder_id: FolderId,
+        folder_id: GroupId,
         snap: u64,
         mode: ViewMode,
         sort: SortOrder,
@@ -629,7 +629,7 @@ fn load_mark_bitmap(
 
 fn build_snapshot_in_conn(
     conn: &Connection,
-    folder_id: FolderId,
+    folder_id: GroupId,
     snap: u64,
     mode: ViewMode,
     sort: SortOrder,
@@ -985,7 +985,7 @@ fn build_snapshot_in_conn(
 }
 
 fn build_flat_snapshot(
-    folder_id: FolderId,
+    folder_id: GroupId,
     epoch: i64,
     snap: u64,
     sort: SortOrder,

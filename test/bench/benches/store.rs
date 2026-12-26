@@ -27,7 +27,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use nnus_core::FolderId;
+use nnus_core::GroupId;
 use nnus_store::{
     OverviewRow, StoreReader, StoreWriter, parse_overview_tsv_line,
 };
@@ -173,7 +173,7 @@ fn run_bench() -> Result<String, String> {
     let target_fid = stats
         .folders
         .first()
-        .map_or(FolderId::new(1), |f| FolderId::new(f.id));
+        .map_or(GroupId::new(1), |f| GroupId::new(f.id));
 
     // Warm up and measure 70-row Summary window P99.
     let _ = reader.summary_window(target_fid, 0, 70);

@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use nnus_core::{FolderId, XdgPaths};
+use nnus_core::{GroupId, XdgPaths};
 use nnus_store::{
     MarkOp, StoreReader, StoreWriter, parse_num_ranges,
     parse_overview_tsv_line,
@@ -644,7 +644,7 @@ pub(crate) fn run_mark(
         i += 1;
     }
 
-    let (Some(fid), Some(spec), Some(mark_op)) =
+    let (Some(gid), Some(spec), Some(mark_op)) =
         (folder_id, nums_spec, op)
     else {
         let _ = writeln!(
@@ -679,7 +679,7 @@ pub(crate) fn run_mark(
     };
 
     let res =
-        match writer.apply_marks(FolderId::new(fid), nums, mark_op) {
+        match writer.apply_marks(GroupId::new(gid), nums, mark_op) {
             Ok(r) => r,
             Err(e) => {
                 let _ = writeln!(err, "mark: {e}");

@@ -21,7 +21,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use nnus_core::{AccountId, Aid, FolderId, PackId, PackLoc};
+use nnus_core::{Aid, GroupId, PackId, PackLoc, ServerId};
 use roaring::RoaringBitmap;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
@@ -206,9 +206,9 @@ pub struct PhantomCandidate {
 #[derive(Debug, Clone)]
 pub struct FolderSyncState {
     /// Folder identifier.
-    pub id: FolderId,
+    pub id: GroupId,
     /// Owning account identifier.
-    pub account: AccountId,
+    pub account: ServerId,
     /// Folder / newsgroup name.
     pub name: String,
     /// Active epoch.
@@ -301,7 +301,7 @@ impl StoreReader {
     }
 
     /// Resolve a folder specifier (either numeric folder ID or exact
-    /// folder name) to its [`FolderId`].
+    /// folder name) to its [`GroupId`].
     ///
     /// # Errors
     ///
@@ -309,7 +309,7 @@ impl StoreReader {
     pub fn resolve_folder(
         &self,
         spec: &str,
-    ) -> Result<Option<FolderId>, StoreError> {
+    ) -> Result<Option<GroupId>, StoreError> {
         if let Ok(id) = spec.parse::<i64>() {
             let found: Option<i64> = self
                 .conn
@@ -319,8 +319,8 @@ impl StoreReader {
                     |r| r.get(0),
                 )
                 .optional()?;
-            if let Some(fid) = found {
-                return Ok(Some(FolderId::new(fid)));
+            if let Some(gid) = found {
+                return Ok(Some(GroupId::new(gid)));
             }
         }
         let found: Option<i64> = self
@@ -331,7 +331,7 @@ impl StoreReader {
                 |r| r.get(0),
             )
             .optional()?;
-        Ok(found.map(FolderId::new))
+        Ok(found.map(GroupId::new))
     }
 
     /// Fetch up to `limit` Summary rows starting at `num > after_num`
@@ -343,7 +343,7 @@ impl StoreReader {
     /// Returns [`StoreError`] on SQLite query failure.
     pub fn summary_window(
         &self,
-        folder: FolderId,
+        folder: GroupId,
         after_num: i64,
         limit: i64,
     ) -> Result<Vec<SummaryRow>, StoreError> {
@@ -581,19 +581,19 @@ impl StoreReader {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<Vec<_>, _>>()?;
         let mut unread_mismatches = 0usize;
-        for (fid, epoch, cached) in folders {
+        for (gid, epoch, cached) in folders {
             let (_, _, read_bm) = load_folder_mark_bitmap(
                 &self.conn,
-                fid,
+                gid,
                 MarkKind::Read,
             )?;
             let truth = compute_folder_unread(
-                &self.conn, fid, epoch, &read_bm,
+                &self.conn, gid, epoch, &read_bm,
             )?;
             if truth != cached {
                 unread_mismatches += 1;
                 errors.push(format!(
-                    "folder {fid} unread {cached} != {truth}"
+                    "folder {gid} unread {cached} != {truth}"
                 ));
             }
         }
@@ -633,7 +633,7 @@ impl StoreReader {
         })
     }
 
-    /// Look up an account's `(AccountId, config_json)` by name.
+    /// Look up an account's `(ServerId, config_json)` by name.
     ///
     /// # Errors
     ///
@@ -641,7 +641,7 @@ impl StoreReader {
     pub fn account_config(
         &self,
         name: &str,
-    ) -> Result<Option<(AccountId, String)>, StoreError> {
+    ) -> Result<Option<(ServerId, String)>, StoreError> {
         let row: Option<(i64, String)> = self
             .conn
             .query_row(
@@ -650,7 +650,7 @@ impl StoreReader {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        Ok(row.map(|(id, cfg)| (AccountId::new(id), cfg)))
+        Ok(row.map(|(id, cfg)| (ServerId::new(id), cfg)))
     }
 
     /// Load sync watermarks and `OvSynced`/`ServerGone` bitmaps for
@@ -662,7 +662,7 @@ impl StoreReader {
     /// fails.
     pub fn folder_sync_state(
         &self,
-        folder: FolderId,
+        folder: GroupId,
     ) -> Result<FolderSyncState, StoreError> {
         type SyncRow = (
             i64,
@@ -725,7 +725,7 @@ impl StoreReader {
         )?;
         Ok(FolderSyncState {
             id: folder,
-            account: AccountId::new(account),
+            account: ServerId::new(account),
             name,
             epoch,
             srv_low,
@@ -746,7 +746,7 @@ impl StoreReader {
     /// Returns [`StoreError::Sqlite`] on query failure.
     pub fn forgotten_nums(
         &self,
-        folder: FolderId,
+        folder: GroupId,
     ) -> Result<Vec<u32>, StoreError> {
         let mut stmt = self.conn.prepare(concat!(
             "SELECT mb.num FROM membership mb ",
@@ -776,7 +776,7 @@ impl StoreReader {
     /// Returns [`StoreError`] if `folder` is missing or SQL fails.
     pub fn pending_body_targets(
         &self,
-        folder: FolderId,
+        folder: GroupId,
         selector: &FetchSelector,
     ) -> Result<Vec<PendingBodyTarget>, StoreError> {
         let epoch: i64 = self

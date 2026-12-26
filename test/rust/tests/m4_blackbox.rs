@@ -659,7 +659,7 @@ fn snapshot_ring_anchor_fallback_and_cli_thread_dump_fsck()
 
     // Verify 2-version ViewSnapRing & anchor_fallback on collapse.
     let reader = StoreReader::open(&db).map_err(|e| e.to_string())?;
-    let fid = reader
+    let gid = reader
         .resolve_folder("g.demo")
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "missing g.demo".to_owned())?;
@@ -677,7 +677,7 @@ fn snapshot_ring_anchor_fallback_and_cli_thread_dump_fsck()
     let empty = HashSet::new();
     let s1 = ThreadSnapshot::build(
         &reader,
-        fid,
+        gid,
         1,
         ViewMode::Threaded,
         SortOrder::Activity,
@@ -688,7 +688,7 @@ fn snapshot_ring_anchor_fallback_and_cli_thread_dump_fsck()
     collapsed.insert(r1_aid as u32);
     let s2 = ThreadSnapshot::build(
         &reader,
-        fid,
+        gid,
         2,
         ViewMode::Threaded,
         SortOrder::Activity,
@@ -697,7 +697,7 @@ fn snapshot_ring_anchor_fallback_and_cli_thread_dump_fsck()
     .map_err(|e| e.to_string())?;
     let s3 = ThreadSnapshot::build(
         &reader,
-        fid,
+        gid,
         3,
         ViewMode::Flat,
         SortOrder::Num,
@@ -910,7 +910,7 @@ fn resolve_anchor_walks_chains_deeper_than_128() -> Result<(), String>
     writer.shutdown().map_err(|e| e.to_string())?;
 
     let reader = StoreReader::open(&db).map_err(|e| e.to_string())?;
-    let fid = reader
+    let gid = reader
         .resolve_folder("g.deep")
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "missing g.deep".to_owned())?;
@@ -934,7 +934,7 @@ fn resolve_anchor_walks_chains_deeper_than_128() -> Result<(), String>
     collapsed.insert(d0_aid as u32);
     let snap = ThreadSnapshot::build(
         &reader,
-        fid,
+        gid,
         1,
         ViewMode::Threaded,
         SortOrder::Date,

@@ -71,10 +71,10 @@ impl fmt::Display for Aid {
     Deserialize,
 )]
 #[serde(transparent)]
-pub struct AccountId(i64);
+pub struct ServerId(i64);
 
-impl AccountId {
-    /// Construct an [`AccountId`] from a raw signed 64-bit integer.
+impl ServerId {
+    /// Construct an [`ServerId`] from a raw signed 64-bit integer.
     #[must_use]
     pub const fn new(raw: i64) -> Self {
         Self(raw)
@@ -87,7 +87,7 @@ impl AccountId {
     }
 }
 
-impl fmt::Display for AccountId {
+impl fmt::Display for ServerId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0)
     }
@@ -107,10 +107,10 @@ impl fmt::Display for AccountId {
     Deserialize,
 )]
 #[serde(transparent)]
-pub struct FolderId(i64);
+pub struct GroupId(i64);
 
-impl FolderId {
-    /// Construct a [`FolderId`] from a raw signed 64-bit integer.
+impl GroupId {
+    /// Construct a [`GroupId`] from a raw signed 64-bit integer.
     #[must_use]
     pub const fn new(raw: i64) -> Self {
         Self(raw)
@@ -123,7 +123,7 @@ impl FolderId {
     }
 }
 
-impl fmt::Display for FolderId {
+impl fmt::Display for GroupId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0)
     }
