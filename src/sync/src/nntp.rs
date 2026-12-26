@@ -983,6 +983,8 @@ async fn sync_nntp_overviews_inner(
     {
         let missing = writer_out.missing_sparse;
         let single_group = cfg.group.clone();
+        let srv_name = (!cfg.server_name.is_empty())
+            .then(|| cfg.server_name.clone());
         let db_p = db_owned.to_path_buf();
         tokio::task::spawn_blocking({
             let w = Arc::clone(&writer);
@@ -992,7 +994,10 @@ async fn sync_nntp_overviews_inner(
                 }
                 let gid = if let Some(ref fname) = single_group {
                     let r = StoreReader::open(&db_p)?;
-                    r.resolve_group(fname)?
+                    r.resolve_group_on_server(
+                        fname,
+                        srv_name.as_deref(),
+                    )?
                 } else {
                     None
                 };

@@ -538,7 +538,7 @@ pub(crate) fn run_fetch(
 ) -> ExitCode {
     let mut group: Option<String> = None;
     let mut selector: Option<FetchSelector> = None;
-    let mut server_name = "local-nntp".to_owned();
+    let mut server_opt: Option<String> = None;
     let mut endpoint_opt: Option<String> = None;
     let mut config_opt: Option<PathBuf> = None;
     let mut db_path: Option<PathBuf> = None;
@@ -635,7 +635,7 @@ pub(crate) fn run_fetch(
                     );
                     return ExitCode::from(2);
                 };
-                server_name = v.clone();
+                server_opt = Some(v.clone());
             }
             "--endpoint" => {
                 i += 1;
@@ -762,10 +762,15 @@ pub(crate) fn run_fetch(
             return ExitCode::FAILURE;
         }
     };
+    let server_name = match (&server_opt, &endpoint_opt) {
+        (Some(s), _) => s.as_str(),
+        (None, Some(_)) => "",
+        (None, None) => "local-nntp",
+    };
     let resolved = match resolve_nntp_for_cli(
         config_opt.as_deref(),
         &db,
-        &server_name,
+        server_name,
         endpoint_opt.as_deref(),
     ) {
         Ok(r) => r,
@@ -848,7 +853,7 @@ pub(crate) fn run_refer(
     let mut mid_spec: Option<String> = None;
     let mut group_scope: Option<String> = None;
     let mut limit = DEFAULT_REFER_THREAD_LIMIT;
-    let mut server_name = "local-nntp".to_owned();
+    let mut server_opt: Option<String> = None;
     let mut endpoint_opt: Option<String> = None;
     let mut config_opt: Option<PathBuf> = None;
     let mut db_path: Option<PathBuf> = None;
@@ -968,7 +973,7 @@ pub(crate) fn run_refer(
                     );
                     return ExitCode::from(2);
                 };
-                server_name = v.clone();
+                server_opt = Some(v.clone());
             }
             "--endpoint" => {
                 i += 1;
@@ -1080,10 +1085,15 @@ pub(crate) fn run_refer(
             return ExitCode::FAILURE;
         }
     };
+    let server_name = match (&server_opt, &endpoint_opt) {
+        (Some(s), _) => s.as_str(),
+        (None, Some(_)) => "",
+        (None, None) => "local-nntp",
+    };
     let resolved = match resolve_nntp_for_cli(
         config_opt.as_deref(),
         &db,
-        &server_name,
+        server_name,
         endpoint_opt.as_deref(),
     ) {
         Ok(r) => r,

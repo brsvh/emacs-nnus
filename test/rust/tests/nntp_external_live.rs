@@ -176,6 +176,14 @@ fn choose_sample_group(
     Err("no non-empty public newsgroup found on server".into())
 }
 
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 #[tokio::test]
 #[ignore = "opt-in external public NNTP test (NNUS_LIVE_EXTERNAL=1)"]
 async fn live_external_three_servers_readonly_acceptance()
@@ -188,6 +196,7 @@ async fn live_external_three_servers_readonly_acceptance()
         .join(format!("nnus-ext-live-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root)?;
+    let _guard = TempDirGuard(root.clone());
     let db = root.join("meta.sqlite");
     let cache = root.join("cache");
     let cfg_path = root.join("config.toml");
@@ -481,6 +490,5 @@ async fn live_external_three_servers_readonly_acceptance()
         fs::write(out_path, format!("{json}\n"))?;
     }
 
-    let _ = fs::remove_dir_all(&root);
     Ok(())
 }

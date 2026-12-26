@@ -628,10 +628,19 @@ async fn fetch_nntp_bodies_inner(
         tokio::task::spawn_blocking({
             let p = db_owned.to_path_buf();
             let fname = cfg.group.clone();
+            let srv = cfg
+                .connect
+                .as_ref()
+                .map(|c| c.server_name.clone())
+                .filter(|s| !s.is_empty());
             let sel = cfg.selector.clone();
             move || -> Result<Vec<PendingBodyTarget>, SyncError> {
                 let reader = StoreReader::open(&p)?;
-                let Some(gid) = reader.resolve_group(&fname)? else {
+                let Some(gid) = reader.resolve_group_on_server(
+                    &fname,
+                    srv.as_deref(),
+                )?
+                else {
                     return Err(SyncError::InvalidArg(format!(
                         "group '{fname}' not found"
                     )));
@@ -1445,8 +1454,20 @@ pub async fn refer_thread(
         tokio::task::spawn_blocking({
             let p = db_owned;
             let grp = cfg.group.clone();
+            let srv = cfg
+                .connect
+                .as_ref()
+                .map(|c| c.server_name.clone())
+                .filter(|s| !s.is_empty());
             move || -> Result<(usize, usize, bool), SyncError> {
                 let r = StoreReader::open(&p)?;
+                let scoped_gid = match grp.as_deref() {
+                    Some(gname) => r.resolve_group_on_server(
+                        gname,
+                        srv.as_deref(),
+                    )?,
+                    None => None,
+                };
                 r.with_conn(|c| {
                     let tot: i64 = c.query_row(
                         concat!(
@@ -1456,20 +1477,26 @@ pub async fn refer_thread(
                         [root_aid],
                         |row| row.get(0),
                     )?;
-                    let gcnt: i64 = if let Some(ref gname) = grp {
-                        c.query_row(
-                            concat!(
-                                "SELECT COUNT(DISTINCT ga.aid) ",
-                                "FROM group_article ga ",
-                                "JOIN group_info g ON g.id = ga.grp ",
-                                "AND g.epoch = ga.epoch ",
-                                "JOIN article a ON a.id = ga.aid ",
-                                "WHERE g.name = ?1 ",
-                                "AND (a.root = ?2 OR a.id = ?2)"
-                            ),
-                            (gname, root_aid),
-                            |row| row.get(0),
-                        )?
+                    let gcnt: i64 = if grp.is_some() {
+                        if let Some(gid) = scoped_gid {
+                            c.query_row(
+                                concat!(
+                                    "SELECT COUNT(DISTINCT ga.aid) ",
+                                    "FROM group_article ga ",
+                                    "JOIN group_info g ",
+                                    "ON g.id = ga.grp ",
+                                    "AND g.epoch = ga.epoch ",
+                                    "JOIN article a ",
+                                    "ON a.id = ga.aid ",
+                                    "WHERE g.id = ?1 ",
+                                    "AND (a.root = ?2 OR a.id = ?2)"
+                                ),
+                                (gid.get(), root_aid),
+                                |row| row.get(0),
+                            )?
+                        } else {
+                            0
+                        }
                     } else {
                         tot
                     };

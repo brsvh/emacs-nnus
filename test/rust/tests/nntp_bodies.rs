@@ -1068,3 +1068,97 @@ async fn refer_thread_and_article_handle_truncated_refs_and_430()
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[tokio::test]
+async fn multi_server_same_group_name_fetches_from_matching_server()
+-> Result<(), String> {
+    let dir = temp_dir("multi-srv")?;
+    let db = dir.join("meta.sqlite");
+    let cache = dir.join("cache");
+
+    let mut st = MockNntpState::default();
+    let mut arts = BTreeMap::new();
+    for i in 1..=3u32 {
+        let mid = format!("<ms-{i}@srv-b.ex>");
+        arts.insert(
+            i,
+            make_art(i, &mid, "", &format!("Multi {i}"), i),
+        );
+        st.by_mid.insert(
+            mid.clone(),
+            format!(
+                concat!(
+                    "From: Bob <bob@srv-b.ex>\r\n",
+                    "Subject: Multi {i}\r\n",
+                    "Date: Sat, 26 Dec 2026 12:00:0{i} +0000\r\n",
+                    "Message-ID: {mid}\r\n\r\n",
+                    "Body {i} on server B.\r\n"
+                ),
+                i = i,
+                mid = mid,
+            )
+            .into_bytes(),
+        );
+    }
+    st.groups.insert(
+        "comp.lang.c".to_owned(),
+        MockGroup {
+            low: 1,
+            high: 3,
+            status: Some("y".to_owned()),
+            description: None,
+            articles: arts,
+        },
+    );
+
+    let srv_b =
+        MockNntpServer::start(st).await.map_err(|e| e.to_string())?;
+
+    // Insert `srv-a` first so `srv-a`'s `comp.lang.c` has a lower
+    // `group_info.id` than `srv-b`'s `comp.lang.c` (and 0 rows).
+    {
+        let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let sa = w
+            .ensure_server("nntp", "srv-a", "{}")
+            .map_err(|e| e.to_string())?;
+        w.ensure_group(sa, "comp.lang.c", 0)
+            .map_err(|e| e.to_string())?;
+        w.shutdown().map_err(|e| e.to_string())?;
+    }
+
+    let resolved =
+        nnus_sync::ResolvedNntpServer::from_plain_endpoint(
+            "srv-b",
+            &srv_b.endpoint(),
+        )
+        .map_err(|e| e.to_string())?;
+    let mut scfg = SyncConfig::from_resolved(&resolved, None);
+    scfg.group = Some("comp.lang.c".to_owned());
+    let srep = sync_nntp_overviews(&db, &scfg)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert!(srep.invariants_ok);
+    assert_eq!(srep.rows_downloaded, 3);
+
+    let fcfg = FetchConfig {
+        endpoint: resolved.endpoint(),
+        group: "comp.lang.c".to_owned(),
+        selector: FetchSelector::Recent(5),
+        cache_dir: cache,
+        dict_path: None,
+        max_conns: 1,
+        batch_size: 5,
+        connect: Some(resolved.connect),
+        auth: None,
+        pool: None,
+    };
+    let frep = fetch_nntp_bodies(&db, &fcfg)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(frep.planned, 3);
+    assert_eq!(frep.fetched, 3);
+    assert!(frep.audit.is_strictly_readonly());
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
