@@ -44,7 +44,9 @@ use crate::recovery::{
     load_sync_range_bitmap, persist_global_marks_snapshot,
     read_marks_seq, recover_connection,
 };
-use crate::schema::init_schema;
+use crate::schema::{
+    BUILTIN_LOCAL_SERVER, BUILTIN_LOCAL_SERVER_KIND, init_schema,
+};
 use crate::state::{
     ArticleState, GroupSortKey, LEVEL_DEFAULT_SUBSCRIBED,
     LEVEL_DEFAULT_UNSUBSCRIBED, LEVEL_KILLED, LEVEL_ZOMBIE,
@@ -295,6 +297,12 @@ type WriteTxJob = Box<
 
 enum WriteCmd {
     EnsureServer {
+        kind: String,
+        name: String,
+        config: String,
+        reply: Reply<ServerId>,
+    },
+    UpsertServerConfig {
         kind: String,
         name: String,
         config: String,
@@ -777,7 +785,7 @@ impl StoreWriter {
         &self.recovery
     }
 
-    /// Ensure an `server` row exists and return its [`ServerId`].
+    /// Ensure a `server` row exists and return its [`ServerId`].
     ///
     /// # Errors
     ///
@@ -789,6 +797,29 @@ impl StoreWriter {
         config: &str,
     ) -> Result<ServerId, StoreError> {
         self.call(|reply| WriteCmd::EnsureServer {
+            kind: kind.to_owned(),
+            name: name.to_owned(),
+            config: config.to_owned(),
+            reply,
+        })
+    }
+
+    /// Upsert a non-sensitive server definition via
+    /// `ON CONFLICT(name) DO UPDATE`, preserving any existing
+    /// `server.id` and referencing foreign keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] if attempting to change
+    /// the built-in `local` server kind, or [`StoreError`] on SQLite
+    /// or channel failure.
+    pub fn upsert_server_config(
+        &self,
+        kind: &str,
+        name: &str,
+        config: &str,
+    ) -> Result<ServerId, StoreError> {
+        self.call(|reply| WriteCmd::UpsertServerConfig {
             kind: kind.to_owned(),
             name: name.to_owned(),
             config: config.to_owned(),
@@ -1912,6 +1943,17 @@ impl WriterEngine {
                         self.ensure_server(&kind, &name, &config),
                     );
                 }
+                WriteCmd::UpsertServerConfig {
+                    kind,
+                    name,
+                    config,
+                    reply,
+                } => {
+                    let _ =
+                        reply.send(self.upsert_server_config(
+                            &kind, &name, &config,
+                        ));
+                }
                 WriteCmd::EnsureGroup {
                     server,
                     name,
@@ -2447,6 +2489,45 @@ impl WriterEngine {
         Ok(ServerId::new(id))
     }
 
+    fn upsert_server_config(
+        &mut self,
+        kind: &str,
+        name: &str,
+        config: &str,
+    ) -> Result<ServerId, StoreError> {
+        if name.trim().is_empty() {
+            return Err(StoreError::InvalidInput(
+                "server name must not be empty".to_owned(),
+            ));
+        }
+        if name == BUILTIN_LOCAL_SERVER
+            && kind != BUILTIN_LOCAL_SERVER_KIND
+        {
+            return Err(StoreError::InvalidInput(format!(
+                concat!(
+                    "built-in server '{}' must keep kind '{}', ",
+                    "not '{}'"
+                ),
+                BUILTIN_LOCAL_SERVER, BUILTIN_LOCAL_SERVER_KIND, kind
+            )));
+        }
+        let tx = self.conn.transaction()?;
+        let id: i64 = tx.query_row(
+            concat!(
+                "INSERT INTO server(kind, name, config) ",
+                "VALUES (?1, ?2, ?3) ",
+                "ON CONFLICT(name) DO UPDATE SET ",
+                "kind = excluded.kind, ",
+                "config = excluded.config ",
+                "RETURNING id"
+            ),
+            (kind, name, config),
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        Ok(ServerId::new(id))
+    }
+
     fn ensure_group_with_level(
         &mut self,
         server: ServerId,
@@ -2894,14 +2975,31 @@ impl WriterEngine {
             return Ok(0);
         }
         let tx = self.conn.transaction()?;
+        let mut next_pos: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(pos), 0) FROM group_info",
+            [],
+            |r| r.get(0),
+        )?;
+        let mut existing: HashSet<String> = HashSet::new();
+        {
+            let mut sel = tx.prepare(
+                "SELECT name FROM group_info WHERE server = ?1",
+            )?;
+            let rows = sel.query_map([server.get()], |r| {
+                r.get::<_, String>(0)
+            })?;
+            for row in rows {
+                existing.insert(row?);
+            }
+        }
+        let mut seen_new: HashSet<&str> =
+            HashSet::with_capacity(entries.len());
         {
             let mut stmt = tx.prepare_cached(concat!(
                 "INSERT INTO group_info(",
                 "server, name, kind, level, active_low, ",
                 "active_high, active_status, first_seen, pos",
-                ") VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, ?7, ",
-                "COALESCE((SELECT MAX(pos) + 1 ",
-                "FROM group_info), 1)) ",
+                ") VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, ?7, ?8) ",
                 "ON CONFLICT(server, name) DO UPDATE SET ",
                 "active_low = excluded.active_low, ",
                 "active_high = excluded.active_high, ",
@@ -2910,14 +3008,23 @@ impl WriterEngine {
                 "group_info.first_seen, excluded.first_seen)"
             ))?;
             for entry in entries {
+                let pos = if !existing.contains(&entry.name)
+                    && seen_new.insert(entry.name.as_str())
+                {
+                    next_pos += 1;
+                    next_pos
+                } else {
+                    0
+                };
                 stmt.execute((
                     server.get(),
-                    &entry.name,
+                    entry.name.as_str(),
                     LEVEL_ZOMBIE,
                     entry.low,
                     entry.high,
-                    &entry.status,
+                    entry.status.as_str(),
                     now,
+                    pos,
                 ))?;
             }
         }
@@ -9025,6 +9132,119 @@ mod tests {
         assert_eq!(cl.unread, 2);
         let vr3 = reader.verify().map_err(|e| e.to_string())?;
         assert!(vr3.ok, "verify after M-c failed: {vr3:?}");
+
+        w.shutdown().map_err(|e| e.to_string())?;
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn upsert_40k_active_groups_is_linear_and_preserves_existing()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir()
+            .join(format!("nnus-40k-active-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let db = dir.join("meta.sqlite");
+
+        let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let sid = w
+            .upsert_server_config("nntp", "remote", r#"{"host":"a"}"#)
+            .map_err(|e| e.to_string())?;
+        let sid_same = w
+            .upsert_server_config("nntp", "remote", r#"{"host":"b"}"#)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(sid, sid_same);
+
+        // Pre-subscribe one group and verify its level and pos stay
+        // intact when 40,000 remote active groups arrive.
+        let sub_gid = w
+            .ensure_group_with_level(sid, "comp.group.00010", 0, 2)
+            .map_err(|e| e.to_string())?;
+        let pre_pos: i64 = StoreReader::open(&db)
+            .map_err(|e| e.to_string())?
+            .with_conn(|c| {
+                Ok(c.query_row(
+                    "SELECT pos FROM group_info WHERE id = ?1",
+                    [sub_gid.get()],
+                    |r| r.get(0),
+                )?)
+            })
+            .map_err(|e| e.to_string())?;
+
+        let entries: Vec<ActiveGroupEntry> = (0..40_000usize)
+            .map(|i| ActiveGroupEntry {
+                name: format!("comp.group.{i:05}"),
+                low: 1,
+                high: i64::try_from(i + 10).unwrap_or(10),
+                status: if i % 5 == 0 {
+                    "m".to_owned()
+                } else {
+                    "y".to_owned()
+                },
+            })
+            .collect();
+
+        let started = std::time::Instant::now();
+        let n = w
+            .upsert_active_groups(sid, entries, 1_700_000_000)
+            .map_err(|e| e.to_string())?;
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(n, 40_000);
+        assert!(
+            elapsed_ms <= 150.0,
+            "40k upsert took {elapsed_ms:.1} ms > 150 ms"
+        );
+
+        let reader =
+            StoreReader::open(&db).map_err(|e| e.to_string())?;
+        let (lv, pos, distinct_pos, total_cnt): (i64, i64, i64, i64) =
+            reader
+                .with_conn(|c| {
+                    let (l, p): (i64, i64) = c.query_row(
+                        concat!(
+                            "SELECT level, pos FROM group_info ",
+                            "WHERE id = ?1"
+                        ),
+                        [sub_gid.get()],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?;
+                    let dp: i64 = c.query_row(
+                        "SELECT COUNT(DISTINCT pos) FROM group_info",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    let tc: i64 = c.query_row(
+                        "SELECT COUNT(*) FROM group_info",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    Ok((l, p, dp, tc))
+                })
+                .map_err(|e| e.to_string())?;
+        assert_eq!(lv, 2);
+        assert_eq!(pos, pre_pos);
+        assert_eq!(total_cnt, 40_000);
+        assert_eq!(distinct_pos, 40_000);
+
+        let servers =
+            reader.server_list().map_err(|e| e.to_string())?;
+        let rem = servers
+            .iter()
+            .find(|s| s.name == "remote")
+            .ok_or("missing remote server")?;
+        assert_eq!(rem.group_count, 40_000);
+        assert_eq!(rem.subscribed_count, 1);
+
+        let page = reader
+            .group_browse_page(sid, Some("comp.group.0001*"), 0, 5)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(page.total, 10);
+        assert_eq!(page.rows.len(), 5);
+        assert_eq!(page.rows[0].name, "comp.group.00010");
+        assert_eq!(page.rows[0].level, 2);
+        assert_eq!(page.rows[1].name, "comp.group.00011");
+        assert_eq!(page.rows[1].level, LEVEL_ZOMBIE);
 
         w.shutdown().map_err(|e| e.to_string())?;
         let _ = fs::remove_dir_all(&dir);

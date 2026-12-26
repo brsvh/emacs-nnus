@@ -94,11 +94,13 @@ pub enum RpcErrorCode {
     Timeout,
     /// Daemon or backend resource is temporarily busy.
     Busy,
+    /// Credential resolution or server authentication failed.
+    AuthFailed,
 }
 
 impl RpcErrorCode {
     /// Complete ordered list of defined wire error codes.
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 34] = [
         Self::ProtocolError,
         Self::JsonTooLarge,
         Self::BlobTooLarge,
@@ -132,6 +134,7 @@ impl RpcErrorCode {
         Self::CryptoError,
         Self::Timeout,
         Self::Busy,
+        Self::AuthFailed,
     ];
 
     /// Return the stable snake_case wire string for this error code.
@@ -171,6 +174,7 @@ impl RpcErrorCode {
             Self::CryptoError => "crypto_error",
             Self::Timeout => "timeout",
             Self::Busy => "busy",
+            Self::AuthFailed => "auth_failed",
         }
     }
 
@@ -1073,7 +1077,7 @@ mod tests {
 
     #[test]
     fn rpc_error_codes_roundtrip_snake_case() -> Result<(), String> {
-        assert_eq!(RpcErrorCode::ALL.len(), 33);
+        assert_eq!(RpcErrorCode::ALL.len(), 34);
         let mut seen = std::collections::HashSet::new();
         for code in RpcErrorCode::ALL {
             let s = code.as_str();

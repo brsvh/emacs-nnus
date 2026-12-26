@@ -22,13 +22,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use nnus_core::{Epoch, GroupId, ServerId};
+use nnus_core::{CredentialSource, Epoch, GroupId, ServerId};
 use nnus_nntp::{
-    MAX_IN_FLIGHT_DEFAULT, NntpConn, RawOverview, VerbAudit,
+    DEFAULT_IO_TIMEOUT, MAX_IN_FLIGHT_DEFAULT, NntpConn,
+    NntpConnectConfig, RawOverview, ServerPool, VerbAudit,
 };
 use nnus_store::{
-    ActiveGroupEntry, EpochRemapResult, OverviewRow, StoreReader,
-    StoreWriter, SyncRange, mid_hash,
+    ActiveGroupEntry, EpochRemapResult, LEVEL_SUBSCRIBED_MAX,
+    OverviewRow, StoreReader, StoreWriter, SyncRange, mid_hash,
 };
 use nnus_thread::{
     rethread, stitch_overview_batch, verify_thread_invariants,
@@ -39,6 +40,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 use crate::SyncError;
+use crate::runtime::{ResolvedNntpServer, SessionHandle};
 
 const DEFAULT_MAX_CONNS: usize = 4;
 const DEFAULT_OVER_BATCH: u32 = 1_000;
@@ -54,8 +56,8 @@ pub struct SyncConfig {
     pub endpoint: String,
     /// Server name in `meta.sqlite`.
     pub server_name: String,
-    /// Optional single newsgroup name (`None` syncs all non-empty
-    /// active groups).
+    /// Optional single newsgroup name (`None` syncs subscribed
+    /// `level <= 5` groups on this server; never pulls zombies).
     pub group: Option<String>,
     /// Maximum concurrent NNTP connections (default 4, capped 1..=8).
     pub max_conns: usize,
@@ -63,12 +65,27 @@ pub struct SyncConfig {
     pub over_batch_size: u32,
     /// Maximum pipelined in-flight commands per connection (<= 64).
     pub max_in_flight: usize,
-    /// Overview rows per SQLite write transaction (default 5,000).
+    /// Overview rows per SQLite write transaction (default 25,000).
     pub db_batch_size: usize,
+    /// Optional rich NNTP transport configuration (TLS, compression,
+    /// auth mode); falls back to plain `endpoint` when `None`.
+    pub connect: Option<NntpConnectConfig>,
+    /// Optional pluggable credential source for authenticated
+    /// servers.
+    pub auth: Option<Arc<dyn CredentialSource>>,
+    /// Optional shared per-server connection pool (reuses warm
+    /// sockets and enforces per-server concurrency limits).
+    pub pool: Option<ServerPool>,
+    /// Optional redacted JSON configuration to upsert into SQLite
+    /// `server.config` via `ON CONFLICT(name) DO UPDATE`.
+    pub server_config_json: Option<String>,
+    /// Initial overview sliding window depth (`0` = unlimited).
+    pub overview_depth: u64,
 }
 
 impl SyncConfig {
-    /// Build a [`SyncConfig`] with default pipelining parameters.
+    /// Build a [`SyncConfig`] with default plain-TCP pipelining
+    /// parameters.
     #[must_use]
     pub fn new(
         endpoint: impl Into<String>,
@@ -82,8 +99,113 @@ impl SyncConfig {
             over_batch_size: DEFAULT_OVER_BATCH,
             max_in_flight: MAX_IN_FLIGHT_DEFAULT,
             db_batch_size: DEFAULT_DB_BATCH,
+            connect: None,
+            auth: None,
+            pool: None,
+            server_config_json: None,
+            overview_depth: 0,
         }
     }
+
+    /// Build a [`SyncConfig`] from a resolved `config.toml` or
+    /// database server descriptor.
+    #[must_use]
+    pub fn from_resolved(
+        resolved: &ResolvedNntpServer,
+        pool: Option<ServerPool>,
+    ) -> Self {
+        Self {
+            endpoint: resolved.endpoint(),
+            server_name: resolved.server_name.clone(),
+            group: None,
+            max_conns: resolved.max_conns,
+            over_batch_size: DEFAULT_OVER_BATCH,
+            max_in_flight: MAX_IN_FLIGHT_DEFAULT,
+            db_batch_size: DEFAULT_DB_BATCH,
+            connect: Some(resolved.connect.clone()),
+            auth: resolved.auth.clone(),
+            pool,
+            server_config_json: Some(
+                resolved.redacted_config_json.clone(),
+            ),
+            overview_depth: resolved.overview_depth,
+        }
+    }
+
+    fn effective_connect(
+        &self,
+    ) -> Result<NntpConnectConfig, SyncError> {
+        if let Some(ref cfg) = self.connect {
+            return Ok(cfg.clone());
+        }
+        let mut cfg = NntpConnectConfig::plain_endpoint(
+            &self.endpoint,
+            DEFAULT_IO_TIMEOUT,
+        )?;
+        cfg.server_name = self.server_name.clone();
+        Ok(cfg)
+    }
+}
+
+/// Summary returned by [`sync_nntp_active_list`].
+#[derive(Debug, Clone, Serialize)]
+pub struct ActiveListSyncReport {
+    /// Server name in `meta.sqlite`.
+    pub server: String,
+    /// Target NNTP `host:port` endpoint.
+    pub endpoint: String,
+    /// Total groups discovered and upserted (`level = 8` for new
+    /// groups; existing subscribed groups keep their level/pos).
+    pub groups_discovered: usize,
+    /// Negotiated TLS protocol version, if any.
+    pub tls_version: Option<String>,
+    /// True if `AUTHINFO` authenticated this session.
+    pub authenticated: bool,
+    /// True if RFC 8054 `COMPRESS DEFLATE` was activated.
+    pub compression_active: bool,
+    /// End-to-end wall clock seconds including single-tx DB upsert.
+    pub elapsed_secs: f64,
+    /// True iff zero write/transfer verbs were emitted.
+    pub strictly_readonly: bool,
+    /// Transmitted NNTP verb audit.
+    pub audit: VerbAudit,
+}
+
+/// Summary returned by [`test_nntp_server`].
+#[derive(Debug, Clone, Serialize)]
+pub struct ServerTestReport {
+    /// Configured logical server name.
+    pub server: String,
+    /// Target hostname or IP literal.
+    pub host: String,
+    /// Target TCP port.
+    pub port: u16,
+    /// Configured TLS mode (`implicit`, `starttls`, `none`).
+    pub tls_mode: String,
+    /// Negotiated TLS version (`TLSv1.3`, `TLSv1.2`, or `None`).
+    pub tls_version: Option<String>,
+    /// True if `AUTHINFO` authenticated this session.
+    pub authenticated: bool,
+    /// True if RFC 8054 `COMPRESS DEFLATE` was activated.
+    pub compression_active: bool,
+    /// Server `IMPLEMENTATION` banner if advertised.
+    pub implementation: Option<String>,
+    /// True if server advertises `OVER`.
+    pub has_over: bool,
+    /// True if server advertises `HDR`.
+    pub has_hdr: bool,
+    /// True if `OVERVIEW.FMT` includes `Xref`.
+    pub has_xref: bool,
+    /// True if server advertises `STARTTLS`.
+    pub has_starttls: bool,
+    /// True if server advertises `COMPRESS DEFLATE`.
+    pub has_compress_deflate: bool,
+    /// Wall clock seconds for the full read-only handshake test.
+    pub elapsed_secs: f64,
+    /// True iff zero write/transfer verbs were emitted.
+    pub strictly_readonly: bool,
+    /// Transmitted NNTP verb audit.
+    pub audit: VerbAudit,
 }
 
 /// Summary returned by [`sync_nntp_overviews`].
@@ -138,6 +260,28 @@ pub struct BackfillConfig {
     pub over_batch_size: u32,
     /// Maximum pipelined in-flight commands (<= 64).
     pub max_in_flight: usize,
+    /// Optional rich NNTP transport configuration.
+    pub connect: Option<NntpConnectConfig>,
+    /// Optional pluggable credential source.
+    pub auth: Option<Arc<dyn CredentialSource>>,
+    /// Optional shared per-server connection pool.
+    pub pool: Option<ServerPool>,
+}
+
+impl BackfillConfig {
+    fn effective_connect(
+        &self,
+    ) -> Result<NntpConnectConfig, SyncError> {
+        if let Some(ref cfg) = self.connect {
+            return Ok(cfg.clone());
+        }
+        let mut cfg = NntpConnectConfig::plain_endpoint(
+            &self.endpoint,
+            DEFAULT_IO_TIMEOUT,
+        )?;
+        cfg.server_name = self.server_name.clone();
+        Ok(cfg)
+    }
 }
 
 /// Summary returned by [`backfill_nntp_group`].
@@ -240,9 +384,143 @@ struct WriterOutcome {
     missing_sparse: Vec<String>,
 }
 
+/// Verify connectivity, TLS/`STARTTLS`, authentication, and
+/// `COMPRESS DEFLATE` negotiation against one NNTP server strictly
+/// in read-only mode.
+///
+/// # Errors
+///
+/// Returns [`SyncError`] on connection, TLS, authentication, or
+/// protocol failure.
+pub async fn test_nntp_server(
+    resolved: &ResolvedNntpServer,
+) -> Result<ServerTestReport, SyncError> {
+    let started = Instant::now();
+    let conn = NntpConn::connect_readonly_configured(
+        resolved.connect.clone(),
+        resolved.auth.clone(),
+    )
+    .await?;
+    let caps = conn.capabilities().clone();
+    let audit = conn.quit().await?;
+
+    Ok(ServerTestReport {
+        server: resolved.server_name.clone(),
+        host: resolved.connect.host.clone(),
+        port: resolved.connect.port,
+        tls_mode: resolved.connect.tls.as_str().to_owned(),
+        tls_version: caps.tls_version,
+        authenticated: caps.authenticated,
+        compression_active: caps.compression_active,
+        implementation: caps.implementation,
+        has_over: caps.has_over,
+        has_hdr: caps.has_hdr,
+        has_xref: caps.overview_fmt.has_xref(),
+        has_starttls: caps.has_starttls,
+        has_compress_deflate: caps.has_compress_deflate,
+        elapsed_secs: started.elapsed().as_secs_f64(),
+        strictly_readonly: audit.is_strictly_readonly(),
+        audit,
+    })
+}
+
+/// Discover remote newsgroups via read-only `LIST ACTIVE` and upsert
+/// them into `group_info` in a single `O(N)` transaction (`level = 8`
+/// zombie for unknown groups; existing subscribed groups keep their
+/// `level` and `pos`).
+///
+/// Never downloads any article overviews.
+///
+/// # Errors
+///
+/// Returns [`SyncError`] on network, authentication, protocol, or
+/// store failure.
+pub async fn sync_nntp_active_list(
+    db_path: &Path,
+    resolved: &ResolvedNntpServer,
+    pool: Option<&ServerPool>,
+) -> Result<ActiveListSyncReport, SyncError> {
+    let started = Instant::now();
+    let (active, caps, audit) = if let Some(p) = pool {
+        p.with_retry(|conn| {
+            Box::pin(async move {
+                let list = conn.list_active().await?;
+                let caps = conn.capabilities().clone();
+                let audit = conn.take_audit();
+                Ok((list, caps, audit))
+            })
+        })
+        .await?
+    } else {
+        let mut conn = NntpConn::connect_readonly_configured(
+            resolved.connect.clone(),
+            resolved.auth.clone(),
+        )
+        .await?;
+        let list = conn.list_active().await?;
+        let caps = conn.capabilities().clone();
+        let audit = conn.quit().await?;
+        (list, caps, audit)
+    };
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
+        .unwrap_or(0);
+    let caps_json = serde_json::to_string(&caps)?;
+    let entries: Vec<ActiveGroupEntry> = active
+        .into_iter()
+        .map(|g| ActiveGroupEntry {
+            name: g.name,
+            low: i64::try_from(g.low).unwrap_or(i64::MAX),
+            high: i64::try_from(g.high).unwrap_or(i64::MAX),
+            status: g.status,
+        })
+        .collect();
+    let db_owned = db_path.to_path_buf();
+    let srv_name = resolved.server_name.clone();
+    let srv_cfg_json = resolved.redacted_config_json.clone();
+
+    let groups_discovered = tokio::task::spawn_blocking(
+        move || -> Result<usize, SyncError> {
+            let writer = StoreWriter::open(&db_owned)?;
+            let sid = writer.upsert_server_config(
+                "nntp",
+                &srv_name,
+                &srv_cfg_json,
+            )?;
+            writer.update_server_caps(sid, &caps_json)?;
+            let count =
+                writer.upsert_active_groups(sid, entries, now)?;
+            writer.shutdown()?;
+            Ok(count)
+        },
+    )
+    .await
+    .map_err(|e| SyncError::Task(e.to_string()))??;
+
+    Ok(ActiveListSyncReport {
+        server: resolved.server_name.clone(),
+        endpoint: resolved.endpoint(),
+        groups_discovered,
+        tls_version: caps.tls_version,
+        authenticated: caps.authenticated,
+        compression_active: caps.compression_active,
+        elapsed_secs: started.elapsed().as_secs_f64(),
+        strictly_readonly: audit.is_strictly_readonly(),
+        audit,
+    })
+}
+
 /// Synchronize NNTP overview headers into `db_path` using pipelined
 /// `OVER` (with automatic `HDR` fallback, Linux `TCP_QUICKACK`,
-/// numbering-reset epoch remap, and thread stitching).
+/// numbering-reset epoch remap, `overview_depth` sliding window, and
+/// thread stitching).
+///
+/// When `cfg.group` is `None`, only subscribed groups (`level <= 5`)
+/// belonging to `cfg.server_name` are synchronized; zombie
+/// (`level = 8`) groups discovered by [`sync_nntp_active_list`] are
+/// never pulled automatically.
 ///
 /// # Errors
 ///
@@ -299,27 +577,22 @@ async fn sync_nntp_overviews_inner(
     writer: Arc<StoreWriter>,
     total_start: Instant,
 ) -> Result<OverviewSyncReport, SyncError> {
-    let acct_cfg = serde_json::json!({
+    let connect_cfg = cfg.effective_connect()?;
+    let explicit_cfg = cfg.server_config_json.clone();
+    let fallback_cfg = serde_json::json!({
         "endpoint": cfg.endpoint,
     })
     .to_string();
     let acct_id = tokio::task::spawn_blocking({
         let w = Arc::clone(&writer);
         let name = cfg.server_name.clone();
-        move || w.ensure_server("nntp", &name, &acct_cfg)
-    })
-    .await
-    .map_err(|e| SyncError::Task(e.to_string()))??;
-
-    // 1. Control connection: preflight CAPABILITIES + OVERVIEW.FMT
-    //    and discover active groups when --group is omitted.
-    let mut ctrl =
-        NntpConn::connect_readonly(cfg.endpoint.clone()).await?;
-    let caps_json = serde_json::to_string(ctrl.capabilities())?;
-    let has_xref = ctrl.capabilities().overview_fmt.has_xref();
-    tokio::task::spawn_blocking({
-        let w = Arc::clone(&writer);
-        move || w.update_server_caps(acct_id, &caps_json)
+        move || {
+            if let Some(redacted) = explicit_cfg {
+                w.upsert_server_config("nntp", &name, &redacted)
+            } else {
+                w.ensure_server("nntp", &name, &fallback_cfg)
+            }
+        }
     })
     .await
     .map_err(|e| SyncError::Task(e.to_string()))??;
@@ -329,9 +602,10 @@ async fn sync_nntp_overviews_inner(
         .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
         .unwrap_or(0);
 
-    let groups: Vec<String> = if let Some(ref g) = cfg.group {
-        // Explicit `--group` creates the group at subscribed level 3
-        // and records its `active_status` / `first_seen` if present.
+    // Determine target groups BEFORE connecting so omitting `--group`
+    // with zero subscribed groups never touches the network or
+    // zombie (`level = 8`) groups.
+    let (groups, explicit_gid) = if let Some(ref g) = cfg.group {
         let gid = tokio::task::spawn_blocking({
             let w = Arc::clone(&writer);
             let name = g.clone();
@@ -339,53 +613,38 @@ async fn sync_nntp_overviews_inner(
         })
         .await
         .map_err(|e| SyncError::Task(e.to_string()))??;
-        if let Ok(active) = ctrl.list_active().await
-            && let Some(entry) =
-                active.into_iter().find(|a| a.name == *g)
-        {
-            tokio::task::spawn_blocking({
-                let w = Arc::clone(&writer);
-                let st = entry.status;
-                move || w.update_group_active_status(gid, &st, now)
-            })
-            .await
-            .map_err(|e| SyncError::Task(e.to_string()))??;
-        }
-        vec![g.clone()]
+        (vec![g.clone()], Some(gid))
     } else {
-        let mut active = ctrl.list_active().await?;
-        // Persist all discovered remote groups with `level = 8`
-        // (zombie) for unknown groups while preserving existing
-        // groups' levels.
-        let active_entries: Vec<ActiveGroupEntry> = active
-            .iter()
-            .map(|g| ActiveGroupEntry {
-                name: g.name.clone(),
-                low: i64::try_from(g.low).unwrap_or(i64::MAX),
-                high: i64::try_from(g.high).unwrap_or(i64::MAX),
-                status: g.status.clone(),
-            })
-            .collect();
-        tokio::task::spawn_blocking({
-            let w = Arc::clone(&writer);
-            move || {
-                w.upsert_active_groups(acct_id, active_entries, now)
+        let sub_groups = tokio::task::spawn_blocking({
+            let p = db_owned.to_path_buf();
+            move || -> Result<Vec<String>, SyncError> {
+                let r = StoreReader::open(&p)?;
+                let mut list: Vec<_> = r
+                    .group_list(LEVEL_SUBSCRIBED_MAX, false)?
+                    .into_iter()
+                    .filter(|g| g.server_id == acct_id.get())
+                    .collect();
+                // Largest estimated span first for balanced parallel
+                // worker scheduling.
+                list.sort_by(|a, b| {
+                    let sa = a
+                        .active_high
+                        .unwrap_or(0)
+                        .saturating_sub(a.active_low.unwrap_or(0));
+                    let sb = b
+                        .active_high
+                        .unwrap_or(0)
+                        .saturating_sub(b.active_low.unwrap_or(0));
+                    sb.cmp(&sa).then_with(|| a.name.cmp(&b.name))
+                });
+                Ok(list.into_iter().map(|g| g.name).collect())
             }
         })
         .await
         .map_err(|e| SyncError::Task(e.to_string()))??;
-
-        active.retain(|g| g.high > 0 && g.high >= g.low);
-        // Largest groups first for balanced parallel scheduling.
-        active.sort_by(|a, b| {
-            let sa = a.high.saturating_sub(a.low);
-            let sb = b.high.saturating_sub(b.low);
-            sb.cmp(&sa)
-        });
-        active.into_iter().map(|g| g.name).collect()
+        (sub_groups, None)
     };
 
-    let mut total_audit = ctrl.quit().await?;
     if groups.is_empty() {
         return Ok(OverviewSyncReport {
             endpoint: cfg.endpoint.clone(),
@@ -396,14 +655,80 @@ async fn sync_nntp_overviews_inner(
             group_articles_inserted: 0,
             wire_bytes: 0,
             used_hdr_fallback: false,
-            has_xref,
+            has_xref: false,
             epoch_remaps: Vec::new(),
             network_secs: 0.0,
             total_secs: total_start.elapsed().as_secs_f64(),
             invariants_ok: true,
-            audit: total_audit,
+            audit: VerbAudit::default(),
         });
     }
+
+    // 1. Control handshake: refresh CAPABILITIES + OVERVIEW.FMT and
+    //    fetch O(1) `LIST ACTIVE <group>` status for explicit group.
+    let explicit_name = cfg.group.clone();
+    let (caps, explicit_status, mut total_audit) =
+        if let Some(ref p) = cfg.pool {
+            let grp_pat = explicit_name.clone();
+            p.with_retry(move |conn| {
+                let pat = grp_pat.clone();
+                Box::pin(async move {
+                    let status = if let Some(ref g) = pat {
+                        conn.list_active_wildmat(Some(g))
+                            .await
+                            .ok()
+                            .and_then(|v| {
+                                v.into_iter()
+                                    .find(|a| a.name == *g)
+                                    .map(|a| a.status)
+                            })
+                    } else {
+                        None
+                    };
+                    let caps = conn.capabilities().clone();
+                    let audit = conn.take_audit();
+                    Ok((caps, status, audit))
+                })
+            })
+            .await?
+        } else {
+            let mut ctrl = NntpConn::connect_readonly_configured(
+                connect_cfg.clone(),
+                cfg.auth.clone(),
+            )
+            .await?;
+            let status = if let Some(ref g) = explicit_name {
+                ctrl.list_active_wildmat(Some(g)).await.ok().and_then(
+                    |v| {
+                        v.into_iter()
+                            .find(|a| a.name == *g)
+                            .map(|a| a.status)
+                    },
+                )
+            } else {
+                None
+            };
+            let caps = ctrl.capabilities().clone();
+            let audit = ctrl.quit().await?;
+            (caps, status, audit)
+        };
+
+    let caps_json = serde_json::to_string(&caps)?;
+    let has_xref = caps.overview_fmt.has_xref();
+    tokio::task::spawn_blocking({
+        let w = Arc::clone(&writer);
+        move || -> Result<(), SyncError> {
+            w.update_server_caps(acct_id, &caps_json)?;
+            if let (Some(gid), Some(st)) =
+                (explicit_gid, explicit_status)
+            {
+                w.update_group_active_status(gid, &st, now)?;
+            }
+            Ok(())
+        }
+    })
+    .await
+    .map_err(|e| SyncError::Task(e.to_string()))??;
 
     // Estimate whether this sync is small (incremental stitch) or
     // bulk (pre-insert sparse + one fast memory rethread).  Only
@@ -556,9 +881,18 @@ async fn sync_nntp_overviews_inner(
 
     // 2. Spawn concurrent NNTP worker pool.
     let net_start = Instant::now();
+    let group_count = groups.len();
     let queue = Arc::new(Mutex::new(VecDeque::from(groups)));
     let cancel = Arc::new(AtomicBool::new(false));
-    let n_workers = cfg.max_conns.clamp(1, 8);
+    let pool_cap = cfg
+        .pool
+        .as_ref()
+        .map_or(cfg.max_conns, ServerPool::max_conns);
+    let n_workers = cfg
+        .max_conns
+        .min(pool_cap)
+        .clamp(1, 8)
+        .min(group_count.max(1));
     let over_batch = cfg.over_batch_size.clamp(100, 2_000);
     let max_in_flight =
         cfg.max_in_flight.clamp(1, MAX_IN_FLIGHT_DEFAULT);
@@ -571,11 +905,17 @@ async fn sync_nntp_overviews_inner(
         let c = Arc::clone(&cancel);
         let w = Arc::clone(&writer);
         let tx_c = tx.clone();
-        let ep = cfg.endpoint.clone();
+        let conn_cfg = connect_cfg.clone();
+        let auth_c = cfg.auth.clone();
+        let pool_c = cfg.pool.clone();
+        let ov_depth = cfg.overview_depth;
         let db_p = db_owned.to_path_buf();
         workers.spawn(async move {
             run_sync_worker(
-                ep,
+                conn_cfg,
+                auth_c,
+                pool_c,
+                ov_depth,
                 db_p,
                 acct_id,
                 q,
@@ -758,7 +1098,10 @@ async fn flush_marks_and_watermarks(
     reason = "internal NNTP overview worker task context"
 )]
 async fn run_sync_worker(
-    endpoint: String,
+    connect_cfg: NntpConnectConfig,
+    auth: Option<Arc<dyn CredentialSource>>,
+    pool: Option<ServerPool>,
+    overview_depth: u64,
     db_path: PathBuf,
     server: ServerId,
     queue: Arc<Mutex<VecDeque<String>>>,
@@ -786,13 +1129,35 @@ async fn run_sync_worker(
         return Ok(outcome);
     };
 
-    let mut conn = NntpConn::connect_readonly(endpoint).await?;
+    let mut sess = SessionHandle::open(
+        &connect_cfg,
+        auth.as_ref(),
+        pool.as_ref(),
+    )
+    .await?;
 
     loop {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let gi = conn.select_group(&cur_group).await?;
+        let gi = match sess.conn_mut()?.select_group(&cur_group).await
+        {
+            Ok(info) => info,
+            Err(err)
+                if sess.is_reused_pooled()
+                    && ServerPool::is_retryable_error(&err) =>
+            {
+                sess = sess
+                    .reopen_fresh(
+                        &connect_cfg,
+                        auth.as_ref(),
+                        pool.as_ref(),
+                    )
+                    .await?;
+                sess.conn_mut()?.select_group(&cur_group).await?
+            }
+            Err(err) => return Err(err.into()),
+        };
 
         // Ensure group exists and read its current sync state.
         let (gid, mut state) = tokio::task::spawn_blocking({
@@ -821,7 +1186,8 @@ async fn run_sync_worker(
             } else {
                 Vec::new()
             };
-            let (pairs, nb) = conn
+            let (pairs, nb) = sess
+                .conn_mut()?
                 .hdr_field_pipelined(
                     "Message-ID",
                     &remap_ranges,
@@ -868,18 +1234,39 @@ async fn run_sync_worker(
             }
         }
 
-        // Step 4: Compute missing ranges (head + internal gaps).
-        let chunks = compute_missing_chunks(
-            gi.low,
-            gi.high,
-            state.ov_low,
-            state.ov_high,
-            &state.ov_synced,
-            &state.server_gone,
-            over_batch,
-        );
+        // Step 4: Compute missing ranges (sliding window on initial
+        // remote sync when `overview_depth > 0`, otherwise head +
+        // internal gaps).
+        let (chunks, window_floor) = if state.ov_high == 0
+            && overview_depth > 0
+            && gi.high > 0
+            && gi.high >= gi.low
+        {
+            let span = overview_depth.saturating_sub(1);
+            let win_lo =
+                gi.high.saturating_sub(span).max(gi.low).max(1);
+            let lo_u32 = u32::try_from(win_lo).unwrap_or(u32::MAX);
+            let hi_u32 = u32::try_from(gi.high).unwrap_or(u32::MAX);
+            (
+                chunk_range(lo_u32, hi_u32, over_batch),
+                Some(i64::from(lo_u32)),
+            )
+        } else {
+            (
+                compute_missing_chunks(
+                    gi.low,
+                    gi.high,
+                    state.ov_low,
+                    state.ov_high,
+                    &state.ov_synced,
+                    &state.server_gone,
+                    over_batch,
+                ),
+                None,
+            )
+        };
 
-        let mut min_synced = state.ov_low;
+        let mut min_synced = state.ov_low.or(window_floor);
         let mut max_synced = state.ov_high;
 
         // Step 5: Pipelined OVER (or HDR fallback) in waves.
@@ -887,8 +1274,10 @@ async fn run_sync_worker(
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
-            let out =
-                conn.fetch_overviews(wave, max_in_flight).await?;
+            let out = sess
+                .conn_mut()?
+                .fetch_overviews(wave, max_in_flight)
+                .await?;
             outcome.wire_bytes += out.wire_bytes;
             outcome.used_hdr_fallback |= out.used_hdr_fallback;
             outcome.rows_downloaded += out.rows.len();
@@ -965,7 +1354,7 @@ async fn run_sync_worker(
         }
     }
 
-    outcome.audit = conn.quit().await?;
+    outcome.audit = sess.finish().await?;
     Ok(outcome)
 }
 
@@ -1040,9 +1429,30 @@ async fn backfill_nntp_group_inner(
         .await
         .map_err(|e| SyncError::Task(e.to_string()))??;
 
-    let mut conn =
-        NntpConn::connect_readonly(cfg.endpoint.clone()).await?;
-    let gi = conn.select_group(&cfg.group).await?;
+    let connect_cfg = cfg.effective_connect()?;
+    let mut sess = SessionHandle::open(
+        &connect_cfg,
+        cfg.auth.as_ref(),
+        cfg.pool.as_ref(),
+    )
+    .await?;
+    let gi = match sess.conn_mut()?.select_group(&cfg.group).await {
+        Ok(info) => info,
+        Err(err)
+            if sess.is_reused_pooled()
+                && ServerPool::is_retryable_error(&err) =>
+        {
+            sess = sess
+                .reopen_fresh(
+                    &connect_cfg,
+                    cfg.auth.as_ref(),
+                    cfg.pool.as_ref(),
+                )
+                .await?;
+            sess.conn_mut()?.select_group(&cfg.group).await?
+        }
+        Err(err) => return Err(err.into()),
+    };
 
     let mut rows_fetched = 0usize;
     let mut restored_forgotten = 0usize;
@@ -1053,8 +1463,10 @@ async fn backfill_nntp_group_inner(
     if cfg.refetch_forgotten {
         let ranges = compress_nums_to_ranges(&forgotten, over_batch);
         for wave in ranges.chunks(max_in_flight) {
-            let out =
-                conn.fetch_overviews(wave, max_in_flight).await?;
+            let out = sess
+                .conn_mut()?
+                .fetch_overviews(wave, max_in_flight)
+                .await?;
             rows_fetched += out.rows.len();
             let converted: Vec<OverviewRow> = out
                 .rows
@@ -1144,7 +1556,8 @@ async fn backfill_nntp_group_inner(
                     over_batch,
                 );
                 for wave in chunks.chunks(max_in_flight) {
-                    let out = conn
+                    let out = sess
+                        .conn_mut()?
                         .fetch_overviews(wave, max_in_flight)
                         .await?;
                     rows_fetched += out.rows.len();
@@ -1205,7 +1618,7 @@ async fn backfill_nntp_group_inner(
         }
     }
 
-    let audit = conn.quit().await?;
+    let audit = sess.finish().await?;
 
     Ok(BackfillReport {
         group: cfg.group.clone(),
@@ -1549,11 +1962,53 @@ pub async fn fetch_nntp_descriptions(
     server_name: &str,
     wildmat: Option<&str>,
 ) -> Result<DescribeGroupsReport, SyncError> {
+    let resolved = ResolvedNntpServer::from_plain_endpoint(
+        server_name,
+        endpoint,
+    )?;
+    fetch_nntp_descriptions_configured(
+        db_path, &resolved, None, wildmat,
+    )
+    .await
+}
+
+/// Fetch newsgroup descriptions using full transport/auth/pool
+/// configuration (`TLS`/`STARTTLS`/`AUTHINFO`/`COMPRESS DEFLATE`) and
+/// persist them into `group_info.{description, desc_fetched}`.
+///
+/// # Errors
+///
+/// Returns [`SyncError`] on network, auth, protocol, or store
+/// failure.
+pub async fn fetch_nntp_descriptions_configured(
+    db_path: &Path,
+    resolved: &ResolvedNntpServer,
+    pool: Option<&ServerPool>,
+    wildmat: Option<&str>,
+) -> Result<DescribeGroupsReport, SyncError> {
     let started = Instant::now();
-    let mut conn =
-        NntpConn::connect_readonly(endpoint.to_owned()).await?;
-    let descs = conn.list_newsgroups(wildmat).await?;
-    let audit = conn.quit().await?;
+    let (descs, audit) = if let Some(p) = pool {
+        let pat = wildmat.map(str::to_owned);
+        p.with_retry(move |conn| {
+            let p_ref = pat.clone();
+            Box::pin(async move {
+                let list =
+                    conn.list_newsgroups(p_ref.as_deref()).await?;
+                let audit = conn.take_audit();
+                Ok((list, audit))
+            })
+        })
+        .await?
+    } else {
+        let mut conn = NntpConn::connect_readonly_configured(
+            resolved.connect.clone(),
+            resolved.auth.clone(),
+        )
+        .await?;
+        let list = conn.list_newsgroups(wildmat).await?;
+        let audit = conn.quit().await?;
+        (list, audit)
+    };
     let fetched_rows = descs.len();
 
     let now = std::time::SystemTime::now()
@@ -1564,11 +2019,8 @@ pub async fn fetch_nntp_descriptions(
         descs.into_iter().map(|d| (d.name, d.description)).collect();
 
     let db_owned = db_path.to_path_buf();
-    let srv_owned = server_name.to_owned();
-    let cfg_json = serde_json::json!({
-        "endpoint": endpoint,
-    })
-    .to_string();
+    let srv_owned = resolved.server_name.clone();
+    let cfg_json = resolved.redacted_config_json.clone();
     let updated = tokio::task::spawn_blocking(move || {
         nnus_store::persist_group_descriptions(
             &db_owned, "nntp", &srv_owned, &cfg_json, &pairs, now,
@@ -1579,8 +2031,8 @@ pub async fn fetch_nntp_descriptions(
     .map_err(|e| SyncError::Task(e.to_string()))??;
 
     Ok(DescribeGroupsReport {
-        endpoint: endpoint.to_owned(),
-        server: server_name.to_owned(),
+        endpoint: resolved.endpoint(),
+        server: resolved.server_name.clone(),
         fetched_rows,
         updated,
         elapsed_secs: started.elapsed().as_secs_f64(),
@@ -1614,7 +2066,8 @@ mod tests {
             .to_string();
         drop(listener);
 
-        let cfg = SyncConfig::new(addr, "local-nntp");
+        let mut cfg = SyncConfig::new(addr, "local-nntp");
+        cfg.group = Some("g.fail".to_owned());
         let err = sync_nntp_overviews(&db, &cfg).await;
         assert!(err.is_err());
 

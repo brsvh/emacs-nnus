@@ -37,12 +37,12 @@ pub use marks::{
     serialize_bitmap,
 };
 pub use reader::{
-    ArticleRecord, DbStats, FetchSelector, GlobalMarkCounts,
-    GroupDescription, GroupEpochInfo, GroupSummary, GroupSyncState,
-    GroupSyncTarget, GroupWireRow, MessageLookup, PackFileLocation,
-    PendingBodyTarget, SparseCandidate, StoreReader, SummaryRow,
-    TableStat, TopicMemberRecord, TopicRecord, TopicWireList,
-    VerifyReport,
+    ArticleRecord, BrowseGroupPage, BrowseGroupRow, DbStats,
+    FetchSelector, GlobalMarkCounts, GroupDescription,
+    GroupEpochInfo, GroupSummary, GroupSyncState, GroupSyncTarget,
+    GroupWireRow, MessageLookup, PackFileLocation, PendingBodyTarget,
+    ServerRow, SparseCandidate, StoreReader, SummaryRow, TableStat,
+    TopicMemberRecord, TopicRecord, TopicWireList, VerifyReport,
 };
 pub use recovery::{RecoveryReport, recover_connection};
 pub use schema::{

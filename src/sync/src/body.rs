@@ -24,9 +24,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use nnus_core::{Aid, PackId};
+use nnus_core::{Aid, CredentialSource, PackId};
 use nnus_nntp::{
-    ArticleResult, MAX_IN_FLIGHT_DEFAULT, NntpConn, VerbAudit,
+    ArticleResult, DEFAULT_IO_TIMEOUT, MAX_IN_FLIGHT_DEFAULT,
+    NntpConn, NntpConnectConfig, ServerPool, VerbAudit,
 };
 use nnus_pack::{
     CACHE_TARGET_BYTES, DEFAULT_ZSTD_LEVEL, PackDict, PackWriter,
@@ -50,6 +51,7 @@ use xxhash_rust::xxh3::xxh3_128;
 
 use crate::SyncError;
 use crate::nntp::shutdown_writer;
+use crate::runtime::{ResolvedNntpServer, SessionHandle};
 
 /// Maximum recursive ancestor referral depth.
 pub const MAX_REFER_DEPTH: usize = 74;
@@ -92,6 +94,26 @@ pub struct FetchConfig {
     pub max_conns: usize,
     /// Pipelined `ARTICLE` commands per wave (default 400).
     pub batch_size: usize,
+    /// Optional rich NNTP transport configuration.
+    pub connect: Option<NntpConnectConfig>,
+    /// Optional pluggable credential source.
+    pub auth: Option<Arc<dyn CredentialSource>>,
+    /// Optional shared per-server connection pool.
+    pub pool: Option<ServerPool>,
+}
+
+impl FetchConfig {
+    fn effective_connect(
+        &self,
+    ) -> Result<NntpConnectConfig, SyncError> {
+        if let Some(ref cfg) = self.connect {
+            return Ok(cfg.clone());
+        }
+        Ok(NntpConnectConfig::plain_endpoint(
+            &self.endpoint,
+            DEFAULT_IO_TIMEOUT,
+        )?)
+    }
 }
 
 /// Summary returned by [`fetch_nntp_bodies`].
@@ -135,6 +157,26 @@ pub struct ReferConfig {
     /// Optional Unix timestamp override for cooldown evaluation
     /// (`None` uses system wall clock).
     pub now_secs: Option<i64>,
+    /// Optional rich NNTP transport configuration.
+    pub connect: Option<NntpConnectConfig>,
+    /// Optional pluggable credential source.
+    pub auth: Option<Arc<dyn CredentialSource>>,
+    /// Optional shared per-server connection pool.
+    pub pool: Option<ServerPool>,
+}
+
+impl ReferConfig {
+    fn effective_connect(
+        &self,
+    ) -> Result<NntpConnectConfig, SyncError> {
+        if let Some(ref cfg) = self.connect {
+            return Ok(cfg.clone());
+        }
+        Ok(NntpConnectConfig::plain_endpoint(
+            &self.endpoint,
+            DEFAULT_IO_TIMEOUT,
+        )?)
+    }
 }
 
 /// Summary returned by [`refer_ancestors`].
@@ -176,6 +218,26 @@ pub struct ReferThreadConfig {
     pub dict_path: Option<PathBuf>,
     /// Optional Unix timestamp override for cooldown evaluation.
     pub now_secs: Option<i64>,
+    /// Optional rich NNTP transport configuration.
+    pub connect: Option<NntpConnectConfig>,
+    /// Optional pluggable credential source.
+    pub auth: Option<Arc<dyn CredentialSource>>,
+    /// Optional shared per-server connection pool.
+    pub pool: Option<ServerPool>,
+}
+
+impl ReferThreadConfig {
+    fn effective_connect(
+        &self,
+    ) -> Result<NntpConnectConfig, SyncError> {
+        if let Some(ref cfg) = self.connect {
+            return Ok(cfg.clone());
+        }
+        Ok(NntpConnectConfig::plain_endpoint(
+            &self.endpoint,
+            DEFAULT_IO_TIMEOUT,
+        )?)
+    }
 }
 
 /// Summary returned by [`refer_thread`].
@@ -221,6 +283,26 @@ pub struct ReferArticleConfig {
     pub dict_path: Option<PathBuf>,
     /// Optional Unix timestamp override for cooldown evaluation.
     pub now_secs: Option<i64>,
+    /// Optional rich NNTP transport configuration.
+    pub connect: Option<NntpConnectConfig>,
+    /// Optional pluggable credential source.
+    pub auth: Option<Arc<dyn CredentialSource>>,
+    /// Optional shared per-server connection pool.
+    pub pool: Option<ServerPool>,
+}
+
+impl ReferArticleConfig {
+    fn effective_connect(
+        &self,
+    ) -> Result<NntpConnectConfig, SyncError> {
+        if let Some(ref cfg) = self.connect {
+            return Ok(cfg.clone());
+        }
+        Ok(NntpConnectConfig::plain_endpoint(
+            &self.endpoint,
+            DEFAULT_IO_TIMEOUT,
+        )?)
+    }
 }
 
 /// Summary returned by [`refer_article`].
@@ -656,15 +738,23 @@ async fn fetch_nntp_bodies_inner(
     });
 
     // Concurrent NNTP article workers.
+    let connect_cfg = cfg.effective_connect()?;
     let queue = Arc::new(Mutex::new(work_chunks));
     let cancel = Arc::new(AtomicBool::new(false));
-    let n_workers = cfg.max_conns.clamp(1, 8).min(planned.max(1));
+    let pool_cap = cfg
+        .pool
+        .as_ref()
+        .map_or(cfg.max_conns, ServerPool::max_conns);
+    let n_workers =
+        cfg.max_conns.min(pool_cap).clamp(1, 8).min(planned.max(1));
     let mut workers = JoinSet::new();
 
     for _ in 0..n_workers {
         let q = Arc::clone(&queue);
         let c = Arc::clone(&cancel);
-        let ep = cfg.endpoint.clone();
+        let conn_cfg = connect_cfg.clone();
+        let auth_c = cfg.auth.clone();
+        let pool_c = cfg.pool.clone();
         let grp = cfg.group.clone();
         let tx_c = tx.clone();
         workers.spawn(async move {
@@ -682,8 +772,30 @@ async fn fetch_nntp_bodies_inner(
                     VerbAudit::default(),
                 ));
             };
-            let mut conn = NntpConn::connect_readonly(ep).await?;
-            let _ = conn.select_group(&grp).await?;
+            let mut sess = SessionHandle::open(
+                &conn_cfg,
+                auth_c.as_ref(),
+                pool_c.as_ref(),
+            )
+            .await?;
+            match sess.conn_mut()?.select_group(&grp).await {
+                Ok(_) => {}
+                Err(err)
+                    if sess.is_reused_pooled()
+                        && ServerPool::is_retryable_error(&err) =>
+                {
+                    sess = sess
+                        .reopen_fresh(
+                            &conn_cfg,
+                            auth_c.as_ref(),
+                            pool_c.as_ref(),
+                        )
+                        .await?;
+                    let _ =
+                        sess.conn_mut()?.select_group(&grp).await?;
+                }
+                Err(err) => return Err(err.into()),
+            }
 
             loop {
                 if c.load(Ordering::Relaxed) {
@@ -691,7 +803,8 @@ async fn fetch_nntp_bodies_inner(
                 }
                 let nums: Vec<u32> =
                     cur_chunk.iter().map(|t| t.artnum).collect();
-                let res = conn
+                let res = sess
+                    .conn_mut()?
                     .article_by_num_pipelined(&nums, batch_size)
                     .await?;
                 let mut found_batch = Vec::with_capacity(res.len());
@@ -716,7 +829,7 @@ async fn fetch_nntp_bodies_inner(
                     None => break,
                 }
             }
-            let audit = conn.quit().await?;
+            let audit = sess.finish().await?;
             Ok((missing, audit))
         });
     }
@@ -829,8 +942,9 @@ async fn refer_ancestors_inner(
     writer: Arc<StoreWriter>,
 ) -> Result<ReferReport, SyncError> {
     let now = cfg.now_secs.unwrap_or_else(now_unix_secs);
+    let connect_cfg = cfg.effective_connect()?;
 
-    let mut conn: Option<NntpConn> = None;
+    let mut conn: Option<SessionHandle> = None;
     let mut refer_roller: Option<CachePackRoller> = None;
     let mut referred = 0usize;
     let mut marked_absent = 0usize;
@@ -883,8 +997,12 @@ async fn refer_ancestors_inner(
 
         if conn.is_none() {
             conn = Some(
-                NntpConn::connect_readonly(cfg.endpoint.clone())
-                    .await?,
+                SessionHandle::open(
+                    &connect_cfg,
+                    cfg.auth.as_ref(),
+                    cfg.pool.as_ref(),
+                )
+                .await?,
             );
         }
         let Some(ref mut active_conn) = conn else {
@@ -894,6 +1012,7 @@ async fn refer_ancestors_inner(
         let mids: Vec<String> =
             wave.iter().map(|c| c.mid.clone()).collect();
         let results = active_conn
+            .conn_mut()?
             .article_by_mid_pipelined(&mids, MAX_IN_FLIGHT_DEFAULT)
             .await?;
 
@@ -1023,7 +1142,7 @@ async fn refer_ancestors_inner(
     }
 
     let audit = if let Some(c) = conn {
-        c.quit().await?
+        c.finish().await?
     } else {
         VerbAudit::default()
     };
@@ -1058,6 +1177,7 @@ pub async fn refer_thread(
 
     // 1. Refer ancestors up to root first so truncated `References`
     //    chains discover the true thread root.
+    let connect_cfg = cfg.effective_connect()?;
     let anc_cfg = ReferConfig {
         endpoint: cfg.endpoint.clone(),
         aid: cfg.aid,
@@ -1065,6 +1185,9 @@ pub async fn refer_thread(
         cache_dir: cfg.cache_dir.clone(),
         dict_path: cfg.dict_path.clone(),
         now_secs: Some(now),
+        connect: Some(connect_cfg.clone()),
+        auth: cfg.auth.clone(),
+        pool: cfg.pool.clone(),
     };
     let anc_rep = refer_ancestors(&db_owned, &anc_cfg).await?;
 
@@ -1084,7 +1207,7 @@ pub async fn refer_thread(
     );
 
     let loop_res: Result<i64, SyncError> = async {
-        let mut conn: Option<NntpConn> = None;
+        let mut conn: Option<SessionHandle> = None;
         let mut roller: Option<CachePackRoller> = None;
         let mut attempted: HashSet<i64> = HashSet::new();
 
@@ -1175,15 +1298,19 @@ pub async fn refer_thread(
 
             if wave.is_empty() {
                 if let Some(c) = conn {
-                    total_audit.merge(&c.quit().await?);
+                    total_audit.merge(&c.finish().await?);
                 }
                 return Ok(root_id);
             }
 
             if conn.is_none() {
                 conn = Some(
-                    NntpConn::connect_readonly(cfg.endpoint.clone())
-                        .await?,
+                    SessionHandle::open(
+                        &connect_cfg,
+                        cfg.auth.as_ref(),
+                        cfg.pool.as_ref(),
+                    )
+                    .await?,
                 );
             }
             let Some(ref mut active_conn) = conn else {
@@ -1193,6 +1320,7 @@ pub async fn refer_thread(
             let mids: Vec<String> =
                 wave.iter().map(|(_, m)| m.clone()).collect();
             let results = active_conn
+                .conn_mut()?
                 .article_by_mid_pipelined(
                     &mids,
                     MAX_IN_FLIGHT_DEFAULT,
@@ -1503,10 +1631,28 @@ pub async fn refer_article(
             });
         }
 
-        let mut conn =
-            NntpConn::connect_readonly(cfg.endpoint.clone()).await?;
-        let fetched = conn.article_by_mid(&norm).await?;
-        let audit = conn.quit().await?;
+        let connect_cfg = cfg.effective_connect()?;
+        let (fetched, audit) = if let Some(ref p) = cfg.pool {
+            let mid_ref = norm.clone();
+            p.with_retry(move |conn| {
+                let m = mid_ref.clone();
+                Box::pin(async move {
+                    let art = conn.article_by_mid(&m).await?;
+                    let aud = conn.take_audit();
+                    Ok((art, aud))
+                })
+            })
+            .await?
+        } else {
+            let mut conn = NntpConn::connect_readonly_configured(
+                connect_cfg,
+                cfg.auth.clone(),
+            )
+            .await?;
+            let art = conn.article_by_mid(&norm).await?;
+            let aud = conn.quit().await?;
+            (art, aud)
+        };
 
         match fetched {
             ArticleResult::Found { raw, .. } => {
@@ -1661,6 +1807,29 @@ pub async fn restore_forgotten_nntp_article(
     cache_dir: &Path,
     dict_path: Option<&Path>,
 ) -> Result<ForgottenRestoreOutcome, SyncError> {
+    let resolved =
+        ResolvedNntpServer::from_plain_endpoint("nntp", endpoint)?;
+    restore_forgotten_nntp_article_configured(
+        db_path, aid, &resolved, None, cache_dir, dict_path,
+    )
+    .await
+}
+
+/// Explicitly fetch a single `Forgotten` article using full
+/// transport, credential, and pool configuration.
+///
+/// # Errors
+///
+/// Returns [`SyncError`] on network, auth, pack, store, or thread
+/// failure.
+pub async fn restore_forgotten_nntp_article_configured(
+    db_path: &Path,
+    aid: Aid,
+    resolved: &ResolvedNntpServer,
+    pool: Option<&ServerPool>,
+    cache_dir: &Path,
+    dict_path: Option<&Path>,
+) -> Result<ForgottenRestoreOutcome, SyncError> {
     let db_owned = db_path.to_path_buf();
     let mid_opt: Option<String> = tokio::task::spawn_blocking({
         let p = db_owned.clone();
@@ -1686,11 +1855,23 @@ pub async fn restore_forgotten_nntp_article(
         return Ok(ForgottenRestoreOutcome::NotForgotten);
     };
 
-    let mut conn =
-        NntpConn::connect_readonly(endpoint.to_owned()).await?;
-    let fetch_res = conn.article_by_mid(&mid).await;
-    let _ = conn.quit().await;
-    let art = fetch_res?;
+    let art = if let Some(p) = pool {
+        let mid_c = mid.clone();
+        p.with_retry(move |conn| {
+            let m = mid_c.clone();
+            Box::pin(async move { conn.article_by_mid(&m).await })
+        })
+        .await?
+    } else {
+        let mut conn = NntpConn::connect_readonly_configured(
+            resolved.connect.clone(),
+            resolved.auth.clone(),
+        )
+        .await?;
+        let fetch_res = conn.article_by_mid(&mid).await;
+        let _ = conn.quit().await;
+        fetch_res?
+    };
 
     let writer = Arc::new(
         tokio::task::spawn_blocking({

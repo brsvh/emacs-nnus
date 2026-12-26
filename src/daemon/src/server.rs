@@ -42,6 +42,7 @@ use nnus_proto::{
     is_valid_session_id,
 };
 use nnus_store::{StoreReader, StoreWriter};
+use nnus_sync::NntpRuntime;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
@@ -57,6 +58,7 @@ use crate::groups::{
     handle_group_describe, handle_group_kill, handle_group_level,
     handle_group_list, handle_group_move, handle_group_sort,
     handle_group_subscribe, handle_group_yank, handle_sync_now,
+    map_sync_err_code,
 };
 use crate::runtime::{DaemonPaths, InstanceLock};
 use crate::stage::{StageManager, StagePinGuard};
@@ -372,6 +374,7 @@ pub(crate) struct ServerState {
     pub(crate) writer: Arc<StdMutex<Option<StoreWriter>>>,
     pub(crate) kill_ring: KillRing,
     pub(crate) show_empty_topics: Arc<AtomicBool>,
+    pub(crate) nntp: Arc<NntpRuntime>,
     registry: MethodRegistry,
 }
 
@@ -381,12 +384,45 @@ pub(crate) async fn serve(
     paths: DaemonPaths,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> io::Result<()> {
+    let nntp = Arc::new(
+        NntpRuntime::load_from_path(&paths.config_file).map_err(
+            |err| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "failed loading {}: {err}",
+                        paths.config_file.display()
+                    ),
+                )
+            },
+        )?,
+    );
+
     let _lock = InstanceLock::acquire(&paths)?;
     let listener = UnixListener::bind(&paths.socket_file)?;
     fs::set_permissions(
         &paths.socket_file,
         fs::Permissions::from_mode(0o600),
     )?;
+
+    if !nntp.config().servers.is_empty() {
+        let db_for_sync = paths.meta_db_file.clone();
+        let rt_for_sync = Arc::clone(&nntp);
+        let synced = tokio::task::spawn_blocking(move || {
+            let w = StoreWriter::open(&db_for_sync)?;
+            let n = rt_for_sync.sync_servers_to_store(&w)?;
+            w.shutdown()?;
+            Ok::<usize, nnus_sync::SyncError>(n)
+        })
+        .await
+        .map_err(|e| io::Error::other(e.to_string()))?
+        .map_err(|e| io::Error::other(e.to_string()))?;
+        info!(
+            servers = synced,
+            config = %paths.config_file.display(),
+            "synced server definitions to store"
+        );
+    }
 
     let stage = Arc::new(StageManager::new(
         paths.stage_root.clone(),
@@ -414,6 +450,7 @@ pub(crate) async fn serve(
         writer: Arc::new(StdMutex::new(None)),
         kill_ring: Arc::new(StdMutex::new(Vec::new())),
         show_empty_topics: Arc::new(AtomicBool::new(true)),
+        nntp,
         registry: MethodRegistry::default_registry(),
     });
     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_SESSIONS));
@@ -461,6 +498,7 @@ pub(crate) async fn serve(
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
     }
+    state.nntp.evict_all_idle();
     let stage_cleanup = Arc::clone(&state.stage);
     let writer_cleanup = Arc::clone(&state.writer);
     let _ = tokio::task::spawn_blocking(move || {
@@ -943,6 +981,7 @@ async fn handle_article_raw(
         &db_path,
         &cache_dir,
         &state.restore_lock,
+        &state.nntp,
         Aid::new(aid),
     )
     .await
@@ -1042,6 +1081,7 @@ async fn handle_article_get(
         &db_path,
         &cache_dir,
         &state.restore_lock,
+        &state.nntp,
         Aid::new(aid),
     )
     .await
@@ -1289,7 +1329,8 @@ struct LoadedArticle {
 enum ArticleLoadOutcome {
     Cached(LoadedArticle),
     ForgottenRestore {
-        endpoint: String,
+        server_name: String,
+        server_config: String,
         cache_dir: PathBuf,
     },
 }
@@ -1298,6 +1339,7 @@ async fn load_or_restore_article(
     db_path: &Path,
     default_cache_dir: &Path,
     restore_lock: &Arc<AsyncMutex<()>>,
+    nntp: &Arc<NntpRuntime>,
     aid: Aid,
 ) -> Result<LoadedArticle, (RpcErrorCode, String)> {
     let p1 = db_path.to_path_buf();
@@ -1335,28 +1377,41 @@ async fn load_or_restore_article(
         )
     })??;
 
-    let (endpoint, eff_cache_dir) = match recheck {
+    let (srv_name, srv_cfg, eff_cache_dir) = match recheck {
         ArticleLoadOutcome::Cached(art) => return Ok(art),
         ArticleLoadOutcome::ForgottenRestore {
-            endpoint,
+            server_name,
+            server_config,
             cache_dir,
-        } => (endpoint, cache_dir),
+        } => (server_name, server_config, cache_dir),
     };
 
-    let outcome = nnus_sync::restore_forgotten_nntp_article(
-        db_path,
-        aid,
-        &endpoint,
-        &eff_cache_dir,
-        None,
-    )
-    .await
-    .map_err(|e| {
-        (
-            RpcErrorCode::SyncError,
-            format!("forgotten restore failed: {e}"),
+    let resolved = nntp
+        .resolve_nntp_server(&srv_name, Some(&srv_cfg))
+        .map_err(|e| {
+            (
+                map_sync_err_code(&e),
+                format!("forgotten restore config failed: {e}"),
+            )
+        })?;
+    let pool = nntp.pool_for(&resolved);
+
+    let outcome =
+        nnus_sync::restore_forgotten_nntp_article_configured(
+            db_path,
+            aid,
+            &resolved,
+            Some(&pool),
+            &eff_cache_dir,
+            None,
         )
-    })?;
+        .await
+        .map_err(|e| {
+            (
+                map_sync_err_code(&e),
+                format!("forgotten restore failed: {e}"),
+            )
+        })?;
 
     if matches!(
         outcome,
@@ -1411,11 +1466,11 @@ fn load_raw_article_or_restore_hint(
     let Some(loc) = rec.loc else {
         if rec.state == nnus_store::ArticleState::Overview.as_i64()
             && (rec.xflags & nnus_store::XFLAG_FORGOTTEN) != 0
-            && let Some(endpoint) =
-                reader.article_nntp_endpoint(aid).map_err(|e| {
+            && let Some((server_name, server_config)) =
+                reader.article_nntp_server(aid).map_err(|e| {
                     (
                         RpcErrorCode::StoreError,
-                        format!("endpoint lookup: {e}"),
+                        format!("server lookup: {e}"),
                     )
                 })?
         {
@@ -1425,7 +1480,8 @@ fn load_raw_article_or_restore_hint(
                 .flatten()
                 .unwrap_or_else(|| default_cache_dir.to_path_buf());
             return Ok(ArticleLoadOutcome::ForgottenRestore {
-                endpoint,
+                server_name,
+                server_config,
                 cache_dir,
             });
         }
@@ -1651,6 +1707,9 @@ mod tests {
             writer: Arc::new(StdMutex::new(None)),
             kill_ring: Arc::new(StdMutex::new(Vec::new())),
             show_empty_topics: Arc::new(AtomicBool::new(true)),
+            nntp: Arc::new(NntpRuntime::new(
+                nnus_core::NnusConfig::default(),
+            )),
             registry: MethodRegistry::default_registry(),
         })
     }

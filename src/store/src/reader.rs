@@ -133,6 +133,66 @@ pub struct TableStat {
     pub pages: i64,
 }
 
+/// Server metadata row returned by [`StoreReader::server_list`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ServerRow {
+    /// Server primary key (`server.id`).
+    pub id: i64,
+    /// Protocol kind (`nntp`, `imap`, `rss`, `smtp`, `local`).
+    pub kind: String,
+    /// Unique server name (`server.name`).
+    pub name: String,
+    /// Redacted server configuration JSON (`server.config`).
+    pub config: String,
+    /// Cached capability JSON (`server.caps`).
+    pub caps: Option<String>,
+    /// Server state code (`server.state`).
+    pub state: i64,
+    /// Total groups associated with this server.
+    pub group_count: i64,
+    /// Subscribed (`level <= 5`) groups on this server.
+    pub subscribed_count: i64,
+}
+
+/// Single group entry returned by [`StoreReader::group_browse_page`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BrowseGroupRow {
+    /// Group database ID (`group_info.id`).
+    pub id: i64,
+    /// Canonical group name (`group_info.name`).
+    pub name: String,
+    /// Subscription level (`1..=9`).
+    pub level: i64,
+    /// Remote active low watermark (`group_info.active_low`).
+    pub active_low: Option<i64>,
+    /// Remote active high watermark (`group_info.active_high`).
+    pub active_high: Option<i64>,
+    /// Estimated article count on the server.
+    pub estimated_count: i64,
+    /// INN `LIST ACTIVE` 4th-column posting status flag.
+    pub active_status: Option<String>,
+    /// Derived posting permission from `active_status`.
+    pub posting: PostingPolicy,
+    /// Cached short description (`group_info.description`).
+    pub description: Option<String>,
+}
+
+/// Paginated browse result returned by
+/// [`StoreReader::group_browse_page`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BrowseGroupPage {
+    /// Owning server identifier (`server.id`).
+    pub server_id: i64,
+    /// Total groups matching `pattern` across all pages.
+    pub total: usize,
+    /// Requested zero-based starting offset.
+    pub offset: usize,
+    /// Requested page size ceiling.
+    pub limit: usize,
+    /// Ordered rows within the requested page slice.
+    pub rows: Vec<BrowseGroupRow>,
+}
+
 /// Row returned by [`StoreReader::group_list`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GroupSummary {
@@ -1318,6 +1378,119 @@ impl StoreReader {
         })
     }
 
+    /// List all servers registered in `server` with total and
+    /// subscribed group counts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn server_list(&self) -> Result<Vec<ServerRow>, StoreError> {
+        let mut stmt = self.conn.prepare(concat!(
+            "SELECT s.id, s.kind, s.name, s.config, s.caps, ",
+            "s.state, COUNT(g.id), ",
+            "COALESCE(SUM(CASE WHEN g.level <= ?1 ",
+            "THEN 1 ELSE 0 END), 0) ",
+            "FROM server s ",
+            "LEFT JOIN group_info g ON g.server = s.id ",
+            "GROUP BY s.id ",
+            "ORDER BY s.id ASC"
+        ))?;
+        let rows = stmt.query_map([LEVEL_SUBSCRIBED_MAX], |r| {
+            Ok(ServerRow {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                name: r.get(2)?,
+                config: r.get(3)?,
+                caps: r.get(4)?,
+                state: r.get(5)?,
+                group_count: r.get(6)?,
+                subscribed_count: r.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Browse groups belonging to `server` with optional case-
+    /// insensitive substring or wildcard (`*`, `?`) filtering and
+    /// deterministic `offset`/`limit` pagination.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn group_browse_page(
+        &self,
+        server: ServerId,
+        pattern: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<BrowseGroupPage, StoreError> {
+        let like_pat = pattern
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(build_sql_like_pattern);
+        let lim_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let off_i64 = i64::try_from(offset).unwrap_or(i64::MAX);
+
+        let (total_i64, rows) = if let Some(ref pat) = like_pat {
+            let tot: i64 = self.conn.query_row(
+                concat!(
+                    "SELECT COUNT(*) FROM group_info ",
+                    "WHERE server = ?1 ",
+                    "AND LOWER(name) LIKE ?2 ESCAPE '\\'"
+                ),
+                (server.get(), pat.as_str()),
+                |r| r.get(0),
+            )?;
+            let mut stmt = self.conn.prepare(concat!(
+                "SELECT id, name, level, active_low, active_high, ",
+                "active_count, active_status, description ",
+                "FROM group_info ",
+                "WHERE server = ?1 ",
+                "AND LOWER(name) LIKE ?2 ESCAPE '\\' ",
+                "ORDER BY name ASC LIMIT ?3 OFFSET ?4"
+            ))?;
+            let mapped = stmt
+                .query_map(
+                    (server.get(), pat.as_str(), lim_i64, off_i64),
+                    map_browse_row,
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            (tot, mapped)
+        } else {
+            let tot: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM group_info WHERE server = ?1",
+                [server.get()],
+                |r| r.get(0),
+            )?;
+            let mut stmt = self.conn.prepare(concat!(
+                "SELECT id, name, level, active_low, active_high, ",
+                "active_count, active_status, description ",
+                "FROM group_info ",
+                "WHERE server = ?1 ",
+                "ORDER BY name ASC LIMIT ?2 OFFSET ?3"
+            ))?;
+            let mapped = stmt
+                .query_map(
+                    (server.get(), lim_i64, off_i64),
+                    map_browse_row,
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            (tot, mapped)
+        };
+
+        Ok(BrowseGroupPage {
+            server_id: server.get(),
+            total: usize::try_from(total_i64).unwrap_or(0),
+            offset,
+            limit,
+            rows,
+        })
+    }
+
     /// Look up an server's `(ServerId, config_json)` by name.
     ///
     /// # Errors
@@ -1798,6 +1971,31 @@ impl StoreReader {
         }))
     }
 
+    /// Resolve the owning NNTP server `(name, config_json)` for an
+    /// article via `group_article -> group_info -> server`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn article_nntp_server(
+        &self,
+        aid: Aid,
+    ) -> Result<Option<(String, String)>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(concat!(
+            "SELECT a.name, a.config FROM group_article mb ",
+            "JOIN group_info f ON f.id = mb.grp ",
+            "JOIN server a ON a.id = f.server ",
+            "WHERE mb.aid = ?1 AND a.kind = 'nntp' ",
+            "ORDER BY mb.grp ASC LIMIT 1"
+        ))?;
+        let row = stmt
+            .query_row([aid.get()], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .optional()?;
+        Ok(row)
+    }
+
     /// Resolve the configured NNTP endpoint (`"host:port"`) for an
     /// article via `group_article -> group -> server.config`.
     ///
@@ -1821,11 +2019,23 @@ impl StoreReader {
             let cfg_str = row?;
             if let Ok(val) =
                 serde_json::from_str::<serde_json::Value>(&cfg_str)
-                && let Some(ep) =
-                    val.get("endpoint").and_then(|v| v.as_str())
-                && !ep.trim().is_empty()
             {
-                return Ok(Some(ep.to_owned()));
+                if let Some(ep) =
+                    val.get("endpoint").and_then(|v| v.as_str())
+                    && !ep.trim().is_empty()
+                {
+                    return Ok(Some(ep.to_owned()));
+                }
+                if let (Some(host), Some(port)) = (
+                    val.get("host").and_then(|v| v.as_str()),
+                    val.get("port").and_then(|v| v.as_u64()),
+                ) && !host.trim().is_empty()
+                {
+                    if host.contains(':') {
+                        return Ok(Some(format!("[{host}]:{port}")));
+                    }
+                    return Ok(Some(format!("{host}:{port}")));
+                }
             }
         }
         Ok(None)
@@ -1909,4 +2119,55 @@ impl StoreReader {
             dict_path,
         }))
     }
+}
+
+fn build_sql_like_pattern(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    let has_wild = lower.contains('*') || lower.contains('?');
+    let mut out = String::with_capacity(lower.len() + 2);
+    if !has_wild {
+        out.push('%');
+    }
+    for ch in lower.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '*' => out.push('%'),
+            '?' => out.push('_'),
+            other => out.push(other),
+        }
+    }
+    if !has_wild {
+        out.push('%');
+    }
+    out
+}
+
+fn map_browse_row(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<BrowseGroupRow> {
+    let active_low: Option<i64> = r.get(3)?;
+    let active_high: Option<i64> = r.get(4)?;
+    let active_count: Option<i64> = r.get(5)?;
+    let active_status: Option<String> = r.get(6)?;
+    let estimated_count = match (active_low, active_high) {
+        (Some(lo), Some(hi)) if hi > 0 && hi >= lo => {
+            hi.saturating_sub(lo).saturating_add(1)
+        }
+        _ => active_count.unwrap_or(0).max(0),
+    };
+    let posting = posting_allowed(active_status.as_deref());
+    Ok(BrowseGroupRow {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        level: r.get(2)?,
+        active_low,
+        active_high,
+        estimated_count,
+        active_status,
+        posting,
+        description: r.get(7)?,
+    })
 }

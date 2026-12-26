@@ -429,6 +429,9 @@ pub(crate) fn run_backfill(
         refetch_forgotten,
         over_batch_size: batch,
         max_in_flight: nnus_nntp::MAX_IN_FLIGHT_DEFAULT,
+        connect: None,
+        auth: None,
+        pool: None,
     };
 
     let rt = match build_runtime() {
@@ -709,6 +712,9 @@ pub(crate) fn run_fetch(
         dict_path,
         max_conns: conns,
         batch_size: batch,
+        connect: None,
+        auth: None,
+        pool: None,
     };
 
     let rt = match build_runtime() {
@@ -1005,6 +1011,9 @@ pub(crate) fn run_refer(
             cache_dir: cdir,
             dict_path,
             now_secs: None,
+            connect: None,
+            auth: None,
+            pool: None,
         };
         let report = match rt.block_on(refer_article(&db, &cfg)) {
             Ok(r) => r,
@@ -1061,6 +1070,9 @@ pub(crate) fn run_refer(
             cache_dir: cdir,
             dict_path,
             now_secs: None,
+            connect: None,
+            auth: None,
+            pool: None,
         };
         let report = match rt.block_on(refer_thread(&db, &cfg)) {
             Ok(r) => r,
@@ -1110,6 +1122,9 @@ pub(crate) fn run_refer(
         cache_dir: cdir,
         dict_path,
         now_secs: None,
+        connect: None,
+        auth: None,
+        pool: None,
     };
 
     let report = match rt.block_on(refer_ancestors(&db, &cfg)) {

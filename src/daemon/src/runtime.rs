@@ -36,6 +36,8 @@ pub(crate) struct DaemonPaths {
     pub(crate) pid_file: PathBuf,
     /// SQLite metadata database path.
     pub(crate) meta_db_file: PathBuf,
+    /// Declarative configuration file path (`config.toml`).
+    pub(crate) config_file: PathBuf,
     /// Cache packfile directory used for on-demand body fetches.
     pub(crate) cache_pack_dir: PathBuf,
     /// `tmpfs`-backed `stage/` root, or `None` when staging is
@@ -53,6 +55,7 @@ impl DaemonPaths {
     pub(crate) fn resolve(
         explicit_socket: Option<&Path>,
         explicit_db: Option<&Path>,
+        explicit_config: Option<&Path>,
         stage_session_quota_override: Option<u64>,
     ) -> io::Result<Self> {
         if explicit_socket.is_some_and(|p| p.as_os_str().is_empty()) {
@@ -65,6 +68,12 @@ impl DaemonPaths {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "database path cannot be empty",
+            ));
+        }
+        if explicit_config.is_some_and(|p| p.as_os_str().is_empty()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "config path cannot be empty",
             ));
         }
         let xdg = XdgPaths::from_env()
@@ -107,6 +116,9 @@ impl DaemonPaths {
 
         let meta_db_file =
             explicit_db.map(Path::to_path_buf).unwrap_or(xdg.meta_db);
+        let config_file = explicit_config
+            .map(Path::to_path_buf)
+            .unwrap_or(xdg.config_file);
         let cache_pack_dir = if let Some(db) = explicit_db {
             db.parent()
                 .filter(|p| !p.as_os_str().is_empty())
@@ -143,6 +155,7 @@ impl DaemonPaths {
             lock_file,
             pid_file,
             meta_db_file,
+            config_file,
             cache_pack_dir,
             stage_root,
             stage_global_quota_bytes,
@@ -312,7 +325,8 @@ mod tests {
     #[test]
     fn explicit_socket_isolates_stage_dir_beside_socket() {
         let sock = PathBuf::from("/tmp/nnus-rt-iso-test/nnusd.sock");
-        let Ok(paths) = DaemonPaths::resolve(Some(&sock), None, None)
+        let Ok(paths) =
+            DaemonPaths::resolve(Some(&sock), None, None, None)
         else {
             return;
         };
@@ -334,7 +348,7 @@ mod tests {
         // `socket_file`, and `stage_root` (when on tmpfs).
         let rel = Path::new("nnus-rel-sub/nnusd.sock");
         let Ok(rel_paths) =
-            DaemonPaths::resolve(Some(rel), None, None)
+            DaemonPaths::resolve(Some(rel), None, None, None)
         else {
             return;
         };
@@ -347,13 +361,28 @@ mod tests {
 
     #[test]
     fn resolve_and_private_dir_reject_empty_paths() {
-        let e1 =
-            DaemonPaths::resolve(Some(Path::new("")), None, None);
+        let e1 = DaemonPaths::resolve(
+            Some(Path::new("")),
+            None,
+            None,
+            None,
+        );
         assert!(e1.is_err());
-        let e2 =
-            DaemonPaths::resolve(None, Some(Path::new("")), None);
+        let e2 = DaemonPaths::resolve(
+            None,
+            Some(Path::new("")),
+            None,
+            None,
+        );
         assert!(e2.is_err());
-        let e3 = ensure_private_dir(Path::new(""));
+        let e3 = DaemonPaths::resolve(
+            None,
+            None,
+            Some(Path::new("")),
+            None,
+        );
         assert!(e3.is_err());
+        let e4 = ensure_private_dir(Path::new(""));
+        assert!(e4.is_err());
     }
 }

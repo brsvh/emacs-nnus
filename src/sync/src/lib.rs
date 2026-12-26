@@ -20,6 +20,7 @@ mod auth;
 mod body;
 mod error;
 mod nntp;
+mod runtime;
 
 pub use auth::{
     AuthCheckReport, CredentialCache, MASKED_USERNAME,
@@ -34,11 +35,15 @@ pub use body::{
     bench_nntp_bodies_readonly, bench_nntp_refer_readonly,
     fetch_nntp_bodies, refer_ancestors, refer_article, refer_thread,
     restore_forgotten_nntp_article,
+    restore_forgotten_nntp_article_configured,
 };
 pub use error::SyncError;
 pub use nntp::{
-    BackfillConfig, BackfillReport, DescribeGroupsReport,
-    NntpBenchReport, OverviewSyncReport, SyncConfig,
-    backfill_nntp_group, bench_nntp_overview_readonly,
-    fetch_nntp_descriptions, sync_nntp_overviews,
+    ActiveListSyncReport, BackfillConfig, BackfillReport,
+    DescribeGroupsReport, NntpBenchReport, OverviewSyncReport,
+    ServerTestReport, SyncConfig, backfill_nntp_group,
+    bench_nntp_overview_readonly, fetch_nntp_descriptions,
+    fetch_nntp_descriptions_configured, sync_nntp_active_list,
+    sync_nntp_overviews, test_nntp_server,
 };
+pub use runtime::{NntpRuntime, ResolvedNntpServer};

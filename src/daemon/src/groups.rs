@@ -38,12 +38,27 @@ use nnus_store::{
     StoreReader, StoreWriter, validate_group_level,
 };
 use nnus_sync::{
-    BackfillConfig, SyncConfig, backfill_nntp_group,
-    fetch_nntp_descriptions, sync_nntp_overviews,
+    BackfillConfig, SyncConfig, SyncError, backfill_nntp_group,
+    fetch_nntp_descriptions_configured, sync_nntp_overviews,
 };
 use tracing::warn;
 
 use crate::server::{ServerState, error_frame, response_frame};
+
+pub(crate) fn map_sync_err_code(err: &SyncError) -> RpcErrorCode {
+    if err.is_auth_error() {
+        RpcErrorCode::AuthFailed
+    } else if err.is_timeout() {
+        RpcErrorCode::Timeout
+    } else {
+        match err {
+            SyncError::Store(_) => RpcErrorCode::StoreError,
+            SyncError::Pack(_) => RpcErrorCode::PackError,
+            SyncError::InvalidArg(_) => RpcErrorCode::InvalidParams,
+            _ => RpcErrorCode::SyncError,
+        }
+    }
+}
 
 pub(crate) fn open_or_init_reader(
     db_path: &Path,
@@ -63,15 +78,6 @@ pub(crate) fn open_or_init_reader(
             format!("failed opening store: {e}"),
         )
     })
-}
-
-fn parse_endpoint(cfg_json: &str) -> Option<String> {
-    let val: serde_json::Value =
-        serde_json::from_str(cfg_json).ok()?;
-    val.get("endpoint")
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
 }
 
 fn selector_ids(
@@ -310,23 +316,40 @@ pub(crate) async fn handle_group_describe(
         });
 
     if need_refresh {
-        // Group NNTP targets by (server_name, endpoint) so we send
-        // one LIST NEWSGROUPS per server (or wildmat for 1 group).
+        // Group NNTP targets by (server_name, server_config) so we
+        // send one LIST NEWSGROUPS per server (or wildmat for 1).
         let mut by_server: BTreeMap<(String, String), Vec<String>> =
             BTreeMap::new();
         for t in &targets {
             if t.server_kind != "nntp" {
                 continue;
             }
-            if let Some(ep) = parse_endpoint(&t.server_config) {
-                by_server
-                    .entry((t.server_name.clone(), ep))
-                    .or_default()
-                    .push(t.group_name.clone());
-            }
+            by_server
+                .entry((
+                    t.server_name.clone(),
+                    t.server_config.clone(),
+                ))
+                .or_default()
+                .push(t.group_name.clone());
         }
 
-        for ((srv_name, ep), gnames) in by_server {
+        for ((srv_name, srv_cfg), gnames) in by_server {
+            let resolved = match state
+                .nntp
+                .resolve_nntp_server(&srv_name, Some(&srv_cfg))
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    return error_frame(
+                        Some(id),
+                        map_sync_err_code(&err),
+                        format!(
+                            "group.describe server config: {err}"
+                        ),
+                    );
+                }
+            };
+            let pool = state.nntp.pool_for(&resolved);
             let wildmat = if target_ids.is_some() && gnames.len() == 1
             {
                 Some(gnames[0].as_str())
@@ -344,10 +367,10 @@ pub(crate) async fn handle_group_describe(
                 },
                 true,
             );
-            match fetch_nntp_descriptions(
+            match fetch_nntp_descriptions_configured(
                 &state.meta_db_file,
-                &ep,
-                &srv_name,
+                &resolved,
+                Some(&pool),
                 wildmat,
             )
             .await
@@ -367,7 +390,7 @@ pub(crate) async fn handle_group_describe(
                 Err(err) => {
                     return error_frame(
                         Some(id),
-                        RpcErrorCode::SyncError,
+                        map_sync_err_code(&err),
                         format!(
                             "group.describe refresh failed: {err}"
                         ),
@@ -526,12 +549,28 @@ async fn run_sync_job(
     let mut last_err: Option<String> = None;
 
     for t in nntp_targets {
-        let Some(ep) = parse_endpoint(&t.server_config) else {
-            continue;
+        let resolved = match state.nntp.resolve_nntp_server(
+            &t.server_name,
+            Some(&t.server_config),
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                warn!(
+                    job,
+                    server = %t.server_name,
+                    group = %t.group_name,
+                    error = %err,
+                    "sync.now server resolution failed"
+                );
+                last_err = Some(err.to_string());
+                continue;
+            }
         };
-        let mut cfg = SyncConfig::new(ep, t.server_name.clone());
+        let pool = state.nntp.pool_for(&resolved);
+        let mut cfg =
+            SyncConfig::from_resolved(&resolved, Some(pool));
         cfg.group = Some(t.group_name.clone());
-        cfg.max_conns = 2;
+        cfg.max_conns = cfg.max_conns.min(2);
 
         match sync_nntp_overviews(&state.meta_db_file, &cfg).await {
             Ok(_rep) => {
@@ -650,16 +689,23 @@ pub(crate) async fn handle_group_backfill(
             ),
         );
     }
-    let Some(endpoint) = parse_endpoint(&target.server_config) else {
-        return error_frame(
-            Some(id),
-            RpcErrorCode::InvalidParams,
-            format!(
-                "no endpoint configured for server '{}'",
-                target.server_name
-            ),
-        );
+    let resolved = match state.nntp.resolve_nntp_server(
+        &target.server_name,
+        Some(&target.server_config),
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            return error_frame(
+                Some(id),
+                map_sync_err_code(&err),
+                format!(
+                    "server '{}' configuration error: {err}",
+                    target.server_name
+                ),
+            );
+        }
     };
+    let pool = state.nntp.pool_for(&resolved);
 
     let (from, to) = if params.refetch_forgotten {
         (None, None)
@@ -684,13 +730,16 @@ pub(crate) async fn handle_group_backfill(
     });
 
     let cfg = BackfillConfig {
-        endpoint,
+        endpoint: resolved.endpoint(),
         server_name: target.server_name.clone(),
         group: target.group_name.clone(),
         count: params.count,
         refetch_forgotten: params.refetch_forgotten,
         over_batch_size: 1_000,
         max_in_flight: 64,
+        connect: Some(resolved.connect),
+        auth: resolved.auth,
+        pool: Some(pool),
     };
     let target_gid = target.group_id.get();
 

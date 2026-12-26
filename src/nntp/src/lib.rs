@@ -48,7 +48,7 @@ pub use overview::{
     OverviewField, OverviewFmt, RawOverview, parse_over_line,
     parse_xref,
 };
-pub use pool::{PooledConn, ServerPool};
+pub use pool::{PoolFuture, PooledConn, ServerPool};
 pub use transport::{
     ActiveGroup, ArticleResult, Capabilities, DEFAULT_IO_TIMEOUT,
     GroupInfo, MAX_IN_FLIGHT_DEFAULT, NewsgroupDescription, NntpConn,

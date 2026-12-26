@@ -17,7 +17,9 @@
 //! transparent single-retry reconnection on stale disconnects.
 
 use std::fmt;
+use std::future::Future;
 use std::io;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -25,6 +27,11 @@ use nnus_core::CredentialSource;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{NntpConn, NntpConnectConfig, NntpError, ReadOnly};
+
+/// Boxed `Send` future returned by [`ServerPool::with_retry`]
+/// operation closures.
+pub type PoolFuture<'a, T> =
+    Pin<Box<dyn Future<Output = Result<T, NntpError>> + Send + 'a>>;
 
 #[derive(Debug)]
 struct IdleConn {
@@ -116,8 +123,22 @@ impl ServerPool {
     }
 
     /// Force a brand-new connection (skipping idle reuse).
-    async fn acquire_fresh(&self) -> Result<PooledConn, NntpError> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NntpError`] if acquiring a permit or establishing a
+    /// new connection fails.
+    pub async fn acquire_fresh(
+        &self,
+    ) -> Result<PooledConn, NntpError> {
         self.acquire_inner(true).await
+    }
+
+    /// Return true when `err` indicates a dropped idle socket that is
+    /// safe to recover via one fresh reconnect.
+    #[must_use]
+    pub fn is_retryable_error(err: &NntpError) -> bool {
+        is_retryable_disconnect(err)
     }
 
     async fn acquire_inner(
@@ -164,9 +185,10 @@ impl ServerPool {
         mut op: F,
     ) -> Result<T, NntpError>
     where
-        F: for<'a> AsyncFnMut(
-            &'a mut NntpConn<ReadOnly>,
-        ) -> Result<T, NntpError>,
+        F: for<'a> FnMut(
+                &'a mut NntpConn<ReadOnly>,
+            ) -> PoolFuture<'a, T>
+            + Send,
     {
         let mut pooled = self.acquire().await?;
         let first = match pooled.conn_mut() {

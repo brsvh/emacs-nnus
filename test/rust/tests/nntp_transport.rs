@@ -361,19 +361,19 @@ async fn server_pool_limits_concurrency_reuses_and_reconnects_idle()
     // First op opens conn #1; second op reuses conn #1, hits server
     // idle drop, and transparently reconnects as conn #2.
     let first =
-        pool.with_retry(async |c| c.list_active().await).await?;
+        pool.with_retry(|c| Box::pin(c.list_active())).await?;
     assert_eq!(first.len(), 3);
     assert_eq!(pool.idle_count(), 1);
     assert_eq!(srv.snapshot().total_connections, 1);
 
     let second =
-        pool.with_retry(async |c| c.list_active().await).await?;
+        pool.with_retry(|c| Box::pin(c.list_active())).await?;
     assert_eq!(second.len(), 3);
     assert_eq!(srv.snapshot().total_connections, 2);
 
     // Third op cleanly reuses healthy conn #2 (no extra connect).
     let third =
-        pool.with_retry(async |c| c.list_active().await).await?;
+        pool.with_retry(|c| Box::pin(c.list_active())).await?;
     assert_eq!(third.len(), 3);
     assert_eq!(srv.snapshot().total_connections, 2);
 

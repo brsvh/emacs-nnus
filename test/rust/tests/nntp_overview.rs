@@ -25,8 +25,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use nnus_store::{MarkOp, StoreReader, StoreWriter};
 use nnus_sync::{
-    BackfillConfig, SyncConfig, backfill_nntp_group,
-    bench_nntp_overview_readonly, sync_nntp_overviews,
+    BackfillConfig, ResolvedNntpServer, SyncConfig,
+    backfill_nntp_group, bench_nntp_overview_readonly,
+    sync_nntp_active_list, sync_nntp_overviews,
 };
 use nnus_testkit::mock_nntp::{
     MockArticle, MockGroup, MockNntpServer, MockNntpState,
@@ -130,7 +131,8 @@ async fn mock_missing_xref_and_over_500_hdr_fallback()
         .await
         .map_err(|e| e.to_string())?;
     let db1 = dir.join("noxref.sqlite");
-    let cfg1 = SyncConfig::new(srv1.endpoint(), "mock1");
+    let mut cfg1 = SyncConfig::new(srv1.endpoint(), "mock1");
+    cfg1.group = Some("g.noxref".to_owned());
     let rep1 = sync_nntp_overviews(&db1, &cfg1)
         .await
         .map_err(|e| e.to_string())?;
@@ -177,7 +179,8 @@ async fn mock_missing_xref_and_over_500_hdr_fallback()
         .await
         .map_err(|e| e.to_string())?;
     let db2 = dir.join("hdrfb.sqlite");
-    let cfg2 = SyncConfig::new(srv2.endpoint(), "mock2");
+    let mut cfg2 = SyncConfig::new(srv2.endpoint(), "mock2");
+    cfg2.group = Some("g.hdrfb".to_owned());
     let rep2 = sync_nntp_overviews(&db2, &cfg2)
         .await
         .map_err(|e| e.to_string())?;
@@ -461,6 +464,9 @@ async fn mock_backfill_past_srv_low_and_refetch_forgotten()
         refetch_forgotten: false,
         over_batch_size: 100,
         max_in_flight: 16,
+        connect: None,
+        auth: None,
+        pool: None,
     };
     let rep1 = backfill_nntp_group(&db, &bf_cfg)
         .await
@@ -674,6 +680,24 @@ async fn partial_bulk_sync_failure_still_threads_committed_groups()
 
     let srv =
         MockNntpServer::start(st).await.map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking({
+        let p = db.clone();
+        move || -> Result<(), String> {
+            let w =
+                StoreWriter::open(&p).map_err(|e| e.to_string())?;
+            let s = w
+                .ensure_server("nntp", "mock", "{}")
+                .map_err(|e| e.to_string())?;
+            w.ensure_group(s, "group.a", 0)
+                .map_err(|e| e.to_string())?;
+            w.ensure_group(s, "group.b", 0)
+                .map_err(|e| e.to_string())?;
+            w.shutdown().map_err(|e| e.to_string())?;
+            Ok(())
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     let mut cfg = SyncConfig::new(srv.endpoint(), "mock");
     cfg.max_conns = 1;
 
@@ -891,6 +915,9 @@ async fn backfill_refetch_forgotten_stitches_provisional_override()
         refetch_forgotten: true,
         over_batch_size: 100,
         max_in_flight: 4,
+        connect: None,
+        auth: None,
+        pool: None,
     };
     let bf_rep = backfill_nntp_group(&db, &bf_cfg)
         .await
@@ -1018,14 +1045,30 @@ async fn list_active_persists_all_six_status_flags_and_zombie_level()
         .await
         .map_err(|e| e.to_string())?;
 
-    // 2. Full-server `LIST ACTIVE` sync discovers the other 5 unknown
-    //    groups as level 8 (zombie), preserving g.open and g.explicit
-    //    at level 3.
-    let mut full_cfg = SyncConfig::new(srv.endpoint(), "mock");
-    full_cfg.max_conns = 1;
-    sync_nntp_overviews(&db, &full_cfg)
+    // 2. Active-list discovery persists the other 5 unknown groups
+    //    as level 8 (zombie), preserving g.open and g.explicit at
+    //    level 3, without downloading any overviews.
+    let resolved = ResolvedNntpServer::from_plain_endpoint(
+        "mock",
+        &srv.endpoint(),
+    )
+    .map_err(|e| e.to_string())?;
+    let act_rep = sync_nntp_active_list(&db, &resolved, None)
         .await
         .map_err(|e| e.to_string())?;
+    assert_eq!(act_rep.groups_discovered, 7);
+    assert!(act_rep.strictly_readonly);
+
+    // 3. Overview sync with `group: None` must sync ONLY subscribed
+    //    (`level <= 5`) groups (g.open + g.explicit) and NEVER pull
+    //    overviews for the 5 zombie (`level = 8`) groups.
+    let mut full_cfg = SyncConfig::new(srv.endpoint(), "mock");
+    full_cfg.max_conns = 1;
+    let ov_rep = sync_nntp_overviews(&db, &full_cfg)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(ov_rep.groups_synced, 2);
+    assert_eq!(ov_rep.rows_downloaded, 1);
 
     let reader = StoreReader::open(&db).map_err(|e| e.to_string())?;
     let sub = reader
@@ -1135,9 +1178,12 @@ async fn list_newsgroups_describe_refresh_and_offline_cache()
 
     let srv =
         MockNntpServer::start(st).await.map_err(|e| e.to_string())?;
-    let mut cfg = SyncConfig::new(srv.endpoint(), "mock");
-    cfg.max_conns = 1;
-    sync_nntp_overviews(&db, &cfg)
+    let resolved = ResolvedNntpServer::from_plain_endpoint(
+        "mock",
+        &srv.endpoint(),
+    )
+    .map_err(|e| e.to_string())?;
+    sync_nntp_active_list(&db, &resolved, None)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -1227,6 +1273,99 @@ async fn list_newsgroups_describe_refresh_and_offline_cache()
         .ok_or_else(|| "missing g.alpha".to_owned())?;
     assert_eq!(alpha["description"], "Alpha discussion group");
     assert!(alpha["desc_fetched"].as_i64().is_some());
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn overview_depth_sliding_window_and_incremental_head_sync()
+-> Result<(), String> {
+    let dir = temp_dir("ov-depth")?;
+    let db = dir.join("meta.sqlite");
+
+    let mut st = MockNntpState::default();
+    let mut arts = BTreeMap::new();
+    for n in 1..=500u32 {
+        arts.insert(n, sample_article(n, n));
+    }
+    st.groups.insert(
+        "g.remote".to_owned(),
+        MockGroup {
+            low: 1,
+            high: 500,
+            status: Some("y".to_owned()),
+            description: None,
+            articles: arts,
+        },
+    );
+    let srv =
+        MockNntpServer::start(st).await.map_err(|e| e.to_string())?;
+
+    // Initial sync with overview_depth = 50 -> fetches 451..=500 and
+    // records ov_low = 451, ov_high = 500.
+    let mut cfg = SyncConfig::new(srv.endpoint(), "remote");
+    cfg.group = Some("g.remote".to_owned());
+    cfg.overview_depth = 50;
+    cfg.max_conns = 1;
+    let rep1 = sync_nntp_overviews(&db, &cfg)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(rep1.rows_downloaded, 50);
+    assert!(rep1.invariants_ok);
+
+    let gid = {
+        let r = StoreReader::open(&db).map_err(|e| e.to_string())?;
+        let id = r
+            .resolve_group("g.remote")
+            .map_err(|e| e.to_string())?
+            .ok_or("missing g.remote")?;
+        let gs = r.group_sync_state(id).map_err(|e| e.to_string())?;
+        assert_eq!(gs.ov_low, Some(451));
+        assert_eq!(gs.ov_high, 500);
+        id
+    };
+
+    // Append 5 new articles (501..=505) and re-sync: must fetch ONLY
+    // the 5 new head rows, preserving ov_low = 451.
+    srv.mutate(|s| {
+        if let Some(g) = s.groups.get_mut("g.remote") {
+            for n in 501..=505u32 {
+                g.articles.insert(n, sample_article(n, n));
+            }
+            g.high = 505;
+        }
+    });
+    let rep2 = sync_nntp_overviews(&db, &cfg)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(rep2.rows_downloaded, 5);
+    {
+        let r = StoreReader::open(&db).map_err(|e| e.to_string())?;
+        let gs =
+            r.group_sync_state(gid).map_err(|e| e.to_string())?;
+        assert_eq!(gs.ov_low, Some(451));
+        assert_eq!(gs.ov_high, 505);
+    }
+
+    // Backfill 25 downward from ov_low (451) -> pulls 426..=450.
+    let bf = BackfillConfig {
+        endpoint: srv.endpoint(),
+        server_name: "remote".to_owned(),
+        group: "g.remote".to_owned(),
+        count: 25,
+        refetch_forgotten: false,
+        over_batch_size: 100,
+        max_in_flight: 4,
+        connect: None,
+        auth: None,
+        pool: None,
+    };
+    let bf_rep = backfill_nntp_group(&db, &bf)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(bf_rep.rows_fetched, 25);
+    assert_eq!(bf_rep.new_ov_low, Some(426));
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())

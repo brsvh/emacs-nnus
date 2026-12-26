@@ -66,3 +66,29 @@ pub enum SyncError {
     #[error("invalid sync argument: {0}")]
     InvalidArg(String),
 }
+
+impl SyncError {
+    /// True if this error originates from credential lookup,
+    /// plaintext auth rejection, or server authentication failure.
+    #[must_use]
+    pub const fn is_auth_error(&self) -> bool {
+        matches!(
+            self,
+            Self::Auth(_)
+                | Self::Nntp(
+                    NntpError::Auth(_)
+                        | NntpError::InsecureAuthDisallowed
+                )
+        )
+    }
+
+    /// True if this error indicates an I/O or helper timeout.
+    #[must_use]
+    pub const fn is_timeout(&self) -> bool {
+        matches!(
+            self,
+            Self::Auth(AuthError::Timeout(_))
+                | Self::Nntp(NntpError::Timeout)
+        )
+    }
+}

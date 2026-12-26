@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use nnus_core::Aid;
 use nnus_pack::{FsckOptions, PackReader, fsck_pack};
-use nnus_store::{FetchSelector, StoreReader};
+use nnus_store::{FetchSelector, StoreReader, StoreWriter};
 use nnus_sync::{
     FetchConfig, REMOTE_ABSENT_COOLDOWN_SECS, ReferConfig,
     ReferDepth, SyncConfig, bench_nntp_bodies_readonly,
@@ -206,6 +206,9 @@ async fn refer_430_cooldown_and_provisional_parent_override()
             cache_dir: cache_dir.clone(),
             dict_path: None,
             now_secs: Some(1_766_700_000),
+            connect: None,
+            auth: None,
+            pool: None,
         },
     )
     .await
@@ -284,6 +287,9 @@ async fn refer_430_cooldown_and_provisional_parent_override()
             cache_dir: cache_dir.clone(),
             dict_path: None,
             now_secs: Some(base_now),
+            connect: None,
+            auth: None,
+            pool: None,
         },
     )
     .await
@@ -301,6 +307,9 @@ async fn refer_430_cooldown_and_provisional_parent_override()
             cache_dir: cache_dir.clone(),
             dict_path: None,
             now_secs: Some(base_now + 10 * 86_400),
+            connect: None,
+            auth: None,
+            pool: None,
         },
     )
     .await
@@ -325,6 +334,9 @@ async fn refer_430_cooldown_and_provisional_parent_override()
             now_secs: Some(
                 base_now + REMOTE_ABSENT_COOLDOWN_SECS + 1,
             ),
+            connect: None,
+            auth: None,
+            pool: None,
         },
     )
     .await
@@ -406,6 +418,15 @@ async fn crosspost_dedup_disconnect_resume_and_cli()
         MockNntpServer::start(st).await.map_err(|e| e.to_string())?;
 
     // Sync overviews for both groups first.
+    {
+        let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let s = w
+            .ensure_server("nntp", "mock", "{}")
+            .map_err(|e| e.to_string())?;
+        w.ensure_group(s, "g.one", 0).map_err(|e| e.to_string())?;
+        w.ensure_group(s, "g.two", 0).map_err(|e| e.to_string())?;
+        w.shutdown().map_err(|e| e.to_string())?;
+    }
     let scfg = SyncConfig::new(srv.endpoint(), "mock");
     sync_nntp_overviews(&db, &scfg)
         .await
@@ -421,6 +442,9 @@ async fn crosspost_dedup_disconnect_resume_and_cli()
         dict_path: None,
         max_conns: 1,
         batch_size: 5,
+        connect: None,
+        auth: None,
+        pool: None,
     };
     let first_res = fetch_nntp_bodies(&db, &fcfg1).await;
     assert!(first_res.is_err(), "expected mid-stream disconnect");
@@ -746,7 +770,8 @@ async fn consumer_missing_dict_error_is_not_masked_by_channel_close()
     let srv =
         MockNntpServer::start(st).await.map_err(|e| e.to_string())?;
 
-    let scfg = SyncConfig::new(srv.endpoint(), "mock");
+    let mut scfg = SyncConfig::new(srv.endpoint(), "mock");
+    scfg.group = Some("g.md".to_owned());
     sync_nntp_overviews(&db, &scfg)
         .await
         .map_err(|e| e.to_string())?;
@@ -759,6 +784,9 @@ async fn consumer_missing_dict_error_is_not_masked_by_channel_close()
         dict_path: Some(missing_dict.clone()),
         max_conns: 2,
         batch_size: 2,
+        connect: None,
+        auth: None,
+        pool: None,
     };
     let err = fetch_nntp_bodies(&db, &fcfg)
         .await
@@ -945,6 +973,15 @@ async fn refer_thread_and_article_handle_truncated_refs_and_430()
 
     let srv =
         MockNntpServer::start(st).await.map_err(|e| e.to_string())?;
+    {
+        let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let s = w
+            .ensure_server("nntp", "mock", "{}")
+            .map_err(|e| e.to_string())?;
+        w.ensure_group(s, "g.one", 0).map_err(|e| e.to_string())?;
+        w.ensure_group(s, "g.two", 0).map_err(|e| e.to_string())?;
+        w.shutdown().map_err(|e| e.to_string())?;
+    }
     let mut scfg = SyncConfig::new(srv.endpoint(), "mock");
     scfg.max_conns = 1;
     sync_nntp_overviews(&db, &scfg)
@@ -973,6 +1010,9 @@ async fn refer_thread_and_article_handle_truncated_refs_and_430()
         cache_dir: cache.clone(),
         dict_path: None,
         now_secs: Some(1_766_700_000),
+        connect: None,
+        auth: None,
+        pool: None,
     };
     let trep =
         refer_thread(&db, &tcfg).await.map_err(|e| e.to_string())?;
@@ -995,6 +1035,9 @@ async fn refer_thread_and_article_handle_truncated_refs_and_430()
         cache_dir: cache.clone(),
         dict_path: None,
         now_secs: Some(1_766_700_000),
+        connect: None,
+        auth: None,
+        pool: None,
     };
     let r1 =
         refer_article(&db, &mcfg).await.map_err(|e| e.to_string())?;
@@ -1012,6 +1055,9 @@ async fn refer_thread_and_article_handle_truncated_refs_and_430()
         cache_dir: cache,
         dict_path: None,
         now_secs: Some(1_766_700_000),
+        connect: None,
+        auth: None,
+        pool: None,
     };
     let r430 = refer_article(&db, &mcfg430)
         .await

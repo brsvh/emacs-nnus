@@ -40,6 +40,7 @@ enum Command {
         foreground: bool,
         socket: Option<PathBuf>,
         db: Option<PathBuf>,
+        config: Option<PathBuf>,
         stage_session_quota: Option<u64>,
     },
 }
@@ -52,6 +53,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     let mut foreground = false;
     let mut socket: Option<PathBuf> = None;
     let mut db: Option<PathBuf> = None;
+    let mut config: Option<PathBuf> = None;
     let mut stage_session_quota: Option<u64> = None;
     let mut idx = 0usize;
 
@@ -104,6 +106,26 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 }
                 db = Some(PathBuf::from(val));
             }
+            "--config" => {
+                idx += 1;
+                let Some(val) = args.get(idx) else {
+                    return Err("option '--config' requires a path"
+                        .to_owned());
+                };
+                if val.is_empty() {
+                    return Err("option '--config' requires a path"
+                        .to_owned());
+                }
+                config = Some(PathBuf::from(val));
+            }
+            _ if arg.starts_with("--config=") => {
+                let val = &arg["--config=".len()..];
+                if val.is_empty() {
+                    return Err("option '--config' requires a path"
+                        .to_owned());
+                }
+                config = Some(PathBuf::from(val));
+            }
             "--stage-session-quota" => {
                 idx += 1;
                 let Some(val) = args.get(idx) else {
@@ -146,6 +168,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         foreground,
         socket,
         db,
+        config,
         stage_session_quota,
     })
 }
@@ -169,6 +192,10 @@ fn print_help(out: &mut impl Write) {
     let _ = writeln!(
         out,
         "      --db=FILE          SQLite metadata database path"
+    );
+    let _ = writeln!(
+        out,
+        "      --config=FILE      TOML configuration file path"
     );
     let _ = writeln!(
         out,
@@ -203,6 +230,7 @@ fn init_tracing() {
 fn run_server(
     socket: Option<PathBuf>,
     db: Option<PathBuf>,
+    config: Option<PathBuf>,
     stage_session_quota: Option<u64>,
     err: &mut impl Write,
 ) -> ExitCode {
@@ -211,6 +239,7 @@ fn run_server(
     let paths = match DaemonPaths::resolve(
         socket.as_deref(),
         db.as_deref(),
+        config.as_deref(),
         stage_session_quota,
     ) {
         Ok(p) => p,
@@ -287,8 +316,11 @@ fn run(
             foreground: true,
             socket,
             db,
+            config,
             stage_session_quota,
-        }) => run_server(socket, db, stage_session_quota, err),
+        }) => {
+            run_server(socket, db, config, stage_session_quota, err)
+        }
         Err(msg) => {
             let _ = writeln!(err, "nnusd: {msg}");
             let _ = writeln!(
@@ -352,6 +384,7 @@ mod tests {
                     "/run/user/1000/nnus/test.sock"
                 )),
                 db: None,
+                config: None,
                 stage_session_quota: None,
             })
         );
@@ -361,6 +394,10 @@ mod tests {
         );
         assert!(
             parse_args(&["--db".to_owned(), String::new()]).is_err()
+        );
+        assert!(
+            parse_args(&["--config".to_owned(), String::new()])
+                .is_err()
         );
     }
 }

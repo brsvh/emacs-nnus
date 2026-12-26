@@ -114,12 +114,36 @@ impl DaemonGuard {
         state_dir: &Path,
         cleanup_dir: PathBuf,
     ) -> Result<Self, String> {
+        Self::spawn_with_config(
+            nnusd,
+            sock,
+            db,
+            None,
+            runtime_dir,
+            state_dir,
+            cleanup_dir,
+        )
+    }
+
+    fn spawn_with_config(
+        nnusd: &Path,
+        sock: &Path,
+        db: Option<&Path>,
+        config: Option<&Path>,
+        runtime_dir: Option<&Path>,
+        state_dir: &Path,
+        cleanup_dir: PathBuf,
+    ) -> Result<Self, String> {
         let mut cmd = Command::new(nnusd);
         cmd.arg("--foreground").arg("--socket").arg(sock);
         if let Some(db_path) = db {
             cmd.arg("--db").arg(db_path);
         }
+        if let Some(cfg_path) = config {
+            cmd.arg("--config").arg(cfg_path);
+        }
         cmd.env("XDG_STATE_HOME", state_dir)
+            .env("XDG_CONFIG_HOME", state_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -1139,5 +1163,132 @@ fn daemon_topic_rpcs_persist_and_enforce_invariants()
         .map_err(|e| e.to_string())?;
     let vr = reader.verify().map_err(|e| e.to_string())?;
     assert!(vr.ok, "store verify failed: {vr:?}");
+    Ok(())
+}
+
+#[test]
+fn daemon_startup_syncs_config_and_maps_auth_failed()
+-> Result<(), String> {
+    let Some(nnusd) = find_bin("NNUSD_BIN", "nnusd") else {
+        return Ok(());
+    };
+    let Some(nnusctl) = find_bin("NNUSCTL_BIN", "nnusctl") else {
+        return Ok(());
+    };
+    let root = make_temp_dir(&env::temp_dir(), "cfg-auth")?;
+    let db = root.join("meta.sqlite");
+    let sock = root.join("nnusd.sock");
+    let cfg_file = root.join("config.toml");
+
+    // Pre-create server "ext-ro" and one subscribed group to confirm
+    // `ON CONFLICT(name) DO UPDATE` preserves `server.id` and FKs.
+    let (orig_sid, orig_gid) = {
+        let w = nnus_store::StoreWriter::open(&db)
+            .map_err(|e| e.to_string())?;
+        let sid = w
+            .ensure_server(
+                "nntp",
+                "ext-ro",
+                r#"{"endpoint":"old:1"}"#,
+            )
+            .map_err(|e| e.to_string())?;
+        let gid = w
+            .ensure_group(sid, "comp.test", 0)
+            .map_err(|e| e.to_string())?;
+        w.shutdown().map_err(|e| e.to_string())?;
+        (sid.get(), gid.get())
+    };
+
+    // Configure an external server with auth metadata so `server`
+    // config syncs redacted JSON (without leaking the username).
+    let cfg_toml = concat!(
+        "[servers.ext-ro]\n",
+        "kind = \"nntp\"\n",
+        "host = \"news.example.invalid\"\n",
+        "port = 563\n",
+        "tls = \"implicit\"\n",
+        "max_conns = 2\n",
+        "overview_depth = 200\n",
+        "[servers.ext-ro.auth]\n",
+        "provider = \"command\"\n",
+        "argv = [\"/usr/bin/env\", \"false\"]\n",
+        "username = \"secret-user-should-not-leak\"\n"
+    );
+    fs::write(&cfg_file, cfg_toml).map_err(|e| e.to_string())?;
+
+    let mut daemon = DaemonGuard::spawn_with_config(
+        &nnusd,
+        &sock,
+        Some(&db),
+        Some(&cfg_file),
+        None,
+        &root,
+        root.clone(),
+    )?;
+
+    // Verify `server.id` was preserved and no username leaked to DB.
+    {
+        let reader = nnus_store::StoreReader::open(&db)
+            .map_err(|e| e.to_string())?;
+        let servers =
+            reader.server_list().map_err(|e| e.to_string())?;
+        let srv = servers
+            .iter()
+            .find(|s| s.name == "ext-ro")
+            .ok_or("missing synced ext-ro server")?;
+        assert_eq!(srv.id, orig_sid);
+        assert_eq!(srv.group_count, 1);
+        assert!(
+            !srv.config.contains("secret-user-should-not-leak"),
+            "username leaked into server.config: {}",
+            srv.config
+        );
+        let parsed_cfg: nnus_core::RedactedServerConfig =
+            serde_json::from_str(&srv.config)
+                .map_err(|e| e.to_string())?;
+        assert_eq!(parsed_cfg.host, "news.example.invalid");
+        assert_eq!(parsed_cfg.port, 563);
+        assert_eq!(
+            parsed_cfg.auth.as_ref().map(|a| a.provider.as_str()),
+            Some("command")
+        );
+        assert!(reader.verify().map_err(|e| e.to_string())?.ok);
+    }
+
+    // Also test direct auth_failed mapping when DB row requires auth
+    // missing from config.toml (no network DNS dependency).
+    let code1 = daemon.stop_gracefully()?;
+    assert_eq!(code1, 0);
+
+    let empty_cfg = root.join("empty.toml");
+    fs::write(&empty_cfg, "").map_err(|e| e.to_string())?;
+    let mut daemon2 = DaemonGuard::spawn_with_config(
+        &nnusd,
+        &sock,
+        Some(&db),
+        Some(&empty_cfg),
+        None,
+        &root,
+        root.clone(),
+    )?;
+
+    let out = Command::new(&nnusctl)
+        .args(["rpc", "--socket"])
+        .arg(&sock)
+        .args([
+            "group.describe",
+            &format!(r#"{{"groups":[{orig_gid}],"refresh":true}}"#),
+        ])
+        .output()
+        .map_err(|e| e.to_string())?;
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("auth_failed"),
+        "expected auth_failed error code, got: {stderr}"
+    );
+
+    let code2 = daemon2.stop_gracefully()?;
+    assert_eq!(code2, 0);
     Ok(())
 }

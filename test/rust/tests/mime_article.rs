@@ -1228,6 +1228,9 @@ fn forgotten_batch_fetch_skips_and_explicit_show_restores()
                 dict_path: None,
                 max_conns: 1,
                 batch_size: 10,
+                connect: None,
+                auth: None,
+                pool: None,
             },
         ))
         .map_err(|e| e.to_string())?;

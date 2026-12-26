@@ -579,6 +579,15 @@ impl<M: Mode> NntpConn<M> {
         &self.audit
     }
 
+    /// Take and reset transmitted command verb audit counters.
+    ///
+    /// Useful when returning a persistent connection to a
+    /// [`crate::ServerPool`] so each operation reports its own audit.
+    #[must_use]
+    pub fn take_audit(&mut self) -> VerbAudit {
+        std::mem::take(&mut self.audit)
+    }
+
     /// Update the per-operation socket I/O timeout.
     pub const fn set_io_timeout(&mut self, timeout: Duration) {
         self.io_timeout = timeout;
@@ -1409,10 +1418,32 @@ impl NntpConn<ReadOnly> {
     pub async fn list_active(
         &mut self,
     ) -> Result<Vec<ActiveGroup>, NntpError> {
-        self.send_readonly_one("LIST ACTIVE").await?;
+        self.list_active_wildmat(None).await
+    }
+
+    /// List active newsgroups via RFC 3977 `LIST ACTIVE [wildmat]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NntpError`] on invalid wildmat argument, I/O error,
+    /// or non-`215` status response.
+    pub async fn list_active_wildmat(
+        &mut self,
+        wildmat: Option<&str>,
+    ) -> Result<Vec<ActiveGroup>, NntpError> {
+        let cmd = match wildmat.map(str::trim) {
+            Some(pat) if !pat.is_empty() => {
+                if pat.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+                    return Err(NntpError::MalformedCommand);
+                }
+                format!("LIST ACTIVE {pat}")
+            }
+            _ => "LIST ACTIVE".to_owned(),
+        };
+        self.send_readonly_one(&cmd).await?;
         let (mut code, mut line, _) = self.read_status_line().await?;
         if code == 480 && self.handle_on_demand_480().await? {
-            self.send_readonly_one("LIST ACTIVE").await?;
+            self.send_readonly_one(&cmd).await?;
             let (rc, rl, _) = self.read_status_line().await?;
             code = rc;
             line = rl;
