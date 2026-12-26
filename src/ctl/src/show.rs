@@ -928,9 +928,15 @@ fn render_article_wire(
                     fs::read_to_string(fpath)
                         .map_err(|e| format!("read {fpath}: {e}"))?
                 } else if let Some([off, len]) = p.blob {
-                    let end = off.saturating_add(len).min(blob.len());
-                    String::from_utf8_lossy(&blob[off..end])
-                        .into_owned()
+                    let end =
+                        off.checked_add(len).ok_or_else(|| {
+                            "blob slice overflow".to_owned()
+                        })?;
+                    let slice =
+                        blob.get(off..end).ok_or_else(|| {
+                            "blob slice out of range".to_owned()
+                        })?;
+                    String::from_utf8_lossy(slice).into_owned()
                 } else {
                     String::new()
                 };
@@ -975,4 +981,43 @@ fn make_64k_patch_email() -> Vec<u8> {
     }
     s.push_str("-- \r\nDev\r\n");
     s.into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_article_wire_rejects_out_of_range_blob_without_panic() {
+        let res = ArticleGetResult {
+            aid: 1,
+            state: 2,
+            mime_class: 0,
+            headers: Vec::new(),
+            parts: vec![ArticlePartWire {
+                id: 1,
+                kind: "text".to_owned(),
+                mime: "text/plain".to_owned(),
+                charset_orig: None,
+                name: None,
+                depth: None,
+                fold: false,
+                bytes: 10,
+                lines: Some(1),
+                w: None,
+                h: None,
+                blob: Some([999, 10]),
+                file: None,
+            }],
+            crypto: Vec::new(),
+            thread: ArticleThreadWire {
+                parent: None,
+                root: Some(1),
+                depth: 0,
+            },
+        };
+        let mut out = Vec::new();
+        let err = render_article_wire(&res, b"", &mut out);
+        assert!(err.is_err());
+    }
 }
