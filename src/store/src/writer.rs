@@ -2757,32 +2757,38 @@ impl WriterEngine {
         let mut restored = 0usize;
         {
             let mut sel = tx.prepare_cached(concat!(
-                "SELECT id, xflags FROM message ",
+                "SELECT id, state, xflags FROM message ",
                 "WHERE mid_h = ?1 AND mid = ?2"
             ))?;
             let mut upd = tx.prepare_cached(concat!(
                 "UPDATE message SET ",
-                "xflags = xflags & ?1, date = COALESCE(?2, date), ",
-                "bytes = COALESCE(?3, bytes), ",
-                "lines = COALESCE(?4, lines), ",
-                "subj_h = ?5, subject = ?6, author = ?7, refs = ?8 ",
-                "WHERE id = ?9"
+                "xflags = xflags & ?1, ",
+                "thread_flags = thread_flags | ?2, ",
+                "date = COALESCE(?3, date), ",
+                "bytes = COALESCE(?4, bytes), ",
+                "lines = COALESCE(?5, lines), ",
+                "subj_h = ?6, subject = ?7, author = ?8, refs = ?9 ",
+                "WHERE id = ?10 AND state = 1"
             ))?;
             let mut ins_iq = tx.prepare_cached(
                 "INSERT INTO index_queue(aid, op) VALUES (?1, 1)",
             )?;
             let clr_forgotten = !(1i64 << 2);
             for row in rows {
-                let found: Option<(i64, i64)> = sel
+                let found: Option<(i64, i64, i64)> = sel
                     .query_row((row.mid_h, &row.mid), |r| {
-                        Ok((r.get(0)?, r.get(1)?))
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                     })
                     .optional()?;
-                if let Some((aid, xflags)) = found
+                if let Some((aid, state, xflags)) = found
+                    && state == 1
                     && (xflags & (1 << 2)) != 0
                 {
-                    upd.execute((
+                    let malformed_bit: i64 =
+                        if row.refs_malformed { 1 << 3 } else { 0 };
+                    let n = upd.execute((
                         clr_forgotten,
+                        malformed_bit,
                         row.date,
                         row.bytes,
                         row.lines,
@@ -2792,8 +2798,10 @@ impl WriterEngine {
                         row.refs.as_deref(),
                         aid,
                     ))?;
-                    ins_iq.execute([aid])?;
-                    restored += 1;
+                    if n > 0 {
+                        ins_iq.execute([aid])?;
+                        restored += 1;
+                    }
                 }
             }
         }
@@ -4751,6 +4759,131 @@ mod tests {
         // Mismatched kind for existing account name must error.
         let bad = w.ensure_account("imap", "local", "{}");
         assert!(matches!(bad, Err(StoreError::InvalidInput(_))));
+
+        w.shutdown().map_err(|e| e.to_string())?;
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn restore_forgotten_sets_malformed_and_requires_state1()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir()
+            .join(format!("nnus-r9-05-rfg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let db = dir.join("meta.sqlite");
+
+        let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let acct = w
+            .ensure_account("nntp", "local", "{}")
+            .map_err(|e| e.to_string())?;
+        let r1 = OverviewRow::from_fields(
+            "g.one",
+            1,
+            "S1".to_owned(),
+            "A <a@ex>".to_owned(),
+            "Fri, 26 Dec 2026 07:00:00 +0000",
+            "<fg-malf@ex>",
+            "",
+            Some(100),
+            Some(4),
+        )
+        .ok_or_else(|| "bad row 1".to_owned())?;
+        let r2 = OverviewRow::from_fields(
+            "g.one",
+            2,
+            "S2".to_owned(),
+            "B <b@ex>".to_owned(),
+            "Fri, 26 Dec 2026 07:01:00 +0000",
+            "<cached-nonfg@ex>",
+            "",
+            Some(100),
+            Some(4),
+        )
+        .ok_or_else(|| "bad row 2".to_owned())?;
+        let _ = w
+            .import_overviews(acct, vec![r1, r2])
+            .map_err(|e| e.to_string())?;
+
+        w.with_write_tx(|tx| {
+            tx.execute(
+                concat!(
+                    "UPDATE message SET xflags = xflags | 4, ",
+                    "subject = NULL, author = NULL, refs = NULL, ",
+                    "thread_flags = 0 WHERE mid = 'fg-malf@ex'"
+                ),
+                [],
+            )?;
+            // Simulate a corrupt state=2 row with bit 2 set;
+            // restore_forgotten_overviews must ignore state != 1.
+            tx.execute(
+                concat!(
+                    "UPDATE message SET state = 2, ",
+                    "xflags = xflags | 4 ",
+                    "WHERE mid = 'cached-nonfg@ex'"
+                ),
+                [],
+            )?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+
+        let mut rr1 = OverviewRow::from_fields(
+            "g.one",
+            1,
+            "Restored".to_owned(),
+            "A <a@ex>".to_owned(),
+            "Fri, 26 Dec 2026 07:00:00 +0000",
+            "<fg-malf@ex>",
+            "not-a-valid-ref <ok@ex>",
+            Some(100),
+            Some(4),
+        )
+        .ok_or_else(|| "bad rr1".to_owned())?;
+        rr1.refs_malformed = true;
+        let rr2 = OverviewRow::from_fields(
+            "g.one",
+            2,
+            "ShouldSkip".to_owned(),
+            "B <b@ex>".to_owned(),
+            "Fri, 26 Dec 2026 07:01:00 +0000",
+            "<cached-nonfg@ex>",
+            "",
+            Some(100),
+            Some(4),
+        )
+        .ok_or_else(|| "bad rr2".to_owned())?;
+
+        let restored = w
+            .restore_forgotten_overviews(vec![rr1, rr2])
+            .map_err(|e| e.to_string())?;
+        assert_eq!(restored, 1);
+
+        let (tf1, xf1, subj2): (i64, i64, Option<String>) = w
+            .with_write_tx(|tx| {
+                let (tf, xf): (i64, i64) = tx.query_row(
+                    concat!(
+                        "SELECT thread_flags, xflags FROM message ",
+                        "WHERE mid = 'fg-malf@ex'"
+                    ),
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let s2: Option<String> = tx.query_row(
+                    concat!(
+                        "SELECT subject FROM message ",
+                        "WHERE mid = 'cached-nonfg@ex'"
+                    ),
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((tf, xf, s2))
+            })
+            .map_err(|e| e.to_string())?;
+        assert_eq!(xf1 & (1 << 2), 0);
+        assert_ne!(tf1 & (1 << 3), 0);
+        assert_eq!(subj2.as_deref(), Some("S2"));
 
         w.shutdown().map_err(|e| e.to_string())?;
         let _ = fs::remove_dir_all(&dir);

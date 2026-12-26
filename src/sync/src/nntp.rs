@@ -996,8 +996,14 @@ async fn backfill_nntp_folder_inner(
                 let n = tokio::task::spawn_blocking({
                     let w = Arc::clone(&writer);
                     move || -> Result<usize, SyncError> {
-                        let c =
-                            w.restore_forgotten_overviews(converted)?;
+                        let c = w.restore_forgotten_overviews(
+                            converted.clone(),
+                        )?;
+                        if c > 0 {
+                            let _ = stitch_overview_batch(
+                                &w, acct_id, &converted,
+                            )?;
+                        }
                         Ok(c)
                     }
                 })

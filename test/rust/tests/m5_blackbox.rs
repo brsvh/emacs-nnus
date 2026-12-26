@@ -713,6 +713,195 @@ async fn partial_bulk_sync_failure_still_threads_committed_groups()
     Ok(())
 }
 
+#[tokio::test]
+async fn backfill_refetch_forgotten_stitches_provisional_override()
+-> Result<(), String> {
+    let dir = temp_dir("bf-fg-stitch")?;
+    let db = dir.join("meta.sqlite");
+
+    // G (1) <- P (2) <- F (3, refs=[G, P]) <- C (4, refs=[G, F])
+    let mut g = MockGroup {
+        low: 1,
+        high: 4,
+        articles: Default::default(),
+    };
+    g.articles.insert(
+        1,
+        MockArticle {
+            num: 1,
+            subject: "Root".to_owned(),
+            from: "A <a@ex>".to_owned(),
+            date: "Fri, 26 Dec 2026 01:00:00 +0000".to_owned(),
+            message_id: "<bf-g@ex>".to_owned(),
+            references: String::new(),
+            bytes: 100,
+            lines: 4,
+            xref: None,
+        },
+    );
+    g.articles.insert(
+        2,
+        MockArticle {
+            num: 2,
+            subject: "Re: Root".to_owned(),
+            from: "B <b@ex>".to_owned(),
+            date: "Fri, 26 Dec 2026 02:00:00 +0000".to_owned(),
+            message_id: "<bf-p@ex>".to_owned(),
+            references: "<bf-g@ex>".to_owned(),
+            bytes: 100,
+            lines: 4,
+            xref: None,
+        },
+    );
+    g.articles.insert(
+        3,
+        MockArticle {
+            num: 3,
+            subject: "Re: Root".to_owned(),
+            from: "C <c@ex>".to_owned(),
+            date: "Fri, 26 Dec 2026 03:00:00 +0000".to_owned(),
+            message_id: "<bf-f@ex>".to_owned(),
+            references: "<bf-g@ex> <bf-p@ex>".to_owned(),
+            bytes: 100,
+            lines: 4,
+            xref: None,
+        },
+    );
+    g.articles.insert(
+        4,
+        MockArticle {
+            num: 4,
+            subject: "Re: Root".to_owned(),
+            from: "D <d@ex>".to_owned(),
+            date: "Fri, 26 Dec 2026 04:00:00 +0000".to_owned(),
+            message_id: "<bf-c@ex>".to_owned(),
+            references: "<bf-g@ex> <bf-f@ex>".to_owned(),
+            bytes: 100,
+            lines: 4,
+            xref: None,
+        },
+    );
+
+    let mut st = MockNntpState::default();
+    st.groups.insert("g.bf".to_owned(), g);
+    let srv =
+        MockNntpServer::start(st).await.map_err(|e| e.to_string())?;
+
+    let mut cfg = SyncConfig::new(srv.endpoint(), "mock");
+    cfg.folder = Some("g.bf".to_owned());
+    cfg.max_conns = 1;
+    let rep = sync_nntp_overviews(&db, &cfg)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert!(rep.invariants_ok);
+
+    // Mark F Forgotten and run full rethread -> C infers provisional
+    // parent F -> G.
+    let (aid_g, aid_p, aid_f): (i64, i64, i64) =
+        tokio::task::spawn_blocking({
+            let p = db.clone();
+            move || -> Result<(i64, i64, i64), String> {
+                let w = StoreWriter::open(&p)
+                    .map_err(|e| e.to_string())?;
+                let ids = w
+                    .with_write_tx(|tx| {
+                        let g_id: i64 = tx.query_row(
+                            concat!(
+                                "SELECT id FROM message ",
+                                "WHERE mid = 'bf-g@ex'"
+                            ),
+                            [],
+                            |r| r.get(0),
+                        )?;
+                        let p_id: i64 = tx.query_row(
+                            concat!(
+                                "SELECT id FROM message ",
+                                "WHERE mid = 'bf-p@ex'"
+                            ),
+                            [],
+                            |r| r.get(0),
+                        )?;
+                        let f_id: i64 = tx.query_row(
+                            concat!(
+                                "SELECT id FROM message ",
+                                "WHERE mid = 'bf-f@ex'"
+                            ),
+                            [],
+                            |r| r.get(0),
+                        )?;
+                        tx.execute(
+                            concat!(
+                                "UPDATE message ",
+                                "SET xflags = xflags | 4, ",
+                                "subject = NULL, author = NULL, ",
+                                "refs = NULL WHERE id = ?1"
+                            ),
+                            [f_id],
+                        )?;
+                        Ok((g_id, p_id, f_id))
+                    })
+                    .map_err(|e| e.to_string())?;
+                let rr = nnus_thread::rethread(&w, None)
+                    .map_err(|e| e.to_string())?;
+                assert!(rr.invariants.ok);
+                w.shutdown().map_err(|e| e.to_string())?;
+                Ok(ids)
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+
+    // Confirm F is provisionally attached to G before backfill.
+    let reader = StoreReader::open(&db).map_err(|e| e.to_string())?;
+    let pre_par: Option<i64> = reader
+        .with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT parent FROM message WHERE id = ?1",
+                [aid_f],
+                |r| r.get(0),
+            )?)
+        })
+        .map_err(|e| e.to_string())?;
+    assert_eq!(pre_par, Some(aid_g));
+    drop(reader);
+
+    // Backfill --refetch-forgotten must restore headers AND stitch F
+    // onto its authoritative parent P.
+    let bf_cfg = BackfillConfig {
+        endpoint: srv.endpoint(),
+        account_name: "mock".to_owned(),
+        folder: "g.bf".to_owned(),
+        count: 0,
+        refetch_forgotten: true,
+        over_batch_size: 100,
+        max_in_flight: 4,
+    };
+    let bf_rep = backfill_nntp_folder(&db, &bf_cfg)
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(bf_rep.restored_forgotten, 1);
+
+    let reader2 =
+        StoreReader::open(&db).map_err(|e| e.to_string())?;
+    let (post_par, post_tf): (Option<i64>, i64) = reader2
+        .with_conn(|c| {
+            Ok(c.query_row(
+                concat!(
+                    "SELECT parent, thread_flags FROM message ",
+                    "WHERE id = ?1"
+                ),
+                [aid_f],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .map_err(|e| e.to_string())?;
+    assert_eq!(post_par, Some(aid_p));
+    assert_eq!(post_tf & (1 << 4), 0);
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
 /// Live read-only audit E2E test against local INN (`:1119`),
 /// invoked via `make check-live` (`cargo test -- --ignored`).
 #[tokio::test]
