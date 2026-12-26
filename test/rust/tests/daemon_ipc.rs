@@ -1647,3 +1647,205 @@ async fn daemon_server_lifecycle_browse_pagination_and_config_edit()
     assert!(vr.ok, "store verify failed: {vr:?}");
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_connection_concurrent_dispatch_avoids_hol_blocking()
+-> Result<(), String> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let Some(nnusd) = find_bin("NNUSD_BIN", "nnusd") else {
+        return Ok(());
+    };
+    let root = make_temp_dir(&env::temp_dir(), "concurrent-hol")?;
+    let sock = root.join("nnusd.sock");
+    let db = root.join("meta.sqlite");
+    let cfg_file = root.join("config.toml");
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| e.to_string())?;
+    let nntp_port =
+        listener.local_addr().map_err(|e| e.to_string())?.port();
+
+    let slow_srv = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (rd, mut wr) = socket.into_split();
+                let mut reader = BufReader::new(rd);
+                let _ = wr.write_all(b"200 slow-hol ready\r\n").await;
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap_or(0)
+                    > 0
+                {
+                    let cmd = line.trim().to_ascii_uppercase();
+                    line.clear();
+                    if cmd.starts_with("MODE READER") {
+                        let _ = wr.write_all(b"200 ok\r\n").await;
+                    } else if cmd.starts_with("CAPABILITIES") {
+                        tokio::time::sleep(Duration::from_millis(
+                            450,
+                        ))
+                        .await;
+                        let _ = wr
+                            .write_all(
+                                concat!(
+                                    "101 caps\r\nVERSION 2\r\n",
+                                    "READER\r\nOVER\r\n",
+                                    "LIST ACTIVE OVERVIEW.FMT\r\n",
+                                    ".\r\n"
+                                )
+                                .as_bytes(),
+                            )
+                            .await;
+                    } else if cmd.starts_with("LIST OVERVIEW.FMT") {
+                        let _ = wr
+                            .write_all(
+                                concat!(
+                                    "215 fmt\r\nSubject:\r\n",
+                                    "From:\r\nDate:\r\n",
+                                    "Message-ID:\r\nReferences:\r\n",
+                                    ":bytes\r\n:lines\r\n.\r\n"
+                                )
+                                .as_bytes(),
+                            )
+                            .await;
+                    } else if cmd.starts_with("QUIT") {
+                        let _ = wr.write_all(b"205 bye\r\n").await;
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    fs::write(
+        &cfg_file,
+        format!(
+            concat!(
+                "[servers.slow-hol]\n",
+                "kind = \"nntp\"\n",
+                "host = \"127.0.0.1\"\n",
+                "port = {port}\n",
+                "tls = \"none\"\n",
+                "compress = \"off\"\n",
+                "read_only = true\n"
+            ),
+            port = nntp_port,
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut daemon = DaemonGuard::spawn_with_config(
+        &nnusd,
+        &sock,
+        Some(&db),
+        Some(&cfg_file),
+        None,
+        &root,
+        root.clone(),
+    )?;
+
+    let mut stream =
+        UnixStream::connect(&sock).map_err(|e| e.to_string())?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| e.to_string())?;
+
+    fn send_req(
+        s: &mut UnixStream,
+        id: u64,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<(), String> {
+        let frame = RawFrame::from_json(
+            FrameKind::Request,
+            &serde_json::json!({ "i": id, "m": method, "p": params }),
+            Vec::new(),
+        )
+        .map_err(|e| e.to_string())?;
+        let mut wire = Vec::new();
+        frame.encode_into(&mut wire).map_err(|e| e.to_string())?;
+        s.write_all(&wire).map_err(|e| e.to_string())
+    }
+    let read_frame =
+        |s: &mut UnixStream| -> Result<RawFrame, String> {
+            use std::io::Read as _;
+            let mut hdr = [0u8; nnus_proto::HEADER_LEN];
+            s.read_exact(&mut hdr).map_err(|e| e.to_string())?;
+            let parsed = nnus_proto::FrameHeader::decode(&hdr)
+                .map_err(|e| e.to_string())?;
+            let mut json = vec![0u8; parsed.json_len];
+            s.read_exact(&mut json).map_err(|e| e.to_string())?;
+            let mut blob = vec![0u8; parsed.blob_len];
+            s.read_exact(&mut blob).map_err(|e| e.to_string())?;
+            Ok(RawFrame {
+                kind: parsed.kind,
+                json,
+                blob,
+            })
+        };
+
+    send_req(
+        &mut stream,
+        1,
+        "hello",
+        serde_json::json!({
+            "proto": 1,
+            "client": "hol-test",
+            "session": "hol-single"
+        }),
+    )?;
+    assert_eq!(read_frame(&mut stream)?.kind, FrameKind::Response);
+
+    let started = Instant::now();
+    send_req(
+        &mut stream,
+        10,
+        "server.open",
+        serde_json::json!({"name": "slow-hol"}),
+    )?;
+    send_req(
+        &mut stream,
+        11,
+        "ping",
+        serde_json::json!({"bytes": 0}),
+    )?;
+    send_req(&mut stream, 12, "server.list", serde_json::json!({}))?;
+
+    let mut order = Vec::new();
+    let mut ping_ms = None;
+    let mut list_ms = None;
+    while order.len() < 3 {
+        let frame = read_frame(&mut stream)?;
+        if frame.kind == FrameKind::Event {
+            continue;
+        }
+        let val: serde_json::Value =
+            serde_json::from_slice(&frame.json)
+                .map_err(|e| e.to_string())?;
+        let rid = val["i"].as_u64().ok_or("missing reply id")?;
+        let elapsed = started.elapsed().as_millis();
+        if rid == 11 {
+            ping_ms = Some(elapsed);
+        } else if rid == 12 {
+            list_ms = Some(elapsed);
+        }
+        order.push(rid);
+    }
+
+    assert!(
+        ping_ms.is_some_and(|ms| ms < 250),
+        "ping suffered HOL blocking: {ping_ms:?} ms (order={order:?})"
+    );
+    assert!(
+        list_ms.is_some_and(|ms| ms < 250),
+        "server.list suffered HOL blocking: {list_ms:?} ms"
+    );
+
+    slow_srv.abort();
+    let code = daemon.stop_gracefully()?;
+    assert_eq!(code, 0);
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}

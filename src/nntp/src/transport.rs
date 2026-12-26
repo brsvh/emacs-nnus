@@ -540,11 +540,13 @@ pub struct NntpConn<M: Mode = ReadOnly> {
     deflate: Option<DeflateCodec>,
     auth: Option<Arc<dyn CredentialSource>>,
     buf: Vec<u8>,
+    read_scratch: Vec<u8>,
     pos: usize,
     caps: Capabilities,
     audit: VerbAudit,
     io_timeout: Duration,
     poisoned: bool,
+    in_flight: bool,
     _mode: PhantomData<M>,
 }
 
@@ -593,11 +595,11 @@ impl<M: Mode> NntpConn<M> {
         self.io_timeout = timeout;
     }
 
-    /// True if a prior framing, timeout, or mid-pipeline error left
-    /// the stream unusable.
+    /// True if a prior framing, timeout, cancellation, or
+    /// mid-pipeline error left the stream unusable.
     #[must_use]
     pub const fn is_poisoned(&self) -> bool {
-        self.poisoned
+        self.poisoned || self.in_flight
     }
 
     fn arm_quickack(&self) {
@@ -621,32 +623,28 @@ impl<M: Mode> NntpConn<M> {
             return self.read_more_deflate().await;
         }
         self.arm_quickack();
-        let old_len = self.buf.len();
-        self.buf.resize(old_len + READ_CHUNK_BYTES, 0);
         let read_res = tokio::time::timeout(
             self.io_timeout,
-            self.stream.read(&mut self.buf[old_len..]),
+            self.stream.read(&mut self.read_scratch),
         )
         .await;
         let n = match read_res {
             Ok(Ok(n)) => n,
             Ok(Err(e)) => {
-                self.buf.truncate(old_len);
                 self.poisoned = true;
                 return Err(NntpError::Io(e));
             }
             Err(_) => {
-                self.buf.truncate(old_len);
                 self.poisoned = true;
                 return Err(NntpError::Timeout);
             }
         };
-        self.buf.truncate(old_len + n);
         self.arm_quickack();
         if n == 0 {
             self.poisoned = true;
             return Err(NntpError::UnexpectedEof);
         }
+        self.buf.extend_from_slice(&self.read_scratch[..n]);
         Ok(n)
     }
 
@@ -960,11 +958,13 @@ impl NntpConn<ReadOnly> {
             deflate: None,
             auth,
             buf: Vec::with_capacity(READ_CHUNK_BYTES),
+            read_scratch: vec![0u8; READ_CHUNK_BYTES],
             pos: 0,
             caps: Capabilities::default(),
             audit: VerbAudit::default(),
             io_timeout,
             poisoned: false,
+            in_flight: false,
             _mode: PhantomData,
         };
         conn.caps.tls_version = caps.tls_version.take();
@@ -1431,6 +1431,9 @@ impl NntpConn<ReadOnly> {
         &mut self,
         wildmat: Option<&str>,
     ) -> Result<Vec<ActiveGroup>, NntpError> {
+        if self.is_poisoned() {
+            return Err(NntpError::ConnectionPoisoned);
+        }
         let cmd = match wildmat.map(str::trim) {
             Some(pat) if !pat.is_empty() => {
                 if pat.bytes().any(|b| b <= 0x20 || b == 0x7f) {
@@ -1440,6 +1443,7 @@ impl NntpConn<ReadOnly> {
             }
             _ => "LIST ACTIVE".to_owned(),
         };
+        self.in_flight = true;
         self.send_readonly_one(&cmd).await?;
         let (mut code, mut line, _) = self.read_status_line().await?;
         if code == 480 && self.handle_on_demand_480().await? {
@@ -1449,6 +1453,7 @@ impl NntpConn<ReadOnly> {
             line = rl;
         }
         if code != 215 {
+            self.in_flight = false;
             return Err(NntpError::Protocol { code, line });
         }
         let mut groups = Vec::new();
@@ -1477,6 +1482,7 @@ impl NntpConn<ReadOnly> {
             });
         })
         .await?;
+        self.in_flight = false;
         Ok(groups)
     }
 
@@ -1494,6 +1500,9 @@ impl NntpConn<ReadOnly> {
         &mut self,
         wildmat: Option<&str>,
     ) -> Result<Vec<NewsgroupDescription>, NntpError> {
+        if self.is_poisoned() {
+            return Err(NntpError::ConnectionPoisoned);
+        }
         let cmd = match wildmat {
             Some(pat) => {
                 validate_token_arg(pat)?;
@@ -1501,6 +1510,7 @@ impl NntpConn<ReadOnly> {
             }
             None => "LIST NEWSGROUPS".to_owned(),
         };
+        self.in_flight = true;
         self.send_readonly_one(&cmd).await?;
         let (mut code, mut line, _) = self.read_status_line().await?;
         if code == 480 && self.handle_on_demand_480().await? {
@@ -1510,6 +1520,7 @@ impl NntpConn<ReadOnly> {
             line = rl;
         }
         if code != 215 {
+            self.in_flight = false;
             return Err(NntpError::Protocol { code, line });
         }
         let mut out = Vec::new();
@@ -1531,6 +1542,7 @@ impl NntpConn<ReadOnly> {
             }
         })
         .await?;
+        self.in_flight = false;
         Ok(out)
     }
 
@@ -1544,8 +1556,12 @@ impl NntpConn<ReadOnly> {
         &mut self,
         group: &str,
     ) -> Result<GroupInfo, NntpError> {
+        if self.is_poisoned() {
+            return Err(NntpError::ConnectionPoisoned);
+        }
         validate_token_arg(group)?;
         let cmd = format!("GROUP {group}");
+        self.in_flight = true;
         self.send_readonly_one(&cmd).await?;
         let (mut code, mut line, _) = self.read_status_line().await?;
         if code == 480 && self.handle_on_demand_480().await? {
@@ -1555,8 +1571,10 @@ impl NntpConn<ReadOnly> {
             line = rl;
         }
         if code != 211 {
+            self.in_flight = false;
             return Err(NntpError::Protocol { code, line });
         }
+        self.in_flight = false;
         let mut parts = line.split_ascii_whitespace();
         let _code = parts.next();
         let count = parts
@@ -1622,6 +1640,9 @@ impl NntpConn<ReadOnly> {
         ranges: &[(u32, u32)],
         max_in_flight: usize,
     ) -> Result<OverBatchOutput, NntpError> {
+        if self.is_poisoned() {
+            return Err(NntpError::ConnectionPoisoned);
+        }
         let window = max_in_flight.clamp(1, MAX_IN_FLIGHT_DEFAULT);
         let mut out = OverBatchOutput::default();
         let fmt = self.caps.overview_fmt.clone();
@@ -1631,6 +1652,7 @@ impl NntpConn<ReadOnly> {
                 .iter()
                 .map(|&(lo, hi)| format!("OVER {lo}-{hi}"))
                 .collect();
+            self.in_flight = true;
             self.send_readonly_batch(&cmds).await?;
 
             let mut over_unsupported = false;
@@ -1666,6 +1688,7 @@ impl NntpConn<ReadOnly> {
                     }
                 }
             }
+            self.in_flight = false;
             if over_unsupported {
                 return Err(NntpError::OverUnsupported);
             }
@@ -1687,6 +1710,9 @@ impl NntpConn<ReadOnly> {
         ranges: &[(u32, u32)],
         max_in_flight: usize,
     ) -> Result<(Vec<(u32, String)>, u64), NntpError> {
+        if self.is_poisoned() {
+            return Err(NntpError::ConnectionPoisoned);
+        }
         validate_token_arg(field)?;
         let window = max_in_flight.clamp(1, MAX_IN_FLIGHT_DEFAULT);
         let mut pairs = Vec::new();
@@ -1697,6 +1723,7 @@ impl NntpConn<ReadOnly> {
                 .iter()
                 .map(|&(lo, hi)| format!("HDR {field} {lo}-{hi}"))
                 .collect();
+            self.in_flight = true;
             self.send_readonly_batch(&cmds).await?;
 
             for _ in chunk {
@@ -1726,6 +1753,7 @@ impl NntpConn<ReadOnly> {
                     }
                 }
             }
+            self.in_flight = false;
         }
 
         Ok((pairs, wire_bytes))
@@ -1812,6 +1840,9 @@ impl NntpConn<ReadOnly> {
         nums: &[u32],
         batch_size: usize,
     ) -> Result<Vec<(u32, ArticleResult)>, NntpError> {
+        if self.is_poisoned() {
+            return Err(NntpError::ConnectionPoisoned);
+        }
         if nums.is_empty() {
             return Ok(Vec::new());
         }
@@ -1823,6 +1854,7 @@ impl NntpConn<ReadOnly> {
                 .iter()
                 .map(|&n| format!("ARTICLE {n}"))
                 .collect();
+            self.in_flight = true;
             self.send_readonly_batch(&cmds).await?;
 
             for &num in chunk {
@@ -1858,6 +1890,7 @@ impl NntpConn<ReadOnly> {
                     }
                 }
             }
+            self.in_flight = false;
         }
         Ok(out)
     }
@@ -1872,23 +1905,31 @@ impl NntpConn<ReadOnly> {
         &mut self,
         mid: &str,
     ) -> Result<ArticleResult, NntpError> {
+        if self.is_poisoned() {
+            return Err(NntpError::ConnectionPoisoned);
+        }
         let bracketed = format_bracketed_mid(mid)?;
         let cmd = format!("ARTICLE {bracketed}");
+        self.in_flight = true;
         self.send_readonly_one(&cmd).await?;
         let (code, line, slen) = self.read_status_line().await?;
         match code {
             220 => {
                 let (raw, mlen) =
                     self.read_multiline_unstuffed().await?;
+                self.in_flight = false;
                 Ok(ArticleResult::Found {
                     raw,
                     wire_bytes: slen + mlen,
                 })
             }
-            420 | 423 | 430 => Ok(ArticleResult::NotFound {
-                code,
-                wire_bytes: slen,
-            }),
+            420 | 423 | 430 => {
+                self.in_flight = false;
+                Ok(ArticleResult::NotFound {
+                    code,
+                    wire_bytes: slen,
+                })
+            }
             _ => {
                 self.poisoned = true;
                 Err(NntpError::Protocol { code, line })
@@ -1907,6 +1948,9 @@ impl NntpConn<ReadOnly> {
         mids: &[String],
         max_in_flight: usize,
     ) -> Result<Vec<(String, ArticleResult)>, NntpError> {
+        if self.is_poisoned() {
+            return Err(NntpError::ConnectionPoisoned);
+        }
         if mids.is_empty() {
             return Ok(Vec::new());
         }
@@ -1919,6 +1963,7 @@ impl NntpConn<ReadOnly> {
                 let b = format_bracketed_mid(mid)?;
                 cmds.push(format!("ARTICLE {b}"));
             }
+            self.in_flight = true;
             self.send_readonly_batch(&cmds).await?;
 
             for mid in chunk {
@@ -1954,6 +1999,7 @@ impl NntpConn<ReadOnly> {
                     }
                 }
             }
+            self.in_flight = false;
         }
         Ok(out)
     }
@@ -1964,7 +2010,7 @@ impl NntpConn<ReadOnly> {
     ///
     /// Returns [`NntpError`] if writing `QUIT` fails.
     pub async fn quit(mut self) -> Result<VerbAudit, NntpError> {
-        if !self.poisoned {
+        if !self.is_poisoned() {
             let _ = self.send_readonly_one("QUIT").await;
             let _ = self.read_status_line().await;
         }

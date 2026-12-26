@@ -78,6 +78,7 @@ use crate::topics::{
 };
 
 const MAX_CONCURRENT_SESSIONS: usize = 64;
+const MAX_IN_FLIGHT_PER_CONN: usize = 16;
 
 type HandlerFuture<'a> =
     Pin<Box<dyn Future<Output = RawFrame> + Send + 'a>>;
@@ -91,14 +92,12 @@ type MethodHandler = for<'a> fn(
 struct RequestContext<'a> {
     id: u64,
     state: &'a Arc<ServerState>,
-    active_session: &'a mut Option<ActiveSession>,
+    stage_session: Option<&'a str>,
 }
 
 impl RequestContext<'_> {
-    fn stage_session(&self) -> Option<&str> {
-        self.active_session
-            .as_ref()
-            .and_then(ActiveSession::stage_id)
+    const fn stage_session(&self) -> Option<&str> {
+        self.stage_session
     }
 }
 
@@ -419,15 +418,17 @@ fn dispatch_group_backfill<'a>(
 
 fn dispatch_hello<'a>(
     ctx: RequestContext<'a>,
-    params: serde_json::Value,
+    _params: serde_json::Value,
     _blob: Vec<u8>,
 ) -> HandlerFuture<'a> {
-    Box::pin(handle_hello(
-        ctx.id,
-        params,
-        ctx.state,
-        ctx.active_session,
-    ))
+    Box::pin(async move {
+        error_frame(
+            Some(ctx.id),
+            RpcErrorCode::InternalError,
+            "hello must be handled on the connection control loop"
+                .to_owned(),
+        )
+    })
 }
 
 fn dispatch_ping<'a>(
@@ -774,6 +775,9 @@ async fn handle_connection(
     });
 
     let mut active_session: Option<ActiveSession> = None;
+    let req_permits =
+        Arc::new(Semaphore::new(MAX_IN_FLIGHT_PER_CONN));
+    let mut in_flight: JoinSet<()> = JoinSet::new();
 
     loop {
         let frame_res = tokio::select! {
@@ -781,6 +785,11 @@ async fn handle_connection(
                 if changed.is_err() || *shutdown_rx.borrow() {
                     break;
                 }
+                continue;
+            }
+            Some(_) = in_flight.join_next(),
+                if !in_flight.is_empty() =>
+            {
                 continue;
             }
             res = read_frame(&mut rd) => res,
@@ -836,20 +845,81 @@ async fn handle_connection(
                 }
             };
 
-        let is_hello = req.m == "hello";
-        let reply =
-            dispatch(req, frame.blob, &state, &mut active_session)
-                .await;
-        let reply_ok = reply.kind == FrameKind::Response;
+        if req.m == "hello" {
+            // Drain any in-flight handlers before mutating session
+            // ownership on re-hello.
+            while in_flight.join_next().await.is_some() {}
+            let reply = handle_hello(
+                req.i,
+                req.p,
+                &state,
+                &mut active_session,
+            )
+            .await;
+            let reply_ok = reply.kind == FrameKind::Response;
+            if reply_tx.send(reply).await.is_err() {
+                debug!("failed enqueueing hello reply frame");
+                break;
+            }
+            if reply_ok {
+                handshaked.store(true, Ordering::Release);
+            }
+            continue;
+        }
 
-        if reply_tx.send(reply).await.is_err() {
-            debug!("failed enqueueing reply frame");
+        if active_session.is_none() {
+            let err = error_frame(
+                Some(req.i),
+                RpcErrorCode::HelloRequired,
+                format!(
+                    "must complete hello handshake before '{}'",
+                    req.m
+                ),
+            );
+            if reply_tx.send(err).await.is_err() {
+                break;
+            }
+            continue;
+        }
+
+        let Some(handler) = state.registry.get(&req.m) else {
+            let err = error_frame(
+                Some(req.i),
+                RpcErrorCode::UnknownMethod,
+                format!("unknown method '{}'", req.m),
+            );
+            if reply_tx.send(err).await.is_err() {
+                break;
+            }
+            continue;
+        };
+
+        let Ok(permit) =
+            Arc::clone(&req_permits).acquire_owned().await
+        else {
             break;
-        }
-        if is_hello && reply_ok {
-            handshaked.store(true, Ordering::Release);
-        }
+        };
+        let st = Arc::clone(&state);
+        let tx = reply_tx.clone();
+        let stage_sess = active_session
+            .as_ref()
+            .and_then(ActiveSession::stage_id)
+            .map(str::to_owned);
+        let blob = frame.blob;
+        in_flight.spawn(async move {
+            let _permit = permit;
+            let ctx = RequestContext {
+                id: req.i,
+                state: &st,
+                stage_session: stage_sess.as_deref(),
+            };
+            let reply = handler(ctx, req.p, blob).await;
+            let _ = tx.send(reply).await;
+        });
     }
+
+    in_flight.abort_all();
+    while in_flight.join_next().await.is_some() {}
 
     drop(reply_tx);
     let _ = writer_task.await;
@@ -863,39 +933,6 @@ async fn handle_connection(
         })
         .await;
     }
-}
-
-async fn dispatch(
-    req: RequestEnvelope,
-    blob: Vec<u8>,
-    state: &Arc<ServerState>,
-    active_session: &mut Option<ActiveSession>,
-) -> RawFrame {
-    if req.m != "hello" && active_session.is_none() {
-        return error_frame(
-            Some(req.i),
-            RpcErrorCode::HelloRequired,
-            format!(
-                "must complete hello handshake before '{}'",
-                req.m
-            ),
-        );
-    }
-
-    let Some(handler) = state.registry.get(&req.m) else {
-        return error_frame(
-            Some(req.i),
-            RpcErrorCode::UnknownMethod,
-            format!("unknown method '{}'", req.m),
-        );
-    };
-
-    let ctx = RequestContext {
-        id: req.i,
-        state,
-        active_session,
-    };
-    handler(ctx, req.p, blob).await
 }
 
 async fn handle_hello(
@@ -1918,6 +1955,45 @@ mod tests {
             server_rt: Arc::new(StdMutex::new(HashMap::new())),
             registry: MethodRegistry::default_registry(),
         })
+    }
+
+    async fn dispatch(
+        req: RequestEnvelope,
+        blob: Vec<u8>,
+        state: &Arc<ServerState>,
+        active_session: &mut Option<ActiveSession>,
+    ) -> RawFrame {
+        if req.m == "hello" {
+            return handle_hello(req.i, req.p, state, active_session)
+                .await;
+        }
+        if active_session.is_none() {
+            return error_frame(
+                Some(req.i),
+                RpcErrorCode::HelloRequired,
+                format!(
+                    "must complete hello handshake before '{}'",
+                    req.m
+                ),
+            );
+        }
+        let Some(handler) = state.registry.get(&req.m) else {
+            return error_frame(
+                Some(req.i),
+                RpcErrorCode::UnknownMethod,
+                format!("unknown method '{}'", req.m),
+            );
+        };
+        let stage_sess = active_session
+            .as_ref()
+            .and_then(ActiveSession::stage_id)
+            .map(str::to_owned);
+        let ctx = RequestContext {
+            id: req.i,
+            state,
+            stage_session: stage_sess.as_deref(),
+        };
+        handler(ctx, req.p, blob).await
     }
 
     #[tokio::test]

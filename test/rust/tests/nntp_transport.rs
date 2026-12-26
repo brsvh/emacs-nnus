@@ -656,3 +656,136 @@ async fn cli_config_auth_and_server_subcommands_redact_and_browse()
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pool_cancellation_discards_dirty_socket_without_desync()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let conn_seq = Arc::new(AtomicUsize::new(0));
+    let conn_seq_srv = Arc::clone(&conn_seq);
+
+    let srv_handle = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            let seq = conn_seq_srv.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let (rd, mut wr) = socket.into_split();
+                let mut reader = BufReader::new(rd);
+                let _ =
+                    wr.write_all(b"200 cancel-mock ready\r\n").await;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    let Ok(n) = reader.read_line(&mut line).await
+                    else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    let cmd = line.trim().to_ascii_uppercase();
+                    if cmd.starts_with("MODE READER") {
+                        let _ = wr.write_all(b"200 ok\r\n").await;
+                    } else if cmd.starts_with("CAPABILITIES") {
+                        let _ = wr
+                            .write_all(
+                                concat!(
+                                    "101 caps\r\nVERSION 2\r\n",
+                                    "READER\r\nOVER\r\n",
+                                    "LIST ACTIVE OVERVIEW.FMT\r\n",
+                                    ".\r\n"
+                                )
+                                .as_bytes(),
+                            )
+                            .await;
+                    } else if cmd.starts_with("LIST OVERVIEW.FMT") {
+                        let _ = wr
+                            .write_all(
+                                concat!(
+                                    "215 fmt\r\nSubject:\r\n",
+                                    "From:\r\nDate:\r\n",
+                                    "Message-ID:\r\nReferences:\r\n",
+                                    ":bytes\r\n:lines\r\n.\r\n"
+                                )
+                                .as_bytes(),
+                            )
+                            .await;
+                    } else if cmd.starts_with("LIST ACTIVE") {
+                        if seq == 0 {
+                            // Send partial multiline then stall so
+                            // caller cancels mid-response.
+                            let _ = wr
+                                .write_all(
+                                    concat!(
+                                        "215 active\r\n",
+                                        "comp.stale.one 10 1 y\r\n"
+                                    )
+                                    .as_bytes(),
+                                )
+                                .await;
+                            tokio::time::sleep(Duration::from_secs(
+                                5,
+                            ))
+                            .await;
+                            break;
+                        }
+                        let _ = wr
+                            .write_all(
+                                concat!(
+                                    "215 active\r\n",
+                                    "comp.fresh.ok 20 1 y\r\n",
+                                    ".\r\n"
+                                )
+                                .as_bytes(),
+                            )
+                            .await;
+                    } else if cmd.starts_with("QUIT") {
+                        let _ = wr.write_all(b"205 bye\r\n").await;
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let cfg = NntpConnectConfig::plain_endpoint(
+        &addr.to_string(),
+        Duration::from_secs(5),
+    )?;
+    let pool = ServerPool::new(cfg, None, 1, Duration::from_secs(60));
+
+    // 1. Cancel mid-LIST ACTIVE after partial response bytes arrive.
+    let timed_out = tokio::time::timeout(
+        Duration::from_millis(120),
+        pool.with_retry(|c| {
+            Box::pin(async move { c.list_active().await })
+        }),
+    )
+    .await;
+    assert!(timed_out.is_err(), "expected mid-response cancellation");
+
+    // 2. Cancelled socket is dropped, never returned to idle.
+    assert_eq!(pool.idle_count(), 0);
+    assert_eq!(pool.in_use_count(), 0);
+
+    // 3. Subsequent request opens a fresh socket with zero desync.
+    let groups = pool
+        .with_retry(|c| {
+            Box::pin(async move { c.list_active().await })
+        })
+        .await?;
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].name, "comp.fresh.ok");
+    assert_eq!(conn_seq.load(Ordering::SeqCst), 2);
+    assert_eq!(pool.idle_count(), 1);
+
+    srv_handle.abort();
+    Ok(())
+}
