@@ -512,6 +512,43 @@ pub async fn sync_nntp_active_list(
     })
 }
 
+/// Fetch raw read-only `LIST ACTIVE` entries from an NNTP server
+/// without modifying `group_info` (used for bogus-group detection).
+///
+/// # Errors
+///
+/// Returns [`SyncError`] on network, authentication, or protocol
+/// failure.
+pub async fn fetch_nntp_active_entries(
+    resolved: &ResolvedNntpServer,
+    pool: Option<&ServerPool>,
+) -> Result<Vec<ActiveGroupEntry>, SyncError> {
+    let active = if let Some(p) = pool {
+        p.with_retry(|conn| {
+            Box::pin(async move { conn.list_active().await })
+        })
+        .await?
+    } else {
+        let mut conn = NntpConn::connect_readonly_configured(
+            resolved.connect.clone(),
+            resolved.auth.clone(),
+        )
+        .await?;
+        let list = conn.list_active().await?;
+        let _ = conn.quit().await?;
+        list
+    };
+    Ok(active
+        .into_iter()
+        .map(|g| ActiveGroupEntry {
+            name: g.name,
+            low: i64::try_from(g.low).unwrap_or(i64::MAX),
+            high: i64::try_from(g.high).unwrap_or(i64::MAX),
+            status: g.status,
+        })
+        .collect())
+}
+
 /// Synchronize NNTP overview headers into `db_path` using pipelined
 /// `OVER` (with automatic `HDR` fallback, Linux `TCP_QUICKACK`,
 /// numbering-reset epoch remap, `overview_depth` sliding window, and

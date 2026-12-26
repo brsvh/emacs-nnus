@@ -39,9 +39,12 @@ use nnus_proto::{
     HelloResult, MAX_BLOB_BYTES, PROTOCOL_VERSION, PingMode,
     PingParams, PingResult, ProtoError, RawFrame, RequestEnvelope,
     ResponseEnvelope, RpcErrorCode, STAGE_THRESHOLD_BYTES,
-    is_valid_session_id,
+    ServerStateEvent, is_valid_session_id,
 };
-use nnus_store::{StoreReader, StoreWriter};
+use nnus_store::{
+    SERVER_STATE_DISABLED, SERVER_STATE_ERROR, StoreReader,
+    StoreWriter,
+};
 use nnus_sync::NntpRuntime;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -61,6 +64,12 @@ use crate::groups::{
     map_sync_err_code,
 };
 use crate::runtime::{DaemonPaths, InstanceLock};
+use crate::servers::{
+    handle_group_bogus, handle_server_browse, handle_server_close,
+    handle_server_compact, handle_server_copy, handle_server_list,
+    handle_server_open, handle_server_reload, handle_server_remove,
+    handle_server_status, handle_server_upsert, handle_server_yank,
+};
 use crate::stage::{StageManager, StagePinGuard};
 use crate::topics::{
     handle_topic_create, handle_topic_delete, handle_topic_hide,
@@ -152,8 +161,116 @@ impl MethodRegistry {
         reg.register("topic.move", dispatch_topic_move);
         reg.register("topic.indent", dispatch_topic_indent);
         reg.register("topic.hide", dispatch_topic_hide);
+        reg.register("server.list", dispatch_server_list);
+        reg.register("server.status", dispatch_server_status);
+        reg.register("server.open", dispatch_server_open);
+        reg.register("server.close", dispatch_server_close);
+        reg.register("server.browse", dispatch_server_browse);
+        reg.register("server.reload", dispatch_server_reload);
+        reg.register("server.upsert", dispatch_server_upsert);
+        reg.register("server.copy", dispatch_server_copy);
+        reg.register("server.remove", dispatch_server_remove);
+        reg.register("server.yank", dispatch_server_yank);
+        reg.register("server.compact", dispatch_server_compact);
+        reg.register("group.bogus", dispatch_group_bogus);
         reg
     }
+}
+
+fn dispatch_server_list<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_server_list(ctx.id, params, ctx.state))
+}
+
+fn dispatch_server_status<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_server_status(ctx.id, params, ctx.state))
+}
+
+fn dispatch_server_open<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_server_open(ctx.id, params, ctx.state))
+}
+
+fn dispatch_server_close<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_server_close(ctx.id, params, ctx.state))
+}
+
+fn dispatch_server_browse<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_server_browse(ctx.id, params, ctx.state))
+}
+
+fn dispatch_server_reload<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_server_reload(ctx.id, params, ctx.state))
+}
+
+fn dispatch_server_upsert<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_server_upsert(ctx.id, params, ctx.state))
+}
+
+fn dispatch_server_copy<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_server_copy(ctx.id, params, ctx.state))
+}
+
+fn dispatch_server_remove<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_server_remove(ctx.id, params, ctx.state))
+}
+
+fn dispatch_server_yank<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_server_yank(ctx.id, params, ctx.state))
+}
+
+fn dispatch_server_compact<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_server_compact(ctx.id, params, ctx.state))
+}
+
+fn dispatch_group_bogus<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_group_bogus(ctx.id, params, ctx.state))
 }
 
 fn dispatch_topic_list<'a>(
@@ -362,10 +479,17 @@ fn dispatch_article_raw<'a>(
 
 pub(crate) type KillRing = Arc<StdMutex<Vec<Vec<(i64, i64)>>>>;
 
+#[derive(Debug, Clone)]
+pub(crate) struct ServerRuntimeInfo {
+    pub(crate) state: String,
+    pub(crate) last_error: Option<String>,
+}
+
 #[derive(Debug)]
 pub(crate) struct ServerState {
     pub(crate) meta_db_file: PathBuf,
     pub(crate) cache_pack_dir: PathBuf,
+    pub(crate) config_file: PathBuf,
     pub(crate) stage: Arc<StageManager>,
     pub(crate) restore_lock: Arc<AsyncMutex<()>>,
     pub(crate) sync_lock: Arc<AsyncMutex<()>>,
@@ -375,7 +499,84 @@ pub(crate) struct ServerState {
     pub(crate) kill_ring: KillRing,
     pub(crate) show_empty_topics: Arc<AtomicBool>,
     pub(crate) nntp: Arc<NntpRuntime>,
+    pub(crate) server_rt:
+        Arc<StdMutex<HashMap<i64, ServerRuntimeInfo>>>,
     registry: MethodRegistry,
+}
+
+impl ServerState {
+    pub(crate) fn effective_server_state(
+        &self,
+        sid: i64,
+        kind: &str,
+        db_state: i64,
+    ) -> (String, Option<String>) {
+        if kind == "local" {
+            return ("opened".to_owned(), None);
+        }
+        let guard = match self.server_rt.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(info) = guard.get(&sid) {
+            return (info.state.clone(), info.last_error.clone());
+        }
+        let st = match db_state {
+            SERVER_STATE_DISABLED => "denied",
+            SERVER_STATE_ERROR => "error",
+            _ => "closed",
+        };
+        (st.to_owned(), None)
+    }
+
+    pub(crate) fn is_server_denied(
+        &self,
+        sid: i64,
+        db_state: i64,
+    ) -> bool {
+        let guard = match self.server_rt.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(info) = guard.get(&sid) {
+            return info.state == "denied";
+        }
+        db_state == SERVER_STATE_DISABLED
+    }
+
+    pub(crate) fn set_server_runtime_state(
+        &self,
+        sid: i64,
+        state: &str,
+        last_error: Option<String>,
+    ) {
+        {
+            let mut guard = match self.server_rt.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.insert(
+                sid,
+                ServerRuntimeInfo {
+                    state: state.to_owned(),
+                    last_error: last_error.clone(),
+                },
+            );
+        }
+        self.events.emit_server_state(ServerStateEvent {
+            sid,
+            state: state.to_owned(),
+            error: last_error,
+        });
+    }
+
+    pub(crate) fn clear_server_runtime_state(&self, sid: i64) {
+        let mut guard = match self.server_rt.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.remove(&sid);
+    }
 }
 
 /// Bind the Unix domain socket, accept sessions, and shut down
@@ -443,6 +644,7 @@ pub(crate) async fn serve(
     let state = Arc::new(ServerState {
         meta_db_file: paths.meta_db_file.clone(),
         cache_pack_dir: paths.cache_pack_dir.clone(),
+        config_file: paths.config_file.clone(),
         stage,
         restore_lock: Arc::new(AsyncMutex::new(())),
         sync_lock: Arc::new(AsyncMutex::new(())),
@@ -452,6 +654,7 @@ pub(crate) async fn serve(
         kill_ring: Arc::new(StdMutex::new(Vec::new())),
         show_empty_topics: Arc::new(AtomicBool::new(true)),
         nntp,
+        server_rt: Arc::new(StdMutex::new(HashMap::new())),
         registry: MethodRegistry::default_registry(),
     });
     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_SESSIONS));
@@ -1700,6 +1903,7 @@ mod tests {
         Arc::new(ServerState {
             meta_db_file: dir.join("meta.sqlite"),
             cache_pack_dir: dir.join("cache"),
+            config_file: dir.join("config.toml"),
             stage,
             restore_lock: Arc::new(AsyncMutex::new(())),
             sync_lock: Arc::new(AsyncMutex::new(())),
@@ -1711,6 +1915,7 @@ mod tests {
             nntp: Arc::new(NntpRuntime::new(
                 nnus_core::NnusConfig::default(),
             )),
+            server_rt: Arc::new(StdMutex::new(HashMap::new())),
             registry: MethodRegistry::default_registry(),
         })
     }

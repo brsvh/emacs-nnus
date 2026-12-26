@@ -42,9 +42,9 @@ pub use nntp::{
     ActiveListSyncReport, BackfillConfig, BackfillReport,
     DescribeGroupsReport, NntpBenchReport, OverviewSyncReport,
     ServerTestReport, SyncConfig, backfill_nntp_group,
-    bench_nntp_overview_readonly, fetch_nntp_descriptions,
-    fetch_nntp_descriptions_configured, sync_nntp_active_list,
-    sync_nntp_overviews, test_nntp_server,
+    bench_nntp_overview_readonly, fetch_nntp_active_entries,
+    fetch_nntp_descriptions, fetch_nntp_descriptions_configured,
+    sync_nntp_active_list, sync_nntp_overviews, test_nntp_server,
 };
 pub use runtime::{
     NntpRuntime, ResolvedNntpServer, write_config_atomic,

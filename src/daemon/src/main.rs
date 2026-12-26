@@ -19,6 +19,7 @@ mod events;
 mod groups;
 mod runtime;
 mod server;
+mod servers;
 mod stage;
 mod topics;
 

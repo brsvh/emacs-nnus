@@ -81,6 +81,7 @@ EXTRA_DIST = \
 	src/daemon/src/main.rs \
 	src/daemon/src/runtime.rs \
 	src/daemon/src/server.rs \
+	src/daemon/src/servers.rs \
 	src/daemon/src/stage.rs \
 	src/daemon/src/topics.rs \
 	src/mime/Cargo.toml \

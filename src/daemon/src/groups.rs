@@ -316,16 +316,47 @@ pub(crate) async fn handle_group_describe(
         });
 
     if need_refresh {
-        // Group NNTP targets by (server_name, server_config) so we
-        // send one LIST NEWSGROUPS per server (or wildmat for 1).
-        let mut by_server: BTreeMap<(String, String), Vec<String>> =
-            BTreeMap::new();
+        // Group NNTP targets by (server_id, server_name, config) so
+        // we skip denied servers and send one LIST NEWSGROUPS each.
+        let db_check = state.meta_db_file.clone();
+        let db_states: BTreeMap<i64, i64> =
+            tokio::task::spawn_blocking(move || {
+                open_or_init_reader(&db_check)
+                    .and_then(|r| {
+                        r.server_list().map_err(|e| {
+                            (
+                                RpcErrorCode::StoreError,
+                                format!("server.list failed: {e}"),
+                            )
+                        })
+                    })
+                    .map(|rows| {
+                        rows.into_iter()
+                            .map(|s| (s.id, s.state))
+                            .collect()
+                    })
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+
+        let mut by_server: BTreeMap<
+            (i64, String, String),
+            Vec<String>,
+        > = BTreeMap::new();
         for t in &targets {
             if t.server_kind != "nntp" {
                 continue;
             }
+            let sid_i64 = t.server_id.get();
+            let db_st = db_states.get(&sid_i64).copied().unwrap_or(0);
+            if state.is_server_denied(sid_i64, db_st) {
+                continue;
+            }
             by_server
                 .entry((
+                    sid_i64,
                     t.server_name.clone(),
                     t.server_config.clone(),
                 ))
@@ -333,7 +364,7 @@ pub(crate) async fn handle_group_describe(
                 .push(t.group_name.clone());
         }
 
-        for ((srv_name, srv_cfg), gnames) in by_server {
+        for ((_sid_i64, srv_name, srv_cfg), gnames) in by_server {
             let resolved = match state
                 .nntp
                 .resolve_nntp_server(&srv_name, Some(&srv_cfg))
@@ -540,9 +571,37 @@ async fn run_sync_job(
         error: None,
     });
 
+    let db_check = state.meta_db_file.clone();
+    let db_states: BTreeMap<i64, i64> =
+        tokio::task::spawn_blocking(move || {
+            open_or_init_reader(&db_check)
+                .and_then(|r| {
+                    r.server_list().map_err(|e| {
+                        (
+                            RpcErrorCode::StoreError,
+                            format!("server.list failed: {e}"),
+                        )
+                    })
+                })
+                .map(|rows| {
+                    rows.into_iter()
+                        .map(|s| (s.id, s.state))
+                        .collect()
+                })
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+
     let nntp_targets: Vec<GroupSyncTarget> = targets
         .into_iter()
-        .filter(|t| t.server_kind == "nntp")
+        .filter(|t| {
+            let sid_i64 = t.server_id.get();
+            let db_st = db_states.get(&sid_i64).copied().unwrap_or(0);
+            t.server_kind == "nntp"
+                && !state.is_server_denied(sid_i64, db_st)
+        })
         .collect();
     let total = nntp_targets.len() as u64;
     let mut done = 0u64;
@@ -562,6 +621,11 @@ async fn run_sync_job(
                     error = %err,
                     "sync.now server resolution failed"
                 );
+                state.set_server_runtime_state(
+                    t.server_id.get(),
+                    "error",
+                    Some(err.to_string()),
+                );
                 last_err = Some(err.to_string());
                 continue;
             }
@@ -574,6 +638,11 @@ async fn run_sync_job(
 
         match sync_nntp_overviews(&state.meta_db_file, &cfg).await {
             Ok(_rep) => {
+                state.set_server_runtime_state(
+                    t.server_id.get(),
+                    "opened",
+                    None,
+                );
                 done += 1;
                 state.events.emit_sync_progress(
                     SyncProgressEvent {
@@ -598,6 +667,11 @@ async fn run_sync_job(
                     group = %t.group_name,
                     error = %err,
                     "sync.now group failed"
+                );
+                state.set_server_runtime_state(
+                    t.server_id.get(),
+                    "error",
+                    Some(err.to_string()),
                 );
                 last_err = Some(err.to_string());
             }

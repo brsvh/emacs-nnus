@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use nnus_proto::{
     EventEnvelope, FrameKind, GroupCountsEvent, JobStateEvent,
-    RawFrame, SyncProgressEvent,
+    RawFrame, ServerStateEvent, SyncProgressEvent,
 };
 use serde::Serialize;
 use tokio::sync::broadcast;
@@ -139,6 +139,12 @@ impl EventHub {
     /// rate limiting).
     pub(crate) fn emit_job_state(&self, ev: JobStateEvent) {
         self.emit("job.state", &ev);
+    }
+
+    /// Broadcast a `server.state` lifecycle transition (never dropped
+    /// by rate limiting).
+    pub(crate) fn emit_server_state(&self, ev: ServerStateEvent) {
+        self.emit("server.state", &ev);
     }
 }
 

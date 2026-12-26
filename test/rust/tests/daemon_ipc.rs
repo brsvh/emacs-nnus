@@ -1292,3 +1292,358 @@ fn daemon_startup_syncs_config_and_maps_auth_failed()
     assert_eq!(code2, 0);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_server_lifecycle_browse_pagination_and_config_edit()
+-> Result<(), String> {
+    use nnus_testkit::mock_nntp::{
+        MockGroup, MockNntpServer, MockNntpState,
+    };
+    use std::collections::BTreeMap;
+
+    let Some(nnusd) = find_bin("NNUSD_BIN", "nnusd") else {
+        return Ok(());
+    };
+    let Some(nnusctl) = find_bin("NNUSCTL_BIN", "nnusctl") else {
+        return Ok(());
+    };
+
+    let mut mock_state = MockNntpState::default();
+    for (name, status) in [
+        ("comp.emacs", "y"),
+        ("comp.lang.rust", "m"),
+        ("comp.readonly", "n"),
+        ("comp.removed", "x"),
+    ] {
+        mock_state.groups.insert(
+            name.to_owned(),
+            MockGroup {
+                low: 1,
+                high: 42,
+                status: Some(status.to_owned()),
+                description: Some(format!("Desc for {name}")),
+                articles: BTreeMap::new(),
+            },
+        );
+    }
+    let mock = MockNntpServer::start(mock_state)
+        .await
+        .map_err(|e| e.to_string())?;
+    let port: u16 = mock
+        .endpoint()
+        .rsplit(':')
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or("bad mock port")?;
+
+    let root = make_temp_dir(&env::temp_dir(), "srv-rpc")?;
+    let db = root.join("meta.sqlite");
+    let sock = root.join("nnusd.sock");
+    let cfg_file = root.join("config.toml");
+
+    fs::write(
+        &cfg_file,
+        format!(
+            concat!(
+                "[general]\n",
+                "default_overview_depth = 200\n\n",
+                "[servers.mock-nntp]\n",
+                "kind = \"nntp\"\n",
+                "host = \"127.0.0.1\"\n",
+                "port = {port}\n",
+                "tls = \"none\"\n",
+                "compress = \"off\"\n",
+                "read_only = true\n"
+            ),
+            port = port,
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut daemon = DaemonGuard::spawn_with_config(
+        &nnusd,
+        &sock,
+        Some(&db),
+        Some(&cfg_file),
+        None,
+        &root,
+        root.clone(),
+    )?;
+
+    let rpc_ok = |method: &str, params: &str| {
+        let out = Command::new(&nnusctl)
+            .args(["rpc", "--socket"])
+            .arg(&sock)
+            .args([method, params])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(format!(
+                "rpc {method} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        serde_json::from_slice::<serde_json::Value>(&out.stdout)
+            .map_err(|e| e.to_string())
+    };
+
+    // 1. server.list & server.status
+    let list = rpc_ok("server.list", "{}")?;
+    let rows = list["rows"].as_array().ok_or("server rows")?;
+    let mock_row = rows
+        .iter()
+        .find(|r| r[2].as_str() == Some("mock-nntp"))
+        .ok_or("missing mock-nntp")?;
+    let sid = mock_row[0].as_i64().ok_or("mock sid")?;
+    assert_eq!(mock_row[3].as_str(), Some("closed"));
+
+    // Connect raw subscriber stream to verify `server.state` events.
+    let read_frame =
+        |stream: &mut UnixStream| -> Result<RawFrame, String> {
+            use std::io::Read as _;
+            let mut hdr = [0u8; nnus_proto::HEADER_LEN];
+            stream.read_exact(&mut hdr).map_err(|e| e.to_string())?;
+            let parsed = nnus_proto::FrameHeader::decode(&hdr)
+                .map_err(|e| e.to_string())?;
+            let mut json = vec![0u8; parsed.json_len];
+            stream
+                .read_exact(&mut json)
+                .map_err(|e| e.to_string())?;
+            let mut blob = vec![0u8; parsed.blob_len];
+            stream
+                .read_exact(&mut blob)
+                .map_err(|e| e.to_string())?;
+            Ok(RawFrame {
+                kind: parsed.kind,
+                json,
+                blob,
+            })
+        };
+    let mut sub =
+        UnixStream::connect(&sock).map_err(|e| e.to_string())?;
+    sub.set_read_timeout(Some(Duration::from_secs(3)))
+        .map_err(|e| e.to_string())?;
+    let hello = RawFrame::from_json(
+        FrameKind::Request,
+        &serde_json::json!({
+            "i": 1,
+            "m": "hello",
+            "p": {"proto": 1, "client": "test", "session": "ev-srv"}
+        }),
+        Vec::new(),
+    )
+    .map_err(|e| e.to_string())?;
+    let mut wire = Vec::new();
+    hello.encode_into(&mut wire).map_err(|e| e.to_string())?;
+    sub.write_all(&wire).map_err(|e| e.to_string())?;
+    let _ = read_frame(&mut sub)?;
+
+    // 2. server.open -> emits server.state=opened and caches caps.
+    let opened =
+        rpc_ok("server.open", &format!(r#"{{"sid":{sid}}}"#))?;
+    assert_eq!(opened["state"], "opened");
+
+    let ev_open = read_frame(&mut sub)?;
+    assert_eq!(ev_open.kind, FrameKind::Event);
+    let ev_open_v: serde_json::Value =
+        serde_json::from_slice(&ev_open.json)
+            .map_err(|e| e.to_string())?;
+    assert_eq!(ev_open_v["m"], "server.state");
+    assert_eq!(ev_open_v["p"]["sid"], sid);
+    assert_eq!(ev_open_v["p"]["state"], "opened");
+
+    let st = rpc_ok("server.status", &format!(r#"{{"sid":{sid}}}"#))?;
+    assert_eq!(st["state"], "opened");
+    assert_eq!(st["name"], "mock-nntp");
+    assert!(st["caps"].is_object());
+
+    // 3. server.browse with refresh=true discovers 4 zombie groups,
+    //    paginates, filters by pattern, and returns active_status.
+    let br = rpc_ok(
+        "server.browse",
+        &format!(
+            r#"{{"sid":{sid},"refresh":true,"offset":0,"limit":2}}"#
+        ),
+    )?;
+    assert_eq!(br["total"], 4);
+    assert_eq!(br["discovered"], 4);
+    assert_eq!(br["rows"].as_array().map(Vec::len), Some(2));
+    assert_eq!(br["rows"][0][0], "comp.emacs");
+    assert_eq!(br["rows"][0][1], "y");
+    assert_eq!(br["rows"][0][5], 8);
+    assert_eq!(br["rows"][1][0], "comp.lang.rust");
+    assert_eq!(br["rows"][1][1], "m");
+
+    let br_p2 = rpc_ok(
+        "server.browse",
+        &serde_json::json!({
+            "sid": sid,
+            "offset": 2,
+            "limit": 2,
+            "pattern": "comp.*"
+        })
+        .to_string(),
+    )?;
+    assert_eq!(br_p2["total"], 4);
+    assert_eq!(br_p2["rows"][0][0], "comp.readonly");
+    assert_eq!(br_p2["rows"][0][1], "n");
+    assert_eq!(br_p2["rows"][1][0], "comp.removed");
+    assert_eq!(br_p2["rows"][1][1], "x");
+
+    // 4. Subscribe comp.emacs, comp.removed ('x'), and a nonexistent
+    //    group, then run group.bogus {refresh:true, kill:true}.
+    let _ = rpc_ok(
+        "group.subscribe",
+        &serde_json::json!({
+            "server": "mock-nntp",
+            "names": ["comp.emacs", "comp.removed", "comp.vanished"],
+            "level": 3
+        })
+        .to_string(),
+    )?;
+    let bogus = rpc_ok(
+        "group.bogus",
+        &format!(r#"{{"sid":{sid},"refresh":true,"kill":true}}"#),
+    )?;
+    let bogus_names: Vec<&str> = bogus["bogus"]
+        .as_array()
+        .ok_or("bogus array")?
+        .iter()
+        .filter_map(|v| v[2].as_str())
+        .collect();
+    assert!(bogus_names.contains(&"comp.removed"));
+    assert!(bogus_names.contains(&"comp.vanished"));
+    assert!(!bogus_names.contains(&"comp.emacs"));
+    assert_eq!(bogus["killed"].as_array().map(Vec::len), Some(2));
+
+    // 5. server.close {deny:true} blocks browse; remove_denials
+    //    restores closed state.
+    let denied = rpc_ok(
+        "server.close",
+        &format!(r#"{{"sid":{sid},"deny":true}}"#),
+    )?;
+    assert_eq!(denied["state"], "denied");
+    let br_denied = Command::new(&nnusctl)
+        .args(["rpc", "--socket"])
+        .arg(&sock)
+        .args(["server.browse", &format!(r#"{{"sid":{sid}}}"#)])
+        .output()
+        .map_err(|e| e.to_string())?;
+    assert!(!br_denied.status.success());
+
+    let cleared =
+        rpc_ok("server.close", r#"{"remove_denials":true}"#)?;
+    assert_eq!(cleared["state"], "closed");
+    let br_ok =
+        rpc_ok("server.browse", &format!(r#"{{"sid":{sid}}}"#))?;
+    assert_eq!(br_ok["total"], 5);
+
+    // 6. Foreign ad-hoc browse (`B`).
+    let foreign = rpc_ok(
+        "server.browse",
+        &serde_json::json!({
+            "foreign_host": "127.0.0.1",
+            "foreign_port": port,
+            "foreign_tls": "none",
+            "limit": 10
+        })
+        .to_string(),
+    )?;
+    assert_eq!(foreign["total"], 4);
+
+    // 7. Declarative config.toml edits: upsert, copy, remove, yank,
+    //    reload, and compact.
+    let added = rpc_ok(
+        "server.upsert",
+        &serde_json::json!({
+            "name": "extra-nntp",
+            "host": "127.0.0.1",
+            "port": port,
+            "tls": "none",
+            "compress": "off"
+        })
+        .to_string(),
+    )?;
+    let extra_sid = added["sid"].as_i64().ok_or("extra sid")?;
+    let copied = rpc_ok(
+        "server.copy",
+        &format!(r#"{{"sid":{extra_sid},"to":"extra-copy"}}"#),
+    )?;
+    let copy_sid = copied["sid"].as_i64().ok_or("copy sid")?;
+    let removed =
+        rpc_ok("server.remove", &format!(r#"{{"sid":{copy_sid}}}"#))?;
+    assert_eq!(removed["deleted_row"], true);
+    let removed_toml = removed["removed_toml"]
+        .as_str()
+        .ok_or("missing removed_toml")?;
+    let yanked = rpc_ok(
+        "server.yank",
+        &serde_json::json!({
+            "name": "extra-copy",
+            "toml": removed_toml
+        })
+        .to_string(),
+    )?;
+    assert_eq!(yanked["name"], "extra-copy");
+
+    let reloaded = rpc_ok("server.reload", "{}")?;
+    assert_eq!(reloaded["servers"], 3);
+
+    let compacted =
+        rpc_ok("server.compact", &format!(r#"{{"sid":{sid}}}"#))?;
+    assert_eq!(compacted["ok"], true);
+
+    // Confirm config.toml has zero secret/password keys.
+    let raw_toml =
+        fs::read_to_string(&cfg_file).map_err(|e| e.to_string())?;
+    assert!(!raw_toml.contains("password"));
+
+    // 8. 38,226-group cached browse first-page latency check.
+    {
+        let w = nnus_store::StoreWriter::open(&db)
+            .map_err(|e| e.to_string())?;
+        let big_sid = w
+            .upsert_server_config("nntp", "big-cache", "{}")
+            .map_err(|e| e.to_string())?;
+        let entries: Vec<nnus_store::ActiveGroupEntry> = (0..38_226)
+            .map(|i| nnus_store::ActiveGroupEntry {
+                name: format!("gmane.group.{i:05}"),
+                low: 1,
+                high: 100,
+                status: "m".to_owned(),
+            })
+            .collect();
+        w.upsert_active_groups(big_sid, entries, 1_766_700_000)
+            .map_err(|e| e.to_string())?;
+        w.shutdown().map_err(|e| e.to_string())?;
+
+        let t0 = Instant::now();
+        let big_page = rpc_ok(
+            "server.browse",
+            &format!(
+                r#"{{"sid":{},"offset":0,"limit":500}}"#,
+                big_sid.get()
+            ),
+        )?;
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(big_page["total"], 38_226);
+        assert_eq!(
+            big_page["rows"].as_array().map(Vec::len),
+            Some(500)
+        );
+        assert!(
+            elapsed_ms < 500.0,
+            "38k browse page via CLI took {elapsed_ms:.1} ms"
+        );
+    }
+
+    drop(sub);
+    let code = daemon.stop_gracefully()?;
+    assert_eq!(code, 0);
+
+    let reader = nnus_store::StoreReader::open(&db)
+        .map_err(|e| e.to_string())?;
+    let vr = reader.verify().map_err(|e| e.to_string())?;
+    assert!(vr.ok, "store verify failed: {vr:?}");
+    Ok(())
+}
