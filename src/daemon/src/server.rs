@@ -38,7 +38,7 @@ use nnus_proto::{
 use nnus_store::StoreReader;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
@@ -52,6 +52,7 @@ struct ServerState {
     meta_db_file: PathBuf,
     cache_pack_dir: PathBuf,
     stage: Arc<StageManager>,
+    restore_lock: Arc<AsyncMutex<()>>,
 }
 
 /// Bind the Unix domain socket, accept sessions, and shut down
@@ -86,6 +87,7 @@ pub(crate) async fn serve(
         meta_db_file: paths.meta_db_file.clone(),
         cache_pack_dir: paths.cache_pack_dir.clone(),
         stage,
+        restore_lock: Arc::new(AsyncMutex::new(())),
     });
     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_SESSIONS));
     let mut tasks = JoinSet::new();
@@ -558,6 +560,7 @@ async fn handle_article_raw(
     let loaded = match load_or_restore_article(
         &db_path,
         &cache_dir,
+        &state.restore_lock,
         Aid::new(aid),
     )
     .await
@@ -656,6 +659,7 @@ async fn handle_article_get(
     let loaded = match load_or_restore_article(
         &db_path,
         &cache_dir,
+        &state.restore_lock,
         Aid::new(aid),
     )
     .await
@@ -911,6 +915,7 @@ enum ArticleLoadOutcome {
 async fn load_or_restore_article(
     db_path: &Path,
     default_cache_dir: &Path,
+    restore_lock: &Arc<AsyncMutex<()>>,
     aid: Aid,
 ) -> Result<LoadedArticle, (&'static str, String)> {
     let p1 = db_path.to_path_buf();
@@ -923,7 +928,26 @@ async fn load_or_restore_article(
         ("internal_error", format!("article load task failed: {e}"))
     })??;
 
-    let (endpoint, eff_cache_dir) = match first {
+    if let ArticleLoadOutcome::Cached(art) = first {
+        return Ok(art);
+    }
+
+    // Serialize on-demand Forgotten restoration across concurrent
+    // sessions so only one `StoreWriter` + `CachePackRoller` operates
+    // at a time (preventing `pack_id` races and `.nnpk` collisions).
+    let _restore_guard = restore_lock.lock().await;
+
+    let p_recheck = db_path.to_path_buf();
+    let c_recheck = default_cache_dir.to_path_buf();
+    let recheck = tokio::task::spawn_blocking(move || {
+        load_raw_article_or_restore_hint(&p_recheck, &c_recheck, aid)
+    })
+    .await
+    .map_err(|e| {
+        ("internal_error", format!("article load task failed: {e}"))
+    })??;
+
+    let (endpoint, eff_cache_dir) = match recheck {
         ArticleLoadOutcome::Cached(art) => return Ok(art),
         ArticleLoadOutcome::ForgottenRestore {
             endpoint,
@@ -931,7 +955,7 @@ async fn load_or_restore_article(
         } => (endpoint, cache_dir),
     };
 
-    let restored = nnus_sync::restore_forgotten_nntp_article(
+    let outcome = nnus_sync::restore_forgotten_nntp_article(
         db_path,
         aid,
         &endpoint,
@@ -943,7 +967,10 @@ async fn load_or_restore_article(
         ("sync_error", format!("forgotten restore failed: {e}"))
     })?;
 
-    if restored.is_none() {
+    if matches!(
+        outcome,
+        nnus_sync::ForgottenRestoreOutcome::RemoteAbsent
+    ) {
         return Err((
             "remote_absent",
             format!(

@@ -764,7 +764,7 @@ fn show_standalone(
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
-        let restored = rt
+        let outcome = rt
             .block_on(nnus_sync::restore_forgotten_nntp_article(
                 &db_path,
                 Aid::new(aid),
@@ -773,7 +773,10 @@ fn show_standalone(
                 None,
             ))
             .map_err(|e| e.to_string())?;
-        if restored.is_none() {
+        if matches!(
+            outcome,
+            nnus_sync::ForgottenRestoreOutcome::RemoteAbsent
+        ) {
             return Err(format!(
                 concat!(
                     "article {aid} unavailable on remote server ",

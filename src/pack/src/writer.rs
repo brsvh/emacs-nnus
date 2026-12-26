@@ -195,9 +195,8 @@ impl PackWriter {
         };
 
         let file = OpenOptions::new()
-            .create(true)
+            .create_new(true)
             .write(true)
-            .truncate(true)
             .open(path)?;
         let mut writer = BufWriter::with_capacity(256 * 1024, file);
         writer.write_all(&header.encode())?;
@@ -462,6 +461,36 @@ mod tests {
         assert!(dict.save(Path::new("")).is_err());
         assert!(init_pack_dir(Path::new("")).is_err());
         assert!(try_enable_dir_nocomp(Path::new("")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn pack_writer_create_refuses_to_overwrite_existing_file()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "nnus-pack-noclobber-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let p = dir.join("pk-000001.nnpk");
+        let pid = PackId::new(1).map_err(|e| e.to_string())?;
+        let mut pw = PackWriter::create(&p, Pool::Cache, pid, None)
+            .map_err(|e| e.to_string())?;
+        let _ = pw
+            .append(Aid::new(1), RecordKind::ArticleRaw, b"hello")
+            .map_err(|e| e.to_string())?;
+        pw.sync().map_err(|e| e.to_string())?;
+        drop(pw);
+
+        let err = PackWriter::create(&p, Pool::Cache, pid, None);
+        assert!(matches!(
+            err,
+            Err(PackError::Io(ref io_e))
+                if io_e.kind() == std::io::ErrorKind::AlreadyExists
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }

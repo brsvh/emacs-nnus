@@ -1102,8 +1102,9 @@ impl StoreReader {
         Ok(None)
     }
 
-    /// Return the parent directory of the most recent active/sealed
-    /// cache pack (`pool = 1`), if any pack is registered.
+    /// Return the cache pool root directory inferred from the most
+    /// recent active/sealed cache pack (`pool = 1`), stripping its
+    /// trailing `g<generation>` directory when present.
     ///
     /// # Errors
     ///
@@ -1111,23 +1112,32 @@ impl StoreReader {
     pub fn cache_pack_dir_hint(
         &self,
     ) -> Result<Option<PathBuf>, StoreError> {
-        let path: Option<String> = self
+        let row: Option<(String, i64)> = self
             .conn
             .query_row(
                 concat!(
-                    "SELECT path FROM pack ",
+                    "SELECT path, generation FROM pack ",
                     "WHERE pool = 1 AND state IN (0, 1) ",
                     "ORDER BY id DESC LIMIT 1"
                 ),
                 [],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        Ok(path.and_then(|p| {
-            Path::new(&p)
+        Ok(row.and_then(|(p, generation)| {
+            let parent = Path::new(&p)
                 .parent()
-                .filter(|d| !d.as_os_str().is_empty())
-                .map(Path::to_path_buf)
+                .filter(|d| !d.as_os_str().is_empty())?;
+            let gen_name = format!("g{generation}");
+            if parent.file_name()
+                == Some(std::ffi::OsStr::new(&gen_name))
+                && let Some(root) = parent
+                    .parent()
+                    .filter(|d| !d.as_os_str().is_empty())
+            {
+                return Some(root.to_path_buf());
+            }
+            Some(parent.to_path_buf())
         }))
     }
 

@@ -1400,6 +1400,277 @@ fn forgotten_batch_fetch_skips_and_explicit_show_restores()
 
     let v = reader.verify().map_err(|e| e.to_string())?;
     assert!(v.ok, "verify failed: {:?}", v.errors);
+
+    // Verify flat `cache/g1/` layout with zero `g1/g1` nesting.
+    assert!(
+        !cache_dir.join("g1").join("g1").exists(),
+        "nested cache/g1/g1 directory must not be created"
+    );
+    let expected_gen_dir = cache_dir.join("g1");
+    reader
+        .with_conn(|c| {
+            let mut stmt = c.prepare(
+                "SELECT path FROM pack WHERE pool = 1 ORDER BY id",
+            )?;
+            let paths: Vec<String> = stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            assert_eq!(paths.len(), 2);
+            for p in &paths {
+                assert_eq!(
+                    Path::new(p).parent(),
+                    Some(expected_gen_dir.as_path()),
+                    "unexpected pack path {p}"
+                );
+            }
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+
+    drop(reader);
+    drop(_guard);
+    drop(srv);
+    let _ = fs::remove_dir_all(&work);
+    Ok(())
+}
+
+#[test]
+fn concurrent_daemon_forgotten_restores_do_not_race_or_corrupt()
+-> Result<(), String> {
+    use nnus_store::{OverviewRow, StoreReader};
+    use nnus_testkit::mock_nntp::{
+        MockArticle, MockGroup, MockNntpServer, MockNntpState,
+    };
+
+    let nnusd = find_bin("nnusd")?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let mut state = MockNntpState::default();
+    let raw_a = concat!(
+        "From: Alpha <a@example.org>\r\n",
+        "Subject: Concurrent Alpha\r\n",
+        "Date: Fri, 26 Dec 2026 09:00:00 +0000\r\n",
+        "Message-ID: <conc-a@test.local>\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+        "BODY-ALPHA-UNIQUE-PAYLOAD\r\n"
+    )
+    .as_bytes()
+    .to_vec();
+    let raw_b = concat!(
+        "From: Beta <b@example.org>\r\n",
+        "Subject: Concurrent Beta\r\n",
+        "Date: Fri, 26 Dec 2026 09:01:00 +0000\r\n",
+        "Message-ID: <conc-b@test.local>\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+        "BODY-BETA-UNIQUE-PAYLOAD\r\n"
+    )
+    .as_bytes()
+    .to_vec();
+    state
+        .by_mid
+        .insert("<conc-a@test.local>".to_owned(), raw_a.clone());
+    state
+        .by_mid
+        .insert("<conc-b@test.local>".to_owned(), raw_b.clone());
+    let mut grp = MockGroup {
+        low: 1,
+        high: 2,
+        ..MockGroup::default()
+    };
+    grp.articles.insert(
+        1,
+        MockArticle {
+            num: 1,
+            subject: "Concurrent Alpha".to_owned(),
+            from: "Alpha <a@example.org>".to_owned(),
+            date: "Fri, 26 Dec 2026 09:00:00 +0000".to_owned(),
+            message_id: "<conc-a@test.local>".to_owned(),
+            references: String::new(),
+            bytes: raw_a.len() as i64,
+            lines: 6,
+            xref: None,
+        },
+    );
+    grp.articles.insert(
+        2,
+        MockArticle {
+            num: 2,
+            subject: "Concurrent Beta".to_owned(),
+            from: "Beta <b@example.org>".to_owned(),
+            date: "Fri, 26 Dec 2026 09:01:00 +0000".to_owned(),
+            message_id: "<conc-b@test.local>".to_owned(),
+            references: String::new(),
+            bytes: raw_b.len() as i64,
+            lines: 6,
+            xref: None,
+        },
+    );
+    state.groups.insert("g.conc".to_owned(), grp);
+
+    let srv = rt
+        .block_on(MockNntpServer::start(state))
+        .map_err(|e| e.to_string())?;
+    let ep = srv.endpoint();
+
+    let work = temp_dir("fg-conc");
+    let db = work.join("meta.sqlite");
+    let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+    let acct_cfg = serde_json::json!({ "endpoint": ep }).to_string();
+    let acct = w
+        .ensure_account("nntp", "mock", &acct_cfg)
+        .map_err(|e| e.to_string())?;
+    let rows = vec![
+        OverviewRow::from_fields(
+            "g.conc",
+            1,
+            "OldA".to_owned(),
+            "Old <o@ex>".to_owned(),
+            "Fri, 26 Dec 2026 07:00:00 +0000",
+            "<conc-a@test.local>",
+            "",
+            Some(100),
+            Some(4),
+        )
+        .ok_or_else(|| "bad row a".to_owned())?,
+        OverviewRow::from_fields(
+            "g.conc",
+            2,
+            "OldB".to_owned(),
+            "Old <o@ex>".to_owned(),
+            "Fri, 26 Dec 2026 07:01:00 +0000",
+            "<conc-b@test.local>",
+            "",
+            Some(100),
+            Some(4),
+        )
+        .ok_or_else(|| "bad row b".to_owned())?,
+    ];
+    let _ =
+        w.import_overviews(acct, rows).map_err(|e| e.to_string())?;
+    let (aid_a, aid_b): (i64, i64) = w
+        .with_write_tx(|tx| {
+            tx.execute(
+                concat!(
+                    "UPDATE message SET xflags = xflags | 4, ",
+                    "subject = NULL, author = NULL, refs = NULL"
+                ),
+                [],
+            )?;
+            let a: i64 = tx.query_row(
+                concat!(
+                    "SELECT id FROM message ",
+                    "WHERE mid = 'conc-a@test.local'"
+                ),
+                [],
+                |r| r.get(0),
+            )?;
+            let b: i64 = tx.query_row(
+                concat!(
+                    "SELECT id FROM message ",
+                    "WHERE mid = 'conc-b@test.local'"
+                ),
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((a, b))
+        })
+        .map_err(|e| e.to_string())?;
+    w.shutdown().map_err(|e| e.to_string())?;
+
+    let sock = work.join("nnusd.sock");
+    let child = Command::new(&nnusd)
+        .args([
+            "--foreground",
+            "--socket",
+            &sock.display().to_string(),
+            "--db",
+            &db.display().to_string(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let _guard = ChildGuard(child);
+    assert!(wait_for_socket(&sock, Duration::from_secs(5)));
+
+    // Launch 4 concurrent UDS sessions hitting both distinct and
+    // identical Forgotten articles simultaneously.
+    let plan = [
+        ("conc-s1", aid_a, "BODY-ALPHA-UNIQUE-PAYLOAD"),
+        ("conc-s2", aid_b, "BODY-BETA-UNIQUE-PAYLOAD"),
+        ("conc-s3", aid_a, "BODY-ALPHA-UNIQUE-PAYLOAD"),
+        ("conc-s4", aid_b, "BODY-BETA-UNIQUE-PAYLOAD"),
+    ];
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let mut handles = Vec::new();
+    for (sess, target_aid, needle) in plan {
+        let sp = sock.clone();
+        let bar = std::sync::Arc::clone(&barrier);
+        handles.push(thread::spawn(move || -> Result<(), String> {
+            let mut stream = UnixStream::connect(&sp)
+                .map_err(|e| format!("{sess} connect: {e}"))?;
+            let hp = HelloParams {
+                proto: PROTOCOL_VERSION,
+                client: "m7-conc-test".to_owned(),
+                emacs: None,
+                session: sess.to_owned(),
+            };
+            let (hv, _) = rpc_roundtrip(
+                &mut stream,
+                1,
+                "hello",
+                serde_json::to_value(&hp)
+                    .map_err(|e| e.to_string())?,
+            )?;
+            let _: HelloResult = serde_json::from_value(hv)
+                .map_err(|e| e.to_string())?;
+
+            bar.wait();
+
+            let gp = ArticleGetParams {
+                aid: target_aid,
+                prefer: vec!["text/plain".to_owned()],
+                raw: false,
+                quote_fold: true,
+            };
+            let (gv, blob) = rpc_roundtrip(
+                &mut stream,
+                2,
+                "article.get",
+                serde_json::to_value(&gp)
+                    .map_err(|e| e.to_string())?,
+            )?;
+            let res: ArticleGetResult = serde_json::from_value(gv)
+                .map_err(|e| e.to_string())?;
+            if res.state != 2 {
+                return Err(format!(
+                    "{sess}: expected state 2, got {}",
+                    res.state
+                ));
+            }
+            let txt = String::from_utf8_lossy(&blob);
+            if !txt.contains(needle) {
+                return Err(format!(
+                    "{sess}: missing '{needle}' in '{txt}'"
+                ));
+            }
+            Ok(())
+        }));
+    }
+    for h in handles {
+        h.join().map_err(|_| "worker panicked".to_owned())??;
+    }
+
+    // Re-read both articles after concurrent restore to confirm zero
+    // pack truncation or cross-article corruption.
+    let reader = StoreReader::open(&db).map_err(|e| e.to_string())?;
+    let v = reader.verify().map_err(|e| e.to_string())?;
+    assert!(v.ok, "verify failed: {:?}", v.errors);
+    assert!(!work.join("cache").join("g1").join("g1").exists());
     drop(reader);
     drop(_guard);
     drop(srv);

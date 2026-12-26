@@ -4630,4 +4630,47 @@ mod tests {
         let r_err = StoreReader::open(Path::new(""));
         assert!(matches!(r_err, Err(StoreError::InvalidInput(_))));
     }
+
+    #[test]
+    fn cache_pack_dir_hint_strips_generation_subdir()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "nnus-r8-cache-hint-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let db = dir.join("meta.sqlite");
+
+        let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        w.ensure_zdict_row(0, "none", &[0u8; 32], "", 0)
+            .map_err(|e| e.to_string())?;
+        let cache_root = dir.join("cache");
+        let pack_path = cache_root.join("g1").join("pk-000001.nnpk");
+        w.upsert_pack_meta(PackMetaUpdate {
+            pack_id: PackId::new(1).map_err(|e| e.to_string())?,
+            pool: 1,
+            generation: 1,
+            dict_id: 0,
+            level: 3,
+            state: 0,
+            path: pack_path.to_string_lossy().into_owned(),
+            frames: 1,
+            bytes: 128,
+            live_frames: 1,
+            live_bytes: 128,
+            sealed: None,
+        })
+        .map_err(|e| e.to_string())?;
+        w.shutdown().map_err(|e| e.to_string())?;
+
+        let r = StoreReader::open(&db).map_err(|e| e.to_string())?;
+        assert_eq!(
+            r.cache_pack_dir_hint().map_err(|e| e.to_string())?,
+            Some(cache_root)
+        );
+        drop(r);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }
