@@ -2693,10 +2693,16 @@ impl WriterEngine {
         path: &str,
         samples: i64,
     ) -> Result<u32, StoreError> {
+        if sha256 == &[0u8; 32] {
+            return Err(StoreError::InvalidInput(
+                "zero sha256 is reserved for sentinel zdict 0"
+                    .to_owned(),
+            ));
+        }
         let tx = self.conn.transaction()?;
         let existing: Option<i64> = tx
             .query_row(
-                "SELECT id FROM zdict WHERE sha256 = ?1",
+                "SELECT id FROM zdict WHERE id > 0 AND sha256 = ?1",
                 [sha256.as_slice()],
                 |r| r.get(0),
             )
@@ -3353,17 +3359,137 @@ mod tests {
         let rep = w2.recovery_report();
         assert_eq!(rep.open_packs_checked, 1);
         assert_eq!(rep.open_packs_repaired, 1);
-        let (frames, bytes): (i64, i64) = w2
+        let (frames, bytes, live_bytes): (i64, i64, i64) = w2
             .with_write_tx(|tx| {
                 Ok(tx.query_row(
-                    "SELECT frames, bytes FROM pack WHERE id = 1",
+                    concat!(
+                        "SELECT frames, bytes, live_bytes ",
+                        "FROM pack WHERE id = 1"
+                    ),
                     [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )?)
             })
             .map_err(|e| e.to_string())?;
         assert_eq!(frames, 1);
         assert_eq!(bytes, clean_len as i64);
+        assert!(live_bytes <= bytes);
+        w2.shutdown().map_err(|e| e.to_string())?;
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn r2_handles_fresh_open_pack_sealed_uncommitted_and_zero_dict()
+    -> Result<(), String> {
+        use nnus_pack::{
+            PackDict, PackError, PackWriter, Pool, RecordKind,
+        };
+
+        let dir = std::env::temp_dir()
+            .join(format!("nnus-r2-fresh-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let db = dir.join("meta.sqlite");
+
+        // 1. PackWriter::create flushes 64-byte header immediately so
+        //    crash before first sync never leaves a 0-byte file.
+        let p1 = dir.join("pk-000001.nnpk");
+        let pid1 = PackId::new(1).map_err(|e| e.to_string())?;
+        let pw1 = PackWriter::create(&p1, Pool::Cache, pid1, None)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            fs::metadata(&p1).map_err(|e| e.to_string())?.len(),
+            64
+        );
+        // Simulate SIGKILL (drop without calling sync).
+        drop(pw1);
+
+        // 2. PackWriter rejects dict_id == 0.
+        let bad_dict = PackDict::from_bytes(0, "bad", vec![1u8; 64]);
+        let p_bad = dir.join("bad.nnpk");
+        assert!(matches!(
+            PackWriter::create(
+                &p_bad,
+                Pool::Cache,
+                pid1,
+                Some(&bad_dict)
+            ),
+            Err(PackError::InvalidDictId)
+        ));
+
+        // 3. Sealed on disk before SQLite state=1 commit reconciles.
+        let p2 = dir.join("pk-000002.nnpk");
+        let pid2 = PackId::new(2).map_err(|e| e.to_string())?;
+        let mut pw2 =
+            PackWriter::create(&p2, Pool::Cache, pid2, None)
+                .map_err(|e| e.to_string())?;
+        let _ = pw2
+            .append(Aid::new(1), RecordKind::ArticleRaw, b"hello\r\n")
+            .map_err(|e| e.to_string())?;
+        let seal_rep = pw2.seal().map_err(|e| e.to_string())?;
+
+        let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        w.ensure_zdict_row(0, "none", &[0u8; 32], "", 0)
+            .map_err(|e| e.to_string())?;
+        // register_zdict must reject sentinel zero hash and assign
+        // positive IDs for real dictionaries.
+        assert!(matches!(
+            w.register_zdict("cache", [0u8; 32], "/tmp/d", 10),
+            Err(StoreError::InvalidInput(_))
+        ));
+        let did = w
+            .register_zdict("cache", [7u8; 32], "/tmp/d", 10)
+            .map_err(|e| e.to_string())?;
+        assert!(did >= 1);
+
+        w.upsert_pack_meta(PackMetaUpdate {
+            pack_id: pid1,
+            pool: Pool::Cache as i64,
+            generation: 1,
+            path: p1.display().to_string(),
+            dict_id: 0,
+            level: 3,
+            state: 0,
+            frames: 0,
+            bytes: 64,
+            live_frames: 0,
+            live_bytes: 0,
+            sealed: None,
+        })
+        .map_err(|e| e.to_string())?;
+        w.upsert_pack_meta(PackMetaUpdate {
+            pack_id: pid2,
+            pool: Pool::Cache as i64,
+            generation: 1,
+            path: p2.display().to_string(),
+            dict_id: 0,
+            level: 3,
+            state: 0,
+            frames: 1,
+            bytes: seal_rep.file_size as i64,
+            live_frames: 1,
+            live_bytes: 100,
+            sealed: None,
+        })
+        .map_err(|e| e.to_string())?;
+        w.shutdown().map_err(|e| e.to_string())?;
+
+        let w2 = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let st2: i64 = w2
+            .with_write_tx(|tx| {
+                Ok(tx.query_row(
+                    "SELECT state FROM pack WHERE id = 2",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            st2, 1,
+            "R2 must reconcile sealed pack to state=1"
+        );
         w2.shutdown().map_err(|e| e.to_string())?;
 
         let _ = fs::remove_dir_all(&dir);

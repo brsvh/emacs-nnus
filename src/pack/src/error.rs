@@ -67,6 +67,11 @@ pub enum PackError {
         dict_id: u32,
     },
 
+    /// Dictionary identifier `0` is reserved for un-dictionaried
+    /// packs.
+    #[error("dictionary id must be non-zero")]
+    InvalidDictId,
+
     /// Dictionary SHA-256 8-byte prefix does not match pack header.
     #[error("dictionary SHA-256 prefix mismatch")]
     DictMismatch {

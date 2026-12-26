@@ -146,6 +146,9 @@ impl PackWriter {
         let (dict_id, dict_sha256, mut compressor, has_dict) =
             match dict {
                 Some(d) => {
+                    if d.id() == 0 {
+                        return Err(PackError::InvalidDictId);
+                    }
                     let comp =
                         zstd::bulk::Compressor::with_dictionary(
                             level,
@@ -192,6 +195,11 @@ impl PackWriter {
             .open(path)?;
         let mut writer = BufWriter::with_capacity(256 * 1024, file);
         writer.write_all(&header.encode())?;
+        // Flush and sync the 64-byte header immediately so an early
+        // crash after registering `pack(state=0)` never leaves a
+        // 0-byte file on disk for R2 recovery.
+        writer.flush()?;
+        writer.get_ref().sync_data()?;
 
         Ok(Self {
             path: path.to_path_buf(),
@@ -398,6 +406,10 @@ impl PackWriter {
         self.writer.write_all(&entries_raw)?;
         self.writer.write_all(&trailer.encode())?;
         self.writer.flush()?;
+        // Sync footer data before flipping `FLAG_SEALED` at offset 0
+        // so writeback reordering cannot persist a sealed header
+        // pointing at a missing/unflushed footer.
+        self.writer.get_ref().sync_data()?;
 
         self.header.flags |= FLAG_SEALED;
         let file = self.writer.get_mut();

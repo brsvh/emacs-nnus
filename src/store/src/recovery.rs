@@ -433,13 +433,36 @@ pub fn recover_connection(
             })?
             .collect::<Result<Vec<_>, _>>()?
         };
-        let mut repaired_rows: Vec<(i64, i64, i64)> = Vec::new();
+        let mut repaired_rows: Vec<(i64, i64, i64, i64)> = Vec::new();
         for row in open_packs {
             let path = Path::new(&row.path);
             if !path.is_file() {
                 continue;
             }
             report.open_packs_checked += 1;
+
+            // Defense-in-depth: if an unreferenced open packfile is
+            // 0 bytes on disk, remove it and mark the pack dead.
+            let file_len =
+                fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            if file_len == 0 {
+                let ref_count: i64 = conn.query_row(
+                    concat!(
+                        "SELECT COUNT(*) FROM message ",
+                        "WHERE loc IS NOT NULL ",
+                        "AND (loc >> 32) = ?1"
+                    ),
+                    [row.id],
+                    |r| r.get(0),
+                )?;
+                if ref_count == 0 {
+                    let _ = fs::remove_file(path);
+                    report.open_packs_repaired += 1;
+                    repaired_rows.push((row.id, 0, 0, 2));
+                    continue;
+                }
+            }
+
             let dict = if row.dict_id > 0
                 && !row.dict_path.trim().is_empty()
             {
@@ -476,26 +499,44 @@ pub fn recover_connection(
                     row.path
                 ))
             })?;
-            if rep.repaired {
-                report.open_packs_repaired += 1;
+            if !rep.ok {
+                return Err(StoreError::InvalidInput(format!(
+                    "R2 fsck failed for {} (corrupt_offset={:?})",
+                    row.path, rep.first_corrupt_offset
+                )));
+            }
+            if rep.repaired || rep.sealed {
+                if rep.repaired {
+                    report.open_packs_repaired += 1;
+                }
                 let new_len = fs::metadata(path)
                     .map(|m| i64::try_from(m.len()).unwrap_or(0))
                     .unwrap_or(0);
                 let frames =
                     i64::try_from(rep.valid_records).unwrap_or(0);
-                repaired_rows.push((row.id, frames, new_len));
+                let next_state = if rep.sealed { 1 } else { 0 };
+                repaired_rows
+                    .push((row.id, frames, new_len, next_state));
             }
         }
         if !repaired_rows.is_empty() {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
+                .unwrap_or(0);
             let tx = conn.transaction()?;
             {
                 let mut upd = tx.prepare_cached(concat!(
                     "UPDATE pack SET frames = ?1, bytes = ?2, ",
-                    "live_frames = MIN(live_frames, ?1) ",
-                    "WHERE id = ?3"
+                    "live_frames = MIN(live_frames, ?1), ",
+                    "live_bytes = MIN(live_bytes, ?2), ",
+                    "state = ?3, ",
+                    "sealed = CASE WHEN ?3 = 1 ",
+                    "THEN COALESCE(sealed, ?4) ELSE sealed END ",
+                    "WHERE id = ?5"
                 ))?;
-                for (pid, frames, bytes) in repaired_rows {
-                    upd.execute((frames, bytes, pid))?;
+                for (pid, frames, bytes, state) in repaired_rows {
+                    upd.execute((frames, bytes, state, now, pid))?;
                 }
             }
             tx.commit()?;
