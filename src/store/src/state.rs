@@ -209,6 +209,23 @@ impl PostingPolicy {
     }
 }
 
+/// Supported sorting keys for flat-mode group ordering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GroupSortKey {
+    /// Sort alphabetically by full group name (case-insensitive).
+    Alphabet,
+    /// Sort alphabetically by unprefixed real group name.
+    RealName,
+    /// Sort by unread article count (descending by default).
+    Unread,
+    /// Sort by subscription level (ascending).
+    Level,
+    /// Sort alphabetically by owning server/backend name.
+    Method,
+    /// Sort by rank (level ascending, then name ascending).
+    Rank,
+}
+
 /// Interpret an INN `LIST ACTIVE` 4th-column `active_status` string.
 #[must_use]
 pub fn posting_allowed(active_status: Option<&str>) -> PostingPolicy {

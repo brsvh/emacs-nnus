@@ -630,6 +630,181 @@ pub struct GroupBackfillResult {
     pub to: Option<i64>,
 }
 
+/// Parameters for the `group.level` RPC.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct GroupLevelParams {
+    /// Target `group_info.id` values.
+    #[serde(default)]
+    pub targets: Vec<i64>,
+    /// Explicit target level (`1..=9`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<i64>,
+    /// When `true`, toggle subscription (`<=5 -> 6`, `>=6 -> 3`).
+    #[serde(default)]
+    pub toggle: bool,
+}
+
+/// Result returned by the `group.level` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupLevelResult {
+    /// Updated `(gid, level)` pairs.
+    pub rows: Vec<(i64, i64)>,
+}
+
+/// Parameters for the `group.subscribe` RPC.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct GroupSubscribeParams {
+    /// Owning server name.
+    pub server: String,
+    /// Group names to subscribe or ensure at `level`.
+    #[serde(default)]
+    pub names: Vec<String>,
+    /// Target subscription level (default `3`).
+    #[serde(default = "default_subscribe_level")]
+    pub level: i64,
+}
+
+/// Result returned by the `group.subscribe` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupSubscribeResult {
+    /// Updated `(gid, name, level)` triples.
+    pub rows: Vec<(i64, String, i64)>,
+}
+
+/// Parameters for the `group.kill` RPC.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct GroupKillParams {
+    /// Explicit `group_info.id` values to kill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targets: Option<Vec<i64>>,
+    /// Exact subscription level to kill (e.g. `8` for zombies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<i64>,
+    /// Kill all groups with level `<= level_max`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level_max: Option<i64>,
+}
+
+/// Result returned by the `group.kill` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupKillResult {
+    /// Identifiers of groups moved to level `9`.
+    pub killed: Vec<i64>,
+}
+
+/// Parameters for the `group.yank` RPC.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct GroupYankParams {
+    /// Optional `group_info.id` before which yanked groups go.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<i64>,
+    /// Number of kill-ring entries to yank (default `1`).
+    #[serde(default = "default_yank_count")]
+    pub count: usize,
+}
+
+/// Result returned by the `group.yank` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupYankResult {
+    /// Restored `(gid, level, pos)` triples.
+    pub rows: Vec<(i64, i64, i64)>,
+}
+
+/// Parameters for the `group.move` RPC.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct GroupMoveParams {
+    /// Target `group_info.id` to move.
+    pub gid: i64,
+    /// Relative signed offset (negative moves up, positive down).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta: Option<i64>,
+    /// Explicit destination `group_info.id` to insert before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<i64>,
+}
+
+/// Result returned by the `group.move` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupMoveResult {
+    /// Updated `(gid, pos)` pairs in persisted order.
+    pub rows: Vec<(i64, i64)>,
+}
+
+/// Wire sort key for the `group.sort` RPC.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum GroupSortKeyWire {
+    /// Sort alphabetically by full group name.
+    Alphabet,
+    /// Sort alphabetically by unprefixed real group name.
+    RealName,
+    /// Sort by unread article count.
+    Unread,
+    /// Sort by subscription level.
+    Level,
+    /// Sort by owning server/method name.
+    Method,
+    /// Sort by rank (level, then name).
+    Rank,
+    /// Sort by group score (unsupported until scoring lands).
+    Score,
+}
+
+/// Parameters for the `group.sort` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupSortParams {
+    /// Sorting criterion.
+    pub by: GroupSortKeyWire,
+    /// Reverse sort order when `true`.
+    #[serde(default)]
+    pub reverse: bool,
+    /// Optional subset of `group_info.id` values to sort in place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targets: Option<Vec<i64>>,
+}
+
+/// Result returned by the `group.sort` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupSortResult {
+    /// Updated `(gid, pos)` pairs in persisted order.
+    pub rows: Vec<(i64, i64)>,
+}
+
+/// Parameters for the `group.catchup` RPC.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct GroupCatchupParams {
+    /// Target `group_info.id` values.
+    #[serde(default)]
+    pub targets: Vec<i64>,
+    /// When `true`, mark ticked and dormant articles read as well.
+    #[serde(default)]
+    pub all: bool,
+    /// When `true`, clear all user marks and read ranges (`M-c`).
+    #[serde(default)]
+    pub clear: bool,
+}
+
+/// Result returned by the `group.catchup` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupCatchupResult {
+    /// Updated `(gid, unread)` pairs.
+    pub rows: Vec<(i64, i64)>,
+}
+
 /// Unsolicited `group.counts` event payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupCountsEvent {
@@ -703,6 +878,14 @@ const fn default_backfill_count() -> u32 {
     5000
 }
 
+const fn default_subscribe_level() -> i64 {
+    3
+}
+
+const fn default_yank_count() -> usize {
+    1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -770,6 +953,25 @@ mod tests {
         assert_eq!(bf.group, 7);
         assert_eq!(bf.count, 5000);
         assert!(!bf.refetch_forgotten);
+
+        let gs: GroupSortParams =
+            serde_json::from_str(r#"{"by":"real-name"}"#)
+                .map_err(|e| e.to_string())?;
+        assert_eq!(gs.by, GroupSortKeyWire::RealName);
+        assert!(!gs.reverse);
+        assert!(gs.targets.is_none());
+
+        let gy: GroupYankParams =
+            serde_json::from_str("{}").map_err(|e| e.to_string())?;
+        assert_eq!(gy.count, 1);
+        assert!(gy.before.is_none());
+
+        let gc: GroupCatchupParams =
+            serde_json::from_str(r#"{"targets":[1,2],"clear":true}"#)
+                .map_err(|e| e.to_string())?;
+        assert_eq!(gc.targets, vec![1, 2]);
+        assert!(gc.clear);
+        assert!(!gc.all);
         Ok(())
     }
 }

@@ -721,7 +721,7 @@ impl StoreReader {
             "LEFT JOIN mark md ON md.grp = g.id ",
             "  AND md.kind = ?3 AND md.epoch = g.epoch ",
             "WHERE g.level >= ?4 AND g.level <= ?5 ",
-            "ORDER BY g.level, g.pos, g.id"
+            "ORDER BY g.pos, g.id"
         ))?;
         let rows = stmt.query_map(
             (

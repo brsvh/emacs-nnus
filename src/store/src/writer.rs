@@ -46,8 +46,9 @@ use crate::recovery::{
 };
 use crate::schema::init_schema;
 use crate::state::{
-    ArticleState, LEVEL_DEFAULT_SUBSCRIBED, LEVEL_KILLED,
-    LEVEL_ZOMBIE, XFLAG_FORGOTTEN, XFLAG_REMOTE_ABSENT,
+    ArticleState, GroupSortKey, LEVEL_DEFAULT_SUBSCRIBED,
+    LEVEL_DEFAULT_UNSUBSCRIBED, LEVEL_KILLED, LEVEL_ZOMBIE,
+    XFLAG_FORGOTTEN, XFLAG_REMOTE_ABSENT, is_group_subscribed,
     validate_group_level,
 };
 
@@ -311,14 +312,49 @@ enum WriteCmd {
         level: i64,
         reply: Reply<i64>,
     },
+    SetGroupsLevel {
+        groups: Vec<GroupId>,
+        level: Option<i64>,
+        toggle: bool,
+        reply: Reply<Vec<(GroupId, i64)>>,
+    },
+    SubscribeGroups {
+        server_name: String,
+        names: Vec<String>,
+        level: i64,
+        reply: Reply<Vec<(GroupId, String, i64)>>,
+    },
     KillGroup {
         group: GroupId,
         reply: Reply<i64>,
+    },
+    KillGroups {
+        targets: Option<Vec<GroupId>>,
+        exact_level: Option<i64>,
+        level_max: Option<i64>,
+        reply: Reply<Vec<(GroupId, i64)>>,
     },
     YankGroup {
         group: GroupId,
         restore_level: Option<i64>,
         reply: Reply<i64>,
+    },
+    YankGroupsBefore {
+        entries: Vec<(GroupId, i64)>,
+        before: Option<GroupId>,
+        reply: Reply<Vec<(GroupId, i64, i64)>>,
+    },
+    MoveGroup {
+        group: GroupId,
+        delta: Option<i64>,
+        before: Option<GroupId>,
+        reply: Reply<Vec<(GroupId, i64)>>,
+    },
+    SortGroups {
+        by: GroupSortKey,
+        reverse: bool,
+        targets: Option<Vec<GroupId>>,
+        reply: Reply<Vec<(GroupId, i64)>>,
     },
     UpsertActiveGroups {
         server: ServerId,
@@ -384,6 +420,10 @@ enum WriteCmd {
     CatchupGroup {
         group: GroupId,
         all: bool,
+        reply: Reply<MarkUpdateResult>,
+    },
+    ClearGroupData {
+        group: GroupId,
         reply: Reply<MarkUpdateResult>,
     },
     MarkThread {
@@ -804,6 +844,59 @@ impl StoreWriter {
         })
     }
 
+    /// Set or toggle subscription levels for a batch of groups in one
+    /// transaction.  When `toggle` is `true`, subscribed groups
+    /// (`1..=5`) move to `6` and unsubscribed/zombie/killed groups
+    /// (`6..=9`) move to `3`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] if `level` is invalid
+    /// or both `level` and `toggle` are unset, or
+    /// [`StoreError::NotFound`] if any target group does not exist.
+    pub fn set_groups_level(
+        &self,
+        groups: &[GroupId],
+        level: Option<i64>,
+        toggle: bool,
+    ) -> Result<Vec<(GroupId, i64)>, StoreError> {
+        if let Some(lv) = level {
+            validate_group_level(lv)?;
+        } else if !toggle {
+            return Err(StoreError::InvalidInput(
+                "either level or toggle must be specified".to_owned(),
+            ));
+        }
+        self.call(|reply| WriteCmd::SetGroupsLevel {
+            groups: groups.to_vec(),
+            level,
+            toggle,
+            reply,
+        })
+    }
+
+    /// Ensure and set `level` for named groups under `server_name`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] if `level` is outside
+    /// `1..=9`, or [`StoreError::NotFound`] if `server_name` is
+    /// unknown.
+    pub fn subscribe_groups(
+        &self,
+        server_name: &str,
+        names: &[String],
+        level: i64,
+    ) -> Result<Vec<(GroupId, String, i64)>, StoreError> {
+        let lv = validate_group_level(level)?;
+        self.call(|reply| WriteCmd::SubscribeGroups {
+            server_name: server_name.to_owned(),
+            names: names.to_vec(),
+            level: lv,
+            reply,
+        })
+    }
+
     /// Mark `group` killed (`level = 9`) and return its prior level.
     ///
     /// # Errors
@@ -814,6 +907,35 @@ impl StoreWriter {
         group: GroupId,
     ) -> Result<i64, StoreError> {
         self.call(|reply| WriteCmd::KillGroup { group, reply })
+    }
+
+    /// Mark matching groups killed (`level = 9`) in a single
+    /// transaction and return `(gid, prev_level)` pairs in `pos`
+    /// order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] if level bounds are
+    /// invalid, or [`StoreError::NotFound`] if an explicit target is
+    /// missing.
+    pub fn kill_groups(
+        &self,
+        targets: Option<&[GroupId]>,
+        exact_level: Option<i64>,
+        level_max: Option<i64>,
+    ) -> Result<Vec<(GroupId, i64)>, StoreError> {
+        if let Some(lv) = exact_level {
+            validate_group_level(lv)?;
+        }
+        if let Some(lv) = level_max {
+            validate_group_level(lv)?;
+        }
+        self.call(|reply| WriteCmd::KillGroups {
+            targets: targets.map(<[GroupId]>::to_vec),
+            exact_level,
+            level_max,
+            reply,
+        })
     }
 
     /// Restore a killed/unsubscribed group to `restore_level`
@@ -835,6 +957,73 @@ impl StoreWriter {
         self.call(|reply| WriteCmd::YankGroup {
             group,
             restore_level,
+            reply,
+        })
+    }
+
+    /// Restore killed `(gid, restore_level)` entries and reposition
+    /// them immediately before `before` (or at the end if `None`),
+    /// returning `(gid, level, pos)` triples.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] if any referenced group is
+    /// missing.
+    pub fn yank_groups_before(
+        &self,
+        entries: &[(GroupId, i64)],
+        before: Option<GroupId>,
+    ) -> Result<Vec<(GroupId, i64, i64)>, StoreError> {
+        self.call(|reply| WriteCmd::YankGroupsBefore {
+            entries: entries.to_vec(),
+            before,
+            reply,
+        })
+    }
+
+    /// Move `group` by relative `delta` or immediately before
+    /// `before`, persisting compacted `pos` values.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] if `group` or `before` is
+    /// missing, or [`StoreError::InvalidInput`] if neither `delta`
+    /// nor `before` is provided.
+    pub fn move_group(
+        &self,
+        group: GroupId,
+        delta: Option<i64>,
+        before: Option<GroupId>,
+    ) -> Result<Vec<(GroupId, i64)>, StoreError> {
+        if delta.is_none() && before.is_none() {
+            return Err(StoreError::InvalidInput(
+                "move_group requires delta or before".to_owned(),
+            ));
+        }
+        self.call(|reply| WriteCmd::MoveGroup {
+            group,
+            delta,
+            before,
+            reply,
+        })
+    }
+
+    /// Sort all groups (or only `targets` within their existing
+    /// positions) by `by`, persisting compacted `pos` values.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or channel failure.
+    pub fn sort_groups(
+        &self,
+        by: GroupSortKey,
+        reverse: bool,
+        targets: Option<&[GroupId]>,
+    ) -> Result<Vec<(GroupId, i64)>, StoreError> {
+        self.call(|reply| WriteCmd::SortGroups {
+            by,
+            reverse,
+            targets: targets.map(<[GroupId]>::to_vec),
             reply,
         })
     }
@@ -1077,6 +1266,20 @@ impl StoreWriter {
             all,
             reply,
         })
+    }
+
+    /// Clear all user marks and read ranges for `group`'s active
+    /// epoch (`M-c`), restoring `unread` to the active article count
+    /// and leaving `sync_range` untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] if `group` does not exist.
+    pub fn clear_group_data(
+        &self,
+        group: GroupId,
+    ) -> Result<MarkUpdateResult, StoreError> {
+        self.call(|reply| WriteCmd::ClearGroupData { group, reply })
     }
 
     /// Apply `op` to every active-epoch article in `group` belonging
@@ -1646,8 +1849,42 @@ impl WriterEngine {
                     let _ = reply
                         .send(self.set_group_level(group, level));
                 }
+                WriteCmd::SetGroupsLevel {
+                    groups,
+                    level,
+                    toggle,
+                    reply,
+                } => {
+                    let _ = reply.send(
+                        self.set_groups_level(&groups, level, toggle),
+                    );
+                }
+                WriteCmd::SubscribeGroups {
+                    server_name,
+                    names,
+                    level,
+                    reply,
+                } => {
+                    let _ = reply.send(self.subscribe_groups(
+                        &server_name,
+                        &names,
+                        level,
+                    ));
+                }
                 WriteCmd::KillGroup { group, reply } => {
                     let _ = reply.send(self.kill_group(group));
+                }
+                WriteCmd::KillGroups {
+                    targets,
+                    exact_level,
+                    level_max,
+                    reply,
+                } => {
+                    let _ = reply.send(self.kill_groups(
+                        targets.as_deref(),
+                        exact_level,
+                        level_max,
+                    ));
                 }
                 WriteCmd::YankGroup {
                     group,
@@ -1656,6 +1893,36 @@ impl WriterEngine {
                 } => {
                     let _ = reply
                         .send(self.yank_group(group, restore_level));
+                }
+                WriteCmd::YankGroupsBefore {
+                    entries,
+                    before,
+                    reply,
+                } => {
+                    let _ = reply.send(
+                        self.yank_groups_before(&entries, before),
+                    );
+                }
+                WriteCmd::MoveGroup {
+                    group,
+                    delta,
+                    before,
+                    reply,
+                } => {
+                    let _ = reply
+                        .send(self.move_group(group, delta, before));
+                }
+                WriteCmd::SortGroups {
+                    by,
+                    reverse,
+                    targets,
+                    reply,
+                } => {
+                    let _ = reply.send(self.sort_groups(
+                        by,
+                        reverse,
+                        targets.as_deref(),
+                    ));
                 }
                 WriteCmd::UpsertActiveGroups {
                     server,
@@ -1762,6 +2029,9 @@ impl WriterEngine {
                 WriteCmd::CatchupGroup { group, all, reply } => {
                     let _ =
                         reply.send(self.catchup_group(group, all));
+                }
+                WriteCmd::ClearGroupData { group, reply } => {
+                    let _ = reply.send(self.clear_group_data(group));
                 }
                 WriteCmd::MarkThread {
                     group,
@@ -2112,11 +2382,155 @@ impl WriterEngine {
         Ok(prev)
     }
 
+    fn set_groups_level(
+        &mut self,
+        groups: &[GroupId],
+        level: Option<i64>,
+        toggle: bool,
+    ) -> Result<Vec<(GroupId, i64)>, StoreError> {
+        if groups.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tx = self.conn.transaction()?;
+        let mut out = Vec::with_capacity(groups.len());
+        {
+            let mut sel = tx.prepare_cached(
+                "SELECT level FROM group_info WHERE id = ?1",
+            )?;
+            let mut upd = tx.prepare_cached(
+                "UPDATE group_info SET level = ?1 WHERE id = ?2",
+            )?;
+            for &gid in groups {
+                let cur: i64 = sel
+                    .query_row([gid.get()], |r| r.get(0))
+                    .optional()?
+                    .ok_or_else(|| {
+                        StoreError::NotFound(format!(
+                            "group {}",
+                            gid.get()
+                        ))
+                    })?;
+                let next = if toggle {
+                    if is_group_subscribed(cur) {
+                        LEVEL_DEFAULT_UNSUBSCRIBED
+                    } else {
+                        LEVEL_DEFAULT_SUBSCRIBED
+                    }
+                } else {
+                    validate_group_level(
+                        level.unwrap_or(LEVEL_DEFAULT_SUBSCRIBED),
+                    )?
+                };
+                upd.execute((next, gid.get()))?;
+                out.push((gid, next));
+            }
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
+    fn subscribe_groups(
+        &mut self,
+        server_name: &str,
+        names: &[String],
+        level: i64,
+    ) -> Result<Vec<(GroupId, String, i64)>, StoreError> {
+        let lv = validate_group_level(level)?;
+        let tx = self.conn.transaction()?;
+        let sid: i64 = tx
+            .query_row(
+                "SELECT id FROM server WHERE name = ?1",
+                [server_name],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                StoreError::NotFound(format!("server {server_name}"))
+            })?;
+        let mut out = Vec::with_capacity(names.len());
+        for raw_name in names {
+            let name = raw_name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let gid =
+                ensure_group_with_level_in_tx(&tx, sid, name, 0, lv)?;
+            tx.execute(
+                "UPDATE group_info SET level = ?1 WHERE id = ?2",
+                (lv, gid),
+            )?;
+            out.push((GroupId::new(gid), name.to_owned(), lv));
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
     fn kill_group(
         &mut self,
         group: GroupId,
     ) -> Result<i64, StoreError> {
         self.set_group_level(group, LEVEL_KILLED)
+    }
+
+    fn kill_groups(
+        &mut self,
+        targets: Option<&[GroupId]>,
+        exact_level: Option<i64>,
+        level_max: Option<i64>,
+    ) -> Result<Vec<(GroupId, i64)>, StoreError> {
+        let tx = self.conn.transaction()?;
+        let mut pairs: Vec<(GroupId, i64)> = Vec::new();
+        if let Some(ids) = targets {
+            let mut sel = tx.prepare_cached(
+                "SELECT level FROM group_info WHERE id = ?1",
+            )?;
+            for &gid in ids {
+                let prev: i64 = sel
+                    .query_row([gid.get()], |r| r.get(0))
+                    .optional()?
+                    .ok_or_else(|| {
+                        StoreError::NotFound(format!(
+                            "group {}",
+                            gid.get()
+                        ))
+                    })?;
+                pairs.push((gid, prev));
+            }
+        } else if let Some(lv) = exact_level {
+            let mut stmt = tx.prepare(concat!(
+                "SELECT id, level FROM group_info ",
+                "WHERE level = ?1 ORDER BY pos, id"
+            ))?;
+            let rows = stmt.query_map([lv], |r| {
+                Ok((GroupId::new(r.get(0)?), r.get(1)?))
+            })?;
+            for row in rows {
+                pairs.push(row?);
+            }
+        } else if let Some(max_lv) = level_max {
+            let mut stmt = tx.prepare(concat!(
+                "SELECT id, level FROM group_info ",
+                "WHERE level <= ?1 AND level < ?2 ",
+                "ORDER BY pos, id"
+            ))?;
+            let rows = stmt
+                .query_map((max_lv, LEVEL_KILLED), |r| {
+                    Ok((GroupId::new(r.get(0)?), r.get(1)?))
+                })?;
+            for row in rows {
+                pairs.push(row?);
+            }
+        }
+        {
+            let mut upd = tx.prepare_cached(
+                "UPDATE group_info SET level = ?1 WHERE id = ?2",
+            )?;
+            for &(gid, _) in &pairs {
+                upd.execute((LEVEL_KILLED, gid.get()))?;
+            }
+        }
+        tx.commit()?;
+        Ok(pairs)
     }
 
     fn yank_group(
@@ -2129,6 +2543,235 @@ impl WriterEngine {
         )?;
         let _prev = self.set_group_level(group, target)?;
         Ok(target)
+    }
+
+    fn yank_groups_before(
+        &mut self,
+        entries: &[(GroupId, i64)],
+        before: Option<GroupId>,
+    ) -> Result<Vec<(GroupId, i64, i64)>, StoreError> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tx = self.conn.transaction()?;
+        let mut order = load_group_order_in_tx(&tx)?;
+        let existing: HashSet<i64> = order.iter().copied().collect();
+        if let Some(b) = before
+            && !existing.contains(&b.get())
+        {
+            return Err(StoreError::NotFound(format!(
+                "group {}",
+                b.get()
+            )));
+        }
+        let mut restored: Vec<(GroupId, i64)> =
+            Vec::with_capacity(entries.len());
+        let mut moving_ids = HashSet::new();
+        for &(gid, raw_lv) in entries {
+            if !existing.contains(&gid.get()) {
+                return Err(StoreError::NotFound(format!(
+                    "group {}",
+                    gid.get()
+                )));
+            }
+            let lv = if raw_lv >= LEVEL_ZOMBIE
+                || validate_group_level(raw_lv).is_err()
+            {
+                LEVEL_DEFAULT_SUBSCRIBED
+            } else {
+                raw_lv
+            };
+            if moving_ids.insert(gid.get()) {
+                restored.push((gid, lv));
+            }
+        }
+        order.retain(|id| !moving_ids.contains(id));
+        let insert_at = before
+            .and_then(|b| order.iter().position(|&id| id == b.get()))
+            .unwrap_or(order.len());
+        let insert_ids: Vec<i64> =
+            restored.iter().map(|(g, _)| g.get()).collect();
+        order.splice(insert_at..insert_at, insert_ids);
+        let pos_map = write_group_order_in_tx(&tx, &order)?;
+        {
+            let mut upd = tx.prepare_cached(
+                "UPDATE group_info SET level = ?1 WHERE id = ?2",
+            )?;
+            for &(gid, lv) in &restored {
+                upd.execute((lv, gid.get()))?;
+            }
+        }
+        tx.commit()?;
+        let out = restored
+            .into_iter()
+            .map(|(gid, lv)| {
+                let p = pos_map.get(&gid.get()).copied().unwrap_or(0);
+                (gid, lv, p)
+            })
+            .collect();
+        Ok(out)
+    }
+
+    fn move_group(
+        &mut self,
+        group: GroupId,
+        delta: Option<i64>,
+        before: Option<GroupId>,
+    ) -> Result<Vec<(GroupId, i64)>, StoreError> {
+        let tx = self.conn.transaction()?;
+        let mut order = load_group_order_in_tx(&tx)?;
+        let Some(cur_idx) =
+            order.iter().position(|&id| id == group.get())
+        else {
+            return Err(StoreError::NotFound(format!(
+                "group {}",
+                group.get()
+            )));
+        };
+        order.remove(cur_idx);
+        let new_idx = if let Some(b) = before {
+            order.iter().position(|&id| id == b.get()).ok_or_else(
+                || StoreError::NotFound(format!("group {}", b.get())),
+            )?
+        } else {
+            let d = delta.unwrap_or(0);
+            let target =
+                i64::try_from(cur_idx).unwrap_or(0).saturating_add(d);
+            usize::try_from(target.max(0))
+                .unwrap_or(0)
+                .min(order.len())
+        };
+        order.insert(new_idx, group.get());
+        let _ = write_group_order_in_tx(&tx, &order)?;
+        tx.commit()?;
+        Ok(order
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| {
+                (GroupId::new(id), i64::try_from(i + 1).unwrap_or(0))
+            })
+            .collect())
+    }
+
+    fn sort_groups(
+        &mut self,
+        by: GroupSortKey,
+        reverse: bool,
+        targets: Option<&[GroupId]>,
+    ) -> Result<Vec<(GroupId, i64)>, StoreError> {
+        #[derive(Clone)]
+        struct SortEntry {
+            id: i64,
+            server_name: String,
+            name: String,
+            real_name: String,
+            unread: i64,
+            level: i64,
+            orig_idx: usize,
+        }
+
+        let tx = self.conn.transaction()?;
+        let mut rows: Vec<SortEntry> = Vec::new();
+        {
+            let mut stmt = tx.prepare(concat!(
+                "SELECT g.id, s.name, g.name, g.unread, g.level ",
+                "FROM group_info g ",
+                "JOIN server s ON s.id = g.server ",
+                "ORDER BY g.pos, g.id"
+            ))?;
+            let mapped = stmt.query_map([], |r| {
+                let id: i64 = r.get(0)?;
+                let server_name: String = r.get(1)?;
+                let name: String = r.get(2)?;
+                let unread: i64 = r.get(3)?;
+                let level: i64 = r.get(4)?;
+                let real_name = name.split_once(':').map_or_else(
+                    || name.clone(),
+                    |(_, r)| r.to_owned(),
+                );
+                Ok((id, server_name, name, real_name, unread, level))
+            })?;
+            for (idx, item) in mapped.enumerate() {
+                let (id, srv_name, name, real_name, unread, level) =
+                    item?;
+                rows.push(SortEntry {
+                    id,
+                    server_name: srv_name,
+                    name,
+                    real_name,
+                    unread,
+                    level,
+                    orig_idx: idx,
+                });
+            }
+        }
+
+        let cmp = |a: &SortEntry, b: &SortEntry| {
+            let ord = match by {
+                GroupSortKey::Alphabet => a
+                    .name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase()),
+                GroupSortKey::RealName => a
+                    .real_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.real_name.to_ascii_lowercase()),
+                GroupSortKey::Unread => b.unread.cmp(&a.unread),
+                GroupSortKey::Level => a.level.cmp(&b.level),
+                GroupSortKey::Method => a
+                    .server_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.server_name.to_ascii_lowercase())
+                    .then_with(|| {
+                        a.name
+                            .to_ascii_lowercase()
+                            .cmp(&b.name.to_ascii_lowercase())
+                    }),
+                GroupSortKey::Rank => {
+                    a.level.cmp(&b.level).then_with(|| {
+                        a.name
+                            .to_ascii_lowercase()
+                            .cmp(&b.name.to_ascii_lowercase())
+                    })
+                }
+            };
+            let ord = if reverse { ord.reverse() } else { ord };
+            ord.then_with(|| a.orig_idx.cmp(&b.orig_idx))
+                .then_with(|| a.id.cmp(&b.id))
+        };
+
+        let final_ids: Vec<i64> = if let Some(tids) = targets {
+            let set: HashSet<i64> =
+                tids.iter().map(|g| g.get()).collect();
+            let mut slots = Vec::new();
+            let mut selected = Vec::new();
+            for (i, entry) in rows.iter().enumerate() {
+                if set.contains(&entry.id) {
+                    slots.push(i);
+                    selected.push(entry.clone());
+                }
+            }
+            selected.sort_by(cmp);
+            let mut ids: Vec<i64> =
+                rows.iter().map(|e| e.id).collect();
+            for (slot, entry) in slots.into_iter().zip(selected) {
+                ids[slot] = entry.id;
+            }
+            ids
+        } else {
+            rows.sort_by(cmp);
+            rows.iter().map(|e| e.id).collect()
+        };
+
+        let _ = write_group_order_in_tx(&tx, &final_ids)?;
+        tx.commit()?;
+        Ok(final_ids
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| {
+                (GroupId::new(id), i64::try_from(i + 1).unwrap_or(0))
+            })
+            .collect())
     }
 
     fn upsert_active_groups(
@@ -2145,8 +2788,10 @@ impl WriterEngine {
             let mut stmt = tx.prepare_cached(concat!(
                 "INSERT INTO group_info(",
                 "server, name, kind, level, active_low, ",
-                "active_high, active_status, first_seen",
-                ") VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, ?7) ",
+                "active_high, active_status, first_seen, pos",
+                ") VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, ?7, ",
+                "COALESCE((SELECT MAX(pos) + 1 ",
+                "FROM group_info), 1)) ",
                 "ON CONFLICT(server, name) DO UPDATE SET ",
                 "active_low = excluded.active_low, ",
                 "active_high = excluded.active_high, ",
@@ -2833,6 +3478,314 @@ impl WriterEngine {
         all: bool,
     ) -> Result<MarkUpdateResult, StoreError> {
         let tx = self.conn.transaction()?;
+        let (server_id, server_kind, epoch): (i64, String, i64) = tx
+            .query_row(
+                concat!(
+                    "SELECT g.server, s.kind, g.epoch ",
+                    "FROM group_info g JOIN server s ",
+                    "ON s.id = g.server WHERE g.id = ?1"
+                ),
+                [group.get()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                StoreError::NotFound(format!("group {}", group.get()))
+            })?;
+
+        let (_, mut read_ver, mut read_bm) = load_group_mark_bitmap(
+            &tx,
+            group.get(),
+            ArticleMark::Read,
+        )?;
+        let (_, mut tick_ver, mut tick_bm) = load_group_mark_bitmap(
+            &tx,
+            group.get(),
+            ArticleMark::Ticked,
+        )?;
+        let (_, mut dorm_ver, mut dorm_bm) = load_group_mark_bitmap(
+            &tx,
+            group.get(),
+            ArticleMark::Dormant,
+        )?;
+
+        let mut changed_read_aids: Vec<u32> = Vec::new();
+        let mut unticked_aids: Vec<u32> = Vec::new();
+        let mut undormant_aids: Vec<u32> = Vec::new();
+        let mut new_unread: i64 = 0;
+
+        {
+            let mut stmt = tx.prepare(concat!(
+                "SELECT artnum, aid FROM group_article ",
+                "WHERE grp = ?1 AND epoch = ?2 ORDER BY artnum"
+            ))?;
+            let rows = stmt.query_map((group.get(), epoch), |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                let (num_i64, aid_i64) = row?;
+                let Ok(n) = u32::try_from(num_i64) else {
+                    continue;
+                };
+                let aid_u32 = u32::try_from(aid_i64).ok();
+                if all {
+                    if !read_bm.contains(n) {
+                        read_bm.insert(n);
+                        if let Some(a) = aid_u32 {
+                            changed_read_aids.push(a);
+                        }
+                    }
+                    if tick_bm.remove(n)
+                        && let Some(a) = aid_u32
+                    {
+                        unticked_aids.push(a);
+                    }
+                    if dorm_bm.remove(n)
+                        && let Some(a) = aid_u32
+                    {
+                        undormant_aids.push(a);
+                    }
+                } else {
+                    let keep_unread =
+                        tick_bm.contains(n) || dorm_bm.contains(n);
+                    if keep_unread {
+                        if !read_bm.contains(n) {
+                            new_unread += 1;
+                        }
+                    } else if !read_bm.contains(n) {
+                        read_bm.insert(n);
+                        if let Some(a) = aid_u32 {
+                            changed_read_aids.push(a);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !unticked_aids.is_empty() {
+            tick_ver += 1;
+            write_group_mark_bitmap(
+                &tx,
+                group.get(),
+                ArticleMark::Ticked,
+                epoch,
+                tick_ver,
+                &tick_bm,
+            )?;
+        }
+        if !undormant_aids.is_empty() {
+            dorm_ver += 1;
+            write_group_mark_bitmap(
+                &tx,
+                group.get(),
+                ArticleMark::Dormant,
+                epoch,
+                dorm_ver,
+                &dorm_bm,
+            )?;
+        }
+        read_ver += 1;
+        write_group_mark_bitmap(
+            &tx,
+            group.get(),
+            ArticleMark::Read,
+            epoch,
+            read_ver,
+            &read_bm,
+        )?;
+        tx.execute(
+            "UPDATE group_info SET unread = ?1 WHERE id = ?2",
+            (new_unread, group.get()),
+        )?;
+
+        let affected_nums = changed_read_aids.len();
+        let any_changed = !changed_read_aids.is_empty()
+            || !unticked_aids.is_empty()
+            || !undormant_aids.is_empty();
+
+        let pending = if any_changed {
+            let mut crossposted: HashSet<i64> = HashSet::new();
+            let has_other_groups: bool = tx.query_row(
+                concat!(
+                    "SELECT EXISTS(SELECT 1 FROM group_article ",
+                    "WHERE grp <> ?1 LIMIT 1)"
+                ),
+                [group.get()],
+                |r| r.get(0),
+            )?;
+            if has_other_groups {
+                let read_set: RoaringBitmap =
+                    changed_read_aids.iter().copied().collect();
+                let mut sib_nums: HashMap<i64, (i64, Vec<u32>)> =
+                    HashMap::new();
+                {
+                    let mut sib_stmt = tx.prepare(concat!(
+                        "SELECT m1.aid, m2.grp, f2.epoch, ",
+                        "f2.server, m2.artnum ",
+                        "FROM group_article m1 ",
+                        "JOIN group_article m2 ",
+                        "  ON m2.aid = m1.aid AND m2.grp <> m1.grp ",
+                        "JOIN group_info f2 ON f2.id = m2.grp ",
+                        "  AND f2.epoch = m2.epoch ",
+                        "WHERE m1.grp = ?1 AND m1.epoch = ?2"
+                    ))?;
+                    let rows = sib_stmt.query_map(
+                        (group.get(), epoch),
+                        |r| {
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                r.get::<_, i64>(1)?,
+                                r.get::<_, i64>(2)?,
+                                r.get::<_, i64>(3)?,
+                                r.get::<_, i64>(4)?,
+                            ))
+                        },
+                    )?;
+                    for row in rows {
+                        let (aid, sgrp, sepoch, ssrv, snum) = row?;
+                        crossposted.insert(aid);
+                        if server_kind == "nntp"
+                            && ssrv == server_id
+                            && let (Ok(aid_u32), Ok(sn)) = (
+                                u32::try_from(aid),
+                                u32::try_from(snum),
+                            )
+                            && read_set.contains(aid_u32)
+                        {
+                            sib_nums
+                                .entry(sgrp)
+                                .or_insert_with(|| {
+                                    (sepoch, Vec::new())
+                                })
+                                .1
+                                .push(sn);
+                        }
+                    }
+                }
+                for (sgrp, (sepoch, snums)) in sib_nums {
+                    let (_, mut sver, mut sbm) =
+                        load_group_mark_bitmap(
+                            &tx,
+                            sgrp,
+                            ArticleMark::Read,
+                        )?;
+                    for sn in snums {
+                        sbm.insert(sn);
+                    }
+                    sver += 1;
+                    write_group_mark_bitmap(
+                        &tx,
+                        sgrp,
+                        ArticleMark::Read,
+                        sepoch,
+                        sver,
+                        &sbm,
+                    )?;
+                    let sib_unread = compute_group_unread(
+                        &tx, sgrp, sepoch, &sbm,
+                    )?;
+                    tx.execute(
+                        concat!(
+                            "UPDATE group_info SET unread = ?1 ",
+                            "WHERE id = ?2"
+                        ),
+                        (sib_unread, sgrp),
+                    )?;
+                }
+            }
+
+            let mut sets: [Vec<u32>; 4] = Default::default();
+            let mut clears: [Vec<u32>; 4] = Default::default();
+            let mut cross_recalc: HashSet<i64> = HashSet::new();
+
+            for aid in changed_read_aids {
+                if crossposted.contains(&i64::from(aid)) {
+                    cross_recalc.insert(i64::from(aid));
+                } else if !self
+                    .global_marks
+                    .bitmap(GlobalMarkKind::ReadAll)
+                    .contains(aid)
+                {
+                    sets[GlobalMarkKind::ReadAll as usize].push(aid);
+                }
+            }
+            for aid in unticked_aids {
+                if crossposted.contains(&i64::from(aid)) {
+                    cross_recalc.insert(i64::from(aid));
+                } else if self
+                    .global_marks
+                    .bitmap(GlobalMarkKind::TickedAny)
+                    .contains(aid)
+                {
+                    clears[GlobalMarkKind::TickedAny as usize]
+                        .push(aid);
+                }
+            }
+            for aid in undormant_aids {
+                if crossposted.contains(&i64::from(aid)) {
+                    cross_recalc.insert(i64::from(aid));
+                } else if self
+                    .global_marks
+                    .bitmap(GlobalMarkKind::DormantAny)
+                    .contains(aid)
+                {
+                    clears[GlobalMarkKind::DormantAny as usize]
+                        .push(aid);
+                }
+            }
+
+            if !cross_recalc.is_empty() {
+                let group_marks = load_all_agg_group_marks(&tx)?;
+                let mut sorted: Vec<i64> =
+                    cross_recalc.into_iter().collect();
+                sorted.sort_unstable();
+                for aid in sorted {
+                    let Ok(aid_u32) = u32::try_from(aid) else {
+                        continue;
+                    };
+                    let (r, t, d, p) = compute_aid_global_state(
+                        &tx,
+                        aid,
+                        &group_marks,
+                    )?;
+                    let desired = [r, t, d, p];
+                    for kind in GlobalMarkKind::ALL {
+                        let idx = kind as usize;
+                        let cur = self
+                            .global_marks
+                            .bitmap(kind)
+                            .contains(aid_u32);
+                        if desired[idx] != cur {
+                            if desired[idx] {
+                                sets[idx].push(aid_u32);
+                            } else {
+                                clears[idx].push(aid_u32);
+                            }
+                        }
+                    }
+                }
+            }
+
+            write_global_marks_journal_in_tx(&tx, sets, clears)?
+        } else {
+            Vec::new()
+        };
+
+        tx.commit()?;
+        self.apply_pending_global_marks(pending);
+        Ok(MarkUpdateResult {
+            group_id: group.get(),
+            version: read_ver,
+            unread: new_unread,
+            affected_nums,
+        })
+    }
+
+    fn clear_group_data(
+        &mut self,
+        group: GroupId,
+    ) -> Result<MarkUpdateResult, StoreError> {
+        let tx = self.conn.transaction()?;
         let epoch: i64 = tx
             .query_row(
                 "SELECT epoch FROM group_info WHERE id = ?1",
@@ -2844,88 +3797,189 @@ impl WriterEngine {
                 StoreError::NotFound(format!("group {}", group.get()))
             })?;
 
-        let (_, _, read_bm) = load_group_mark_bitmap(
+        let (_, read_ver, read_bm) = load_group_mark_bitmap(
             &tx,
             group.get(),
             ArticleMark::Read,
         )?;
-        let (_, _, ticked_bm) = load_group_mark_bitmap(
+        let (_, _, tick_bm) = load_group_mark_bitmap(
             &tx,
             group.get(),
             ArticleMark::Ticked,
         )?;
-        let (_, _, dormant_bm) = load_group_mark_bitmap(
+        let (_, _, dorm_bm) = load_group_mark_bitmap(
             &tx,
             group.get(),
             ArticleMark::Dormant,
         )?;
 
-        let mut to_read = Vec::new();
-        let mut to_untick = Vec::new();
-        let mut to_undormant = Vec::new();
+        let mut unread_aids: Vec<u32> = Vec::new();
+        let mut untick_aids: Vec<u32> = Vec::new();
+        let mut undorm_aids: Vec<u32> = Vec::new();
+        let mut total_count: i64 = 0;
+
         {
             let mut stmt = tx.prepare(concat!(
-                "SELECT artnum FROM group_article ",
+                "SELECT artnum, aid FROM group_article ",
                 "WHERE grp = ?1 AND epoch = ?2 ORDER BY artnum"
             ))?;
             let rows = stmt.query_map((group.get(), epoch), |r| {
-                r.get::<_, i64>(0)
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
             })?;
             for row in rows {
-                let Ok(n) = u32::try_from(row?) else {
+                let (num_i64, aid_i64) = row?;
+                total_count += 1;
+                let (Ok(n), Ok(aid_u32)) =
+                    (u32::try_from(num_i64), u32::try_from(aid_i64))
+                else {
                     continue;
                 };
-                if all {
-                    if !read_bm.contains(n) {
-                        to_read.push(n);
-                    }
-                    if ticked_bm.contains(n) {
-                        to_untick.push(n);
-                    }
-                    if dormant_bm.contains(n) {
-                        to_undormant.push(n);
-                    }
-                } else if !read_bm.contains(n)
-                    && !ticked_bm.contains(n)
-                    && !dormant_bm.contains(n)
-                {
-                    to_read.push(n);
+                if read_bm.contains(n) {
+                    unread_aids.push(aid_u32);
+                }
+                if tick_bm.contains(n) {
+                    untick_aids.push(aid_u32);
+                }
+                if dorm_bm.contains(n) {
+                    undorm_aids.push(aid_u32);
                 }
             }
         }
 
-        let mut affected = HashSet::new();
-        if !to_untick.is_empty() {
-            let (_, a) = apply_marks_in_tx(
-                &tx,
-                group,
-                &to_untick,
-                MarkOp::Untick,
-            )?;
-            affected.extend(a);
-        }
-        if !to_undormant.is_empty() {
-            let (_, a) = apply_marks_in_tx(
-                &tx,
-                group,
-                &to_undormant,
-                MarkOp::Undormant,
-            )?;
-            affected.extend(a);
-        }
-        let (mut res, a_read) =
-            apply_marks_in_tx(&tx, group, &to_read, MarkOp::Read)?;
-        affected.extend(a_read);
-        res.affected_nums = to_read.len();
-
-        let pending = recalc_global_marks_in_tx(
-            &tx,
-            &self.global_marks,
-            &affected,
+        // Clear all user marks (ArticleMark 0..=9) for this group's
+        // active epoch while leaving `sync_range` untouched.
+        tx.execute(
+            "DELETE FROM mark WHERE grp = ?1 AND epoch = ?2",
+            (group.get(), epoch),
         )?;
+        tx.execute(
+            "UPDATE group_info SET unread = ?1 WHERE id = ?2",
+            (total_count, group.get()),
+        )?;
+
+        let affected_nums = unread_aids
+            .len()
+            .max(untick_aids.len())
+            .max(undorm_aids.len());
+        let any_changed = !unread_aids.is_empty()
+            || !untick_aids.is_empty()
+            || !undorm_aids.is_empty();
+
+        let pending = if any_changed {
+            let mut crossposted: HashSet<i64> = HashSet::new();
+            let has_other_groups: bool = tx.query_row(
+                concat!(
+                    "SELECT EXISTS(SELECT 1 FROM group_article ",
+                    "WHERE grp <> ?1 LIMIT 1)"
+                ),
+                [group.get()],
+                |r| r.get(0),
+            )?;
+            if has_other_groups {
+                let mut sib_stmt = tx.prepare(concat!(
+                    "SELECT DISTINCT m1.aid ",
+                    "FROM group_article m1 ",
+                    "JOIN group_article m2 ",
+                    "  ON m2.aid = m1.aid AND m2.grp <> m1.grp ",
+                    "JOIN group_info f2 ",
+                    "  ON f2.id = m2.grp AND f2.epoch = m2.epoch ",
+                    "WHERE m1.grp = ?1 AND m1.epoch = ?2"
+                ))?;
+                let rows = sib_stmt
+                    .query_map((group.get(), epoch), |r| {
+                        r.get::<_, i64>(0)
+                    })?;
+                for row in rows {
+                    crossposted.insert(row?);
+                }
+            }
+
+            let mut sets: [Vec<u32>; 4] = Default::default();
+            let mut clears: [Vec<u32>; 4] = Default::default();
+            let mut cross_recalc: HashSet<i64> = HashSet::new();
+
+            for aid in unread_aids {
+                if crossposted.contains(&i64::from(aid)) {
+                    cross_recalc.insert(i64::from(aid));
+                } else if self
+                    .global_marks
+                    .bitmap(GlobalMarkKind::ReadAll)
+                    .contains(aid)
+                {
+                    clears[GlobalMarkKind::ReadAll as usize]
+                        .push(aid);
+                }
+            }
+            for aid in untick_aids {
+                if crossposted.contains(&i64::from(aid)) {
+                    cross_recalc.insert(i64::from(aid));
+                } else if self
+                    .global_marks
+                    .bitmap(GlobalMarkKind::TickedAny)
+                    .contains(aid)
+                {
+                    clears[GlobalMarkKind::TickedAny as usize]
+                        .push(aid);
+                }
+            }
+            for aid in undorm_aids {
+                if crossposted.contains(&i64::from(aid)) {
+                    cross_recalc.insert(i64::from(aid));
+                } else if self
+                    .global_marks
+                    .bitmap(GlobalMarkKind::DormantAny)
+                    .contains(aid)
+                {
+                    clears[GlobalMarkKind::DormantAny as usize]
+                        .push(aid);
+                }
+            }
+
+            if !cross_recalc.is_empty() {
+                let group_marks = load_all_agg_group_marks(&tx)?;
+                let mut sorted: Vec<i64> =
+                    cross_recalc.into_iter().collect();
+                sorted.sort_unstable();
+                for aid in sorted {
+                    let Ok(aid_u32) = u32::try_from(aid) else {
+                        continue;
+                    };
+                    let (r, t, d, p) = compute_aid_global_state(
+                        &tx,
+                        aid,
+                        &group_marks,
+                    )?;
+                    let desired = [r, t, d, p];
+                    for kind in GlobalMarkKind::ALL {
+                        let idx = kind as usize;
+                        let cur = self
+                            .global_marks
+                            .bitmap(kind)
+                            .contains(aid_u32);
+                        if desired[idx] != cur {
+                            if desired[idx] {
+                                sets[idx].push(aid_u32);
+                            } else {
+                                clears[idx].push(aid_u32);
+                            }
+                        }
+                    }
+                }
+            }
+
+            write_global_marks_journal_in_tx(&tx, sets, clears)?
+        } else {
+            Vec::new()
+        };
+
         tx.commit()?;
         self.apply_pending_global_marks(pending);
-        Ok(res)
+        Ok(MarkUpdateResult {
+            group_id: group.get(),
+            version: read_ver + 1,
+            unread: total_count,
+            affected_nums,
+        })
     }
 
     fn mark_thread(
@@ -4452,6 +5506,98 @@ fn ensure_group_in_tx(
     )
 }
 
+fn load_group_order_in_tx(
+    tx: &Transaction<'_>,
+) -> Result<Vec<i64>, StoreError> {
+    let mut stmt =
+        tx.prepare("SELECT id FROM group_info ORDER BY pos, id")?;
+    let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+fn write_group_order_in_tx(
+    tx: &Transaction<'_>,
+    order: &[i64],
+) -> Result<HashMap<i64, i64>, StoreError> {
+    let mut upd = tx.prepare_cached(
+        "UPDATE group_info SET pos = ?1 WHERE id = ?2",
+    )?;
+    let mut map = HashMap::with_capacity(order.len());
+    for (idx, &gid) in order.iter().enumerate() {
+        let pos = i64::try_from(idx + 1).unwrap_or(0);
+        upd.execute((pos, gid))?;
+        map.insert(gid, pos);
+    }
+    Ok(map)
+}
+
+fn write_global_marks_journal_in_tx(
+    tx: &Transaction<'_>,
+    mut sets: [Vec<u32>; 4],
+    mut clears: [Vec<u32>; 4],
+) -> Result<PendingJournal, StoreError> {
+    let mut seq = read_marks_seq(tx)?;
+    let mut pending = Vec::new();
+    let mut ins = tx.prepare_cached(concat!(
+        "INSERT INTO global_marks_journal(seq, kind, op, aids) ",
+        "VALUES (?1, ?2, ?3, ?4)"
+    ))?;
+
+    for kind in GlobalMarkKind::ALL {
+        let idx = kind as usize;
+        if !sets[idx].is_empty() {
+            seq += 1;
+            let blob = encode_aids_blob(&sets[idx]);
+            ins.execute((
+                seq,
+                kind.as_i64(),
+                JournalOp::Set as i64,
+                &blob,
+            ))?;
+            pending.push((
+                seq,
+                kind,
+                JournalOp::Set,
+                std::mem::take(&mut sets[idx]),
+            ));
+        }
+        if !clears[idx].is_empty() {
+            seq += 1;
+            let blob = encode_aids_blob(&clears[idx]);
+            ins.execute((
+                seq,
+                kind.as_i64(),
+                JournalOp::Clear as i64,
+                &blob,
+            ))?;
+            pending.push((
+                seq,
+                kind,
+                JournalOp::Clear,
+                std::mem::take(&mut clears[idx]),
+            ));
+        }
+    }
+
+    if !pending.is_empty() {
+        tx.execute(
+            concat!(
+                "INSERT INTO meta(key, value) ",
+                "VALUES ('marks_seq', ?1) ",
+                "ON CONFLICT(key) DO UPDATE SET ",
+                "value = excluded.value",
+            ),
+            [seq],
+        )?;
+    }
+
+    Ok(pending)
+}
+
 fn ensure_group_with_level_in_tx(
     tx: &Transaction<'_>,
     server_id: i64,
@@ -4462,8 +5608,9 @@ fn ensure_group_with_level_in_tx(
     tx.execute(
         concat!(
             "INSERT OR IGNORE INTO group_info(",
-            "server, name, kind, level",
-            ") VALUES (?1, ?2, ?3, ?4)"
+            "server, name, kind, level, pos",
+            ") VALUES (?1, ?2, ?3, ?4, ",
+            "COALESCE((SELECT MAX(pos) + 1 FROM group_info), 1))"
         ),
         (server_id, name, kind, level),
     )?;
@@ -6899,6 +8046,207 @@ mod tests {
         );
         assert_eq!(rows[0].desc_fetched, Some(12345));
 
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn group_management_ordering_sort_and_clear_data_roundtrip()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "nnus-store-group-mgt-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let db = dir.join("meta.sqlite");
+        let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let srv = w
+            .ensure_server("nntp", "srv-a", "{}")
+            .map_err(|e| e.to_string())?;
+        let srv_b = w
+            .ensure_server("nntp", "srv-b", "{}")
+            .map_err(|e| e.to_string())?;
+
+        let g_z = w
+            .ensure_group_with_level(srv, "z.group", 0, 3)
+            .map_err(|e| e.to_string())?;
+        let g_a = w
+            .ensure_group_with_level(srv, "a.group", 0, 2)
+            .map_err(|e| e.to_string())?;
+        let g_m = w
+            .ensure_group_with_level(srv_b, "m.group", 0, 4)
+            .map_err(|e| e.to_string())?;
+
+        // Toggle subscription (3 -> 6 -> 3).
+        let toggled = w
+            .set_groups_level(&[g_z], None, true)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(toggled, vec![(g_z, LEVEL_DEFAULT_UNSUBSCRIBED)]);
+        let toggled2 = w
+            .set_groups_level(&[g_z], None, true)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(toggled2, vec![(g_z, LEVEL_DEFAULT_SUBSCRIBED)]);
+
+        // Subscribe zombie group on srv-a.
+        let _ = w
+            .upsert_active_groups(
+                srv,
+                vec![ActiveGroupEntry {
+                    name: "b.zombie".to_owned(),
+                    low: 1,
+                    high: 10,
+                    status: "y".to_owned(),
+                }],
+                100,
+            )
+            .map_err(|e| e.to_string())?;
+        let sub = w
+            .subscribe_groups("srv-a", &["b.zombie".to_owned()], 3)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(sub.len(), 1);
+        assert_eq!(sub[0].1, "b.zombie");
+        assert_eq!(sub[0].2, 3);
+
+        // Sort alphabetically and verify group_list_wire follows pos.
+        let _ = w
+            .sort_groups(GroupSortKey::Alphabet, false, None)
+            .map_err(|e| e.to_string())?;
+        let reader =
+            StoreReader::open(&db).map_err(|e| e.to_string())?;
+        let names: Vec<String> = reader
+            .group_list_wire(1, 9)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|r| r.name)
+            .collect();
+        assert_eq!(
+            names,
+            vec!["a.group", "b.zombie", "m.group", "z.group"]
+        );
+
+        // Subset sort reverses only [g_a, g_z] inside their slots.
+        let _ = w
+            .sort_groups(
+                GroupSortKey::Alphabet,
+                true,
+                Some(&[g_a, g_z]),
+            )
+            .map_err(|e| e.to_string())?;
+        let names_sub: Vec<String> = reader
+            .group_list_wire(1, 9)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|r| r.name)
+            .collect();
+        assert_eq!(
+            names_sub,
+            vec!["z.group", "b.zombie", "m.group", "a.group"]
+        );
+
+        // Move g_m up by 1 (transpose with b.zombie).
+        let _ = w
+            .move_group(g_m, Some(-1), None)
+            .map_err(|e| e.to_string())?;
+        let names_mv: Vec<String> = reader
+            .group_list_wire(1, 9)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|r| r.name)
+            .collect();
+        assert_eq!(
+            names_mv,
+            vec!["z.group", "m.group", "b.zombie", "a.group"]
+        );
+
+        // Kill g_m and yank it back before g_z.
+        let killed = w
+            .kill_groups(Some(&[g_m]), None, None)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(killed, vec![(g_m, 4)]);
+        let yanked = w
+            .yank_groups_before(&killed, Some(g_z))
+            .map_err(|e| e.to_string())?;
+        assert_eq!(yanked, vec![(g_m, 4, 1)]);
+        let names_yank: Vec<String> = reader
+            .group_list_wire(1, 9)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|r| r.name)
+            .collect();
+        assert_eq!(
+            names_yank,
+            vec!["m.group", "z.group", "b.zombie", "a.group"]
+        );
+
+        // Catchup (c vs C) and clear_group_data (M-c) with crosspost.
+        let rows = vec![
+            OverviewRow::from_fields(
+                "a.group",
+                1,
+                "One".to_owned(),
+                "u@x".to_owned(),
+                "",
+                "<one@x>",
+                "",
+                Some(10),
+                Some(1),
+            )
+            .ok_or("row 1")?,
+            OverviewRow::from_fields(
+                "a.group",
+                2,
+                "Two".to_owned(),
+                "u@x".to_owned(),
+                "",
+                "<two@x>",
+                "",
+                Some(10),
+                Some(1),
+            )
+            .ok_or("row 2")?,
+            OverviewRow::from_fields(
+                "z.group",
+                10,
+                "One".to_owned(),
+                "u@x".to_owned(),
+                "",
+                "<one@x>",
+                "",
+                Some(10),
+                Some(1),
+            )
+            .ok_or("row 3")?,
+        ];
+        let _ = w
+            .import_overviews(srv, rows)
+            .map_err(|e| e.to_string())?;
+        let _ = w
+            .apply_marks(g_a, vec![2], MarkOp::Tick)
+            .map_err(|e| e.to_string())?;
+
+        // `c` marks #1 read (and crosspost in z.group), preserves #2.
+        let c1 =
+            w.catchup_group(g_a, false).map_err(|e| e.to_string())?;
+        assert_eq!(c1.unread, 1);
+        let vr1 = reader.verify().map_err(|e| e.to_string())?;
+        assert!(vr1.ok, "verify after c failed: {vr1:?}");
+
+        // `C` marks #2 read and clears tick.
+        let c2 =
+            w.catchup_group(g_a, true).map_err(|e| e.to_string())?;
+        assert_eq!(c2.unread, 0);
+        let vr2 = reader.verify().map_err(|e| e.to_string())?;
+        assert!(vr2.ok, "verify after C failed: {vr2:?}");
+
+        // `M-c` clears all marks in g_a, restoring unread = 2.
+        let cl =
+            w.clear_group_data(g_a).map_err(|e| e.to_string())?;
+        assert_eq!(cl.unread, 2);
+        let vr3 = reader.verify().map_err(|e| e.to_string())?;
+        assert!(vr3.ok, "verify after M-c failed: {vr3:?}");
+
+        w.shutdown().map_err(|e| e.to_string())?;
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

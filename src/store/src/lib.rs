@@ -49,7 +49,7 @@ pub use schema::{
     SCHEMA_VERSION, apply_pragmas, init_schema,
 };
 pub use state::{
-    ArticleState, DRAFT_FLAG_UNSENDABLE, GroupKind,
+    ArticleState, DRAFT_FLAG_UNSENDABLE, GroupKind, GroupSortKey,
     LEVEL_DEFAULT_SUBSCRIBED, LEVEL_DEFAULT_UNSUBSCRIBED,
     LEVEL_KILLED, LEVEL_MIN, LEVEL_SUBSCRIBED_MAX,
     LEVEL_UNSUBSCRIBED_MAX, LEVEL_ZOMBIE, PACK_STATE_COMPACTING,
