@@ -737,3 +737,205 @@ async fn daemon_group_rpcs_and_duplex_events_work_end_to_end()
     assert_eq!(code, 0);
     Ok(())
 }
+
+#[test]
+fn daemon_group_management_rpcs_persist_and_verify()
+-> Result<(), String> {
+    let root = make_temp_dir(&env::temp_dir(), "daemon-group-mgt")?;
+    let db = root.join("meta.sqlite");
+    let sock = root.join("nnusd.sock");
+    let nnusd =
+        find_bin("NNUSD_BIN", "nnusd").ok_or("nnusd missing")?;
+    let nnusctl = find_bin("NNUSCTL_BIN", "nnusctl")
+        .ok_or("nnusctl missing")?;
+
+    // Seed groups and articles.
+    let (g_z, g_a, g_m) = {
+        let w = nnus_store::StoreWriter::open(&db)
+            .map_err(|e| e.to_string())?;
+        let srv = w
+            .ensure_server("nntp", "local-mock", "{}")
+            .map_err(|e| e.to_string())?;
+        let gz = w
+            .ensure_group_with_level(srv, "z.news", 0, 3)
+            .map_err(|e| e.to_string())?;
+        let ga = w
+            .ensure_group_with_level(srv, "a.news", 0, 2)
+            .map_err(|e| e.to_string())?;
+        let gm = w
+            .ensure_group_with_level(srv, "m.news", 0, 4)
+            .map_err(|e| e.to_string())?;
+        let rows = vec![
+            nnus_store::OverviewRow::from_fields(
+                "a.news",
+                1,
+                "First".to_owned(),
+                "a@x".to_owned(),
+                "",
+                "<m1@x>",
+                "",
+                Some(20),
+                Some(2),
+            )
+            .ok_or("row 1")?,
+            nnus_store::OverviewRow::from_fields(
+                "a.news",
+                2,
+                "Second".to_owned(),
+                "b@x".to_owned(),
+                "",
+                "<m2@x>",
+                "",
+                Some(20),
+                Some(2),
+            )
+            .ok_or("row 2")?,
+        ];
+        let _ = w
+            .import_overviews(srv, rows)
+            .map_err(|e| e.to_string())?;
+        let _ = w
+            .apply_marks(ga, vec![2], nnus_store::MarkOp::Tick)
+            .map_err(|e| e.to_string())?;
+        w.shutdown().map_err(|e| e.to_string())?;
+        (gz.get(), ga.get(), gm.get())
+    };
+
+    let mut daemon = DaemonGuard::spawn_with_db(
+        &nnusd,
+        &sock,
+        Some(&db),
+        None,
+        &root,
+        root.join("unused-cleanup-1"),
+    )?;
+
+    fn run_rpc(
+        ctl: &std::path::Path,
+        sock: &std::path::Path,
+        method: &str,
+        params: &str,
+    ) -> Result<serde_json::Value, String> {
+        let out = Command::new(ctl)
+            .args(["rpc", "--socket"])
+            .arg(sock)
+            .args([method, params])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(
+                String::from_utf8_lossy(&out.stderr).into_owned()
+            );
+        }
+        serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())
+    }
+    let rpc = |m: &str, p: &str| run_rpc(&nnusctl, &sock, m, p);
+
+    // 1. Toggle subscription 3 -> 6 -> 3 via group.level.
+    let lv1 = rpc(
+        "group.level",
+        &format!(r#"{{"targets":[{g_z}],"toggle":true}}"#),
+    )?;
+    assert_eq!(lv1["rows"][0][1], 6);
+    let lv2 = rpc(
+        "group.level",
+        &format!(r#"{{"targets":[{g_z}],"toggle":true}}"#),
+    )?;
+    assert_eq!(lv2["rows"][0][1], 3);
+
+    // 2. Subscribe new group via group.subscribe.
+    let sub = rpc(
+        "group.subscribe",
+        r#"{"server":"local-mock","names":["b.news"],"level":3}"#,
+    )?;
+    assert_eq!(sub["rows"][0][1], "b.news");
+    assert_eq!(sub["rows"][0][2], 3);
+
+    // 3. Sort alphabetically; score returns unsupported.
+    let _ = rpc("group.sort", r#"{"by":"alphabet"}"#)?;
+    let list1 =
+        rpc("group.list", r#"{"min_level":1,"max_level":9}"#)?;
+    let names1: Vec<&str> = list1["rows"]
+        .as_array()
+        .ok_or("rows")?
+        .iter()
+        .filter_map(|r| r[5].as_str())
+        .collect();
+    assert_eq!(names1, vec!["a.news", "b.news", "m.news", "z.news"]);
+
+    let score_err = rpc("group.sort", r#"{"by":"score"}"#);
+    assert!(
+        score_err.as_ref().is_err_and(|e| e.contains("unsupported")),
+        "expected unsupported error, got {score_err:?}"
+    );
+
+    // 4. Kill m.news and yank it back before a.news.
+    let k = rpc("group.kill", &format!(r#"{{"targets":[{g_m}]}}"#))?;
+    assert_eq!(k["killed"], serde_json::json!([g_m]));
+    let y = rpc(
+        "group.yank",
+        &format!(r#"{{"before":{g_a},"count":1}}"#),
+    )?;
+    assert_eq!(y["rows"][0][0], g_m);
+    assert_eq!(y["rows"][0][1], 4);
+    assert_eq!(y["rows"][0][2], 1);
+
+    // 5. Move z.news up by 1 via group.move.
+    let _ =
+        rpc("group.move", &format!(r#"{{"gid":{g_z},"delta":-1}}"#))?;
+
+    // 6. Catchup c (keeps tick), C (clears tick), M-c (clears all).
+    let c1 = rpc(
+        "group.catchup",
+        &format!(r#"{{"targets":[{g_a}],"all":false}}"#),
+    )?;
+    assert_eq!(c1["rows"][0][1], 1);
+    let c2 = rpc(
+        "group.catchup",
+        &format!(r#"{{"targets":[{g_a}],"all":true}}"#),
+    )?;
+    assert_eq!(c2["rows"][0][1], 0);
+    let cl = rpc(
+        "group.catchup",
+        &format!(r#"{{"targets":[{g_a}],"clear":true}}"#),
+    )?;
+    assert_eq!(cl["rows"][0][1], 2);
+
+    // 7. Restart daemon and confirm persisted pos order survives.
+    let code = daemon.stop_gracefully()?;
+    assert_eq!(code, 0);
+    let mut daemon2 = DaemonGuard::spawn_with_db(
+        &nnusd,
+        &sock,
+        Some(&db),
+        None,
+        &root,
+        root.clone(),
+    )?;
+    let out2 = Command::new(&nnusctl)
+        .args(["rpc", "--socket"])
+        .arg(&sock)
+        .args(["group.list", r#"{"min_level":1,"max_level":9}"#])
+        .output()
+        .map_err(|e| e.to_string())?;
+    assert!(out2.status.success());
+    let list2: serde_json::Value =
+        serde_json::from_slice(&out2.stdout)
+            .map_err(|e| e.to_string())?;
+    let names2: Vec<&str> = list2["rows"]
+        .as_array()
+        .ok_or("rows2")?
+        .iter()
+        .filter_map(|r| r[5].as_str())
+        .collect();
+    assert_eq!(names2, vec!["m.news", "a.news", "z.news", "b.news"]);
+
+    let code2 = daemon2.stop_gracefully()?;
+    assert_eq!(code2, 0);
+
+    let reader = nnus_store::StoreReader::open(&db)
+        .map_err(|e| e.to_string())?;
+    let vr = reader.verify().map_err(|e| e.to_string())?;
+    assert!(vr.ok, "store verify failed: {vr:?}");
+    Ok(())
+}

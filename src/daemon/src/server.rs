@@ -23,8 +23,8 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use nnus_core::Aid;
@@ -41,7 +41,7 @@ use nnus_proto::{
     ResponseEnvelope, RpcErrorCode, STAGE_THRESHOLD_BYTES,
     is_valid_session_id,
 };
-use nnus_store::StoreReader;
+use nnus_store::{StoreReader, StoreWriter};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
@@ -53,8 +53,10 @@ use tracing::{debug, info, warn};
 
 use crate::events::EventHub;
 use crate::groups::{
-    handle_group_backfill, handle_group_describe, handle_group_list,
-    handle_sync_now,
+    handle_group_backfill, handle_group_catchup,
+    handle_group_describe, handle_group_kill, handle_group_level,
+    handle_group_list, handle_group_move, handle_group_sort,
+    handle_group_subscribe, handle_group_yank, handle_sync_now,
 };
 use crate::runtime::{DaemonPaths, InstanceLock};
 use crate::stage::{StageManager, StagePinGuard};
@@ -129,8 +131,71 @@ impl MethodRegistry {
         reg.register("group.describe", dispatch_group_describe);
         reg.register("sync.now", dispatch_sync_now);
         reg.register("group.backfill", dispatch_group_backfill);
+        reg.register("group.level", dispatch_group_level);
+        reg.register("group.subscribe", dispatch_group_subscribe);
+        reg.register("group.kill", dispatch_group_kill);
+        reg.register("group.yank", dispatch_group_yank);
+        reg.register("group.move", dispatch_group_move);
+        reg.register("group.sort", dispatch_group_sort);
+        reg.register("group.catchup", dispatch_group_catchup);
         reg
     }
+}
+
+fn dispatch_group_level<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_group_level(ctx.id, params, ctx.state))
+}
+
+fn dispatch_group_subscribe<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_group_subscribe(ctx.id, params, ctx.state))
+}
+
+fn dispatch_group_kill<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_group_kill(ctx.id, params, ctx.state))
+}
+
+fn dispatch_group_yank<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_group_yank(ctx.id, params, ctx.state))
+}
+
+fn dispatch_group_move<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_group_move(ctx.id, params, ctx.state))
+}
+
+fn dispatch_group_sort<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_group_sort(ctx.id, params, ctx.state))
+}
+
+fn dispatch_group_catchup<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_group_catchup(ctx.id, params, ctx.state))
 }
 
 fn dispatch_group_list<'a>(
@@ -225,6 +290,8 @@ fn dispatch_article_raw<'a>(
     })
 }
 
+pub(crate) type KillRing = Arc<StdMutex<Vec<Vec<(i64, i64)>>>>;
+
 #[derive(Debug)]
 pub(crate) struct ServerState {
     pub(crate) meta_db_file: PathBuf,
@@ -234,6 +301,8 @@ pub(crate) struct ServerState {
     pub(crate) sync_lock: Arc<AsyncMutex<()>>,
     pub(crate) events: Arc<EventHub>,
     pub(crate) next_job_id: Arc<AtomicU64>,
+    pub(crate) writer: Arc<StdMutex<Option<StoreWriter>>>,
+    pub(crate) kill_ring: KillRing,
     registry: MethodRegistry,
 }
 
@@ -273,6 +342,8 @@ pub(crate) async fn serve(
         sync_lock: Arc::new(AsyncMutex::new(())),
         events: Arc::new(EventHub::new()),
         next_job_id: Arc::new(AtomicU64::new(1)),
+        writer: Arc::new(StdMutex::new(None)),
+        kill_ring: Arc::new(StdMutex::new(Vec::new())),
         registry: MethodRegistry::default_registry(),
     });
     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_SESSIONS));
@@ -321,7 +392,13 @@ pub(crate) async fn serve(
         while tasks.join_next().await.is_some() {}
     }
     let stage_cleanup = Arc::clone(&state.stage);
+    let writer_cleanup = Arc::clone(&state.writer);
     let _ = tokio::task::spawn_blocking(move || {
+        if let Ok(mut guard) = writer_cleanup.lock()
+            && let Some(w) = guard.take()
+        {
+            let _ = w.shutdown();
+        }
         stage_cleanup.drop_all_sessions();
     })
     .await;
@@ -1501,6 +1578,8 @@ mod tests {
             sync_lock: Arc::new(AsyncMutex::new(())),
             events: Arc::new(EventHub::new()),
             next_job_id: Arc::new(AtomicU64::new(1)),
+            writer: Arc::new(StdMutex::new(None)),
+            kill_ring: Arc::new(StdMutex::new(Vec::new())),
             registry: MethodRegistry::default_registry(),
         })
     }

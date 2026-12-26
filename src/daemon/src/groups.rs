@@ -18,20 +18,24 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use nnus_core::GroupId;
 use nnus_proto::{
     GROUP_COLS, GroupBackfillParams, GroupBackfillResult,
-    GroupDescribeParams, GroupDescribeResult, GroupListParams,
-    GroupListResult, GroupRowWire, GroupSelector, JobStateEvent,
-    RawFrame, RpcErrorCode, SyncNowParams, SyncNowResult,
-    SyncProgressEvent,
+    GroupCatchupParams, GroupCatchupResult, GroupDescribeParams,
+    GroupDescribeResult, GroupKillParams, GroupKillResult,
+    GroupLevelParams, GroupLevelResult, GroupListParams,
+    GroupListResult, GroupMoveParams, GroupMoveResult, GroupRowWire,
+    GroupSelector, GroupSortKeyWire, GroupSortParams,
+    GroupSortResult, GroupSubscribeParams, GroupSubscribeResult,
+    GroupYankParams, GroupYankResult, JobStateEvent, RawFrame,
+    RpcErrorCode, SyncNowParams, SyncNowResult, SyncProgressEvent,
 };
 use nnus_store::{
-    GroupSyncTarget, LEVEL_SUBSCRIBED_MAX, StoreReader, StoreWriter,
-    validate_group_level,
+    GroupSortKey, GroupSyncTarget, LEVEL_SUBSCRIBED_MAX, StoreError,
+    StoreReader, StoreWriter, validate_group_level,
 };
 use nnus_sync::{
     BackfillConfig, SyncConfig, backfill_nntp_group,
@@ -735,6 +739,501 @@ pub(crate) async fn handle_group_backfill(
         &GroupBackfillResult { job, from, to },
         Vec::new(),
     )
+}
+
+const MAX_KILL_RING_ENTRIES: usize = 64;
+
+fn map_store_err(err: StoreError) -> (RpcErrorCode, String) {
+    match err {
+        StoreError::NotFound(msg) => (RpcErrorCode::NotFound, msg),
+        StoreError::InvalidInput(msg) => {
+            (RpcErrorCode::InvalidParams, msg)
+        }
+        other => (RpcErrorCode::StoreError, other.to_string()),
+    }
+}
+
+fn with_writer_sync<F, T>(
+    writer_slot: &StdMutex<Option<StoreWriter>>,
+    db_path: &Path,
+    f: F,
+) -> Result<T, (RpcErrorCode, String)>
+where
+    F: FnOnce(&StoreWriter) -> Result<T, StoreError>,
+{
+    let mut guard = writer_slot.lock().map_err(|_| {
+        (
+            RpcErrorCode::InternalError,
+            "store writer lock poisoned".to_owned(),
+        )
+    })?;
+    if guard.is_none() {
+        let w = StoreWriter::open(db_path).map_err(map_store_err)?;
+        *guard = Some(w);
+    }
+    let Some(ref writer) = *guard else {
+        return Err((
+            RpcErrorCode::InternalError,
+            "store writer unavailable".to_owned(),
+        ));
+    };
+    f(writer).map_err(map_store_err)
+}
+
+pub(crate) async fn handle_group_level(
+    id: u64,
+    params_val: serde_json::Value,
+    state: &ServerState,
+) -> RawFrame {
+    let params: GroupLevelParams =
+        match serde_json::from_value(params_val) {
+            Ok(p) => p,
+            Err(err) => {
+                return error_frame(
+                    Some(id),
+                    RpcErrorCode::InvalidParams,
+                    format!("invalid group.level params: {err}"),
+                );
+            }
+        };
+    if params.targets.is_empty() {
+        return response_frame(
+            id,
+            &GroupLevelResult { rows: Vec::new() },
+            Vec::new(),
+        );
+    }
+    if params.level.is_none() && !params.toggle {
+        return error_frame(
+            Some(id),
+            RpcErrorCode::InvalidParams,
+            "group.level requires `level` or `toggle: true`"
+                .to_owned(),
+        );
+    }
+    if let Some(lv) = params.level
+        && validate_group_level(lv).is_err()
+    {
+        return error_frame(
+            Some(id),
+            RpcErrorCode::InvalidParams,
+            "level must be within 1..=9".to_owned(),
+        );
+    }
+
+    let gids: Vec<GroupId> =
+        params.targets.into_iter().map(GroupId::new).collect();
+    let slot = Arc::clone(&state.writer);
+    let db = state.meta_db_file.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        with_writer_sync(&slot, &db, |w| {
+            w.set_groups_level(&gids, params.level, params.toggle)
+        })
+    })
+    .await;
+
+    match res {
+        Ok(Ok(pairs)) => {
+            let rows: Vec<(i64, i64)> = pairs
+                .into_iter()
+                .map(|(g, lv)| (g.get(), lv))
+                .collect();
+            response_frame(id, &GroupLevelResult { rows }, Vec::new())
+        }
+        Ok(Err((code, msg))) => error_frame(Some(id), code, msg),
+        Err(err) => error_frame(
+            Some(id),
+            RpcErrorCode::InternalError,
+            format!("group.level worker failed: {err}"),
+        ),
+    }
+}
+
+pub(crate) async fn handle_group_subscribe(
+    id: u64,
+    params_val: serde_json::Value,
+    state: &ServerState,
+) -> RawFrame {
+    let params: GroupSubscribeParams =
+        match serde_json::from_value(params_val) {
+            Ok(p) => p,
+            Err(err) => {
+                return error_frame(
+                    Some(id),
+                    RpcErrorCode::InvalidParams,
+                    format!("invalid group.subscribe params: {err}"),
+                );
+            }
+        };
+    if params.server.trim().is_empty() {
+        return error_frame(
+            Some(id),
+            RpcErrorCode::InvalidParams,
+            "server must not be empty".to_owned(),
+        );
+    }
+    if validate_group_level(params.level).is_err() {
+        return error_frame(
+            Some(id),
+            RpcErrorCode::InvalidParams,
+            "level must be within 1..=9".to_owned(),
+        );
+    }
+    let slot = Arc::clone(&state.writer);
+    let db = state.meta_db_file.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        with_writer_sync(&slot, &db, |w| {
+            w.subscribe_groups(
+                params.server.trim(),
+                &params.names,
+                params.level,
+            )
+        })
+    })
+    .await;
+
+    match res {
+        Ok(Ok(triples)) => {
+            let rows = triples
+                .into_iter()
+                .map(|(g, n, lv)| (g.get(), n, lv))
+                .collect();
+            response_frame(
+                id,
+                &GroupSubscribeResult { rows },
+                Vec::new(),
+            )
+        }
+        Ok(Err((code, msg))) => error_frame(Some(id), code, msg),
+        Err(err) => error_frame(
+            Some(id),
+            RpcErrorCode::InternalError,
+            format!("group.subscribe worker failed: {err}"),
+        ),
+    }
+}
+
+pub(crate) async fn handle_group_kill(
+    id: u64,
+    params_val: serde_json::Value,
+    state: &ServerState,
+) -> RawFrame {
+    let params: GroupKillParams =
+        match serde_json::from_value(params_val) {
+            Ok(p) => p,
+            Err(err) => {
+                return error_frame(
+                    Some(id),
+                    RpcErrorCode::InvalidParams,
+                    format!("invalid group.kill params: {err}"),
+                );
+            }
+        };
+    if params.targets.is_none()
+        && params.level.is_none()
+        && params.level_max.is_none()
+    {
+        return error_frame(
+            Some(id),
+            RpcErrorCode::InvalidParams,
+            "group.kill requires targets, level, or level_max"
+                .to_owned(),
+        );
+    }
+
+    let targets = params.targets.map(|ids| {
+        ids.into_iter().map(GroupId::new).collect::<Vec<_>>()
+    });
+    let slot = Arc::clone(&state.writer);
+    let db = state.meta_db_file.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        with_writer_sync(&slot, &db, |w| {
+            w.kill_groups(
+                targets.as_deref(),
+                params.level,
+                params.level_max,
+            )
+        })
+    })
+    .await;
+
+    match res {
+        Ok(Ok(pairs)) => {
+            let killed: Vec<i64> =
+                pairs.iter().map(|(g, _)| g.get()).collect();
+            if !pairs.is_empty()
+                && let Ok(mut ring) = state.kill_ring.lock()
+            {
+                let batch: Vec<(i64, i64)> = pairs
+                    .into_iter()
+                    .map(|(g, lv)| (g.get(), lv))
+                    .collect();
+                ring.push(batch);
+                if ring.len() > MAX_KILL_RING_ENTRIES {
+                    let drop_n = ring.len() - MAX_KILL_RING_ENTRIES;
+                    ring.drain(0..drop_n);
+                }
+            }
+            response_frame(
+                id,
+                &GroupKillResult { killed },
+                Vec::new(),
+            )
+        }
+        Ok(Err((code, msg))) => error_frame(Some(id), code, msg),
+        Err(err) => error_frame(
+            Some(id),
+            RpcErrorCode::InternalError,
+            format!("group.kill worker failed: {err}"),
+        ),
+    }
+}
+
+pub(crate) async fn handle_group_yank(
+    id: u64,
+    params_val: serde_json::Value,
+    state: &ServerState,
+) -> RawFrame {
+    let params: GroupYankParams =
+        match serde_json::from_value(params_val) {
+            Ok(p) => p,
+            Err(err) => {
+                return error_frame(
+                    Some(id),
+                    RpcErrorCode::InvalidParams,
+                    format!("invalid group.yank params: {err}"),
+                );
+            }
+        };
+    let count = params.count.max(1);
+    let popped: Vec<(GroupId, i64)> = {
+        let Ok(mut ring) = state.kill_ring.lock() else {
+            return error_frame(
+                Some(id),
+                RpcErrorCode::InternalError,
+                "kill ring lock poisoned".to_owned(),
+            );
+        };
+        let mut entries = Vec::new();
+        for _ in 0..count {
+            let Some(batch) = ring.pop() else {
+                break;
+            };
+            for (gid, prev_lv) in batch {
+                entries.push((GroupId::new(gid), prev_lv));
+            }
+        }
+        entries
+    };
+    if popped.is_empty() {
+        return response_frame(
+            id,
+            &GroupYankResult { rows: Vec::new() },
+            Vec::new(),
+        );
+    }
+
+    let before = params.before.map(GroupId::new);
+    let slot = Arc::clone(&state.writer);
+    let db = state.meta_db_file.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        with_writer_sync(&slot, &db, |w| {
+            w.yank_groups_before(&popped, before)
+        })
+    })
+    .await;
+
+    match res {
+        Ok(Ok(triples)) => {
+            let rows = triples
+                .into_iter()
+                .map(|(g, lv, p)| (g.get(), lv, p))
+                .collect();
+            response_frame(id, &GroupYankResult { rows }, Vec::new())
+        }
+        Ok(Err((code, msg))) => error_frame(Some(id), code, msg),
+        Err(err) => error_frame(
+            Some(id),
+            RpcErrorCode::InternalError,
+            format!("group.yank worker failed: {err}"),
+        ),
+    }
+}
+
+pub(crate) async fn handle_group_move(
+    id: u64,
+    params_val: serde_json::Value,
+    state: &ServerState,
+) -> RawFrame {
+    let params: GroupMoveParams =
+        match serde_json::from_value(params_val) {
+            Ok(p) => p,
+            Err(err) => {
+                return error_frame(
+                    Some(id),
+                    RpcErrorCode::InvalidParams,
+                    format!("invalid group.move params: {err}"),
+                );
+            }
+        };
+    if params.delta.is_none() && params.before.is_none() {
+        return error_frame(
+            Some(id),
+            RpcErrorCode::InvalidParams,
+            "group.move requires `delta` or `before`".to_owned(),
+        );
+    }
+
+    let gid = GroupId::new(params.gid);
+    let before = params.before.map(GroupId::new);
+    let slot = Arc::clone(&state.writer);
+    let db = state.meta_db_file.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        with_writer_sync(&slot, &db, |w| {
+            w.move_group(gid, params.delta, before)
+        })
+    })
+    .await;
+
+    match res {
+        Ok(Ok(pairs)) => {
+            let rows = pairs
+                .into_iter()
+                .map(|(g, p)| (g.get(), p))
+                .collect();
+            response_frame(id, &GroupMoveResult { rows }, Vec::new())
+        }
+        Ok(Err((code, msg))) => error_frame(Some(id), code, msg),
+        Err(err) => error_frame(
+            Some(id),
+            RpcErrorCode::InternalError,
+            format!("group.move worker failed: {err}"),
+        ),
+    }
+}
+
+pub(crate) async fn handle_group_sort(
+    id: u64,
+    params_val: serde_json::Value,
+    state: &ServerState,
+) -> RawFrame {
+    let params: GroupSortParams =
+        match serde_json::from_value(params_val) {
+            Ok(p) => p,
+            Err(err) => {
+                return error_frame(
+                    Some(id),
+                    RpcErrorCode::InvalidParams,
+                    format!("invalid group.sort params: {err}"),
+                );
+            }
+        };
+    let key = match params.by {
+        GroupSortKeyWire::Alphabet => GroupSortKey::Alphabet,
+        GroupSortKeyWire::RealName => GroupSortKey::RealName,
+        GroupSortKeyWire::Unread => GroupSortKey::Unread,
+        GroupSortKeyWire::Level => GroupSortKey::Level,
+        GroupSortKeyWire::Method => GroupSortKey::Method,
+        GroupSortKeyWire::Rank => GroupSortKey::Rank,
+        GroupSortKeyWire::Score => {
+            return error_frame(
+                Some(id),
+                RpcErrorCode::Unsupported,
+                "sorting groups by score is not yet supported"
+                    .to_owned(),
+            );
+        }
+    };
+    let targets = params.targets.map(|ids| {
+        ids.into_iter().map(GroupId::new).collect::<Vec<_>>()
+    });
+    let slot = Arc::clone(&state.writer);
+    let db = state.meta_db_file.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        with_writer_sync(&slot, &db, |w| {
+            w.sort_groups(key, params.reverse, targets.as_deref())
+        })
+    })
+    .await;
+
+    match res {
+        Ok(Ok(pairs)) => {
+            let rows = pairs
+                .into_iter()
+                .map(|(g, p)| (g.get(), p))
+                .collect();
+            response_frame(id, &GroupSortResult { rows }, Vec::new())
+        }
+        Ok(Err((code, msg))) => error_frame(Some(id), code, msg),
+        Err(err) => error_frame(
+            Some(id),
+            RpcErrorCode::InternalError,
+            format!("group.sort worker failed: {err}"),
+        ),
+    }
+}
+
+pub(crate) async fn handle_group_catchup(
+    id: u64,
+    params_val: serde_json::Value,
+    state: &ServerState,
+) -> RawFrame {
+    let params: GroupCatchupParams =
+        match serde_json::from_value(params_val) {
+            Ok(p) => p,
+            Err(err) => {
+                return error_frame(
+                    Some(id),
+                    RpcErrorCode::InvalidParams,
+                    format!("invalid group.catchup params: {err}"),
+                );
+            }
+        };
+    if params.targets.is_empty() {
+        return response_frame(
+            id,
+            &GroupCatchupResult { rows: Vec::new() },
+            Vec::new(),
+        );
+    }
+
+    let gids: Vec<i64> = params.targets.clone();
+    let slot = Arc::clone(&state.writer);
+    let db = state.meta_db_file.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        with_writer_sync(&slot, &db, |w| {
+            let mut out = Vec::with_capacity(gids.len());
+            for gid in gids {
+                let r = if params.clear {
+                    w.clear_group_data(GroupId::new(gid))?
+                } else {
+                    w.catchup_group(GroupId::new(gid), params.all)?
+                };
+                out.push((gid, r.unread));
+            }
+            Ok(out)
+        })
+    })
+    .await;
+
+    match res {
+        Ok(Ok(rows)) => {
+            let updated_gids: Vec<i64> =
+                rows.iter().map(|&(g, _)| g).collect();
+            emit_counts_for_groups(state, &updated_gids, true).await;
+            response_frame(
+                id,
+                &GroupCatchupResult { rows },
+                Vec::new(),
+            )
+        }
+        Ok(Err((code, msg))) => error_frame(Some(id), code, msg),
+        Err(err) => error_frame(
+            Some(id),
+            RpcErrorCode::InternalError,
+            format!("group.catchup worker failed: {err}"),
+        ),
+    }
 }
 
 async fn emit_counts_for_groups(
