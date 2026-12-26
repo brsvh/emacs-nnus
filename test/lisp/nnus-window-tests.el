@@ -156,6 +156,8 @@
           (nnus-ipc--filter proc (concat ev-frame rp-frame))
           (should (= (length events) 1))
           (should (equal (caar events) "group.counts"))
+          (should-not got-res)
+          (sleep-for 0.02)
           (should (equal (plist-get got-res :ok) t))
           (should (null (process-get proc 'nnus-ipc-pending))))
       (when (process-live-p proc)

@@ -25,7 +25,9 @@
 
 ;;; Code:
 
+(require 'cl-lib)
 (require 'json)
+(require 'seq)
 (require 'subr-x)
 
 (defconst nnus-ipc-protocol-version 1
@@ -52,6 +54,26 @@ without ever using `/tmp'."
 (defcustom nnus-ipc-auto-start nil
   "When non-nil, start `nnusd' automatically if the socket is absent."
   :type 'boolean
+  :group 'nnus)
+
+(defcustom nnus-ipc-timeout 60.0
+  "Default timeout in seconds for synchronous `nnusd' RPC calls."
+  :type 'number
+  :group 'nnus)
+
+(defcustom nnus-remote-wait-policy 'non-blocking
+  "Frontend wait behavior for background remote `nnusd' jobs.
+`non-blocking' returns local cached data immediately and updates
+views in place as daemon events arrive.  `wait-empty' waits for
+initial data only when local cache has no rows yet.
+`wait-explicit' waits (interruptibly with `C-g') for explicit
+open and refresh commands to finish."
+  :type '(choice
+          (const :tag "Always non-blocking" non-blocking)
+          (const :tag "Wait only when local cache is empty"
+                 wait-empty)
+          (const :tag "Wait on explicit open/refresh"
+                 wait-explicit))
   :group 'nnus)
 
 (defvar nnus-ipc-event-functions nil
@@ -82,6 +104,15 @@ string such as \"group.counts\" and PAYLOAD is a decoded plist.")
 
 (defvar nnus-ipc--session-counter 0
   "Monotonic counter for generating unique client session IDs.")
+
+(defvar nnus-ipc--job-states (make-hash-table :test 'eql)
+  "Hash table mapping completed job IDs to terminal `job.state' plists.")
+
+(defvar nnus-ipc--job-order nil
+  "FIFO list of job IDs stored in `nnus-ipc--job-states'.")
+
+(defvar nnus-ipc--job-waiters nil
+  "List of pending multi-job completion callbacks.")
 
 (defvar nnus-ipc--dispatch-function #'nnus-ipc--default-dispatch
   "Function called for each decoded frame.
@@ -255,6 +286,139 @@ Caller owns the batch-tail `delete-region' cleanup."
 (define-error 'nnus-ipc-disconnected
               "Connection to nnusd closed" 'error)
 
+(defun nnus-ipc--invoke-async-cb (fn args label)
+  "Invoke asynchronous callback FN with ARGS, logging LABEL on error."
+  (condition-case-unless-debug err
+      (apply fn args)
+    (error
+     (message "nnus-ipc: async %s error: %S" label err))))
+
+(defun nnus-ipc--record-job-event (payload)
+  "Record terminal `job.state' PAYLOAD and notify waiting callbacks."
+  (let ((job (plist-get payload :job))
+        (state (plist-get payload :state)))
+    (when (and (integerp job)
+               (member state '("done" "failed" "cancelled")))
+      (unless (gethash job nnus-ipc--job-states)
+        (push job nnus-ipc--job-order))
+      (puthash job payload nnus-ipc--job-states)
+      (when (> (hash-table-count nnus-ipc--job-states) 256)
+        (let ((keep (seq-take nnus-ipc--job-order 128))
+              (next (make-hash-table :test 'eql)))
+          (dolist (id keep)
+            (when-let* ((val (gethash id nnus-ipc--job-states)))
+              (puthash id val next)))
+          (setq nnus-ipc--job-states next
+                nnus-ipc--job-order keep)))
+      (let ((remaining nil)
+            (ready nil))
+        (dolist (w nnus-ipc--job-waiters)
+          (let ((jobs (plist-get w :jobs))
+                (res (plist-get w :results)))
+            (when (memq job jobs)
+              (puthash job payload res))
+            (if (cl-every (lambda (id) (gethash id res)) jobs)
+                (push w ready)
+              (push w remaining))))
+        (setq nnus-ipc--job-waiters (nreverse remaining))
+        (dolist (w (nreverse ready))
+          (when-let* ((cb (plist-get w :callback)))
+            (run-at-time 0 nil #'nnus-ipc--invoke-async-cb
+                         cb (list (plist-get w :results))
+                         "job callback")))))))
+
+(defun nnus-ipc--normalize-jobs (jobs)
+  "Convert JOBS (integer, list, or vector) into a list of job IDs."
+  (cond
+   ((integerp jobs) (list jobs))
+   ((vectorp jobs) (append jobs nil))
+   ((listp jobs) (delq nil (copy-sequence jobs)))
+   (t nil)))
+
+(defun nnus-ipc-on-jobs-done (jobs callback)
+  "Invoke CALLBACK off-filter once all daemon JOBS reach terminal state.
+CALLBACK receives a hash table mapping each job ID to its terminal
+`job.state' payload."
+  (let* ((ids (nnus-ipc--normalize-jobs jobs))
+         (res (make-hash-table :test 'eql)))
+    (dolist (id ids)
+      (when-let* ((st (gethash id nnus-ipc--job-states)))
+        (puthash id st res)))
+    (if (or (null ids)
+            (cl-every (lambda (id) (gethash id res)) ids))
+        (when (functionp callback)
+          (run-at-time 0 nil #'nnus-ipc--invoke-async-cb
+                       callback (list res) "job callback"))
+      (push (list :jobs ids :results res :callback callback)
+            nnus-ipc--job-waiters))))
+
+(defun nnus-ipc-should-wait-p (explicit empty-p)
+  "Return non-nil if `nnus-remote-wait-policy' requests waiting.
+EXPLICIT is non-nil for explicit user open or refresh actions;
+EMPTY-P is non-nil when the local cache has no rows yet."
+  (pcase nnus-remote-wait-policy
+    ('wait-explicit (and explicit t))
+    ('wait-empty (and empty-p t))
+    (_ nil)))
+
+(defun nnus-ipc-wait-jobs (jobs &optional timeout label)
+  "Wait interruptibly until daemon JOBS finish or TIMEOUT elapses.
+Pressing `C-g' detaches cleanly without closing the IPC socket or
+cancelling daemon work.  LABEL describes the operation in messages.
+Returns a plist with `:status' (`done', `failed', `detached', or
+`timeout'), `:results', and optional `:error'."
+  (let* ((ids (nnus-ipc--normalize-jobs jobs))
+         (results (make-hash-table :test 'eql))
+         (proc nnus-ipc--connection)
+         (buf (and proc (process-buffer proc))))
+    (cond
+     ((null ids)
+      (list :status 'done :results results))
+     ((and (buffer-live-p buf)
+           (buffer-local-value 'nnus-ipc--in-filter buf))
+      (list :status 'detached :results results))
+     (t
+      (let ((deadline (+ (float-time) (or timeout nnus-ipc-timeout)))
+            (inhibit-quit nil))
+        (condition-case nil
+            (progn
+              (while (and (< (float-time) deadline)
+                          (process-live-p proc)
+                          (not (cl-every
+                                (lambda (id)
+                                  (gethash id nnus-ipc--job-states))
+                                ids)))
+                (accept-process-output
+                 proc
+                 (max 0.01 (min 0.1 (- deadline (float-time))))))
+              (let ((failed-err nil)
+                    (all-done t))
+                (dolist (id ids)
+                  (let ((st (gethash id nnus-ipc--job-states)))
+                    (if st
+                        (progn
+                          (puthash id st results)
+                          (when (equal (plist-get st :state) "failed")
+                            (setq failed-err
+                                  (or (plist-get st :error)
+                                      "job failed"))))
+                      (setq all-done nil))))
+                (cond
+                 ((not all-done)
+                  (message "%s continuing in background"
+                           (or label "Background task"))
+                  (list :status 'timeout :results results))
+                 (failed-err
+                  (list :status 'failed
+                        :error failed-err
+                        :results results))
+                 (t
+                  (list :status 'done :results results)))))
+          (quit
+           (message "%s continuing in background"
+                    (or label "Background task"))
+           (list :status 'detached :results results))))))))
+
 (defun nnus-ipc--fail-pending (proc code msg)
   "Fail all pending requests on PROC with error CODE and MSG."
   (let ((pending (process-get proc 'nnus-ipc-pending))
@@ -267,11 +431,9 @@ Caller owns the batch-tail `delete-region' cleanup."
               (let ((err-cb (plist-get state :error-callback)))
                 (setcdr item (list :done t :async t))
                 (when (functionp err-cb)
-                  (condition-case-unless-debug err
-                      (funcall err-cb err-obj)
-                    (error
-                     (message "nnus-ipc: async error handler: %S"
-                              err)))))
+                  (run-at-time 0 nil #'nnus-ipc--invoke-async-cb
+                               err-cb (list err-obj)
+                               "error callback")))
             (setcdr item
                     (list :done t
                           :kind ?x
@@ -280,19 +442,21 @@ Caller owns the batch-tail `delete-region' cleanup."
 
 (defun nnus-ipc--default-dispatch (proc kind msg buf bbeg end)
   "Deliver frame MSG of KIND on PROC to waiters or event hooks.
-Copies raw blob `[BBEG, END)' out of BUF while still valid."
+Copies raw blob `[BBEG, END)' out of BUF only when non-empty."
   (cond
    ((eq kind ?e)
     (let ((topic (plist-get msg :m))
           (payload (plist-get msg :p)))
       (when (stringp topic)
+        (when (equal topic "job.state")
+          (nnus-ipc--record-job-event payload))
         (run-hook-with-args 'nnus-ipc-event-functions
                             topic payload))))
    ((memq kind '(?r ?x))
     (let* ((id (plist-get msg :i))
            (pending (process-get proc 'nnus-ipc-pending))
            (entry (and id pending (assq id pending)))
-           (blob (if (> end bbeg)
+           (blob (if (and entry (> end bbeg))
                      (with-current-buffer buf
                        (buffer-substring-no-properties bbeg end))
                    (unibyte-string))))
@@ -306,9 +470,17 @@ Copies raw blob `[BBEG, END)' out of BUF while still valid."
                 (setcdr entry (list :done t :async t))
                 (if (eq kind ?x)
                     (when (functionp err-cb)
-                      (funcall err-cb (plist-get msg :e)))
+                      (let ((err-val (plist-get msg :e)))
+                        (run-at-time 0 nil
+                                     #'nnus-ipc--invoke-async-cb
+                                     err-cb (list err-val)
+                                     "error callback")))
                   (when (functionp cb)
-                    (funcall cb (plist-get msg :r) blob))))
+                    (let ((res-val (plist-get msg :r)))
+                      (run-at-time 0 nil
+                                   #'nnus-ipc--invoke-async-cb
+                                   cb (list res-val blob)
+                                   "callback")))))
             (setcdr entry
                     (list :done t :kind kind :msg msg :blob blob)))))
       (when (and (eq kind ?x) (null id) pending)
@@ -332,20 +504,27 @@ Copies raw blob `[BBEG, END)' out of BUF while still valid."
      proc "disconnected" "daemon disconnected")
     (when (eq proc nnus-ipc--connection)
       (setq nnus-ipc--connection nil
-            nnus-ipc--connection-socket nil)
+            nnus-ipc--connection-socket nil
+            nnus-ipc--job-waiters nil)
       (run-hooks 'nnus-ipc-disconnect-hook))))
 
 (defun nnus-ipc-request (proc method &optional params blob timeout)
   "Send RPC METHOD with PARAMS and optional unibyte BLOB on PROC.
-Waits up to TIMEOUT seconds (default 10) and returns a cons cell
-`(RESULT . REPLY-BLOB)'.  Signals an error on RPC or wire failure."
+Waits up to TIMEOUT seconds (default `nnus-ipc-timeout') and
+returns a cons cell `(RESULT . REPLY-BLOB)'.  Signals an error
+if called re-entrantly from inside the IPC filter or on failure."
+  (let ((rx-buf (process-buffer proc)))
+    (when (and (buffer-live-p rx-buf)
+               (buffer-local-value 'nnus-ipc--in-filter rx-buf))
+      (error
+       "Synchronous `nnus-ipc-request' disallowed inside IPC filter")))
   (unless (process-live-p proc)
     (signal 'nnus-ipc-disconnected
             (list (format "Connection to nnusd closed before `%s'"
                           method))))
   (let* ((id (1+ (or (process-get proc 'nnus-ipc-next-id) 0)))
          (entry (cons id (list :done nil)))
-         (deadline (+ (float-time) (or timeout 10.0)))
+         (deadline (+ (float-time) (or timeout nnus-ipc-timeout)))
          (env (list :i id
                     :m method
                     :p (or params (make-hash-table :test 'equal))))
@@ -520,8 +699,9 @@ was closed."
 
 (defun nnus-ipc-connect (&optional socket-file timeout)
   "Connect to `nnusd' at SOCKET-FILE and complete the `hello' handshake.
-TIMEOUT specifies the handshake timeout in seconds (default 10).
-Returns the live network process with `:hello' stored on its plist."
+TIMEOUT specifies the handshake timeout in seconds (default
+`nnus-ipc-timeout').  Returns the live network process with
+`:hello' stored on its plist."
   (let* ((sock (nnus-ipc-socket-file socket-file))
          (buf (nnus-ipc--make-process-buffer))
          (proc nil))

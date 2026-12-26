@@ -313,6 +313,85 @@
                       "disconnected"))
        (should (null (process-get proc 'nnus-ipc-pending)))))))
 
+(ert-deftest nnus-ipc-request-rejects-reentrant-in-filter-p ()
+  "Verify synchronous `nnus-ipc-request' errors inside the IPC filter."
+  (nnus-ipc-test--with-pipe
+   (lambda (proc buf)
+     (with-current-buffer buf
+       (setq nnus-ipc--in-filter t))
+     (should-error (nnus-ipc-request proc "ping" '(:bytes 0))))))
+
+(ert-deftest nnus-ipc-async-callback-runs-off-filter-p ()
+  "Verify async RPC callbacks execute off the process filter stack."
+  (nnus-ipc-test--with-pipe
+   (lambda (proc buf)
+     (let ((ran nil)
+           (in-filter-when-run :unset)
+           (got-res nil)
+           (got-blob nil)
+           (entry nil))
+       (setq entry
+             (cons 7
+                   (list :done nil
+                         :async t
+                         :callback
+                         (lambda (res blob)
+                           (setq ran t
+                                 in-filter-when-run
+                                 (buffer-local-value
+                                  'nnus-ipc--in-filter buf)
+                                 got-res res
+                                 got-blob blob)))))
+       (process-put proc 'nnus-ipc-pending (list entry))
+       (nnus-ipc--filter
+        proc (nnus-ipc-test--frame ?r "{\"i\":7,\"r\":{\"ok\":true}}"))
+       ;; Must NOT have run synchronously inside the filter.
+       (should-not ran)
+       (sleep-for 0.02)
+       (should ran)
+       (should-not in-filter-when-run)
+       (should (eq (plist-get got-res :ok) t))
+       (should (equal got-blob (unibyte-string)))))))
+
+(ert-deftest nnus-ipc-wait-policy-and-job-tracker-p ()
+  "Verify `nnus-remote-wait-policy' and job tracker callbacks and quit."
+  (let ((nnus-remote-wait-policy 'non-blocking))
+    (should-not (nnus-ipc-should-wait-p t t))
+    (should-not (nnus-ipc-should-wait-p nil t)))
+  (let ((nnus-remote-wait-policy 'wait-empty))
+    (should (nnus-ipc-should-wait-p nil t))
+    (should-not (nnus-ipc-should-wait-p t nil)))
+  (let ((nnus-remote-wait-policy 'wait-explicit))
+    (should (nnus-ipc-should-wait-p t nil))
+    (should-not (nnus-ipc-should-wait-p nil t)))
+  ;; Job completion fires off-filter callback and satisfies waiter.
+  (let ((nnus-ipc--job-states (make-hash-table :test 'eql))
+        (nnus-ipc--job-order nil)
+        (nnus-ipc--job-waiters nil)
+        (cb-res nil))
+    (nnus-ipc-on-jobs-done
+     [901 902] (lambda (ht) (setq cb-res ht)))
+    (nnus-ipc--record-job-event '(:job 901 :state "done" :count 4))
+    (sleep-for 0.02)
+    (should-not cb-res)
+    (nnus-ipc--record-job-event '(:job 902 :state "done" :count 2))
+    (should-not cb-res)
+    (sleep-for 0.02)
+    (should (hash-table-p cb-res))
+    (should (= (plist-get (gethash 901 cb-res) :count) 4))
+    (let ((w (nnus-ipc-wait-jobs [901 902] 1.0 "test")))
+      (should (eq (plist-get w :status) 'done))))
+  ;; Pressing C-g (`quit') detaches cleanly without error.
+  (nnus-ipc-test--with-pipe
+   (lambda (proc _buf)
+     (let ((nnus-ipc--connection proc)
+           (nnus-ipc--job-states (make-hash-table :test 'eql)))
+       (cl-letf (((symbol-function 'accept-process-output)
+                  (lambda (&rest _) (signal 'quit nil))))
+         (let ((w (nnus-ipc-wait-jobs '(999) 5.0 "Refresh")))
+           (should (eq (plist-get w :status) 'detached))
+           (should (process-live-p proc))))))))
+
 (ert-deftest nnus-ipc-live-daemon-ping-p ()
   "Verify live `nnusd' handshake and 40 KiB echo when NNUSD_BIN is set."
   (let ((nnusd (getenv "NNUSD_BIN")))

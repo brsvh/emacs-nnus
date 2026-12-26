@@ -51,6 +51,44 @@
   :type 'integer
   :group 'nnus)
 
+(defcustom nnus-group-bogus-cache-seconds 300
+  "Maximum cache age in seconds reused by `nnus-group-check-bogus-groups'.
+When all subscribed NNTP servers have an active list fresher than
+this window and no prefix argument is given, bogus groups are
+checked immediately against SQLite without re-fetching."
+  :type 'integer
+  :group 'nnus)
+
+(defcustom nnus-group-bogus-confirm-policy 'focused
+  "Confirmation policy when `nnus-group-check-bogus-groups' finds hits.
+`focused' prompts only if `*nnus-group*' is the active buffer and
+no minibuffer is open (otherwise reports and lets the user re-run
+instantly from cache).  `always' prompts when safe.  `report'
+only prints findings without killing.  `auto-kill' kills
+immediately without prompting."
+  :type '(choice
+          (const :tag "Prompt only when focused in *nnus-group*"
+                 focused)
+          (const :tag "Always prompt when minibuffer is inactive"
+                 always)
+          (const :tag "Report only without killing" report)
+          (const :tag "Auto-kill without prompting" auto-kill))
+  :group 'nnus)
+
+(defcustom nnus-browse-foreign-retention 'on-exit
+  "Retention policy for unsubscribed foreign servers browsed via `B'.
+`on-exit' deletes unsubscribed temporary servers when closing
+`*nnus-browse*'.  `session' keeps them until daemon restart.
+`persistent' stores them permanently like regular servers.
+Subscribing to any group automatically promotes a temporary
+server to persistent."
+  :type '(choice
+          (const :tag "Delete unsubscribed foreign server on exit"
+                 on-exit)
+          (const :tag "Keep for current daemon session" session)
+          (const :tag "Persist across restarts" persistent))
+  :group 'nnus)
+
 (defvar nnus-server--kill-ring nil
   "Stack of `(NAME . TOML-SNIPPET)' pairs killed from `*nnus-server*'.")
 
@@ -90,6 +128,18 @@
 (defvar-local nnus-browse--dirty-groups nil
   "Non-nil when subscriptions changed during this browse session.")
 
+(defvar-local nnus-browse--active-fetched nil
+  "Unix timestamp of the server's last `LIST ACTIVE' fetch, or nil.")
+
+(defvar-local nnus-browse--ephemeral nil
+  "Non-nil when browsing an unpromoted temporary foreign server.")
+
+(defvar-local nnus-browse--status nil
+  "Optional transient status text displayed in `*nnus-browse*'.")
+
+(defvar-local nnus-browse--active-job nil
+  "Job ID of an in-flight active-list refresh for `*nnus-browse*'.")
+
 (defvar-local nnus-browse--pending-spans nil
   "Span descriptors produced by browse layout for `:textui-attach'.")
 
@@ -122,6 +172,14 @@
   "Return the parsed capability plist from positional server ROW."
   (aref row 5))
 
+(defsubst nnus-server--row-active-fetched (row)
+  "Return the last `LIST ACTIVE' Unix timestamp from server ROW."
+  (and (> (length row) 6) (aref row 6)))
+
+(defsubst nnus-server--row-ephemeral-p (row)
+  "Return non-nil when positional server ROW is ephemeral."
+  (and (> (length row) 7) (eq (aref row 7) t)))
+
 (defsubst nnus-browse--row-name (row)
   "Return the newsgroup name string from positional browse ROW."
   (aref row 0))
@@ -148,6 +206,7 @@
   "Return the semantic face corresponding to server STATE."
   (pcase state
     ("opened" 'nnus-server-opened)
+    ("opening" 'nnus-header-status)
     ("denied" 'nnus-server-denied)
     ("error" 'nnus-server-error)
     (_ 'nnus-server-closed)))
@@ -326,6 +385,14 @@
       t)
      (t nil))))
 
+(defun nnus-server--capture-anchor ()
+  "Capture the semantic server ID anchor at point."
+  (nnus-server--sid-at-point))
+
+(defun nnus-server--restore-anchor (sid)
+  "Restore point in `*nnus-server*' to server SID."
+  (and sid (nnus-server--goto-sid sid)))
+
 (defun nnus-server--set-rows (rows)
   "Install server ROWS into `*nnus-server*' and refresh display."
   (let ((cur-sid (nnus-server--sid-at-point))
@@ -335,7 +402,7 @@
     (setq nnus-server--rows rows
           nnus-server--index tbl)
     (when (derived-mode-p 'textui-mode)
-      (textui-refresh (current-buffer))
+      (nnus-window-refresh-preserving-anchor (current-buffer))
       (unless (and cur-sid (nnus-server--goto-sid cur-sid))
         (nnus-server--goto-first)))))
 
@@ -379,24 +446,72 @@
            (length nnus-server--rows)
            (if (= (length nnus-server--rows) 1) "" "s")))
 
+(defun nnus-server--apply-state-pairs (pairs)
+  "Update in-memory server row states from `[SID STATE]' PAIRS."
+  (when (and (vectorp pairs) nnus-server--index)
+    (dotimes (i (length pairs))
+      (let* ((pair (aref pairs i))
+             (sid (aref pair 0))
+             (st (aref pair 1))
+             (row (gethash sid nnus-server--index)))
+        (when (and row (stringp st))
+          (aset row 3 st))))))
+
 (defun nnus-server-open-server ()
   "Open the server at point and probe its capabilities."
   (interactive)
   (let* ((sid (nnus-server--require-sid))
+         (row (and nnus-server--index (gethash sid nnus-server--index)))
+         (name (if row (nnus-server--row-name row) (format "%d" sid)))
          (res (car (nnus-ipc-call "server.open" (list :sid sid))))
-         (st (plist-get res :state)))
-    (nnus-server-list-servers)
-    (message "Server %d state: %s" sid st)))
+         (st (plist-get res :state))
+         (jobs (plist-get res :jobs)))
+    (nnus-server--apply-state-pairs (plist-get res :rows))
+    (if (and (vectorp jobs) (> (length jobs) 0))
+        (progn
+          (setq nnus-server--status (format "opening %s..." name))
+          (nnus-window-refresh-preserving-anchor (current-buffer))
+          (if (nnus-ipc-should-wait-p t nil)
+              (let ((wait (nnus-ipc-wait-jobs
+                           jobs nil (format "Opening %s" name))))
+                (setq nnus-server--status nil)
+                (nnus-server--set-rows (nnus-server--query-rows))
+                (pcase (plist-get wait :status)
+                  ('done (message "Opened server %s" name))
+                  ('failed (message "Open %s failed: %s"
+                                    name (plist-get wait :error)))
+                  (_ nil)))
+            (message "Opening server %s in background..." name)))
+      (nnus-server-list-servers)
+      (message "Server %s state: %s" name st))))
 
 (defun nnus-server-open-all-servers ()
-  "Open all non-local servers."
+  "Open all non-local permanent servers."
   (interactive)
   (let* ((res (car (nnus-ipc-call "server.open" (list :all t))))
-         (rows (plist-get res :rows)))
-    (nnus-server-list-servers)
-    (message "Opened %d server%s"
-             (if (vectorp rows) (length rows) 0)
-             (if (and (vectorp rows) (= (length rows) 1)) "" "s"))))
+         (rows (plist-get res :rows))
+         (jobs (plist-get res :jobs))
+         (count (if (vectorp rows) (length rows) 0)))
+    (nnus-server--apply-state-pairs rows)
+    (if (and (vectorp jobs) (> (length jobs) 0))
+        (progn
+          (setq nnus-server--status
+                (format "opening %d server%s..."
+                        count (if (= count 1) "" "s")))
+          (nnus-window-refresh-preserving-anchor (current-buffer))
+          (if (nnus-ipc-should-wait-p t nil)
+              (let ((wait (nnus-ipc-wait-jobs
+                           jobs nil "Opening servers")))
+                (setq nnus-server--status nil)
+                (nnus-server--set-rows (nnus-server--query-rows))
+                (when (eq (plist-get wait :status) 'done)
+                  (message "Opened %d server%s"
+                           count (if (= count 1) "" "s"))))
+            (message "Opening %d server%s in background..."
+                     count (if (= count 1) "" "s"))))
+      (nnus-server-list-servers)
+      (message "Opened %d server%s"
+               count (if (= count 1) "" "s")))))
 
 (defun nnus-server-close-server ()
   "Close the server at point and evict its pooled connections."
@@ -476,18 +591,21 @@
   "Scan subscribed groups on the server at point via `sync.now'."
   (interactive)
   (let* ((sid (nnus-server--require-sid))
+         (row (and nnus-server--index (gethash sid nnus-server--index)))
+         (srv-name (and row (nnus-server--row-name row)))
          (gres (car (nnus-ipc-call
                      "group.list"
                      (list :min_level 1
                            :max_level 5
-                           :server sid))))
+                           :server srv-name))))
          (grows (plist-get gres :rows))
          (gids nil))
     (when (vectorp grows)
       (dotimes (i (length grows))
         (push (aref (aref grows i) 0) gids)))
     (if (null gids)
-        (message "No subscribed groups on server %d" sid)
+        (message "No subscribed groups on server %s"
+                 (or srv-name sid))
       (let* ((sres (car (nnus-ipc-call
                          "sync.now"
                          (list :groups (vconcat (nreverse gids))))))
@@ -505,10 +623,30 @@
          (res (car (nnus-ipc-call
                     "server.browse"
                     (list :sid sid :limit 1 :refresh t))))
-         (disc (or (plist-get res :discovered) 0)))
-    (nnus-server-list-servers)
-    (message "Refreshed %d groups on server %s"
-             disc (plist-get res :server))))
+         (srv (plist-get res :server))
+         (job (plist-get res :job)))
+    (if job
+        (progn
+          (setq nnus-server--status
+                (format "refreshing %s..." srv))
+          (nnus-window-request-refresh (current-buffer) 0.01)
+          (if (nnus-ipc-should-wait-p t nil)
+              (let ((wait (nnus-ipc-wait-jobs
+                           (list job) nil
+                           (format "Refreshing %s" srv))))
+                (setq nnus-server--status nil)
+                (nnus-server--set-rows (nnus-server--query-rows))
+                (pcase (plist-get wait :status)
+                  ('done
+                   (message "Refreshed active groups on %s" srv))
+                  ('failed
+                   (message "Refresh %s failed: %s"
+                            srv (plist-get wait :error)))
+                  (_ nil)))
+            (message "Refreshing active groups on %s (job #%d)..."
+                     srv job)))
+      (nnus-server-list-servers)
+      (message "Refreshed active groups on %s" srv))))
 
 (defun nnus-server-compact-server ()
   "Run store maintenance for the server at point."
@@ -681,17 +819,54 @@ Saving the file automatically invokes `server.reload' in `nnusd'."
 
 (defun nnus-server--handle-event (topic payload)
   "Handle daemon push event TOPIC with PAYLOAD for `*nnus-server*'."
-  (when (equal topic "server.state")
-    (when-let* ((buf (get-buffer nnus-server-buffer-name)))
-      (when (buffer-live-p buf)
-        (with-current-buffer buf
-          (let* ((sid (plist-get payload :sid))
-                 (st (plist-get payload :state))
-                 (row (and nnus-server--index
-                           (gethash sid nnus-server--index))))
-            (when (and row (stringp st))
-              (aset row 3 st)
-              (nnus-window-request-refresh buf 0.02))))))))
+  (when-let* ((buf (get-buffer nnus-server-buffer-name)))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (pcase topic
+          ("server.state"
+           (let* ((sid (plist-get payload :sid))
+                  (st (plist-get payload :state))
+                  (groups (plist-get payload :groups))
+                  (caps (plist-get payload :caps))
+                  (fetched (plist-get payload :active_fetched))
+                  (err (plist-get payload :error))
+                  (row (and nnus-server--index
+                            (gethash sid nnus-server--index))))
+             (when row
+               (when (stringp st)
+                 (aset row 3 st))
+               (when (integerp groups)
+                 (aset row 4 groups))
+               (when caps
+                 (aset row 5 caps))
+               (when (and (integerp fetched) (> (length row) 6))
+                 (aset row 6 fetched))
+               (when (and (equal st "error") (stringp err))
+                 (setq nnus-server--status
+                       (format "%s error: %s"
+                               (nnus-server--row-name row) err)))
+               (nnus-window-request-refresh buf 0.02))))
+          ("sync.progress"
+           (let ((srv (or (plist-get payload :server) ""))
+                 (phase (or (plist-get payload :phase) "sync"))
+                 (done (or (plist-get payload :done) 0))
+                 (total (or (plist-get payload :total) 0)))
+             (setq nnus-server--status
+                   (if (> total 0)
+                       (format "%s %s (%d/%d)" phase srv done total)
+                     (format "%s %s..." phase srv)))
+             (nnus-window-request-refresh buf)))
+          ("job.state"
+           (let ((st (plist-get payload :state))
+                 (err (plist-get payload :error)))
+             (cond
+              ((equal st "done")
+               (setq nnus-server--status nil)
+               (nnus-window-request-refresh buf))
+              ((equal st "failed")
+               (setq nnus-server--status
+                     (format "failed: %s" (or err "error")))
+               (nnus-window-request-refresh buf))))))))))
 
 (defun nnus-server--on-kill ()
   "Remove server event hook when `*nnus-server*' is killed."
@@ -750,6 +925,10 @@ Saving the file automatically invokes `server.reload' in `nnusd'."
   "Major mode for managing nnus upstream servers."
   (setq-local truncate-lines t)
   (setq-local cursor-type 'bar)
+  (setq-local nnus-window-capture-anchor-function
+              #'nnus-server--capture-anchor)
+  (setq-local nnus-window-restore-anchor-function
+              #'nnus-server--restore-anchor)
   (add-hook 'nnus-ipc-event-functions #'nnus-server--handle-event)
   (add-hook 'kill-buffer-hook #'nnus-server--on-kill nil t))
 
@@ -860,10 +1039,15 @@ Saving the file automatically invokes `server.reload' in `nnusd'."
          (pat (if (and nnus-browse--pattern
                        (not (string-empty-p nnus-browse--pattern)))
                   (format "  filter=%s" nnus-browse--pattern)
-                "")))
-    (format "Browse %s  [%d-%d / %d]%s  (u sub, d desc, / filter, q back)"
-            (or nnus-browse--server-name "?")
-            start end nnus-browse--total pat)))
+                ""))
+         (st (if (and nnus-browse--status
+                      (not (string-empty-p nnus-browse--status)))
+                 (format "  [%s]" nnus-browse--status)
+               "")))
+    (format
+     "Browse %s  [%d-%d / %d]%s%s  (u sub, d desc, / filter, g refresh, q back)"
+     (or nnus-browse--server-name "?")
+     start end nnus-browse--total pat st)))
 
 (defun nnus-browse--render (_state)
   "Render `*nnus-browse*' into TextUI widgets."
@@ -892,43 +1076,176 @@ Saving the file automatically invokes `server.reload' in `nnusd'."
       (goto-char pos)
       t)))
 
-(defun nnus-browse--apply-page (res &optional goto-last)
+(defun nnus-browse--capture-anchor ()
+  "Capture semantic `(GROUP-NAME . IDX)' anchor at point in browse."
+  (when-let* ((idx (nnus-browse--idx-at-point))
+              (row (nth idx nnus-browse--rows)))
+    (cons (nnus-browse--row-name row) idx)))
+
+(defun nnus-browse--restore-anchor (anchor)
+  "Restore point in `*nnus-browse*' from semantic ANCHOR."
+  (when (and (consp anchor) nnus-browse--rows)
+    (let* ((name (car anchor))
+           (fallback (cdr anchor))
+           (pos (cl-position name nnus-browse--rows
+                             :key #'nnus-browse--row-name
+                             :test #'equal)))
+      (nnus-browse--goto-idx
+       (or pos (min fallback (1- (length nnus-browse--rows))))))))
+
+(defun nnus-browse--apply-page
+    (res &optional goto-last preserve-anchor)
   "Install `server.browse' response RES into `*nnus-browse*'.
-When GOTO-LAST is non-nil, move point to the final row of the page."
-  (let* ((raw (plist-get res :rows))
-         (rows (if (vectorp raw) (append raw nil) nil)))
+When GOTO-LAST is non-nil, move point to the final row.  When
+PRESERVE-ANCHOR is non-nil, keep the current semantic group anchor."
+  (let* ((anchor (and preserve-anchor (nnus-browse--capture-anchor)))
+         (raw (plist-get res :rows))
+         (rows (if (vectorp raw) (append raw nil) nil))
+         (job (plist-get res :job))
+         (skipped (plist-get res :refresh_skipped)))
     (setq nnus-browse--sid (plist-get res :sid)
           nnus-browse--server-name (plist-get res :server)
           nnus-browse--rows rows
           nnus-browse--offset (or (plist-get res :offset) 0)
-          nnus-browse--total (or (plist-get res :total) 0))
+          nnus-browse--total (or (plist-get res :total) 0)
+          nnus-browse--active-fetched (plist-get res :active_fetched)
+          nnus-browse--ephemeral (eq (plist-get res :ephemeral) t))
+    (cond
+     (job
+      (setq nnus-browse--active-job job
+            nnus-browse--status "refreshing active list..."))
+     ((equal skipped "cold_auth")
+      (setq nnus-browse--status
+            "cached (cold auth; press g to refresh)"))
+     ((not preserve-anchor)
+      (setq nnus-browse--status nil)))
     (when (derived-mode-p 'textui-mode)
-      (textui-refresh (current-buffer))
-      (when rows
+      (if preserve-anchor
+          (nnus-window-refresh-preserving-anchor (current-buffer))
+        (textui-refresh (current-buffer)))
+      (cond
+       ((and preserve-anchor anchor
+             (nnus-browse--restore-anchor anchor))
+        t)
+       (rows
         (nnus-browse--goto-idx
-         (if goto-last (1- (length rows)) 0))))))
+         (if goto-last (1- (length rows)) 0)))))))
 
-(defun nnus-browse--load-page (offset &optional refresh goto-last)
+(defun nnus-browse--reload-current-page-async (buf)
+  "Reload current page of browse buffer BUF without revalidation."
+  (when (and (buffer-live-p buf) (nnus-ipc-connected-p))
+    (with-current-buffer buf
+      (when nnus-browse--sid
+        (let* ((params (list :sid nnus-browse--sid
+                             :offset (max 0 nnus-browse--offset)
+                             :limit nnus-browse-page-size
+                             :refresh :false
+                             :no_revalidate t))
+               (params (if (and nnus-browse--pattern
+                                (not (string-empty-p
+                                      nnus-browse--pattern)))
+                           (append params
+                                   (list :pattern
+                                         nnus-browse--pattern))
+                         params)))
+          (nnus-ipc-call-async
+           "server.browse"
+           params
+           (lambda (res _blob)
+             (when (buffer-live-p buf)
+               (with-current-buffer buf
+                 (setq nnus-browse--status nil
+                       nnus-browse--active-job nil)
+                 (nnus-browse--apply-page res nil t))))
+           (lambda (err)
+             (when (buffer-live-p buf)
+               (with-current-buffer buf
+                 (setq nnus-browse--status
+                       (format "reload failed: %s"
+                               (or (plist-get err :msg) "error")))
+                 (nnus-window-request-refresh buf 0.01))))))))))
+
+(defun nnus-browse--handle-event (topic payload)
+  "Handle daemon push event TOPIC with PAYLOAD for `*nnus-browse*'."
+  (when-let* ((buf (get-buffer nnus-browse-buffer-name)))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (pcase topic
+          ("job.state"
+           (let ((sid (plist-get payload :sid))
+                 (kind (plist-get payload :kind))
+                 (st (plist-get payload :state))
+                 (err (plist-get payload :error)))
+             (when (and (eql sid nnus-browse--sid)
+                        (member kind
+                                '("server-active" "group-describe")))
+               (cond
+                ((member st '("queued" "running"))
+                 (setq nnus-browse--status
+                       (if (equal kind "group-describe")
+                           "fetching descriptions..."
+                         "refreshing active list..."))
+                 (nnus-window-request-refresh buf 0.02))
+                ((equal st "done")
+                 (setq nnus-browse--status nil
+                       nnus-browse--active-job nil)
+                 (run-at-time 0 nil
+                              #'nnus-browse--reload-current-page-async
+                              buf))
+                ((equal st "failed")
+                 (setq nnus-browse--active-job nil
+                       nnus-browse--status
+                       (format "failed: %s" (or err "error")))
+                 (nnus-window-request-refresh buf 0.02))))))
+          ("sync.progress"
+           (when (and (equal (plist-get payload :server)
+                             nnus-browse--server-name)
+                      (equal (plist-get payload :phase) "active"))
+             (let ((done (or (plist-get payload :done) 0)))
+               (setq nnus-browse--status
+                     (if (> done 0)
+                         (format "active list: %d groups" done)
+                       "refreshing active list..."))
+               (nnus-window-request-refresh buf)))))))))
+
+(defun nnus-browse--on-kill ()
+  "Detach browse event hook when `*nnus-browse*' is killed."
+  (let ((others
+         (seq-filter
+          (lambda (b)
+            (and (not (eq b (current-buffer)))
+                 (with-current-buffer b
+                   (derived-mode-p 'nnus-browse-mode))))
+          (buffer-list))))
+    (unless others
+      (remove-hook 'nnus-ipc-event-functions
+                   #'nnus-browse--handle-event))))
+
+(defun nnus-browse--load-page
+    (offset &optional refresh goto-last no-revalidate)
   "Load page at OFFSET in `*nnus-browse*' (REFRESH when non-nil).
-When GOTO-LAST is non-nil, place point on the last row of the page."
+When GOTO-LAST is non-nil, place point on the last row of the page.
+When NO-REVALIDATE is non-nil, skip background TTL revalidation."
   (let* ((params (list :sid nnus-browse--sid
                        :offset (max 0 offset)
                        :limit nnus-browse-page-size
-                       :refresh (if refresh t :false)))
+                       :refresh (if refresh t :false)
+                       :no_revalidate (if no-revalidate t :false)))
          (params (if (and nnus-browse--pattern
                           (not (string-empty-p nnus-browse--pattern)))
                      (append params
                              (list :pattern nnus-browse--pattern))
                    params))
          (res (car (nnus-ipc-call "server.browse" params))))
-    (nnus-browse--apply-page res goto-last)))
+    (nnus-browse--apply-page res goto-last nil)
+    res))
 
 (defun nnus-browse-next-page ()
   "Advance to the next page in `*nnus-browse*'."
   (interactive)
   (let ((next-off (+ nnus-browse--offset nnus-browse-page-size)))
     (if (< next-off nnus-browse--total)
-        (nnus-browse--load-page next-off nil nil)
+        (nnus-browse--load-page next-off nil nil t)
       (message "Already on last page"))))
 
 (defun nnus-browse-prev-page ()
@@ -937,7 +1254,7 @@ When GOTO-LAST is non-nil, place point on the last row of the page."
   (if (> nnus-browse--offset 0)
       (nnus-browse--load-page
        (max 0 (- nnus-browse--offset nnus-browse-page-size))
-       nil t)
+       nil t t)
     (message "Already on first page")))
 
 (defun nnus-browse-next-group (&optional arg)
@@ -963,12 +1280,12 @@ When GOTO-LAST is non-nil, place point on the last row of the page."
           (setq rem (1- rem)))
          ((and (> step 0)
                (< (+ nnus-browse--offset len) nnus-browse--total))
-          (nnus-browse--load-page (+ nnus-browse--offset len) nil nil)
+          (nnus-browse--load-page (+ nnus-browse--offset len) nil nil t)
           (setq rem (1- rem)))
          ((and (< step 0) (> nnus-browse--offset 0))
           (nnus-browse--load-page
            (max 0 (- nnus-browse--offset nnus-browse-page-size))
-           nil t)
+           nil t t)
           (setq rem (1- rem)))
          (t
           (setq rem 0)))))))
@@ -986,14 +1303,28 @@ When GOTO-LAST is non-nil, place point on the last row of the page."
   (setq nnus-browse--pattern
         (unless (string-empty-p (string-trim pattern))
           (string-trim pattern)))
-  (nnus-browse--load-page 0 nil nil))
+  (nnus-browse--load-page 0 nil nil t))
 
 (defun nnus-browse-refresh ()
   "Refresh the server active list and reload the current browse page."
   (interactive)
-  (nnus-browse--load-page nnus-browse--offset t nil)
-  (message "Refreshed %d groups on %s"
-           nnus-browse--total nnus-browse--server-name))
+  (let* ((res (nnus-browse--load-page nnus-browse--offset t nil nil))
+         (job (plist-get res :job)))
+    (if (and job (nnus-ipc-should-wait-p t nil))
+        (let ((wait (nnus-ipc-wait-jobs
+                     (list job) nil
+                     (format "Refreshing %s"
+                             nnus-browse--server-name))))
+          (when (eq (plist-get wait :status) 'done)
+            (setq nnus-browse--status nil)
+            (nnus-browse--load-page nnus-browse--offset nil nil t)
+            (message "Refreshed %d groups on %s"
+                     nnus-browse--total nnus-browse--server-name)))
+      (if job
+          (message "Refreshing active list on %s (job #%d)..."
+                   nnus-browse--server-name job)
+        (message "Refreshed %d groups on %s"
+                 nnus-browse--total nnus-browse--server-name)))))
 
 (defun nnus-browse-toggle-subscription-at-point (&optional arg)
   "Toggle subscription for ARG groups starting at point in browse."
@@ -1015,13 +1346,14 @@ When GOTO-LAST is non-nil, place point on the last row of the page."
       (nnus-ipc-call "group.subscribe"
                      (list :server nnus-browse--server-name
                            :names (vconcat (nreverse to-sub))
-                           :level 3)))
+                           :level 3))
+      (setq nnus-browse--ephemeral nil))
     (when to-unsub
       (let* ((gres (car (nnus-ipc-call
                          "group.list"
                          (list :min_level 1
                                :max_level 9
-                               :server nnus-browse--sid))))
+                               :server nnus-browse--server-name))))
              (grows (plist-get gres :rows))
              (want (make-hash-table :test 'equal))
              (gids nil))
@@ -1058,13 +1390,14 @@ With prefix argument REFRESH, re-fetch from the server."
                   (user-error "No group on current line")))
          (row (nth idx nnus-browse--rows))
          (name (nnus-browse--row-name row))
-         (desc (nnus-browse--row-desc row)))
+         (desc (nnus-browse--row-desc row))
+         (has-jobs nil))
     (when (or refresh (null desc))
       (let* ((gres (car (nnus-ipc-call
                          "group.list"
                          (list :min_level 1
                                :max_level 9
-                               :server nnus-browse--sid
+                               :server nnus-browse--server-name
                                :pattern name))))
              (grows (plist-get gres :rows))
              (gid nil))
@@ -1077,15 +1410,35 @@ With prefix argument REFRESH, re-fetch from the server."
           (let* ((dres (car (nnus-ipc-call
                              "group.describe"
                              (list :groups (vector gid)
-                                   :refresh t))))
-                 (drows (plist-get dres :rows)))
+                                   :refresh (if refresh t :false)))))
+                 (drows (plist-get dres :rows))
+                 (jobs (plist-get dres :jobs)))
+            (setq has-jobs (and (vectorp jobs) (> (length jobs) 0)))
             (when (and (vectorp drows) (> (length drows) 0))
-              (setq desc (aref (aref drows 0) 1))
+              (setq desc (aref (aref drows 0) 1)))
+            (when (and has-jobs
+                       (nnus-ipc-should-wait-p
+                        (and refresh t) (null desc)))
+              (let ((wait (nnus-ipc-wait-jobs
+                           jobs nil (format "Describing %s" name))))
+                (when (eq (plist-get wait :status) 'done)
+                  (let* ((fresh (car (nnus-ipc-call
+                                      "group.describe"
+                                      (list :groups (vector gid)
+                                            :refresh :false))))
+                         (frows (plist-get fresh :rows)))
+                    (when (and (vectorp frows) (> (length frows) 0))
+                      (setq desc (aref (aref frows 0) 1)
+                            has-jobs nil))))))
+            (when (stringp desc)
               (aset row 6 desc)
               (when (derived-mode-p 'textui-mode)
-                (textui-refresh (current-buffer))
-                (nnus-browse--goto-idx idx)))))))
-    (message "%s: %s" name (or desc "(no description)"))))
+                (nnus-window-refresh-preserving-anchor
+                 (current-buffer))))))))
+    (if has-jobs
+        (message "%s: %s (refreshing in background...)"
+                 name (or desc "(fetching...)"))
+      (message "%s: %s" name (or desc "(no description)")))))
 
 (defun nnus-browse-describe-briefly ()
   "Display a one-line summary of `*nnus-browse*' keys."
@@ -1098,7 +1451,14 @@ With prefix argument REFRESH, re-fetch from the server."
   (interactive)
   (let ((bbuf (current-buffer))
         (dirty nnus-browse--dirty-groups)
-        (ret nnus-browse--return-to))
+        (ret nnus-browse--return-to)
+        (eph nnus-browse--ephemeral)
+        (sid nnus-browse--sid))
+    (when (and (eq nnus-browse-foreign-retention 'on-exit)
+               eph sid (nnus-ipc-connected-p))
+      (ignore-errors
+        (nnus-ipc-call "server.remove"
+                       (list :sid sid :if_ephemeral t))))
     (when (and dirty (get-buffer nnus-group-buffer-name))
       (with-current-buffer (get-buffer nnus-group-buffer-name)
         (ignore-errors (nnus-group-restart))))
@@ -1154,7 +1514,13 @@ With prefix argument REFRESH, re-fetch from the server."
 (define-derived-mode nnus-browse-mode textui-mode "nnus-Browse"
   "Major mode for browsing available newsgroups on a server."
   (setq-local truncate-lines t)
-  (setq-local cursor-type 'bar))
+  (setq-local cursor-type 'bar)
+  (setq-local nnus-window-capture-anchor-function
+              #'nnus-browse--capture-anchor)
+  (setq-local nnus-window-restore-anchor-function
+              #'nnus-browse--restore-anchor)
+  (add-hook 'nnus-ipc-event-functions #'nnus-browse--handle-event)
+  (add-hook 'kill-buffer-hook #'nnus-browse--on-kill nil t))
 
 ;;;###autoload
 (defun nnus-browse-open (sid &optional pattern refresh return-to)
@@ -1177,7 +1543,18 @@ active list, and RETURN-TO chooses `server' or `group' on exit."
       (setq nnus-browse--pattern pattern
             nnus-browse--return-to (or return-to 'server)
             nnus-browse--dirty-groups nil)
-      (nnus-browse--apply-page res nil))
+      (nnus-browse--apply-page res nil nil)
+      (let ((job (plist-get res :job)))
+        (when (and job
+                   (nnus-ipc-should-wait-p
+                    (and refresh t) (null nnus-browse--rows)))
+          (let ((wait (nnus-ipc-wait-jobs
+                       (list job) nil
+                       (format "Browsing %s"
+                               nnus-browse--server-name))))
+            (when (eq (plist-get wait :status) 'done)
+              (setq nnus-browse--status nil)
+              (nnus-browse--load-page 0 nil nil t))))))
     buf))
 
 ;;;; Group buffer entry points (`^', `B', `A A', `F', `b')
@@ -1215,11 +1592,15 @@ active list, and RETURN-TO chooses `server' or `group' on exit."
                            nil nil def-port))))
      (list h p tl)))
   (nnus-ipc-ensure-connection)
-  (let* ((res (car (nnus-ipc-call
+  (let* ((eph (if (eq nnus-browse-foreign-retention 'persistent)
+                  :false
+                t))
+         (res (car (nnus-ipc-call
                     "server.browse"
                     (list :foreign_host host
                           :foreign_port port
                           :foreign_tls tls
+                          :ephemeral eph
                           :offset 0
                           :limit nnus-browse-page-size
                           :refresh t))))
@@ -1230,7 +1611,17 @@ active list, and RETURN-TO chooses `server' or `group' on exit."
       (setq nnus-browse--pattern nil
             nnus-browse--return-to 'group
             nnus-browse--dirty-groups nil)
-      (nnus-browse--apply-page res nil))
+      (nnus-browse--apply-page res nil nil)
+      (let ((job (plist-get res :job)))
+        (when (and job
+                   (nnus-ipc-should-wait-p
+                    t (null nnus-browse--rows)))
+          (let ((wait (nnus-ipc-wait-jobs
+                       (list job) nil
+                       (format "Browsing %s" host))))
+            (when (eq (plist-get wait :status) 'done)
+              (setq nnus-browse--status nil)
+              (nnus-browse--load-page 0 nil nil t))))))
     buf))
 
 ;;;###autoload
@@ -1241,7 +1632,8 @@ With prefix argument REFRESH, re-fetch `LIST ACTIVE' from the server."
   (nnus-ipc-ensure-connection)
   (let* ((rows (seq-filter
                 (lambda (r)
-                  (not (equal (nnus-server--row-kind r) "local")))
+                  (and (not (equal (nnus-server--row-kind r) "local"))
+                       (not (nnus-server--row-ephemeral-p r))))
                 (nnus-server--query-rows)))
          (target
           (cond
@@ -1261,65 +1653,152 @@ With prefix argument REFRESH, re-fetch `LIST ACTIVE' from the server."
 
 ;;;###autoload
 (defun nnus-group-find-new-groups ()
-  "Scan non-denied NNTP servers for newly available groups."
+  "Scan non-denied permanent NNTP servers for newly available groups."
   (interactive)
   (nnus-ipc-ensure-connection)
   (let* ((rows (nnus-server--query-rows))
          (checked 0)
-         (discovered 0))
+         (jobs nil))
     (dolist (row rows)
       (when (and (equal (nnus-server--row-kind row) "nntp")
+                 (not (nnus-server--row-ephemeral-p row))
                  (not (equal (nnus-server--row-state row) "denied")))
-        (let ((res (car (nnus-ipc-call
-                         "server.browse"
-                         (list :sid (nnus-server--row-sid row)
-                               :limit 1
-                               :refresh t)))))
-          (setq checked (1+ checked)
-                discovered (+ discovered
-                              (or (plist-get res :discovered) 0))))))
-    (message "Scanned %d server%s (%d active groups known; use A A)"
-             checked (if (= checked 1) "" "s") discovered)))
+        (let* ((res (car (nnus-ipc-call
+                          "server.browse"
+                          (list :sid (nnus-server--row-sid row)
+                                :limit 1
+                                :refresh t))))
+               (job (plist-get res :job)))
+          (setq checked (1+ checked))
+          (when job
+            (push job jobs)))))
+    (setq jobs (nreverse jobs))
+    (if (and jobs (nnus-ipc-should-wait-p t nil))
+        (let ((wait (nnus-ipc-wait-jobs
+                     jobs nil "Scanning servers for new groups")))
+          (when (eq (plist-get wait :status) 'done)
+            (message "Scanned %d server%s for new groups (use A A)"
+                     checked (if (= checked 1) "" "s"))))
+      (message
+       "Scanning %d server%s for new groups in background..."
+       checked (if (= checked 1) "" "s")))))
 
-;;;###autoload
-(defun nnus-group-check-bogus-groups (&optional no-refresh)
-  "Check subscribed groups for bogus or removed server entries.
-Unless prefix argument NO-REFRESH is non-nil, refresh active lists
-first.  Prompts before marking bogus groups as killed."
-  (interactive "P")
-  (nnus-ipc-ensure-connection)
+(defun nnus-server--kill-bogus-gids (gids)
+  "Mark bogus group IDs GIDS as killed via `group.kill'."
   (let* ((res (car (nnus-ipc-call
-                    "group.bogus"
-                    (list :refresh (if no-refresh :false t)
-                          :kill :false))))
-         (bogus (plist-get res :bogus))
-         (count (if (vectorp bogus) (length bogus) 0)))
+                    "group.kill"
+                    (list :targets (vconcat gids)))))
+         (killed (plist-get res :killed))
+         (n (if (vectorp killed) (length killed) 0)))
+    (when-let* ((gbuf (get-buffer nnus-group-buffer-name)))
+      (when (buffer-live-p gbuf)
+        (with-current-buffer gbuf
+          (nnus-group--remove-killed-rows killed))))
+    (message "Killed %d bogus group%s" n (if (= n 1) "" "s"))))
+
+(defun nnus-server--prompt-kill-bogus
+    (gids names &optional defer-retries)
+  "Prompt to kill bogus GIDS with display NAMES.
+When DEFER-RETRIES is a positive integer and a minibuffer is active,
+defer briefly via an idle timer before falling back to a message."
+  (if (active-minibuffer-window)
+      (if (and (integerp defer-retries) (> defer-retries 0))
+          (run-with-idle-timer
+           0.3 nil #'nnus-server--prompt-kill-bogus
+           gids names (1- defer-retries))
+        (message
+         "Found %d bogus group%s (%s); press b in *nnus-group* to kill"
+         (length gids)
+         (if (= (length gids) 1) "" "s")
+         (string-join (seq-take names 3) ", ")))
+    (if (y-or-n-p
+         (format "Kill %d bogus group%s (%s)? "
+                 (length gids)
+                 (if (= (length gids) 1) "" "s")
+                 (string-join (seq-take names 3) ", ")))
+        (nnus-server--kill-bogus-gids gids)
+      (message "Found %d bogus group%s (unchanged)"
+               (length gids)
+               (if (= (length gids) 1) "" "s")))))
+
+(defun nnus-server--finish-bogus-check (bogus)
+  "Apply `nnus-group-bogus-confirm-policy' to BOGUS result vector."
+  (when-let* ((gbuf (get-buffer nnus-group-buffer-name)))
+    (when (buffer-live-p gbuf)
+      (with-current-buffer gbuf
+        (when (equal nnus-group--status "checking bogus groups...")
+          (setq nnus-group--status nil)
+          (nnus-window-request-refresh gbuf 0.01)))))
+  (let ((count (if (vectorp bogus) (length bogus) 0)))
     (if (zerop count)
         (message "No bogus subscribed groups found")
-      (let ((names (cl-loop for i below count
+      (let ((gids (cl-loop for i below count
+                           collect (aref (aref bogus i) 0)))
+            (names (cl-loop for i below count
                             collect (aref (aref bogus i) 2))))
-        (if (or (not (called-interactively-p 'interactive))
-                (y-or-n-p
-                 (format "Kill %d bogus group%s (%s)? "
-                         count (if (= count 1) "" "s")
-                         (string-join
-                          (seq-take names 3) ", "))))
-            (let* ((kres (car (nnus-ipc-call
-                               "group.bogus"
-                               (list :refresh (if no-refresh :false t)
-                                     :kill t))))
-                   (killed (plist-get kres :killed)))
-              (when (get-buffer nnus-group-buffer-name)
-                (with-current-buffer (get-buffer
-                                      nnus-group-buffer-name)
-                  (ignore-errors (nnus-group-restart))))
-              (message "Killed %d bogus group%s"
-                       (if (vectorp killed) (length killed) 0)
-                       (if (and (vectorp killed)
-                                (= (length killed) 1))
-                           "" "s")))
-          (message "Found %d bogus group%s (unchanged)"
-                   count (if (= count 1) "" "s")))))))
+        (pcase nnus-group-bogus-confirm-policy
+          ('auto-kill
+           (nnus-server--kill-bogus-gids gids))
+          ('report
+           (message "Found %d bogus group%s: %s"
+                    count (if (= count 1) "" "s")
+                    (string-join (seq-take names 5) ", ")))
+          ('always
+           (nnus-server--prompt-kill-bogus gids names 10))
+          (_
+           (let ((gbuf (get-buffer nnus-group-buffer-name)))
+             (if (and gbuf
+                      (eq (window-buffer (selected-window)) gbuf)
+                      (not (active-minibuffer-window)))
+                 (nnus-server--prompt-kill-bogus gids names)
+               (message
+                "Found %d bogus group%s (%s); press b in *nnus-group*"
+                count (if (= count 1) "" "s")
+                (string-join (seq-take names 3) ", "))))))))))
+
+;;;###autoload
+(defun nnus-group-check-bogus-groups (&optional force-refresh)
+  "Check subscribed groups for bogus or removed server entries.
+Reuses cached server active lists fresher than
+`nnus-group-bogus-cache-seconds' unless prefix argument
+FORCE-REFRESH is non-nil.  Confirmation behavior is controlled by
+`nnus-group-bogus-confirm-policy'."
+  (interactive "P")
+  (nnus-ipc-ensure-connection)
+  (let* ((params (if force-refresh
+                     (list :refresh t :kill :false)
+                   (list :refresh :false
+                         :max_cache_age_secs
+                         (max 0 nnus-group-bogus-cache-seconds)
+                         :kill :false)))
+         (res (car (nnus-ipc-call "group.bogus" params)))
+         (jobs (plist-get res :jobs)))
+    (if (and (vectorp jobs) (> (length jobs) 0))
+        (if (nnus-ipc-should-wait-p t nil)
+            (let ((wait (nnus-ipc-wait-jobs
+                         jobs nil "Checking bogus groups")))
+              (when (eq (plist-get wait :status) 'done)
+                (let ((local (car (nnus-ipc-call
+                                   "group.bogus"
+                                   '(:refresh :false :kill :false)))))
+                  (nnus-server--finish-bogus-check
+                   (plist-get local :bogus)))))
+          (when-let* ((gbuf (get-buffer nnus-group-buffer-name)))
+            (when (buffer-live-p gbuf)
+              (with-current-buffer gbuf
+                (setq nnus-group--status "checking bogus groups...")
+                (nnus-window-request-refresh gbuf 0.01))))
+          (nnus-ipc-on-jobs-done
+           jobs
+           (lambda (_results)
+             (when (nnus-ipc-connected-p)
+               (let ((local (car (nnus-ipc-call
+                                  "group.bogus"
+                                  '(:refresh :false :kill :false)))))
+                 (nnus-server--finish-bogus-check
+                  (plist-get local :bogus))))))
+          (message "Checking bogus groups in background..."))
+      (nnus-server--finish-bogus-check (plist-get res :bogus)))))
 
 (provide 'nnus-server)
 ;;; nnus-server.el ends here

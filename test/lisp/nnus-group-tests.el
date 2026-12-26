@@ -458,5 +458,38 @@
         (when (get-buffer nnus-group-buffer-name)
           (kill-buffer nnus-group-buffer-name))))))
 
+(ert-deftest nnus-group-anchor-and-description-event-p ()
+  "Verify `group.descriptions' updates in place without drifting point."
+  (let* ((orig-alist display-buffer-alist)
+         (nnus-group-show-descriptions t)
+         (rows (list (vector 1 3 5 0 10 "comp.lang.c" "y" 0 nil 1 nil)
+                     (vector 2 3 2 0 10 "comp.lang.rust"
+                             "y" 0 nil 2 nil)
+                     (vector 3 3 1 0 10 "gmane.emacs.devel"
+                             "m" 0 nil 3 nil))))
+    (cl-letf (((symbol-function 'nnus-ipc-ensure-connection)
+               (lambda () 'fake))
+              ((symbol-function 'nnus-ipc-connected-p) (lambda () t))
+              ((symbol-function 'nnus-ipc-call)
+               (lambda (_m &optional _p _b _t)
+                 (cons (list :rows (vconcat rows)) ""))))
+      (unwind-protect
+          (let ((buf (nnus-group-open t)))
+            (with-current-buffer buf
+              (should (nnus-group--goto-gid 2))
+              (nnus-group--handle-event
+               "group.descriptions"
+               '(:sid 1 :rows [[1 "C language" 1700000001]
+                               [2 "Rust systems" 1700000001]]))
+              (nnus-window-refresh-preserving-anchor buf)
+              (should (= (nnus-group--gid-at-point) 2))
+              (should (equal (nnus-group--row-desc
+                              (gethash 2 nnus-group--index))
+                             "Rust systems")))
+            (nnus-window-quit t))
+        (setq display-buffer-alist orig-alist)
+        (when (get-buffer nnus-group-buffer-name)
+          (kill-buffer nnus-group-buffer-name))))))
+
 (provide 'nnus-group-tests)
 ;;; nnus-group-tests.el ends here

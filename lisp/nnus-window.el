@@ -58,6 +58,16 @@
 (defvar-local nnus-window--dirty nil
   "Non-nil when a hidden buffer missed a coalesced refresh.")
 
+(defvar-local nnus-window-capture-anchor-function nil
+  "Buffer-local function returning a semantic row anchor at point.
+Invoked before a coalesced `textui-refresh' so point and scroll
+position stay anchored after rows update.")
+
+(defvar-local nnus-window-restore-anchor-function nil
+  "Buffer-local function restoring point from a captured anchor.
+Called with `(ANCHOR)' after `textui-refresh'; should return
+non-nil when the anchor was found.")
+
 (defun nnus-window--install-display-rule ()
   "Ensure `nnus-window--display-rule' leads `display-buffer-alist'."
   (unless (equal (car display-buffer-alist)
@@ -165,6 +175,55 @@
     (cancel-timer nnus-window--refresh-timer))
   (setq nnus-window--refresh-timer nil))
 
+(defun nnus-window-refresh-preserving-anchor (&optional buffer)
+  "Refresh BUFFER with `textui-refresh' while preserving row anchor.
+Restores both buffer point and each live window's semantic row
+and relative scroll line offset."
+  (let ((buf (or buffer (current-buffer))))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (let* ((cap nnus-window-capture-anchor-function)
+               (rest nnus-window-restore-anchor-function)
+               (buf-anchor (and (functionp cap) (funcall cap)))
+               (wins
+                (mapcar
+                 (lambda (win)
+                   (let* ((pt (window-point win))
+                          (ws (window-start win))
+                          (off (save-excursion
+                                 (goto-char pt)
+                                 (if (<= ws (point))
+                                     (count-lines
+                                      ws (line-beginning-position))
+                                   0)))
+                          (w-anc (and (functionp cap)
+                                      (save-excursion
+                                        (goto-char pt)
+                                        (funcall cap)))))
+                     (list win off w-anc)))
+                 (get-buffer-window-list buf nil t))))
+          (textui-refresh buf)
+          (when (and buf-anchor (functionp rest))
+            (funcall rest buf-anchor))
+          (dolist (entry wins)
+            (let ((win (nth 0 entry))
+                  (off (nth 1 entry))
+                  (w-anc (nth 2 entry)))
+              (when (and (window-live-p win)
+                         (eq (window-buffer win) buf))
+                (let ((new-pt (point)))
+                  (when (and w-anc (functionp rest))
+                    (save-excursion
+                      (when (funcall rest w-anc)
+                        (setq new-pt (point)))))
+                  (set-window-point win new-pt)
+                  (save-excursion
+                    (goto-char new-pt)
+                    (beginning-of-line)
+                    (when (> off 0)
+                      (forward-line (- off)))
+                    (set-window-start win (point) t)))))))))))
+
 (defun nnus-window--run-coalesced-refresh (buffer)
   "Execute one coalesced `textui-refresh' on BUFFER if still live."
   (when (buffer-live-p buffer)
@@ -176,7 +235,7 @@
           (progn
             (setq nnus-window--dirty nil)
             (condition-case-unless-debug err
-                (textui-refresh buffer)
+                (nnus-window-refresh-preserving-anchor buffer)
               (error
                (message "nnus: refresh error: %s"
                         (error-message-string err)))))

@@ -491,6 +491,23 @@ Returns non-nil when found."
         (beginning-of-line)
         t))))
 
+(defun nnus-group--capture-anchor ()
+  "Capture the semantic row anchor at point in `*nnus-group*'."
+  (let ((bol (line-beginning-position)))
+    (cond
+     ((get-text-property bol 'nnus-tid)
+      (cons 'tid (get-text-property bol 'nnus-tid)))
+     ((get-text-property bol 'nnus-gid)
+      (cons 'gid (get-text-property bol 'nnus-gid)))
+     (t nil))))
+
+(defun nnus-group--restore-anchor (anchor)
+  "Restore point in `*nnus-group*' to semantic row ANCHOR."
+  (pcase anchor
+    (`(tid . ,tid) (nnus-group--goto-tid tid))
+    (`(gid . ,gid) (nnus-group--goto-gid gid))
+    (_ nil)))
+
 (defun nnus-group--set-rows (rows &optional label query keep-gid)
   "Replace displayed ROWS in `*nnus-group*' and refresh synchronously.
 LABEL updates the header filter label, QUERY records the reload
@@ -923,24 +940,44 @@ With prefix argument REFRESH, re-fetch descriptions from the server."
                       (list :groups (vector gid)
                             :refresh (if refresh t :false)))))
            (rows (plist-get res :rows))
+           (jobs (plist-get res :jobs))
+           (skipped (plist-get res :refresh_skipped))
            (entry (and (vectorp rows) (> (length rows) 0)
                        (aref rows 0)))
-           (desc (and entry (aref entry 1))))
+           (desc (and entry (aref entry 1)))
+           (has-jobs (and (vectorp jobs) (> (length jobs) 0))))
+      (when (and has-jobs
+                 (nnus-ipc-should-wait-p
+                  (and refresh t) (null desc)))
+        (let ((wait (nnus-ipc-wait-jobs
+                     jobs nil (format "Describing %s" name))))
+          (when (eq (plist-get wait :status) 'done)
+            (let* ((fresh (car (nnus-ipc-call
+                                "group.describe"
+                                (list :groups (vector gid)
+                                      :refresh :false))))
+                   (frows (plist-get fresh :rows))
+                   (fent (and (vectorp frows) (> (length frows) 0)
+                              (aref frows 0))))
+              (setq desc (and fent (aref fent 1))
+                    has-jobs nil)))))
       (when (stringp desc)
         (aset row 10 desc)
         (nnus-window-request-refresh (current-buffer) 0.01))
-      (message "%s: %s" name (or desc "(no description)")))))
+      (cond
+       (has-jobs
+        (message "%s: %s (refreshing in background...)"
+                 name (or desc "(fetching...)")))
+       ((equal skipped "cold_auth")
+        (message "%s: %s (cached; C-u to refresh)"
+                 name (or desc "(no description)")))
+       (t
+        (message "%s: %s" name (or desc "(no description)")))))))
 
-(defun nnus-group-describe-all-groups (&optional refresh)
-  "Fetch descriptions for all groups and display them.
-With prefix argument REFRESH, force a server `LIST NEWSGROUPS' query."
-  (interactive "P")
-  (let* ((res (car (nnus-ipc-call
-                    "group.describe"
-                    (list :groups "all"
-                          :refresh (if refresh t :false)))))
-         (rows (plist-get res :rows))
-         (updated 0))
+(defun nnus-group--apply-description-rows (rows)
+  "Apply cached description ROWS into `nnus-group--index'.
+Returns the count of updated groups."
+  (let ((updated 0))
     (when (vectorp rows)
       (dotimes (i (length rows))
         (let* ((entry (aref rows i))
@@ -951,11 +988,50 @@ With prefix argument REFRESH, force a server `LIST NEWSGROUPS' query."
           (when (and row (stringp desc))
             (aset row 10 desc)
             (setq updated (1+ updated))))))
+    updated))
+
+(defun nnus-group-describe-all-groups (&optional refresh)
+  "Fetch descriptions for all groups and display them.
+With prefix argument REFRESH, force a server `LIST NEWSGROUPS' query."
+  (interactive "P")
+  (let* ((res (car (nnus-ipc-call
+                    "group.describe"
+                    (list :groups "all"
+                          :refresh (if refresh t :false)))))
+         (rows (plist-get res :rows))
+         (jobs (plist-get res :jobs))
+         (skipped (plist-get res :refresh_skipped))
+         (updated (nnus-group--apply-description-rows rows))
+         (has-jobs (and (vectorp jobs) (> (length jobs) 0))))
     (setq nnus-group-show-descriptions t)
+    (when (and has-jobs
+               (nnus-ipc-should-wait-p
+                (and refresh t) (zerop updated)))
+      (let ((wait (nnus-ipc-wait-jobs
+                   jobs nil "Fetching group descriptions")))
+        (when (eq (plist-get wait :status) 'done)
+          (let ((fresh (car (nnus-ipc-call
+                             "group.describe"
+                             (list :groups "all" :refresh :false)))))
+            (setq updated (nnus-group--apply-description-rows
+                           (plist-get fresh :rows))
+                  has-jobs nil)))))
+    (when has-jobs
+      (setq nnus-group--status "fetching descriptions..."))
     (when (derived-mode-p 'textui-mode)
-      (textui-refresh (current-buffer)))
-    (message "Updated %d group description%s"
-             updated (if (= updated 1) "" "s"))))
+      (nnus-window-refresh-preserving-anchor (current-buffer)))
+    (cond
+     (has-jobs
+      (message
+       "Showing %d cached descriptions (refreshing in background)"
+       updated))
+     ((equal skipped "cold_auth")
+      (message
+       "Updated %d cached descriptions (cold auth skipped; C-u M-d)"
+       updated))
+     (t
+      (message "Updated %d group description%s"
+               updated (if (= updated 1) "" "s"))))))
 
 (defun nnus-group-describe-briefly ()
   "Display a one-line summary of common group buffer commands."
@@ -1632,6 +1708,10 @@ Optional prefix ARG selects target groups via process/prefix rules."
                      (setq changed t)))))
              (when changed
                (nnus-window-request-refresh buf))))
+          ("group.descriptions"
+           (let ((rows (plist-get payload :rows)))
+             (when (> (nnus-group--apply-description-rows rows) 0)
+               (nnus-window-request-refresh buf))))
           ("sync.progress"
            (let ((grp (or (plist-get payload :group) ""))
                  (phase (or (plist-get payload :phase) "sync"))
@@ -1810,6 +1890,10 @@ Optional prefix ARG selects target groups via process/prefix rules."
   "Major mode for browsing newsgroups and folders in nnus."
   (setq-local truncate-lines t)
   (setq-local cursor-type 'bar)
+  (setq-local nnus-window-capture-anchor-function
+              #'nnus-group--capture-anchor)
+  (setq-local nnus-window-restore-anchor-function
+              #'nnus-group--restore-anchor)
   (add-hook 'nnus-ipc-event-functions #'nnus-group--handle-event)
   (add-hook 'kill-buffer-hook #'nnus-group--on-kill nil t))
 

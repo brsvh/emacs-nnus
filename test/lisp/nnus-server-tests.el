@@ -72,12 +72,14 @@
   "Verify server open/close/deny/show/copy/kill/yank and events."
   (let* ((orig-alist display-buffer-alist)
          (nnus-server--kill-ring nil)
+         (nnus-remote-wait-policy 'non-blocking)
          (calls nil)
          (srv-rows
-          (list (vector 1 "local" "local" "opened" 0 nil)
+          (list (vector 1 "local" "local" "opened" 0 nil nil :false)
                 (vector 2 "nntp" "gmane" "closed" 38226
                         '(:tls_version "TLSv1.3"
-                                       :compression_active t)))))
+                                       :compression_active t)
+                        1700000000 :false))))
     (cl-letf (((symbol-function 'nnus-ipc-ensure-connection)
                (lambda () 'fake))
               ((symbol-function 'nnus-ipc-connected-p) (lambda () t))
@@ -88,8 +90,10 @@
                    ("server.list"
                     (cons (list :rows (vconcat srv-rows)) ""))
                    ("server.open"
-                    (aset (nth 1 srv-rows) 3 "opened")
-                    (cons (list :state "opened" :rows [[2 "opened"]])
+                    (aset (nth 1 srv-rows) 3 "opening")
+                    (cons (list :state "opening"
+                                :rows [[2 "opening"]]
+                                :jobs [77])
                           ""))
                    ("server.close"
                     (let ((st (if (plist-get params :deny)
@@ -98,6 +102,13 @@
                       (aset (nth 1 srv-rows) 3 st)
                       (cons (list :state st :rows (vector (vector 2 st)))
                             "")))
+                   ("group.list"
+                    (should (stringp (plist-get params :server)))
+                    (cons (list :rows [[10 3 2 0 5 "gmane.test"
+                                           "m" 0 nil 1 nil]])
+                          ""))
+                   ("sync.now"
+                    (cons (list :job 88) ""))
                    ("server.status"
                     (cons (list :sid 2
                                 :kind "nntp"
@@ -114,7 +125,7 @@
                           ""))
                    ("server.copy"
                     (let ((cp (vector 3 "nntp" (plist-get params :to)
-                                      "closed" 0 nil)))
+                                      "closed" 0 nil nil :false)))
                       (setq srv-rows (append srv-rows (list cp)))
                       (cons (list :sid 3
                                   :name (plist-get params :to)
@@ -134,7 +145,7 @@
                    ("server.yank"
                     (let ((restored (vector 3 "nntp"
                                             (plist-get params :name)
-                                            "closed" 0 nil)))
+                                            "closed" 0 nil nil :false)))
                       (setq srv-rows (append srv-rows (list restored)))
                       (cons (list :sid 3
                                   :name (plist-get params :name)
@@ -151,17 +162,24 @@
               (should (string-match-p "gmane" (buffer-string)))
               (should (string-match-p "38226 groups" (buffer-string)))
               (should (nnus-server--goto-sid 2))
+              ;; Non-blocking `O' enters opening state immediately.
               (nnus-server-open-server)
+              (should (string-match-p "(opening)" (buffer-string)))
+              ;; Push event transitions to opened with updated count.
+              (nnus-server--handle-event
+               "server.state"
+               '(:sid 2 :state "opened" :groups 38230))
+              (nnus-window-refresh-preserving-anchor buf)
               (should (string-match-p "(opened)" (buffer-string)))
+              (should (string-match-p "38230 groups" (buffer-string)))
+              ;; Anchor preserved on sid 2 after refresh.
+              (should (= (nnus-server--sid-at-point) 2))
+              ;; `s' passes string server name (not integer sid).
+              (nnus-server-scan-server)
               (nnus-server-deny-server)
               (should (string-match-p "(denied)" (buffer-string)))
               (nnus-server-remove-denials)
               (should (string-match-p "(closed)" (buffer-string)))
-              ;; Push event updates state in place.
-              (nnus-server--handle-event
-               "server.state" '(:sid 2 :state "opened"))
-              (textui-refresh buf)
-              (should (string-match-p "(opened)" (buffer-string)))
               ;; Show definition populates read-only info buffer.
               (nnus-server-show-server)
               (should (get-buffer nnus-server-info-buffer-name))
@@ -370,6 +388,185 @@
             (when (process-live-p daemon)
               (delete-process daemon)))
           (ignore-errors (delete-directory dir t)))))))
+
+(ert-deftest nnus-browse-anchor-and-event-reload-p ()
+  "Verify `*nnus-browse*' reloads on job done without losing anchor."
+  (let* ((orig-alist display-buffer-alist)
+         (nnus-browse-page-size 5)
+         (reload-params nil)
+         (page1 (list (vector "comp.a" "y" 1 10 10 8 nil)
+                      (vector "comp.b" "y" 1 10 10 8 nil)
+                      (vector "comp.c" "y" 1 10 10 8 nil)))
+         (page2 (list (vector "comp.0new" "y" 1 10 10 8 nil)
+                      (vector "comp.a" "y" 1 10 10 8 nil)
+                      (vector "comp.b" "y" 1 10 10 8 nil)
+                      (vector "comp.c" "y" 1 10 10 8 nil))))
+    (cl-letf (((symbol-function 'nnus-ipc-ensure-connection)
+               (lambda () 'fake))
+              ((symbol-function 'nnus-ipc-connected-p) (lambda () t))
+              ((symbol-function 'nnus-ipc-call)
+               (lambda (method &optional _params _blob _timeout)
+                 (if (equal method "server.browse")
+                     (cons (list :sid 2
+                                 :server "gmane"
+                                 :total 3
+                                 :offset 0
+                                 :job 41
+                                 :rows (vconcat page1))
+                           "")
+                   (cons nil ""))))
+              ((symbol-function 'nnus-ipc-call-async)
+               (lambda (_method params cb &optional _ecb _blob)
+                 (setq reload-params params)
+                 (funcall cb
+                          (list :sid 2
+                                :server "gmane"
+                                :total 4
+                                :offset 0
+                                :rows (vconcat page2))
+                          (unibyte-string))
+                 1)))
+      (unwind-protect
+          (let ((buf (nnus-browse-open 2 "comp.*" nil 'group)))
+            (with-current-buffer buf
+              (should (nnus-browse--goto-idx 1))
+              (should (equal (car (nnus-browse--capture-anchor))
+                             "comp.b"))
+              (nnus-browse--handle-event
+               "job.state"
+               '(:job 41 :sid 2 :kind "server-active" :state "done"))
+              (sleep-for 0.02)
+              (should (eq (plist-get reload-params :no_revalidate) t))
+              (should (equal (plist-get reload-params :pattern)
+                             "comp.*"))
+              ;; Cursor followed `comp.b' to its new index 2!
+              (should (= (nnus-browse--idx-at-point) 2))
+              (should (equal (car (nnus-browse--capture-anchor))
+                             "comp.b")))
+            (nnus-window-quit t))
+        (setq display-buffer-alist orig-alist)
+        (when (get-buffer nnus-browse-buffer-name)
+          (kill-buffer nnus-browse-buffer-name))))))
+
+(ert-deftest nnus-group-bogus-cache-and-confirm-policies-p ()
+  "Verify bogus cache reuse, direct `group.kill', and 4 policies."
+  (let ((orig-alist display-buffer-alist)
+        (bogus-calls 0)
+        (kill-calls 0)
+        (prompt-calls 0)
+        (last-bogus-params nil)
+        (bogus-vec [[10 "srv" "comp.vanished"]
+                    [11 "srv" "comp.removed"]]))
+    (cl-letf (((symbol-function 'nnus-ipc-ensure-connection)
+               (lambda () 'fake))
+              ((symbol-function 'nnus-ipc-connected-p) (lambda () t))
+              ((symbol-function 'y-or-n-p)
+               (lambda (_prompt)
+                 (setq prompt-calls (1+ prompt-calls))
+                 t))
+              ((symbol-function 'nnus-ipc-call)
+               (lambda (method &optional params _blob _timeout)
+                 (pcase method
+                   ("group.bogus"
+                    (setq bogus-calls (1+ bogus-calls)
+                          last-bogus-params params)
+                    (cons (list :bogus bogus-vec :killed []) ""))
+                   ("group.kill"
+                    (setq kill-calls (1+ kill-calls))
+                    (cons (list :killed [10 11]) ""))
+                   (_ (cons nil ""))))))
+      (unwind-protect
+          (progn
+            ;; 1. `report' never prompts or kills; passes cache window.
+            (let ((nnus-group-bogus-cache-seconds 300)
+                  (nnus-group-bogus-confirm-policy 'report))
+              (nnus-group-check-bogus-groups nil)
+              (should (= (plist-get last-bogus-params
+                                    :max_cache_age_secs)
+                         300))
+              (should (= bogus-calls 1))
+              (should (= kill-calls 0))
+              (should (= prompt-calls 0)))
+            ;; 2. `auto-kill' kills via `group.kill' without 2nd bogus.
+            (let ((nnus-group-bogus-confirm-policy 'auto-kill))
+              (nnus-group-check-bogus-groups nil)
+              (should (= bogus-calls 2))
+              (should (= kill-calls 1))
+              (should (= prompt-calls 0)))
+            ;; 3. `focused' does NOT prompt when outside *nnus-group*.
+            (with-temp-buffer
+              (let ((nnus-group-bogus-confirm-policy 'focused))
+                (nnus-group-check-bogus-groups nil)
+                (should (= prompt-calls 0))
+                (should (= kill-calls 1))))
+            ;; 4. `always' prompts and kills directly via `group.kill'.
+            (let ((nnus-group-bogus-confirm-policy 'always))
+              (nnus-group-check-bogus-groups t)
+              (should (eq (plist-get last-bogus-params :refresh) t))
+              (should (= prompt-calls 1))
+              (should (= kill-calls 2))))
+        (setq display-buffer-alist orig-alist)))))
+
+(ert-deftest nnus-browse-foreign-retention-policies-p ()
+  "Verify `nnus-browse-foreign-retention' on-exit/session/persistent."
+  (let ((orig-alist display-buffer-alist)
+        (browse-ephemerals nil)
+        (remove-calls nil))
+    (cl-letf (((symbol-function 'nnus-ipc-ensure-connection)
+               (lambda () 'fake))
+              ((symbol-function 'nnus-ipc-connected-p) (lambda () t))
+              ((symbol-function 'nnus-ipc-call)
+               (lambda (method &optional params _blob _timeout)
+                 (pcase method
+                   ("server.browse"
+                    (push (plist-get params :ephemeral)
+                          browse-ephemerals)
+                    (cons (list :sid 55
+                                :server "foreign-test-119"
+                                :total 1
+                                :offset 0
+                                :ephemeral (plist-get params :ephemeral)
+                                :rows [["comp.x" "y" 1 5 5 8 nil]])
+                          ""))
+                   ("server.remove"
+                    (push params remove-calls)
+                    (cons (list :sid 55 :name "foreign-test-119"
+                                :deleted_row t)
+                          ""))
+                   (_ (cons nil ""))))))
+      (unwind-protect
+          (progn
+            ;; on-exit: sends ephemeral=t and removes on exit.
+            (let ((nnus-browse-foreign-retention 'on-exit)
+                  (nnus-remote-wait-policy 'non-blocking))
+              (let ((buf (nnus-group-browse-foreign-server
+                          "news.example" 119 "none")))
+                (with-current-buffer buf
+                  (nnus-browse-exit)))
+              (should (= (length remove-calls) 1))
+              (should (eq (plist-get (car remove-calls) :if_ephemeral)
+                          t)))
+            ;; session: sends ephemeral=t and keeps on exit.
+            (let ((nnus-browse-foreign-retention 'session)
+                  (nnus-remote-wait-policy 'non-blocking))
+              (let ((buf (nnus-group-browse-foreign-server
+                          "news.example" 119 "none")))
+                (with-current-buffer buf
+                  (nnus-browse-exit)))
+              (should (= (length remove-calls) 1)))
+            ;; persistent: sends ephemeral=:false and keeps on exit.
+            (let ((nnus-browse-foreign-retention 'persistent)
+                  (nnus-remote-wait-policy 'non-blocking))
+              (let ((buf (nnus-group-browse-foreign-server
+                          "news.example" 119 "none")))
+                (with-current-buffer buf
+                  (nnus-browse-exit)))
+              (should (= (length remove-calls) 1))
+              (should (equal (nreverse browse-ephemerals)
+                             '(t t :false)))))
+        (setq display-buffer-alist orig-alist)
+        (when (get-buffer nnus-browse-buffer-name)
+          (kill-buffer nnus-browse-buffer-name))))))
 
 (provide 'nnus-server-tests)
 ;;; nnus-server-tests.el ends here
