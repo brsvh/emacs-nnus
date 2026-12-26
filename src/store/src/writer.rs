@@ -1485,7 +1485,8 @@ impl WriterEngine {
                     if row.refs_malformed { 1 << 3 } else { 0 };
                 let clr_remote_absent = !1i64;
                 let clr_forgotten = !(1i64 << 2);
-                let (aid, existed_state) = match existing {
+                let existed = existing.is_some();
+                let (aid, post_mem_iq_state) = match existing {
                     Some((id, 0, _)) => {
                         upg_phantom.execute((
                             clr_remote_absent,
@@ -1552,7 +1553,6 @@ impl WriterEngine {
                         (assigned, None)
                     }
                 };
-                let existed = existed_state.is_some();
 
                 let inserted = ins_mem.execute((
                     folder_id,
@@ -1562,7 +1562,7 @@ impl WriterEngine {
                     row.sflags,
                 ))?;
                 if inserted > 0 {
-                    if let Some(st) = existed_state
+                    if let Some(st) = post_mem_iq_state
                         && st >= 1
                     {
                         let op: i64 = if st >= 2 { 2 } else { 1 };
@@ -4196,7 +4196,7 @@ mod tests {
             Option<String>,
             i64,
         ) = w
-            .with_write_tx(|tx| {
+            .with_write_tx(move |tx| {
                 let (xf, sj): (i64, Option<String>) = tx.query_row(
                     concat!(
                         "SELECT xflags, subject FROM message ",
@@ -4218,6 +4218,243 @@ mod tests {
         assert_eq!(iq_after_reimport, 1);
 
         w.shutdown().map_err(|e| e.to_string())?;
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn import_overviews_crosspost_forgotten_clears_read_all()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir()
+            .join(format!("nnus-r6-01-fg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let db = dir.join("meta.sqlite");
+
+        let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let acct = w
+            .ensure_account("nntp", "local", "{}")
+            .map_err(|e| e.to_string())?;
+        let row1 = OverviewRow::from_fields(
+            "g.one",
+            1,
+            "Original Subject".to_owned(),
+            "Alice <a@ex>".to_owned(),
+            "Fri, 26 Dec 2026 07:00:00 +0000",
+            "<fg-read@ex>",
+            "",
+            Some(100),
+            Some(5),
+        )
+        .ok_or_else(|| "bad overview row1".to_owned())?;
+        let _ = w
+            .import_overviews(acct, vec![row1])
+            .map_err(|e| e.to_string())?;
+
+        let (fid1, aid): (FolderId, Aid) = w
+            .with_write_tx(|tx| {
+                let fid: i64 = tx.query_row(
+                    "SELECT id FROM folder WHERE name = 'g.one'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let id: i64 = tx.query_row(
+                    "SELECT id FROM message WHERE mid = 'fg-read@ex'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((FolderId::new(fid), Aid::new(id)))
+            })
+            .map_err(|e| e.to_string())?;
+
+        // Mark read in g.one -> ReadAll must contain aid.
+        let _ = w
+            .apply_marks(fid1, vec![1], MarkOp::Read)
+            .map_err(|e| e.to_string())?;
+        assert!(
+            w.global_marks()
+                .map_err(|e| e.to_string())?
+                .bitmap(GlobalMarkKind::ReadAll)
+                .contains(aid.get() as u32)
+        );
+
+        // Transition message to Forgotten (state=1, xflags |= 4).
+        w.with_write_tx(move |tx| {
+            tx.execute(
+                concat!(
+                    "UPDATE message SET xflags = xflags | 4, ",
+                    "subject = NULL, author = NULL, refs = NULL ",
+                    "WHERE id = ?1"
+                ),
+                [aid.get()],
+            )?;
+            tx.execute("DELETE FROM index_queue", [])?;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+
+        // Crosspost an unread copy into g.two: must restore headers,
+        // write index_queue(op=1), and clear global_marks[ReadAll].
+        let row2 = OverviewRow::from_fields(
+            "g.two",
+            7,
+            "Restored Crosspost".to_owned(),
+            "Alice <a@ex>".to_owned(),
+            "Fri, 26 Dec 2026 07:00:00 +0000",
+            "<fg-read@ex>",
+            "",
+            Some(100),
+            Some(5),
+        )
+        .ok_or_else(|| "bad overview row2".to_owned())?;
+        let _ = w
+            .import_overviews(acct, vec![row2])
+            .map_err(|e| e.to_string())?;
+
+        assert!(
+            !w.global_marks()
+                .map_err(|e| e.to_string())?
+                .bitmap(GlobalMarkKind::ReadAll)
+                .contains(aid.get() as u32),
+            "ReadAll must clear after unread crosspost"
+        );
+        let (xflags, subj, iq_ops): (i64, Option<String>, Vec<i64>) =
+            w.with_write_tx(move |tx| {
+                let (xf, sj): (i64, Option<String>) = tx.query_row(
+                    concat!(
+                        "SELECT xflags, subject FROM message ",
+                        "WHERE id = ?1"
+                    ),
+                    [aid.get()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let mut stmt = tx.prepare(concat!(
+                    "SELECT op FROM index_queue ",
+                    "WHERE aid = ?1 ORDER BY seq"
+                ))?;
+                let ops: Vec<i64> = stmt
+                    .query_map([aid.get()], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?;
+                Ok((xf, sj, ops))
+            })
+            .map_err(|e| e.to_string())?;
+        assert_eq!(xflags & (1 << 2), 0);
+        assert_eq!(subj.as_deref(), Some("Restored Crosspost"));
+        assert_eq!(iq_ops, vec![1]);
+
+        w.shutdown().map_err(|e| e.to_string())?;
+        let r = StoreReader::open(&db).map_err(|e| e.to_string())?;
+        let v = r.verify().map_err(|e| e.to_string())?;
+        assert!(v.ok, "verify failed: {:?}", v.errors);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn import_overviews_phantom_upgrade_enqueues_and_keeps_unread()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir()
+            .join(format!("nnus-r6-01-ph-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let db = dir.join("meta.sqlite");
+
+        let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let acct = w
+            .ensure_account("nntp", "local", "{}")
+            .map_err(|e| e.to_string())?;
+        let created = w
+            .ensure_phantoms(vec!["ph-upg@ex".to_owned()])
+            .map_err(|e| e.to_string())?;
+        assert_eq!(created, 1);
+
+        let aid: Aid = w
+            .with_write_tx(|tx| {
+                tx.execute(
+                    concat!(
+                        "UPDATE message SET xflags = xflags | 1 ",
+                        "WHERE mid = 'ph-upg@ex'"
+                    ),
+                    [],
+                )?;
+                let id: i64 = tx.query_row(
+                    "SELECT id FROM message WHERE mid = 'ph-upg@ex'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok(Aid::new(id))
+            })
+            .map_err(|e| e.to_string())?;
+
+        let row = OverviewRow::from_fields(
+            "g.one",
+            3,
+            "Healed Phantom".to_owned(),
+            "Bob <b@ex>".to_owned(),
+            "Fri, 26 Dec 2026 07:05:00 +0000",
+            "<ph-upg@ex>",
+            "",
+            Some(120),
+            Some(6),
+        )
+        .ok_or_else(|| "bad overview row".to_owned())?;
+        let _ = w
+            .import_overviews(acct, vec![row])
+            .map_err(|e| e.to_string())?;
+
+        assert!(
+            !w.global_marks()
+                .map_err(|e| e.to_string())?
+                .bitmap(GlobalMarkKind::ReadAll)
+                .contains(aid.get() as u32),
+            "upgraded unread phantom must not be in ReadAll"
+        );
+        let (state, xflags, subj, author, iq_ops): (
+            i64,
+            i64,
+            Option<String>,
+            Option<String>,
+            Vec<i64>,
+        ) = w
+            .with_write_tx(move |tx| {
+                let row: (i64, i64, Option<String>, Option<String>) =
+                    tx.query_row(
+                        concat!(
+                            "SELECT state, xflags, subject, author ",
+                            "FROM message WHERE id = ?1"
+                        ),
+                        [aid.get()],
+                        |r| {
+                            Ok((
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get(3)?,
+                            ))
+                        },
+                    )?;
+                let mut stmt = tx.prepare(concat!(
+                    "SELECT op FROM index_queue ",
+                    "WHERE aid = ?1 ORDER BY seq"
+                ))?;
+                let ops: Vec<i64> = stmt
+                    .query_map([aid.get()], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?;
+                Ok((row.0, row.1, row.2, row.3, ops))
+            })
+            .map_err(|e| e.to_string())?;
+        assert_eq!(state, 1);
+        assert_eq!(xflags & 1, 0);
+        assert_eq!(subj.as_deref(), Some("Healed Phantom"));
+        assert_eq!(author.as_deref(), Some("Bob <b@ex>"));
+        assert_eq!(iq_ops, vec![1]);
+
+        w.shutdown().map_err(|e| e.to_string())?;
+        let r = StoreReader::open(&db).map_err(|e| e.to_string())?;
+        let v = r.verify().map_err(|e| e.to_string())?;
+        assert!(v.ok, "verify failed: {:?}", v.errors);
+
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
