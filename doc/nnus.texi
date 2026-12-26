@@ -110,6 +110,35 @@ background if the configured Unix domain socket does not exist.  The
 default value is @code{nil}.
 @end defopt
 
+@defopt nnus-ipc-timeout
+Default timeout in seconds for synchronous @command{nnusd} @acronym{RPC}
+calls.  The default value is @code{60.0}.
+@end defopt
+
+@defopt nnus-remote-wait-policy
+Controls how the Emacs frontend waits for background remote
+@command{nnusd} jobs started by server open, active-list refresh,
+description lookup, or bogus-group checks.  The default value is
+@code{non-blocking}.
+
+@table @code
+@item non-blocking
+Return local cached data immediately, keep point responsive, and redraw
+buffers in place (preserving your current row anchor) as daemon push
+events arrive.
+
+@item wait-empty
+Return immediately whenever local cached rows already exist; wait
+(interruptibly with @kbd{C-g}) only when opening an uncached empty view.
+
+@item wait-explicit
+Wait (interruptibly with @kbd{C-g}) for explicit open and refresh
+commands to finish before returning.  Typing @kbd{C-g} detaches the
+frontend wait while leaving the daemon job running safely in the
+background.
+@end table
+@end defopt
+
 @node Browsing Groups
 @chapter Browsing Groups
 
@@ -421,30 +450,38 @@ Open the @file{*nnus-server*} buffer in @code{nnus-server-mode}
 @item B
 Prompt for a read-only foreign @acronym{NNTP} host, port, and
 @acronym{TLS} mode and browse its active list in @file{*nnus-browse*}
-(@code{nnus-group-browse-foreign-server}).
+(@code{nnus-group-browse-foreign-server}).  Retention of unsubscribed
+temporary servers is controlled by @code{nnus-browse-foreign-retention}.
 
 @item A A
 Open a configured server's active group list in @file{*nnus-browse*}
-(@code{nnus-group-list-active}).  With @kbd{C-u}, refresh @code{LIST
-ACTIVE} from the server first.
+(@code{nnus-group-list-active}).  Cached rows render immediately while
+stale caches revalidate in the background according to
+@code{active_refresh} and @code{background_auth}.  With @kbd{C-u},
+force a fresh background @code{LIST ACTIVE}.
 
 @item F
-Scan non-denied @acronym{NNTP} servers for newly available groups via
-read-only @code{LIST ACTIVE}, inserting newly discovered groups at
-zombie level @code{8} without subscribing to them
-(@code{nnus-group-find-new-groups}).
+Scan non-denied permanent @acronym{NNTP} servers in the background for
+newly available groups via read-only @code{LIST ACTIVE}, inserting
+newly discovered groups at zombie level @code{8} without subscribing to
+them (@code{nnus-group-find-new-groups}).
 
 @item b
 Check subscribed groups for bogus or removed entries (groups missing
 from the server's active list or marked with status @samp{x}) and
 optionally mark them killed (@code{nnus-group-check-bogus-groups}).
+Cached active lists fresher than @code{nnus-group-bogus-cache-seconds}
+are reused locally without re-downloading; pass @kbd{C-u b} to force a
+fresh @code{LIST ACTIVE}.  Confirmation behavior is controlled by
+@code{nnus-group-bogus-confirm-policy}.
 @end table
 
   In @file{*nnus-server*} (@code{nnus-server-mode}), each line displays
 a server's protocol kind, live runtime state (@samp{opened},
-@samp{closed}, @samp{denied}, or @samp{error}), name, known group
-count, and negotiated capability summary.  State changes broadcast by
-@command{nnusd} update the buffer automatically.
+@samp{opening}, @samp{closed}, @samp{denied}, or @samp{error}), name,
+known group count, and negotiated capability summary.  State, group
+count, and capability updates broadcast by @command{nnusd} redraw the
+buffer automatically without moving point away from the selected server.
 
 @table @kbd
 @item @key{RET}
@@ -508,6 +545,56 @@ posting status flag (@samp{y}, @samp{m}, @samp{n}, @samp{x}, or
 @defopt nnus-browse-page-size
 Number of groups fetched per page in @file{*nnus-browse*}.  The default
 value is @code{500}.
+@end defopt
+
+@defopt nnus-group-bogus-cache-seconds
+Maximum cache age in seconds reused by
+@code{nnus-group-check-bogus-groups} (@kbd{b}) when no prefix argument
+is given.  When all subscribed @acronym{NNTP} servers have active lists
+fresher than this window, bogus groups are computed locally without
+contacting the network.  The default value is @code{300}.
+@end defopt
+
+@defopt nnus-group-bogus-confirm-policy
+Controls how @code{nnus-group-check-bogus-groups} acts when bogus
+subscribed groups are detected.  The default value is @code{focused}.
+
+@table @code
+@item focused
+Prompt with @code{y-or-n-p} only when @file{*nnus-group*} is the
+currently selected buffer and no minibuffer is active; otherwise report
+the findings so you can press @kbd{b} in @file{*nnus-group*} to confirm
+immediately from cache.
+
+@item always
+Prompt to kill bogus groups whenever no minibuffer is active (deferring
+briefly if a minibuffer is open).
+
+@item report
+Report bogus groups in the echo area without prompting or killing them.
+
+@item auto-kill
+Mark detected bogus groups killed immediately without prompting.
+@end table
+@end defopt
+
+@defopt nnus-browse-foreign-retention
+Retention policy for unsubscribed foreign servers browsed with @kbd{B}.
+Subscribing to any group on a temporary server automatically promotes
+it to permanent.  The default value is @code{on-exit}.
+
+@table @code
+@item on-exit
+Delete the temporary server and its unsubscribed zombie groups when
+closing @file{*nnus-browse*}.
+
+@item session
+Keep the temporary server cached until @command{nnusd} restarts, when
+unsubscribed ephemeral servers are swept automatically.
+
+@item persistent
+Store the browsed foreign server permanently like a regular server.
+@end table
 @end defopt
 
 @table @kbd
@@ -705,6 +792,43 @@ Read a password from a restricted file (mode @code{0600} or
   Credentials are cached in daemon memory with single-flight lookup,
 zeroized on drop, and invalidated atomically on @code{481}/@code{482}
 authentication rejection with at most one fresh retry.
+
+@cindex cache refresh policy
+@cindex periodic refresh timers
+@cindex background_auth
+  Cache revalidation, background credential gating, and optional
+periodic pre-warming can be configured under @code{[general]} and
+overridden per server under @code{[servers.@var{name}]} (taking effect
+immediately on @code{server.reload}):
+
+@table @code
+@item active_refresh
+@itemx description_refresh
+On-demand revalidation mode for @code{LIST ACTIVE} and @code{LIST
+NEWSGROUPS}: @code{"ttl"} (the default), @code{"manual"} (refresh only
+on cold empty caches or explicit user commands), or @code{"always"}.
+
+@item active_ttl_secs
+@itemx description_ttl_secs
+Cache freshness windows in seconds used in @code{"ttl"} mode.  Defaults
+are @code{86400} (24 hours) for active lists and @code{604800} (7 days)
+for newsgroup descriptions; both must be at least @code{1}.
+
+@item background_auth
+Gate applied to silent background tasks (TTL/@code{"always"}
+revalidation and periodic timers; explicit user refreshes always bypass
+it): @code{"warm-or-noninteractive"} (the default, allowing anonymous
+servers, restricted secret files, and already-warm in-memory
+credentials while skipping cold interactive helpers such as
+@command{pass}/@command{pinentry}), @code{"anonymous-only"}, or
+@code{"allow-cold"}.
+
+@item auto_sync_interval_secs
+@itemx auto_active_interval_secs
+Optional daemon periodic refresh intervals in seconds for subscribed
+group overviews and server active lists.  Both default to @code{0}
+(disabled, zero background wakeups).
+@end table
 
 @node NNTP Command-Line Usage
 @section Synchronizing, Fetching, and Referring Articles

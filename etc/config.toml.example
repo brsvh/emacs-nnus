@@ -14,6 +14,24 @@ default_overview_depth = 5000
 idle_timeout_secs = 120
 # Per-operation network I/O timeout in seconds.
 io_timeout_secs = 30
+# On-demand cache revalidation for LIST ACTIVE ("ttl", "manual",
+# or "always") and TTL in seconds (default 86400 = 24 hours).
+active_refresh = "ttl"
+active_ttl_secs = 86400
+# On-demand cache revalidation for LIST NEWSGROUPS ("ttl", "manual",
+# or "always") and TTL in seconds (default 604800 = 7 days).
+description_refresh = "ttl"
+description_ttl_secs = 604800
+# Credential gate for silent background refreshes (TTL/always
+# revalidation and periodic timers; explicit user commands bypass):
+# "warm-or-noninteractive" (default), "anonymous-only", "allow-cold".
+background_auth = "warm-or-noninteractive"
+# Optional periodic background refresh intervals in seconds
+# (0 = disabled; reloaded dynamically by server.reload).
+auto_sync_interval_secs = 0
+auto_active_interval_secs = 0
+# Any of the seven policy keys above can also be overridden inside
+# an individual [servers.<name>] section.
 
 # Local loopback INN archive (plain TCP, unlimited initial window).
 [servers.local-inn]
