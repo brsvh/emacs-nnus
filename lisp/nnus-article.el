@@ -815,12 +815,21 @@ Unwrapped diffs and code stay verbatim; wrapped blocks wrap at WIDTH."
             (push (list :type 'nnus-article-header-attachments
                         :attachments atts)
                   items))))
-      (let ((first t))
+      (let ((first t)
+            (no-blank (eq (plist-get nnus-article--wash
+                                     :all_blank_lines)
+                          t)))
         (dolist (part nnus-article--parts)
           (unless (and (not nnus-article--show-images)
                        (equal (plist-get part :kind) "image"))
             (unless first
-              (push (list :type 'nnus-article-sep) items))
+              (let* ((txt (plist-get part :text))
+                     (starts-blank
+                      (and (not (plist-get part :collapsed))
+                           (stringp txt)
+                           (string-prefix-p "\n" txt))))
+                (unless (or no-blank starts-blank)
+                  (push (list :type 'nnus-article-sep) items))))
             (setq first nil)
             (push (nnus-article--part-widget part) items)))))
     (or (nreverse items)
@@ -1762,19 +1771,25 @@ With negative prefix ARG, show all RFC 5322 headers instead."
 
 ;;;###autoload
 (defun nnus-article-hide-headers (&optional arg)
-  "Toggle hiding all RFC 5322 headers (`W W h').
-With positive ARG, hide headers; with negative ARG, restore them."
+  "Hide unwanted headers (`all' -> `standard') or toggle all headers.
+When currently displaying full headers, switch back to standard
+headers; when already showing standard headers, hide all headers; when
+hidden, restore them.  With negative ARG, restore headers."
   (interactive "P")
   (let* ((ctx (nnus-article--wash-context))
          (abuf (nth 1 ctx))
          (next nil))
     (with-current-buffer abuf
-      (let* ((hidden (eq nnus-article--headers-mode 'none))
-             (hide-p (nnus-article--wash-bool-target hidden arg)))
-        (setq next (if hide-p
-                       'none
-                     (if nnus-article-verbose-headers 'all 'standard))
-              nnus-article--headers-mode next)))
+      (setq next
+            (cond
+             ((or (eq arg '-) (and (integerp arg) (< arg 0)))
+              (if nnus-article-verbose-headers 'all 'standard))
+             ((and (consp arg) (>= (car arg) 16)) 'none)
+             ((eq nnus-article--headers-mode 'all) 'standard)
+             ((eq nnus-article--headers-mode 'none)
+              (if nnus-article-verbose-headers 'all 'standard))
+             (t 'none))
+            nnus-article--headers-mode next))
     (nnus-article--redisplay-washed ctx t)
     (message "Article headers: %s" next)))
 

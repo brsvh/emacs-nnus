@@ -926,6 +926,7 @@
                     (nnus-article-hide-citation)
                     (nnus-article-date-ut)
                     (nnus-article-remove-leading-whitespace)
+                    (nnus-article-strip-multiple-blank-lines)
                     (with-current-buffer abuf
                       (let ((txt (buffer-string)))
                         (should (string-match-p "Hello World" txt))
@@ -935,6 +936,7 @@
                         (should-not (string-match-p "\\[wash-list\\]" txt))
                         (should-not (string-match-p "Sig line" txt))
                         (should (string-match-p "\\[\\+1 quoted" txt))
+                        (should-not (string-match-p "\n\n\n" txt))
                         (should-not (string-match-p "\x0c" txt))))
                     ;; `W h' shows raw HTML source; `W h' toggles back.
                     (nnus-article-wash-html)

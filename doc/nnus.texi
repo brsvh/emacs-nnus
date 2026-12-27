@@ -1195,7 +1195,7 @@ Hide or fold article clutter: toggle collapsing all citations
 signatures (@kbd{W W s}), inline @acronym{PEM}/OpenPGP armor
 (@kbd{W W P}), mailing-list footer banners (@kbd{W W B}), or subject
 @samp{[list]} tags (@kbd{W W l}); hide boring headers (@kbd{W W b}),
-hide all headers (@kbd{W W h}), or hide all clutter together
+hide unwanted or all headers (@kbd{W W h}), or hide all clutter together
 (@kbd{W W a}).
 
 @item W Y f

@@ -377,11 +377,13 @@ pub(crate) fn wash_body_text(
     let mut text = input;
 
     // 1. Explicit decoding / cipher transforms operate on full body.
-    if opts.decode_qp {
-        text = decode_quoted_printable_body(&text, charset_override);
-    }
+    //    Decode Base64 before Quoted-Printable so `==\n` padding is
+    //    never consumed as a QP soft line break.
     if opts.decode_base64 {
         text = decode_base64_blocks(&text, charset_override);
+    }
+    if opts.decode_qp {
+        text = decode_quoted_printable_body(&text, charset_override);
     }
     if opts.decode_hz {
         text = decode_hz_gb2312(&text);
@@ -2211,6 +2213,20 @@ mod tests {
             decode_idna_in_text("Visit https://xn--mnchen-3ya.de/"),
             "Visit https://münchen.de/"
         );
+        // Combined QP + Base64 wash must not eat Base64 `==\n`
+        // padding as a QP soft line break.
+        let combo_opts = WashOptions {
+            decode_qp: true,
+            decode_base64: true,
+            decode_hz: true,
+            ..WashOptions::default()
+        };
+        let combo = wash_body_text(
+            "caf=C3=A9\nSGVsbG8gQmFzZTY0IQ==\n~{Dc:C~}".to_owned(),
+            None,
+            &combo_opts,
+        );
+        assert_eq!(combo, "café\nHello Base64!\n你好");
     }
 
     #[test]
