@@ -235,5 +235,29 @@
               (delete-process daemon)))
           (ignore-errors (delete-directory dir t)))))))
 
+(ert-deftest nnus-window-safe-split-falls-back-on-tiny-frame-p ()
+  "Verify `nnus-window--ensure-role-window' survives split failures."
+  (let ((orig-alist display-buffer-alist)
+        (nnus-window--saved-config nil)
+        (gbuf (get-buffer-create "*nnus-test-tiny-g*"))
+        (sbuf (get-buffer-create "*nnus-test-tiny-s*"))
+        (abuf (get-buffer-create "*nnus-test-tiny-a*")))
+    (unwind-protect
+        (cl-letf (((symbol-function 'split-window)
+                   (lambda (&rest _)
+                     (error "Window too small for splitting"))))
+          (let ((gw (nnus-window--ensure-role-window 'group)))
+            (set-window-buffer gw gbuf)
+            (let ((sw (nnus-window--ensure-role-window 'summary)))
+              (should (window-live-p sw))
+              (set-window-buffer sw sbuf)
+              (let ((aw (nnus-window--ensure-role-window 'article)))
+                (should (window-live-p aw))
+                (set-window-buffer aw abuf)))))
+      (setq display-buffer-alist orig-alist)
+      (dolist (b (list gbuf sbuf abuf))
+        (when (buffer-live-p b)
+          (kill-buffer b))))))
+
 (provide 'nnus-window-tests)
 ;;; nnus-window-tests.el ends here

@@ -96,6 +96,12 @@ non-nil when the anchor was found.")
   (set-window-dedicated-p win 'side)
   win)
 
+(defun nnus-window--safe-split (win size side)
+  "Split WIN by SIZE on SIDE, falling back to WIN when too small."
+  (condition-case nil
+      (split-window win size side)
+    (error win)))
+
 (defun nnus-window--ensure-role-window (role)
   "Return or create the window assigned to ROLE on the current frame."
   (or (nnus-window-find-role role)
@@ -124,13 +130,15 @@ non-nil when the anchor was found.")
                 (win
                  (cond
                   (awin
-                   (split-window awin nil 'above))
+                   (nnus-window--safe-split awin nil 'above))
                   (gwin
                    (let* ((w (min nnus-window-group-width
                                   (max 16
                                        (/ (frame-width) 3))))
-                          (right (split-window gwin w 'right)))
-                     (window-preserve-size gwin t t)
+                          (right (nnus-window--safe-split
+                                  gwin w 'right)))
+                     (unless (eq right gwin)
+                       (window-preserve-size gwin t t))
                      right))
                   (t (selected-window)))))
            (set-window-parameter win 'nnus-role 'summary)
@@ -144,13 +152,15 @@ non-nil when the anchor was found.")
                    (let ((h (max 6
                                  (floor (* (window-total-height swin)
                                            0.4)))))
-                     (split-window swin h 'below)))
+                     (nnus-window--safe-split swin h 'below)))
                   (gwin
                    (let* ((w (min nnus-window-group-width
                                   (max 16
                                        (/ (frame-width) 3))))
-                          (right (split-window gwin w 'right)))
-                     (window-preserve-size gwin t t)
+                          (right (nnus-window--safe-split
+                                  gwin w 'right)))
+                     (unless (eq right gwin)
+                       (window-preserve-size gwin t t))
                      right))
                   (t (selected-window)))))
            (set-window-parameter win 'nnus-role 'article)

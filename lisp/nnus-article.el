@@ -784,14 +784,15 @@ Records HEADERS-MODE, RAW-MODE, and CHARSET on BUF and refreshes."
 ;;;###autoload
 (cl-defun nnus-article-display
     (summary-buf aid &key (select t) view group headers raw
-                 charset quote-fold fetched-p sync subject)
+                 charset quote-fold fetched-p sync subject on-ready)
   "Fetch and render article AID into `*nnus-article*' for SUMMARY-BUF.
 SELECT marks the article read/seen in VIEW or GROUP (preserving
 protected marks).  HEADERS is `standard' or `all'; RAW displays raw
 RFC 5322 source; CHARSET overrides MIME charset decoding.  When
 FETCHED-P or SYNC is non-nil (or `nnus-remote-wait-policy' waits),
 use the synchronous fast path; otherwise fetch asynchronously without
-blocking Emacs."
+blocking Emacs.  Optional ON-READY is called with the article buffer
+once rendering succeeds."
   (let* ((buf (nnus-article--ensure-buffer summary-buf))
          (eff-headers
           (or headers
@@ -831,6 +832,8 @@ blocking Emacs."
               (nnus-article--apply-result
                buf summary-buf aid res blob
                eff-headers raw charset)
+              (when (functionp on-ready)
+                (funcall on-ready buf))
               t)
           (nnus-ipc-rpc-error
            (nnus-article--apply-error
@@ -860,7 +863,9 @@ blocking Emacs."
                               'nnus-article--request-seq buf)))
            (nnus-article--apply-result
             buf summary-buf aid res blob
-            eff-headers raw charset)))
+            eff-headers raw charset)
+           (when (functionp on-ready)
+             (funcall on-ready buf))))
        (lambda (err-obj)
          (when (and (buffer-live-p buf)
                     (eql seq (buffer-local-value

@@ -377,7 +377,7 @@
                    (_ (cons nil ""))))))
       (unwind-protect
           (progn
-            (setq sbuf (nnus-summary-open :group 1 :all t))
+            (setq sbuf (nnus-summary-open :group 1 :all t :sync t))
             (with-current-buffer sbuf
               ;; 1st `SPC` selects row 0 (aid 101).
               (nnus-summary-next-page)
@@ -398,7 +398,8 @@
                 (should (search-forward "Message-ID:" nil t)))
               ;; `M-s M-s` from row 0 locates MAGIC-TOKEN in aid 102.
               (nnus-summary-beginning-of-buffer)
-              (nnus-summary-search-article-forward "MAGIC-TOKEN")
+              (let ((nnus-remote-wait-policy 'wait-explicit))
+                (nnus-summary-search-article-forward "MAGIC-TOKEN"))
               (should (= nnus-summary--current-article 102))
               ;; Cold article 103 uses non-blocking async; switching
               ;; back to 101 discards stale 103 callback render.

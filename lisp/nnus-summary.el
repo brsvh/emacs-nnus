@@ -136,6 +136,7 @@ move to the immediately adjacent row instead."
 (defvar nnus-article-display-buttonized)
 (defvar nnus-article--headers-mode)
 (defvar nnus-article--aid)
+(defvar nnus-article--status)
 
 (defvar nnus-summary-buffer-name "*nnus-summary*"
   "Name of the nnus Summary buffer.")
@@ -172,6 +173,12 @@ move to the immediately adjacent row instead."
 
 (defvar-local nnus-summary--snap-next nil
   "Newer snapshot version announced by `view.grew', or nil.")
+
+(defvar-local nnus-summary--open-seq 0
+  "Monotonic sequence discarding stale async `view.open' replies.")
+
+(defvar-local nnus-summary--search-seq 0
+  "Monotonic sequence cancelling in-flight async article searches.")
 
 (defvar-local nnus-summary--pending-new 0
   "Count of newly arrived articles waiting in `nnus-summary--snap-next'.")
@@ -1642,6 +1649,8 @@ article numbers into `mark[seen]'."
 
 (defun nnus-summary--on-kill ()
   "Release timers, hooks, and daemon view handle when buffer dies."
+  (setq nnus-summary--open-seq (1+ nnus-summary--open-seq)
+        nnus-summary--search-seq (1+ nnus-summary--search-seq))
   (when (timerp nnus-summary--resize-timer)
     (cancel-timer nnus-summary--resize-timer))
   (setq nnus-summary--resize-timer nil)
@@ -1649,6 +1658,94 @@ article numbers into `mark[seen]'."
   (nnus-summary--close-daemon-view nil))
 
 ;;;; Public entry point for opening `*nnus-summary*'
+
+(defun nnus-summary--apply-open-result
+    (buf res mode sort all last return-to include-ticked
+         include-dormant select-first anchor-aid screen-row on-ready)
+  "Populate Summary buffer BUF from `view.open' response RES.
+Applies view metadata (MODE, SORT, ALL, LAST, RETURN-TO,
+INCLUDE-TICKED, INCLUDE-DORMANT), loads the initial slice anchored at
+ANCHOR-AID / SCREEN-ROW or first-unread, optionally runs SELECT-FIRST,
+and invokes ON-READY."
+  (let ((vh (plist-get res :view))
+        (snap (plist-get res :snap))
+        (gid (plist-get res :gid))
+        (gname (or (plist-get res :group) ""))
+        (sname (or (plist-get res :server) ""))
+        (total (or (plist-get res :total) 0))
+        (unread (or (plist-get res :unread) 0))
+        (unseen (or (plist-get res :unseen) 0))
+        (eph (eq (plist-get res :ephemeral) t))
+        (job (plist-get res :job)))
+    (with-current-buffer buf
+      (setq nnus-summary--view vh
+            nnus-summary--snap snap
+            nnus-summary--snap-next nil
+            nnus-summary--pending-new 0
+            nnus-summary--gid gid
+            nnus-summary--group-name gname
+            nnus-summary--server-name sname
+            nnus-summary--mode (or mode 'threaded)
+            nnus-summary--sort (or sort 'activity)
+            nnus-summary--all (and all t)
+            nnus-summary--last last
+            nnus-summary--ephemeral eph
+            nnus-summary--return-to (or return-to 'group)
+            nnus-summary--total total
+            nnus-summary--unread unread
+            nnus-summary--unseen unseen
+            nnus-summary--sync-job job
+            nnus-summary--status
+            (when job (format "syncing #%d..." job))
+            nnus-summary--rows []
+            nnus-summary--guides []
+            nnus-summary--start-index 0
+            nnus-summary--anchor-aid nil
+            nnus-summary--anchor-index 0
+            nnus-summary--window-cache nil
+            nnus-summary--header-widget nil
+            nnus-summary--rows-widget nil
+            nnus-summary--footer-widget nil
+            nnus-summary--last-page-h nil
+            nnus-summary--include-ticked (and include-ticked t)
+            nnus-summary--include-dormant (and include-dormant t)
+            nnus-summary--process-count 0
+            nnus-summary--current-article nil
+            nnus-summary--article-history nil
+            nnus-summary--last-search-regexp nil
+            nnus-summary--expanded-config nil
+            nnus-summary--closed nil)
+      (if (> total 0)
+          (let* ((page-h (nnus-summary--page-height))
+                 (slice
+                  (if anchor-aid
+                      (nnus-summary--fetch-and-cache
+                       :anchor anchor-aid
+                       :before page-h
+                       :after (* 2 page-h))
+                    (nnus-summary--fetch-and-cache
+                     :at "first-unread"
+                     :before page-h
+                     :after (* 2 page-h))))
+                 (idx (plist-get slice :index))
+                 (row-off (or screen-row (/ page-h 4)))
+                 (start (max 0 (- idx row-off))))
+            (nnus-summary--apply-slice-viewport
+             slice start page-h idx)
+            (when (and select-first nnus-summary--anchor-aid)
+              (nnus-summary-select-article)))
+        (nnus-summary--refresh-buffer buf)
+        (when (and job (nnus-ipc-should-wait-p t t))
+          (let ((w (nnus-ipc-wait-jobs
+                    job nil (format "Syncing %s" gname))))
+            (when (and (eq (plist-get w :status) 'done)
+                       nnus-summary--snap-next)
+              (nnus-summary--adopt-snap
+               nnus-summary--snap-next nil)
+              (when (and select-first nnus-summary--anchor-aid)
+                (nnus-summary-select-article))))))
+      (when (functionp on-ready)
+        (funcall on-ready buf)))))
 
 ;;;###autoload
 (cl-defun nnus-summary-open
@@ -1658,7 +1755,7 @@ article numbers into `mark[seen]'."
           (sort nnus-summary-default-sort)
           (return-to 'group)
           (auto-sync t)
-          select-first)
+          select-first anchor-aid screen-row on-ready sync)
   "Open `*nnus-summary*' for GROUP or (SERVER / SERVER-ID, GROUP-NAME).
 ALL includes read articles; LAST limits to latest (+N) or oldest (-N)
 articles; EPHEMERAL prevents updating `mark[seen]' on exit.
@@ -1666,11 +1763,15 @@ INCLUDE-TICKED and INCLUDE-DORMANT force inclusion of ticked or
 dormant articles (`Y t' / `Y d').  MODE and SORT select layout and
 ordering; RETURN-TO chooses `group' or `browse' on exit; AUTO-SYNC
 controls on-demand sync for empty remote groups.  When SELECT-FIRST
-is non-nil, automatically display the landing article."
+is non-nil, automatically display the landing article.  ANCHOR-AID
+and SCREEN-ROW restore a specific viewport anchor; ON-READY runs once
+the view opens; SYNC forces a synchronous `view.open' RPC."
   (nnus-ipc-ensure-connection)
   (when-let* ((old (get-buffer nnus-summary-buffer-name)))
     (when (buffer-live-p old)
       (with-current-buffer old
+        (setq nnus-summary--search-seq
+              (1+ nnus-summary--search-seq))
         (nnus-summary--close-daemon-view nil))))
   (let ((params (list :mode (symbol-name (or mode 'threaded))
                       :sort (symbol-name (or sort 'activity))
@@ -1678,7 +1779,10 @@ is non-nil, automatically display the landing article."
                       :ephemeral (if ephemeral t :false)
                       :include_ticked (if include-ticked t :false)
                       :include_dormant (if include-dormant t :false)
-                      :auto_sync (if auto-sync t :false))))
+                      :auto_sync (if auto-sync t :false)))
+        (do-sync (or sync
+                     (and (fboundp 'nnus-ipc-should-wait-p)
+                          (nnus-ipc-should-wait-p t t)))))
     (when group
       (setq params (plist-put params :group group)))
     (when server
@@ -1689,81 +1793,78 @@ is non-nil, automatically display the landing article."
       (setq params (plist-put params :group_name group-name)))
     (when last
       (setq params (plist-put params :last last)))
-    (let* ((res (car (nnus-ipc-call "view.open" params)))
-           (vh (plist-get res :view))
-           (snap (plist-get res :snap))
-           (gid (plist-get res :gid))
-           (gname (or (plist-get res :group) ""))
-           (sname (or (plist-get res :server) ""))
-           (total (or (plist-get res :total) 0))
-           (unread (or (plist-get res :unread) 0))
-           (unseen (or (plist-get res :unseen) 0))
-           (eph (eq (plist-get res :ephemeral) t))
-           (job (plist-get res :job))
-           (buf (nnus-window-open-role
-                 'summary nnus-summary-buffer-name
-                 #'nnus-summary-mode #'nnus-summary--render nil)))
-      (with-current-buffer buf
-        (setq nnus-summary--view vh
-              nnus-summary--snap snap
-              nnus-summary--snap-next nil
-              nnus-summary--pending-new 0
-              nnus-summary--gid gid
-              nnus-summary--group-name gname
-              nnus-summary--server-name sname
-              nnus-summary--mode (or mode 'threaded)
-              nnus-summary--sort (or sort 'activity)
-              nnus-summary--all (and all t)
-              nnus-summary--last last
-              nnus-summary--ephemeral eph
-              nnus-summary--return-to (or return-to 'group)
-              nnus-summary--total total
-              nnus-summary--unread unread
-              nnus-summary--unseen unseen
-              nnus-summary--sync-job job
-              nnus-summary--status
-              (when job (format "syncing #%d..." job))
-              nnus-summary--rows []
-              nnus-summary--guides []
-              nnus-summary--start-index 0
-              nnus-summary--anchor-aid nil
-              nnus-summary--anchor-index 0
-              nnus-summary--window-cache nil
-              nnus-summary--header-widget nil
-              nnus-summary--rows-widget nil
-              nnus-summary--footer-widget nil
-              nnus-summary--last-page-h nil
-              nnus-summary--include-ticked (and include-ticked t)
-              nnus-summary--include-dormant (and include-dormant t)
-              nnus-summary--process-count 0
-              nnus-summary--current-article nil
-              nnus-summary--article-history nil
-              nnus-summary--last-search-regexp nil
-              nnus-summary--expanded-config nil
-              nnus-summary--closed nil)
-        (if (> total 0)
-            (let* ((page-h (nnus-summary--page-height))
-                   (slice (nnus-summary--fetch-and-cache
-                           :at "first-unread"
-                           :before page-h
-                           :after (* 2 page-h)))
-                   (idx (plist-get slice :index))
-                   (start (max 0 (- idx (/ page-h 4)))))
-              (nnus-summary--apply-slice-viewport
-               slice start page-h idx)
-              (when (and select-first nnus-summary--anchor-aid)
-                (nnus-summary-select-article)))
-          (nnus-summary--refresh-buffer buf)
-          (when (and job (nnus-ipc-should-wait-p t t))
-            (let ((w (nnus-ipc-wait-jobs
-                      job nil (format "Syncing %s" gname))))
-              (when (and (eq (plist-get w :status) 'done)
-                         nnus-summary--snap-next)
-                (nnus-summary--adopt-snap
-                 nnus-summary--snap-next nil)
-                (when (and select-first nnus-summary--anchor-aid)
-                  (nnus-summary-select-article)))))))
-      buf)))
+    (if do-sync
+        (let* ((res (car (nnus-ipc-call "view.open" params)))
+               (buf (nnus-window-open-role
+                     'summary nnus-summary-buffer-name
+                     #'nnus-summary-mode #'nnus-summary--render nil)))
+          (with-current-buffer buf
+            (setq nnus-summary--open-seq
+                  (1+ nnus-summary--open-seq)))
+          (nnus-summary--apply-open-result
+           buf res mode sort all last return-to
+           include-ticked include-dormant
+           select-first anchor-aid screen-row on-ready)
+          buf)
+      (let* ((buf (nnus-window-open-role
+                   'summary nnus-summary-buffer-name
+                   #'nnus-summary-mode #'nnus-summary--render nil))
+             (seq nil))
+        (with-current-buffer buf
+          (setq nnus-summary--open-seq (1+ nnus-summary--open-seq)
+                seq nnus-summary--open-seq
+                nnus-summary--view nil
+                nnus-summary--snap 0
+                nnus-summary--snap-next nil
+                nnus-summary--pending-new 0
+                nnus-summary--gid (if (integerp group) group nil)
+                nnus-summary--group-name
+                (or group-name
+                    (and (not (string-empty-p nnus-summary--group-name))
+                         nnus-summary--group-name)
+                    "")
+                nnus-summary--return-to (or return-to 'group)
+                nnus-summary--total 0
+                nnus-summary--unread 0
+                nnus-summary--unseen 0
+                nnus-summary--rows []
+                nnus-summary--guides []
+                nnus-summary--window-cache nil
+                nnus-summary--header-widget nil
+                nnus-summary--rows-widget nil
+                nnus-summary--footer-widget nil
+                nnus-summary--status "opening..."
+                nnus-summary--closed nil)
+          (nnus-summary--refresh-buffer buf))
+        (nnus-ipc-call-async
+         "view.open" params
+         (lambda (res _blob)
+           (if (and (buffer-live-p buf)
+                    (eql seq (buffer-local-value
+                              'nnus-summary--open-seq buf)))
+               (nnus-summary--apply-open-result
+                buf res mode sort all last return-to
+                include-ticked include-dormant
+                select-first anchor-aid screen-row on-ready)
+             (when-let* ((vh (plist-get res :view)))
+               (when (and (integerp vh) (nnus-ipc-connected-p))
+                 (nnus-ipc-call-async
+                  "view.close"
+                  (list :view vh :merge_seen :false)
+                  #'ignore #'ignore)))))
+         (lambda (err)
+           (when (and (buffer-live-p buf)
+                      (eql seq (buffer-local-value
+                                'nnus-summary--open-seq buf)))
+             (let ((msg (or (plist-get err :msg)
+                            (plist-get err :code)
+                            "open failed")))
+               (with-current-buffer buf
+                 (setq nnus-summary--status
+                       (format "open failed: %s" msg))
+                 (nnus-summary--refresh-buffer buf))
+               (message "nnus: %s" msg)))))
+        buf))))
 
 ;;;; Interactive virtual scrolling commands
 
@@ -1983,16 +2084,9 @@ With prefix argument ARG, restore the split role layout."
                        :mode mode
                        :sort sort
                        :return-to ret
-                       :auto-sync nil)
-    (when (and anchor (> nnus-summary--total 0))
-      (let* ((page-h (nnus-summary--page-height))
-             (slice (nnus-summary--fetch-and-cache
-                     :anchor anchor
-                     :before page-h
-                     :after (* 2 page-h)))
-             (idx (plist-get slice :index)))
-        (nnus-summary--apply-slice-viewport
-         slice (max 0 (- idx screen-row)) page-h idx)))))
+                       :auto-sync nil
+                       :anchor-aid anchor
+                       :screen-row screen-row)))
 
 (defun nnus-summary-reselect-current-group (&optional all)
   "Exit and reselect the current newsgroup.
@@ -2055,6 +2149,8 @@ With prefix argument ALL, reopen with read articles included."
 
 (defun nnus-summary--exit-internal (merge-seen)
   "Close Summary view, optionally running MERGE-SEEN, and restore view."
+  (setq nnus-summary--open-seq (1+ nnus-summary--open-seq)
+        nnus-summary--search-seq (1+ nnus-summary--search-seq))
   (let ((ret nnus-summary--return-to)
         (exp-cfg nnus-summary--expanded-config)
         (buf (current-buffer)))
@@ -2209,12 +2305,12 @@ When NO-HISTORY is non-nil, update current article without pushing."
          (eql aid (nnus-summary--displayed-aid)))))
 
 (defun nnus-summary-select-article
-    (&optional all-headers force raw charset no-history sync)
+    (&optional all-headers force raw charset no-history sync on-ready)
   "Select and display the article on the current Summary line.
 ALL-HEADERS selects `'all' or `'standard' headers; FORCE redisplays
 even when already shown; RAW requests raw RFC 5322 source; CHARSET
 overrides MIME charset decoding; NO-HISTORY skips history push; SYNC
-forces synchronous fetch."
+forces synchronous fetch; ON-READY runs when article display finishes."
   (interactive)
   (require 'nnus-article)
   (let ((aid (nnus-summary--aid-at-point)))
@@ -2230,7 +2326,13 @@ forces synchronous fetch."
                          (null all-headers)
                          (null charset)
                          (nnus-summary--article-showing-current-p))))
-      (unless already
+      (if already
+          (when-let* ((abuf (get-buffer nnus-article-buffer-name)))
+            (when (and (functionp on-ready)
+                       (buffer-live-p abuf)
+                       (null (buffer-local-value
+                              'nnus-article--status abuf)))
+              (funcall on-ready abuf)))
         (nnus-summary--record-article-history aid no-history)
         (nnus-article-display
          (current-buffer) aid
@@ -2242,7 +2344,8 @@ forces synchronous fetch."
          :charset charset
          :fetched-p fetched-p
          :sync sync
-         :subject subj))
+         :subject subj
+         :on-ready on-ready))
       aid)))
 
 (defun nnus-summary--select-step (dir pred count &optional local-unread)
@@ -2571,53 +2674,149 @@ With prefix argument REGEXP-P, use `isearch-forward-regexp'."
       (isearch-forward-regexp)
     (isearch-forward)))
 
+(defun nnus-summary--reply-matches-regexp-p (res blob regexp)
+  "Return non-nil when `article.get' RES and BLOB match REGEXP."
+  (let ((hit nil))
+    (seq-doseq (hdr (or (plist-get res :headers) []))
+      (when (and (not hit)
+                 (vectorp hdr)
+                 (>= (length hdr) 2)
+                 (or (string-match-p regexp (aref hdr 0))
+                     (string-match-p regexp (aref hdr 1))))
+        (setq hit t)))
+    (unless hit
+      (seq-doseq (part (or (plist-get res :parts) []))
+        (unless hit
+          (let ((kind (plist-get part :kind))
+                (file (plist-get part :file))
+                (slice (plist-get part :blob)))
+            (unless (member kind '("image" "attachment"))
+              (let ((txt
+                     (cond
+                      ((and (stringp file) (file-readable-p file))
+                       (with-temp-buffer
+                         (let ((coding-system-for-read 'utf-8-unix))
+                           (insert-file-contents file))
+                         (buffer-substring-no-properties
+                          (point-min) (point-max))))
+                      ((and (vectorp slice) (= (length slice) 2))
+                       (let ((off (aref slice 0))
+                             (len (aref slice 1)))
+                         (if (<= (+ off len) (string-bytes blob))
+                             (decode-coding-string
+                              (substring blob off (+ off len))
+                              'utf-8-unix)
+                           "")))
+                      (t ""))))
+                (when (string-match-p regexp txt)
+                  (setq hit t))))))))
+    hit))
+
 (defun nnus-summary--article-matches-regexp-p (aid regexp)
   "Return non-nil when article AID headers or text match REGEXP."
   (condition-case nil
-      (let* ((reply (nnus-ipc-call
-                     "article.get"
-                     (list :aid aid
-                           :headers "all"
-                           :select :false
-                           :fetch t)))
-             (res (car reply))
-             (blob (cdr reply))
-             (hit nil))
-        (seq-doseq (hdr (or (plist-get res :headers) []))
-          (when (and (not hit)
-                     (vectorp hdr)
-                     (>= (length hdr) 2)
-                     (or (string-match-p regexp (aref hdr 0))
-                         (string-match-p regexp (aref hdr 1))))
-            (setq hit t)))
-        (unless hit
-          (seq-doseq (part (or (plist-get res :parts) []))
-            (unless hit
-              (let ((kind (plist-get part :kind))
-                    (file (plist-get part :file))
-                    (slice (plist-get part :blob)))
-                (unless (member kind '("image" "attachment"))
-                  (let ((txt
-                         (cond
-                          ((and (stringp file) (file-readable-p file))
-                           (with-temp-buffer
-                             (let ((coding-system-for-read 'utf-8-unix))
-                               (insert-file-contents file))
-                             (buffer-substring-no-properties
-                              (point-min) (point-max))))
-                          ((and (vectorp slice) (= (length slice) 2))
-                           (let ((off (aref slice 0))
-                                 (len (aref slice 1)))
-                             (if (<= (+ off len) (string-bytes blob))
-                                 (decode-coding-string
-                                  (substring blob off (+ off len))
-                                  'utf-8-unix)
-                               "")))
-                          (t ""))))
-                    (when (string-match-p regexp txt)
-                      (setq hit t))))))))
-        hit)
+      (let ((reply (nnus-ipc-call
+                    "article.get"
+                    (list :aid aid
+                          :headers "all"
+                          :select :false
+                          :fetch t))))
+        (nnus-summary--reply-matches-regexp-p
+         (car reply) (cdr reply) regexp))
     (nnus-ipc-rpc-error nil)))
+
+(defun nnus-summary--finish-search-hit (found-idx regexp)
+  "Jump to FOUND-IDX, display article, and recenter REGEXP match."
+  (setq nnus-summary--status nil)
+  (unless (nnus-summary--goto-index-in-buffer found-idx)
+    (nnus-summary--show-index
+     found-idx (/ (nnus-summary--page-height) 3)))
+  (nnus-summary-select-article nil t nil nil nil t)
+  (when-let* ((awin (nnus-summary--article-window nil)))
+    (with-selected-window awin
+      (goto-char (point-min))
+      (when (re-search-forward regexp nil t)
+        (goto-char (match-beginning 0))
+        (recenter))))
+  (message "Matched %s at row %d" regexp (1+ found-idx)))
+
+(defun nnus-summary--search-step-async
+    (buf seq regexp dir idx total slice-start slice-rows)
+  "Continue chained async article search in BUF for REGEXP at IDX.
+Walks in direction DIR across TOTAL articles using SLICE-START and
+SLICE-ROWS, aborting cleanly when BUF dies or SEQ no longer matches
+`nnus-summary--search-seq'."
+  (when (and (buffer-live-p buf)
+             (eql seq (buffer-local-value
+                       'nnus-summary--search-seq buf)))
+    (with-current-buffer buf
+      (cond
+       ((or (< idx 0) (>= idx total) (null nnus-summary--view))
+        (setq nnus-summary--status nil)
+        (nnus-window-request-refresh buf 0.01)
+        (message "No %s article matching %s"
+                 (if (< dir 0) "previous" "next") regexp))
+       ((not (and (>= idx slice-start)
+                  (< idx (+ slice-start (length slice-rows)))))
+        (let* ((before (if (< dir 0) 48 0))
+               (after (if (> dir 0) 48 0))
+               (params (list :view nnus-summary--view
+                             :snap nnus-summary--snap
+                             :prev_index idx
+                             :before before
+                             :after after)))
+          (when nnus-summary--anchor-aid
+            (setq params (plist-put params :anchor
+                                    nnus-summary--anchor-aid)))
+          (nnus-ipc-call-async
+           "view.window" params
+           (lambda (sl _blob)
+             (nnus-summary--search-step-async
+              buf seq regexp dir idx total
+              (or (plist-get sl :start_index) 0)
+              (or (plist-get sl :rows) [])))
+           (lambda (_err)
+             (when (and (buffer-live-p buf)
+                        (eql seq (buffer-local-value
+                                  'nnus-summary--search-seq buf)))
+               (with-current-buffer buf
+                 (setq nnus-summary--status nil)
+                 (nnus-window-request-refresh buf 0.01)
+                 (message "Article search stopped")))))))
+       (t
+        (let* ((rel (- idx slice-start))
+               (aid (and (>= rel 0)
+                         (< rel (length slice-rows))
+                         (nnus-summary--row-aid
+                          (aref slice-rows rel)))))
+          (if (not aid)
+              (nnus-summary--search-step-async
+               buf seq regexp dir (+ idx dir) total
+               slice-start slice-rows)
+            (setq nnus-summary--status
+                  (format "searching %d/%d..." (1+ idx) total))
+            (nnus-window-request-refresh buf 0.05)
+            (nnus-ipc-call-async
+             "article.get"
+             (list :aid aid
+                   :headers "all"
+                   :select :false
+                   :fetch t)
+             (lambda (res blob)
+               (when (and (buffer-live-p buf)
+                          (eql seq (buffer-local-value
+                                    'nnus-summary--search-seq buf)))
+                 (with-current-buffer buf
+                   (if (nnus-summary--reply-matches-regexp-p
+                        res blob regexp)
+                       (nnus-summary--finish-search-hit idx regexp)
+                     (nnus-summary--search-step-async
+                      buf seq regexp dir (+ idx dir) total
+                      slice-start slice-rows)))))
+             (lambda (_err)
+               (nnus-summary--search-step-async
+                buf seq regexp dir (+ idx dir) total
+                slice-start slice-rows))))))))))
 
 (defun nnus-summary-search-article-forward (regexp &optional backward)
   "Search forward across Summary articles for REGEXP and select match.
@@ -2631,49 +2830,50 @@ When BACKWARD is non-nil, search backward instead."
          current-prefix-arg))
   (when (string-empty-p regexp)
     (user-error "Search regexp must not be empty"))
-  (setq nnus-summary--last-search-regexp regexp)
+  (setq nnus-summary--last-search-regexp regexp
+        nnus-summary--search-seq (1+ nnus-summary--search-seq))
   (let* ((dir (if backward -1 1))
          (total nnus-summary--total)
          (cur (or (nnus-summary--index-at-point)
                   nnus-summary--anchor-index))
          (idx (+ cur dir))
-         (found-idx nil)
-         (slice-start -1)
-         (slice-rows []))
-    (with-local-quit
-      (while (and (>= idx 0) (< idx total) (not found-idx))
-        (unless (and (>= idx slice-start)
-                     (< idx (+ slice-start (length slice-rows))))
-          (let* ((before (if (< dir 0) 48 0))
-                 (after (if (> dir 0) 48 0))
-                 (sl (nnus-summary--fetch-and-cache
-                      :anchor nnus-summary--anchor-aid
-                      :prev-index idx
-                      :before before
-                      :after after)))
-            (setq slice-start (or (plist-get sl :start_index) 0)
-                  slice-rows (or (plist-get sl :rows) []))))
-        (let ((rel (- idx slice-start)))
-          (when (and (>= rel 0) (< rel (length slice-rows)))
-            (let ((aid (nnus-summary--row-aid (aref slice-rows rel))))
-              (when (nnus-summary--article-matches-regexp-p aid regexp)
-                (setq found-idx idx)))))
-        (setq idx (+ idx dir))))
-    (if found-idx
+         (sync-p (and (fboundp 'nnus-ipc-should-wait-p)
+                      (nnus-ipc-should-wait-p t nil))))
+    (if (not sync-p)
         (progn
-          (unless (nnus-summary--goto-index-in-buffer found-idx)
-            (nnus-summary--show-index
-             found-idx (/ (nnus-summary--page-height) 3)))
-          (nnus-summary-select-article nil t nil nil nil t)
-          (when-let* ((awin (nnus-summary--article-window nil)))
-            (with-selected-window awin
-              (goto-char (point-min))
-              (when (re-search-forward regexp nil t)
-                (goto-char (match-beginning 0))
-                (recenter))))
-          (message "Matched %s at row %d" regexp (1+ found-idx)))
-      (message "No %s article matching %s"
-               (if backward "previous" "next") regexp))))
+          (nnus-summary--search-step-async
+           (current-buffer) nnus-summary--search-seq regexp dir idx
+           total nnus-summary--start-index nnus-summary--rows)
+          (message "Searching articles %s for %s..."
+                   (if backward "backward" "forward") regexp))
+      (let ((found-idx nil)
+            (slice-start -1)
+            (slice-rows []))
+        (with-local-quit
+          (while (and (>= idx 0) (< idx total) (not found-idx))
+            (unless (and (>= idx slice-start)
+                         (< idx (+ slice-start (length slice-rows))))
+              (let* ((before (if (< dir 0) 48 0))
+                     (after (if (> dir 0) 48 0))
+                     (sl (nnus-summary--fetch-and-cache
+                          :anchor nnus-summary--anchor-aid
+                          :prev-index idx
+                          :before before
+                          :after after)))
+                (setq slice-start (or (plist-get sl :start_index) 0)
+                      slice-rows (or (plist-get sl :rows) []))))
+            (let ((rel (- idx slice-start)))
+              (when (and (>= rel 0) (< rel (length slice-rows)))
+                (let ((aid (nnus-summary--row-aid
+                            (aref slice-rows rel))))
+                  (when (nnus-summary--article-matches-regexp-p
+                         aid regexp)
+                    (setq found-idx idx)))))
+            (setq idx (+ idx dir))))
+        (if found-idx
+            (nnus-summary--finish-search-hit found-idx regexp)
+          (message "No %s article matching %s"
+                   (if backward "previous" "next") regexp))))))
 
 (defun nnus-summary-search-article-backward (regexp)
   "Search backward across Summary articles for REGEXP."
@@ -2698,24 +2898,35 @@ When BACKWARD is non-nil, search backward instead."
   (nnus-summary-search-article-forward
    nnus-summary--last-search-regexp t))
 
+(defun nnus-summary--pick-and-browse-url (secondary)
+  "Collect URLs in `*nnus-article*' and open the chosen one.
+With SECONDARY non-nil, use `browse-url-secondary-browser-function'."
+  (let ((urls (nnus-article-collect-urls)))
+    (if (null urls)
+        (message "No URLs found in current article")
+      (let ((url (if (= (length urls) 1)
+                     (car urls)
+                   (completing-read "Browse URL: " urls nil t nil nil
+                                    (car urls)))))
+        (if secondary
+            (funcall browse-url-secondary-browser-function url)
+          (browse-url url))))))
+
 (defun nnus-summary-browse-url (&optional secondary)
   "Scan the displayed article for URLs and browse the chosen link.
 With prefix argument SECONDARY, open with
 `browse-url-secondary-browser-function'."
   (interactive "P")
   (require 'nnus-article)
-  (unless (nnus-summary--article-showing-current-p)
-    (nnus-summary-select-article nil nil nil nil nil t))
-  (let ((urls (nnus-article-collect-urls)))
-    (unless urls
-      (user-error "No URLs found in current article"))
-    (let ((url (if (= (length urls) 1)
-                   (car urls)
-                 (completing-read "Browse URL: " urls nil t nil nil
-                                  (car urls)))))
-      (if secondary
-          (funcall browse-url-secondary-browser-function url)
-        (browse-url url)))))
+  (let ((abuf (get-buffer nnus-article-buffer-name)))
+    (if (and (nnus-summary--article-showing-current-p)
+             (buffer-live-p abuf)
+             (null (buffer-local-value 'nnus-article--status abuf)))
+        (nnus-summary--pick-and-browse-url secondary)
+      (nnus-summary-select-article
+       nil nil nil nil nil nil
+       (lambda (_buf)
+         (nnus-summary--pick-and-browse-url secondary))))))
 
 (defun nnus-summary-toggle-display-buttonized ()
   "Toggle clickable URL and fold buttons in `*nnus-article*'."
@@ -3611,30 +3822,28 @@ LABEL is used in the echo-area feedback message."
         (ret nnus-summary--return-to)
         (inc-t (or ticked nnus-summary--include-ticked))
         (inc-d (or dormant nnus-summary--include-dormant)))
-    (nnus-summary-open :group gid
-                       :all all
-                       :last last
-                       :ephemeral eph
-                       :include-ticked inc-t
-                       :include-dormant inc-d
-                       :mode mode
-                       :sort sort
-                       :return-to ret
-                       :auto-sync nil)
-    (when (and anchor (> nnus-summary--total 0))
-      (let* ((page-h (nnus-summary--page-height))
-             (slice (nnus-summary--fetch-and-cache
-                     :anchor anchor
-                     :before page-h
-                     :after (* 2 page-h)))
-             (idx (plist-get slice :index)))
-        (nnus-summary--apply-slice-viewport
-         slice (max 0 (- idx screen-row)) page-h idx)))
-    (let ((added (max 0 (- nnus-summary--total prev-total))))
-      (if (> added 0)
-          (message "Inserted %d %s article%s"
-                   added label (if (= added 1) "" "s"))
-        (message "No additional %s articles for this group" label)))))
+    (nnus-summary-open
+     :group gid
+     :all all
+     :last last
+     :ephemeral eph
+     :include-ticked inc-t
+     :include-dormant inc-d
+     :mode mode
+     :sort sort
+     :return-to ret
+     :auto-sync nil
+     :anchor-aid anchor
+     :screen-row screen-row
+     :on-ready
+     (lambda (buf)
+       (with-current-buffer buf
+         (let ((added (max 0 (- nnus-summary--total prev-total))))
+           (if (> added 0)
+               (message "Inserted %d %s article%s"
+                        added label (if (= added 1) "" "s"))
+             (message "No additional %s articles for this group"
+                      label))))))))
 
 (defun nnus-summary-insert-ticked-articles ()
   "Insert all ticked articles for this group into `*nnus-summary*'."

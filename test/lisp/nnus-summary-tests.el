@@ -250,7 +250,7 @@
                    (_ (cons nil ""))))))
       (unwind-protect
           (progn
-            (setq buf (nnus-summary-open :group 7 :all t))
+            (setq buf (nnus-summary-open :group 7 :all t :sync t))
             (with-current-buffer buf
               (should (= nnus-summary--total 120))
               (should (= nnus-summary--anchor-index 0))
@@ -303,7 +303,7 @@
             (should (eq (plist-get (car close-calls) :merge_seen)
                         :false))
             ;; Reopen and exit with `q' -> `merge_seen = t'.
-            (setq buf (nnus-summary-open :group 7 :all t))
+            (setq buf (nnus-summary-open :group 7 :all t :sync t))
             (with-current-buffer buf
               (nnus-summary-exit))
             (should (eq (plist-get (car close-calls) :merge_seen) t)))
@@ -386,6 +386,11 @@
                   (should (nnus-group-select-group)))
                 (let ((sbuf (get-buffer nnus-summary-buffer-name)))
                   (should (buffer-live-p sbuf))
+                  (let ((deadline (+ (float-time) 2.0)))
+                    (while (and (null (buffer-local-value
+                                       'nnus-summary--view sbuf))
+                                (< (float-time) deadline))
+                      (accept-process-output nil 0.02)))
                   (with-current-buffer sbuf
                     (should (= nnus-summary--total 40))
                     (should (= nnus-summary--unseen 40))
@@ -399,6 +404,11 @@
                   (should (nnus-group-select-group)))
                 (let ((sbuf2 (get-buffer nnus-summary-buffer-name)))
                   (should (buffer-live-p sbuf2))
+                  (let ((deadline (+ (float-time) 2.0)))
+                    (while (and (null (buffer-local-value
+                                       'nnus-summary--view sbuf2))
+                                (< (float-time) deadline))
+                      (accept-process-output nil 0.02)))
                   (with-current-buffer sbuf2
                     (should (= nnus-summary--unseen 0))
                     (nnus-summary-exit-no-update)))
@@ -422,6 +432,7 @@
   (let* ((orig-alist display-buffer-alist)
          (nnus-window--saved-config nil)
          (nnus-interactive-catchup t)
+         (nnus-remote-wait-policy 'wait-explicit)
          (all-rows (nnus-summary-tests--make-rows 10))
          (mark-rpcs nil)
          (proc-rpcs nil)
@@ -521,7 +532,7 @@
                    (_ (cons nil ""))))))
       (unwind-protect
           (progn
-            (setq buf (nnus-summary-open :group 9 :all t))
+            (setq buf (nnus-summary-open :group 9 :all t :sync t))
             (with-current-buffer buf
               ;; Single-row `M M ! !' repaints `!` in place without
               ;; disturbing buffer line count.
@@ -647,10 +658,19 @@
               ;; Open `comp.x1' unread-only: dormant #3 is hidden per
               ;; strict Gnus defaults (`total == 2').
               (let ((sbuf (nnus-summary-open :group 1 :all nil)))
+                (let ((deadline (+ (float-time) 2.0)))
+                  (while (and (null (buffer-local-value
+                                     'nnus-summary--view sbuf))
+                              (< (float-time) deadline))
+                    (accept-process-output nil 0.02)))
                 (with-current-buffer sbuf
                   (should (= nnus-summary--total 2))
                   ;; `Y d' pulls standalone dormant #3 into view.
                   (nnus-summary-insert-dormant-articles)
+                  (let ((deadline (+ (float-time) 2.0)))
+                    (while (and (< nnus-summary--total 3)
+                                (< (float-time) deadline))
+                      (accept-process-output nil 0.02)))
                   (should (= nnus-summary--total 3))
                   ;; `T #' marks subthread (#1 + #2), `M-& d' marks
                   ;; both read and propagates Xref to `comp.x2'.
@@ -731,6 +751,154 @@
               (should-not in-filter-when-adopted)))
         (when (buffer-live-p buf)
           (kill-buffer buf))))))
+
+(ert-deftest nnus-summary-async-open-stale-search-and-url-p ()
+  "Verify default non-blocking open, stale close, search, and `w'."
+  (let* ((orig-alist display-buffer-alist)
+         (nnus-window--saved-config nil)
+         (nnus-remote-wait-policy 'non-blocking)
+         (all-rows (nnus-summary-tests--make-rows 3))
+         (async-reqs nil)
+         (closed-views nil)
+         (opened-url nil)
+         (buf nil))
+    (cl-letf (((symbol-function 'nnus-ipc-ensure-connection) #'ignore)
+              ((symbol-function 'nnus-ipc-connected-p) (lambda () t))
+              ((symbol-function 'browse-url)
+               (lambda (u &rest _) (setq opened-url u)))
+              ((symbol-function 'nnus-ipc-call)
+               (lambda (method params)
+                 (pcase method
+                   ("view.window"
+                    (let* ((idx (or (plist-get params :prev_index) 0)))
+                      (cons (list :snap 1 :anchor (+ 1001 idx)
+                                  :index idx :start_index 0 :total 3
+                                  :fallback :false :rows all-rows
+                                  :guides ["" "" ""])
+                            "")))
+                   ("article.get"
+                    (let* ((aid (plist-get params :aid))
+                           (txt "Matched body\n")
+                           (b (encode-coding-string txt 'utf-8-unix)))
+                      (cons
+                       (list :aid aid :state 2 :mime_class 0
+                             :headers [["From" "Bob"]]
+                             :parts (vector
+                                     (list :id 1 :kind "text"
+                                           :mime "text/plain"
+                                           :fold :false
+                                           :bytes (string-bytes b)
+                                           :lines 1
+                                           :blob (vector
+                                                  0 (string-bytes b))))
+                             :unread 2
+                             :mflags nnus-summary--mflag-fetched
+                             :thread '(:parent nil :root 1001 :depth 0))
+                       b)))
+                   ("view.close"
+                    (push (plist-get params :view) closed-views)
+                    (cons (list :closed t :seen_merged 0) ""))
+                   (_ (cons nil "")))))
+              ((symbol-function 'nnus-ipc-call-async)
+               (lambda (method params ok &optional _err)
+                 (if (equal method "view.close")
+                     (push (plist-get params :view) closed-views)
+                   (push (list method params ok) async-reqs))
+                 1)))
+      (unwind-protect
+          (progn
+            ;; Two back-to-back async opens: first reply becomes stale
+            ;; and must trigger orphan `view.close' without overwriting.
+            (setq buf (nnus-summary-open :group 1 :all t))
+            (should (null (buffer-local-value 'nnus-summary--view buf)))
+            (setq buf (nnus-summary-open :group 2 :all t))
+            (should (= (length async-reqs) 2))
+            (let ((second (car async-reqs))
+                  (first (cadr async-reqs)))
+              (setq async-reqs nil)
+              ;; Deliver stale first open reply -> orphan close(11).
+              (funcall (nth 2 first)
+                       (list :view 11 :snap 1 :gid 1 :group "g.old"
+                             :server "s" :total 3 :unread 3 :unseen 3
+                             :ephemeral :false)
+                       "")
+              (should (member 11 closed-views))
+              (should (null (buffer-local-value
+                             'nnus-summary--view buf)))
+              ;; Deliver current second open reply -> adopts view 22.
+              (funcall (nth 2 second)
+                       (list :view 22 :snap 1 :gid 2 :group "g.new"
+                             :server "s" :total 3 :unread 3 :unseen 3
+                             :ephemeral :false)
+                       "")
+              (with-current-buffer buf
+                (should (= nnus-summary--view 22))
+                (should (= nnus-summary--total 3))
+                ;; Async `M-s M-s' returns immediately and chains.
+                (nnus-summary-search-article-forward "NEEDLE")
+                (should (= (length async-reqs) 1))
+                (should (equal (car (car async-reqs)) "article.get"))
+                (let ((cb1 (nth 2 (pop async-reqs)))
+                      (b1 (encode-coding-string "No hit\n" 'utf-8-unix)))
+                  (funcall cb1
+                           (list :aid 1002 :state 2 :mime_class 0
+                                 :headers [["From" "A"]]
+                                 :parts (vector
+                                         (list :id 1 :kind "text"
+                                               :mime "text/plain"
+                                               :bytes (string-bytes b1)
+                                               :blob
+                                               (vector
+                                                0 (string-bytes b1)))))
+                           b1))
+                ;; Chained to row 2 (aid 1003).
+                (should (= (length async-reqs) 1))
+                (let ((cb2 (nth 2 (pop async-reqs)))
+                      (b2 (encode-coding-string
+                           "Found NEEDLE here\n" 'utf-8-unix)))
+                  (funcall cb2
+                           (list :aid 1003 :state 2 :mime_class 0
+                                 :headers [["From" "B"]]
+                                 :parts (vector
+                                         (list :id 1 :kind "text"
+                                               :mime "text/plain"
+                                               :bytes (string-bytes b2)
+                                               :blob
+                                               (vector
+                                                0 (string-bytes b2)))))
+                           b2))
+                (should (= nnus-summary--anchor-index 2))
+                ;; Non-blocking `w' on uncached row 0 queues async
+                ;; `article.get' and opens URL in `:on-ready'.
+                (nnus-summary-beginning-of-buffer)
+                (setq async-reqs nil)
+                (nnus-summary-browse-url)
+                (should (= (length async-reqs) 1))
+                (should-not opened-url)
+                (let ((wcb (nth 2 (pop async-reqs)))
+                      (wb (encode-coding-string
+                           "Visit https://example.org/async now\n"
+                           'utf-8-unix)))
+                  (funcall wcb
+                           (list :aid 1001 :state 2 :mime_class 0
+                                 :headers [["From" "A"]]
+                                 :parts (vector
+                                         (list :id 1 :kind "text"
+                                               :mime "text/plain"
+                                               :fold :false
+                                               :bytes (string-bytes wb)
+                                               :lines 1
+                                               :blob
+                                               (vector
+                                                0 (string-bytes wb))))
+                                 :fetched_remote t)
+                           wb))
+                (should (equal opened-url
+                               "https://example.org/async")))))
+        (nnus-article-close)
+        (when (buffer-live-p buf)
+          (kill-buffer buf))
+        (setq display-buffer-alist orig-alist)))))
 
 (provide 'nnus-summary-tests)
 ;;; nnus-summary-tests.el ends here

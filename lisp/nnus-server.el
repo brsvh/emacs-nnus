@@ -145,6 +145,9 @@ server to persistent."
 (defvar-local nnus-browse--active-job nil
   "Job ID of an in-flight active-list refresh for `*nnus-browse*'.")
 
+(defvar-local nnus-browse--reload-seq 0
+  "Monotonic sequence discarding stale async browse page reloads.")
+
 (defvar-local nnus-browse--pending-spans nil
   "Span descriptors produced by browse layout for `:textui-attach'.")
 
@@ -1141,7 +1144,9 @@ PRESERVE-ANCHOR is non-nil, keep the current semantic group anchor."
   (when (and (buffer-live-p buf) (nnus-ipc-connected-p))
     (with-current-buffer buf
       (when nnus-browse--sid
-        (let* ((params (list :sid nnus-browse--sid
+        (setq nnus-browse--reload-seq (1+ nnus-browse--reload-seq))
+        (let* ((seq nnus-browse--reload-seq)
+               (params (list :sid nnus-browse--sid
                              :offset (max 0 nnus-browse--offset)
                              :limit nnus-browse-page-size
                              :refresh :false
@@ -1157,13 +1162,17 @@ PRESERVE-ANCHOR is non-nil, keep the current semantic group anchor."
            "server.browse"
            params
            (lambda (res _blob)
-             (when (buffer-live-p buf)
+             (when (and (buffer-live-p buf)
+                        (eql seq (buffer-local-value
+                                  'nnus-browse--reload-seq buf)))
                (with-current-buffer buf
                  (setq nnus-browse--status nil
                        nnus-browse--active-job nil)
                  (nnus-browse--apply-page res nil t))))
            (lambda (err)
-             (when (buffer-live-p buf)
+             (when (and (buffer-live-p buf)
+                        (eql seq (buffer-local-value
+                                  'nnus-browse--reload-seq buf)))
                (with-current-buffer buf
                  (setq nnus-browse--status
                        (format "reload failed: %s"
@@ -1231,6 +1240,7 @@ PRESERVE-ANCHOR is non-nil, keep the current semantic group anchor."
   "Load page at OFFSET in `*nnus-browse*' (REFRESH when non-nil).
 When GOTO-LAST is non-nil, place point on the last row of the page.
 When NO-REVALIDATE is non-nil, skip background TTL revalidation."
+  (setq nnus-browse--reload-seq (1+ nnus-browse--reload-seq))
   (let* ((params (list :sid nnus-browse--sid
                        :offset (max 0 offset)
                        :limit nnus-browse-page-size
@@ -1580,7 +1590,8 @@ active list, and RETURN-TO chooses `server' or `group' on exit."
                'browse nnus-browse-buffer-name
                #'nnus-browse-mode #'nnus-browse--render nil)))
     (with-current-buffer buf
-      (setq nnus-browse--pattern pattern
+      (setq nnus-browse--reload-seq (1+ nnus-browse--reload-seq)
+            nnus-browse--pattern pattern
             nnus-browse--return-to (or return-to 'server)
             nnus-browse--dirty-groups nil)
       (nnus-browse--apply-page res nil nil)
@@ -1648,7 +1659,8 @@ active list, and RETURN-TO chooses `server' or `group' on exit."
                'browse nnus-browse-buffer-name
                #'nnus-browse-mode #'nnus-browse--render nil)))
     (with-current-buffer buf
-      (setq nnus-browse--pattern nil
+      (setq nnus-browse--reload-seq (1+ nnus-browse--reload-seq)
+            nnus-browse--pattern nil
             nnus-browse--return-to 'group
             nnus-browse--dirty-groups nil)
       (nnus-browse--apply-page res nil nil)
