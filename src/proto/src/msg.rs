@@ -346,6 +346,244 @@ pub enum ArticleHeadersWire {
     Standard,
     /// All RFC 5322 headers in message order.
     All,
+    /// Suppress all headers (`W W h`).
+    None,
+}
+
+/// Wire date formatting mode for article `wash.date`.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WashDateModeWire {
+    /// Default normalized header date.
+    #[default]
+    Default,
+    /// Original raw `Date:` header string (`W T o`).
+    Orig,
+    /// Universal Time format (`W T u` / `W T z`).
+    Ut,
+    /// Local timezone RFC 2822 format (`W T l`).
+    Local,
+    /// Compact ISO-8601 format (`W T i`).
+    Iso,
+    /// English readable format (`W T p`).
+    English,
+    /// Relative elapsed time (`W T e`).
+    Lapsed,
+}
+
+/// Wire header folding mode for article `wash.header_fold`.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WashHeaderFoldWire {
+    /// Default header formatting.
+    #[default]
+    Default,
+    /// Fold long headers across continuation lines (`W G f`).
+    Fold,
+    /// Unfold multi-line headers into single logical lines (`W G u`).
+    Unfold,
+    /// Fold `Newsgroups` and `Followup-To` headers (`W G n`).
+    FoldNewsgroups,
+}
+
+/// Wire citation hiding mode for article `wash.hide_citation`.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WashQuoteHideWire {
+    /// Default `quote_fold` threshold behavior (`>= 4` lines).
+    #[default]
+    Default,
+    /// Collapse all cited passages (`W W c`).
+    All,
+    /// Collapse cited passages preceded by an attribution line.
+    Maybe,
+    /// Collapse cited passages in non-root followups.
+    Followups,
+    /// Force all cited passages expanded.
+    Show,
+}
+
+/// Declarative decoding and washing toggles for `article.get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "declarative wire flags map to independent wash toggles"
+)]
+pub struct ArticleWashWire {
+    /// Render `text/html` as raw HTML source (`W h`).
+    #[serde(default)]
+    pub html_source: bool,
+    /// Render all branches of `multipart/alternative` (`W M v`).
+    #[serde(default)]
+    pub view_all_parts: bool,
+    /// Decode RFC 2047 encoded words (`W M w`, default `true`).
+    #[serde(default = "default_true")]
+    pub decode_mime_words: bool,
+    /// Header folding transformation (`W G f/u/n`).
+    #[serde(default)]
+    pub header_fold: WashHeaderFoldWire,
+    /// Collapse excessive whitespace inside headers (`W E w`).
+    #[serde(default)]
+    pub remove_header_whitespace: bool,
+    /// Date header display format (`W T *`).
+    #[serde(default)]
+    pub date: WashDateModeWire,
+    /// Client local UTC offset in seconds for local date formats.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tz_offset_secs: Option<i32>,
+    /// Strip CR (`\r`) characters (`W c`).
+    #[serde(default)]
+    pub cr: bool,
+    /// Strip trailing spaces on each line (`W E e`).
+    #[serde(default)]
+    pub trailing_space: bool,
+    /// Strip leading spaces on each line (`W E s`).
+    #[serde(default)]
+    pub leading_space: bool,
+    /// Strip all blank lines (`W E A`).
+    #[serde(default)]
+    pub all_blank_lines: bool,
+    /// Strip leading, trailing, and multiple blank lines (`W E a`).
+    #[serde(default)]
+    pub blank_lines: bool,
+    /// Collapse multiple consecutive blank lines (`W E m`).
+    #[serde(default)]
+    pub multiple_blank_lines: bool,
+    /// Strip leading blank lines (`W E l`).
+    #[serde(default)]
+    pub leading_blank: bool,
+    /// Strip trailing blank lines (`W E t`).
+    #[serde(default)]
+    pub trailing_blank: bool,
+    /// Citation folding/hiding override (`W W c/C/C-c`).
+    #[serde(default)]
+    pub hide_citation: WashQuoteHideWire,
+    /// Hide signature parts (`W W s`).
+    #[serde(default)]
+    pub signature_hide: bool,
+    /// Hide inline PEM / OpenPGP armor blocks (`W W P`).
+    #[serde(default)]
+    pub hide_pem: bool,
+    /// Strip mailing-list footer banners (`W W B`).
+    #[serde(default)]
+    pub strip_banner: bool,
+    /// Strip mailing-list `[tag]` identifiers from Subject (`W W l`).
+    #[serde(default)]
+    pub hide_list_identifiers: bool,
+    /// Strip offensive or forwarded header blocks in body (`W a`).
+    #[serde(default)]
+    pub strip_headers_in_body: bool,
+    /// Remove form-feed (`^L`) page breaks (`W l`).
+    #[serde(default)]
+    pub stop_page_break: bool,
+    /// Caesar cipher rotation shift (`W r` / `C-c C-r`, e.g. 13).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caesar: Option<u8>,
+    /// Decode Morse code runs (`W m`).
+    #[serde(default)]
+    pub morse: bool,
+    /// Decode raw Quoted-Printable sequences in body (`W q`).
+    #[serde(default)]
+    pub qp: bool,
+    /// Decode raw Base64 blocks in body (`W 6`).
+    #[serde(default)]
+    pub base64: bool,
+    /// Decode HZ-GB-2312 `~{...~}` runs (`W Z`).
+    #[serde(default)]
+    pub hz: bool,
+    /// Decode IDNA `xn--` Punycode domains (`W i`).
+    #[serde(default)]
+    pub idna: bool,
+    /// Translate smartquotes and Windows-1252 punctuation (`W d`).
+    #[serde(default)]
+    pub smartquotes: bool,
+    /// Transliterate non-ASCII Unicode punctuation/letters (`W U`).
+    #[serde(default)]
+    pub non_ascii: bool,
+    /// Strip ANSI CSI/OSC terminal escape sequences (`W A`).
+    #[serde(default)]
+    pub ansi: bool,
+    /// Resolve backspace overstrike sequences (`W o`).
+    #[serde(default)]
+    pub overstrike: bool,
+    /// Capitalize first word of sentences (`W C`).
+    #[serde(default)]
+    pub capitalize: bool,
+    /// Convert emoji-capable symbols to emoji presentation (`W D e`).
+    #[serde(default)]
+    pub emojize: bool,
+    /// Unwrap hard-wrapped Outlook citation lines (`W Y u`).
+    #[serde(default)]
+    pub outlook_unwrap: bool,
+    /// Repair broken Outlook attribution headers (`W Y a`).
+    #[serde(default)]
+    pub outlook_attribution: bool,
+    /// Rearrange Outlook top-posted citations (`W Y c`).
+    #[serde(default)]
+    pub outlook_citation: bool,
+    /// Fill/reflow cited and prose paragraphs (`W w`).
+    #[serde(default)]
+    pub fill_cited: bool,
+    /// Fill only long lines exceeding `fill_column` (`W Q`).
+    #[serde(default)]
+    pub fill_long_lines: bool,
+    /// Target column width for `fill_cited` / `fill_long_lines`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_column: Option<u16>,
+    /// Omit image parts (`W D D`).
+    #[serde(default)]
+    pub remove_images: bool,
+}
+
+impl Default for ArticleWashWire {
+    fn default() -> Self {
+        Self {
+            html_source: false,
+            view_all_parts: false,
+            decode_mime_words: true,
+            header_fold: WashHeaderFoldWire::Default,
+            remove_header_whitespace: false,
+            date: WashDateModeWire::Default,
+            tz_offset_secs: None,
+            cr: false,
+            trailing_space: false,
+            leading_space: false,
+            all_blank_lines: false,
+            blank_lines: false,
+            multiple_blank_lines: false,
+            leading_blank: false,
+            trailing_blank: false,
+            hide_citation: WashQuoteHideWire::Default,
+            signature_hide: false,
+            hide_pem: false,
+            strip_banner: false,
+            hide_list_identifiers: false,
+            strip_headers_in_body: false,
+            stop_page_break: false,
+            caesar: None,
+            morse: false,
+            qp: false,
+            base64: false,
+            hz: false,
+            idna: false,
+            smartquotes: false,
+            non_ascii: false,
+            ansi: false,
+            overstrike: false,
+            capitalize: false,
+            emojize: false,
+            outlook_unwrap: false,
+            outlook_attribution: false,
+            outlook_citation: false,
+            fill_cited: false,
+            fill_long_lines: false,
+            fill_column: None,
+            remove_images: false,
+        }
+    }
 }
 
 /// Parameters for the `article.get` RPC.
@@ -363,12 +601,15 @@ pub struct ArticleGetParams {
     /// Mark contiguous `>= 4`-line quotes as `fold: true`.
     #[serde(default = "default_true")]
     pub quote_fold: bool,
-    /// Header display filter (`"standard"` default or `"all"`).
+    /// Header display filter (`"standard"`, `"all"`, or `"none"`).
     #[serde(default)]
     pub headers: ArticleHeadersWire,
     /// Optional explicit charset overriding MIME-declared charsets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub charset: Option<String>,
+    /// Optional declarative washing toggles applied during decode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wash: Option<ArticleWashWire>,
     /// When `true`, mark the article selected/read (`Read` + `Seen`
     /// while preserving ticked/dormant/expirable marks) in the
     /// active `view` or `group`.
@@ -475,6 +716,9 @@ pub struct ArticleGetResult {
     /// True when this call fetched the body on demand from NNTP.
     #[serde(default)]
     pub fetched_remote: bool,
+    /// Parsed article `Date:` Unix timestamp in seconds, if valid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date_epoch: Option<i64>,
 }
 
 /// Parameters for the `article.raw` RPC.

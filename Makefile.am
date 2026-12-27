@@ -102,6 +102,7 @@ EXTRA_DIST = \
 	src/mime/src/html.rs \
 	src/mime/src/lib.rs \
 	src/mime/src/parts.rs \
+	src/mime/src/wash.rs \
 	src/nntp/Cargo.toml \
 	src/nntp/src/lib.rs \
 	src/nntp/src/overview.rs \

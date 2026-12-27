@@ -619,6 +619,7 @@ fn show_via_daemon(
         quote_fold,
         headers: nnus_proto::ArticleHeadersWire::Standard,
         charset: None,
+        wash: None,
         select: false,
         view: None,
         group: None,
@@ -948,6 +949,7 @@ fn show_standalone(
         mflags: None,
         xref: Vec::new(),
         fetched_remote: false,
+        date_epoch: decoded.date_epoch,
     };
     render_article_wire(&res, &blob, out)
 }
@@ -1094,6 +1096,7 @@ mod tests {
             mflags: None,
             xref: Vec::new(),
             fetched_remote: false,
+            date_epoch: None,
         };
         let mut out = Vec::new();
         let err = render_article_wire(&res, b"", &mut out);

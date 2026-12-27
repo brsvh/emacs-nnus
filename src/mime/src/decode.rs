@@ -37,6 +37,9 @@ use crate::parts::{
     DecodedPart, PartKind, PartPayload, probe_image_dimensions,
     split_text_into_parts,
 };
+use crate::wash::{
+    WashOptions, apply_part_wash, wash_body_text, wash_headers,
+};
 
 /// Header selection mode for [`decode_article`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -51,6 +54,8 @@ pub enum HeaderDisplayMode {
     /// `Message-ID`, `References`, `Received`, `Xref`, and
     /// `Content-Type`).
     All,
+    /// Suppress all headers (`W W h`).
+    None,
 }
 
 /// Options controlling [`decode_article`].
@@ -60,10 +65,12 @@ pub struct DecodeOptions {
     pub prefer: Vec<String>,
     /// Mark contiguous `>= 4`-line quotes as `fold: true`.
     pub quote_fold: bool,
-    /// Header filtering mode (`Standard` or `All`).
+    /// Header filtering mode (`Standard`, `All`, or `None`).
     pub headers: HeaderDisplayMode,
     /// Optional explicit charset overriding MIME-declared labels.
     pub charset: Option<String>,
+    /// Declarative washing toggles (all off by default).
+    pub wash: WashOptions,
 }
 
 impl Default for DecodeOptions {
@@ -76,6 +83,7 @@ impl Default for DecodeOptions {
             quote_fold: true,
             headers: HeaderDisplayMode::Standard,
             charset: None,
+            wash: WashOptions::default(),
         }
     }
 }
@@ -92,6 +100,8 @@ pub struct DecodedArticle {
     pub mime_class: MimeClass,
     /// Unquoted plain text accumulated across visible text parts.
     pub plain_text_noquote: String,
+    /// Parsed `Date:` Unix epoch seconds, if present and valid.
+    pub date_epoch: Option<i64>,
 }
 
 struct DecodeCtx<'a> {
@@ -131,23 +141,38 @@ pub fn decode_article(
             mime_class.insert(MimeClass::NON_UTF8);
         }
         classify_text_flags(&dt.text, &mut mime_class);
-        let parts = split_text_into_parts(
-            &dt.text,
+        let body = if opts.wash.has_body_wash() {
+            wash_body_text(dt.text, charset_override, &opts.wash)
+        } else {
+            dt.text
+        };
+        let mut parts = split_text_into_parts(
+            &body,
             "text/plain",
             dt.charset_orig.as_deref(),
             opts.quote_fold,
             &mut ctx.next_id,
             &mut ctx.noquote,
         );
+        if !opts.wash.is_default() {
+            apply_part_wash(&mut parts, &opts.wash);
+        }
         return DecodedArticle {
             headers: Vec::new(),
             parts,
             mime_class,
             plain_text_noquote: ctx.noquote,
+            date_epoch: None,
         };
     };
 
-    let headers = extract_display_headers(raw, &msg, opts.headers);
+    let date_epoch = msg.date().map(|dt| dt.to_timestamp());
+    let mut headers =
+        extract_display_headers(raw, &msg, opts.headers);
+    if opts.wash.has_header_wash() && !headers.is_empty() {
+        let raw_hdrs = extract_raw_header_pairs(raw);
+        wash_headers(&mut headers, &raw_hdrs, date_epoch, &opts.wash);
+    }
     let mut saw_leaf = false;
     walk_tree(
         msg.root_part(),
@@ -165,8 +190,13 @@ pub fn decode_article(
             mime_class.insert(MimeClass::NON_UTF8);
         }
         classify_text_flags(&dt.text, &mut mime_class);
+        let body = if opts.wash.has_body_wash() {
+            wash_body_text(dt.text, charset_override, &opts.wash)
+        } else {
+            dt.text
+        };
         let fallback = split_text_into_parts(
-            &dt.text,
+            &body,
             "text/plain",
             dt.charset_orig.as_deref(),
             opts.quote_fold,
@@ -176,11 +206,16 @@ pub fn decode_article(
         ctx.parts.extend(fallback);
     }
 
+    if !opts.wash.is_default() {
+        apply_part_wash(&mut ctx.parts, &opts.wash);
+    }
+
     DecodedArticle {
         headers,
         parts: ctx.parts,
         mime_class,
         plain_text_noquote: ctx.noquote,
+        date_epoch,
     }
 }
 
@@ -314,22 +349,34 @@ fn walk_tree(
             }
             "alternative" => {
                 if let Some(ctx) = out {
-                    let chosen_idx = pick_alternative_index(
-                        &children,
-                        &ctx.opts.prefer,
-                    );
-                    for (i, &child) in children.iter().enumerate() {
-                        if Some(i) == chosen_idx {
+                    if ctx.opts.wash.view_all_parts {
+                        for &child in &children {
                             walk_tree(
                                 child,
                                 Some(ctx),
                                 mime_class,
                                 saw_leaf,
                             );
-                        } else {
-                            walk_tree(
-                                child, None, mime_class, saw_leaf,
-                            );
+                        }
+                    } else {
+                        let chosen_idx = pick_alternative_index(
+                            &children,
+                            &ctx.opts.prefer,
+                        );
+                        for (i, &child) in children.iter().enumerate()
+                        {
+                            if Some(i) == chosen_idx {
+                                walk_tree(
+                                    child,
+                                    Some(ctx),
+                                    mime_class,
+                                    saw_leaf,
+                                );
+                            } else {
+                                walk_tree(
+                                    child, None, mime_class, saw_leaf,
+                                );
+                            }
                         }
                     }
                 } else {
@@ -470,8 +517,34 @@ fn walk_tree(
             if dt.non_utf8 {
                 mime_class.insert(MimeClass::NON_UTF8);
             }
+            if ctx.opts.wash.html_source {
+                let raw_html = dt.text;
+                let line_count =
+                    raw_html.split('\n').count().max(1) as u32;
+                let id = ctx.next_id;
+                ctx.next_id += 1;
+                ctx.parts.push(DecodedPart {
+                    id,
+                    kind: PartKind::Code,
+                    mime: full_mime,
+                    charset_orig: dt.charset_orig,
+                    name: part.attachment_name().map(str::to_owned),
+                    depth: None,
+                    fold: false,
+                    lines: Some(line_count),
+                    width: None,
+                    height: None,
+                    payload: PartPayload::Text(raw_html),
+                });
+                return;
+            }
             let rendered = sanitize_and_render_html(&dt.text)
                 .unwrap_or_else(|_| String::new());
+            let rendered = if ctx.opts.wash.has_body_wash() {
+                wash_body_text(rendered, cs_ovr, &ctx.opts.wash)
+            } else {
+                rendered
+            };
             if !rendered.is_empty() {
                 if !ctx.noquote.is_empty() {
                     ctx.noquote.push('\n');
@@ -530,6 +603,9 @@ fn walk_tree(
         let (is_flowed, delsp) = flowed_params(&part);
         if is_flowed && subtype == "plain" {
             text = unflow_rfc3676(&text, delsp);
+        }
+        if ctx.opts.wash.has_body_wash() {
+            text = wash_body_text(text, cs_ovr, &ctx.opts.wash);
         }
 
         if subtype == "x-diff" || subtype == "x-patch" {
@@ -750,7 +826,36 @@ fn extract_display_headers(
     match mode {
         HeaderDisplayMode::Standard => extract_standard_headers(msg),
         HeaderDisplayMode::All => extract_all_headers(raw, msg),
+        HeaderDisplayMode::None => Vec::new(),
     }
+}
+
+fn extract_raw_header_pairs(raw: &[u8]) -> Vec<(String, String)> {
+    let hdr_bytes = split_raw_headers(raw);
+    let text = String::from_utf8_lossy(hdr_bytes);
+    let norm = normalize_lf(&text);
+    let mut unfolded: Vec<String> = Vec::new();
+    for line in norm.split('\n') {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if let Some(last) = unfolded.last_mut() {
+                last.push('\n');
+                last.push_str(line);
+            }
+        } else if !line.is_empty() {
+            unfolded.push(line.to_owned());
+        }
+    }
+    let mut out = Vec::with_capacity(unfolded.len());
+    for line in unfolded {
+        if let Some((k, v)) = line.split_once(':') {
+            let name = k.trim();
+            let val = v.trim_start();
+            if !name.is_empty() && !val.is_empty() {
+                out.push((name.to_owned(), val.to_owned()));
+            }
+        }
+    }
+    out
 }
 
 fn extract_standard_headers(

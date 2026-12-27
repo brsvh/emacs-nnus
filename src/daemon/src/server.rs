@@ -29,18 +29,21 @@ use std::time::Duration;
 
 use nnus_core::{Aid, GroupId};
 use nnus_mime::{
-    DecodeOptions, HeaderDisplayMode, PartKind, classify_raw,
+    DateFormatMode, DecodeOptions, HeaderDisplayMode, HeaderFoldMode,
+    PartKind, QuoteHideMode, WashOptions, classify_raw,
     decode_article,
 };
 use nnus_pack::{PackDict, PackReader};
 use nnus_proto::{
     ArticleGetParams, ArticleGetResult, ArticleHeadersWire,
     ArticlePartWire, ArticleRawParams, ArticleRawResult,
-    ArticleThreadWire, ErrorBody, ErrorEnvelope, FrameHeader,
-    FrameKind, HEADER_LEN, HelloParams, HelloResult, MAX_BLOB_BYTES,
-    PROTOCOL_VERSION, PingMode, PingParams, PingResult, ProtoError,
-    RawFrame, RequestEnvelope, ResponseEnvelope, RpcErrorCode,
-    STAGE_THRESHOLD_BYTES, ServerStateEvent, is_valid_session_id,
+    ArticleThreadWire, ArticleWashWire, ErrorBody, ErrorEnvelope,
+    FrameHeader, FrameKind, HEADER_LEN, HelloParams, HelloResult,
+    MAX_BLOB_BYTES, PROTOCOL_VERSION, PingMode, PingParams,
+    PingResult, ProtoError, RawFrame, RequestEnvelope,
+    ResponseEnvelope, RpcErrorCode, STAGE_THRESHOLD_BYTES,
+    ServerStateEvent, WashDateModeWire, WashHeaderFoldWire,
+    WashQuoteHideWire, is_valid_session_id,
 };
 use nnus_store::{
     SERVER_STATE_DISABLED, SERVER_STATE_ERROR, StoreReader,
@@ -1536,13 +1539,12 @@ async fn handle_article_get(
     let headers_mode = match params.headers {
         ArticleHeadersWire::Standard => HeaderDisplayMode::Standard,
         ArticleHeadersWire::All => HeaderDisplayMode::All,
+        ArticleHeadersWire::None => HeaderDisplayMode::None,
     };
-    let opts = DecodeOptions {
-        prefer: params.prefer,
-        quote_fold: params.quote_fold,
-        headers: headers_mode,
-        charset: params.charset,
-    };
+    let wash_wire = params.wash;
+    let prefer = params.prefer;
+    let quote_fold = params.quote_fold;
+    let charset = params.charset;
 
     let (loaded, fetched_remote) = match load_or_fetch_article(
         state,
@@ -1555,6 +1557,15 @@ async fn handle_article_get(
         Err((code, msg)) => {
             return error_frame(Some(id), code, msg);
         }
+    };
+
+    let is_followup = loaded.depth > 0 || loaded.parent.is_some();
+    let opts = DecodeOptions {
+        prefer,
+        quote_fold,
+        headers: headers_mode,
+        charset,
+        wash: map_wash_options(wash_wire, is_followup),
     };
 
     let aid_u32 = u32::try_from(aid).ok();
@@ -1721,6 +1732,7 @@ async fn handle_article_get(
                 mflags: sel_mflags,
                 xref: sel_xref,
                 fetched_remote,
+                date_epoch: None,
             };
             return Ok((result, blob_buf));
         }
@@ -1864,6 +1876,7 @@ async fn handle_article_get(
             mflags: sel_mflags,
             xref: sel_xref,
             fetched_remote,
+            date_epoch: decoded.date_epoch,
         };
         Ok((result, blob_buf))
     })
@@ -1877,6 +1890,84 @@ async fn handle_article_get(
             RpcErrorCode::InternalError,
             format!("article.get task failed: {err}"),
         ),
+    }
+}
+
+fn map_wash_options(
+    wire: Option<ArticleWashWire>,
+    is_followup: bool,
+) -> WashOptions {
+    let Some(w) = wire else {
+        return WashOptions::default();
+    };
+    let header_fold = match w.header_fold {
+        WashHeaderFoldWire::Default => HeaderFoldMode::Default,
+        WashHeaderFoldWire::Fold => HeaderFoldMode::Fold,
+        WashHeaderFoldWire::Unfold => HeaderFoldMode::Unfold,
+        WashHeaderFoldWire::FoldNewsgroups => {
+            HeaderFoldMode::FoldNewsgroups
+        }
+    };
+    let date_mode = match w.date {
+        WashDateModeWire::Default => DateFormatMode::Default,
+        WashDateModeWire::Orig => DateFormatMode::Original,
+        WashDateModeWire::Ut => DateFormatMode::Ut,
+        WashDateModeWire::Local => DateFormatMode::Local,
+        WashDateModeWire::Iso => DateFormatMode::Iso8601,
+        WashDateModeWire::English => DateFormatMode::English,
+        WashDateModeWire::Lapsed => DateFormatMode::Lapsed,
+    };
+    let hide_citation = match w.hide_citation {
+        WashQuoteHideWire::Default => QuoteHideMode::Default,
+        WashQuoteHideWire::All => QuoteHideMode::All,
+        WashQuoteHideWire::Maybe => QuoteHideMode::Maybe,
+        WashQuoteHideWire::Followups => QuoteHideMode::Followups,
+        WashQuoteHideWire::Show => QuoteHideMode::Show,
+    };
+    WashOptions {
+        html_source: w.html_source,
+        view_all_parts: w.view_all_parts,
+        decode_mime_words: w.decode_mime_words,
+        header_fold,
+        remove_header_whitespace: w.remove_header_whitespace,
+        date_mode,
+        tz_offset_secs: w.tz_offset_secs.unwrap_or(0),
+        now_epoch: None,
+        strip_cr: w.cr,
+        strip_trailing_space: w.trailing_space,
+        strip_leading_space: w.leading_space,
+        strip_all_blank_lines: w.all_blank_lines,
+        strip_blank_lines: w.blank_lines,
+        strip_multiple_blank_lines: w.multiple_blank_lines,
+        strip_leading_blank_lines: w.leading_blank,
+        strip_trailing_blank_lines: w.trailing_blank,
+        hide_citation,
+        is_followup,
+        hide_signature: w.signature_hide,
+        hide_pem: w.hide_pem,
+        strip_banner: w.strip_banner,
+        hide_list_identifiers: w.hide_list_identifiers,
+        strip_headers_in_body: w.strip_headers_in_body,
+        stop_page_breaking: w.stop_page_break,
+        caesar_shift: w.caesar,
+        decode_morse: w.morse,
+        decode_qp: w.qp,
+        decode_base64: w.base64,
+        decode_hz: w.hz,
+        decode_idna: w.idna,
+        smartquotes: w.smartquotes,
+        non_ascii: w.non_ascii,
+        treat_ansi: w.ansi,
+        treat_overstrike: w.overstrike,
+        capitalize_sentences: w.capitalize,
+        emojize: w.emojize,
+        outlook_unwrap: w.outlook_unwrap,
+        outlook_attribution: w.outlook_attribution,
+        outlook_citation: w.outlook_citation,
+        fill_cited: w.fill_cited,
+        fill_long_lines: w.fill_long_lines,
+        fill_column: w.fill_column.unwrap_or(72),
+        remove_images: w.remove_images,
     }
 }
 

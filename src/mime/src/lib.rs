@@ -23,6 +23,7 @@ pub mod error;
 pub mod flowed;
 pub mod html;
 pub mod parts;
+pub mod wash;
 
 pub use charset::{
     DecodedText, decode_rfc2047_header, decode_text_bytes,
@@ -43,4 +44,9 @@ pub use html::{sanitize_and_render_html, sanitize_html};
 pub use parts::{
     DecodedPart, PartKind, PartPayload, probe_image_dimensions,
     split_text_into_parts,
+};
+pub use wash::{
+    DateFormatMode, HeaderFoldMode, QuoteHideMode, WashOptions,
+    caesar_rotate, decode_hz_gb2312, decode_idna_in_text,
+    format_date_epoch,
 };
