@@ -237,6 +237,7 @@ fn mime_charsets_flowed_html_binary_and_patch_fixtures() {
                 "text/plain".to_owned(),
             ],
             quote_fold: true,
+            ..DecodeOptions::default()
         },
     );
     assert_eq!(d_html.parts[0].kind, PartKind::HtmlText);
@@ -652,6 +653,12 @@ fn daemon_show_stage_lru_quota_and_no_tmpfs_degrade()
                 prefer: vec!["text/plain".to_owned()],
                 raw: false,
                 quote_fold: true,
+                headers: nnus_proto::ArticleHeadersWire::Standard,
+                charset: None,
+                select: false,
+                view: None,
+                group: None,
+                fetch: true,
             })
             .map_err(|e| e.to_string())?,
         )?;
@@ -673,6 +680,12 @@ fn daemon_show_stage_lru_quota_and_no_tmpfs_degrade()
                 prefer: vec!["text/plain".to_owned()],
                 raw: false,
                 quote_fold: true,
+                headers: nnus_proto::ArticleHeadersWire::Standard,
+                charset: None,
+                select: false,
+                view: None,
+                group: None,
+                fetch: true,
             })
             .map_err(|e| e.to_string())?,
         )?;
@@ -721,6 +734,12 @@ fn daemon_show_stage_lru_quota_and_no_tmpfs_degrade()
                 prefer: vec!["text/plain".to_owned()],
                 raw: true,
                 quote_fold: true,
+                headers: nnus_proto::ArticleHeadersWire::Standard,
+                charset: None,
+                select: false,
+                view: None,
+                group: None,
+                fetch: true,
             })
             .map_err(|e| e.to_string())?,
         )?;
@@ -956,6 +975,12 @@ fn daemon_show_stage_lru_quota_and_no_tmpfs_degrade()
             prefer: vec!["text/plain".to_owned()],
             raw: false,
             quote_fold: true,
+            headers: nnus_proto::ArticleHeadersWire::Standard,
+            charset: None,
+            select: false,
+            view: None,
+            group: None,
+            fetch: true,
         })
         .map_err(|e| e.to_string())?,
     )?;
@@ -1642,6 +1667,12 @@ fn concurrent_daemon_forgotten_restores_do_not_race_or_corrupt()
                 prefer: vec!["text/plain".to_owned()],
                 raw: false,
                 quote_fold: true,
+                headers: nnus_proto::ArticleHeadersWire::Standard,
+                charset: None,
+                select: false,
+                view: None,
+                group: None,
+                fetch: true,
             };
             let (gv, blob) = rpc_roundtrip(
                 &mut stream,

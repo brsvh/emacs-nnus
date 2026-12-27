@@ -26,10 +26,10 @@ pub use frame::{
     STAGE_THRESHOLD_BYTES,
 };
 pub use msg::{
-    ArticleGetParams, ArticleGetResult, ArticlePartWire,
-    ArticleRawParams, ArticleRawResult, ArticleThreadWire,
-    BROWSE_COLS, BrowseRowWire, ErrorBody, ErrorEnvelope,
-    EventEnvelope, GROUP_COLS, GroupBackfillParams,
+    ArticleGetParams, ArticleGetResult, ArticleHeadersWire,
+    ArticlePartWire, ArticleRawParams, ArticleRawResult,
+    ArticleThreadWire, BROWSE_COLS, BrowseRowWire, ErrorBody,
+    ErrorEnvelope, EventEnvelope, GROUP_COLS, GroupBackfillParams,
     GroupBackfillResult, GroupBogusParams, GroupBogusResult,
     GroupCatchupParams, GroupCatchupResult, GroupCountsEvent,
     GroupDescribeParams, GroupDescribeResult, GroupDescriptionsEvent,

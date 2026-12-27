@@ -1493,6 +1493,7 @@ async fn handle_article_get(
     let opts = DecodeOptions {
         prefer: params.prefer,
         quote_fold: params.quote_fold,
+        ..DecodeOptions::default()
     };
 
     let loaded = match load_or_restore_article(
@@ -1581,6 +1582,10 @@ async fn handle_article_get(
                     root: loaded.root,
                     depth: loaded.depth,
                 },
+                unread: None,
+                mflags: None,
+                xref: Vec::new(),
+                fetched_remote: false,
             };
             return Ok((result, blob_buf));
         }
@@ -1720,6 +1725,10 @@ async fn handle_article_get(
                 root: loaded.root,
                 depth: loaded.depth,
             },
+            unread: None,
+            mflags: None,
+            xref: Vec::new(),
+            fetched_remote: false,
         };
         Ok((result, blob_buf))
     })

@@ -617,6 +617,12 @@ fn show_via_daemon(
         prefer,
         raw: false,
         quote_fold,
+        headers: nnus_proto::ArticleHeadersWire::Standard,
+        charset: None,
+        select: false,
+        view: None,
+        group: None,
+        fetch: true,
     };
     let (val, blob) =
         rpc_call(&mut stream, 2, "article.get", &params, Vec::new())?;
@@ -838,7 +844,11 @@ fn show_standalone(
         return Ok(());
     }
 
-    let opts = DecodeOptions { prefer, quote_fold };
+    let opts = DecodeOptions {
+        prefer,
+        quote_fold,
+        ..DecodeOptions::default()
+    };
     let decoded = decode_article(&pack_rec.raw, &opts);
 
     if json {
@@ -934,6 +944,10 @@ fn show_standalone(
             root: rec.root,
             depth: rec.depth,
         },
+        unread: None,
+        mflags: None,
+        xref: Vec::new(),
+        fetched_remote: false,
     };
     render_article_wire(&res, &blob, out)
 }
@@ -1076,6 +1090,10 @@ mod tests {
                 root: Some(1),
                 depth: 0,
             },
+            unread: None,
+            mflags: None,
+            xref: Vec::new(),
+            fetched_remote: false,
         };
         let mut out = Vec::new();
         let err = render_article_wire(&res, b"", &mut out);

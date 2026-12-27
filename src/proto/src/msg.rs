@@ -336,6 +336,18 @@ pub struct PingResult {
     pub pid: u32,
 }
 
+/// Wire header visibility mode for `article.get`.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ArticleHeadersWire {
+    /// Core display headers (matching classic newsreader defaults).
+    #[default]
+    Standard,
+    /// All RFC 5322 headers in message order.
+    All,
+}
+
 /// Parameters for the `article.get` RPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArticleGetParams {
@@ -351,6 +363,29 @@ pub struct ArticleGetParams {
     /// Mark contiguous `>= 4`-line quotes as `fold: true`.
     #[serde(default = "default_true")]
     pub quote_fold: bool,
+    /// Header display filter (`"standard"` default or `"all"`).
+    #[serde(default)]
+    pub headers: ArticleHeadersWire,
+    /// Optional explicit charset overriding MIME-declared charsets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charset: Option<String>,
+    /// When `true`, mark the article selected/read (`Read` + `Seen`
+    /// while preserving ticked/dormant/expirable marks) in the
+    /// active `view` or `group`.
+    #[serde(default)]
+    pub select: bool,
+    /// Optional active Summary view handle for `select: true` and
+    /// live snapshot `mflags` synchronization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<u64>,
+    /// Optional explicit group ID when `select: true` is used
+    /// without a view handle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<i64>,
+    /// When `true` (default), fetch uncached remote NNTP bodies on
+    /// demand; when `false`, read local cache only.
+    #[serde(default = "default_true")]
+    pub fetch: bool,
 }
 
 /// Wire descriptor for one decoded article part.
@@ -428,6 +463,18 @@ pub struct ArticleGetResult {
     pub crypto: Vec<Value>,
     /// Thread ancestry metadata.
     pub thread: ArticleThreadWire,
+    /// Updated group unread count when `select: true` mutated marks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread: Option<i64>,
+    /// Updated Summary row `mflags` when a live `view` was supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mflags: Option<u16>,
+    /// Cross-posted sibling `[gid, unread]` pairs updated via Xref.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub xref: Vec<[i64; 2]>,
+    /// True when this call fetched the body on demand from NNTP.
+    #[serde(default)]
+    pub fetched_remote: bool,
 }
 
 /// Parameters for the `article.raw` RPC.

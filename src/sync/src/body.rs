@@ -1802,6 +1802,188 @@ pub async fn refer_article(
     Ok(report)
 }
 
+/// Outcome of [`fetch_nntp_article_configured`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArticleFetchOutcome {
+    /// Article body was fetched from NNTP, written to cache `.nnpk`
+    /// and SQLite, upgraded to `ArticleState::Fetched`, and queued
+    /// for indexing (`op = 2`).
+    Fetched(Vec<u8>),
+    /// Article already had a cached `.nnpk` location (for example
+    /// fetched concurrently by another session).
+    AlreadyCached,
+    /// Article row does not exist in SQLite.
+    NotFound,
+    /// Remote NNTP server returned `430`/`420` (or article had no
+    /// valid `Message-ID`); `remote_absent` was recorded.
+    RemoteAbsent,
+}
+
+/// Fetch a single uncached NNTP article (`Overview`, `Forgotten`, or
+/// `Sparse`) by `Message-ID` over a read-only connection and commit
+/// it durably into cache `.nnpk` and SQLite (pack flush strictly
+/// before SQLite commit).
+///
+/// # Errors
+///
+/// Returns [`SyncError`] on network, auth, pack, store, or thread
+/// failure.
+pub async fn fetch_nntp_article_configured(
+    db_path: &Path,
+    aid: Aid,
+    resolved: &ResolvedNntpServer,
+    pool: Option<&ServerPool>,
+    cache_dir: &Path,
+    dict_path: Option<&Path>,
+) -> Result<ArticleFetchOutcome, SyncError> {
+    let db_owned = db_path.to_path_buf();
+    let probe: Option<(String, bool)> =
+        tokio::task::spawn_blocking({
+            let p = db_owned.clone();
+            move || -> Result<Option<(String, bool)>, SyncError> {
+                let reader = StoreReader::open(&p)?;
+                let Some(rec) = reader.article_record(aid)? else {
+                    return Ok(None);
+                };
+                if rec.loc.is_some() {
+                    return Ok(Some((String::new(), false)));
+                }
+                let needs_header_upgrade = rec.state
+                    == ArticleState::Sparse.as_i64()
+                    || (rec.xflags & nnus_store::XFLAG_FORGOTTEN)
+                        != 0;
+                Ok(Some((rec.mid, needs_header_upgrade)))
+            }
+        })
+        .await
+        .map_err(|e| SyncError::Task(e.to_string()))??;
+
+    let Some((mid, needs_header_upgrade)) = probe else {
+        return Ok(ArticleFetchOutcome::NotFound);
+    };
+    if mid.is_empty() {
+        return Ok(ArticleFetchOutcome::AlreadyCached);
+    }
+
+    let art = if let Some(p) = pool {
+        let mid_c = mid.clone();
+        p.with_retry(move |conn| {
+            let m = mid_c.clone();
+            Box::pin(async move { conn.article_by_mid(&m).await })
+        })
+        .await?
+    } else {
+        let mut conn = NntpConn::connect_readonly_configured(
+            resolved.connect.clone(),
+            resolved.auth.clone(),
+        )
+        .await?;
+        let fetch_res = conn.article_by_mid(&mid).await;
+        let _ = conn.quit().await;
+        fetch_res?
+    };
+
+    let writer = Arc::new(
+        tokio::task::spawn_blocking({
+            let p = db_owned.clone();
+            move || StoreWriter::open(&p)
+        })
+        .await
+        .map_err(|e| SyncError::Task(e.to_string()))??,
+    );
+
+    let persist_res: Result<ArticleFetchOutcome, SyncError> =
+        match art {
+            ArticleResult::Found { raw, .. } => {
+                tokio::task::spawn_blocking({
+                    let w = Arc::clone(&writer);
+                    let cdir = cache_dir.to_path_buf();
+                    let dp = dict_path.map(Path::to_path_buf);
+                    move || -> Result<
+                        ArticleFetchOutcome,
+                        SyncError,
+                    > {
+                        let mut roller = CachePackRoller::open(
+                            &w,
+                            &cdir,
+                            dp.as_deref(),
+                        )?;
+                        let body_h = xxh3_128(&raw).to_le_bytes();
+                        let rec = roller.append(&w, aid, &raw)?;
+                        let (mime_class, extra) =
+                            classify_extra(&raw);
+                        let meta = roller.sync_current()?;
+                        if needs_header_upgrade {
+                            let parsed =
+                                parse_rfc5322_headers(&raw, &mid);
+                            let _ = w.upgrade_referred_articles(
+                                vec![ReferredArticleUpdate {
+                                    aid,
+                                    loc: rec.loc,
+                                    body_h,
+                                    bytes: i64::from(rec.raw_len),
+                                    lines: parsed.lines,
+                                    mime_class,
+                                    extra,
+                                    date: parsed.date,
+                                    subject: parsed.subject,
+                                    author: parsed.author,
+                                    refs: parsed.refs_blob,
+                                    subj_h: parsed.subj_h,
+                                }],
+                                meta,
+                            )?;
+                            let _ = stitch_referred_articles(
+                                &w,
+                                &[ReferredStitchItem {
+                                    aid,
+                                    ref_mids: parsed.ref_mids,
+                                    refs_malformed: parsed
+                                        .refs_malformed,
+                                }],
+                            )?;
+                        } else {
+                            let _ = w.record_fetched_bodies(
+                                vec![FetchedBodyUpdate {
+                                    aid,
+                                    loc: rec.loc,
+                                    body_h,
+                                    bytes: i64::from(rec.raw_len),
+                                    mime_class,
+                                    extra,
+                                }],
+                                meta,
+                            )?;
+                        }
+                        Ok(ArticleFetchOutcome::Fetched(raw))
+                    }
+                })
+                .await
+                .map_err(|e| SyncError::Task(e.to_string()))?
+            }
+            ArticleResult::NotFound { .. } => {
+                let now = now_unix_secs();
+                tokio::task::spawn_blocking({
+                    let w = Arc::clone(&writer);
+                    move || -> Result<
+                        ArticleFetchOutcome,
+                        SyncError,
+                    > {
+                        let _ = w.mark_remote_absent(vec![aid], now)?;
+                        Ok(ArticleFetchOutcome::RemoteAbsent)
+                    }
+                })
+                .await
+                .map_err(|e| SyncError::Task(e.to_string()))?
+            }
+        };
+
+    let shutdown_res = shutdown_writer(writer).await;
+    let out = persist_res?;
+    shutdown_res?;
+    Ok(out)
+}
+
 /// Outcome of [`restore_forgotten_nntp_article`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForgottenRestoreOutcome {

@@ -33,7 +33,7 @@ pub use classify::{
     has_inline_pgp_signed, has_patch_lines,
 };
 pub use decode::{
-    DecodeOptions, DecodedArticle, ExtraHeaders,
+    DecodeOptions, DecodedArticle, ExtraHeaders, HeaderDisplayMode,
     classify_and_extract_extra, classify_raw, decode_article,
     extract_extra_headers,
 };

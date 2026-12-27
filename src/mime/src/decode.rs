@@ -15,6 +15,8 @@
 
 //! Top-level tolerant RFC 5322 / MIME decoder and classifier.
 
+use std::collections::VecDeque;
+
 use mail_parser::{
     Address, AddressList, HeaderValue, Message, MessageParser,
     MessagePart, PartKind as MpPartKind,
@@ -36,6 +38,21 @@ use crate::parts::{
     split_text_into_parts,
 };
 
+/// Header selection mode for [`decode_article`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HeaderDisplayMode {
+    /// Core human-readable headers matching classic newsreader
+    /// defaults (`From`, `Newsgroups`, `To`, `Cc`, `Subject`,
+    /// `Date`, `Reply-To`, `Followup-To`, `Organization`,
+    /// `Keywords`, etc.).
+    #[default]
+    Standard,
+    /// All RFC 5322 headers preserved in message order (including
+    /// `Message-ID`, `References`, `Received`, `Xref`, and
+    /// `Content-Type`).
+    All,
+}
+
 /// Options controlling [`decode_article`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodeOptions {
@@ -43,6 +60,10 @@ pub struct DecodeOptions {
     pub prefer: Vec<String>,
     /// Mark contiguous `>= 4`-line quotes as `fold: true`.
     pub quote_fold: bool,
+    /// Header filtering mode (`Standard` or `All`).
+    pub headers: HeaderDisplayMode,
+    /// Optional explicit charset overriding MIME-declared labels.
+    pub charset: Option<String>,
 }
 
 impl Default for DecodeOptions {
@@ -53,6 +74,8 @@ impl Default for DecodeOptions {
                 "text/html".to_owned(),
             ],
             quote_fold: true,
+            headers: HeaderDisplayMode::Standard,
+            charset: None,
         }
     }
 }
@@ -96,8 +119,14 @@ pub fn decode_article(
         noquote: String::new(),
     };
 
+    let charset_override = opts
+        .charset
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
     let Some(msg) = MessageParser::new().parse(raw) else {
-        let dt = decode_text_bytes(raw, None);
+        let dt = decode_text_bytes(raw, charset_override);
         if dt.non_utf8 {
             mime_class.insert(MimeClass::NON_UTF8);
         }
@@ -118,7 +147,7 @@ pub fn decode_article(
         };
     };
 
-    let headers = extract_display_headers(&msg);
+    let headers = extract_display_headers(raw, &msg, opts.headers);
     let mut saw_leaf = false;
     walk_tree(
         msg.root_part(),
@@ -131,7 +160,7 @@ pub fn decode_article(
         && let Some(raw_body) = split_raw_body(raw)
         && !raw_body.is_empty()
     {
-        let dt = decode_text_bytes(raw_body, None);
+        let dt = decode_text_bytes(raw_body, charset_override);
         if dt.non_utf8 {
             mime_class.insert(MimeClass::NON_UTF8);
         }
@@ -431,7 +460,13 @@ fn walk_tree(
         mime_class.insert(MimeClass::HTML);
         *saw_leaf = true;
         if let Some(ctx) = out {
-            let dt = decode_part_text(&part);
+            let cs_ovr = ctx
+                .opts
+                .charset
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let dt = decode_part_text(&part, cs_ovr);
             if dt.non_utf8 {
                 mime_class.insert(MimeClass::NON_UTF8);
             }
@@ -474,7 +509,14 @@ fn walk_tree(
             mime_class.insert(MimeClass::PATCH);
         }
         *saw_leaf = true;
-        let dt = decode_part_text(&part);
+        let cs_ovr = out.as_deref().and_then(|ctx| {
+            ctx.opts
+                .charset
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+        let dt = decode_part_text(&part, cs_ovr);
         if dt.non_utf8 {
             mime_class.insert(MimeClass::NON_UTF8);
         }
@@ -662,12 +704,15 @@ fn is_attachment_part(
         || !matches!(ctype, "text" | "image")
 }
 
-fn decode_part_text(part: &MessagePart<'_>) -> DecodedText {
+fn decode_part_text(
+    part: &MessagePart<'_>,
+    charset_override: Option<&str>,
+) -> DecodedText {
     // Always pull transfer-decoded raw bytes (Base64 / QP already
     // undone by `mail-parser`) and pass them through our tolerant
     // charset normalizer so broken labels (`3dutf-8`,
     // `utf-8stipulation`, `ibm437`, bare 8-bit) never lose data.
-    let charset = declared_charset(part);
+    let charset = charset_override.or_else(|| declared_charset(part));
     let raw_bytes = part.decoded();
     decode_text_bytes(raw_bytes.as_ref(), charset)
 }
@@ -698,20 +743,38 @@ fn extract_extra_from_message(
 }
 
 fn extract_display_headers(
+    raw: &[u8],
+    msg: &Message<'_>,
+    mode: HeaderDisplayMode,
+) -> Vec<(String, String)> {
+    match mode {
+        HeaderDisplayMode::Standard => extract_standard_headers(msg),
+        HeaderDisplayMode::All => extract_all_headers(raw, msg),
+    }
+}
+
+fn extract_standard_headers(
     msg: &Message<'_>,
 ) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let order = [
         "From",
+        "Newsgroups",
         "To",
         "Cc",
-        "Newsgroups",
+        "Bcc",
         "Subject",
         "Date",
-        "Message-ID",
-        "In-Reply-To",
-        "References",
-        "Content-Type",
+        "Followup-To",
+        "Reply-To",
+        "Organization",
+        "Summary",
+        "Keywords",
+        "Posted-To",
+        "Mail-Copies-To",
+        "Mail-Followup-To",
+        "Apparently-To",
+        "Resent-From",
     ];
     for wanted in order {
         for hdr in msg.headers().iter() {
@@ -725,6 +788,68 @@ fn extract_display_headers(
         }
     }
     out
+}
+
+fn extract_all_headers(
+    raw: &[u8],
+    msg: &Message<'_>,
+) -> Vec<(String, String)> {
+    let mut received_vals = extract_raw_received_headers(raw);
+    let mut out = Vec::with_capacity(msg.headers().len());
+    for hdr in msg.headers().iter() {
+        let name = hdr.name().as_str().to_owned();
+        let val = match hdr.value() {
+            HeaderValue::Received(_) => received_vals.pop_front(),
+            other => format_header_value(&other),
+        };
+        if let Some(v) = val
+            && !v.is_empty()
+        {
+            out.push((name, v));
+        }
+    }
+    out
+}
+
+fn extract_raw_received_headers(raw: &[u8]) -> VecDeque<String> {
+    let hdr_bytes = split_raw_headers(raw);
+    let text = String::from_utf8_lossy(hdr_bytes);
+    let norm = normalize_lf(&text);
+    let mut unfolded: Vec<String> = Vec::new();
+    for line in norm.split('\n') {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if let Some(last) = unfolded.last_mut() {
+                last.push(' ');
+                last.push_str(line.trim());
+            }
+        } else if !line.is_empty() {
+            unfolded.push(line.to_owned());
+        }
+    }
+    let mut out = VecDeque::new();
+    for line in unfolded {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("Received")
+        {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                out.push_back(trimmed.to_owned());
+            }
+        }
+    }
+    out
+}
+
+fn split_raw_headers(raw: &[u8]) -> &[u8] {
+    for i in 0..raw.len() {
+        if i + 4 <= raw.len() && &raw[i..i + 4] == b"\r\n\r\n" {
+            return &raw[..i];
+        }
+        if i + 2 <= raw.len() && &raw[i..i + 2] == b"\n\n" {
+            return &raw[..i];
+        }
+    }
+    raw
 }
 
 fn format_header_value(val: &HeaderValue<'_>) -> Option<String> {
@@ -793,4 +918,96 @@ fn split_raw_body(raw: &[u8]) -> Option<&[u8]> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headers_mode_standard_vs_all_preserves_extra_and_received() {
+        let raw = concat!(
+            "Received: from mx.example.org by host.invalid\r\n",
+            " id ABC123; Sun, 27 Dec 2026 10:00:00 +0000\r\n",
+            "From: Alice <alice@example.org>\r\n",
+            "Newsgroups: comp.lang.rust\r\n",
+            "Subject: Header filtering test\r\n",
+            "Date: Sun, 27 Dec 2026 10:00:00 +0000\r\n",
+            "Message-ID: <hdr-test@example.org>\r\n",
+            "References: <root@example.org>\r\n",
+            "X-Mailer: TestClient 1.0\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+            "Hello world.\r\n"
+        );
+        let std_dec =
+            decode_article(raw.as_bytes(), &DecodeOptions::default());
+        let std_names: Vec<&str> =
+            std_dec.headers.iter().map(|(k, _)| k.as_str()).collect();
+        assert!(std_names.contains(&"From"));
+        assert!(std_names.contains(&"Newsgroups"));
+        assert!(std_names.contains(&"Subject"));
+        assert!(std_names.contains(&"Date"));
+        assert!(!std_names.contains(&"Message-ID"));
+        assert!(!std_names.contains(&"Received"));
+        assert!(!std_names.contains(&"X-Mailer"));
+
+        let all_dec = decode_article(
+            raw.as_bytes(),
+            &DecodeOptions {
+                headers: HeaderDisplayMode::All,
+                ..DecodeOptions::default()
+            },
+        );
+        let all_names: Vec<&str> =
+            all_dec.headers.iter().map(|(k, _)| k.as_str()).collect();
+        assert!(all_names.contains(&"Received"));
+        assert!(all_names.contains(&"Message-ID"));
+        assert!(all_names.contains(&"References"));
+        assert!(all_names.contains(&"X-Mailer"));
+        assert!(all_names.contains(&"Content-Type"));
+        let recv = all_dec
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("Received"))
+            .map(|(_, v)| v.as_str());
+        assert!(
+            recv.is_some_and(|v| v.contains("mx.example.org")
+                && v.contains("ABC123")),
+            "expected unfolded Received header, got {recv:?}"
+        );
+    }
+
+    #[test]
+    fn charset_override_redecodes_mislabeled_body() {
+        // Declared ISO-8859-1, actually GBK bytes for "中文".
+        let mut raw = Vec::new();
+        raw.extend_from_slice(
+            concat!(
+                "From: User <u@example.org>\r\n",
+                "Subject: Charset override\r\n",
+                "Content-Type: text/plain; charset=iso-8859-1\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        raw.extend_from_slice(&[
+            0xD6u8, 0xD0, 0xCE, 0xC4, b'\r', b'\n',
+        ]);
+
+        let default_dec =
+            decode_article(&raw, &DecodeOptions::default());
+        let default_txt =
+            default_dec.parts[0].payload.as_text().unwrap_or("");
+        assert_ne!(default_txt.trim(), "中文");
+
+        let forced_dec = decode_article(
+            &raw,
+            &DecodeOptions {
+                charset: Some("gbk".to_owned()),
+                ..DecodeOptions::default()
+            },
+        );
+        let forced_txt =
+            forced_dec.parts[0].payload.as_text().unwrap_or("");
+        assert_eq!(forced_txt.trim(), "中文");
+    }
 }
