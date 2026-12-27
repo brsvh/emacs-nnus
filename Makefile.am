@@ -25,6 +25,7 @@ ELISP_CHECK_FILES = \
 	$(dist_lisp_LISP) \
 	build-aux/check-elisp.el \
 	test/lisp/run-tests.el \
+	test/lisp/nnus-test-helpers.el \
 	test/lisp/nnus-tests.el \
 	test/lisp/nnus-article-tests.el \
 	test/lisp/nnus-env-tests.el \
@@ -161,6 +162,7 @@ EXTRA_DIST = \
 	test/lisp/nnus-ipc-tests.el \
 	test/lisp/nnus-server-tests.el \
 	test/lisp/nnus-summary-tests.el \
+	test/lisp/nnus-test-helpers.el \
 	test/lisp/nnus-tests.el \
 	test/lisp/nnus-topic-tests.el \
 	test/lisp/nnus-window-tests.el \

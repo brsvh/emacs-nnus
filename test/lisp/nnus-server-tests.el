@@ -32,6 +32,7 @@
 (require 'nnus)
 (require 'nnus-group)
 (require 'nnus-server)
+(require 'nnus-test-helpers)
 (require 'nnus-topic)
 
 (ert-deftest nnus-server-keymap-audit-p ()
@@ -296,98 +297,60 @@
 
 (ert-deftest nnus-server-live-daemon-lifecycle-and-browse-p ()
   "Verify `*nnus-server*' and `*nnus-browse*' against live `nnusd'."
-  (let ((nnusd (getenv "NNUSD_BIN")))
-    (when (and nnusd
-               (not (string-empty-p nnusd))
-               (file-regular-p nnusd)
-               (file-executable-p nnusd))
-      (let* ((dir (make-temp-file "nnus-el-srv-" t))
-             (sock (expand-file-name "nnusd.sock" dir))
-             (db (expand-file-name "meta.sqlite" dir))
-             (cfg (expand-file-name "config.toml" dir))
-             (nnus-socket-file sock)
-             (nnus-ipc-auto-start nil)
-             (nnus-browse-page-size 50)
-             (orig-alist display-buffer-alist)
-             (nnus-window--saved-config nil)
-             (process-environment
-              (cons (format "XDG_STATE_HOME=%s" dir)
-                    (cons (format "XDG_DATA_HOME=%s" dir)
-                          (cl-remove-if
-                           (lambda (s)
-                             (string-prefix-p "XDG_RUNTIME_DIR=" s))
-                           process-environment))))
-             (daemon nil))
-        (unwind-protect
-            (progn
-              (with-temp-file cfg
-                (insert
-                 "[general]\n"
-                 "default_overview_depth = 200\n\n"
-                 "[servers.local-test]\n"
-                 "kind = \"nntp\"\n"
-                 "host = \"127.0.0.1\"\n"
-                 "port = 1119\n"
-                 "tls = \"none\"\n"
-                 "compress = \"off\"\n"
-                 "read_only = true\n"))
-              (setq daemon
-                    (start-process "nnusd-srv" nil nnusd
-                                   "--foreground"
-                                   "--config" cfg
-                                   "--socket" sock
-                                   "--db" db))
-              (let ((deadline (+ (float-time) 5.0))
-                    (ready nil))
-                (while (and (not ready)
-                            (process-live-p daemon)
-                            (< (float-time) deadline))
-                  (if (file-exists-p sock)
-                      (condition-case nil
-                          (let ((probe (make-network-process
-                                        :name "nnus-srv-probe"
-                                        :family 'local
-                                        :service sock
-                                        :noquery t)))
-                            (delete-process probe)
-                            (setq ready t))
-                        (file-error (sleep-for 0.02)))
-                    (sleep-for 0.02)))
-                (should ready))
-              ;; Open Group -> `^' Server -> add/copy/kill/yank/deny/R.
-              (let ((gbuf (nnus-group-open t)))
-                (should (buffer-live-p gbuf))
-                (let ((sbuf (nnus-group-enter-server-mode)))
-                  (with-current-buffer sbuf
-                    (should (string-match-p "local-test"
-                                            (buffer-string)))
-                    (nnus-server-add-server
-                     "extra" "127.0.0.1" 1119 "none" "off" "none")
-                    (should (string-match-p "extra" (buffer-string)))
-                    (nnus-server-deny-server)
-                    (should (string-match-p "(denied)"
-                                            (buffer-string)))
-                    (nnus-server-remove-denials)
-                    (should-not (string-match-p "(denied)"
-                                                (buffer-string)))
-                    (nnus-server-kill-server)
-                    (should-not (string-match-p "extra"
-                                                (buffer-string)))
-                    (nnus-server-yank-server)
-                    (should (string-match-p "extra" (buffer-string)))
-                    (nnus-server-exit)))
-                (nnus-group-exit)))
-          (nnus-ipc-close-connection)
-          (setq display-buffer-alist orig-alist)
-          (when (and daemon (process-live-p daemon))
-            (signal-process daemon 'SIGTERM)
-            (let ((deadline (+ (float-time) 2.0)))
-              (while (and (process-live-p daemon)
-                          (< (float-time) deadline))
-                (sleep-for 0.02)))
-            (when (process-live-p daemon)
-              (delete-process daemon)))
-          (ignore-errors (delete-directory dir t)))))))
+  (when-let* ((nnusd (nnus-test-find-nnusd)))
+    (let* ((dir (make-temp-file "nnus-el-srv-" t))
+           (sock (expand-file-name "nnusd.sock" dir))
+           (db (expand-file-name "meta.sqlite" dir))
+           (cfg (expand-file-name "config.toml" dir))
+           (nnus-socket-file sock)
+           (nnus-ipc-auto-start nil)
+           (nnus-browse-page-size 50)
+           (orig-alist display-buffer-alist)
+           (nnus-window--saved-config nil)
+           (process-environment (nnus-test-sandbox-env dir))
+           (daemon nil))
+      (unwind-protect
+          (progn
+            (with-temp-file cfg
+              (insert
+               "[general]\n"
+               "default_overview_depth = 200\n\n"
+               "[servers.local-test]\n"
+               "kind = \"nntp\"\n"
+               "host = \"127.0.0.1\"\n"
+               "port = 1119\n"
+               "tls = \"none\"\n"
+               "compress = \"off\"\n"
+               "read_only = true\n"))
+            (setq daemon (nnus-test-start-daemon
+                          "nnusd-srv" nnusd sock db cfg))
+            ;; Open Group -> `^' Server -> add/copy/kill/yank/deny/R.
+            (let ((gbuf (nnus-group-open t)))
+              (should (buffer-live-p gbuf))
+              (let ((sbuf (nnus-group-enter-server-mode)))
+                (with-current-buffer sbuf
+                  (should (string-match-p "local-test"
+                                          (buffer-string)))
+                  (nnus-server-add-server
+                   "extra" "127.0.0.1" 1119 "none" "off" "none")
+                  (should (string-match-p "extra" (buffer-string)))
+                  (nnus-server-deny-server)
+                  (should (string-match-p "(denied)"
+                                          (buffer-string)))
+                  (nnus-server-remove-denials)
+                  (should-not (string-match-p "(denied)"
+                                              (buffer-string)))
+                  (nnus-server-kill-server)
+                  (should-not (string-match-p "extra"
+                                              (buffer-string)))
+                  (nnus-server-yank-server)
+                  (should (string-match-p "extra" (buffer-string)))
+                  (nnus-server-exit)))
+              (nnus-group-exit)))
+        (nnus-ipc-close-connection)
+        (setq display-buffer-alist orig-alist)
+        (nnus-test-stop-daemon daemon)
+        (ignore-errors (delete-directory dir t))))))
 
 (ert-deftest nnus-browse-anchor-and-event-reload-p ()
   "Verify `*nnus-browse*' reloads on job done without losing anchor."

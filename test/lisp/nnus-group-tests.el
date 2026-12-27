@@ -29,6 +29,7 @@
 (require 'ert)
 (require 'nnus)
 (require 'nnus-group)
+(require 'nnus-test-helpers)
 
 (defun nnus-group-test--sample-rows ()
   "Return a deterministic list of synthetic group rows."
@@ -258,73 +259,36 @@
 
 (ert-deftest nnus-group-live-daemon-open-and-quit-p ()
   "Verify `nnus' connects to live `nnusd', renders, and restores."
-  (let ((nnusd (getenv "NNUSD_BIN")))
-    (when (and nnusd
-               (not (string-empty-p nnusd))
-               (file-regular-p nnusd)
-               (file-executable-p nnusd))
-      (let* ((dir (make-temp-file "nnus-el-grp-" t))
-             (sock (expand-file-name "nnusd.sock" dir))
-             (db (expand-file-name "meta.sqlite" dir))
-             (nnus-socket-file sock)
-             (nnus-ipc-auto-start nil)
-             (orig-alist display-buffer-alist)
-             (nnus-window--saved-config nil)
-             (orig-buf (generate-new-buffer " *nnus-grp-orig*"))
-             (process-environment
-              (cons (format "XDG_STATE_HOME=%s" dir)
-                    (cons (format "XDG_DATA_HOME=%s" dir)
-                          (cl-remove-if
-                           (lambda (s)
-                             (string-prefix-p "XDG_RUNTIME_DIR=" s))
-                           process-environment))))
-             (daemon nil))
-        (unwind-protect
-            (progn
-              (setq daemon
-                    (start-process "nnusd-grp" nil nnusd
-                                   "--foreground"
-                                   "--socket" sock
-                                   "--db" db))
-              (let ((deadline (+ (float-time) 5.0))
-                    (ready nil))
-                (while (and (not ready)
-                            (process-live-p daemon)
-                            (< (float-time) deadline))
-                  (if (file-exists-p sock)
-                      (condition-case nil
-                          (let ((probe (make-network-process
-                                        :name "nnus-grp-probe"
-                                        :family 'local
-                                        :service sock
-                                        :noquery t)))
-                            (delete-process probe)
-                            (setq ready t))
-                        (file-error (sleep-for 0.02)))
-                    (sleep-for 0.02)))
-                (should ready))
-              (delete-other-windows)
-              (switch-to-buffer orig-buf)
-              (let ((buf (nnus)))
-                (should (buffer-live-p buf))
-                (should (eq (current-buffer) buf))
-                (should (derived-mode-p 'nnus-group-mode))
-                (nnus-group-exit)
-                (should-not (buffer-live-p buf))
-                (should (eq (current-buffer) orig-buf))))
-          (nnus-ipc-close-connection)
-          (setq display-buffer-alist orig-alist)
-          (when (buffer-live-p orig-buf)
-            (kill-buffer orig-buf))
-          (when (and daemon (process-live-p daemon))
-            (signal-process daemon 'SIGTERM)
-            (let ((deadline (+ (float-time) 2.0)))
-              (while (and (process-live-p daemon)
-                          (< (float-time) deadline))
-                (sleep-for 0.02)))
-            (when (process-live-p daemon)
-              (delete-process daemon)))
-          (ignore-errors (delete-directory dir t)))))))
+  (when-let* ((nnusd (nnus-test-find-nnusd)))
+    (let* ((dir (make-temp-file "nnus-el-grp-" t))
+           (sock (expand-file-name "nnusd.sock" dir))
+           (db (expand-file-name "meta.sqlite" dir))
+           (nnus-socket-file sock)
+           (nnus-ipc-auto-start nil)
+           (orig-alist display-buffer-alist)
+           (nnus-window--saved-config nil)
+           (orig-buf (generate-new-buffer " *nnus-grp-orig*"))
+           (process-environment (nnus-test-sandbox-env dir))
+           (daemon nil))
+      (unwind-protect
+          (progn
+            (setq daemon (nnus-test-start-daemon
+                          "nnusd-grp" nnusd sock db))
+            (delete-other-windows)
+            (switch-to-buffer orig-buf)
+            (let ((buf (nnus)))
+              (should (buffer-live-p buf))
+              (should (eq (current-buffer) buf))
+              (should (derived-mode-p 'nnus-group-mode))
+              (nnus-group-exit)
+              (should-not (buffer-live-p buf))
+              (should (eq (current-buffer) orig-buf))))
+        (nnus-ipc-close-connection)
+        (setq display-buffer-alist orig-alist)
+        (when (buffer-live-p orig-buf)
+          (kill-buffer orig-buf))
+        (nnus-test-stop-daemon daemon)
+        (ignore-errors (delete-directory dir t))))))
 
 (ert-deftest nnus-group-process-marks-and-management-commands-p ()
   "Verify process marks, level toggle, kill/yank, sort, and catch-up."

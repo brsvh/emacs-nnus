@@ -29,6 +29,7 @@
 (require 'ert)
 (require 'nnus)
 (require 'nnus-group)
+(require 'nnus-test-helpers)
 (require 'nnus-topic)
 
 (ert-deftest nnus-topic-keymap-audit-p ()
@@ -342,84 +343,47 @@
 
 (ert-deftest nnus-topic-live-daemon-fold-persists-across-restart-p ()
   "Verify topic fold state and delete reparenting against live `nnusd'."
-  (let ((nnusd (getenv "NNUSD_BIN")))
-    (when (and nnusd
-               (not (string-empty-p nnusd))
-               (file-regular-p nnusd)
-               (file-executable-p nnusd))
-      (let* ((dir (make-temp-file "nnus-el-topic-" t))
-             (sock (expand-file-name "nnusd.sock" dir))
-             (db (expand-file-name "meta.sqlite" dir))
-             (nnus-socket-file sock)
-             (nnus-ipc-auto-start nil)
-             (orig-alist display-buffer-alist)
-             (nnus-window--saved-config nil)
-             (process-environment
-              (cons (format "XDG_STATE_HOME=%s" dir)
-                    (cons (format "XDG_DATA_HOME=%s" dir)
-                          (cl-remove-if
-                           (lambda (s)
-                             (string-prefix-p "XDG_RUNTIME_DIR=" s))
-                           process-environment))))
-             (daemon nil))
-        (unwind-protect
-            (progn
-              (setq daemon
-                    (start-process "nnusd-topic" nil nnusd
-                                   "--foreground"
-                                   "--socket" sock
-                                   "--db" db))
-              (let ((deadline (+ (float-time) 5.0))
-                    (ready nil))
-                (while (and (not ready)
-                            (process-live-p daemon)
-                            (< (float-time) deadline))
-                  (if (file-exists-p sock)
-                      (condition-case nil
-                          (let ((probe (make-network-process
-                                        :name "nnus-topic-probe"
-                                        :family 'local
-                                        :service sock
-                                        :noquery t)))
-                            (delete-process probe)
-                            (setq ready t))
-                        (file-error (sleep-for 0.02)))
-                    (sleep-for 0.02)))
-                (should ready))
-              ;; Create two topics and fold the first via Emacs UI.
-              (let ((buf (nnus-group-open t)))
-                (with-current-buffer buf
-                  (nnus-topic-mode 1)
-                  (nnus-topic-create-topic "Work" t)
-                  (nnus-topic-create-topic "Sub" nil)
-                  (let ((work-tid (nnus-topic--row-tid
-                                   (seq-find
-                                    (lambda (r)
-                                      (equal (nnus-topic--row-name r)
-                                             "Work"))
-                                    nnus-topic--topics))))
-                    (should (nnus-group--goto-tid work-tid))
-                    (nnus-topic-hide-topic)
-                    (should (string-match-p "▶ Work" (buffer-string)))))
-                (nnus-group-exit))
-              ;; Reopen and verify `Work' is still folded!
-              (let ((buf2 (nnus-group-open t)))
-                (with-current-buffer buf2
-                  (nnus-topic-mode 1)
-                  (should (string-match-p "▶ Work" (buffer-string)))
-                  (should-not (string-match-p "Sub" (buffer-string))))
-                (nnus-group-exit)))
-          (nnus-ipc-close-connection)
-          (setq display-buffer-alist orig-alist)
-          (when (and daemon (process-live-p daemon))
-            (signal-process daemon 'SIGTERM)
-            (let ((deadline (+ (float-time) 2.0)))
-              (while (and (process-live-p daemon)
-                          (< (float-time) deadline))
-                (sleep-for 0.02)))
-            (when (process-live-p daemon)
-              (delete-process daemon)))
-          (ignore-errors (delete-directory dir t)))))))
+  (when-let* ((nnusd (nnus-test-find-nnusd)))
+    (let* ((dir (make-temp-file "nnus-el-topic-" t))
+           (sock (expand-file-name "nnusd.sock" dir))
+           (db (expand-file-name "meta.sqlite" dir))
+           (nnus-socket-file sock)
+           (nnus-ipc-auto-start nil)
+           (orig-alist display-buffer-alist)
+           (nnus-window--saved-config nil)
+           (process-environment (nnus-test-sandbox-env dir))
+           (daemon nil))
+      (unwind-protect
+          (progn
+            (setq daemon (nnus-test-start-daemon
+                          "nnusd-topic" nnusd sock db))
+            ;; Create two topics and fold the first via Emacs UI.
+            (let ((buf (nnus-group-open t)))
+              (with-current-buffer buf
+                (nnus-topic-mode 1)
+                (nnus-topic-create-topic "Work" t)
+                (nnus-topic-create-topic "Sub" nil)
+                (let ((work-tid (nnus-topic--row-tid
+                                 (seq-find
+                                  (lambda (r)
+                                    (equal (nnus-topic--row-name r)
+                                           "Work"))
+                                  nnus-topic--topics))))
+                  (should (nnus-group--goto-tid work-tid))
+                  (nnus-topic-hide-topic)
+                  (should (string-match-p "▶ Work" (buffer-string)))))
+              (nnus-group-exit))
+            ;; Reopen and verify `Work' is still folded!
+            (let ((buf2 (nnus-group-open t)))
+              (with-current-buffer buf2
+                (nnus-topic-mode 1)
+                (should (string-match-p "▶ Work" (buffer-string)))
+                (should-not (string-match-p "Sub" (buffer-string))))
+              (nnus-group-exit)))
+        (nnus-ipc-close-connection)
+        (setq display-buffer-alist orig-alist)
+        (nnus-test-stop-daemon daemon)
+        (ignore-errors (delete-directory dir t))))))
 
 (provide 'nnus-topic-tests)
 ;;; nnus-topic-tests.el ends here

@@ -33,6 +33,7 @@
 (require 'nnus-group)
 (require 'nnus-server)
 (require 'nnus-summary)
+(require 'nnus-test-helpers)
 (require 'nnus-topic)
 
 (ert-deftest nnus-summary-keymap-audit-p ()
@@ -313,14 +314,9 @@
 
 (ert-deftest nnus-summary-live-daemon-enter-scroll-and-seen-p ()
   "End-to-end Summary view test against a live `nnusd' daemon."
-  (let* ((nnusd (getenv "NNUSD_BIN"))
-         (nnusctl (or (getenv "NNUSCTL_BIN")
-                      (and nnusd
-                           (expand-file-name
-                            "nnusctl"
-                            (file-name-directory nnusd))))))
-    (if (not (and nnusd (file-executable-p nnusd)
-                  nnusctl (file-executable-p nnusctl)))
+  (let* ((nnusd (nnus-test-find-nnusd))
+         (nnusctl (nnus-test-find-nnusctl nnusd)))
+    (if (not (and nnusd nnusctl))
         (ert-skip "Set NNUSD_BIN to run live Summary daemon test")
       (let* ((dir (make-temp-file "nnus-sum-live-" t))
              (sock (expand-file-name "nnusd.sock" dir))
@@ -330,13 +326,7 @@
              (nnus-large-newsgroup nil)
              (orig-alist display-buffer-alist)
              (nnus-window--saved-config nil)
-             (process-environment
-              (cons (format "XDG_STATE_HOME=%s" dir)
-                    (cons (format "XDG_DATA_HOME=%s" dir)
-                          (cl-remove-if
-                           (lambda (s)
-                             (string-prefix-p "XDG_RUNTIME_DIR=" s))
-                           process-environment))))
+             (process-environment (nnus-test-sandbox-env dir))
              (daemon nil))
         (unwind-protect
             (progn
@@ -360,37 +350,14 @@
                                   "--server" "local-nntp"
                                   "--db" db)))
               (setq daemon
-                    (start-process "nnusd-sum" nil nnusd
-                                   "--foreground"
-                                   "--socket" sock
-                                   "--db" db))
-              (let ((deadline (+ (float-time) 5.0))
-                    (ready nil))
-                (while (and (not ready)
-                            (process-live-p daemon)
-                            (< (float-time) deadline))
-                  (if (file-exists-p sock)
-                      (condition-case nil
-                          (let ((probe (make-network-process
-                                        :name "nnus-sum-probe"
-                                        :family 'local
-                                        :service sock
-                                        :noquery t)))
-                            (delete-process probe)
-                            (setq ready t))
-                        (file-error (sleep-for 0.02)))
-                    (sleep-for 0.02)))
-                (should ready))
+                    (nnus-test-start-daemon
+                     "nnusd-sum" nnusd sock db))
               (let ((gbuf (nnus-group-open t)))
                 (with-current-buffer gbuf
                   (should (nnus-group-select-group)))
                 (let ((sbuf (get-buffer nnus-summary-buffer-name)))
                   (should (buffer-live-p sbuf))
-                  (let ((deadline (+ (float-time) 2.0)))
-                    (while (and (null (buffer-local-value
-                                       'nnus-summary--view sbuf))
-                                (< (float-time) deadline))
-                      (accept-process-output nil 0.02)))
+                  (should (nnus-test-wait-summary-open sbuf))
                   (with-current-buffer sbuf
                     (should (= nnus-summary--total 40))
                     (should (= nnus-summary--unseen 40))
@@ -404,11 +371,7 @@
                   (should (nnus-group-select-group)))
                 (let ((sbuf2 (get-buffer nnus-summary-buffer-name)))
                   (should (buffer-live-p sbuf2))
-                  (let ((deadline (+ (float-time) 2.0)))
-                    (while (and (null (buffer-local-value
-                                       'nnus-summary--view sbuf2))
-                                (< (float-time) deadline))
-                      (accept-process-output nil 0.02)))
+                  (should (nnus-test-wait-summary-open sbuf2))
                   (with-current-buffer sbuf2
                     (should (= nnus-summary--unseen 0))
                     (nnus-summary-exit-no-update)))
@@ -417,14 +380,7 @@
                     (nnus-group-exit)))))
           (nnus-ipc-close-connection)
           (setq display-buffer-alist orig-alist)
-          (when (and daemon (process-live-p daemon))
-            (signal-process daemon 'SIGTERM)
-            (let ((deadline (+ (float-time) 2.0)))
-              (while (and (process-live-p daemon)
-                          (< (float-time) deadline))
-                (sleep-for 0.02)))
-            (when (process-live-p daemon)
-              (delete-process daemon)))
+          (nnus-test-stop-daemon daemon)
           (ignore-errors (delete-directory dir t)))))))
 
 (ert-deftest nnus-summary-marks-process-and-catchup-offline-p ()
@@ -579,14 +535,9 @@
 
 (ert-deftest nnus-summary-live-daemon-marks-xref-and-process-p ()
   "End-to-end marks, `#` stack, `Y d`, and NNTP Xref against `nnusd'."
-  (let* ((nnusd (getenv "NNUSD_BIN"))
-         (nnusctl (or (getenv "NNUSCTL_BIN")
-                      (and nnusd
-                           (expand-file-name
-                            "nnusctl"
-                            (file-name-directory nnusd))))))
-    (if (not (and nnusd (file-executable-p nnusd)
-                  nnusctl (file-executable-p nnusctl)))
+  (let* ((nnusd (nnus-test-find-nnusd))
+         (nnusctl (nnus-test-find-nnusctl nnusd)))
+    (if (not (and nnusd nnusctl))
         (ert-skip "Set NNUSD_BIN to run live Summary marks test")
       (let* ((dir (make-temp-file "nnus-sum-marks-" t))
              (sock (expand-file-name "nnusd.sock" dir))
@@ -597,13 +548,7 @@
              (nnus-interactive-catchup nil)
              (orig-alist display-buffer-alist)
              (nnus-window--saved-config nil)
-             (process-environment
-              (cons (format "XDG_STATE_HOME=%s" dir)
-                    (cons (format "XDG_DATA_HOME=%s" dir)
-                          (cl-remove-if
-                           (lambda (s)
-                             (string-prefix-p "XDG_RUNTIME_DIR=" s))
-                           process-environment))))
+             (process-environment (nnus-test-sandbox-env dir))
              (daemon nil))
         (unwind-protect
             (progn
@@ -634,35 +579,12 @@
                                   "--nums" "3" "--op" "dormant"
                                   "--db" db)))
               (setq daemon
-                    (start-process "nnusd-marks" nil nnusd
-                                   "--foreground"
-                                   "--socket" sock
-                                   "--db" db))
-              (let ((deadline (+ (float-time) 5.0))
-                    (ready nil))
-                (while (and (not ready)
-                            (process-live-p daemon)
-                            (< (float-time) deadline))
-                  (if (file-exists-p sock)
-                      (condition-case nil
-                          (let ((probe (make-network-process
-                                        :name "nnus-marks-probe"
-                                        :family 'local
-                                        :service sock
-                                        :noquery t)))
-                            (delete-process probe)
-                            (setq ready t))
-                        (file-error (sleep-for 0.02)))
-                    (sleep-for 0.02)))
-                (should ready))
+                    (nnus-test-start-daemon
+                     "nnusd-marks" nnusd sock db))
               ;; Open `comp.x1' unread-only: dormant #3 is hidden per
               ;; strict Gnus defaults (`total == 2').
               (let ((sbuf (nnus-summary-open :group 1 :all nil)))
-                (let ((deadline (+ (float-time) 2.0)))
-                  (while (and (null (buffer-local-value
-                                     'nnus-summary--view sbuf))
-                              (< (float-time) deadline))
-                    (accept-process-output nil 0.02)))
+                (should (nnus-test-wait-summary-open sbuf))
                 (with-current-buffer sbuf
                   (should (= nnus-summary--total 2))
                   ;; `Y d' pulls standalone dormant #3 into view.
@@ -711,14 +633,7 @@
                                   "db" "verify" "--db" db))))
           (nnus-ipc-close-connection)
           (setq display-buffer-alist orig-alist)
-          (when (and daemon (process-live-p daemon))
-            (signal-process daemon 'SIGTERM)
-            (let ((deadline (+ (float-time) 2.0)))
-              (while (and (process-live-p daemon)
-                          (< (float-time) deadline))
-                (sleep-for 0.02)))
-            (when (process-live-p daemon)
-              (delete-process daemon)))
+          (nnus-test-stop-daemon daemon)
           (ignore-errors (delete-directory dir t)))))))
 
 (ert-deftest nnus-summary-view-grew-defers-adopt-off-filter-p ()

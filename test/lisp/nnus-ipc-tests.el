@@ -30,6 +30,7 @@
 (require 'ert)
 (require 'nnus)
 (require 'nnus-ipc)
+(require 'nnus-test-helpers)
 
 (defun nnus-ipc-test--frame (kind json &optional blob)
   "Build a raw unibyte frame with KIND, UTF-8 JSON, and raw BLOB."
@@ -394,45 +395,24 @@
 
 (ert-deftest nnus-ipc-live-daemon-ping-p ()
   "Verify live `nnusd' handshake and 40 KiB echo when NNUSD_BIN is set."
-  (let ((nnusd (getenv "NNUSD_BIN")))
-    (when (and nnusd
-               (not (string-empty-p nnusd))
-               (file-regular-p nnusd)
-               (file-executable-p nnusd))
-      (let* ((dir (make-temp-file "nnus-el-m1-" t))
-             (sock (expand-file-name "nnusd.sock" dir))
-             (process-environment
-              (cons (format "XDG_STATE_HOME=%s" dir)
-                    (cl-remove-if
-                     (lambda (s)
-                       (string-prefix-p "XDG_RUNTIME_DIR=" s))
-                     process-environment)))
-             (daemon nil))
-        (unwind-protect
-            (progn
-              (setq daemon
-                    (start-process "nnusd-test" nil nnusd
-                                   "--foreground" "--socket" sock))
-              (let ((deadline (+ (float-time) 5.0)))
-                (while (and (not (file-exists-p sock))
-                            (< (float-time) deadline))
-                  (sleep-for 0.02)))
-              (should (file-exists-p sock))
-              (let ((res (nnus-ipc-ping sock (* 40 1024) "auto")))
-                (should (plist-get res :ok))
-                (should (eql (plist-get res :proto) 1))
-                (should (eql (plist-get res :bytes) (* 40 1024)))
-                (should (equal (plist-get res :mode) "inband"))
-                (should-not (plist-get res :stage-enabled))))
-          (when (and daemon (process-live-p daemon))
-            (signal-process daemon 'SIGTERM)
-            (let ((deadline (+ (float-time) 2.0)))
-              (while (and (process-live-p daemon)
-                          (< (float-time) deadline))
-                (sleep-for 0.02)))
-            (when (process-live-p daemon)
-              (delete-process daemon)))
-          (ignore-errors (delete-directory dir t)))))))
+  (when-let* ((nnusd (nnus-test-find-nnusd)))
+    (let* ((dir (make-temp-file "nnus-el-m1-" t))
+           (sock (expand-file-name "nnusd.sock" dir))
+           (process-environment (nnus-test-sandbox-env dir))
+           (daemon nil))
+      (unwind-protect
+          (progn
+            (setq daemon (nnus-test-start-daemon
+                          "nnusd-test" nnusd sock))
+            (should (file-exists-p sock))
+            (let ((res (nnus-ipc-ping sock (* 40 1024) "auto")))
+              (should (plist-get res :ok))
+              (should (eql (plist-get res :proto) 1))
+              (should (eql (plist-get res :bytes) (* 40 1024)))
+              (should (equal (plist-get res :mode) "inband"))
+              (should-not (plist-get res :stage-enabled))))
+        (nnus-test-stop-daemon daemon)
+        (ignore-errors (delete-directory dir t))))))
 
 (provide 'nnus-ipc-tests)
 ;;; nnus-ipc-tests.el ends here

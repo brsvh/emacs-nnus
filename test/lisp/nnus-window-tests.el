@@ -28,6 +28,7 @@
 (require 'ert)
 (require 'nnus-faces)
 (require 'nnus-ipc)
+(require 'nnus-test-helpers)
 (require 'nnus-window)
 (require 'textui)
 
@@ -167,73 +168,36 @@
 
 (ert-deftest nnus-ipc-live-kill9-auto-reconnect-p ()
   "Verify `nnus-ipc-call' recovers automatically after daemon kill -9."
-  (let ((nnusd (getenv "NNUSD_BIN")))
-    (when (and nnusd
-               (not (string-empty-p nnusd))
-               (file-regular-p nnusd)
-               (file-executable-p nnusd))
-      (let* ((dir (make-temp-file "nnus-el-reconn-" t))
-             (sock (expand-file-name "nnusd.sock" dir))
-             (nnus-socket-file sock)
-             (nnus-ipc-auto-start nil)
-             (process-environment
-              (cons (format "XDG_STATE_HOME=%s" dir)
-                    (cons (format "XDG_DATA_HOME=%s" dir)
-                          (cl-remove-if
-                           (lambda (s)
-                             (string-prefix-p "XDG_RUNTIME_DIR=" s))
-                           process-environment))))
-             (daemon nil)
-             (spawn
-              (lambda ()
-                (let ((p (start-process
-                          "nnusd-reconn" nil nnusd
-                          "--foreground" "--socket" sock))
-                      (deadline (+ (float-time) 5.0))
-                      (ready nil))
-                  (while (and (not ready)
-                              (process-live-p p)
-                              (< (float-time) deadline))
-                    (if (file-exists-p sock)
-                        (condition-case nil
-                            (let ((probe (make-network-process
-                                          :name "nnus-probe"
-                                          :family 'local
-                                          :service sock
-                                          :noquery t)))
-                              (delete-process probe)
-                              (setq ready t))
-                          (file-error (sleep-for 0.02)))
-                      (sleep-for 0.02)))
-                  p))))
-        (unwind-protect
-            (progn
-              (setq daemon (funcall spawn))
-              (should (file-exists-p sock))
-              (let ((r1 (car (nnus-ipc-call "ping" '(:bytes 8)))))
-                (should (eq (plist-get r1 :ok) t)))
-              (let ((pid1 (process-id daemon)))
-                (signal-process daemon 'SIGKILL)
-                (let ((deadline (+ (float-time) 2.0)))
-                  (while (and (process-live-p daemon)
-                              (< (float-time) deadline))
-                    (sleep-for 0.02)))
-                (accept-process-output nil 0.05)
-                ;; Restart daemon on the same socket.
-                (setq daemon (funcall spawn))
-                (let ((r2 (car (nnus-ipc-call "ping" '(:bytes 8)))))
-                  (should (eq (plist-get r2 :ok) t))
-                  (should-not (= (plist-get r2 :pid) pid1)))))
-          (nnus-ipc-close-connection)
-          (when (and daemon (process-live-p daemon))
-            (signal-process daemon 'SIGTERM)
-            (let ((deadline (+ (float-time) 2.0)))
-              (while (and (process-live-p daemon)
-                          (< (float-time) deadline))
-                (sleep-for 0.02)))
-            (when (process-live-p daemon)
-              (delete-process daemon)))
-          (ignore-errors (delete-directory dir t)))))))
+  (when-let* ((nnusd (nnus-test-find-nnusd)))
+    (let* ((dir (make-temp-file "nnus-el-reconn-" t))
+           (sock (expand-file-name "nnusd.sock" dir))
+           (nnus-socket-file sock)
+           (nnus-ipc-auto-start nil)
+           (process-environment (nnus-test-sandbox-env dir))
+           (daemon nil))
+      (unwind-protect
+          (progn
+            (setq daemon (nnus-test-start-daemon
+                          "nnusd-reconn" nnusd sock))
+            (should (file-exists-p sock))
+            (let ((r1 (car (nnus-ipc-call "ping" '(:bytes 8)))))
+              (should (eq (plist-get r1 :ok) t)))
+            (let ((pid1 (process-id daemon)))
+              (signal-process daemon 'SIGKILL)
+              (let ((deadline (+ (float-time) 2.0)))
+                (while (and (process-live-p daemon)
+                            (< (float-time) deadline))
+                  (sleep-for 0.02)))
+              (accept-process-output nil 0.05)
+              ;; Restart daemon on the same socket.
+              (setq daemon (nnus-test-start-daemon
+                            "nnusd-reconn" nnusd sock))
+              (let ((r2 (car (nnus-ipc-call "ping" '(:bytes 8)))))
+                (should (eq (plist-get r2 :ok) t))
+                (should-not (= (plist-get r2 :pid) pid1)))))
+        (nnus-ipc-close-connection)
+        (nnus-test-stop-daemon daemon)
+        (ignore-errors (delete-directory dir t))))))
 
 (ert-deftest nnus-window-safe-split-falls-back-on-tiny-frame-p ()
   "Verify `nnus-window--ensure-role-window' survives split failures."

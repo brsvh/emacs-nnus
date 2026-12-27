@@ -33,6 +33,7 @@
 (require 'nnus)
 (require 'nnus-article)
 (require 'nnus-summary)
+(require 'nnus-test-helpers)
 
 (ert-deftest nnus-article-keymap-audit-p ()
   "Verify all 105 Summary, Article, and URL button bindings."
@@ -441,14 +442,9 @@
 
 (ert-deftest nnus-article-live-daemon-select-cruise-and-protected-p ()
   "End-to-end live `nnusd' + loopback NNTP fetch, select, and cruise."
-  (let* ((nnusd (getenv "NNUSD_BIN"))
-         (nnusctl (or (getenv "NNUSCTL_BIN")
-                      (and nnusd
-                           (expand-file-name
-                            "nnusctl"
-                            (file-name-directory nnusd))))))
-    (if (not (and nnusd (file-executable-p nnusd)
-                  nnusctl (file-executable-p nnusctl)))
+  (let* ((nnusd (nnus-test-find-nnusd))
+         (nnusctl (nnus-test-find-nnusctl nnusd)))
+    (if (not (and nnusd nnusctl))
         (ert-skip "Set NNUSD_BIN to run live Article test")
       (let* ((dir (make-temp-file "nnus-art-live-" t))
              (sock (expand-file-name "nnusd.sock" dir))
@@ -459,16 +455,7 @@
              (nnus-remote-wait-policy 'wait-explicit)
              (orig-alist display-buffer-alist)
              (nnus-window--saved-config nil)
-             (process-environment
-              (cons (format "XDG_CONFIG_HOME=%s" dir)
-                    (cons (format "XDG_STATE_HOME=%s" dir)
-                          (cons (format "XDG_DATA_HOME=%s" dir)
-                                (cons (format "XDG_CACHE_HOME=%s" dir)
-                                      (cl-remove-if
-                                       (lambda (s)
-                                         (string-prefix-p
-                                          "XDG_RUNTIME_DIR=" s))
-                                       process-environment))))))
+             (process-environment (nnus-test-sandbox-env dir))
              (articles
               (list
                (cons "<live-1@ex>"
@@ -582,28 +569,8 @@
                      nnusctl nil nil nil
                      "mark" "--group" "1" "--nums" "2"
                      "--op" "tick" "--db" db)))
-              (setq daemon
-                    (start-process "nnusd-art-live" nil nnusd
-                                   "--foreground"
-                                   "--socket" sock
-                                   "--db" db))
-              (let ((deadline (+ (float-time) 5.0))
-                    (ready nil))
-                (while (and (not ready)
-                            (process-live-p daemon)
-                            (< (float-time) deadline))
-                  (if (file-exists-p sock)
-                      (condition-case nil
-                          (let ((probe (make-network-process
-                                        :name "nnus-art-probe"
-                                        :family 'local
-                                        :service sock
-                                        :noquery t)))
-                            (delete-process probe)
-                            (setq ready t))
-                        (file-error (sleep-for 0.02)))
-                    (sleep-for 0.02)))
-                (should ready))
+              (setq daemon (nnus-test-start-daemon
+                            "nnusd-art-live" nnusd sock db))
               (let ((sbuf (nnus-summary-open :group 1 :all t)))
                 (with-current-buffer sbuf
                   ;; Select #1 (fetches from loopback NNTP & marks read).
@@ -648,14 +615,7 @@
           (setq display-buffer-alist orig-alist)
           (when (and mock-srv (process-live-p mock-srv))
             (delete-process mock-srv))
-          (when (and daemon (process-live-p daemon))
-            (signal-process daemon 'SIGTERM)
-            (let ((deadline (+ (float-time) 2.0)))
-              (while (and (process-live-p daemon)
-                          (< (float-time) deadline))
-                (sleep-for 0.02)))
-            (when (process-live-p daemon)
-              (delete-process daemon)))
+          (nnus-test-stop-daemon daemon)
           (ignore-errors (delete-directory dir t)))))))
 
 (provide 'nnus-article-tests)
