@@ -1641,8 +1641,9 @@ file = "{}"
         assert_eq!(creds.password().expose(), "secret");
 
         // Plaintext authinfo directly under /tmp or via symlink to
-        // /tmp must be rejected as an insecure source.
-        let tmp_ai = std::env::temp_dir().join(format!(
+        // /tmp must be rejected as an insecure source (use literal
+        // `/tmp` so Nix sandboxes with `TMPDIR=/build` test `/tmp`).
+        let tmp_ai = Path::new("/tmp").join(format!(
             "nnus-authinfo-tmp-{}-{}.netrc",
             std::process::id(),
             dir.file_name()
