@@ -11,6 +11,22 @@ interfaces.
 
 ** Emacs frontend (nnus.el)
 
+*** MIME parts, clickable buttons, article saving, and `X m' extract.
+Extended 'nnus-article.el', 'nnus-summary.el', and 'nnus-faces.el' with
+40 MIME part, button, and saving bindings ('K *', 'b', 'W M b', 'o',
+'C-o', 'O *', '|', 'X m', and the 14-key 'nnus-article-mime-button-map'
+on MIME buttons).  Supports full MIME buttonizing ('K b'), jumping
+('K j'), direct daemon-to-disk part and article saving in raw, body,
+and Unix mbox formats (recording persistent 'S' saved marks in Summary),
+Process/Prefix piping ('|', 'O p') and batch MIME extraction ('X m'),
+inlining ('K i'), charset/type reinterpretation ('K C', 'K t'), buffer
+copy ('K c'), async tmpfs-staged external viewing ('K e') and HTML+cid
+browsing ('K H', never falling back to '/tmp'), read-only strip refusal
+('K O', 'C-o'), and broken-multipart repair ('K m').  Added user
+options 'nnus-default-article-saver',
+'nnus-summary-pipe-output-default-command',
+'nnus-article-save-directory', and 'nnus-mime-external-viewer'.
+
 *** Declarative article washing (`W *`, `C-c C-r`) and display toggles.
 Extended 'nnus-article.el', 'nnus-summary.el', and 'nnus-faces.el' with
 68 Gnus-aligned washing bindings under 'W *' (all delegating cleanly
@@ -124,6 +140,14 @@ navigation ('T j', 'T M-n', 'T M-p'), subtree process marks, kill/yank,
 catch-up, sync, and topic-scoped sorting ('T S *').
 
 ** Daemon (nnusd)
+
+*** On-demand MIME part materialization and direct saving (`article.part`).
+Added the 'article.part' RPC supporting direct atomic/append saving to
+disk ('part', 'raw', 'body', and Unix 'mbox' with '>From ' escaping and
+'mark[saved]' updates), broken-multipart header repair in memory,
+self-contained 'text/html' + 'cid:' staging on tmpfs (returning
+'stage_unavailable' without falling back to '/tmp'), deterministic
+session-quota notice degradation, and in-band transfer up to 64 MiB.
 
 *** Declarative article washing options on `article.get`.
 Extended 'article.get' with optional 'wash' toggles, 'headers: "none"',

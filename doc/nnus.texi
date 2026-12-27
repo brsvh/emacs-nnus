@@ -1093,6 +1093,7 @@ delegated Summary single and multi-key sequences (@kbd{C-h k},
 
 @menu
 * Article Washing::             Declarative washing and display toggles.
+* MIME Parts and Saving::       MIME buttons, saving, and repair.
 @end menu
 
 @node Article Washing
@@ -1145,11 +1146,13 @@ Reformat the @code{Date} header as Universal Time (@kbd{W T u},
 (@kbd{W T e}), original raw @code{Date} value (@kbd{W T o}), or custom
 user format via @code{nnus-article-date-user-format} (@kbd{W T s}).
 
-@item W M v
+@item W M b
+@itemx W M v
 @itemx W M h
 @itemx W M c
 @itemx W M w
-Inspect @acronym{MIME} structure: show every branch of
+Inspect @acronym{MIME} structure: view or toggle @acronym{MIME} part
+@var{n} (@kbd{W M b}, @kbd{b}, @kbd{K v}), show every branch of
 @code{multipart/alternative} (@kbd{W M v}), show clickable attachment
 jump buttons beneath headers (@kbd{W M h}), override charset decoding
 (@kbd{W M c}), or toggle @acronym{RFC} 2047 encoded-word decoding
@@ -1247,6 +1250,152 @@ sentences (@kbd{W C}), refill cited prose (@kbd{W w}) or long lines
 emphasis (@kbd{W e}), toggle body (@kbd{W b}) or header (@kbd{W B})
 buttons, or toggle @code{truncate-lines} in @file{*nnus-article*}
 (@kbd{W L}).
+@end table
+
+@node MIME Parts and Saving
+@section MIME Parts, Buttons, and Saving
+
+@cindex MIME parts
+@cindex MIME buttons
+@cindex saving articles
+@cindex piping articles
+  @code{nnus} handles @acronym{MIME} part extraction, article saving,
+piping, external viewing, and broken-multipart repair through the
+daemon @code{article.part} @acronym{RPC}.  Direct file saves
+(@kbd{K o}, @kbd{o}, @kbd{O *}, @kbd{X m}) stream bytes straight from
+@command{nnusd} to disk without copying multi-megabyte attachments
+through Emacs memory, and atomically record the persistent
+@code{saved} mark (@samp{S} in the Summary secondary mark column).
+
+  Temporary files needed for external viewers (@kbd{K e}) and
+@acronym{HTML} browsing with rewritten @code{cid:} inline images
+(@kbd{K H}) are staged strictly under
+@file{$XDG_RUNTIME_DIR/nnus/stage/@var{session}/} on @code{tmpfs},
+never falling back to @file{/tmp}.  When @env{XDG_RUNTIME_DIR} is
+unavailable, in-band transfers remain available up to 64 MiB while
+@kbd{K H} and @kbd{K e} refuse writing plaintext outside @code{tmpfs}.
+Parts exceeding the session staging quota degrade deterministically to
+a diagnostic notice block instead of exhausting memory.
+
+@defopt nnus-default-article-saver
+Default article saver function invoked by @kbd{o} and @kbd{O o}
+(@code{nnus-summary-save-article}).  The default value is
+@code{nnus-summary-save-article-mail}, which appends articles in
+standard Unix @file{mbox} format with @samp{From } envelope headers
+and @samp{>From } body escaping.
+@end defopt
+
+@defopt nnus-summary-pipe-output-default-command
+Default shell command used by @kbd{|} and @kbd{O p}
+(@code{nnus-summary-pipe-output}).  When @code{nil} (the default),
+prompt interactively for the command.
+@end defopt
+
+@defopt nnus-article-save-directory
+Default directory offered when prompting to save articles or
+@acronym{MIME} parts.  When @code{nil} (the default), use
+@code{default-directory}.
+@end defopt
+
+@defopt nnus-mime-external-viewer
+Optional external viewer program used by @kbd{K e} and MIME button
+@kbd{e}.  When @code{nil} (the default), consult
+@code{mailcap-mime-info} and fall back to @command{xdg-open}.
+@end defopt
+
+  All @kbd{K}, @kbd{O}, @kbd{X}, @kbd{b}, @kbd{o}, @kbd{C-o}, and
+@kbd{|} bindings work from both @file{*nnus-summary*} and
+@file{*nnus-article*} (via Article-to-Summary delegation):
+
+@table @kbd
+@item o
+@itemx O o
+@itemx O m
+@itemx C-o
+@itemx O f
+@itemx O F
+@itemx O b
+@itemx O B
+@itemx O p
+@itemx |
+Save or pipe Process/Prefix target articles (precedence: numeric
+prefix > active region > @samp{#} process marks > current article).
+@kbd{o} and @kbd{O o} invoke @code{nnus-default-article-saver};
+@kbd{O m} and @kbd{C-o} append in Unix @file{mbox} format; @kbd{O f}
+and @kbd{O F} append or overwrite raw @acronym{RFC} 5322 bytes;
+@kbd{O b} and @kbd{O B} append or overwrite article body bytes;
+@kbd{O p} and @kbd{|} pipe articles into a shell subprocess (honoring
+symbolic prefix @kbd{M-i r} for raw full headers).
+
+@item X m
+Batch-extract all @acronym{MIME} parts matching a media-type regular
+expression across Process/Prefix target articles into a chosen
+directory (@code{nnus-summary-save-parts}), generating unique
+non-colliding filenames.
+
+@item K b
+@itemx K m
+@itemx b
+@itemx K v
+@itemx K j
+Display clickable @acronym{MIME} buttons above every part in
+@file{*nnus-article*} (@kbd{K b}; with @kbd{C-u}, also expand all
+@code{multipart/alternative} branches), repair a broken boundary-split
+multipart article missing its @code{Content-Type} header in memory
+(@kbd{K m}), toggle viewing @acronym{MIME} part @var{n} (@kbd{b},
+@kbd{K v}, @kbd{W M b}), or jump directly to part @var{n} (@kbd{K j}).
+
+@item K o
+@itemx K O
+@itemx K c
+@itemx K i
+@itemx K e
+@itemx K t
+@itemx K C
+@itemx K |
+@itemx K H
+Operate on numbered @acronym{MIME} part @var{n} (prefix argument,
+default 1): save directly to disk (@kbd{K o}), save and strip
+(@kbd{K O}, refused cleanly on read-only @acronym{NNTP} groups), copy
+into a dedicated buffer (@kbd{K c}), toggle inlining in
+@file{*nnus-article*} (@kbd{K i}), view externally asynchronously via
+@code{tmpfs} staging (@kbd{K e}), reinterpret as another media type
+(@kbd{K t}) or charset (@kbd{K C}), pipe part bytes into a shell
+command (@kbd{K |}), or stage @code{text/html} parts and @code{cid:}
+images for external @acronym{WWW} browsing (@kbd{K H}; prefix omits
+headers).
+@end table
+
+  When point in @file{*nnus-article*} rests directly on a clickable
+@acronym{MIME} part button (attachments or buttons enabled by
+@kbd{K b}), @code{nnus-article-mime-button-map} activates local
+single-key part commands:
+
+@table @kbd
+@item @key{RET}
+@itemx <mouse-2>
+@itemx <down-mouse-3>
+@itemx .
+Toggle viewing or inlining the part (@kbd{@key{RET}},
+@kbd{<mouse-2>}), open a graphical context menu
+(@kbd{<down-mouse-3>}), or choose an action by completion (@kbd{.}).
+
+@item o
+@itemx C-o
+@itemx i
+@itemx c
+@itemx |
+@itemx E
+@itemx e
+@itemx v
+@itemx t
+@itemx C
+Save part (@kbd{o}), save and strip (@kbd{C-o}, refused on read-only
+@acronym{NNTP} groups), toggle inline display (@kbd{i}), copy into a
+new buffer (@kbd{c}), pipe to a shell command (@kbd{|}), view
+internally (@kbd{E}), launch external viewer (@kbd{e}), choose a
+custom viewer command (@kbd{v}), view as another @acronym{MIME} type
+(@kbd{t}), or decode with an explicit charset (@kbd{C}).
 @end table
 
 @node NNTP Support
