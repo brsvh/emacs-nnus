@@ -978,5 +978,367 @@
           (nnus-test-stop-daemon daemon)
           (ignore-errors (delete-directory dir t)))))))
 
+(ert-deftest nnus-article-mime-and-save-keymap-audit-p ()
+  "All 40 MIME part, button, and saving bindings resolve cleanly."
+  (let ((sum-expected
+         '(("C-o" . nnus-summary-save-article-mail)
+           ("o" . nnus-summary-save-article)
+           ("O o" . nnus-summary-save-article)
+           ("O m" . nnus-summary-save-article-mail)
+           ("O f" . nnus-summary-save-article-file)
+           ("O F" . nnus-summary-write-article-file)
+           ("O b" . nnus-summary-save-article-body-file)
+           ("O B" . nnus-summary-write-article-body-file)
+           ("O p" . nnus-summary-pipe-output)
+           ("|" . nnus-summary-pipe-output)
+           ("X m" . nnus-summary-save-parts)
+           ("b" . nnus-article-view-part)
+           ("W M b" . nnus-article-view-part)
+           ("K v" . nnus-article-view-part)
+           ("K b" . nnus-summary-display-buttonized)
+           ("K j" . nnus-article-jump-to-part)
+           ("K o" . nnus-article-save-part)
+           ("K O" . nnus-article-save-part-and-strip)
+           ("K c" . nnus-article-copy-part)
+           ("K i" . nnus-article-inline-part)
+           ("K e" . nnus-article-view-part-externally)
+           ("K t" . nnus-article-view-part-as-type)
+           ("K C" . nnus-article-view-part-as-charset)
+           ("K |" . nnus-article-pipe-part)
+           ("K H" . nnus-article-browse-html-article)
+           ("K m" . nnus-summary-repair-multipart)))
+        (btn-expected
+         '(("RET" . nnus-article-press-button)
+           ("<mouse-2>" . nnus-article-push-button)
+           ("<down-mouse-3>" . nnus-mime-button-menu)
+           ("." . nnus-mime-action-on-part)
+           ("|" . nnus-mime-pipe-part)
+           ("e" . nnus-mime-view-part-externally)
+           ("E" . nnus-mime-view-part-internally)
+           ("i" . nnus-mime-inline-part)
+           ("c" . nnus-mime-copy-part)
+           ("C-o" . nnus-mime-save-part-and-strip)
+           ("o" . nnus-mime-save-part)
+           ("C" . nnus-mime-view-part-as-charset)
+           ("t" . nnus-mime-view-part-as-type)
+           ("v" . nnus-mime-view-part))))
+    (dolist (pair sum-expected)
+      (should (eq (keymap-lookup nnus-summary-mode-map (car pair))
+                  (cdr pair))))
+    (dolist (pair btn-expected)
+      (should (eq (keymap-lookup nnus-article-mime-button-map
+                                 (car pair))
+                  (cdr pair))))
+    (dolist (pfx '("K" "O" "X" "b" "o" "C-o" "|"))
+      (should (eq (keymap-lookup nnus-article-mode-map pfx)
+                  #'nnus-article-read-summary-keys)))))
+
+(ert-deftest nnus-article-live-mime-parts-buttons-and-saving-p ()
+  "End-to-end MIME parts, buttons, saving, repair, and `X m' via nnusd."
+  (let* ((nnusd (nnus-test-find-nnusd))
+         (nnusctl (nnus-test-find-nnusctl nnusd)))
+    (if (not (and nnusd nnusctl))
+        (ert-skip "Set NNUSD_BIN to run live MIME parts test")
+      (let* ((dir (make-temp-file "nnus-mime-live-" t))
+             (db (expand-file-name "meta.sqlite" dir))
+             (sock (expand-file-name "nnusd.sock" dir))
+             (tsv (expand-file-name "ov.tsv" dir))
+             (out-dir (expand-file-name "saved" dir))
+             (orig-alist display-buffer-alist)
+             (nnus-socket-file sock)
+             (nnus-remote-wait-policy 'wait-explicit)
+             (nnus-large-newsgroup nil)
+             (nnus-auto-select-first nil)
+             (nnus-article-save-directory out-dir)
+             (nnus-window--saved-config nil)
+             (gbk-b64 (base64-encode-string
+                       (unibyte-string #xd6 #xd0 #xce #xc4 #xb8 #xbd
+                                       #xbc #xfe)
+                       t))
+             (tiny-png-b64
+              (concat
+               "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQV"
+               "R42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="))
+             (raw1
+              (concat
+               "From: Alice <alice@example.org>\r\n"
+               "Newsgroups: comp.mime\r\n"
+               "Subject: Rich MIME bundle\r\n"
+               "Date: Mon, 01 Dec 2025 10:00:00 +0000\r\n"
+               "Message-ID: <mime-1@ex>\r\n"
+               "MIME-Version: 1.0\r\n"
+               "Content-Type: multipart/mixed; boundary=\"MIX\"\r\n\r\n"
+               "--MIX\r\n"
+               "Content-Type: text/plain; charset=utf-8\r\n\r\n"
+               "From line in body for mbox escaping.\r\n"
+               "--MIX\r\n"
+               "Content-Type: application/pdf; name=\"spec.pdf\"\r\n"
+               "Content-Disposition: attachment; filename=\"spec.pdf\"\r\n"
+               "Content-Transfer-Encoding: base64\r\n\r\n"
+               "JVBERi0xLjQKJVRlc3QK\r\n"
+               "--MIX\r\n"
+               "Content-Type: application/octet-stream; "
+               "name=\"gbk-note.txt\"\r\n"
+               "Content-Disposition: attachment; "
+               "filename=\"gbk-note.txt\"\r\n"
+               "Content-Transfer-Encoding: base64\r\n\r\n"
+               gbk-b64 "\r\n"
+               "--MIX\r\n"
+               "Content-Type: multipart/related; boundary=\"REL\"\r\n\r\n"
+               "--REL\r\n"
+               "Content-Type: text/html; charset=utf-8\r\n\r\n"
+               "<p>See <img src=\"cid:logo@ex\"> HTML</p>\r\n"
+               "--REL\r\n"
+               "Content-Type: image/png; name=\"logo.png\"\r\n"
+               "Content-ID: <logo@ex>\r\n"
+               "Content-Transfer-Encoding: base64\r\n\r\n"
+               tiny-png-b64 "\r\n"
+               "--REL--\r\n"
+               "--MIX--\r\n"))
+             (raw2
+              (concat
+               "From: Bob <bob@example.org>\r\n"
+               "Newsgroups: comp.mime\r\n"
+               "Subject: Broken multipart missing header\r\n"
+               "Date: Mon, 01 Dec 2025 11:00:00 +0000\r\n"
+               "Message-ID: <mime-2@ex>\r\n\r\n"
+               "--BROKEN77\r\n"
+               "Content-Type: text/plain; charset=utf-8\r\n\r\n"
+               "Body inside broken multipart.\r\n"
+               "--BROKEN77\r\n"
+               "Content-Type: application/pdf; name=\"repaired.pdf\"\r\n"
+               "Content-Disposition: attachment; "
+               "filename=\"repaired.pdf\"\r\n"
+               "Content-Transfer-Encoding: base64\r\n\r\n"
+               "JVBERi0xLjQK\r\n"
+               "--BROKEN77--\r\n"))
+             (articles (list (cons "<mime-1@ex>" raw1)
+                             (cons "<mime-2@ex>" raw2)))
+             (mock-srv nil)
+             (mock-port nil)
+             (daemon nil)
+             (copy-buf nil))
+        (make-directory out-dir t)
+        (let ((process-environment (nnus-test-sandbox-env dir)))
+          (unwind-protect
+              (progn
+                (setq mock-srv
+                      (make-network-process
+                       :name "nnus-mime-mock-nntp"
+                       :server t
+                       :host "127.0.0.1"
+                       :service 0
+                       :family 'ipv4
+                       :coding 'raw-text
+                       :noquery t
+                       :log (lambda (_s client _msg)
+                              (process-send-string
+                               client "201 mock ready\r\n"))
+                       :filter
+                       (lambda (proc chunk)
+                         (dolist (line (split-string chunk "\r?\n" t))
+                           (cond
+                            ((string-match-p "\\`CAPABILITIES\\b" line)
+                             (process-send-string
+                              proc
+                              "101 Caps:\r\nVERSION 2\r\nREADER\r\n.\r\n"))
+                            ((string-match-p "\\`MODE READER\\b" line)
+                             (process-send-string proc "201 ok\r\n"))
+                            ((string-match "\\`ARTICLE \\(<[^>]+>\\)"
+                                           line)
+                             (let* ((mid (match-string 1 line))
+                                    (raw (cdr (assoc mid articles))))
+                               (if raw
+                                   (process-send-string
+                                    proc
+                                    (concat "220 0 " mid "\r\n"
+                                            raw ".\r\n"))
+                                 (process-send-string
+                                  proc "430 missing\r\n"))))
+                            ((string-match-p "\\`QUIT\\b" line)
+                             (process-send-string proc "205 bye\r\n")
+                             (delete-process proc))
+                            (t
+                             (process-send-string proc "500 err\r\n")))))))
+                (setq mock-port (process-contact mock-srv :service))
+                (let ((cfg-dir (expand-file-name "nnus" dir)))
+                  (make-directory cfg-dir t)
+                  (with-temp-file (expand-file-name "config.toml" cfg-dir)
+                    (insert
+                     (format
+                      (concat "[servers.mock]\n"
+                              "kind = \"nntp\"\n"
+                              "host = \"127.0.0.1\"\n"
+                              "port = %d\n"
+                              "tls = \"none\"\n"
+                              "compress = \"off\"\n")
+                      mock-port))))
+                (with-temp-file tsv
+                  (insert
+                   (concat
+                    "comp.mime\t1\tRich MIME bundle\tAlice\t"
+                    "Mon, 01 Dec 2025 10:00:00 +0000\t<mime-1@ex>\t\t"
+                    "600\t20\tXref: mock comp.mime:1\n"
+                    "comp.mime\t2\tBroken multipart missing header\tBob\t"
+                    "Mon, 01 Dec 2025 11:00:00 +0000\t<mime-2@ex>\t\t"
+                    "350\t12\tXref: mock comp.mime:2\n")))
+                (should
+                 (= 0 (call-process
+                       nnusctl nil nil nil
+                       "db" "import-tsv" tsv
+                       "--server" "mock"
+                       "--db" db)))
+                (setq daemon (nnus-test-start-daemon
+                              "nnusd-mime-live" nnusd sock db))
+                (let ((sbuf (nnus-summary-open :group 1 :all t)))
+                  (with-current-buffer sbuf
+                    (nnus-summary-next-page)
+                    (let ((abuf (get-buffer nnus-article-buffer-name)))
+                      ;; `K b' buttonizes every part.
+                      (nnus-summary-display-buttonized)
+                      (with-current-buffer abuf
+                        (let ((txt (buffer-string)))
+                          (should (string-match-p "\\[1\\. text/plain" txt))
+                          (should (string-match-p
+                                   "\\[2\\. application/pdf; spec\\.pdf"
+                                   txt))))
+                      ;; `K j' jumps to part 2 button with button map.
+                      (nnus-article-jump-to-part 2)
+                      (with-current-buffer abuf
+                        (should (eql (get-text-property
+                                      (point) 'nnus-part-id)
+                                     2))
+                        (should (eq (get-text-property (point) 'keymap)
+                                    nnus-article-mime-button-map))
+                        ;; `C-o' on read-only NNTP refuses cleanly.
+                        (should-error
+                         (nnus-mime-save-part-and-strip)
+                         :type 'user-error)
+                        ;; `o' saves PDF part cleanly.
+                        (let ((pdf-out (expand-file-name
+                                        "btn-spec.pdf" out-dir)))
+                          (nnus-mime-save-part pdf-out)
+                          (should (file-exists-p pdf-out))
+                          (with-temp-buffer
+                            (insert-file-contents-literally pdf-out)
+                            (should (string-prefix-p
+                                     "%PDF-1.4\n" (buffer-string))))))
+                      ;; `K O' refuses cleanly on read-only group.
+                      (should-error
+                       (nnus-article-save-part-and-strip 2)
+                       :type 'user-error)
+                      ;; `K C' decodes GBK part #3 to UTF-8 inline.
+                      (nnus-article-view-part-as-charset 3 "gbk")
+                      (with-current-buffer abuf
+                        (should (string-match-p "中文附件" (buffer-string))))
+                      ;; `K i' toggles part #3 inline off cleanly.
+                      (nnus-article-inline-part 3)
+                      (with-current-buffer abuf
+                        (should-not (string-match-p
+                                     "中文附件" (buffer-string))))
+                      ;; `K c' copies part #2 into a dedicated buffer.
+                      (setq copy-buf (nnus-article-copy-part 2))
+                      (should (buffer-live-p copy-buf))
+                      (with-current-buffer copy-buf
+                        (should (string-prefix-p
+                                 "%PDF-1.4\n" (buffer-string))))
+                      ;; Close copied buffer and return to Summary window.
+                      (kill-buffer copy-buf)
+                      (setq copy-buf nil)
+                      (pop-to-buffer sbuf)
+                      ;; `K |' pipes part #2 bytes into `wc -c'.
+                      (nnus-article-pipe-part 2 "wc -c")
+                      (with-current-buffer "*Shell Command Output*"
+                        (should (= (string-to-number
+                                    (string-trim (buffer-string)))
+                                   15)))
+                      ;; Without XDG_RUNTIME_DIR (stripped by sandbox),
+                      ;; `K H' and `K e' refuse `/tmp' fallback cleanly.
+                      (should-error
+                       (nnus-article-browse-html-article)
+                       :type 'user-error)
+                      (should-error
+                       (nnus-article-view-part-externally 2)
+                       :type 'user-error)
+                      ;; Mocked tmpfs stage reply verifies `K H' URL.
+                      (let ((opened nil)
+                            (fake-html (expand-file-name
+                                        "staged.html" out-dir)))
+                        (with-temp-file fake-html
+                          (insert "<p>OK</p>"))
+                        (cl-letf (((symbol-function 'nnus-ipc-call)
+                                   (lambda (_m _p)
+                                     (cons (list :mode "stage"
+                                                 :file fake-html)
+                                           "")))
+                                  ((symbol-function 'browse-url)
+                                   (lambda (u &rest _) (setq opened u))))
+                          (nnus-article-browse-html-article)
+                          (should (equal opened
+                                         (concat "file://" fake-html)))))
+                      ;; `o' / `O m' / `O f' / `O F' / `O b' / `O B' / `|'
+                      (let ((mb (expand-file-name "art.mbox" out-dir))
+                            (rf (expand-file-name "art.raw" out-dir))
+                            (bf (expand-file-name "art.body" out-dir)))
+                        (nnus-summary-save-article nil mb)
+                        (with-temp-buffer
+                          (insert-file-contents mb)
+                          (should (string-match-p
+                                   "^From alice@example\\.org "
+                                   (buffer-string)))
+                          (should (string-match-p
+                                   "\n>From line in body"
+                                   (buffer-string))))
+                        ;; Saved secondary mark `S' is now set in Summary.
+                        (let ((row (nnus-summary--row-at-point)))
+                          (should (/= (logand
+                                       (nnus-summary--row-mflags row)
+                                       nnus-summary--mflag-saved)
+                                      0)))
+                        (nnus-summary-write-article-file nil rf)
+                        (nnus-summary-save-article-file nil rf)
+                        (with-temp-buffer
+                          (insert-file-contents rf)
+                          (should (= (count-matches
+                                      "^Message-ID: <mime-1@ex>"
+                                      (point-min) (point-max))
+                                     2)))
+                        (nnus-summary-write-article-body-file nil bf)
+                        (nnus-summary-save-article-body-file nil bf)
+                        (with-temp-buffer
+                          (insert-file-contents bf)
+                          (should-not (string-match-p
+                                       "^Subject:" (buffer-string)))
+                          (should (string-match-p
+                                   "From line in body" (buffer-string))))
+                        (nnus-summary-pipe-output nil "grep -c '^Subject:'")
+                        (with-current-buffer "*Shell Command Output*"
+                          (should (= (string-to-number
+                                      (string-trim (buffer-string)))
+                                     1))))
+                      ;; `X m' batch extracts PDF parts into directory.
+                      (let ((xm-dir (expand-file-name "xm" out-dir)))
+                        (should (= (nnus-summary-save-parts
+                                    "application/pdf" xm-dir)
+                                   1))
+                        (should (file-exists-p
+                                 (expand-file-name "spec.pdf" xm-dir))))
+                      ;; Article #2: `K m' repairs broken multipart.
+                      (nnus-summary-next-article 1)
+                      (nnus-summary-repair-multipart)
+                      (with-current-buffer abuf
+                        (should (string-match-p
+                                 "repaired\\.pdf" (buffer-string))))))
+                  (nnus-summary-exit)))
+            (when (buffer-live-p copy-buf)
+              (kill-buffer copy-buf))
+            (nnus-article-close)
+            (nnus-ipc-close-connection)
+            (setq display-buffer-alist orig-alist)
+            (when (and mock-srv (process-live-p mock-srv))
+              (delete-process mock-srv))
+            (nnus-test-stop-daemon daemon)
+            (ignore-errors (delete-directory dir t))))))))
+
 (provide 'nnus-article-tests)
 ;;; nnus-article-tests.el ends here

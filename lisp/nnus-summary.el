@@ -52,8 +52,21 @@
                   (key label &optional arg))
 (declare-function nnus-article--apply-headers-mode "nnus-article"
                   (mode))
+(declare-function nnus-article--wash-context "nnus-article" ())
+(declare-function nnus-article--redisplay-washed "nnus-article"
+                  (ctx &optional preserve-pos))
+(declare-function nnus-article--reply-bytes "nnus-article" (reply))
+(declare-function nnus-article--pipe-bytes-to-command "nnus-article"
+                  (bytes command &optional out))
+(declare-function nnus-article--default-part-filename "nnus-article"
+                  (aid part))
+(declare-function nnus-article--sync-saved-mark "nnus-article"
+                  (sum aid res))
 (defvar nnus-article-verbose-headers)
+(defvar nnus-article-save-directory)
 (defvar nnus-article--buttonize-body)
+(defvar nnus-article--mime-buttons-all)
+(defvar nnus-article--wash)
 
 (eval-and-compile
   (dolist (fn '(nnus-article-remove-leading-whitespace
@@ -116,7 +129,18 @@
                 nnus-article-emphasize
                 nnus-article-treat-overstrike
                 nnus-article-add-buttons-to-head
-                nnus-article-add-buttons))
+                nnus-article-add-buttons
+                nnus-article-view-part
+                nnus-article-jump-to-part
+                nnus-article-save-part
+                nnus-article-save-part-and-strip
+                nnus-article-copy-part
+                nnus-article-inline-part
+                nnus-article-view-part-externally
+                nnus-article-view-part-as-type
+                nnus-article-view-part-as-charset
+                nnus-article-pipe-part
+                nnus-article-browse-html-article))
     (unless (fboundp fn)
       (autoload fn "nnus-article" nil t))))
 (declare-function nnus-bug "nnus-group" ())
@@ -203,6 +227,29 @@ move to the immediately adjacent row instead."
 (defcustom nnus-summary-stop-at-end-of-message nil
   "When non-nil, `SPC' stops at end of message instead of advancing."
   :type 'boolean
+  :group 'nnus)
+
+(defcustom nnus-default-article-saver #'nnus-summary-save-article-mail
+  "Default article saver function called by `o' and `O o'.
+Defaults to `nnus-summary-save-article-mail' (Unix mbox format)."
+  :type '(choice (function-item :tag "Unix mbox file"
+                                nnus-summary-save-article-mail)
+                 (function-item :tag "Append raw RFC 5322 file"
+                                nnus-summary-save-article-file)
+                 (function-item :tag "Overwrite raw RFC 5322 file"
+                                nnus-summary-write-article-file)
+                 (function-item :tag "Append body file"
+                                nnus-summary-save-article-body-file)
+                 (function-item :tag "Overwrite body file"
+                                nnus-summary-write-article-body-file)
+                 function)
+  :group 'nnus)
+
+(defcustom nnus-summary-pipe-output-default-command nil
+  "Default shell command used by `nnus-summary-pipe-output' (`|').
+When nil, prompt interactively for the command."
+  :type '(choice (const :tag "Prompt each time" nil)
+                 string)
   :group 'nnus)
 
 (defvar nnus-article-buffer-name)
@@ -579,6 +626,9 @@ Returns a plist `(:all BOOL :last INT-OR-NIL)' or nil if aborted."
          (exp (/= (logand mflags nnus-summary--mflag-expirable) 0))
          (unseen (/= (logand mflags nnus-summary--mflag-unseen) 0))
          (replied (/= (logand mflags nnus-summary--mflag-replied) 0))
+         (forwarded
+          (/= (logand mflags nnus-summary--mflag-forwarded) 0))
+         (saved (/= (logand mflags nnus-summary--mflag-saved) 0))
          (persist
           (/= (logand mflags nnus-summary--mflag-persistent) 0))
          (proc (/= (logand mflags nnus-summary--mflag-processable) 0))
@@ -592,6 +642,8 @@ Returns a plist `(:all BOOL :last INT-OR-NIL)' or nil if aborted."
               (t "O")))
          (c2 (cond
               (replied "A")
+              (forwarded "F")
+              (saved "S")
               (unseen ".")
               (t " ")))
          (c3 (cond
@@ -4016,6 +4068,281 @@ LABEL is used in the echo-area feedback message."
   (interactive)
   (nnus-summary--reopen-with-extra nil t "dormant"))
 
+;;;; Article saving, piping, and MIME commands (`O *`, `X m`, `K b/m`)
+
+(defun nnus-summary--resolve-work-aids (&optional arg)
+  "Resolve Process/Prefix target `aid' vector for prefix ARG.
+Follows classic precedence: numeric ARG > active region > `#` process
+marks (pushed and cleared) > current article."
+  (unless nnus-summary--view
+    (user-error "No active summary view"))
+  (let* ((targets (nnus-summary--work-targets arg))
+         (res (nnus-summary--process-rpc "list" targets))
+         (aids (or (plist-get res :resolved) [])))
+    (when (= (length aids) 0)
+      (user-error "No articles selected"))
+    (when (and (plist-get targets :process)
+               (> nnus-summary--process-count 0))
+      (nnus-summary--process-rpc "kill")
+      (nnus-summary--apply-local-mflags
+       'all
+       (lambda (mf)
+         (logand mf (lognot nnus-summary--mflag-processable)))))
+    (when (use-region-p)
+      (deactivate-mark))
+    aids))
+
+(defun nnus-summary--default-save-file (format)
+  "Compute a default filename for saving in FORMAT."
+  (require 'nnus-article)
+  (let* ((dir (or nnus-article-save-directory default-directory))
+         (base (if (and (stringp nnus-summary--group-name)
+                        (not (string-empty-p nnus-summary--group-name)))
+                   nnus-summary--group-name
+                 "nnus-saved"))
+         (name (pcase format
+                 ("mbox" (concat base ".mbox"))
+                 ("body" (concat base ".txt"))
+                 (_ base))))
+    (expand-file-name name dir)))
+
+(defun nnus-summary--save-articles-with-format
+    (format append &optional arg filename)
+  "Save Process/Prefix articles for ARG in FORMAT to FILENAME.
+When APPEND is non-nil, append to FILENAME; when nil, overwrite on the
+first article and append subsequent articles in the batch."
+  (require 'nnus-article)
+  (let* ((aids (nnus-summary--resolve-work-aids arg))
+         (def-file (nnus-summary--default-save-file format))
+         (def-dir (file-name-directory def-file))
+         (def-name (file-name-nondirectory def-file))
+         (dest
+          (expand-file-name
+           (or filename
+               (read-file-name
+                (format "%s %d article%s (%s) to: "
+                        (if append "Append" "Write")
+                        (length aids)
+                        (if (= (length aids) 1) "" "s")
+                        format)
+                def-dir def-file nil def-name))))
+         (final (if (file-directory-p dest)
+                    (expand-file-name def-name dest)
+                  dest))
+         (total-bytes 0)
+         (first t))
+    (seq-doseq (aid aids)
+      (let* ((eff-append (or append (not first)))
+             (params (list :aid aid
+                           :op "save"
+                           :format format
+                           :dest final
+                           :append (if eff-append t :false)
+                           :mark_saved t
+                           :fetch t)))
+        (when nnus-summary--view
+          (setq params (plist-put params :view nnus-summary--view)))
+        (when nnus-summary--gid
+          (setq params (plist-put params :group nnus-summary--gid)))
+        (let* ((reply (nnus-ipc-call "article.part" params))
+               (res (car reply)))
+          (setq total-bytes (+ total-bytes
+                               (or (plist-get res :bytes) 0))
+                first nil)
+          (nnus-article--sync-saved-mark (current-buffer) aid res))))
+    (message "Saved %d article%s to %s (%d bytes)"
+             (length aids) (if (= (length aids) 1) "" "s")
+             final total-bytes)
+    final))
+
+;;;###autoload
+(defun nnus-summary-save-article (&optional arg filename)
+  "Save Process/Prefix articles for ARG using `nnus-default-article-saver'.
+Optional FILENAME skips the interactive file prompt."
+  (interactive "P")
+  (if filename
+      (funcall nnus-default-article-saver arg filename)
+    (funcall nnus-default-article-saver arg)))
+
+;;;###autoload
+(defun nnus-summary-save-article-mail (&optional arg filename)
+  "Append Process/Prefix articles for ARG in Unix mbox format to FILENAME."
+  (interactive "P")
+  (nnus-summary--save-articles-with-format "mbox" t arg filename))
+
+;;;###autoload
+(defun nnus-summary-save-article-file (&optional arg filename)
+  "Append Process/Prefix articles for ARG as raw RFC 5322 to FILENAME."
+  (interactive "P")
+  (nnus-summary--save-articles-with-format "raw" t arg filename))
+
+;;;###autoload
+(defun nnus-summary-write-article-file (&optional arg filename)
+  "Write Process/Prefix articles for ARG as raw RFC 5322 to FILENAME.
+Overwrites FILENAME when it already exists."
+  (interactive "P")
+  (nnus-summary--save-articles-with-format "raw" nil arg filename))
+
+;;;###autoload
+(defun nnus-summary-save-article-body-file (&optional arg filename)
+  "Append Process/Prefix article bodies for ARG to FILENAME."
+  (interactive "P")
+  (nnus-summary--save-articles-with-format "body" t arg filename))
+
+;;;###autoload
+(defun nnus-summary-write-article-body-file (&optional arg filename)
+  "Write Process/Prefix article bodies for ARG to FILENAME.
+Overwrites FILENAME when it already exists."
+  (interactive "P")
+  (nnus-summary--save-articles-with-format "body" nil arg filename))
+
+;;;###autoload
+(defun nnus-summary-pipe-output (&optional arg command)
+  "Pipe Process/Prefix articles for ARG into shell COMMAND (`|', `O p').
+Honors `nnus-summary-pipe-output-default-command' and symbolic prefix
+`r' (raw full RFC 5322 headers)."
+  (interactive "P")
+  (require 'nnus-article)
+  (let* ((aids (nnus-summary--resolve-work-aids arg))
+         (cmd (or command
+                  nnus-summary-pipe-output-default-command
+                  (read-shell-command
+                   (format "Pipe %d article%s to command: "
+                           (length aids)
+                           (if (= (length aids) 1) "" "s")))))
+         (fmt (if (memq nnus-summary--symbolic-arg '(?b b))
+                  "body"
+                "raw"))
+         (chunks nil))
+    (when (string-empty-p (string-trim cmd))
+      (user-error "Shell command must not be empty"))
+    (seq-doseq (aid aids)
+      (let* ((reply (nnus-ipc-call
+                     "article.part"
+                     (list :aid aid
+                           :op "pipe"
+                           :format fmt
+                           :fetch t)))
+             (got (nnus-article--reply-bytes reply)))
+        (when (eq (car got) 'notice)
+          (user-error "%s" (cdr got)))
+        (push (cdr got) chunks)))
+    (let ((payload (apply #'concat (nreverse chunks))))
+      (nnus-article--pipe-bytes-to-command payload cmd))))
+
+(defun nnus-summary--unique-part-path (dir name)
+  "Return a non-colliding file path for NAME inside DIR."
+  (let* ((cand (expand-file-name name dir))
+         (stem (file-name-sans-extension name))
+         (ext (file-name-extension name t))
+         (n 2))
+    (while (file-exists-p cand)
+      (setq cand (expand-file-name
+                  (format "%s-%d%s" stem n (or ext ""))
+                  dir)
+            n (1+ n)))
+    cand))
+
+;;;###autoload
+(defun nnus-summary-save-parts (type dir &optional arg reverse)
+  "Save MIME parts matching regexp TYPE to DIR for Process/Prefix ARG.
+When REVERSE is non-nil, save parts whose MIME type does not match TYPE."
+  (interactive
+   (list (read-string "Save MIME parts matching regexp (default .*): "
+                      nil nil ".*")
+         (read-directory-name
+          "Save parts into directory: "
+          (progn
+            (require 'nnus-article)
+            (or nnus-article-save-directory default-directory)))
+         current-prefix-arg))
+  (require 'nnus-article)
+  (let* ((rx (if (string-empty-p (string-trim (or type "")))
+                 ".*"
+               type))
+         (target-dir (expand-file-name dir))
+         (aids (nnus-summary--resolve-work-aids arg))
+         (saved 0))
+    (unless (file-directory-p target-dir)
+      (make-directory target-dir t))
+    (seq-doseq (aid aids)
+      (let* ((reply (nnus-ipc-call
+                     "article.get"
+                     (list :aid aid
+                           :headers "standard"
+                           :select :false
+                           :fetch t)))
+             (parts (or (plist-get (car reply) :parts) [])))
+        (seq-doseq (part parts)
+          (let* ((mime (or (plist-get part :mime) ""))
+                 (pid (plist-get part :id))
+                 (matched (if reverse
+                              (not (string-match-p rx mime))
+                            (string-match-p rx mime))))
+            (when (and pid matched)
+              (let* ((fname (nnus-article--default-part-filename
+                             aid part))
+                     (dest (nnus-summary--unique-part-path
+                            target-dir fname))
+                     (params (list :aid aid
+                                   :part pid
+                                   :op "save"
+                                   :format "part"
+                                   :dest dest
+                                   :append :false
+                                   :mark_saved t
+                                   :fetch t)))
+                (when nnus-summary--view
+                  (setq params (plist-put params :view
+                                          nnus-summary--view)))
+                (when nnus-summary--gid
+                  (setq params (plist-put params :group
+                                          nnus-summary--gid)))
+                (let ((sreply (nnus-ipc-call "article.part" params)))
+                  (nnus-article--sync-saved-mark
+                   (current-buffer) aid (car sreply))
+                  (setq saved (1+ saved)))))))))
+    (message "Saved %d MIME part%s matching %s into %s"
+             saved (if (= saved 1) "" "s") rx target-dir)
+    saved))
+
+;;;###autoload
+(defun nnus-summary-display-buttonized (&optional show-all-parts)
+  "Display `*nnus-article*' fully MIME-buttonized (`K b').
+With prefix argument SHOW-ALL-PARTS, also expand all branches of
+`multipart/alternative'."
+  (interactive "P")
+  (require 'nnus-article)
+  (let* ((ctx (nnus-article--wash-context))
+         (abuf (nth 1 ctx))
+         (same-p (nth 3 ctx))
+         (need-rpc (or (not same-p) (and show-all-parts t))))
+    (with-current-buffer abuf
+      (setq nnus-article--mime-buttons-all t)
+      (when show-all-parts
+        (setq nnus-article--wash
+              (plist-put (copy-sequence nnus-article--wash)
+                         :view_all_parts t))))
+    (if need-rpc
+        (nnus-article--redisplay-washed ctx t)
+      (nnus-article--refresh-buffer abuf t))
+    (message "Article MIME buttons: %s"
+             (if show-all-parts "all parts" "enabled"))))
+
+;;;###autoload
+(defun nnus-summary-repair-multipart ()
+  "Repair a broken multipart article missing `Content-Type' (`K m')."
+  (interactive)
+  (require 'nnus-article)
+  (let* ((ctx (nnus-article--wash-context))
+         (abuf (nth 1 ctx)))
+    (with-current-buffer abuf
+      (setq nnus-article--wash
+            (plist-put (copy-sequence nnus-article--wash)
+                       :repair_multipart t)))
+    (nnus-article--redisplay-washed ctx t)
+    (message "Repaired broken multipart structure")))
+
 ;;;; Keymap and major mode
 
 (defvar-keymap nnus-summary-wash-empty-map
@@ -4042,6 +4369,7 @@ LABEL is used in the echo-area feedback message."
 
 (defvar-keymap nnus-summary-wash-mime-map
   :doc "Sub-keymap for MIME decoding washes (`W M *')."
+  "b" #'nnus-article-view-part
   "v" #'nnus-article-view-all-parts
   "h" #'nnus-article-buttonize-attachments-in-header
   "c" #'nnus-article-decode-charset
@@ -4121,6 +4449,36 @@ LABEL is used in the echo-area feedback message."
   "B" #'nnus-article-add-buttons-to-head
   "b" #'nnus-article-add-buttons)
 
+(defvar-keymap nnus-summary-mime-map
+  :doc "Prefix keymap for MIME part commands (`K *')."
+  "b" #'nnus-summary-display-buttonized
+  "v" #'nnus-article-view-part
+  "j" #'nnus-article-jump-to-part
+  "o" #'nnus-article-save-part
+  "O" #'nnus-article-save-part-and-strip
+  "c" #'nnus-article-copy-part
+  "i" #'nnus-article-inline-part
+  "e" #'nnus-article-view-part-externally
+  "t" #'nnus-article-view-part-as-type
+  "C" #'nnus-article-view-part-as-charset
+  "|" #'nnus-article-pipe-part
+  "H" #'nnus-article-browse-html-article
+  "m" #'nnus-summary-repair-multipart)
+
+(defvar-keymap nnus-summary-save-map
+  :doc "Prefix keymap for article saving and piping (`O *')."
+  "o" #'nnus-summary-save-article
+  "m" #'nnus-summary-save-article-mail
+  "f" #'nnus-summary-save-article-file
+  "F" #'nnus-summary-write-article-file
+  "b" #'nnus-summary-save-article-body-file
+  "B" #'nnus-summary-write-article-body-file
+  "p" #'nnus-summary-pipe-output)
+
+(defvar-keymap nnus-summary-extract-map
+  :doc "Prefix keymap for MIME part batch extraction (`X *')."
+  "m" #'nnus-summary-save-parts)
+
 (defvar-keymap nnus-summary-mode-map
   :doc "Keymap for `nnus-summary-mode'."
   "<remap> <self-insert-command>" #'undefined
@@ -4172,6 +4530,13 @@ LABEL is used in the echo-area feedback message."
   "A g" #'nnus-summary-show-article
   "t" #'nnus-summary-toggle-header
   "W" nnus-summary-wash-map
+  "K" nnus-summary-mime-map
+  "O" nnus-summary-save-map
+  "X" nnus-summary-extract-map
+  "b" #'nnus-article-view-part
+  "o" #'nnus-summary-save-article
+  "C-o" #'nnus-summary-save-article-mail
+  "|" #'nnus-summary-pipe-output
   "C-c C-r" #'nnus-summary-caesar-message
   "h" #'nnus-summary-select-article-buffer
   "s" #'nnus-summary-isearch-article

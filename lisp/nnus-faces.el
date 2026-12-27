@@ -286,6 +286,11 @@
   "Face for attachment summary lines in `*nnus-article*'."
   :group 'nnus-faces)
 
+(defface nnus-article-mime-button
+  '((t :inherit (bold underline)))
+  "Face for clickable MIME part buttons in `*nnus-article*'."
+  :group 'nnus-faces)
+
 (defface nnus-article-fold
   '((t :inherit (bold shadow)))
   "Face for collapsible quote and large-part toggle buttons."

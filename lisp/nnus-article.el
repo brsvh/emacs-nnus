@@ -34,6 +34,7 @@
 (require 'button)
 (require 'cl-lib)
 (require 'diff-mode)
+(require 'mailcap)
 (require 'nnus-faces)
 (require 'nnus-ipc)
 (require 'nnus-summary)
@@ -53,6 +54,11 @@
                   (&optional arg))
 (declare-function nnus-summary--apply-article-selection
                   "nnus-summary" (aid res))
+(declare-function nnus-summary--apply-local-mflags
+                  "nnus-summary" (aids fn))
+(declare-function nnus-summary--repaint-header-in-place
+                  "nnus-summary" ())
+(defvar nnus-summary--mflag-saved)
 
 (defcustom nnus-article-display-buttonized t
   "When non-nil, highlight URLs and fold toggles as clickable buttons."
@@ -102,6 +108,20 @@
 (defcustom nnus-article-proportional-fonts nil
   "When non-nil, use proportional fonts for rendered HTML prose."
   :type 'boolean
+  :group 'nnus)
+
+(defcustom nnus-article-save-directory nil
+  "Default directory when saving articles or MIME parts.
+When nil, default to the current `default-directory'."
+  :type '(choice (const :tag "Current directory" nil)
+                 directory)
+  :group 'nnus)
+
+(defcustom nnus-mime-external-viewer nil
+  "Optional external viewer command for MIME parts (`K e').
+When nil, look up `mailcap-mime-info' and fall back to `xdg-open'."
+  :type '(choice (const :tag "Auto-detect viewer" nil)
+                 string)
   :group 'nnus)
 
 (defvar nnus-article-buffer-name "*nnus-article*"
@@ -195,6 +215,12 @@
 
 (defvar-local nnus-article--show-images t
   "Non-nil when inline image parts are rendered (`W D W'/`W D D').")
+
+(defvar-local nnus-article--mime-buttons-all nil
+  "Non-nil when every MIME part shows a clickable button (`K b').")
+
+(defvar-local nnus-article--inlined-parts nil
+  "Alist mapping part IDs to on-demand inlined payload plists.")
 
 (defvar-local nnus-article--pending-att-spans nil
   "Header attachment button spans from layout to attach.")
@@ -408,6 +434,32 @@ When MAKE-BUTTONS is non-nil, wrap matches in `nnus-article-url'."
   'follow-link t
   'action #'nnus-article--jump-part-action
   'help-echo "RET or mouse-2: jump to MIME part")
+
+(defvar-keymap nnus-article-mime-button-map
+  :doc "Keymap active when point sits on a MIME part button."
+  "RET" #'nnus-article-press-button
+  "<mouse-2>" #'nnus-article-push-button
+  "<down-mouse-3>" #'nnus-mime-button-menu
+  "." #'nnus-mime-action-on-part
+  "|" #'nnus-mime-pipe-part
+  "e" #'nnus-mime-view-part-externally
+  "E" #'nnus-mime-view-part-internally
+  "i" #'nnus-mime-inline-part
+  "c" #'nnus-mime-copy-part
+  "C-o" #'nnus-mime-save-part-and-strip
+  "o" #'nnus-mime-save-part
+  "C" #'nnus-mime-view-part-as-charset
+  "t" #'nnus-mime-view-part-as-type
+  "v" #'nnus-mime-view-part)
+
+(define-button-type 'nnus-article-mime-part
+  'face 'nnus-article-mime-button
+  'follow-link t
+  'keymap nnus-article-mime-button-map
+  'action #'nnus-article--mime-button-action
+  'help-echo
+  (concat "RET: toggle; o: save; i: inline; c: copy; "
+          "|: pipe; e: external; .: act"))
 
 (defun nnus-article-collect-urls ()
   "Return the ordered list of URLs collected from `*nnus-article*'."
@@ -713,32 +765,66 @@ Unwrapped diffs and code stay verbatim; wrapped blocks wrap at WIDTH."
   :textui-layout #'nnus-article--verbatim-layout
   :textui-attach #'nnus-article--verbatim-attach)
 
-(defun nnus-article--attachment-layout (widget width)
-  "Format an attachment summary line for WIDGET within WIDTH columns."
-  (let* ((part (widget-get widget :part))
-         (pid (or (plist-get part :id) 0))
-         (name (or (plist-get part :name) "unnamed"))
-         (mime (or (plist-get part :mime) "application/octet-stream"))
-         (bytes (or (plist-get part :bytes) 0))
-         (line (format "[Attachment #%d: %s (%s, %d bytes)]"
-                       pid name mime bytes)))
-    (concat (nnus-wrap-text line (max 24 (1- (or width 72)))) "\n")))
+(defun nnus-article--format-size (bytes)
+  "Format integer BYTES as a concise human-readable byte string."
+  (let ((n (max 0 (or bytes 0))))
+    (cond
+     ((>= n (* 1024 1024)) (format "%.1f MiB" (/ (float n) 1048576.0)))
+     ((>= n 1024) (format "%.1f KiB" (/ (float n) 1024.0)))
+     (t (format "%d B" n)))))
 
-(defun nnus-article--attachment-attach (widget from to)
-  "Attach attachment summary WIDGET to FROM..TO."
+(defun nnus-article--mime-button-label (part)
+  "Format the bracketed MIME button label string for PART."
+  (let* ((pid (or (plist-get part :id) 0))
+         (mime (or (plist-get part :mime) "application/octet-stream"))
+         (name (plist-get part :name))
+         (bytes (or (plist-get part :bytes) 0))
+         (size-s (nnus-article--format-size bytes)))
+    (if (and (stringp name) (not (string-empty-p name)))
+        (format "[%d. %s; %s (%s)]" pid mime name size-s)
+      (format "[%d. %s (%s)]" pid mime size-s))))
+
+(defun nnus-article--mime-button-layout (widget width)
+  "Lay out a clickable MIME part button WIDGET within WIDTH columns."
+  (let* ((part (widget-get widget :part))
+         (label (nnus-article--mime-button-label part)))
+    (concat (nnus-wrap-text label (max 24 (1- (or width 72)))) "\n")))
+
+(defun nnus-article--mime-button-attach (widget from to)
+  "Attach MIME part button WIDGET to FROM..TO."
   (nnus-window-block-attach widget from to)
   (let* ((inhibit-read-only t)
          (buffer-undo-list t)
-         (pid (plist-get (widget-get widget :part) :id)))
-    (set-text-properties
+         (part (widget-get widget :part))
+         (pid (plist-get part :id))
+         (bend (max from (1- to))))
+    (add-text-properties
      from to
      (list 'nnus-part-id pid
-           'face 'nnus-article-attachment
+           'nnus-mime-part part
            'read-only t
-           'front-sticky t))))
+           'front-sticky t))
+    (when (< from bend)
+      (make-text-button from bend
+                        :type 'nnus-article-mime-part
+                        'nnus-part-id pid
+                        'nnus-mime-part part))))
+
+(define-widget 'nnus-article-mime-button 'default
+  "Top-level block widget rendering a clickable MIME part button."
+  :textui-layout #'nnus-article--mime-button-layout
+  :textui-attach #'nnus-article--mime-button-attach)
+
+(defun nnus-article--attachment-layout (widget width)
+  "Format an attachment MIME button for WIDGET within WIDTH columns."
+  (nnus-article--mime-button-layout widget width))
+
+(defun nnus-article--attachment-attach (widget from to)
+  "Attach attachment MIME button WIDGET to FROM..TO."
+  (nnus-article--mime-button-attach widget from to))
 
 (define-widget 'nnus-article-attachment 'default
-  "Top-level block widget for MIME attachment summaries."
+  "Top-level block widget for MIME attachment buttons."
   :textui-layout #'nnus-article--attachment-layout
   :textui-attach #'nnus-article--attachment-attach)
 
@@ -831,7 +917,62 @@ Unwrapped diffs and code stay verbatim; wrapped blocks wrap at WIDTH."
                 (unless (or no-blank starts-blank)
                   (push (list :type 'nnus-article-sep) items))))
             (setq first nil)
-            (push (nnus-article--part-widget part) items)))))
+            (let* ((pid (plist-get part :id))
+                   (kind (plist-get part :kind))
+                   (inlined (cdr (assq pid nnus-article--inlined-parts)))
+                   (is-att (or (equal kind "attachment")
+                               (and (equal kind "image")
+                                    (not (and (stringp
+                                               (plist-get part :file))
+                                              (file-readable-p
+                                               (plist-get part
+                                                          :file))))))))
+              (when (and nnus-article--mime-buttons-all (not is-att))
+                (push (list :type 'nnus-article-mime-button :part part)
+                      items))
+              (if (and inlined (not is-att))
+                  (let* ((notice-p (plist-get inlined :notice-p))
+                         (imime (or (plist-get inlined :mime)
+                                    (plist-get part :mime)
+                                    "text/plain"))
+                         (ikind (cond
+                                 (notice-p "notice")
+                                 ((member imime
+                                          '("text/x-diff"
+                                            "text/x-patch"))
+                                  "diff")
+                                 (t "text")))
+                         (ipart (list :id pid
+                                      :kind ikind
+                                      :mime imime
+                                      :bytes (or (plist-get inlined
+                                                            :bytes)
+                                                 0)
+                                      :text (or (plist-get inlined :text)
+                                                ""))))
+                    (push (nnus-article--part-widget ipart) items))
+                (push (nnus-article--part-widget part) items)
+                (when (and inlined is-att)
+                  (let* ((notice-p (plist-get inlined :notice-p))
+                         (imime (or (plist-get inlined :mime)
+                                    (plist-get part :mime)
+                                    "text/plain"))
+                         (ikind (cond
+                                 (notice-p "notice")
+                                 ((member imime
+                                          '("text/x-diff"
+                                            "text/x-patch"))
+                                  "diff")
+                                 (t "text")))
+                         (ipart (list :id pid
+                                      :kind ikind
+                                      :mime imime
+                                      :bytes (or (plist-get inlined
+                                                            :bytes)
+                                                 0)
+                                      :text (or (plist-get inlined :text)
+                                                ""))))
+                    (push (nnus-article--part-widget ipart) items)))))))))
     (or (nreverse items)
         (list (list :type 'nnus-article-headers
                     :headers nil
@@ -969,7 +1110,9 @@ HIDE-CITATION controls whether quote parts honor explicit folding."
         nnus-article--buttonize-body nnus-article-display-buttonized
         nnus-article--buttonize-headers nil
         nnus-article--header-attachments nil
-        nnus-article--show-images t))
+        nnus-article--show-images t
+        nnus-article--mime-buttons-all nil
+        nnus-article--inlined-parts nil))
 
 (defun nnus-article--wire-wash (wash)
   "Build wire-ready `:wash' plist from buffer WASH plist, or nil."
@@ -2055,6 +2198,757 @@ With prefix ARG, positive enables and non-positive disables."
   (interactive "P")
   (nnus-article--toggle-display-var
    'nnus-article--buttonize-body "Article buttons" arg))
+
+;;;; MIME parts, buttons, and saving (`K *`, `b`, button map)
+
+(defvar nnus-article--common-charsets
+  '("utf-8" "gbk" "gb18030" "big5" "iso-8859-1"
+    "windows-1252" "shift_jis" "euc-jp" "euc-kr" "koi8-r")
+  "Common MIME charsets offered when overriding part decoding.")
+
+(defvar nnus-article--common-mime-types
+  '("text/plain" "text/html" "text/x-diff" "text/x-patch"
+    "text/markdown" "application/json" "application/xml"
+    "application/pdf" "application/octet-stream"
+    "image/png" "image/jpeg" "image/gif" "image/webp")
+  "Common MIME media types offered for part type reinterpretation.")
+
+(defun nnus-article--sanitize-filename (name)
+  "Sanitize attachment filename NAME to a safe single basename."
+  (let* ((base (file-name-nondirectory (or name "")))
+         (clean (replace-regexp-in-string
+                 "[^[:alnum:]._+-]" "_" base)))
+    (if (or (string-empty-p clean)
+            (member clean '("." "..")))
+        "part.bin"
+      clean)))
+
+(defun nnus-article--default-part-filename (aid part)
+  "Compute a safe default filename for AID and MIME PART plist."
+  (let ((name (plist-get part :name))
+        (pid (or (plist-get part :id) 1))
+        (mime (or (plist-get part :mime) "application/octet-stream")))
+    (if (and (stringp name) (not (string-empty-p name)))
+        (nnus-article--sanitize-filename name)
+      (let ((ext (pcase mime
+                   ("text/plain" "txt")
+                   ("text/html" "html")
+                   ((or "text/x-diff" "text/x-patch") "patch")
+                   ("application/pdf" "pdf")
+                   ("application/json" "json")
+                   ("image/png" "png")
+                   ((or "image/jpeg" "image/jpg") "jpg")
+                   ("image/gif" "gif")
+                   (_ "bin"))))
+        (format "article-%d-part-%d.%s" aid pid ext)))))
+
+(defun nnus-article--ensure-part-context (&optional part-num)
+  "Return `(CTX PART)' for PART-NUM (or part at point / first part).
+Ensures `*nnus-article*' has decoded the selected article before
+resolving PART.  Signals `user-error' if PART-NUM does not exist."
+  (let* ((ctx (nnus-article--wash-context))
+         (sum (nth 0 ctx))
+         (abuf (nth 1 ctx))
+         (aid (nth 2 ctx))
+         (same-p (nth 3 ctx))
+         (fetched-p (nth 4 ctx)))
+    (unless same-p
+      (nnus-article-display
+       sum aid
+       :select nil
+       :view (and (buffer-live-p sum)
+                  (buffer-local-value 'nnus-summary--view sum))
+       :group (and (buffer-live-p sum)
+                   (buffer-local-value 'nnus-summary--gid sum))
+       :fetched-p fetched-p
+       :sync t)
+      (setf (nth 3 ctx) t))
+    (with-current-buffer abuf
+      (let* ((parts nnus-article--parts)
+             (pid (cond
+                   ((integerp part-num) part-num)
+                   ((get-text-property (point) 'nnus-part-id))
+                   (parts (plist-get (car parts) :id))
+                   (t nil)))
+             (part (and pid
+                        (seq-find
+                         (lambda (p) (eql (plist-get p :id) pid))
+                         parts))))
+        (unless part
+          (user-error "No such MIME part: %s" (or pid "none")))
+        (list ctx part)))))
+
+(defun nnus-article--sync-saved-mark (sum aid res)
+  "Reflect `article.part' RES saved-mark updates into SUM for AID."
+  (when (and (buffer-live-p sum)
+             (or (eq (plist-get res :saved_marked) t)
+                 (integerp (plist-get res :mflags))))
+    (with-current-buffer sum
+      (let ((new-mf (plist-get res :mflags)))
+        (if (integerp new-mf)
+            (nnus-summary--apply-local-mflags
+             (vector aid) (lambda (_old) new-mf))
+          (nnus-summary--apply-local-mflags
+           (vector aid)
+           (lambda (old) (logior old nnus-summary--mflag-saved))))))))
+
+(defun nnus-article--call-part-rpc (ctx op &rest extra)
+  "Invoke `article.part' for CTX with operation OP and EXTRA params.
+Returns `(RESULT . BLOB)' and syncs `mark[saved]' into Summary."
+  (let* ((sum (nth 0 ctx))
+         (abuf (nth 1 ctx))
+         (aid (nth 2 ctx))
+         (view (and (buffer-live-p sum)
+                    (buffer-local-value 'nnus-summary--view sum)))
+         (gid (and (buffer-live-p sum)
+                   (buffer-local-value 'nnus-summary--gid sum)))
+         (wash (buffer-local-value 'nnus-article--wash abuf))
+         (pref (buffer-local-value 'nnus-article--prefer abuf))
+         (params (list :aid aid :op op :fetch t)))
+    (when view
+      (setq params (plist-put params :view view)))
+    (when gid
+      (setq params (plist-put params :group gid)))
+    (when pref
+      (setq params (plist-put params :prefer pref)))
+    (when (eq (plist-get wash :view_all_parts) t)
+      (setq params (plist-put params :view_all_parts t)))
+    (when (eq (plist-get wash :repair_multipart) t)
+      (setq params (plist-put params :repair_multipart t)))
+    (let ((tail extra))
+      (while tail
+        (setq params (plist-put params (car tail) (cadr tail)))
+        (setq tail (cddr tail))))
+    (let* ((reply (nnus-ipc-call "article.part" params))
+           (res (car reply)))
+      (nnus-article--sync-saved-mark sum aid res)
+      reply)))
+
+(defun nnus-article--read-unibyte-file (file)
+  "Read raw unibyte bytes from staged FILE."
+  (with-temp-buffer
+    (set-buffer-multibyte nil)
+    (insert-file-contents-literally file)
+    (buffer-string)))
+
+(defun nnus-article--reply-bytes (reply)
+  "Extract `(KIND . PAYLOAD)' from `article.part' REPLY.
+KIND is `notice' (with UTF-8 text PAYLOAD) or `bytes' (unibyte string)."
+  (let* ((res (car reply))
+         (blob (cdr reply))
+         (mode (plist-get res :mode))
+         (file (plist-get res :file)))
+    (cond
+     ((equal mode "notice")
+      (cons 'notice
+            (decode-coding-string (or blob "") 'utf-8-unix)))
+     ((and (equal mode "stage")
+           (stringp file)
+           (file-readable-p file))
+      (cons 'bytes (nnus-article--read-unibyte-file file)))
+     (t
+      (cons 'bytes (or blob ""))))))
+
+(defun nnus-article--text-mime-p (mime)
+  "Return non-nil when MIME is normally viewable as inline text."
+  (let ((m (downcase (or mime ""))))
+    (or (string-prefix-p "text/" m)
+        (string-prefix-p "message/" m)
+        (member m '("application/json" "application/xml"
+                    "application/javascript" "application/x-sh"
+                    "application/pgp-signature"
+                    "application/pgp-keys")))))
+
+(defun nnus-article--save-part-internal (ctx part &optional dest)
+  "Save MIME PART in CTX to DEST (prompting when nil) via `article.part'."
+  (let* ((aid (nth 2 ctx))
+         (pid (plist-get part :id))
+         (def-dir (or nnus-article-save-directory default-directory))
+         (def-name (nnus-article--default-part-filename aid part))
+         (target
+          (or dest
+              (read-file-name
+               (format "Save MIME part #%d to: " pid)
+               (file-name-as-directory def-dir)
+               (expand-file-name def-name def-dir)
+               nil def-name)))
+         (expanded (expand-file-name target))
+         (final (if (file-directory-p expanded)
+                    (expand-file-name def-name expanded)
+                  expanded))
+         (reply (nnus-article--call-part-rpc
+                 ctx "save"
+                 :part pid
+                 :format "part"
+                 :dest final
+                 :append :false
+                 :mark_saved t))
+         (res (car reply)))
+    (message "Saved MIME part #%d to %s (%d bytes)"
+             pid final (or (plist-get res :bytes) 0))
+    res))
+
+(defun nnus-article--inline-part-internal
+    (ctx part &optional op extra-key extra-val force-show)
+  "Toggle or render MIME PART in CTX inline in `*nnus-article*'.
+OP defaults to \"inline\"; optional EXTRA-KEY/EXTRA-VAL pass `:mime'
+or `:charset'.  When FORCE-SHOW is nil and PART is already inlined,
+collapse it."
+  (let* ((abuf (nth 1 ctx))
+         (pid (plist-get part :id))
+         (already (with-current-buffer abuf
+                    (assq pid nnus-article--inlined-parts))))
+    (if (and already (not force-show))
+        (progn
+          (with-current-buffer abuf
+            (setq nnus-article--inlined-parts
+                  (assq-delete-all pid nnus-article--inlined-parts)))
+          (nnus-article--refresh-buffer abuf t)
+          (message "Hid inlined MIME part #%d" pid)
+          nil)
+      (let* ((rpc-args (append (list :part pid)
+                               (when extra-key
+                                 (list extra-key extra-val))))
+             (reply (apply #'nnus-article--call-part-rpc
+                           ctx (or op "inline") rpc-args))
+             (res (car reply))
+             (got (nnus-article--reply-bytes reply))
+             (notice-p (eq (car got) 'notice))
+             (text (if notice-p
+                       (cdr got)
+                     (decode-coding-string (cdr got) 'utf-8-unix)))
+             (mime (or (plist-get res :mime)
+                       (plist-get part :mime)
+                       "text/plain"))
+             (bytes (or (plist-get res :bytes) (string-bytes text))))
+        (with-current-buffer abuf
+          (setq nnus-article--inlined-parts
+                (cons (cons pid (list :text text
+                                      :mime mime
+                                      :bytes bytes
+                                      :notice-p notice-p))
+                      (assq-delete-all
+                       pid nnus-article--inlined-parts))))
+        (nnus-article--refresh-buffer abuf t)
+        (if notice-p
+            (message "%s" text)
+          (message "Inlined MIME part #%d (%s, %d bytes)"
+                   pid mime bytes))
+        res))))
+
+(defun nnus-article--copy-part-internal (ctx part)
+  "Copy MIME PART in CTX into a dedicated buffer and display it."
+  (let* ((aid (nth 2 ctx))
+         (pid (plist-get part :id))
+         (reply (nnus-article--call-part-rpc
+                 ctx "view" :part pid))
+         (res (car reply))
+         (got (nnus-article--reply-bytes reply))
+         (mime (or (plist-get res :mime)
+                   (plist-get part :mime)
+                   "application/octet-stream")))
+    (when (eq (car got) 'notice)
+      (user-error "%s" (cdr got)))
+    (let* ((name (or (plist-get part :name)
+                     (format "nnus-part-%d-%d" aid pid)))
+           (buf (generate-new-buffer (format "*nnus-part: %s*" name)))
+           (raw (cdr got)))
+      (with-current-buffer buf
+        (if (nnus-article--text-mime-p mime)
+            (insert (decode-coding-string raw 'utf-8-unix))
+          (set-buffer-multibyte nil)
+          (insert raw))
+        (goto-char (point-min)))
+      (pop-to-buffer buf)
+      (message "Copied MIME part #%d (%s) to %s"
+               pid mime (buffer-name buf))
+      buf)))
+
+(defun nnus-article--pipe-bytes-to-command (bytes command &optional out)
+  "Pipe unibyte BYTES into shell COMMAND, showing output in OUT buffer."
+  (let* ((out-name (or out "*Shell Command Output*"))
+         (out-buf (get-buffer-create out-name))
+         (exit-code nil))
+    (with-current-buffer out-buf
+      (let ((inhibit-read-only t))
+        (erase-buffer)))
+    (with-temp-buffer
+      (set-buffer-multibyte nil)
+      (insert bytes)
+      (let ((coding-system-for-write 'binary))
+        (setq exit-code
+              (call-process-region
+               (point-min) (point-max)
+               shell-file-name nil out-buf nil
+               shell-command-switch command))))
+    (with-current-buffer out-buf
+      (goto-char (point-min))
+      (if (> (buffer-size) 0)
+          (display-buffer out-buf)
+        (message "Command `%s' finished (exit %s)" command exit-code)))
+    exit-code))
+
+(defun nnus-article--pipe-part-internal (ctx part &optional command)
+  "Pipe MIME PART in CTX into shell COMMAND."
+  (let* ((pid (plist-get part :id))
+         (cmd (or command
+                  (read-shell-command
+                   (format "Shell command on part #%d: " pid))))
+         (reply (nnus-article--call-part-rpc
+                 ctx "pipe" :part pid))
+         (got (nnus-article--reply-bytes reply)))
+    (when (string-empty-p (string-trim cmd))
+      (user-error "Shell command must not be empty"))
+    (when (eq (car got) 'notice)
+      (user-error "%s" (cdr got)))
+    (nnus-article--pipe-bytes-to-command (cdr got) cmd)))
+
+(defun nnus-article--resolve-external-viewer (mime)
+  "Return viewer command string for MIME, or \"xdg-open\" fallback."
+  (or nnus-mime-external-viewer
+      (let ((info (and (fboundp 'mailcap-mime-info)
+                       (ignore-errors (mailcap-mime-info mime)))))
+        (cond
+         ((stringp info) info)
+         (t "xdg-open")))))
+
+(defun nnus-article--launch-viewer (viewer file)
+  "Launch external VIEWER command asynchronously on staged FILE."
+  (if (string-match-p "%s" viewer)
+      (let ((cmd (replace-regexp-in-string
+                  "%s" (shell-quote-argument file) viewer t t)))
+        (start-process-shell-command "nnus-mime-viewer" nil cmd))
+    (let ((parts (split-string-and-unquote viewer)))
+      (apply #'start-process
+             "nnus-mime-viewer" nil
+             (car parts) (append (cdr parts) (list file))))))
+
+(defun nnus-article--view-part-externally-internal
+    (ctx part &optional viewer-override)
+  "Stage MIME PART in CTX under tmpfs and launch external viewer.
+Refuses falling back to `/tmp' when `XDG_RUNTIME_DIR' is unavailable."
+  (let* ((pid (plist-get part :id))
+         (reply (nnus-article--call-part-rpc
+                 ctx "view" :part pid))
+         (res (car reply))
+         (mode (plist-get res :mode))
+         (file (plist-get res :file))
+         (mime (or (plist-get res :mime)
+                   (plist-get part :mime)
+                   "application/octet-stream")))
+    (cond
+     ((equal mode "notice")
+      (user-error "%s" (decode-coding-string (or (cdr reply) "")
+                                             'utf-8-unix)))
+     ((and (equal mode "stage")
+           (stringp file)
+           (file-readable-p file))
+      (let ((viewer (or viewer-override
+                        (nnus-article--resolve-external-viewer mime))))
+        (nnus-article--launch-viewer viewer file)
+        (message "Opened part #%d (%s) externally with %s"
+                 pid mime viewer)))
+     (t
+      (user-error
+       (concat "External viewer requires tmpfs staging "
+               "($XDG_RUNTIME_DIR); use K o to save"))))))
+
+(defun nnus-article--toggle-view-part (ctx part)
+  "Toggle visibility or inline rendering of MIME PART in CTX."
+  (let* ((abuf (nth 1 ctx))
+         (pid (plist-get part :id))
+         (kind (plist-get part :kind))
+         (inlined (with-current-buffer abuf
+                    (assq pid nnus-article--inlined-parts)))
+         (is-att (or (equal kind "attachment")
+                     (and (equal kind "image")
+                          (not (and (stringp (plist-get part :file))
+                                    (file-readable-p
+                                     (plist-get part :file))))))))
+    (cond
+     (inlined
+      (nnus-article--inline-part-internal ctx part))
+     (is-att
+      (nnus-article--inline-part-internal ctx part "inline" nil nil t))
+     (t
+      (with-current-buffer abuf
+        (plist-put part :collapsed
+                   (not (plist-get part :collapsed))))
+      (nnus-article--refresh-buffer abuf t)
+      (message "%s MIME part #%d"
+               (if (plist-get part :collapsed) "Hid" "Displayed")
+               pid)))))
+
+(defun nnus-article--mime-button-action (button)
+  "Default click/RET action for MIME part BUTTON."
+  (let* ((pid (button-get button 'nnus-part-id))
+         (pair (nnus-article--ensure-part-context pid)))
+    (nnus-article--toggle-view-part (nth 0 pair) (nth 1 pair))))
+
+(defun nnus-article--part-at-point ()
+  "Return `(CTX PART)' for the MIME button at point in Article."
+  (let* ((btn (button-at (point)))
+         (pid (or (and btn (button-get btn 'nnus-part-id))
+                  (get-text-property (point) 'nnus-part-id))))
+    (unless pid
+      (user-error "No MIME part button at point"))
+    (nnus-article--ensure-part-context pid)))
+
+(defun nnus-article--group-supports-strip-p ()
+  "Return non-nil when the active group permits stripping MIME parts.
+Read-only NNTP and archive servers never allow mutating remote posts."
+  nil)
+
+;;;###autoload
+(defun nnus-article-press-button ()
+  "Activate the MIME or article button at point (`RET')."
+  (interactive)
+  (let ((btn (button-at (point))))
+    (cond
+     ((and btn (button-get btn 'nnus-part-id))
+      (nnus-article--mime-button-action btn))
+     (btn (push-button))
+     (t (user-error "No button at point")))))
+
+;;;###autoload
+(defun nnus-article-push-button (event)
+  "Activate the MIME or article button clicked by mouse EVENT."
+  (interactive "e")
+  (let* ((end (event-end event))
+         (win (posn-window end))
+         (pos (posn-point end)))
+    (when (window-live-p win)
+      (with-selected-window win
+        (when (integerp pos)
+          (goto-char pos))
+        (nnus-article-press-button)))))
+
+;;;###autoload
+(defun nnus-mime-save-part (&optional filename)
+  "Save the MIME part under point to FILENAME (`o' on MIME button)."
+  (interactive)
+  (let ((pair (nnus-article--part-at-point)))
+    (nnus-article--save-part-internal (nth 0 pair) (nth 1 pair) filename)))
+
+;;;###autoload
+(defun nnus-mime-save-part-and-strip ()
+  "Save the MIME part under point and replace it with an external body.
+Refuses stripping on read-only NNTP groups, matching classic Gnus."
+  (interactive)
+  (let ((_pair (nnus-article--part-at-point)))
+    (unless (nnus-article--group-supports-strip-p)
+      (user-error
+       "The current group does not support deleting of parts"))))
+
+;;;###autoload
+(defun nnus-mime-copy-part ()
+  "Copy the MIME part under point into a new buffer (`c')."
+  (interactive)
+  (let ((pair (nnus-article--part-at-point)))
+    (nnus-article--copy-part-internal (nth 0 pair) (nth 1 pair))))
+
+;;;###autoload
+(defun nnus-mime-inline-part ()
+  "Toggle inlining the MIME part under point inside Article (`i')."
+  (interactive)
+  (let ((pair (nnus-article--part-at-point)))
+    (nnus-article--inline-part-internal (nth 0 pair) (nth 1 pair))))
+
+;;;###autoload
+(defun nnus-mime-pipe-part (&optional command)
+  "Pipe the MIME part under point to shell COMMAND (`|')."
+  (interactive)
+  (let ((pair (nnus-article--part-at-point)))
+    (nnus-article--pipe-part-internal (nth 0 pair) (nth 1 pair) command)))
+
+;;;###autoload
+(defun nnus-mime-view-part-externally ()
+  "View the MIME part under point using an external viewer (`e')."
+  (interactive)
+  (let ((pair (nnus-article--part-at-point)))
+    (nnus-article--view-part-externally-internal
+     (nth 0 pair) (nth 1 pair))))
+
+;;;###autoload
+(defun nnus-mime-view-part-internally ()
+  "View the MIME part under point internally (`E').
+Displays text parts inline; opens binary parts in a copy buffer or
+falls back to an external viewer when staging is available."
+  (interactive)
+  (let* ((pair (nnus-article--part-at-point))
+         (ctx (nth 0 pair))
+         (part (nth 1 pair))
+         (mime (plist-get part :mime)))
+    (if (nnus-article--text-mime-p mime)
+        (nnus-article--inline-part-internal ctx part "inline" nil nil t)
+      (nnus-article--copy-part-internal ctx part))))
+
+;;;###autoload
+(defun nnus-mime-view-part (&optional command)
+  "Interactively choose COMMAND to view the MIME part under point (`v')."
+  (interactive)
+  (let* ((pair (nnus-article--part-at-point))
+         (ctx (nth 0 pair))
+         (part (nth 1 pair))
+         (mime (plist-get part :mime))
+         (def (nnus-article--resolve-external-viewer mime))
+         (cmd (or command
+                  (read-shell-command
+                   (format "View part #%d with command: "
+                           (plist-get part :id))
+                   def))))
+    (nnus-article--view-part-externally-internal ctx part cmd)))
+
+;;;###autoload
+(defun nnus-mime-view-part-as-type (&optional mime-type)
+  "View the MIME part under point reinterpreted as MIME-TYPE."
+  (interactive
+   (list (completing-read
+          "View part as MIME type: "
+          nnus-article--common-mime-types nil nil)))
+  (let* ((pair (nnus-article--part-at-point))
+         (ty (string-trim (or mime-type ""))))
+    (when (string-empty-p ty)
+      (user-error "MIME type must not be empty"))
+    (nnus-article--inline-part-internal
+     (nth 0 pair) (nth 1 pair) "as-type" :mime ty t)))
+
+;;;###autoload
+(defun nnus-mime-view-part-as-charset (&optional charset)
+  "View the MIME part under point decoded using CHARSET (`C')."
+  (interactive
+   (list (completing-read
+          "View part with charset: "
+          nnus-article--common-charsets nil nil)))
+  (let* ((pair (nnus-article--part-at-point))
+         (cs (string-trim (or charset ""))))
+    (when (string-empty-p cs)
+      (user-error "Charset must not be empty"))
+    (nnus-article--inline-part-internal
+     (nth 0 pair) (nth 1 pair) "charset" :charset cs t)))
+
+;;;###autoload
+(defun nnus-mime-action-on-part (&optional action)
+  "Prompt for ACTION and apply it to the MIME part under point (`.')."
+  (interactive
+   (list (completing-read
+          "Action on MIME part: "
+          '("save" "inline" "copy" "pipe" "view-internally"
+            "view-externally" "view-as-type" "view-as-charset"
+            "save-and-strip")
+          nil t)))
+  (pcase action
+    ("save" (call-interactively #'nnus-mime-save-part))
+    ("inline" (call-interactively #'nnus-mime-inline-part))
+    ("copy" (call-interactively #'nnus-mime-copy-part))
+    ("pipe" (call-interactively #'nnus-mime-pipe-part))
+    ("view-internally"
+     (call-interactively #'nnus-mime-view-part-internally))
+    ("view-externally"
+     (call-interactively #'nnus-mime-view-part-externally))
+    ("view-as-type"
+     (call-interactively #'nnus-mime-view-part-as-type))
+    ("view-as-charset"
+     (call-interactively #'nnus-mime-view-part-as-charset))
+    ("save-and-strip"
+     (call-interactively #'nnus-mime-save-part-and-strip))
+    (_ (user-error "Unknown MIME action: %s" action))))
+
+;;;###autoload
+(defun nnus-mime-button-menu (event)
+  "Pop up a context menu of MIME actions at mouse EVENT."
+  (interactive "e")
+  (let* ((end (event-end event))
+         (win (posn-window end))
+         (pos (posn-point end)))
+    (when (window-live-p win)
+      (select-window win)
+      (when (integerp pos)
+        (goto-char pos)))
+    (let ((choice
+           (x-popup-menu
+            event
+            '("MIME Part"
+              ("Actions"
+               ("Save part (o)" . nnus-mime-save-part)
+               ("Inline / Toggle (i)" . nnus-mime-inline-part)
+               ("Copy to buffer (c)" . nnus-mime-copy-part)
+               ("Pipe to command (|)" . nnus-mime-pipe-part)
+               ("View internally (E)" . nnus-mime-view-part-internally)
+               ("View externally (e)" . nnus-mime-view-part-externally)
+               ("View as type (t)" . nnus-mime-view-part-as-type)
+               ("View as charset (C)" . nnus-mime-view-part-as-charset)
+               ("Save and strip (C-o)"
+                . nnus-mime-save-part-and-strip))))))
+      (when (commandp choice)
+        (call-interactively choice)))))
+
+;; Summary / Article numbered part commands (`b`, `K *`, `W M b`).
+
+;;;###autoload
+(defun nnus-article-view-part (&optional n)
+  "View or toggle MIME part N (`b`, `K v`, `W M b').
+When N is non-nil, toggle that numbered part.  When N is nil, toggle
+the part under point if on a MIME button, or toggle all attachment
+parts in the displayed article."
+  (interactive "P")
+  (if n
+      (let* ((num (prefix-numeric-value n))
+             (pair (nnus-article--ensure-part-context num)))
+        (nnus-article--toggle-view-part (nth 0 pair) (nth 1 pair)))
+    (let* ((pair (nnus-article--ensure-part-context nil))
+           (ctx (nth 0 pair))
+           (abuf (nth 1 ctx)))
+      (with-current-buffer abuf
+        (let ((atts (seq-filter
+                     (lambda (p)
+                       (equal (plist-get p :kind) "attachment"))
+                     nnus-article--parts)))
+          (cond
+           ((get-text-property (point) 'nnus-part-id)
+            (nnus-article--toggle-view-part ctx (nth 1 pair)))
+           (atts
+            (let ((all-inlined
+                   (seq-every-p
+                    (lambda (p)
+                      (assq (plist-get p :id)
+                            nnus-article--inlined-parts))
+                    atts)))
+              (dolist (p atts)
+                (if all-inlined
+                    (nnus-article--inline-part-internal ctx p)
+                  (nnus-article--inline-part-internal
+                   ctx p "inline" nil nil t)))))
+           (t
+            (nnus-article--toggle-view-part ctx (nth 1 pair)))))))))
+
+;;;###autoload
+(defun nnus-article-jump-to-part (n)
+  "Jump point in `*nnus-article*' to MIME part N (`K j')."
+  (interactive "p")
+  (let* ((pair (nnus-article--ensure-part-context n))
+         (ctx (nth 0 pair))
+         (abuf (nth 1 ctx))
+         (pid (plist-get (nth 1 pair) :id))
+         (awin (or (get-buffer-window abuf t)
+                   (nnus-window--display-in-role abuf nil))))
+    (when (window-live-p awin)
+      (select-window awin))
+    (with-current-buffer abuf
+      (let ((pos (text-property-any
+                  (point-min) (point-max) 'nnus-part-id pid)))
+        (unless pos
+          (user-error "MIME part #%d is not displayed" pid))
+        (goto-char pos)
+        (when (window-live-p awin)
+          (set-window-point awin pos))
+        (message "Jumped to MIME part #%d" pid)
+        pos))))
+
+;;;###autoload
+(defun nnus-article-save-part (n &optional filename)
+  "Save MIME part N to FILENAME (`K o')."
+  (interactive "p")
+  (let ((pair (nnus-article--ensure-part-context n)))
+    (nnus-article--save-part-internal
+     (nth 0 pair) (nth 1 pair) filename)))
+
+;;;###autoload
+(defun nnus-article-save-part-and-strip (n)
+  "Save MIME part N and replace it with an external body (`K O').
+Refuses stripping on read-only NNTP groups."
+  (interactive "p")
+  (let ((_pair (nnus-article--ensure-part-context n)))
+    (unless (nnus-article--group-supports-strip-p)
+      (user-error
+       "The current group does not support deleting of parts"))))
+
+;;;###autoload
+(defun nnus-article-copy-part (n)
+  "Copy MIME part N into a dedicated buffer (`K c')."
+  (interactive "p")
+  (let ((pair (nnus-article--ensure-part-context n)))
+    (nnus-article--copy-part-internal (nth 0 pair) (nth 1 pair))))
+
+;;;###autoload
+(defun nnus-article-inline-part (n)
+  "Toggle inlining MIME part N inside `*nnus-article*' (`K i')."
+  (interactive "p")
+  (let ((pair (nnus-article--ensure-part-context n)))
+    (nnus-article--inline-part-internal (nth 0 pair) (nth 1 pair))))
+
+;;;###autoload
+(defun nnus-article-view-part-externally (n)
+  "View MIME part N using an external viewer (`K e')."
+  (interactive "p")
+  (let ((pair (nnus-article--ensure-part-context n)))
+    (nnus-article--view-part-externally-internal
+     (nth 0 pair) (nth 1 pair))))
+
+;;;###autoload
+(defun nnus-article-view-part-as-type (n &optional mime-type)
+  "Choose MIME-TYPE and view MIME part N as that type (`K t')."
+  (interactive
+   (list (prefix-numeric-value current-prefix-arg)
+         (completing-read
+          "View part as MIME type: "
+          nnus-article--common-mime-types nil nil)))
+  (let* ((pair (nnus-article--ensure-part-context n))
+         (ty (string-trim (or mime-type ""))))
+    (when (string-empty-p ty)
+      (user-error "MIME type must not be empty"))
+    (nnus-article--inline-part-internal
+     (nth 0 pair) (nth 1 pair) "as-type" :mime ty t)))
+
+;;;###autoload
+(defun nnus-article-view-part-as-charset (n &optional charset)
+  "View MIME part N decoded using explicit CHARSET (`K C')."
+  (interactive
+   (list (prefix-numeric-value current-prefix-arg)
+         (completing-read
+          "View part with charset: "
+          nnus-article--common-charsets nil nil)))
+  (let* ((pair (nnus-article--ensure-part-context n))
+         (cs (string-trim (or charset ""))))
+    (when (string-empty-p cs)
+      (user-error "Charset must not be empty"))
+    (nnus-article--inline-part-internal
+     (nth 0 pair) (nth 1 pair) "charset" :charset cs t)))
+
+;;;###autoload
+(defun nnus-article-pipe-part (n &optional command)
+  "Pipe MIME part N to shell COMMAND (`K |')."
+  (interactive "p")
+  (let ((pair (nnus-article--ensure-part-context n)))
+    (nnus-article--pipe-part-internal
+     (nth 0 pair) (nth 1 pair) command)))
+
+;;;###autoload
+(defun nnus-article-browse-html-article (&optional arg)
+  "View `text/html' parts of this article in a WWW browser (`K H').
+Stages HTML and `cid:' inline images under `$XDG_RUNTIME_DIR', never
+falling back to `/tmp'.  Headers are prepended unless ARG is non-nil."
+  (interactive "P")
+  (let* ((ctx (nnus-article--wash-context))
+         (reply
+          (condition-case err
+              (nnus-article--call-part-rpc
+               ctx "browse-html"
+               :include_headers (if arg :false t))
+            (nnus-ipc-rpc-error
+             (let ((code (nth 1 err))
+                   (msg (or (nth 2 err) "browse-html failed")))
+               (if (equal code "not_found")
+                   (user-error "No HTML part in current article")
+                 (user-error "%s" msg))))))
+         (res (car reply))
+         (file (plist-get res :file)))
+    (unless (and (stringp file) (file-readable-p file))
+      (user-error "Staged HTML file unavailable"))
+    (let ((url (concat "file://" file)))
+      (browse-url url)
+      (message "Opened staged HTML (%s)" url)
+      url)))
 
 ;;;; Article-buffer paging, wrapping, focus, and help commands
 
