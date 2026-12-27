@@ -33,6 +33,7 @@
 
 (require 'find-func)
 (require 'json)
+(require 'nnus-article)
 (require 'nnus-group)
 (require 'nnus-ipc)
 (require 'nnus-summary)

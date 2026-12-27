@@ -28,6 +28,8 @@
 
 ;;; Code:
 
+(require 'browse-url)
+(require 'button)
 (require 'cl-lib)
 (require 'nnus-faces)
 (require 'nnus-ipc)
@@ -37,6 +39,13 @@
 (require 'textui)
 (require 'wid-edit)
 
+(declare-function nnus-article-display "nnus-article"
+                  (summary-buf aid &rest args))
+(declare-function nnus-article-close "nnus-article" ())
+(declare-function nnus-article-collect-urls "nnus-article" ())
+(declare-function nnus-article--refresh-buffer "nnus-article"
+                  (&optional buffer preserve-pos))
+(declare-function nnus-article-install-delegation "nnus-article" ())
 (declare-function nnus-bug "nnus-group" ())
 (declare-function nnus-info-find-node "nnus-group" ())
 (declare-function nnus-version "nnus" ())
@@ -102,6 +111,31 @@ move to the immediately adjacent row instead."
   "When non-nil, `#` toggles an existing process mark off."
   :type 'boolean
   :group 'nnus)
+
+(defcustom nnus-auto-select-first t
+  "When non-nil, entering a group with `SPC' opens the first unread."
+  :type 'boolean
+  :group 'nnus)
+
+(defcustom nnus-auto-select-next t
+  "When non-nil, `SPC' at the end of an article selects the next unread."
+  :type 'boolean
+  :group 'nnus)
+
+(defcustom nnus-paging-select-next t
+  "When non-nil, paging past the end of an article moves to the next."
+  :type 'boolean
+  :group 'nnus)
+
+(defcustom nnus-summary-stop-at-end-of-message nil
+  "When non-nil, `SPC' stops at end of message instead of advancing."
+  :type 'boolean
+  :group 'nnus)
+
+(defvar nnus-article-buffer-name)
+(defvar nnus-article-display-buttonized)
+(defvar nnus-article--headers-mode)
+(defvar nnus-article--aid)
 
 (defvar nnus-summary-buffer-name "*nnus-summary*"
   "Name of the nnus Summary buffer.")
@@ -240,6 +274,15 @@ move to the immediately adjacent row instead."
 
 (defvar-local nnus-summary--process-count 0
   "Count of session-local `#` process-marked articles in this view.")
+
+(defvar-local nnus-summary--current-article nil
+  "Global `aid' of the article currently selected for reading, or nil.")
+
+(defvar-local nnus-summary--article-history nil
+  "Stack of previously selected article `aid's (most recent first).")
+
+(defvar-local nnus-summary--last-search-regexp nil
+  "Most recent regexp used for cross-article Summary search.")
 
 (defvar-local nnus-summary--closed nil
   "Non-nil once `view.close' has been sent for this buffer.")
@@ -1601,14 +1644,16 @@ article numbers into `mark[seen]'."
           (mode nnus-summary-default-mode)
           (sort nnus-summary-default-sort)
           (return-to 'group)
-          (auto-sync t))
+          (auto-sync t)
+          select-first)
   "Open `*nnus-summary*' for GROUP or (SERVER / SERVER-ID, GROUP-NAME).
 ALL includes read articles; LAST limits to latest (+N) or oldest (-N)
 articles; EPHEMERAL prevents updating `mark[seen]' on exit.
 INCLUDE-TICKED and INCLUDE-DORMANT force inclusion of ticked or
 dormant articles (`Y t' / `Y d').  MODE and SORT select layout and
 ordering; RETURN-TO chooses `group' or `browse' on exit; AUTO-SYNC
-controls on-demand sync for empty remote groups."
+controls on-demand sync for empty remote groups.  When SELECT-FIRST
+is non-nil, automatically display the landing article."
   (nnus-ipc-ensure-connection)
   (when-let* ((old (get-buffer nnus-summary-buffer-name)))
     (when (buffer-live-p old)
@@ -1678,6 +1723,9 @@ controls on-demand sync for empty remote groups."
               nnus-summary--include-ticked (and include-ticked t)
               nnus-summary--include-dormant (and include-dormant t)
               nnus-summary--process-count 0
+              nnus-summary--current-article nil
+              nnus-summary--article-history nil
+              nnus-summary--last-search-regexp nil
               nnus-summary--expanded-config nil
               nnus-summary--closed nil)
         (if (> total 0)
@@ -1689,7 +1737,9 @@ controls on-demand sync for empty remote groups."
                    (idx (plist-get slice :index))
                    (start (max 0 (- idx (/ page-h 4)))))
               (nnus-summary--apply-slice-viewport
-               slice start page-h idx))
+               slice start page-h idx)
+              (when (and select-first nnus-summary--anchor-aid)
+                (nnus-summary-select-article)))
           (nnus-summary--refresh-buffer buf)
           (when (and job (nnus-ipc-should-wait-p t t))
             (let ((w (nnus-ipc-wait-jobs
@@ -1697,7 +1747,9 @@ controls on-demand sync for empty remote groups."
               (when (and (eq (plist-get w :status) 'done)
                          nnus-summary--snap-next)
                 (nnus-summary--adopt-snap
-                 nnus-summary--snap-next nil))))))
+                 nnus-summary--snap-next nil)
+                (when (and select-first nnus-summary--anchor-aid)
+                  (nnus-summary-select-article)))))))
       buf)))
 
 ;;;; Interactive virtual scrolling commands
@@ -1718,7 +1770,7 @@ controls on-demand sync for empty remote groups."
   (interactive "p")
   (nnus-summary-next-line (- (or n 1))))
 
-(defun nnus-summary-scroll-up (&optional arg)
+(defun nnus-summary-page-down (&optional arg)
   "Scroll forward one screen in `*nnus-summary*' (or ARG lines)."
   (interactive "P")
   (when (> nnus-summary--total 0)
@@ -1732,7 +1784,7 @@ controls on-demand sync for empty remote groups."
                            (+ nnus-summary--start-index step))))
       (nnus-summary--show-index target (max 0 (- target new-start))))))
 
-(defun nnus-summary-scroll-down (&optional arg)
+(defun nnus-summary-page-up (&optional arg)
   "Scroll backward one screen in `*nnus-summary*' (or ARG lines)."
   (interactive "P")
   (when (> nnus-summary--total 0)
@@ -1747,12 +1799,12 @@ controls on-demand sync for empty remote groups."
 (defun nnus-summary-wheel-down ()
   "Scroll down three articles in `*nnus-summary*' on mouse wheel."
   (interactive)
-  (nnus-summary-scroll-up 3))
+  (nnus-summary-page-down 3))
 
 (defun nnus-summary-wheel-up ()
   "Scroll up three articles in `*nnus-summary*' on mouse wheel."
   (interactive)
-  (nnus-summary-scroll-down 3))
+  (nnus-summary-page-up 3))
 
 (defun nnus-summary-beginning-of-buffer ()
   "Jump to the first article in the Summary snapshot."
@@ -1770,8 +1822,10 @@ controls on-demand sync for empty remote groups."
 
 ;;;; Point-only unread and subject navigation (`M-n', `M-p', `G g')
 
-(defun nnus-summary--step-nav (dir pred count)
-  "Jump point via `view.next' in DIR matching PRED by COUNT."
+(defun nnus-summary--step-nav (dir pred count &optional quiet)
+  "Jump point via `view.next' in DIR matching PRED by COUNT.
+Returns the target `aid' when found, or nil if none exists.  When
+QUIET is non-nil, suppress the no-more-articles message."
   (unless nnus-summary--view
     (user-error "No active summary view"))
   (let* ((n (max 1 (abs (or count 1))))
@@ -1787,10 +1841,14 @@ controls on-demand sync for empty remote groups."
            (aid (plist-get res :aid))
            (idx (plist-get res :index)))
       (if (and aid idx)
-          (unless (nnus-summary--goto-index-in-buffer idx)
-            (nnus-summary--show-index
-             idx (/ (nnus-summary--page-height) 3)))
-        (message "No more %s articles" pred)))))
+          (progn
+            (unless (nnus-summary--goto-index-in-buffer idx)
+              (nnus-summary--show-index
+               idx (/ (nnus-summary--page-height) 3)))
+            aid)
+        (unless quiet
+          (message "No more %s articles" pred))
+        nil))))
 
 (defun nnus-summary-next-unread-subject (&optional n)
   "Move point to the Nth next unread subject without selecting it."
@@ -1987,6 +2045,8 @@ With prefix argument ALL, reopen with read articles included."
   (let ((ret nnus-summary--return-to)
         (exp-cfg nnus-summary--expanded-config)
         (buf (current-buffer)))
+    (when (fboundp 'nnus-article-close)
+      (nnus-article-close))
     (nnus-summary--close-daemon-view merge-seen)
     (when (window-configuration-p exp-cfg)
       (setq nnus-summary--expanded-config nil)
@@ -2058,13 +2118,639 @@ With prefix argument ALL, reopen with read articles included."
         (user-error
          (message "No previous unread group"))))))
 
-(defun nnus-summary-article-placeholder ()
-  "Report that article display will arrive in the article view stage."
+;;;; Article selection, reading, navigation, and cross-article search
+
+(defun nnus-summary--row-at-point ()
+  "Return the rendered positional row vector at point, or nil."
+  (let* ((idx (nnus-summary--index-at-point))
+         (rel (and idx (- idx nnus-summary--start-index))))
+    (when (and rel (>= rel 0) (< rel (length nnus-summary--rows)))
+      (aref nnus-summary--rows rel))))
+
+(defun nnus-summary--apply-article-selection (aid res)
+  "Sync Summary row and unread counts after `article.get' RES for AID."
+  (let ((new-unread (plist-get res :unread))
+        (new-mflags (plist-get res :mflags))
+        (fetched (eq (plist-get res :fetched_remote) t)))
+    (when (integerp new-unread)
+      (setq nnus-summary--unread new-unread)
+      (unless (nnus-summary--repaint-header-in-place)
+        (nnus-window-request-refresh (current-buffer) 0.05)))
+    (cond
+     ((integerp new-mflags)
+      (nnus-summary--apply-local-mflags
+       (vector aid) (lambda (_old) new-mflags)))
+     (fetched
+      (nnus-summary--apply-local-mflags
+       (vector aid)
+       (lambda (old) (logior old nnus-summary--mflag-fetched)))))))
+
+(defun nnus-summary--record-article-history (aid &optional no-history)
+  "Record transition to AID in `nnus-summary--article-history'.
+When NO-HISTORY is non-nil, update current article without pushing."
+  (unless no-history
+    (when (and nnus-summary--current-article
+               (not (eql nnus-summary--current-article aid)))
+      (push nnus-summary--current-article
+            nnus-summary--article-history)
+      (when (> (length nnus-summary--article-history) 256)
+        (setcdr (nthcdr 255 nnus-summary--article-history) nil))))
+  (setq nnus-summary--current-article aid))
+
+(defun nnus-summary--article-window (&optional ensure)
+  "Return the live `*nnus-article*' window, opening one if ENSURE."
+  (let* ((abuf (and (boundp 'nnus-article-buffer-name)
+                    (get-buffer nnus-article-buffer-name)))
+         (awin (and (buffer-live-p abuf)
+                    (get-buffer-window abuf t))))
+    (cond
+     ((window-live-p awin) awin)
+     (ensure
+      (when (and (not (buffer-live-p abuf))
+                 (nnus-summary--aid-at-point))
+        (nnus-summary-select-article))
+      (setq abuf (and (boundp 'nnus-article-buffer-name)
+                      (get-buffer nnus-article-buffer-name)))
+      (and (buffer-live-p abuf)
+           (or (get-buffer-window abuf t)
+               (let ((sw (selected-window))
+                     (w (nnus-window--display-in-role abuf nil)))
+                 (when (window-live-p sw)
+                   (select-window sw))
+                 w))))
+     (t nil))))
+
+(defun nnus-summary--displayed-aid ()
+  "Return the `aid' currently displayed in `*nnus-article*', or nil."
+  (let ((abuf (and (boundp 'nnus-article-buffer-name)
+                   (get-buffer nnus-article-buffer-name))))
+    (when (buffer-live-p abuf)
+      (buffer-local-value 'nnus-article--aid abuf))))
+
+(defun nnus-summary--article-showing-current-p ()
+  "Return non-nil if `*nnus-article*' displays the row at point."
+  (let ((aid (nnus-summary--aid-at-point))
+        (awin (nnus-summary--article-window nil)))
+    (and aid
+         (window-live-p awin)
+         (eql aid (nnus-summary--displayed-aid)))))
+
+(defun nnus-summary-select-article
+    (&optional all-headers force raw charset no-history sync)
+  "Select and display the article on the current Summary line.
+ALL-HEADERS selects `'all' or `'standard' headers; FORCE redisplays
+even when already shown; RAW requests raw RFC 5322 source; CHARSET
+overrides MIME charset decoding; NO-HISTORY skips history push; SYNC
+forces synchronous fetch."
   (interactive)
+  (require 'nnus-article)
   (let ((aid (nnus-summary--aid-at-point)))
-    (if aid
-        (message "Article view for aid %d is not yet implemented" aid)
-      (message "No article on current line"))))
+    (unless aid
+      (user-error "No article on current line"))
+    (let* ((row (nnus-summary--row-at-point))
+           (mflags (if row (nnus-summary--row-mflags row) 0))
+           (fetched-p (/= (logand mflags nnus-summary--mflag-fetched)
+                          0))
+           (subj (and row (nnus-summary--row-subject row)))
+           (already (and (not force)
+                         (not raw)
+                         (null all-headers)
+                         (null charset)
+                         (nnus-summary--article-showing-current-p))))
+      (unless already
+        (nnus-summary--record-article-history aid no-history)
+        (nnus-article-display
+         (current-buffer) aid
+         :select (not force)
+         :view nnus-summary--view
+         :group nnus-summary--gid
+         :headers all-headers
+         :raw raw
+         :charset charset
+         :fetched-p fetched-p
+         :sync sync
+         :subject subj))
+      aid)))
+
+(defun nnus-summary--select-step (dir pred count &optional local-unread)
+  "Move via PRED in DIR by COUNT and select the landing article.
+When LOCAL-UNREAD is non-nil and COUNT is 1, scan visible viewport
+rows first for zero-RPC hot-cache cruise."
+  (let ((found nil))
+    (when (and local-unread (= (abs (or count 1)) 1)
+               (> (length nnus-summary--rows) 0))
+      (let* ((step (if (< (or count 1) 0) (- dir) dir))
+             (n (length nnus-summary--rows))
+             (rel (- nnus-summary--anchor-index
+                     nnus-summary--start-index))
+             (i (+ rel step)))
+        (while (and (>= i 0) (< i n) (not found))
+          (let ((r (aref nnus-summary--rows i)))
+            (when (/= (logand (nnus-summary--row-mflags r)
+                              nnus-summary--mflag-unread)
+                      0)
+              (setq found (+ nnus-summary--start-index i))))
+          (setq i (+ i step)))
+        (when found
+          (nnus-summary--goto-index-in-buffer found))))
+    (let ((aid (if found
+                   (nnus-summary--aid-at-point)
+                 (nnus-summary--step-nav dir pred (or count 1)))))
+      (when aid
+        (nnus-summary-select-article)
+        aid))))
+
+(defun nnus-summary-next-unread-article (&optional n)
+  "Select the Nth next unread article in `*nnus-summary*'."
+  (interactive "p")
+  (nnus-summary--select-step 1 "unread" (or n 1) t))
+
+(defun nnus-summary-prev-unread-article (&optional n)
+  "Select the Nth previous unread article in `*nnus-summary*'."
+  (interactive "p")
+  (nnus-summary--select-step -1 "unread" (or n 1) t))
+
+(defun nnus-summary-next-article (&optional n)
+  "Select the Nth next article in `*nnus-summary*'."
+  (interactive "p")
+  (let ((step (or n 1)))
+    (if (= step 0)
+        (nnus-summary-select-article)
+      (let ((prev nnus-summary--anchor-index))
+        (nnus-summary-next-line step)
+        (if (eql prev nnus-summary--anchor-index)
+            (message "No more articles")
+          (nnus-summary-select-article))))))
+
+(defun nnus-summary-prev-article (&optional n)
+  "Select the Nth previous article in `*nnus-summary*'."
+  (interactive "p")
+  (nnus-summary-next-article (- (or n 1))))
+
+(defun nnus-summary-first-unread-article ()
+  "Select the first unread article in `*nnus-summary*'."
+  (interactive)
+  (let ((aid (nnus-summary--step-nav 1 "first-unread" 1)))
+    (when aid
+      (nnus-summary-select-article)
+      aid)))
+
+(defun nnus-summary-best-unread-article ()
+  "Select the highest-scoring unread article in `*nnus-summary*'."
+  (interactive)
+  (let ((aid (nnus-summary--step-nav 1 "best" 1)))
+    (when aid
+      (nnus-summary-select-article)
+      aid)))
+
+(defun nnus-summary-next-unseen-article (&optional n)
+  "Select the Nth next unseen article in `*nnus-summary*'."
+  (interactive "p")
+  (nnus-summary--select-step 1 "unseen" (or n 1)))
+
+(defun nnus-summary-prev-unseen-article (&optional n)
+  "Select the Nth previous unseen article in `*nnus-summary*'."
+  (interactive "p")
+  (nnus-summary--select-step -1 "unseen" (or n 1)))
+
+(defun nnus-summary-next-same-subject (&optional n)
+  "Select the Nth next article sharing the current subject."
+  (interactive "p")
+  (nnus-summary--select-step 1 "subject" (or n 1)))
+
+(defun nnus-summary-prev-same-subject (&optional n)
+  "Select the Nth previous article sharing the current subject."
+  (interactive "p")
+  (nnus-summary--select-step -1 "subject" (or n 1)))
+
+(defun nnus-summary--goto-aid (aid)
+  "Move Summary point to AID and return non-nil when found."
+  (or (nnus-summary--goto-aid-in-buffer aid)
+      (let* ((page-h (nnus-summary--page-height))
+             (slice (nnus-summary--fetch-and-cache
+                     :anchor aid
+                     :before page-h
+                     :after (* 2 page-h)))
+             (idx (plist-get slice :index)))
+        (unless (plist-get slice :fallback)
+          (nnus-summary--apply-slice-viewport
+           slice (max 0 (- idx (/ page-h 3))) page-h idx)
+          t))))
+
+(defun nnus-summary-goto-article (article &optional all-headers)
+  "Jump to ARTICLE (number, negative `aid', or Message-ID) and display.
+With prefix argument ALL-HEADERS, show all RFC 5322 headers."
+  (interactive
+   (list (read-string "Article number or Message-ID: ")
+         current-prefix-arg))
+  (let ((spec (string-trim (if (stringp article)
+                               article
+                             (format "%s" article)))))
+    (when (string-empty-p spec)
+      (user-error "Article specification must not be empty"))
+    (if (string-match-p "\\`-?[0-9]+\\'" spec)
+        (progn
+          (nnus-summary-goto-subject (string-to-number spec))
+          (nnus-summary-select-article
+           (if all-headers 'all nil) t))
+      (user-error "Message-ID lookup outside view arrives in refer"))))
+
+(defun nnus-summary-goto-last-article ()
+  "Jump to and display the previously selected article."
+  (interactive)
+  (let ((prev (pop nnus-summary--article-history)))
+    (unless prev
+      (user-error "No previous article in history"))
+    (unless (nnus-summary--goto-aid prev)
+      (user-error "Previous article %d is not in current view" prev))
+    (nnus-summary-select-article)))
+
+(defun nnus-summary-pop-article (&optional n)
+  "Pop N articles off reading history and display the target article."
+  (interactive "p")
+  (let ((count (max 1 (or n 1)))
+        (target nil))
+    (dotimes (_ count)
+      (when nnus-summary--article-history
+        (setq target (pop nnus-summary--article-history))))
+    (unless target
+      (user-error "Article history is empty"))
+    (unless (nnus-summary--goto-aid target)
+      (user-error "History article %d is not in current view" target))
+    (nnus-summary-select-article nil nil nil nil t)))
+
+(defun nnus-summary-kill-same-subject-and-select (&optional unmark)
+  "Mark articles with the same subject as read and select next unread.
+With positive UNMARK, clear marks; with negative UNMARK, tick them."
+  (interactive "P")
+  (nnus-summary-kill-same-subject unmark)
+  (when (and (null unmark) (nnus-summary--aid-at-point))
+    (nnus-summary-select-article)))
+
+(defun nnus-summary-next-page (&optional lines circular stop)
+  "Show next page of the selected article, or select the next unread.
+If the current Summary line is not yet displayed, select it first.
+Optional numeric LINES scrolls that many lines instead of a page.
+CIRCULAR wraps to the start of the article; STOP halts at end."
+  (interactive "P")
+  (unless (nnus-summary--aid-at-point)
+    (user-error "No article to select"))
+  (if (not (nnus-summary--article-showing-current-p))
+      (nnus-summary-select-article)
+    (let ((awin (nnus-summary--article-window t))
+          (at-end nil))
+      (when (window-live-p awin)
+        (with-selected-window awin
+          (if (pos-visible-in-window-p (point-max))
+              (setq at-end t)
+            (condition-case nil
+                (if lines
+                    (scroll-up (prefix-numeric-value lines))
+                  (scroll-up-command))
+              (end-of-buffer (setq at-end t))))))
+      (when at-end
+        (cond
+         ((or stop nnus-summary-stop-at-end-of-message)
+          (message "End of message"))
+         (circular
+          (nnus-summary-beginning-of-article))
+         ((or lines (not nnus-paging-select-next)
+              (not nnus-auto-select-next))
+          (message "End of message"))
+         ((eq nnus-summary-goto-unread 'never)
+          (nnus-summary-next-article 1))
+         (t
+          (nnus-summary-next-unread-article 1)))))))
+
+(defun nnus-summary-prev-page (&optional lines move)
+  "Show previous page of the selected article (or scroll LINES down).
+When MOVE is non-nil and at the start of the article, select previous
+unread article."
+  (interactive "P")
+  (unless (nnus-summary--aid-at-point)
+    (user-error "No article to select"))
+  (if (not (nnus-summary--article-showing-current-p))
+      (nnus-summary-select-article)
+    (let ((awin (nnus-summary--article-window t))
+          (at-top nil))
+      (when (window-live-p awin)
+        (with-selected-window awin
+          (if (pos-visible-in-window-p (point-min))
+              (setq at-top t)
+            (condition-case nil
+                (if lines
+                    (scroll-down (prefix-numeric-value lines))
+                  (scroll-down-command))
+              (beginning-of-buffer (setq at-top t))))))
+      (when at-top
+        (if move
+            (nnus-summary-prev-unread-article 1)
+          (message "Beginning of message"))))))
+
+(defun nnus-summary-scroll-up (lines)
+  "Scroll the current article up LINES lines (default 1).
+If no article is selected, select the current Summary article first."
+  (interactive "p")
+  (unless (nnus-summary--aid-at-point)
+    (user-error "No article to select"))
+  (if (not (nnus-summary--article-showing-current-p))
+      (nnus-summary-select-article)
+    (let ((awin (nnus-summary--article-window t)))
+      (when (window-live-p awin)
+        (with-selected-window awin
+          (condition-case nil
+              (scroll-up (or lines 1))
+            (end-of-buffer (message "End of message"))))))))
+
+(defun nnus-summary-scroll-down (lines)
+  "Scroll the current article down LINES lines (default 1)."
+  (interactive "p")
+  (nnus-summary-scroll-up (- (or lines 1))))
+
+(defun nnus-summary-beginning-of-article ()
+  "Scroll the displayed article to its beginning."
+  (interactive)
+  (let ((awin (nnus-summary--article-window t)))
+    (when (window-live-p awin)
+      (with-selected-window awin
+        (goto-char (point-min))
+        (set-window-start awin (point-min))))))
+
+(defun nnus-summary-end-of-article ()
+  "Scroll the displayed article to its end."
+  (interactive)
+  (let ((awin (nnus-summary--article-window t)))
+    (when (window-live-p awin)
+      (with-selected-window awin
+        (goto-char (point-max))
+        (recenter -1)))))
+
+(defun nnus-summary-show-article (&optional arg)
+  "Force redisplay of the current article in `*nnus-article*'.
+With numeric prefix ARG, prompt for a charset override.  With a
+single prefix argument, display all headers without folding; with a
+double prefix argument, display raw RFC 5322 source."
+  (interactive "P")
+  (cond
+   ((integerp arg)
+    (let ((cs (completing-read
+               "Charset override: "
+               '("utf-8" "gbk" "gb18030" "big5" "iso-8859-1"
+                 "windows-1252" "shift_jis" "euc-jp" "euc-kr"
+                 "koi8-r")
+               nil nil)))
+      (nnus-summary-select-article nil t nil cs t)))
+   ((and (consp arg) (>= (car arg) 16))
+    (nnus-summary-select-article 'all t t nil t))
+   (arg
+    (require 'nnus-article)
+    (let ((aid (nnus-summary--aid-at-point)))
+      (unless aid
+        (user-error "No article on current line"))
+      (let* ((row (nnus-summary--row-at-point))
+             (mflags (if row (nnus-summary--row-mflags row) 0))
+             (fetched-p (/= (logand mflags nnus-summary--mflag-fetched)
+                            0)))
+        (nnus-article-display
+         (current-buffer) aid
+         :select nil
+         :view nnus-summary--view
+         :group nnus-summary--gid
+         :headers 'all
+         :quote-fold :false
+         :fetched-p fetched-p))))
+   (t
+    (nnus-summary-select-article 'standard t nil nil t))))
+
+(defun nnus-summary-toggle-header (&optional arg)
+  "Toggle between standard and full RFC 5322 headers in Article.
+Positive ARG forces full headers; negative ARG forces standard."
+  (interactive "P")
+  (require 'nnus-article)
+  (let* ((abuf (get-buffer nnus-article-buffer-name))
+         (cur (if (buffer-live-p abuf)
+                  (buffer-local-value 'nnus-article--headers-mode abuf)
+                'standard))
+         (next (cond
+                ((and (integerp arg) (> arg 0)) 'all)
+                ((and (integerp arg) (< arg 0)) 'standard)
+                ((eq cur 'all) 'standard)
+                (t 'all))))
+    (nnus-summary-select-article next t nil nil t)
+    (message "Article headers: %s" next)))
+
+(defun nnus-summary-select-article-buffer ()
+  "Display the current article and select the `*nnus-article*' window."
+  (interactive)
+  (unless (nnus-summary--article-showing-current-p)
+    (nnus-summary-select-article))
+  (let ((awin (nnus-summary--article-window t)))
+    (unless (window-live-p awin)
+      (user-error "No article window"))
+    (select-window awin)))
+
+(defun nnus-summary-isearch-article (&optional regexp-p)
+  "Run incremental forward search inside `*nnus-article*'.
+With prefix argument REGEXP-P, use `isearch-forward-regexp'."
+  (interactive "P")
+  (nnus-summary-select-article-buffer)
+  (if regexp-p
+      (isearch-forward-regexp)
+    (isearch-forward)))
+
+(defun nnus-summary--article-matches-regexp-p (aid regexp)
+  "Return non-nil when article AID headers or text match REGEXP."
+  (condition-case nil
+      (let* ((reply (nnus-ipc-call
+                     "article.get"
+                     (list :aid aid
+                           :headers "all"
+                           :select :false
+                           :fetch t)))
+             (res (car reply))
+             (blob (cdr reply))
+             (hit nil))
+        (seq-doseq (hdr (or (plist-get res :headers) []))
+          (when (and (not hit)
+                     (vectorp hdr)
+                     (>= (length hdr) 2)
+                     (or (string-match-p regexp (aref hdr 0))
+                         (string-match-p regexp (aref hdr 1))))
+            (setq hit t)))
+        (unless hit
+          (seq-doseq (part (or (plist-get res :parts) []))
+            (unless hit
+              (let ((kind (plist-get part :kind))
+                    (file (plist-get part :file))
+                    (slice (plist-get part :blob)))
+                (unless (member kind '("image" "attachment"))
+                  (let ((txt
+                         (cond
+                          ((and (stringp file) (file-readable-p file))
+                           (with-temp-buffer
+                             (let ((coding-system-for-read 'utf-8-unix))
+                               (insert-file-contents file))
+                             (buffer-substring-no-properties
+                              (point-min) (point-max))))
+                          ((and (vectorp slice) (= (length slice) 2))
+                           (let ((off (aref slice 0))
+                                 (len (aref slice 1)))
+                             (if (<= (+ off len) (string-bytes blob))
+                                 (decode-coding-string
+                                  (substring blob off (+ off len))
+                                  'utf-8-unix)
+                               "")))
+                          (t ""))))
+                    (when (string-match-p regexp txt)
+                      (setq hit t))))))))
+        hit)
+    (nnus-ipc-rpc-error nil)))
+
+(defun nnus-summary-search-article-forward (regexp &optional backward)
+  "Search forward across Summary articles for REGEXP and select match.
+When BACKWARD is non-nil, search backward instead."
+  (interactive
+   (list (read-string
+          (if current-prefix-arg
+              "Search articles backward (regexp): "
+            "Search articles forward (regexp): ")
+          nil nil nnus-summary--last-search-regexp)
+         current-prefix-arg))
+  (when (string-empty-p regexp)
+    (user-error "Search regexp must not be empty"))
+  (setq nnus-summary--last-search-regexp regexp)
+  (let* ((dir (if backward -1 1))
+         (total nnus-summary--total)
+         (cur (or (nnus-summary--index-at-point)
+                  nnus-summary--anchor-index))
+         (idx (+ cur dir))
+         (found-idx nil)
+         (slice-start -1)
+         (slice-rows []))
+    (with-local-quit
+      (while (and (>= idx 0) (< idx total) (not found-idx))
+        (unless (and (>= idx slice-start)
+                     (< idx (+ slice-start (length slice-rows))))
+          (let* ((before (if (< dir 0) 48 0))
+                 (after (if (> dir 0) 48 0))
+                 (sl (nnus-summary--fetch-and-cache
+                      :anchor nnus-summary--anchor-aid
+                      :prev-index idx
+                      :before before
+                      :after after)))
+            (setq slice-start (or (plist-get sl :start_index) 0)
+                  slice-rows (or (plist-get sl :rows) []))))
+        (let ((rel (- idx slice-start)))
+          (when (and (>= rel 0) (< rel (length slice-rows)))
+            (let ((aid (nnus-summary--row-aid (aref slice-rows rel))))
+              (when (nnus-summary--article-matches-regexp-p aid regexp)
+                (setq found-idx idx)))))
+        (setq idx (+ idx dir))))
+    (if found-idx
+        (progn
+          (unless (nnus-summary--goto-index-in-buffer found-idx)
+            (nnus-summary--show-index
+             found-idx (/ (nnus-summary--page-height) 3)))
+          (nnus-summary-select-article nil t nil nil nil t)
+          (when-let* ((awin (nnus-summary--article-window nil)))
+            (with-selected-window awin
+              (goto-char (point-min))
+              (when (re-search-forward regexp nil t)
+                (goto-char (match-beginning 0))
+                (recenter))))
+          (message "Matched %s at row %d" regexp (1+ found-idx)))
+      (message "No %s article matching %s"
+               (if backward "previous" "next") regexp))))
+
+(defun nnus-summary-search-article-backward (regexp)
+  "Search backward across Summary articles for REGEXP."
+  (interactive
+   (list (read-string "Search articles backward (regexp): "
+                      nil nil nnus-summary--last-search-regexp)))
+  (nnus-summary-search-article-forward regexp t))
+
+(defun nnus-summary-repeat-search-article-forward ()
+  "Repeat the previous forward article regexp search."
+  (interactive)
+  (unless nnus-summary--last-search-regexp
+    (user-error "No previous article search"))
+  (nnus-summary-search-article-forward
+   nnus-summary--last-search-regexp nil))
+
+(defun nnus-summary-repeat-search-article-backward ()
+  "Repeat the previous backward article regexp search."
+  (interactive)
+  (unless nnus-summary--last-search-regexp
+    (user-error "No previous article search"))
+  (nnus-summary-search-article-forward
+   nnus-summary--last-search-regexp t))
+
+(defun nnus-summary-browse-url (&optional secondary)
+  "Scan the displayed article for URLs and browse the chosen link.
+With prefix argument SECONDARY, open with
+`browse-url-secondary-browser-function'."
+  (interactive "P")
+  (require 'nnus-article)
+  (unless (nnus-summary--article-showing-current-p)
+    (nnus-summary-select-article nil nil nil nil nil t))
+  (let ((urls (nnus-article-collect-urls)))
+    (unless urls
+      (user-error "No URLs found in current article"))
+    (let ((url (if (= (length urls) 1)
+                   (car urls)
+                 (completing-read "Browse URL: " urls nil t nil nil
+                                  (car urls)))))
+      (if secondary
+          (funcall browse-url-secondary-browser-function url)
+        (browse-url url)))))
+
+(defun nnus-summary-toggle-display-buttonized ()
+  "Toggle clickable URL and fold buttons in `*nnus-article*'."
+  (interactive)
+  (require 'nnus-article)
+  (setq nnus-article-display-buttonized
+        (not nnus-article-display-buttonized))
+  (when-let* ((abuf (get-buffer nnus-article-buffer-name)))
+    (when (buffer-live-p abuf)
+      (nnus-article--refresh-buffer abuf t)))
+  (message "Article buttonizing %s"
+           (if nnus-article-display-buttonized "enabled" "disabled")))
+
+(defun nnus-summary-button-forward (&optional n)
+  "Move point in `*nnus-article*' to the Nth next button."
+  (interactive "p")
+  (let ((awin (nnus-summary--article-window t)))
+    (unless (window-live-p awin)
+      (user-error "No article window"))
+    (with-selected-window awin
+      (forward-button (or n 1) t))))
+
+(defun nnus-summary-button-backward (&optional n)
+  "Move point in `*nnus-article*' to the Nth previous button."
+  (interactive "p")
+  (let ((awin (nnus-summary--article-window t)))
+    (unless (window-live-p awin)
+      (user-error "No article window"))
+    (with-selected-window awin
+      (backward-button (or n 1) t))))
+
+(defun nnus-mouse-pick-article (event)
+  "Select the Summary article clicked by mouse EVENT."
+  (interactive "e")
+  (let* ((end (event-end event))
+         (win (posn-window end))
+         (pos (posn-point end)))
+    (when (window-live-p win)
+      (select-window win)
+      (when (integerp pos)
+        (goto-char pos)
+        (beginning-of-line)
+        (let ((aid (nnus-summary--aid-at-point))
+              (idx (nnus-summary--index-at-point)))
+          (when aid
+            (setq nnus-summary--anchor-aid aid
+                  nnus-summary--anchor-index (or idx 0))
+            (nnus-summary-select-article)))))))
 
 ;;;; Marking, Process/Prefix (`#`), and Catch-up commands
 
@@ -2968,15 +3654,81 @@ LABEL is used in the echo-area feedback message."
   ;; Anchored virtual scrolling.
   "<remap> <next-line>" #'nnus-summary-next-line
   "<remap> <previous-line>" #'nnus-summary-previous-line
-  "<remap> <scroll-up-command>" #'nnus-summary-scroll-up
-  "<remap> <scroll-down-command>" #'nnus-summary-scroll-down
+  "<remap> <scroll-up-command>" #'nnus-summary-page-down
+  "<remap> <scroll-down-command>" #'nnus-summary-page-up
   "<remap> <beginning-of-buffer>" #'nnus-summary-beginning-of-buffer
   "<remap> <end-of-buffer>" #'nnus-summary-end-of-buffer
   "<wheel-down>" #'nnus-summary-wheel-down
   "<wheel-up>" #'nnus-summary-wheel-up
-  ;; Override textui/special defaults pending article view.
-  "RET" #'nnus-summary-article-placeholder
-  "SPC" #'nnus-summary-article-placeholder
+  ;; Article selection, paging, scrolling, headers, search, and links.
+  "SPC" #'nnus-summary-next-page
+  "A n" #'nnus-summary-next-page
+  "A SPC" #'nnus-summary-next-page
+  "DEL" #'nnus-summary-prev-page
+  "<delete>" #'nnus-summary-prev-page
+  "S-SPC" #'nnus-summary-prev-page
+  "A p" #'nnus-summary-prev-page
+  "A DEL" #'nnus-summary-prev-page
+  "A S-SPC" #'nnus-summary-prev-page
+  "A <delete>" #'nnus-summary-prev-page
+  "RET" #'nnus-summary-scroll-up
+  "A RET" #'nnus-summary-scroll-up
+  "M-RET" #'nnus-summary-scroll-down
+  "A M-RET" #'nnus-summary-scroll-down
+  "<" #'nnus-summary-beginning-of-article
+  "A b" #'nnus-summary-beginning-of-article
+  "A <" #'nnus-summary-beginning-of-article
+  ">" #'nnus-summary-end-of-article
+  "A e" #'nnus-summary-end-of-article
+  "A >" #'nnus-summary-end-of-article
+  "g" #'nnus-summary-show-article
+  "A g" #'nnus-summary-show-article
+  "t" #'nnus-summary-toggle-header
+  "W t" #'nnus-summary-toggle-header
+  "h" #'nnus-summary-select-article-buffer
+  "s" #'nnus-summary-isearch-article
+  "A s" #'nnus-summary-isearch-article
+  "M-s M-s" #'nnus-summary-search-article-forward
+  "M-s M-r" #'nnus-summary-search-article-backward
+  "M-r" #'nnus-summary-search-article-backward
+  "M-S" #'nnus-summary-repeat-search-article-forward
+  "M-R" #'nnus-summary-repeat-search-article-backward
+  "w" #'nnus-summary-browse-url
+  "A w" #'nnus-summary-browse-url
+  "M-t" #'nnus-summary-toggle-display-buttonized
+  "TAB" #'nnus-summary-button-forward
+  "A TAB" #'nnus-summary-button-forward
+  "<backtab>" #'nnus-summary-button-backward
+  "A <backtab>" #'nnus-summary-button-backward
+  "<mouse-2>" #'nnus-mouse-pick-article
+  ;; Article selection navigation.
+  "n" #'nnus-summary-next-unread-article
+  "G n" #'nnus-summary-next-unread-article
+  "p" #'nnus-summary-prev-unread-article
+  "G p" #'nnus-summary-prev-unread-article
+  "N" #'nnus-summary-next-article
+  "G N" #'nnus-summary-next-article
+  "P" #'nnus-summary-prev-article
+  "G P" #'nnus-summary-prev-article
+  "." #'nnus-summary-first-unread-article
+  "G f" #'nnus-summary-first-unread-article
+  "," #'nnus-summary-best-unread-article
+  "G b" #'nnus-summary-best-unread-article
+  "]" #'nnus-summary-next-unseen-article
+  "G u" #'nnus-summary-next-unseen-article
+  "[" #'nnus-summary-prev-unseen-article
+  "G U" #'nnus-summary-prev-unseen-article
+  "C-M-n" #'nnus-summary-next-same-subject
+  "G C-n" #'nnus-summary-next-same-subject
+  "C-M-p" #'nnus-summary-prev-same-subject
+  "G C-p" #'nnus-summary-prev-same-subject
+  "j" #'nnus-summary-goto-article
+  "G j" #'nnus-summary-goto-article
+  "l" #'nnus-summary-goto-last-article
+  "G l" #'nnus-summary-goto-last-article
+  "G o" #'nnus-summary-pop-article
+  "k" #'nnus-summary-kill-same-subject-and-select
+  "M k" #'nnus-summary-kill-same-subject-and-select
   ;; Display and window controls.
   "C-l" #'nnus-summary-recenter
   "C-t" #'toggle-truncate-lines
@@ -3111,6 +3863,9 @@ LABEL is used in the echo-area feedback message."
             #'nnus-summary--on-resize nil t)
   (add-hook 'nnus-ipc-event-functions #'nnus-summary--handle-event)
   (add-hook 'kill-buffer-hook #'nnus-summary--on-kill nil t))
+
+(when (fboundp 'nnus-article-install-delegation)
+  (nnus-article-install-delegation))
 
 (provide 'nnus-summary)
 ;;; nnus-summary.el ends here

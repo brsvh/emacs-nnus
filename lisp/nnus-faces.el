@@ -231,5 +231,70 @@
   "Face for the pending new-article badge in `*nnus-summary*'."
   :group 'nnus-faces)
 
+(defface nnus-article-header-name
+  '((t :inherit bold))
+  "Face for RFC 5322 header field names in `*nnus-article*'."
+  :group 'nnus-faces)
+
+(defface nnus-article-header-value
+  '((t :inherit default))
+  "Face for RFC 5322 header field values in `*nnus-article*'."
+  :group 'nnus-faces)
+
+(defface nnus-article-header-subject
+  '((t :inherit bold))
+  "Face for the Subject header value in `*nnus-article*'."
+  :group 'nnus-faces)
+
+(defface nnus-article-header-from
+  '((t :inherit (bold underline)))
+  "Face for the From header value in `*nnus-article*'."
+  :group 'nnus-faces)
+
+(defface nnus-article-quote-1
+  '((t :inherit shadow))
+  "Face for first-level quoted passages in `*nnus-article*'."
+  :group 'nnus-faces)
+
+(defface nnus-article-quote-2
+  '((t :inherit (italic shadow)))
+  "Face for second-level quoted passages in `*nnus-article*'."
+  :group 'nnus-faces)
+
+(defface nnus-article-quote-3
+  '((t :inherit (italic shadow)))
+  "Face for deeply nested quoted passages in `*nnus-article*'."
+  :group 'nnus-faces)
+
+(defface nnus-article-signature
+  '((t :inherit shadow))
+  "Face for trailing signature blocks in `*nnus-article*'."
+  :group 'nnus-faces)
+
+(defface nnus-article-code
+  '((t :inherit fixed-pitch))
+  "Face for verbatim code blocks in `*nnus-article*'."
+  :group 'nnus-faces)
+
+(defface nnus-article-notice
+  '((t :inherit warning))
+  "Face for diagnostic and status notices in `*nnus-article*'."
+  :group 'nnus-faces)
+
+(defface nnus-article-attachment
+  '((t :inherit (italic shadow)))
+  "Face for attachment summary lines in `*nnus-article*'."
+  :group 'nnus-faces)
+
+(defface nnus-article-fold
+  '((t :inherit (bold shadow)))
+  "Face for collapsible quote and large-part toggle buttons."
+  :group 'nnus-faces)
+
+(defface nnus-article-url
+  '((t :inherit link))
+  "Face for clickable URL buttons in `*nnus-article*'."
+  :group 'nnus-faces)
+
 (provide 'nnus-faces)
 ;;; nnus-faces.el ends here

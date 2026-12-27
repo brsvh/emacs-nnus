@@ -1072,10 +1072,11 @@ With prefix argument REFRESH, force a server `LIST NEWSGROUPS' query."
     (call-interactively cmd)))
 
 (defun nnus-group--open-row-summary
-    (row &optional all ephemeral no-switch)
+    (row &optional all ephemeral no-switch select-first)
   "Enter `*nnus-summary*' for group ROW with prefix ALL and EPHEMERAL.
 When NO-SWITCH is nil and `*nnus-summary*' is already open for ROW
-without an explicit ALL prefix, simply switch to the existing buffer."
+without an explicit ALL prefix, simply switch to the existing buffer.
+When SELECT-FIRST is non-nil, auto-display the landing article."
   (let* ((gid (nnus-group--row-gid row))
          (name (nnus-group--row-name row))
          (unread (nnus-group--row-unread row))
@@ -1098,7 +1099,8 @@ without an explicit ALL prefix, simply switch to the existing buffer."
                              :all (plist-get sel :all)
                              :last (plist-get sel :last)
                              :ephemeral ephemeral
-                             :return-to 'group))))))
+                             :return-to 'group
+                             :select-first select-first))))))
 
 (defun nnus-group-select-group (&optional all)
   "Select the newsgroup at point without auto-selecting an article.
@@ -1109,17 +1111,23 @@ fetches the oldest N articles."
   (let ((row (nnus-group--row-at-point)))
     (unless row
       (user-error "No group on current line"))
-    (nnus-group--open-row-summary row all nil nil)))
+    (nnus-group--open-row-summary row all nil nil nil)))
 
-(defun nnus-group-read-group (&optional all _no-article)
+(defun nnus-group-read-group (&optional all no-article)
   "Read news in the newsgroup at point.
 Prefix argument ALL follows the same rules as
-`nnus-group-select-group'."
+`nnus-group-select-group'.  Unless NO-ARTICLE is non-nil, auto-select
+the first unread article when `nnus-auto-select-first' is non-nil."
   (interactive "P")
   (let ((row (nnus-group--row-at-point)))
     (unless row
       (user-error "No group on current line"))
-    (nnus-group--open-row-summary row all nil t)))
+    (nnus-group--open-row-summary
+     row all nil t
+     (and (not no-article)
+          (if (boundp 'nnus-auto-select-first)
+              nnus-auto-select-first
+            t)))))
 
 (defun nnus-group-visible-select-group (&optional all)
   "Select the current group without hiding already-read articles.
