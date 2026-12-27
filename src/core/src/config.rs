@@ -52,6 +52,21 @@ pub const DEFAULT_LOCAL_MAX_CONNS: usize = 4;
 /// Hard upper bound on per-server concurrent connections.
 pub const MAX_SERVER_CONNS: usize = 8;
 
+/// Built-in default Agent category name.
+pub const DEFAULT_AGENT_CATEGORY: &str = "default";
+
+/// Default recent article count for Agent `recent` fetch mode.
+pub const DEFAULT_AGENT_RECENT_COUNT: u32 = 200;
+
+/// Default local cache retention in days for read articles.
+pub const DEFAULT_EXPIRE_READ_DAYS: u32 = 7;
+
+/// Default local cache retention in days for unread articles.
+pub const DEFAULT_EXPIRE_UNREAD_DAYS: u32 = 30;
+
+/// Default waiting period in days before `E`-marked articles expire.
+pub const DEFAULT_EXPIRABLE_WAIT_DAYS: u32 = 7;
+
 /// Top-level `config.toml` document.
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
@@ -61,6 +76,12 @@ pub struct NnusConfig {
     /// Global defaults shared across servers.
     #[serde(default)]
     pub general: GeneralConfig,
+    /// Declarative Agent fetch and local expiry policies.
+    #[serde(
+        default,
+        skip_serializing_if = "AgentConfig::is_default"
+    )]
+    pub agent: AgentConfig,
     /// Named server definitions keyed by server name.
     #[serde(default)]
     pub servers: BTreeMap<String, ServerConfig>,
@@ -112,6 +133,7 @@ impl NnusConfig {
             validate_server_name(name)?;
             srv.validate(name, &self.general)?;
         }
+        self.agent.validate()?;
         Ok(())
     }
 
@@ -1161,6 +1183,294 @@ pub fn validate_server_name(name: &str) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Validate an `[agent.categories.<name>]` identifier.
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidConfig`] when `name` is empty, longer
+/// than 64 bytes, or contains disallowed characters.
+pub fn validate_category_name(name: &str) -> Result<(), CoreError> {
+    if name.is_empty()
+        || name.len() > 64
+        || !name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'-' | b'_' | b'.')
+        })
+    {
+        return Err(CoreError::InvalidConfig(format!(
+            "invalid agent category name '{name}'"
+        )));
+    }
+    Ok(())
+}
+
+/// Declarative body-fetching policy for an Agent category.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AgentFetchMode {
+    /// Fetch bodies only on demand or via explicit downloadable mark.
+    #[default]
+    None,
+    /// Fetch up to `recent_count` newest eligible articles per group.
+    Recent,
+    /// Fetch all eligible unfetched articles in the group.
+    All,
+}
+
+impl AgentFetchMode {
+    /// Return the canonical TOML/JSON value string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Recent => "recent",
+            Self::All => "all",
+        }
+    }
+}
+
+/// Declarative Agent category policy (`[agent.categories.<name>]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentCategoryConfig {
+    /// Automatic body download mode (`none`, `recent`, `all`).
+    #[serde(default)]
+    pub fetch_mode: AgentFetchMode,
+    /// Maximum recent articles fetched per group in `recent` mode.
+    #[serde(default = "default_agent_recent_count")]
+    pub recent_count: u32,
+    /// Maximum article size in bytes eligible for automatic fetch
+    /// (`0` means unlimited).
+    #[serde(default)]
+    pub max_bytes: u64,
+    /// Maximum line count eligible for automatic fetch
+    /// (`0` means unlimited).
+    #[serde(default)]
+    pub max_lines: u32,
+    /// Restrict automatic policy fetches to unread articles.
+    #[serde(default = "default_true")]
+    pub unread_only: bool,
+    /// Local cache body retention in days for read articles.
+    #[serde(default = "default_expire_read_days")]
+    pub expire_read_days: u32,
+    /// Local cache body retention in days for unread articles.
+    #[serde(default = "default_expire_unread_days")]
+    pub expire_unread_days: u32,
+    /// Days before `E`-marked articles expire (`0` immediate).
+    #[serde(default = "default_expirable_wait_days")]
+    pub expirable_wait_days: u32,
+    /// Days before `Overview` headers transition to `Forgotten`
+    /// (`0` disables automatic header forgetting).
+    #[serde(default)]
+    pub forget_after_days: u32,
+    /// Newsgroup names explicitly assigned to this category.
+    #[serde(default)]
+    pub groups: Vec<String>,
+}
+
+impl Default for AgentCategoryConfig {
+    fn default() -> Self {
+        Self {
+            fetch_mode: AgentFetchMode::None,
+            recent_count: DEFAULT_AGENT_RECENT_COUNT,
+            max_bytes: 0,
+            max_lines: 0,
+            unread_only: true,
+            expire_read_days: DEFAULT_EXPIRE_READ_DAYS,
+            expire_unread_days: DEFAULT_EXPIRE_UNREAD_DAYS,
+            expirable_wait_days: DEFAULT_EXPIRABLE_WAIT_DAYS,
+            forget_after_days: 0,
+            groups: Vec::new(),
+        }
+    }
+}
+
+impl AgentCategoryConfig {
+    /// Validate category fields.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidConfig`] on invalid group entries.
+    pub fn validate(&self, name: &str) -> Result<(), CoreError> {
+        for grp in &self.groups {
+            if grp.trim().is_empty()
+                || grp.bytes().any(|b| b < 0x20 || b == 0x7f)
+            {
+                return Err(CoreError::InvalidConfig(format!(
+                    concat!(
+                        "agent.categories.{0}.groups contains ",
+                        "an empty or control-character group name"
+                    ),
+                    name
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Top-level `[agent]` declarative policy section in `config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentConfig {
+    /// Global plugged (`true`) vs unplugged/offline (`false`) state.
+    #[serde(default = "default_true")]
+    pub plugged: bool,
+    /// Names of servers enrolled under Agent batch fetching.
+    #[serde(default)]
+    pub covered_servers: Vec<String>,
+    /// Automatically persist articles when ticked (`!`).
+    #[serde(default)]
+    pub auto_persist_ticked: bool,
+    /// Named declarative fetch and expiry policy categories.
+    #[serde(default)]
+    pub categories: BTreeMap<String, AgentCategoryConfig>,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            plugged: true,
+            covered_servers: Vec::new(),
+            auto_persist_ticked: false,
+            categories: BTreeMap::new(),
+        }
+    }
+}
+
+impl AgentConfig {
+    /// Return whether every field equals [`Self::default`].
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// Validate all `[agent]` fields and categories.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidConfig`] on invalid server or
+    /// category names.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        for srv in &self.covered_servers {
+            validate_server_name(srv)?;
+        }
+        for (name, cat) in &self.categories {
+            validate_category_name(name)?;
+            cat.validate(name)?;
+        }
+        Ok(())
+    }
+
+    /// Return whether `server_name` is enrolled in the Agent.
+    #[must_use]
+    pub fn is_server_covered(&self, server_name: &str) -> bool {
+        self.covered_servers.iter().any(|s| s == server_name)
+    }
+
+    /// Enroll `server_name` in the Agent, returning `true` if added.
+    pub fn enroll_server(&mut self, server_name: &str) -> bool {
+        if self.is_server_covered(server_name) {
+            return false;
+        }
+        self.covered_servers.push(server_name.to_owned());
+        self.covered_servers.sort();
+        self.covered_servers.dedup();
+        true
+    }
+
+    /// Remove `server_name` from Agent, returning `true` if found.
+    pub fn remove_server(&mut self, server_name: &str) -> bool {
+        let before = self.covered_servers.len();
+        self.covered_servers.retain(|s| s != server_name);
+        self.covered_servers.len() != before
+    }
+
+    /// Return a map containing `"default"` plus all configured
+    /// categories.
+    #[must_use]
+    pub fn all_categories_with_default(
+        &self,
+    ) -> BTreeMap<String, AgentCategoryConfig> {
+        let mut out = self.categories.clone();
+        out.entry(DEFAULT_AGENT_CATEGORY.to_owned()).or_default();
+        out
+    }
+
+    /// Resolve the effective category and policy for `group_name`.
+    #[must_use]
+    pub fn effective_category_for_group(
+        &self,
+        group_name: &str,
+    ) -> (String, AgentCategoryConfig) {
+        for (name, cat) in &self.categories {
+            if name != DEFAULT_AGENT_CATEGORY
+                && cat.groups.iter().any(|g| g == group_name)
+            {
+                return (name.clone(), cat.clone());
+            }
+        }
+        let def = self
+            .categories
+            .get(DEFAULT_AGENT_CATEGORY)
+            .cloned()
+            .unwrap_or_default();
+        (DEFAULT_AGENT_CATEGORY.to_owned(), def)
+    }
+
+    /// Assign `group_name` to `category`, removing it from any
+    /// previous category first.
+    pub fn assign_group(&mut self, category: &str, group_name: &str) {
+        for cat in self.categories.values_mut() {
+            cat.groups.retain(|g| g != group_name);
+        }
+        if category != DEFAULT_AGENT_CATEGORY {
+            let entry = self
+                .categories
+                .entry(category.to_owned())
+                .or_default();
+            entry.groups.push(group_name.to_owned());
+            entry.groups.sort();
+            entry.groups.dedup();
+        }
+    }
+
+    /// Remove `group_name` from any explicit category assignment.
+    pub fn unassign_group(&mut self, group_name: &str) -> bool {
+        let mut removed = false;
+        for cat in self.categories.values_mut() {
+            let before = cat.groups.len();
+            cat.groups.retain(|g| g != group_name);
+            if cat.groups.len() != before {
+                removed = true;
+            }
+        }
+        removed
+    }
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_agent_recent_count() -> u32 {
+    DEFAULT_AGENT_RECENT_COUNT
+}
+
+const fn default_expire_read_days() -> u32 {
+    DEFAULT_EXPIRE_READ_DAYS
+}
+
+const fn default_expire_unread_days() -> u32 {
+    DEFAULT_EXPIRE_UNREAD_DAYS
+}
+
+const fn default_expirable_wait_days() -> u32 {
+    DEFAULT_EXPIRABLE_WAIT_DAYS
+}
+
 fn validate_non_control(
     server_name: &str,
     field: &str,
@@ -1518,6 +1828,75 @@ username = "alice"
             "description_ttl_secs = 0\n"
         );
         assert!(NnusConfig::parse_toml(bad_srv).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn agent_config_parses_validates_and_resolves_categories()
+    -> Result<(), CoreError> {
+        let raw = concat!(
+            "[agent]\n",
+            "plugged = false\n",
+            "covered_servers = [\"local-inn\"]\n",
+            "auto_persist_ticked = true\n",
+            "\n",
+            "[agent.categories.default]\n",
+            "fetch_mode = \"none\"\n",
+            "expire_read_days = 10\n",
+            "\n",
+            "[agent.categories.emacs]\n",
+            "fetch_mode = \"recent\"\n",
+            "recent_count = 50\n",
+            "max_bytes = 65536\n",
+            "max_lines = 500\n",
+            "unread_only = false\n",
+            "expire_read_days = 14\n",
+            "expire_unread_days = 60\n",
+            "expirable_wait_days = 3\n",
+            "forget_after_days = 90\n",
+            "groups = [\"gmane.emacs.devel\"]\n",
+        );
+        let mut cfg = NnusConfig::parse_toml(raw)?;
+        assert!(!cfg.agent.plugged);
+        assert!(cfg.agent.auto_persist_ticked);
+        assert!(cfg.agent.is_server_covered("local-inn"));
+
+        let (cat_name, cat) = cfg
+            .agent
+            .effective_category_for_group("gmane.emacs.devel");
+        assert_eq!(cat_name, "emacs");
+        assert_eq!(cat.fetch_mode, AgentFetchMode::Recent);
+        assert_eq!(cat.recent_count, 50);
+        assert_eq!(cat.max_bytes, 65_536);
+        assert_eq!(cat.forget_after_days, 90);
+
+        let (def_name, def_cat) = cfg
+            .agent
+            .effective_category_for_group("comp.security.ssh");
+        assert_eq!(def_name, "default");
+        assert_eq!(def_cat.expire_read_days, 10);
+
+        cfg.agent.assign_group("emacs", "comp.security.ssh");
+        assert_eq!(
+            cfg.agent
+                .effective_category_for_group("comp.security.ssh")
+                .0,
+            "emacs"
+        );
+        assert!(cfg.agent.unassign_group("comp.security.ssh"));
+        assert_eq!(
+            cfg.agent
+                .effective_category_for_group("comp.security.ssh")
+                .0,
+            "default"
+        );
+
+        let rendered = cfg.to_toml_string()?;
+        let reparsed = NnusConfig::parse_toml(&rendered)?;
+        assert_eq!(reparsed, cfg);
+
+        let bad_cat = "[agent.categories.\"bad name\"]\n";
+        assert!(NnusConfig::parse_toml(bad_cat).is_err());
         Ok(())
     }
 }

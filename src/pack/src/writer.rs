@@ -17,7 +17,7 @@
 
 use std::fmt;
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -219,10 +219,133 @@ impl PackWriter {
         })
     }
 
+    /// Open an existing unsealed `.nnpk` packfile for appending new
+    /// frames.
+    ///
+    /// Scans all existing records from byte 64 to rebuild the
+    /// in-memory footer index and positions the file cursor at the
+    /// end of the last complete 8-byte-aligned record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PackError::AlreadySealed`] if the pack is sealed,
+    /// [`PackError::MissingDict`] / [`PackError::DictMismatch`] on
+    /// dictionary mismatch, or any framing/I/O error.
+    pub fn open_append(
+        path: &Path,
+        dict: Option<&PackDict>,
+        level: i32,
+    ) -> Result<Self, PackError> {
+        if path.as_os_str().is_empty() {
+            return Err(PackError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "pack path cannot be empty",
+            )));
+        }
+        let mut file =
+            OpenOptions::new().read(true).write(true).open(path)?;
+        let file_len = file.metadata()?.len();
+        if file_len < FILE_HEADER_LEN as u64 {
+            return Err(PackError::InvalidMagic);
+        }
+
+        let mut hdr_buf = [0u8; FILE_HEADER_LEN];
+        file.seek(SeekFrom::Start(0))?;
+        file.read_exact(&mut hdr_buf)?;
+        let header = FileHeader::decode(&hdr_buf)?;
+        if header.is_sealed() {
+            return Err(PackError::AlreadySealed);
+        }
+
+        let (mut compressor, has_dict) = if header.dict_id != 0 {
+            let Some(d) = dict else {
+                return Err(PackError::MissingDict {
+                    dict_id: header.dict_id,
+                });
+            };
+            d.verify_prefix(header.dict_sha256)?;
+            let comp = zstd::bulk::Compressor::with_dictionary(
+                level,
+                d.bytes(),
+            )
+            .map_err(|e| PackError::Zstd(e.to_string()))?;
+            (comp, true)
+        } else {
+            let comp = zstd::bulk::Compressor::new(level)
+                .map_err(|e| PackError::Zstd(e.to_string()))?;
+            (comp, false)
+        };
+
+        compressor
+            .include_checksum(false)
+            .map_err(|e| PackError::Zstd(e.to_string()))?;
+        compressor
+            .include_dictid(has_dict)
+            .map_err(|e| PackError::Zstd(e.to_string()))?;
+        compressor
+            .include_contentsize(true)
+            .map_err(|e| PackError::Zstd(e.to_string()))?;
+
+        let mut offset = FILE_HEADER_LEN as u64;
+        let mut entries = Vec::new();
+        let mut rec_buf = [0u8; RECORD_HEADER_LEN];
+        while offset < file_len {
+            if file_len - offset < RECORD_HEADER_LEN as u64 {
+                return Err(PackError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated record header in open pack",
+                )));
+            }
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(&mut rec_buf)?;
+            let rec_hdr = RecordHeader::decode(&rec_buf, offset)?;
+            let unaligned_end = offset
+                .checked_add(RECORD_HEADER_LEN as u64)
+                .and_then(|v| {
+                    v.checked_add(u64::from(rec_hdr.comp_len))
+                })
+                .ok_or(PackError::InvalidOffset(offset))?;
+            let aligned_end = align_up_8(unaligned_end);
+            if aligned_end > file_len {
+                return Err(PackError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated record payload in open pack",
+                )));
+            }
+            entries.push(FooterEntry {
+                aid: rec_hdr.aid,
+                offset,
+                comp_len: rec_hdr.comp_len,
+                raw_len: rec_hdr.raw_len,
+            });
+            offset = aligned_end;
+        }
+        file.seek(SeekFrom::Start(offset))?;
+        let writer = BufWriter::with_capacity(256 * 1024, file);
+
+        Ok(Self {
+            path: path.to_path_buf(),
+            header,
+            writer,
+            offset,
+            entries,
+            compressor,
+            scratch: Vec::with_capacity(64 * 1024),
+            has_dict,
+            sealed: false,
+        })
+    }
+
     /// Return the `.nnpk` file header.
     #[must_use]
     pub const fn header(&self) -> FileHeader {
         self.header
+    }
+
+    /// Return whether this writer compresses with a Zstd dictionary.
+    #[must_use]
+    pub const fn has_dict(&self) -> bool {
+        self.has_dict
     }
 
     /// Return the current 8-byte-aligned write offset in bytes.
@@ -346,6 +469,99 @@ impl PackWriter {
 
         self.writer.write_all(&rec_hdr.encode())?;
         self.writer.write_all(&self.scratch[..payload_len])?;
+
+        let unaligned_end = rec_offset
+            + (RECORD_HEADER_LEN as u64)
+            + u64::from(comp_len);
+        let aligned_end = align_up_8(unaligned_end);
+        let pad_len =
+            usize::try_from(aligned_end - unaligned_end).unwrap_or(0);
+        if pad_len > 0 {
+            self.writer.write_all(&ZERO_PAD[..pad_len])?;
+        }
+
+        self.offset = aligned_end;
+        self.entries.push(FooterEntry {
+            aid,
+            offset: rec_offset,
+            comp_len,
+            raw_len,
+        });
+
+        Ok(AppendReceipt {
+            loc,
+            offset: rec_offset,
+            raw_len,
+            comp_len,
+            raw_xxh3,
+            codec_id: codec as u8,
+        })
+    }
+
+    /// Append a pre-compressed raw frame without decompressing or
+    /// recompressing the payload.
+    ///
+    /// Callers must ensure `comp_payload` was produced with a
+    /// dictionary matching [`Self::header`] when `codec` is
+    /// [`Codec::ZstdDict`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PackError::AlreadySealed`],
+    /// [`PackError::MissingDict`], [`PackError::PayloadTooLarge`],
+    /// [`PackError::Zstd`], or [`PackError::Io`].
+    pub fn append_raw_frame(
+        &mut self,
+        aid: Aid,
+        kind: RecordKind,
+        codec: Codec,
+        raw_len: u32,
+        raw_xxh3: u64,
+        comp_payload: &[u8],
+    ) -> Result<AppendReceipt, PackError> {
+        if self.sealed {
+            return Err(PackError::AlreadySealed);
+        }
+        match codec {
+            Codec::ZstdDict if !self.has_dict => {
+                return Err(PackError::MissingDict {
+                    dict_id: self.header.dict_id,
+                });
+            }
+            Codec::Zstd if self.has_dict => {
+                return Err(PackError::Zstd(
+                    "cannot write plain Zstd frame in dictionary pack"
+                        .to_owned(),
+                ));
+            }
+            _ => {}
+        }
+        if usize::try_from(raw_len).unwrap_or(usize::MAX)
+            > crate::reader::MAX_RECORD_RAW_BYTES
+        {
+            return Err(PackError::PayloadTooLarge(
+                usize::try_from(raw_len).unwrap_or(usize::MAX),
+            ));
+        }
+        let comp_len =
+            u32::try_from(comp_payload.len()).map_err(|_| {
+                PackError::PayloadTooLarge(comp_payload.len())
+            })?;
+
+        let rec_offset = self.offset;
+        let loc = PackLoc::new(self.header.pack_id, rec_offset)?;
+        let rec_hdr = RecordHeader {
+            kind,
+            codec,
+            rflags: 0,
+            aid,
+            raw_len,
+            comp_len,
+            raw_xxh3,
+        };
+
+        self.writer.write_all(&rec_hdr.encode())?;
+        self.writer.write_all(comp_payload)?;
 
         let unaligned_end = rec_offset
             + (RECORD_HEADER_LEN as u64)

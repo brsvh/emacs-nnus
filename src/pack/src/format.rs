@@ -48,8 +48,11 @@ pub const FOOTER_MAGIC: [u8; 8] = *b"NNUSIDX1";
 /// Fixed byte size of [`FooterTrailer`].
 pub const FOOTER_TRAILER_LEN: usize = 32;
 
-/// Target archive packfile size before sealing (256 MiB).
-pub const ARCHIVE_TARGET_BYTES: u64 = 256 * 1024 * 1024;
+/// Target persistent packfile size before sealing (256 MiB).
+pub const PERSISTENT_TARGET_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Alias for [`PERSISTENT_TARGET_BYTES`].
+pub const ARCHIVE_TARGET_BYTES: u64 = PERSISTENT_TARGET_BYTES;
 
 /// Target generational cache packfile size before rotation (64 MiB).
 pub const CACHE_TARGET_BYTES: u64 = 64 * 1024 * 1024;

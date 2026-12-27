@@ -55,6 +55,16 @@ pub struct ReadRecord {
     pub single_pread: bool,
 }
 
+/// Compressed raw frame returned by [`PackReader::read_raw_at`]
+/// without decompressing the stored payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawFrame {
+    /// Decoded 32-byte record header.
+    pub header: RecordHeader,
+    /// Stored payload bytes as written in the `.nnpk` packfile.
+    pub payload: Vec<u8>,
+}
+
 /// Read-only random-access handle to a `.nnpk` packfile.
 pub struct PackReader {
     path: PathBuf,
@@ -164,6 +174,105 @@ impl PackReader {
             });
         }
         self.read_at(loc.offset(), hint_raw_bytes)
+    }
+
+    /// Read only the 32-byte [`RecordHeader`] at `offset` without
+    /// reading or decompressing the payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PackError::InvalidOffset`],
+    /// [`PackError::InvalidRecordMagic`], or [`PackError::Io`].
+    pub fn read_record_header_at(
+        &self,
+        offset: u64,
+    ) -> Result<RecordHeader, PackError> {
+        if offset < FILE_HEADER_LEN as u64
+            || !offset.is_multiple_of(8)
+        {
+            return Err(PackError::InvalidOffset(offset));
+        }
+        let mut hdr_arr = [0u8; RECORD_HEADER_LEN];
+        pread_exact(&self.file, &mut hdr_arr, offset)?;
+        RecordHeader::decode(&hdr_arr, offset)
+    }
+
+    /// Read only the 32-byte [`RecordHeader`] for `loc`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PackError::PackIdMismatch`] or any header/I/O error.
+    pub fn read_record_header_loc(
+        &self,
+        loc: PackLoc,
+    ) -> Result<RecordHeader, PackError> {
+        if loc.pack_id() != self.header.pack_id {
+            return Err(PackError::PackIdMismatch {
+                expected: self.header.pack_id,
+                actual: loc.pack_id(),
+            });
+        }
+        self.read_record_header_at(loc.offset())
+    }
+
+    /// Read a record header and its raw compressed payload bytes at
+    /// `offset` without decompressing (used by zero-recompress
+    /// compaction and cross-pool migration).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PackError::InvalidOffset`],
+    /// [`PackError::InvalidRecordMagic`],
+    /// [`PackError::PayloadTooLarge`], or [`PackError::Io`].
+    pub fn read_raw_at(
+        &self,
+        offset: u64,
+    ) -> Result<RawFrame, PackError> {
+        let header = self.read_record_header_at(offset)?;
+        let raw_len = usize::try_from(header.raw_len)
+            .map_err(|_| PackError::PayloadTooLarge(usize::MAX))?;
+        if raw_len > MAX_RECORD_RAW_BYTES {
+            return Err(PackError::PayloadTooLarge(raw_len));
+        }
+        let comp_len = usize::try_from(header.comp_len)
+            .map_err(|_| PackError::PayloadTooLarge(usize::MAX))?;
+        if comp_len > MAX_RECORD_RAW_BYTES {
+            return Err(PackError::PayloadTooLarge(comp_len));
+        }
+        let payload_off = offset
+            .checked_add(RECORD_HEADER_LEN as u64)
+            .ok_or(PackError::InvalidOffset(offset))?;
+        let end_off = payload_off
+            .checked_add(comp_len as u64)
+            .ok_or(PackError::InvalidOffset(offset))?;
+        let live_len = self.file.metadata()?.len();
+        if end_off > live_len {
+            return Err(PackError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated raw frame payload",
+            )));
+        }
+        let mut payload = vec![0u8; comp_len];
+        pread_exact(&self.file, &mut payload, payload_off)?;
+        Ok(RawFrame { header, payload })
+    }
+
+    /// Read a record header and its raw compressed payload for `loc`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PackError::PackIdMismatch`] or any raw-read error.
+    pub fn read_raw_loc(
+        &self,
+        loc: PackLoc,
+    ) -> Result<RawFrame, PackError> {
+        if loc.pack_id() != self.header.pack_id {
+            return Err(PackError::PackIdMismatch {
+                expected: self.header.pack_id,
+                actual: loc.pack_id(),
+            });
+        }
+        self.read_raw_at(loc.offset())
     }
 
     /// Read and verify a single record at `offset` using the

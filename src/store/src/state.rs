@@ -151,6 +151,9 @@ pub const SERVER_STATE_DISABLED: i64 = 2;
 /// `server.state` code: last server operation failed (`3`).
 pub const SERVER_STATE_ERROR: i64 = 3;
 
+/// `server.state` code: server explicitly set offline (`4`).
+pub const SERVER_STATE_OFFLINE: i64 = 4;
+
 /// Minimum valid Gnus-aligned group subscription level (`1`).
 pub const LEVEL_MIN: i64 = 1;
 

@@ -37,13 +37,15 @@ pub use marks::{
     serialize_bitmap,
 };
 pub use reader::{
-    ArticleRecord, BrowseGroupPage, BrowseGroupRow, DbStats,
+    AgentFetchCandidate, ArticleLocRow, ArticleRecord,
+    BrowseGroupPage, BrowseGroupRow, DbStats, ExpiryCandidateRow,
     FetchSelector, GlobalMarkCounts, GroupDescription,
     GroupEpochInfo, GroupSummary, GroupSyncState, GroupSyncTarget,
     GroupViewMeta, GroupWireRow, MessageLookup, PackFileLocation,
-    PendingBodyTarget, ReferArticleInfo, ReferServerRow, ServerRow,
-    SparseCandidate, StoreReader, SummaryRow, TableStat,
-    TopicMemberRecord, TopicRecord, TopicWireList, VerifyReport,
+    PackRow, PendingBodyTarget, PrimaryGroupInfo, ReferArticleInfo,
+    ReferServerRow, ServerRow, SparseCandidate, StoreReader,
+    SummaryRow, TableStat, TopicMemberRecord, TopicRecord,
+    TopicWireList, VerifyReport,
 };
 pub use recovery::{RecoveryReport, recover_connection};
 pub use schema::{
@@ -57,14 +59,16 @@ pub use state::{
     LEVEL_UNSUBSCRIBED_MAX, LEVEL_ZOMBIE, PACK_STATE_COMPACTING,
     PACK_STATE_DEAD, PACK_STATE_OPEN, PACK_STATE_SEALED,
     PostingPolicy, SERVER_STATE_AUTH_NEEDED, SERVER_STATE_DISABLED,
-    SERVER_STATE_ERROR, SERVER_STATE_OK, XFLAG_FORGOTTEN,
-    XFLAG_HAS_REVISIONS, XFLAG_REMOTE_ABSENT, XFLAG_SERVER_GONE,
-    is_group_subscribed, posting_allowed, validate_group_level,
+    SERVER_STATE_ERROR, SERVER_STATE_OFFLINE, SERVER_STATE_OK,
+    XFLAG_FORGOTTEN, XFLAG_HAS_REVISIONS, XFLAG_REMOTE_ABSENT,
+    XFLAG_SERVER_GONE, is_group_subscribed, posting_allowed,
+    validate_group_level,
 };
 pub use writer::{
-    ActiveGroupEntry, EpochRemapResult, FetchedBodyUpdate,
-    ImportBatchResult, MarkBatchResult, MarkUpdateResult,
-    OverviewRow, PackMetaUpdate, ReferredArticleUpdate,
-    SelectArticleResult, StoreWriter, parse_overview_tsv_line,
+    ActiveGroupEntry, ArticleLocMigration, EpochRemapResult,
+    ExpireBodyItem, FetchedBodyUpdate, ImportBatchResult,
+    MarkBatchResult, MarkUpdateResult, OverviewRow, PackMetaUpdate,
+    ReferredArticleUpdate, SelectArticleResult, StoreWriter,
+    TargetPackUpdate, parse_overview_tsv_line,
     persist_group_descriptions,
 };

@@ -245,6 +245,69 @@ pub struct ReferredArticleUpdate {
     pub subj_h: Option<i64>,
 }
 
+/// Target pack update for [`StoreWriter::migrate_article_locs`].
+#[derive(Debug, Clone)]
+pub enum TargetPackUpdate {
+    /// Insert or replace full metadata for a new or freshly sealed
+    /// packfile.
+    Upsert(PackMetaUpdate),
+    /// Increment frame and live-byte counters on an already-open
+    /// packfile without clobbering earlier live-count decrements.
+    AppendDelta {
+        /// Open destination pack identifier.
+        pack_id: PackId,
+        /// Number of frames newly appended.
+        added_frames: i64,
+        /// Compressed bytes newly appended.
+        added_live_bytes: i64,
+        /// New file byte offset after appending.
+        total_bytes: i64,
+        /// Lifecycle state (`0` open or `1` sealed).
+        state: i64,
+        /// Optional seal timestamp when transitioning to sealed.
+        sealed: Option<i64>,
+    },
+}
+
+/// Atomic cross-pool or compaction relocation for a single article.
+#[derive(Debug, Clone)]
+pub struct ArticleLocMigration {
+    /// Target article identifier.
+    pub aid: Aid,
+    /// Previous pack location to decrement if it still matches
+    /// `article.loc`.
+    pub old_loc: Option<PackLoc>,
+    /// Compressed byte length occupied in the previous pack.
+    pub old_comp_bytes: i64,
+    /// New `.nnpk` record location written and `fdatasync`'d.
+    pub new_loc: PackLoc,
+    /// Target residency state (`Fetched` or `Persistent`).
+    pub new_state: ArticleState,
+    /// Optional raw body hash when newly fetched from server.
+    pub new_body_h: Option<[u8; 16]>,
+    /// Optional raw byte count when newly fetched from server.
+    pub new_bytes: Option<i64>,
+    /// Optional 8-bit `article.mime_class` update.
+    pub new_mime_class: Option<i64>,
+    /// Optional JSON extra headers (`to`, `cc`, `keywords`).
+    pub new_extra: Option<String>,
+    /// Clear `XFLAG_FORGOTTEN` when migrating a restored body.
+    pub clear_forgotten: bool,
+    /// Optional `index_queue.op` to enqueue (`2` body, `1` header).
+    pub index_op: Option<i64>,
+}
+
+/// Single `Fetched -> Overview` body expiry item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpireBodyItem {
+    /// Target article identifier.
+    pub aid: Aid,
+    /// Expected current cache `.nnpk` location (optimistic CAS).
+    pub old_loc: PackLoc,
+    /// Compressed byte count to subtract from `pack.live_bytes`.
+    pub comp_bytes: i64,
+}
+
 /// Summary returned after an NNTP numbering-reset epoch remap.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct EpochRemapResult {
@@ -664,6 +727,29 @@ enum WriteCmd {
         aids: Vec<Aid>,
         checked_at: i64,
         reply: Reply<usize>,
+    },
+    MigrateArticleLocs {
+        updates: Vec<ArticleLocMigration>,
+        target_pack: TargetPackUpdate,
+        reply: Reply<usize>,
+    },
+    ExpireArticleBodies {
+        items: Vec<ExpireBodyItem>,
+        reply: Reply<usize>,
+    },
+    ForgetArticleHeaders {
+        aids: Vec<Aid>,
+        reply: Reply<usize>,
+    },
+    MarkPackDead {
+        pack_id: PackId,
+        reply: Reply<bool>,
+    },
+    SetPackSealed {
+        pack_id: PackId,
+        bytes: i64,
+        sealed_at: i64,
+        reply: Reply<()>,
     },
     WithWriteTx {
         job: WriteTxJob,
@@ -2084,6 +2170,102 @@ impl StoreWriter {
         })
     }
 
+    /// Atomically commit cross-pool migration (persist, unpersist, or
+    /// pack compaction) after destination pack frames are durably
+    /// flushed via `fdatasync`.
+    ///
+    /// Updates destination and source pack counters, `article.loc`
+    /// and `article.state`, optional `index_queue`, and global marks
+    /// in a single SQLite transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or channel failure.
+    pub fn migrate_article_locs(
+        &self,
+        updates: Vec<ArticleLocMigration>,
+        target_pack: TargetPackUpdate,
+    ) -> Result<usize, StoreError> {
+        self.call(|reply| WriteCmd::MigrateArticleLocs {
+            updates,
+            target_pack,
+            reply,
+        })
+    }
+
+    /// Expire cached article bodies (`Fetched -> Overview`) in one
+    /// atomic transaction without modifying `mark` or `sync_range`
+    /// bitmaps.
+    ///
+    /// Preserves `article.mime_class`, skips any article protected by
+    /// `Persistent`/`Ticked`/`Dormant`, decrements source pack live
+    /// counters, and enqueues `index_queue(op = 3)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or channel failure.
+    pub fn expire_article_bodies(
+        &self,
+        items: Vec<ExpireBodyItem>,
+    ) -> Result<usize, StoreError> {
+        self.call(|reply| WriteCmd::ExpireArticleBodies {
+            items,
+            reply,
+        })
+    }
+
+    /// Transition unprotected `Overview` articles to `Forgotten`
+    /// (`subject/author/refs/extra = NULL`, `XFLAG_FORGOTTEN`)
+    /// while preserving `mid_h`, `mid`, `parent`, `root`,
+    /// `group_article`, `mark`, and `sync_range[ov_synced]`, and
+    /// enqueuing `index_queue(op = 4)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or channel failure.
+    pub fn forget_article_headers(
+        &self,
+        aids: Vec<Aid>,
+    ) -> Result<usize, StoreError> {
+        self.call(|reply| WriteCmd::ForgetArticleHeaders {
+            aids,
+            reply,
+        })
+    }
+
+    /// Mark `pack_id` as `PACK_STATE_DEAD (3)` with zero live rows
+    /// so callers may safely unlink the file after `COMMIT`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or channel failure.
+    pub fn mark_pack_dead(
+        &self,
+        pack_id: PackId,
+    ) -> Result<bool, StoreError> {
+        self.call(|reply| WriteCmd::MarkPackDead { pack_id, reply })
+    }
+
+    /// Mark an open pack as `PACK_STATE_SEALED (1)` with final file
+    /// byte length and seal timestamp.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or channel failure.
+    pub fn set_pack_sealed(
+        &self,
+        pack_id: PackId,
+        bytes: i64,
+        sealed_at: i64,
+    ) -> Result<(), StoreError> {
+        self.call(|reply| WriteCmd::SetPackSealed {
+            pack_id,
+            bytes,
+            sealed_at,
+            reply,
+        })
+    }
+
     /// Execute `f` inside a SQLite write transaction on the dedicated
     /// single-writer thread.
     ///
@@ -2720,6 +2902,38 @@ impl WriterEngine {
                     let _ = reply.send(
                         self.mark_remote_absent(&aids, checked_at),
                     );
+                }
+                WriteCmd::MigrateArticleLocs {
+                    updates,
+                    target_pack,
+                    reply,
+                } => {
+                    let _ = reply.send(self.migrate_article_locs(
+                        &updates,
+                        &target_pack,
+                    ));
+                }
+                WriteCmd::ExpireArticleBodies { items, reply } => {
+                    let _ = reply
+                        .send(self.expire_article_bodies(&items));
+                }
+                WriteCmd::ForgetArticleHeaders { aids, reply } => {
+                    let _ = reply
+                        .send(self.forget_article_headers(&aids));
+                }
+                WriteCmd::MarkPackDead { pack_id, reply } => {
+                    let _ = reply.send(self.mark_pack_dead(pack_id));
+                }
+                WriteCmd::SetPackSealed {
+                    pack_id,
+                    bytes,
+                    sealed_at,
+                    reply,
+                } => {
+                    let _ =
+                        reply.send(self.set_pack_sealed(
+                            pack_id, bytes, sealed_at,
+                        ));
                 }
                 WriteCmd::WithWriteTx { job, reply } => {
                     let res = (|| -> Result<(), StoreError> {
@@ -7248,6 +7462,288 @@ impl WriterEngine {
         Ok(marked)
     }
 
+    fn migrate_article_locs(
+        &mut self,
+        updates: &[ArticleLocMigration],
+        target_pack: &TargetPackUpdate,
+    ) -> Result<usize, StoreError> {
+        let tx = self.conn.transaction()?;
+        match target_pack {
+            TargetPackUpdate::Upsert(meta) => {
+                upsert_pack_in_tx(&tx, meta)?;
+            }
+            TargetPackUpdate::AppendDelta {
+                pack_id,
+                added_frames,
+                added_live_bytes,
+                total_bytes,
+                state,
+                sealed,
+            } => {
+                tx.execute(
+                    concat!(
+                        "UPDATE pack SET ",
+                        "frames = frames + ?1, ",
+                        "bytes = ?2, ",
+                        "live_frames = live_frames + ?1, ",
+                        "live_bytes = live_bytes + ?3, ",
+                        "state = ?4, ",
+                        "sealed = COALESCE(?5, sealed) ",
+                        "WHERE id = ?6"
+                    ),
+                    (
+                        *added_frames,
+                        *total_bytes,
+                        *added_live_bytes,
+                        *state,
+                        *sealed,
+                        i64::from(pack_id.get()),
+                    ),
+                )?;
+            }
+        }
+
+        let mut migrated = 0usize;
+        let mut affected = HashSet::new();
+        {
+            let mut cur_stmt = tx.prepare_cached(
+                "SELECT loc FROM article WHERE id = ?1",
+            )?;
+            let mut dec_pack = tx.prepare_cached(concat!(
+                "UPDATE pack SET ",
+                "live_frames = MAX(0, live_frames - 1), ",
+                "live_bytes = MAX(0, live_bytes - ?1) ",
+                "WHERE id = ?2"
+            ))?;
+            let mut upd_art = tx.prepare_cached(concat!(
+                "UPDATE article SET ",
+                "loc = ?1, state = ?2, ",
+                "body_h = COALESCE(?3, body_h), ",
+                "bytes = COALESCE(?4, bytes), ",
+                "mime_class = COALESCE(?5, mime_class), ",
+                "extra = COALESCE(?6, extra), ",
+                "xflags = (xflags & ?7) ",
+                "WHERE id = ?8"
+            ))?;
+            let mut ins_idx = tx.prepare_cached(
+                "INSERT INTO index_queue(aid, op) VALUES (?1, ?2)",
+            )?;
+
+            for item in updates {
+                let current_loc: Option<i64> = cur_stmt
+                    .query_row([item.aid.get()], |r| r.get(0))
+                    .optional()?
+                    .flatten();
+
+                if let Some(old_loc) = item.old_loc
+                    && current_loc == Some(old_loc.as_raw())
+                {
+                    dec_pack.execute((
+                        item.old_comp_bytes.max(0),
+                        i64::from(old_loc.pack_id().get()),
+                    ))?;
+                }
+
+                let mask = if item.clear_forgotten {
+                    !(XFLAG_REMOTE_ABSENT | XFLAG_FORGOTTEN)
+                } else {
+                    !XFLAG_REMOTE_ABSENT
+                };
+                let body_h_slice =
+                    item.new_body_h.as_ref().map(|b| b.as_slice());
+                let changed = upd_art.execute((
+                    item.new_loc.as_raw(),
+                    item.new_state.as_i64(),
+                    body_h_slice,
+                    item.new_bytes,
+                    item.new_mime_class,
+                    item.new_extra.as_deref(),
+                    mask,
+                    item.aid.get(),
+                ))?;
+                if changed > 0 {
+                    migrated += 1;
+                    affected.insert(item.aid.get());
+                    if let Some(op) = item.index_op {
+                        ins_idx.execute((item.aid.get(), op))?;
+                    }
+                }
+            }
+        }
+
+        let pending = recalc_global_marks_in_tx(
+            &tx,
+            &self.global_marks,
+            &affected,
+        )?;
+        tx.commit()?;
+        self.apply_pending_global_marks(pending);
+        Ok(migrated)
+    }
+
+    fn expire_article_bodies(
+        &mut self,
+        items: &[ExpireBodyItem],
+    ) -> Result<usize, StoreError> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        let mut expired = 0usize;
+        let fetched_st = ArticleState::Fetched.as_i64();
+        let overview_st = ArticleState::Overview.as_i64();
+        {
+            let mut upd_art = tx.prepare_cached(concat!(
+                "UPDATE article SET loc = NULL, state = ?1 ",
+                "WHERE id = ?2 AND state = ?3 AND loc = ?4"
+            ))?;
+            let mut dec_pack = tx.prepare_cached(concat!(
+                "UPDATE pack SET ",
+                "live_frames = MAX(0, live_frames - 1), ",
+                "live_bytes = MAX(0, live_bytes - ?1) ",
+                "WHERE id = ?2"
+            ))?;
+            let mut ins_idx = tx.prepare_cached(
+                "INSERT INTO index_queue(aid, op) VALUES (?1, 3)",
+            )?;
+
+            for item in items {
+                let Ok(aid_u32) = u32::try_from(item.aid.get())
+                else {
+                    continue;
+                };
+                if self
+                    .global_marks
+                    .bitmap(GlobalMarkKind::Persistent)
+                    .contains(aid_u32)
+                    || self
+                        .global_marks
+                        .bitmap(GlobalMarkKind::TickedAny)
+                        .contains(aid_u32)
+                    || self
+                        .global_marks
+                        .bitmap(GlobalMarkKind::DormantAny)
+                        .contains(aid_u32)
+                {
+                    continue;
+                }
+                let changed = upd_art.execute((
+                    overview_st,
+                    item.aid.get(),
+                    fetched_st,
+                    item.old_loc.as_raw(),
+                ))?;
+                if changed > 0 {
+                    dec_pack.execute((
+                        item.comp_bytes.max(0),
+                        i64::from(item.old_loc.pack_id().get()),
+                    ))?;
+                    ins_idx.execute([item.aid.get()])?;
+                    expired += 1;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(expired)
+    }
+
+    fn forget_article_headers(
+        &mut self,
+        aids: &[Aid],
+    ) -> Result<usize, StoreError> {
+        if aids.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        let mut forgotten = 0usize;
+        let overview_st = ArticleState::Overview.as_i64();
+        {
+            let mut upd = tx.prepare_cached(concat!(
+                "UPDATE article SET ",
+                "subject = NULL, author = NULL, ",
+                "refs = NULL, extra = NULL, ",
+                "xflags = xflags | ?1 ",
+                "WHERE id = ?2 AND state = ?3 ",
+                "AND (xflags & ?1) = 0"
+            ))?;
+            let mut ins_idx = tx.prepare_cached(
+                "INSERT INTO index_queue(aid, op) VALUES (?1, 4)",
+            )?;
+            for &aid in aids {
+                let Ok(aid_u32) = u32::try_from(aid.get()) else {
+                    continue;
+                };
+                if self
+                    .global_marks
+                    .bitmap(GlobalMarkKind::Persistent)
+                    .contains(aid_u32)
+                    || self
+                        .global_marks
+                        .bitmap(GlobalMarkKind::TickedAny)
+                        .contains(aid_u32)
+                    || self
+                        .global_marks
+                        .bitmap(GlobalMarkKind::DormantAny)
+                        .contains(aid_u32)
+                {
+                    continue;
+                }
+                let changed = upd.execute((
+                    XFLAG_FORGOTTEN,
+                    aid.get(),
+                    overview_st,
+                ))?;
+                if changed > 0 {
+                    ins_idx.execute([aid.get()])?;
+                    forgotten += 1;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(forgotten)
+    }
+
+    fn mark_pack_dead(
+        &mut self,
+        pack_id: PackId,
+    ) -> Result<bool, StoreError> {
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute(
+            concat!(
+                "UPDATE pack SET state = ?1, ",
+                "live_frames = 0, live_bytes = 0 ",
+                "WHERE id = ?2"
+            ),
+            (crate::state::PACK_STATE_DEAD, i64::from(pack_id.get())),
+        )?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    fn set_pack_sealed(
+        &mut self,
+        pack_id: PackId,
+        bytes: i64,
+        sealed_at: i64,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            concat!(
+                "UPDATE pack SET state = ?1, bytes = ?2, ",
+                "sealed = COALESCE(?3, sealed) ",
+                "WHERE id = ?4"
+            ),
+            (
+                crate::state::PACK_STATE_SEALED,
+                bytes,
+                sealed_at,
+                i64::from(pack_id.get()),
+            ),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     fn snapshot_global_marks(&mut self) -> Result<i64, StoreError> {
         let tx = self.conn.transaction()?;
         persist_global_marks_snapshot(&tx, &self.global_marks)?;
@@ -11134,6 +11630,311 @@ mod tests {
         let v = reader.verify().map_err(|e| e.to_string())?;
         assert!(v.ok, "verify failed: {v:?}");
         assert_eq!(v.unread_mismatches, 0);
+        assert!(v.global_marks_exact);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn persist_migration_expiry_50pct_forgotten_and_crash_recovery()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "nnus-store-persist-expire-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let db = dir.join("meta.sqlite");
+        let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+
+        let sid = w
+            .ensure_server("nntp", "test-nntp", "{}")
+            .map_err(|e| e.to_string())?;
+        let gid = w
+            .ensure_group(sid, "comp.expire.test", 0)
+            .map_err(|e| e.to_string())?;
+        let rows: Vec<OverviewRow> = (1..=6u32)
+            .filter_map(|n| {
+                OverviewRow::from_fields(
+                    "comp.expire.test",
+                    n,
+                    format!("Subject {n}"),
+                    format!("User{n} <u{n}@example.org>"),
+                    &format!("Mon, 0{n} Dec 2025 00:00:00 +0000"),
+                    &format!("<exp-{n}@example.org>"),
+                    "",
+                    Some(200),
+                    Some(5),
+                )
+            })
+            .collect();
+        w.import_overviews(sid, rows).map_err(|e| e.to_string())?;
+
+        // Mark #1,#2 read, #3 ticked, #4 expirable, #5 dormant.
+        w.apply_marks(gid, vec![1, 2], MarkOp::Read)
+            .map_err(|e| e.to_string())?;
+        w.apply_marks(gid, vec![3], MarkOp::Tick)
+            .map_err(|e| e.to_string())?;
+        w.apply_marks(gid, vec![4], MarkOp::Expirable)
+            .map_err(|e| e.to_string())?;
+        w.apply_marks(gid, vec![4], MarkOp::Read)
+            .map_err(|e| e.to_string())?;
+        w.apply_marks(gid, vec![5], MarkOp::Dormant)
+            .map_err(|e| e.to_string())?;
+
+        // Store all 6 bodies in a cache pack with mime_class = 0x05.
+        w.ensure_zdict_row(0, "none", &[0u8; 32], "", 0)
+            .map_err(|e| e.to_string())?;
+        let cache_pid =
+            w.allocate_next_pack_id().map_err(|e| e.to_string())?;
+        let cache_path = dir.join("cache/g1/pk-000001.nnpk");
+        let mut cw = PackWriter::create(
+            &cache_path,
+            Pool::Cache,
+            cache_pid,
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+        let rdr =
+            StoreReader::open(&db).map_err(|e| e.to_string())?;
+        let mut updates = Vec::new();
+        let mut comps = Vec::new();
+        let mut aids = Vec::new();
+        let mut locs = Vec::new();
+        let mut live_bytes = 0i64;
+        for n in 1..=6u32 {
+            let aid = Aid::new(
+                rdr.lookup_by_mid(&format!("exp-{n}@example.org"))
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "missing msg".to_owned())?
+                    .aid,
+            );
+            let body = format!("Body text for article {n}\r\n");
+            let rec = cw
+                .append(aid, RecordKind::ArticleRaw, body.as_bytes())
+                .map_err(|e| e.to_string())?;
+            live_bytes += i64::from(rec.comp_len);
+            aids.push(aid);
+            locs.push(rec.loc);
+            comps.push(i64::from(rec.comp_len));
+            updates.push(FetchedBodyUpdate {
+                aid,
+                loc: rec.loc,
+                body_h: [n as u8; 16],
+                bytes: body.len() as i64,
+                mime_class: Some(0x05),
+                extra: None,
+            });
+        }
+        let seal_rep = cw.seal().map_err(|e| e.to_string())?;
+        w.record_fetched_bodies(
+            updates,
+            Some(PackMetaUpdate {
+                pack_id: cache_pid,
+                pool: Pool::Cache as i64,
+                generation: 1,
+                path: cache_path.display().to_string(),
+                dict_id: 0,
+                level: 3,
+                state: crate::PACK_STATE_SEALED,
+                frames: 6,
+                bytes: seal_rep.file_size as i64,
+                live_frames: 6,
+                live_bytes,
+                sealed: Some(1_700_100_000),
+            }),
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Snapshot read bitmap bytes BEFORE migration and expiry.
+        let read_blob_before: Vec<u8> = w
+            .with_write_tx(move |tx| {
+                let (_, _, bm) = load_group_mark_bitmap(
+                    tx,
+                    gid.get(),
+                    ArticleMark::Read,
+                )?;
+                serialize_bitmap(&bm)
+            })
+            .map_err(|e| e.to_string())?;
+        let ov_blob_before: Vec<u8> = w
+            .with_write_tx(move |tx| {
+                let (_, _, bm) = load_sync_range_bitmap(
+                    tx,
+                    gid.get(),
+                    SyncRange::OvSynced,
+                )?;
+                serialize_bitmap(&bm)
+            })
+            .map_err(|e| e.to_string())?;
+
+        // Migrate aid #6 to Pool::Persistent (state=3).
+        let pers_pid =
+            w.allocate_next_pack_id().map_err(|e| e.to_string())?;
+        let pers_path = dir.join("persistent/2026/pk-000002.nnpk");
+        let mut pw = PackWriter::create(
+            &pers_path,
+            Pool::Persistent,
+            pers_pid,
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+        let p_rec = pw
+            .append(
+                aids[5],
+                RecordKind::ArticleRaw,
+                b"Body text for article 6\r\n",
+            )
+            .map_err(|e| e.to_string())?;
+        pw.sync().map_err(|e| e.to_string())?;
+        w.migrate_article_locs(
+            vec![ArticleLocMigration {
+                aid: aids[5],
+                old_loc: Some(locs[5]),
+                old_comp_bytes: comps[5],
+                new_loc: p_rec.loc,
+                new_state: ArticleState::Persistent,
+                new_body_h: None,
+                new_bytes: None,
+                new_mime_class: None,
+                new_extra: None,
+                clear_forgotten: false,
+                index_op: None,
+            }],
+            TargetPackUpdate::Upsert(PackMetaUpdate {
+                pack_id: pers_pid,
+                pool: Pool::Persistent as i64,
+                generation: 0,
+                path: pers_path.display().to_string(),
+                dict_id: 0,
+                level: 3,
+                state: crate::PACK_STATE_OPEN,
+                frames: 1,
+                bytes: pw.current_offset() as i64,
+                live_frames: 1,
+                live_bytes: i64::from(p_rec.comp_len),
+                sealed: None,
+            }),
+        )
+        .map_err(|e| e.to_string())?;
+        drop(pw);
+
+        assert!(
+            w.global_marks()
+                .map_err(|e| e.to_string())?
+                .bitmap(GlobalMarkKind::Persistent)
+                .contains(aids[5].get() as u32)
+        );
+        assert!(
+            rdr.persistent_group_ids()
+                .map_err(|e| e.to_string())?
+                .contains(&gid.get())
+        );
+
+        // Try expiring ALL 6 bodies: #3 (ticked), #5 (dormant), #6
+        // (persistent) MUST be protected; #1,#2,#4 (50%) expire!
+        let exp_items: Vec<ExpireBodyItem> = (0..6)
+            .map(|i| ExpireBodyItem {
+                aid: aids[i],
+                old_loc: if i == 5 { p_rec.loc } else { locs[i] },
+                comp_bytes: comps[i],
+            })
+            .collect();
+        let expired = w
+            .expire_article_bodies(exp_items)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(expired, 3);
+
+        // Read bitmap MUST be byte-exact after 50% eviction!
+        let read_blob_after: Vec<u8> = w
+            .with_write_tx(move |tx| {
+                let (_, _, bm) = load_group_mark_bitmap(
+                    tx,
+                    gid.get(),
+                    ArticleMark::Read,
+                )?;
+                serialize_bitmap(&bm)
+            })
+            .map_err(|e| e.to_string())?;
+        assert_eq!(read_blob_before, read_blob_after);
+
+        // Check mime_class on expired #1 and index_queue(op=3).
+        let a1_rec = rdr
+            .article_record(aids[0])
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "missing a1".to_owned())?;
+        assert_eq!(a1_rec.state, ArticleState::Overview.as_i64());
+        assert!(a1_rec.loc.is_none());
+        assert_eq!(a1_rec.mime_class, Some(0x05));
+
+        // Forget #1 (now Overview); #3, #5, and #6 stay protected.
+        let forgot = w
+            .forget_article_headers(vec![
+                aids[0], aids[2], aids[4], aids[5],
+            ])
+            .map_err(|e| e.to_string())?;
+        assert_eq!(forgot, 1);
+        let a1_f = rdr
+            .article_record(aids[0])
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "missing a1".to_owned())?;
+        assert_eq!(a1_f.xflags & XFLAG_FORGOTTEN, XFLAG_FORGOTTEN);
+        let a1_id = aids[0].get();
+        let (subj_opt, auth_opt): (Option<String>, Option<String>) =
+            w.with_write_tx(move |tx| {
+                Ok(tx.query_row(
+                    concat!(
+                        "SELECT subject, author FROM article ",
+                        "WHERE id = ?1"
+                    ),
+                    [a1_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .map_err(|e| e.to_string())?;
+        assert!(subj_opt.is_none());
+        assert!(auth_opt.is_none());
+
+        // ov_synced must remain byte-for-byte identical!
+        let ov_blob_after: Vec<u8> = w
+            .with_write_tx(move |tx| {
+                let (_, _, bm) = load_sync_range_bitmap(
+                    tx,
+                    gid.get(),
+                    SyncRange::OvSynced,
+                )?;
+                serialize_bitmap(&bm)
+            })
+            .map_err(|e| e.to_string())?;
+        assert_eq!(ov_blob_before, ov_blob_after);
+
+        let iq =
+            rdr.index_queue_entries().map_err(|e| e.to_string())?;
+        assert!(iq.iter().any(|&(_, a, op)| a == aids[0] && op == 3));
+        assert!(iq.iter().any(|&(_, a, op)| a == aids[0] && op == 4));
+
+        // Simulate kill -9 mid-persist by appending garbage bytes to
+        // the open persistent pack without committing SQLite, then
+        // reopen StoreWriter so startup recovery truncates cleanly.
+        w.shutdown().map_err(|e| e.to_string())?;
+        {
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(&pers_path)
+                .map_err(|e| e.to_string())?;
+            f.write_all(&[0xde, 0xad, 0xbe, 0xef, 0x11, 0x22, 0x33])
+                .map_err(|e| e.to_string())?;
+            f.sync_data().map_err(|e| e.to_string())?;
+        }
+        let w2 = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        assert!(w2.recovery_report().open_packs_repaired >= 1);
+        w2.shutdown().map_err(|e| e.to_string())?;
+
+        let rdr2 =
+            StoreReader::open(&db).map_err(|e| e.to_string())?;
+        let v = rdr2.verify().map_err(|e| e.to_string())?;
+        assert!(v.ok, "verify failed: {v:?}");
         assert!(v.global_marks_exact);
 
         let _ = fs::remove_dir_all(&dir);
