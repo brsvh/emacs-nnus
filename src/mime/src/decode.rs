@@ -121,6 +121,22 @@ pub fn decode_article(
     raw: &[u8],
     opts: &DecodeOptions,
 ) -> DecodedArticle {
+    let repaired;
+    let effective_raw = if opts.wash.repair_multipart
+        && let Some(fixed) = repair_broken_multipart(raw)
+    {
+        repaired = fixed;
+        repaired.as_slice()
+    } else {
+        raw
+    };
+    decode_article_inner(effective_raw, opts)
+}
+
+fn decode_article_inner(
+    raw: &[u8],
+    opts: &DecodeOptions,
+) -> DecodedArticle {
     let mut mime_class = MimeClass::empty();
     let mut ctx = DecodeCtx {
         opts,
@@ -1025,6 +1041,496 @@ fn split_raw_body(raw: &[u8]) -> Option<&[u8]> {
     None
 }
 
+/// Decoded MIME part materialized on demand for `article.part`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedPart {
+    /// 1-indexed part identifier matching [`decode_article`].
+    pub id: u32,
+    /// Effective MIME type (applying any `mime_override`).
+    pub mime: String,
+    /// Original or overridden filename when available.
+    pub name: Option<String>,
+    /// Raw or re-decoded payload bytes.
+    pub bytes: Vec<u8>,
+}
+
+/// HTML bundle staged for external browser viewing (`browse-html`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowseHtmlBundle {
+    /// Complete UTF-8 HTML document bytes (with `cid:` rewritten).
+    pub html: Vec<u8>,
+    /// Sibling inline media files `(safe_filename, raw_bytes)`.
+    pub resources: Vec<(String, Vec<u8>)>,
+}
+
+/// Detect a multipart article whose `Content-Type` header is missing
+/// and synthesize an in-memory `multipart/mixed` header so MIME
+/// boundaries parse cleanly without modifying stored raw bytes.
+#[must_use]
+pub fn repair_broken_multipart(raw: &[u8]) -> Option<Vec<u8>> {
+    let (hdr_end, body_start, sep_crlf) =
+        find_header_body_split(raw)?;
+    let hdr_bytes = &raw[..hdr_end];
+    let hdr_str = String::from_utf8_lossy(hdr_bytes);
+    // Already declares multipart? Keep intact.
+    let mut has_multipart_ct = false;
+    for line in hdr_str.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("content-type:")
+            && lower.contains("multipart/")
+        {
+            has_multipart_ct = true;
+            break;
+        }
+    }
+    if has_multipart_ct {
+        return None;
+    }
+
+    let body_bytes = &raw[body_start..];
+    let body_str = String::from_utf8_lossy(body_bytes);
+    let boundary = find_multipart_boundary(&body_str)?;
+
+    let eol = if sep_crlf { "\r\n" } else { "\n" };
+    let mut out = Vec::with_capacity(raw.len() + 128);
+    // Copy original headers, dropping bare MIME-Version and
+    // Content-Type lines (with folded continuations).
+    let mut skip_folded = false;
+    for raw_line in hdr_str.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if skip_folded {
+                continue;
+            }
+        } else {
+            let lower = line.to_ascii_lowercase();
+            skip_folded = lower.starts_with("mime-version:")
+                || lower.starts_with("content-type:");
+            if skip_folded {
+                continue;
+            }
+        }
+        out.extend_from_slice(line.as_bytes());
+        out.extend_from_slice(eol.as_bytes());
+    }
+    out.extend_from_slice(b"MIME-Version: 1.0");
+    out.extend_from_slice(eol.as_bytes());
+    out.extend_from_slice(
+        format!(
+            "Content-Type: multipart/mixed; boundary=\"{boundary}\""
+        )
+        .as_bytes(),
+    );
+    out.extend_from_slice(eol.as_bytes());
+    out.extend_from_slice(eol.as_bytes());
+    out.extend_from_slice(body_bytes);
+    Some(out)
+}
+
+fn find_header_body_split(
+    raw: &[u8],
+) -> Option<(usize, usize, bool)> {
+    for i in 0..raw.len() {
+        if i + 3 < raw.len()
+            && raw[i] == b'\r'
+            && raw[i + 1] == b'\n'
+            && raw[i + 2] == b'\r'
+            && raw[i + 3] == b'\n'
+        {
+            return Some((i, i + 4, true));
+        }
+        if i + 1 < raw.len() && raw[i] == b'\n' && raw[i + 1] == b'\n'
+        {
+            return Some((i, i + 2, false));
+        }
+    }
+    None
+}
+
+fn find_multipart_boundary(body: &str) -> Option<String> {
+    let lines: Vec<&str> = body
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    for (idx, line) in lines.iter().enumerate() {
+        let Some(cand) = line.strip_prefix("--") else {
+            continue;
+        };
+        let token = cand.trim_end();
+        if token.len() < 4
+            || token.len() > 70
+            || token.starts_with('-')
+            || token.ends_with("--")
+            || token.contains(' ')
+            || token.contains('\t')
+            || token.contains('"')
+            || !token.is_ascii()
+        {
+            continue;
+        }
+        let open = format!("--{token}");
+        let close = format!("--{token}--");
+        let confirmed = lines[idx + 1..].iter().any(|l| {
+            let t = l.trim_end();
+            t == open || t == close
+        });
+        if confirmed {
+            return Some(token.to_owned());
+        }
+    }
+    None
+}
+
+/// Return raw body bytes strictly following the RFC 5322 header
+/// separator (`\r\n\r\n` or `\n\n`).
+#[must_use]
+pub fn extract_raw_body_bytes(raw: &[u8]) -> &[u8] {
+    split_raw_body(raw).unwrap_or(b"")
+}
+
+/// Format a raw RFC 5322 article as a standard Unix mbox entry with
+/// `From <sender> <UTC asctime>` envelope line and `>From ` escaping.
+#[must_use]
+pub fn format_mbox_article(raw: &[u8]) -> Vec<u8> {
+    let parsed = MessageParser::new().parse(raw);
+    let sender = parsed
+        .as_ref()
+        .and_then(|m| extract_mbox_sender(m))
+        .unwrap_or("MAILER-DAEMON");
+    let epoch = parsed
+        .as_ref()
+        .and_then(|m| m.date().map(|d| d.to_timestamp()))
+        .unwrap_or(0);
+    let stamp = format_asctime_utc(epoch);
+
+    let mut out = Vec::with_capacity(raw.len() + 96);
+    out.extend_from_slice(
+        format!("From {sender} {stamp}\n").as_bytes(),
+    );
+
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let mut end = pos;
+        while end < raw.len() && raw[end] != b'\n' {
+            end += 1;
+        }
+        let mut line = &raw[pos..end];
+        if line.ends_with(b"\r") {
+            line = &line[..line.len() - 1];
+        }
+        // Escape `From ` and already-escaped `>*From ` lines.
+        let stripped = trim_leading_gt(line);
+        if stripped.starts_with(b"From ") {
+            out.push(b'>');
+        }
+        out.extend_from_slice(line);
+        out.push(b'\n');
+        pos = if end < raw.len() { end + 1 } else { end };
+    }
+    if !out.ends_with(b"\n\n") {
+        out.push(b'\n');
+    }
+    out
+}
+
+fn extract_mbox_sender<'m>(msg: &'m Message<'m>) -> Option<&'m str> {
+    if let Some(rp) = msg.return_path() {
+        for raw in rp.iter() {
+            let trimmed = raw
+                .trim()
+                .trim_start_matches('<')
+                .trim_end_matches('>');
+            if !trimmed.is_empty()
+                && !trimmed.contains([' ', '\t', '\r', '\n'])
+            {
+                return Some(trimmed);
+            }
+        }
+    }
+    for hdr in msg.headers().iter() {
+        if hdr.name().as_str().eq_ignore_ascii_case("From")
+            && let HeaderValue::Address(list) = hdr.value()
+        {
+            for addr in list.iter() {
+                match addr {
+                    Address::Mailbox(mb) => {
+                        if let Some(e) = mb.address() {
+                            let t = e.trim();
+                            if !t.is_empty()
+                                && !t
+                                    .contains([' ', '\t', '\r', '\n'])
+                            {
+                                return Some(t);
+                            }
+                        }
+                    }
+                    Address::Group(grp) => {
+                        for mb in grp.mailboxes() {
+                            if let Some(e) = mb.address() {
+                                let t = e.trim();
+                                if !t.is_empty()
+                                    && !t.contains([
+                                        ' ', '\t', '\r', '\n',
+                                    ])
+                                {
+                                    return Some(t);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn trim_leading_gt(mut line: &[u8]) -> &[u8] {
+    while let Some(rest) = line.strip_prefix(b">") {
+        line = rest;
+    }
+    line
+}
+
+fn format_asctime_utc(epoch: i64) -> String {
+    const WDAYS: [&str; 7] =
+        ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug",
+        "Sep", "Oct", "Nov", "Dec",
+    ];
+    let days = epoch.div_euclid(86_400);
+    let sod = epoch.rem_euclid(86_400);
+    let h = sod / 3_600;
+    let m = (sod % 3_600) / 60;
+    let s = sod % 60;
+    let wday = ((days + 4).rem_euclid(7)) as usize;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe =
+        (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    let mname = MONTHS[(month - 1) as usize];
+    let wname = WDAYS[wday];
+    format!("{wname} {mname} {day:2} {h:02}:{m:02}:{s:02} {year:04}")
+}
+
+/// Extract a single decoded MIME part matching [`decode_article`]
+/// numbering, with optional media type or charset reinterpretation.
+#[must_use]
+pub fn extract_article_part(
+    raw: &[u8],
+    part_id: u32,
+    opts: &DecodeOptions,
+    mime_override: Option<&str>,
+    charset_override: Option<&str>,
+    render_inline: bool,
+) -> Option<ExtractedPart> {
+    let mut dec_opts = opts.clone();
+    dec_opts.quote_fold = false;
+    if let Some(cs) =
+        charset_override.map(str::trim).filter(|s| !s.is_empty())
+    {
+        dec_opts.charset = Some(cs.to_owned());
+    }
+    let decoded = decode_article(raw, &dec_opts);
+    let part = decoded.parts.into_iter().find(|p| p.id == part_id)?;
+
+    let eff_mime = mime_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| part.mime.clone(), str::to_ascii_lowercase);
+    let cs_ovr =
+        charset_override.map(str::trim).filter(|s| !s.is_empty());
+
+    let raw_bytes = match part.payload {
+        PartPayload::Binary(b) => b,
+        PartPayload::Text(t) => t.into_bytes(),
+    };
+
+    let bytes = if let Some(cs) = cs_ovr {
+        // Explicit charset re-decoding (e.g. `K C` on binary or
+        // mislabeled text part).
+        decode_text_bytes(&raw_bytes, Some(cs)).text.into_bytes()
+    } else if render_inline && eff_mime == "text/html" {
+        let txt = decode_text_bytes(&raw_bytes, None).text;
+        sanitize_and_render_html(&txt).unwrap_or(txt).into_bytes()
+    } else if render_inline && eff_mime.starts_with("text/") {
+        decode_text_bytes(&raw_bytes, None).text.into_bytes()
+    } else {
+        raw_bytes
+    };
+
+    Some(ExtractedPart {
+        id: part.id,
+        mime: eff_mime,
+        name: part.name,
+        bytes,
+    })
+}
+
+/// Extract `text/html` parts and any `cid:`-referenced inline images
+/// from `raw` so `nnusd` can stage a self-contained HTML document for
+/// external browser viewing (`K H`).
+#[must_use]
+pub fn extract_browse_html_bundle(
+    raw: &[u8],
+    include_headers: bool,
+    repair_multipart: bool,
+) -> Option<BrowseHtmlBundle> {
+    let repaired;
+    let eff = if repair_multipart
+        && let Some(fixed) = repair_broken_multipart(raw)
+    {
+        repaired = fixed;
+        repaired.as_slice()
+    } else {
+        raw
+    };
+    let msg = MessageParser::new().parse(eff)?;
+    let mut html_chunks: Vec<String> = Vec::new();
+    let mut cid_files: Vec<(String, String, Vec<u8>)> = Vec::new();
+    collect_html_and_cids(
+        msg.root_part(),
+        &mut html_chunks,
+        &mut cid_files,
+    );
+    if html_chunks.is_empty() {
+        return None;
+    }
+
+    let mut combined = String::new();
+    if include_headers {
+        let hdrs = extract_display_headers(
+            eff,
+            &msg,
+            HeaderDisplayMode::Standard,
+        );
+        if !hdrs.is_empty() {
+            combined.push_str(concat!(
+                "<div style=\"font-family:monospace;",
+                "border-bottom:1px solid #888;",
+                "margin-bottom:1em;padding-bottom:0.5em;\">\n",
+            ));
+            for (k, v) in hdrs {
+                combined.push_str("<div><b>");
+                combined.push_str(&escape_html_basic(&k));
+                combined.push_str(":</b> ");
+                combined.push_str(&escape_html_basic(&v));
+                combined.push_str("</div>\n");
+            }
+            combined.push_str("</div>\n");
+        }
+    }
+    for (idx, chunk) in html_chunks.into_iter().enumerate() {
+        if idx > 0 {
+            combined.push_str("\n<hr>\n");
+        }
+        combined.push_str(&chunk);
+    }
+
+    let mut resources = Vec::with_capacity(cid_files.len());
+    for (cid, fname, bytes) in cid_files {
+        let needle_exact = format!("cid:{cid}");
+        combined = combined.replace(&needle_exact, &fname);
+        let needle_lower =
+            format!("cid:{}", cid.to_ascii_lowercase());
+        combined = combined.replace(&needle_lower, &fname);
+        resources.push((fname, bytes));
+    }
+
+    let doc = if combined.to_ascii_lowercase().contains("<html") {
+        combined
+    } else {
+        format!(
+            concat!(
+                "<!DOCTYPE html><html><head>",
+                "<meta charset=\"utf-8\"></head>",
+                "<body>\n{body}\n</body></html>\n"
+            ),
+            body = combined
+        )
+    };
+    Some(BrowseHtmlBundle {
+        html: doc.into_bytes(),
+        resources,
+    })
+}
+
+fn collect_html_and_cids(
+    part: MessagePart<'_>,
+    html_chunks: &mut Vec<String>,
+    cid_files: &mut Vec<(String, String, Vec<u8>)>,
+) {
+    let (ctype, subtype) = part_mime_pair(&part);
+    if part.is_multipart() || ctype == "multipart" {
+        for child in part.children() {
+            collect_html_and_cids(child, html_chunks, cid_files);
+        }
+        return;
+    }
+    if let MpPartKind::Message(nested) = part.kind() {
+        collect_html_and_cids(
+            nested.root_part(),
+            html_chunks,
+            cid_files,
+        );
+        return;
+    }
+    if ctype == "text" && subtype == "html" {
+        let dt = decode_part_text(&part, None);
+        if !dt.text.trim().is_empty() {
+            html_chunks.push(dt.text);
+        }
+        return;
+    }
+    if ctype == "image"
+        && let Some(raw_cid) = part.content_id()
+    {
+        let cid = raw_cid
+            .trim()
+            .trim_start_matches('<')
+            .trim_end_matches('>');
+        if !cid.is_empty() {
+            let ext = match subtype.as_str() {
+                "png" => "png",
+                "jpeg" | "jpg" => "jpg",
+                "gif" => "gif",
+                "webp" => "webp",
+                "svg+xml" => "svg",
+                _ => "bin",
+            };
+            let idx = cid_files.len() + 1;
+            let fname = format!("cid-{idx}.{ext}");
+            cid_files.push((
+                cid.to_owned(),
+                fname,
+                part.decoded().into_owned(),
+            ));
+        }
+    }
+}
+
+fn escape_html_basic(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1114,5 +1620,66 @@ mod tests {
         let forced_txt =
             forced_dec.parts[0].payload.as_text().unwrap_or("");
         assert_eq!(forced_txt.trim(), "中文");
+    }
+
+    #[test]
+    fn repair_multipart_mbox_and_extract_part_work() {
+        let broken = concat!(
+            "From: Alice <alice@example.org>\r\n",
+            "Subject: Missing Content-Type\r\n",
+            "Date: Mon, 01 Dec 2025 10:00:00 +0000\r\n",
+            "\r\n",
+            "--BOUND123\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+            "From here we test mbox escaping.\r\n",
+            "--BOUND123\r\n",
+            "Content-Type: application/pdf; name=\"spec.pdf\"\r\n",
+            "Content-Disposition: attachment; ",
+            "filename=\"spec.pdf\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "JVBERi0xLjQK\r\n",
+            "--BOUND123--\r\n"
+        );
+        let repaired_opts = DecodeOptions {
+            wash: WashOptions {
+                repair_multipart: true,
+                ..WashOptions::default()
+            },
+            ..DecodeOptions::default()
+        };
+        let dec = decode_article(broken.as_bytes(), &repaired_opts);
+        assert!(dec.parts.iter().any(|p| {
+            p.kind == PartKind::Attachment
+                && p.name.as_deref() == Some("spec.pdf")
+        }));
+        let att_id = dec
+            .parts
+            .iter()
+            .find(|p| p.kind == PartKind::Attachment)
+            .map(|p| p.id)
+            .unwrap_or(0);
+        let ext = extract_article_part(
+            broken.as_bytes(),
+            att_id,
+            &repaired_opts,
+            None,
+            None,
+            false,
+        );
+        assert_eq!(
+            ext.as_ref().map(|e| e.bytes.as_slice()),
+            Some(b"%PDF-1.4\n".as_slice())
+        );
+
+        let mbox = format_mbox_article(broken.as_bytes());
+        let mbox_str = String::from_utf8_lossy(&mbox);
+        assert!(mbox_str.starts_with(
+            "From alice@example.org Mon Dec  1 10:00:00 2025\n"
+        ));
+        assert!(mbox_str.contains("\n>From here we test mbox"));
+        assert!(mbox_str.ends_with("\n\n"));
+
+        let body = extract_raw_body_bytes(broken.as_bytes());
+        assert!(body.starts_with(b"--BOUND123"));
     }
 }

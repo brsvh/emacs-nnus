@@ -2848,3 +2848,472 @@ fn daemon_article_wash_options_roundtrip() -> Result<(), String> {
     let _ = fs::remove_dir_all(&work);
     Ok(())
 }
+
+fn encode_base64_std(data: &[u8]) -> String {
+    const TABLE: &[u8] = concat!(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        "abcdefghijklmnopqrstuvwxyz",
+        "0123456789+/"
+    )
+    .as_bytes();
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[test]
+fn daemon_article_part_save_10mib_quota_degrade_and_inband()
+-> Result<(), String> {
+    use std::time::Instant;
+
+    let nnusd = find_bin("nnusd")?;
+    let work = temp_dir("part-rpc");
+    let db = work.join("meta.sqlite");
+    let packs = work.join("cache").join("g1");
+    fs::create_dir_all(&packs).map_err(|e| e.to_string())?;
+
+    // 10 MiB deterministic attachment payload (fast to compress).
+    let payload_10m: Vec<u8> =
+        (0..10 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+    let b64_10m = encode_base64_std(&payload_10m);
+    let raw_10m = format!(
+        concat!(
+            "From: Alice <alice@example.org>\r\n",
+            "Subject: Ten MiB binary attachment\r\n",
+            "Date: Mon, 01 Dec 2025 10:00:00 +0000\r\n",
+            "Message-ID: <part-10m@ex>\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"B10M\"\r\n",
+            "\r\n",
+            "--B10M\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+            "From line in body for mbox escape test.\r\n",
+            "--B10M\r\n",
+            "Content-Type: application/octet-stream; ",
+            "name=\"blob10m.bin\"\r\n",
+            "Content-Disposition: attachment; ",
+            "filename=\"blob10m.bin\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "{b64_10m}\r\n",
+            "--B10M--\r\n"
+        ),
+        b64_10m = b64_10m
+    );
+
+    // 128 KiB attachment for no-XDG_RUNTIME_DIR in-band test +
+    // HTML with `cid:` inline image for browse-html test.
+    let payload_128k = vec![0x5Au8; 128 * 1024];
+    let b64_128k = encode_base64_std(&payload_128k);
+    let tiny_png_b64 = concat!(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQV",
+        "R42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
+    );
+    let raw_html_cid = format!(
+        concat!(
+            "From: Bob <bob@example.org>\r\n",
+            "Subject: HTML with CID image and 128 KiB part\r\n",
+            "Date: Mon, 01 Dec 2025 11:00:00 +0000\r\n",
+            "Message-ID: <part-cid@ex>\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/related; boundary=\"REL\"\r\n",
+            "\r\n",
+            "--REL\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n\r\n",
+            "<p>Hello <img src=\"cid:logo@ex\"></p>\r\n",
+            "--REL\r\n",
+            "Content-Type: image/png; name=\"logo.png\"\r\n",
+            "Content-ID: <logo@ex>\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "{tiny_png_b64}\r\n",
+            "--REL\r\n",
+            "Content-Type: application/octet-stream; ",
+            "name=\"chunk.bin\"\r\n",
+            "Content-Disposition: attachment; ",
+            "filename=\"chunk.bin\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "{b64_128k}\r\n",
+            "--REL--\r\n"
+        ),
+        tiny_png_b64 = tiny_png_b64,
+        b64_128k = b64_128k
+    );
+
+    let writer = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+    writer
+        .ensure_zdict_row(0, "none", &[0u8; 32], "", 0)
+        .map_err(|e| e.to_string())?;
+    let srv = writer
+        .ensure_server("nntp", "mock-srv", "{}")
+        .map_err(|e| e.to_string())?;
+    let grp = writer
+        .ensure_group(srv, "comp.mime.test", 0)
+        .map_err(|e| e.to_string())?;
+    let a1 = writer
+        .insert_message_with_hash(
+            mid_hash("part-10m@ex"),
+            "part-10m@ex",
+            Some("Ten MiB binary attachment"),
+            Some("Alice"),
+            Some(1_764_583_200),
+            1,
+        )
+        .map_err(|e| e.to_string())?;
+    let a2 = writer
+        .insert_message_with_hash(
+            mid_hash("part-cid@ex"),
+            "part-cid@ex",
+            Some("HTML with CID image and 128 KiB part"),
+            Some("Bob"),
+            Some(1_764_586_800),
+            1,
+        )
+        .map_err(|e| e.to_string())?;
+    let ep0 = nnus_core::Epoch::new(0);
+    writer
+        .add_group_article(grp, ep0, 1, a1, 0)
+        .map_err(|e| e.to_string())?;
+    writer
+        .add_group_article(grp, ep0, 2, a2, 0)
+        .map_err(|e| e.to_string())?;
+
+    let pid = PackId::new(1).map_err(|e| e.to_string())?;
+    let pack_path = packs.join("pack-00000001.nnpk");
+    let mut pw =
+        PackWriter::create(&pack_path, Pool::Cache, pid, None)
+            .map_err(|e| e.to_string())?;
+    let r1 = pw
+        .append(a1, RecordKind::ArticleRaw, raw_10m.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let r2 = pw
+        .append(a2, RecordKind::ArticleRaw, raw_html_cid.as_bytes())
+        .map_err(|e| e.to_string())?;
+    pw.sync().map_err(|e| e.to_string())?;
+    let meta = PackMetaUpdate {
+        pack_id: pid,
+        pool: Pool::Cache as i64,
+        generation: 1,
+        path: pack_path.display().to_string(),
+        dict_id: 0,
+        level: 3,
+        state: 0,
+        frames: 2,
+        bytes: pw.current_offset() as i64,
+        live_frames: 2,
+        live_bytes: i64::from(r1.comp_len + r2.comp_len),
+        sealed: None,
+    };
+    writer
+        .record_fetched_bodies(
+            vec![
+                FetchedBodyUpdate {
+                    aid: a1,
+                    loc: r1.loc,
+                    body_h: [1u8; 16],
+                    bytes: i64::from(r1.raw_len),
+                    mime_class: Some(
+                        classify_raw(raw_10m.as_bytes()).as_i64(),
+                    ),
+                    extra: None,
+                },
+                FetchedBodyUpdate {
+                    aid: a2,
+                    loc: r2.loc,
+                    body_h: [2u8; 16],
+                    bytes: i64::from(r2.raw_len),
+                    mime_class: Some(
+                        classify_raw(raw_html_cid.as_bytes())
+                            .as_i64(),
+                    ),
+                    extra: None,
+                },
+            ],
+            Some(meta),
+        )
+        .map_err(|e| e.to_string())?;
+    writer.shutdown().map_err(|e| e.to_string())?;
+
+    // Sub-test 1: Real tmpfs staging with 64 KiB session quota:
+    //   - 10 MiB save writes directly to disk (sets mark[saved])
+    //   - 10 MiB view degrades deterministically to notice block
+    //   - browse-html stages HTML + rewritten cid: logo.png
+    if let Ok(rt_dir) = env::var("XDG_RUNTIME_DIR")
+        && Path::new(&rt_dir).is_dir()
+    {
+        let rt_sub = PathBuf::from(&rt_dir)
+            .join(format!("nnus-part-rt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&rt_sub);
+        fs::create_dir_all(&rt_sub).map_err(|e| e.to_string())?;
+        let sock = rt_sub.join("nnusd.sock");
+        let child = Command::new(&nnusd)
+            .env("XDG_RUNTIME_DIR", &rt_sub)
+            .args([
+                "--foreground",
+                "--socket",
+                &sock.display().to_string(),
+                "--db",
+                &db.display().to_string(),
+                "--stage-session-quota",
+                "65536",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let _guard = ChildGuard(child);
+        if !wait_for_socket(&sock, Duration::from_secs(5)) {
+            return Err("part daemon socket missing".to_owned());
+        }
+        let mut s =
+            UnixStream::connect(&sock).map_err(|e| e.to_string())?;
+        let _ = rpc_roundtrip(
+            &mut s,
+            1,
+            "hello",
+            serde_json::to_value(&HelloParams {
+                proto: PROTOCOL_VERSION,
+                client: "part-test".to_owned(),
+                emacs: None,
+                session: "part-sess".to_owned(),
+            })
+            .map_err(|e| e.to_string())?,
+        )?;
+
+        // Save 10 MiB attachment (part 2) to disk + mark[saved].
+        let saved_path = work.join("saved_10m.bin");
+        let t0 = Instant::now();
+        let (v_save, _) = rpc_roundtrip(
+            &mut s,
+            2,
+            "article.part",
+            serde_json::json!({
+                "aid": a1.get(),
+                "part": 2,
+                "op": "save",
+                "dest": saved_path.display().to_string(),
+                "group": grp.get()
+            }),
+        )?;
+        let elapsed_ms = t0.elapsed().as_millis();
+        let res_save: nnus_proto::ArticlePartResult =
+            serde_json::from_value(v_save)
+                .map_err(|e| e.to_string())?;
+        assert_eq!(res_save.mode, "saved");
+        assert_eq!(res_save.bytes, payload_10m.len());
+        assert!(res_save.saved_marked);
+        assert_eq!(
+            fs::read(&saved_path).map_err(|e| e.to_string())?,
+            payload_10m
+        );
+        // Debug build stays fast; verify bounded wall time.
+        assert!(
+            elapsed_ms < 2_000,
+            "10 MiB save took unexpectedly long: {elapsed_ms} ms"
+        );
+
+        // Viewing 10 MiB part exceeds 64 KiB session quota -> notice!
+        let (v_deg, b_deg) = rpc_roundtrip(
+            &mut s,
+            3,
+            "article.part",
+            serde_json::json!({
+                "aid": a1.get(),
+                "part": 2,
+                "op": "view"
+            }),
+        )?;
+        let res_deg: nnus_proto::ArticlePartResult =
+            serde_json::from_value(v_deg)
+                .map_err(|e| e.to_string())?;
+        assert_eq!(res_deg.mode, "notice");
+        assert!(res_deg.degraded);
+        let notice_txt = String::from_utf8_lossy(&b_deg);
+        assert!(notice_txt.contains("exceeds session staging quota"));
+
+        // Save mbox format (`O m`) + append verify.
+        let mbox_path = work.join("out.mbox");
+        let (v_mb, _) = rpc_roundtrip(
+            &mut s,
+            4,
+            "article.part",
+            serde_json::json!({
+                "aid": a1.get(),
+                "op": "save",
+                "format": "mbox",
+                "append": true,
+                "dest": mbox_path.display().to_string(),
+                "group": grp.get()
+            }),
+        )?;
+        let res_mb: nnus_proto::ArticlePartResult =
+            serde_json::from_value(v_mb)
+                .map_err(|e| e.to_string())?;
+        assert_eq!(res_mb.mode, "saved");
+        let mbox_txt = fs::read_to_string(&mbox_path)
+            .map_err(|e| e.to_string())?;
+        assert!(mbox_txt.starts_with(
+            "From alice@example.org Mon Dec  1 10:00:00 2025\n"
+        ));
+        assert!(mbox_txt.contains("\n>From line in body"));
+
+        // Browse HTML stages HTML + cid: image under tmpfs stage/.
+        let (v_bh, _) = rpc_roundtrip(
+            &mut s,
+            5,
+            "article.part",
+            serde_json::json!({
+                "aid": a2.get(),
+                "op": "browse-html",
+                "include_headers": true
+            }),
+        )?;
+        let res_bh: nnus_proto::ArticlePartResult =
+            serde_json::from_value(v_bh)
+                .map_err(|e| e.to_string())?;
+        assert_eq!(res_bh.mode, "stage");
+        let html_file =
+            res_bh.file.ok_or("missing browse-html staged file")?;
+        assert!(html_file.starts_with(&rt_sub.display().to_string()));
+        let staged_html = fs::read_to_string(&html_file)
+            .map_err(|e| e.to_string())?;
+        assert!(staged_html.contains("src=\"cid-1.png\""));
+        let cid_path = Path::new(&html_file)
+            .parent()
+            .ok_or("stage parent")?
+            .join("cid-1.png");
+        assert!(cid_path.exists());
+
+        drop(s);
+        drop(_guard);
+        let _ = fs::remove_dir_all(&rt_sub);
+
+        // Verify mark[saved] persisted and DB integrity is clean.
+        let rdr = nnus_store::StoreReader::open(&db)
+            .map_err(|e| e.to_string())?;
+        rdr.verify().map_err(|e| e.to_string())?;
+        let saved_bm = rdr
+            .with_conn(|conn| {
+                let blob: Vec<u8> = conn.query_row(
+                    concat!(
+                        "SELECT bitmap FROM mark ",
+                        "WHERE grp = ?1 AND epoch = 0 AND kind = ?2"
+                    ),
+                    rusqlite::params![
+                        grp.get(),
+                        nnus_store::ArticleMark::Saved as i64
+                    ],
+                    |r| r.get(0),
+                )?;
+                nnus_store::deserialize_bitmap(&blob)
+            })
+            .map_err(|e| e.to_string())?;
+        assert!(
+            saved_bm.contains(1),
+            "expected artnum 1 marked saved"
+        );
+    }
+
+    // Sub-test 2: Without XDG_RUNTIME_DIR, <= 64 MiB part transfers
+    // in-band cleanly and browse-html refuses /tmp with
+    // stage_unavailable.
+    let sock_no_rt = work.join("nnusd-nort.sock");
+    let child_nort = Command::new(&nnusd)
+        .env_remove("XDG_RUNTIME_DIR")
+        .args([
+            "--foreground",
+            "--socket",
+            &sock_no_rt.display().to_string(),
+            "--db",
+            &db.display().to_string(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let _guard_nort = ChildGuard(child_nort);
+    if !wait_for_socket(&sock_no_rt, Duration::from_secs(5)) {
+        return Err("no-rt socket missing".to_owned());
+    }
+    let mut s2 = UnixStream::connect(&sock_no_rt)
+        .map_err(|e| e.to_string())?;
+    let _ = rpc_roundtrip(
+        &mut s2,
+        1,
+        "hello",
+        serde_json::to_value(&HelloParams {
+            proto: PROTOCOL_VERSION,
+            client: "part-nort".to_owned(),
+            emacs: None,
+            session: "part-nort-sess".to_owned(),
+        })
+        .map_err(|e| e.to_string())?,
+    )?;
+    let (v_ib, b_ib) = rpc_roundtrip(
+        &mut s2,
+        2,
+        "article.part",
+        serde_json::json!({
+            "aid": a2.get(),
+            "part": 3,
+            "op": "view"
+        }),
+    )?;
+    let res_ib: nnus_proto::ArticlePartResult =
+        serde_json::from_value(v_ib).map_err(|e| e.to_string())?;
+    assert_eq!(res_ib.mode, "inband");
+    assert_eq!(b_ib, payload_128k);
+
+    // browse-html without XDG_RUNTIME_DIR returns stage_unavailable.
+    let bh_req = RequestEnvelope {
+        i: 3,
+        m: "article.part".to_owned(),
+        p: serde_json::json!({
+            "aid": a2.get(),
+            "op": "browse-html"
+        }),
+    };
+    let f =
+        RawFrame::from_json(FrameKind::Request, &bh_req, Vec::new())
+            .map_err(|e| e.to_string())?;
+    let mut wire = Vec::new();
+    f.encode_into(&mut wire).map_err(|e| e.to_string())?;
+    use std::io::Write as _;
+    s2.write_all(&wire).map_err(|e| e.to_string())?;
+    let reply = RawFrame::read_from(&mut s2)
+        .map_err(|e| e.to_string())?
+        .ok_or("eof on browse-html")?;
+    assert_eq!(reply.kind, FrameKind::Error);
+    let err_env: nnus_proto::ErrorEnvelope =
+        serde_json::from_slice(&reply.json)
+            .map_err(|e| e.to_string())?;
+    assert_eq!(err_env.e.code, "stage_unavailable");
+
+    drop(s2);
+    drop(_guard_nort);
+    let _ = fs::remove_dir_all(&work);
+    Ok(())
+}

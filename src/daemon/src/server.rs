@@ -31,23 +31,25 @@ use nnus_core::{Aid, GroupId};
 use nnus_mime::{
     DateFormatMode, DecodeOptions, HeaderDisplayMode, HeaderFoldMode,
     PartKind, QuoteHideMode, WashOptions, classify_raw,
-    decode_article,
+    decode_article, extract_article_part, extract_browse_html_bundle,
+    extract_raw_body_bytes, format_mbox_article,
 };
 use nnus_pack::{PackDict, PackReader};
 use nnus_proto::{
     ArticleGetParams, ArticleGetResult, ArticleHeadersWire,
+    ArticlePartOpWire, ArticlePartParams, ArticlePartResult,
     ArticlePartWire, ArticleRawParams, ArticleRawResult,
-    ArticleThreadWire, ArticleWashWire, ErrorBody, ErrorEnvelope,
-    FrameHeader, FrameKind, HEADER_LEN, HelloParams, HelloResult,
-    MAX_BLOB_BYTES, PROTOCOL_VERSION, PingMode, PingParams,
-    PingResult, ProtoError, RawFrame, RequestEnvelope,
-    ResponseEnvelope, RpcErrorCode, STAGE_THRESHOLD_BYTES,
-    ServerStateEvent, WashDateModeWire, WashHeaderFoldWire,
-    WashQuoteHideWire, is_valid_session_id,
+    ArticleSaveFormatWire, ArticleThreadWire, ArticleWashWire,
+    ErrorBody, ErrorEnvelope, FrameHeader, FrameKind, HEADER_LEN,
+    HelloParams, HelloResult, MAX_BLOB_BYTES, PROTOCOL_VERSION,
+    PingMode, PingParams, PingResult, ProtoError, RawFrame,
+    RequestEnvelope, ResponseEnvelope, RpcErrorCode,
+    STAGE_THRESHOLD_BYTES, ServerStateEvent, WashDateModeWire,
+    WashHeaderFoldWire, WashQuoteHideWire, is_valid_session_id,
 };
 use nnus_store::{
-    SERVER_STATE_DISABLED, SERVER_STATE_ERROR, StoreReader,
-    StoreWriter,
+    MarkAction, SERVER_STATE_DISABLED, SERVER_STATE_ERROR,
+    StoreReader, StoreWriter,
 };
 use nnus_sync::NntpRuntime;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -154,6 +156,7 @@ impl MethodRegistry {
         reg.register("stage.stats", dispatch_stage_stats);
         reg.register("article.get", dispatch_article_get);
         reg.register("article.raw", dispatch_article_raw);
+        reg.register("article.part", dispatch_article_part);
         reg.register("group.list", dispatch_group_list);
         reg.register("group.describe", dispatch_group_describe);
         reg.register("sync.now", dispatch_sync_now);
@@ -578,6 +581,25 @@ fn dispatch_article_raw<'a>(
         let sess = ctx.stage_session().map(str::to_owned);
         handle_article_raw(ctx.id, params, ctx.state, sess.as_deref())
             .await
+    })
+}
+
+fn dispatch_article_part<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(async move {
+        let sess_id = ctx.session_id.to_owned();
+        let stage_sess = ctx.stage_session().map(str::to_owned);
+        handle_article_part(
+            ctx.id,
+            params,
+            ctx.state,
+            &sess_id,
+            stage_sess.as_deref(),
+        )
+        .await
     })
 }
 
@@ -1510,6 +1532,614 @@ async fn handle_article_raw(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "single cohesive RPC handler dispatching part ops"
+)]
+async fn handle_article_part(
+    id: u64,
+    params_val: serde_json::Value,
+    state: &Arc<ServerState>,
+    session_id: &str,
+    stage_session: Option<&str>,
+) -> RawFrame {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrd};
+
+    static SAVE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let params: ArticlePartParams =
+        match serde_json::from_value(params_val) {
+            Ok(p) => p,
+            Err(err) => {
+                return error_frame(
+                    Some(id),
+                    RpcErrorCode::InvalidParams,
+                    format!("invalid article.part params: {err}"),
+                );
+            }
+        };
+
+    let aid = params.aid;
+    let op = params.op;
+    let dest_opt = params.dest.clone();
+    if op == ArticlePartOpWire::Save {
+        let valid_dest =
+            dest_opt.as_deref().is_some_and(|d| !d.trim().is_empty());
+        if !valid_dest {
+            return error_frame(
+                Some(id),
+                RpcErrorCode::InvalidParams,
+                "article.part save requires non-empty dest"
+                    .to_owned(),
+            );
+        }
+    }
+
+    let (loaded, _) = match load_or_fetch_article(
+        state,
+        Aid::new(aid),
+        params.fetch,
+    )
+    .await
+    {
+        Ok(art) => art,
+        Err((code, msg)) => {
+            return error_frame(Some(id), code, msg);
+        }
+    };
+
+    let mgr = Arc::clone(&state.stage);
+    let sess = stage_session.map(str::to_owned);
+    let view_opt = params.view;
+    let group_opt = params.group;
+    let mark_saved = params.mark_saved;
+
+    let work = tokio::task::spawn_blocking(move || {
+        let stage_ready =
+            sess.as_deref().is_some_and(|s| mgr.has_session(s));
+
+        if op == ArticlePartOpWire::BrowseHtml {
+            if !stage_ready {
+                return Err((
+                    RpcErrorCode::StageUnavailable,
+                    "tmpfs staging is required for browse-html"
+                        .to_owned(),
+                ));
+            }
+            let Some(bundle) = extract_browse_html_bundle(
+                &loaded.raw,
+                params.include_headers,
+                params.repair_multipart,
+            ) else {
+                return Err((
+                    RpcErrorCode::NotFound,
+                    "article contains no text/html part".to_owned(),
+                ));
+            };
+            let total_bytes: usize = bundle.html.len()
+                + bundle
+                    .resources
+                    .iter()
+                    .map(|(_, b)| b.len())
+                    .sum::<usize>();
+            let quota = mgr.session_quota_bytes();
+            if quota > 0 && (total_bytes as u64) > quota {
+                let notice = format!(
+                    concat!(
+                        "[HTML export omitted: {total_bytes} bytes ",
+                        "exceeds session staging quota ",
+                        "({quota} bytes)]"
+                    ),
+                    total_bytes = total_bytes,
+                    quota = quota
+                );
+                let nb = notice.into_bytes();
+                let nlen = nb.len();
+                return Ok((
+                    ArticlePartResult {
+                        aid,
+                        part: params.part,
+                        mime: "text/html".to_owned(),
+                        name: Some(format!("a{aid}-browse.html")),
+                        bytes: total_bytes,
+                        mode: "notice".to_owned(),
+                        file: None,
+                        blob: Some([0, nlen]),
+                        saved_marked: false,
+                        mflags: None,
+                        degraded: true,
+                    },
+                    nb,
+                ));
+            }
+            let Some(ref s) = sess else {
+                return Err((
+                    RpcErrorCode::StageUnavailable,
+                    "missing stage session".to_owned(),
+                ));
+            };
+            let mut pin =
+                StagePinGuard::new(Arc::clone(&mgr), s.clone());
+            for (rname, rbytes) in &bundle.resources {
+                let _ = mgr.write_file_pinned(
+                    s,
+                    rname,
+                    rbytes,
+                    Some(&mut pin),
+                );
+            }
+            let hname = format!("a{aid}-browse.html");
+            match mgr.write_file_pinned(
+                s,
+                &hname,
+                &bundle.html,
+                Some(&mut pin),
+            ) {
+                Ok(path) => {
+                    return Ok((
+                        ArticlePartResult {
+                            aid,
+                            part: params.part,
+                            mime: "text/html".to_owned(),
+                            name: Some(hname),
+                            bytes: bundle.html.len(),
+                            mode: "stage".to_owned(),
+                            file: Some(
+                                path.to_string_lossy().into_owned(),
+                            ),
+                            blob: None,
+                            saved_marked: false,
+                            mflags: None,
+                            degraded: false,
+                        },
+                        Vec::new(),
+                    ));
+                }
+                Err(err)
+                    if err.kind() == io::ErrorKind::FileTooLarge =>
+                {
+                    let notice = format!(
+                        concat!(
+                            "[HTML export omitted: {bytes} bytes ",
+                            "exceeds staging quota]"
+                        ),
+                        bytes = bundle.html.len()
+                    );
+                    let nb = notice.into_bytes();
+                    let nlen = nb.len();
+                    return Ok((
+                        ArticlePartResult {
+                            aid,
+                            part: params.part,
+                            mime: "text/html".to_owned(),
+                            name: Some(hname),
+                            bytes: bundle.html.len(),
+                            mode: "notice".to_owned(),
+                            file: None,
+                            blob: Some([0, nlen]),
+                            saved_marked: false,
+                            mflags: None,
+                            degraded: true,
+                        },
+                        nb,
+                    ));
+                }
+                Err(err) => {
+                    return Err((
+                        RpcErrorCode::StageWriteError,
+                        format!("failed staging HTML export: {err}"),
+                    ));
+                }
+            }
+        }
+
+        // Resolve payload bytes, MIME type, and suggested filename.
+        let (part_out, mime, name, bytes) = if let Some(pid) =
+            params.part
+        {
+            let mut opts = DecodeOptions {
+                prefer: params.prefer,
+                quote_fold: false,
+                headers: HeaderDisplayMode::Standard,
+                charset: None,
+                wash: WashOptions {
+                    view_all_parts: params.view_all_parts,
+                    repair_multipart: params.repair_multipart,
+                    ..WashOptions::default()
+                },
+            };
+            if op == ArticlePartOpWire::AsType
+                && params.mime.as_deref().is_some_and(|m| {
+                    m.eq_ignore_ascii_case("text/html")
+                })
+            {
+                opts.wash.html_source = true;
+            }
+            let render_inline = matches!(
+                op,
+                ArticlePartOpWire::Inline
+                    | ArticlePartOpWire::AsType
+                    | ArticlePartOpWire::Charset
+            );
+            let Some(ext) = extract_article_part(
+                &loaded.raw,
+                pid,
+                &opts,
+                params.mime.as_deref(),
+                params.charset.as_deref(),
+                render_inline,
+            ) else {
+                return Err((
+                    RpcErrorCode::NotFound,
+                    format!("article {aid} has no MIME part {pid}"),
+                ));
+            };
+            (Some(ext.id), ext.mime, ext.name, ext.bytes)
+        } else {
+            match params.format {
+                ArticleSaveFormatWire::Body => (
+                    None,
+                    "text/plain".to_owned(),
+                    Some(format!("article-{aid}.txt")),
+                    extract_raw_body_bytes(&loaded.raw).to_vec(),
+                ),
+                ArticleSaveFormatWire::Mbox => (
+                    None,
+                    "application/mbox".to_owned(),
+                    Some(format!("article-{aid}.mbox")),
+                    format_mbox_article(&loaded.raw),
+                ),
+                ArticleSaveFormatWire::Raw
+                | ArticleSaveFormatWire::Part => (
+                    None,
+                    "message/rfc822".to_owned(),
+                    Some(format!("article-{aid}.eml")),
+                    loaded.raw,
+                ),
+            }
+        };
+
+        let byte_len = bytes.len();
+
+        if op == ArticlePartOpWire::Save {
+            let dest_str = dest_opt.unwrap_or_default();
+            let dest_path = PathBuf::from(&dest_str);
+            if dest_path.is_dir() {
+                return Err((
+                    RpcErrorCode::InvalidParams,
+                    format!(
+                        "destination '{}' is a directory",
+                        dest_path.display()
+                    ),
+                ));
+            }
+            if let Some(parent) = dest_path.parent()
+                && !parent.as_os_str().is_empty()
+                && !parent.exists()
+            {
+                fs::create_dir_all(parent).map_err(|e| {
+                    (
+                        RpcErrorCode::InternalError,
+                        format!(
+                            "failed creating parent directory: {e}"
+                        ),
+                    )
+                })?;
+            }
+            if params.append {
+                let mut f = fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&dest_path)
+                    .map_err(|e| {
+                        (
+                            RpcErrorCode::InternalError,
+                            format!(
+                                "failed opening '{}': {e}",
+                                dest_path.display()
+                            ),
+                        )
+                    })?;
+                f.write_all(&bytes).map_err(|e| {
+                    (
+                        RpcErrorCode::InternalError,
+                        format!(
+                            "failed appending '{}': {e}",
+                            dest_path.display()
+                        ),
+                    )
+                })?;
+            } else {
+                let parent = dest_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                let seq =
+                    SAVE_TMP_SEQ.fetch_add(1, AtomicOrd::Relaxed);
+                let tmp_path = parent.join(format!(
+                    ".nnus-save-{}-{seq}.tmp",
+                    std::process::id()
+                ));
+                let write_res = (|| -> io::Result<()> {
+                    let mut f = fs::File::create(&tmp_path)?;
+                    f.write_all(&bytes)?;
+                    f.flush()?;
+                    fs::rename(&tmp_path, &dest_path)?;
+                    Ok(())
+                })();
+                if let Err(e) = write_res {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err((
+                        RpcErrorCode::InternalError,
+                        format!(
+                            "failed saving '{}': {e}",
+                            dest_path.display()
+                        ),
+                    ));
+                }
+            }
+            return Ok((
+                ArticlePartResult {
+                    aid,
+                    part: part_out,
+                    mime,
+                    name,
+                    bytes: byte_len,
+                    mode: "saved".to_owned(),
+                    file: Some(
+                        dest_path.to_string_lossy().into_owned(),
+                    ),
+                    blob: None,
+                    saved_marked: false,
+                    mflags: None,
+                    degraded: false,
+                },
+                Vec::new(),
+            ));
+        }
+
+        // Delivery for View / Inline / AsType / Charset / Pipe.
+        if stage_ready {
+            let quota = mgr.session_quota_bytes();
+            if quota > 0 && (byte_len as u64) > quota {
+                let notice = format!(
+                    concat!(
+                        "[Part omitted: {byte_len} bytes exceeds ",
+                        "session staging quota ({quota} bytes); ",
+                        "save directly to disk with K o]"
+                    ),
+                    byte_len = byte_len,
+                    quota = quota
+                );
+                let nb = notice.into_bytes();
+                let nlen = nb.len();
+                return Ok((
+                    ArticlePartResult {
+                        aid,
+                        part: part_out,
+                        mime,
+                        name,
+                        bytes: byte_len,
+                        mode: "notice".to_owned(),
+                        file: None,
+                        blob: Some([0, nlen]),
+                        saved_marked: false,
+                        mflags: None,
+                        degraded: true,
+                    },
+                    nb,
+                ));
+            }
+            let prefer_stage = byte_len > STAGE_THRESHOLD_BYTES
+                || op == ArticlePartOpWire::View;
+            if prefer_stage && let Some(ref s) = sess {
+                let ext = part_file_extension(name.as_deref(), &mime);
+                let pid_label = part_out.unwrap_or(0);
+                let fname = format!("a{aid}-p{pid_label}{ext}");
+                match mgr.write_file(s, &fname, &bytes) {
+                    Ok(path) => {
+                        return Ok((
+                            ArticlePartResult {
+                                aid,
+                                part: part_out,
+                                mime,
+                                name,
+                                bytes: byte_len,
+                                mode: "stage".to_owned(),
+                                file: Some(
+                                    path.to_string_lossy()
+                                        .into_owned(),
+                                ),
+                                blob: None,
+                                saved_marked: false,
+                                mflags: None,
+                                degraded: false,
+                            },
+                            Vec::new(),
+                        ));
+                    }
+                    Err(err)
+                        if err.kind()
+                            == io::ErrorKind::FileTooLarge =>
+                    {
+                        let notice = format!(
+                            concat!(
+                                "[Part omitted: {byte_len} bytes ",
+                                "exceeds staging quota]"
+                            ),
+                            byte_len = byte_len
+                        );
+                        let nb = notice.into_bytes();
+                        let nlen = nb.len();
+                        return Ok((
+                            ArticlePartResult {
+                                aid,
+                                part: part_out,
+                                mime,
+                                name,
+                                bytes: byte_len,
+                                mode: "notice".to_owned(),
+                                file: None,
+                                blob: Some([0, nlen]),
+                                saved_marked: false,
+                                mflags: None,
+                                degraded: true,
+                            },
+                            nb,
+                        ));
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+
+        if byte_len <= MAX_BLOB_BYTES {
+            Ok((
+                ArticlePartResult {
+                    aid,
+                    part: part_out,
+                    mime,
+                    name,
+                    bytes: byte_len,
+                    mode: "inband".to_owned(),
+                    file: None,
+                    blob: Some([0, byte_len]),
+                    saved_marked: false,
+                    mflags: None,
+                    degraded: false,
+                },
+                bytes,
+            ))
+        } else {
+            let notice = format!(
+                concat!(
+                    "[Part omitted: {byte_len} bytes exceeds 64 MiB ",
+                    "in-band transfer limit; save directly with K o]"
+                ),
+                byte_len = byte_len
+            );
+            let nb = notice.into_bytes();
+            let nlen = nb.len();
+            Ok((
+                ArticlePartResult {
+                    aid,
+                    part: part_out,
+                    mime,
+                    name,
+                    bytes: byte_len,
+                    mode: "notice".to_owned(),
+                    file: None,
+                    blob: Some([0, nlen]),
+                    saved_marked: false,
+                    mflags: None,
+                    degraded: true,
+                },
+                nb,
+            ))
+        }
+    })
+    .await;
+
+    let (mut result, blob) = match work {
+        Ok(Ok(pair)) => pair,
+        Ok(Err((code, msg))) => {
+            return error_frame(Some(id), code, msg);
+        }
+        Err(err) => {
+            return error_frame(
+                Some(id),
+                RpcErrorCode::InternalError,
+                format!("article.part task failed: {err}"),
+            );
+        }
+    };
+
+    // Persist `mark[saved]` after a successful `save` operation.
+    if op == ArticlePartOpWire::Save
+        && mark_saved
+        && let Ok(a32) = u32::try_from(aid)
+    {
+        let view_info = view_opt.and_then(|vid| {
+            state
+                .views
+                .view_group_and_ephemeral(vid, session_id)
+                .map(|(gid, eph)| (vid, gid, eph))
+        });
+        if let Some((vid, _, true)) = view_info {
+            state.views.apply_live_mflags_for_view_ephemeral(
+                vid,
+                session_id,
+                &[a32],
+                MarkAction::Saved,
+            );
+            result.saved_marked = true;
+            result.mflags =
+                state.views.mflags_for_aid(vid, session_id, a32);
+        } else if let Some(gid) = view_info
+            .map(|(_, gid, _)| gid)
+            .or_else(|| group_opt.map(GroupId::new))
+        {
+            let st = Arc::clone(state);
+            let mres = tokio::task::spawn_blocking(move || {
+                with_writer_sync(&st.writer, &st.meta_db_file, |w| {
+                    w.apply_mark_batch(
+                        gid,
+                        vec![a32],
+                        MarkAction::Saved,
+                    )
+                })
+            })
+            .await;
+            if let Ok(Ok(batch)) = mres {
+                state.views.apply_live_mflags_for_group(
+                    gid,
+                    &batch.affected_aids,
+                    MarkAction::Saved,
+                );
+                result.saved_marked = true;
+                if let Some(vid) = view_opt {
+                    result.mflags = state
+                        .views
+                        .mflags_for_aid(vid, session_id, a32);
+                }
+            }
+        }
+    }
+
+    response_frame(id, &result, blob)
+}
+
+fn part_file_extension(name: Option<&str>, mime: &str) -> String {
+    if let Some(n) = name
+        && let Some(ext) =
+            Path::new(n).extension().and_then(|e| e.to_str())
+        && !ext.is_empty()
+        && ext.len() <= 12
+        && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return format!(".{}", ext.to_ascii_lowercase());
+    }
+    match mime.to_ascii_lowercase().as_str() {
+        "text/plain" => ".txt",
+        "text/html" => ".html",
+        "text/x-diff" | "text/x-patch" => ".patch",
+        "application/pdf" => ".pdf",
+        "image/png" => ".png",
+        "image/jpeg" => ".jpg",
+        "image/gif" => ".gif",
+        "image/webp" => ".webp",
+        "image/svg+xml" => ".svg",
+        "application/mbox" => ".mbox",
+        "message/rfc822" => ".eml",
+        "application/json" => ".json",
+        "application/zip" => ".zip",
+        "application/gzip" => ".gz",
+        _ => ".bin",
+    }
+    .to_owned()
+}
+
 async fn handle_article_get(
     id: u64,
     params_val: serde_json::Value,
@@ -1968,6 +2598,7 @@ fn map_wash_options(
         fill_long_lines: w.fill_long_lines,
         fill_column: w.fill_column.unwrap_or(72),
         remove_images: w.remove_images,
+        repair_multipart: w.repair_multipart,
     }
 }
 

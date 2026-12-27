@@ -536,6 +536,9 @@ pub struct ArticleWashWire {
     /// Omit image parts (`W D D`).
     #[serde(default)]
     pub remove_images: bool,
+    /// Synthesize missing `multipart/mixed` from body boundary.
+    #[serde(default)]
+    pub repair_multipart: bool,
 }
 
 impl Default for ArticleWashWire {
@@ -582,6 +585,7 @@ impl Default for ArticleWashWire {
             fill_long_lines: false,
             fill_column: None,
             remove_images: false,
+            repair_multipart: false,
         }
     }
 }
@@ -740,6 +744,133 @@ pub struct ArticleRawResult {
     /// Path to staged raw file when `mode == "stage"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
+}
+
+/// Operation selector for the `article.part` RPC.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArticlePartOpWire {
+    /// Save a MIME part or whole article directly to `dest`.
+    Save,
+    /// Materialize a MIME part for viewing (internal or external).
+    View,
+    /// Materialize a MIME part for inlining into `*nnus-article*`.
+    Inline,
+    /// Re-interpret a MIME part using explicit `mime` media type.
+    AsType,
+    /// Re-decode a MIME part using explicit `charset`.
+    Charset,
+    /// Materialize a MIME part or article for piping to a command.
+    Pipe,
+    /// Stage HTML parts and `cid:` images for external WWW browsing.
+    BrowseHtml,
+}
+
+/// Output format for `article.part` save or pipe operations.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ArticleSaveFormatWire {
+    /// Decoded bytes of the targeted MIME part.
+    #[default]
+    Part,
+    /// Complete raw RFC 5322 article (headers + body).
+    Raw,
+    /// Article body bytes only (after the header separator).
+    Body,
+    /// Unix mbox entry (`From <addr> <asctime>` + `>From ` escaping).
+    Mbox,
+}
+
+/// Parameters for the `article.part` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArticlePartParams {
+    /// Target article identifier.
+    pub aid: i64,
+    /// 1-indexed MIME part identifier (`None` for whole-article ops).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<u32>,
+    /// Requested operation (`save`, `view`, `inline`, `as-type`,
+    /// `charset`, `pipe`, or `browse-html`).
+    pub op: ArticlePartOpWire,
+    /// Destination file path when `op == "save"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dest: Option<String>,
+    /// Append to `dest` instead of atomically overwriting it.
+    #[serde(default)]
+    pub append: bool,
+    /// Serialization format (`part`, `raw`, `body`, or `mbox`).
+    #[serde(default)]
+    pub format: ArticleSaveFormatWire,
+    /// Explicit MIME media type override for `as-type`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    /// Explicit charset override for `charset` (or text rendering).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charset: Option<String>,
+    /// Preferred MIME types matching the active `article.get` view.
+    #[serde(default = "default_article_prefer")]
+    pub prefer: Vec<String>,
+    /// Expand all branches of `multipart/alternative` to match view.
+    #[serde(default)]
+    pub view_all_parts: bool,
+    /// Repair missing `Content-Type` header on boundary-delimited
+    /// multipart articles before resolving parts.
+    #[serde(default)]
+    pub repair_multipart: bool,
+    /// Include RFC 5322 headers in staged HTML (`browse-html`).
+    #[serde(default = "default_true")]
+    pub include_headers: bool,
+    /// Optional active Summary view handle for `mark[saved]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<u64>,
+    /// Optional explicit group ID for `mark[saved]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<i64>,
+    /// Record `ArticleMark::Saved` when `op == "save"` succeeds.
+    #[serde(default = "default_true")]
+    pub mark_saved: bool,
+    /// Fetch uncached remote NNTP bodies on demand when `true`.
+    #[serde(default = "default_true")]
+    pub fetch: bool,
+}
+
+/// Result returned by the `article.part` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArticlePartResult {
+    /// Article identifier.
+    pub aid: i64,
+    /// Resolved 1-indexed part ID, or `None` for whole-article ops.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<u32>,
+    /// Effective MIME type of the returned payload.
+    pub mime: String,
+    /// Suggested filename when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Byte length of the extracted or saved payload.
+    pub bytes: usize,
+    /// Delivery mode (`"saved"`, `"stage"`, `"inband"`, `"notice"`).
+    pub mode: String,
+    /// Output or staged file path when `mode` is `"saved"` or
+    /// `"stage"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// Binary slice `[offset, len]` into the response frame blob when
+    /// `mode` is `"inband"` or `"notice"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob: Option<[usize; 2]>,
+    /// Whether `ArticleMark::Saved` was persisted for this article.
+    #[serde(default)]
+    pub saved_marked: bool,
+    /// Updated Summary row `mflags` when a live `view` was supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mflags: Option<u16>,
+    /// True when payload exceeded staging quota or transfer limits
+    /// and degraded deterministically to a notice block.
+    #[serde(default)]
+    pub degraded: bool,
 }
 
 /// Result returned by the `stage.stats` RPC.

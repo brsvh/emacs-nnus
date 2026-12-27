@@ -168,6 +168,8 @@ pub struct WashOptions {
     pub fill_column: u16,
     /// Omit image parts (`W D D`).
     pub remove_images: bool,
+    /// Synthesize missing `multipart/mixed` from body boundary.
+    pub repair_multipart: bool,
 }
 
 impl Default for WashOptions {
@@ -216,6 +218,7 @@ impl Default for WashOptions {
             fill_long_lines: false,
             fill_column: 72,
             remove_images: false,
+            repair_multipart: false,
         }
     }
 }
@@ -235,6 +238,7 @@ impl WashOptions {
             && !self.hide_signature
             && !self.hide_list_identifiers
             && !self.remove_images
+            && !self.repair_multipart
     }
 
     /// Return `true` when any text-level body wash switch is active.

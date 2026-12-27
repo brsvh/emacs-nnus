@@ -281,6 +281,28 @@ impl ViewManager {
         Some(ver)
     }
 
+    /// Update live `mflags` for a single ephemeral view in memory
+    /// without mutating SQLite.
+    pub(crate) fn apply_live_mflags_for_view_ephemeral(
+        &self,
+        view_id: u64,
+        session: &str,
+        aids: &[u32],
+        action: MarkAction,
+    ) {
+        if aids.is_empty() {
+            return;
+        }
+        let Some(arc) = self.get_owned(view_id, session) else {
+            return;
+        };
+        let g = match arc.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        g.ring.apply_mflags_action(aids, action);
+    }
+
     /// Update live `mflags` in every open view targeting `gid`.
     pub(crate) fn apply_live_mflags_for_group(
         &self,

@@ -154,6 +154,12 @@ impl StageManager {
         self.root.is_some()
     }
 
+    /// Return the effective per-session staging quota ceiling in
+    /// bytes (`0` when staging is disabled).
+    pub(crate) const fn session_quota_bytes(&self) -> u64 {
+        self.session_quota_bytes
+    }
+
     /// Return `true` when `session` has an initialized staging
     /// directory.
     pub(crate) fn has_session(&self, session: &str) -> bool {
