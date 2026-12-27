@@ -1383,7 +1383,8 @@
   ;; Line scanner for `C-c ^'.
   (with-temp-buffer
     (insert "See <first@lab.test> and news:second@lab.test.\n"
-            "Plain line without any reference.\n")
+            "Plain line without any reference.\n"
+            "<wrapped-long-id@example.test\n> trailing.\n")
     (goto-char (point-min))
     (should (equal (nnus-article--message-id-at-point)
                    "<first@lab.test>"))
@@ -1394,7 +1395,11 @@
     (should (equal (nnus-article--message-id-at-point)
                    "<second@lab.test>"))
     (forward-line 1)
-    (should-not (nnus-article--message-id-at-point))))
+    (should-not (nnus-article--message-id-at-point))
+    (forward-line 1)
+    (search-forward "wrapped-long")
+    (should (equal (nnus-article--message-id-at-point)
+                   "<wrapped-long-id@example.test>"))))
 
 (defun nnus-article-tests--wait-refer (sbuf &optional timeout)
   "Pump Emacs events until SBUF finishes referral or TIMEOUT elapses."

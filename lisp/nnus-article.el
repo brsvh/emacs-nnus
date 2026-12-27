@@ -3005,6 +3005,30 @@ At the end of the article, delegate to `nnus-summary-next-page' so
                  (not (plist-get part :code-wrapped)))
       (nnus-article--refresh-buffer (current-buffer) t))))
 
+(defun nnus-article--wrapped-message-id-at-point ()
+  "Extract a `<id@host>' reference hard-wrapped across adjacent lines."
+  (save-excursion
+    (let* ((pt (point))
+           (lim-beg (save-excursion (forward-line -2)
+                                    (line-beginning-position)))
+           (lim-end (save-excursion (forward-line 2)
+                                    (line-end-position)))
+           (open-pos (save-excursion
+                       (when (search-backward "<" lim-beg t)
+                         (point))))
+           (close-pos (and open-pos
+                           (save-excursion
+                             (goto-char open-pos)
+                             (when (search-forward ">" lim-end t)
+                               (point))))))
+      (when (and open-pos close-pos
+                 (<= open-pos pt) (<= pt close-pos))
+        (let* ((raw (buffer-substring-no-properties open-pos close-pos))
+               (joined (replace-regexp-in-string "\r?\n" "" raw)))
+          (when (string-match-p
+                 "\\`<[^ \t\n\r<>@]+@[^ \t\n\r<>@]+>\\'" joined)
+            joined))))))
+
 (defun nnus-article--message-id-at-point ()
   "Extract a `<id@host>' or `news:id@host' reference on the current line."
   (let* ((bol (line-beginning-position))
@@ -3033,7 +3057,7 @@ At the end of the article, delegate to `nnus-summary-next-page' so
           (when (and id (< dist best-dist))
             (setq best (concat "<" id ">")
                   best-dist dist)))))
-    best))
+    (or best (nnus-article--wrapped-message-id-at-point))))
 
 ;;;###autoload
 (defun nnus-article-refer-article ()
