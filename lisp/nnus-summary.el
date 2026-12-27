@@ -2297,12 +2297,16 @@ When NO-HISTORY is non-nil, update current article without pushing."
       (buffer-local-value 'nnus-article--aid abuf))))
 
 (defun nnus-summary--article-showing-current-p ()
-  "Return non-nil if `*nnus-article*' displays the row at point."
+  "Return non-nil if `*nnus-article*' has loaded the row at point."
   (let ((aid (nnus-summary--aid-at-point))
-        (awin (nnus-summary--article-window nil)))
+        (awin (nnus-summary--article-window nil))
+        (abuf (and (boundp 'nnus-article-buffer-name)
+                   (get-buffer nnus-article-buffer-name))))
     (and aid
          (window-live-p awin)
-         (eql aid (nnus-summary--displayed-aid)))))
+         (buffer-live-p abuf)
+         (eql aid (buffer-local-value 'nnus-article--aid abuf))
+         (null (buffer-local-value 'nnus-article--status abuf)))))
 
 (defun nnus-summary-select-article
     (&optional all-headers force raw charset no-history sync on-ready)
@@ -2918,15 +2922,12 @@ With prefix argument SECONDARY, open with
 `browse-url-secondary-browser-function'."
   (interactive "P")
   (require 'nnus-article)
-  (let ((abuf (get-buffer nnus-article-buffer-name)))
-    (if (and (nnus-summary--article-showing-current-p)
-             (buffer-live-p abuf)
-             (null (buffer-local-value 'nnus-article--status abuf)))
-        (nnus-summary--pick-and-browse-url secondary)
-      (nnus-summary-select-article
-       nil nil nil nil nil nil
-       (lambda (_buf)
-         (nnus-summary--pick-and-browse-url secondary))))))
+  (if (nnus-summary--article-showing-current-p)
+      (nnus-summary--pick-and-browse-url secondary)
+    (nnus-summary-select-article
+     nil nil nil nil nil nil
+     (lambda (_buf)
+       (nnus-summary--pick-and-browse-url secondary)))))
 
 (defun nnus-summary-toggle-display-buttonized ()
   "Toggle clickable URL and fold buttons in `*nnus-article*'."

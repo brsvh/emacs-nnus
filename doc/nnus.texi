@@ -1210,7 +1210,8 @@ Execute an explicit @code{argv} array directly (shell wrappers such as
 @item authinfo
 Decrypt @file{~/.authinfo.gpg} via @command{gpg --batch --decrypt} or
 read mode-@code{0600} plaintext @file{~/.authinfo} / @file{~/.netrc}
-using Emacs @code{auth-source} quoting and escape rules.
+outside @file{/tmp} using Emacs @code{auth-source} quoting and escape
+rules.
 
 @item file
 Read a password from a restricted file (mode @code{0600} or

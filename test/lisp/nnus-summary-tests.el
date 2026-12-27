@@ -894,7 +894,19 @@
                                  :fetched_remote t)
                            wb))
                 (should (equal opened-url
-                               "https://example.org/async")))))
+                               "https://example.org/async"))
+                ;; Placeholder/error status on an uncached article must
+                ;; not count as loaded; pressing `w' retries cleanly.
+                (setq opened-url nil
+                      async-reqs nil)
+                (aset (aref nnus-summary--rows 0) 3 1)
+                (with-current-buffer
+                    (get-buffer nnus-article-buffer-name)
+                  (setq nnus-article--status
+                        "[Fetching article 1001...]"))
+                (should-not (nnus-summary--article-showing-current-p))
+                (nnus-summary-browse-url)
+                (should (= (length async-reqs) 1)))))
         (nnus-article-close)
         (when (buffer-live-p buf)
           (kill-buffer buf))
