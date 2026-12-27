@@ -1931,7 +1931,15 @@ impl NntpConn<ReadOnly> {
         let cmd = format!("ARTICLE {bracketed}");
         self.in_flight = true;
         self.send_readonly_one(&cmd).await?;
-        let (code, line, slen) = self.read_status_line().await?;
+        let (mut code, mut line, mut slen) =
+            self.read_status_line().await?;
+        if code == 480 && self.handle_on_demand_480().await? {
+            self.send_readonly_one(&cmd).await?;
+            let (rc, rl, rs) = self.read_status_line().await?;
+            code = rc;
+            line = rl;
+            slen = rs;
+        }
         match code {
             220 => {
                 let (raw, mlen) =
@@ -2565,6 +2573,155 @@ mod tests {
         let audit = conn.quit().await.map_err(|e| e.to_string())?;
         assert!(audit.is_strictly_readonly());
         assert_eq!(audit.counts.get("LIST NEWSGROUPS"), Some(&2));
+        let _ = srv.await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn article_by_mid_retries_once_after_on_demand_480()
+    -> Result<(), String> {
+        use nnus_core::{AuthFuture, AuthMode, CredentialSource};
+        use nnus_core::{Credentials, SecretString};
+
+        #[derive(Debug)]
+        struct StaticCreds;
+        impl CredentialSource for StaticCreds {
+            fn resolve<'a>(
+                &'a self,
+                _server: &'a str,
+            ) -> AuthFuture<
+                'a,
+                Result<Credentials, nnus_core::AuthError>,
+            > {
+                Box::pin(async {
+                    Ok(Credentials::new(
+                        "reader".to_owned(),
+                        SecretString::new("s3cr3t".to_owned()),
+                        1,
+                    ))
+                })
+            }
+
+            fn invalidate<'a>(
+                &'a self,
+                _server: &'a str,
+                _failed_generation: u64,
+            ) -> AuthFuture<'a, ()> {
+                Box::pin(async {})
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| e.to_string())?;
+        let local_addr =
+            listener.local_addr().map_err(|e| e.to_string())?;
+
+        let srv = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            if handshake_ok(&mut sock).await.is_err() {
+                return;
+            }
+            let mut reader = BufReader::new(&mut sock);
+            let mut line = String::new();
+            // 1. First ARTICLE triggers 480 auth required.
+            line.clear();
+            let _ = reader.read_line(&mut line).await;
+            assert_eq!(line.trim(), "ARTICLE <need-auth@ex>");
+            let _ = reader
+                .get_mut()
+                .write_all(b"480 Authentication required\r\n")
+                .await;
+            // 2. AUTHINFO USER / PASS.
+            line.clear();
+            let _ = reader.read_line(&mut line).await;
+            assert_eq!(line.trim(), "AUTHINFO USER reader");
+            let _ = reader
+                .get_mut()
+                .write_all(b"381 Password required\r\n")
+                .await;
+            line.clear();
+            let _ = reader.read_line(&mut line).await;
+            assert_eq!(line.trim(), "AUTHINFO PASS s3cr3t");
+            let _ = reader
+                .get_mut()
+                .write_all(b"281 Authentication accepted\r\n")
+                .await;
+            // 3. Post-auth CAPABILITIES refresh.
+            line.clear();
+            let _ = reader.read_line(&mut line).await;
+            assert_eq!(line.trim(), "CAPABILITIES");
+            let _ = reader
+                .get_mut()
+                .write_all(
+                    concat!(
+                        "101 caps\r\nVERSION 2\r\n",
+                        "OVER\r\nHDR\r\n.\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await;
+            // 4. Retried ARTICLE succeeds with 220.
+            line.clear();
+            let _ = reader.read_line(&mut line).await;
+            assert_eq!(line.trim(), "ARTICLE <need-auth@ex>");
+            let _ = reader
+                .get_mut()
+                .write_all(
+                    concat!(
+                        "220 0 <need-auth@ex>\r\n",
+                        "From: a@b\r\nSubject: ok\r\n\r\n",
+                        "authed body\r\n.\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await;
+            // 5. QUIT.
+            line.clear();
+            let _ = reader.read_line(&mut line).await;
+            let _ = reader.get_mut().write_all(b"205 bye\r\n").await;
+        });
+
+        let cfg = NntpConnectConfig {
+            server_name: "auth480".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port: local_addr.port(),
+            tls: nnus_core::TlsMode::None,
+            compress: nnus_core::CompressMode::Off,
+            allow_insecure_auth: true,
+            auth_mode: Some(AuthMode::OnDemand),
+            io_timeout: Duration::from_secs(2),
+            custom_roots: None,
+        };
+        let auth: Arc<dyn CredentialSource> = Arc::new(StaticCreds);
+        let mut conn =
+            NntpConn::connect_readonly_configured(cfg, Some(auth))
+                .await
+                .map_err(|e| e.to_string())?;
+        let res = conn
+            .article_by_mid("<need-auth@ex>")
+            .await
+            .map_err(|e| e.to_string())?;
+        match res {
+            ArticleResult::Found { raw, .. } => {
+                assert!(
+                    String::from_utf8_lossy(&raw)
+                        .contains("authed body")
+                );
+            }
+            ArticleResult::NotFound { .. } => {
+                return Err(
+                    "expected Found after 480 retry".to_owned()
+                );
+            }
+        }
+        let audit = conn.quit().await.map_err(|e| e.to_string())?;
+        assert!(audit.is_strictly_readonly());
+        assert_eq!(audit.counts.get("ARTICLE"), Some(&2));
+        assert_eq!(audit.counts.get("AUTHINFO USER"), Some(&1));
+        assert_eq!(audit.counts.get("AUTHINFO PASS"), Some(&1));
         let _ = srv.await;
         Ok(())
     }

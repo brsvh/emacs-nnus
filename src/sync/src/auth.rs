@@ -391,11 +391,24 @@ async fn resolve_provider(
                 .unwrap_or(nnus_core::DEFAULT_AUTH_TIMEOUT_SECS);
             let resolved_entry = match entry {
                 Some(explicit) => explicit.clone(),
-                None => discover_pass_entry(
-                    server,
-                    username.as_deref(),
-                    overrides,
-                )?,
+                None => {
+                    let srv_c = server.clone();
+                    let user_c = username.clone();
+                    let ov_c = overrides.clone();
+                    tokio::task::spawn_blocking(move || {
+                        discover_pass_entry(
+                            &srv_c,
+                            user_c.as_deref(),
+                            &ov_c,
+                        )
+                    })
+                    .await
+                    .map_err(|err| {
+                        AuthError::ProviderFailed(format!(
+                            "pass discovery task failed: {err}"
+                        ))
+                    })??
+                }
             };
             let pass_bin = overrides
                 .pass_program
@@ -482,7 +495,18 @@ async fn resolve_provider(
             .await
         }
         AuthConfig::File { path, username, .. } => {
-            resolve_secret_file(path, username, overrides)
+            let p_c = path.clone();
+            let u_c = username.clone();
+            let ov_c = overrides.clone();
+            tokio::task::spawn_blocking(move || {
+                resolve_secret_file(&p_c, &u_c, &ov_c)
+            })
+            .await
+            .map_err(|err| {
+                AuthError::ProviderFailed(format!(
+                    "credential file task failed: {err}"
+                ))
+            })?
         }
         _ => Err(AuthError::ProviderFailed(format!(
             "unsupported auth provider for server '{server_name}'"
@@ -901,6 +925,44 @@ fn resolve_secret_file(
     parsed
 }
 
+fn read_plaintext_authinfo(
+    path: &Path,
+) -> Result<Vec<u8>, AuthError> {
+    if is_disallowed_tmp_path(path) {
+        return Err(AuthError::InsecureSource(
+            "authinfo file must not reside under /tmp".to_owned(),
+        ));
+    }
+    let meta = fs::metadata(path).map_err(|err| {
+        AuthError::ProviderFailed(format!(
+            "cannot stat authinfo file: {err}"
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(AuthError::InsecureSource(
+            "authinfo path must be a regular file".to_owned(),
+        ));
+    }
+    if let Ok(canon) = fs::canonicalize(path)
+        && is_disallowed_tmp_path(&canon)
+    {
+        return Err(AuthError::InsecureSource(
+            "authinfo symlink resolves under /tmp".to_owned(),
+        ));
+    }
+    check_unix_mode(&meta, 0o077, "0600 (no group/other access)")?;
+    if meta.len() > MAX_SECRET_FILE_BYTES {
+        return Err(AuthError::ProviderFailed(format!(
+            "authinfo file exceeds {MAX_SECRET_FILE_BYTES} bytes"
+        )));
+    }
+    fs::read(path).map_err(|err| {
+        AuthError::ProviderFailed(format!(
+            "cannot read authinfo file: {err}"
+        ))
+    })
+}
+
 async fn resolve_authinfo(
     server: &ServerConfig,
     explicit_file: Option<&Path>,
@@ -913,28 +975,36 @@ async fn resolve_authinfo(
     let path = if let Some(p) = explicit_file {
         expand_tilde(p, home.as_deref())
     } else {
-        let Some(h) = home.as_deref() else {
+        let Some(h) = home else {
             return Err(AuthError::ProviderFailed(
                 "HOME is not set for default authinfo lookup"
                     .to_owned(),
             ));
         };
-        let candidates = [
-            h.join(".authinfo.gpg"),
-            h.join(".authinfo"),
-            h.join(".netrc"),
-        ];
-        candidates.into_iter().find(|p| p.is_file()).ok_or_else(
-            || {
-                AuthError::ProviderFailed(
-                    concat!(
-                        "no ~/.authinfo.gpg, ~/.authinfo, ",
-                        "or ~/.netrc file found"
+        tokio::task::spawn_blocking(move || {
+            let candidates = [
+                h.join(".authinfo.gpg"),
+                h.join(".authinfo"),
+                h.join(".netrc"),
+            ];
+            candidates.into_iter().find(|p| p.is_file()).ok_or_else(
+                || {
+                    AuthError::ProviderFailed(
+                        concat!(
+                            "no ~/.authinfo.gpg, ~/.authinfo, ",
+                            "or ~/.netrc file found"
+                        )
+                        .to_owned(),
                     )
-                    .to_owned(),
-                )
-            },
-        )?
+                },
+            )
+        })
+        .await
+        .map_err(|err| {
+            AuthError::ProviderFailed(format!(
+                "authinfo lookup task failed: {err}"
+            ))
+        })??
     };
 
     let is_gpg =
@@ -954,31 +1024,16 @@ async fn resolve_authinfo(
         run_helper_command(gpg_bin, &args, timeout_secs, overrides)
             .await?
     } else {
-        let meta = fs::metadata(&path).map_err(|err| {
+        let p_c = path.clone();
+        tokio::task::spawn_blocking(move || {
+            read_plaintext_authinfo(&p_c)
+        })
+        .await
+        .map_err(|err| {
             AuthError::ProviderFailed(format!(
-                "cannot stat authinfo file: {err}"
+                "authinfo read task failed: {err}"
             ))
-        })?;
-        if !meta.is_file() {
-            return Err(AuthError::InsecureSource(
-                "authinfo path must be a regular file".to_owned(),
-            ));
-        }
-        check_unix_mode(
-            &meta,
-            0o077,
-            "0600 (no group/other access)",
-        )?;
-        if meta.len() > MAX_SECRET_FILE_BYTES {
-            return Err(AuthError::ProviderFailed(format!(
-                "authinfo file exceeds {MAX_SECRET_FILE_BYTES} bytes"
-            )));
-        }
-        fs::read(&path).map_err(|err| {
-            AuthError::ProviderFailed(format!(
-                "cannot read authinfo file: {err}"
-            ))
-        })?
+        })??
     };
 
     let text = match std::str::from_utf8(&raw) {
@@ -1584,6 +1639,61 @@ file = "{}"
         let creds = cache.resolve_server("ai").await?;
         assert_eq!(creds.username(), "alice");
         assert_eq!(creds.password().expose(), "secret");
+
+        // Plaintext authinfo directly under /tmp or via symlink to
+        // /tmp must be rejected as an insecure source.
+        let tmp_ai = std::env::temp_dir().join(format!(
+            "nnus-authinfo-tmp-{}-{}.netrc",
+            std::process::id(),
+            dir.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("test")
+        ));
+        write_mode(
+            &tmp_ai,
+            "machine news.example.org login alice password secret\n",
+            0o600,
+        )?;
+        let raw_tmp = format!(
+            r#"
+[servers.ai_tmp]
+host = "news.example.org"
+port = 563
+tls = "implicit"
+[servers.ai_tmp.auth]
+provider = "authinfo"
+file = "{}"
+"#,
+            tmp_ai.display()
+        );
+        let tmp_cfg = NnusConfig::parse_toml(&raw_tmp)?;
+        let tmp_cache = CredentialCache::from_config(&tmp_cfg);
+        assert!(matches!(
+            tmp_cache.resolve_server("ai_tmp").await,
+            Err(AuthError::InsecureSource(_))
+        ));
+
+        let link_ai = dir.join("authinfo-link");
+        std::os::unix::fs::symlink(&tmp_ai, &link_ai)?;
+        let raw_link = format!(
+            r#"
+[servers.ai_link]
+host = "news.example.org"
+port = 563
+tls = "implicit"
+[servers.ai_link.auth]
+provider = "authinfo"
+file = "{}"
+"#,
+            link_ai.display()
+        );
+        let link_cfg = NnusConfig::parse_toml(&raw_link)?;
+        let link_cache = CredentialCache::from_config(&link_cfg);
+        assert!(matches!(
+            link_cache.resolve_server("ai_link").await,
+            Err(AuthError::InsecureSource(_))
+        ));
+        let _ = fs::remove_file(&tmp_ai);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
