@@ -11,6 +11,25 @@ interfaces.
 
 ** Emacs frontend (nnus.el)
 
+*** Declarative article washing (`W *`, `C-c C-r`) and display toggles.
+Extended 'nnus-article.el', 'nnus-summary.el', and 'nnus-faces.el' with
+68 Gnus-aligned washing bindings under 'W *' (all delegating cleanly
+from '*nnus-article*') plus 'C-c C-r'.  Daemon-side washing handles
+whitespace and blank-line cleanup ('W E *'), date formatting ('W T *'),
+MIME alternatives/charset/encoded words ('W M v/c/w'), header folding
+('W G *'), citation/signature/PEM/banner/list-id/header hiding
+('W W *'), Outlook deuglification ('W Y *'), HTML source toggling
+('W h'), Caesar/ROT13 ('W r', 'C-c C-r'), Morse ('W m'), QP ('W q'),
+Base64 ('W 6'), HZ-GB-2312 ('W Z'), IDNA ('W i'), ANSI ('W A'),
+overstrike ('W o'), smartquotes ('W d'), non-ASCII ('W U'), emoji
+('W D e'), capitalization ('W C'), and prose filling ('W w', 'W Q')
+without mutating stored '.nnpk' packfiles, inline PGP blocks, or
+unified diffs.  Pure-display toggles ('W H *', 'W e', 'W b', 'W B',
+'W M h', 'W D F/W/D', 'W L', 'W T s') re-render locally with zero RPC
+overhead.  Added user options 'nnus-article-date-user-format',
+'nnus-article-verbose-headers' ('W v'), 'nnus-article-emphasize', and
+'nnus-article-proportional-fonts'.
+
 *** Block-widget Article view, key delegation, and Summary reading.
 Added 'nnus-article.el' implementing '*nnus-article*'
 ('nnus-article-mode') rendered with flat top-level TextUI custom block
@@ -105,6 +124,11 @@ navigation ('T j', 'T M-n', 'T M-p'), subtree process marks, kill/yank,
 catch-up, sync, and topic-scoped sorting ('T S *').
 
 ** Daemon (nnusd)
+
+*** Declarative article washing options on `article.get`.
+Extended 'article.get' with optional 'wash' toggles, 'headers: "none"',
+and 'date_epoch' backed by safe Rust MIME washing transforms in
+'nnus-mime' (bypassed with zero extra allocations when default).
 
 *** On-demand article fetch, header/charset modes, and select marks.
 Extended 'article.get' with 'select', 'view', 'group', 'headers'

@@ -1019,6 +1019,32 @@ When non-@code{nil} (the default), keep @code{truncate-lines} enabled
 in @file{*nnus-article*} so diffs and code remain unwrapped.
 @end defopt
 
+@defopt nnus-article-date-user-format
+Time format string passed to @code{format-time-string} when washing the
+@code{Date} header with @kbd{W T s} (@code{nnus-article-date-user}).
+The default value is @code{"%a, %b %d %Y %T %Z"}.
+@end defopt
+
+@defopt nnus-article-verbose-headers
+When non-@code{nil}, permanently display all @acronym{RFC} 5322 headers
+on every article.  Toggle interactively with @kbd{W v}
+(@code{nnus-summary-verbose-headers}).  The default value is @code{nil}.
+@end defopt
+
+@defopt nnus-article-emphasize
+When non-@code{nil}, highlight @samp{*bold*}, @samp{/italic/}, and
+@samp{_underline_} tokens in prose blocks by default.  Toggle per
+article with @kbd{W e} (@code{nnus-article-emphasize}).  The default
+value is @code{nil}.
+@end defopt
+
+@defopt nnus-article-proportional-fonts
+When non-@code{nil}, render sanitized @acronym{HTML} text using the
+@code{nnus-article-html-proportional} face (@code{variable-pitch}).
+Toggle interactively with @kbd{W D F}
+(@code{nnus-article-toggle-fonts}).  The default value is @code{nil}.
+@end defopt
+
   Keys not bound directly by @code{nnus-article-mode} delegate
 automatically to @file{*nnus-summary*}
 (@code{nnus-article-read-summary-keys}), preserving numeric and
@@ -1063,6 +1089,164 @@ Show a one-line key summary (@kbd{?}), describe a key including
 delegated Summary single and multi-key sequences (@kbd{C-h k},
 @kbd{C-h c}), list active bindings (@kbd{C-h b}), open the manual
 (@kbd{C-c @key{TAB}}), or report an issue (@kbd{C-c C-b}).
+@end table
+
+@menu
+* Article Washing::             Declarative washing and display toggles.
+@end menu
+
+@node Article Washing
+@section Washing Articles
+
+@cindex article washing
+@cindex washing toggles
+  Washing transforms clean up or reformat the currently displayed
+article without ever modifying raw bytes stored in @file{.nnpk}
+packfiles.  Text and @acronym{MIME} transforms execute inside
+@command{nnusd} via declarative @code{article.get} options (protecting
+inline OpenPGP signed blocks and unified diffs verbatim during prose
+washes), while display toggles re-render @file{*nnus-article*} locally
+without issuing an @acronym{RPC}.
+
+  Transient washing switches reset automatically when you press
+@kbd{g} (@code{nnus-summary-show-article}) or select a different
+article.  Persistent preferences (@kbd{W v} verbose headers and
+@kbd{W D F} proportional @acronym{HTML} fonts) remain active across
+articles.  All @kbd{W} bindings work identically from
+@file{*nnus-summary*} and @file{*nnus-article*}.
+
+@table @kbd
+@item W E w
+@itemx W E e
+@itemx W E s
+@itemx W E A
+@itemx W E a
+@itemx W E m
+@itemx W E l
+@itemx W E t
+Clean up whitespace and blank lines: collapse excessive header
+whitespace (@kbd{W E w}), strip trailing (@kbd{W E e}) or leading
+(@kbd{W E s}) spaces on body lines, strip all blank lines
+(@kbd{W E A}), strip leading, trailing, and duplicate blank lines
+(@kbd{W E a}), collapse consecutive blank lines (@kbd{W E m}), or strip
+leading (@kbd{W E l}) or trailing (@kbd{W E t}) blank lines.
+
+@item W T u
+@itemx W T z
+@itemx W T l
+@itemx W T i
+@itemx W T p
+@itemx W T e
+@itemx W T o
+@itemx W T s
+Reformat the @code{Date} header as Universal Time (@kbd{W T u},
+@kbd{W T z}), local time (@kbd{W T l}), compact @acronym{ISO}-8601
+(@kbd{W T i}), readable English (@kbd{W T p}), relative elapsed time
+(@kbd{W T e}), original raw @code{Date} value (@kbd{W T o}), or custom
+user format via @code{nnus-article-date-user-format} (@kbd{W T s}).
+
+@item W M v
+@itemx W M h
+@itemx W M c
+@itemx W M w
+Inspect @acronym{MIME} structure: show every branch of
+@code{multipart/alternative} (@kbd{W M v}), show clickable attachment
+jump buttons beneath headers (@kbd{W M h}), override charset decoding
+(@kbd{W M c}), or toggle @acronym{RFC} 2047 encoded-word decoding
+(@kbd{W M w}).
+
+@item W D F
+@itemx W D W
+@itemx W D D
+@itemx W D e
+Control display presentation: toggle proportional fonts for rendered
+@acronym{HTML} (@kbd{W D F}), show (@kbd{W D W}) or hide
+(@kbd{W D D}) inline images, or toggle emoji presentation on supported
+Unicode symbols (@kbd{W D e}).
+
+@item W G f
+@itemx W G u
+@itemx W G n
+Fold long headers (@kbd{W G f}), unfold multi-line headers
+(@kbd{W G u}), or fold @code{Newsgroups} and @code{Followup-To}
+headers (@kbd{W G n}).
+
+@item W H h
+@itemx W H c
+@itemx W H s
+@itemx W H a
+Toggle local syntax highlighting with zero @acronym{RPC} overhead for
+headers (@kbd{W H h}), cited passages (@kbd{W H c}), signatures
+(@kbd{W H s}), or all three together (@kbd{W H a}).
+
+@item W W c
+@itemx W W C-c
+@itemx W W C
+@itemx W W s
+@itemx W W P
+@itemx W W B
+@itemx W W l
+@itemx W W b
+@itemx W W h
+@itemx W W a
+Hide or fold article clutter: toggle collapsing all citations
+(@kbd{W W c}, reusing foldable quote buttons), attributed citations
+(@kbd{W W C-c}), or citations in followups (@kbd{W W C}); hide
+signatures (@kbd{W W s}), inline @acronym{PEM}/OpenPGP armor
+(@kbd{W W P}), mailing-list footer banners (@kbd{W W B}), or subject
+@samp{[list]} tags (@kbd{W W l}); hide boring headers (@kbd{W W b}),
+hide all headers (@kbd{W W h}), or hide all clutter together
+(@kbd{W W a}).
+
+@item W Y f
+@itemx W Y u
+@itemx W Y a
+@itemx W Y c
+Deuglify broken Outlook articles: apply all fixes (@kbd{W Y f}), unwrap
+wrapped citation lines (@kbd{W Y u}), repair split attribution headers
+(@kbd{W Y a}), or rearrange top-posted citations (@kbd{W Y c}).
+
+@item W r
+@itemx C-c C-r
+@itemx W m
+@itemx W q
+@itemx W 6
+@itemx W Z
+@itemx W i
+Decode obfuscated or raw encodings: Caesar/ROT13 rotation with optional
+numeric shift prefix (@kbd{W r}, @kbd{C-c C-r}), Morse code
+(@kbd{W m}), raw Quoted-Printable (@kbd{W q}), raw Base64 (@kbd{W 6}),
+@acronym{HZ}-@acronym{GB}-2312 (@kbd{W Z}), or @acronym{IDNA}
+@samp{xn--} domains (@kbd{W i}).
+
+@item W h
+@itemx W v
+@itemx W c
+@itemx W l
+@itemx W A
+@itemx W o
+@itemx W d
+@itemx W U
+@itemx W a
+@itemx W C
+@itemx W w
+@itemx W Q
+@itemx W e
+@itemx W b
+@itemx W B
+@itemx W L
+Additional washing toggles: switch between rendered @acronym{HTML} and
+raw @acronym{HTML} source (@kbd{W h}), toggle permanent verbose headers
+(@kbd{W v}), strip carriage returns (@kbd{W c}), suppress form-feed
+page breaks (@kbd{W l}), strip @acronym{ANSI} escape sequences
+(@kbd{W A}), resolve backspace overstrikes (@kbd{W o}), replace
+smartquotes (@kbd{W d}), transliterate non-@acronym{ASCII} characters
+(@kbd{W U}), strip embedded body headers (@kbd{W a}), capitalize
+sentences (@kbd{W C}), refill cited prose (@kbd{W w}) or long lines
+(@kbd{W Q}), toggle @samp{*bold*}/@samp{/italic/}/@samp{_underline_}
+emphasis (@kbd{W e}), toggle body (@kbd{W b}) or header (@kbd{W B})
+buttons, or toggle @code{truncate-lines} in @file{*nnus-article*}
+(@kbd{W L}).
 @end table
 
 @node NNTP Support
