@@ -375,6 +375,520 @@ pub fn rethread(
     Ok(report)
 }
 
+/// Deterministically re-stitch the single connected thread component
+/// containing `aid` within `group` (`T t` /
+/// `nnus-summary-rethread-current`), returning the number of updated
+/// `article` rows.
+///
+/// Only loads articles belonging to roots/references/subjects
+/// reachable from `aid`, keeping latency under a few milliseconds
+/// even on 300k+ article groups.
+///
+/// # Errors
+///
+/// Returns [`ThreadError`] on SQLite failure.
+pub fn rethread_thread(
+    writer: &StoreWriter,
+    group: GroupId,
+    aid: nnus_core::Aid,
+) -> Result<usize, ThreadError> {
+    let gid = group.get();
+    let aid_val = aid.get();
+    let updated = writer.with_write_tx(move |tx| {
+        rethread_thread_in_tx(tx, gid, aid_val)
+    })?;
+    Ok(updated)
+}
+
+fn rethread_thread_in_tx(
+    tx: &Transaction<'_>,
+    group_id: i64,
+    anchor_aid: i64,
+) -> Result<usize, StoreError> {
+    use rusqlite::OptionalExtension;
+
+    let seed: Option<(i64, Option<i64>)> = tx
+        .query_row(
+            concat!(
+                "SELECT COALESCE(root, id), subj_h ",
+                "FROM article WHERE id = ?1"
+            ),
+            [anchor_aid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((seed_root, seed_subj_h)) = seed else {
+        return Ok(0);
+    };
+
+    let mut group_params: HashMap<i64, bool> = HashMap::new();
+    let epoch: i64 = tx
+        .query_row(
+            "SELECT epoch, params FROM group_info WHERE id = ?1",
+            [group_id],
+            |r| {
+                let ep: i64 = r.get(0)?;
+                let pol: Option<String> = r.get(1)?;
+                group_params.insert(
+                    group_id,
+                    group_allows_subject_fallback(pol.as_deref()),
+                );
+                Ok(ep)
+            },
+        )
+        .optional()?
+        .unwrap_or(0);
+    let allow_subj_fb =
+        group_params.get(&group_id).copied().unwrap_or(true);
+
+    // Collect closed set of connected roots (bounded for safety).
+    const MAX_COMPONENT_NODES: usize = 8_192;
+    let mut seen_roots: HashSet<i64> = HashSet::new();
+    let mut root_queue: Vec<i64> = vec![seed_root];
+
+    if allow_subj_fb && let Some(sh) = seed_subj_h {
+        let mut stmt = tx.prepare_cached(concat!(
+            "SELECT DISTINCT COALESCE(a.root, a.id) ",
+            "FROM group_article ga ",
+            "JOIN article a ON a.id = ga.aid ",
+            "WHERE ga.grp = ?1 AND ga.epoch = ?2 ",
+            "AND a.subj_h = ?3 AND a.refs IS NULL"
+        ))?;
+        let rows = stmt.query_map((group_id, epoch, sh), |r| {
+            r.get::<_, i64>(0)
+        })?;
+        for r in rows {
+            root_queue.push(r?);
+        }
+    }
+
+    let mut comp_aids: HashSet<i64> = HashSet::new();
+    let mut sel_root = tx.prepare_cached(
+        "SELECT id, refs FROM article WHERE root = ?1 OR id = ?1",
+    )?;
+    let mut sel_by_hash = tx.prepare_cached(
+        "SELECT COALESCE(root, id) FROM article WHERE mid_h = ?1",
+    )?;
+
+    while let Some(r_id) = root_queue.pop() {
+        if !seen_roots.insert(r_id) {
+            continue;
+        }
+        if comp_aids.len() >= MAX_COMPONENT_NODES {
+            break;
+        }
+        let rows = sel_root.query_map([r_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Option<Vec<u8>>>(1)?))
+        })?;
+        for row in rows {
+            let (id, refs_blob) = row?;
+            if comp_aids.insert(id) {
+                for rh in decode_refs_hashes(refs_blob.as_deref()) {
+                    let hits = sel_by_hash
+                        .query_map([rh], |r| r.get::<_, i64>(0))?;
+                    for h in hits {
+                        let hr = h?;
+                        if !seen_roots.contains(&hr) {
+                            root_queue.push(hr);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    drop(sel_root);
+    drop(sel_by_hash);
+
+    if comp_aids.is_empty() {
+        return Ok(0);
+    }
+
+    let mut ordered_aids: Vec<i64> = comp_aids.into_iter().collect();
+    ordered_aids.sort_unstable();
+
+    let mut aid_groups = GroupMap::new();
+    let mut has_mem_set: HashSet<i64> = HashSet::new();
+    {
+        let mut sel_ga = tx.prepare_cached(concat!(
+            "SELECT ga.grp, (g.epoch = ga.epoch) ",
+            "FROM group_article ga ",
+            "JOIN group_info g ON g.id = ga.grp ",
+            "WHERE ga.aid = ?1"
+        ))?;
+        for &aid in &ordered_aids {
+            let rows = sel_ga.query_map([aid], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            for r in rows {
+                let (gid, is_active) = r?;
+                has_mem_set.insert(aid);
+                if is_active != 0 {
+                    aid_groups.insert(aid, gid);
+                }
+            }
+        }
+    }
+
+    let max_aid: i64 = tx
+        .query_row(
+            "SELECT COALESCE(MAX(id), 0) FROM article",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    let mut nodes: Vec<MemNode> =
+        Vec::with_capacity(ordered_aids.len());
+    let mut mid_arena =
+        String::with_capacity(ordered_aids.len() * 36);
+    let mut refs_pool: Vec<i64> =
+        Vec::with_capacity(ordered_aids.len() * 2);
+    let mut hash_first: HashMap<i64, u32> =
+        HashMap::with_capacity(ordered_aids.len());
+    let mut hash_extra: HashMap<i64, Vec<u32>> = HashMap::new();
+
+    {
+        let mut sel = tx.prepare_cached(concat!(
+            "SELECT id, mid_h, state, xflags, date, subj_h, mid, ",
+            "subject, refs, parent, root, thread_flags ",
+            "FROM article WHERE id = ?1"
+        ))?;
+        for &aid in &ordered_aids {
+            let row = sel
+                .query_row([aid], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, Option<i64>>(4)?,
+                        r.get::<_, Option<i64>>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                        r.get::<_, Option<Vec<u8>>>(8)?,
+                        r.get::<_, Option<i64>>(9)?,
+                        r.get::<_, Option<i64>>(10)?,
+                        r.get::<_, i64>(11)?,
+                    ))
+                })
+                .optional()?;
+            let Some((
+                id,
+                mid_h,
+                state,
+                xflags,
+                date,
+                subj_h,
+                mid,
+                subject,
+                refs_blob,
+                old_parent,
+                old_root,
+                old_flags,
+            )) = row
+            else {
+                continue;
+            };
+            let idx = nodes.len() as u32;
+            let mut bits = 0u8;
+            if subject.as_deref().is_some_and(is_reply_subject) {
+                bits |= BIT_REPLY_SUBJ;
+            }
+            if state == 1 && (xflags & (1 << 2)) != 0 {
+                bits |= BIT_FORGOTTEN;
+            }
+            if has_mem_set.contains(&id) {
+                bits |= BIT_HAS_GROUP_ARTICLE;
+            }
+            let mid_start = mid_arena.len() as u32;
+            let mid_len = mid.len() as u32;
+            mid_arena.push_str(&mid);
+            let refs_start = refs_pool.len() as u32;
+            let decoded = decode_refs_hashes(refs_blob.as_deref());
+            let refs_len = decoded.len() as u32;
+            refs_pool.extend_from_slice(&decoded);
+            let old_fl_u16 = (old_flags & 0xffff) as u16;
+            nodes.push(MemNode {
+                aid: id,
+                mid_h,
+                date: date.unwrap_or(0),
+                subj_h: subj_h.unwrap_or(0),
+                old_parent: old_parent.unwrap_or(0),
+                old_root: old_root.unwrap_or(0),
+                mid_start,
+                mid_len,
+                refs_start,
+                refs_len,
+                parent: NONE_IDX,
+                root: idx,
+                first_child: NONE_IDX,
+                next_sibling: NONE_IDX,
+                prev_sibling: NONE_IDX,
+                old_flags: old_fl_u16,
+                flags: old_fl_u16
+                    & (THREAD_FLAG_REFS_MALFORMED as u16),
+                state: state.clamp(-128, 127) as i8,
+                bits,
+                has_date: date.is_some(),
+                has_subj_h: subj_h.is_some(),
+            });
+            if let Some(&first) = hash_first.get(&mid_h) {
+                hash_extra
+                    .entry(mid_h)
+                    .or_insert_with(|| vec![first])
+                    .push(idx);
+            } else {
+                hash_first.insert(mid_h, idx);
+            }
+        }
+    }
+
+    let mut replay_order: Vec<u32> = (0..nodes.len() as u32)
+        .filter(|&i| nodes[i as usize].state > 0)
+        .collect();
+    replay_order.sort_unstable_by(|&a, &b| {
+        let na = &nodes[a as usize];
+        let nb = &nodes[b as usize];
+        let ma = &mid_arena[na.mid_start as usize
+            ..(na.mid_start + na.mid_len) as usize];
+        let mb = &mid_arena[nb.mid_start as usize
+            ..(nb.mid_start + nb.mid_len) as usize];
+        (na.date, ma).cmp(&(nb.date, mb))
+    });
+
+    let mut graph = Graph {
+        nodes,
+        mid_arena,
+        refs_pool,
+        hash_first,
+        hash_extra,
+        stack: Vec::with_capacity(64),
+        next_aid: max_aid + 1,
+    };
+
+    let mut subj_index: HashMap<(i64, i64), Vec<(i64, u32)>> =
+        HashMap::new();
+    let mut ref_nodes: Vec<u32> = Vec::with_capacity(64);
+    let mut refs_scratch: Vec<i64> = Vec::with_capacity(64);
+
+    for &idx in &replay_order {
+        graph.nodes[idx as usize].set_replayed();
+        refs_scratch.clear();
+        refs_scratch.extend_from_slice(graph.refs_slice(idx));
+        ref_nodes.clear();
+        for &rh in &refs_scratch {
+            let ra = graph.resolve_or_create_sparse(rh);
+            if ra != idx {
+                ref_nodes.push(ra);
+            }
+        }
+        for pair in ref_nodes.windows(2) {
+            let par_i = pair[0];
+            let child_i = pair[1];
+            let child = &graph.nodes[child_i as usize];
+            let provisional =
+                !child.is_replayed() || child.is_forgotten();
+            let _ = graph.link_parent(child_i, par_i, provisional);
+        }
+        let cur_par = graph.nodes[idx as usize].parent;
+        let cur_tf = graph.nodes[idx as usize].flags;
+        if (cur_tf & (THREAD_FLAG_PROVISIONAL_PARENT as u16)) != 0
+            && cur_par != NONE_IDX
+        {
+            let mut auth_par = None;
+            for &cand in ref_nodes.iter().rev() {
+                if !graph.is_in_subtree(cand, idx) {
+                    auth_par = Some(cand);
+                    break;
+                }
+                graph.nodes[idx as usize].flags |=
+                    THREAD_FLAG_CYCLE_BROKEN as u16;
+            }
+            if let Some(target) = auth_par {
+                graph.nodes[idx as usize].flags &=
+                    !(THREAD_FLAG_PROVISIONAL_PARENT as u16);
+                if target != cur_par {
+                    graph.unlink_parent(idx);
+                    let _ = graph.link_parent(idx, target, false);
+                }
+            }
+        } else if cur_par == NONE_IDX {
+            for &cand in ref_nodes.iter().rev() {
+                if graph.link_parent(idx, cand, false) {
+                    break;
+                }
+            }
+        }
+        if ref_nodes.is_empty()
+            && graph.nodes[idx as usize].parent == NONE_IDX
+            && graph.nodes[idx as usize].is_reply_subj()
+            && graph.nodes[idx as usize].has_subj_h
+            && graph.nodes[idx as usize].has_date
+        {
+            let sh = graph.nodes[idx as usize].subj_h;
+            let dt = graph.nodes[idx as usize].date;
+            let aid = graph.nodes[idx as usize].aid;
+            let min_dt =
+                dt.saturating_sub(SUBJECT_FALLBACK_WINDOW_SECS);
+            let mut best: Option<(i64, u32)> = None;
+            aid_groups.for_each(aid, |gid| {
+                if !group_params.get(&gid).copied().unwrap_or(true) {
+                    return;
+                }
+                if let Some(entries) = subj_index.get(&(gid, sh)) {
+                    for &(ed, eidx) in entries.iter().rev() {
+                        if ed >= dt {
+                            continue;
+                        }
+                        if ed < min_dt {
+                            break;
+                        }
+                        if eidx == idx {
+                            continue;
+                        }
+                        let better = match best {
+                            None => true,
+                            Some((bd, bidx)) => {
+                                (ed, graph.mid_str(eidx))
+                                    > (bd, graph.mid_str(bidx))
+                            }
+                        };
+                        if better {
+                            best = Some((ed, eidx));
+                        }
+                        break;
+                    }
+                }
+            });
+            if let Some((_, par_idx)) = best
+                && graph.link_parent(idx, par_idx, false)
+            {
+                graph.nodes[idx as usize].flags |=
+                    THREAD_FLAG_SUBJECT_FALLBACK as u16;
+            }
+        }
+        if refs_scratch.is_empty()
+            && graph.nodes[idx as usize].has_subj_h
+            && graph.nodes[idx as usize].has_date
+        {
+            let sh = graph.nodes[idx as usize].subj_h;
+            let dt = graph.nodes[idx as usize].date;
+            let aid = graph.nodes[idx as usize].aid;
+            aid_groups.for_each(aid, |gid| {
+                subj_index
+                    .entry((gid, sh))
+                    .or_default()
+                    .push((dt, idx));
+            });
+        }
+        if !refs_scratch.is_empty() {
+            let par_idx = graph.nodes[idx as usize].parent;
+            if par_idx != NONE_IDX
+                && graph.nodes[par_idx as usize].is_replayed()
+            {
+                let par_refs = graph.refs_slice(par_idx);
+                if !par_refs.is_empty() {
+                    let expected =
+                        &refs_scratch[..refs_scratch.len() - 1];
+                    if par_refs != expected {
+                        graph.nodes[idx as usize].flags |=
+                            THREAD_FLAG_REFS_INCONSISTENT as u16;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut orphan_stack: Vec<u32> = Vec::new();
+    for i in 0..graph.nodes.len() {
+        let n = &graph.nodes[i];
+        if n.state == 0
+            && n.first_child == NONE_IDX
+            && !n.has_group_article()
+        {
+            orphan_stack.push(i as u32);
+        }
+    }
+    while let Some(idx) = orphan_stack.pop() {
+        let par = graph.nodes[idx as usize].parent;
+        if par != NONE_IDX {
+            graph.unlink_parent(idx);
+            let pn = &graph.nodes[par as usize];
+            if pn.state == 0
+                && pn.first_child == NONE_IDX
+                && !pn.has_group_article()
+            {
+                orphan_stack.push(par);
+            }
+        }
+    }
+
+    let mut rows_updated = 0usize;
+    let mut ins_ph = tx.prepare_cached(concat!(
+        "INSERT INTO article(",
+        "id, mid_h, state, xflags, thread_flags, ",
+        "parent, root, mid",
+        ") VALUES (?1, ?2, 0, 0, ?3, ?4, ?5, ?6)"
+    ))?;
+    let mut upd_msg = tx.prepare_cached(concat!(
+        "UPDATE article ",
+        "SET parent = ?1, root = ?2, thread_flags = ?3 ",
+        "WHERE id = ?4"
+    ))?;
+    let mut del_ph = tx.prepare_cached(
+        "DELETE FROM article WHERE id = ?1 AND state = ?2",
+    )?;
+
+    for i in 0..graph.nodes.len() {
+        let n = &graph.nodes[i];
+        let is_orphan_sparse = n.state == 0
+            && n.first_child == NONE_IDX
+            && !n.has_group_article();
+        if n.is_synthetic() {
+            if is_orphan_sparse {
+                continue;
+            }
+            let par_aid = (n.parent != NONE_IDX)
+                .then(|| graph.nodes[n.parent as usize].aid);
+            let root_aid = graph.nodes[n.root as usize].aid;
+            let mid = graph.mid_str(i as u32);
+            ins_ph.execute((
+                n.aid,
+                n.mid_h,
+                i64::from(n.flags),
+                par_aid,
+                root_aid,
+                mid,
+            ))?;
+            rows_updated += 1;
+        } else if is_orphan_sparse {
+            rows_updated += del_ph.execute((
+                n.aid,
+                nnus_store::ArticleState::Sparse.as_i64(),
+            ))?;
+        } else {
+            let par_aid = (n.parent != NONE_IDX)
+                .then(|| graph.nodes[n.parent as usize].aid);
+            let root_aid = graph.nodes[n.root as usize].aid;
+            let old_par = (n.old_parent != 0).then_some(n.old_parent);
+            let old_rt = (n.old_root != 0).then_some(n.old_root);
+            if par_aid != old_par
+                || Some(root_aid) != old_rt
+                || n.flags != n.old_flags
+            {
+                upd_msg.execute((
+                    par_aid,
+                    root_aid,
+                    i64::from(n.flags),
+                    n.aid,
+                ))?;
+                rows_updated += 1;
+            }
+        }
+    }
+    Ok(rows_updated)
+}
+
 fn rethread_in_tx(
     tx: &Transaction<'_>,
     group_filter: Option<i64>,

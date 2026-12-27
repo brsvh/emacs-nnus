@@ -2721,6 +2721,212 @@ pub struct ViewLimitResult {
     pub job: Option<u64>,
 }
 
+/// Threading operation selector for `view.thread`.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewThreadOpWire {
+    /// Collapse the subthread rooted at `aid` (`T h`, `C-M-h`).
+    Collapse,
+    /// Expand the collapsed subthread rooted at `aid` (`T s`,
+    /// `C-M-s`).
+    Expand,
+    /// Collapse all top-level threads that have children (`T H`).
+    CollapseAll,
+    /// Expand all collapsed threads (`T S`).
+    ExpandAll,
+    /// Toggle or set threaded vs flat layout (`T T`, `C-M-t`).
+    ToggleThreading,
+    /// Mark all articles in the subthread rooted at `aid` (`T k`,
+    /// `C-M-k`).
+    Kill,
+    /// Force threaded layout and re-stitch the thread component
+    /// containing `aid` (`T t`).
+    Rethread,
+    /// Move to the `n`-th next row at same or shallower depth
+    /// (`T n`, `C-M-f`, `M-<down>`).
+    Next,
+    /// Move to the `n`-th previous row at same or shallower depth
+    /// (`T p`, `C-M-b`, `M-<up>`).
+    Prev,
+    /// Move up `n` parent steps (`T u`).
+    Up,
+    /// Move down `n` first-child steps (`T d`).
+    Down,
+    /// Move to the top-level root of the current thread (`T o`).
+    Top,
+}
+
+/// Mark action applied by `view.thread` with `op = "kill"`.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ViewThreadKillMarkWire {
+    /// Default (no prefix): mark subthread killed (`K` / read).
+    #[default]
+    Killed,
+    /// Positive prefix (`C-u` / `1`): clear marks to unread.
+    Unread,
+    /// Zero prefix (`0`): mark subthread expirable (`E` / read).
+    Expirable,
+    /// Negative prefix (`-1`): tick all articles in subthread (`!`).
+    Ticked,
+}
+
+/// Parameters for the `view.thread` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewThreadParams {
+    /// Target Summary view handle.
+    pub view: u64,
+    /// Threading or structural navigation operation.
+    pub op: ViewThreadOpWire,
+    /// Current anchor `aid` (required for subthread and relative
+    /// navigation operations).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aid: Option<i64>,
+    /// Repeat count for `next`, `prev`, `up`, `down` (default `1`).
+    #[serde(default = "default_nav_count")]
+    pub n: usize,
+    /// Explicit threading mode for `toggle-threading` (`None`
+    /// toggles, `Some(true)` enables threading, `Some(false)` flat).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threaded: Option<bool>,
+    /// Mark variant for `op = "kill"`.
+    #[serde(default)]
+    pub mark: ViewThreadKillMarkWire,
+    /// Whether `op = "kill"` hides killed/expirable subthreads
+    /// (`nnus-thread-hide-killed`, default `true`).
+    #[serde(default = "default_true")]
+    pub hide_killed: bool,
+}
+
+/// Result returned by the `view.thread` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewThreadResult {
+    /// Active snapshot version after the operation.
+    pub snap: u64,
+    /// Total visible rows in the active snapshot.
+    pub total: usize,
+    /// Unread article count in the active snapshot.
+    pub unread: usize,
+    /// Unseen article count in the active snapshot.
+    pub unseen: usize,
+    /// Effective view layout mode (`"threaded"` or `"flat"`).
+    pub mode: ViewModeWire,
+    /// Target or resulting anchor `aid` (moved-to row for nav, next
+    /// unread for `kill` with killed/expirable, or current anchor).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aid: Option<i64>,
+    /// Zero-based snapshot index of `aid`, if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
+    /// Unfulfilled step count for `next`/`prev`/`up`/`down` (`0`
+    /// when all requested steps succeeded).
+    #[serde(default)]
+    pub remaining: usize,
+    /// True when the snapshot or persisted marks changed.
+    #[serde(default)]
+    pub changed: bool,
+    /// Affected article IDs for `op = "kill"`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub affected: Vec<i64>,
+    /// Updated database group unread count after `op = "kill"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_unread: Option<i64>,
+    /// Sibling NNTP groups updated via Xref propagation as
+    /// `[gid, unread]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub xref: Vec<(i64, i64)>,
+}
+
+/// Sort criterion selector for `view.sort` (`C-c C-s *`).
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewSortByWire {
+    /// Group article number ascending (`C-c C-s C-n`).
+    Number,
+    /// Thread highest article number descending in threaded mode,
+    /// ascending in flat mode (`C-c C-s RET C-n`).
+    MostRecentNumber,
+    /// Article Date ascending (`C-c C-s C-d`).
+    Date,
+    /// Thread latest Date descending in threaded mode, ascending in
+    /// flat mode (`C-c C-s RET C-d`).
+    MostRecentDate,
+    /// Extracted author name/address alphabetically (`C-c C-s C-a`).
+    Author,
+    /// Recipient (`To` in `article.extra`) alphabetically, missing
+    /// sorted last (`C-c C-s C-t`).
+    Recipient,
+    /// Simplified subject (`Re:` stripped) alphabetically
+    /// (`C-c C-s C-s`).
+    Subject,
+    /// Article line count ascending (`C-c C-s C-l`).
+    Lines,
+    /// Article byte length ascending (`C-c C-s C-c`).
+    Chars,
+    /// Sorted comma-separated newsgroups alphabetically
+    /// (`C-c C-s C-u`).
+    Newsgroups,
+    /// Named extra header in `article.extra` alphabetically, missing
+    /// sorted last (`C-c C-s C-x`).
+    Extra,
+    /// Primary Gnus mark character ASCII order (`C-c C-s RET RET`).
+    Marks,
+    /// Pseudorandom shuffle (`C-c C-s C-r`).
+    Random,
+    /// Restore view's initial default sort (`C-c C-s C-o`).
+    Original,
+    /// Article score sort (`C-c C-s TAB`, reserved).
+    Score,
+}
+
+/// Parameters for the `view.sort` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewSortParams {
+    /// Target Summary view handle.
+    pub view: u64,
+    /// Requested sort criterion.
+    pub by: ViewSortByWire,
+    /// When `true`, reverse the sort order (`C-u` prefix).
+    #[serde(default)]
+    pub reverse: bool,
+    /// When `true` (default), compare text keys case-insensitively.
+    #[serde(default = "default_true")]
+    pub case_fold: bool,
+    /// Extra header name when `by = "extra"` (e.g. `"To"`, `"Cc"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    /// Optional deterministic seed when `by = "random"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+}
+
+/// Result returned by the `view.sort` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewSortResult {
+    /// Active snapshot version after sorting.
+    pub snap: u64,
+    /// Total visible rows in the active snapshot.
+    pub total: usize,
+    /// Unread article count in the active snapshot.
+    pub unread: usize,
+    /// Unseen article count in the active snapshot.
+    pub unseen: usize,
+    /// Effective sort criterion applied.
+    pub by: ViewSortByWire,
+    /// Whether reverse ordering was applied.
+    pub reverse: bool,
+    /// Short human-readable sort label (empty for `original`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    /// Count of rows lacking `article.extra` metadata for
+    /// `recipient` or `extra` sorting.
+    #[serde(default)]
+    pub unknown: usize,
+}
+
 /// Validate a client-supplied session identifier so it cannot escape
 /// its `stage/<session>/` directory.
 #[must_use]
@@ -2990,6 +3196,23 @@ mod tests {
             serde_json::from_str(r#""excluded""#)
                 .map_err(|e| e.to_string())?;
         assert_eq!(excl, MarkScopeWire::Excluded);
+
+        let vt: ViewThreadParams = serde_json::from_str(
+            r#"{"view":7,"op":"kill","aid":42}"#,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(vt.op, ViewThreadOpWire::Kill);
+        assert_eq!(vt.n, 1);
+        assert_eq!(vt.mark, ViewThreadKillMarkWire::Killed);
+        assert!(vt.hide_killed);
+
+        let vs: ViewSortParams = serde_json::from_str(
+            r#"{"view":7,"by":"most-recent-date","reverse":true}"#,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(vs.by, ViewSortByWire::MostRecentDate);
+        assert!(vs.reverse);
+        assert!(vs.case_fold);
         Ok(())
     }
 }

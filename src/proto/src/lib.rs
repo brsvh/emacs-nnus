@@ -62,7 +62,9 @@ pub use msg::{
     ViewLimitPushParams, ViewLimitResult, ViewModeWire,
     ViewNextParams, ViewNextPredWire, ViewNextResult, ViewOpenParams,
     ViewOpenResult, ViewProcessFieldWire, ViewProcessOpWire,
-    ViewProcessParams, ViewProcessResult, ViewSortWire,
-    ViewWindowParams, WashDateModeWire, WashHeaderFoldWire,
-    WashQuoteHideWire, is_valid_session_id,
+    ViewProcessParams, ViewProcessResult, ViewSortByWire,
+    ViewSortParams, ViewSortResult, ViewSortWire,
+    ViewThreadKillMarkWire, ViewThreadOpWire, ViewThreadParams,
+    ViewThreadResult, ViewWindowParams, WashDateModeWire,
+    WashHeaderFoldWire, WashQuoteHideWire, is_valid_session_id,
 };

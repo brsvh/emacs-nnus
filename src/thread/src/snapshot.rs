@@ -83,6 +83,10 @@ const TREE_BIT_LAST_CHILD: u16 = 1 << 0;
 const TREE_BIT_HAS_CHILDREN: u16 = 1 << 1;
 const TREE_BIT_COLLAPSED: u16 = 1 << 2;
 
+pub(crate) const SNAP_TREE_BIT_LAST_CHILD: u16 = TREE_BIT_LAST_CHILD;
+pub(crate) const SNAP_TREE_BIT_HAS_CHILDREN: u16 =
+    TREE_BIT_HAS_CHILDREN;
+
 /// Summary view layout mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ViewMode {
@@ -547,9 +551,10 @@ impl ViewSnapRing {
     }
 }
 
-/// Compact read-only arena of decoded `author`, `subject`, and sparse
-/// `extra` header JSON keyed by `aid` for fast in-memory limit and
-/// process-mark regex matching on large groups.
+/// Compact read-only arena of decoded `author`, `subject`, `lines`,
+/// `bytes`, and sparse `extra` header JSON keyed by `aid` for fast
+/// in-memory limit, sort, and process-mark operations on large
+/// groups.
 #[derive(Debug, Default, Clone)]
 pub struct HeaderSlab {
     aids: Vec<u32>,
@@ -558,6 +563,8 @@ pub struct HeaderSlab {
     author_offs: Vec<u32>,
     subject_bytes: Vec<u8>,
     subject_offs: Vec<u32>,
+    lines: Vec<u32>,
+    bytes: Vec<u32>,
     extra_json: HashMap<u32, String>,
 }
 
@@ -572,6 +579,8 @@ impl HeaderSlab {
             author_offs: vec![0],
             subject_bytes: Vec::new(),
             subject_offs: vec![0],
+            lines: Vec::new(),
+            bytes: Vec::new(),
             extra_json: HashMap::new(),
         }
     }
@@ -595,6 +604,8 @@ impl HeaderSlab {
             + self.slots_by_aid.capacity() * size_of::<(u32, u32)>()
             + self.author_offs.capacity() * size_of::<u32>()
             + self.subject_offs.capacity() * size_of::<u32>()
+            + self.lines.capacity() * size_of::<u32>()
+            + self.bytes.capacity() * size_of::<u32>()
             + self.author_bytes.capacity()
             + self.subject_bytes.capacity();
         let extra: usize = self
@@ -654,6 +665,18 @@ impl HeaderSlab {
         std::str::from_utf8(slice).unwrap_or("")
     }
 
+    /// Return the line count at linear `slot`.
+    #[must_use]
+    pub fn lines_at(&self, slot: usize) -> u32 {
+        self.lines.get(slot).copied().unwrap_or(0)
+    }
+
+    /// Return the byte length at linear `slot`.
+    #[must_use]
+    pub fn bytes_at(&self, slot: usize) -> u32 {
+        self.bytes.get(slot).copied().unwrap_or(0)
+    }
+
     /// Look up the decoded `author` for `aid`.
     #[must_use]
     pub fn author(&self, aid: u32) -> Option<&str> {
@@ -666,10 +689,28 @@ impl HeaderSlab {
         self.slot_of(aid).map(|s| self.subject_at(s))
     }
 
+    /// Look up the article line count for `aid`.
+    #[must_use]
+    pub fn lines(&self, aid: u32) -> Option<u32> {
+        self.slot_of(aid).map(|s| self.lines_at(s))
+    }
+
+    /// Look up the article byte length for `aid`.
+    #[must_use]
+    pub fn bytes(&self, aid: u32) -> Option<u32> {
+        self.slot_of(aid).map(|s| self.bytes_at(s))
+    }
+
     /// Look up the optional raw `article.extra` JSON for `aid`.
     #[must_use]
     pub fn extra(&self, aid: u32) -> Option<&str> {
         self.extra_json.get(&aid).map(String::as_str)
+    }
+
+    /// Number of indexed articles carrying non-empty `article.extra`.
+    #[must_use]
+    pub fn extra_len(&self) -> usize {
+        self.extra_json.len()
     }
 
     fn push_raw(
@@ -677,6 +718,8 @@ impl HeaderSlab {
         aid: u32,
         author: &str,
         subject: &str,
+        lines: u32,
+        bytes: u32,
         extra: Option<&str>,
     ) {
         let next_a =
@@ -696,6 +739,8 @@ impl HeaderSlab {
         self.author_offs.push(end_a);
         self.subject_bytes.extend_from_slice(subject.as_bytes());
         self.subject_offs.push(end_s);
+        self.lines.push(lines);
+        self.bytes.push(bytes);
         if let Some(ex) = extra
             && !ex.is_empty()
         {
@@ -713,12 +758,16 @@ impl HeaderSlab {
         out.slots_by_aid.reserve(keep.len());
         out.author_offs.reserve(keep.len());
         out.subject_offs.reserve(keep.len());
+        out.lines.reserve(keep.len());
+        out.bytes.reserve(keep.len());
         for (slot, &aid) in self.aids.iter().enumerate() {
             if keep.contains(&aid) {
                 out.push_raw(
                     aid,
                     self.author_at(slot),
                     self.subject_at(slot),
+                    self.lines_at(slot),
+                    self.bytes_at(slot),
                     self.extra(aid),
                 );
             }
@@ -751,16 +800,36 @@ impl HeaderSlab {
             let mut stmt = conn.prepare_cached(concat!(
                 "SELECT COALESCE(author, ''), ",
                 "COALESCE(subject, ''), ",
+                "COALESCE(lines, 0), COALESCE(bytes, 0), ",
                 "extra FROM article WHERE id = ?1"
             ))?;
             for aid in missing {
-                let row: Option<(String, String, Option<String>)> =
-                    stmt.query_row([i64::from(aid)], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                let row: Option<(
+                    String,
+                    String,
+                    i64,
+                    i64,
+                    Option<String>,
+                )> = stmt
+                    .query_row([i64::from(aid)], |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                        ))
                     })
                     .optional()?;
-                if let Some((auth, subj, ex)) = row {
-                    self.push_raw(aid, &auth, &subj, ex.as_deref());
+                if let Some((auth, subj, lines, bytes, ex)) = row {
+                    self.push_raw(
+                        aid,
+                        &auth,
+                        &subj,
+                        u32::try_from(lines).unwrap_or(0),
+                        u32::try_from(bytes).unwrap_or(0),
+                        ex.as_deref(),
+                    );
                     added = true;
                 }
             }
@@ -1049,31 +1118,30 @@ impl ThreadSnapshot {
         drop(parent_pos);
         drop(last_child_of);
 
-        // Apply optional collapsed roots, preserving hidden parents
-        // chains for anchor fallback.
+        // Apply optional arbitrary-depth collapsed nodes, preserving
+        // hidden parent chains for anchor fallback.
         let mut hidden_parents = HashMap::new();
         if !collapsed_roots.is_empty() && !entries.is_empty() {
             let mut visible = Vec::with_capacity(entries.len());
-            let mut hide_under_root: Option<u32> = None;
+            let mut hide_depth: Option<u16> = None;
             for mut e in entries {
-                if e.depth == 0 {
-                    if collapsed_roots.contains(&e.aid)
-                        && e.has_children()
-                    {
-                        e.tree_bits |= TREE_BIT_COLLAPSED;
-                        e.tflags |= TFLAG_TREE_COLLAPSED;
-                        hide_under_root = Some(e.aid);
-                    } else {
-                        hide_under_root = None;
+                if let Some(hd) = hide_depth {
+                    if e.depth > hd {
+                        if e.parent != 0 {
+                            hidden_parents.insert(e.aid, e.parent);
+                        }
+                        continue;
                     }
-                    visible.push(e);
-                } else if hide_under_root.is_some() {
-                    if e.parent != 0 {
-                        hidden_parents.insert(e.aid, e.parent);
-                    }
-                } else {
-                    visible.push(e);
+                    hide_depth = None;
                 }
+                if collapsed_roots.contains(&e.aid)
+                    && e.has_children()
+                {
+                    e.tree_bits |= TREE_BIT_COLLAPSED;
+                    e.tflags |= TFLAG_TREE_COLLAPSED;
+                    hide_depth = Some(e.depth);
+                }
+                visible.push(e);
             }
             entries = visible;
         }
@@ -1095,6 +1163,89 @@ impl ThreadSnapshot {
             aid_to_index,
             hidden_parents,
         }
+    }
+
+    /// Construct a [`ThreadSnapshot`] from precomputed entries
+    /// (internal helper shared by the sorting engine).
+    #[must_use]
+    pub(crate) fn from_entries(
+        snap: u64,
+        group_id: GroupId,
+        epoch: i64,
+        mode: ViewMode,
+        sort: SortOrder,
+        entries: Vec<SnapshotEntry>,
+        hidden_parents: HashMap<u32, u32>,
+    ) -> Self {
+        let mut aid_to_index = HashMap::with_capacity(entries.len());
+        let mut live_mflags = Vec::with_capacity(entries.len());
+        for (idx, e) in entries.iter().enumerate() {
+            aid_to_index.insert(e.aid, idx as u32);
+            live_mflags.push(AtomicU16::new(e.mflags));
+        }
+        Self {
+            snap,
+            group_id,
+            epoch,
+            mode,
+            sort,
+            entries,
+            live_mflags,
+            aid_to_index,
+            hidden_parents,
+        }
+    }
+
+    /// Derive a collapsed view of an uncollapsed [`ThreadSnapshot`]
+    /// purely in memory in a single O(N) pass.
+    ///
+    /// Supports collapsing any node with children at arbitrary
+    /// depth, recording hidden parent links for `anchor_fallback`
+    /// and copying current live `mflags`.
+    #[must_use]
+    pub fn apply_collapse(
+        &self,
+        next_snap: u64,
+        collapsed_aids: &HashSet<u32>,
+    ) -> Self {
+        let mut visible = Vec::with_capacity(self.entries.len());
+        let mut hidden_parents = HashMap::new();
+        let mut hide_depth: Option<u16> = None;
+
+        for (idx, &orig) in self.entries.iter().enumerate() {
+            if let Some(hd) = hide_depth {
+                if orig.depth > hd {
+                    if orig.parent != 0 {
+                        hidden_parents.insert(orig.aid, orig.parent);
+                    }
+                    continue;
+                }
+                hide_depth = None;
+            }
+            let mut e = orig;
+            e.mflags = self.mflags_at(idx);
+            e.tree_bits &= !TREE_BIT_COLLAPSED;
+            e.tflags &= !TFLAG_TREE_COLLAPSED;
+            if self.mode == ViewMode::Threaded
+                && collapsed_aids.contains(&e.aid)
+                && e.has_children()
+            {
+                e.tree_bits |= TREE_BIT_COLLAPSED;
+                e.tflags |= TFLAG_TREE_COLLAPSED;
+                hide_depth = Some(e.depth);
+            }
+            visible.push(e);
+        }
+
+        Self::from_entries(
+            next_snap,
+            self.group_id,
+            self.epoch,
+            self.mode,
+            self.sort,
+            visible,
+            hidden_parents,
+        )
     }
 
     /// Total visible entries in this snapshot.
@@ -1249,6 +1400,26 @@ impl ThreadSnapshot {
             if e.artnum > 0 {
                 out.push(e.aid);
             }
+        }
+        out
+    }
+
+    /// Collect all `aid`s (including sparse placeholders) in the
+    /// subthread rooted at `anchor_aid`.
+    #[must_use]
+    pub fn subthread_all_aids(&self, anchor_aid: u32) -> Vec<u32> {
+        let Some(&idx_u32) = self.aid_to_index.get(&anchor_aid)
+        else {
+            return Vec::new();
+        };
+        let idx = idx_u32 as usize;
+        let base_depth = self.entries[idx].depth;
+        let mut out = vec![self.entries[idx].aid];
+        for e in &self.entries[idx + 1..] {
+            if e.depth <= base_depth {
+                break;
+            }
+            out.push(e.aid);
         }
         out
     }
@@ -2011,6 +2182,7 @@ fn build_snapshot_in_conn(
             "COALESCE(m.root, m.id), COALESCE(m.date, 0), ",
             "m.thread_flags, m.state, ",
             "COALESCE(m.author, ''), COALESCE(m.subject, ''), ",
+            "COALESCE(m.lines, 0), COALESCE(m.bytes, 0), ",
             "m.extra ",
             "FROM group_article mb ",
             "JOIN article m ON m.id = mb.aid ",
@@ -2076,9 +2248,18 @@ fn build_snapshot_in_conn(
             if let Some(ref mut sb) = slab {
                 let auth = r.get_ref(7)?.as_str().unwrap_or("");
                 let subj = r.get_ref(8)?.as_str().unwrap_or("");
+                let lines = r.get::<_, i64>(9).unwrap_or(0);
+                let bytes = r.get::<_, i64>(10).unwrap_or(0);
                 let ex =
-                    r.get_ref(9)?.as_str_or_null().ok().flatten();
-                sb.push_raw(aid32, auth, subj, ex);
+                    r.get_ref(11)?.as_str_or_null().ok().flatten();
+                sb.push_raw(
+                    aid32,
+                    auth,
+                    subj,
+                    u32::try_from(lines).unwrap_or(0),
+                    u32::try_from(bytes).unwrap_or(0),
+                    ex,
+                );
             }
             let idx = raw.len();
             aid_to_raw.insert(aid32, idx);
@@ -2291,7 +2472,8 @@ fn build_snapshot_in_conn(
                 "SELECT id, COALESCE(parent, 0), ",
                 "COALESCE(root, id), COALESCE(date, 0), ",
                 "thread_flags, state, ",
-                "COALESCE(author, ''), COALESCE(subject, ''), extra ",
+                "COALESCE(author, ''), COALESCE(subject, ''), ",
+                "COALESCE(lines, 0), COALESCE(bytes, 0), extra ",
                 "FROM article WHERE id = ?1"
             ))?;
             struct ExtArticleRow {
@@ -2303,6 +2485,8 @@ fn build_snapshot_in_conn(
                 state: i64,
                 auth: String,
                 subj: String,
+                lines: i64,
+                bytes: i64,
                 extra: Option<String>,
             }
             let mut slab_dirty = false;
@@ -2318,7 +2502,9 @@ fn build_snapshot_in_conn(
                             state: r.get(5)?,
                             auth: r.get(6)?,
                             subj: r.get(7)?,
-                            extra: r.get(8)?,
+                            lines: r.get(8)?,
+                            bytes: r.get(9)?,
+                            extra: r.get(10)?,
                         })
                     })
                     .optional()?;
@@ -2344,6 +2530,8 @@ fn build_snapshot_in_conn(
                             aid32,
                             &ext.auth,
                             &ext.subj,
+                            u32::try_from(ext.lines).unwrap_or(0),
+                            u32::try_from(ext.bytes).unwrap_or(0),
                             ext.extra.as_deref(),
                         );
                         slab_dirty = true;
@@ -2629,7 +2817,6 @@ fn build_snapshot_in_conn(
 
     for &root_i in &roots {
         let root_aid = raw[root_i as usize].aid;
-        let root_collapsed = collapsed_roots.contains(&root_aid);
         stack.push((root_i, 0, true, false));
 
         while let Some((u, depth, is_last, hidden)) = stack.pop() {
@@ -2637,6 +2824,9 @@ fn build_snapshot_in_conn(
             let c_start = offsets[u as usize] as usize;
             let c_end = offsets[u as usize + 1] as usize;
             let has_children = c_end > c_start;
+            let node_collapsed = !hidden
+                && collapsed_roots.contains(&r.aid)
+                && has_children;
 
             if hidden {
                 if r.parent != 0 {
@@ -2653,7 +2843,7 @@ fn build_snapshot_in_conn(
                     tree_bits |= TREE_BIT_HAS_CHILDREN;
                     wire_tflags |= TFLAG_TREE_HAS_CHILDREN;
                 }
-                if depth == 0 && root_collapsed && has_children {
+                if node_collapsed {
                     tree_bits |= TREE_BIT_COLLAPSED;
                     wire_tflags |= TFLAG_TREE_COLLAPSED;
                 }
@@ -2672,8 +2862,7 @@ fn build_snapshot_in_conn(
                 });
             }
 
-            let child_hidden =
-                hidden || (depth == 0 && root_collapsed);
+            let child_hidden = hidden || node_collapsed;
             let child_depth = depth.saturating_add(1);
             for pos in (c_start..c_end).rev() {
                 let ch = children[pos];

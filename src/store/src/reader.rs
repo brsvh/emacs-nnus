@@ -2857,6 +2857,93 @@ impl StoreReader {
         }
         Ok(out)
     }
+
+    /// Return `(primary_group_name, crossposted_map)` for
+    /// `(group_id, epoch)`.
+    ///
+    /// Articles belonging solely to `group_id` are omitted from
+    /// `crossposted_map` and default to `primary_group_name`.
+    /// Cross-posted articles map to their sorted comma-separated
+    /// active newsgroup names (including `primary_group_name`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if `group_id` does not exist or any
+    /// SQLite query fails.
+    pub fn group_crosspost_names(
+        &self,
+        group_id: GroupId,
+        epoch: i64,
+    ) -> Result<
+        (String, std::collections::HashMap<u32, String>),
+        StoreError,
+    > {
+        let primary_name: String = self
+            .conn
+            .query_row(
+                "SELECT name FROM group_info WHERE id = ?1",
+                [group_id.get()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                StoreError::NotFound(format!(
+                    "group {}",
+                    group_id.get()
+                ))
+            })?;
+
+        // Fast path: if no other group holds any articles, there
+        // can be no cross-posts at all.
+        let has_other: Option<i64> = self
+            .conn
+            .query_row(
+                concat!(
+                    "SELECT 1 FROM group_article ",
+                    "WHERE grp <> ?1 LIMIT 1"
+                ),
+                [group_id.get()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if has_other.is_none() {
+            return Ok((
+                primary_name,
+                std::collections::HashMap::new(),
+            ));
+        }
+
+        let mut stmt = self.conn.prepare_cached(concat!(
+            "SELECT ga2.aid, g2.name ",
+            "FROM group_article ga1 ",
+            "JOIN group_article ga2 ",
+            "  ON ga2.aid = ga1.aid AND ga2.grp <> ga1.grp ",
+            "JOIN group_info g2 ",
+            "  ON g2.id = ga2.grp AND g2.epoch = ga2.epoch ",
+            "WHERE ga1.grp = ?1 AND ga1.epoch = ?2"
+        ))?;
+        let mut by_aid: std::collections::HashMap<u32, Vec<String>> =
+            std::collections::HashMap::new();
+        let mut rows = stmt.query((group_id.get(), epoch))?;
+        while let Some(r) = rows.next()? {
+            let aid_i64: i64 = r.get(0)?;
+            let Ok(aid) = u32::try_from(aid_i64) else {
+                continue;
+            };
+            let name: String = r.get(1)?;
+            by_aid.entry(aid).or_default().push(name);
+        }
+
+        let mut out =
+            std::collections::HashMap::with_capacity(by_aid.len());
+        for (aid, mut names) in by_aid {
+            names.push(primary_name.clone());
+            names.sort_unstable();
+            names.dedup();
+            out.insert(aid, names.join(","));
+        }
+        Ok((primary_name, out))
+    }
 }
 
 fn build_sql_like_pattern(raw: &str) -> String {

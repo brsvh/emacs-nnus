@@ -1594,6 +1594,154 @@ fn eval_display_pred_row(
     }
 }
 
+/// Outcome of a pure in-RAM structural thread navigation step (`T n`,
+/// `T p`, `T u`, `T d`, `T o`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreadNavStep {
+    /// Resulting zero-based snapshot row index.
+    pub index: usize,
+    /// Resulting article identifier (`entries[index].aid`).
+    pub aid: u32,
+    /// Unfulfilled step count (`0` when all requested steps
+    /// succeeded).
+    pub remaining: usize,
+}
+
+/// Move `count` steps to the next (or previous, when `backward` is
+/// `true`) row at the same or shallower depth (`T n`, `T p`,
+/// `C-M-f`, `C-M-b`, `M-<down>`, `M-<up>`).
+#[must_use]
+pub fn thread_step_sibling(
+    snap: &ThreadSnapshot,
+    from_idx: usize,
+    backward: bool,
+    count: usize,
+) -> Option<ThreadNavStep> {
+    let entries = snap.entries();
+    if entries.is_empty() {
+        return None;
+    }
+    let mut cur = from_idx.min(entries.len() - 1);
+    let mut remaining = count;
+    while remaining > 0 {
+        let level = entries[cur].depth;
+        let next = if backward {
+            if cur == 0 {
+                None
+            } else {
+                (0..cur).rev().find(|&i| entries[i].depth <= level)
+            }
+        } else {
+            (cur + 1..entries.len())
+                .find(|&i| entries[i].depth <= level)
+        };
+        if let Some(target) = next {
+            cur = target;
+            remaining -= 1;
+        } else {
+            break;
+        }
+    }
+    Some(ThreadNavStep {
+        index: cur,
+        aid: entries[cur].aid,
+        remaining,
+    })
+}
+
+/// Move up `count` parent levels in the thread tree (`T u`).
+#[must_use]
+pub fn thread_step_up(
+    snap: &ThreadSnapshot,
+    from_idx: usize,
+    count: usize,
+) -> Option<ThreadNavStep> {
+    let entries = snap.entries();
+    if entries.is_empty() {
+        return None;
+    }
+    let mut cur = from_idx.min(entries.len() - 1);
+    let mut remaining = count;
+    while remaining > 0 {
+        let depth = entries[cur].depth;
+        if depth == 0 {
+            break;
+        }
+        let parent = entries[cur].parent;
+        let next = if parent != 0 {
+            snap.index_of(Aid::new(i64::from(parent))).or_else(|| {
+                (0..cur).rev().find(|&i| entries[i].depth < depth)
+            })
+        } else {
+            (0..cur).rev().find(|&i| entries[i].depth < depth)
+        };
+        if let Some(target) = next {
+            cur = target;
+            remaining -= 1;
+        } else {
+            break;
+        }
+    }
+    Some(ThreadNavStep {
+        index: cur,
+        aid: entries[cur].aid,
+        remaining,
+    })
+}
+
+/// Move down `count` first-child levels in the thread tree (`T d`).
+#[must_use]
+pub fn thread_step_down(
+    snap: &ThreadSnapshot,
+    from_idx: usize,
+    count: usize,
+) -> Option<ThreadNavStep> {
+    let entries = snap.entries();
+    if entries.is_empty() {
+        return None;
+    }
+    let mut cur = from_idx.min(entries.len() - 1);
+    let mut remaining = count;
+    while remaining > 0 {
+        let next = cur + 1;
+        if next < entries.len()
+            && entries[next].depth > entries[cur].depth
+        {
+            cur = next;
+            remaining -= 1;
+        } else {
+            break;
+        }
+    }
+    Some(ThreadNavStep {
+        index: cur,
+        aid: entries[cur].aid,
+        remaining,
+    })
+}
+
+/// Jump to the top-level (`depth == 0`) root of the thread
+/// containing `from_idx` (`T o`).
+#[must_use]
+pub fn thread_top_index(
+    snap: &ThreadSnapshot,
+    from_idx: usize,
+) -> Option<ThreadNavStep> {
+    let entries = snap.entries();
+    if entries.is_empty() {
+        return None;
+    }
+    let mut cur = from_idx.min(entries.len() - 1);
+    while cur > 0 && entries[cur].depth > 0 {
+        cur -= 1;
+    }
+    Some(ThreadNavStep {
+        index: cur,
+        aid: entries[cur].aid,
+        remaining: 0,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -149,6 +149,7 @@ EXTRA_DIST = \
 	src/thread/src/lib.rs \
 	src/thread/src/rethread.rs \
 	src/thread/src/snapshot.rs \
+	src/thread/src/sort.rs \
 	src/thread/src/stitch.rs \
 	src/thread/src/view.rs \
 	test/bench/Cargo.toml \
@@ -187,7 +188,8 @@ EXTRA_DIST = \
 	test/rust/tests/smoke.rs \
 	test/rust/tests/store_sqlite.rs \
 	test/rust/tests/thread_engine.rs \
-	test/rust/tests/view_limit.rs
+	test/rust/tests/view_limit.rs \
+	test/rust/tests/view_thread_sort.rs
 
 .PHONY: \
 	all-local \

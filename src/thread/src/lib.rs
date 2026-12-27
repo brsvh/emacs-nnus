@@ -20,6 +20,7 @@ mod error;
 mod flags;
 mod rethread;
 mod snapshot;
+mod sort;
 mod stitch;
 mod view;
 
@@ -32,6 +33,7 @@ pub use flags::{
 };
 pub use rethread::{
     LogicalTuple, RethreadReport, logical_topology_tuples, rethread,
+    rethread_thread,
 };
 pub use snapshot::{
     HeaderSlab, HydratedRow, MFLAG_DORMANT, MFLAG_DOWNLOADABLE,
@@ -44,6 +46,10 @@ pub use snapshot::{
     WindowAnchorPos, WindowSlice, WindowSliceJson, WireSummaryRow,
     render_ascii_tree,
 };
+pub use sort::{
+    ResortOutcome, SortKey, SortSpec, extract_author_sort_key,
+    simplify_subject_re,
+};
 pub use stitch::{
     InvariantReport, ReferredStitchItem, StitchReport,
     import_and_stitch_overviews, is_in_subtree, link_parent,
@@ -53,10 +59,12 @@ pub use stitch::{
 pub use view::{
     HeaderLimitField, LimitEvalOutcome, LimitPred, LimitRowMeta,
     LimitStack, NavDir, NavPred, ProcessMarkState, SnapshotNavPred,
-    TargetIntent, eval_age_limit, eval_display_predicate,
-    eval_exclude_childless_dormant, eval_header_regex_limit,
-    eval_include_dormant, eval_include_thread, eval_marks_limit,
-    eval_singletons_limit, eval_unread_limit, normalize_series_key,
-    primary_mark_char, resolve_targets, simplify_subject, view_next,
+    TargetIntent, ThreadNavStep, eval_age_limit,
+    eval_display_predicate, eval_exclude_childless_dormant,
+    eval_header_regex_limit, eval_include_dormant,
+    eval_include_thread, eval_marks_limit, eval_singletons_limit,
+    eval_unread_limit, normalize_series_key, primary_mark_char,
+    resolve_targets, simplify_subject, thread_step_down,
+    thread_step_sibling, thread_step_up, thread_top_index, view_next,
     view_step, view_step_snapshot,
 };

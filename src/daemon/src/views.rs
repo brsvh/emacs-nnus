@@ -31,7 +31,9 @@ use nnus_proto::{
     ViewModeWire, ViewNextParams, ViewNextPredWire, ViewNextResult,
     ViewOpenParams, ViewOpenResult, ViewProcessFieldWire,
     ViewProcessOpWire, ViewProcessParams, ViewProcessResult,
-    ViewSortWire, ViewWindowParams,
+    ViewSortByWire, ViewSortParams, ViewSortResult, ViewSortWire,
+    ViewThreadKillMarkWire, ViewThreadOpWire, ViewThreadParams,
+    ViewThreadResult, ViewWindowParams,
 };
 use nnus_store::{
     GroupViewMeta, LEVEL_ZOMBIE, MarkAction, StoreReader,
@@ -41,14 +43,15 @@ use nnus_thread::{
     HeaderLimitField, HeaderSlab, MFLAG_DORMANT, MFLAG_FETCHED,
     MFLAG_PROCESSABLE, MFLAG_REPLIED, MFLAG_TICKED, MFLAG_UNREAD,
     MFLAG_UNSEEN, NavDir, ProcessMarkState, SUMMARY_COLS,
-    SnapshotFilter, SnapshotMatchField, SnapshotNavPred, SortOrder,
-    TargetIntent, ThreadError, ThreadSnapshot, ViewMode,
-    ViewSnapRing, WindowAnchorPos, eval_age_limit,
+    SnapshotFilter, SnapshotMatchField, SnapshotNavPred, SortKey,
+    SortOrder, SortSpec, TargetIntent, ThreadError, ThreadSnapshot,
+    ViewMode, ViewSnapRing, WindowAnchorPos, eval_age_limit,
     eval_display_predicate, eval_exclude_childless_dormant,
     eval_header_regex_limit, eval_include_dormant,
     eval_include_thread, eval_marks_limit, eval_singletons_limit,
-    eval_unread_limit, resolve_targets, view_step,
-    view_step_snapshot,
+    eval_unread_limit, resolve_targets, rethread_thread,
+    thread_step_down, thread_step_sibling, thread_step_up,
+    thread_top_index, view_step, view_step_snapshot,
 };
 use serde_json::json;
 use tracing::warn;
@@ -65,10 +68,16 @@ use crate::server::{
 const MAX_VIEWS_PER_SESSION: usize = 8;
 const MAX_WINDOW_SPAN: usize = 1_000;
 const MAX_SLAB_BYTES_TOTAL: usize = 64 * 1024 * 1024;
+const INLINE_COLLAPSE_THRESHOLD: usize = 4_096;
+
+static RANDOM_SORT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+type CrosspostCache = Arc<(String, HashMap<u32, String>)>;
 
 #[derive(Debug, Clone)]
 struct LimitFrame {
-    prev_snap: Arc<ThreadSnapshot>,
+    prev_uncollapsed: Arc<ThreadSnapshot>,
+    sort_gen: u64,
     label: String,
 }
 
@@ -78,16 +87,21 @@ struct ViewEntry {
     session: String,
     group_id: GroupId,
     mode: ViewMode,
-    sort: SortOrder,
+    default_sort: SortOrder,
+    active_sort: Option<SortSpec>,
+    sort_gen: u64,
+    base_sort_gen: u64,
     filter: SnapshotFilter,
     ephemeral: bool,
-    collapsed_roots: HashSet<u32>,
+    collapsed_aids: HashSet<u32>,
     referred_aids: HashSet<u32>,
     process: ProcessMarkState,
     ring: ViewSnapRing,
     base_snap: Arc<ThreadSnapshot>,
+    uncollapsed_snap: Arc<ThreadSnapshot>,
     limit_stack: Vec<LimitFrame>,
     header_slab: Option<Arc<HeaderSlab>>,
+    crossposts: Option<CrosspostCache>,
     pending_base:
         Option<(Arc<ThreadSnapshot>, Option<Arc<HeaderSlab>>)>,
     last_access: u64,
@@ -96,7 +110,7 @@ struct ViewEntry {
 impl ViewEntry {
     fn unique_snapshots(&self) -> Vec<Arc<ThreadSnapshot>> {
         let mut out: Vec<Arc<ThreadSnapshot>> =
-            Vec::with_capacity(4 + self.limit_stack.len());
+            Vec::with_capacity(5 + self.limit_stack.len());
         let mut push_unique = |arc: &Arc<ThreadSnapshot>| {
             if !out.iter().any(|p| Arc::ptr_eq(p, arc)) {
                 out.push(Arc::clone(arc));
@@ -105,12 +119,13 @@ impl ViewEntry {
         if let Some(cur) = self.ring.current_arc() {
             push_unique(&cur);
         }
+        push_unique(&self.uncollapsed_snap);
         push_unique(&self.base_snap);
         if let Some((ref pb, _)) = self.pending_base {
             push_unique(pb);
         }
         for frame in &self.limit_stack {
-            push_unique(&frame.prev_snap);
+            push_unique(&frame.prev_uncollapsed);
         }
         out
     }
@@ -165,6 +180,7 @@ pub(crate) struct RebuildSpec {
     pub(crate) group_id: GroupId,
     pub(crate) mode: ViewMode,
     pub(crate) sort: SortOrder,
+    pub(crate) active_sort: Option<SortSpec>,
     pub(crate) filter: SnapshotFilter,
     pub(crate) collapsed_roots: HashSet<u32>,
     pub(crate) referred_aids: HashSet<u32>,
@@ -220,16 +236,21 @@ impl ViewManager {
             session: session.clone(),
             group_id,
             mode,
-            sort,
+            default_sort: sort,
+            active_sort: None,
+            sort_gen: 0,
+            base_sort_gen: 0,
             filter,
             ephemeral,
-            collapsed_roots: HashSet::new(),
+            collapsed_aids: HashSet::new(),
             referred_aids: HashSet::new(),
             process: ProcessMarkState::new(),
             ring,
-            base_snap: initial_arc,
+            base_snap: Arc::clone(&initial_arc),
+            uncollapsed_snap: initial_arc,
             limit_stack: Vec::new(),
             header_slab,
+            crossposts: None,
             pending_base: None,
             last_access: access,
         }));
@@ -377,9 +398,10 @@ impl ViewManager {
                     view_id: g.id,
                     group_id: g.group_id,
                     mode: g.mode,
-                    sort: g.sort,
+                    sort: g.default_sort,
+                    active_sort: g.active_sort.clone(),
                     filter: g.filter,
-                    collapsed_roots: g.collapsed_roots.clone(),
+                    collapsed_roots: g.collapsed_aids.clone(),
                     referred_aids: g.referred_aids.clone(),
                     prev_snap: Arc::clone(&g.base_snap),
                     prev_ver: g.ring.current_version(),
@@ -411,12 +433,21 @@ impl ViewManager {
             return None;
         }
         let next_arc = Arc::new(next_snap);
+        g.crossposts = None;
         if g.limit_stack.is_empty() {
             let ver = expected_prev_ver.saturating_add(1);
             g.base_snap = Arc::clone(&next_arc);
+            g.base_sort_gen = g.sort_gen;
+            g.uncollapsed_snap = Arc::clone(&next_arc);
             g.header_slab = next_slab;
             g.pending_base = None;
-            g.ring.push_with_version(ver, next_arc);
+            let visible = visible_from_uncollapsed(
+                &next_arc,
+                ver,
+                g.mode,
+                &g.collapsed_aids,
+            );
+            g.ring.push_with_version(ver, visible);
             Some(ver)
         } else {
             // Keep active limited view intact; `/ N` adopts pending.
@@ -644,9 +675,10 @@ impl ViewManager {
             view_id: g.id,
             group_id: g.group_id,
             mode: g.mode,
-            sort: g.sort,
+            sort: g.default_sort,
+            active_sort: g.active_sort.clone(),
             filter: g.filter,
-            collapsed_roots: g.collapsed_roots.clone(),
+            collapsed_roots: HashSet::new(),
             referred_aids: g.referred_aids.clone(),
             prev_snap,
             prev_ver,
@@ -672,31 +704,40 @@ impl ViewManager {
         next_snap.snap = ver;
         let next_arc = Arc::new(next_snap);
         g.base_snap = Arc::clone(&next_arc);
+        g.base_sort_gen = g.sort_gen;
+        g.crossposts = None;
         if next_slab.is_some() {
             g.header_slab = next_slab;
         }
-        if g.limit_stack.is_empty() {
-            g.ring.push_with_version(ver, next_arc);
+        let uncollapsed = if g.limit_stack.is_empty() {
+            Arc::clone(&next_arc)
         } else {
             // Keep active limited entries plus referred articles.
-            let prev_cur = g.ring.current_arc()?;
+            let prev_un = Arc::clone(&g.uncollapsed_snap);
             let keep: Vec<bool> = next_arc
                 .entries()
                 .iter()
                 .map(|e| {
-                    prev_cur
+                    prev_un
                         .index_of(Aid::new(i64::from(e.aid)))
                         .is_some()
                         || g.referred_aids.contains(&e.aid)
                 })
                 .collect();
-            let derived = Arc::new(next_arc.derive_subset(
+            Arc::new(next_arc.derive_subset(
                 ver,
                 &keep,
-                &g.collapsed_roots,
-            ));
-            g.ring.push_with_version(ver, derived);
-        }
+                &HashSet::new(),
+            ))
+        };
+        g.uncollapsed_snap = Arc::clone(&uncollapsed);
+        let visible = visible_from_uncollapsed(
+            &uncollapsed,
+            ver,
+            g.mode,
+            &g.collapsed_aids,
+        );
+        g.ring.push_with_version(ver, visible);
         Some(ver)
     }
 
@@ -714,6 +755,26 @@ const fn map_mode(mode: ViewModeWire) -> ViewMode {
     match mode {
         ViewModeWire::Threaded => ViewMode::Threaded,
         ViewModeWire::Flat => ViewMode::Flat,
+    }
+}
+
+const fn map_mode_wire(mode: ViewMode) -> ViewModeWire {
+    match mode {
+        ViewMode::Threaded => ViewModeWire::Threaded,
+        ViewMode::Flat => ViewModeWire::Flat,
+    }
+}
+
+fn visible_from_uncollapsed(
+    uncollapsed: &Arc<ThreadSnapshot>,
+    next_ver: u64,
+    mode: ViewMode,
+    collapsed_aids: &HashSet<u32>,
+) -> Arc<ThreadSnapshot> {
+    if mode == ViewMode::Flat || collapsed_aids.is_empty() {
+        Arc::clone(uncollapsed)
+    } else {
+        Arc::new(uncollapsed.apply_collapse(next_ver, collapsed_aids))
     }
 }
 
@@ -1316,9 +1377,10 @@ pub(crate) async fn handle_view_close(
             Err(p) => p.into_inner(),
         };
         if params.merge_seen && !g.ephemeral {
-            g.ring
-                .current_snapshot()
-                .map(|s| (g.group_id, s.seen_artnums_bitmap()))
+            Some((
+                g.group_id,
+                g.uncollapsed_snap.seen_artnums_bitmap(),
+            ))
         } else {
             None
         }
@@ -1762,7 +1824,9 @@ pub(crate) async fn handle_view_process(
                 .targets
                 .current
                 .and_then(|a| u32::try_from(a).ok())
-                .map_or_else(Vec::new, |a| snap.subthread_aids(a));
+                .map_or_else(Vec::new, |a| {
+                    g.uncollapsed_snap.subthread_aids(a)
+                });
             g.process.set_many(&aids);
             aids
         }
@@ -1771,7 +1835,9 @@ pub(crate) async fn handle_view_process(
                 .targets
                 .current
                 .and_then(|a| u32::try_from(a).ok())
-                .map_or_else(Vec::new, |a| snap.subthread_aids(a));
+                .map_or_else(Vec::new, |a| {
+                    g.uncollapsed_snap.subthread_aids(a)
+                });
             g.process.clear_many(&aids);
             aids
         }
@@ -1858,7 +1924,7 @@ pub(crate) async fn handle_marks_apply(
                             .current
                             .and_then(|x| u32::try_from(x).ok())
                             .map_or_else(Vec::new, |x| {
-                                s.subthread_aids(x)
+                                g.uncollapsed_snap.subthread_aids(x)
                             });
                         (a, false)
                     }
@@ -1902,7 +1968,8 @@ pub(crate) async fn handle_marks_apply(
                             if e.artnum == 0 {
                                 continue;
                             }
-                            if s.index_of(Aid::new(i64::from(e.aid)))
+                            if g.uncollapsed_snap
+                                .index_of(Aid::new(i64::from(e.aid)))
                                 .is_some()
                             {
                                 continue;
@@ -2075,22 +2142,34 @@ pub(crate) async fn notify_group_updated(
         let prev_ver = spec.prev_ver;
         let next_ver = prev_ver.saturating_add(1);
         let prev_snap = Arc::clone(&spec.prev_snap);
-        let collapsed = spec.collapsed_roots.clone();
+        let active_sort = spec.active_sort.clone();
         let extras = spec.referred_aids.clone();
         let rebuilt = tokio::task::spawn_blocking(move || {
             let reader = StoreReader::open(&db_path).ok()?;
-            let (next, slab) =
+            let (mut next, slab) =
                 ThreadSnapshot::build_filtered_with_headers(
                     &reader,
                     spec.group_id,
                     next_ver,
                     spec.mode,
                     spec.sort,
-                    &collapsed,
+                    &HashSet::new(),
                     spec.filter,
                     &extras,
                 )
                 .ok()?;
+            if let Some(ref sspec) = active_sort {
+                let res = next
+                    .resort(
+                        next_ver,
+                        sspec,
+                        Some(&slab),
+                        &reader,
+                        None,
+                    )
+                    .ok()?;
+                next = res.snapshot;
+            }
             let pending = next
                 .entries()
                 .iter()
@@ -2278,7 +2357,7 @@ pub(crate) async fn handle_view_limit_push(
         cur_snap,
         cur_ver,
         base_snap,
-        collapsed,
+        vis_prev_total,
         slab_opt,
         proc_clone,
         depth,
@@ -2288,7 +2367,7 @@ pub(crate) async fn handle_view_limit_push(
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        let Some(s) = g.ring.current_arc() else {
+        let Some(vis) = g.ring.current_snapshot() else {
             return error_frame(
                 Some(id),
                 RpcErrorCode::StaleView,
@@ -2300,10 +2379,10 @@ pub(crate) async fn handle_view_limit_push(
         };
         (
             g.group_id,
-            s,
+            Arc::clone(&g.uncollapsed_snap),
             g.ring.current_version(),
             Arc::clone(&g.base_snap),
-            g.collapsed_roots.clone(),
+            vis.len(),
             g.header_slab.clone(),
             g.process.clone(),
             g.limit_stack.len(),
@@ -2314,9 +2393,10 @@ pub(crate) async fn handle_view_limit_push(
         )
     };
 
-    let prev_total = cur_snap.len();
+    let prev_total = vis_prev_total;
     let next_ver = cur_ver.saturating_add(1);
     let label = format_limit_label(&params);
+    let empty_collapsed: HashSet<u32> = HashSet::new();
 
     // Empty regexp patterns are a no-op matching Gnus.
     if matches!(
@@ -2440,7 +2520,7 @@ pub(crate) async fn handle_view_limit_push(
             let next = cur_snap.derive_subset(
                 next_ver,
                 &out.keep_mask,
-                &collapsed,
+                &empty_collapsed,
             );
             EvalResult::Push {
                 next,
@@ -2451,8 +2531,11 @@ pub(crate) async fn handle_view_limit_push(
         ViewLimitOpWire::Unread => {
             let mask = eval_unread_limit(&cur_snap, strict);
             EvalResult::Push {
-                next: cur_snap
-                    .derive_subset(next_ver, &mask, &collapsed),
+                next: cur_snap.derive_subset(
+                    next_ver,
+                    &mask,
+                    &empty_collapsed,
+                ),
                 unknown: 0,
                 consume_process: false,
             }
@@ -2465,8 +2548,11 @@ pub(crate) async fn handle_view_limit_push(
                 exclude,
             );
             EvalResult::Push {
-                next: cur_snap
-                    .derive_subset(next_ver, &mask, &collapsed),
+                next: cur_snap.derive_subset(
+                    next_ver,
+                    &mask,
+                    &empty_collapsed,
+                ),
                 unknown: 0,
                 consume_process: false,
             }
@@ -2474,8 +2560,11 @@ pub(crate) async fn handle_view_limit_push(
         ViewLimitOpWire::Age => {
             let mask = eval_age_limit(&cur_snap, cutoff, younger);
             EvalResult::Push {
-                next: cur_snap
-                    .derive_subset(next_ver, &mask, &collapsed),
+                next: cur_snap.derive_subset(
+                    next_ver,
+                    &mask,
+                    &empty_collapsed,
+                ),
                 unknown: 0,
                 consume_process: false,
             }
@@ -2494,8 +2583,11 @@ pub(crate) async fn handle_view_limit_push(
                 .map(|e| keep_set.contains(&e.aid))
                 .collect();
             EvalResult::Push {
-                next: cur_snap
-                    .derive_subset(next_ver, &mask, &collapsed),
+                next: cur_snap.derive_subset(
+                    next_ver,
+                    &mask,
+                    &empty_collapsed,
+                ),
                 unknown: 0,
                 consume_process: true,
             }
@@ -2505,8 +2597,11 @@ pub(crate) async fn handle_view_limit_push(
                 .map(|i| (cur_snap.mflags_at(i) & MFLAG_UNSEEN) != 0)
                 .collect();
             EvalResult::Push {
-                next: cur_snap
-                    .derive_subset(next_ver, &mask, &collapsed),
+                next: cur_snap.derive_subset(
+                    next_ver,
+                    &mask,
+                    &empty_collapsed,
+                ),
                 unknown: 0,
                 consume_process: false,
             }
@@ -2520,8 +2615,11 @@ pub(crate) async fn handle_view_limit_push(
                 })
                 .collect();
             EvalResult::Push {
-                next: cur_snap
-                    .derive_subset(next_ver, &mask, &collapsed),
+                next: cur_snap.derive_subset(
+                    next_ver,
+                    &mask,
+                    &empty_collapsed,
+                ),
                 unknown: 0,
                 consume_process: false,
             }
@@ -2532,8 +2630,11 @@ pub(crate) async fn handle_view_limit_push(
                 return EvalResult::NoChange;
             }
             EvalResult::Push {
-                next: cur_snap
-                    .derive_subset(next_ver, &mask, &collapsed),
+                next: cur_snap.derive_subset(
+                    next_ver,
+                    &mask,
+                    &empty_collapsed,
+                ),
                 unknown: 0,
                 consume_process: false,
             }
@@ -2543,8 +2644,11 @@ pub(crate) async fn handle_view_limit_push(
                 .map(|i| (cur_snap.mflags_at(i) & MFLAG_DORMANT) == 0)
                 .collect();
             EvalResult::Push {
-                next: cur_snap
-                    .derive_subset(next_ver, &mask, &collapsed),
+                next: cur_snap.derive_subset(
+                    next_ver,
+                    &mask,
+                    &empty_collapsed,
+                ),
                 unknown: 0,
                 consume_process: false,
             }
@@ -2562,8 +2666,11 @@ pub(crate) async fn handle_view_limit_push(
                 };
             };
             EvalResult::Push {
-                next: base_snap
-                    .derive_subset(next_ver, &mask, &collapsed),
+                next: base_snap.derive_subset(
+                    next_ver,
+                    &mask,
+                    &empty_collapsed,
+                ),
                 unknown: 0,
                 consume_process: false,
             }
@@ -2571,8 +2678,11 @@ pub(crate) async fn handle_view_limit_push(
         ViewLimitOpWire::ExcludeChildlessDormant => {
             let mask = eval_exclude_childless_dormant(&cur_snap);
             EvalResult::Push {
-                next: cur_snap
-                    .derive_subset(next_ver, &mask, &collapsed),
+                next: cur_snap.derive_subset(
+                    next_ver,
+                    &mask,
+                    &empty_collapsed,
+                ),
                 unknown: 0,
                 consume_process: false,
             }
@@ -2608,8 +2718,11 @@ pub(crate) async fn handle_view_limit_push(
             });
             match res {
                 Ok(mask) => EvalResult::Push {
-                    next: base_snap
-                        .derive_subset(next_ver, &mask, &collapsed),
+                    next: base_snap.derive_subset(
+                        next_ver,
+                        &mask,
+                        &empty_collapsed,
+                    ),
                     unknown: 0,
                     consume_process: false,
                 },
@@ -2657,8 +2770,11 @@ pub(crate) async fn handle_view_limit_push(
             };
             match eval_display_predicate(&base_snap, &pred_val) {
                 Ok(mask) => EvalResult::Push {
-                    next: base_snap
-                        .derive_subset(next_ver, &mask, &collapsed),
+                    next: base_snap.derive_subset(
+                        next_ver,
+                        &mask,
+                        &empty_collapsed,
+                    ),
                     unknown: 0,
                     consume_process: false,
                 },
@@ -2685,7 +2801,7 @@ pub(crate) async fn handle_view_limit_push(
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
-            let Some(prev_arc) = g.ring.current_arc() else {
+            if g.ring.current_arc().is_none() {
                 return error_frame(
                     Some(id),
                     RpcErrorCode::StaleView,
@@ -2694,20 +2810,31 @@ pub(crate) async fn handle_view_limit_push(
                         params.view
                     ),
                 );
-            };
+            }
             if consume_process {
                 g.process.consume();
             }
             let ver = g.ring.current_version().saturating_add(1);
             next.snap = ver;
-            let new_total = next.len();
-            let unread = next.unread_count();
-            let unseen = next.unseen_count();
+            let prev_uncollapsed = Arc::clone(&g.uncollapsed_snap);
+            let next_un = Arc::new(next);
+            let visible = visible_from_uncollapsed(
+                &next_un,
+                ver,
+                g.mode,
+                &g.collapsed_aids,
+            );
+            let new_total = visible.len();
+            let unread = visible.unread_count();
+            let unseen = visible.unseen_count();
+            let sgen = g.sort_gen;
             g.limit_stack.push(LimitFrame {
-                prev_snap: prev_arc,
+                prev_uncollapsed,
+                sort_gen: sgen,
                 label: label.clone(),
             });
-            g.ring.push_with_version(ver, Arc::new(next));
+            g.uncollapsed_snap = next_un;
+            g.ring.push_with_version(ver, visible);
             let res = ViewLimitResult {
                 snap: ver,
                 total: new_total,
@@ -2773,11 +2900,12 @@ async fn handle_limit_insert_old(
         gid,
         mode,
         sort,
+        active_sort,
         filter,
-        collapsed,
         referred,
         base_snap,
-        cur_snap,
+        cur_uncollapsed,
+        vis_snap,
         cur_ver,
         is_limited,
         depth,
@@ -2788,7 +2916,7 @@ async fn handle_limit_insert_old(
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        let Some(cur) = g.ring.current_arc() else {
+        let Some(vis) = g.ring.current_arc() else {
             return error_frame(
                 Some(id),
                 RpcErrorCode::StaleView,
@@ -2801,12 +2929,13 @@ async fn handle_limit_insert_old(
         (
             g.group_id,
             g.mode,
-            g.sort,
+            g.default_sort,
+            g.active_sort.clone(),
             g.filter,
-            g.collapsed_roots.clone(),
             g.referred_aids.clone(),
             Arc::clone(&g.base_snap),
-            cur,
+            Arc::clone(&g.uncollapsed_snap),
+            vis,
             g.ring.current_version(),
             !g.limit_stack.is_empty(),
             g.limit_stack.len(),
@@ -2821,8 +2950,8 @@ async fn handle_limit_insert_old(
     let count = params.count;
     let all = params.all;
     let max_auto = params.max_auto;
-    let prev_total = cur_snap.len();
-    let cur_snap_bg = Arc::clone(&cur_snap);
+    let prev_total = vis_snap.len();
+    let cur_snap_bg = Arc::clone(&cur_uncollapsed);
     let db_path = state.meta_db_file.clone();
     let readers = Arc::clone(&state.readers);
 
@@ -2878,14 +3007,15 @@ async fn handle_limit_insert_old(
                 next_extras.insert(a);
             }
             let next_ver = cur_ver.saturating_add(1);
-            let (new_base, new_slab) =
+            let empty_c: HashSet<u32> = HashSet::new();
+            let (mut new_base, new_slab) =
                 ThreadSnapshot::build_filtered_with_headers(
                     reader,
                     gid,
                     next_ver,
                     mode,
                     sort,
-                    &collapsed,
+                    &empty_c,
                     filter,
                     &next_extras,
                 )
@@ -2895,6 +3025,20 @@ async fn handle_limit_insert_old(
                         format!("insert-old rebuild failed: {e}"),
                     )
                 })?;
+            if let Some(ref sspec) = active_sort {
+                new_base = new_base
+                    .resort(
+                        next_ver,
+                        sspec,
+                        Some(&new_slab),
+                        reader,
+                        None,
+                    )
+                    .map_err(|e| {
+                        (RpcErrorCode::StoreError, e.to_string())
+                    })?
+                    .snapshot;
+            }
             let new_cur = if is_limited {
                 let chosen_set: HashSet<u32> =
                     chosen.iter().copied().collect();
@@ -2909,8 +3053,7 @@ async fn handle_limit_insert_old(
                     })
                     .collect();
                 Some(
-                    new_base
-                        .derive_subset(next_ver, &mask, &collapsed),
+                    new_base.derive_subset(next_ver, &mask, &empty_c),
                 )
             } else {
                 None
@@ -2929,13 +3072,13 @@ async fn handle_limit_insert_old(
     match task {
         Ok(Ok(OldOutcome::NoneAvailable)) => {
             let res = unchanged_limit_result(
-                &cur_snap, cur_ver, depth, top_label, proc_count,
+                &vis_snap, cur_ver, depth, top_label, proc_count,
             );
             response_frame(id, &res, Vec::new())
         }
         Ok(Ok(OldOutcome::PromptNeeded(avail))) => {
             let mut res = unchanged_limit_result(
-                &cur_snap, cur_ver, depth, top_label, proc_count,
+                &vis_snap, cur_ver, depth, top_label, proc_count,
             );
             res.prompt_needed = true;
             res.available = avail;
@@ -2953,7 +3096,7 @@ async fn handle_limit_insert_old(
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
-            let Some(prev_arc) = g.ring.current_arc() else {
+            if g.ring.current_arc().is_none() {
                 return error_frame(
                     Some(id),
                     RpcErrorCode::StaleView,
@@ -2962,31 +3105,43 @@ async fn handle_limit_insert_old(
                         params.view
                     ),
                 );
-            };
+            }
             for a in added_aids {
                 g.referred_aids.insert(a);
             }
             let ver = g.ring.current_version().saturating_add(1);
             new_base.snap = ver;
             let base_arc = Arc::new(new_base);
-            let active_arc = match new_cur {
+            let uncollapsed_arc = match new_cur {
                 Some(mut c) => {
                     c.snap = ver;
                     Arc::new(c)
                 }
                 None => Arc::clone(&base_arc),
             };
+            let prev_uncollapsed = Arc::clone(&g.uncollapsed_snap);
+            let sgen = g.sort_gen;
             let label = format!("/o +{added}");
             g.limit_stack.push(LimitFrame {
-                prev_snap: prev_arc,
+                prev_uncollapsed,
+                sort_gen: sgen,
                 label: label.clone(),
             });
             g.base_snap = base_arc;
+            g.base_sort_gen = sgen;
+            g.uncollapsed_snap = Arc::clone(&uncollapsed_arc);
             g.header_slab = Some(Arc::new(new_slab));
-            let new_total = active_arc.len();
-            let unread = active_arc.unread_count();
-            let unseen = active_arc.unseen_count();
-            g.ring.push_with_version(ver, active_arc);
+            g.crossposts = None;
+            let visible = visible_from_uncollapsed(
+                &uncollapsed_arc,
+                ver,
+                g.mode,
+                &g.collapsed_aids,
+            );
+            let new_total = visible.len();
+            let unread = visible.unread_count();
+            let unseen = visible.unseen_count();
+            g.ring.push_with_version(ver, visible);
             let res = ViewLimitResult {
                 snap: ver,
                 total: new_total,
@@ -3023,11 +3178,12 @@ async fn handle_limit_insert_new(
         gid,
         mode,
         sort,
+        active_sort,
         filter,
-        collapsed,
         referred,
         old_base,
-        cur_snap,
+        cur_uncollapsed,
+        vis_prev_total,
         cur_ver,
         is_limited,
         pending_pair,
@@ -3036,7 +3192,7 @@ async fn handle_limit_insert_new(
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        let Some(cur) = g.ring.current_arc() else {
+        let Some(vis) = g.ring.current_snapshot() else {
             return error_frame(
                 Some(id),
                 RpcErrorCode::StaleView,
@@ -3049,25 +3205,25 @@ async fn handle_limit_insert_new(
         (
             g.group_id,
             g.mode,
-            g.sort,
+            g.default_sort,
+            g.active_sort.clone(),
             g.filter,
-            g.collapsed_roots.clone(),
             g.referred_aids.clone(),
             Arc::clone(&g.base_snap),
-            cur,
+            Arc::clone(&g.uncollapsed_snap),
+            vis.len(),
             g.ring.current_version(),
             !g.limit_stack.is_empty(),
             g.pending_base.take(),
         )
     };
 
-    let prev_total = cur_snap.len();
+    let prev_total = vis_prev_total;
     let db_path = state.meta_db_file.clone();
     let readers = Arc::clone(&state.readers);
     let next_ver = cur_ver.saturating_add(1);
 
     // Check already-built `pending_base` or fresh local SQLite state.
-    let collapsed_bg = collapsed.clone();
     let rebuilt = if let Some((pb, ps)) = pending_pair {
         Ok(Ok((pb, ps, None)))
     } else {
@@ -3076,14 +3232,14 @@ async fn handle_limit_insert_new(
                 let target = reader
                     .group_view_meta(gid)
                     .map_err(map_store_err)?;
-                let (nb, ns) =
+                let (mut nb, ns) =
                     ThreadSnapshot::build_filtered_with_headers(
                         reader,
                         gid,
                         next_ver,
                         mode,
                         sort,
-                        &collapsed_bg,
+                        &HashSet::new(),
                         filter,
                         &referred,
                     )
@@ -3093,6 +3249,20 @@ async fn handle_limit_insert_new(
                             format!("insert-new rebuild failed: {e}"),
                         )
                     })?;
+                if let Some(ref sspec) = active_sort {
+                    nb = nb
+                        .resort(
+                            next_ver,
+                            sspec,
+                            Some(&ns),
+                            reader,
+                            None,
+                        )
+                        .map_err(|e| {
+                            (RpcErrorCode::StoreError, e.to_string())
+                        })?
+                        .snapshot;
+                }
                 Ok((Arc::new(nb), Some(Arc::new(ns)), target))
             })
         })
@@ -3124,20 +3294,22 @@ async fn handle_limit_insert_new(
 
     if !new_aids.is_empty() {
         let added = new_aids.len();
-        let active_arc = if is_limited {
+        let uncollapsed_arc = if is_limited {
             let mask: Vec<bool> = new_base
                 .entries()
                 .iter()
                 .map(|e| {
-                    cur_snap
+                    cur_uncollapsed
                         .index_of(Aid::new(i64::from(e.aid)))
                         .is_some()
                         || new_aids.contains(&e.aid)
                 })
                 .collect();
-            Arc::new(
-                new_base.derive_subset(next_ver, &mask, &collapsed),
-            )
+            Arc::new(new_base.derive_subset(
+                next_ver,
+                &mask,
+                &HashSet::new(),
+            ))
         } else {
             Arc::clone(&new_base)
         };
@@ -3145,7 +3317,7 @@ async fn handle_limit_insert_new(
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        let Some(prev_arc) = g.ring.current_arc() else {
+        if g.ring.current_arc().is_none() {
             return error_frame(
                 Some(id),
                 RpcErrorCode::StaleView,
@@ -3154,21 +3326,33 @@ async fn handle_limit_insert_new(
                     params.view
                 ),
             );
-        };
+        }
         let ver = g.ring.current_version().saturating_add(1);
+        let prev_uncollapsed = Arc::clone(&g.uncollapsed_snap);
+        let sgen = g.sort_gen;
         let label = format!("/N +{added}");
         g.limit_stack.push(LimitFrame {
-            prev_snap: prev_arc,
+            prev_uncollapsed,
+            sort_gen: sgen,
             label: label.clone(),
         });
         g.base_snap = new_base;
+        g.base_sort_gen = sgen;
+        g.uncollapsed_snap = Arc::clone(&uncollapsed_arc);
+        g.crossposts = None;
         if new_slab.is_some() {
             g.header_slab = new_slab;
         }
-        let new_total = active_arc.len();
-        let unread = active_arc.unread_count();
-        let unseen = active_arc.unseen_count();
-        g.ring.push_with_version(ver, active_arc);
+        let visible = visible_from_uncollapsed(
+            &uncollapsed_arc,
+            ver,
+            g.mode,
+            &g.collapsed_aids,
+        );
+        let new_total = visible.len();
+        let unread = visible.unread_count();
+        let unseen = visible.unseen_count();
+        g.ring.push_with_version(ver, visible);
         let res = ViewLimitResult {
             snap: ver,
             total: new_total,
@@ -3225,7 +3409,8 @@ async fn handle_limit_insert_new(
     response_frame(id, &res, Vec::new())
 }
 
-/// Handle `view.limit.pop` (`/ w` and `C-u / w`) in O(1) time.
+/// Handle `view.limit.pop` (`/ w` and `C-u / w`) in O(1) time when
+/// no intervening sort changed the sort generation.
 pub(crate) async fn handle_view_limit_pop(
     id: u64,
     params_val: serde_json::Value,
@@ -3253,88 +3438,1571 @@ pub(crate) async fn handle_view_limit_pop(
         );
     };
 
-    let mut g = match entry_arc.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
+    enum PopPlan {
+        Fast(ViewLimitResult),
+        Err(RpcErrorCode, String),
+        ResortNeeded {
+            target_uncollapsed: Arc<ThreadSnapshot>,
+            spec: SortSpec,
+            slab: Option<Arc<HeaderSlab>>,
+            crossposts: Option<CrosspostCache>,
+            prev_total: usize,
+            depth: usize,
+            label: String,
+            pop_all: bool,
+        },
+    }
+
+    let plan = {
+        let mut g = match entry_arc.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let Some(cur) = g.ring.current_arc() else {
+            return error_frame(
+                Some(id),
+                RpcErrorCode::StaleView,
+                format!(
+                    "view {} has no active snapshot",
+                    params.view
+                ),
+            );
+        };
+        let prev_total = cur.len();
+
+        let popped = if params.all {
+            if g.limit_stack.is_empty() {
+                let res = unchanged_limit_result(
+                    &cur,
+                    g.ring.current_version(),
+                    0,
+                    String::new(),
+                    g.process.len(),
+                );
+                return response_frame(id, &res, Vec::new());
+            }
+            g.limit_stack.clear();
+            Some((
+                Arc::clone(&g.base_snap),
+                g.base_sort_gen,
+                String::new(),
+            ))
+        } else {
+            g.limit_stack.pop().map(|frame| {
+                let lbl = g
+                    .limit_stack
+                    .last()
+                    .map(|f| f.label.clone())
+                    .unwrap_or_default();
+                (frame.prev_uncollapsed, frame.sort_gen, lbl)
+            })
+        };
+
+        match popped {
+            None => PopPlan::Err(
+                RpcErrorCode::NotFound,
+                "No limit to pop".to_owned(),
+            ),
+            Some((target_un, frame_sgen, label)) => {
+                if frame_sgen != g.sort_gen {
+                    let spec =
+                        g.active_sort.clone().unwrap_or_else(|| {
+                            SortSpec {
+                                key: SortKey::Original(
+                                    g.default_sort,
+                                ),
+                                reverse: false,
+                                case_fold: true,
+                                seed: 0,
+                            }
+                        });
+                    PopPlan::ResortNeeded {
+                        target_uncollapsed: target_un,
+                        spec,
+                        slab: g.header_slab.clone(),
+                        crossposts: g.crossposts.clone(),
+                        prev_total,
+                        depth: g.limit_stack.len(),
+                        label,
+                        pop_all: params.all,
+                    }
+                } else {
+                    let ver =
+                        g.ring.current_version().saturating_add(1);
+                    g.uncollapsed_snap = Arc::clone(&target_un);
+                    let visible = visible_from_uncollapsed(
+                        &target_un,
+                        ver,
+                        g.mode,
+                        &g.collapsed_aids,
+                    );
+                    let new_total = visible.len();
+                    let unread = visible.unread_count();
+                    let unseen = visible.unseen_count();
+                    let depth = g.limit_stack.len();
+                    g.ring.push_with_version(ver, visible);
+                    PopPlan::Fast(ViewLimitResult {
+                        snap: ver,
+                        total: new_total,
+                        unread,
+                        unseen,
+                        removed: prev_total as i64 - new_total as i64,
+                        depth,
+                        label,
+                        unknown: 0,
+                        process_count: g.process.len(),
+                        prompt_needed: false,
+                        available: 0,
+                        changed: true,
+                        job: None,
+                    })
+                }
+            }
+        }
     };
-    let Some(cur) = g.ring.current_arc() else {
+
+    match plan {
+        PopPlan::Fast(res) => response_frame(id, &res, Vec::new()),
+        PopPlan::Err(code, msg) => error_frame(Some(id), code, msg),
+        PopPlan::ResortNeeded {
+            target_uncollapsed,
+            spec,
+            slab,
+            crossposts,
+            prev_total,
+            depth,
+            label,
+            pop_all,
+        } => {
+            let db_path = state.meta_db_file.clone();
+            let readers = Arc::clone(&state.readers);
+            let sorted = tokio::task::spawn_blocking(move || {
+                with_reader_sync(&readers, &db_path, |reader| {
+                    target_uncollapsed
+                        .resort(
+                            0,
+                            &spec,
+                            slab.as_deref(),
+                            reader,
+                            crossposts.as_deref(),
+                        )
+                        .map(|o| o.snapshot)
+                        .map_err(|e| {
+                            (RpcErrorCode::StoreError, e.to_string())
+                        })
+                })
+            })
+            .await;
+            let mut next_un = match sorted {
+                Ok(Ok(s)) => s,
+                Ok(Err((code, msg))) => {
+                    return error_frame(Some(id), code, msg);
+                }
+                Err(err) => {
+                    return error_frame(
+                        Some(id),
+                        RpcErrorCode::InternalError,
+                        format!("view.limit.pop sort failed: {err}"),
+                    );
+                }
+            };
+            let mut g = match entry_arc.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let ver = g.ring.current_version().saturating_add(1);
+            next_un.snap = ver;
+            let un_arc = Arc::new(next_un);
+            if pop_all {
+                g.base_snap = Arc::clone(&un_arc);
+                g.base_sort_gen = g.sort_gen;
+            }
+            g.uncollapsed_snap = Arc::clone(&un_arc);
+            let visible = visible_from_uncollapsed(
+                &un_arc,
+                ver,
+                g.mode,
+                &g.collapsed_aids,
+            );
+            let new_total = visible.len();
+            let unread = visible.unread_count();
+            let unseen = visible.unseen_count();
+            g.ring.push_with_version(ver, visible);
+            let res = ViewLimitResult {
+                snap: ver,
+                total: new_total,
+                unread,
+                unseen,
+                removed: prev_total as i64 - new_total as i64,
+                depth,
+                label,
+                unknown: 0,
+                process_count: g.process.len(),
+                prompt_needed: false,
+                available: 0,
+                changed: true,
+                job: None,
+            };
+            response_frame(id, &res, Vec::new())
+        }
+    }
+}
+
+async fn build_visible_async(
+    uncollapsed: Arc<ThreadSnapshot>,
+    next_ver: u64,
+    mode: ViewMode,
+    collapsed_aids: HashSet<u32>,
+) -> Result<Arc<ThreadSnapshot>, String> {
+    if mode == ViewMode::Flat || collapsed_aids.is_empty() {
+        return Ok(uncollapsed);
+    }
+    if uncollapsed.len() < INLINE_COLLAPSE_THRESHOLD {
+        return Ok(Arc::new(
+            uncollapsed.apply_collapse(next_ver, &collapsed_aids),
+        ));
+    }
+    tokio::task::spawn_blocking(move || {
+        Arc::new(
+            uncollapsed.apply_collapse(next_ver, &collapsed_aids),
+        )
+    })
+    .await
+    .map_err(|e| format!("collapse task failed: {e}"))
+}
+
+fn thread_result_from_snap(
+    snap: &ThreadSnapshot,
+    ver: u64,
+    mode: ViewMode,
+    aid: Option<i64>,
+    remaining: usize,
+    changed: bool,
+) -> ViewThreadResult {
+    let index = aid.and_then(|a| snap.index_of(Aid::new(a)));
+    ViewThreadResult {
+        snap: ver,
+        total: snap.len(),
+        unread: snap.unread_count(),
+        unseen: snap.unseen_count(),
+        mode: map_mode_wire(mode),
+        aid,
+        index,
+        remaining,
+        changed,
+        affected: Vec::new(),
+        group_unread: None,
+        xref: Vec::new(),
+    }
+}
+
+/// Handle `view.thread` (arbitrary-depth collapse/expand, threading
+/// toggle, 4-way subthread kill, targeted rethread, and structural
+/// thread navigation).
+pub(crate) async fn handle_view_thread(
+    id: u64,
+    params_val: serde_json::Value,
+    state: &Arc<ServerState>,
+    session: &str,
+) -> RawFrame {
+    let params: ViewThreadParams =
+        match serde_json::from_value(params_val) {
+            Ok(p) => p,
+            Err(err) => {
+                return error_frame(
+                    Some(id),
+                    RpcErrorCode::InvalidParams,
+                    format!("invalid view.thread params: {err}"),
+                );
+            }
+        };
+
+    let Some(entry_arc) = state.views.get_owned(params.view, session)
+    else {
         return error_frame(
             Some(id),
             RpcErrorCode::StaleView,
-            format!("view {} has no active snapshot", params.view),
+            format!("view {} is closed or invalid", params.view),
         );
     };
-    let prev_total = cur.len();
 
-    if params.all {
-        if g.limit_stack.is_empty() {
-            let res = unchanged_limit_result(
-                &cur,
-                g.ring.current_version(),
-                0,
-                String::new(),
-                g.process.len(),
-            );
-            return response_frame(id, &res, Vec::new());
+    match params.op {
+        ViewThreadOpWire::Next
+        | ViewThreadOpWire::Prev
+        | ViewThreadOpWire::Up
+        | ViewThreadOpWire::Down
+        | ViewThreadOpWire::Top => {
+            handle_view_thread_nav(id, &params, &entry_arc).await
         }
-        g.limit_stack.clear();
-        let target = Arc::clone(&g.base_snap);
-        let ver = g.ring.current_version().saturating_add(1);
-        let new_total = target.len();
-        let unread = target.unread_count();
-        let unseen = target.unseen_count();
-        g.ring.push_with_version(ver, target);
-        let res = ViewLimitResult {
-            snap: ver,
-            total: new_total,
-            unread,
-            unseen,
-            removed: prev_total as i64 - new_total as i64,
-            depth: 0,
-            label: String::new(),
-            unknown: 0,
-            process_count: g.process.len(),
-            prompt_needed: false,
-            available: 0,
-            changed: true,
-            job: None,
+        ViewThreadOpWire::Collapse
+        | ViewThreadOpWire::Expand
+        | ViewThreadOpWire::CollapseAll
+        | ViewThreadOpWire::ExpandAll => {
+            handle_view_thread_fold(id, &params, &entry_arc).await
+        }
+        ViewThreadOpWire::ToggleThreading => {
+            handle_view_thread_toggle(id, &params, &entry_arc, state)
+                .await
+        }
+        ViewThreadOpWire::Kill => {
+            handle_view_thread_kill(
+                id, &params, &entry_arc, state, session,
+            )
+            .await
+        }
+        ViewThreadOpWire::Rethread => {
+            handle_view_thread_rethread(
+                id, &params, &entry_arc, state,
+            )
+            .await
+        }
+    }
+}
+
+async fn handle_view_thread_nav(
+    id: u64,
+    params: &ViewThreadParams,
+    entry_arc: &Arc<StdMutex<ViewEntry>>,
+) -> RawFrame {
+    // Special case: `T d` on a collapsed node expands it first so
+    // navigation can enter its first child (matching Gnus).
+    let maybe_expand = {
+        let g = match entry_arc.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
         };
+        let Some(cur) = g.ring.current_arc() else {
+            return error_frame(
+                Some(id),
+                RpcErrorCode::StaleView,
+                format!(
+                    "view {} has no active snapshot",
+                    params.view
+                ),
+            );
+        };
+        if params.op == ViewThreadOpWire::Down
+            && let Some(aid_i64) = params.aid
+            && let Some(idx) = cur.index_of(Aid::new(aid_i64))
+            && cur.entries()[idx].is_collapsed()
+            && let Ok(a32) = u32::try_from(aid_i64)
+        {
+            let mut next_c = g.collapsed_aids.clone();
+            for d in g.uncollapsed_snap.subthread_all_aids(a32) {
+                next_c.remove(&d);
+            }
+            Some((
+                Arc::clone(&g.uncollapsed_snap),
+                g.ring.current_version().saturating_add(1),
+                g.mode,
+                next_c,
+            ))
+        } else {
+            None
+        }
+    };
+
+    let expanded_changed = if let Some((un, ver, mode, next_c)) =
+        maybe_expand
+    {
+        let vis =
+            match build_visible_async(un, ver, mode, next_c.clone())
+                .await
+            {
+                Ok(v) => v,
+                Err(msg) => {
+                    return error_frame(
+                        Some(id),
+                        RpcErrorCode::InternalError,
+                        msg,
+                    );
+                }
+            };
+        let mut g = match entry_arc.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let actual_ver = g.ring.current_version().saturating_add(1);
+        g.collapsed_aids = next_c;
+        g.ring.push_with_version(actual_ver, vis);
+        true
+    } else {
+        false
+    };
+
+    let (cur, ver, mode) = {
+        let g = match entry_arc.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let Some(c) = g.ring.current_arc() else {
+            return error_frame(
+                Some(id),
+                RpcErrorCode::StaleView,
+                format!(
+                    "view {} has no active snapshot",
+                    params.view
+                ),
+            );
+        };
+        (c, g.ring.current_version(), g.mode)
+    };
+
+    if cur.is_empty() {
+        let res = thread_result_from_snap(
+            &cur,
+            ver,
+            mode,
+            None,
+            params.n,
+            expanded_changed,
+        );
         return response_frame(id, &res, Vec::new());
     }
 
-    let Some(frame) = g.limit_stack.pop() else {
+    let from_idx = params
+        .aid
+        .and_then(|a| cur.index_of(Aid::new(a)))
+        .unwrap_or(0);
+    let step = match params.op {
+        ViewThreadOpWire::Next => {
+            thread_step_sibling(&cur, from_idx, false, params.n)
+        }
+        ViewThreadOpWire::Prev => {
+            thread_step_sibling(&cur, from_idx, true, params.n)
+        }
+        ViewThreadOpWire::Up => {
+            thread_step_up(&cur, from_idx, params.n)
+        }
+        ViewThreadOpWire::Down => {
+            thread_step_down(&cur, from_idx, params.n)
+        }
+        ViewThreadOpWire::Top => thread_top_index(&cur, from_idx),
+        _ => None,
+    };
+
+    let (aid, remaining) = match step {
+        Some(s) => (Some(i64::from(s.aid)), s.remaining),
+        None => (None, params.n),
+    };
+    let res = thread_result_from_snap(
+        &cur,
+        ver,
+        mode,
+        aid,
+        remaining,
+        expanded_changed,
+    );
+    response_frame(id, &res, Vec::new())
+}
+
+async fn handle_view_thread_fold(
+    id: u64,
+    params: &ViewThreadParams,
+    entry_arc: &Arc<StdMutex<ViewEntry>>,
+) -> RawFrame {
+    let plan = {
+        let g = match entry_arc.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let Some(cur) = g.ring.current_arc() else {
+            return error_frame(
+                Some(id),
+                RpcErrorCode::StaleView,
+                format!(
+                    "view {} has no active snapshot",
+                    params.view
+                ),
+            );
+        };
+        let ver = g.ring.current_version();
+        let mode = g.mode;
+        if mode == ViewMode::Flat {
+            let res = thread_result_from_snap(
+                &cur, ver, mode, params.aid, 0, false,
+            );
+            return response_frame(id, &res, Vec::new());
+        }
+
+        let mut next_collapsed = g.collapsed_aids.clone();
+        let mut anchor_out = params.aid;
+
+        let changed = match params.op {
+            ViewThreadOpWire::Collapse => {
+                let Some(a32) =
+                    params.aid.and_then(|a| u32::try_from(a).ok())
+                else {
+                    return error_frame(
+                        Some(id),
+                        RpcErrorCode::InvalidParams,
+                        "collapse requires aid".to_owned(),
+                    );
+                };
+                let has_ch = g
+                    .uncollapsed_snap
+                    .index_of(Aid::new(i64::from(a32)))
+                    .and_then(|i| g.uncollapsed_snap.entry_at(i))
+                    .is_some_and(
+                        nnus_thread::SnapshotEntry::has_children,
+                    );
+                if !has_ch {
+                    false
+                } else {
+                    let already = next_collapsed.contains(&a32);
+                    let mut removed_desc = false;
+                    for d in
+                        g.uncollapsed_snap.subthread_all_aids(a32)
+                    {
+                        if d != a32 && next_collapsed.remove(&d) {
+                            removed_desc = true;
+                        }
+                    }
+                    next_collapsed.insert(a32);
+                    !already || removed_desc
+                }
+            }
+            ViewThreadOpWire::Expand => {
+                let Some(a32) =
+                    params.aid.and_then(|a| u32::try_from(a).ok())
+                else {
+                    return error_frame(
+                        Some(id),
+                        RpcErrorCode::InvalidParams,
+                        "expand requires aid".to_owned(),
+                    );
+                };
+                let mut any = false;
+                for d in g.uncollapsed_snap.subthread_all_aids(a32) {
+                    if next_collapsed.remove(&d) {
+                        any = true;
+                    }
+                }
+                any
+            }
+            ViewThreadOpWire::CollapseAll => {
+                let mut roots_set: HashSet<u32> = HashSet::new();
+                for e in g.uncollapsed_snap.entries() {
+                    if e.depth == 0 && e.has_children() {
+                        roots_set.insert(e.aid);
+                    }
+                }
+                if roots_set.is_empty()
+                    || roots_set == g.collapsed_aids
+                {
+                    false
+                } else {
+                    if let Some(a_i64) = params.aid
+                        && let Some(idx) = g
+                            .uncollapsed_snap
+                            .index_of(Aid::new(a_i64))
+                    {
+                        anchor_out = Some(i64::from(
+                            g.uncollapsed_snap.entries()[idx].root,
+                        ));
+                    }
+                    next_collapsed = roots_set;
+                    true
+                }
+            }
+            ViewThreadOpWire::ExpandAll => {
+                if g.collapsed_aids.is_empty() {
+                    false
+                } else {
+                    next_collapsed.clear();
+                    true
+                }
+            }
+            _ => false,
+        };
+
+        if !changed {
+            let res = thread_result_from_snap(
+                &cur, ver, mode, params.aid, 0, false,
+            );
+            return response_frame(id, &res, Vec::new());
+        }
+        (
+            Arc::clone(&g.uncollapsed_snap),
+            ver.saturating_add(1),
+            mode,
+            next_collapsed,
+            anchor_out,
+        )
+    };
+
+    let (uncollapsed, next_ver, mode, next_collapsed, anchor_out) =
+        plan;
+    let vis = match build_visible_async(
+        uncollapsed,
+        next_ver,
+        mode,
+        next_collapsed.clone(),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(msg) => {
+            return error_frame(
+                Some(id),
+                RpcErrorCode::InternalError,
+                msg,
+            );
+        }
+    };
+
+    let res = {
+        let mut g = match entry_arc.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let ver = g.ring.current_version().saturating_add(1);
+        g.collapsed_aids = next_collapsed;
+        let out = thread_result_from_snap(
+            &vis, ver, mode, anchor_out, 0, true,
+        );
+        g.ring.push_with_version(ver, vis);
+        out
+    };
+    response_frame(id, &res, Vec::new())
+}
+
+async fn handle_view_thread_toggle(
+    id: u64,
+    params: &ViewThreadParams,
+    entry_arc: &Arc<StdMutex<ViewEntry>>,
+    state: &Arc<ServerState>,
+) -> RawFrame {
+    let setup = {
+        let g = match entry_arc.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let Some(cur) = g.ring.current_arc() else {
+            return error_frame(
+                Some(id),
+                RpcErrorCode::StaleView,
+                format!(
+                    "view {} has no active snapshot",
+                    params.view
+                ),
+            );
+        };
+        let next_mode = match params.threaded {
+            Some(true) => ViewMode::Threaded,
+            Some(false) => ViewMode::Flat,
+            None => match g.mode {
+                ViewMode::Threaded => ViewMode::Flat,
+                ViewMode::Flat => ViewMode::Threaded,
+            },
+        };
+        if next_mode == g.mode {
+            let res = thread_result_from_snap(
+                &cur,
+                g.ring.current_version(),
+                g.mode,
+                params.aid,
+                0,
+                false,
+            );
+            return response_frame(id, &res, Vec::new());
+        }
+        let frame_aid_sets: Vec<(HashSet<u32>, String)> = g
+            .limit_stack
+            .iter()
+            .map(|f| {
+                let set = f
+                    .prev_uncollapsed
+                    .entries()
+                    .iter()
+                    .map(|e| e.aid)
+                    .collect();
+                (set, f.label.clone())
+            })
+            .collect();
+        let active_aids: Option<HashSet<u32>> =
+            (!g.limit_stack.is_empty()).then(|| {
+                g.uncollapsed_snap
+                    .entries()
+                    .iter()
+                    .map(|e| e.aid)
+                    .collect()
+            });
+        (
+            g.group_id,
+            next_mode,
+            g.default_sort,
+            g.active_sort.clone(),
+            g.filter,
+            g.referred_aids.clone(),
+            g.header_slab.clone(),
+            g.crossposts.clone(),
+            g.ring.current_version().saturating_add(1),
+            active_aids,
+            frame_aid_sets,
+        )
+    };
+
+    let (
+        gid,
+        next_mode,
+        default_sort,
+        active_sort,
+        filter,
+        referred,
+        slab_opt,
+        crossposts,
+        next_ver,
+        active_aids,
+        frame_aid_sets,
+    ) = setup;
+    let db_path = state.meta_db_file.clone();
+    let readers = Arc::clone(&state.readers);
+
+    let rebuilt = tokio::task::spawn_blocking(move || {
+        with_reader_sync(&readers, &db_path, |reader| {
+            let empty_c: HashSet<u32> = HashSet::new();
+            let (mut new_base, new_slab) = if slab_opt.is_some() {
+                let s = ThreadSnapshot::build_filtered_with_extras(
+                    reader,
+                    gid,
+                    next_ver,
+                    next_mode,
+                    default_sort,
+                    &empty_c,
+                    filter,
+                    &referred,
+                )
+                .map_err(|e| {
+                    (RpcErrorCode::StoreError, e.to_string())
+                })?;
+                (s, slab_opt)
+            } else {
+                let (s, sb) =
+                    ThreadSnapshot::build_filtered_with_headers(
+                        reader,
+                        gid,
+                        next_ver,
+                        next_mode,
+                        default_sort,
+                        &empty_c,
+                        filter,
+                        &referred,
+                    )
+                    .map_err(|e| {
+                        (RpcErrorCode::StoreError, e.to_string())
+                    })?;
+                (s, Some(Arc::new(sb)))
+            };
+
+            if let Some(ref sspec) = active_sort {
+                new_base = new_base
+                    .resort(
+                        next_ver,
+                        sspec,
+                        new_slab.as_deref(),
+                        reader,
+                        crossposts.as_deref(),
+                    )
+                    .map_err(|e| {
+                        (RpcErrorCode::StoreError, e.to_string())
+                    })?
+                    .snapshot;
+            }
+            let base_arc = Arc::new(new_base);
+            let uncollapsed_arc = match active_aids {
+                Some(ref keep_set) => {
+                    let mask: Vec<bool> = base_arc
+                        .entries()
+                        .iter()
+                        .map(|e| keep_set.contains(&e.aid))
+                        .collect();
+                    Arc::new(
+                        base_arc
+                            .derive_subset(next_ver, &mask, &empty_c),
+                    )
+                }
+                None => Arc::clone(&base_arc),
+            };
+            let new_frames: Vec<(Arc<ThreadSnapshot>, String)> =
+                frame_aid_sets
+                    .into_iter()
+                    .map(|(set, label)| {
+                        let mask: Vec<bool> = base_arc
+                            .entries()
+                            .iter()
+                            .map(|e| set.contains(&e.aid))
+                            .collect();
+                        let snap = Arc::new(base_arc.derive_subset(
+                            next_ver, &mask, &empty_c,
+                        ));
+                        (snap, label)
+                    })
+                    .collect();
+            Ok((base_arc, uncollapsed_arc, new_slab, new_frames))
+        })
+    })
+    .await;
+
+    let (base_arc, uncollapsed_arc, new_slab, new_frames) =
+        match rebuilt {
+            Ok(Ok(quad)) => quad,
+            Ok(Err((code, msg))) => {
+                return error_frame(Some(id), code, msg);
+            }
+            Err(err) => {
+                return error_frame(
+                    Some(id),
+                    RpcErrorCode::InternalError,
+                    format!("toggle-threading task failed: {err}"),
+                );
+            }
+        };
+
+    let res = {
+        let mut g = match entry_arc.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let ver = g.ring.current_version().saturating_add(1);
+        let sgen = g.sort_gen;
+        g.mode = next_mode;
+        g.collapsed_aids.clear();
+        g.base_snap = base_arc;
+        g.base_sort_gen = sgen;
+        g.uncollapsed_snap = Arc::clone(&uncollapsed_arc);
+        g.header_slab = new_slab;
+        g.limit_stack = new_frames
+            .into_iter()
+            .map(|(prev_uncollapsed, label)| LimitFrame {
+                prev_uncollapsed,
+                sort_gen: sgen,
+                label,
+            })
+            .collect();
+        let out = thread_result_from_snap(
+            &uncollapsed_arc,
+            ver,
+            next_mode,
+            params.aid,
+            0,
+            true,
+        );
+        g.ring.push_with_version(ver, uncollapsed_arc);
+        out
+    };
+    response_frame(id, &res, Vec::new())
+}
+
+async fn handle_view_thread_kill(
+    id: u64,
+    params: &ViewThreadParams,
+    entry_arc: &Arc<StdMutex<ViewEntry>>,
+    state: &Arc<ServerState>,
+    session: &str,
+) -> RawFrame {
+    let Some(anchor_i64) = params.aid else {
         return error_frame(
             Some(id),
-            RpcErrorCode::NotFound,
-            "No limit to pop".to_owned(),
+            RpcErrorCode::InvalidParams,
+            "view.thread kill requires aid".to_owned(),
         );
     };
-    let target = frame.prev_snap;
-    let ver = g.ring.current_version().saturating_add(1);
-    let new_total = target.len();
-    let unread = target.unread_count();
-    let unseen = target.unseen_count();
-    let label = g
-        .limit_stack
-        .last()
-        .map(|f| f.label.clone())
-        .unwrap_or_default();
-    let depth = g.limit_stack.len();
-    g.ring.push_with_version(ver, target);
-    let res = ViewLimitResult {
-        snap: ver,
-        total: new_total,
-        unread,
-        unseen,
-        removed: prev_total as i64 - new_total as i64,
-        depth,
-        label,
-        unknown: 0,
-        process_count: g.process.len(),
-        prompt_needed: false,
-        available: 0,
-        changed: true,
-        job: None,
+    let Ok(anchor_u32) = u32::try_from(anchor_i64) else {
+        return error_frame(
+            Some(id),
+            RpcErrorCode::InvalidParams,
+            "invalid article id".to_owned(),
+        );
+    };
+
+    let (gid, ephemeral, mode, subthread_aids, has_children) = {
+        let g = match entry_arc.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let aids = g.uncollapsed_snap.subthread_aids(anchor_u32);
+        let has_ch = g
+            .uncollapsed_snap
+            .index_of(Aid::new(anchor_i64))
+            .and_then(|i| g.uncollapsed_snap.entry_at(i))
+            .is_some_and(nnus_thread::SnapshotEntry::has_children);
+        (g.group_id, g.ephemeral, g.mode, aids, has_ch)
+    };
+
+    let (action, advance_unread, can_hide) = match params.mark {
+        ViewThreadKillMarkWire::Killed => {
+            (MarkAction::Killed, true, true)
+        }
+        ViewThreadKillMarkWire::Unread => {
+            (MarkAction::Unread, false, false)
+        }
+        ViewThreadKillMarkWire::Expirable => {
+            (MarkAction::Expirable, true, true)
+        }
+        ViewThreadKillMarkWire::Ticked => {
+            (MarkAction::Tick, false, false)
+        }
+    };
+
+    let (affected, group_unread, xref) = if subthread_aids.is_empty()
+    {
+        (Vec::new(), None, Vec::new())
+    } else if ephemeral {
+        state.views.apply_live_mflags_for_view_ephemeral(
+            params.view,
+            session,
+            &subthread_aids,
+            action,
+        );
+        (to_i64_vec(&subthread_aids), None, Vec::new())
+    } else {
+        let st = Arc::clone(state);
+        let aids_w = subthread_aids.clone();
+        let batch_res = tokio::task::spawn_blocking(move || {
+            with_writer_sync(&st.writer, &st.meta_db_file, |w| {
+                w.apply_mark_batch(gid, aids_w, action)
+            })
+        })
+        .await;
+        let res = match batch_res {
+            Ok(Ok(r)) => r,
+            Ok(Err((code, msg))) => {
+                return error_frame(Some(id), code, msg);
+            }
+            Err(err) => {
+                return error_frame(
+                    Some(id),
+                    RpcErrorCode::InternalError,
+                    format!("view.thread kill failed: {err}"),
+                );
+            }
+        };
+        state.views.apply_live_mflags_for_group(
+            gid,
+            &res.affected_aids,
+            action,
+        );
+        if let Some(set_read) = action.read_effect() {
+            for (sib_gid, sib_aids) in &res.xref_aids {
+                state.views.apply_read_bit_for_group(
+                    GroupId::new(*sib_gid),
+                    sib_aids,
+                    set_read,
+                );
+            }
+        }
+        let mut changed_gids = Vec::with_capacity(1 + res.xref.len());
+        changed_gids.push(gid.get());
+        for &(sg, _) in &res.xref {
+            changed_gids.push(sg);
+        }
+        emit_counts_for_groups(state, &changed_gids, true).await;
+        (to_i64_vec(&res.affected_aids), Some(res.unread), res.xref)
+    };
+
+    // Apply Gnus hide/expand rule for killed subthreads.
+    let want_hide = can_hide
+        && params.hide_killed
+        && mode == ViewMode::Threaded
+        && has_children;
+    let fold_plan = {
+        let g = match entry_arc.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let mut next_c = g.collapsed_aids.clone();
+        let mut fold_changed = false;
+        if want_hide {
+            let already = next_c.contains(&anchor_u32);
+            for d in g.uncollapsed_snap.subthread_all_aids(anchor_u32)
+            {
+                if d != anchor_u32 && next_c.remove(&d) {
+                    fold_changed = true;
+                }
+            }
+            if !already {
+                next_c.insert(anchor_u32);
+                fold_changed = true;
+            }
+        } else {
+            for d in g.uncollapsed_snap.subthread_all_aids(anchor_u32)
+            {
+                if next_c.remove(&d) {
+                    fold_changed = true;
+                }
+            }
+        }
+        fold_changed.then(|| {
+            (
+                Arc::clone(&g.uncollapsed_snap),
+                g.ring.current_version().saturating_add(1),
+                next_c,
+            )
+        })
+    };
+
+    let vis_snap = if let Some((un, next_ver, next_c)) = fold_plan {
+        let vis = match build_visible_async(
+            un,
+            next_ver,
+            mode,
+            next_c.clone(),
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(msg) => {
+                return error_frame(
+                    Some(id),
+                    RpcErrorCode::InternalError,
+                    msg,
+                );
+            }
+        };
+        let mut g = match entry_arc.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let ver = g.ring.current_version().saturating_add(1);
+        g.collapsed_aids = next_c;
+        g.ring.push_with_version(ver, Arc::clone(&vis));
+        (vis, ver)
+    } else {
+        let g = match entry_arc.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let Some(cur) = g.ring.current_arc() else {
+            return error_frame(
+                Some(id),
+                RpcErrorCode::StaleView,
+                format!(
+                    "view {} has no active snapshot",
+                    params.view
+                ),
+            );
+        };
+        (cur, g.ring.current_version())
+    };
+
+    let (vis, ver) = vis_snap;
+    let next_aid = if advance_unread {
+        let from_idx = vis.index_of(Aid::new(anchor_i64));
+        view_step_snapshot(
+            &vis,
+            from_idx,
+            NavDir::Forward,
+            SnapshotNavPred::Unread,
+            1,
+            None,
+        )
+        .and_then(|i| vis.entry_at(i))
+        .map(|e| i64::from(e.aid))
+        .or(Some(anchor_i64))
+    } else {
+        Some(anchor_i64)
+    };
+
+    let mut out = thread_result_from_snap(
+        &vis,
+        ver,
+        mode,
+        next_aid,
+        0,
+        !affected.is_empty() || want_hide,
+    );
+    out.affected = affected;
+    out.group_unread = group_unread;
+    out.xref = xref;
+    response_frame(id, &out, Vec::new())
+}
+
+async fn handle_view_thread_rethread(
+    id: u64,
+    params: &ViewThreadParams,
+    entry_arc: &Arc<StdMutex<ViewEntry>>,
+    state: &Arc<ServerState>,
+) -> RawFrame {
+    let Some(anchor_i64) = params.aid else {
+        return error_frame(
+            Some(id),
+            RpcErrorCode::InvalidParams,
+            "view.thread rethread requires aid".to_owned(),
+        );
+    };
+
+    let setup = {
+        let g = match entry_arc.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let active_aids: Option<HashSet<u32>> =
+            (!g.limit_stack.is_empty()).then(|| {
+                g.uncollapsed_snap
+                    .entries()
+                    .iter()
+                    .map(|e| e.aid)
+                    .collect()
+            });
+        let frame_aid_sets: Vec<(HashSet<u32>, String)> = g
+            .limit_stack
+            .iter()
+            .map(|f| {
+                let set = f
+                    .prev_uncollapsed
+                    .entries()
+                    .iter()
+                    .map(|e| e.aid)
+                    .collect();
+                (set, f.label.clone())
+            })
+            .collect();
+        (
+            g.group_id,
+            g.default_sort,
+            g.active_sort.clone(),
+            g.filter,
+            g.referred_aids.clone(),
+            g.collapsed_aids.clone(),
+            g.header_slab.clone(),
+            g.crossposts.clone(),
+            g.ring.current_version().saturating_add(1),
+            active_aids,
+            frame_aid_sets,
+        )
+    };
+
+    let (
+        gid,
+        default_sort,
+        active_sort,
+        filter,
+        referred,
+        collapsed,
+        slab_opt,
+        crossposts,
+        next_ver,
+        active_aids,
+        frame_aid_sets,
+    ) = setup;
+    let st = Arc::clone(state);
+
+    let rebuilt = tokio::task::spawn_blocking(move || {
+        let _updated =
+            with_writer_sync(&st.writer, &st.meta_db_file, |w| {
+                rethread_thread(w, gid, Aid::new(anchor_i64)).map_err(
+                    |e| {
+                        nnus_store::StoreError::InvalidInput(
+                            e.to_string(),
+                        )
+                    },
+                )
+            })?;
+        with_reader_sync(&st.readers, &st.meta_db_file, |reader| {
+            let empty_c: HashSet<u32> = HashSet::new();
+            let (mut new_base, new_slab) = if slab_opt.is_some() {
+                let s = ThreadSnapshot::build_filtered_with_extras(
+                    reader,
+                    gid,
+                    next_ver,
+                    ViewMode::Threaded,
+                    default_sort,
+                    &empty_c,
+                    filter,
+                    &referred,
+                )
+                .map_err(|e| {
+                    (RpcErrorCode::StoreError, e.to_string())
+                })?;
+                (s, slab_opt)
+            } else {
+                let (s, sb) =
+                    ThreadSnapshot::build_filtered_with_headers(
+                        reader,
+                        gid,
+                        next_ver,
+                        ViewMode::Threaded,
+                        default_sort,
+                        &empty_c,
+                        filter,
+                        &referred,
+                    )
+                    .map_err(|e| {
+                        (RpcErrorCode::StoreError, e.to_string())
+                    })?;
+                (s, Some(Arc::new(sb)))
+            };
+            if let Some(ref sspec) = active_sort {
+                new_base = new_base
+                    .resort(
+                        next_ver,
+                        sspec,
+                        new_slab.as_deref(),
+                        reader,
+                        crossposts.as_deref(),
+                    )
+                    .map_err(|e| {
+                        (RpcErrorCode::StoreError, e.to_string())
+                    })?
+                    .snapshot;
+            }
+            let base_arc = Arc::new(new_base);
+            let uncollapsed_arc = match active_aids {
+                Some(ref keep_set) => {
+                    let mask: Vec<bool> = base_arc
+                        .entries()
+                        .iter()
+                        .map(|e| keep_set.contains(&e.aid))
+                        .collect();
+                    Arc::new(
+                        base_arc
+                            .derive_subset(next_ver, &mask, &empty_c),
+                    )
+                }
+                None => Arc::clone(&base_arc),
+            };
+            let new_frames: Vec<(Arc<ThreadSnapshot>, String)> =
+                frame_aid_sets
+                    .into_iter()
+                    .map(|(set, label)| {
+                        let mask: Vec<bool> = base_arc
+                            .entries()
+                            .iter()
+                            .map(|e| set.contains(&e.aid))
+                            .collect();
+                        let snap = Arc::new(base_arc.derive_subset(
+                            next_ver, &mask, &empty_c,
+                        ));
+                        (snap, label)
+                    })
+                    .collect();
+            let visible = visible_from_uncollapsed(
+                &uncollapsed_arc,
+                next_ver,
+                ViewMode::Threaded,
+                &collapsed,
+            );
+            Ok((
+                base_arc,
+                uncollapsed_arc,
+                visible,
+                new_slab,
+                new_frames,
+            ))
+        })
+    })
+    .await;
+
+    let (base_arc, uncollapsed_arc, visible, new_slab, new_frames) =
+        match rebuilt {
+            Ok(Ok(q)) => q,
+            Ok(Err((code, msg))) => {
+                return error_frame(Some(id), code, msg);
+            }
+            Err(err) => {
+                return error_frame(
+                    Some(id),
+                    RpcErrorCode::InternalError,
+                    format!("rethread task failed: {err}"),
+                );
+            }
+        };
+
+    let res = {
+        let mut g = match entry_arc.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let ver = g.ring.current_version().saturating_add(1);
+        let sgen = g.sort_gen;
+        g.mode = ViewMode::Threaded;
+        g.base_snap = base_arc;
+        g.base_sort_gen = sgen;
+        g.uncollapsed_snap = uncollapsed_arc;
+        g.header_slab = new_slab;
+        g.limit_stack = new_frames
+            .into_iter()
+            .map(|(prev_uncollapsed, label)| LimitFrame {
+                prev_uncollapsed,
+                sort_gen: sgen,
+                label,
+            })
+            .collect();
+        let out = thread_result_from_snap(
+            &visible,
+            ver,
+            ViewMode::Threaded,
+            Some(anchor_i64),
+            0,
+            true,
+        );
+        g.ring.push_with_version(ver, visible);
+        out
+    };
+    response_frame(id, &res, Vec::new())
+}
+
+fn fresh_random_seed() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let seq = RANDOM_SORT_SEQ.fetch_add(1, Ordering::Relaxed);
+    nanos ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+fn format_sort_label(
+    by: ViewSortByWire,
+    reverse: bool,
+    header: Option<&str>,
+) -> String {
+    if by == ViewSortByWire::Original {
+        return String::new();
+    }
+    let rev = if reverse { " rev" } else { "" };
+    match by {
+        ViewSortByWire::Number => format!("number{rev}"),
+        ViewSortByWire::MostRecentNumber => {
+            format!("recent-num{rev}")
+        }
+        ViewSortByWire::Date => format!("date{rev}"),
+        ViewSortByWire::MostRecentDate => format!("recent-date{rev}"),
+        ViewSortByWire::Author => format!("author{rev}"),
+        ViewSortByWire::Recipient => format!("recipient{rev}"),
+        ViewSortByWire::Subject => format!("subject{rev}"),
+        ViewSortByWire::Lines => format!("lines{rev}"),
+        ViewSortByWire::Chars => format!("chars{rev}"),
+        ViewSortByWire::Newsgroups => format!("newsgroups{rev}"),
+        ViewSortByWire::Extra => {
+            format!("extra:{}{rev}", header.unwrap_or(""))
+        }
+        ViewSortByWire::Marks => format!("marks{rev}"),
+        ViewSortByWire::Random => format!("random{rev}"),
+        ViewSortByWire::Original | ViewSortByWire::Score => {
+            String::new()
+        }
+    }
+}
+
+/// Handle `view.sort` (`C-c C-s *` in-memory Summary sorting).
+pub(crate) async fn handle_view_sort(
+    id: u64,
+    params_val: serde_json::Value,
+    state: &Arc<ServerState>,
+    session: &str,
+) -> RawFrame {
+    let params: ViewSortParams =
+        match serde_json::from_value(params_val) {
+            Ok(p) => p,
+            Err(err) => {
+                return error_frame(
+                    Some(id),
+                    RpcErrorCode::InvalidParams,
+                    format!("invalid view.sort params: {err}"),
+                );
+            }
+        };
+
+    if params.by == ViewSortByWire::Score {
+        return error_frame(
+            Some(id),
+            RpcErrorCode::Unsupported,
+            "Sorting by score is not yet implemented".to_owned(),
+        );
+    }
+
+    let extra_header = params
+        .header
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if params.by == ViewSortByWire::Extra && extra_header.is_none() {
+        return error_frame(
+            Some(id),
+            RpcErrorCode::InvalidParams,
+            "extra header name is required for view.sort by extra"
+                .to_owned(),
+        );
+    }
+
+    let Some(entry_arc) = state.views.get_owned(params.view, session)
+    else {
+        return error_frame(
+            Some(id),
+            RpcErrorCode::StaleView,
+            format!("view {} is closed or invalid", params.view),
+        );
+    };
+
+    let (
+        gid,
+        mode,
+        default_sort,
+        uncollapsed,
+        collapsed,
+        slab_opt,
+        cached_cp,
+        next_ver,
+    ) = {
+        let g = match entry_arc.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if g.ring.current_arc().is_none() {
+            return error_frame(
+                Some(id),
+                RpcErrorCode::StaleView,
+                format!(
+                    "view {} has no active snapshot",
+                    params.view
+                ),
+            );
+        }
+        (
+            g.group_id,
+            g.mode,
+            g.default_sort,
+            Arc::clone(&g.uncollapsed_snap),
+            g.collapsed_aids.clone(),
+            g.header_slab.clone(),
+            g.crossposts.clone(),
+            g.ring.current_version().saturating_add(1),
+        )
+    };
+
+    let effective_reverse = if params.by == ViewSortByWire::Original {
+        false
+    } else {
+        params.reverse
+    };
+    let sort_key = match params.by {
+        ViewSortByWire::Number => SortKey::Number,
+        ViewSortByWire::MostRecentNumber => SortKey::MostRecentNumber,
+        ViewSortByWire::Date => SortKey::Date,
+        ViewSortByWire::MostRecentDate => SortKey::MostRecentDate,
+        ViewSortByWire::Author => SortKey::Author,
+        ViewSortByWire::Recipient => SortKey::Recipient,
+        ViewSortByWire::Subject => SortKey::Subject,
+        ViewSortByWire::Lines => SortKey::Lines,
+        ViewSortByWire::Chars => SortKey::Chars,
+        ViewSortByWire::Newsgroups => SortKey::Newsgroups,
+        ViewSortByWire::Extra => {
+            SortKey::Extra(extra_header.clone().unwrap_or_default())
+        }
+        ViewSortByWire::Marks => SortKey::Marks,
+        ViewSortByWire::Random => SortKey::Random,
+        ViewSortByWire::Original | ViewSortByWire::Score => {
+            SortKey::Original(default_sort)
+        }
+    };
+    let spec = SortSpec {
+        key: sort_key,
+        reverse: effective_reverse,
+        case_fold: params.case_fold,
+        seed: params.seed.unwrap_or_else(fresh_random_seed),
+    };
+    let need_cp = params.by == ViewSortByWire::Newsgroups
+        || (params.by == ViewSortByWire::Extra
+            && extra_header.as_deref().is_some_and(|h| {
+                h.eq_ignore_ascii_case("newsgroups")
+            }));
+
+    let db_path = state.meta_db_file.clone();
+    let readers = Arc::clone(&state.readers);
+    let spec_bg = spec.clone();
+
+    let sorted = tokio::task::spawn_blocking(move || {
+        with_reader_sync(&readers, &db_path, |reader| {
+            let cp_arc = if need_cp {
+                match cached_cp {
+                    Some(c) => Some(c),
+                    None => {
+                        let loaded = reader
+                            .group_crosspost_names(
+                                gid,
+                                uncollapsed.epoch,
+                            )
+                            .map_err(map_store_err)?;
+                        Some(Arc::new(loaded))
+                    }
+                }
+            } else {
+                cached_cp
+            };
+            let outcome = uncollapsed
+                .resort(
+                    next_ver,
+                    &spec_bg,
+                    slab_opt.as_deref(),
+                    reader,
+                    cp_arc.as_deref(),
+                )
+                .map_err(|e| {
+                    (RpcErrorCode::StoreError, e.to_string())
+                })?;
+            let new_un = Arc::new(outcome.snapshot);
+            let visible = visible_from_uncollapsed(
+                &new_un, next_ver, mode, &collapsed,
+            );
+            Ok((new_un, visible, cp_arc, outcome.unknown))
+        })
+    })
+    .await;
+
+    let (new_un, visible, cp_arc, unknown) = match sorted {
+        Ok(Ok(q)) => q,
+        Ok(Err((code, msg))) => {
+            return error_frame(Some(id), code, msg);
+        }
+        Err(err) => {
+            return error_frame(
+                Some(id),
+                RpcErrorCode::InternalError,
+                format!("view.sort task failed: {err}"),
+            );
+        }
+    };
+
+    let label = format_sort_label(
+        params.by,
+        effective_reverse,
+        extra_header.as_deref(),
+    );
+    let res = {
+        let mut g = match entry_arc.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let ver = g.ring.current_version().saturating_add(1);
+        g.sort_gen = g.sort_gen.saturating_add(1);
+        if params.by == ViewSortByWire::Original {
+            g.active_sort = None;
+        } else {
+            g.active_sort = Some(spec);
+        }
+        if g.limit_stack.is_empty() {
+            g.base_snap = Arc::clone(&new_un);
+            g.base_sort_gen = g.sort_gen;
+        }
+        g.uncollapsed_snap = new_un;
+        if cp_arc.is_some() {
+            g.crossposts = cp_arc;
+        }
+        let total = visible.len();
+        let unread = visible.unread_count();
+        let unseen = visible.unseen_count();
+        g.ring.push_with_version(ver, visible);
+        ViewSortResult {
+            snap: ver,
+            total,
+            unread,
+            unseen,
+            by: params.by,
+            reverse: effective_reverse,
+            label,
+            unknown,
+        }
     };
     response_frame(id, &res, Vec::new())
 }

@@ -88,7 +88,8 @@ use crate::topics::{
 use crate::views::{
     ViewManager, handle_marks_apply, handle_view_close,
     handle_view_limit_pop, handle_view_limit_push, handle_view_next,
-    handle_view_open, handle_view_process, handle_view_window,
+    handle_view_open, handle_view_process, handle_view_sort,
+    handle_view_thread, handle_view_window,
 };
 
 const MAX_CONCURRENT_SESSIONS: usize = 64;
@@ -196,6 +197,8 @@ impl MethodRegistry {
         reg.register("view.process", dispatch_view_process);
         reg.register("view.limit.push", dispatch_view_limit_push);
         reg.register("view.limit.pop", dispatch_view_limit_pop);
+        reg.register("view.thread", dispatch_view_thread);
+        reg.register("view.sort", dispatch_view_sort);
         reg.register("marks.apply", dispatch_marks_apply);
         reg
     }
@@ -272,6 +275,32 @@ fn dispatch_view_limit_pop<'a>(
     _blob: Vec<u8>,
 ) -> HandlerFuture<'a> {
     Box::pin(handle_view_limit_pop(
+        ctx.id,
+        params,
+        ctx.state,
+        ctx.session_id,
+    ))
+}
+
+fn dispatch_view_thread<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_view_thread(
+        ctx.id,
+        params,
+        ctx.state,
+        ctx.session_id,
+    ))
+}
+
+fn dispatch_view_sort<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_view_sort(
         ctx.id,
         params,
         ctx.state,
