@@ -26,6 +26,7 @@ ELISP_CHECK_FILES = \
 	build-aux/check-elisp.el \
 	test/lisp/run-tests.el \
 	test/lisp/nnus-tests.el \
+	test/lisp/nnus-article-tests.el \
 	test/lisp/nnus-env-tests.el \
 	test/lisp/nnus-ipc-tests.el \
 	test/lisp/nnus-window-tests.el \
@@ -154,6 +155,7 @@ EXTRA_DIST = \
 	test/bench/benches/thread.rs \
 	test/bench/nnus-bench.el \
 	test/bench/src/lib.rs \
+	test/lisp/nnus-article-tests.el \
 	test/lisp/nnus-env-tests.el \
 	test/lisp/nnus-group-tests.el \
 	test/lisp/nnus-ipc-tests.el \

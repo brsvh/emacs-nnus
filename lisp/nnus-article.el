@@ -90,8 +90,8 @@
 (defvar nnus-article--url-regexp
   (concat
    "\\(\\(?:https?\\|ftp\\|news\\|nntp\\)://"
-   "[^ \t\n\r<>\"'()\\[\\]{}]+\\|"
-   "mailto:[^ \t\n\r<>\"'()\\[\\]{}]+\\)")
+   "[^] \t\n\r<>\"'()[{}]+\\|"
+   "mailto:[^] \t\n\r<>\"'()[{}]+\\)")
   "Regexp matching clickable URLs inside article prose.")
 
 (defvar nnus-article--own-keys

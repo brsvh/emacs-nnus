@@ -11,6 +11,24 @@ interfaces.
 
 ** Emacs frontend (nnus.el)
 
+*** Block-widget Article view, key delegation, and Summary reading.
+Added 'nnus-article.el' implementing '*nnus-article*'
+('nnus-article-mode') rendered with flat top-level TextUI custom block
+widgets: prose soft-wraps in ':textui-layout' via 'nnus-wrap-text',
+diffs and code stay verbatim with line-budgeted syntax highlighting,
+long quotes and oversized parts fold behind clickable toggle buttons,
+URLs render as clickable buttons ('RET', '<mouse-2>', 'u' to copy),
+and unbound keys delegate cleanly to '*nnus-summary*' while preserving
+prefix arguments, 'M-x', and 'C-c'/'C-x'/'C-h' prefixes (with 'C-h k'
+and 'C-h c' resolving delegated Summary sequences).  Extended
+'nnus-summary.el' with 67 article selection, paging, history, header
+toggling, charset override, raw display, URL browsing, button
+navigation, and cross-article regexp search bindings, plus
+non-blocking async cold-cache loading and user options
+'nnus-auto-select-first', 'nnus-auto-select-next',
+'nnus-paging-select-next', 'nnus-summary-stop-at-end-of-message', and
+'nnus-article-*'.
+
 *** Summary article marking, Process/Prefix (`#`), and catch-up.
 Extended 'nnus-summary.el' with 82 marking, workset, and catch-up
 bindings aligned with Gnus defaults: forward/backward/region/subject
@@ -87,6 +105,16 @@ navigation ('T j', 'T M-n', 'T M-p'), subtree process marks, kill/yank,
 catch-up, sync, and topic-scoped sorting ('T S *').
 
 ** Daemon (nnusd)
+
+*** On-demand article fetch, header/charset modes, and select marks.
+Extended 'article.get' with 'select', 'view', 'group', 'headers'
+('standard' or 'all'), 'charset' override, and 'fetch' (on-demand
+single-article read-only NNTP body checkout for uncached overview,
+forgotten, or sparse articles, blocking disabled servers).  Selecting
+a plain unread article atomically records 'Read' and 'Seen', propagates
+NNTP Xref siblings, and updates live Summary flags; ticked, dormant,
+expirable, and killed marks are preserved on selection, and ephemeral
+views update live flags in memory without mutating SQLite.
 
 *** Session process marks and batched atomic mark mutations.
 Added 'view.process' (in-memory per-view '#' process marks, undo stack,
