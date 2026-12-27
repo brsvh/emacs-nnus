@@ -41,9 +41,9 @@ pub use reader::{
     FetchSelector, GlobalMarkCounts, GroupDescription,
     GroupEpochInfo, GroupSummary, GroupSyncState, GroupSyncTarget,
     GroupViewMeta, GroupWireRow, MessageLookup, PackFileLocation,
-    PendingBodyTarget, ServerRow, SparseCandidate, StoreReader,
-    SummaryRow, TableStat, TopicMemberRecord, TopicRecord,
-    TopicWireList, VerifyReport,
+    PendingBodyTarget, ReferArticleInfo, ReferServerRow, ServerRow,
+    SparseCandidate, StoreReader, SummaryRow, TableStat,
+    TopicMemberRecord, TopicRecord, TopicWireList, VerifyReport,
 };
 pub use recovery::{RecoveryReport, recover_connection};
 pub use schema::{

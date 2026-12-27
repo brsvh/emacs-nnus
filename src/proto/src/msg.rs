@@ -873,6 +873,141 @@ pub struct ArticlePartResult {
     pub degraded: bool,
 }
 
+/// Mode selector for the `article.refer` RPC.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArticleReferModeWire {
+    /// Refer parent ancestor(s) (`^`, `A ^`, `A r`).
+    Parent,
+    /// Refer all articles in the `References` chain (`A R`).
+    References,
+    /// Refer all articles in the current thread (`A T`).
+    Thread,
+    /// Refer a single article by RFC 5322 `Message-ID` (`M-^`,
+    /// `C-c ^`).
+    Mid,
+}
+
+/// Parameters for the `article.refer` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArticleReferParams {
+    /// Starting article ID (required for `parent`, `references`,
+    /// and `thread`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aid: Option<i64>,
+    /// Referral mode (`parent`, `references`, `thread`, or `mid`).
+    pub mode: ArticleReferModeWire,
+    /// Ancestor hop count for `parent` (default `1`; negative `-N`
+    /// jumps directly to the `|N|`-th ancestor).
+    #[serde(default = "default_refer_depth")]
+    pub depth: i32,
+    /// Maximum remote articles fetched in `thread` mode (default
+    /// `500`).
+    #[serde(default = "default_refer_limit")]
+    pub limit: usize,
+    /// Target RFC 5322 `Message-ID` for `mid` mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mid: Option<String>,
+    /// Active Summary view handle to inject referred articles into.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<u64>,
+    /// Optional group ID when called without an active view handle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<i64>,
+    /// When `true` in `thread` mode, include cross-group thread
+    /// members across the server (`C-u A T`).
+    #[serde(default)]
+    pub server_wide: bool,
+}
+
+/// Result returned by the `article.refer` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArticleReferResult {
+    /// True when completed immediately from local storage or
+    /// cooldown; false when a background NNTP job was dispatched.
+    pub done: bool,
+    /// Singleflight background job ID when `done == false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<u64>,
+    /// Active view handle updated by this referral, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<u64>,
+    /// Updated view snapshot version when `done == true` and a new
+    /// snapshot was pushed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snap: Option<u64>,
+    /// Resolved or newly referred `aid`s.
+    #[serde(default)]
+    pub aids: Vec<i64>,
+    /// Primary landing `aid` (for `parent` and `mid` modes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_aid: Option<i64>,
+    /// Resolved thread root `aid`, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<i64>,
+    /// Count of sparse/forgotten articles upgraded from NNTP.
+    #[serde(default)]
+    pub referred: usize,
+    /// Count of missing articles marked `remote_absent` (`430`).
+    #[serde(default)]
+    pub marked_absent: usize,
+    /// Count of candidates skipped due to 30-day `430` cooldown.
+    #[serde(default)]
+    pub skipped_cooldown: usize,
+    /// True when `thread` referral hit `limit`.
+    #[serde(default)]
+    pub truncated: bool,
+    /// True when the requested target is unavailable on the server
+    /// (`430` or active 30-day cooldown).
+    #[serde(default)]
+    pub remote_absent: bool,
+}
+
+/// Unsolicited `article.referred` event emitted when an
+/// `article.refer` operation finishes and updates thread/view state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArticleReferredEvent {
+    /// Associated background job ID, if dispatched asynchronously.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<u64>,
+    /// Updated Summary view handle, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<u64>,
+    /// Updated snapshot version pushed onto `view`, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snap: Option<u64>,
+    /// Referral mode that produced this event.
+    pub mode: ArticleReferModeWire,
+    /// Resolved or newly referred `aid`s.
+    #[serde(default)]
+    pub aids: Vec<i64>,
+    /// Primary landing `aid` (for `parent` and `mid` modes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_aid: Option<i64>,
+    /// Resolved thread root `aid`, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<i64>,
+    /// Count of sparse/forgotten articles upgraded from NNTP.
+    #[serde(default)]
+    pub referred: usize,
+    /// Count of missing articles marked `remote_absent` (`430`).
+    #[serde(default)]
+    pub marked_absent: usize,
+    /// Count of candidates skipped due to 30-day `430` cooldown.
+    #[serde(default)]
+    pub skipped_cooldown: usize,
+    /// True when `thread` referral hit `limit`.
+    #[serde(default)]
+    pub truncated: bool,
+    /// True when the target could not be fetched (`430`/cooldown).
+    #[serde(default)]
+    pub remote_absent: bool,
+    /// Optional error message when a background refer job failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Result returned by the `stage.stats` RPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StageStatsResult {
@@ -2466,6 +2601,14 @@ const fn default_nav_count() -> usize {
     1
 }
 
+const fn default_refer_depth() -> i32 {
+    1
+}
+
+const fn default_refer_limit() -> usize {
+    500
+}
+
 fn deserialize_explicit_option<'de, D, T>(
     deserializer: D,
 ) -> Result<Option<Option<T>>, D::Error>
@@ -2637,6 +2780,14 @@ mod tests {
             serde_json::from_str(r#"{"view":7}"#)
                 .map_err(|e| e.to_string())?;
         assert!(vc.merge_seen);
+
+        let ar: ArticleReferParams =
+            serde_json::from_str(r#"{"aid":42,"mode":"thread"}"#)
+                .map_err(|e| e.to_string())?;
+        assert_eq!(ar.mode, ArticleReferModeWire::Thread);
+        assert_eq!(ar.depth, 1);
+        assert_eq!(ar.limit, 500);
+        assert!(!ar.server_wide);
         Ok(())
     }
 }

@@ -566,6 +566,40 @@ impl ThreadSnapshot {
         collapsed_roots: &HashSet<u32>,
         filter: SnapshotFilter,
     ) -> Result<Self, ThreadError> {
+        Self::build_filtered_with_extras(
+            reader,
+            group_id,
+            snap,
+            mode,
+            sort,
+            collapsed_roots,
+            filter,
+            &HashSet::new(),
+        )
+    }
+
+    /// Build a versioned DFS or flat snapshot for `group_id` with an
+    /// explicit [`SnapshotFilter`] and session-referred `extra_aids`
+    /// injected even if read, outside `limit_count`, or cross-group.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ThreadError`] if the group does not exist or any
+    /// SQLite query fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "snapshot build accepts mode, sort, filter, extras"
+    )]
+    pub fn build_filtered_with_extras(
+        reader: &StoreReader,
+        group_id: GroupId,
+        snap: u64,
+        mode: ViewMode,
+        sort: SortOrder,
+        collapsed_roots: &HashSet<u32>,
+        filter: SnapshotFilter,
+        extra_aids: &HashSet<u32>,
+    ) -> Result<Self, ThreadError> {
         reader
             .with_conn(|conn| {
                 build_snapshot_in_conn(
@@ -576,6 +610,7 @@ impl ThreadSnapshot {
                     sort,
                     collapsed_roots,
                     filter,
+                    extra_aids,
                 )
             })
             .map_err(ThreadError::from)
@@ -1366,6 +1401,10 @@ fn load_all_group_marks(
     Ok(bms)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal snapshot builder receives view configuration"
+)]
 fn build_snapshot_in_conn(
     conn: &Connection,
     group_id: GroupId,
@@ -1374,6 +1413,7 @@ fn build_snapshot_in_conn(
     sort: SortOrder,
     collapsed_roots: &HashSet<u32>,
     filter: SnapshotFilter,
+    extra_aids: &HashSet<u32>,
 ) -> Result<ThreadSnapshot, nnus_store::StoreError> {
     let epoch: i64 = conn
         .query_row(
@@ -1487,16 +1527,21 @@ fn build_snapshot_in_conn(
         }
     }
 
-    // Preserve extra ticked / dormant rows when `Y t` or `Y d`
-    // requests pulling them into a capped or unread-only view.
+    // Preserve extra ticked / dormant / referred rows when `Y t`,
+    // `Y d`, or `article.refer` pulls them into a capped or
+    // unread-only view.
     let mut forced_extra: Vec<RawRow> = Vec::new();
-    if filter.include_all_ticked || filter.include_all_dormant {
+    if filter.include_all_ticked
+        || filter.include_all_dormant
+        || !extra_aids.is_empty()
+    {
         for r in &raw {
             let want_t = filter.include_all_ticked
                 && (r.mflags & MFLAG_TICKED) != 0;
             let want_d = filter.include_all_dormant
                 && (r.mflags & MFLAG_DORMANT) != 0;
-            if want_t || want_d {
+            let want_e = extra_aids.contains(&r.aid);
+            if want_t || want_d || want_e {
                 forced_extra.push(RawRow {
                     aid: r.aid,
                     num: r.num,
@@ -1567,11 +1612,70 @@ fn build_snapshot_in_conn(
             raw.sort_unstable_by_key(|r| (r.num, r.aid));
         }
     }
-    if filter.is_filtered() {
+    if filter.is_filtered() || !extra_aids.is_empty() {
         aid_to_raw.clear();
-        aid_to_raw.reserve(raw.len());
+        aid_to_raw.reserve(raw.len() + extra_aids.len());
         for (idx, r) in raw.iter().enumerate() {
             aid_to_raw.insert(r.aid, idx);
+        }
+    }
+    // Pull in cross-group or external referred articles (`artnum=0`)
+    // that are not members of this group's `group_article` table.
+    if !extra_aids.is_empty() {
+        let mut ext_ids: Vec<u32> = extra_aids
+            .iter()
+            .copied()
+            .filter(|id| !aid_to_raw.contains_key(id))
+            .collect();
+        ext_ids.sort_unstable();
+        if !ext_ids.is_empty() {
+            let mut sel = conn.prepare_cached(concat!(
+                "SELECT id, COALESCE(parent, 0), ",
+                "COALESCE(root, id), COALESCE(date, 0), ",
+                "thread_flags, state ",
+                "FROM article WHERE id = ?1"
+            ))?;
+            for need in ext_ids {
+                let fetched: Option<(i64, i64, i64, i64, i64, i64)> =
+                    sel.query_row([i64::from(need)], |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    })
+                    .optional()?;
+                if let Some((aid, par, root, date, tflags, state)) =
+                    fetched
+                    && let Ok(aid32) = u32::try_from(aid)
+                    && !aid_to_raw.contains_key(&aid32)
+                {
+                    let par32 = u32::try_from(par).unwrap_or(0);
+                    let root32 = u32::try_from(root).unwrap_or(aid32);
+                    let mut mflags = 0u16;
+                    if state == 0 {
+                        mflags |= MFLAG_SPARSE;
+                    } else if state == 2 {
+                        mflags |= MFLAG_FETCHED;
+                    } else if state == 3 {
+                        mflags |= MFLAG_PERSISTENT | MFLAG_FETCHED;
+                    }
+                    let idx = raw.len();
+                    aid_to_raw.insert(aid32, idx);
+                    raw.push(RawRow {
+                        aid: aid32,
+                        num: 0,
+                        parent: par32,
+                        root: root32,
+                        date,
+                        tflags: (tflags & 0x00ff) as u16,
+                        mflags,
+                    });
+                }
+            }
         }
     }
 

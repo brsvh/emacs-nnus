@@ -449,6 +449,40 @@ pub struct SparseCandidate {
     pub checked_at: Option<i64>,
 }
 
+/// Compact article metadata row used during online referral planning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReferArticleInfo {
+    /// Global article identifier (`article.id`).
+    pub aid: i64,
+    /// Normalized `Message-ID` (without angle brackets).
+    pub mid: String,
+    /// Residency state (`0..=3`).
+    pub state: i64,
+    /// Extended flags (`XFLAG_*`).
+    pub xflags: i64,
+    /// Direct thread parent `article.id`, if linked.
+    pub parent: Option<i64>,
+    /// Thread root `article.id`, if assigned.
+    pub root: Option<i64>,
+    /// Arrival / last `430` check Unix timestamp.
+    pub arrived: Option<i64>,
+    /// Encoded `[i64]` `References` hash blob, if stored.
+    pub refs: Option<Vec<u8>>,
+}
+
+/// NNTP server resolution row used during online referral planning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReferServerRow {
+    /// Server identifier (`server.id`).
+    pub sid: i64,
+    /// Server name (`server.name`).
+    pub name: String,
+    /// Redacted server configuration JSON (`server.config`).
+    pub config: String,
+    /// Persisted server state (`SERVER_STATE_*`).
+    pub db_state: i64,
+}
+
 /// Sync watermark and bitmap snapshot for one group.
 #[derive(Debug, Clone)]
 pub struct GroupSyncState {
@@ -2121,6 +2155,354 @@ impl StoreReader {
                 });
             }
             cur = row.parent;
+        }
+        Ok(out)
+    }
+
+    /// Fetch compact metadata for `aid` needed by referral planning.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn refer_article_info(
+        &self,
+        aid: Aid,
+    ) -> Result<Option<ReferArticleInfo>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(concat!(
+            "SELECT id, mid, state, xflags, parent, root, ",
+            "arrived, refs FROM article WHERE id = ?1"
+        ))?;
+        let row = stmt
+            .query_row([aid.get()], |r| {
+                Ok(ReferArticleInfo {
+                    aid: r.get(0)?,
+                    mid: r.get(1)?,
+                    state: r.get(2)?,
+                    xflags: r.get(3)?,
+                    parent: r.get(4)?,
+                    root: r.get(5)?,
+                    arrived: r.get(6)?,
+                    refs: r.get(7)?,
+                })
+            })
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Fetch compact referral metadata by normalized `Message-ID`
+    /// using the indexed `(mid_h, mid)` double-column lookup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn refer_article_by_mid(
+        &self,
+        norm_mid: &str,
+    ) -> Result<Option<ReferArticleInfo>, StoreError> {
+        let mh = mid_hash(norm_mid);
+        let mut stmt = self.conn.prepare_cached(concat!(
+            "SELECT id, mid, state, xflags, parent, root, ",
+            "arrived, refs FROM article ",
+            "WHERE mid_h = ?1 AND mid = ?2"
+        ))?;
+        let row = stmt
+            .query_row((mh, norm_mid), |r| {
+                Ok(ReferArticleInfo {
+                    aid: r.get(0)?,
+                    mid: r.get(1)?,
+                    state: r.get(2)?,
+                    xflags: r.get(3)?,
+                    parent: r.get(4)?,
+                    root: r.get(5)?,
+                    arrived: r.get(6)?,
+                    refs: r.get(7)?,
+                })
+            })
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Fetch referral metadata rows matching any hash in `hashes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn refer_articles_by_mid_hashes(
+        &self,
+        hashes: &[i64],
+    ) -> Result<Vec<ReferArticleInfo>, StoreError> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare_cached(concat!(
+            "SELECT id, mid, state, xflags, parent, root, ",
+            "arrived, refs FROM article WHERE mid_h = ?1"
+        ))?;
+        let mut out = Vec::new();
+        for &h in hashes {
+            let rows = stmt.query_map([h], |r| {
+                Ok(ReferArticleInfo {
+                    aid: r.get(0)?,
+                    mid: r.get(1)?,
+                    state: r.get(2)?,
+                    xflags: r.get(3)?,
+                    parent: r.get(4)?,
+                    root: r.get(5)?,
+                    arrived: r.get(6)?,
+                    refs: r.get(7)?,
+                })
+            })?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Resolve the owning NNTP server for a referral request from
+    /// `group_id`, `aid`, or optionally the first configured NNTP
+    /// server.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn refer_resolve_nntp_server(
+        &self,
+        group_id: Option<GroupId>,
+        aid: Option<Aid>,
+        allow_fallback_any: bool,
+    ) -> Result<Option<ReferServerRow>, StoreError> {
+        if let Some(gid) = group_id
+            && let Some(row) = self
+                .conn
+                .query_row(
+                    concat!(
+                        "SELECT s.id, s.name, s.config, s.state ",
+                        "FROM group_info g ",
+                        "JOIN server s ON s.id = g.server ",
+                        "WHERE g.id = ?1 AND s.kind = 'nntp'"
+                    ),
+                    [gid.get()],
+                    |r| {
+                        Ok(ReferServerRow {
+                            sid: r.get(0)?,
+                            name: r.get(1)?,
+                            config: r.get(2)?,
+                            db_state: r.get(3)?,
+                        })
+                    },
+                )
+                .optional()?
+        {
+            return Ok(Some(row));
+        }
+        if let Some(a) = aid
+            && let Some(row) = self
+                .conn
+                .query_row(
+                    concat!(
+                        "SELECT s.id, s.name, s.config, s.state ",
+                        "FROM group_article ga ",
+                        "JOIN group_info g ON g.id = ga.grp ",
+                        "JOIN server s ON s.id = g.server ",
+                        "WHERE ga.aid = ?1 AND s.kind = 'nntp' ",
+                        "ORDER BY ga.grp ASC LIMIT 1"
+                    ),
+                    [a.get()],
+                    |r| {
+                        Ok(ReferServerRow {
+                            sid: r.get(0)?,
+                            name: r.get(1)?,
+                            config: r.get(2)?,
+                            db_state: r.get(3)?,
+                        })
+                    },
+                )
+                .optional()?
+        {
+            return Ok(Some(row));
+        }
+        if allow_fallback_any {
+            return Ok(self
+                .conn
+                .query_row(
+                    concat!(
+                        "SELECT id, name, config, state ",
+                        "FROM server WHERE kind = 'nntp' ",
+                        "ORDER BY id ASC LIMIT 1"
+                    ),
+                    [],
+                    |r| {
+                        Ok(ReferServerRow {
+                            sid: r.get(0)?,
+                            name: r.get(1)?,
+                            config: r.get(2)?,
+                            db_state: r.get(3)?,
+                        })
+                    },
+                )
+                .optional()?);
+        }
+        Ok(None)
+    }
+
+    /// Return `COALESCE(root, id)` for `aid`, or `None` if absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn refer_article_root(
+        &self,
+        aid: Aid,
+    ) -> Result<Option<i64>, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                concat!(
+                    "SELECT COALESCE(root, id) ",
+                    "FROM article WHERE id = ?1"
+                ),
+                [aid.get()],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Return all `Sparse` or `Forgotten` candidates in the thread
+    /// rooted at `root_id`, ordered by `id ASC`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn refer_thread_sparse_members(
+        &self,
+        root_id: i64,
+    ) -> Result<Vec<SparseCandidate>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(concat!(
+            "SELECT id, mid, xflags, arrived FROM article ",
+            "WHERE (root = ?1 OR id = ?1) ",
+            "AND (state = ?2 OR (state = ?3 ",
+            "AND (xflags & ?4) <> 0)) ",
+            "ORDER BY id ASC"
+        ))?;
+        let rows = stmt.query_map(
+            (
+                root_id,
+                ArticleState::Sparse.as_i64(),
+                ArticleState::Overview.as_i64(),
+                XFLAG_FORGOTTEN,
+            ),
+            |r| {
+                Ok(SparseCandidate {
+                    aid: Aid::new(r.get(0)?),
+                    mid: r.get(1)?,
+                    xflags: r.get(2)?,
+                    checked_at: r.get(3)?,
+                })
+            },
+        )?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Return readable (`state > 1` or non-forgotten `Overview`)
+    /// article IDs belonging to thread `root_id`, scoped to either
+    /// `group_id` (plus external referred articles) or all groups on
+    /// `server_id` when `server_wide` is `true`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn refer_thread_readable_aids(
+        &self,
+        root_id: i64,
+        group_id: Option<GroupId>,
+        server_id: Option<i64>,
+        server_wide: bool,
+    ) -> Result<Vec<i64>, StoreError> {
+        let mut out = Vec::new();
+        if server_wide {
+            if let Some(sid) = server_id {
+                let mut stmt = self.conn.prepare_cached(concat!(
+                    "SELECT a.id FROM article a ",
+                    "WHERE (a.root = ?1 OR a.id = ?1) ",
+                    "AND (a.state > 1 ",
+                    "OR (a.state = 1 AND (a.xflags & ?2) = 0)) ",
+                    "AND (NOT EXISTS (",
+                    "SELECT 1 FROM group_article ga ",
+                    "WHERE ga.aid = a.id) ",
+                    "OR EXISTS (",
+                    "SELECT 1 FROM group_article ga ",
+                    "JOIN group_info g ON g.id = ga.grp ",
+                    "AND g.epoch = ga.epoch ",
+                    "WHERE ga.aid = a.id AND g.server = ?3)) ",
+                    "ORDER BY COALESCE(a.date, 0) ASC, a.id ASC"
+                ))?;
+                let rows = stmt.query_map(
+                    (root_id, XFLAG_FORGOTTEN, sid),
+                    |r| r.get::<_, i64>(0),
+                )?;
+                for r in rows {
+                    out.push(r?);
+                }
+            } else {
+                let mut stmt = self.conn.prepare_cached(concat!(
+                    "SELECT a.id FROM article a ",
+                    "WHERE (a.root = ?1 OR a.id = ?1) ",
+                    "AND (a.state > 1 ",
+                    "OR (a.state = 1 AND (a.xflags & ?2) = 0)) ",
+                    "ORDER BY COALESCE(a.date, 0) ASC, a.id ASC"
+                ))?;
+                let rows = stmt
+                    .query_map((root_id, XFLAG_FORGOTTEN), |r| {
+                        r.get::<_, i64>(0)
+                    })?;
+                for r in rows {
+                    out.push(r?);
+                }
+            }
+        } else if let Some(gid) = group_id {
+            let mut stmt = self.conn.prepare_cached(concat!(
+                "SELECT a.id FROM article a ",
+                "WHERE (a.root = ?1 OR a.id = ?1) ",
+                "AND (a.state > 1 ",
+                "OR (a.state = 1 AND (a.xflags & ?2) = 0)) ",
+                "AND (EXISTS (",
+                "SELECT 1 FROM group_article ga ",
+                "JOIN group_info g ON g.id = ga.grp ",
+                "AND g.epoch = ga.epoch ",
+                "WHERE ga.aid = a.id AND g.id = ?3) ",
+                "OR NOT EXISTS (",
+                "SELECT 1 FROM group_article ga ",
+                "WHERE ga.aid = a.id)) ",
+                "ORDER BY COALESCE(a.date, 0) ASC, a.id ASC"
+            ))?;
+            let rows = stmt.query_map(
+                (root_id, XFLAG_FORGOTTEN, gid.get()),
+                |r| r.get::<_, i64>(0),
+            )?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare_cached(concat!(
+                "SELECT a.id FROM article a ",
+                "WHERE (a.root = ?1 OR a.id = ?1) ",
+                "AND (a.state > 1 ",
+                "OR (a.state = 1 AND (a.xflags & ?2) = 0)) ",
+                "ORDER BY COALESCE(a.date, 0) ASC, a.id ASC"
+            ))?;
+            let rows = stmt
+                .query_map((root_id, XFLAG_FORGOTTEN), |r| {
+                    r.get::<_, i64>(0)
+                })?;
+            for r in rows {
+                out.push(r?);
+            }
         }
         Ok(out)
     }

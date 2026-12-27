@@ -71,6 +71,7 @@ use crate::groups::{
     with_writer_sync,
 };
 use crate::jobs::{JobCoordinator, spawn_periodic_scheduler};
+use crate::refer::handle_article_refer;
 use crate::runtime::{DaemonPaths, InstanceLock};
 use crate::servers::{
     handle_group_bogus, handle_server_browse, handle_server_close,
@@ -157,6 +158,7 @@ impl MethodRegistry {
         reg.register("article.get", dispatch_article_get);
         reg.register("article.raw", dispatch_article_raw);
         reg.register("article.part", dispatch_article_part);
+        reg.register("article.refer", dispatch_article_refer);
         reg.register("group.list", dispatch_group_list);
         reg.register("group.describe", dispatch_group_describe);
         reg.register("sync.now", dispatch_sync_now);
@@ -600,6 +602,18 @@ fn dispatch_article_part<'a>(
             stage_sess.as_deref(),
         )
         .await
+    })
+}
+
+fn dispatch_article_refer<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(async move {
+        let sess_id = ctx.session_id.to_owned();
+        handle_article_refer(ctx.id, params, ctx.state, &sess_id)
+            .await
     })
 }
 
@@ -2890,6 +2904,17 @@ fn load_raw_article_with_reader(
         ));
     };
     read_cached_article(reader, &rec, loc)
+}
+
+/// Read raw RFC 5322 bytes for `aid` when already cached in `.nnpk`,
+/// returning `None` if uncached or unreadable.
+pub(crate) fn load_cached_raw_bytes(
+    reader: &StoreReader,
+    aid: Aid,
+) -> Option<Vec<u8>> {
+    load_raw_article_with_reader(reader, aid)
+        .ok()
+        .map(|a| a.raw)
 }
 
 fn read_cached_article(

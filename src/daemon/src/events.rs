@@ -20,7 +20,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use nnus_proto::{
-    EventEnvelope, FrameKind, GroupCountsEvent,
+    ArticleReferredEvent, EventEnvelope, FrameKind, GroupCountsEvent,
     GroupDescriptionsEvent, JobStateEvent, RawFrame,
     ServerStateEvent, SyncProgressEvent, ViewGrewEvent,
 };
@@ -161,6 +161,15 @@ impl EventHub {
     /// limiting).
     pub(crate) fn emit_view_grew(&self, ev: ViewGrewEvent) {
         self.emit("view.grew", &ev);
+    }
+
+    /// Broadcast an `article.referred` completion event (never
+    /// dropped by rate limiting).
+    pub(crate) fn emit_article_referred(
+        &self,
+        ev: ArticleReferredEvent,
+    ) {
+        self.emit("article.referred", &ev);
     }
 }
 

@@ -34,9 +34,11 @@ pub use body::{
     ReferArticleReport, ReferBenchReport, ReferConfig, ReferDepth,
     ReferReport, ReferThreadConfig, ReferThreadReport,
     bench_nntp_bodies_readonly, bench_nntp_refer_readonly,
-    download_nntp_article_configured, fetch_nntp_article_configured,
-    fetch_nntp_bodies, persist_downloaded_article, refer_ancestors,
-    refer_article, refer_thread, restore_forgotten_nntp_article,
+    download_nntp_article_configured, extract_raw_reference_mids,
+    fetch_nntp_article_configured, fetch_nntp_bodies,
+    fetch_nntp_mids_pipelined, persist_downloaded_article,
+    persist_referred_articles_batch, refer_ancestors, refer_article,
+    refer_thread, restore_forgotten_nntp_article,
     restore_forgotten_nntp_article_configured,
 };
 pub use error::SyncError;

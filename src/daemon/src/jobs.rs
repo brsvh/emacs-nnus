@@ -48,6 +48,9 @@ pub(crate) enum ServerJobKind {
     SyncOverview,
     /// Historical group backfill (`group.backfill`).
     GroupBackfill,
+    /// On-demand ancestor, thread, or Message-ID referral
+    /// (`article.refer`).
+    ArticleRefer,
 }
 
 impl ServerJobKind {
@@ -58,6 +61,7 @@ impl ServerJobKind {
             Self::GroupDescribe => "group-describe",
             Self::SyncOverview => "sync",
             Self::GroupBackfill => "backfill",
+            Self::ArticleRefer => "refer",
         }
     }
 }

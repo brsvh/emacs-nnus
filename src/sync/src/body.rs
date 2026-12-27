@@ -51,7 +51,9 @@ use xxhash_rust::xxh3::xxh3_128;
 
 use crate::SyncError;
 use crate::nntp::shutdown_writer;
-use crate::runtime::{ResolvedNntpServer, SessionHandle};
+use crate::runtime::{
+    NntpRuntime, ResolvedNntpServer, SessionHandle,
+};
 
 /// Maximum recursive ancestor referral depth.
 pub const MAX_REFER_DEPTH: usize = 74;
@@ -1999,6 +2001,153 @@ pub fn persist_downloaded_article(
             Ok(ArticleFetchOutcome::Fetched(raw))
         }
     }
+}
+
+/// Extract ordered normalized `<Message-ID>` tokens from the raw
+/// RFC 5322 `References` and `In-Reply-To` headers of an article.
+#[must_use]
+pub fn extract_raw_reference_mids(raw: &[u8]) -> Vec<String> {
+    parse_rfc5322_headers(raw, "").ref_mids
+}
+
+/// Download a batch of articles by RFC 5322 `Message-ID` over a
+/// read-only pipelined NNTP connection without holding any
+/// [`StoreWriter`] or cache-pack lock across network I/O.
+///
+/// Each returned entry is `(mid, Some(raw_bytes))` on `220` or
+/// `(mid, None)` on `430`/`420`.  Reused idle connections that fail
+/// with a retryable transport error transparently reopen once on a
+/// fresh connection.
+///
+/// # Errors
+///
+/// Returns [`SyncError`] on connection, authentication, or NNTP
+/// protocol failure.
+pub async fn fetch_nntp_mids_pipelined(
+    runtime: &NntpRuntime,
+    resolved: &ResolvedNntpServer,
+    mids: &[String],
+) -> Result<(Vec<(String, Option<Vec<u8>>)>, VerbAudit), SyncError> {
+    if mids.is_empty() {
+        return Ok((Vec::new(), VerbAudit::default()));
+    }
+    let pool = runtime.pool_for(resolved);
+    let mut sess = SessionHandle::open(
+        &resolved.connect,
+        resolved.auth.as_ref(),
+        Some(&pool),
+    )
+    .await?;
+    let res = match sess
+        .conn_mut()?
+        .article_by_mid_pipelined(mids, MAX_IN_FLIGHT_DEFAULT)
+        .await
+    {
+        Ok(items) => items,
+        Err(err)
+            if sess.is_reused_pooled()
+                && ServerPool::is_retryable_error(&err) =>
+        {
+            sess = sess
+                .reopen_fresh(
+                    &resolved.connect,
+                    resolved.auth.as_ref(),
+                    Some(&pool),
+                )
+                .await?;
+            sess.conn_mut()?
+                .article_by_mid_pipelined(mids, MAX_IN_FLIGHT_DEFAULT)
+                .await?
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let audit = sess.finish().await?;
+    let mapped = res
+        .into_iter()
+        .map(|(m, art)| match art {
+            ArticleResult::Found { raw, .. } => (m, Some(raw)),
+            ArticleResult::NotFound { .. } => (m, None),
+        })
+        .collect();
+    Ok((mapped, audit))
+}
+
+/// Persist a batch of downloaded referred articles and `430` absent
+/// candidates using an existing [`StoreWriter`] (pack flush strictly
+/// before SQLite commit, followed by authoritative thread stitching).
+///
+/// Returns `(referred, marked_absent, provisional_overrides)`.
+/// Callers invoking this from async code must execute it on a
+/// blocking thread and serialize concurrent cache-pack appends.
+///
+/// # Errors
+///
+/// Returns [`SyncError`] on pack, store, or thread-stitching error.
+pub fn persist_referred_articles_batch(
+    writer: &StoreWriter,
+    found: Vec<(Aid, String, Vec<u8>)>,
+    absent: Vec<Aid>,
+    cache_dir: &Path,
+    dict_path: Option<&Path>,
+    now: i64,
+) -> Result<(usize, usize, usize), SyncError> {
+    let mut n_referred = 0usize;
+    let mut n_overrides = 0usize;
+
+    if !found.is_empty() {
+        let mut roller =
+            CachePackRoller::open(writer, cache_dir, dict_path)?;
+        let mut updates = Vec::with_capacity(found.len());
+        let mut stitches = Vec::with_capacity(found.len());
+
+        for (aid, mid, raw) in found {
+            if roller.needs_roll()
+                && let Some(sm) = roller.seal_active()?
+            {
+                n_referred +=
+                    flush_referred_pack(writer, &mut updates, sm)?;
+            }
+            let body_h = xxh3_128(&raw).to_le_bytes();
+            let parsed = parse_rfc5322_headers(&raw, &mid);
+            let rec = roller.append(writer, aid, &raw)?;
+            let (mime_class, extra) = classify_extra(&raw);
+            updates.push(ReferredArticleUpdate {
+                aid,
+                loc: rec.loc,
+                body_h,
+                bytes: i64::from(rec.raw_len),
+                lines: parsed.lines,
+                mime_class,
+                extra,
+                date: parsed.date,
+                subject: parsed.subject,
+                author: parsed.author,
+                refs: parsed.refs_blob,
+                subj_h: parsed.subj_h,
+            });
+            stitches.push(ReferredStitchItem {
+                aid,
+                ref_mids: parsed.ref_mids,
+                refs_malformed: parsed.refs_malformed,
+            });
+        }
+
+        if !updates.is_empty() {
+            let meta = roller.sync_current()?;
+            n_referred +=
+                writer.upgrade_referred_articles(updates, meta)?;
+        }
+        let st = stitch_referred_articles(writer, &stitches)?;
+        n_overrides = st.provisional_overrides;
+    }
+
+    let n_absent = if !absent.is_empty() {
+        writer.mark_remote_absent(absent, now)?
+    } else {
+        0
+    };
+
+    Ok((n_referred, n_absent, n_overrides))
 }
 
 /// Fetch a single uncached NNTP article (`Overview`, `Forgotten`, or

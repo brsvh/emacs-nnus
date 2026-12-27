@@ -67,20 +67,22 @@ struct ViewEntry {
     filter: SnapshotFilter,
     ephemeral: bool,
     collapsed_roots: HashSet<u32>,
+    referred_aids: HashSet<u32>,
     process: ProcessMarkState,
     ring: ViewSnapRing,
     last_access: u64,
 }
 
 #[derive(Debug, Clone)]
-struct RebuildSpec {
-    view_id: u64,
-    group_id: GroupId,
-    mode: ViewMode,
-    sort: SortOrder,
-    filter: SnapshotFilter,
-    collapsed_roots: HashSet<u32>,
-    prev_snap: Arc<ThreadSnapshot>,
+pub(crate) struct RebuildSpec {
+    pub(crate) view_id: u64,
+    pub(crate) group_id: GroupId,
+    pub(crate) mode: ViewMode,
+    pub(crate) sort: SortOrder,
+    pub(crate) filter: SnapshotFilter,
+    pub(crate) collapsed_roots: HashSet<u32>,
+    pub(crate) referred_aids: HashSet<u32>,
+    pub(crate) prev_snap: Arc<ThreadSnapshot>,
 }
 
 /// Manages session-scoped Summary view handles and their 2-version
@@ -133,6 +135,7 @@ impl ViewManager {
             filter,
             ephemeral,
             collapsed_roots: HashSet::new(),
+            referred_aids: HashSet::new(),
             process: ProcessMarkState::new(),
             ring,
             last_access: access,
@@ -249,6 +252,7 @@ impl ViewManager {
                     sort: g.sort,
                     filter: g.filter,
                     collapsed_roots: g.collapsed_roots.clone(),
+                    referred_aids: g.referred_aids.clone(),
                     prev_snap,
                 });
             }
@@ -473,6 +477,57 @@ impl ViewManager {
             mf &= !MFLAG_PROCESSABLE;
         }
         Some(mf)
+    }
+
+    /// Record session-referred `aids` on an owned view and return a
+    /// [`RebuildSpec`] for constructing the next snapshot.
+    pub(crate) fn record_referred_aids(
+        &self,
+        view_id: u64,
+        session: &str,
+        aids: &[u32],
+    ) -> Option<RebuildSpec> {
+        let arc = self.get_owned(view_id, session)?;
+        let mut g = match arc.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        for &aid in aids {
+            if aid > 0 {
+                g.referred_aids.insert(aid);
+            }
+        }
+        let prev_snap = g.ring.current_arc()?;
+        Some(RebuildSpec {
+            view_id: g.id,
+            group_id: g.group_id,
+            mode: g.mode,
+            sort: g.sort,
+            filter: g.filter,
+            collapsed_roots: g.collapsed_roots.clone(),
+            referred_aids: g.referred_aids.clone(),
+            prev_snap,
+        })
+    }
+
+    /// Push a rebuilt snapshot onto `view_id` unconditionally (used
+    /// after session referral updates `referred_aids`), assigning a
+    /// strictly increasing snapshot version under the view lock.
+    pub(crate) fn push_referred_snapshot(
+        &self,
+        view_id: u64,
+        session: &str,
+        mut next_snap: ThreadSnapshot,
+    ) -> Option<u64> {
+        let arc = self.get_owned(view_id, session)?;
+        let mut g = match arc.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let ver = g.ring.current_version().saturating_add(1);
+        next_snap.snap = ver;
+        g.ring.push(next_snap);
+        Some(ver)
     }
 
     #[cfg(test)]
@@ -1811,9 +1866,10 @@ pub(crate) async fn notify_group_updated(
         let prev_ver = spec.prev_snap.snap;
         let prev_snap = Arc::clone(&spec.prev_snap);
         let collapsed = spec.collapsed_roots.clone();
+        let extras = spec.referred_aids.clone();
         let rebuilt = tokio::task::spawn_blocking(move || {
             let reader = StoreReader::open(&db_path).ok()?;
-            let next = ThreadSnapshot::build_filtered(
+            let next = ThreadSnapshot::build_filtered_with_extras(
                 &reader,
                 spec.group_id,
                 next_ver,
@@ -1821,6 +1877,7 @@ pub(crate) async fn notify_group_updated(
                 spec.sort,
                 &collapsed,
                 spec.filter,
+                &extras,
             )
             .ok()?;
             let pending = next
