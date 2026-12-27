@@ -2258,3 +2258,310 @@ fn make_multipart_image_and_pdf() -> Vec<u8> {
     )
     .into_bytes()
 }
+
+#[test]
+fn daemon_concurrent_cold_article_fetch_and_warm_writer()
+-> Result<(), String> {
+    use std::time::Instant;
+
+    use nnus_store::{OverviewRow, StoreReader};
+    use nnus_testkit::mock_nntp::{
+        MockArticle, MockGroup, MockNntpServer, MockNntpState,
+    };
+
+    let nnusd = find_bin("nnusd")?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let mut slow_state = MockNntpState {
+        article_delay_ms: 450,
+        ..MockNntpState::default()
+    };
+    let slow_raw = concat!(
+        "From: Slow <slow@example.org>\r\n",
+        "Subject: Slow article\r\n",
+        "Date: Fri, 26 Dec 2026 08:00:00 +0000\r\n",
+        "Message-ID: <slow-art@test.local>\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+        "Slow remote body.\r\n"
+    )
+    .as_bytes()
+    .to_vec();
+    slow_state
+        .by_mid
+        .insert("<slow-art@test.local>".to_owned(), slow_raw.clone());
+    let mut slow_grp = MockGroup {
+        low: 1,
+        high: 1,
+        ..MockGroup::default()
+    };
+    slow_grp.articles.insert(
+        1,
+        MockArticle {
+            num: 1,
+            subject: "Slow article".to_owned(),
+            from: "Slow <slow@example.org>".to_owned(),
+            date: "Fri, 26 Dec 2026 08:00:00 +0000".to_owned(),
+            message_id: "<slow-art@test.local>".to_owned(),
+            references: String::new(),
+            bytes: slow_raw.len() as i64,
+            lines: 6,
+            xref: None,
+        },
+    );
+    slow_state.groups.insert("g.slow".to_owned(), slow_grp);
+
+    let mut fast_state = MockNntpState::default();
+    let fast_raw = concat!(
+        "From: Fast <fast@example.org>\r\n",
+        "Subject: Fast article\r\n",
+        "Date: Fri, 26 Dec 2026 08:01:00 +0000\r\n",
+        "Message-ID: <fast-art@test.local>\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+        "Fast remote body.\r\n"
+    )
+    .as_bytes()
+    .to_vec();
+    fast_state
+        .by_mid
+        .insert("<fast-art@test.local>".to_owned(), fast_raw.clone());
+    let mut fast_grp = MockGroup {
+        low: 1,
+        high: 1,
+        ..MockGroup::default()
+    };
+    fast_grp.articles.insert(
+        1,
+        MockArticle {
+            num: 1,
+            subject: "Fast article".to_owned(),
+            from: "Fast <fast@example.org>".to_owned(),
+            date: "Fri, 26 Dec 2026 08:01:00 +0000".to_owned(),
+            message_id: "<fast-art@test.local>".to_owned(),
+            references: String::new(),
+            bytes: fast_raw.len() as i64,
+            lines: 6,
+            xref: None,
+        },
+    );
+    fast_state.groups.insert("g.fast".to_owned(), fast_grp);
+
+    let slow_srv = rt
+        .block_on(MockNntpServer::start(slow_state))
+        .map_err(|e| e.to_string())?;
+    let fast_srv = rt
+        .block_on(MockNntpServer::start(fast_state))
+        .map_err(|e| e.to_string())?;
+
+    let work = temp_dir("conc-art");
+    let db = work.join("meta.sqlite");
+    let cache_dir = work.join("cache");
+    let sock = work.join("nnusd.sock");
+    fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
+
+    let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+    let slow_cfg =
+        serde_json::json!({ "endpoint": slow_srv.endpoint() })
+            .to_string();
+    let fast_cfg =
+        serde_json::json!({ "endpoint": fast_srv.endpoint() })
+            .to_string();
+    let s_slow = w
+        .ensure_server("nntp", "slow", &slow_cfg)
+        .map_err(|e| e.to_string())?;
+    let s_fast = w
+        .ensure_server("nntp", "fast", &fast_cfg)
+        .map_err(|e| e.to_string())?;
+    let r_slow = OverviewRow::from_fields(
+        "g.slow",
+        1,
+        "Slow article".to_owned(),
+        "Slow <slow@example.org>".to_owned(),
+        "Fri, 26 Dec 2026 08:00:00 +0000",
+        "<slow-art@test.local>",
+        "",
+        Some(slow_raw.len() as i64),
+        Some(6),
+    )
+    .ok_or_else(|| "bad slow overview".to_owned())?;
+    let r_fast = OverviewRow::from_fields(
+        "g.fast",
+        1,
+        "Fast article".to_owned(),
+        "Fast <fast@example.org>".to_owned(),
+        "Fri, 26 Dec 2026 08:01:00 +0000",
+        "<fast-art@test.local>",
+        "",
+        Some(fast_raw.len() as i64),
+        Some(6),
+    )
+    .ok_or_else(|| "bad fast overview".to_owned())?;
+    w.import_overviews(s_slow, vec![r_slow])
+        .map_err(|e| e.to_string())?;
+    w.import_overviews(s_fast, vec![r_fast])
+        .map_err(|e| e.to_string())?;
+    w.shutdown().map_err(|e| e.to_string())?;
+
+    let reader = StoreReader::open(&db).map_err(|e| e.to_string())?;
+    let slow_aid = reader
+        .lookup_by_mid("<slow-art@test.local>")
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "missing slow aid".to_owned())?;
+    let fast_aid = reader
+        .lookup_by_mid("<fast-art@test.local>")
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "missing fast aid".to_owned())?;
+    let g_fast_id = reader
+        .group_list(9, true)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|g| g.name == "g.fast")
+        .ok_or_else(|| "missing g.fast".to_owned())?
+        .id;
+    drop(reader);
+
+    let child = Command::new(&nnusd)
+        .env("XDG_CACHE_HOME", work.join("xdg-cache"))
+        .env("XDG_STATE_HOME", work.join("xdg-state"))
+        .env("XDG_CONFIG_HOME", work.join("xdg-cfg"))
+        .env_remove("XDG_RUNTIME_DIR")
+        .args([
+            "--foreground",
+            "--socket",
+            &sock.display().to_string(),
+            "--db",
+            &db.display().to_string(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let _guard = ChildGuard(child);
+    if !wait_for_socket(&sock, Duration::from_secs(5)) {
+        return Err("nnusd socket did not appear".to_owned());
+    }
+
+    let sock_slow = sock.clone();
+    let slow_t =
+        std::thread::spawn(move || -> Result<u128, String> {
+            let mut s = UnixStream::connect(&sock_slow)
+                .map_err(|e| e.to_string())?;
+            let _ = rpc_roundtrip(
+                &mut s,
+                1,
+                "hello",
+                serde_json::to_value(&HelloParams {
+                    proto: PROTOCOL_VERSION,
+                    client: "slow-cli".to_owned(),
+                    emacs: None,
+                    session: "slow-sess".to_owned(),
+                })
+                .map_err(|e| e.to_string())?,
+            )?;
+            let t0 = Instant::now();
+            let (val, _) = rpc_roundtrip(
+                &mut s,
+                2,
+                "article.get",
+                serde_json::to_value(&ArticleGetParams {
+                    aid: slow_aid.aid,
+                    prefer: vec!["text/plain".to_owned()],
+                    raw: false,
+                    quote_fold: true,
+                    headers: nnus_proto::ArticleHeadersWire::Standard,
+                    charset: None,
+                    select: false,
+                    view: None,
+                    group: None,
+                    fetch: true,
+                })
+                .map_err(|e| e.to_string())?,
+            )?;
+            let res: ArticleGetResult = serde_json::from_value(val)
+                .map_err(|e| e.to_string())?;
+            assert!(res.fetched_remote);
+            Ok(t0.elapsed().as_millis())
+        });
+
+    // Give the slow request time to enter the remote NNTP delay.
+    std::thread::sleep(Duration::from_millis(80));
+
+    let mut fast_s =
+        UnixStream::connect(&sock).map_err(|e| e.to_string())?;
+    let _ = rpc_roundtrip(
+        &mut fast_s,
+        1,
+        "hello",
+        serde_json::to_value(&HelloParams {
+            proto: PROTOCOL_VERSION,
+            client: "fast-cli".to_owned(),
+            emacs: None,
+            session: "fast-sess".to_owned(),
+        })
+        .map_err(|e| e.to_string())?,
+    )?;
+
+    // First write RPC must use the warm startup StoreWriter and
+    // must not block behind the in-flight slow article download.
+    let w_t0 = Instant::now();
+    let _ = rpc_roundtrip(
+        &mut fast_s,
+        2,
+        "group.level",
+        serde_json::json!({
+            "targets": [g_fast_id],
+            "level": 3
+        }),
+    )?;
+    let write_ms = w_t0.elapsed().as_millis();
+    assert!(
+        write_ms < 50,
+        "warm first write RPC took {write_ms} ms (>= 50 ms)"
+    );
+
+    // Concurrent cold article fetch on fast server must complete
+    // well before the 450 ms slow server returns.
+    let f_t0 = Instant::now();
+    let (fval, _) = rpc_roundtrip(
+        &mut fast_s,
+        3,
+        "article.get",
+        serde_json::to_value(&ArticleGetParams {
+            aid: fast_aid.aid,
+            prefer: vec!["text/plain".to_owned()],
+            raw: false,
+            quote_fold: true,
+            headers: nnus_proto::ArticleHeadersWire::Standard,
+            charset: None,
+            select: false,
+            view: None,
+            group: None,
+            fetch: true,
+        })
+        .map_err(|e| e.to_string())?,
+    )?;
+    let fast_ms = f_t0.elapsed().as_millis();
+    let fres: ArticleGetResult =
+        serde_json::from_value(fval).map_err(|e| e.to_string())?;
+    assert!(fres.fetched_remote);
+    assert!(
+        fast_ms < 250,
+        "fast cold fetch blocked behind slow fetch: {fast_ms} ms"
+    );
+
+    let slow_ms = slow_t
+        .join()
+        .map_err(|_| "slow thread panicked".to_owned())??;
+    assert!(
+        slow_ms >= 400,
+        "expected delayed slow fetch >= 400 ms, got {slow_ms} ms"
+    );
+
+    drop(fast_s);
+    drop(_guard);
+    let _ = fs::remove_dir_all(&work);
+    Ok(())
+}

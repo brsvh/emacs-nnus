@@ -24,7 +24,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
 use nnus_core::{Aid, GroupId};
@@ -592,6 +592,8 @@ pub(crate) struct ServerState {
     pub(crate) config_file: PathBuf,
     pub(crate) stage: Arc<StageManager>,
     pub(crate) restore_lock: Arc<AsyncMutex<()>>,
+    pub(crate) article_fetch_locks:
+        Arc<StdMutex<HashMap<i64, Weak<AsyncMutex<()>>>>>,
     pub(crate) jobs: Arc<JobCoordinator>,
     pub(crate) config_reload_tx: watch::Sender<u64>,
     pub(crate) events: Arc<EventHub>,
@@ -627,6 +629,9 @@ impl ServerState {
             config_file,
             stage,
             restore_lock,
+            article_fetch_locks: Arc::new(StdMutex::new(
+                HashMap::new(),
+            )),
             jobs,
             config_reload_tx,
             events,
@@ -735,6 +740,27 @@ impl ServerState {
         };
         guard.remove(&sid);
     }
+
+    pub(crate) fn article_fetch_lock(
+        &self,
+        aid: Aid,
+    ) -> Arc<AsyncMutex<()>> {
+        let mut guard = match self.article_fetch_locks.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(weak) = guard.get(&aid.get())
+            && let Some(lock) = weak.upgrade()
+        {
+            return lock;
+        }
+        if guard.len() > 256 {
+            guard.retain(|_, w| w.strong_count() > 0);
+        }
+        let lock = Arc::new(AsyncMutex::new(()));
+        guard.insert(aid.get(), Arc::downgrade(&lock));
+        lock
+    }
 }
 
 /// Bind the Unix domain socket, accept sessions, and shut down
@@ -760,11 +786,15 @@ pub(crate) async fn serve(
     let _lock = InstanceLock::acquire(&paths)?;
 
     let has_cfg_servers = !nntp.config().servers.is_empty();
-    if has_cfg_servers || paths.meta_db_file.exists() {
-        let db_for_sync = paths.meta_db_file.clone();
-        let rt_for_sync = Arc::clone(&nntp);
-        let (synced, swept) =
-            tokio::task::spawn_blocking(move || {
+    let initial_writer =
+        if has_cfg_servers || paths.meta_db_file.exists() {
+            let db_for_sync = paths.meta_db_file.clone();
+            let rt_for_sync = Arc::clone(&nntp);
+            let (writer, synced, swept) =
+            tokio::task::spawn_blocking(move || -> Result<
+                (StoreWriter, usize, usize),
+                nnus_sync::SyncError,
+            > {
                 let w = StoreWriter::open(&db_for_sync)?;
                 let n = if has_cfg_servers {
                     rt_for_sync.sync_servers_to_store(&w)?
@@ -772,21 +802,23 @@ pub(crate) async fn serve(
                     0
                 };
                 let swept = w.sweep_ephemeral_servers()?;
-                w.shutdown()?;
-                Ok::<(usize, usize), nnus_sync::SyncError>((n, swept))
+                Ok((w, n, swept))
             })
             .await
             .map_err(|e| io::Error::other(e.to_string()))?
             .map_err(|e| io::Error::other(e.to_string()))?;
-        if synced > 0 || swept > 0 {
-            info!(
-                servers = synced,
-                swept_ephemeral = swept,
-                config = %paths.config_file.display(),
-                "synced server definitions to store"
-            );
-        }
-    }
+            if synced > 0 || swept > 0 {
+                info!(
+                    servers = synced,
+                    swept_ephemeral = swept,
+                    config = %paths.config_file.display(),
+                    "synced server definitions to store"
+                );
+            }
+            Some(writer)
+        } else {
+            None
+        };
 
     let listener = UnixListener::bind(&paths.socket_file)?;
     fs::set_permissions(
@@ -816,10 +848,11 @@ pub(crate) async fn serve(
         config_file: paths.config_file.clone(),
         stage,
         restore_lock: Arc::new(AsyncMutex::new(())),
+        article_fetch_locks: Arc::new(StdMutex::new(HashMap::new())),
         jobs: Arc::new(JobCoordinator::new()),
         config_reload_tx,
         events: Arc::new(EventHub::new()),
-        writer: Arc::new(StdMutex::new(None)),
+        writer: Arc::new(StdMutex::new(initial_writer)),
         kill_ring: Arc::new(StdMutex::new(Vec::new())),
         show_empty_topics: Arc::new(AtomicBool::new(true)),
         nntp,
@@ -1397,27 +1430,18 @@ async fn handle_article_raw(
             }
         };
 
-    let db_path = state.meta_db_file.clone();
-    let cache_dir = state.cache_pack_dir.clone();
     let mgr = Arc::clone(&state.stage);
     let sess = session.map(str::to_owned);
     let aid = params.aid;
 
-    let (loaded, _) = match load_or_fetch_article(
-        &db_path,
-        &cache_dir,
-        &state.restore_lock,
-        &state.nntp,
-        Aid::new(aid),
-        true,
-    )
-    .await
-    {
-        Ok(art) => art,
-        Err((code, msg)) => {
-            return error_frame(Some(id), code, msg);
-        }
-    };
+    let (loaded, _) =
+        match load_or_fetch_article(state, Aid::new(aid), true).await
+        {
+            Ok(art) => art,
+            Err((code, msg)) => {
+                return error_frame(Some(id), code, msg);
+            }
+        };
 
     let res = tokio::task::spawn_blocking(move || {
         let raw = loaded.raw;
@@ -1494,8 +1518,6 @@ async fn handle_article_get(
             }
         };
 
-    let db_path = state.meta_db_file.clone();
-    let cache_dir = state.cache_pack_dir.clone();
     let mgr = Arc::clone(&state.stage);
     let sess = stage_session.map(str::to_owned);
     let aid = params.aid;
@@ -1515,10 +1537,7 @@ async fn handle_article_get(
     };
 
     let (loaded, fetched_remote) = match load_or_fetch_article(
-        &db_path,
-        &cache_dir,
-        &state.restore_lock,
-        &state.nntp,
+        state,
         Aid::new(aid),
         params.fetch,
     )
@@ -1871,13 +1890,13 @@ enum ArticleLoadOutcome {
 }
 
 async fn load_or_fetch_article(
-    db_path: &Path,
-    default_cache_dir: &Path,
-    restore_lock: &Arc<AsyncMutex<()>>,
-    nntp: &Arc<NntpRuntime>,
+    state: &ServerState,
     aid: Aid,
     allow_fetch: bool,
 ) -> Result<(LoadedArticle, bool), (RpcErrorCode, String)> {
+    let db_path = &state.meta_db_file;
+    let default_cache_dir = &state.cache_pack_dir;
+
     let p1 = db_path.to_path_buf();
     let c1 = default_cache_dir.to_path_buf();
     let first = tokio::task::spawn_blocking(move || {
@@ -1895,10 +1914,11 @@ async fn load_or_fetch_article(
         return Ok((art, false));
     }
 
-    // Serialize on-demand NNTP body fetches across concurrent
-    // sessions so only one `StoreWriter` + `CachePackRoller` operates
-    // at a time (preventing `pack_id` races and `.nnpk` collisions).
-    let _restore_guard = restore_lock.lock().await;
+    // Deduplicate concurrent network fetches for the same article
+    // while allowing distinct articles and servers to download in
+    // parallel without holding the store writer or cache-pack lock.
+    let aid_lock = state.article_fetch_lock(aid);
+    let _aid_guard = aid_lock.lock().await;
 
     let p_recheck = db_path.to_path_buf();
     let c_recheck = default_cache_dir.to_path_buf();
@@ -1927,7 +1947,8 @@ async fn load_or_fetch_article(
         } => (server_name, server_config, cache_dir),
     };
 
-    let resolved = nntp
+    let resolved = state
+        .nntp
         .resolve_nntp_server(&srv_name, Some(&srv_cfg))
         .map_err(|e| {
             (
@@ -1935,20 +1956,72 @@ async fn load_or_fetch_article(
                 format!("article fetch config failed: {e}"),
             )
         })?;
-    let pool = nntp.pool_for(&resolved);
+    let pool = state.nntp.pool_for(&resolved);
 
-    let outcome = nnus_sync::fetch_nntp_article_configured(
+    let download = nnus_sync::download_nntp_article_configured(
         db_path,
         aid,
         &resolved,
         Some(&pool),
-        &eff_cache_dir,
-        None,
     )
     .await
     .map_err(|e| {
         (map_sync_err_code(&e), format!("article fetch failed: {e}"))
     })?;
+
+    // Serialize only the local `.nnpk` append and SQLite commit
+    // using the daemon's warm `StoreWriter`.
+    let outcome = {
+        let _restore_guard = state.restore_lock.lock().await;
+        let writer_slot = Arc::clone(&state.writer);
+        let db_for_persist = db_path.to_path_buf();
+        let cache_for_persist = eff_cache_dir;
+        tokio::task::spawn_blocking(move || {
+            let mut guard = writer_slot.lock().map_err(|_| {
+                (
+                    RpcErrorCode::InternalError,
+                    "store writer lock poisoned".to_owned(),
+                )
+            })?;
+            if guard.is_none() {
+                let w = StoreWriter::open(&db_for_persist).map_err(
+                    |e| {
+                        (
+                            RpcErrorCode::StoreError,
+                            format!("failed opening store: {e}"),
+                        )
+                    },
+                )?;
+                *guard = Some(w);
+            }
+            let Some(ref writer) = *guard else {
+                return Err((
+                    RpcErrorCode::InternalError,
+                    "store writer unavailable".to_owned(),
+                ));
+            };
+            nnus_sync::persist_downloaded_article(
+                writer,
+                aid,
+                download,
+                &cache_for_persist,
+                None,
+            )
+            .map_err(|e| {
+                (
+                    map_sync_err_code(&e),
+                    format!("article persist failed: {e}"),
+                )
+            })
+        })
+        .await
+        .map_err(|e| {
+            (
+                RpcErrorCode::InternalError,
+                format!("article persist task failed: {e}"),
+            )
+        })??
+    };
 
     match outcome {
         nnus_sync::ArticleFetchOutcome::RemoteAbsent => {
@@ -2268,6 +2341,9 @@ mod tests {
             config_file: dir.join("config.toml"),
             stage,
             restore_lock: Arc::new(AsyncMutex::new(())),
+            article_fetch_locks: Arc::new(StdMutex::new(
+                HashMap::new(),
+            )),
             jobs: Arc::new(JobCoordinator::new()),
             config_reload_tx,
             events: Arc::new(EventHub::new()),
@@ -2521,6 +2597,9 @@ mod tests {
             config_file: dir.join("config.toml"),
             stage,
             restore_lock: Arc::new(AsyncMutex::new(())),
+            article_fetch_locks: Arc::new(StdMutex::new(
+                HashMap::new(),
+            )),
             jobs: Arc::new(JobCoordinator::new()),
             config_reload_tx,
             events: Arc::new(EventHub::new()),

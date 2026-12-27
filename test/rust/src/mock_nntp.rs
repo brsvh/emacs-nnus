@@ -88,6 +88,10 @@ pub struct MockNntpState {
     /// When `Some(n)`, drop the TCP connection after serving `n`
     /// `ARTICLE` responses (simulating mid-fetch disconnect).
     pub disconnect_after_articles: Option<usize>,
+    /// Optional artificial latency (milliseconds) injected before
+    /// each `ARTICLE` response for concurrency and non-blocking
+    /// tests.
+    pub article_delay_ms: u64,
     /// Running count of `ARTICLE` commands served.
     pub articles_served: usize,
     /// Exact commands received from all clients.
@@ -114,6 +118,7 @@ impl Default for MockNntpState {
             groups: BTreeMap::new(),
             by_mid: BTreeMap::new(),
             disconnect_after_articles: None,
+            article_delay_ms: 0,
             articles_served: 0,
             received_commands: Vec::new(),
         }
@@ -453,6 +458,14 @@ async fn handle_client(
                 };
                 if drop_now {
                     break;
+                }
+                if snapshot.article_delay_ms > 0 {
+                    tokio::time::sleep(
+                        std::time::Duration::from_millis(
+                            snapshot.article_delay_ms,
+                        ),
+                    )
+                    .await;
                 }
                 let arg = parts.next().unwrap_or("");
                 if arg.starts_with('<') {
