@@ -1393,7 +1393,8 @@ With prefix argument REFRESH, re-fetch from the server."
          (row (nth idx nnus-browse--rows))
          (name (nnus-browse--row-name row))
          (desc (nnus-browse--row-desc row))
-         (has-jobs nil))
+         (has-jobs nil)
+         (skipped nil))
     (when (or refresh (null desc))
       (let* ((gres (car (nnus-ipc-call
                          "group.list"
@@ -1415,7 +1416,8 @@ With prefix argument REFRESH, re-fetch from the server."
                                    :refresh (if refresh t :false)))))
                  (drows (plist-get dres :rows))
                  (jobs (plist-get dres :jobs)))
-            (setq has-jobs (and (vectorp jobs) (> (length jobs) 0)))
+            (setq has-jobs (and (vectorp jobs) (> (length jobs) 0))
+                  skipped (plist-get dres :refresh_skipped))
             (when (and (vectorp drows) (> (length drows) 0))
               (setq desc (aref (aref drows 0) 1)))
             (when (and has-jobs
@@ -1437,10 +1439,15 @@ With prefix argument REFRESH, re-fetch from the server."
               (when (derived-mode-p 'textui-mode)
                 (nnus-window-refresh-preserving-anchor
                  (current-buffer))))))))
-    (if has-jobs
-        (message "%s: %s (refreshing in background...)"
-                 name (or desc "(fetching...)"))
-      (message "%s: %s" name (or desc "(no description)")))))
+    (cond
+     (has-jobs
+      (message "%s: %s (refreshing in background...)"
+               name (or desc "(fetching...)")))
+     ((equal skipped "cold_auth")
+      (message "%s: %s (cached; C-u to refresh)"
+               name (or desc "(no description)")))
+     (t
+      (message "%s: %s" name (or desc "(no description)"))))))
 
 (defun nnus-browse--open-group-at-point (&optional all)
   "Open `*nnus-summary*' for the browsed group at point with ALL."

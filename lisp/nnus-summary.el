@@ -2022,23 +2022,50 @@ With prefix argument ARG, restore the split role layout."
       (user-error "%s is undefined" (key-description keys)))
     (call-interactively cmd)))
 
-(defun nnus-summary-describe-group ()
-  "Describe the current newsgroup in the echo area."
-  (interactive)
+(defun nnus-summary-describe-group (&optional refresh)
+  "Describe the current newsgroup in the echo area.
+With prefix argument REFRESH, re-fetch descriptions from the server."
+  (interactive "P")
   (unless nnus-summary--gid
     (user-error "No active group in summary"))
-  (let* ((res (car (nnus-ipc-call
+  (let* ((gid nnus-summary--gid)
+         (name nnus-summary--group-name)
+         (res (car (nnus-ipc-call
                     "group.describe"
-                    (list :groups (vector nnus-summary--gid)
-                          :refresh :false))))
+                    (list :groups (vector gid)
+                          :refresh (if refresh t :false)))))
          (rows (plist-get res :rows))
+         (jobs (plist-get res :jobs))
+         (skipped (plist-get res :refresh_skipped))
          (desc (and (vectorp rows)
                     (> (length rows) 0)
-                    (aref (aref rows 0) 1))))
-    (if (and (stringp desc) (not (string-empty-p desc)))
-        (message "%s: %s" nnus-summary--group-name desc)
-      (message "%s: no description available"
-               nnus-summary--group-name))))
+                    (aref (aref rows 0) 1)))
+         (has-jobs (and (vectorp jobs) (> (length jobs) 0))))
+    (when (and has-jobs
+               (nnus-ipc-should-wait-p
+                (and refresh t) (null desc)))
+      (let ((wait (nnus-ipc-wait-jobs
+                   jobs nil (format "Describing %s" name))))
+        (when (eq (plist-get wait :status) 'done)
+          (let* ((fresh (car (nnus-ipc-call
+                              "group.describe"
+                              (list :groups (vector gid)
+                                    :refresh :false))))
+                 (frows (plist-get fresh :rows)))
+            (when (and (vectorp frows) (> (length frows) 0))
+              (setq desc (aref (aref frows 0) 1)
+                    has-jobs nil))))))
+    (cond
+     (has-jobs
+      (message "%s: %s (refreshing in background...)"
+               name (or desc "(fetching...)")))
+     ((equal skipped "cold_auth")
+      (message "%s: %s (cached; C-u to refresh)"
+               name (or desc "(no description)")))
+     ((and (stringp desc) (not (string-empty-p desc)))
+      (message "%s: %s" name desc))
+     (t
+      (message "%s: no description available" name)))))
 
 (defun nnus-summary-describe-briefly ()
   "Display a brief summary of `*nnus-summary*' keybindings."

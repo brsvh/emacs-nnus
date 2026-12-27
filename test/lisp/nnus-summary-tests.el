@@ -827,5 +827,44 @@
           (kill-buffer buf))
         (setq display-buffer-alist orig-alist)))))
 
+(ert-deftest nnus-summary-describe-group-jobs-and-cold-auth-p ()
+  "Verify `nnus-summary-describe-group' jobs, cold auth, and refresh."
+  (let ((msgs nil)
+        (seen-refresh nil)
+        (mode 'job))
+    (cl-letf (((symbol-function 'nnus-ipc-call)
+               (lambda (method params)
+                 (should (equal method "group.describe"))
+                 (push (plist-get params :refresh) seen-refresh)
+                 (pcase mode
+                   ('job
+                    (cons (list :rows [[7 nil]] :jobs [11]) ""))
+                   ('cold
+                    (cons (list :rows [[7 nil]]
+                                :jobs []
+                                :refresh_skipped "cold_auth")
+                          ""))
+                   ('cached
+                    (cons (list :rows [[7 "Emacs development"]]
+                                :jobs [])
+                          "")))))
+              ((symbol-function 'message)
+               (lambda (fmt &rest args)
+                 (push (apply #'format fmt args) msgs))))
+      (with-temp-buffer
+        (setq-local nnus-summary--gid 7)
+        (setq-local nnus-summary--group-name "gmane.emacs.devel")
+        (let ((nnus-remote-wait-policy 'non-blocking))
+          (nnus-summary-describe-group)
+          (should (string-match-p "refreshing in background" (car msgs)))
+          (setq mode 'cold)
+          (nnus-summary-describe-group)
+          (should (string-match-p "C-u to refresh" (car msgs)))
+          (setq mode 'cached)
+          (nnus-summary-describe-group '(4))
+          (should (equal (car msgs)
+                         "gmane.emacs.devel: Emacs development"))
+          (should (equal (car seen-refresh) t)))))))
+
 (provide 'nnus-summary-tests)
 ;;; nnus-summary-tests.el ends here
