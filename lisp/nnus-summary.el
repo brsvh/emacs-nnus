@@ -271,8 +271,13 @@ the current invocation."
   :group 'nnus)
 
 (defcustom nnus-summary-extra-headers '("To" "Cc" "Keywords")
-  "List of extra header names offered by completion for `/ x'."
+  "List of extra header names offered by completion for `/ x' and sort."
   :type '(repeat string)
+  :group 'nnus)
+
+(defcustom nnus-thread-hide-killed t
+  "When non-nil, `T k' hides killed or expirable subthreads."
+  :type 'boolean
   :group 'nnus)
 
 (defvar-local nnus-summary-display-predicate nil
@@ -440,6 +445,9 @@ non-nil.  Accepts strings (`\"all\"', `\"default\"', `\"unread\"',
 
 (defvar-local nnus-summary--limit-label ""
   "Short description of the active top limit frame, or empty.")
+
+(defvar-local nnus-summary--sort-label ""
+  "Short description of the active Summary sort order, or empty.")
 
 (defvar-local nnus-summary--current-article nil
   "Global `aid' of the article currently selected for reading, or nil.")
@@ -1131,6 +1139,17 @@ Returns non-nil on success, or nil if a full refresh is required."
         (format "  [limit %d]" nnus-summary--limit-depth))
     ""))
 
+(defun nnus-summary--header-badges ()
+  "Return combined Summary header mode, sort, and limit badges."
+  (concat
+   (if nnus-summary--ephemeral "  [ephemeral]" "")
+   (if (eq nnus-summary--mode 'flat) "  [flat]" "")
+   (if (and (stringp nnus-summary--sort-label)
+            (not (string-empty-p nnus-summary--sort-label)))
+       (format "  [sort: %s]" nnus-summary--sort-label)
+     "")
+   (nnus-summary--header-limit-badge)))
+
 (defun nnus-summary--repaint-header-in-place ()
   "Repaint the single-line header in place after unread count changes."
   (let* ((hw nnus-summary--header-widget)
@@ -1176,9 +1195,7 @@ Returns non-nil on success, or nil if a full refresh is required."
                             nnus-summary--server-name
                             nnus-summary--unread
                             nnus-summary--total))
-             (eph (concat
-                   (if nnus-summary--ephemeral "  [ephemeral]" "")
-                   (nnus-summary--header-limit-badge)))
+             (eph (nnus-summary--header-badges))
              (pend (if (> nnus-summary--pending-new 0)
                        (format "  +%d new (M-g)"
                                nnus-summary--pending-new)
@@ -1386,9 +1403,7 @@ AIDS is a vector or list of `aid' integers, or `all' for every row."
                         nnus-summary--server-name
                         nnus-summary--unread
                         nnus-summary--total))
-         (eph (concat
-               (if nnus-summary--ephemeral "  [ephemeral]" "")
-               (nnus-summary--header-limit-badge)))
+         (eph (nnus-summary--header-badges))
          (pend (if (> nnus-summary--pending-new 0)
                    (format "  +%d new (M-g)" nnus-summary--pending-new)
                  ""))
@@ -1677,11 +1692,14 @@ the corresponding `view.window' RPC parameters."
             (nnus-summary--apply-slice-viewport
              slice desired-start page-h clamped)))))))
 
-(defun nnus-summary--adopt-snap (next-snap &optional keep-screen-row)
+(defun nnus-summary--adopt-snap
+    (next-snap &optional keep-screen-row anchor-override in-place)
   "Switch active snapshot to NEXT-SNAP, preserving current anchor.
 When KEEP-SCREEN-ROW is non-nil, keep the anchor on its current
-screen row."
-  (let* ((anchor nnus-summary--anchor-aid)
+screen row.  When ANCHOR-OVERRIDE is non-nil, anchor at that `aid'.
+When IN-PLACE is non-nil, keep existing block widgets so the
+viewport updates in place without a full `textui-refresh'."
+  (let* ((anchor (or anchor-override nnus-summary--anchor-aid))
          (prev-idx nnus-summary--anchor-index)
          (screen-row
           (and keep-screen-row
@@ -1691,9 +1709,10 @@ screen row."
     (setq nnus-summary--snap next-snap
           nnus-summary--snap-next nil
           nnus-summary--pending-new 0
-          nnus-summary--window-cache nil
-          nnus-summary--rows-widget nil
-          nnus-summary--footer-widget nil)
+          nnus-summary--window-cache nil)
+    (unless in-place
+      (setq nnus-summary--rows-widget nil
+            nnus-summary--footer-widget nil))
     (let* ((slice
             (if anchor
                 (nnus-summary--fetch-and-cache
@@ -1709,7 +1728,10 @@ screen row."
            (start (if screen-row
                       (max 0 (- idx screen-row))
                     (max 0 (- idx (/ page-h 4))))))
-      (nnus-summary--apply-slice-viewport slice start page-h idx))))
+      (nnus-summary--apply-slice-viewport slice start page-h idx)
+      (when in-place
+        (unless (nnus-summary--repaint-header-in-place)
+          (nnus-summary--refresh-buffer (current-buffer)))))))
 
 ;;;; Resize debounce and daemon event handling
 
@@ -1920,6 +1942,7 @@ and invokes ON-READY."
             nnus-summary--process-count 0
             nnus-summary--limit-depth 0
             nnus-summary--limit-label ""
+            nnus-summary--sort-label ""
             nnus-summary--current-article nil
             nnus-summary--article-history nil
             nnus-summary--last-search-regexp nil
@@ -5088,6 +5111,383 @@ restore the view's base snapshot."
     (nnus-ipc-rpc-error
      (user-error "%s" (or (nth 2 err) "No limit to pop")))))
 
+;;;; Threading fold, hide, navigation, kill, and rethread (`T *')
+
+(defun nnus-summary--thread-rpc (op &rest args)
+  "Send `view.thread' with OP and keyword ARGS for the active view."
+  (unless nnus-summary--view
+    (user-error "No active summary view"))
+  (let ((params (append (list :view nnus-summary--view :op op) args)))
+    (car (nnus-ipc-call "view.thread" params))))
+
+(defun nnus-summary--apply-thread-result
+    (res &optional keep-screen-row)
+  "Apply daemon `view.thread' response RES to `*nnus-summary*'.
+When KEEP-SCREEN-ROW is non-nil, keep the landing row's screen line."
+  (let ((snap (plist-get res :snap))
+        (total (or (plist-get res :total) 0))
+        (unread (plist-get res :unread))
+        (unseen (plist-get res :unseen))
+        (mode-str (plist-get res :mode))
+        (target-aid (plist-get res :aid))
+        (target-idx (plist-get res :index))
+        (changed (eq (plist-get res :changed) t)))
+    (when (integerp unread)
+      (setq nnus-summary--unread unread))
+    (when (integerp unseen)
+      (setq nnus-summary--unseen unseen))
+    (when (stringp mode-str)
+      (setq nnus-summary--mode
+            (if (equal mode-str "flat") 'flat 'threaded)))
+    (cond
+     ((and changed (integerp snap) (not (eql snap nnus-summary--snap)))
+      (setq nnus-summary--total total)
+      (nnus-summary--adopt-snap
+       snap keep-screen-row target-aid t))
+     ((and (integerp target-idx) (> total 0))
+      (unless (nnus-summary--goto-index-in-buffer target-idx)
+        (nnus-summary--show-index
+         target-idx (/ (nnus-summary--page-height) 3))))
+     ((and target-aid (> total 0))
+      (unless (nnus-summary--goto-aid-in-buffer target-aid)
+        (nnus-summary--adopt-snap
+         (or snap nnus-summary--snap) keep-screen-row target-aid t))))
+    res))
+
+;;;###autoload
+(defun nnus-summary-hide-thread ()
+  "Collapse the subthread rooted at the current article (`T h')."
+  (interactive)
+  (let ((aid (nnus-summary--aid-at-point)))
+    (unless aid
+      (user-error "No article on current line"))
+    (let ((res (nnus-summary--thread-rpc "collapse" :aid aid)))
+      (when (eq (plist-get res :changed) t)
+        (nnus-summary--apply-thread-result res t)
+        t))))
+
+;;;###autoload
+(defun nnus-summary-show-thread ()
+  "Expand the collapsed subthread at the current article (`T s')."
+  (interactive)
+  (let ((aid (nnus-summary--aid-at-point)))
+    (unless aid
+      (user-error "No article on current line"))
+    (let ((res (nnus-summary--thread-rpc "expand" :aid aid)))
+      (when (eq (plist-get res :changed) t)
+        (nnus-summary--apply-thread-result res t)
+        t))))
+
+;;;###autoload
+(defun nnus-summary-hide-all-threads ()
+  "Collapse all top-level threads that have children (`T H')."
+  (interactive)
+  (let* ((aid (nnus-summary--aid-at-point))
+         (args (when aid (list :aid aid)))
+         (res (apply #'nnus-summary--thread-rpc "collapse-all" args)))
+    (when (eq (plist-get res :changed) t)
+      (nnus-summary--apply-thread-result res nil))
+    (eq (plist-get res :changed) t)))
+
+;;;###autoload
+(defun nnus-summary-show-all-threads ()
+  "Expand all collapsed threads in `*nnus-summary*' (`T S')."
+  (interactive)
+  (let* ((aid (nnus-summary--aid-at-point))
+         (args (when aid (list :aid aid)))
+         (res (apply #'nnus-summary--thread-rpc "expand-all" args)))
+    (when (eq (plist-get res :changed) t)
+      (nnus-summary--apply-thread-result res t))
+    (eq (plist-get res :changed) t)))
+
+;;;###autoload
+(defun nnus-summary-toggle-threads (&optional arg)
+  "Toggle threaded display in `*nnus-summary*'.
+If prefix argument ARG is a positive number, turn threading on; if
+zero or negative, switch to flat display."
+  (interactive "P")
+  (let* ((aid (nnus-summary--aid-at-point))
+         (params (when aid (list :aid aid))))
+    (when arg
+      (setq params
+            (append params
+                    (list :threaded
+                          (if (> (prefix-numeric-value arg) 0)
+                              t
+                            :false)))))
+    (let* ((res (apply #'nnus-summary--thread-rpc
+                       "toggle-threading" params))
+           (mode-str (plist-get res :mode)))
+      (nnus-summary--apply-thread-result res nil)
+      (message "Threading is now %s"
+               (if (equal mode-str "flat") "off" "on"))
+      (not (equal mode-str "flat")))))
+
+;;;###autoload
+(defun nnus-summary-kill-thread (&optional unmark)
+  "Mark all articles in the current subthread.
+Without prefix UNMARK, mark the subthread killed (`K') and move to
+the next unread article.  With positive prefix, clear marks to
+unread; with zero prefix, mark expirable (`E') and advance to next
+unread; with negative prefix, tick (`!') the subthread.  Honors
+`nnus-thread-hide-killed'."
+  (interactive "P")
+  (let ((aid (nnus-summary--aid-at-point)))
+    (unless aid
+      (user-error "No article on current line"))
+    (let* ((num (when unmark (prefix-numeric-value unmark)))
+           (mark-kind (cond
+                       ((null num) "killed")
+                       ((> num 0) "unread")
+                       ((= num 0) "expirable")
+                       (t "ticked")))
+           (res (nnus-summary--thread-rpc
+                 "kill"
+                 :aid aid
+                 :mark mark-kind
+                 :hide_killed (if nnus-thread-hide-killed t :false)))
+           (affected (or (plist-get res :affected) []))
+           (snap (plist-get res :snap)))
+      (if (and (integerp snap) (not (eql snap nnus-summary--snap)))
+          (nnus-summary--apply-thread-result res t)
+        (let ((op-str (pcase mark-kind
+                        ("ticked" "tick")
+                        (_ mark-kind))))
+          (when (> (length affected) 0)
+            (nnus-summary--apply-local-mflags
+             affected
+             (lambda (old)
+               (nnus-summary--mflags-for-op old op-str)))))
+        (nnus-summary--apply-thread-result res t)
+        (nnus-summary--repaint-header-in-place))
+      (length affected))))
+
+;;;###autoload
+(defun nnus-summary-rethread-current ()
+  "Force threading on and rethread the current article's thread (`T t')."
+  (interactive)
+  (let ((aid (nnus-summary--aid-at-point)))
+    (unless aid
+      (user-error "No article on current line"))
+    (let ((res (nnus-summary--thread-rpc "rethread" :aid aid)))
+      (nnus-summary--apply-thread-result res nil)
+      aid)))
+
+;;;###autoload
+(defun nnus-summary-next-thread (&optional n)
+  "Move to the Nth next thread at the same or shallower level (`T n').
+If N is negative, move backward instead.  Returns the unfulfilled
+step count (0 when all steps succeeded)."
+  (interactive "p")
+  (let* ((count (or n 1))
+         (op (if (< count 0) "prev" "next"))
+         (aid (nnus-summary--aid-at-point))
+         (args (list :n (abs count))))
+    (when aid
+      (setq args (append args (list :aid aid))))
+    (let* ((res (apply #'nnus-summary--thread-rpc op args))
+           (rem (or (plist-get res :remaining) 0)))
+      (nnus-summary--apply-thread-result res nil)
+      (when (> rem 0)
+        (message "No more threads"))
+      rem)))
+
+;;;###autoload
+(defun nnus-summary-prev-thread (&optional n)
+  "Move to the Nth previous thread at the same or shallower level (`T p').
+Returns the unfulfilled step count."
+  (interactive "p")
+  (nnus-summary-next-thread (- (or n 1))))
+
+;;;###autoload
+(defun nnus-summary-down-thread (&optional n)
+  "Move down N child levels in the current thread (`T d').
+If N is negative, move up parent levels instead.  Returns the
+unfulfilled step count."
+  (interactive "p")
+  (let* ((count (or n 1))
+         (op (if (< count 0) "up" "down"))
+         (aid (nnus-summary--aid-at-point))
+         (args (list :n (abs count))))
+    (when aid
+      (setq args (append args (list :aid aid))))
+    (let* ((res (apply #'nnus-summary--thread-rpc op args))
+           (rem (or (plist-get res :remaining) 0)))
+      (nnus-summary--apply-thread-result res nil)
+      (when (> rem 0)
+        (message "Can't go further"))
+      rem)))
+
+;;;###autoload
+(defun nnus-summary-up-thread (&optional n)
+  "Move up N parent levels in the current thread (`T u').
+If N is negative, move down child levels instead.  Returns the
+unfulfilled step count."
+  (interactive "p")
+  (nnus-summary-down-thread (- (or n 1))))
+
+;;;###autoload
+(defun nnus-summary-top-thread ()
+  "Move to the root (`depth 0') of the current thread (`T o')."
+  (interactive)
+  (let* ((aid (nnus-summary--aid-at-point))
+         (args (when aid (list :aid aid)))
+         (res (apply #'nnus-summary--thread-rpc "top" args)))
+    (nnus-summary--apply-thread-result res nil)
+    (plist-get res :aid)))
+
+;;;; Summary sorting commands (`C-c C-s *')
+
+(defun nnus-summary--sort-by (by &optional reverse extra-header)
+  "Sort `*nnus-summary*' by criterion BY via daemon `view.sort'.
+When REVERSE is non-nil, invert the order.  EXTRA-HEADER names the
+target header when BY is \"extra\"."
+  (unless nnus-summary--view
+    (user-error "No active summary view"))
+  (let ((params (list :view nnus-summary--view
+                      :by by
+                      :reverse (if reverse t :false)
+                      :case_fold (if case-fold-search t :false))))
+    (when (and (stringp extra-header)
+               (not (string-empty-p extra-header)))
+      (setq params (plist-put params :header extra-header)))
+    (let* ((res (car (nnus-ipc-call "view.sort" params)))
+           (snap (plist-get res :snap))
+           (total (or (plist-get res :total) 0))
+           (unread (plist-get res :unread))
+           (unseen (plist-get res :unseen))
+           (label (or (plist-get res :label) ""))
+           (unk (or (plist-get res :unknown) 0)))
+      (setq nnus-summary--sort-label label
+            nnus-summary--total total)
+      (when (integerp unread)
+        (setq nnus-summary--unread unread))
+      (when (integerp unseen)
+        (setq nnus-summary--unseen unseen))
+      (when (integerp snap)
+        (nnus-summary--adopt-snap snap nil nil t))
+      (cond
+       ((equal by "original")
+        (message "Sorted by original order"))
+       ((> unk 0)
+        (message "Sorted by %s (%d without header sorted last)"
+                 label unk))
+       (t
+        (message "Sorted by %s" label)))
+      res)))
+
+;;;###autoload
+(defun nnus-summary-sort-by-number (&optional reverse)
+  "Sort `*nnus-summary*' by article number.
+With prefix argument REVERSE, sort in reverse order."
+  (interactive "P")
+  (nnus-summary--sort-by "number" reverse))
+
+;;;###autoload
+(defun nnus-summary-sort-by-most-recent-number (&optional reverse)
+  "Sort `*nnus-summary*' by most recent article number.
+In threaded mode, sorts descending by each thread's highest article
+number; in flat mode, sorts ascending by article number.  With
+prefix argument REVERSE, invert the order."
+  (interactive "P")
+  (nnus-summary--sort-by "most-recent-number" reverse))
+
+;;;###autoload
+(defun nnus-summary-sort-by-date (&optional reverse)
+  "Sort `*nnus-summary*' by article date.
+With prefix argument REVERSE, sort in reverse order."
+  (interactive "P")
+  (nnus-summary--sort-by "date" reverse))
+
+;;;###autoload
+(defun nnus-summary-sort-by-most-recent-date (&optional reverse)
+  "Sort `*nnus-summary*' by most recent article date.
+In threaded mode, sorts descending by each thread's latest date; in
+flat mode, sorts ascending by date.  With prefix argument REVERSE,
+invert the order."
+  (interactive "P")
+  (nnus-summary--sort-by "most-recent-date" reverse))
+
+;;;###autoload
+(defun nnus-summary-sort-by-author (&optional reverse)
+  "Sort `*nnus-summary*' alphabetically by author.
+Honors `case-fold-search'.  With prefix argument REVERSE, invert."
+  (interactive "P")
+  (nnus-summary--sort-by "author" reverse))
+
+;;;###autoload
+(defun nnus-summary-sort-by-recipient (&optional reverse)
+  "Sort `*nnus-summary*' alphabetically by recipient.
+Articles without a stored `To' header are always placed last.
+Honors `case-fold-search'.  With prefix argument REVERSE, invert."
+  (interactive "P")
+  (nnus-summary--sort-by "recipient" reverse))
+
+;;;###autoload
+(defun nnus-summary-sort-by-subject (&optional reverse)
+  "Sort `*nnus-summary*' by subject ignoring `Re:' prefixes.
+Honors `case-fold-search'.  With prefix argument REVERSE, invert."
+  (interactive "P")
+  (nnus-summary--sort-by "subject" reverse))
+
+;;;###autoload
+(defun nnus-summary-sort-by-lines (&optional reverse)
+  "Sort `*nnus-summary*' by article line count.
+With prefix argument REVERSE, sort in reverse order."
+  (interactive "P")
+  (nnus-summary--sort-by "lines" reverse))
+
+;;;###autoload
+(defun nnus-summary-sort-by-chars (&optional reverse)
+  "Sort `*nnus-summary*' by article byte size.
+With prefix argument REVERSE, sort in reverse order."
+  (interactive "P")
+  (nnus-summary--sort-by "chars" reverse))
+
+;;;###autoload
+(defun nnus-summary-sort-by-newsgroups (&optional reverse)
+  "Sort `*nnus-summary*' alphabetically by newsgroups.
+Derived from active group memberships for crossposted articles.
+With prefix argument REVERSE, sort in reverse order."
+  (interactive "P")
+  (nnus-summary--sort-by "newsgroups" reverse))
+
+;;;###autoload
+(defun nnus-summary-sort-by-extra (&optional reverse header)
+  "Sort `*nnus-summary*' by an extra header.
+Prompts for HEADER from `nnus-summary-extra-headers' when called
+interactively.  Articles without the header are always placed last.
+With prefix argument REVERSE, sort present rows in reverse order."
+  (interactive
+   (let* ((hdrs (or nnus-summary-extra-headers '("To" "Cc" "Keywords")))
+          (hdr (completing-read "Sort by extra header: "
+                                hdrs nil nil nil nil (car hdrs))))
+     (list current-prefix-arg hdr)))
+  (let ((h (string-trim (or header ""))))
+    (when (string-empty-p h)
+      (user-error "No extra header specified"))
+    (nnus-summary--sort-by "extra" reverse h)))
+
+;;;###autoload
+(defun nnus-summary-sort-by-marks (&optional reverse)
+  "Sort `*nnus-summary*' by primary article mark.
+With prefix argument REVERSE, sort in reverse order."
+  (interactive "P")
+  (nnus-summary--sort-by "marks" reverse))
+
+;;;###autoload
+(defun nnus-summary-sort-by-random (&optional reverse)
+  "Sort `*nnus-summary*' into a pseudorandom order.
+With prefix argument REVERSE, invert the shuffled order."
+  (interactive "P")
+  (nnus-summary--sort-by "random" reverse))
+
+;;;###autoload
+(defun nnus-summary-sort-by-original (&optional _reverse)
+  "Restore the initial default Summary sort order."
+  (interactive "P")
+  (nnus-summary--sort-by "original" nil))
+
 ;;;; Keymap and major mode
 
 (defvar-keymap nnus-summary-wash-empty-map
@@ -5249,6 +5649,44 @@ restore the view's base snapshot."
   "o" #'nnus-summary-insert-old-articles
   "N" #'nnus-summary-insert-new-articles
   "w" #'nnus-summary-pop-limit)
+
+(defvar-keymap nnus-summary-thread-map
+  :doc "Prefix keymap for Summary thread commands (`T *')."
+  "#" #'nnus-summary-mark-thread
+  "M-#" #'nnus-summary-unmark-thread
+  "h" #'nnus-summary-hide-thread
+  "s" #'nnus-summary-show-thread
+  "H" #'nnus-summary-hide-all-threads
+  "S" #'nnus-summary-show-all-threads
+  "T" #'nnus-summary-toggle-threads
+  "k" #'nnus-summary-kill-thread
+  "t" #'nnus-summary-rethread-current
+  "n" #'nnus-summary-next-thread
+  "p" #'nnus-summary-prev-thread
+  "u" #'nnus-summary-up-thread
+  "d" #'nnus-summary-down-thread
+  "o" #'nnus-summary-top-thread)
+
+(defvar-keymap nnus-summary-sort-recent-map
+  :doc "Sub-keymap for most-recent and marks sorting."
+  "C-n" #'nnus-summary-sort-by-most-recent-number
+  "C-d" #'nnus-summary-sort-by-most-recent-date
+  "RET" #'nnus-summary-sort-by-marks)
+
+(defvar-keymap nnus-summary-sort-map
+  :doc "Prefix keymap for Summary sorting commands."
+  "C-n" #'nnus-summary-sort-by-number
+  "C-d" #'nnus-summary-sort-by-date
+  "C-a" #'nnus-summary-sort-by-author
+  "C-t" #'nnus-summary-sort-by-recipient
+  "C-s" #'nnus-summary-sort-by-subject
+  "C-l" #'nnus-summary-sort-by-lines
+  "C-c" #'nnus-summary-sort-by-chars
+  "C-u" #'nnus-summary-sort-by-newsgroups
+  "C-x" #'nnus-summary-sort-by-extra
+  "C-r" #'nnus-summary-sort-by-random
+  "C-o" #'nnus-summary-sort-by-original
+  "RET" nnus-summary-sort-recent-map)
 
 (defvar-keymap nnus-summary-mode-map
   :doc "Keymap for `nnus-summary-mode'."
@@ -5442,10 +5880,19 @@ restore the view's base snapshot."
   "M P g" #'nnus-summary-unmark-region
   "M P R" #'nnus-summary-mark-by-regexp
   "M P G" #'nnus-summary-unmark-by-regexp
-  "T #" #'nnus-summary-mark-thread
-  "T M-#" #'nnus-summary-unmark-thread
   "M-&" #'nnus-summary-universal-argument
   "&" #'nnus-summary-execute-command
+  ;; Thread folding, navigation, kill, toggle, rethread, and sorting.
+  "T" nnus-summary-thread-map
+  "C-M-h" #'nnus-summary-hide-thread
+  "C-M-s" #'nnus-summary-show-thread
+  "C-M-t" #'nnus-summary-toggle-threads
+  "C-M-k" #'nnus-summary-kill-thread
+  "C-M-f" #'nnus-summary-next-thread
+  "C-M-b" #'nnus-summary-prev-thread
+  "M-<down>" #'nnus-summary-next-thread
+  "M-<up>" #'nnus-summary-prev-thread
+  "C-c C-s" nnus-summary-sort-map
   ;; Catch-up commands.
   "M C" #'nnus-summary-catchup
   "M C-c" #'nnus-summary-catchup-all

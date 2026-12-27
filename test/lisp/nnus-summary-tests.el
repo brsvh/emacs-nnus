@@ -1117,5 +1117,147 @@
           (ignore-errors (delete-directory dir t))
           (setq display-buffer-alist orig-alist))))))
 
+(ert-deftest nnus-summary-thread-sort-keymaps-and-delegation-p ()
+  "Verify all 34 threading/sorting bindings and Article delegation."
+  (require 'nnus-article)
+  (dolist (key '("T h" "C-M-h" "T s" "C-M-s" "T H" "T S"
+                 "T T" "C-M-t" "T k" "C-M-k" "T t"
+                 "T n" "C-M-f" "M-<down>" "T p" "C-M-b" "M-<up>"
+                 "T u" "T d" "T o" "T #" "T M-#"
+                 "C-c C-s C-n" "C-c C-s RET C-n"
+                 "C-c C-s C-d" "C-c C-s RET C-d"
+                 "C-c C-s C-a" "C-c C-s C-t" "C-c C-s C-s"
+                 "C-c C-s C-l" "C-c C-s C-c" "C-c C-s C-u"
+                 "C-c C-s C-x" "C-c C-s RET RET"
+                 "C-c C-s C-r" "C-c C-s C-o"))
+    (should (commandp (keymap-lookup nnus-summary-mode-map key))))
+  ;; Thread keys delegate from `*nnus-article*' cleanly.
+  (dolist (key '("T" "C-M-h" "C-M-s" "C-M-t" "C-M-k"
+                 "C-M-f" "C-M-b" "M-<up>" "M-<down>"))
+    (should (eq (keymap-lookup nnus-article-mode-map key)
+                #'nnus-article-read-summary-keys))))
+
+(ert-deftest nnus-summary-live-daemon-thread-and-sort-p ()
+  "End-to-end Summary thread fold/nav/kill/toggle and sorting tests."
+  (let* ((nnusd (nnus-test-find-nnusd))
+         (nnusctl (nnus-test-find-nnusctl nnusd)))
+    (if (not (and nnusd nnusctl))
+        (ert-skip "Set NNUSD_BIN to run live thread/sort test")
+      (let* ((dir (make-temp-file "nnus-sum-ts-" t))
+             (sock (expand-file-name "nnusd.sock" dir))
+             (db (expand-file-name "meta.sqlite" dir))
+             (tsv (expand-file-name "seed.tsv" dir))
+             (nnus-socket-file sock)
+             (nnus-large-newsgroup nil)
+             (nnus-thread-hide-killed t)
+             (orig-alist display-buffer-alist)
+             (nnus-window--saved-config nil)
+             (process-environment (nnus-test-sandbox-env dir))
+             (daemon nil)
+             (buf nil))
+        (unwind-protect
+            (progn
+              (with-temp-file tsv
+                (insert
+                 (concat
+                  "comp.ts\t1\tZebra root\tCharlie <c@ex>\t"
+                  "Thu, 01 Jan 2026 00:01:00 +0000\t<s1@ex>\t\t"
+                  "500\t100\tXref: local comp.ts:1\n"
+                  "comp.ts\t2\tRe: Zebra root\tEve <e@ex>\t"
+                  "Thu, 01 Jan 2026 00:02:00 +0000\t<s2@ex>\t"
+                  "<s1@ex>\t150\t20\tXref: local comp.ts:2\n"
+                  "comp.ts\t3\tRe: Zebra root\tFrank <f@ex>\t"
+                  "Thu, 01 Jan 2026 00:09:00 +0000\t<s3@ex>\t"
+                  "<s1@ex> <s2@ex>\t100\t10\tXref: local comp.ts:3\n"
+                  "comp.ts\t4\tAlpha solo\tAlice <a@ex>\t"
+                  "Thu, 01 Jan 2026 00:04:00 +0000\t<s4@ex>\t\t"
+                  "900\t30\tXref: local comp.ts:4\n"
+                  "comp.ts\t5\tRe: Beta solo\tBob <b@ex>\t"
+                  "Thu, 01 Jan 2026 00:05:00 +0000\t<s5@ex>\t\t"
+                  "200\t80\tXref: local comp.ts:5\n")))
+              (should
+               (= 0 (call-process nnusctl nil nil nil
+                                  "db" "import-tsv" tsv
+                                  "--server" "local-nntp"
+                                  "--db" db)))
+              (setq daemon
+                    (nnus-test-start-daemon
+                     "nnusd-ts" nnusd sock db))
+              (let* ((glist (car (nnus-ipc-call "group.list"
+                                                '(:max_level 9))))
+                     (gid (aref (aref (plist-get glist :rows) 0) 0)))
+                (setq buf (nnus-summary-open :group gid :all t
+                                             :sort 'date :sync t))
+                (with-current-buffer buf
+                  (should (= nnus-summary--total 5))
+                  (let ((a1 (aref (aref nnus-summary--rows 0) 0))
+                        (a2 (aref (aref nnus-summary--rows 1) 0))
+                        (a3 (aref (aref nnus-summary--rows 2) 0))
+                        (a4 (aref (aref nnus-summary--rows 3) 0))
+                        (a5 (aref (aref nnus-summary--rows 4) 0)))
+                    ;; Navigate down -> down -> up -> top.
+                    (should (= (nnus-summary-down-thread 1) 0))
+                    (should (eql (nnus-summary--aid-at-point) a2))
+                    ;; Arbitrary-depth collapse on depth-1 node `a2'.
+                    (should (nnus-summary-hide-thread))
+                    (should (= nnus-summary--total 4))
+                    ;; `T s' expands depth-1 node `a2' back.
+                    (should (nnus-summary-show-thread))
+                    (should (= nnus-summary--total 5))
+                    (should (= (nnus-summary-down-thread 1) 0))
+                    (should (eql (nnus-summary--aid-at-point) a3))
+                    (should (= (nnus-summary-up-thread 1) 0))
+                    (should (eql (nnus-summary--aid-at-point) a2))
+                    (should (eql (nnus-summary-top-thread) a1))
+                    ;; `T H' / `T S' collapse and expand all threads.
+                    (should (nnus-summary-hide-all-threads))
+                    (should (= nnus-summary--total 3))
+                    (should (nnus-summary-show-all-threads))
+                    (should (= nnus-summary--total 5))
+                    ;; `T n' / `T p' step between thread roots.
+                    (should (= (nnus-summary-next-thread 1) 0))
+                    (should (eql (nnus-summary--aid-at-point) a4))
+                    (should (= (nnus-summary-prev-thread 1) 0))
+                    (should (eql (nnus-summary--aid-at-point) a1))
+                    ;; `T k' kills subthread, hides it, jumps to `a4'.
+                    (should (= (nnus-summary-kill-thread nil) 3))
+                    (should (= nnus-summary--total 3))
+                    (should (eql (nnus-summary--aid-at-point) a4))
+                    ;; `C-u T k' on `a1' expands and restores unread.
+                    (nnus-summary-prev-thread 1)
+                    (should (eql (nnus-summary--aid-at-point) a1))
+                    (should (= (nnus-summary-kill-thread '(4)) 3))
+                    (should (= nnus-summary--total 5))
+                    ;; Sorting: author asc -> Alice (a4), Bob (a5),
+                    ;; Charlie (a1->a2->a3).
+                    (nnus-summary-sort-by-author)
+                    (should (equal nnus-summary--sort-label "author"))
+                    (should (eql (aref (aref nnus-summary--rows 0) 0)
+                                 a4))
+                    (should (eql (aref (aref nnus-summary--rows 1) 0)
+                                 a5))
+                    ;; Most recent date desc -> Charlie (09:00),
+                    ;; Bob (05:00), Alice (04:00).
+                    (nnus-summary-sort-by-most-recent-date)
+                    (should (eql (aref (aref nnus-summary--rows 0) 0)
+                                 a1))
+                    (should (eql (aref (aref nnus-summary--rows 3) 0)
+                                 a5))
+                    ;; Original restores date asc and clears badge.
+                    (nnus-summary-sort-by-original)
+                    (should (equal nnus-summary--sort-label ""))
+                    ;; `T T' toggles to flat; `T t' rethreads back.
+                    (should-not (nnus-summary-toggle-threads))
+                    (should (eq nnus-summary--mode 'flat))
+                    (nnus-summary-rethread-current)
+                    (should (eq nnus-summary--mode 'threaded))))))
+          (when (buffer-live-p buf)
+            (kill-buffer buf))
+          (nnus-ipc-disconnect nil)
+          (when (process-live-p daemon)
+            (delete-process daemon))
+          (ignore-errors (delete-directory dir t))
+          (setq display-buffer-alist orig-alist))))))
+
 (provide 'nnus-summary-tests)
 ;;; nnus-summary-tests.el ends here
