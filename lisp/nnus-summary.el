@@ -254,6 +254,20 @@ When nil, prompt interactively for the command."
                  string)
   :group 'nnus)
 
+(defcustom nnus-refer-thread-limit 500
+  "Maximum number of articles fetched by `nnus-summary-refer-thread'.
+Set to t for no practical limit."
+  :type '(choice (const :tag "Unlimited" t)
+                 integer)
+  :group 'nnus)
+
+(defcustom nnus-refer-thread-use-search nil
+  "When non-nil, `A T' includes thread replies across the server.
+A non-numeric prefix argument (`C-u A T') toggles this choice for
+the current invocation."
+  :type 'boolean
+  :group 'nnus)
+
 (defvar nnus-article-buffer-name)
 (defvar nnus-article-display-buttonized)
 (defvar nnus-article--headers-mode)
@@ -343,6 +357,9 @@ When nil, prompt interactively for the command."
 
 (defvar-local nnus-summary--sync-job nil
   "Active background sync job ID for this view, or nil.")
+
+(defvar-local nnus-summary--refer-pending nil
+  "In-flight asynchronous `article.refer' request plist, or nil.")
 
 (defvar-local nnus-summary--status nil
   "Short header status badge text, or nil.")
@@ -1743,7 +1760,42 @@ Only adopts SNAP if BUF is live and still bound to VIEW-ID."
              (seq-doseq (r rows)
                (when (eql (aref r 0) nnus-summary--gid)
                  (setq nnus-summary--unread (aref r 1))
-                 (nnus-window-request-refresh buf))))))))))
+                 (nnus-window-request-refresh buf)))))
+          ("article.referred"
+           (when (eql (plist-get payload :view) nnus-summary--view)
+             (let ((job (plist-get payload :job))
+                   (pending nnus-summary--refer-pending)
+                   (vid nnus-summary--view))
+               (if (and pending
+                        (eql (plist-get pending :job) job))
+                   (let ((mode (plist-get pending :mode))
+                         (sel-p (plist-get pending :select-p)))
+                     (plist-put pending :event payload)
+                     (run-at-time
+                      0 nil
+                      (lambda ()
+                        (when (buffer-live-p buf)
+                          (with-current-buffer buf
+                            (when (and (eql nnus-summary--view vid)
+                                       nnus-summary--refer-pending
+                                       (eql (plist-get
+                                             nnus-summary--refer-pending
+                                             :job)
+                                            job))
+                              (setq nnus-summary--refer-pending nil)
+                              (nnus-summary--apply-refer-outcome
+                               mode payload sel-p)))))))
+                 (when-let* ((snap (plist-get payload :snap)))
+                   (when (and (integerp snap)
+                              (not (eql snap nnus-summary--snap)))
+                     (run-at-time
+                      0 nil
+                      (lambda ()
+                        (when (buffer-live-p buf)
+                          (with-current-buffer buf
+                            (when (eql nnus-summary--view vid)
+                              (nnus-summary--adopt-snap
+                               snap t)))))))))))))))))
 
 (defun nnus-summary--close-daemon-view (merge-seen)
   "Close the daemon view handle for the current buffer if still open.
@@ -1809,6 +1861,7 @@ and invokes ON-READY."
             nnus-summary--unread unread
             nnus-summary--unseen unseen
             nnus-summary--sync-job job
+            nnus-summary--refer-pending nil
             nnus-summary--status
             (when job (format "syncing #%d..." job))
             nnus-summary--rows []
@@ -2614,7 +2667,230 @@ With prefix argument ALL-HEADERS, show all RFC 5322 headers."
           (nnus-summary-goto-subject (string-to-number spec))
           (nnus-summary-select-article
            (if all-headers 'all nil) t))
-      (user-error "Message-ID lookup outside view arrives in refer"))))
+      (nnus-summary-refer-article spec))))
+
+;;;; Ancestor, references, thread, and Message-ID referral
+
+(defun nnus-summary--unhex-message-id (str)
+  "Decode `%XX' hex escapes in STR when no `@' sign is present."
+  (if (string-match-p "@" str)
+      str
+    (replace-regexp-in-string
+     "%\\([0-9A-Fa-f][0-9A-Fa-f]\\)"
+     (lambda (m)
+       (char-to-string (string-to-number (match-string 1 m) 16)))
+     str t t)))
+
+(defun nnus-summary--normalize-message-id (message-id)
+  "Normalize MESSAGE-ID into bracketed `<id>' form or signal an error."
+  (let* ((raw (string-trim (or message-id "")))
+         (no-scheme (if (string-match "\\`[Nn][Ee][Ww][Ss]:" raw)
+                        (substring raw (match-end 0))
+                      raw))
+         (unhex (nnus-summary--unhex-message-id no-scheme))
+         (bare (string-trim unhex "[ \t\r\n<]+" "[ \t\r\n>]+")))
+    (when (or (string-empty-p bare)
+              (string-match-p "[ \t\r\n]" bare))
+      (user-error "Invalid Message-ID: %s" (or message-id "")))
+    (concat "<" bare ">")))
+
+(defun nnus-summary--adopt-snap-at-aid (next-snap target-aid)
+  "Adopt NEXT-SNAP and jump directly to TARGET-AID in one slice fetch."
+  (let ((page-h (nnus-summary--page-height)))
+    (setq nnus-summary--snap next-snap
+          nnus-summary--snap-next nil
+          nnus-summary--pending-new 0
+          nnus-summary--window-cache nil
+          nnus-summary--rows-widget nil
+          nnus-summary--footer-widget nil)
+    (let* ((slice (nnus-summary--fetch-and-cache
+                   :anchor target-aid
+                   :before page-h
+                   :after (* 2 page-h)))
+           (idx (plist-get slice :index))
+           (start (max 0 (- idx (/ page-h 3)))))
+      (nnus-summary--apply-slice-viewport slice start page-h idx)
+      (not (plist-get slice :fallback)))))
+
+(defun nnus-summary--clear-refer-status ()
+  "Clear any active `referring' header status badge."
+  (when (and nnus-summary--status
+             (string-prefix-p "referring #" nnus-summary--status))
+    (setq nnus-summary--status nil)
+    (unless (nnus-summary--repaint-header-in-place)
+      (nnus-window-request-refresh (current-buffer)))))
+
+(defun nnus-summary--apply-refer-outcome (mode payload select-p)
+  "Apply `article.refer' PAYLOAD for MODE in the active Summary buffer.
+When SELECT-P is non-nil, jump to `:target_aid' and display it."
+  (nnus-summary--clear-refer-status)
+  (let ((err (plist-get payload :error))
+        (snap (plist-get payload :snap))
+        (aids (or (plist-get payload :aids) []))
+        (target (plist-get payload :target_aid))
+        (referred (or (plist-get payload :referred) 0))
+        (absent (or (plist-get payload :marked_absent) 0))
+        (skipped (or (plist-get payload :skipped_cooldown) 0))
+        (trunc (eq (plist-get payload :truncated) t))
+        (rem-abs (eq (plist-get payload :remote_absent) t)))
+    (cond
+     (err
+      (message "Referral failed: %s" err)
+      nil)
+     (t
+      (when (and (integerp snap)
+                 (not (eql snap nnus-summary--snap)))
+        (if (and select-p (integerp target))
+            (nnus-summary--adopt-snap-at-aid snap target)
+          (nnus-summary--adopt-snap snap t)))
+      (if select-p
+          (cond
+           ((integerp target)
+            (when (nnus-summary--goto-aid target)
+              (nnus-summary-select-article))
+            (when rem-abs
+              (message
+               "Referred article %d (older ancestor unavailable)"
+               target))
+            target)
+           ((or rem-abs (> (+ absent skipped) 0))
+            (message "Article unavailable on server (430)")
+            nil)
+           (t
+            (message "%s" (if (equal mode "parent")
+                              "No parent article"
+                            "No such article"))
+            nil))
+        (let* ((count (length aids))
+               (missing (+ absent skipped))
+               (extra
+                (concat
+                 (if (> referred 0)
+                     (format ", %d fetched" referred)
+                   "")
+                 (if (> missing 0)
+                     (format ", %d unavailable" missing)
+                   "")
+                 (if trunc ", truncated" ""))))
+          (cond
+           ((and (equal mode "references") (= count 0) (> missing 0))
+            (message "Referenced articles unavailable on server (430)"))
+           ((and (equal mode "references") (= count 0))
+            (message "No referenced articles"))
+           ((equal mode "references")
+            (message "Referred %d referenced article%s%s"
+                     count (if (= count 1) "" "s") extra))
+           (t
+            (message "Referred thread (%d article%s%s)"
+                     count (if (= count 1) "" "s") extra)))
+          aids))))))
+
+(defun nnus-summary--run-refer (mode params select-p label)
+  "Invoke `article.refer' for MODE with PARAMS without blocking Emacs.
+SELECT-P requests jumping to and displaying `:target_aid'.  LABEL
+describes the operation in status messages."
+  (unless nnus-summary--view
+    (user-error "No active summary view"))
+  (let ((res (car (nnus-ipc-call "article.refer" params))))
+    (if (eq (plist-get res :done) t)
+        (nnus-summary--apply-refer-outcome mode res select-p)
+      (let ((job (plist-get res :job))
+            (vid nnus-summary--view))
+        (setq nnus-summary--refer-pending
+              (list :job job :view vid :mode mode
+                    :select-p select-p :event nil)
+              nnus-summary--status
+              (format "referring #%d..." job))
+        (unless (nnus-summary--repaint-header-in-place)
+          (nnus-window-request-refresh (current-buffer)))
+        (if (nnus-ipc-should-wait-p t nil)
+            (progn
+              (nnus-ipc-wait-jobs job nil label)
+              (when (and nnus-summary--refer-pending
+                         (eql (plist-get nnus-summary--refer-pending
+                                         :job)
+                              job)
+                         (plist-get nnus-summary--refer-pending :event))
+                (let ((ev (plist-get nnus-summary--refer-pending
+                                     :event)))
+                  (setq nnus-summary--refer-pending nil)
+                  (nnus-summary--apply-refer-outcome
+                   mode ev select-p))))
+          (message "%s (job #%d)..." label job)
+          job)))))
+
+;;;###autoload
+(defun nnus-summary-refer-parent-article (&optional n)
+  "Refer and select the parent of the current article (`^', `A ^').
+With positive numeric argument N, refer parent N times.  With
+negative numeric argument -N, jump directly to the |N|-th ancestor."
+  (interactive "p")
+  (let ((aid (nnus-summary--aid-at-point))
+        (depth (if (or (null n) (= n 0)) 1 n)))
+    (unless aid
+      (user-error "No article at point"))
+    (nnus-summary--run-refer
+     "parent"
+     (list :mode "parent"
+           :aid aid
+           :depth depth
+           :view nnus-summary--view)
+     t "Referring parent article")))
+
+;;;###autoload
+(defun nnus-summary-refer-references ()
+  "Fetch all articles listed in the current article's References (`A R')."
+  (interactive)
+  (let ((aid (nnus-summary--aid-at-point)))
+    (unless aid
+      (user-error "No article at point"))
+    (nnus-summary--run-refer
+     "references"
+     (list :mode "references"
+           :aid aid
+           :view nnus-summary--view)
+     nil "Referring referenced articles")))
+
+;;;###autoload
+(defun nnus-summary-refer-thread (&optional limit)
+  "Fetch all articles in the current thread (`A T').
+Numeric prefix LIMIT overrides `nnus-refer-thread-limit'.  A
+non-numeric prefix argument (`C-u A T') toggles server-wide
+cross-group lookup relative to `nnus-refer-thread-use-search'."
+  (interactive "P")
+  (let* ((aid (nnus-summary--aid-at-point))
+         (toggle-p (and limit (not (numberp limit))))
+         (server-wide (if toggle-p
+                          (not nnus-refer-thread-use-search)
+                        nnus-refer-thread-use-search))
+         (eff-limit
+          (cond
+           ((numberp limit) (max 1 limit))
+           ((integerp nnus-refer-thread-limit)
+            (max 1 nnus-refer-thread-limit))
+           (t 50000))))
+    (unless aid
+      (user-error "No article at point"))
+    (nnus-summary--run-refer
+     "thread"
+     (list :mode "thread"
+           :aid aid
+           :limit eff-limit
+           :server_wide (if server-wide t :false)
+           :view nnus-summary--view)
+     nil "Referring thread")))
+
+;;;###autoload
+(defun nnus-summary-refer-article (message-id)
+  "Fetch and select the article identified by MESSAGE-ID (`M-^')."
+  (interactive "sMessage-ID: ")
+  (let ((mid (nnus-summary--normalize-message-id message-id)))
+    (nnus-summary--run-refer
+     "mid"
+     (list :mode "mid"
+           :mid mid
+           :view nnus-summary--view)
+     t (format "Referring %s" mid))))
 
 (defun nnus-summary-goto-last-article ()
   "Jump to and display the previously selected article."
@@ -4551,6 +4827,13 @@ With prefix argument SHOW-ALL-PARTS, also expand all branches of
   "<backtab>" #'nnus-summary-button-backward
   "A <backtab>" #'nnus-summary-button-backward
   "<mouse-2>" #'nnus-mouse-pick-article
+  ;; Ancestor, references, thread, and Message-ID referral.
+  "^" #'nnus-summary-refer-parent-article
+  "A ^" #'nnus-summary-refer-parent-article
+  "A r" #'nnus-summary-refer-parent-article
+  "A R" #'nnus-summary-refer-references
+  "A T" #'nnus-summary-refer-thread
+  "M-^" #'nnus-summary-refer-article
   ;; Article selection navigation.
   "n" #'nnus-summary-next-unread-article
   "G n" #'nnus-summary-next-unread-article

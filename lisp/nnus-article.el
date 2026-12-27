@@ -52,6 +52,8 @@
                   (&optional lines move))
 (declare-function nnus-summary-expand-window "nnus-summary"
                   (&optional arg))
+(declare-function nnus-summary-refer-article "nnus-summary"
+                  (message-id))
 (declare-function nnus-summary--apply-article-selection
                   "nnus-summary" (aid res))
 (declare-function nnus-summary--apply-local-mflags
@@ -154,7 +156,7 @@ When nil, look up `mailcap-mime-info' and fall back to `xdg-open'."
 (defvar nnus-article--own-keys
   '("SPC" "S-SPC" "DEL" "<delete>" "h" "s" "?" "<" ">"
     "TAB" "<backtab>" "RET" "<mouse-2>"
-    "C-c C-b" "C-c TAB" "C-h k" "C-h c" "C-h b")
+    "C-c ^" "C-c C-b" "C-c TAB" "C-h k" "C-h c" "C-h b")
   "Article buffer keys kept local and never delegated to Summary.")
 
 ;;;; Buffer-local Article state
@@ -3003,6 +3005,50 @@ At the end of the article, delegate to `nnus-summary-next-page' so
                  (not (plist-get part :code-wrapped)))
       (nnus-article--refresh-buffer (current-buffer) t))))
 
+(defun nnus-article--message-id-at-point ()
+  "Extract a `<id@host>' or `news:id@host' reference on the current line."
+  (let* ((bol (line-beginning-position))
+         (eol (line-end-position))
+         (pt (point))
+         (rx (concat
+              "\\(?:<\\([^ \t\n\r<>@]+@[^ \t\n\r<>@]+\\)>\\|"
+              "\\b[Nn][Ee][Ww][Ss]:"
+              "\\([^ \t\n\r<>@]+@[^ \t\n\r<>@]+\\)\\)"))
+         (best nil)
+         (best-dist most-positive-fixnum))
+    (save-excursion
+      (goto-char bol)
+      (while (re-search-forward rx eol t)
+        (let* ((mbeg (match-beginning 0))
+               (mend (match-end 0))
+               (m1 (match-string-no-properties 1))
+               (m2 (match-string-no-properties 2))
+               (id (or m1
+                       (and m2
+                            (string-trim-right m2 "[.,;:!?)\"']+"))))
+               (dist (cond
+                      ((and (<= mbeg pt) (<= pt mend)) 0)
+                      ((>= mbeg pt) (- mbeg pt))
+                      (t (+ 100000 (- pt mend))))))
+          (when (and id (< dist best-dist))
+            (setq best (concat "<" id ">")
+                  best-dist dist)))))
+    best))
+
+;;;###autoload
+(defun nnus-article-refer-article ()
+  "Fetch the article whose Message-ID appears around point (`C-c ^')."
+  (interactive)
+  (let ((mid (nnus-article--message-id-at-point))
+        (sum (or nnus-article--summary
+                 (get-buffer nnus-summary-buffer-name))))
+    (unless mid
+      (user-error "No references around point"))
+    (unless (buffer-live-p sum)
+      (user-error "No summary buffer"))
+    (with-current-buffer sum
+      (nnus-summary-refer-article mid))))
+
 (defun nnus-article-show-summary ()
   "Select the paired `*nnus-summary*' window from `*nnus-article*'."
   (interactive)
@@ -3147,6 +3193,7 @@ Resolves delegated keys to the underlying `*nnus-summary*' command."
   "C-h k" #'nnus-article-describe-key
   "C-h c" #'nnus-article-describe-key-briefly
   "C-h b" #'nnus-article-describe-bindings
+  "C-c ^" #'nnus-article-refer-article
   "C-c C-b" #'nnus-bug
   "C-c TAB" #'nnus-info-find-node
   ;; Digits and negative argument stay local for prefix counts.

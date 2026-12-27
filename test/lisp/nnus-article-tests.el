@@ -1350,5 +1350,336 @@
             (nnus-test-stop-daemon daemon)
             (ignore-errors (delete-directory dir t))))))))
 
+(ert-deftest nnus-article-refer-keymap-audit-p ()
+  "All 7 referral bindings and Message-ID parsers match specification."
+  (dolist (pair '(("^" . nnus-summary-refer-parent-article)
+                  ("A ^" . nnus-summary-refer-parent-article)
+                  ("A r" . nnus-summary-refer-parent-article)
+                  ("A R" . nnus-summary-refer-references)
+                  ("A T" . nnus-summary-refer-thread)
+                  ("M-^" . nnus-summary-refer-article)))
+    (should (eq (keymap-lookup nnus-summary-mode-map (car pair))
+                (cdr pair))))
+  ;; Article own key `C-c ^' and delegated `^', `A', `M-^'.
+  (should (eq (keymap-lookup nnus-article-mode-map "C-c ^")
+              #'nnus-article-refer-article))
+  (should (member "C-c ^" nnus-article--own-keys))
+  (dolist (k '("^" "A" "M-^"))
+    (should (eq (keymap-lookup nnus-article-mode-map k)
+                #'nnus-article-read-summary-keys)))
+  ;; Message-ID normalization (brackets, whitespace, `news:', `%40').
+  (should (equal (nnus-summary--normalize-message-id "a@b.test")
+                 "<a@b.test>"))
+  (should (equal (nnus-summary--normalize-message-id " <a@b.test> ")
+                 "<a@b.test>"))
+  (should (equal (nnus-summary--normalize-message-id "news:a@b.test")
+                 "<a@b.test>"))
+  (should (equal (nnus-summary--normalize-message-id "a%40b.test")
+                 "<a@b.test>"))
+  (should-error (nnus-summary--normalize-message-id "   ")
+                :type 'user-error)
+  (should-error (nnus-summary--normalize-message-id "bad id@b.test")
+                :type 'user-error)
+  ;; Line scanner for `C-c ^'.
+  (with-temp-buffer
+    (insert "See <first@lab.test> and news:second@lab.test.\n"
+            "Plain line without any reference.\n")
+    (goto-char (point-min))
+    (should (equal (nnus-article--message-id-at-point)
+                   "<first@lab.test>"))
+    (search-forward "first")
+    (should (equal (nnus-article--message-id-at-point)
+                   "<first@lab.test>"))
+    (search-forward "news:")
+    (should (equal (nnus-article--message-id-at-point)
+                   "<second@lab.test>"))
+    (forward-line 1)
+    (should-not (nnus-article--message-id-at-point))))
+
+(defun nnus-article-tests--wait-refer (sbuf &optional timeout)
+  "Pump Emacs events until SBUF finishes referral or TIMEOUT elapses."
+  (let ((deadline (+ (float-time) (or timeout 5.0))))
+    (while (and (< (float-time) deadline)
+                (buffer-live-p sbuf)
+                (buffer-local-value 'nnus-summary--refer-pending sbuf))
+      (accept-process-output nil 0.02)
+      (sleep-for 0.01))
+    ;; Also pump async `article.get' display if an article is loading.
+    (while (and (< (float-time) deadline)
+                (let ((abuf (get-buffer nnus-article-buffer-name)))
+                  (and (buffer-live-p abuf)
+                       (let ((st (buffer-local-value
+                                  'nnus-article--status abuf)))
+                         (and (stringp st)
+                              (string-prefix-p "Loading" st))))))
+      (accept-process-output nil 0.02)
+      (sleep-for 0.01))))
+
+(ert-deftest nnus-article-live-refer-parent-thread-mid-and-430-p ()
+  "Live `nnusd' + mock NNTP verifies all 7 refer keys and 430 cooldown."
+  (let* ((nnusd (nnus-test-find-nnusd))
+         (nnusctl (nnus-test-find-nnusctl nnusd)))
+    (if (not (and nnusd nnusctl))
+        (ert-skip "Set NNUSD_BIN to run live refer test")
+      (let* ((dir (make-temp-file "nnus-refer-live-" t))
+             (sock (expand-file-name "nnusd.sock" dir))
+             (db (expand-file-name "meta.sqlite" dir))
+             (tsv (expand-file-name "refer.tsv" dir))
+             (nnus-socket-file sock)
+             (nnus-ipc-auto-start nil)
+             (nnus-remote-wait-policy 'non-blocking)
+             (nnus-large-newsgroup nil)
+             (nnus-auto-select-first nil)
+             (orig-alist display-buffer-alist)
+             (articles
+              (list
+               (cons "<grand@lab.test>"
+                     (concat
+                      "From: Alice <a@lab.test>\r\n"
+                      "Subject: Grandparent root\r\n"
+                      "Date: Mon, 01 Jun 2026 10:00:00 +0000\r\n"
+                      "Message-ID: <grand@lab.test>\r\n\r\n"
+                      "Grandparent body mentioning "
+                      "<cited-body@lab.test>.\r\n"))
+               (cons "<parent@lab.test>"
+                     (concat
+                      "From: Bob <b@lab.test>\r\n"
+                      "Subject: Re: Grandparent root\r\n"
+                      "Date: Mon, 01 Jun 2026 10:10:00 +0000\r\n"
+                      "Message-ID: <parent@lab.test>\r\n"
+                      "References: <grand@lab.test>\r\n\r\n"
+                      "Parent body text.\r\n"))
+               (cons "<leaf@lab.test>"
+                     (concat
+                      "From: Carol <c@lab.test>\r\n"
+                      "Subject: Re: Grandparent root\r\n"
+                      "Date: Mon, 01 Jun 2026 10:20:00 +0000\r\n"
+                      "Message-ID: <leaf@lab.test>\r\n"
+                      "References: <grand@lab.test> "
+                      "<parent@lab.test>\r\n\r\n"
+                      "Leaf body text.\r\n"))
+               (cons "<t-root@lab.test>"
+                     (concat
+                      "From: Dave <d@lab.test>\r\n"
+                      "Subject: Thread root\r\n"
+                      "Date: Mon, 01 Jun 2026 11:00:00 +0000\r\n"
+                      "Message-ID: <t-root@lab.test>\r\n\r\n"
+                      "Thread root body.\r\n"))
+               (cons "<t-rep1@lab.test>"
+                     (concat
+                      "From: Eve <e@lab.test>\r\n"
+                      "Subject: Re: Thread root\r\n"
+                      "Date: Mon, 01 Jun 2026 11:05:00 +0000\r\n"
+                      "Message-ID: <t-rep1@lab.test>\r\n"
+                      "References: <t-root@lab.test>\r\n\r\n"
+                      "Reply 1 in lab.\r\n"))
+               (cons "<t-rep2@lab.test>"
+                     (concat
+                      "From: Frank <f@lab.test>\r\n"
+                      "Subject: Re: Thread root\r\n"
+                      "Date: Mon, 01 Jun 2026 11:10:00 +0000\r\n"
+                      "Message-ID: <t-rep2@lab.test>\r\n"
+                      "References: <t-root@lab.test>\r\n\r\n"
+                      "Cross-group reply in other.\r\n"))
+               (cons "<cited-body@lab.test>"
+                     (concat
+                      "From: Grace <g@lab.test>\r\n"
+                      "Subject: Cited from body\r\n"
+                      "Date: Mon, 01 Jun 2026 12:00:00 +0000\r\n"
+                      "Message-ID: <cited-body@lab.test>\r\n\r\n"
+                      "Body reached via C-c ^.\r\n"))
+               (cons "<ext-only@lab.test>"
+                     (concat
+                      "From: Heidi <h@lab.test>\r\n"
+                      "Subject: External by Message-ID\r\n"
+                      "Date: Mon, 01 Jun 2026 12:30:00 +0000\r\n"
+                      "Message-ID: <ext-only@lab.test>\r\n\r\n"
+                      "Body reached via M-^.\r\n"))))
+             (requested-mids nil)
+             (mock-srv nil)
+             (mock-port nil)
+             (daemon nil))
+        (let ((process-environment (nnus-test-sandbox-env dir)))
+          (unwind-protect
+              (progn
+                (setq mock-srv
+                      (make-network-process
+                       :name "nnus-refer-mock-nntp"
+                       :server t
+                       :host "127.0.0.1"
+                       :service 0
+                       :family 'ipv4
+                       :coding 'raw-text
+                       :noquery t
+                       :log (lambda (_s client _msg)
+                              (process-send-string
+                               client "201 mock ready\r\n"))
+                       :filter
+                       (lambda (proc chunk)
+                         (dolist (line (split-string chunk "\r?\n" t))
+                           (cond
+                            ((string-match-p "\\`CAPABILITIES\\b" line)
+                             (process-send-string
+                              proc
+                              "101 Caps:\r\nVERSION 2\r\nREADER\r\n.\r\n"))
+                            ((string-match-p "\\`MODE READER\\b" line)
+                             (process-send-string proc "201 ok\r\n"))
+                            ((string-match "\\`ARTICLE \\(<[^>]+>\\)"
+                                           line)
+                             (let* ((mid (match-string 1 line))
+                                    (raw (cdr (assoc mid articles))))
+                               (push mid requested-mids)
+                               (if raw
+                                   (process-send-string
+                                    proc
+                                    (concat "220 0 " mid "\r\n"
+                                            raw ".\r\n"))
+                                 (process-send-string
+                                  proc "430 missing\r\n"))))
+                            ((string-match-p "\\`QUIT\\b" line)
+                             (process-send-string proc "205 bye\r\n")
+                             (delete-process proc))
+                            (t
+                             (process-send-string
+                              proc "500 err\r\n")))))))
+                (setq mock-port (process-contact mock-srv :service))
+                (let ((cfg-dir (expand-file-name "nnus" dir)))
+                  (make-directory cfg-dir t)
+                  (with-temp-file (expand-file-name "config.toml" cfg-dir)
+                    (insert
+                     (format
+                      (concat "[servers.mock-srv]\n"
+                              "kind = \"nntp\"\n"
+                              "host = \"127.0.0.1\"\n"
+                              "port = %d\n"
+                              "tls = \"none\"\n"
+                              "compress = \"off\"\n")
+                      mock-port))))
+                (with-temp-file tsv
+                  (insert
+                   (concat
+                    "comp.refer.lab\t1\tRe: Grandparent root\tCarol\t"
+                    "Mon, 01 Jun 2026 10:20:00 +0000\t<leaf@lab.test>\t"
+                    "<grand@lab.test> <parent@lab.test>\t200\t5\t"
+                    "Xref: mock-srv comp.refer.lab:1\n"
+                    "comp.refer.lab\t2\tThread root\tDave\t"
+                    "Mon, 01 Jun 2026 11:00:00 +0000\t"
+                    "<t-root@lab.test>\t\t200\t5\t"
+                    "Xref: mock-srv comp.refer.lab:2\n"
+                    "comp.refer.lab\t3\tRe: Thread root\tEve\t"
+                    "Mon, 01 Jun 2026 11:05:00 +0000\t"
+                    "<t-rep1@lab.test>\t<t-root@lab.test>\t200\t5\t"
+                    "Xref: mock-srv comp.refer.lab:3\n"
+                    "comp.refer.other\t1\tRe: Thread root\tFrank\t"
+                    "Mon, 01 Jun 2026 11:10:00 +0000\t"
+                    "<t-rep2@lab.test>\t<t-root@lab.test>\t200\t5\t"
+                    "Xref: mock-srv comp.refer.other:1\n")))
+                (should
+                 (= 0 (call-process
+                       nnusctl nil nil nil
+                       "db" "import-tsv" tsv
+                       "--server" "mock-srv"
+                       "--db" db)))
+                ;; Mark artnum 2 (`<t-root@lab.test>`) read so unread
+                ;; view hides it initially.
+                (should
+                 (= 0 (call-process
+                       nnusctl nil nil nil
+                       "mark" "--group" "1"
+                       "--op" "read" "--nums" "2"
+                       "--db" db)))
+                (setq daemon (nnus-test-start-daemon
+                              "nnusd-refer-live" nnusd sock db))
+                (let ((sbuf (nnus-summary-open :group 1 :all nil
+                                               :sync t)))
+                  (with-current-buffer sbuf
+                    ;; Initially unread view shows leaf (1) and rep1 (3).
+                    (should (= nnus-summary--total 2))
+                    ;; 1. `-2 ^' on leaf jumps straight to grandparent,
+                    ;;    never fetching `<parent@lab.test>'.
+                    (nnus-summary-goto-subject 1)
+                    (nnus-summary-refer-parent-article -2)
+                    (nnus-article-tests--wait-refer sbuf)
+                    (should (member "<grand@lab.test>" requested-mids))
+                    (should-not (member "<parent@lab.test>"
+                                        requested-mids))
+                    (let ((abuf (get-buffer nnus-article-buffer-name)))
+                      (should (buffer-live-p abuf))
+                      (with-current-buffer abuf
+                        (should (string-match-p
+                                 "Grandparent body" (buffer-string)))
+                        ;; 2. `C-c ^' in `*nnus-article*' extracts
+                        ;;    `<cited-body@lab.test>' from body.
+                        (goto-char (point-min))
+                        (search-forward "cited-body")
+                        (nnus-article-refer-article)))
+                    (nnus-article-tests--wait-refer sbuf)
+                    (with-current-buffer
+                        (get-buffer nnus-article-buffer-name)
+                      (should (string-match-p
+                               "Body reached via C-c \\^"
+                               (buffer-string))))
+                    ;; 3. `A R' on leaf fetches `<parent@lab.test>' and
+                    ;;    keeps point on leaf.
+                    (nnus-summary-goto-subject 1)
+                    (let ((leaf-aid (nnus-summary--aid-at-point)))
+                      (nnus-summary-refer-references)
+                      (nnus-article-tests--wait-refer sbuf)
+                      (should (member "<parent@lab.test>"
+                                      requested-mids))
+                      (should (eql (nnus-summary--aid-at-point)
+                                   leaf-aid)))
+                    ;; 4. `A T' on rep1 pulls read `<t-root>' locally
+                    ;;    without cross-group `<t-rep2>'; `C-u A T'
+                    ;;    pulls cross-group `<t-rep2>'.
+                    (nnus-summary-goto-subject 3)
+                    (let ((rep1-aid (nnus-summary--aid-at-point))
+                          (tot-before nnus-summary--total))
+                      (nnus-summary-refer-thread nil)
+                      (should (> nnus-summary--total tot-before))
+                      (should (eql (nnus-summary--aid-at-point)
+                                   rep1-aid))
+                      (let ((tot-grp nnus-summary--total))
+                        (nnus-summary-refer-thread '(4))
+                        (should (= nnus-summary--total
+                                   (1+ tot-grp)))
+                        (should (eql (nnus-summary--aid-at-point)
+                                     rep1-aid))))
+                    ;; 5. `M-^' and `j <mid>' fetch/select external ID.
+                    (nnus-summary-refer-article "ext-only@lab.test")
+                    (nnus-article-tests--wait-refer sbuf)
+                    (with-current-buffer
+                        (get-buffer nnus-article-buffer-name)
+                      (should (string-match-p
+                               "Body reached via M-\\^"
+                               (buffer-string))))
+                    (nnus-summary-goto-subject 1)
+                    (nnus-summary-goto-article "<ext-only@lab.test>")
+                    (nnus-article-tests--wait-refer sbuf)
+                    (with-current-buffer
+                        (get-buffer nnus-article-buffer-name)
+                      (should (string-match-p
+                               "Body reached via M-\\^"
+                               (buffer-string))))
+                    ;; 6. `430` cooldown blocks repeat NNTP request.
+                    (nnus-summary-refer-article "<missing-430@lab.test>")
+                    (nnus-article-tests--wait-refer sbuf)
+                    (let ((cnt-after-first (length requested-mids)))
+                      (should (member "<missing-430@lab.test>"
+                                      requested-mids))
+                      (nnus-summary-refer-article
+                       "<missing-430@lab.test>")
+                      (should-not nnus-summary--refer-pending)
+                      (should (= (length requested-mids)
+                                 cnt-after-first))))
+                  (nnus-summary-exit)))
+            (nnus-article-close)
+            (nnus-ipc-close-connection)
+            (setq display-buffer-alist orig-alist)
+            (when (and mock-srv (process-live-p mock-srv))
+              (delete-process mock-srv))
+            (nnus-test-stop-daemon daemon)
+            (ignore-errors (delete-directory dir t))))))))
+
 (provide 'nnus-article-tests)
 ;;; nnus-article-tests.el ends here
