@@ -11,6 +11,18 @@ interfaces.
 
 ** Emacs frontend (nnus.el)
 
+*** Ancestor, references, thread, and Message-ID referral.
+Extended 'nnus-summary.el' and 'nnus-article.el' with the seven
+Gnus-aligned referral bindings ('^', 'A ^', 'A r', 'A R', 'A T',
+'M-^', and Article-local 'C-c ^') and wired 'j' / 'G j' Message-ID
+lookups to 'nnus-summary-refer-article'.  Supports positive hop counts
+('2 ^') and negative direct-ancestor jumps ('-2 ^'), 'A R' reference
+chains, 'A T' thread gathering with numeric limit override and
+'C-u A T' server-wide cross-group toggle, non-blocking asynchronous
+'article.referred' snapshot updates off the IPC filter stack, and
+user options 'nnus-refer-thread-limit' (default 500) and
+'nnus-refer-thread-use-search' (default nil).
+
 *** MIME parts, clickable buttons, article saving, and `X m' extract.
 Extended 'nnus-article.el', 'nnus-summary.el', and 'nnus-faces.el' with
 40 MIME part, button, and saving bindings ('K *', 'b', 'W M b', 'o',
@@ -140,6 +152,16 @@ navigation ('T j', 'T M-n', 'T M-p'), subtree process marks, kill/yank,
 catch-up, sync, and topic-scoped sorting ('T S *').
 
 ** Daemon (nnusd)
+
+*** Non-blocking article referral RPC (`article.refer`) and events.
+Added the 'article.refer' RPC ('parent', 'references', 'thread', and
+'mid' modes) and 'article.referred' unsolicited event.  Local articles
+and 30-day '430' remote-absent cooldowns return in under a millisecond
+without network traffic; missing sparse or unknown articles download
+lock-free in singleflight background read-only NNTP jobs, commit
+through the single-writer store with authoritative parent stitching
+('provisional_parent' override), and inject group or cross-group
+articles into live Summary snapshots without altering unread counts.
 
 *** On-demand MIME part materialization and direct saving (`article.part`).
 Added the 'article.part' RPC supporting direct atomic/append saving to

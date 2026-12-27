@@ -797,9 +797,10 @@ Move and immediately select the landing article in
 unread (@kbd{,}, @kbd{G b}), previous or next unseen (@kbd{[}/@kbd{]},
 @kbd{G U}/@kbd{G u}), previous or next article sharing the same subject
 (@kbd{C-M-p}/@kbd{C-M-n}, @kbd{G C-p}/@kbd{G C-n}), jump by article
-number (@kbd{j}, @kbd{G j}), jump to the previously selected article
-(@kbd{l}, @kbd{G l}), pop reading history (@kbd{G o}), or mark same
-subject read and select the next unread (@kbd{k}, @kbd{M k}).
+number or @code{Message-ID} (@kbd{j}, @kbd{G j}), jump to the
+previously selected article (@kbd{l}, @kbd{G l}), pop reading history
+(@kbd{G o}), or mark same subject read and select the next unread
+(@kbd{k}, @kbd{M k}).
 
 @item @key{SPC}
 @itemx @key{DEL}
@@ -1074,6 +1075,11 @@ or toggle a folded block (@kbd{@key{RET}}, @kbd{<mouse-2>}), or copy a
 on a @acronym{URL} button; outside a button, @kbd{u} delegates to
 Summary ticking).
 
+@item C-c ^
+Fetch and display the article whose @code{Message-ID}
+(@samp{<id@@host>} or @samp{news:id@@host}) appears around point on the
+current line (@code{nnus-article-refer-article}).
+
 @item h
 @itemx s
 Switch focus back to the paired @file{*nnus-summary*} window
@@ -1094,6 +1100,7 @@ delegated Summary single and multi-key sequences (@kbd{C-h k},
 @menu
 * Article Washing::             Declarative washing and display toggles.
 * MIME Parts and Saving::       MIME buttons, saving, and repair.
+* Referring Articles::          Ancestors, threads, and Message-IDs.
 @end menu
 
 @node Article Washing
@@ -1396,6 +1403,85 @@ new buffer (@kbd{c}), pipe to a shell command (@kbd{|}), view
 internally (@kbd{E}), launch external viewer (@kbd{e}), choose a
 custom viewer command (@kbd{v}), view as another @acronym{MIME} type
 (@kbd{t}), or decode with an explicit charset (@kbd{C}).
+@end table
+
+@node Referring Articles
+@section Referring Ancestors, Threads, and Message-IDs
+
+@cindex article referral
+@cindex parent article
+@cindex thread referral
+@cindex Message-ID lookup
+  When reading an unread-only Summary buffer or a reply whose earlier
+ancestors have expired from overview sync, @code{nnus} can bring
+missing parent, reference, thread, or arbitrary @code{Message-ID}
+articles directly into the active Summary snapshot without mutating
+group unread counts or mark bitmaps.
+
+  Articles already present in the local @acronym{SQLite} store (even
+previously read articles hidden by an unread-only view) and missing
+@code{Message-ID}s within the 30-day @code{430} remote-absent cooldown
+return immediately without network traffic.  Articles that require
+read-only @acronym{NNTP} retrieval run asynchronously in a singleflight
+background job on @command{nnusd} (honoring
+@code{nnus-remote-wait-policy}), update the thread tree (overriding
+provisional parent edges when authoritative @code{References} headers
+arrive), and push a refreshed snapshot to @file{*nnus-summary*}.
+
+  Two user options customize thread referral in @code{nnus-summary}:
+
+@vtable @code
+@item nnus-refer-thread-limit
+Maximum number of articles fetched by @code{nnus-summary-refer-thread}
+(@kbd{A T}).  The default is @code{500}; set to @code{t} for no
+practical limit.
+
+@item nnus-refer-thread-use-search
+When non-@code{nil}, @kbd{A T} includes cross-group replies across the
+same server by default.  The default is @code{nil} (current group plus
+the ancestor chain to the thread root).
+@end vtable
+
+  The following referral keys are bound in @file{*nnus-summary*} (and
+delegate seamlessly from @file{*nnus-article*}, except @kbd{C-c ^},
+which is local to @file{*nnus-article*}):
+
+@table @kbd
+@item ^
+@itemx A ^
+@itemx A r
+Refer and select the parent of the current article
+(@code{nnus-summary-refer-parent-article}).  A positive numeric prefix
+@var{n} follows parent links @var{n} times (for example @kbd{2 ^}); a
+negative numeric prefix @minus{}@var{n} jumps directly to the
+@var{n}-th ancestor without fetching intermediate articles (for example
+@kbd{-2 ^}).
+
+@item A R
+Fetch all articles listed in the current article's @code{References}
+chain and inject them into the Summary view while keeping point on the
+current article (@code{nnus-summary-refer-references}).
+
+@item A T
+Fetch all articles belonging to the current thread and inject them into
+the Summary view while keeping point on the current article
+(@code{nnus-summary-refer-thread}).  A numeric prefix overrides
+@code{nnus-refer-thread-limit}; a non-numeric prefix (@kbd{C-u A T})
+toggles server-wide cross-group thread inclusion relative to
+@code{nnus-refer-thread-use-search}.
+
+@item M-^
+Prompt for a @code{Message-ID} (normalizing whitespace, optional
+@samp{news:} prefixes, @samp{%40} escapes, and missing angle brackets)
+and fetch or select that article (@code{nnus-summary-refer-article}).
+Entering a @code{Message-ID} at @kbd{j} or @kbd{G j}
+(@code{nnus-summary-goto-article}) invokes the same command.
+
+@item C-c ^
+In @file{*nnus-article*}, extract a @samp{<id@@host>} or
+@samp{news:id@@host} reference around point on the current line and
+fetch or select it via @code{nnus-summary-refer-article}
+(@code{nnus-article-refer-article}).
 @end table
 
 @node NNTP Support
