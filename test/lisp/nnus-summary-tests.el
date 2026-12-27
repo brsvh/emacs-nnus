@@ -80,7 +80,12 @@
                  "T #" "T M-#" "M-&" "&"
                  ;; Catch-up (9).
                  "M C" "M C-c" "M h" "M H"
-                 "c" "Z c" "Z C" "Z n" "Z p"))
+                 "c" "Z c" "Z C" "Z n" "Z p"
+                 ;; Summary limit stack (24).
+                 "/ /" "/ s" "/ a" "/ A" "/ R" "/ x"
+                 "/ u" "x" "/ m" "/ M" "/ t" "/ n"
+                 "/ ." "/ r" "/ S" "/ d" "/ D" "/ c"
+                 "/ T" "/ p" "/ C" "/ o" "/ N" "/ w"))
     (should (commandp (keymap-lookup nnus-summary-mode-map key))))
   ;; Forbidden `C-c C-g' and `C-c <letter>'.
   (should-not
@@ -865,6 +870,252 @@
           (should (equal (car msgs)
                          "gmane.emacs.devel: Emacs development"))
           (should (equal (car seen-refresh) t)))))))
+
+(ert-deftest nnus-summary-limit-commands-and-delegation-p ()
+  "Verify all 24 Summary limit commands, Article delegation, and UI."
+  (require 'nnus-article)
+  ;; All 24 limit keys exist in Summary, and `/' + `x' delegate cleanly
+  ;; from `*nnus-article*' via `nnus-article-read-summary-keys'.
+  (dolist (key '("/ /" "/ s" "/ a" "/ A" "/ R" "/ x"
+                 "/ u" "x" "/ m" "/ M" "/ t" "/ n"
+                 "/ ." "/ r" "/ S" "/ d" "/ D" "/ c"
+                 "/ T" "/ p" "/ C" "/ o" "/ N" "/ w"))
+    (should (commandp (keymap-lookup nnus-summary-mode-map key))))
+  (should (eq (keymap-lookup nnus-article-mode-map "/")
+              #'nnus-article-read-summary-keys))
+  (should (eq (keymap-lookup nnus-article-mode-map "x")
+              #'nnus-article-read-summary-keys))
+  ;; Exercise offline RPC wiring for push/pop, `/ t' polarity, `/ C',
+  ;; `/ o' prompting, `/ N' non-blocking job, and header/footer badges.
+  (let ((calls nil)
+        (msgs nil)
+        (cur-snap 1)
+        (orig-alist display-buffer-alist)
+        (nnus-window--saved-config nil)
+        (rows (nnus-summary-tests--make-rows 6))
+        (buf nil))
+    (cl-letf (((symbol-function 'nnus-ipc-ensure-connection)
+               (lambda (&rest _) 'fake))
+              ((symbol-function 'nnus-ipc-connected-p) (lambda () t))
+              ((symbol-function 'message)
+               (lambda (fmt &rest args)
+                 (push (apply #'format fmt args) msgs)))
+              ((symbol-function 'nnus-ipc-call)
+               (lambda (method &optional params _blob _timeout)
+                 (push (cons method params) calls)
+                 (pcase method
+                   ("view.open"
+                    (cons (list :view 77 :snap 1 :gid 9
+                                :group "comp.lim" :server "local"
+                                :total 6 :unread 3 :unseen 6
+                                :ephemeral :false
+                                :cols ["aid" "depth" "tflags" "mflags"
+                                       "date" "lines" "from" "subject"
+                                       "score"])
+                          ""))
+                   ("view.window"
+                    (let* ((sub (cl-subseq rows 0 (min 6 (length rows))))
+                           (g (make-vector (length sub) "")))
+                      (cons (list :snap (plist-get params :snap)
+                                  :anchor (if (> (length sub) 0)
+                                              (aref (aref sub 0) 0)
+                                            0)
+                                  :index 0 :start_index 0
+                                  :total (length sub)
+                                  :fallback :false
+                                  :rows sub :guides g)
+                            "")))
+                   ("view.limit.push"
+                    (let ((op (plist-get params :op)))
+                      (pcase op
+                        ("insert-old"
+                         (if (and (null (plist-get params :count))
+                                  (not (eq (plist-get params :all) t)))
+                             (cons (list :snap cur-snap :total 6
+                                         :unread 3 :unseen 6
+                                         :removed 0 :depth 0
+                                         :label "" :unknown 0
+                                         :process_count 0
+                                         :prompt_needed t
+                                         :available 250
+                                         :changed :false)
+                                   "")
+                           (setq cur-snap (1+ cur-snap))
+                           (cons (list :snap cur-snap :total 6
+                                       :unread 3 :unseen 6
+                                       :removed -10 :depth 1
+                                       :label "/o +10" :unknown 0
+                                       :process_count 0
+                                       :prompt_needed :false
+                                       :available 10
+                                       :changed t)
+                                 "")))
+                        ("insert-new"
+                         (cons (list :snap cur-snap :total 6
+                                     :unread 3 :unseen 6
+                                     :removed 0 :depth 0
+                                     :label "" :unknown 0
+                                     :process_count 0
+                                     :prompt_needed :false
+                                     :available 0
+                                     :changed :false
+                                     :job 55)
+                               ""))
+                        (_
+                         (setq cur-snap (1+ cur-snap))
+                         (cons (list :snap cur-snap :total 2
+                                     :unread 1 :unseen 2
+                                     :removed 4 :depth 1
+                                     :label (format "/%s" op)
+                                     :unknown (if (equal op "recipient")
+                                                  5
+                                                0)
+                                     :process_count 0
+                                     :prompt_needed :false
+                                     :available 0
+                                     :changed t)
+                               "")))))
+                   ("view.limit.pop"
+                    (setq cur-snap (1+ cur-snap))
+                    (cons (list :snap cur-snap :total 6
+                                :unread 3 :unseen 6
+                                :removed -4 :depth 0
+                                :label "" :unknown 0
+                                :process_count 0
+                                :prompt_needed :false
+                                :available 0
+                                :changed t)
+                          ""))
+                   ("marks.apply"
+                    (cons (list :unread 1 :resolved [1002 1004]
+                                :xref [] :process_count 0)
+                          ""))
+                   ("view.close"
+                    (cons (list :closed t :seen_merged 6) ""))))))
+      (unwind-protect
+          (progn
+            (setq buf (nnus-summary-open :group 9 :all t :sync t))
+            (with-current-buffer buf
+              ;; `/ a' pushes limit & updates header/footer badges.
+              (nnus-summary-limit-to-author "alice")
+              (should (= nnus-summary--limit-depth 1))
+              (should (string-match-p "limit 1"
+                                      (nnus-summary--header-limit-badge)))
+              (should (string-match-p "lim:1"
+                                      (nnus-summary--footer-string)))
+              ;; `/ t' default sets younger=:false; prefix sets t.
+              (nnus-summary-limit-to-age 7 nil)
+              (let ((last-push (assoc "view.limit.push" calls)))
+                (should (equal (plist-get (cdr last-push) :op) "age"))
+                (should (eq (plist-get (cdr last-push) :younger) :false)))
+              (nnus-summary-limit-to-age 7 '(4))
+              (let ((last-push (assoc "view.limit.push" calls)))
+                (should (eq (plist-get (cdr last-push) :younger) t)))
+              ;; `/ R' reports unknown count in echo area.
+              (nnus-summary-limit-to-recipient "maintainers")
+              (should (string-match-p "5 unknown" (car msgs)))
+              ;; `/ C' calls `marks.apply' with scope `"excluded"'.
+              (nnus-summary-limit-mark-excluded-as-read nil)
+              (let ((mcall (assoc "marks.apply" calls)))
+                (should (equal (plist-get (cdr mcall) :scope)
+                               "excluded"))
+                (should-not (plist-get (cdr mcall) :include_protected)))
+              ;; `/ w' pops limit back to depth 0.
+              (nnus-summary-pop-limit)
+              (should (= nnus-summary--limit-depth 0))
+              ;; `/ o' prompts when `prompt_needed' is returned.
+              (cl-letf (((symbol-function 'read-string)
+                         (lambda (&rest _) "10")))
+                (nnus-summary-insert-old-articles nil))
+              (let ((last-push (assoc "view.limit.push" calls)))
+                (should (equal (plist-get (cdr last-push) :op)
+                               "insert-old"))
+                (should (= (plist-get (cdr last-push) :count) 10)))
+              ;; `/ N' sets non-blocking sync job cleanly.
+              (nnus-summary-insert-new-articles)
+              (should (= nnus-summary--sync-job 55))))
+        (when (buffer-live-p buf)
+          (kill-buffer buf))
+        (setq display-buffer-alist orig-alist)))))
+
+(ert-deftest nnus-summary-live-daemon-limit-stack-p ()
+  "End-to-end Summary limit stack against live `nnusd'."
+  (let* ((nnusd (nnus-test-find-nnusd))
+         (nnusctl (nnus-test-find-nnusctl nnusd)))
+    (if (not (and nnusd nnusctl))
+        (ert-skip "Set NNUSD_BIN to run live Summary limit test")
+      (let* ((dir (make-temp-file "nnus-sum-lim-" t))
+             (sock (expand-file-name "nnusd.sock" dir))
+             (db (expand-file-name "meta.sqlite" dir))
+             (tsv (expand-file-name "seed.tsv" dir))
+             (nnus-socket-file sock)
+             (nnus-large-newsgroup nil)
+             (orig-alist display-buffer-alist)
+             (nnus-window--saved-config nil)
+             (process-environment (nnus-test-sandbox-env dir))
+             (daemon nil)
+             (buf nil))
+        (unwind-protect
+            (progn
+              (with-temp-file tsv
+                (insert
+                 (concat
+                  "comp.lim\t1\tAlpha root\tAlice <alice@ex>\t"
+                  "Thu, 01 Jan 2026 00:00:00 +0000\t<l1@ex>\t\t"
+                  "120\t10\tXref: local comp.lim:1\n"
+                  "comp.lim\t2\tRe: Alpha root\tBob <bob@ex>\t"
+                  "Fri, 02 Jan 2026 00:00:00 +0000\t<l2@ex>\t<l1@ex>\t"
+                  "120\t12\tXref: local comp.lim:2\n"
+                  "comp.lim\t3\tSolo topic\tAlice <alice@ex>\t"
+                  "Sat, 03 Jan 2026 00:00:00 +0000\t<l3@ex>\t\t"
+                  "120\t8\tXref: local comp.lim:3\n")))
+              (should
+               (= 0 (call-process nnusctl nil nil nil
+                                  "db" "import-tsv" tsv
+                                  "--server" "local-nntp"
+                                  "--db" db)))
+              (setq daemon
+                    (nnus-test-start-daemon
+                     "nnusd-lim" nnusd sock db))
+              (let* ((glist (car (nnus-ipc-call "group.list"
+                                                '(:max_level 9))))
+                     (gid (aref (aref (plist-get glist :rows) 0) 0)))
+                (setq buf (nnus-summary-open :group gid :all t
+                                             :sync t))
+                (with-current-buffer buf
+                  (should (= nnus-summary--total 3))
+                  ;; Push author limit -> 2 rows; mark 1 read; pop ->
+                  ;; 3 rows with live read mark preserved!
+                  (nnus-summary-limit-to-author "alice")
+                  (should (= nnus-summary--total 2))
+                  (should (= nnus-summary--limit-depth 1))
+                  (nnus-summary-mark-as-read-forward 1)
+                  ;; `/ u' narrows to remaining 1 unread Alice row.
+                  (nnus-summary-limit-to-unread nil)
+                  (should (= nnus-summary--total 1))
+                  (should (= nnus-summary--limit-depth 2))
+                  ;; `/ C' marks excluded unread (#2 Bob) read.
+                  (should (= (nnus-summary-limit-mark-excluded-as-read)
+                             1))
+                  ;; `/ w' pops 1 level back to 2 Alice rows.
+                  (nnus-summary-pop-limit)
+                  (should (= nnus-summary--total 2))
+                  (should (= nnus-summary--limit-depth 1))
+                  ;; `C-u / w' restores all 3 rows, unread count == 1.
+                  (nnus-summary-pop-limit '(4))
+                  (should (= nnus-summary--total 3))
+                  (should (= nnus-summary--limit-depth 0))
+                  (should (= nnus-summary--unread 1))
+                  ;; Empty stack `/ w' signals user-error.
+                  (should-error (nnus-summary-pop-limit)
+                                :type 'user-error))))
+          (when (buffer-live-p buf)
+            (kill-buffer buf))
+          (nnus-ipc-disconnect nil)
+          (when (process-live-p daemon)
+            (delete-process daemon))
+          (ignore-errors (delete-directory dir t))
+          (setq display-buffer-alist orig-alist))))))
 
 (provide 'nnus-summary-tests)
 ;;; nnus-summary-tests.el ends here

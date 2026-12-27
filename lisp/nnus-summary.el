@@ -31,12 +31,14 @@
 (require 'browse-url)
 (require 'button)
 (require 'cl-lib)
+(require 'mail-extr)
 (require 'nnus-faces)
 (require 'nnus-ipc)
 (require 'nnus-window)
 (require 'seq)
 (require 'subr-x)
 (require 'textui)
+(require 'time-date)
 (require 'wid-edit)
 
 (declare-function nnus-article-display "nnus-article"
@@ -268,6 +270,18 @@ the current invocation."
   :type 'boolean
   :group 'nnus)
 
+(defcustom nnus-summary-extra-headers '("To" "Cc" "Keywords")
+  "List of extra header names offered by completion for `/ x'."
+  :type '(repeat string)
+  :group 'nnus)
+
+(defvar-local nnus-summary-display-predicate nil
+  "Optional buffer-local display predicate overriding group params.
+Used by `nnus-summary-limit-to-display-predicate' (`/ p') when
+non-nil.  Accepts strings (`\"all\"', `\"default\"', `\"unread\"',
+`\"ticked\"', etc.), integers, or combinator vectors such as
+`[\"or\" \"ticked\" \"replied\"]'.")
+
 (defvar nnus-article-buffer-name)
 (defvar nnus-article-display-buttonized)
 (defvar nnus-article--headers-mode)
@@ -420,6 +434,12 @@ the current invocation."
 
 (defvar-local nnus-summary--process-count 0
   "Count of session-local `#` process-marked articles in this view.")
+
+(defvar-local nnus-summary--limit-depth 0
+  "Active daemon limit stack depth (`0' when unlimited).")
+
+(defvar-local nnus-summary--limit-label ""
+  "Short description of the active top limit frame, or empty.")
 
 (defvar-local nnus-summary--current-article nil
   "Global `aid' of the article currently selected for reading, or nil.")
@@ -948,14 +968,18 @@ Returns a plist `(:all BOOL :last INT-OR-NIL)' or nil if aborted."
          (proc (if (> nnus-summary--process-count 0)
                    (format "  #%d" nnus-summary--process-count)
                  ""))
+         (lim (if (> nnus-summary--limit-depth 0)
+                  (format "  lim:%d" nnus-summary--limit-depth)
+                ""))
          (pos (if (> nnus-summary--total 0)
-                  (format "%d-%d/%d (row %d)  snap %d%s"
+                  (format "%d-%d/%d (row %d)  snap %d%s%s"
                           lo hi nnus-summary--total
                           (1+ nnus-summary--anchor-index)
-                          nnus-summary--snap proc)
-                (format "0/0  snap %d%s" nnus-summary--snap proc))))
+                          nnus-summary--snap proc lim)
+                (format "0/0  snap %d%s%s"
+                        nnus-summary--snap proc lim))))
     (format
-     "%s   d/!/E/# mark  c catchup  M-n/M-p unread  G g goto  q exit"
+     "%s   d/!/E/# mark  / limit  c catchup  M-n/M-p unread  q exit"
      pos)))
 
 (defun nnus-summary--refresh-viewport-in-place ()
@@ -1096,6 +1120,17 @@ Returns non-nil on success, or nil if a full refresh is required."
                     (set-text-properties sbeg lend sf-pl))))
               t)))))))
 
+(defun nnus-summary--header-limit-badge ()
+  "Return the header badge string for active limits, or empty."
+  (if (> nnus-summary--limit-depth 0)
+      (if (and (stringp nnus-summary--limit-label)
+               (not (string-empty-p nnus-summary--limit-label)))
+          (format "  [limit %d: %s]"
+                  nnus-summary--limit-depth
+                  nnus-summary--limit-label)
+        (format "  [limit %d]" nnus-summary--limit-depth))
+    ""))
+
 (defun nnus-summary--repaint-header-in-place ()
   "Repaint the single-line header in place after unread count changes."
   (let* ((hw nnus-summary--header-widget)
@@ -1141,7 +1176,9 @@ Returns non-nil on success, or nil if a full refresh is required."
                             nnus-summary--server-name
                             nnus-summary--unread
                             nnus-summary--total))
-             (eph (if nnus-summary--ephemeral "  [ephemeral]" ""))
+             (eph (concat
+                   (if nnus-summary--ephemeral "  [ephemeral]" "")
+                   (nnus-summary--header-limit-badge)))
              (pend (if (> nnus-summary--pending-new 0)
                        (format "  +%d new (M-g)"
                                nnus-summary--pending-new)
@@ -1349,7 +1386,9 @@ AIDS is a vector or list of `aid' integers, or `all' for every row."
                         nnus-summary--server-name
                         nnus-summary--unread
                         nnus-summary--total))
-         (eph (if nnus-summary--ephemeral "  [ephemeral]" ""))
+         (eph (concat
+               (if nnus-summary--ephemeral "  [ephemeral]" "")
+               (nnus-summary--header-limit-badge)))
          (pend (if (> nnus-summary--pending-new 0)
                    (format "  +%d new (M-g)" nnus-summary--pending-new)
                  ""))
@@ -1726,7 +1765,8 @@ Only adopts SNAP if BUF is live and still bound to VIEW-ID."
                (setq nnus-summary--snap-next next-snap
                      nnus-summary--pending-new
                      (+ nnus-summary--pending-new pending))
-               (if (= nnus-summary--total 0)
+               (if (and (= nnus-summary--total 0)
+                        (= nnus-summary--limit-depth 0))
                    (progn
                      (setq nnus-summary--status nil)
                      (nnus-summary--schedule-adopt-snap
@@ -1742,6 +1782,7 @@ Only adopts SNAP if BUF is live and still bound to VIEW-ID."
                  (setq nnus-summary--sync-job nil
                        nnus-summary--status nil)
                  (if (and (= nnus-summary--total 0)
+                          (= nnus-summary--limit-depth 0)
                           nnus-summary--snap-next)
                      (nnus-summary--schedule-adopt-snap
                       buf nnus-summary--view nnus-summary--snap-next)
@@ -1877,6 +1918,8 @@ and invokes ON-READY."
             nnus-summary--include-ticked (and include-ticked t)
             nnus-summary--include-dormant (and include-dormant t)
             nnus-summary--process-count 0
+            nnus-summary--limit-depth 0
+            nnus-summary--limit-label ""
             nnus-summary--current-article nil
             nnus-summary--article-history nil
             nnus-summary--last-search-regexp nil
@@ -4616,6 +4659,435 @@ With prefix argument SHOW-ALL-PARTS, also expand all branches of
     (nnus-article--redisplay-washed ctx t)
     (message "Repaired broken multipart structure")))
 
+;;;; Limiting commands (`/' prefix and `x')
+
+(defun nnus-summary--age-cutoff-seconds (days)
+  "Return Unix seconds for local midnight (DAYS - 1) days ago.
+Days are counted from midnight to midnight where today counts as
+day one, matching classic newsreader age limiting."
+  (let* ((now (append '(0 0 0) (nthcdr 3 (decode-time))))
+         (delta (make-decoded-time :day (- (1- days))))
+         (cutoff (encode-time (decoded-time-add now delta))))
+    (floor (float-time cutoff))))
+
+(defun nnus-summary--current-author-address ()
+  "Return the parsed email address of the current row's author, or nil."
+  (when-let* ((row (nnus-summary--row-at-point))
+              (from (aref row 6)))
+    (when (and (stringp from) (not (string-empty-p from)))
+      (cadr (mail-extract-address-components from)))))
+
+(defun nnus-summary--read-marks (prompt)
+  "Prompt with PROMPT for one or more Gnus summary mark characters."
+  (let ((cands '(" " "!" "?" "R" "r" "O" "E" "K" "Q"
+                 "A" "F" "S" "." "#" "*")))
+    (seq-doseq (row nnus-summary--rows)
+      (let* ((mf (nnus-summary--row-mflags row))
+             (ch (cond
+                  ((/= (logand mf nnus-summary--mflag-sparse) 0) "Q")
+                  ((/= (logand mf nnus-summary--mflag-ticked) 0) "!")
+                  ((/= (logand mf nnus-summary--mflag-dormant) 0) "?")
+                  ((/= (logand mf nnus-summary--mflag-expirable) 0) "E")
+                  ((/= (logand mf nnus-summary--mflag-killed) 0) "K")
+                  ((/= (logand mf nnus-summary--mflag-unread) 0) " ")
+                  (t "R"))))
+        (cl-pushnew ch cands :test #'equal)))
+    (completing-read prompt cands nil nil)))
+
+(defun nnus-summary--apply-limit-result (res)
+  "Apply daemon `view.limit.*' response RES to `*nnus-summary*'."
+  (let ((snap (plist-get res :snap))
+        (total (or (plist-get res :total) 0))
+        (unread (plist-get res :unread))
+        (unseen (plist-get res :unseen))
+        (depth (or (plist-get res :depth) 0))
+        (label (or (plist-get res :label) ""))
+        (pcount (plist-get res :process_count))
+        (changed (eq (plist-get res :changed) t)))
+    (setq nnus-summary--limit-depth depth
+          nnus-summary--limit-label label)
+    (when (integerp unread)
+      (setq nnus-summary--unread unread))
+    (when (integerp unseen)
+      (setq nnus-summary--unseen unseen))
+    (when (integerp pcount)
+      (setq nnus-summary--process-count pcount))
+    (when changed
+      (setq nnus-summary--total total)
+      (nnus-summary--adopt-snap snap nil))
+    res))
+
+(defun nnus-summary--limit-push (op &rest args)
+  "Push limit OP with keyword ARGS via `view.limit.push'.
+Returns the full daemon response plist."
+  (unless nnus-summary--view
+    (user-error "No active summary view"))
+  (let ((params (append (list :view nnus-summary--view :op op) args)))
+    (condition-case err
+        (let* ((res (car (nnus-ipc-call "view.limit.push" params)))
+               (unk (or (plist-get res :unknown) 0)))
+          (nnus-summary--apply-limit-result res)
+          (when (and (eq (plist-get res :changed) t) (> unk 0))
+            (message "Limit: %d articles (%d unknown)"
+                     (or (plist-get res :total) 0) unk))
+          res)
+      (nnus-ipc-rpc-error
+       (let* ((code (nth 1 err))
+              (msg (or (nth 2 err) "Limit failed"))
+              (data (nth 3 err))
+              (unk (and (listp data) (plist-get data :unknown))))
+         (if (and (equal code "not_found")
+                  (integerp unk) (> unk 0))
+             (user-error "%s (%d unknown)" msg unk)
+           (user-error "%s" msg)))))))
+
+(defun nnus-summary--limit-regex-push (op pattern not-matching &rest extra)
+  "Push regexp limit OP matching PATTERN with NOT-MATCHING and EXTRA.
+Respects Emacs `case-fold-search' and ignores empty PATTERN."
+  (when (and (stringp pattern) (not (equal "" pattern)))
+    (let ((res (apply #'nnus-summary--limit-push
+                      op
+                      :pattern pattern
+                      :exclude (if not-matching t :false)
+                      :case_fold (if case-fold-search t :false)
+                      extra)))
+      (plist-get res :removed))))
+
+;;;###autoload
+(defun nnus-summary-limit-to-subject (subject &optional not-matching)
+  "Limit `*nnus-summary*' to articles whose Subject matches SUBJECT.
+When NOT-MATCHING (prefix argument) is non-nil, exclude matches."
+  (interactive
+   (list (read-string
+          (if current-prefix-arg
+              "Exclude subject (regexp): "
+            "Limit to subject (regexp): "))
+         current-prefix-arg))
+  (nnus-summary--limit-regex-push "subject" subject not-matching))
+
+;;;###autoload
+(defun nnus-summary-limit-to-author (from &optional not-matching)
+  "Limit `*nnus-summary*' to articles whose From matches FROM.
+When NOT-MATCHING (prefix argument) is non-nil, exclude matches."
+  (interactive
+   (let ((default (nnus-summary--current-author-address)))
+     (list (read-string
+            (concat
+             (if current-prefix-arg
+                 "Exclude author (regexp"
+               "Limit to author (regexp")
+             (if default
+                 (format ", default \"%s\"): " default)
+               "): "))
+            nil nil default)
+           current-prefix-arg)))
+  (nnus-summary--limit-regex-push "author" from not-matching))
+
+;;;###autoload
+(defun nnus-summary-limit-to-address (address &optional not-matching)
+  "Limit `*nnus-summary*' to articles matching ADDRESS in From/To/Cc.
+When NOT-MATCHING (prefix argument) is non-nil, exclude matches.
+Articles without stored `To'/`Cc' extra headers still match `From'
+and are reported as unknown."
+  (interactive
+   (list (read-string
+          (if current-prefix-arg
+              "Exclude address (regexp): "
+            "Limit to address (regexp): "))
+         current-prefix-arg))
+  (nnus-summary--limit-regex-push "address" address not-matching))
+
+;;;###autoload
+(defun nnus-summary-limit-to-recipient
+    (recipient &optional not-matching)
+  "Limit `*nnus-summary*' to articles matching RECIPIENT in To or Cc.
+Unlike `nnus-summary-limit-to-address', `From' is not matched.
+When NOT-MATCHING (prefix argument) is non-nil, exclude matches."
+  (interactive
+   (list (read-string
+          (if current-prefix-arg
+              "Exclude recipient (regexp): "
+            "Limit to recipient (regexp): "))
+         current-prefix-arg))
+  (nnus-summary--limit-regex-push "recipient" recipient not-matching))
+
+;;;###autoload
+(defun nnus-summary-limit-to-extra (header regexp &optional not-matching)
+  "Limit `*nnus-summary*' to articles matching extra HEADER by REGEXP.
+When NOT-MATCHING (prefix argument) is non-nil, exclude matches."
+  (interactive
+   (let* ((hdrs (or nnus-summary-extra-headers '("To" "Cc" "Keywords")))
+          (hdr (completing-read
+                (if current-prefix-arg
+                    "Exclude extra header: "
+                  "Limit extra header: ")
+                hdrs nil nil nil nil (car hdrs)))
+          (rx (read-string
+               (format "%s header %s (regexp): "
+                       (if current-prefix-arg "Exclude" "Limit to")
+                       hdr))))
+     (list hdr rx current-prefix-arg)))
+  (nnus-summary--limit-regex-push
+   "extra" regexp not-matching :header header))
+
+;;;###autoload
+(defun nnus-summary-limit-to-unread (&optional all)
+  "Limit `*nnus-summary*' to articles that are not marked as read.
+By default, keeps unread, ticked (`!'), and dormant (`?') articles.
+With prefix argument ALL, keep strictly pure unread articles only."
+  (interactive "P")
+  (plist-get
+   (nnus-summary--limit-push "unread" :strict (if all t :false))
+   :removed))
+
+;;;###autoload
+(defun nnus-summary-limit-to-marks (marks &optional reverse)
+  "Limit `*nnus-summary*' to articles marked with any char in MARKS.
+MARKS is a string of mark characters such as \"!?\".  When REVERSE
+\(prefix argument) is non-nil, exclude articles with those marks."
+  (interactive
+   (list (nnus-summary--read-marks "Marks: ")
+         current-prefix-arg))
+  (plist-get
+   (nnus-summary--limit-push
+    "marks"
+    :marks (if (listp marks) (concat marks) (or marks ""))
+    :exclude (if reverse t :false))
+   :removed))
+
+;;;###autoload
+(defun nnus-summary-limit-exclude-marks (marks &optional _reverse)
+  "Exclude articles in `*nnus-summary*' marked with any char in MARKS.
+MARKS is a string of mark characters such as \"DK\"."
+  (interactive
+   (list (nnus-summary--read-marks "Marks: ")
+         current-prefix-arg))
+  (nnus-summary-limit-to-marks marks t))
+
+;;;###autoload
+(defun nnus-summary-limit-to-age (age &optional younger-p)
+  "Limit `*nnus-summary*' to articles older than (or equal) AGE days.
+Days are counted from local midnight to midnight, where today counts
+as day one.  With prefix argument YOUNGER-P, limit to articles
+strictly younger than AGE days."
+  (interactive
+   (let* ((younger current-prefix-arg)
+          (days (read-number
+                 (if younger
+                     "Limit to articles younger than days: "
+                   "Limit to articles older than days: "))))
+     (list days younger)))
+  (let ((cutoff (nnus-summary--age-cutoff-seconds age)))
+    (plist-get
+     (nnus-summary--limit-push
+      "age"
+      :days age
+      :cutoff cutoff
+      :younger (if younger-p t :false))
+     :removed)))
+
+;;;###autoload
+(defun nnus-summary-limit-to-articles (n)
+  "Limit `*nnus-summary*' to Process/Prefix target articles N.
+With numeric prefix N, limit to the next (or previous) N articles.
+Without a prefix, limit to the `#` process-marked articles (clearing
+process marks), or the current article if none are marked."
+  (interactive "P")
+  (let* ((aid (nnus-summary--aid-at-point))
+         (targets
+          (cond
+           ((integerp n)
+            (list :n n :current aid))
+           ((consp n)
+            (list :n (prefix-numeric-value n) :current aid))
+           ((use-region-p)
+            (let ((reg (nnus-summary--region-aids
+                        (region-beginning) (region-end))))
+              (if reg
+                  (list :region reg :current aid)
+                (list :process t :current aid))))
+           (t (list :process t :current aid)))))
+    (plist-get
+     (nnus-summary--limit-push "articles" :targets targets)
+     :removed)))
+
+;;;###autoload
+(defun nnus-summary-limit-to-unseen ()
+  "Limit `*nnus-summary*' to unseen articles."
+  (interactive)
+  (plist-get (nnus-summary--limit-push "unseen") :removed))
+
+;;;###autoload
+(defun nnus-summary-limit-to-replied (&optional unreplied)
+  "Limit `*nnus-summary*' to replied articles.
+With prefix argument UNREPLIED, limit to unreplied articles instead."
+  (interactive "P")
+  (plist-get
+   (nnus-summary--limit-push
+    "replied" :exclude (if unreplied t :false))
+   :removed))
+
+;;;###autoload
+(defun nnus-summary-limit-to-singletons (&optional threadsp)
+  "Limit `*nnus-summary*' to single-article threads.
+With prefix argument THREADSP, limit to multi-article threads."
+  (interactive "P")
+  (let ((res (nnus-summary--limit-push
+              "singletons" :exclude (if threadsp t :false))))
+    (unless (eq (plist-get res :changed) t)
+      (message "No messages matched"))
+    (plist-get res :removed)))
+
+;;;###autoload
+(defun nnus-summary-limit-exclude-dormant ()
+  "Hide all dormant (`?') articles in `*nnus-summary*'."
+  (interactive)
+  (plist-get (nnus-summary--limit-push "exclude-dormant") :removed))
+
+;;;###autoload
+(defun nnus-summary-limit-include-dormant ()
+  "Display hidden dormant (`?') articles from this view's base set."
+  (interactive)
+  (plist-get (nnus-summary--limit-push "include-dormant") :removed))
+
+;;;###autoload
+(defun nnus-summary-limit-exclude-childless-dormant ()
+  "Hide dormant (`?') articles that have no visible children."
+  (interactive)
+  (plist-get
+   (nnus-summary--limit-push "exclude-childless-dormant")
+   :removed))
+
+;;;###autoload
+(defun nnus-summary-limit-include-thread (&optional thread-only)
+  "Include hidden articles belonging to the current article's thread.
+Also includes hidden articles in the view's base set sharing the
+same simplified subject, pushing a single limit frame.  With prefix
+argument THREAD-ONLY, restrict `*nnus-summary*' strictly to that
+thread."
+  (interactive "P")
+  (let ((aid (nnus-summary--aid-at-point)))
+    (unless aid
+      (user-error "No article on current line"))
+    (plist-get
+     (nnus-summary--limit-push
+      "include-thread"
+      :targets (list :current aid)
+      :thread_only (if thread-only t :false))
+     :removed)))
+
+;;;###autoload
+(defun nnus-summary-limit-to-display-predicate ()
+  "Limit `*nnus-summary*' using the group's `display' parameter.
+Honors buffer-local `nnus-summary-display-predicate' when non-nil;
+otherwise evaluates `group_info.params.display' on `nnusd'."
+  (interactive)
+  (let ((args (when nnus-summary-display-predicate
+                (list :predicate nnus-summary-display-predicate))))
+    (plist-get
+     (apply #'nnus-summary--limit-push "display-predicate" args)
+     :removed)))
+
+;;;###autoload
+(defun nnus-summary-limit-mark-excluded-as-read (&optional all)
+  "Mark all unread articles excluded by active limits as read (`/ C').
+By default, skips excluded ticked (`!') and dormant (`?') articles.
+With prefix argument ALL, mark excluded ticked and dormant articles
+read as well."
+  (interactive "P")
+  (let* ((res (nnus-summary--apply-marks-rpc
+               "read" nil "excluded" (and all t)))
+         (n (length (or (plist-get res :resolved) []))))
+    (message "Marked %d excluded article%s as read"
+             n (if (= n 1) "" "s"))
+    n))
+
+;;;###autoload
+(defun nnus-summary-insert-old-articles (&optional all)
+  "Insert older or already-read articles from this group (`/ o').
+With numeric prefix ALL, insert that many newest older articles.
+With non-numeric prefix ALL (`C-u'), insert all older articles
+without prompting.  Otherwise prompt when more than
+`nnus-large-newsgroup' older articles are available."
+  (interactive "P")
+  (let* ((args
+          (cond
+           ((integerp all)
+            (list :count (max 0 all) :all :false))
+           (all
+            (list :all t))
+           ((integerp nnus-large-newsgroup)
+            (list :all :false :max_auto nnus-large-newsgroup))
+           (t (list :all t))))
+         (res (apply #'nnus-summary--limit-push "insert-old" args)))
+    (cond
+     ((eq (plist-get res :prompt_needed) t)
+      (let* ((avail (or (plist-get res :available) 0))
+             (input (read-string
+                     (format
+                      "How many articles from %s (default %d): "
+                      nnus-summary--group-name avail)
+                     nil nil (number-to-string avail)))
+             (num (if (string-match-p "^[ \t]*$" input)
+                      avail
+                    (string-to-number input))))
+        (if (<= num 0)
+            0
+          (let ((r2 (nnus-summary--limit-push
+                     "insert-old" :count num :all :false)))
+            (plist-get r2 :removed)))))
+     ((not (eq (plist-get res :changed) t))
+      (message "No old news.")
+      0)
+     (t
+      (plist-get res :removed)))))
+
+;;;###autoload
+(defun nnus-summary-insert-new-articles ()
+  "Insert newly arrived articles into `*nnus-summary*' (`/ N').
+Adopts locally synced new articles immediately; if none are queued
+on a remote NNTP server, starts a non-blocking background sync."
+  (interactive)
+  (let* ((res (nnus-summary--limit-push "insert-new" :sync_remote t))
+         (changed (eq (plist-get res :changed) t))
+         (added (or (plist-get res :available) 0))
+         (job (plist-get res :job)))
+    (cond
+     (changed
+      (setq nnus-summary--snap-next nil
+            nnus-summary--pending-new 0)
+      (message "Inserted %d new article%s"
+               added (if (= added 1) "" "s"))
+      (plist-get res :removed))
+     (job
+      (setq nnus-summary--sync-job job
+            nnus-summary--status (format "syncing #%d..." job))
+      (nnus-summary--repaint-header-in-place)
+      (message "Checking %s for new articles in background..."
+               nnus-summary--group-name)
+      0)
+     (t
+      (message "No gnus is bad news")
+      0))))
+
+;;;###autoload
+(defun nnus-summary-pop-limit (&optional total)
+  "Restore the previous Summary limit (`/ w').
+With prefix argument TOTAL (`C-u / w'), pop all active limits and
+restore the view's base snapshot."
+  (interactive "P")
+  (unless nnus-summary--view
+    (user-error "No active summary view"))
+  (condition-case err
+      (let ((res (car (nnus-ipc-call
+                       "view.limit.pop"
+                       (list :view nnus-summary--view
+                             :all (if total t :false))))))
+        (nnus-summary--apply-limit-result res)
+        (plist-get res :removed))
+    (nnus-ipc-rpc-error
+     (user-error "%s" (or (nth 2 err) "No limit to pop")))))
+
 ;;;; Keymap and major mode
 
 (defvar-keymap nnus-summary-wash-empty-map
@@ -4752,6 +5224,32 @@ With prefix argument SHOW-ALL-PARTS, also expand all branches of
   :doc "Prefix keymap for MIME part batch extraction (`X *')."
   "m" #'nnus-summary-save-parts)
 
+(defvar-keymap nnus-summary-limit-map
+  :doc "Prefix keymap for Summary limit stack (`/' family)."
+  "/" #'nnus-summary-limit-to-subject
+  "s" #'nnus-summary-limit-to-subject
+  "a" #'nnus-summary-limit-to-author
+  "A" #'nnus-summary-limit-to-address
+  "R" #'nnus-summary-limit-to-recipient
+  "x" #'nnus-summary-limit-to-extra
+  "u" #'nnus-summary-limit-to-unread
+  "m" #'nnus-summary-limit-to-marks
+  "M" #'nnus-summary-limit-exclude-marks
+  "t" #'nnus-summary-limit-to-age
+  "n" #'nnus-summary-limit-to-articles
+  "." #'nnus-summary-limit-to-unseen
+  "r" #'nnus-summary-limit-to-replied
+  "S" #'nnus-summary-limit-to-singletons
+  "d" #'nnus-summary-limit-exclude-dormant
+  "D" #'nnus-summary-limit-include-dormant
+  "c" #'nnus-summary-limit-exclude-childless-dormant
+  "T" #'nnus-summary-limit-include-thread
+  "p" #'nnus-summary-limit-to-display-predicate
+  "C" #'nnus-summary-limit-mark-excluded-as-read
+  "o" #'nnus-summary-insert-old-articles
+  "N" #'nnus-summary-insert-new-articles
+  "w" #'nnus-summary-pop-limit)
+
 (defvar-keymap nnus-summary-mode-map
   :doc "Keymap for `nnus-summary-mode'."
   "<remap> <self-insert-command>" #'undefined
@@ -4806,6 +5304,8 @@ With prefix argument SHOW-ALL-PARTS, also expand all branches of
   "K" nnus-summary-mime-map
   "O" nnus-summary-save-map
   "X" nnus-summary-extract-map
+  "/" nnus-summary-limit-map
+  "x" #'nnus-summary-limit-to-unread
   "b" #'nnus-article-view-part
   "o" #'nnus-summary-save-article
   "C-o" #'nnus-summary-save-article-mail
