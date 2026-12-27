@@ -109,7 +109,8 @@ non-nil when the anchor was found.")
       (pcase role
         ('group
          (let ((reuse (or (nnus-window-find-role 'server)
-                          (nnus-window-find-role 'browse))))
+                          (nnus-window-find-role 'browse)
+                          (nnus-window-find-role 'category))))
            (if reuse
                (progn
                  (set-window-parameter reuse 'nnus-role 'group)
@@ -118,8 +119,9 @@ non-nil when the anchor was found.")
              (let ((win (selected-window)))
                (set-window-parameter win 'nnus-role 'group)
                win))))
-        ((or 'server 'browse)
-         (let ((win (or (nnus-window-find-role 'browse)
+        ((or 'server 'browse 'category)
+         (let ((win (or (nnus-window-find-role 'category)
+                        (nnus-window-find-role 'browse)
                         (nnus-window-find-role 'server)
                         (nnus-window-find-role 'group)
                         (selected-window))))

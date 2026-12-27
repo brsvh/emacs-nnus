@@ -12,6 +12,7 @@ RUST_BINS = nnusd nnusctl
 # GNU Emacs Lisp frontend
 dist_lisp_LISP = \
 	lisp/nnus-article.el \
+	lisp/nnus-category.el \
 	lisp/nnus-faces.el \
 	lisp/nnus-group.el \
 	lisp/nnus-ipc.el \
@@ -28,6 +29,7 @@ ELISP_CHECK_FILES = \
 	test/lisp/nnus-test-helpers.el \
 	test/lisp/nnus-tests.el \
 	test/lisp/nnus-article-tests.el \
+	test/lisp/nnus-category-tests.el \
 	test/lisp/nnus-env-tests.el \
 	test/lisp/nnus-ipc-tests.el \
 	test/lisp/nnus-window-tests.el \
@@ -73,6 +75,7 @@ EXTRA_DIST = \
 	src/ctl/src/db.rs \
 	src/ctl/src/doctor.rs \
 	src/ctl/src/group.rs \
+	src/ctl/src/lifecycle.rs \
 	src/ctl/src/main.rs \
 	src/ctl/src/pack.rs \
 	src/ctl/src/ping.rs \
@@ -86,6 +89,7 @@ EXTRA_DIST = \
 	src/daemon/src/events.rs \
 	src/daemon/src/groups.rs \
 	src/daemon/src/jobs.rs \
+	src/daemon/src/lifecycle.rs \
 	src/daemon/src/main.rs \
 	src/daemon/src/refer.rs \
 	src/daemon/src/runtime.rs \
@@ -112,6 +116,7 @@ EXTRA_DIST = \
 	src/nntp/src/tls.rs \
 	src/nntp/src/transport.rs \
 	src/pack/Cargo.toml \
+	src/pack/src/compact.rs \
 	src/pack/src/dict.rs \
 	src/pack/src/error.rs \
 	src/pack/src/format.rs \
@@ -141,6 +146,7 @@ EXTRA_DIST = \
 	src/sync/src/body.rs \
 	src/sync/src/error.rs \
 	src/sync/src/lib.rs \
+	src/sync/src/lifecycle.rs \
 	src/sync/src/nntp.rs \
 	src/sync/src/runtime.rs \
 	src/thread/Cargo.toml \
@@ -160,6 +166,7 @@ EXTRA_DIST = \
 	test/bench/nnus-bench.el \
 	test/bench/src/lib.rs \
 	test/lisp/nnus-article-tests.el \
+	test/lisp/nnus-category-tests.el \
 	test/lisp/nnus-env-tests.el \
 	test/lisp/nnus-group-tests.el \
 	test/lisp/nnus-ipc-tests.el \
@@ -185,6 +192,7 @@ EXTRA_DIST = \
 	test/rust/tests/nntp_overview.rs \
 	test/rust/tests/nntp_transport.rs \
 	test/rust/tests/pack_storage.rs \
+	test/rust/tests/persist_agent_expire.rs \
 	test/rust/tests/smoke.rs \
 	test/rust/tests/store_sqlite.rs \
 	test/rust/tests/thread_engine.rs \

@@ -33,6 +33,45 @@ auto_active_interval_secs = 0
 # Any of the seven policy keys above can also be overridden inside
 # an individual [servers.<name>] section.
 
+# -------------------------------------------------------------------
+# Declarative Agent body-prefetch and local cache expiry policies
+# -------------------------------------------------------------------
+
+[agent]
+# Global online/offline toggle (matches Emacs `J j').
+plugged = true
+# Optional list of server names covered by Agent session fetches
+# (empty = all online non-denied NNTP servers).
+covered_servers = []
+# When true, automatically copy ticked (`!') articles into the
+# persistent pool (`$XDG_DATA_HOME/nnus/persistent/').
+auto_persist_ticked = false
+
+[agent.categories.default]
+# Offline prefetch mode: "none", "recent", or "all".
+fetch_mode = "none"
+recent_count = 200
+max_bytes = 0
+max_lines = 0
+unread_only = true
+# Local cache body expiry (days; 0 disables each rule):
+expire_read_days = 7
+expire_unread_days = 30
+expirable_wait_days = 7
+# Optional overview header forgetting (0 = keep headers forever):
+forget_after_days = 0
+
+# Example custom category (managed interactively via `J c' / `J a'):
+# [agent.categories.high-priority]
+# fetch_mode = "recent"
+# recent_count = 500
+# max_bytes = 262144
+# expire_read_days = 30
+# expire_unread_days = 90
+# expirable_wait_days = 7
+# forget_after_days = 0
+# groups = ["comp.lang.rust", "gmane.emacs.devel"]
+
 # Local loopback INN archive (plain TCP, unlimited initial window).
 [servers.local-inn]
 kind = "nntp"

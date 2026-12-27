@@ -32,6 +32,7 @@
 (require 'button)
 (require 'cl-lib)
 (require 'mail-extr)
+(require 'nnus-category)
 (require 'nnus-faces)
 (require 'nnus-ipc)
 (require 'nnus-window)
@@ -678,6 +679,8 @@ Returns a plist `(:all BOOL :last INT-OR-NIL)' or nil if aborted."
          (saved (/= (logand mflags nnus-summary--mflag-saved) 0))
          (persist
           (/= (logand mflags nnus-summary--mflag-persistent) 0))
+         (downloadable
+          (/= (logand mflags nnus-summary--mflag-downloadable) 0))
          (proc (/= (logand mflags nnus-summary--mflag-processable) 0))
          (c1 (cond
               (sparse "?")
@@ -696,6 +699,7 @@ Returns a plist `(:all BOOL :last INT-OR-NIL)' or nil if aborted."
          (c3 (cond
               (proc "#")
               (persist "*")
+              (downloadable "%")
               (t " ")))
          (face (cond
                 (sparse 'nnus-summary-sparse)
@@ -1142,6 +1146,7 @@ Returns non-nil on success, or nil if a full refresh is required."
 (defun nnus-summary--header-badges ()
   "Return combined Summary header mode, sort, and limit badges."
   (concat
+   (if nnus-plugged "" "  [UNPLUGGED]")
    (if nnus-summary--ephemeral "  [ephemeral]" "")
    (if (eq nnus-summary--mode 'flat) "  [flat]" "")
    (if (and (stringp nnus-summary--sort-label)
@@ -1808,7 +1813,15 @@ Only adopts SNAP if BUF is live and still bound to VIEW-ID."
                           nnus-summary--snap-next)
                      (nnus-summary--schedule-adopt-snap
                       buf nnus-summary--view nnus-summary--snap-next)
-                   (nnus-window-request-refresh buf)))
+                   (let ((vid nnus-summary--view))
+                     (run-at-time
+                      0 nil
+                      (lambda ()
+                        (when (buffer-live-p buf)
+                          (with-current-buffer buf
+                            (when (eql nnus-summary--view vid)
+                              (nnus-summary--refresh-visible-from-daemon)
+                              (nnus-summary--repaint-header-in-place)))))))))
                 ((equal st "failed")
                  (let ((err (or (plist-get payload :error)
                                 "sync failed")))
@@ -4703,7 +4716,7 @@ day one, matching classic newsreader age limiting."
 (defun nnus-summary--read-marks (prompt)
   "Prompt with PROMPT for one or more Gnus summary mark characters."
   (let ((cands '(" " "!" "?" "R" "r" "O" "E" "K" "Q"
-                 "A" "F" "S" "." "#" "*")))
+                 "A" "F" "S" "." "#" "*" "%")))
     (seq-doseq (row nnus-summary--rows)
       (let* ((mf (nnus-summary--row-mflags row))
              (ch (cond
@@ -5488,6 +5501,237 @@ With prefix argument REVERSE, invert the shuffled order."
   (interactive "P")
   (nnus-summary--sort-by "original" nil))
 
+;;;; Persistent articles, Agent controls, and local expiry
+
+(defun nnus-summary--persist-articles (to-persistent &optional arg)
+  "Migrate Process/Prefix articles to or from `Pool::Persistent'.
+When TO-PERSISTENT is non-nil, move articles into the persistent
+pool (`*'); otherwise move them back to cache (`M-*').  Prefix ARG
+follows Gnus Process/Prefix rules."
+  (unless nnus-summary--view
+    (user-error "No active summary view"))
+  (let* ((targets (nnus-summary--work-targets arg))
+         (used-process (and (plist-get targets :process)
+                            (> nnus-summary--process-count 0)))
+         (method (if to-persistent "article.persist" "article.unpersist"))
+         (res (car (nnus-ipc-call
+                    method
+                    (list :view nnus-summary--view
+                          :targets targets
+                          :clear_process t))))
+         (resolved (or (plist-get res :resolved) []))
+         (migrated (or (plist-get res :migrated) 0))
+         (already (or (plist-get res :already) 0))
+         (skipped (or (plist-get res :skipped) 0)))
+    (when (use-region-p)
+      (deactivate-mark))
+    (when used-process
+      (setq nnus-summary--process-count 0)
+      (nnus-summary--apply-local-mflags
+       'all
+       (lambda (mf)
+         (logand mf (lognot nnus-summary--mflag-processable))))
+      (nnus-summary--repaint-footer-in-place))
+    (when (and (> migrated 0) (> (length resolved) 0))
+      (if (= skipped 0)
+          (nnus-summary--apply-local-mflags
+           resolved
+           (lambda (mf)
+             (if to-persistent
+                 (logior mf
+                         nnus-summary--mflag-persistent
+                         nnus-summary--mflag-fetched)
+               (logand mf (lognot nnus-summary--mflag-persistent)))))
+        (nnus-summary--refresh-visible-from-daemon)))
+    (when (not used-process)
+      (let ((step (if arg (prefix-numeric-value arg) 1)))
+        (when (/= step 0)
+          (nnus-summary-next-line step))))
+    (message "%s %d article%s%s%s"
+             (if to-persistent "Persisted" "Unpersisted")
+             migrated
+             (if (= migrated 1) "" "s")
+             (if (> already 0)
+                 (format " (%d already)" already)
+               "")
+             (if (> skipped 0)
+                 (format " (%d skipped)" skipped)
+               ""))
+    res))
+
+;;;###autoload
+(defun nnus-cache-enter-article (&optional n)
+  "Persist the next N (or process-marked) articles (`*')."
+  (interactive "P")
+  (nnus-summary--persist-articles t n))
+
+;;;###autoload
+(defun nnus-cache-remove-article (&optional n)
+  "Remove the next N (or process-marked) articles from persistent (`M-*')."
+  (interactive "P")
+  (nnus-summary--persist-articles nil n))
+
+;;;###autoload
+(defun nnus-summary-limit-include-cached ()
+  "Limit `*nnus-summary*' to persistent (`*') articles (`/ *')."
+  (interactive)
+  (plist-get (nnus-summary--limit-push "persistent") :removed))
+
+;;;###autoload
+(defun nnus-summary-insert-cached-articles ()
+  "Insert all persistent (`*') articles for this group (`Y c')."
+  (interactive)
+  (let ((prev nnus-summary--total))
+    (condition-case nil
+        (let* ((res (nnus-summary--limit-push "include-persistent"))
+               (added (max 0 (- nnus-summary--total prev))))
+          (if (> added 0)
+              (message "Inserted %d persistent article%s"
+                       added (if (= added 1) "" "s"))
+            (message "No additional persistent articles for this group"))
+          res)
+      (user-error
+       (message "No persistent articles for this group")
+       nil))))
+
+;;;###autoload
+(defun nnus-summary-expire-thread ()
+  "Mark all articles in the current subthread as expirable (`T E')."
+  (interactive)
+  (nnus-summary-kill-thread 0))
+
+(defun nnus-summary--run-expire (now)
+  "Run local cache expiry and compaction for this group.
+When NOW is non-nil, expire `E'-marked articles immediately."
+  (unless nnus-summary--gid
+    (user-error "No active summary group"))
+  (let* ((res (car (nnus-ipc-call
+                    "expire.run"
+                    (list :groups (vector nnus-summary--gid)
+                          :now (if now t :false)
+                          :compact t
+                          :sync :false))))
+         (job (plist-get res :job)))
+    (when job
+      (setq nnus-summary--sync-job job
+            nnus-summary--status
+            (format "expiring #%d..." job))
+      (nnus-summary--repaint-header-in-place))
+    (message "Started local expiry for %s%s"
+             nnus-summary--group-name
+             (if job (format " (job #%d)" job) ""))
+    res))
+
+;;;###autoload
+(defun nnus-summary-expire-articles ()
+  "Run local cache expiry and compaction for the current group (`B e')."
+  (interactive)
+  (nnus-summary--run-expire nil))
+
+;;;###autoload
+(defun nnus-summary-expire-articles-now ()
+  "Immediately expire `E'-marked local articles in this group (`B C-M-e')."
+  (interactive)
+  (when (or nnus-expert-user
+            (not (called-interactively-p 'interactive))
+            (yes-or-no-p
+             (format "Expire all E-marked articles in %s now? "
+                     nnus-summary--group-name)))
+    (nnus-summary--run-expire t)))
+
+;;;###autoload
+(defun nnus-agent-mark-article (&optional n)
+  "Mark the next N articles as downloadable (`%') (`J #')."
+  (interactive "p")
+  (nnus-summary--mark-forward (or n 1) "downloadable" nil))
+
+;;;###autoload
+(defun nnus-agent-unmark-article (&optional n)
+  "Remove the downloadable (`%') mark from the next N articles (`J M-#')."
+  (interactive "p")
+  (nnus-summary--mark-forward (or n 1) "undownloadable" nil))
+
+;;;###autoload
+(defun nnus-agent-toggle-mark (&optional n)
+  "Toggle the downloadable (`%') mark on the next N articles (`@')."
+  (interactive "p")
+  (unless nnus-summary--view
+    (user-error "No active summary view"))
+  (let* ((count (or n 1))
+         (dir (if (< count 0) -1 1)))
+    (dotimes (_ (abs count))
+      (let ((aid (nnus-summary--aid-at-point))
+            (row (nnus-summary--row-at-point)))
+        (unless (and aid row)
+          (user-error "No article on current line"))
+        (let* ((mf (nnus-summary--row-mflags row))
+               (is-dl (/= (logand mf nnus-summary--mflag-downloadable) 0))
+               (op (if is-dl "undownloadable" "downloadable")))
+          (nnus-summary--apply-marks-rpc op (list :current aid))
+          (nnus-summary-next-line dir))))))
+
+;;;###autoload
+(defun nnus-agent-catchup ()
+  "Mark all unhandled unread articles in this group as read (`J c').
+Spares persistent, fetched, downloadable, ticked, and dormant articles."
+  (interactive)
+  (let* ((res (nnus-summary--apply-marks-rpc "read" nil "unhandled"))
+         (cnt (length (or (plist-get res :resolved) []))))
+    (message "Marked %d unhandled article%s as read"
+             cnt (if (= cnt 1) "" "s"))
+    cnt))
+
+(defun nnus-summary--dispatch-agent-fetch (params label)
+  "Dispatch non-blocking `agent.fetch' with PARAMS and status LABEL."
+  (let* ((res (car (nnus-ipc-call "agent.fetch" params)))
+         (job (plist-get res :job))
+         (planned (or (plist-get res :planned) 0)))
+    (if (= planned 0)
+        (message "Agent fetch (%s): no unfetched articles" label)
+      (when job
+        (setq nnus-summary--sync-job job
+              nnus-summary--status
+              (format "agent-fetch #%d (%d)" job planned))
+        (nnus-summary--repaint-header-in-place))
+      (message "Started Agent fetch (%s) for %d article%s%s"
+               label planned (if (= planned 1) "" "s")
+               (if job (format " (job #%d)" job) "")))
+    res))
+
+;;;###autoload
+(defun nnus-agent-summary-fetch-series (&optional arg)
+  "Fetch process-marked (or prefix ARG) articles into local cache (`J s')."
+  (interactive "P")
+  (unless nnus-summary--view
+    (user-error "No active summary view"))
+  (let ((targets (nnus-summary--work-targets arg)))
+    (nnus-summary--dispatch-agent-fetch
+     (list :view nnus-summary--view :targets targets :sync :false)
+     "series")))
+
+;;;###autoload
+(defun nnus-agent-summary-fetch-group ()
+  "Fetch all downloadable (`%') articles in this group (`J u')."
+  (interactive)
+  (unless nnus-summary--view
+    (user-error "No active summary view"))
+  (nnus-summary--dispatch-agent-fetch
+   (list :view nnus-summary--view :downloadable_only t :sync :false)
+   "downloadable"))
+
+;;;###autoload
+(defun nnus-agent-fetch-group (&optional all)
+  "Fetch policy-eligible unfetched articles in this group (`J S').
+With prefix argument ALL, fetch all unfetched articles in the view."
+  (interactive "P")
+  (unless nnus-summary--view
+    (user-error "No active summary view"))
+  (nnus-summary--dispatch-agent-fetch
+   (list :view nnus-summary--view
+         :all (if all t :false)
+         :sync :false)
+   (if all "all" "policy")))
+
 ;;;; Keymap and major mode
 
 (defvar-keymap nnus-summary-wash-empty-map
@@ -5648,6 +5892,7 @@ With prefix argument REVERSE, invert the shuffled order."
   "C" #'nnus-summary-limit-mark-excluded-as-read
   "o" #'nnus-summary-insert-old-articles
   "N" #'nnus-summary-insert-new-articles
+  "*" #'nnus-summary-limit-include-cached
   "w" #'nnus-summary-pop-limit)
 
 (defvar-keymap nnus-summary-thread-map
@@ -5660,12 +5905,28 @@ With prefix argument REVERSE, invert the shuffled order."
   "S" #'nnus-summary-show-all-threads
   "T" #'nnus-summary-toggle-threads
   "k" #'nnus-summary-kill-thread
+  "E" #'nnus-summary-expire-thread
   "t" #'nnus-summary-rethread-current
   "n" #'nnus-summary-next-thread
   "p" #'nnus-summary-prev-thread
   "u" #'nnus-summary-up-thread
   "d" #'nnus-summary-down-thread
   "o" #'nnus-summary-top-thread)
+
+(defvar-keymap nnus-summary-backend-map
+  :doc "Prefix keymap for Summary backend commands (`B *')."
+  "e" #'nnus-summary-expire-articles
+  "C-M-e" #'nnus-summary-expire-articles-now)
+
+(defvar-keymap nnus-summary-agent-map
+  :doc "Prefix keymap for Summary Agent commands (`J *')."
+  "#" #'nnus-agent-mark-article
+  "M-#" #'nnus-agent-unmark-article
+  "c" #'nnus-agent-catchup
+  "s" #'nnus-agent-summary-fetch-series
+  "u" #'nnus-agent-summary-fetch-group
+  "S" #'nnus-agent-fetch-group
+  "j" #'nnus-agent-toggle-plugged)
 
 (defvar-keymap nnus-summary-sort-recent-map
   :doc "Sub-keymap for most-recent and marks sorting."
@@ -5907,6 +6168,13 @@ With prefix argument REVERSE, invert the shuffled order."
   "Y g" #'nnus-summary-prepare
   "Y t" #'nnus-summary-insert-ticked-articles
   "Y d" #'nnus-summary-insert-dormant-articles
+  "Y c" #'nnus-summary-insert-cached-articles
+  ;; Persistent articles, local expiry, and Agent controls.
+  "*" #'nnus-cache-enter-article
+  "M-*" #'nnus-cache-remove-article
+  "B" nnus-summary-backend-map
+  "@" #'nnus-agent-toggle-mark
+  "J" nnus-summary-agent-map
   "C-x C-s" #'nnus-summary-reselect-current-group
   "Z R" #'nnus-summary-reselect-current-group
   "M-g" #'nnus-summary-rescan-group

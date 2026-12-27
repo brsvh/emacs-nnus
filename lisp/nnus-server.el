@@ -28,6 +28,7 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'nnus-category)
 (require 'nnus-faces)
 (require 'nnus-group)
 (require 'nnus-ipc)
@@ -328,11 +329,13 @@ server to persistent."
 
 (defun nnus-server--header-text ()
   "Build header text for `*nnus-server*'."
-  (let ((base (format "Servers [%d]" (length nnus-server--rows))))
+  (let* ((plug (if nnus-plugged "" " [UNPLUGGED]"))
+         (base (format "Servers [%d]%s"
+                       (length nnus-server--rows) plug)))
     (if (and nnus-server--status
              (not (string-empty-p nnus-server--status)))
         (format "%s  --  %s" base nnus-server--status)
-      (format "%s  (RET browse, O open, C close, D deny, q back)"
+      (format "%s  (RET browse, O open, C close, L offline, D deny, q back)"
               base))))
 
 (defun nnus-server--render (_state)
@@ -654,6 +657,54 @@ server to persistent."
     (message "Compacted store for server %d (%d WAL frames)"
              sid pages)))
 
+;;;###autoload
+(defun nnus-server-offline-server ()
+  "Set the server at point offline so nnus skips network I/O."
+  (interactive)
+  (let* ((sid (nnus-server--require-sid))
+         (row (and nnus-server--index
+                   (gethash sid nnus-server--index)))
+         (name (if row (nnus-server--row-name row) (format "%d" sid)))
+         (res (car (nnus-ipc-call
+                    "agent.policy"
+                    (list :op "set-server-offline"
+                          :sid sid
+                          :offline t)))))
+    (nnus-agent--apply-policy-result res)
+    (when row (aset row 3 "offline"))
+    (nnus-window-refresh-preserving-anchor (current-buffer))
+    (message "Set server %s offline" name)))
+
+;;;###autoload
+(defun nnus-agent-add-server ()
+  "Enroll the server at point in declarative Agent coverage."
+  (interactive)
+  (let* ((sid (nnus-server--require-sid))
+         (row (and nnus-server--index
+                   (gethash sid nnus-server--index)))
+         (name (if row (nnus-server--row-name row) (format "%d" sid)))
+         (res (car (nnus-ipc-call
+                    "agent.policy"
+                    (list :op "server-enroll" :sid sid)))))
+    (nnus-agent--apply-policy-result res)
+    (nnus-window-refresh-preserving-anchor (current-buffer))
+    (message "Enrolled server %s in Agent" name)))
+
+;;;###autoload
+(defun nnus-agent-remove-server ()
+  "Remove the server at point from declarative Agent coverage."
+  (interactive)
+  (let* ((sid (nnus-server--require-sid))
+         (row (and nnus-server--index
+                   (gethash sid nnus-server--index)))
+         (name (if row (nnus-server--row-name row) (format "%d" sid)))
+         (res (car (nnus-ipc-call
+                    "agent.policy"
+                    (list :op "server-remove" :sid sid)))))
+    (nnus-agent--apply-policy-result res)
+    (nnus-window-refresh-preserving-anchor (current-buffer))
+    (message "Removed server %s from Agent" name)))
+
 (defun nnus-server-add-server
     (name host port tls compress auth-provider)
   "Add a non-secret server definition NAME in `config.toml'.
@@ -900,7 +951,11 @@ Saving the file automatically invokes `server.reload' in `nnusd'."
   "C" #'nnus-server-close-server
   "M-c" #'nnus-server-close-all-servers
   "D" #'nnus-server-deny-server
+  "L" #'nnus-server-offline-server
   "R" #'nnus-server-remove-denials
+  "J a" #'nnus-agent-add-server
+  "J r" #'nnus-agent-remove-server
+  "J j" #'nnus-agent-toggle-plugged
   "S" #'nnus-server-show-server
   "l" #'nnus-server-list-servers
   "g" #'nnus-server-regenerate-server

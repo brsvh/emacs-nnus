@@ -44,8 +44,9 @@
     (should (eq (keymap-lookup nil "<tab>") #'nnus-topic-indent))
     (should (eq (keymap-lookup nil "M-<tab>") #'nnus-topic-unindent))
     (should (eq (keymap-lookup nil "C-M-i") #'nnus-topic-unindent))
-    ;; Forbidden `C-c C-g' and `C-c <letter>' (no C-c bindings at all).
-    (should-not (keymap-lookup nnus-topic-mode-map "C-c"))
+    ;; Allowed `C-c C-x' and forbidden `C-c C-g' / `C-c <letter>'.
+    (should (eq (keymap-lookup nnus-topic-mode-map "C-c C-x")
+                #'nnus-topic-expire-articles))
     (should-not (commandp (keymap-lookup nnus-topic-mode-map "C-c C-g")))
     (dolist (ch (number-sequence ?a ?z))
       (should-not

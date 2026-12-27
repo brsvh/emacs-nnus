@@ -306,6 +306,29 @@ tmpfs
 .I stage/
 occupancy, quotas, and cumulative LRU evictions.
 .TP
+.B expire
+[\fB\-\-group\fR \fINAME\fR]... [\fB\-\-all\fR]
+[\fB\-\-now\fR] [\fB\-\-no\-compact\fR] [\fB\-\-forget\-headers\fR]
+[\fB\-\-db\fR \fIFILE\fR] [\fB\-\-cache\-dir\fR \fIDIR\fR]
+[\fB\-\-config\fR \fIFILE\fR] [\fB\-\-json\fR]
+Run local cache body expiry and generational compaction according to
+the declarative
+.B [agent]
+policy in
+.I config.toml
+without altering read bitmaps or contacting remote servers.
+.TP
+.B compact
+[\fB\-\-cache\fR|\fB\-\-persistent\fR]
+[\fB\-\-level\fR \fIN\fR] [\fB\-\-force\fR]
+[\fB\-\-db\fR \fIFILE\fR] [\fB\-\-cache\-dir\fR \fIDIR\fR]
+[\fB\-\-persistent\-dir\fR \fIDIR\fR] [\fB\-\-json\fR]
+Compact fragmented
+.I .nnpk
+packfiles in the cache or persistent pool using raw pass-through or
+recompression at Zstd level
+.IR N .
+.TP
 .B bench nntp
 .I HOST:PORT
 .B \-\-read\-only

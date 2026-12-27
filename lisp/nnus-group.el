@@ -29,6 +29,7 @@
 
 (require 'cl-lib)
 (require 'info)
+(require 'nnus-category)
 (require 'nnus-faces)
 (require 'nnus-ipc)
 (require 'nnus-window)
@@ -371,13 +372,14 @@ TOPIC-OWNER is the owning topic ID.  Returns `(LINE . SPAN)'."
                    0))
          (title (propertize "Groups" 'face 'nnus-header))
          (meta (propertize
-                (format "  [%s: %d, %d unread%s]%s"
+                (format "  [%s: %d, %d unread%s]%s%s"
                         (or nnus-group--filter-label "subscribed")
                         count
                         unread
                         (if (> marked 0)
                             (format ", %d marked" marked)
                           "")
+                        (if nnus-plugged "" "  [UNPLUGGED]")
                         (if (and nnus-group--status
                                  (not (string-empty-p
                                        nnus-group--status)))
@@ -542,10 +544,8 @@ OP is one of `plus' (union), `flush' (difference), or `limit'
        (nnus-group--query-rows
         '(:min_level 1 :max_level 9 :dormant_only t :with_desc t)))
       (?c
-       (seq-filter
-        (lambda (r) (> (nnus-group--row-total r) 0))
-        (nnus-group--query-rows
-         '(:min_level 1 :max_level 9 :with_desc t))))
+       (nnus-group--query-rows
+        '(:min_level 1 :max_level 9 :persistent_only t :with_desc t)))
       (?l
        (let ((target (if arg
                          (prefix-numeric-value arg)
@@ -862,6 +862,17 @@ With prefix argument ALL, include groups with zero unread articles."
                               :dormant_only t :with_desc t))
          (rows (nnus-group--query-rows params)))
     (nnus-group--set-rows rows "dormant" (list :params params))))
+
+;;;###autoload
+(defun nnus-group-list-persistent ()
+  "List all groups containing persistent (`*') articles (`A c')."
+  (interactive)
+  (let* ((params '(:min_level 1 :max_level 9
+                              :persistent_only t :with_desc t))
+         (rows (nnus-group--query-rows params)))
+    (nnus-group--set-rows rows "persistent" (list :params params))
+    (message "Listed %d group%s with persistent articles"
+             (length rows) (if (= (length rows) 1) "" "s"))))
 
 (defun nnus-group-list-plus (&optional arg)
   "Add groups matching the final key to the current group list.
@@ -1743,6 +1754,173 @@ Optional prefix ARG selects target groups via process/prefix rules."
         (message "Cleared marks in %d group%s"
                  n (if (= n 1) "" "s"))))))
 
+;;;; Local expiry and declarative Agent policy commands (`C-c C-x', `J *')
+
+;;;###autoload
+(defun nnus-group-expire-articles (&optional arg)
+  "Run local cache expiry and compaction on process/prefix groups.
+Optional prefix ARG selects target groups via process/prefix rules."
+  (interactive "P")
+  (let* ((gids (nnus-group--work-groups arg))
+         (res (car (nnus-ipc-call
+                    "expire.run"
+                    (list :groups (vconcat gids)
+                          :now :false
+                          :compact t
+                          :sync :false))))
+         (job (plist-get res :job)))
+    (nnus-group--clear-process-marks gids)
+    (when job
+      (setq nnus-group--status (format "expire job #%d" job))
+      (nnus-window-request-refresh (current-buffer) 0.01))
+    (message "Started local expiry for %d group%s%s"
+             (length gids)
+             (if (= (length gids) 1) "" "s")
+             (if job (format " (job #%d)" job) ""))
+    res))
+
+;;;###autoload
+(defun nnus-group-expire-all-groups ()
+  "Run local cache expiry and compaction across all groups."
+  (interactive)
+  (let* ((res (car (nnus-ipc-call
+                    "expire.run"
+                    '(:groups "all" :now :false
+                              :compact t :sync :false))))
+         (job (plist-get res :job)))
+    (when job
+      (setq nnus-group--status (format "expire-all job #%d" job))
+      (nnus-window-request-refresh (current-buffer) 0.01))
+    (message "Started local expiry for all groups%s"
+             (if job (format " (job #%d)" job) ""))
+    res))
+
+;;;###autoload
+(defun nnus-agent-toggle-group-plugged ()
+  "Toggle offline status of the server owning the group at point."
+  (interactive)
+  (let ((gid (nnus-group--gid-at-point)))
+    (unless gid
+      (user-error "No group on current line"))
+    (let* ((res (nnus-agent--apply-policy-result
+                 (car (nnus-ipc-call
+                       "agent.policy"
+                       (list :op "set-server-offline"
+                             :groups (vector gid))))))
+           (st (or (plist-get res :server_state) "closed")))
+      (nnus-agent--refresh-open-buffers)
+      (message "Server for group is now %s" st)
+      res)))
+
+;;;###autoload
+(defun nnus-agent-add-group (category &optional arg)
+  "Assign process/prefix target groups to Agent CATEGORY (`J a').
+Optional prefix ARG selects target groups via process/prefix rules."
+  (interactive
+   (let* ((res (nnus-agent--apply-policy-result
+                (car (nnus-ipc-call "agent.policy" '(:op "list")))))
+          (cats (plist-get res :categories))
+          (names (cl-loop for c across (or cats [])
+                          for n = (plist-get c :name)
+                          when (and (stringp n)
+                                    (not (equal n "default")))
+                          collect n)))
+     (list (completing-read "Agent category: " names nil nil)
+           current-prefix-arg)))
+  (let* ((cat (string-trim category))
+         (gids (nnus-group--work-groups arg)))
+    (when (string-empty-p cat)
+      (user-error "Category name cannot be empty"))
+    (let ((res (nnus-agent--apply-policy-result
+                (car (nnus-ipc-call
+                      "agent.policy"
+                      (list :op "group-assign"
+                            :category cat
+                            :groups (vconcat gids)))))))
+      (nnus-group--clear-process-marks gids)
+      (when (derived-mode-p 'textui-mode)
+        (textui-refresh (current-buffer)))
+      (message "Assigned %d group%s to category %s"
+               (length gids)
+               (if (= (length gids) 1) "" "s")
+               cat)
+      res)))
+
+;;;###autoload
+(defun nnus-agent-remove-group (&optional arg)
+  "Remove process/prefix target groups from their Agent category (`J r').
+Optional prefix ARG selects target groups via process/prefix rules."
+  (interactive "P")
+  (let* ((gids (nnus-group--work-groups arg))
+         (res (nnus-agent--apply-policy-result
+               (car (nnus-ipc-call
+                     "agent.policy"
+                     (list :op "group-unassign"
+                           :groups (vconcat gids)))))))
+    (nnus-group--clear-process-marks gids)
+    (when (derived-mode-p 'textui-mode)
+      (textui-refresh (current-buffer)))
+    (message "Returned %d group%s to default Agent category"
+             (length gids) (if (= (length gids) 1) "" "s"))
+    res))
+
+;;;###autoload
+(defun nnus-agent-fetch-session ()
+  "Fetch policy-eligible and downloadable bodies across all groups."
+  (interactive)
+  (let* ((res (car (nnus-ipc-call
+                    "agent.fetch"
+                    '(:session t :sync :false))))
+         (job (plist-get res :job))
+         (planned (or (plist-get res :planned) 0)))
+    (if (= planned 0)
+        (message "Agent fetch: no eligible unfetched articles")
+      (when job
+        (setq nnus-group--status
+              (format "agent-fetch #%d (%d)" job planned))
+        (nnus-window-request-refresh (current-buffer) 0.01))
+      (message "Started Agent session fetch for %d article%s%s"
+               planned (if (= planned 1) "" "s")
+               (if job (format " (job #%d)" job) "")))
+    res))
+
+;;;###autoload
+(defun nnus-agent-fetch-groups (&optional arg)
+  "Fetch policy-eligible bodies for process/prefix target groups (`J u').
+Optional prefix ARG selects target groups via process/prefix rules."
+  (interactive "P")
+  (let* ((gids (nnus-group--work-groups arg))
+         (res (car (nnus-ipc-call
+                    "agent.fetch"
+                    (list :groups (vconcat gids) :sync :false))))
+         (job (plist-get res :job))
+         (planned (or (plist-get res :planned) 0)))
+    (nnus-group--clear-process-marks gids)
+    (if (= planned 0)
+        (message "Agent fetch: no eligible unfetched articles")
+      (when job
+        (setq nnus-group--status
+              (format "agent-fetch #%d (%d)" job planned))
+        (nnus-window-request-refresh (current-buffer) 0.01))
+      (message "Started Agent fetch for %d article%s across %d group%s%s"
+               planned (if (= planned 1) "" "s")
+               (length gids) (if (= (length gids) 1) "" "s")
+               (if job (format " (job #%d)" job) "")))
+    res))
+
+;;;###autoload
+(defun nnus-agent-synchronize-flags ()
+  "Synchronize pending offline flags with remote servers (`J Y')."
+  (interactive)
+  (let* ((res (nnus-agent--apply-policy-result
+               (car (nnus-ipc-call
+                     "agent.policy"
+                     '(:op "sync-flags")))))
+         (synced (or (plist-get res :synced_flags) 0)))
+    (message "Synchronized %d offline flag%s"
+             synced (if (= synced 1) "" "s"))
+    res))
+
 ;;;; Daemon event handling
 
 (defun nnus-group--handle-event (topic payload)
@@ -1813,6 +1991,17 @@ Optional prefix ARG selects target groups via process/prefix rules."
     (dolist (key '("!" "?" "c" "l" "M" "m" "A" "u" "s" "z" "k"))
       (keymap-set map key cmd))
     map))
+
+(defvar-keymap nnus-group-agent-map
+  :doc "Prefix keymap for declarative Agent commands in `*nnus-group*'."
+  "j" #'nnus-agent-toggle-plugged
+  "o" #'nnus-agent-toggle-group-plugged
+  "c" #'nnus-enter-category-buffer
+  "a" #'nnus-agent-add-group
+  "r" #'nnus-agent-remove-group
+  "s" #'nnus-agent-fetch-session
+  "u" #'nnus-agent-fetch-groups
+  "Y" #'nnus-agent-synchronize-flags)
 
 (defvar-keymap nnus-group-mode-map
   :doc "Keymap for `nnus-group-mode'."
@@ -1912,9 +2101,14 @@ Optional prefix ARG selects target groups via process/prefix rules."
   "A z" #'nnus-group-list-zombies
   "A !" #'nnus-group-list-ticked
   "A ?" #'nnus-group-list-dormant
+  "A c" #'nnus-group-list-persistent
   "A p" (nnus-group--make-set-map #'nnus-group-list-plus)
   "A f" (nnus-group--make-set-map #'nnus-group-list-flush)
   "A /" (nnus-group--make-set-map #'nnus-group-list-limit)
+  ;; Local expiry and declarative Agent policy (`C-c C-x', `J *').
+  "C-c C-x" #'nnus-group-expire-articles
+  "C-c C-M-x" #'nnus-group-expire-all-groups
+  "J" nnus-group-agent-map
   ;; Help and description commands (`H' and `C-c' control sequences).
   "H v" #'nnus-group-version
   "H d" #'nnus-group-describe-group
@@ -1967,6 +2161,7 @@ With prefix argument ALL-GROUPS, list all groups up to
 `nnus-group-default-level' including read groups."
   (interactive "P")
   (nnus-ipc-ensure-connection)
+  (nnus-agent-sync-state)
   (let* ((max-lvl nnus-group-default-level)
          (unread-params (list :min_level 1
                               :max_level max-lvl

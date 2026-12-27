@@ -11,6 +11,18 @@ interfaces.
 
 ** Emacs frontend (nnus.el)
 
+*** Persistent articles, declarative Agent categories, and local expiry.
+Added 'nnus-category.el' ('*nnus-category*' / 'nnus-category-mode') and
+extended 'nnus-group.el', 'nnus-topic.el', 'nnus-server.el',
+'nnus-summary.el', and 'nnus-window.el' with 53 Gnus-aligned bindings:
+persistent article pool migration and views ('*', 'M-*', '/ *', 'Y c',
+'A c'), declarative Agent category CRUD and offline/plugged controls
+('J j', 'J o', 'J c', 'J a', 'J r', 'J s', 'J u', 'J Y', 'J S', 'J #',
+'J M-#', '@', 'L', plus all 22 '*nnus-category*' bindings), and
+non-blocking local cache expiry ('B e', 'B C-M-e', 'T E', 'C-c C-x',
+'C-c C-M-x') backed by '[agent]' tables in 'config.toml'.  Added user
+option 'nnus-expert-user' and variable 'nnus-plugged'.
+
 *** Summary thread folding, navigation, kill, and sorting (`T *`, `C-c C-s *`).
 Extended 'nnus-summary.el' with 34 Gnus-aligned threading and sorting
 bindings: arbitrary-depth subthread collapse and expand ('T h',
@@ -184,6 +196,16 @@ catch-up, sync, and topic-scoped sorting ('T S *').
 
 ** Daemon (nnusd)
 
+*** Persistent pool migration, Agent policy/fetch, and local expiry RPCs.
+Added 'article.persist', 'article.unpersist', 'agent.policy',
+'agent.fetch', and 'expire.run' RPCs along with 'group.list'
+'persistent_only', 'view.limit.push' 'persistent'/'include-persistent',
+and 'marks.apply' 'unhandled' scope.  Enforced global unplugged and
+per-server offline gates across all network handlers, crash-safe
+dual-pool '.nnpk' migration and generational compaction (raw pass-through
+for cache packs below 25% live ratio and Zstd L19 for persistent packs
+below 50%), and bitmap-preserving local cache expiry.
+
 *** Summary threading and in-memory sorting RPCs (`view.thread`, `view.sort`).
 Added 'view.thread' (arbitrary-depth collapse/expand, O(1) expand-all,
 threaded/flat toggle preserving active limits, 4-way subthread mark
@@ -294,6 +316,12 @@ with '--db' and '--stage-session-quota' options and per-session/global
 LRU eviction for tmpfs staging files.
 
 ** Command-line utility (nnusctl)
+
+*** Local cache expiry and dual-pool compaction subcommands.
+Added 'nnusctl expire [--group NAME]... [--all] [--now] [--no-compact]
+[--forget-headers] [--json]' and 'nnusctl compact [--cache|--persistent]
+[--level N] [--force] [--json]' for standalone cache expiry, header
+forgetting, and '.nnpk' packfile compaction.
 
 *** Environment diagnostics subcommand.
 Added 'nnusctl doctor [--json]' to report resolved XDG directories,

@@ -706,6 +706,31 @@ Optional prefix ARG selects groups via process/prefix rules."
                    (if (= (length gids) 1) "" "s"))))
     (nnus-group-get-new-news-this-group n)))
 
+;;;###autoload
+(defun nnus-topic-expire-articles (&optional n)
+  "Expire local articles in the topic at point, or N groups."
+  (interactive "P")
+  (if-let* ((tid (nnus-topic--tid-at-point)))
+      (let ((gids (nnus-topic--subtree-gids tid nil)))
+        (unless gids
+          (user-error "Topic has no groups to expire"))
+        (let* ((res (car (nnus-ipc-call
+                          "expire.run"
+                          (list :groups (vconcat gids)
+                                :now :false
+                                :compact t
+                                :sync :false))))
+               (job (plist-get res :job)))
+          (when job
+            (setq nnus-group--status (format "expire job #%d" job))
+            (nnus-window-request-refresh (current-buffer) 0.01))
+          (message
+           "Started local expiry for %d group%s in topic%s"
+           (length gids)
+           (if (= (length gids) 1) "" "s")
+           (if job (format " (job #%d)" job) ""))))
+    (nnus-group-expire-articles n)))
+
 (defun nnus-topic--sort-by (by reverse)
   "Sort groups in the current topic by key BY (REVERSE if non-nil)."
   (let* ((tid (nnus-topic--require-topic))
@@ -808,6 +833,7 @@ With prefix argument ARG, refresh server active lists first."
   "C-k" #'nnus-topic-kill-group
   "C-y" #'nnus-topic-yank-group
   "c" #'nnus-topic-catchup-articles
+  "C-c C-x" #'nnus-topic-expire-articles
   "M-g" #'nnus-topic-get-new-news-this-topic
   ;; Topic management (`T' prefix) and active listing.
   "A T" #'nnus-topic-list-active
