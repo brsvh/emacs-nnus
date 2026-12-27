@@ -40,12 +40,13 @@ use nnus_store::{
 };
 use nnus_sync::{SyncConfig, sync_nntp_overviews};
 use nnus_thread::{
-    HeaderLimitField, HeaderSlab, MFLAG_DORMANT, MFLAG_FETCHED,
-    MFLAG_PROCESSABLE, MFLAG_REPLIED, MFLAG_TICKED, MFLAG_UNREAD,
-    MFLAG_UNSEEN, NavDir, ProcessMarkState, SUMMARY_COLS,
-    SnapshotFilter, SnapshotMatchField, SnapshotNavPred, SortKey,
-    SortOrder, SortSpec, TargetIntent, ThreadError, ThreadSnapshot,
-    ViewMode, ViewSnapRing, WindowAnchorPos, eval_age_limit,
+    HeaderLimitField, HeaderSlab, MFLAG_DORMANT, MFLAG_DOWNLOADABLE,
+    MFLAG_FETCHED, MFLAG_PERSISTENT, MFLAG_PROCESSABLE,
+    MFLAG_REPLIED, MFLAG_TICKED, MFLAG_UNREAD, MFLAG_UNSEEN, NavDir,
+    ProcessMarkState, SUMMARY_COLS, SnapshotFilter,
+    SnapshotMatchField, SnapshotNavPred, SortKey, SortOrder,
+    SortSpec, TargetIntent, ThreadError, ThreadSnapshot, ViewMode,
+    ViewSnapRing, WindowAnchorPos, eval_age_limit,
     eval_display_predicate, eval_exclude_childless_dormant,
     eval_header_regex_limit, eval_include_dormant,
     eval_include_thread, eval_marks_limit, eval_singletons_limit,
@@ -573,6 +574,186 @@ impl ViewManager {
         }
     }
 
+    /// Update `MFLAG_PERSISTENT` (and `MFLAG_FETCHED` when setting)
+    /// across all live views containing any of `aids`.
+    pub(crate) fn set_persistent_bit_for_aids(
+        &self,
+        aids: &[u32],
+        persistent: bool,
+    ) {
+        if aids.is_empty() {
+            return;
+        }
+        let (set_bits, clear_bits) = if persistent {
+            (MFLAG_PERSISTENT | MFLAG_FETCHED, 0)
+        } else {
+            (0, MFLAG_PERSISTENT)
+        };
+        let handles: Vec<Arc<StdMutex<ViewEntry>>> = {
+            let map = match self.views.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            map.values().map(Arc::clone).collect()
+        };
+        for arc in handles {
+            let g = match arc.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            g.apply_mflags_bits_all(aids, set_bits, clear_bits);
+        }
+    }
+
+    /// Clear `MFLAG_FETCHED` across live views after local expiry.
+    pub(crate) fn clear_fetched_bit_for_aids(&self, aids: &[u32]) {
+        if aids.is_empty() {
+            return;
+        }
+        let handles: Vec<Arc<StdMutex<ViewEntry>>> = {
+            let map = match self.views.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            map.values().map(Arc::clone).collect()
+        };
+        for arc in handles {
+            let g = match arc.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            g.apply_mflags_bits_all(aids, 0, MFLAG_FETCHED);
+        }
+    }
+
+    /// Set `MFLAG_FETCHED` and clear `MFLAG_DOWNLOADABLE` across all
+    /// live views after `agent.fetch` completes.
+    pub(crate) fn mark_aids_fetched_and_clear_downloadable(
+        &self,
+        aids: &[u32],
+    ) {
+        if aids.is_empty() {
+            return;
+        }
+        let handles: Vec<Arc<StdMutex<ViewEntry>>> = {
+            let map = match self.views.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            map.values().map(Arc::clone).collect()
+        };
+        for arc in handles {
+            let g = match arc.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            g.apply_mflags_bits_all(
+                aids,
+                MFLAG_FETCHED,
+                MFLAG_DOWNLOADABLE,
+            );
+        }
+    }
+
+    /// Remove process marks for `aids` on `view_id` after `J s`
+    /// downloads them into `Pool::Cache`.
+    pub(crate) fn clear_process_marks_for_aids(
+        &self,
+        view_id: u64,
+        aids: &[u32],
+    ) {
+        let entry_opt = {
+            let map = match self.views.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            map.get(&view_id).map(Arc::clone)
+        };
+        if let Some(arc) = entry_opt {
+            let mut g = match arc.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            g.process.clear_many(aids);
+        }
+    }
+
+    /// Resolve Process/Prefix `targets` against `view_id` owned by
+    /// `session`, optionally clearing consumed process marks.
+    pub(crate) fn resolve_targets_for_view(
+        &self,
+        view_id: u64,
+        session: &str,
+        targets: &TargetsWire,
+        clear_process: bool,
+    ) -> Result<(i64, Vec<u32>), (RpcErrorCode, String)> {
+        let Some(arc) = self.get_owned(view_id, session) else {
+            return Err((
+                RpcErrorCode::StaleView,
+                format!("view {view_id} is closed or invalid"),
+            ));
+        };
+        let mut g = match arc.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let Some(snap) = g.ring.current_arc() else {
+            return Err((
+                RpcErrorCode::StaleView,
+                format!("view {view_id} has no active snapshot"),
+            ));
+        };
+        let (aids, used_proc) =
+            resolve_wire_targets(&snap, targets, &g.process, false);
+        if clear_process && used_proc {
+            g.process.consume();
+        } else if clear_process {
+            g.process.clear_many(&aids);
+        }
+        Ok((g.group_id.get(), aids))
+    }
+
+    /// Collect unfetched real article IDs from the snapshot of
+    /// `view_id` (optionally restricted to `MFLAG_DOWNLOADABLE`).
+    pub(crate) fn view_unfetched_aids(
+        &self,
+        view_id: u64,
+        session: &str,
+        downloadable_only: bool,
+    ) -> Result<(i64, Vec<u32>), (RpcErrorCode, String)> {
+        let Some(arc) = self.get_owned(view_id, session) else {
+            return Err((
+                RpcErrorCode::StaleView,
+                format!("view {view_id} is closed or invalid"),
+            ));
+        };
+        let g = match arc.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let Some(snap) = g.ring.current_arc() else {
+            return Err((
+                RpcErrorCode::StaleView,
+                format!("view {view_id} has no active snapshot"),
+            ));
+        };
+        let mut out = Vec::new();
+        for (idx, e) in snap.entries().iter().enumerate() {
+            if e.artnum == 0 {
+                continue;
+            }
+            let mf = snap.mflags_at(idx);
+            if (mf & (MFLAG_FETCHED | MFLAG_PERSISTENT)) != 0 {
+                continue;
+            }
+            if downloadable_only && (mf & MFLAG_DOWNLOADABLE) == 0 {
+                continue;
+            }
+            out.push(e.aid);
+        }
+        Ok((g.group_id.get(), out))
+    }
+
     /// Apply ephemeral selection marks in memory for `view_id` and
     /// return `(mflags, unread_count)`.
     pub(crate) fn apply_article_selected_ephemeral(
@@ -949,7 +1130,7 @@ pub(crate) async fn handle_view_open(
         && target.ov_high == 0
         && total == 0
         && target.server_kind == "nntp"
-        && !state.is_server_denied(
+        && !state.is_server_network_blocked(
             target.server_id.get(),
             target.server_state,
         ) {
@@ -1989,6 +2170,28 @@ pub(crate) async fn handle_marks_apply(
                         }
                         (out, false)
                     }
+                    Some(MarkScopeWire::Unhandled) => {
+                        let mut out = Vec::new();
+                        for (idx, e) in s.entries().iter().enumerate()
+                        {
+                            if e.artnum == 0 {
+                                continue;
+                            }
+                            let mf = s.mflags_at(idx);
+                            let is_unread = (mf & MFLAG_UNREAD) != 0;
+                            let handled = (mf
+                                & (MFLAG_PERSISTENT
+                                    | MFLAG_FETCHED
+                                    | MFLAG_DOWNLOADABLE
+                                    | MFLAG_TICKED
+                                    | MFLAG_DORMANT))
+                                != 0;
+                            if is_unread && !handled {
+                                out.push(e.aid);
+                            }
+                        }
+                        (out, false)
+                    }
                     Some(MarkScopeWire::SameSubject) => {
                         (Vec::new(), false)
                     }
@@ -2271,6 +2474,8 @@ fn format_limit_label(params: &ViewLimitPushParams) -> String {
         ViewLimitOpWire::DisplayPredicate => "/p".to_owned(),
         ViewLimitOpWire::InsertOld => "/o".to_owned(),
         ViewLimitOpWire::InsertNew => "/N".to_owned(),
+        ViewLimitOpWire::Persistent => "/*".to_owned(),
+        ViewLimitOpWire::IncludePersistent => "Yc".to_owned(),
     }
 }
 
@@ -2346,6 +2551,18 @@ pub(crate) async fn handle_view_limit_push(
         ViewLimitOpWire::InsertNew => {
             return handle_limit_insert_new(
                 id, &params, &entry_arc, state,
+            )
+            .await;
+        }
+        ViewLimitOpWire::Persistent => {
+            return handle_limit_persistent(
+                id, &params, &entry_arc, state, false,
+            )
+            .await;
+        }
+        ViewLimitOpWire::IncludePersistent => {
+            return handle_limit_persistent(
+                id, &params, &entry_arc, state, true,
             )
             .await;
         }
@@ -2785,9 +3002,10 @@ pub(crate) async fn handle_view_limit_push(
                 },
             }
         }
-        ViewLimitOpWire::InsertOld | ViewLimitOpWire::InsertNew => {
-            EvalResult::NoChange
-        }
+        ViewLimitOpWire::InsertOld
+        | ViewLimitOpWire::InsertNew
+        | ViewLimitOpWire::Persistent
+        | ViewLimitOpWire::IncludePersistent => EvalResult::NoChange,
     })
     .await;
 
@@ -3376,9 +3594,10 @@ async fn handle_limit_insert_new(
     let job = if params.sync_remote
         && let Some(ref meta) = target_meta
         && meta.server_kind == "nntp"
-        && !state
-            .is_server_denied(meta.server_id.get(), meta.server_state)
-    {
+        && !state.is_server_network_blocked(
+            meta.server_id.get(),
+            meta.server_state,
+        ) {
         submit_single_group_sync(state, meta)
     } else {
         None
@@ -3406,6 +3625,244 @@ async fn handle_limit_insert_new(
         g.process.len(),
     );
     res.job = job;
+    response_frame(id, &res, Vec::new())
+}
+
+/// Handle `view.limit.push` with `op = "persistent"` (`/ *`) or
+/// `op = "include-persistent"` (`Y c`).
+async fn handle_limit_persistent(
+    id: u64,
+    params: &ViewLimitPushParams,
+    entry_arc: &Arc<StdMutex<ViewEntry>>,
+    state: &Arc<ServerState>,
+    widen_only: bool,
+) -> RawFrame {
+    let (
+        gid,
+        mode,
+        sort,
+        active_sort,
+        filter,
+        referred,
+        cur_ver,
+        cur_snap_bg,
+        base_snap,
+    ) = {
+        let g = match entry_arc.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let Some(cur_un) = Some(Arc::clone(&g.uncollapsed_snap))
+        else {
+            return error_frame(
+                Some(id),
+                RpcErrorCode::StaleView,
+                format!(
+                    "view {} has no active snapshot",
+                    params.view
+                ),
+            );
+        };
+        (
+            g.group_id,
+            g.mode,
+            g.default_sort,
+            g.active_sort.clone(),
+            g.filter,
+            g.referred_aids.clone(),
+            g.ring.current_version(),
+            cur_un,
+            Arc::clone(&g.base_snap),
+        )
+    };
+
+    let db_path = state.meta_db_file.clone();
+    let readers = Arc::clone(&state.readers);
+
+    struct PersistBuilt {
+        added_aids: Vec<u32>,
+        new_base: Option<ThreadSnapshot>,
+        new_slab: Option<HeaderSlab>,
+        next_uncollapsed: ThreadSnapshot,
+    }
+
+    let task = tokio::task::spawn_blocking(move || {
+        with_reader_sync(&readers, &db_path, |reader| {
+            let pers_aids = reader
+                .group_persistent_aids(gid)
+                .map_err(map_store_err)?;
+            if pers_aids.is_empty() {
+                return Err((
+                    RpcErrorCode::NotFound,
+                    "No persistent articles for this group"
+                        .to_owned(),
+                ));
+            }
+            let pers_set: HashSet<u32> =
+                pers_aids.iter().copied().collect();
+            let missing_from_base: Vec<u32> = pers_aids
+                .iter()
+                .copied()
+                .filter(|&a| {
+                    base_snap
+                        .index_of(Aid::new(i64::from(a)))
+                        .is_none()
+                })
+                .collect();
+
+            let next_ver = cur_ver.saturating_add(1);
+            let empty_c: HashSet<u32> = HashSet::new();
+
+            let (new_base_opt, new_slab_opt, work_base) =
+                if !missing_from_base.is_empty() {
+                    let mut next_extras = referred;
+                    for &a in &missing_from_base {
+                        next_extras.insert(a);
+                    }
+                    let (mut nb, ns) =
+                        ThreadSnapshot::build_filtered_with_headers(
+                            reader,
+                            gid,
+                            next_ver,
+                            mode,
+                            sort,
+                            &empty_c,
+                            filter,
+                            &next_extras,
+                        )
+                        .map_err(|e| {
+                            (
+                                RpcErrorCode::StoreError,
+                                format!("persistent rebuild: {e}"),
+                            )
+                        })?;
+                    if let Some(ref sspec) = active_sort {
+                        nb = nb
+                            .resort(
+                                next_ver,
+                                sspec,
+                                Some(&ns),
+                                reader,
+                                None,
+                            )
+                            .map_err(|e| {
+                                (
+                                    RpcErrorCode::StoreError,
+                                    e.to_string(),
+                                )
+                            })?
+                            .snapshot;
+                    }
+                    let base_arc = Arc::new(nb);
+                    (Some((*base_arc).clone()), Some(ns), base_arc)
+                } else {
+                    (None, None, base_snap)
+                };
+
+            let mask: Vec<bool> = work_base
+                .entries()
+                .iter()
+                .map(|e| {
+                    if widen_only {
+                        cur_snap_bg
+                            .index_of(Aid::new(i64::from(e.aid)))
+                            .is_some()
+                            || pers_set.contains(&e.aid)
+                    } else {
+                        pers_set.contains(&e.aid)
+                    }
+                })
+                .collect();
+            let next_uncollapsed =
+                work_base.derive_subset(next_ver, &mask, &empty_c);
+            Ok(PersistBuilt {
+                added_aids: missing_from_base,
+                new_base: new_base_opt,
+                new_slab: new_slab_opt,
+                next_uncollapsed,
+            })
+        })
+    })
+    .await;
+
+    let built = match task {
+        Ok(Ok(b)) => b,
+        Ok(Err((code, msg))) => {
+            return error_frame(Some(id), code, msg);
+        }
+        Err(err) => {
+            return error_frame(
+                Some(id),
+                RpcErrorCode::InternalError,
+                format!("persistent limit task failed: {err}"),
+            );
+        }
+    };
+
+    let mut g = match entry_arc.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    if g.ring.current_arc().is_none() {
+        return error_frame(
+            Some(id),
+            RpcErrorCode::StaleView,
+            format!("view {} has no active snapshot", params.view),
+        );
+    }
+    for a in built.added_aids {
+        g.referred_aids.insert(a);
+    }
+    let ver = g.ring.current_version().saturating_add(1);
+    if let Some(mut nb) = built.new_base {
+        nb.snap = ver;
+        g.base_snap = Arc::new(nb);
+    }
+    if let Some(ns) = built.new_slab {
+        g.header_slab = Some(Arc::new(ns));
+    }
+    let mut next_un = built.next_uncollapsed;
+    next_un.snap = ver;
+    let next_un_arc = Arc::new(next_un);
+    let visible = visible_from_uncollapsed(
+        &next_un_arc,
+        ver,
+        g.mode,
+        &g.collapsed_aids,
+    );
+    let total = visible.len();
+    let unread = visible.unread_count();
+    let unseen = visible.unseen_count();
+    let label = if widen_only {
+        "Yc".to_owned()
+    } else {
+        "/*".to_owned()
+    };
+    let prev_uncollapsed = Arc::clone(&g.uncollapsed_snap);
+    let sgen = g.sort_gen;
+    g.limit_stack.push(LimitFrame {
+        prev_uncollapsed,
+        sort_gen: sgen,
+        label: label.clone(),
+    });
+    g.uncollapsed_snap = next_un_arc;
+    g.ring.push_with_version(ver, visible);
+
+    let res = ViewLimitResult {
+        snap: ver,
+        total,
+        unread,
+        unseen,
+        depth: g.limit_stack.len(),
+        label,
+        unknown: 0,
+        process_count: g.process.len(),
+        prompt_needed: false,
+        available: 0,
+        changed: true,
+        removed: 0,
+        job: None,
+    };
     response_frame(id, &res, Vec::new())
 }
 

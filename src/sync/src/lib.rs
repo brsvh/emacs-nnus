@@ -19,6 +19,7 @@
 mod auth;
 mod body;
 mod error;
+mod lifecycle;
 mod nntp;
 mod runtime;
 
@@ -42,6 +43,12 @@ pub use body::{
     restore_forgotten_nntp_article_configured,
 };
 pub use error::SyncError;
+pub use lifecycle::{
+    CompactConfig, CompactReport, ExpireConfig, ExpireReport,
+    PersistMigrationReport, compact_pool, migrate_articles_pool,
+    run_local_expiry, store_downloaded_persistent_articles,
+    utc_year_from_unix,
+};
 pub use nntp::{
     ActiveListSyncReport, BackfillConfig, BackfillReport,
     DescribeGroupsReport, NntpBenchReport, OverviewSyncReport,

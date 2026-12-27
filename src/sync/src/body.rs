@@ -572,7 +572,9 @@ fn flush_referred_pack(
     }
 }
 
-fn classify_extra(raw: &[u8]) -> (Option<i64>, Option<String>) {
+pub(crate) fn classify_extra(
+    raw: &[u8],
+) -> (Option<i64>, Option<String>) {
     let (cls, extra_hdrs) =
         nnus_mime::classify_and_extract_extra(raw);
     let extra =

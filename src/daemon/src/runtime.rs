@@ -40,6 +40,8 @@ pub(crate) struct DaemonPaths {
     pub(crate) config_file: PathBuf,
     /// Cache packfile directory used for on-demand body fetches.
     pub(crate) cache_pack_dir: PathBuf,
+    /// Persistent pack directory (`$XDG_DATA_HOME/nnus/persistent`).
+    pub(crate) persistent_dir: PathBuf,
     /// `tmpfs`-backed `stage/` root, or `None` when staging is
     /// disabled (never falls back to `/tmp`).
     pub(crate) stage_root: Option<PathBuf>,
@@ -119,14 +121,16 @@ impl DaemonPaths {
         let config_file = explicit_config
             .map(Path::to_path_buf)
             .unwrap_or(xdg.config_file);
-        let cache_pack_dir = if let Some(db) = explicit_db {
-            db.parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."))
-                .join("cache")
-        } else {
-            xdg.cache_pack_dir
-        };
+        let (cache_pack_dir, persistent_dir) =
+            if let Some(db) = explicit_db {
+                let base = db
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                (base.join("cache"), base.join("persistent"))
+            } else {
+                (xdg.cache_pack_dir, xdg.persistent_dir)
+            };
 
         // Staging bypass is ONLY allowed under a real tmpfs
         // directory guarded by this daemon's own `InstanceLock`.
@@ -157,6 +161,7 @@ impl DaemonPaths {
             meta_db_file,
             config_file,
             cache_pack_dir,
+            persistent_dir,
             stage_root,
             stage_global_quota_bytes,
             stage_session_quota_override,

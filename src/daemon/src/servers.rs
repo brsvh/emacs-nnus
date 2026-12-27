@@ -565,6 +565,15 @@ pub(crate) async fn handle_server_open(
         }
     };
 
+    if !state.is_plugged() {
+        return error_frame(
+            Some(id),
+            RpcErrorCode::SyncError,
+            "nnus is unplugged; toggle plugged mode (J j) first"
+                .to_owned(),
+        );
+    }
+
     let mut out_rows = Vec::with_capacity(targets.len());
     let mut jobs = Vec::new();
     let mut last_state = "opened".to_owned();
@@ -797,6 +806,15 @@ pub(crate) async fn handle_server_close(
         }
     }
 
+    if !state.is_plugged() {
+        return error_frame(
+            Some(id),
+            RpcErrorCode::SyncError,
+            "nnus is unplugged; toggle plugged mode (J j) first"
+                .to_owned(),
+        );
+    }
+
     let mut out_rows = Vec::with_capacity(targets.len());
     for row in targets {
         state.set_server_runtime_state(row.id, next_state, None);
@@ -985,7 +1003,19 @@ pub(crate) async fn handle_server_browse(
     let mut refresh_skipped: Option<String> = None;
 
     if row.kind == "nntp" {
-        if explicit_refresh || cold_empty {
+        if state.is_server_network_blocked(row.id, row.state) {
+            if explicit_refresh {
+                return error_frame(
+                    Some(id),
+                    RpcErrorCode::SyncError,
+                    format!(
+                        "server '{}' is offline or nnus is unplugged",
+                        row.name
+                    ),
+                );
+            }
+            refresh_skipped = Some("offline".to_owned());
+        } else if explicit_refresh || cold_empty {
             match submit_server_active_job(
                 Arc::clone(state),
                 row.clone(),
@@ -1110,6 +1140,7 @@ pub(crate) async fn handle_server_reload(
                 )
             },
         )?;
+        state_c.set_plugged(state_c.nntp.config().agent.plugged);
         let synced = run_writer(&state_c, |w| {
             state_c.nntp.sync_servers_to_store(w).map_err(|e| {
                 nnus_store::StoreError::InvalidInput(e.to_string())
@@ -1745,7 +1776,7 @@ pub(crate) async fn handle_group_bogus(
             };
             if srv.kind != "nntp"
                 || srv.ephemeral
-                || state.is_server_denied(srv.id, srv.state)
+                || state.is_server_network_blocked(srv.id, srv.state)
             {
                 continue;
             }

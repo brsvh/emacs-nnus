@@ -1732,7 +1732,8 @@ pub(crate) async fn handle_article_refer(
         );
     };
     if server.db_state == SERVER_STATE_DISABLED
-        || state.is_server_denied(server.sid, server.db_state)
+        || state
+            .is_server_network_blocked(server.sid, server.db_state)
     {
         return error_frame(
             Some(id),

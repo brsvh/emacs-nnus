@@ -197,6 +197,7 @@ pub(crate) async fn handle_group_list(
 
     let db_path = state.meta_db_file.clone();
     let readers = Arc::clone(&state.readers);
+    let persistent_only = params.persistent_only;
     let res = tokio::task::spawn_blocking(move || {
         with_reader_sync(&readers, &db_path, |reader| {
             let raw_rows = reader
@@ -207,12 +208,22 @@ pub(crate) async fn handle_group_list(
                         format!("group.list failed: {e}"),
                     )
                 })?;
-            Ok(raw_rows)
+            let pers_gids = if persistent_only {
+                Some(reader.persistent_group_ids().map_err(|e| {
+                    (
+                        RpcErrorCode::StoreError,
+                        format!("persistent groups query: {e}"),
+                    )
+                })?)
+            } else {
+                None
+            };
+            Ok((raw_rows, pers_gids))
         })
     })
     .await;
 
-    let raw_rows = match res {
+    let (raw_rows, pers_gids) = match res {
         Ok(Ok(r)) => r,
         Ok(Err((code, msg))) => {
             return error_frame(Some(id), code, msg);
@@ -257,6 +268,11 @@ pub(crate) async fn handle_group_list(
             continue;
         }
         if params.dormant_only && g.dormant == 0 {
+            continue;
+        }
+        if let Some(ref pset) = pers_gids
+            && !pset.contains(&g.gid)
+        {
             continue;
         }
         let desc = if params.with_desc {
@@ -372,7 +388,7 @@ pub(crate) async fn handle_group_describe(
         let Some(srv) = srv_by_id.get(&sid_i64) else {
             continue;
         };
-        if state.is_server_denied(sid_i64, srv.state) {
+        if state.is_server_network_blocked(sid_i64, srv.state) {
             continue;
         }
         if target_ids.is_none() && srv.ephemeral {
@@ -716,7 +732,8 @@ pub(crate) async fn handle_sync_now(
                 return false;
             };
             t.server_kind == "nntp"
-                && !state.is_server_denied(sid_i64, srv.state)
+                && !state
+                    .is_server_network_blocked(sid_i64, srv.state)
                 && (!is_all || !srv.ephemeral)
         })
         .collect();
@@ -990,6 +1007,13 @@ pub(crate) async fn handle_group_backfill(
                 "backfill unsupported for server kind '{}'",
                 target.server_kind
             ),
+        );
+    }
+    if !state.is_plugged() {
+        return error_frame(
+            Some(id),
+            RpcErrorCode::SyncError,
+            "nnus is unplugged (offline)".to_owned(),
         );
     }
     let resolved = match state.nntp.resolve_nntp_server(

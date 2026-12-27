@@ -18,6 +18,7 @@
 mod db;
 mod doctor;
 mod group;
+mod lifecycle;
 mod pack;
 mod ping;
 mod platform;
@@ -114,6 +115,14 @@ fn print_help(out: &mut impl Write) {
     let _ = writeln!(
         out,
         "  fetch OPTIONS    checkout raw article bodies into .nnpk"
+    );
+    let _ = writeln!(
+        out,
+        "  expire OPTIONS   expire local cache bodies and headers"
+    );
+    let _ = writeln!(
+        out,
+        "  compact OPTIONS  compact cache or persistent .nnpk packs"
     );
     let _ = writeln!(
         out,
@@ -462,6 +471,10 @@ fn run(
         Some("sync") => sync::run_sync(&args[1..], out, err),
         Some("backfill") => sync::run_backfill(&args[1..], out, err),
         Some("fetch") => sync::run_fetch(&args[1..], out, err),
+        Some("expire") => lifecycle::run_expire(&args[1..], out, err),
+        Some("compact") => {
+            lifecycle::run_compact(&args[1..], out, err)
+        }
         Some("refer") => sync::run_refer(&args[1..], out, err),
         Some("show") => show::run_show(&args[1..], out, err),
         Some("stage") => show::run_stage(&args[1..], out, err),

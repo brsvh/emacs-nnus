@@ -51,6 +51,10 @@ pub(crate) enum ServerJobKind {
     /// On-demand ancestor, thread, or Message-ID referral
     /// (`article.refer`).
     ArticleRefer,
+    /// Declarative Agent batch body fetch (`agent.fetch`).
+    AgentFetch,
+    /// Local cache/header expiry and compaction (`expire.run`).
+    Expire,
 }
 
 impl ServerJobKind {
@@ -62,6 +66,8 @@ impl ServerJobKind {
             Self::SyncOverview => "sync",
             Self::GroupBackfill => "backfill",
             Self::ArticleRefer => "refer",
+            Self::AgentFetch => "agent-fetch",
+            Self::Expire => "expire",
         }
     }
 }
@@ -373,7 +379,7 @@ async fn fire_due_timers(
         };
         if srv.kind != "nntp"
             || srv.ephemeral
-            || state.is_server_denied(srv.id, srv.state)
+            || state.is_server_network_blocked(srv.id, srv.state)
         {
             continue;
         }

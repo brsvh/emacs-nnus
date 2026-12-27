@@ -49,7 +49,7 @@ use nnus_proto::{
 };
 use nnus_store::{
     MarkAction, SERVER_STATE_DISABLED, SERVER_STATE_ERROR,
-    StoreReader, StoreWriter,
+    SERVER_STATE_OFFLINE, StoreReader, StoreWriter,
 };
 use nnus_sync::NntpRuntime;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -71,6 +71,10 @@ use crate::groups::{
     with_writer_sync,
 };
 use crate::jobs::{JobCoordinator, spawn_periodic_scheduler};
+use crate::lifecycle::{
+    handle_agent_fetch, handle_agent_policy, handle_article_persist,
+    handle_expire_run,
+};
 use crate::refer::handle_article_refer;
 use crate::runtime::{DaemonPaths, InstanceLock};
 use crate::servers::{
@@ -200,8 +204,70 @@ impl MethodRegistry {
         reg.register("view.thread", dispatch_view_thread);
         reg.register("view.sort", dispatch_view_sort);
         reg.register("marks.apply", dispatch_marks_apply);
+        reg.register("article.persist", dispatch_article_persist);
+        reg.register("article.unpersist", dispatch_article_unpersist);
+        reg.register("agent.policy", dispatch_agent_policy);
+        reg.register("agent.fetch", dispatch_agent_fetch);
+        reg.register("expire.run", dispatch_expire_run);
         reg
     }
+}
+
+fn dispatch_article_persist<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_article_persist(
+        ctx.id,
+        params,
+        ctx.state,
+        ctx.session_id,
+        true,
+    ))
+}
+
+fn dispatch_article_unpersist<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_article_persist(
+        ctx.id,
+        params,
+        ctx.state,
+        ctx.session_id,
+        false,
+    ))
+}
+
+fn dispatch_agent_policy<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_agent_policy(ctx.id, params, ctx.state))
+}
+
+fn dispatch_agent_fetch<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_agent_fetch(
+        ctx.id,
+        params,
+        ctx.state,
+        ctx.session_id,
+    ))
+}
+
+fn dispatch_expire_run<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_expire_run(ctx.id, params, ctx.state))
 }
 
 fn dispatch_view_open<'a>(
@@ -686,6 +752,7 @@ pub(crate) struct ServerRuntimeInfo {
 pub(crate) struct ServerState {
     pub(crate) meta_db_file: PathBuf,
     pub(crate) cache_pack_dir: PathBuf,
+    pub(crate) persistent_dir: PathBuf,
     pub(crate) config_file: PathBuf,
     pub(crate) stage: Arc<StageManager>,
     pub(crate) restore_lock: Arc<AsyncMutex<()>>,
@@ -698,6 +765,7 @@ pub(crate) struct ServerState {
     pub(crate) readers: Arc<StdMutex<Vec<StoreReader>>>,
     pub(crate) kill_ring: KillRing,
     pub(crate) show_empty_topics: Arc<AtomicBool>,
+    pub(crate) plugged: Arc<AtomicBool>,
     pub(crate) nntp: Arc<NntpRuntime>,
     pub(crate) server_rt:
         Arc<StdMutex<HashMap<i64, ServerRuntimeInfo>>>,
@@ -721,9 +789,14 @@ impl ServerState {
         config_reload_tx: watch::Sender<u64>,
         events: Arc<EventHub>,
     ) -> Self {
+        let persistent_dir = meta_db_file
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("persistent");
         Self {
             meta_db_file,
             cache_pack_dir,
+            persistent_dir,
             config_file,
             stage,
             restore_lock,
@@ -737,6 +810,7 @@ impl ServerState {
             readers: Arc::new(StdMutex::new(Vec::new())),
             kill_ring: Arc::new(StdMutex::new(Vec::new())),
             show_empty_topics: Arc::new(AtomicBool::new(true)),
+            plugged: Arc::new(AtomicBool::new(true)),
             nntp: Arc::new(NntpRuntime::new(
                 nnus_core::NnusConfig::default(),
             )),
@@ -749,6 +823,13 @@ impl ServerState {
         self.config_reload_tx.send_modify(|v| {
             *v = v.wrapping_add(1);
         });
+    }
+    pub(crate) fn is_plugged(&self) -> bool {
+        self.plugged.load(std::sync::atomic::Ordering::Acquire)
+    }
+    pub(crate) fn set_plugged(&self, plugged: bool) {
+        self.plugged
+            .store(plugged, std::sync::atomic::Ordering::Release);
     }
     pub(crate) fn effective_server_state(
         &self,
@@ -768,6 +849,7 @@ impl ServerState {
         }
         let st = match db_state {
             SERVER_STATE_DISABLED => "denied",
+            SERVER_STATE_OFFLINE => "offline",
             SERVER_STATE_ERROR => "error",
             _ => "closed",
         };
@@ -787,6 +869,31 @@ impl ServerState {
             return info.state == "denied";
         }
         db_state == SERVER_STATE_DISABLED
+    }
+
+    pub(crate) fn is_server_explicitly_offline(
+        &self,
+        sid: i64,
+        db_state: i64,
+    ) -> bool {
+        let guard = match self.server_rt.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(info) = guard.get(&sid) {
+            return info.state == "offline";
+        }
+        db_state == SERVER_STATE_OFFLINE
+    }
+
+    pub(crate) fn is_server_network_blocked(
+        &self,
+        sid: i64,
+        db_state: i64,
+    ) -> bool {
+        !self.is_plugged()
+            || self.is_server_denied(sid, db_state)
+            || self.is_server_explicitly_offline(sid, db_state)
     }
 
     pub(crate) fn set_server_runtime_state(
@@ -940,10 +1047,12 @@ pub(crate) async fn serve(
         "nnusd listening"
     );
 
+    let initial_plugged = nntp.config().agent.plugged;
     let (config_reload_tx, config_reload_rx) = watch::channel(0u64);
     let state = Arc::new(ServerState {
         meta_db_file: paths.meta_db_file.clone(),
         cache_pack_dir: paths.cache_pack_dir.clone(),
+        persistent_dir: paths.persistent_dir.clone(),
         config_file: paths.config_file.clone(),
         stage,
         restore_lock: Arc::new(AsyncMutex::new(())),
@@ -955,6 +1064,7 @@ pub(crate) async fn serve(
         readers: Arc::new(StdMutex::new(Vec::new())),
         kill_ring: Arc::new(StdMutex::new(Vec::new())),
         show_empty_topics: Arc::new(AtomicBool::new(true)),
+        plugged: Arc::new(AtomicBool::new(initial_plugged)),
         nntp,
         server_rt: Arc::new(StdMutex::new(HashMap::new())),
         views: Arc::new(ViewManager::new()),
@@ -2701,6 +2811,7 @@ async fn load_or_fetch_article(
     let p1 = db_path.to_path_buf();
     let c1 = default_cache_dir.to_path_buf();
     let r1 = Arc::clone(&state.readers);
+    let plugged1 = state.is_plugged();
     let first = tokio::task::spawn_blocking(move || {
         with_reader_sync(&r1, &p1, |reader| {
             load_raw_article_or_fetch_hint_with_reader(
@@ -2708,6 +2819,7 @@ async fn load_or_fetch_article(
                 &c1,
                 aid,
                 allow_fetch,
+                plugged1,
             )
         })
     })
@@ -2732,6 +2844,7 @@ async fn load_or_fetch_article(
     let p_recheck = db_path.to_path_buf();
     let c_recheck = default_cache_dir.to_path_buf();
     let r2 = Arc::clone(&state.readers);
+    let plugged2 = state.is_plugged();
     let recheck = tokio::task::spawn_blocking(move || {
         with_reader_sync(&r2, &p_recheck, |reader| {
             load_raw_article_or_fetch_hint_with_reader(
@@ -2739,6 +2852,7 @@ async fn load_or_fetch_article(
                 &c_recheck,
                 aid,
                 allow_fetch,
+                plugged2,
             )
         })
     })
@@ -2878,6 +2992,7 @@ fn load_raw_article_or_fetch_hint_with_reader(
     default_cache_dir: &Path,
     aid: Aid,
     allow_fetch: bool,
+    plugged: bool,
 ) -> Result<ArticleLoadOutcome, (RpcErrorCode, String)> {
     let Some(rec) = reader.article_record(aid).map_err(|e| {
         (
@@ -2904,7 +3019,15 @@ fn load_raw_article_or_fetch_hint_with_reader(
                     },
                 )?
         {
-            if srv_state == SERVER_STATE_DISABLED {
+            if !plugged {
+                return Err((
+                    RpcErrorCode::BodyUnavailable,
+                    "nnus is unplugged (offline)".to_owned(),
+                ));
+            }
+            if srv_state == SERVER_STATE_DISABLED
+                || srv_state == SERVER_STATE_OFFLINE
+            {
                 return Err((
                     RpcErrorCode::BodyUnavailable,
                     format!(
@@ -3152,6 +3275,7 @@ mod tests {
         Arc::new(ServerState {
             meta_db_file: dir.join("meta.sqlite"),
             cache_pack_dir: dir.join("cache"),
+            persistent_dir: dir.join("persistent"),
             config_file: dir.join("config.toml"),
             stage,
             restore_lock: Arc::new(AsyncMutex::new(())),
@@ -3165,6 +3289,7 @@ mod tests {
             readers: Arc::new(StdMutex::new(Vec::new())),
             kill_ring: Arc::new(StdMutex::new(Vec::new())),
             show_empty_topics: Arc::new(AtomicBool::new(true)),
+            plugged: Arc::new(AtomicBool::new(true)),
             nntp: Arc::new(NntpRuntime::new(
                 nnus_core::NnusConfig::default(),
             )),
@@ -3409,6 +3534,7 @@ mod tests {
         let state = Arc::new(ServerState {
             meta_db_file: dir.join("meta.sqlite"),
             cache_pack_dir: dir.join("cache"),
+            persistent_dir: dir.join("persistent"),
             config_file: dir.join("config.toml"),
             stage,
             restore_lock: Arc::new(AsyncMutex::new(())),
@@ -3422,6 +3548,7 @@ mod tests {
             readers: Arc::new(StdMutex::new(Vec::new())),
             kill_ring: Arc::new(StdMutex::new(Vec::new())),
             show_empty_topics: Arc::new(AtomicBool::new(true)),
+            plugged: Arc::new(AtomicBool::new(true)),
             nntp: Arc::new(NntpRuntime::new(
                 nnus_core::NnusConfig::default(),
             )),
