@@ -29,7 +29,8 @@ use nnus_proto::{
 use serde_json::json;
 
 use crate::groups::{
-    open_or_init_reader, pattern_matches, with_writer_sync,
+    open_or_init_reader, pattern_matches, with_reader_sync,
+    with_writer_sync,
 };
 use crate::server::{ServerState, error_frame, response_frame};
 
@@ -39,14 +40,16 @@ pub(crate) async fn handle_topic_list(
     state: &ServerState,
 ) -> RawFrame {
     let db = state.meta_db_file.clone();
+    let readers = Arc::clone(&state.readers);
     let show_empty = state.show_empty_topics.load(Ordering::Relaxed);
     let res = tokio::task::spawn_blocking(move || {
-        let reader = open_or_init_reader(&db)?;
-        reader.topic_list_wire().map_err(|e| {
-            (
-                RpcErrorCode::StoreError,
-                format!("topic.list failed: {e}"),
-            )
+        with_reader_sync(&readers, &db, |reader| {
+            reader.topic_list_wire().map_err(|e| {
+                (
+                    RpcErrorCode::StoreError,
+                    format!("topic.list failed: {e}"),
+                )
+            })
         })
     })
     .await;

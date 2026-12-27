@@ -1640,34 +1640,81 @@ active list, and RETURN-TO chooses `server' or `group' on exit."
   (let* ((eph (if (eq nnus-browse-foreign-retention 'persistent)
                   :false
                 t))
-         (res (car (nnus-ipc-call
-                    "server.browse"
-                    (list :foreign_host host
-                          :foreign_port port
-                          :foreign_tls tls
-                          :ephemeral eph
-                          :offset 0
-                          :limit nnus-browse-page-size
-                          :refresh t))))
+         (params (list :foreign_host host
+                       :foreign_port port
+                       :foreign_tls tls
+                       :ephemeral eph
+                       :offset 0
+                       :limit nnus-browse-page-size
+                       :refresh t))
+         (do-wait (and (fboundp 'nnus-ipc-should-wait-p)
+                       (nnus-ipc-should-wait-p t t)))
          (buf (nnus-window-open-role
                'browse nnus-browse-buffer-name
                #'nnus-browse-mode #'nnus-browse--render nil)))
-    (with-current-buffer buf
-      (setq nnus-browse--reload-seq (1+ nnus-browse--reload-seq)
-            nnus-browse--pattern nil
-            nnus-browse--return-to 'group
-            nnus-browse--dirty-groups nil)
-      (nnus-browse--apply-page res nil nil)
-      (let ((job (plist-get res :job)))
-        (when (and job
-                   (nnus-ipc-should-wait-p
-                    t (null nnus-browse--rows)))
-          (let ((wait (nnus-ipc-wait-jobs
-                       (list job) nil
-                       (format "Browsing %s" host))))
-            (when (eq (plist-get wait :status) 'done)
-              (setq nnus-browse--status nil)
-              (nnus-browse--load-page 0 nil nil t))))))
+    (if do-wait
+        (let ((res (car (nnus-ipc-call "server.browse" params))))
+          (with-current-buffer buf
+            (setq nnus-browse--reload-seq
+                  (1+ nnus-browse--reload-seq)
+                  nnus-browse--pattern nil
+                  nnus-browse--return-to 'group
+                  nnus-browse--dirty-groups nil)
+            (nnus-browse--apply-page res nil nil)
+            (let ((job (plist-get res :job)))
+              (when (and job
+                         (nnus-ipc-should-wait-p
+                          t (null nnus-browse--rows)))
+                (let ((wait (nnus-ipc-wait-jobs
+                             (list job) nil
+                             (format "Browsing %s" host))))
+                  (when (eq (plist-get wait :status) 'done)
+                    (setq nnus-browse--status nil)
+                    (nnus-browse--load-page 0 nil nil t)))))))
+      (let ((seq nil)
+            (retention nnus-browse-foreign-retention))
+        (with-current-buffer buf
+          (setq nnus-browse--reload-seq (1+ nnus-browse--reload-seq)
+                seq nnus-browse--reload-seq
+                nnus-browse--sid nil
+                nnus-browse--server-name host
+                nnus-browse--rows nil
+                nnus-browse--offset 0
+                nnus-browse--total 0
+                nnus-browse--pattern nil
+                nnus-browse--return-to 'group
+                nnus-browse--dirty-groups nil
+                nnus-browse--ephemeral (not (eq eph :false))
+                nnus-browse--active-job nil
+                nnus-browse--status
+                (format "connecting to %s..." host))
+          (when (derived-mode-p 'textui-mode)
+            (textui-refresh buf)))
+        (nnus-ipc-call-async
+         "server.browse" params
+         (lambda (res _blob)
+           (if (and (buffer-live-p buf)
+                    (eql seq (buffer-local-value
+                              'nnus-browse--reload-seq buf)))
+               (with-current-buffer buf
+                 (nnus-browse--apply-page res nil nil))
+             (when (and (eq retention 'on-exit)
+                        (eq (plist-get res :ephemeral) t)
+                        (integerp (plist-get res :sid))
+                        (nnus-ipc-connected-p))
+               (nnus-ipc-call-async
+                "server.remove"
+                (list :sid (plist-get res :sid) :if_ephemeral t)
+                #'ignore #'ignore))))
+         (lambda (err)
+           (when (and (buffer-live-p buf)
+                      (eql seq (buffer-local-value
+                                'nnus-browse--reload-seq buf)))
+             (with-current-buffer buf
+               (setq nnus-browse--status
+                     (format "browse failed: %s"
+                             (or (plist-get err :msg) "error")))
+               (nnus-window-request-refresh buf 0.01)))))))
     buf))
 
 ;;;###autoload

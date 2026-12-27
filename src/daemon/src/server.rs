@@ -62,7 +62,8 @@ use crate::groups::{
     handle_group_catchup, handle_group_describe, handle_group_kill,
     handle_group_level, handle_group_list, handle_group_move,
     handle_group_sort, handle_group_subscribe, handle_group_yank,
-    handle_sync_now, map_sync_err_code, with_writer_sync,
+    handle_sync_now, map_sync_err_code, with_reader_sync,
+    with_writer_sync,
 };
 use crate::jobs::{JobCoordinator, spawn_periodic_scheduler};
 use crate::runtime::{DaemonPaths, InstanceLock};
@@ -598,6 +599,7 @@ pub(crate) struct ServerState {
     pub(crate) config_reload_tx: watch::Sender<u64>,
     pub(crate) events: Arc<EventHub>,
     pub(crate) writer: Arc<StdMutex<Option<StoreWriter>>>,
+    pub(crate) readers: Arc<StdMutex<Vec<StoreReader>>>,
     pub(crate) kill_ring: KillRing,
     pub(crate) show_empty_topics: Arc<AtomicBool>,
     pub(crate) nntp: Arc<NntpRuntime>,
@@ -636,6 +638,7 @@ impl ServerState {
             config_reload_tx,
             events,
             writer: Arc::new(StdMutex::new(None)),
+            readers: Arc::new(StdMutex::new(Vec::new())),
             kill_ring: Arc::new(StdMutex::new(Vec::new())),
             show_empty_topics: Arc::new(AtomicBool::new(true)),
             nntp: Arc::new(NntpRuntime::new(
@@ -853,6 +856,7 @@ pub(crate) async fn serve(
         config_reload_tx,
         events: Arc::new(EventHub::new()),
         writer: Arc::new(StdMutex::new(initial_writer)),
+        readers: Arc::new(StdMutex::new(Vec::new())),
         kill_ring: Arc::new(StdMutex::new(Vec::new())),
         show_empty_topics: Arc::new(AtomicBool::new(true)),
         nntp,
@@ -916,7 +920,11 @@ pub(crate) async fn serve(
     state.nntp.evict_all_idle();
     let stage_cleanup = Arc::clone(&state.stage);
     let writer_cleanup = Arc::clone(&state.writer);
+    let readers_cleanup = Arc::clone(&state.readers);
     let _ = tokio::task::spawn_blocking(move || {
+        if let Ok(mut guard) = readers_cleanup.lock() {
+            guard.clear();
+        }
         if let Ok(mut guard) = writer_cleanup.lock()
             && let Some(w) = guard.take()
         {
@@ -1899,8 +1907,16 @@ async fn load_or_fetch_article(
 
     let p1 = db_path.to_path_buf();
     let c1 = default_cache_dir.to_path_buf();
+    let r1 = Arc::clone(&state.readers);
     let first = tokio::task::spawn_blocking(move || {
-        load_raw_article_or_fetch_hint(&p1, &c1, aid, allow_fetch)
+        with_reader_sync(&r1, &p1, |reader| {
+            load_raw_article_or_fetch_hint_with_reader(
+                reader,
+                &c1,
+                aid,
+                allow_fetch,
+            )
+        })
     })
     .await
     .map_err(|e| {
@@ -1922,13 +1938,16 @@ async fn load_or_fetch_article(
 
     let p_recheck = db_path.to_path_buf();
     let c_recheck = default_cache_dir.to_path_buf();
+    let r2 = Arc::clone(&state.readers);
     let recheck = tokio::task::spawn_blocking(move || {
-        load_raw_article_or_fetch_hint(
-            &p_recheck,
-            &c_recheck,
-            aid,
-            allow_fetch,
-        )
+        with_reader_sync(&r2, &p_recheck, |reader| {
+            load_raw_article_or_fetch_hint_with_reader(
+                reader,
+                &c_recheck,
+                aid,
+                allow_fetch,
+            )
+        })
     })
     .await
     .map_err(|e| {
@@ -2045,8 +2064,11 @@ async fn load_or_fetch_article(
     let fetched_remote =
         matches!(outcome, nnus_sync::ArticleFetchOutcome::Fetched(_));
     let p2 = db_path.to_path_buf();
+    let r3 = Arc::clone(&state.readers);
     let art = tokio::task::spawn_blocking(move || {
-        load_raw_article(&p2, aid)
+        with_reader_sync(&r3, &p2, |reader| {
+            load_raw_article_with_reader(reader, aid)
+        })
     })
     .await
     .map_err(|e| {
@@ -2058,18 +2080,12 @@ async fn load_or_fetch_article(
     Ok((art, fetched_remote))
 }
 
-fn load_raw_article_or_fetch_hint(
-    db_path: &Path,
+fn load_raw_article_or_fetch_hint_with_reader(
+    reader: &StoreReader,
     default_cache_dir: &Path,
     aid: Aid,
     allow_fetch: bool,
 ) -> Result<ArticleLoadOutcome, (RpcErrorCode, String)> {
-    let reader = StoreReader::open(db_path).map_err(|e| {
-        (
-            RpcErrorCode::StoreError,
-            format!("failed opening store: {e}"),
-        )
-    })?;
     let Some(rec) = reader.article_record(aid).map_err(|e| {
         (
             RpcErrorCode::StoreError,
@@ -2122,20 +2138,14 @@ fn load_raw_article_or_fetch_hint(
             ),
         ));
     };
-    let art = read_cached_article(&reader, &rec, loc)?;
+    let art = read_cached_article(reader, &rec, loc)?;
     Ok(ArticleLoadOutcome::Cached(art))
 }
 
-fn load_raw_article(
-    db_path: &Path,
+fn load_raw_article_with_reader(
+    reader: &StoreReader,
     aid: Aid,
 ) -> Result<LoadedArticle, (RpcErrorCode, String)> {
-    let reader = StoreReader::open(db_path).map_err(|e| {
-        (
-            RpcErrorCode::StoreError,
-            format!("failed opening store: {e}"),
-        )
-    })?;
     let Some(rec) = reader.article_record(aid).map_err(|e| {
         (
             RpcErrorCode::StoreError,
@@ -2157,7 +2167,7 @@ fn load_raw_article(
             ),
         ));
     };
-    read_cached_article(&reader, &rec, loc)
+    read_cached_article(reader, &rec, loc)
 }
 
 fn read_cached_article(
@@ -2348,6 +2358,7 @@ mod tests {
             config_reload_tx,
             events: Arc::new(EventHub::new()),
             writer: Arc::new(StdMutex::new(None)),
+            readers: Arc::new(StdMutex::new(Vec::new())),
             kill_ring: Arc::new(StdMutex::new(Vec::new())),
             show_empty_topics: Arc::new(AtomicBool::new(true)),
             nntp: Arc::new(NntpRuntime::new(
@@ -2604,6 +2615,7 @@ mod tests {
             config_reload_tx,
             events: Arc::new(EventHub::new()),
             writer: Arc::new(StdMutex::new(None)),
+            readers: Arc::new(StdMutex::new(Vec::new())),
             kill_ring: Arc::new(StdMutex::new(Vec::new())),
             show_empty_topics: Arc::new(AtomicBool::new(true)),
             nntp: Arc::new(NntpRuntime::new(

@@ -72,6 +72,31 @@ pub(crate) fn map_sync_err_code(err: &SyncError) -> RpcErrorCode {
     }
 }
 
+const MAX_POOLED_READERS: usize = 4;
+
+pub(crate) fn with_reader_sync<F, T>(
+    pool: &StdMutex<Vec<StoreReader>>,
+    db_path: &Path,
+    f: F,
+) -> Result<T, (RpcErrorCode, String)>
+where
+    F: FnOnce(&StoreReader) -> Result<T, (RpcErrorCode, String)>,
+{
+    let pooled = pool.lock().ok().and_then(|mut guard| guard.pop());
+    let reader = match pooled {
+        Some(r) => r,
+        None => open_or_init_reader(db_path)?,
+    };
+    let out = f(&reader);
+    if out.is_ok()
+        && let Ok(mut guard) = pool.lock()
+        && guard.len() < MAX_POOLED_READERS
+    {
+        guard.push(reader);
+    }
+    out
+}
+
 pub(crate) fn open_or_init_reader(
     db_path: &Path,
 ) -> Result<StoreReader, (RpcErrorCode, String)> {
@@ -171,87 +196,91 @@ pub(crate) async fn handle_group_list(
     }
 
     let db_path = state.meta_db_file.clone();
+    let readers = Arc::clone(&state.readers);
     let res = tokio::task::spawn_blocking(move || {
-        let reader = open_or_init_reader(&db_path)?;
-        let raw_rows = reader
-            .group_list_wire(params.min_level, params.max_level)
-            .map_err(|e| {
-                (
-                    RpcErrorCode::StoreError,
-                    format!("group.list failed: {e}"),
-                )
-            })?;
-
-        let mut rows: Vec<GroupRowWire> =
-            Vec::with_capacity(raw_rows.len());
-        for g in raw_rows {
-            if let Some(ref srv) = params.server
-                && g.server_name != *srv
-            {
-                continue;
-            }
-            if let Some(tid) = params.topic
-                && g.topic != Some(tid)
-            {
-                continue;
-            }
-            if let Some(ref kinds) = params.kinds
-                && !kinds.contains(&g.kind)
-            {
-                continue;
-            }
-            if let Some(ref pat) = params.pattern
-                && !pat.is_empty()
-                && !pattern_matches(pat, &g.name)
-            {
-                continue;
-            }
-            if params.unread_only && g.unread <= 0 {
-                continue;
-            }
-            if params.ticked_only && g.ticked == 0 {
-                continue;
-            }
-            if params.dormant_only && g.dormant == 0 {
-                continue;
-            }
-            let desc = if params.with_desc {
-                g.description
-            } else {
-                None
-            };
-            rows.push((
-                g.gid,
-                g.level,
-                g.unread,
-                g.ticked,
-                g.total,
-                g.name,
-                g.active_status,
-                g.kind,
-                g.topic,
-                g.pos,
-                desc,
-            ));
-        }
-
-        let cols =
-            GROUP_COLS.iter().map(|s| (*s).to_owned()).collect();
-        Ok::<GroupListResult, (RpcErrorCode, String)>(
-            GroupListResult { cols, rows },
-        )
+        with_reader_sync(&readers, &db_path, |reader| {
+            let raw_rows = reader
+                .group_list_wire(params.min_level, params.max_level)
+                .map_err(|e| {
+                    (
+                        RpcErrorCode::StoreError,
+                        format!("group.list failed: {e}"),
+                    )
+                })?;
+            Ok(raw_rows)
+        })
     })
     .await;
 
-    match res {
-        Ok(Ok(body)) => response_frame(id, &body, Vec::new()),
-        Ok(Err((code, msg))) => error_frame(Some(id), code, msg),
-        Err(err) => error_frame(
-            Some(id),
-            RpcErrorCode::InternalError,
-            format!("group.list task failed: {err}"),
-        ),
+    let raw_rows = match res {
+        Ok(Ok(r)) => r,
+        Ok(Err((code, msg))) => {
+            return error_frame(Some(id), code, msg);
+        }
+        Err(err) => {
+            return error_frame(
+                Some(id),
+                RpcErrorCode::InternalError,
+                format!("group.list task failed: {err}"),
+            );
+        }
+    };
+
+    let mut rows: Vec<GroupRowWire> =
+        Vec::with_capacity(raw_rows.len());
+    for g in raw_rows {
+        if let Some(ref srv) = params.server
+            && g.server_name != *srv
+        {
+            continue;
+        }
+        if let Some(tid) = params.topic
+            && g.topic != Some(tid)
+        {
+            continue;
+        }
+        if let Some(ref kinds) = params.kinds
+            && !kinds.contains(&g.kind)
+        {
+            continue;
+        }
+        if let Some(ref pat) = params.pattern
+            && !pat.is_empty()
+            && !pattern_matches(pat, &g.name)
+        {
+            continue;
+        }
+        if params.unread_only && g.unread <= 0 {
+            continue;
+        }
+        if params.ticked_only && g.ticked == 0 {
+            continue;
+        }
+        if params.dormant_only && g.dormant == 0 {
+            continue;
+        }
+        let desc = if params.with_desc {
+            g.description
+        } else {
+            None
+        };
+        rows.push((
+            g.gid,
+            g.level,
+            g.unread,
+            g.ticked,
+            g.total,
+            g.name,
+            g.active_status,
+            g.kind,
+            g.topic,
+            g.pos,
+            desc,
+        ));
     }
+
+    let cols = GROUP_COLS.iter().map(|s| (*s).to_owned()).collect();
+    response_frame(id, &GroupListResult { cols, rows }, Vec::new())
 }
 
 pub(crate) async fn handle_group_describe(

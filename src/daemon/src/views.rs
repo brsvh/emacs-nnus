@@ -47,7 +47,7 @@ use tracing::warn;
 
 use crate::groups::{
     emit_counts_for_groups, map_store_err, open_or_init_reader,
-    with_writer_sync,
+    with_reader_sync, with_writer_sync,
 };
 use crate::jobs::ServerJobKind;
 use crate::server::{
@@ -808,23 +808,25 @@ pub(crate) async fn handle_view_window(
     let before = params.before.min(MAX_WINDOW_SPAN);
     let after = params.after.min(MAX_WINDOW_SPAN);
     let db_path = state.meta_db_file.clone();
+    let readers = Arc::clone(&state.readers);
 
     let sliced = tokio::task::spawn_blocking(move || {
-        let reader = open_or_init_reader(&db_path)?;
-        snap.slice_window_with_process(
-            &reader,
-            anchor,
-            at,
-            prev_index,
-            before,
-            after,
-            Some(&proc_bm),
-        )
-        .map_err(|e| {
-            (
-                RpcErrorCode::StoreError,
-                format!("window slice failed: {e}"),
+        with_reader_sync(&readers, &db_path, |reader| {
+            snap.slice_window_with_process(
+                reader,
+                anchor,
+                at,
+                prev_index,
+                before,
+                after,
+                Some(&proc_bm),
             )
+            .map_err(|e| {
+                (
+                    RpcErrorCode::StoreError,
+                    format!("window slice failed: {e}"),
+                )
+            })
         })
     })
     .await;

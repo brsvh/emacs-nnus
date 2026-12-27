@@ -49,7 +49,8 @@ use serde_json::{Value, json};
 use tracing::warn;
 
 use crate::groups::{
-    map_sync_err_code, open_or_init_reader, with_writer_sync,
+    map_sync_err_code, open_or_init_reader, with_reader_sync,
+    with_writer_sync,
 };
 use crate::jobs::ServerJobKind;
 use crate::server::{ServerState, error_frame, response_frame};
@@ -201,13 +202,15 @@ pub(crate) async fn handle_server_list(
     state: &ServerState,
 ) -> RawFrame {
     let db = state.meta_db_file.clone();
+    let readers = Arc::clone(&state.readers);
     let res = tokio::task::spawn_blocking(move || {
-        let reader = open_or_init_reader(&db)?;
-        reader.server_list().map_err(|e| {
-            (
-                RpcErrorCode::StoreError,
-                format!("server.list failed: {e}"),
-            )
+        with_reader_sync(&readers, &db, |reader| {
+            reader.server_list().map_err(|e| {
+                (
+                    RpcErrorCode::StoreError,
+                    format!("server.list failed: {e}"),
+                )
+            })
         })
     })
     .await;
@@ -1029,19 +1032,21 @@ pub(crate) async fn handle_server_browse(
     }
 
     let db = state.meta_db_file.clone();
+    let readers = Arc::clone(&state.readers);
     let sid = ServerId::new(row.id);
     let pat = params.pattern;
     let offset = params.offset;
     let page_res = tokio::task::spawn_blocking(move || {
-        let reader = open_or_init_reader(&db)?;
-        reader
-            .group_browse_page(sid, pat.as_deref(), offset, limit)
-            .map_err(|e| {
-                (
-                    RpcErrorCode::StoreError,
-                    format!("server.browse query failed: {e}"),
-                )
-            })
+        with_reader_sync(&readers, &db, |reader| {
+            reader
+                .group_browse_page(sid, pat.as_deref(), offset, limit)
+                .map_err(|e| {
+                    (
+                        RpcErrorCode::StoreError,
+                        format!("server.browse query failed: {e}"),
+                    )
+                })
+        })
     })
     .await;
 

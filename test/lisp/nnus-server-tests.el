@@ -474,23 +474,48 @@
   "Verify `nnus-browse-foreign-retention' on-exit/session/persistent."
   (let ((orig-alist display-buffer-alist)
         (browse-ephemerals nil)
-        (remove-calls nil))
+        (remove-calls nil)
+        (deferred-cb nil))
     (cl-letf (((symbol-function 'nnus-ipc-ensure-connection)
                (lambda () 'fake))
               ((symbol-function 'nnus-ipc-connected-p) (lambda () t))
-              ((symbol-function 'nnus-ipc-call)
-               (lambda (method &optional params _blob _timeout)
+              ((symbol-function 'nnus-ipc-call-async)
+               (lambda (method params ok &optional _err)
                  (pcase method
                    ("server.browse"
                     (push (plist-get params :ephemeral)
                           browse-ephemerals)
-                    (cons (list :sid 55
-                                :server "foreign-test-119"
-                                :total 1
-                                :offset 0
-                                :ephemeral (plist-get params :ephemeral)
-                                :rows [["comp.x" "y" 1 5 5 8 nil]])
-                          ""))
+                    (if (eq deferred-cb 'hold)
+                        (setq deferred-cb
+                              (lambda ()
+                                (funcall
+                                 ok
+                                 (list :sid 56
+                                       :server "foreign-stale-119"
+                                       :total 0
+                                       :offset 0
+                                       :ephemeral t
+                                       :rows [])
+                                 "")))
+                      (funcall
+                       ok
+                       (list :sid 55
+                             :server "foreign-test-119"
+                             :total 1
+                             :offset 0
+                             :ephemeral (plist-get params :ephemeral)
+                             :rows [["comp.x" "y" 1 5 5 8 nil]])
+                       "")))
+                   ("server.remove"
+                    (push params remove-calls)
+                    (when (functionp ok)
+                      (funcall ok (list :sid (plist-get params :sid)
+                                        :deleted_row t)
+                               ""))))
+                 1))
+              ((symbol-function 'nnus-ipc-call)
+               (lambda (method &optional params _blob _timeout)
+                 (pcase method
                    ("server.remove"
                     (push params remove-calls)
                     (cons (list :sid 55 :name "foreign-test-119"
@@ -526,7 +551,21 @@
                   (nnus-browse-exit)))
               (should (= (length remove-calls) 1))
               (should (equal (nreverse browse-ephemerals)
-                             '(t t :false)))))
+                             '(t t :false))))
+            ;; Early exit before async reply cleans up orphan server.
+            (setq deferred-cb 'hold)
+            (let ((nnus-browse-foreign-retention 'on-exit)
+                  (nnus-remote-wait-policy 'non-blocking))
+              (let ((buf (nnus-group-browse-foreign-server
+                          "news.slow" 119 "none")))
+                (should (null (buffer-local-value
+                               'nnus-browse--sid buf)))
+                (with-current-buffer buf
+                  (nnus-browse-exit)))
+              (should (= (length remove-calls) 1))
+              (funcall deferred-cb)
+              (should (= (length remove-calls) 2))
+              (should (= (plist-get (car remove-calls) :sid) 56))))
         (setq display-buffer-alist orig-alist)
         (when (get-buffer nnus-browse-buffer-name)
           (kill-buffer nnus-browse-buffer-name))))))
