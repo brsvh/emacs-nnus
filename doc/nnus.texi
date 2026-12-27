@@ -958,6 +958,7 @@ enter the next (@kbd{Z N}) or previous (@kbd{Z P}) unread group.
 
 @menu
 * Limiting::                    Narrowing, widening, and popping limits.
+* Threading and Sorting::       Folding, navigating, and sorting rows.
 @end menu
 
 @node Limiting
@@ -1062,6 +1063,122 @@ frame.
 Pop one limit frame in constant time and restore the previous snapshot
 (preserving any marks applied while limited).  With @kbd{C-u / w}, pop
 all active limits and restore the base snapshot.
+@end table
+
+@node Threading and Sorting
+@section Threading and Sorting Summaries
+
+@cindex threading summaries
+@cindex folding threads
+@cindex sorting summaries
+  @file{*nnus-summary*} supports arbitrary-depth subthread folding,
+structural thread navigation, four-way subthread killing, threaded
+versus flat toggling, targeted single-thread rethreading, and
+in-memory re-sorting via the daemon @code{view.thread} and
+@code{view.sort} @acronym{RPC}s.  Folding and re-sorting preserve any
+active limit stack and live mark flags.
+
+@defopt nnus-thread-hide-killed
+When non-@code{nil} (the default), killing or expiring a subthread
+with @kbd{T k} or @kbd{C-M-k} collapses the subthread before stepping
+to the next unread article.
+@end defopt
+
+  All @kbd{T}, @kbd{C-M-*}, and @kbd{M-<up>}/@kbd{M-<down>} thread
+keys work from both @file{*nnus-summary*} and @file{*nnus-article*}:
+
+@table @kbd
+@item T h
+@itemx C-M-h
+@itemx T s
+@itemx C-M-s
+@itemx T H
+@itemx T S
+Collapse (@kbd{T h}, @kbd{C-M-h}) or expand (@kbd{T s}, @kbd{C-M-s})
+the subthread rooted at the current article at any nesting depth
+(displaying a @samp{[+]} indicator on collapsed nodes).  @kbd{T H}
+collapses every top-level thread with children; @kbd{T S} expands all
+collapsed threads in constant time.
+
+@item T T
+@itemx C-M-t
+Toggle between threaded and flat display
+(@code{nnus-summary-toggle-threads}), preserving the active limit and
+sort order.  A positive numeric prefix turns threading on; zero or a
+negative prefix switches to flat display.
+
+@item T k
+@itemx C-M-k
+Mark every article in the current subthread (including hidden children
+when collapsed) according to the prefix argument: no prefix marks the
+subthread killed (@samp{K}) and steps to the next unread article; a
+positive prefix (@kbd{C-u}) clears marks to unread; prefix @code{0}
+marks the subthread expirable (@samp{E}) and steps to the next unread;
+a negative prefix (@kbd{M--}) ticks (@samp{!}) the subthread.  Honors
+@code{nnus-thread-hide-killed} and propagates @code{Xref} read state.
+
+@item T t
+Force threaded mode on and deterministically re-stitch the thread
+component containing the current article
+(@code{nnus-summary-rethread-current}).
+
+@item T n
+@itemx C-M-f
+@itemx M-<down>
+@itemx T p
+@itemx C-M-b
+@itemx M-<up>
+@itemx T u
+@itemx T d
+@itemx T o
+Navigate thread structure: move forward (@kbd{T n}, @kbd{C-M-f},
+@kbd{M-<down>}) or backward (@kbd{T p}, @kbd{C-M-b}, @kbd{M-<up>})
+@var{n} steps to rows at the same or shallower depth, step up @var{n}
+parent levels (@kbd{T u}), step down @var{n} first-child levels
+(@kbd{T d}, auto-expanding a collapsed node), or jump directly to the
+root of the current thread (@kbd{T o}).
+@end table
+
+  Sorting commands live under @kbd{C-c C-s} in @file{*nnus-summary*}
+and re-sort threads recursively (both top-level threads and sibling
+subthreads) or flat rows in memory.  Supplying @kbd{C-u} reverses the
+sort order:
+
+@table @kbd
+@item C-c C-s C-n
+@itemx C-c C-s @key{RET} C-n
+@itemx C-c C-s C-d
+@itemx C-c C-s @key{RET} C-d
+Sort by article number (@kbd{C-c C-s C-n}) or date (@kbd{C-c C-s C-d})
+ascending, or by each thread's highest article number
+(@kbd{C-c C-s @key{RET} C-n}) or most recent date
+(@kbd{C-c C-s @key{RET} C-d}) descending in threaded mode (ascending
+in flat mode).
+
+@item C-c C-s C-a
+@itemx C-c C-s C-s
+@itemx C-c C-s C-l
+@itemx C-c C-s C-c
+@itemx C-c C-s C-u
+@itemx C-c C-s @key{RET} @key{RET}
+@itemx C-c C-s C-r
+@itemx C-c C-s C-o
+Sort alphabetically by extracted author (@kbd{C-c C-s C-a}) or
+@samp{Re:}-stripped subject (@kbd{C-c C-s C-s}) honoring
+@code{case-fold-search}, numerically by line count
+(@kbd{C-c C-s C-l}) or byte size (@kbd{C-c C-s C-c}), alphabetically
+by active newsgroups derived from group memberships
+(@kbd{C-c C-s C-u}), by primary mark character
+(@kbd{C-c C-s @key{RET} @key{RET}}), into a pseudorandom order
+(@kbd{C-c C-s C-r}), or restore the initial default sort
+(@kbd{C-c C-s C-o}).
+
+@item C-c C-s C-t
+@itemx C-c C-s C-x
+Sort alphabetically by recipient @code{To} (@kbd{C-c C-s C-t}) or a
+chosen extra header from @code{nnus-summary-extra-headers}
+(@kbd{C-c C-s C-x}).  Articles lacking stored @code{article.extra}
+metadata are always sorted last, even when reversed.
 @end table
 
 @node Article Buffer

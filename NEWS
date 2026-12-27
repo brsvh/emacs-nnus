@@ -11,6 +11,21 @@ interfaces.
 
 ** Emacs frontend (nnus.el)
 
+*** Summary thread folding, navigation, kill, and sorting (`T *`, `C-c C-s *`).
+Extended 'nnus-summary.el' with 34 Gnus-aligned threading and sorting
+bindings: arbitrary-depth subthread collapse and expand ('T h',
+'C-M-h', 'T s', 'C-M-s', 'T H', 'T S' with '[+]' indicator and fast
+in-place viewport updates), threaded/flat toggling ('T T', 'C-M-t'),
+4-way prefix subthread killing ('T k', 'C-M-k' with user option
+'nnus-thread-hide-killed' defaulting to t), targeted single-thread
+rethreading ('T t'), structural navigation ('T n', 'C-M-f',
+'M-<down>', 'T p', 'C-M-b', 'M-<up>', 'T u', 'T d', 'T o', all
+delegating cleanly from '*nnus-article*'), and 14 in-memory sorting
+commands under 'C-c C-s *' (number, most-recent-number, date,
+most-recent-date, author, recipient, subject, lines, chars,
+newsgroups, extra, marks, random, and original) preserving active
+limits and keeping articles without 'article.extra' sorted last.
+
 *** Summary limiting stack (`/ *', `x', `/ w').
 Extended 'nnus-summary.el' with 24 Gnus-aligned Summary limiting
 bindings under '/' plus 'x' (all delegating cleanly from
@@ -168,6 +183,15 @@ navigation ('T j', 'T M-n', 'T M-p'), subtree process marks, kill/yank,
 catch-up, sync, and topic-scoped sorting ('T S *').
 
 ** Daemon (nnusd)
+
+*** Summary threading and in-memory sorting RPCs (`view.thread`, `view.sort`).
+Added 'view.thread' (arbitrary-depth collapse/expand, O(1) expand-all,
+threaded/flat toggle preserving active limits, 4-way subthread mark
+kill with Xref propagation, targeted single-thread component rethread,
+and pure in-RAM structural thread navigation) and 'view.sort' (14
+recursive threaded and flat sort criteria backed by extended per-view
+header arenas and crosspost group lookups, returning 'unsupported' for
+unimplemented score sorting).
 
 *** Non-blocking article referral RPC (`article.refer`) and events.
 Added the 'article.refer' RPC ('parent', 'references', 'thread', and
