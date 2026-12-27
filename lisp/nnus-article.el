@@ -1659,15 +1659,31 @@ With prefix ARG, positive enables and non-positive disables."
   (nnus-article--toggle-display-var
    'nnus-article--header-attachments "Header attachment buttons" arg))
 
+(defvar nnus-article--common-charsets
+  '("utf-8" "gbk" "gb18030" "big5" "iso-8859-1"
+    "windows-1252" "shift_jis" "euc-jp" "euc-kr" "koi8-r")
+  "Common IANA MIME charsets offered when overriding decoding.")
+
+(defun nnus-article--charset-completion-table ()
+  "Return a completion table for IANA MIME charset names.
+Declares explicit `nnus-mime-charset' metadata so minibuffer
+annotators do not mistake IANA labels for MULE charset symbols."
+  (lambda (string pred action)
+    (if (eq action 'metadata)
+        '(metadata (category . nnus-mime-charset))
+      (complete-with-action
+       action nnus-article--common-charsets string pred))))
+
+(defun nnus-article--read-charset (prompt)
+  "Read an IANA MIME charset name from the minibuffer with PROMPT."
+  (completing-read
+   prompt (nnus-article--charset-completion-table) nil nil))
+
 ;;;###autoload
 (defun nnus-article-decode-charset (&optional charset)
   "Redisplay the current article using explicit CHARSET (`W M c')."
   (interactive
-   (list (completing-read
-          "Charset override: "
-          '("utf-8" "gbk" "gb18030" "big5" "iso-8859-1"
-            "windows-1252" "shift_jis" "euc-jp" "euc-kr" "koi8-r")
-          nil nil)))
+   (list (nnus-article--read-charset "Charset override: ")))
   (let* ((ctx (nnus-article--wash-context))
          (abuf (nth 1 ctx))
          (val (and (stringp charset) (string-trim charset))))
@@ -2201,11 +2217,6 @@ With prefix ARG, positive enables and non-positive disables."
 
 ;;;; MIME parts, buttons, and saving (`K *`, `b`, button map)
 
-(defvar nnus-article--common-charsets
-  '("utf-8" "gbk" "gb18030" "big5" "iso-8859-1"
-    "windows-1252" "shift_jis" "euc-jp" "euc-kr" "koi8-r")
-  "Common MIME charsets offered when overriding part decoding.")
-
 (defvar nnus-article--common-mime-types
   '("text/plain" "text/html" "text/x-diff" "text/x-patch"
     "text/markdown" "application/json" "application/xml"
@@ -2717,9 +2728,7 @@ falls back to an external viewer when staging is available."
 (defun nnus-mime-view-part-as-charset (&optional charset)
   "View the MIME part under point decoded using CHARSET (`C')."
   (interactive
-   (list (completing-read
-          "View part with charset: "
-          nnus-article--common-charsets nil nil)))
+   (list (nnus-article--read-charset "View part with charset: ")))
   (let* ((pair (nnus-article--part-at-point))
          (cs (string-trim (or charset ""))))
     (when (string-empty-p cs)
@@ -2905,9 +2914,7 @@ Refuses stripping on read-only NNTP groups."
   "View MIME part N decoded using explicit CHARSET (`K C')."
   (interactive
    (list (prefix-numeric-value current-prefix-arg)
-         (completing-read
-          "View part with charset: "
-          nnus-article--common-charsets nil nil)))
+         (nnus-article--read-charset "View part with charset: ")))
   (let* ((pair (nnus-article--ensure-part-context n))
          (cs (string-trim (or charset ""))))
     (when (string-empty-p cs)
@@ -3176,7 +3183,8 @@ Scans only `nnus-summary-mode-map' own bindings via
 digits, `-', `remap', mouse/touch events, and `C-c'/`C-x'/`C-h'.
 Expands `ESC' into individual Meta keys so global `M-x' and `M-:'
 remain reachable while overriding inherited `special-mode-map' keys."
-  (when (boundp 'nnus-summary-mode-map)
+  (when (and (boundp 'nnus-summary-mode-map)
+             (boundp 'nnus-article-mode-map))
     (let ((own (mapcar (lambda (k) (aref (key-parse k) 0))
                        nnus-article--own-keys))
           (skip (list ?\C-c ?\C-x ?\C-h 'remap 'follow-link)))

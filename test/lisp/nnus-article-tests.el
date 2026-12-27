@@ -1033,6 +1033,16 @@
       (should (eq (keymap-lookup nnus-article-mode-map pfx)
                   #'nnus-article-read-summary-keys)))))
 
+(ert-deftest nnus-article-charset-completion-category-p ()
+  "MIME charset completion declares custom category (not MULE charset)."
+  (let* ((table (nnus-article--charset-completion-table))
+         (meta (completion-metadata "" table nil)))
+    (should (eq (completion-metadata-get meta 'category)
+                'nnus-mime-charset))
+    (should (equal (sort (all-completions "gb" table) #'string<)
+                   '("gb18030" "gbk")))
+    (should (member "utf-8" (all-completions "" table)))))
+
 (ert-deftest nnus-article-live-mime-parts-buttons-and-saving-p ()
   "End-to-end MIME parts, buttons, saving, repair, and `X m' via nnusd."
   (let* ((nnusd (nnus-test-find-nnusd))

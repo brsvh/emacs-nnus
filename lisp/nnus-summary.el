@@ -62,6 +62,8 @@
                   (aid part))
 (declare-function nnus-article--sync-saved-mark "nnus-article"
                   (sum aid res))
+(declare-function nnus-article--read-charset "nnus-article"
+                  (prompt))
 (defvar nnus-article-verbose-headers)
 (defvar nnus-article-save-directory)
 (defvar nnus-article--buttonize-body)
@@ -2761,12 +2763,7 @@ display raw RFC 5322 source."
                           0)))
       (cond
        ((integerp arg)
-        (let ((cs (completing-read
-                   "Charset override: "
-                   '("utf-8" "gbk" "gb18030" "big5" "iso-8859-1"
-                     "windows-1252" "shift_jis" "euc-jp" "euc-kr"
-                     "koi8-r")
-                   nil nil)))
+        (let ((cs (nnus-article--read-charset "Charset override: ")))
           (nnus-article-display
            (current-buffer) aid
            :select nil
