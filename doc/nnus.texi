@@ -956,6 +956,114 @@ updating @code{seen} (@kbd{Q}, @kbd{Z E}), or exit and immediately
 enter the next (@kbd{Z N}) or previous (@kbd{Z P}) unread group.
 @end table
 
+@menu
+* Limiting::                    Narrowing, widening, and popping limits.
+@end menu
+
+@node Limiting
+@section Limiting Summaries
+
+@cindex limiting summaries
+@cindex limit stack
+  You can narrow or widen @file{*nnus-summary*} without leaving the
+group or mutating stored marks by pushing limit frames onto a daemon
+limit stack.  Each @kbd{/} command pushes a new versioned snapshot onto
+the stack while keeping the underlying group snapshot intact; marks set
+while limited propagate immediately across stacked snapshots so popping
+a limit preserves all reading progress.  All 24 limiting keys below are
+bound in @file{*nnus-summary*} and delegate seamlessly from
+@file{*nnus-article*}.
+
+@defopt nnus-summary-extra-headers
+List of extra header names offered by completion when invoking
+@kbd{/ x} (@code{nnus-summary-limit-to-extra}).  Defaults to
+@code{("To" "Cc" "Keywords")}.
+@end defopt
+
+@defvar nnus-summary-display-predicate
+Optional buffer-local declarative predicate overriding a group's stored
+@code{display} parameter for @kbd{/ p}
+(@code{nnus-summary-limit-to-display-predicate}).  Accepts strings such
+as @code{"all"}, @code{"default"}, @code{"unread"}, @code{"ticked"},
+integers, or combinator vectors such as
+@code{["or" "ticked" "replied"]}.
+@end defvar
+
+@table @kbd
+@item / /
+@itemx / s
+@itemx / a
+@itemx / A
+@itemx / R
+@itemx / x
+Limit by regular expression (honoring @code{case-fold-search};
+@kbd{C-u} excludes matching articles) on @code{Subject} (@kbd{/ /},
+@kbd{/ s}), @code{From} (@kbd{/ a}, defaulting to the current article's
+email address), @code{From}/@code{To}/@code{Cc} (@kbd{/ A}),
+@code{To}/@code{Cc} only (@kbd{/ R}), or a chosen extra header from
+@code{article.extra} (@kbd{/ x}).  On @acronym{NNTP} overviews where
+@code{To}/@code{Cc} are unavailable (@code{article.extra} is
+@code{NULL}), @kbd{/ A}, @kbd{/ R}, and @kbd{/ x} treat missing extra
+headers as non-matching and report the @code{unknown} row count.
+
+@item / u
+@itemx x
+@itemx / m
+@itemx / M
+@itemx / .
+@itemx / r
+Limit by marks: hide read, killed, expirable, and sparse articles while
+retaining unread, ticked, and dormant articles (@kbd{/ u}, @kbd{x};
+with @kbd{C-u}, keep strictly unread articles only), limit to
+(@kbd{/ m}; @kbd{C-u} excludes) or exclude (@kbd{/ M}) given mark
+characters (such as @samp{!?} or @samp{ROK}), limit to unseen articles
+(@kbd{/ .}), or limit to replied articles (@kbd{/ r}; @kbd{C-u} keeps
+unreplied).
+
+@item / t
+@itemx / n
+@itemx / S
+@itemx / p
+Limit by age, workset, thread shape, or group display predicate:
+@kbd{/ t} keeps articles at least @var{age} local-midnight days old
+(@kbd{C-u / t} keeps articles strictly younger than @var{age} days);
+@kbd{/ n} limits to Process/Prefix target articles (consuming @samp{#}
+marks); @kbd{/ S} keeps single-article threads (@kbd{C-u / S} keeps
+multi-article threads); @kbd{/ p} evaluates the group's @code{display}
+parameter or @code{nnus-summary-display-predicate}.
+
+@item / d
+@itemx / D
+@itemx / c
+@itemx / T
+Control dormant articles and threads: hide all dormant articles
+(@kbd{/ d}), widen to include hidden dormant articles from the view's
+base set (@kbd{/ D}), hide dormant articles with no visible children
+(@kbd{/ c}), or widen to include the current article's full thread and
+matching simplified subjects in a single stack frame (@kbd{/ T};
+@kbd{C-u / T} restricts strictly to that thread).
+
+@item / o
+@itemx / N
+Widen with older or newer group articles: @kbd{/ o} inserts older
+already-read articles from @acronym{SQLite} (numeric prefix inserts
+@var{n} newest older articles, @kbd{C-u} inserts all, and large counts
+above @code{nnus-large-newsgroup} prompt); @kbd{/ N} adopts newly
+arrived articles immediately or starts a non-blocking background
+@acronym{NNTP} sync.
+
+@item / C
+Mark all unread articles currently hidden by active limits as read
+(propagating @code{Xref} read state), skipping excluded ticked and
+dormant articles unless @kbd{C-u} is given.  Does not push a limit
+frame.
+
+@item / w
+Pop one limit frame in constant time and restore the previous snapshot
+(preserving any marks applied while limited).  With @kbd{C-u / w}, pop
+all active limits and restore the base snapshot.
+@end table
+
 @node Article Buffer
 @chapter Reading Articles
 

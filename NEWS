@@ -11,6 +11,22 @@ interfaces.
 
 ** Emacs frontend (nnus.el)
 
+*** Summary limiting stack (`/ *', `x', `/ w').
+Extended 'nnus-summary.el' with 24 Gnus-aligned Summary limiting
+bindings under '/' plus 'x' (all delegating cleanly from
+'*nnus-article*'): header regexp limits ('/ /', '/ s', '/ a', '/ A',
+'/ R', '/ x' with 'unknown' reporting when 'article.extra' is absent),
+mark and status limits ('/ u', 'x', '/ m', '/ M', '/ .', '/ r', '/ d',
+'/ c', '/ D'), midnight-delimited age ('/ t'), Process/Prefix article
+limiting ('/ n'), singletons ('/ S'), single-frame thread widening
+('/ T'), declarative group display predicates ('/ p'), excluded unread
+catch-up ('/ C'), SQLite older-article insertion ('/ o'), non-blocking
+new-article adoption ('/ N'), and O(1) limit stack popping ('/ w',
+'C-u / w') backed by daemon 'view.limit.push' and 'view.limit.pop'
+RPCs and per-view compact header arenas.  Added
+'nnus-summary-extra-headers' and buffer-local
+'nnus-summary-display-predicate'.
+
 *** Ancestor, references, thread, and Message-ID referral.
 Extended 'nnus-summary.el' and 'nnus-article.el' with the seven
 Gnus-aligned referral bindings ('^', 'A ^', 'A r', 'A R', 'A T',
