@@ -36,11 +36,11 @@ use nnus_store::{
 };
 use nnus_sync::{SyncConfig, sync_nntp_overviews};
 use nnus_thread::{
-    MFLAG_UNREAD, NavDir, ProcessMarkState, SUMMARY_COLS,
-    SnapshotFilter, SnapshotMatchField, SnapshotNavPred, SortOrder,
-    TargetIntent, ThreadError, ThreadSnapshot, ViewMode,
-    ViewSnapRing, WindowAnchorPos, resolve_targets, view_step,
-    view_step_snapshot,
+    MFLAG_FETCHED, MFLAG_PROCESSABLE, MFLAG_UNREAD, MFLAG_UNSEEN,
+    NavDir, ProcessMarkState, SUMMARY_COLS, SnapshotFilter,
+    SnapshotMatchField, SnapshotNavPred, SortOrder, TargetIntent,
+    ThreadError, ThreadSnapshot, ViewMode, ViewSnapRing,
+    WindowAnchorPos, resolve_targets, view_step, view_step_snapshot,
 };
 use serde_json::json;
 use tracing::warn;
@@ -341,6 +341,116 @@ impl ViewManager {
                 g.ring.apply_mflags_bits(aids, set_bits, clear_bits);
             }
         }
+    }
+
+    /// Look up `(group_id, ephemeral)` for an owned view handle.
+    pub(crate) fn view_group_and_ephemeral(
+        &self,
+        view_id: u64,
+        session: &str,
+    ) -> Option<(GroupId, bool)> {
+        let arc = self.get_owned(view_id, session)?;
+        let g = match arc.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        Some((g.group_id, g.ephemeral))
+    }
+
+    /// Mark `MFLAG_FETCHED` across all live views containing `aid`.
+    pub(crate) fn set_fetched_bit_for_aid(&self, aid: u32) {
+        let handles: Vec<Arc<StdMutex<ViewEntry>>> = {
+            let map = match self.views.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            map.values().map(Arc::clone).collect()
+        };
+        for arc in handles {
+            let g = match arc.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            g.ring.apply_mflags_bits(&[aid], MFLAG_FETCHED, 0);
+        }
+    }
+
+    /// Apply ephemeral selection marks in memory for `view_id` and
+    /// return `(mflags, unread_count)`.
+    pub(crate) fn apply_article_selected_ephemeral(
+        &self,
+        view_id: u64,
+        session: &str,
+        aid: u32,
+    ) -> Option<(u16, i64)> {
+        let arc = self.get_owned(view_id, session)?;
+        let g = match arc.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let mut mf = g.ring.apply_selected_ephemeral(aid)?;
+        if g.process.is_marked(aid) {
+            mf |= MFLAG_PROCESSABLE;
+        }
+        let unread = g
+            .ring
+            .current_snapshot()
+            .map_or(0, |s| s.unread_count() as i64);
+        Some((mf, unread))
+    }
+
+    /// Clear `MFLAG_UNSEEN` (and `MFLAG_UNREAD` when `marked_read`)
+    /// in every live view targeting `gid`.
+    pub(crate) fn apply_article_selected_for_group(
+        &self,
+        gid: GroupId,
+        aid: u32,
+        marked_read: bool,
+    ) {
+        let clear = if marked_read {
+            MFLAG_UNREAD | MFLAG_UNSEEN
+        } else {
+            MFLAG_UNSEEN
+        };
+        let handles: Vec<Arc<StdMutex<ViewEntry>>> = {
+            let map = match self.views.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            map.values().map(Arc::clone).collect()
+        };
+        for arc in handles {
+            let g = match arc.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            if g.group_id == gid {
+                g.ring.apply_mflags_bits(&[aid], 0, clear);
+            }
+        }
+    }
+
+    /// Return current live `mflags` (including session process bit)
+    /// for `aid` inside an owned view.
+    pub(crate) fn mflags_for_aid(
+        &self,
+        view_id: u64,
+        session: &str,
+        aid: u32,
+    ) -> Option<u16> {
+        let arc = self.get_owned(view_id, session)?;
+        let g = match arc.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let mut mf =
+            g.ring.current_snapshot()?.mflags_for_aid(aid)?;
+        if g.process.is_marked(aid) {
+            mf |= MFLAG_PROCESSABLE;
+        } else {
+            mf &= !MFLAG_PROCESSABLE;
+        }
+        Some(mf)
     }
 
     #[cfg(test)]

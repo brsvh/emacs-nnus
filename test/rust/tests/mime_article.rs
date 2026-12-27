@@ -121,9 +121,15 @@ fn rpc_roundtrip(
     let frame = RawFrame::from_json(FrameKind::Request, &env, vec![])
         .map_err(|e| e.to_string())?;
     frame.write_to(stream).map_err(|e| e.to_string())?;
-    let reply = RawFrame::read_from(stream)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "EOF from nnusd".to_owned())?;
+    let reply = loop {
+        let f = RawFrame::read_from(stream)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "EOF from nnusd".to_owned())?;
+        if f.kind == FrameKind::Event {
+            continue;
+        }
+        break f;
+    };
     if reply.kind != FrameKind::Response {
         return Err(format!(
             "unexpected frame kind {:?}: {}",
@@ -1711,6 +1717,447 @@ fn concurrent_daemon_forgotten_restores_do_not_race_or_corrupt()
     drop(reader);
     drop(_guard);
     drop(srv);
+    let _ = fs::remove_dir_all(&work);
+    Ok(())
+}
+
+#[test]
+fn daemon_article_get_fetch_select_headers_charset_and_ephemeral()
+-> Result<(), String> {
+    use nnus_proto::ErrorEnvelope;
+    use nnus_store::{OverviewRow, StoreReader};
+    use nnus_testkit::mock_nntp::{
+        MockArticle, MockGroup, MockNntpServer, MockNntpState,
+    };
+
+    let nnusd = find_bin("nnusd")?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let mut state = MockNntpState::default();
+    let mut grp_a = MockGroup {
+        low: 1,
+        high: 3,
+        ..MockGroup::default()
+    };
+    let mut gbk_raw = Vec::new();
+    gbk_raw.extend_from_slice(
+        concat!(
+            "From: Alice <a@example.org>\r\n",
+            "Newsgroups: g.main,g.sib\r\n",
+            "Subject: Fetch and select\r\n",
+            "Date: Sun, 27 Dec 2026 10:00:00 +0000\r\n",
+            "Message-ID: <sel-1@test.local>\r\n",
+            "X-Custom-Header: custom-val\r\n",
+            "Content-Type: text/plain; charset=iso-8859-1\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    gbk_raw
+        .extend_from_slice(&[0xD6u8, 0xD0, 0xCE, 0xC4, b'\r', b'\n']);
+    let raw2 = concat!(
+        "From: Bob <b@example.org>\r\n",
+        "Newsgroups: g.main\r\n",
+        "Subject: Ticked article\r\n",
+        "Date: Sun, 27 Dec 2026 10:01:00 +0000\r\n",
+        "Message-ID: <sel-2@test.local>\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+        "Keep my tick mark.\r\n"
+    )
+    .as_bytes()
+    .to_vec();
+    let raw3 = concat!(
+        "From: Carol <c@example.org>\r\n",
+        "Newsgroups: g.main\r\n",
+        "Subject: Ephemeral article\r\n",
+        "Date: Sun, 27 Dec 2026 10:02:00 +0000\r\n",
+        "Message-ID: <sel-3@test.local>\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+        "Ephemeral body.\r\n"
+    )
+    .as_bytes()
+    .to_vec();
+
+    state
+        .by_mid
+        .insert("<sel-1@test.local>".to_owned(), gbk_raw.clone());
+    state
+        .by_mid
+        .insert("<sel-2@test.local>".to_owned(), raw2.clone());
+    state
+        .by_mid
+        .insert("<sel-3@test.local>".to_owned(), raw3.clone());
+    grp_a.articles.insert(
+        1,
+        MockArticle {
+            num: 1,
+            message_id: "<sel-1@test.local>".to_owned(),
+            subject: "Fetch and select".to_owned(),
+            from: "Alice <a@example.org>".to_owned(),
+            date: "Sun, 27 Dec 2026 10:00:00 +0000".to_owned(),
+            references: String::new(),
+            bytes: gbk_raw.len() as i64,
+            lines: 2,
+            xref: Some("mock g.main:1 g.sib:10".to_owned()),
+        },
+    );
+    grp_a.articles.insert(
+        2,
+        MockArticle {
+            num: 2,
+            message_id: "<sel-2@test.local>".to_owned(),
+            subject: "Ticked article".to_owned(),
+            from: "Bob <b@example.org>".to_owned(),
+            date: "Sun, 27 Dec 2026 10:01:00 +0000".to_owned(),
+            references: String::new(),
+            bytes: raw2.len() as i64,
+            lines: 2,
+            xref: None,
+        },
+    );
+    grp_a.articles.insert(
+        3,
+        MockArticle {
+            num: 3,
+            message_id: "<sel-3@test.local>".to_owned(),
+            subject: "Ephemeral article".to_owned(),
+            from: "Carol <c@example.org>".to_owned(),
+            date: "Sun, 27 Dec 2026 10:02:00 +0000".to_owned(),
+            references: String::new(),
+            bytes: raw3.len() as i64,
+            lines: 2,
+            xref: None,
+        },
+    );
+    let mut grp_b = MockGroup {
+        low: 10,
+        high: 10,
+        ..MockGroup::default()
+    };
+    grp_b.articles.insert(
+        10,
+        MockArticle {
+            num: 10,
+            message_id: "<sel-1@test.local>".to_owned(),
+            subject: "Fetch and select".to_owned(),
+            from: "Alice <a@example.org>".to_owned(),
+            date: "Sun, 27 Dec 2026 10:00:00 +0000".to_owned(),
+            references: String::new(),
+            bytes: gbk_raw.len() as i64,
+            lines: 2,
+            xref: Some("mock g.main:1 g.sib:10".to_owned()),
+        },
+    );
+    state.groups.insert("g.main".to_owned(), grp_a);
+    state.groups.insert("g.sib".to_owned(), grp_b);
+
+    let srv = rt
+        .block_on(MockNntpServer::start(state))
+        .map_err(|e| e.to_string())?;
+    let ep = srv.endpoint();
+
+    let work = temp_dir("art-select");
+    let db = work.join("meta.sqlite");
+    let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+    let cfg = serde_json::json!({ "endpoint": ep }).to_string();
+    let sid = w
+        .ensure_server("nntp", "mock", &cfg)
+        .map_err(|e| e.to_string())?;
+    let rows = vec![
+        OverviewRow::from_fields(
+            "g.main",
+            1,
+            "Fetch and select".to_owned(),
+            "Alice <a@example.org>".to_owned(),
+            "Sun, 27 Dec 2026 10:00:00 +0000",
+            "<sel-1@test.local>",
+            "",
+            Some(220),
+            Some(2),
+        )
+        .ok_or_else(|| "bad row 1".to_owned())?,
+        OverviewRow::from_fields(
+            "g.sib",
+            10,
+            "Fetch and select".to_owned(),
+            "Alice <a@example.org>".to_owned(),
+            "Sun, 27 Dec 2026 10:00:00 +0000",
+            "<sel-1@test.local>",
+            "",
+            Some(220),
+            Some(2),
+        )
+        .ok_or_else(|| "bad row sib".to_owned())?,
+        OverviewRow::from_fields(
+            "g.main",
+            2,
+            "Ticked article".to_owned(),
+            "Bob <b@example.org>".to_owned(),
+            "Sun, 27 Dec 2026 10:01:00 +0000",
+            "<sel-2@test.local>",
+            "",
+            Some(200),
+            Some(2),
+        )
+        .ok_or_else(|| "bad row 2".to_owned())?,
+        OverviewRow::from_fields(
+            "g.main",
+            3,
+            "Ephemeral article".to_owned(),
+            "Carol <c@example.org>".to_owned(),
+            "Sun, 27 Dec 2026 10:02:00 +0000",
+            "<sel-3@test.local>",
+            "",
+            Some(200),
+            Some(2),
+        )
+        .ok_or_else(|| "bad row 3".to_owned())?,
+    ];
+    let _ =
+        w.import_overviews(sid, rows).map_err(|e| e.to_string())?;
+    let (gid_main, gid_sib, a1, a2, a3): (i64, i64, i64, i64, i64) =
+        w.with_write_tx(|tx| {
+            let gm: i64 = tx.query_row(
+                "SELECT id FROM group_info WHERE name = 'g.main'",
+                [],
+                |r| r.get(0),
+            )?;
+            let gs: i64 = tx.query_row(
+                "SELECT id FROM group_info WHERE name = 'g.sib'",
+                [],
+                |r| r.get(0),
+            )?;
+            let id1: i64 = tx.query_row(
+                "SELECT id FROM article WHERE mid = ?1",
+                ["sel-1@test.local"],
+                |r| r.get(0),
+            )?;
+            let id2: i64 = tx.query_row(
+                "SELECT id FROM article WHERE mid = ?1",
+                ["sel-2@test.local"],
+                |r| r.get(0),
+            )?;
+            let id3: i64 = tx.query_row(
+                "SELECT id FROM article WHERE mid = ?1",
+                ["sel-3@test.local"],
+                |r| r.get(0),
+            )?;
+            Ok((gm, gs, id1, id2, id3))
+        })
+        .map_err(|e| e.to_string())?;
+    let _ = w
+        .apply_mark_batch(
+            nnus_core::GroupId::new(gid_main),
+            vec![a2 as u32],
+            nnus_store::MarkAction::Tick,
+        )
+        .map_err(|e| e.to_string())?;
+    w.shutdown().map_err(|e| e.to_string())?;
+
+    let sock = work.join("nnusd.sock");
+    let child = Command::new(&nnusd)
+        .args([
+            "--foreground",
+            "--socket",
+            &sock.display().to_string(),
+            "--db",
+            &db.display().to_string(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let _guard = ChildGuard(child);
+    if !wait_for_socket(&sock, Duration::from_secs(5)) {
+        return Err("nnusd failed to start".to_owned());
+    }
+
+    let mut stream =
+        UnixStream::connect(&sock).map_err(|e| e.to_string())?;
+    let _ = rpc_roundtrip(
+        &mut stream,
+        1,
+        "hello",
+        serde_json::to_value(&HelloParams {
+            proto: PROTOCOL_VERSION,
+            client: "art-select-test".to_owned(),
+            emacs: None,
+            session: "art-select-sess".to_owned(),
+        })
+        .map_err(|e| e.to_string())?,
+    )?;
+
+    // Open a normal view on g.main.
+    let (v_open, _) = rpc_roundtrip(
+        &mut stream,
+        2,
+        "view.open",
+        serde_json::json!({
+            "group": gid_main,
+            "all": true,
+            "auto_sync": false
+        }),
+    )?;
+    let vid = v_open["view"]
+        .as_u64()
+        .ok_or_else(|| "missing view id".to_owned())?;
+
+    // 1. fetch=false on uncached Overview returns body_unavailable.
+    let no_fetch_env = RequestEnvelope {
+        i: 3,
+        m: "article.get".to_owned(),
+        p: serde_json::json!({ "aid": a1, "fetch": false }),
+    };
+    RawFrame::from_json(
+        FrameKind::Request,
+        &no_fetch_env,
+        Vec::new(),
+    )
+    .map_err(|e| e.to_string())?
+    .write_to(&mut stream)
+    .map_err(|e| e.to_string())?;
+    let nf_reply = loop {
+        let f = RawFrame::read_from(&mut stream)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "EOF from nnusd".to_owned())?;
+        if f.kind == FrameKind::Event {
+            continue;
+        }
+        break f;
+    };
+    assert_eq!(nf_reply.kind, FrameKind::Error);
+    let nf_err: ErrorEnvelope =
+        serde_json::from_slice(&nf_reply.json)
+            .map_err(|e| e.to_string())?;
+    assert_eq!(nf_err.e.code, "body_unavailable");
+
+    // 2. Normal Overview on-demand fetch + select + charset override.
+    let (g1_val, g1_blob) = rpc_roundtrip(
+        &mut stream,
+        4,
+        "article.get",
+        serde_json::json!({
+            "aid": a1,
+            "view": vid,
+            "select": true,
+            "headers": "standard",
+            "charset": "gbk"
+        }),
+    )?;
+    let g1: ArticleGetResult =
+        serde_json::from_value(g1_val).map_err(|e| e.to_string())?;
+    assert!(g1.fetched_remote);
+    assert_eq!(g1.state, 2);
+    assert_eq!(g1.unread, Some(2));
+    assert_eq!(g1.xref, vec![[gid_sib, 0]]);
+    let mf1 = g1.mflags.ok_or_else(|| "missing mflags".to_owned())?;
+    assert_eq!(mf1 & (1 << 0), 0, "UNREAD must be cleared");
+    assert_eq!(mf1 & (1 << 9), 0, "UNSEEN must be cleared");
+    assert_ne!(mf1 & (1 << 13), 0, "FETCHED must be set");
+    assert!(
+        !g1.headers.iter().any(|[k, _]| k == "X-Custom-Header"),
+        "standard headers should hide X-Custom-Header"
+    );
+    let txt1 = String::from_utf8_lossy(&g1_blob);
+    assert!(
+        txt1.contains("中文"),
+        "charset=gbk decode failed: {txt1}"
+    );
+
+    // 3. Second read hits cache; headers=all exposes custom headers.
+    let (g1_all_val, _) = rpc_roundtrip(
+        &mut stream,
+        5,
+        "article.get",
+        serde_json::json!({
+            "aid": a1,
+            "view": vid,
+            "select": false,
+            "headers": "all"
+        }),
+    )?;
+    let g1_all: ArticleGetResult = serde_json::from_value(g1_all_val)
+        .map_err(|e| e.to_string())?;
+    assert!(!g1_all.fetched_remote);
+    assert!(
+        g1_all.headers.iter().any(|[k, _]| k == "X-Custom-Header")
+    );
+    assert!(g1_all.headers.iter().any(|[k, _]| k == "Message-ID"));
+
+    // 4. Selecting ticked a2 keeps Ticked/Unread and clears Unseen.
+    let (g2_val, _) = rpc_roundtrip(
+        &mut stream,
+        6,
+        "article.get",
+        serde_json::json!({
+            "aid": a2,
+            "view": vid,
+            "select": true
+        }),
+    )?;
+    let g2: ArticleGetResult =
+        serde_json::from_value(g2_val).map_err(|e| e.to_string())?;
+    assert!(g2.fetched_remote);
+    assert_eq!(g2.unread, Some(2));
+    let mf2 = g2.mflags.ok_or_else(|| "missing mflags".to_owned())?;
+    assert_ne!(mf2 & (1 << 1), 0, "TICKED must be preserved");
+    assert_ne!(mf2 & (1 << 0), 0, "UNREAD stays set on ticked");
+    assert_eq!(mf2 & (1 << 9), 0, "UNSEEN must be cleared");
+
+    // 5. Ephemeral view select must NOT mutate DB unread for a3.
+    let (ev_open, _) = rpc_roundtrip(
+        &mut stream,
+        7,
+        "view.open",
+        serde_json::json!({
+            "group": gid_main,
+            "all": true,
+            "ephemeral": true,
+            "auto_sync": false
+        }),
+    )?;
+    let evid = ev_open["view"]
+        .as_u64()
+        .ok_or_else(|| "missing ephemeral view".to_owned())?;
+    let (g3_val, _) = rpc_roundtrip(
+        &mut stream,
+        8,
+        "article.get",
+        serde_json::json!({
+            "aid": a3,
+            "view": evid,
+            "select": true
+        }),
+    )?;
+    let g3: ArticleGetResult =
+        serde_json::from_value(g3_val).map_err(|e| e.to_string())?;
+    assert!(g3.fetched_remote);
+    let mf3 = g3.mflags.ok_or_else(|| "missing mflags".to_owned())?;
+    assert_eq!(mf3 & (1 << 0), 0, "ephemeral view clears UNREAD");
+    assert_eq!(mf3 & (1 << 9), 0, "ephemeral view clears UNSEEN");
+
+    drop(stream);
+    drop(_guard);
+    drop(srv);
+
+    let reader = StoreReader::open(&db).map_err(|e| e.to_string())?;
+    let v = reader.verify().map_err(|e| e.to_string())?;
+    assert!(v.ok, "store verify failed: {v:?}");
+    let unread_main: i64 = reader
+        .with_conn(|c| {
+            c.query_row(
+                "SELECT unread FROM group_info WHERE name = 'g.main'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(nnus_store::StoreError::from)
+        })
+        .map_err(|e| e.to_string())?;
+    assert_eq!(unread_main, 2, "ephemeral select must not mutate DB");
+
     let _ = fs::remove_dir_all(&work);
     Ok(())
 }

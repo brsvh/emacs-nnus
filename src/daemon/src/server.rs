@@ -27,19 +27,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use nnus_core::Aid;
+use nnus_core::{Aid, GroupId};
 use nnus_mime::{
-    DecodeOptions, PartKind, classify_raw, decode_article,
+    DecodeOptions, HeaderDisplayMode, PartKind, classify_raw,
+    decode_article,
 };
 use nnus_pack::{PackDict, PackReader};
 use nnus_proto::{
-    ArticleGetParams, ArticleGetResult, ArticlePartWire,
-    ArticleRawParams, ArticleRawResult, ArticleThreadWire, ErrorBody,
-    ErrorEnvelope, FrameHeader, FrameKind, HEADER_LEN, HelloParams,
-    HelloResult, MAX_BLOB_BYTES, PROTOCOL_VERSION, PingMode,
-    PingParams, PingResult, ProtoError, RawFrame, RequestEnvelope,
-    ResponseEnvelope, RpcErrorCode, STAGE_THRESHOLD_BYTES,
-    ServerStateEvent, is_valid_session_id,
+    ArticleGetParams, ArticleGetResult, ArticleHeadersWire,
+    ArticlePartWire, ArticleRawParams, ArticleRawResult,
+    ArticleThreadWire, ErrorBody, ErrorEnvelope, FrameHeader,
+    FrameKind, HEADER_LEN, HelloParams, HelloResult, MAX_BLOB_BYTES,
+    PROTOCOL_VERSION, PingMode, PingParams, PingResult, ProtoError,
+    RawFrame, RequestEnvelope, ResponseEnvelope, RpcErrorCode,
+    STAGE_THRESHOLD_BYTES, ServerStateEvent, is_valid_session_id,
 };
 use nnus_store::{
     SERVER_STATE_DISABLED, SERVER_STATE_ERROR, StoreReader,
@@ -57,11 +58,11 @@ use tracing::{debug, info, warn};
 
 use crate::events::EventHub;
 use crate::groups::{
-    handle_group_backfill, handle_group_catchup,
-    handle_group_describe, handle_group_kill, handle_group_level,
-    handle_group_list, handle_group_move, handle_group_sort,
-    handle_group_subscribe, handle_group_yank, handle_sync_now,
-    map_sync_err_code,
+    emit_counts_for_groups, handle_group_backfill,
+    handle_group_catchup, handle_group_describe, handle_group_kill,
+    handle_group_level, handle_group_list, handle_group_move,
+    handle_group_sort, handle_group_subscribe, handle_group_yank,
+    handle_sync_now, map_sync_err_code, with_writer_sync,
 };
 use crate::jobs::{JobCoordinator, spawn_periodic_scheduler};
 use crate::runtime::{DaemonPaths, InstanceLock};
@@ -551,9 +552,16 @@ fn dispatch_article_get<'a>(
     _blob: Vec<u8>,
 ) -> HandlerFuture<'a> {
     Box::pin(async move {
-        let sess = ctx.stage_session().map(str::to_owned);
-        handle_article_get(ctx.id, params, ctx.state, sess.as_deref())
-            .await
+        let sess_id = ctx.session_id.to_owned();
+        let stage_sess = ctx.stage_session().map(str::to_owned);
+        handle_article_get(
+            ctx.id,
+            params,
+            ctx.state,
+            &sess_id,
+            stage_sess.as_deref(),
+        )
+        .await
     })
 }
 
@@ -1395,12 +1403,13 @@ async fn handle_article_raw(
     let sess = session.map(str::to_owned);
     let aid = params.aid;
 
-    let loaded = match load_or_restore_article(
+    let (loaded, _) = match load_or_fetch_article(
         &db_path,
         &cache_dir,
         &state.restore_lock,
         &state.nntp,
         Aid::new(aid),
+        true,
     )
     .await
     {
@@ -1469,8 +1478,9 @@ async fn handle_article_raw(
 async fn handle_article_get(
     id: u64,
     params_val: serde_json::Value,
-    state: &ServerState,
-    session: Option<&str>,
+    state: &Arc<ServerState>,
+    session_id: &str,
+    stage_session: Option<&str>,
 ) -> RawFrame {
     let params: ArticleGetParams =
         match serde_json::from_value(params_val) {
@@ -1487,21 +1497,30 @@ async fn handle_article_get(
     let db_path = state.meta_db_file.clone();
     let cache_dir = state.cache_pack_dir.clone();
     let mgr = Arc::clone(&state.stage);
-    let sess = session.map(str::to_owned);
+    let sess = stage_session.map(str::to_owned);
     let aid = params.aid;
     let raw_mode = params.raw;
+    let select = params.select;
+    let view_opt = params.view;
+    let group_opt = params.group;
+    let headers_mode = match params.headers {
+        ArticleHeadersWire::Standard => HeaderDisplayMode::Standard,
+        ArticleHeadersWire::All => HeaderDisplayMode::All,
+    };
     let opts = DecodeOptions {
         prefer: params.prefer,
         quote_fold: params.quote_fold,
-        ..DecodeOptions::default()
+        headers: headers_mode,
+        charset: params.charset,
     };
 
-    let loaded = match load_or_restore_article(
+    let (loaded, fetched_remote) = match load_or_fetch_article(
         &db_path,
         &cache_dir,
         &state.restore_lock,
         &state.nntp,
         Aid::new(aid),
+        params.fetch,
     )
     .await
     {
@@ -1510,6 +1529,95 @@ async fn handle_article_get(
             return error_frame(Some(id), code, msg);
         }
     };
+
+    let aid_u32 = u32::try_from(aid).ok();
+    if fetched_remote && let Some(a32) = aid_u32 {
+        state.views.set_fetched_bit_for_aid(a32);
+    }
+
+    let mut sel_unread: Option<i64> = None;
+    let mut sel_mflags: Option<u16> = None;
+    let mut sel_xref: Vec<[i64; 2]> = Vec::new();
+
+    if select && let Some(a32) = aid_u32 {
+        let view_info = view_opt.and_then(|vid| {
+            state
+                .views
+                .view_group_and_ephemeral(vid, session_id)
+                .map(|(gid, eph)| (vid, gid, eph))
+        });
+        if let Some((vid, _, true)) = view_info {
+            if let Some((mf, unr)) =
+                state.views.apply_article_selected_ephemeral(
+                    vid, session_id, a32,
+                )
+            {
+                sel_mflags = Some(mf);
+                sel_unread = Some(unr);
+            }
+        } else if let Some(gid) = view_info
+            .map(|(_, gid, _)| gid)
+            .or_else(|| group_opt.map(GroupId::new))
+        {
+            let st = Arc::clone(state);
+            let mark_res = tokio::task::spawn_blocking(move || {
+                with_writer_sync(&st.writer, &st.meta_db_file, |w| {
+                    w.mark_article_selected(gid, a32)
+                })
+            })
+            .await;
+            match mark_res {
+                Ok(Ok(sel)) => {
+                    state.views.apply_article_selected_for_group(
+                        gid,
+                        a32,
+                        sel.marked_read,
+                    );
+                    if sel.marked_read {
+                        for (sg, saids) in &sel.xref_aids {
+                            state.views.apply_read_bit_for_group(
+                                GroupId::new(*sg),
+                                saids,
+                                true,
+                            );
+                        }
+                    }
+                    if sel.unread_changed {
+                        let mut changed =
+                            Vec::with_capacity(1 + sel.xref.len());
+                        changed.push(gid.get());
+                        for &(sg, _) in &sel.xref {
+                            changed.push(sg);
+                        }
+                        emit_counts_for_groups(state, &changed, true)
+                            .await;
+                    }
+                    sel_unread = Some(sel.unread);
+                    sel_xref = sel
+                        .xref
+                        .into_iter()
+                        .map(|(g, u)| [g, u])
+                        .collect();
+                }
+                Ok(Err((code, msg))) => {
+                    return error_frame(Some(id), code, msg);
+                }
+                Err(err) => {
+                    return error_frame(
+                        Some(id),
+                        RpcErrorCode::InternalError,
+                        format!("article.get select failed: {err}"),
+                    );
+                }
+            }
+        }
+    }
+
+    if sel_mflags.is_none()
+        && let (Some(vid), Some(a32)) = (view_opt, aid_u32)
+    {
+        sel_mflags = state.views.mflags_for_aid(vid, session_id, a32);
+    }
 
     let res = tokio::task::spawn_blocking(move || {
         let stage_ready =
@@ -1582,10 +1690,10 @@ async fn handle_article_get(
                     root: loaded.root,
                     depth: loaded.depth,
                 },
-                unread: None,
-                mflags: None,
-                xref: Vec::new(),
-                fetched_remote: false,
+                unread: sel_unread,
+                mflags: sel_mflags,
+                xref: sel_xref,
+                fetched_remote,
             };
             return Ok((result, blob_buf));
         }
@@ -1725,10 +1833,10 @@ async fn handle_article_get(
                 root: loaded.root,
                 depth: loaded.depth,
             },
-            unread: None,
-            mflags: None,
-            xref: Vec::new(),
-            fetched_remote: false,
+            unread: sel_unread,
+            mflags: sel_mflags,
+            xref: sel_xref,
+            fetched_remote,
         };
         Ok((result, blob_buf))
     })
@@ -1755,24 +1863,25 @@ struct LoadedArticle {
 
 enum ArticleLoadOutcome {
     Cached(LoadedArticle),
-    ForgottenRestore {
+    RemoteFetch {
         server_name: String,
         server_config: String,
         cache_dir: PathBuf,
     },
 }
 
-async fn load_or_restore_article(
+async fn load_or_fetch_article(
     db_path: &Path,
     default_cache_dir: &Path,
     restore_lock: &Arc<AsyncMutex<()>>,
     nntp: &Arc<NntpRuntime>,
     aid: Aid,
-) -> Result<LoadedArticle, (RpcErrorCode, String)> {
+    allow_fetch: bool,
+) -> Result<(LoadedArticle, bool), (RpcErrorCode, String)> {
     let p1 = db_path.to_path_buf();
     let c1 = default_cache_dir.to_path_buf();
     let first = tokio::task::spawn_blocking(move || {
-        load_raw_article_or_restore_hint(&p1, &c1, aid)
+        load_raw_article_or_fetch_hint(&p1, &c1, aid, allow_fetch)
     })
     .await
     .map_err(|e| {
@@ -1783,10 +1892,10 @@ async fn load_or_restore_article(
     })??;
 
     if let ArticleLoadOutcome::Cached(art) = first {
-        return Ok(art);
+        return Ok((art, false));
     }
 
-    // Serialize on-demand Forgotten restoration across concurrent
+    // Serialize on-demand NNTP body fetches across concurrent
     // sessions so only one `StoreWriter` + `CachePackRoller` operates
     // at a time (preventing `pack_id` races and `.nnpk` collisions).
     let _restore_guard = restore_lock.lock().await;
@@ -1794,7 +1903,12 @@ async fn load_or_restore_article(
     let p_recheck = db_path.to_path_buf();
     let c_recheck = default_cache_dir.to_path_buf();
     let recheck = tokio::task::spawn_blocking(move || {
-        load_raw_article_or_restore_hint(&p_recheck, &c_recheck, aid)
+        load_raw_article_or_fetch_hint(
+            &p_recheck,
+            &c_recheck,
+            aid,
+            allow_fetch,
+        )
     })
     .await
     .map_err(|e| {
@@ -1805,8 +1919,8 @@ async fn load_or_restore_article(
     })??;
 
     let (srv_name, srv_cfg, eff_cache_dir) = match recheck {
-        ArticleLoadOutcome::Cached(art) => return Ok(art),
-        ArticleLoadOutcome::ForgottenRestore {
+        ArticleLoadOutcome::Cached(art) => return Ok((art, false)),
+        ArticleLoadOutcome::RemoteFetch {
             server_name,
             server_config,
             cache_dir,
@@ -1818,59 +1932,64 @@ async fn load_or_restore_article(
         .map_err(|e| {
             (
                 map_sync_err_code(&e),
-                format!("forgotten restore config failed: {e}"),
+                format!("article fetch config failed: {e}"),
             )
         })?;
     let pool = nntp.pool_for(&resolved);
 
-    let outcome =
-        nnus_sync::restore_forgotten_nntp_article_configured(
-            db_path,
-            aid,
-            &resolved,
-            Some(&pool),
-            &eff_cache_dir,
-            None,
-        )
-        .await
-        .map_err(|e| {
-            (
-                map_sync_err_code(&e),
-                format!("forgotten restore failed: {e}"),
-            )
-        })?;
+    let outcome = nnus_sync::fetch_nntp_article_configured(
+        db_path,
+        aid,
+        &resolved,
+        Some(&pool),
+        &eff_cache_dir,
+        None,
+    )
+    .await
+    .map_err(|e| {
+        (map_sync_err_code(&e), format!("article fetch failed: {e}"))
+    })?;
 
-    if matches!(
-        outcome,
-        nnus_sync::ForgottenRestoreOutcome::RemoteAbsent
-    ) {
-        return Err((
-            RpcErrorCode::RemoteAbsent,
-            format!(
-                concat!(
-                    "article {aid} unavailable on remote server ",
-                    "(430); kept forgotten"
+    match outcome {
+        nnus_sync::ArticleFetchOutcome::RemoteAbsent => {
+            return Err((
+                RpcErrorCode::RemoteAbsent,
+                format!(
+                    "article {aid} unavailable on remote server (430)"
                 ),
-                aid = aid
-            ),
-        ));
+            ));
+        }
+        nnus_sync::ArticleFetchOutcome::NotFound => {
+            return Err((
+                RpcErrorCode::NotFound,
+                format!("article {aid} not found"),
+            ));
+        }
+        nnus_sync::ArticleFetchOutcome::Fetched(_)
+        | nnus_sync::ArticleFetchOutcome::AlreadyCached => {}
     }
 
+    let fetched_remote =
+        matches!(outcome, nnus_sync::ArticleFetchOutcome::Fetched(_));
     let p2 = db_path.to_path_buf();
-    tokio::task::spawn_blocking(move || load_raw_article(&p2, aid))
-        .await
-        .map_err(|e| {
-            (
-                RpcErrorCode::InternalError,
-                format!("article reload task failed: {e}"),
-            )
-        })?
+    let art = tokio::task::spawn_blocking(move || {
+        load_raw_article(&p2, aid)
+    })
+    .await
+    .map_err(|e| {
+        (
+            RpcErrorCode::InternalError,
+            format!("article reload task failed: {e}"),
+        )
+    })??;
+    Ok((art, fetched_remote))
 }
 
-fn load_raw_article_or_restore_hint(
+fn load_raw_article_or_fetch_hint(
     db_path: &Path,
     default_cache_dir: &Path,
     aid: Aid,
+    allow_fetch: bool,
 ) -> Result<ArticleLoadOutcome, (RpcErrorCode, String)> {
     let reader = StoreReader::open(db_path).map_err(|e| {
         (
@@ -1891,22 +2010,32 @@ fn load_raw_article_or_restore_hint(
         ));
     };
     let Some(loc) = rec.loc else {
-        if rec.state == nnus_store::ArticleState::Overview.as_i64()
-            && (rec.xflags & nnus_store::XFLAG_FORGOTTEN) != 0
-            && let Some((server_name, server_config)) =
-                reader.article_nntp_server(aid).map_err(|e| {
-                    (
-                        RpcErrorCode::StoreError,
-                        format!("server lookup: {e}"),
-                    )
-                })?
+        if allow_fetch
+            && !rec.mid.is_empty()
+            && let Some((server_name, server_config, srv_state)) =
+                reader.article_nntp_server_status(aid).map_err(
+                    |e| {
+                        (
+                            RpcErrorCode::StoreError,
+                            format!("server lookup: {e}"),
+                        )
+                    },
+                )?
         {
+            if srv_state == SERVER_STATE_DISABLED {
+                return Err((
+                    RpcErrorCode::BodyUnavailable,
+                    format!(
+                        "server '{server_name}' is denied or offline"
+                    ),
+                ));
+            }
             let cache_dir = reader
                 .cache_pack_dir_hint()
                 .ok()
                 .flatten()
                 .unwrap_or_else(|| default_cache_dir.to_path_buf());
-            return Ok(ArticleLoadOutcome::ForgottenRestore {
+            return Ok(ArticleLoadOutcome::RemoteFetch {
                 server_name,
                 server_config,
                 cache_dir,

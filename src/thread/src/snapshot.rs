@@ -445,6 +445,18 @@ impl ViewSnapRing {
         }
     }
 
+    /// Apply ephemeral article selection marks across every retained
+    /// snapshot in the ring, returning the current snapshot's new
+    /// `mflags` if `aid` is present.
+    pub fn apply_selected_ephemeral(&self, aid: u32) -> Option<u16> {
+        if let Some(ref prev) = self.previous {
+            let _ = prev.apply_selected_ephemeral(aid);
+        }
+        self.current
+            .as_ref()
+            .and_then(|cur| cur.apply_selected_ephemeral(aid))
+    }
+
     /// Fetch snapshot version `snap`, returning
     /// [`ThreadError::SnapExpired`] if evicted.
     ///
@@ -593,6 +605,40 @@ impl ThreadSnapshot {
         self.live_mflags
             .get(index)
             .map_or(0, |a| a.load(Ordering::Relaxed))
+    }
+
+    /// Return the live `mflags` bitmask for `aid`, if present in
+    /// this snapshot.
+    #[must_use]
+    pub fn mflags_for_aid(&self, aid: u32) -> Option<u16> {
+        let idx = *self.aid_to_index.get(&aid)? as usize;
+        Some(self.mflags_at(idx))
+    }
+
+    /// Update live `mflags` in place when selecting `aid` in an
+    /// ephemeral view (clears `MFLAG_UNSEEN`; clears `MFLAG_UNREAD`
+    /// only when no protected primary mark is present).
+    pub fn apply_selected_ephemeral(&self, aid: u32) -> Option<u16> {
+        let idx = *self.aid_to_index.get(&aid)? as usize;
+        if self.entries[idx].artnum == 0 {
+            return Some(self.mflags_at(idx));
+        }
+        let protected = MFLAG_TICKED
+            | MFLAG_DORMANT
+            | MFLAG_EXPIRABLE
+            | MFLAG_KILLED;
+        let _ = self.live_mflags[idx].try_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |cur| {
+                let mut next = cur & !MFLAG_UNSEEN;
+                if (cur & protected) == 0 {
+                    next &= !MFLAG_UNREAD;
+                }
+                Some(next)
+            },
+        );
+        Some(self.mflags_at(idx))
     }
 
     /// Return the entry at zero-based `index` with live `mflags`, if

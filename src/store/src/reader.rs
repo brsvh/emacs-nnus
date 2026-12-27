@@ -2244,6 +2244,36 @@ impl StoreReader {
         }))
     }
 
+    /// Resolve the owning NNTP server `(name, config_json, state)`
+    /// for an article via `group_article -> group_info -> server`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn article_nntp_server_status(
+        &self,
+        aid: Aid,
+    ) -> Result<Option<(String, String, i64)>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(concat!(
+            "SELECT a.name, a.config, a.state ",
+            "FROM group_article mb ",
+            "JOIN group_info f ON f.id = mb.grp ",
+            "JOIN server a ON a.id = f.server ",
+            "WHERE mb.aid = ?1 AND a.kind = 'nntp' ",
+            "ORDER BY mb.grp ASC LIMIT 1"
+        ))?;
+        let row = stmt
+            .query_row([aid.get()], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .optional()?;
+        Ok(row)
+    }
+
     /// Resolve the owning NNTP server `(name, config_json)` for an
     /// article via `group_article -> group_info -> server`.
     ///
