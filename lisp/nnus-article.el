@@ -287,19 +287,6 @@ is `quote', preserve each line's own leading `>' citation prefix."
 
 ;;;; Top-level flat TextUI custom block widgets
 
-(defun nnus-article--block-delete (widget)
-  "Clean up markers owned by Article block WIDGET."
-  (dolist (key '(:from :to))
-    (let ((marker (widget-get widget key)))
-      (when (markerp marker)
-        (set-marker marker nil)))))
-
-(defun nnus-article--block-attach (widget from to)
-  "Attach Article block WIDGET to buffer span FROM..TO."
-  (widget-put widget :from (copy-marker from))
-  (widget-put widget :to (copy-marker to))
-  (widget-put widget :delete #'nnus-article--block-delete))
-
 (defun nnus-article--header-face-for (name)
   "Return the semantic value face for RFC 5322 header NAME."
   (pcase (downcase name)
@@ -345,7 +332,7 @@ is `quote', preserve each line's own leading `>' citation prefix."
 
 (defun nnus-article--headers-attach (widget from to)
   "Attach header block WIDGET to FROM..TO and apply semantic faces."
-  (nnus-article--block-attach widget from to)
+  (nnus-window-block-attach widget from to)
   (let ((inhibit-read-only t)
         (buffer-undo-list t))
     (add-text-properties from to '(read-only t front-sticky t))
@@ -414,7 +401,7 @@ is `quote', preserve each line's own leading `>' citation prefix."
 
 (defun nnus-article--prose-attach (widget from to)
   "Attach prose block WIDGET to FROM..TO with faces and buttons."
-  (nnus-article--block-attach widget from to)
+  (nnus-window-block-attach widget from to)
   (let* ((inhibit-read-only t)
          (buffer-undo-list t)
          (part (widget-get widget :part))
@@ -497,7 +484,7 @@ Unwrapped diffs and code stay verbatim; wrapped blocks wrap at WIDTH."
 
 (defun nnus-article--verbatim-attach (widget from to)
   "Attach diff, code, or raw block WIDGET to FROM..TO."
-  (nnus-article--block-attach widget from to)
+  (nnus-window-block-attach widget from to)
   (let* ((inhibit-read-only t)
          (buffer-undo-list t)
          (part (widget-get widget :part))
@@ -537,7 +524,7 @@ Unwrapped diffs and code stay verbatim; wrapped blocks wrap at WIDTH."
 
 (defun nnus-article--attachment-attach (widget from to)
   "Attach attachment summary WIDGET to FROM..TO."
-  (nnus-article--block-attach widget from to)
+  (nnus-window-block-attach widget from to)
   (let* ((inhibit-read-only t)
          (buffer-undo-list t)
          (pid (plist-get (widget-get widget :part) :id)))
@@ -559,7 +546,7 @@ Unwrapped diffs and code stay verbatim; wrapped blocks wrap at WIDTH."
 
 (defun nnus-article--sep-attach (widget from to)
   "Attach blank separator WIDGET to FROM..TO."
-  (nnus-article--block-attach widget from to)
+  (nnus-window-block-attach widget from to)
   (let ((inhibit-read-only t)
         (buffer-undo-list t))
     (add-text-properties from to '(read-only t front-sticky t))))

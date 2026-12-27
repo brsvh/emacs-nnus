@@ -206,19 +206,6 @@ applied in-place by `nnus-group--rows-attach'.")
   ["0" "1" "2" "3" "4" "5" "6" "7" "8" "9"]
   "Pre-allocated digit strings for group levels 0..9.")
 
-(defun nnus-group--fit-width (str max-width)
-  "Truncate STR to MAX-WIDTH columns with an ASCII fast path."
-  (if (and (<= (string-bytes str) max-width)
-           (= (string-bytes str) (length str)))
-      str
-    (truncate-string-to-width str max-width nil nil t)))
-
-(defsubst nnus-group--str-width (str)
-  "Return display column width of STR with an ASCII fast path."
-  (if (= (string-bytes str) (length str))
-      (length str)
-    (string-width str)))
-
 (defun nnus-group--build-row-entry
     (row metrics process-marks offset &optional pad topic-owner)
   "Build plain text and span descriptor for ROW at byte OFFSET.
@@ -247,18 +234,18 @@ TOPIC-OWNER is the owning topic ID.  Returns `(LINE . SPAN)'."
                           (t nil)))
          (cnt-str (format " %6d:  " unread))
          (cnt-face (if (> unread 0) 'nnus-group-count 'nnus-group-level))
-         (fit-name (nnus-group--fit-width name name-max))
+         (fit-name (nnus-window-fit-width name name-max))
          (has-desc (and (plist-get metrics :desc-on)
                         (stringp desc)
                         (not (string-empty-p desc))))
          (fit-desc (and has-desc
-                        (nnus-group--fit-width
+                        (nnus-window-fit-width
                          desc (plist-get metrics :desc-max))))
          (gap-str (if has-desc
                       (make-string
                        (max 1 (1+ (- col-span
                                      (+ pad-len
-                                        (nnus-group--str-width
+                                        (nnus-window-str-width
                                          fit-name)))))
                        ?\s)
                     ""))
@@ -326,44 +313,9 @@ TOPIC-OWNER is the owning topic ID.  Returns `(LINE . SPAN)'."
           (put-text-property name-end line-end
                              'face 'nnus-topic-count))))))
 
-(defun nnus-group--format-row
-    (row metrics process-marks &optional pad topic-owner)
-  "Format positional group ROW using METRICS and PROCESS-MARKS.
-Optional PAD is a pre-allocated indentation string prepended before
-the group name, and TOPIC-OWNER records the owning topic ID."
-  (let ((entry (nnus-group--build-row-entry
-                row metrics process-marks 0 pad topic-owner)))
-    (with-temp-buffer
-      (buffer-disable-undo)
-      (insert (car entry))
-      (nnus-group--apply-spans (point-min) (list (cdr entry)))
-      (buffer-string))))
-
-(defun nnus-group--newline-layout (_widget _width)
-  "Return a single read-only newline separator for TextUI."
-  (propertize "\n" 'read-only t 'front-sticky t))
-
-(defun nnus-group--block-delete (widget)
-  "Clean up markers owned by block WIDGET."
-  (dolist (key '(:from :to))
-    (let ((marker (widget-get widget key)))
-      (when (markerp marker)
-        (set-marker marker nil)))))
-
-(defun nnus-group--block-attach (widget from to)
-  "Attach block WIDGET to existing buffer span FROM..TO."
-  (widget-put widget :from (copy-marker from))
-  (widget-put widget :to (copy-marker to))
-  (widget-put widget :delete #'nnus-group--block-delete))
-
-(define-widget 'nnus-group-newline 'default
-  "Single newline separator block widget."
-  :textui-layout #'nnus-group--newline-layout
-  :textui-attach #'nnus-group--block-attach)
-
 (defun nnus-group--rows-attach (widget from to)
   "Attach `nnus-group-rows' WIDGET to FROM..TO and paint spans."
-  (nnus-group--block-attach widget from to)
+  (nnus-window-block-attach widget from to)
   (when nnus-group--pending-spans
     (nnus-group--apply-spans from nnus-group--pending-spans)
     (setq nnus-group--pending-spans nil)))
@@ -441,7 +393,7 @@ the group name, and TOPIC-OWNER records the owning topic ID."
          :value (nnus-group--header-text)
          :wrap 'greedy
          :align 'left)
-   (list :type 'nnus-group-newline)
+   (list :type 'nnus-window-newline)
    (list :type 'nnus-group-rows
          :rows nnus-group--rows
          :show-desc nnus-group-show-descriptions

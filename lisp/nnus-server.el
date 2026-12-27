@@ -238,19 +238,6 @@ server to persistent."
         (push impl parts))
       (string-join (nreverse parts) " "))))
 
-(defun nnus-server--fit-width (str max-width)
-  "Truncate STR to MAX-WIDTH columns with an ASCII fast path."
-  (if (and (<= (string-bytes str) max-width)
-           (= (string-bytes str) (length str)))
-      str
-    (truncate-string-to-width str max-width nil nil t)))
-
-(defsubst nnus-server--str-width (str)
-  "Return display column width of STR with an ASCII fast path."
-  (if (= (string-bytes str) (length str))
-      (length str)
-    (string-width str)))
-
 ;;;; `*nnus-server*' two-phase block widget
 
 (defun nnus-server--rows-layout (_widget width)
@@ -282,16 +269,16 @@ server to persistent."
                  (pad1 (make-string
                         (max 1 (- name-col (length prefix)))
                         ?\s))
-                 (fit-name (nnus-server--fit-width name name-max))
+                 (fit-name (nnus-window-fit-width name name-max))
                  (meta-str (if (string-empty-p caps)
                                (format "%d groups" groups)
                              (format "%d groups  %s" groups caps)))
-                 (fit-meta (nnus-server--fit-width meta-str caps-max))
+                 (fit-meta (nnus-window-fit-width meta-str caps-max))
                  (pad2 (make-string
                         (max 1 (- meta-col
                                   (+ (length prefix)
                                      (length pad1)
-                                     (nnus-server--str-width
+                                     (nnus-window-str-width
                                       fit-name))))
                         ?\s))
                  (line (concat prefix pad1 fit-name pad2 fit-meta "\n"))
@@ -312,7 +299,7 @@ server to persistent."
 
 (defun nnus-server--rows-attach (widget from to)
   "Apply read-only markers and faces to server block WIDGET FROM..TO."
-  (nnus-group--block-attach widget from to)
+  (nnus-window-block-attach widget from to)
   (let ((inhibit-read-only t))
     (add-text-properties from to '(read-only t front-sticky t))
     (dolist (sp nnus-server--pending-spans)
@@ -356,7 +343,7 @@ server to persistent."
                             'face 'nnus-header)
          :wrap 'greedy
          :align 'left)
-   (list :type 'nnus-group-newline)
+   (list :type 'nnus-window-newline)
    (list :type 'nnus-server-rows)))
 
 ;;;; `*nnus-server*' state, navigation, and actions
@@ -982,14 +969,14 @@ Saving the file automatically invokes `server.reload' in `nnusd'."
                  (has-desc (and desc-on (stringp desc)
                                 (not (string-empty-p desc))))
                  (prefix (format "%s [%s] %8d " flag st-ch cnt))
-                 (fit-name (nnus-server--fit-width name name-max))
+                 (fit-name (nnus-window-fit-width name name-max))
                  (fit-desc (and has-desc
-                                (nnus-server--fit-width
+                                (nnus-window-fit-width
                                  desc desc-max)))
                  (gap (if has-desc
                           (make-string
                            (max 1 (1+ (- col-span
-                                         (nnus-server--str-width
+                                         (nnus-window-str-width
                                           fit-name))))
                            ?\s)
                         ""))
@@ -1014,7 +1001,7 @@ Saving the file automatically invokes `server.reload' in `nnusd'."
 
 (defun nnus-browse--rows-attach (widget from to)
   "Apply read-only markers and faces to browse block WIDGET FROM..TO."
-  (nnus-group--block-attach widget from to)
+  (nnus-window-block-attach widget from to)
   (let ((inhibit-read-only t))
     (add-text-properties from to '(read-only t front-sticky t))
     (dolist (sp nnus-browse--pending-spans)
@@ -1065,7 +1052,7 @@ Saving the file automatically invokes `server.reload' in `nnusd'."
                             'face 'nnus-header)
          :wrap 'greedy
          :align 'left)
-   (list :type 'nnus-group-newline)
+   (list :type 'nnus-window-newline)
    (list :type 'nnus-browse-rows)))
 
 ;;;; `*nnus-browse*' pagination, navigation, and actions

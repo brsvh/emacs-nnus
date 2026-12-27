@@ -31,6 +31,7 @@
 (require 'seq)
 (require 'subr-x)
 (require 'textui)
+(require 'wid-edit)
 
 (defcustom nnus-window-group-width 32
   "Column width of the left `*nnus-group*' pane when split."
@@ -319,6 +320,41 @@ connection to `nnusd'."
   (unless keep-connection
     (nnus-ipc-close-connection))
   (nnus-window-restore-config))
+
+(defun nnus-window-fit-width (str max-width)
+  "Truncate STR to MAX-WIDTH display columns with an ASCII fast path."
+  (if (and (<= (string-bytes str) max-width)
+           (= (string-bytes str) (length str)))
+      str
+    (truncate-string-to-width str max-width nil nil t)))
+
+(defsubst nnus-window-str-width (str)
+  "Return display column width of STR with an ASCII fast path."
+  (if (= (string-bytes str) (length str))
+      (length str)
+    (string-width str)))
+
+(defun nnus-window-block-delete (widget)
+  "Clean up markers owned by TextUI block WIDGET."
+  (dolist (key '(:from :to))
+    (let ((marker (widget-get widget key)))
+      (when (markerp marker)
+        (set-marker marker nil)))))
+
+(defun nnus-window-block-attach (widget from to)
+  "Attach TextUI block WIDGET to existing buffer span FROM..TO."
+  (widget-put widget :from (copy-marker from))
+  (widget-put widget :to (copy-marker to))
+  (widget-put widget :delete #'nnus-window-block-delete))
+
+(defun nnus-window--newline-layout (_widget _width)
+  "Return a single read-only newline separator for TextUI."
+  (propertize "\n" 'read-only t 'front-sticky t))
+
+(define-widget 'nnus-window-newline 'default
+  "Single newline separator block widget shared by nnus views."
+  :textui-layout #'nnus-window--newline-layout
+  :textui-attach #'nnus-window-block-attach)
 
 (provide 'nnus-window)
 ;;; nnus-window.el ends here

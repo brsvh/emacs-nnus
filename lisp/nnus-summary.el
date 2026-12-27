@@ -584,19 +584,6 @@ Returns a plist `(:all BOOL :last INT-OR-NIL)' or nil if aborted."
 
 ;;;; TextUI custom block widgets (`define-widget')
 
-(defun nnus-summary--block-delete (widget)
-  "Clean up markers owned by Summary block WIDGET."
-  (dolist (key '(:from :to))
-    (let ((marker (widget-get widget key)))
-      (when (markerp marker)
-        (set-marker marker nil)))))
-
-(defun nnus-summary--block-attach (widget from to)
-  "Attach Summary block WIDGET to buffer span FROM..TO."
-  (widget-put widget :from (copy-marker from))
-  (widget-put widget :to (copy-marker to))
-  (widget-put widget :delete #'nnus-summary--block-delete))
-
 (defun nnus-summary--rows-layout (widget width)
   "Build plain text and span metadata for Summary rows WIDGET at WIDTH."
   (let* ((rows (widget-get widget :rows))
@@ -736,7 +723,7 @@ Returns a plist `(:all BOOL :last INT-OR-NIL)' or nil if aborted."
 
 (defun nnus-summary--rows-attach (widget from to)
   "Attach `nnus-summary-rows' WIDGET to FROM..TO and paint properties."
-  (nnus-summary--block-attach widget from to)
+  (nnus-window-block-attach widget from to)
   (setq nnus-summary--rows-widget widget)
   (nnus-summary--paint-rows from to))
 
@@ -785,7 +772,7 @@ Returns a plist `(:all BOOL :last INT-OR-NIL)' or nil if aborted."
 
 (defun nnus-summary--header-attach (widget from to)
   "Attach Summary header WIDGET to FROM..TO with semantic faces."
-  (nnus-summary--block-attach widget from to)
+  (nnus-window-block-attach widget from to)
   (setq nnus-summary--header-widget widget)
   (nnus-summary--paint-header widget from to))
 
@@ -802,7 +789,7 @@ Returns a plist `(:all BOOL :last INT-OR-NIL)' or nil if aborted."
 
 (defun nnus-summary--footer-attach (widget from to)
   "Attach Summary footer WIDGET to FROM..TO."
-  (nnus-summary--block-attach widget from to)
+  (nnus-window-block-attach widget from to)
   (setq nnus-summary--footer-widget widget)
   (let ((inhibit-read-only t)
         (buffer-undo-list t))
