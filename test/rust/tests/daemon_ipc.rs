@@ -27,46 +27,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use nnus_proto::{FrameKind, RawFrame};
+use nnus_testkit::harness::find_bin;
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn workspace_root() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest_dir
-        .parent()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-        .unwrap_or(manifest_dir)
-}
-
-fn find_bin(env_var: &str, name: &str) -> Option<PathBuf> {
-    let root = workspace_root();
-    if let Ok(explicit) = env::var(env_var) {
-        let path = PathBuf::from(explicit);
-        if path.is_file() {
-            return Some(path);
-        }
-        let joined = root.join(&path);
-        if joined.is_file() {
-            return Some(joined);
-        }
-    }
-    if let Ok(exe) = env::current_exe()
-        && let Some(profile_dir) = exe.parent().and_then(Path::parent)
-    {
-        let sibling = profile_dir.join(name);
-        if sibling.is_file() {
-            return Some(sibling);
-        }
-    }
-    for profile in ["debug", "release"] {
-        let candidate = root.join("target").join(profile).join(name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
-}
 
 fn make_temp_dir(
     base: &Path,

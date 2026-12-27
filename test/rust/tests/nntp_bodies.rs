@@ -19,11 +19,9 @@
 //! override, CLI commands, and opt-in live `:1119` bench.
 
 use std::collections::{BTreeMap, HashMap};
-use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use nnus_core::Aid;
 use nnus_pack::{FsckOptions, PackReader, fsck_pack};
@@ -34,6 +32,7 @@ use nnus_sync::{
     bench_nntp_refer_readonly, fetch_nntp_bodies, refer_ancestors,
     sync_nntp_overviews,
 };
+use nnus_testkit::harness::find_nnusctl;
 use nnus_testkit::mock_nntp::{
     MockArticle, MockGroup, MockNntpServer, MockNntpState,
 };
@@ -43,42 +42,8 @@ use nnus_thread::{
 };
 use sha2::{Digest, Sha256};
 
-static SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn workspace_root() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest_dir
-        .parent()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-        .unwrap_or(manifest_dir)
-}
-
-fn find_nnusctl() -> Option<PathBuf> {
-    if let Ok(explicit) = env::var("NNUSCTL_BIN") {
-        let p = PathBuf::from(explicit);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let root = workspace_root();
-    for profile in ["debug", "release"] {
-        let p = root.join("target").join(profile).join("nnusctl");
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    None
-}
-
 fn temp_dir(label: &str) -> Result<PathBuf, String> {
-    let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = env::temp_dir().join(format!(
-        "nnus-nntp-body-{label}-{}-{n}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    Ok(dir)
+    nnus_testkit::harness::temp_dir("nntp-body", label)
 }
 
 fn make_art(

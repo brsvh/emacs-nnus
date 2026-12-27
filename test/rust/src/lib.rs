@@ -15,6 +15,7 @@
 
 //! Shared integration-test harness, mocks, and fixture helpers.
 
+pub mod harness;
 pub mod mock_nntp;
 pub mod mock_tls_nntp;
 

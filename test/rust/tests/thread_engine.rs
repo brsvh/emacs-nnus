@@ -20,16 +20,15 @@
 //! / `nnusctl fsck --rethread` CLI subcommands.
 
 use std::collections::{HashMap, HashSet};
-use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use nnus_core::Aid;
 use nnus_store::{
     OverviewRow, StoreReader, StoreWriter, parse_overview_tsv_line,
 };
+use nnus_testkit::harness::find_nnusctl;
 use nnus_thread::{
     SortOrder, THREAD_FLAG_CYCLE_BROKEN,
     THREAD_FLAG_PROVISIONAL_PARENT, THREAD_FLAG_REFS_MALFORMED,
@@ -39,42 +38,8 @@ use nnus_thread::{
     verify_thread_invariants,
 };
 
-static SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn workspace_root() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest_dir
-        .parent()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-        .unwrap_or(manifest_dir)
-}
-
-fn find_nnusctl() -> Option<PathBuf> {
-    if let Ok(explicit) = env::var("NNUSCTL_BIN") {
-        let p = PathBuf::from(explicit);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let root = workspace_root();
-    for profile in ["debug", "release"] {
-        let p = root.join("target").join(profile).join("nnusctl");
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    None
-}
-
 fn temp_dir(label: &str) -> Result<PathBuf, String> {
-    let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = env::temp_dir().join(format!(
-        "nnus-thread-{label}-{}-{n}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    Ok(dir)
+    nnus_testkit::harness::temp_dir("thread", label)
 }
 
 fn make_row(

@@ -316,10 +316,21 @@ async fn handle_client(
                     }
                     writer.write_all(b".\r\n").await?;
                 } else {
+                    let wildmat = if sub == "ACTIVE" {
+                        parts.next()
+                    } else {
+                        None
+                    };
                     writer
                         .write_all(b"215 Newsgroups follow:\r\n")
                         .await?;
                     for (name, grp) in &snapshot.groups {
+                        if let Some(pat) = wildmat
+                            && pat != "*"
+                            && name != pat
+                        {
+                            continue;
+                        }
                         let st = grp.status.as_deref().unwrap_or("y");
                         let row = format!(
                             "{name} {} {} {st}\r\n",
@@ -347,7 +358,7 @@ async fn handle_client(
                         .await?;
                 }
             }
-            "OVER" => {
+            "OVER" | "XOVER" => {
                 if snapshot.reject_over_500 {
                     writer
                         .write_all(b"500 OVER not supported\r\n")
@@ -402,7 +413,7 @@ async fn handle_client(
                         .await?;
                 }
             }
-            "HDR" => {
+            "HDR" | "XHDR" => {
                 let field = parts.next().unwrap_or("");
                 if let Some(ref gname) = current_group
                     && let Some(grp) = snapshot.groups.get(gname)
@@ -522,6 +533,61 @@ async fn handle_client(
                         .write_all(b"430 No such article\r\n")
                         .await?;
                 }
+            }
+            "HEAD" | "BODY" => {
+                let is_head = verb == "HEAD";
+                let arg = parts.next().unwrap_or("");
+                let resolved = if arg.starts_with('<') {
+                    find_article_by_mid(&snapshot, arg)
+                        .map(|raw| (0u32, arg.to_owned(), raw))
+                } else if let Ok(num) = arg.parse::<u32>() {
+                    current_group
+                        .as_ref()
+                        .and_then(|g| snapshot.groups.get(g))
+                        .and_then(|grp| grp.articles.get(&num))
+                        .map(|art| {
+                            let raw = snapshot
+                                .by_mid
+                                .get(&art.message_id)
+                                .cloned()
+                                .unwrap_or_else(|| {
+                                    synthesize_rfc5322(art)
+                                });
+                            (num, art.message_id.clone(), raw)
+                        })
+                } else {
+                    None
+                };
+                if let Some((num, mid, raw)) = resolved {
+                    let (hdr, body) = split_head_body(&raw);
+                    if is_head {
+                        let st = format!("221 {num} {mid} head\r\n");
+                        writer.write_all(st.as_bytes()).await?;
+                        write_stuffed_body(&mut writer, hdr).await?;
+                    } else {
+                        let st = format!("222 {num} {mid} body\r\n");
+                        writer.write_all(st.as_bytes()).await?;
+                        write_stuffed_body(&mut writer, body).await?;
+                    }
+                    writer.write_all(b".\r\n").await?;
+                } else if arg.starts_with('<') {
+                    writer
+                        .write_all(b"430 No such article\r\n")
+                        .await?;
+                } else if current_group.is_none() {
+                    writer
+                        .write_all(b"412 No newsgroup selected\r\n")
+                        .await?;
+                } else {
+                    writer
+                        .write_all(b"423 No such article number\r\n")
+                        .await?;
+                }
+            }
+            "POST" | "IHAVE" | "TAKETHIS" | "CHECK" | "XBATCH" => {
+                writer
+                    .write_all(b"440 Posting not permitted\r\n")
+                    .await?;
             }
             "QUIT" => {
                 writer.write_all(b"205 Bye\r\n").await?;
@@ -648,6 +714,18 @@ fn synthesize_rfc5322(art: &MockArticle) -> Vec<u8> {
         art.message_id, art.num
     ));
     s.into_bytes()
+}
+
+fn split_head_body(raw: &[u8]) -> (&[u8], &[u8]) {
+    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        (&raw[..pos + 2], &raw[pos + 4..])
+    } else if let Some(pos) =
+        raw.windows(2).position(|w| w == b"\n\n")
+    {
+        (&raw[..pos + 1], &raw[pos + 2..])
+    } else {
+        (raw, b"")
+    }
 }
 
 async fn write_stuffed_body<W: AsyncWriteExt + Unpin>(

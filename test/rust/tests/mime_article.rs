@@ -22,10 +22,9 @@ use std::env;
 use std::fs;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use nnus_core::PackId;
 use nnus_mime::{
@@ -35,111 +34,20 @@ use nnus_pack::{PackWriter, Pool, RecordKind};
 use nnus_proto::{
     ArticleGetParams, ArticleGetResult, FrameKind, HelloParams,
     HelloResult, PROTOCOL_VERSION, RawFrame, RequestEnvelope,
-    ResponseEnvelope, StageStatsResult,
+    StageStatsResult,
 };
 use nnus_store::{
     FetchedBodyUpdate, PackMetaUpdate, StoreWriter, mid_hash,
 };
+use nnus_testkit::harness::{
+    ChildGuard, find_bin_or_err as find_bin, rpc_roundtrip,
+    wait_for_socket,
+};
 use serde_json::Value;
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
 fn temp_dir(label: &str) -> PathBuf {
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = env::temp_dir().join(format!(
-        "nnus-mime-{label}-{}-{seq}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    let _ = fs::create_dir_all(&dir);
-    dir
-}
-
-fn find_bin(name: &str) -> Result<PathBuf, String> {
-    let env_key = match name {
-        "nnusd" => "NNUSD_BIN",
-        "nnusctl" => "NNUSCTL_BIN",
-        _ => "",
-    };
-    if !env_key.is_empty()
-        && let Ok(explicit) = env::var(env_key)
-    {
-        let p = PathBuf::from(explicit);
-        if p.is_file() {
-            return Ok(p);
-        }
-    }
-    let exe = env::current_exe().map_err(|e| e.to_string())?;
-    if let Some(profile_dir) = exe.parent().and_then(Path::parent) {
-        let same = profile_dir.join(name);
-        if same.is_file() {
-            return Ok(same);
-        }
-        if let Some(target_dir) = profile_dir.parent() {
-            for prof in ["release", "debug"] {
-                let cand = target_dir.join(prof).join(name);
-                if cand.is_file() {
-                    return Ok(cand);
-                }
-            }
-        }
-    }
-    Err(format!("could not locate built binary '{name}'"))
-}
-
-struct ChildGuard(Child);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn wait_for_socket(sock: &Path, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if sock.exists() && UnixStream::connect(sock).is_ok() {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    false
-}
-
-fn rpc_roundtrip(
-    stream: &mut UnixStream,
-    id: u64,
-    method: &str,
-    params: Value,
-) -> Result<(Value, Vec<u8>), String> {
-    let env = RequestEnvelope {
-        i: id,
-        m: method.to_owned(),
-        p: params,
-    };
-    let frame = RawFrame::from_json(FrameKind::Request, &env, vec![])
-        .map_err(|e| e.to_string())?;
-    frame.write_to(stream).map_err(|e| e.to_string())?;
-    let reply = loop {
-        let f = RawFrame::read_from(stream)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "EOF from nnusd".to_owned())?;
-        if f.kind == FrameKind::Event {
-            continue;
-        }
-        break f;
-    };
-    if reply.kind != FrameKind::Response {
-        return Err(format!(
-            "unexpected frame kind {:?}: {}",
-            reply.kind,
-            String::from_utf8_lossy(&reply.json)
-        ));
-    }
-    let resp: ResponseEnvelope = serde_json::from_slice(&reply.json)
-        .map_err(|e| e.to_string())?;
-    Ok((resp.r, reply.blob))
+    nnus_testkit::harness::temp_dir("mime", label)
+        .unwrap_or_else(|_| std::env::temp_dir())
 }
 
 #[test]

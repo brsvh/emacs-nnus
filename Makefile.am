@@ -166,6 +166,8 @@ EXTRA_DIST = \
 	test/lisp/nnus-window-tests.el \
 	test/lisp/run-tests.el \
 	test/rust/Cargo.toml \
+	test/rust/src/bin/mock-nntp-fixture.rs \
+	test/rust/src/harness.rs \
 	test/rust/src/lib.rs \
 	test/rust/src/mock_nntp.rs \
 	test/rust/src/mock_tls_nntp.rs \
