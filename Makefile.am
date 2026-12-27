@@ -87,6 +87,7 @@ EXTRA_DIST = \
 	src/daemon/src/groups.rs \
 	src/daemon/src/jobs.rs \
 	src/daemon/src/main.rs \
+	src/daemon/src/refer.rs \
 	src/daemon/src/runtime.rs \
 	src/daemon/src/server.rs \
 	src/daemon/src/servers.rs \
@@ -174,6 +175,7 @@ EXTRA_DIST = \
 	test/rust/src/lib.rs \
 	test/rust/src/mock_nntp.rs \
 	test/rust/src/mock_tls_nntp.rs \
+	test/rust/tests/article_refer.rs \
 	test/rust/tests/cli_env.rs \
 	test/rust/tests/daemon_ipc.rs \
 	test/rust/tests/mime_article.rs \
