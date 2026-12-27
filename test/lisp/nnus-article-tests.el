@@ -49,6 +49,26 @@
                  "n" "p" "s" "t" "w" "DEL" "<backtab>" "<mouse-2>"
                  "S-SPC" "<delete>"))
     (should (commandp (keymap-lookup nnus-summary-mode-map key))))
+  ;; Summary washing bindings (68 new + `W t`).
+  (dolist (key '("C-c C-r"
+                 "W E w" "W E e" "W E s" "W E A" "W E a" "W E m"
+                 "W E l" "W E t"
+                 "W T s" "W T i" "W T o" "W T e" "W T p" "W T l"
+                 "W T u" "W T z"
+                 "W M v" "W M h" "W M c" "W M w"
+                 "W D F" "W D W" "W D D" "W D e"
+                 "W G n" "W G u" "W G f"
+                 "W H s" "W H c" "W H h" "W H a"
+                 "W W C-c" "W W P" "W W B" "W W l" "W W C" "W W c"
+                 "W W s" "W W b" "W W h" "W W a"
+                 "W Y f" "W Y c" "W Y a" "W Y u"
+                 "W i" "W U" "W d" "W a" "W v" "W m" "W r" "W l"
+                 "W h" "W A" "W Z" "W 6" "W q" "W c" "W C" "W L"
+                 "W Q" "W w" "W e" "W o" "W B" "W b"))
+    (should (commandp (keymap-lookup nnus-summary-mode-map key))))
+  ;; Article mode delegates the entire `W' prefix to Summary.
+  (should (eq (keymap-lookup nnus-article-mode-map "W")
+              #'nnus-article-read-summary-keys))
   ;; Article mode own + delegated bindings (35).
   (dolist (key '("C-d" "e" "C-h b" "C-h c" "C-h k" ">" "<" "?"
                  "s" "h" "C-c C-b" "C-c TAB" "S-SPC" "SPC"
@@ -613,6 +633,344 @@
           (nnus-article-close)
           (nnus-ipc-close-connection)
           (setq display-buffer-alist orig-alist)
+          (when (and mock-srv (process-live-p mock-srv))
+            (delete-process mock-srv))
+          (nnus-test-stop-daemon daemon)
+          (ignore-errors (delete-directory dir t)))))))
+
+(ert-deftest nnus-article-wash-pure-display-toggles-p ()
+  "Verify zero-RPC display toggles (`W H *', `W e', `W B', `W D *')."
+  (let* ((orig-alist display-buffer-alist)
+         (nnus-window--saved-config nil)
+         (nnus-article-proportional-fonts nil)
+         (nnus-article-display-buttonized t)
+         (nnus-article-date-user-format "%Y-%m-%d")
+         (sum (generate-new-buffer "*nnus-wash-disp-sum*"))
+         (rpc-count 0)
+         (body-txt (concat "Check *bold* /italic/ _under_ and "
+                           "https://example.org/a/b/c here.\n"))
+         (quote-txt "> q1\n")
+         (sig-txt "-- \nSig\n")
+         (html-txt "Rendered HTML line\n")
+         (b1 (encode-coding-string body-txt 'utf-8-unix))
+         (b2 (encode-coding-string quote-txt 'utf-8-unix))
+         (b3 (encode-coding-string sig-txt 'utf-8-unix))
+         (b4 (encode-coding-string html-txt 'utf-8-unix))
+         (blob (concat b1 b2 b3 b4))
+         (o1 0)
+         (l1 (string-bytes b1))
+         (o2 l1)
+         (l2 (string-bytes b2))
+         (o3 (+ l1 l2))
+         (l3 (string-bytes b3))
+         (o4 (+ o3 l3))
+         (l4 (string-bytes b4)))
+    (unwind-protect
+        (cl-letf (((symbol-function 'nnus-ipc-call)
+                   (lambda (method _params &rest _)
+                     (should (equal method "article.get"))
+                     (setq rpc-count (1+ rpc-count))
+                     (cons
+                      (list :aid 88
+                            :state 2
+                            :mime_class 1
+                            :date_epoch 1764583200
+                            :headers [["From" "Alice <a@example.org>"]
+                                      ["Date" "Mon, 01 Dec 2025 10:00:00 +0000"]
+                                      ["Subject" "Display test"]]
+                            :parts
+                            (vector
+                             (list :id 1 :kind "text" :mime "text/plain"
+                                   :fold :false :bytes l1 :lines 1
+                                   :blob (vector o1 l1))
+                             (list :id 2 :kind "quote" :mime "text/plain"
+                                   :depth 1 :fold :false :bytes l2
+                                   :lines 1 :blob (vector o2 l2))
+                             (list :id 3 :kind "signature"
+                                   :mime "text/plain" :fold :false
+                                   :bytes l3 :lines 2
+                                   :blob (vector o3 l3))
+                             (list :id 4 :kind "html-text"
+                                   :mime "text/html" :fold :false
+                                   :bytes l4 :lines 1
+                                   :blob (vector o4 l4))
+                             (list :id 5 :kind "attachment"
+                                   :mime "application/pdf"
+                                   :name "doc.pdf" :bytes 1024)
+                             (list :id 6 :kind "image"
+                                   :mime "image/png"
+                                   :name "pic.png" :bytes 256))
+                            :thread '(:parent nil :root 88 :depth 0))
+                      blob))))
+          (nnus-article-display sum 88 :sync t :select nil)
+          (should (= rpc-count 1))
+          (let ((abuf (get-buffer nnus-article-buffer-name)))
+            (with-current-buffer abuf
+              ;; `W e' emphasizes *bold*, /italic/, _under_ without
+              ;; breaking the URL button.
+              (nnus-article-emphasize)
+              (should (= rpc-count 1))
+              (goto-char (point-min))
+              (should (search-forward "*bold*" nil t))
+              (should (memq 'nnus-article-emphasis-bold
+                            (let ((f (get-text-property
+                                      (match-beginning 0) 'face)))
+                              (if (listp f) f (list f)))))
+              (goto-char (point-min))
+              (should (search-forward "https://example.org/a/b/c"
+                                      nil t))
+              (should (button-at (match-beginning 0)))
+              ;; `W H h/c/s/a' toggle faces with zero RPC.
+              (nnus-article-highlight-headers)
+              (should (= rpc-count 1))
+              (goto-char (point-min))
+              (should (eq (get-text-property (point-min) 'face)
+                          'default))
+              (nnus-article-highlight-citation)
+              (nnus-article-highlight-signature)
+              (nnus-article-highlight)
+              (should (= rpc-count 1))
+              (should nnus-article--highlight-headers)
+              (should nnus-article--highlight-citation)
+              (should nnus-article--highlight-signature)
+              ;; `W B' buttonizes email in From header.
+              (nnus-article-add-buttons-to-head)
+              (should (= rpc-count 1))
+              (goto-char (point-min))
+              (should (search-forward "a@example.org" nil t))
+              (should (button-at (match-beginning 0)))
+              ;; `W b' toggles body buttons off and on.
+              (nnus-article-add-buttons)
+              (should (= rpc-count 1))
+              (goto-char (point-min))
+              (should (search-forward "https://example.org/a/b/c"
+                                      nil t))
+              (should-not (button-at (match-beginning 0)))
+              (nnus-article-add-buttons)
+              ;; `W M h' inserts header attachment jump buttons.
+              (nnus-article-buttonize-attachments-in-header)
+              (should (= rpc-count 1))
+              (goto-char (point-min))
+              (should (search-forward "[#5 doc.pdf" nil t))
+              ;; `W D F' toggles proportional font on html-text.
+              (nnus-article-toggle-fonts)
+              (should (= rpc-count 1))
+              (goto-char (point-min))
+              (should (search-forward "Rendered HTML line" nil t))
+              (should (eq (get-text-property (match-beginning 0) 'face)
+                          'nnus-article-html-proportional))
+              ;; `W D D' hides images, `W D W' shows them again.
+              (nnus-article-remove-images)
+              (should (= rpc-count 1))
+              (goto-char (point-min))
+              (should-not (search-forward "pic.png" nil t))
+              (nnus-article-show-images)
+              (should (= rpc-count 1))
+              (goto-char (point-min))
+              (should (search-forward "pic.png" nil t))
+              ;; `W L' toggles truncate-lines.
+              (let ((before truncate-lines))
+                (nnus-article-toggle-truncate-lines)
+                (should (eq truncate-lines (not before))))
+              ;; `W T s' formats Date via `nnus-article-date-user-format'.
+              (nnus-article-date-user)
+              (should (= rpc-count 1))
+              (goto-char (point-min))
+              (should (search-forward "2025-12-01" nil t)))))
+      (nnus-article-close)
+      (when (buffer-live-p sum) (kill-buffer sum))
+      (setq display-buffer-alist orig-alist))))
+
+(ert-deftest nnus-article-live-daemon-washing-roundtrip-p ()
+  "End-to-end live `nnusd' washing toggles, reset, and persistence."
+  (let* ((nnusd (nnus-test-find-nnusd))
+         (nnusctl (nnus-test-find-nnusctl nnusd)))
+    (if (not (and nnusd nnusctl))
+        (ert-skip "Set NNUSD_BIN to run live washing test")
+      (let* ((dir (make-temp-file "nnus-wash-live-" t))
+             (sock (expand-file-name "nnusd.sock" dir))
+             (db (expand-file-name "meta.sqlite" dir))
+             (tsv (expand-file-name "seed.tsv" dir))
+             (nnus-socket-file sock)
+             (nnus-large-newsgroup nil)
+             (nnus-remote-wait-policy 'wait-explicit)
+             (nnus-article-verbose-headers nil)
+             (orig-alist display-buffer-alist)
+             (nnus-window--saved-config nil)
+             (process-environment (nnus-test-sandbox-env dir))
+             (raw1
+              (concat
+               "From: Alice   <alice@xn--mnchen-3ya.de>\r\n"
+               "Newsgroups: comp.wash,comp.emacs\r\n"
+               "Subject: [wash-list] =?UTF-8?B?5rWL6K+V?=\r\n"
+               "Date: Mon, 01 Dec 2025 10:00:00 +0000\r\n"
+               "Message-ID: <wash-1@ex>\r\n"
+               "X-Verbose-Only: yes-verbose\r\n"
+               "MIME-Version: 1.0\r\n"
+               "Content-Type: multipart/alternative; boundary=\"W\"\r\n"
+               "\r\n"
+               "--W\r\n"
+               "Content-Type: text/plain; charset=utf-8\r\n\r\n"
+               "On Mon, Alice wrote:\r\n"
+               "> short quote\r\n"
+               "\r\n\r\n"
+               "Uryyb \x1b[31mJbeyq\x1b[0m\x0c   \r\n"
+               "~{Dc:C~} caf=C3=A9\r\n"
+               "-- \r\n"
+               "Sig line\r\n"
+               "--W\r\n"
+               "Content-Type: text/html; charset=utf-8\r\n\r\n"
+               "<p><b>Hello</b> HTML</p>\r\n"
+               "--W--\r\n"))
+             (raw2
+              (concat
+               "From: Bob <b@ex>\r\n"
+               "Newsgroups: comp.wash\r\n"
+               "Subject: Second clean article\r\n"
+               "Date: Mon, 01 Dec 2025 11:00:00 +0000\r\n"
+               "Message-ID: <wash-2@ex>\r\n"
+               "X-Verbose-Only: second-verbose\r\n"
+               "Content-Type: text/plain; charset=utf-8\r\n\r\n"
+               "Uryyb stays unrotated on next article.\r\n"))
+             (articles (list (cons "<wash-1@ex>" raw1)
+                             (cons "<wash-2@ex>" raw2)))
+             (mock-srv nil)
+             (mock-port nil)
+             (daemon nil))
+        (unwind-protect
+            (progn
+              (setq mock-srv
+                    (make-network-process
+                     :name "nnus-wash-mock-nntp"
+                     :server t
+                     :host "127.0.0.1"
+                     :service 0
+                     :family 'ipv4
+                     :coding 'raw-text
+                     :noquery t
+                     :log (lambda (_s client _msg)
+                            (process-send-string
+                             client "201 mock ready\r\n"))
+                     :filter
+                     (lambda (proc chunk)
+                       (dolist (line (split-string chunk "\r?\n" t))
+                         (cond
+                          ((string-match-p "\\`CAPABILITIES\\b" line)
+                           (process-send-string
+                            proc
+                            "101 Caps:\r\nVERSION 2\r\nREADER\r\n.\r\n"))
+                          ((string-match-p "\\`MODE READER\\b" line)
+                           (process-send-string proc "201 ok\r\n"))
+                          ((string-match "\\`ARTICLE \\(<[^>]+>\\)"
+                                         line)
+                           (let* ((mid (match-string 1 line))
+                                  (raw (cdr (assoc mid articles))))
+                             (if raw
+                                 (process-send-string
+                                  proc
+                                  (concat "220 0 " mid "\r\n"
+                                          raw ".\r\n"))
+                               (process-send-string
+                                proc "430 missing\r\n"))))
+                          ((string-match-p "\\`QUIT\\b" line)
+                           (process-send-string proc "205 bye\r\n")
+                           (delete-process proc))
+                          (t
+                           (process-send-string proc "500 err\r\n")))))))
+              (setq mock-port (process-contact mock-srv :service))
+              (let ((cfg-dir (expand-file-name "nnus" dir)))
+                (make-directory cfg-dir t)
+                (with-temp-file (expand-file-name "config.toml" cfg-dir)
+                  (insert
+                   (format
+                    (concat "[servers.mock]\n"
+                            "kind = \"nntp\"\n"
+                            "host = \"127.0.0.1\"\n"
+                            "port = %d\n"
+                            "tls = \"none\"\n"
+                            "compress = \"off\"\n")
+                    mock-port))))
+              (with-temp-file tsv
+                (insert
+                 (concat
+                  "comp.wash\t1\t[wash-list] Test\tAlice\t"
+                  "Mon, 01 Dec 2025 10:00:00 +0000\t<wash-1@ex>\t\t"
+                  "400\t12\tXref: mock comp.wash:1\n"
+                  "comp.wash\t2\tSecond clean article\tBob\t"
+                  "Mon, 01 Dec 2025 11:00:00 +0000\t<wash-2@ex>\t\t"
+                  "200\t3\tXref: mock comp.wash:2\n")))
+              (should
+               (= 0 (call-process
+                     nnusctl nil nil nil
+                     "db" "import-tsv" tsv
+                     "--server" "mock"
+                     "--db" db)))
+              (setq daemon (nnus-test-start-daemon
+                            "nnusd-wash-live" nnusd sock db))
+              (let ((sbuf (nnus-summary-open :group 1 :all t)))
+                (with-current-buffer sbuf
+                  (nnus-summary-next-page)
+                  (let ((abuf (get-buffer nnus-article-buffer-name)))
+                    ;; `W r' ROT13 + `W A' ANSI + `W l' ^L + `W Z' HZ
+                    ;; + `W q' QP + `W i' IDNA + `W W l' list id
+                    ;; + `W W s' hide sig + `W W c' hide quote
+                    ;; + `W T u' UT date + `W E w' header ws.
+                    (nnus-summary-caesar-message)
+                    (nnus-article-treat-ansi-sequences)
+                    (nnus-summary-stop-page-breaking)
+                    (nnus-article-decode-hz)
+                    (nnus-article-de-quoted-unreadable)
+                    (nnus-summary-idna-message)
+                    (nnus-article-hide-list-identifiers)
+                    (nnus-article-hide-signature)
+                    (nnus-article-hide-citation)
+                    (nnus-article-date-ut)
+                    (nnus-article-remove-leading-whitespace)
+                    (with-current-buffer abuf
+                      (let ((txt (buffer-string)))
+                        (should (string-match-p "Hello World" txt))
+                        (should (string-match-p "münchen\\.de" txt))
+                        (should (string-match-p
+                                 "Mon, 01 Dec 2025 10:00:00 UT" txt))
+                        (should-not (string-match-p "\\[wash-list\\]" txt))
+                        (should-not (string-match-p "Sig line" txt))
+                        (should (string-match-p "\\[\\+1 quoted" txt))
+                        (should-not (string-match-p "\x0c" txt))))
+                    ;; `W h' shows raw HTML source; `W h' toggles back.
+                    (nnus-article-wash-html)
+                    (with-current-buffer abuf
+                      (should (string-match-p "<p><b>Hello</b>"
+                                              (buffer-string))))
+                    (nnus-article-wash-html)
+                    ;; `W M v' shows both alternatives; `W W h' hides hdrs.
+                    (nnus-article-view-all-parts)
+                    (nnus-article-hide-headers)
+                    (with-current-buffer abuf
+                      (should-not (string-match-p "^From:"
+                                                  (buffer-string))))
+                    ;; `g' resets all transient washes cleanly.
+                    (nnus-summary-show-article)
+                    (with-current-buffer abuf
+                      (let ((txt (buffer-string)))
+                        (should (string-match-p "^From:" txt))
+                        (should (string-match-p "Uryyb" txt))))
+                    ;; `W v' enables persistent verbose headers across next.
+                    (nnus-summary-verbose-headers)
+                    (with-current-buffer abuf
+                      (should (string-match-p "yes-verbose"
+                                              (buffer-string))))
+                    (nnus-summary-caesar-message)
+                    (nnus-summary-next-article 1)
+                    (with-current-buffer abuf
+                      (let ((txt (buffer-string)))
+                        (should (string-match-p "second-verbose" txt))
+                        (should (string-match-p
+                                 "Uryyb stays unrotated" txt))))))
+                (nnus-summary-exit)))
+          (nnus-article-close)
+          (nnus-ipc-close-connection)
+          (setq nnus-article-verbose-headers nil
+                display-buffer-alist orig-alist)
           (when (and mock-srv (process-live-p mock-srv))
             (delete-process mock-srv))
           (nnus-test-stop-daemon daemon)

@@ -84,6 +84,26 @@
   :type 'boolean
   :group 'nnus)
 
+(defcustom nnus-article-date-user-format "%a, %b %d %Y %T %Z"
+  "Time format string used by `nnus-article-date-user' (`W T s')."
+  :type 'string
+  :group 'nnus)
+
+(defcustom nnus-article-verbose-headers nil
+  "When non-nil, permanently display all RFC 5322 headers (`W v')."
+  :type 'boolean
+  :group 'nnus)
+
+(defcustom nnus-article-emphasize nil
+  "When non-nil, highlight `*bold*', `/italic/', and `_underline_'."
+  :type 'boolean
+  :group 'nnus)
+
+(defcustom nnus-article-proportional-fonts nil
+  "When non-nil, use proportional fonts for rendered HTML prose."
+  :type 'boolean
+  :group 'nnus)
+
 (defvar nnus-article-buffer-name "*nnus-article*"
   "Name of the nnus Article buffer.")
 
@@ -93,6 +113,23 @@
    "[^] \t\n\r<>\"'()[{}]+\\|"
    "mailto:[^] \t\n\r<>\"'()[{}]+\\)")
   "Regexp matching clickable URLs inside article prose.")
+
+(defvar nnus-article--email-regexp
+  "\\([[:alnum:]._%+-]+@[[:alnum:].-]+\\.[[:alpha:]]\\{2,\\}\\)"
+  "Regexp matching email addresses buttonized in article headers.")
+
+(defvar nnus-article--emphasis-regexp
+  (concat
+   "\\(?:\\`\\|[ \t\n(\\[\"']\\)"
+   "\\("
+   "\\*\\(?:[[:alnum:]][^*\n]*?[[:alnum:]]\\|[[:alnum:]]\\)\\*"
+   "\\|"
+   "/\\(?:[[:alnum:]][^/\n]*?[[:alnum:]]\\|[[:alnum:]]\\)/"
+   "\\|"
+   "_\\(?:[[:alnum:]][^_\n]*?[[:alnum:]]\\|[[:alnum:]]\\)_"
+   "\\)"
+   "\\(?:\\'\\|[ \t\n.,;:!?)\"']\\)")
+  "Regexp matching `*bold*', `/italic/', and `_underline_' runs.")
 
 (defvar nnus-article--own-keys
   '("SPC" "S-SPC" "DEL" "<delete>" "h" "s" "?" "<" ">"
@@ -112,13 +149,55 @@
   "Storage residency state of the displayed article.")
 
 (defvar-local nnus-article--headers-mode 'standard
-  "Active header visibility mode (`standard' or `all').")
+  "Active header visibility mode (`standard', `all', or `none').")
 
 (defvar-local nnus-article--raw-mode nil
   "Non-nil when displaying raw RFC 5322 source.")
 
 (defvar-local nnus-article--charset nil
   "Explicit charset override string for the current display, or nil.")
+
+(defvar-local nnus-article--wash nil
+  "Declarative daemon washing options plist for the current article.")
+
+(defvar-local nnus-article--prefer nil
+  "Optional MIME preference vector overriding `article.get' defaults.")
+
+(defvar-local nnus-article--date-epoch nil
+  "Parsed Unix timestamp of the article Date header, or nil.")
+
+(defvar-local nnus-article--date-user-p nil
+  "Non-nil when `nnus-article-date-user' (`W T s') formats Date.")
+
+(defvar-local nnus-article--mime-class 0
+  "Bitmask describing MIME content classes of the current article.")
+
+(defvar-local nnus-article--highlight-headers t
+  "Non-nil when RFC 5322 headers receive semantic faces (`W H h').")
+
+(defvar-local nnus-article--highlight-citation t
+  "Non-nil when cited blocks receive quote faces (`W H c').")
+
+(defvar-local nnus-article--highlight-signature t
+  "Non-nil when signature blocks receive signature face (`W H s').")
+
+(defvar-local nnus-article--emphasis-p nil
+  "Non-nil when `*bold*', `/italic/', `_underline_' are highlighted.")
+
+(defvar-local nnus-article--buttonize-body t
+  "Non-nil when body URLs and fold toggles are clickable (`W b').")
+
+(defvar-local nnus-article--buttonize-headers nil
+  "Non-nil when header URLs and addresses are clickable (`W B').")
+
+(defvar-local nnus-article--header-attachments nil
+  "Non-nil when attachment buttons appear below headers (`W M h').")
+
+(defvar-local nnus-article--show-images t
+  "Non-nil when inline image parts are rendered (`W D W'/`W D D').")
+
+(defvar-local nnus-article--pending-att-spans nil
+  "Header attachment button spans from layout to attach.")
 
 (defvar-local nnus-article--headers nil
   "List of `[NAME VALUE]' header vectors for the current article.")
@@ -262,8 +341,9 @@ is `quote', preserve each line's own leading `>' citation prefix."
       (backward-char 1))
     (point)))
 
-(defun nnus-article--buttonize-urls (from to)
-  "Turn URLs in buffer range FROM..TO into clickable buttons."
+(defun nnus-article--buttonize-urls (from to &optional make-buttons)
+  "Collect URLs in buffer range FROM..TO and optionally buttonize.
+When MAKE-BUTTONS is non-nil, wrap matches in `nnus-article-url'."
   (save-excursion
     (goto-char from)
     (while (re-search-forward nnus-article--url-regexp to t)
@@ -273,10 +353,61 @@ is `quote', preserve each line's own leading `>' citation prefix."
         (when (> end beg)
           (unless (member url nnus-article--urls)
             (push url nnus-article--urls))
-          (when nnus-article-display-buttonized
+          (when make-buttons
             (make-text-button beg end
                               :type 'nnus-article-url
                               'nnus-url url)))))))
+
+(defun nnus-article--buttonize-emails (from to)
+  "Turn bare email addresses in buffer range FROM..TO into buttons."
+  (save-excursion
+    (goto-char from)
+    (while (re-search-forward nnus-article--email-regexp to t)
+      (let* ((beg (match-beginning 1))
+             (end (match-end 1))
+             (addr (buffer-substring-no-properties beg end)))
+        (when (and (> end beg)
+                   (not (button-at beg))
+                   (not (button-at (1- end))))
+          (let ((url (concat "mailto:" addr)))
+            (unless (member url nnus-article--urls)
+              (push url nnus-article--urls))
+            (make-text-button beg end
+                              :type 'nnus-article-url
+                              'nnus-url url)))))))
+
+(defun nnus-article--apply-emphasis (from to)
+  "Highlight `*bold*', `/italic/', and `_underline_' inside FROM..TO."
+  (save-excursion
+    (goto-char from)
+    (while (re-search-forward nnus-article--emphasis-regexp to t)
+      (let* ((beg (match-beginning 1))
+             (end (match-end 1))
+             (delim (char-after beg))
+             (face (pcase delim
+                     (?* 'nnus-article-emphasis-bold)
+                     (?/ 'nnus-article-emphasis-italic)
+                     (?_ 'nnus-article-emphasis-underline))))
+        (when (and face (> end beg)
+                   (not (button-at beg))
+                   (not (button-at (1- end))))
+          (add-face-text-property beg end face nil))
+        (goto-char end)))))
+
+(defun nnus-article--jump-part-action (button)
+  "Jump point to the body part identified by header BUTTON."
+  (let* ((pid (button-get button 'nnus-jump-part-id))
+         (pos (and pid (text-property-any
+                        (point-min) (point-max) 'nnus-part-id pid))))
+    (if pos
+        (goto-char pos)
+      (message "Part #%s is not currently displayed" pid))))
+
+(define-button-type 'nnus-article-part-jump
+  'face 'nnus-article-fold
+  'follow-link t
+  'action #'nnus-article--jump-part-action
+  'help-echo "RET or mouse-2: jump to MIME part")
 
 (defun nnus-article-collect-urls ()
   "Return the ordered list of URLs collected from `*nnus-article*'."
@@ -305,7 +436,14 @@ is `quote', preserve each line's own leading `>' citation prefix."
     (setq nnus-article--pending-header-spans nil)
     (dolist (pair headers)
       (let* ((name (if (vectorp pair) (aref pair 0) (car pair)))
-             (val (if (vectorp pair) (aref pair 1) (cdr pair)))
+             (raw-val (if (vectorp pair) (aref pair 1) (cdr pair)))
+             (val (if (and nnus-article--date-user-p
+                           (integerp nnus-article--date-epoch)
+                           (equal (downcase name) "date"))
+                      (format-time-string
+                       nnus-article-date-user-format
+                       (seconds-to-time nnus-article--date-epoch))
+                    raw-val))
              (prefix (concat name ": "))
              (wrapped (nnus-wrap-text (concat prefix val) col "  "))
              (line (concat wrapped "\n"))
@@ -341,16 +479,70 @@ is `quote', preserve each line's own leading `>' citation prefix."
             (pn (+ from (nth 1 sp)))
             (p1 (+ from (nth 2 sp)))
             (vface (nth 3 sp)))
-        (when (< p0 pn)
-          (put-text-property p0 pn 'face 'nnus-article-header-name))
-        (when (< pn p1)
-          (put-text-property pn p1 'face vface))))
+        (cond
+         ((eq vface 'nnus-article-notice)
+          (put-text-property p0 p1 'face vface))
+         (nnus-article--highlight-headers
+          (when (< p0 pn)
+            (put-text-property p0 pn 'face 'nnus-article-header-name))
+          (when (< pn p1)
+            (put-text-property pn p1 'face vface)))
+         (t
+          (put-text-property p0 p1 'face 'default)))))
+    (when nnus-article--buttonize-headers
+      (nnus-article--buttonize-urls from to t)
+      (nnus-article--buttonize-emails from to))
     (setq nnus-article--pending-header-spans nil)))
 
 (define-widget 'nnus-article-headers 'default
   "Top-level block widget rendering RFC 5322 article headers."
   :textui-layout #'nnus-article--headers-layout
   :textui-attach #'nnus-article--headers-attach)
+
+(defun nnus-article--header-attachments-layout (widget _width)
+  "Format clickable attachment summary buttons for WIDGET."
+  (let ((atts (widget-get widget :attachments))
+        (chunks (list "Attachments:"))
+        (spans nil)
+        (off (length "Attachments:")))
+    (setq nnus-article--pending-att-spans nil)
+    (dolist (part atts)
+      (let* ((pid (or (plist-get part :id) 0))
+             (name (or (plist-get part :name)
+                       (plist-get part :mime)
+                       "part"))
+             (bytes (or (plist-get part :bytes) 0))
+             (btn (format "[#%d %s (%d B)]" pid name bytes)))
+        (push " " chunks)
+        (setq off (1+ off))
+        (push (list off (+ off (length btn)) pid) spans)
+        (push btn chunks)
+        (setq off (+ off (length btn)))))
+    (push "\n\n" chunks)
+    (setq nnus-article--pending-att-spans (nreverse spans))
+    (apply #'concat (nreverse chunks))))
+
+(defun nnus-article--header-attachments-attach (widget from to)
+  "Attach header attachment summary WIDGET to FROM..TO."
+  (nnus-window-block-attach widget from to)
+  (let ((inhibit-read-only t)
+        (buffer-undo-list t))
+    (add-text-properties from to '(read-only t front-sticky t))
+    (put-text-property from to 'face 'nnus-article-attachment)
+    (dolist (sp nnus-article--pending-att-spans)
+      (let ((p0 (+ from (nth 0 sp)))
+            (p1 (+ from (nth 1 sp)))
+            (pid (nth 2 sp)))
+        (when (< p0 p1)
+          (make-text-button p0 p1
+                            :type 'nnus-article-part-jump
+                            'nnus-jump-part-id pid))))
+    (setq nnus-article--pending-att-spans nil)))
+
+(define-widget 'nnus-article-header-attachments 'default
+  "Top-level block widget listing attachment jump buttons in header."
+  :textui-layout #'nnus-article--header-attachments-layout
+  :textui-attach #'nnus-article--header-attachments-attach)
 
 (defun nnus-article--quote-face (depth)
   "Return the quote face corresponding to nesting DEPTH."
@@ -362,8 +554,15 @@ is `quote', preserve each line's own leading `>' citation prefix."
 (defun nnus-article--part-face (kind depth)
   "Return the body face for decoded part KIND and quote DEPTH."
   (pcase kind
-    ("quote" (nnus-article--quote-face depth))
-    ("signature" 'nnus-article-signature)
+    ("quote" (if nnus-article--highlight-citation
+                 (nnus-article--quote-face depth)
+               'default))
+    ("signature" (if nnus-article--highlight-signature
+                     'nnus-article-signature
+                   'default))
+    ("html-text" (if nnus-article-proportional-fonts
+                     'nnus-article-html-proportional
+                   'default))
     ("code" 'nnus-article-code)
     ("notice" 'nnus-article-notice)
     ("attachment" 'nnus-article-attachment)
@@ -393,7 +592,7 @@ is `quote', preserve each line's own leading `>' citation prefix."
       (let* ((prefix (if (equal kind "quote") 'quote nil))
              (wrapped (nnus-wrap-text text col prefix))
              (head (if (and collapsible
-                            nnus-article-display-buttonized)
+                            nnus-article--buttonize-body)
                        "[- fold]\n"
                      "")))
         (concat head wrapped
@@ -422,7 +621,7 @@ is `quote', preserve each line's own leading `>' citation prefix."
                             'nnus-part-id pid))
       (let ((body-from from))
         (when (and collapsible
-                   nnus-article-display-buttonized
+                   nnus-article--buttonize-body
                    (< (+ from 8) to))
           (make-text-button from (+ from 8)
                             :type 'nnus-article-fold
@@ -430,7 +629,10 @@ is `quote', preserve each line's own leading `>' citation prefix."
           (setq body-from (min to (+ from 9))))
         (when (< body-from to)
           (put-text-property body-from to 'face face)
-          (nnus-article--buttonize-urls body-from to))))))
+          (nnus-article--buttonize-urls
+           body-from to nnus-article--buttonize-body)
+          (when nnus-article--emphasis-p
+            (nnus-article--apply-emphasis body-from to)))))))
 
 (define-widget 'nnus-article-prose 'default
   "Top-level block widget for soft-wrapped prose, quotes, and sigs."
@@ -601,12 +803,26 @@ Unwrapped diffs and code stay verbatim; wrapped blocks wrap at WIDTH."
                   :status nnus-article--status)
             items))
     (unless nnus-article--status
+      (when nnus-article--header-attachments
+        (let ((atts (seq-filter
+                     (lambda (p)
+                       (let ((k (plist-get p :kind)))
+                         (or (equal k "attachment")
+                             (and nnus-article--show-images
+                                  (equal k "image")))))
+                     nnus-article--parts)))
+          (when atts
+            (push (list :type 'nnus-article-header-attachments
+                        :attachments atts)
+                  items))))
       (let ((first t))
         (dolist (part nnus-article--parts)
-          (unless first
-            (push (list :type 'nnus-article-sep) items))
-          (setq first nil)
-          (push (nnus-article--part-widget part) items))))
+          (unless (and (not nnus-article--show-images)
+                       (equal (plist-get part :kind) "image"))
+            (unless first
+              (push (list :type 'nnus-article-sep) items))
+            (setq first nil)
+            (push (nnus-article--part-widget part) items)))))
     (or (nreverse items)
         (list (list :type 'nnus-article-headers
                     :headers nil
@@ -660,10 +876,14 @@ When PRESERVE-POS is non-nil, keep buffer point and window start."
          'utf-8-unix)
       "")))
 
-(defun nnus-article--decode-parts (raw-parts blob raw-mode)
+(defun nnus-article--decode-parts
+    (raw-parts blob raw-mode &optional hide-citation)
   "Materialize wire RAW-PARTS and BLOB into display part plists.
-When RAW-MODE is non-nil, tag text parts as verbatim raw source."
-  (let ((out nil))
+When RAW-MODE is non-nil, tag text parts as verbatim raw source.
+HIDE-CITATION controls whether quote parts honor explicit folding."
+  (let ((out nil)
+        (force-hide (member hide-citation
+                            '("all" "maybe" "followups"))))
     (seq-doseq (wp raw-parts)
       (let* ((pid (plist-get wp :id))
              (kind (if raw-mode "raw" (or (plist-get wp :kind) "text")))
@@ -691,7 +911,8 @@ When RAW-MODE is non-nil, tag text parts as verbatim raw source."
                               oversized))
              (collapsed (or (and (equal kind "quote")
                                  fold
-                                 nnus-article-fold-quotes)
+                                 (or force-hide
+                                     nnus-article-fold-quotes))
                             oversized)))
         (push (list :id pid
                     :kind kind
@@ -710,6 +931,50 @@ When RAW-MODE is non-nil, tag text parts as verbatim raw source."
                     :text text)
               out)))
     (nreverse out)))
+
+(defun nnus-article--plist-delete (plist key)
+  "Return a copy of PLIST with KEY and its value removed."
+  (let ((out nil)
+        (tail plist))
+    (while tail
+      (let ((k (car tail))
+            (v (cadr tail)))
+        (unless (eq k key)
+          (setq out (cons v (cons k out)))))
+      (setq tail (cddr tail)))
+    (nreverse out)))
+
+(defun nnus-article--reset-transient-state ()
+  "Reset per-article washing and display toggles in current buffer."
+  (setq nnus-article--wash nil
+        nnus-article--prefer nil
+        nnus-article--date-user-p nil
+        nnus-article--headers-mode
+        (if nnus-article-verbose-headers 'all 'standard)
+        nnus-article--raw-mode nil
+        nnus-article--charset nil
+        nnus-article--highlight-headers t
+        nnus-article--highlight-citation t
+        nnus-article--highlight-signature t
+        nnus-article--emphasis-p nnus-article-emphasize
+        nnus-article--buttonize-body nnus-article-display-buttonized
+        nnus-article--buttonize-headers nil
+        nnus-article--header-attachments nil
+        nnus-article--show-images t))
+
+(defun nnus-article--wire-wash (wash)
+  "Build wire-ready `:wash' plist from buffer WASH plist, or nil."
+  (when wash
+    (let ((copy (copy-sequence wash)))
+      (when (member (plist-get copy :date) '("local" "iso" "english"))
+        (setq copy (plist-put copy :tz_offset_secs
+                              (or (car (current-time-zone)) 0))))
+      (when (and (or (eq (plist-get copy :fill_cited) t)
+                     (eq (plist-get copy :fill_long_lines) t))
+                 (null (plist-get copy :fill_column)))
+        (setq copy (plist-put copy :fill_column
+                              (max 24 (min 500 (or fill-column 70))))))
+      copy)))
 
 (defun nnus-article--ensure-buffer (summary-buf)
   "Ensure `*nnus-article*' is open in its role window for SUMMARY-BUF.
@@ -732,28 +997,36 @@ Preserves the caller's selected window."
         buf))))
 
 (defun nnus-article--apply-result
-    (buf summary-buf aid res blob headers-mode raw-mode charset)
+    (buf summary-buf aid res blob headers-mode raw-mode charset
+         &optional wash prefer preserve-pos)
   "Apply `article.get' RES and BLOB for AID into BUF and SUMMARY-BUF.
-Records HEADERS-MODE, RAW-MODE, and CHARSET on BUF and refreshes."
+Records HEADERS-MODE, RAW-MODE, CHARSET, WASH, and PREFER on BUF and
+refreshes (keeping scroll position when PRESERVE-POS is non-nil)."
   (when (buffer-live-p summary-buf)
     (with-current-buffer summary-buf
       (when (fboundp 'nnus-summary--apply-article-selection)
         (nnus-summary--apply-article-selection aid res))))
   (when (buffer-live-p buf)
     (with-current-buffer buf
-      (setq nnus-article--summary summary-buf
-            nnus-article--aid aid
-            nnus-article--state (or (plist-get res :state) 2)
-            nnus-article--headers-mode headers-mode
-            nnus-article--raw-mode (and raw-mode t)
-            nnus-article--charset charset
-            nnus-article--headers
-            (append (or (plist-get res :headers) []) nil)
-            nnus-article--parts
-            (nnus-article--decode-parts
-             (or (plist-get res :parts) []) blob raw-mode)
-            nnus-article--status nil)
-      (nnus-article--refresh-buffer buf nil))))
+      (let ((hide-cit (and wash (plist-get wash :hide_citation))))
+        (setq nnus-article--summary summary-buf
+              nnus-article--aid aid
+              nnus-article--state (or (plist-get res :state) 2)
+              nnus-article--mime-class
+              (or (plist-get res :mime_class) 0)
+              nnus-article--date-epoch (plist-get res :date_epoch)
+              nnus-article--headers-mode headers-mode
+              nnus-article--raw-mode (and raw-mode t)
+              nnus-article--charset charset
+              nnus-article--wash wash
+              nnus-article--prefer prefer
+              nnus-article--headers
+              (append (or (plist-get res :headers) []) nil)
+              nnus-article--parts
+              (nnus-article--decode-parts
+               (or (plist-get res :parts) []) blob raw-mode hide-cit)
+              nnus-article--status nil)
+        (nnus-article--refresh-buffer buf preserve-pos)))))
 
 (defun nnus-article--apply-error (buf summary-buf aid err-msg)
   "Display ERR-MSG for AID in BUF linked to SUMMARY-BUF."
@@ -771,98 +1044,121 @@ Records HEADERS-MODE, RAW-MODE, and CHARSET on BUF and refreshes."
 ;;;###autoload
 (cl-defun nnus-article-display
     (summary-buf aid &key (select t) view group headers raw
-                 charset quote-fold fetched-p sync subject on-ready)
+                 charset quote-fold fetched-p sync subject on-ready
+                 wash prefer reset-wash keep-wash preserve-pos)
   "Fetch and render article AID into `*nnus-article*' for SUMMARY-BUF.
 SELECT marks the article read/seen in VIEW or GROUP (preserving
-protected marks).  HEADERS is `standard' or `all'; RAW displays raw
-RFC 5322 source; CHARSET overrides MIME charset decoding.  When
-FETCHED-P or SYNC is non-nil (or `nnus-remote-wait-policy' waits),
-use the synchronous fast path; otherwise fetch asynchronously without
-blocking Emacs.  Optional ON-READY is called with the article buffer
-once rendering succeeds."
+protected marks).  HEADERS is `standard', `all', or `none'; RAW
+displays raw RFC 5322 source; CHARSET overrides MIME decoding; WASH
+supplies declarative washing options; PREFER overrides alternative
+MIME order; RESET-WASH clears per-article toggles while KEEP-WASH
+preserves them; PRESERVE-POS retains buffer point.  When FETCHED-P
+or SYNC is non-nil (or `nnus-remote-wait-policy' waits), use the
+synchronous fast path; otherwise fetch asynchronously without
+blocking Emacs.  Optional ON-READY runs with the article buffer once
+rendering succeeds."
   (let* ((buf (nnus-article--ensure-buffer summary-buf))
-         (eff-headers
-          (or headers
-              (with-current-buffer buf nnus-article--headers-mode)
-              'standard))
-         (eff-qf (if (null quote-fold)
-                     nnus-article-fold-quotes
-                   (not (eq quote-fold :false))))
-         (params (list :aid aid
-                       :headers (if (eq eff-headers 'all)
-                                    "all"
-                                  "standard")
-                       :raw (if raw t :false)
-                       :quote_fold (if eff-qf t :false)
-                       :select (if select t :false)
-                       :fetch t))
-         (seq nil)
-         (do-sync (or sync
-                      fetched-p
-                      (and (fboundp 'nnus-ipc-should-wait-p)
-                           (nnus-ipc-should-wait-p t nil)))))
-    (when view
-      (setq params (plist-put params :view view)))
-    (when group
-      (setq params (plist-put params :group group)))
-    (when (and (stringp charset) (not (string-empty-p charset)))
-      (setq params (plist-put params :charset charset)))
+         (same-aid (eql aid (with-current-buffer buf nnus-article--aid)))
+         (eff-headers nil)
+         (eff-wash nil)
+         (eff-prefer nil))
     (with-current-buffer buf
-      (setq nnus-article--request-seq
-            (1+ nnus-article--request-seq)
-            seq nnus-article--request-seq))
-    (if do-sync
-        (condition-case err
-            (let* ((reply (nnus-ipc-call "article.get" params))
-                   (res (car reply))
-                   (blob (cdr reply)))
-              (nnus-article--apply-result
-               buf summary-buf aid res blob
-               eff-headers raw charset)
-              (when (functionp on-ready)
-                (funcall on-ready buf))
-              t)
-          (nnus-ipc-rpc-error
-           (nnus-article--apply-error
-            buf summary-buf aid (or (nth 2 err) "RPC error"))
-           nil))
+      (when (and (not keep-wash) (or reset-wash (not same-aid)))
+        (nnus-article--reset-transient-state))
+      (setq eff-headers
+            (or headers
+                (if (and (not keep-wash) (not same-aid))
+                    (if nnus-article-verbose-headers 'all 'standard)
+                  nnus-article--headers-mode)
+                (if nnus-article-verbose-headers 'all 'standard))
+            eff-wash (if wash wash nnus-article--wash)
+            eff-prefer (or prefer nnus-article--prefer)))
+    (let* ((eff-qf (if (null quote-fold)
+                       nnus-article-fold-quotes
+                     (not (eq quote-fold :false))))
+           (wire-wash (nnus-article--wire-wash eff-wash))
+           (params (list :aid aid
+                         :headers (pcase eff-headers
+                                    ('all "all")
+                                    ('none "none")
+                                    (_ "standard"))
+                         :raw (if raw t :false)
+                         :quote_fold (if eff-qf t :false)
+                         :select (if select t :false)
+                         :fetch t))
+           (seq nil)
+           (do-sync (or sync
+                        fetched-p
+                        (and (fboundp 'nnus-ipc-should-wait-p)
+                             (nnus-ipc-should-wait-p t nil)))))
+      (when view
+        (setq params (plist-put params :view view)))
+      (when group
+        (setq params (plist-put params :group group)))
+      (when (and (stringp charset) (not (string-empty-p charset)))
+        (setq params (plist-put params :charset charset)))
+      (when wire-wash
+        (setq params (plist-put params :wash wire-wash)))
+      (when eff-prefer
+        (setq params (plist-put params :prefer eff-prefer)))
       (with-current-buffer buf
-        (setq nnus-article--aid aid
-              nnus-article--headers nil
-              nnus-article--parts nil
-              nnus-article--status
-              (format "[Fetching article %d%s...]"
-                      aid
-                      (if (and (stringp subject)
-                               (not (string-empty-p subject)))
-                          (format ": %s" subject)
-                        "")))
-        (nnus-article--refresh-buffer buf nil))
-      (nnus-ipc-call-async
-       "article.get" params
-       (lambda (res blob)
-         (when (buffer-live-p summary-buf)
-           (with-current-buffer summary-buf
-             (when (fboundp 'nnus-summary--apply-article-selection)
-               (nnus-summary--apply-article-selection aid res))))
-         (when (and (buffer-live-p buf)
-                    (eql seq (buffer-local-value
-                              'nnus-article--request-seq buf)))
-           (nnus-article--apply-result
-            buf summary-buf aid res blob
-            eff-headers raw charset)
-           (when (functionp on-ready)
-             (funcall on-ready buf))))
-       (lambda (err-obj)
-         (when (and (buffer-live-p buf)
-                    (eql seq (buffer-local-value
-                              'nnus-article--request-seq buf)))
-           (nnus-article--apply-error
-            buf summary-buf aid
-            (or (plist-get err-obj :msg)
-                (plist-get err-obj :code)
-                "fetch failed")))))
-      'pending)))
+        (setq nnus-article--request-seq
+              (1+ nnus-article--request-seq)
+              seq nnus-article--request-seq))
+      (if do-sync
+          (condition-case err
+              (let* ((reply (nnus-ipc-call "article.get" params))
+                     (res (car reply))
+                     (blob (cdr reply)))
+                (nnus-article--apply-result
+                 buf summary-buf aid res blob
+                 eff-headers raw charset
+                 eff-wash eff-prefer preserve-pos)
+                (when (functionp on-ready)
+                  (funcall on-ready buf))
+                t)
+            (nnus-ipc-rpc-error
+             (nnus-article--apply-error
+              buf summary-buf aid (or (nth 2 err) "RPC error"))
+             nil))
+        (with-current-buffer buf
+          (setq nnus-article--aid aid
+                nnus-article--headers nil
+                nnus-article--parts nil
+                nnus-article--status
+                (format "[Fetching article %d%s...]"
+                        aid
+                        (if (and (stringp subject)
+                                 (not (string-empty-p subject)))
+                            (format ": %s" subject)
+                          "")))
+          (nnus-article--refresh-buffer buf nil))
+        (nnus-ipc-call-async
+         "article.get" params
+         (lambda (res blob)
+           (when (buffer-live-p summary-buf)
+             (with-current-buffer summary-buf
+               (when (fboundp 'nnus-summary--apply-article-selection)
+                 (nnus-summary--apply-article-selection aid res))))
+           (when (and (buffer-live-p buf)
+                      (eql seq (buffer-local-value
+                                'nnus-article--request-seq buf)))
+             (nnus-article--apply-result
+              buf summary-buf aid res blob
+              eff-headers raw charset
+              eff-wash eff-prefer preserve-pos)
+             (when (functionp on-ready)
+               (funcall on-ready buf))))
+         (lambda (err-obj)
+           (when (and (buffer-live-p buf)
+                      (eql seq (buffer-local-value
+                                'nnus-article--request-seq buf)))
+             (nnus-article--apply-error
+              buf summary-buf aid
+              (or (plist-get err-obj :msg)
+                  (plist-get err-obj :code)
+                  "fetch failed")))))
+        'pending))))
 
 (defun nnus-article-close ()
   "Close `*nnus-article*' and remove its dedicated role window."
@@ -873,6 +1169,877 @@ once rendering succeeds."
       (delete-window awin))
     (when (buffer-live-p abuf)
       (kill-buffer abuf))))
+
+;;;; Declarative article washing and display toggles
+
+(defun nnus-article--wash-context ()
+  "Return `(SUMMARY-BUF ART-BUF AID SAME-P FETCHED-P)' for washing.
+Signals `user-error' if no article is selected or under Summary point."
+  (let* ((sum
+          (cond
+           ((derived-mode-p 'nnus-summary-mode) (current-buffer))
+           ((derived-mode-p 'nnus-article-mode) nnus-article--summary)
+           (t (get-buffer nnus-summary-buffer-name))))
+         (existing (get-buffer nnus-article-buffer-name))
+         (aid
+          (cond
+           ((derived-mode-p 'nnus-summary-mode)
+            (nnus-summary--aid-at-point))
+           ((derived-mode-p 'nnus-article-mode) nnus-article--aid)
+           ((buffer-live-p existing)
+            (buffer-local-value 'nnus-article--aid existing))
+           ((buffer-live-p sum)
+            (with-current-buffer sum (nnus-summary--aid-at-point)))
+           (t nil))))
+    (unless aid
+      (user-error "No article selected"))
+    (let* ((abuf (nnus-article--ensure-buffer sum))
+           (same-p (and (eql aid (buffer-local-value
+                                  'nnus-article--aid abuf))
+                        (null (buffer-local-value
+                               'nnus-article--status abuf))))
+           (fetched-p
+            (or (and same-p
+                     (>= (buffer-local-value
+                          'nnus-article--state abuf)
+                         2))
+                (and (buffer-live-p sum)
+                     (with-current-buffer sum
+                       (let ((row (nnus-summary--row-at-point)))
+                         (and row
+                              (eql (nnus-summary--row-aid row) aid)
+                              (/= (logand
+                                   (nnus-summary--row-mflags row)
+                                   nnus-summary--mflag-fetched)
+                                  0))))))))
+      (unless same-p
+        (with-current-buffer abuf
+          (nnus-article--reset-transient-state)))
+      (list sum abuf aid same-p fetched-p))))
+
+(defun nnus-article--redisplay-washed (ctx &optional preserve-pos)
+  "Redisplay the article described by CTX using current wash state.
+When PRESERVE-POS is non-nil, keep `*nnus-article*' scroll position."
+  (let* ((sum (nth 0 ctx))
+         (abuf (nth 1 ctx))
+         (aid (nth 2 ctx))
+         (same-p (nth 3 ctx))
+         (fetched-p (nth 4 ctx))
+         (view (and (buffer-live-p sum)
+                    (buffer-local-value 'nnus-summary--view sum)))
+         (gid (and (buffer-live-p sum)
+                   (buffer-local-value 'nnus-summary--gid sum)))
+         (hdrs (buffer-local-value 'nnus-article--headers-mode abuf))
+         (cs (buffer-local-value 'nnus-article--charset abuf))
+         (wash (buffer-local-value 'nnus-article--wash abuf))
+         (pref (buffer-local-value 'nnus-article--prefer abuf)))
+    (nnus-article-display
+     sum aid
+     :select (not same-p)
+     :view view
+     :group gid
+     :headers hdrs
+     :raw nil
+     :charset cs
+     :wash wash
+     :prefer pref
+     :keep-wash t
+     :preserve-pos (and same-p preserve-pos)
+     :fetched-p fetched-p)))
+
+(defun nnus-article--wash-bool-target (cur arg)
+  "Compute desired boolean value from current CUR and prefix ARG."
+  (cond
+   ((null arg) (not cur))
+   ((and (integerp arg) (<= arg 0)) nil)
+   ((eq arg '-) nil)
+   (t t)))
+
+(defun nnus-article--toggle-wash-bool (key label &optional arg)
+  "Toggle daemon wash boolean KEY, redisplay, and report LABEL.
+Optional prefix ARG forces on (positive) or off (non-positive)."
+  (let* ((ctx (nnus-article--wash-context))
+         (abuf (nth 1 ctx))
+         (next nil))
+    (with-current-buffer abuf
+      (let ((cur (eq (plist-get nnus-article--wash key) t)))
+        (setq next (nnus-article--wash-bool-target cur arg))
+        (setq nnus-article--wash
+              (if next
+                  (plist-put (copy-sequence nnus-article--wash) key t)
+                (nnus-article--plist-delete nnus-article--wash key)))))
+    (nnus-article--redisplay-washed ctx t)
+    (message "%s: %s" label (if next "on" "off"))
+    next))
+
+(defun nnus-article--set-wash-date (mode label)
+  "Set daemon wash date format to MODE and report LABEL."
+  (let* ((ctx (nnus-article--wash-context))
+         (abuf (nth 1 ctx)))
+    (with-current-buffer abuf
+      (setq nnus-article--date-user-p nil
+            nnus-article--wash
+            (plist-put (copy-sequence nnus-article--wash) :date mode)))
+    (nnus-article--redisplay-washed ctx t)
+    (message "Article date format: %s" label)))
+
+(defun nnus-article--set-header-fold (mode label)
+  "Set daemon wash header folding mode to MODE and report LABEL."
+  (let* ((ctx (nnus-article--wash-context))
+         (abuf (nth 1 ctx)))
+    (with-current-buffer abuf
+      (setq nnus-article--wash
+            (plist-put (copy-sequence nnus-article--wash)
+                       :header_fold mode)))
+    (nnus-article--redisplay-washed ctx t)
+    (message "Article headers: %s" label)))
+
+(defun nnus-article--toggle-hide-citation (mode label &optional arg)
+  "Toggle citation hiding MODE (`all', `maybe', `followups') with ARG.
+LABEL describes the active hiding scope."
+  (let* ((ctx (nnus-article--wash-context))
+         (abuf (nth 1 ctx))
+         (next nil))
+    (with-current-buffer abuf
+      (let ((cur (plist-get nnus-article--wash :hide_citation)))
+        (setq next
+              (cond
+               ((and (integerp arg) (< arg 0)) "show")
+               ((eq arg '-) "show")
+               ((and arg (not (equal arg 0))) mode)
+               ((equal cur mode) "show")
+               (t mode)))
+        (setq nnus-article--wash
+              (plist-put (copy-sequence nnus-article--wash)
+                         :hide_citation next))))
+    (nnus-article--redisplay-washed ctx t)
+    (message "%s: %s" label (if (equal next "show") "shown" "hidden"))
+    next))
+
+(defun nnus-article--toggle-display-var (var-sym label &optional arg)
+  "Toggle pure-display buffer-local VAR-SYM in `*nnus-article*'.
+Reports LABEL and honors numeric prefix ARG without issuing an RPC
+when the current article is already rendered."
+  (let* ((ctx (nnus-article--wash-context))
+         (abuf (nth 1 ctx))
+         (same-p (nth 3 ctx))
+         (next nil))
+    (with-current-buffer abuf
+      (setq next (nnus-article--wash-bool-target
+                  (symbol-value var-sym) arg))
+      (set var-sym next))
+    (if same-p
+        (nnus-article--refresh-buffer abuf t)
+      (nnus-article--redisplay-washed ctx nil))
+    (message "%s: %s" label (if next "on" "off"))
+    next))
+
+(defun nnus-article--apply-caesar (&optional arg)
+  "Apply or toggle Caesar cipher rotation by ARG (default 13)."
+  (let* ((ctx (nnus-article--wash-context))
+         (abuf (nth 1 ctx))
+         (shift (if arg
+                    (mod (prefix-numeric-value arg) 26)
+                  13))
+         (active nil))
+    (with-current-buffer abuf
+      (let ((cur (plist-get nnus-article--wash :caesar)))
+        (cond
+         ((or (= shift 0) (and (null arg) (eql cur 13)))
+          (setq nnus-article--wash
+                (nnus-article--plist-delete
+                 nnus-article--wash :caesar)
+                active nil))
+         (t
+          (setq nnus-article--wash
+                (plist-put (copy-sequence nnus-article--wash)
+                           :caesar shift)
+                active shift)))))
+    (nnus-article--redisplay-washed ctx t)
+    (if active
+        (message "Caesar rotation: +%d" active)
+      (message "Caesar rotation: off"))
+    active))
+
+(defun nnus-article--apply-headers-mode (mode)
+  "Switch `*nnus-article*' header visibility to MODE and redisplay."
+  (let* ((ctx (nnus-article--wash-context))
+         (abuf (nth 1 ctx)))
+    (with-current-buffer abuf
+      (setq nnus-article--headers-mode mode))
+    (nnus-article--redisplay-washed ctx t)))
+
+;; Whitespace & empty-line washing (`W E *`).
+
+;;;###autoload
+(defun nnus-article-remove-leading-whitespace (&optional arg)
+  "Collapse excessive whitespace in article headers (`W E w').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (nnus-article--toggle-wash-bool
+   :remove_header_whitespace "Header whitespace cleanup" arg))
+
+;;;###autoload
+(defun nnus-article-strip-trailing-space (&optional arg)
+  "Strip trailing spaces from body lines (`W E e').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (nnus-article--toggle-wash-bool
+   :trailing_space "Strip trailing space" arg))
+
+;;;###autoload
+(defun nnus-article-strip-leading-space (&optional arg)
+  "Strip leading spaces from body lines (`W E s').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (nnus-article--toggle-wash-bool
+   :leading_space "Strip leading space" arg))
+
+;;;###autoload
+(defun nnus-article-strip-all-blank-lines (&optional arg)
+  "Strip all blank lines from article prose (`W E A').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (nnus-article--toggle-wash-bool
+   :all_blank_lines "Strip all blank lines" arg))
+
+;;;###autoload
+(defun nnus-article-strip-blank-lines (&optional arg)
+  "Strip leading, trailing, and duplicate blank lines (`W E a').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (nnus-article--toggle-wash-bool
+   :blank_lines "Strip blank lines" arg))
+
+;;;###autoload
+(defun nnus-article-strip-multiple-blank-lines (&optional arg)
+  "Collapse consecutive blank lines into single blanks (`W E m').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (nnus-article--toggle-wash-bool
+   :multiple_blank_lines "Collapse blank lines" arg))
+
+;;;###autoload
+(defun nnus-article-strip-leading-blank-lines (&optional arg)
+  "Strip leading blank lines from article prose (`W E l').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (nnus-article--toggle-wash-bool
+   :leading_blank "Strip leading blank lines" arg))
+
+;;;###autoload
+(defun nnus-article-remove-trailing-blank-lines (&optional arg)
+  "Strip trailing blank lines from article prose (`W E t').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (nnus-article--toggle-wash-bool
+   :trailing_blank "Strip trailing blank lines" arg))
+
+;; Date formatting washing (`W T *`).
+
+;;;###autoload
+(defun nnus-article-date-user ()
+  "Format the Date header using `nnus-article-date-user-format'."
+  (interactive)
+  (let* ((ctx (nnus-article--wash-context))
+         (abuf (nth 1 ctx))
+         (same-p (nth 3 ctx)))
+    (with-current-buffer abuf
+      (setq nnus-article--date-user-p t
+            nnus-article--wash
+            (nnus-article--plist-delete nnus-article--wash :date)))
+    (if same-p
+        (nnus-article--refresh-buffer abuf t)
+      (nnus-article--redisplay-washed ctx nil))
+    (message "Article date format: user")))
+
+;;;###autoload
+(defun nnus-article-date-iso8601 ()
+  "Format the Date header in compact ISO-8601 form (`W T i')."
+  (interactive)
+  (nnus-article--set-wash-date "iso" "ISO-8601"))
+
+;;;###autoload
+(defun nnus-article-date-original ()
+  "Display the original raw Date header string (`W T o')."
+  (interactive)
+  (nnus-article--set-wash-date "orig" "original"))
+
+;;;###autoload
+(defun nnus-article-date-lapsed ()
+  "Display the Date header as relative elapsed time (`W T e')."
+  (interactive)
+  (nnus-article--set-wash-date "lapsed" "lapsed"))
+
+;;;###autoload
+(defun nnus-article-date-english ()
+  "Display the Date header in readable English prose (`W T p')."
+  (interactive)
+  (nnus-article--set-wash-date "english" "English"))
+
+;;;###autoload
+(defun nnus-article-date-local ()
+  "Display the Date header converted to local time (`W T l')."
+  (interactive)
+  (nnus-article--set-wash-date "local" "local"))
+
+;;;###autoload
+(defun nnus-article-date-ut ()
+  "Display the Date header converted to Universal Time (`W T u/z')."
+  (interactive)
+  (nnus-article--set-wash-date "ut" "UT"))
+
+;; MIME washing (`W M *`).
+
+;;;###autoload
+(defun nnus-article-view-all-parts (&optional arg)
+  "Toggle showing every branch of `multipart/alternative' (`W M v').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (nnus-article--toggle-wash-bool
+   :view_all_parts "View all MIME alternatives" arg))
+
+;;;###autoload
+(defun nnus-article-buttonize-attachments-in-header (&optional arg)
+  "Toggle clickable attachment buttons below headers (`W M h').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (nnus-article--toggle-display-var
+   'nnus-article--header-attachments "Header attachment buttons" arg))
+
+;;;###autoload
+(defun nnus-article-decode-charset (&optional charset)
+  "Redisplay the current article using explicit CHARSET (`W M c')."
+  (interactive
+   (list (completing-read
+          "Charset override: "
+          '("utf-8" "gbk" "gb18030" "big5" "iso-8859-1"
+            "windows-1252" "shift_jis" "euc-jp" "euc-kr" "koi8-r")
+          nil nil)))
+  (let* ((ctx (nnus-article--wash-context))
+         (abuf (nth 1 ctx))
+         (val (and (stringp charset) (string-trim charset))))
+    (with-current-buffer abuf
+      (setq nnus-article--charset
+            (if (and val (not (string-empty-p val))) val nil)))
+    (nnus-article--redisplay-washed ctx t)
+    (message "Article charset: %s"
+             (or (buffer-local-value 'nnus-article--charset abuf)
+                 "auto"))))
+
+;;;###autoload
+(defun nnus-article-decode-mime-words (&optional arg)
+  "Toggle RFC 2047 MIME encoded-word decoding (`W M w').
+With prefix ARG, positive enables decoding and non-positive shows
+raw undecoded header words."
+  (interactive "P")
+  (let* ((ctx (nnus-article--wash-context))
+         (abuf (nth 1 ctx))
+         (next nil))
+    (with-current-buffer abuf
+      (let ((cur (not (eq (plist-get nnus-article--wash
+                                     :decode_mime_words)
+                          :false))))
+        (setq next (nnus-article--wash-bool-target cur arg))
+        (setq nnus-article--wash
+              (if next
+                  (nnus-article--plist-delete
+                   nnus-article--wash :decode_mime_words)
+                (plist-put (copy-sequence nnus-article--wash)
+                           :decode_mime_words :false)))))
+    (nnus-article--redisplay-washed ctx t)
+    (message "MIME word decoding: %s" (if next "on" "off"))
+    next))
+
+;; Display & image washing (`W D *`).
+
+;;;###autoload
+(defun nnus-article-toggle-fonts (&optional arg)
+  "Toggle proportional fonts for rendered HTML prose (`W D F').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (let* ((ctx (nnus-article--wash-context))
+         (abuf (nth 1 ctx))
+         (same-p (nth 3 ctx))
+         (next (nnus-article--wash-bool-target
+                nnus-article-proportional-fonts arg)))
+    (setq nnus-article-proportional-fonts next)
+    (if same-p
+        (nnus-article--refresh-buffer abuf t)
+      (nnus-article--redisplay-washed ctx nil))
+    (message "HTML proportional fonts: %s" (if next "on" "off"))
+    next))
+
+;;;###autoload
+(defun nnus-article-show-images ()
+  "Show inline images in `*nnus-article*' (`W D W')."
+  (interactive)
+  (let* ((ctx (nnus-article--wash-context))
+         (abuf (nth 1 ctx))
+         (same-p (nth 3 ctx))
+         (need-fetch nil))
+    (with-current-buffer abuf
+      (setq need-fetch
+            (and (eq (plist-get nnus-article--wash :remove_images) t)
+                 (not (seq-some
+                       (lambda (p)
+                         (equal (plist-get p :kind) "image"))
+                       nnus-article--parts)))
+            nnus-article--show-images t
+            nnus-article--wash
+            (nnus-article--plist-delete
+             nnus-article--wash :remove_images)))
+    (if (and same-p (not need-fetch))
+        (nnus-article--refresh-buffer abuf t)
+      (nnus-article--redisplay-washed ctx t))
+    (message "Article inline images: shown")))
+
+;;;###autoload
+(defun nnus-article-remove-images ()
+  "Remove inline images from `*nnus-article*' (`W D D')."
+  (interactive)
+  (let* ((ctx (nnus-article--wash-context))
+         (abuf (nth 1 ctx))
+         (same-p (nth 3 ctx)))
+    (with-current-buffer abuf
+      (setq nnus-article--show-images nil
+            nnus-article--wash
+            (plist-put (copy-sequence nnus-article--wash)
+                       :remove_images t)))
+    (if same-p
+        (nnus-article--refresh-buffer abuf t)
+      (nnus-article--redisplay-washed ctx nil))
+    (message "Article inline images: hidden")))
+
+;;;###autoload
+(defun nnus-article-emojize-symbols (&optional arg)
+  "Toggle emoji presentation on supported Unicode symbols (`W D e').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (nnus-article--toggle-wash-bool
+   :emojize "Emoji presentation" arg))
+
+;; Header folding (`W G *`).
+
+;;;###autoload
+(defun nnus-article-fold-newsgroups ()
+  "Fold Newsgroups and Followup-To headers (`W G n')."
+  (interactive)
+  (nnus-article--set-header-fold "fold_newsgroups" "folded newsgroups"))
+
+;;;###autoload
+(defun nnus-article-unfold-headers ()
+  "Unfold multi-line RFC 5322 headers into single lines (`W G u')."
+  (interactive)
+  (nnus-article--set-header-fold "unfold" "unfolded"))
+
+;;;###autoload
+(defun nnus-article-fold-headers ()
+  "Fold long RFC 5322 headers across continuation lines (`W G f')."
+  (interactive)
+  (nnus-article--set-header-fold "fold" "folded"))
+
+;; Highlight toggles (`W H *`, pure display zero-RPC).
+
+;;;###autoload
+(defun nnus-article-highlight-signature (&optional arg)
+  "Toggle signature block highlighting (`W H s').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (nnus-article--toggle-display-var
+   'nnus-article--highlight-signature "Signature highlight" arg))
+
+;;;###autoload
+(defun nnus-article-highlight-citation (&optional arg)
+  "Toggle cited passage highlighting (`W H c').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (nnus-article--toggle-display-var
+   'nnus-article--highlight-citation "Citation highlight" arg))
+
+;;;###autoload
+(defun nnus-article-highlight-headers (&optional arg)
+  "Toggle RFC 5322 header highlighting (`W H h').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (nnus-article--toggle-display-var
+   'nnus-article--highlight-headers "Header highlight" arg))
+
+;;;###autoload
+(defun nnus-article-highlight (&optional arg)
+  "Toggle header, citation, and signature highlighting (`W H a').
+With prefix ARG, positive enables all and non-positive disables all."
+  (interactive "P")
+  (let* ((ctx (nnus-article--wash-context))
+         (abuf (nth 1 ctx))
+         (same-p (nth 3 ctx))
+         (next nil))
+    (with-current-buffer abuf
+      (let ((all-on (and nnus-article--highlight-headers
+                         nnus-article--highlight-citation
+                         nnus-article--highlight-signature)))
+        (setq next (nnus-article--wash-bool-target all-on arg)
+              nnus-article--highlight-headers next
+              nnus-article--highlight-citation next
+              nnus-article--highlight-signature next)))
+    (if same-p
+        (nnus-article--refresh-buffer abuf t)
+      (nnus-article--redisplay-washed ctx nil))
+    (message "Article highlighting: %s" (if next "on" "off"))
+    next))
+
+;; Hiding washes (`W W *`).
+
+;;;###autoload
+(defun nnus-article-hide-citation (&optional arg)
+  "Toggle collapsing all cited passages (`W W c').
+With positive ARG, fold all quotes; with negative ARG, expand them."
+  (interactive "P")
+  (nnus-article--toggle-hide-citation "all" "Cited text" arg))
+
+;;;###autoload
+(defun nnus-article-hide-citation-maybe (&optional arg)
+  "Toggle collapsing attributed cited passages.
+With positive ARG, fold attributed quotes; negative expands them."
+  (interactive "P")
+  (nnus-article--toggle-hide-citation
+   "maybe" "Attributed cited text" arg))
+
+;;;###autoload
+(defun nnus-article-hide-citation-in-followups (&optional arg)
+  "Toggle collapsing citations in followup articles (`W W C').
+With positive ARG, fold followup quotes; negative expands them."
+  (interactive "P")
+  (nnus-article--toggle-hide-citation
+   "followups" "Followup cited text" arg))
+
+;;;###autoload
+(defun nnus-article-hide-signature (&optional arg)
+  "Toggle hiding article signature blocks (`W W s').
+With prefix ARG, positive hides and non-positive restores."
+  (interactive "P")
+  (nnus-article--toggle-wash-bool
+   :signature_hide "Hide signature" arg))
+
+;;;###autoload
+(defun nnus-article-hide-pem (&optional arg)
+  "Toggle hiding inline PEM and OpenPGP armor blocks (`W W P').
+With prefix ARG, positive hides and non-positive restores."
+  (interactive "P")
+  (nnus-article--toggle-wash-bool
+   :hide_pem "Hide PEM/PGP armor" arg))
+
+;;;###autoload
+(defun nnus-article-strip-banner (&optional arg)
+  "Toggle stripping mailing-list footer banners (`W W B').
+With prefix ARG, positive strips and non-positive restores."
+  (interactive "P")
+  (nnus-article--toggle-wash-bool
+   :strip_banner "Strip banner" arg))
+
+;;;###autoload
+(defun nnus-article-hide-list-identifiers (&optional arg)
+  "Toggle hiding mailing-list `[tag]' prefixes in Subject (`W W l').
+With prefix ARG, positive hides and non-positive restores."
+  (interactive "P")
+  (nnus-article--toggle-wash-bool
+   :hide_list_identifiers "Hide list identifiers" arg))
+
+;;;###autoload
+(defun nnus-article-hide-boring-headers (&optional arg)
+  "Hide boring headers by switching to standard header mode (`W W b').
+With negative prefix ARG, show all RFC 5322 headers instead."
+  (interactive "P")
+  (let* ((ctx (nnus-article--wash-context))
+         (abuf (nth 1 ctx))
+         (next (if (or (eq arg '-) (and (integerp arg) (< arg 0)))
+                   'all
+                 'standard)))
+    (with-current-buffer abuf
+      (setq nnus-article--headers-mode next))
+    (nnus-article--redisplay-washed ctx t)
+    (message "Article headers: %s" next)))
+
+;;;###autoload
+(defun nnus-article-hide-headers (&optional arg)
+  "Toggle hiding all RFC 5322 headers (`W W h').
+With positive ARG, hide headers; with negative ARG, restore them."
+  (interactive "P")
+  (let* ((ctx (nnus-article--wash-context))
+         (abuf (nth 1 ctx))
+         (next nil))
+    (with-current-buffer abuf
+      (let* ((hidden (eq nnus-article--headers-mode 'none))
+             (hide-p (nnus-article--wash-bool-target hidden arg)))
+        (setq next (if hide-p
+                       'none
+                     (if nnus-article-verbose-headers 'all 'standard))
+              nnus-article--headers-mode next)))
+    (nnus-article--redisplay-washed ctx t)
+    (message "Article headers: %s" next)))
+
+;;;###autoload
+(defun nnus-article-hide (&optional arg)
+  "Toggle hiding gruft (headers, quotes, sig, PEM, banners) (`W W a').
+With positive ARG, hide all gruft; with negative ARG, restore."
+  (interactive "P")
+  (let* ((ctx (nnus-article--wash-context))
+         (abuf (nth 1 ctx))
+         (hide-p nil))
+    (with-current-buffer abuf
+      (let ((active
+             (and (eq (plist-get nnus-article--wash :signature_hide) t)
+                  (eq (plist-get nnus-article--wash :hide_pem) t)
+                  (eq (plist-get nnus-article--wash :strip_banner) t))))
+        (setq hide-p (nnus-article--wash-bool-target active arg))
+        (if hide-p
+            (let ((w (copy-sequence nnus-article--wash)))
+              (setq w (plist-put w :hide_citation "all")
+                    w (plist-put w :signature_hide t)
+                    w (plist-put w :hide_pem t)
+                    w (plist-put w :strip_banner t)
+                    w (plist-put w :hide_list_identifiers t)
+                    nnus-article--wash w
+                    nnus-article--headers-mode 'standard))
+          (let ((w nnus-article--wash))
+            (dolist (k '(:signature_hide :hide_pem :strip_banner
+                                         :hide_list_identifiers))
+              (setq w (nnus-article--plist-delete w k)))
+            (setq w (plist-put (copy-sequence w)
+                               :hide_citation "show")
+                  nnus-article--wash w
+                  nnus-article--headers-mode
+                  (if nnus-article-verbose-headers 'all 'standard))))))
+    (nnus-article--redisplay-washed ctx t)
+    (message "Hide article gruft: %s" (if hide-p "on" "off"))
+    hide-p))
+
+;; Outlook deuglification (`W Y *`).
+
+;;;###autoload
+(defun nnus-article-outlook-deuglify (&optional arg)
+  "Toggle full Outlook deuglification (unwrap, attrib, cite) (`W Y f').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (let* ((ctx (nnus-article--wash-context))
+         (abuf (nth 1 ctx))
+         (next nil))
+    (with-current-buffer abuf
+      (let ((cur (and (eq (plist-get nnus-article--wash
+                                     :outlook_unwrap)
+                          t)
+                      (eq (plist-get nnus-article--wash
+                                     :outlook_attribution)
+                          t)
+                      (eq (plist-get nnus-article--wash
+                                     :outlook_citation)
+                          t))))
+        (setq next (nnus-article--wash-bool-target cur arg))
+        (if next
+            (let ((w (copy-sequence nnus-article--wash)))
+              (setq w (plist-put w :outlook_unwrap t)
+                    w (plist-put w :outlook_attribution t)
+                    w (plist-put w :outlook_citation t)
+                    nnus-article--wash w))
+          (let ((w nnus-article--wash))
+            (dolist (k '(:outlook_unwrap :outlook_attribution
+                                         :outlook_citation))
+              (setq w (nnus-article--plist-delete w k)))
+            (setq nnus-article--wash w)))))
+    (nnus-article--redisplay-washed ctx t)
+    (message "Outlook deuglify: %s" (if next "on" "off"))
+    next))
+
+;;;###autoload
+(defun nnus-article-outlook-rearrange-citation (&optional arg)
+  "Toggle Outlook top-posted citation rearrangement (`W Y c').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (nnus-article--toggle-wash-bool
+   :outlook_citation "Outlook rearrange citation" arg))
+
+;;;###autoload
+(defun nnus-article-outlook-repair-attribution (&optional arg)
+  "Toggle Outlook attribution repair (`W Y a').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (nnus-article--toggle-wash-bool
+   :outlook_attribution "Outlook repair attribution" arg))
+
+;;;###autoload
+(defun nnus-article-outlook-unwrap-lines (&optional arg)
+  "Toggle unwrapping broken Outlook citation lines (`W Y u').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (nnus-article--toggle-wash-bool
+   :outlook_unwrap "Outlook unwrap citation lines" arg))
+
+;; Single-key article washing commands (`W <x>`).
+
+;;;###autoload
+(defun nnus-article-wash-html (&optional arg)
+  "Toggle between rendered HTML text and raw HTML source (`W h').
+With positive ARG, show raw HTML source; with non-positive ARG, show
+rendered HTML."
+  (interactive "P")
+  (let* ((ctx (nnus-article--wash-context))
+         (abuf (nth 1 ctx))
+         (next nil))
+    (with-current-buffer abuf
+      (let* ((cur (eq (plist-get nnus-article--wash :html_source) t))
+             (has-html-part
+              (seq-some (lambda (p)
+                          (equal (plist-get p :mime) "text/html"))
+                        nnus-article--parts)))
+        (setq next (nnus-article--wash-bool-target cur arg))
+        (setq nnus-article--wash
+              (if next
+                  (plist-put (copy-sequence nnus-article--wash)
+                             :html_source t)
+                (nnus-article--plist-delete
+                 nnus-article--wash :html_source)))
+        (cond
+         ((and next (not has-html-part))
+          (setq nnus-article--prefer ["text/html" "text/plain"]))
+         ((not next)
+          (setq nnus-article--prefer nil)))))
+    (nnus-article--redisplay-washed ctx t)
+    (message "HTML view: %s" (if next "raw source" "rendered"))
+    next))
+
+;;;###autoload
+(defun nnus-article-treat-non-ascii (&optional arg)
+  "Toggle transliterating non-ASCII Unicode characters (`W U').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (nnus-article--toggle-wash-bool
+   :non_ascii "Non-ASCII transliteration" arg))
+
+;;;###autoload
+(defun nnus-article-treat-smartquotes (&optional arg)
+  "Toggle replacing smartquotes and C1 punctuation (`W d').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (nnus-article--toggle-wash-bool
+   :smartquotes "Smartquotes translation" arg))
+
+;;;###autoload
+(defun nnus-article-strip-headers-in-body (&optional arg)
+  "Toggle stripping embedded header blocks from body (`W a').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (nnus-article--toggle-wash-bool
+   :strip_headers_in_body "Strip body headers" arg))
+
+;;;###autoload
+(defun nnus-article-treat-ansi-sequences (&optional arg)
+  "Toggle stripping ANSI terminal escape sequences (`W A').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (nnus-article--toggle-wash-bool
+   :ansi "Strip ANSI escapes" arg))
+
+;;;###autoload
+(defun nnus-article-decode-hz (&optional arg)
+  "Toggle HZ-GB-2312 (`~{...~}') decoding (`W Z').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (nnus-article--toggle-wash-bool
+   :hz "HZ-GB-2312 decode" arg))
+
+;;;###autoload
+(defun nnus-article-de-base64-unreadable (&optional arg)
+  "Toggle decoding raw Base64 blocks in body text (`W 6').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (nnus-article--toggle-wash-bool
+   :base64 "Base64 body decode" arg))
+
+;;;###autoload
+(defun nnus-article-de-quoted-unreadable (&optional arg)
+  "Toggle decoding raw Quoted-Printable runs in body text (`W q').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (nnus-article--toggle-wash-bool
+   :qp "Quoted-Printable body decode" arg))
+
+;;;###autoload
+(defun nnus-article-remove-cr (&optional arg)
+  "Toggle removing stray carriage-return characters (`W c').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (nnus-article--toggle-wash-bool
+   :cr "Remove carriage returns" arg))
+
+;;;###autoload
+(defun nnus-article-capitalize-sentences (&optional arg)
+  "Toggle capitalizing sentence-initial words (`W C').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (nnus-article--toggle-wash-bool
+   :capitalize "Capitalize sentences" arg))
+
+;;;###autoload
+(defun nnus-article-toggle-truncate-lines (&optional arg)
+  "Toggle `truncate-lines' inside `*nnus-article*' (`W L').
+With prefix ARG, positive enables truncation and non-positive wraps."
+  (interactive "P")
+  (let* ((ctx (nnus-article--wash-context))
+         (abuf (nth 1 ctx))
+         (next nil))
+    (with-current-buffer abuf
+      (setq next (nnus-article--wash-bool-target truncate-lines arg)
+            truncate-lines next))
+    (message "Article truncate-lines: %s" (if next "on" "off"))
+    next))
+
+;;;###autoload
+(defun nnus-article-fill-long-lines (&optional arg)
+  "Toggle wrapping long body lines exceeding `fill-column' (`W Q').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (nnus-article--toggle-wash-bool
+   :fill_long_lines "Fill long lines" arg))
+
+;;;###autoload
+(defun nnus-article-fill-cited-article (&optional arg)
+  "Toggle refilling cited and prose paragraphs (`W w').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (nnus-article--toggle-wash-bool
+   :fill_cited "Fill cited article" arg))
+
+;;;###autoload
+(defun nnus-article-emphasize (&optional arg)
+  "Toggle `*bold*', `/italic/', and `_underline_' emphasis (`W e').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (nnus-article--toggle-display-var
+   'nnus-article--emphasis-p "Article emphasis" arg))
+
+;;;###autoload
+(defun nnus-article-treat-overstrike (&optional arg)
+  "Toggle resolving backspace overstrike sequences (`W o').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (nnus-article--toggle-wash-bool
+   :overstrike "Overstrike cleanup" arg))
+
+;;;###autoload
+(defun nnus-article-add-buttons-to-head (&optional arg)
+  "Toggle clickable URL and email buttons in article headers (`W B').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (nnus-article--toggle-display-var
+   'nnus-article--buttonize-headers "Header buttons" arg))
+
+;;;###autoload
+(defun nnus-article-add-buttons (&optional arg)
+  "Toggle clickable URL and fold buttons in article body (`W b').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (nnus-article--toggle-display-var
+   'nnus-article--buttonize-body "Article buttons" arg))
 
 ;;;; Article-buffer paging, wrapping, focus, and help commands
 
@@ -1146,6 +2313,11 @@ remain reachable while overriding inherited `special-mode-map' keys."
   (buffer-disable-undo)
   (setq-local truncate-lines nnus-article-truncate-lines)
   (setq-local cursor-type 'bar)
+  (setq-local nnus-article--headers-mode
+              (if nnus-article-verbose-headers 'all 'standard))
+  (setq-local nnus-article--emphasis-p nnus-article-emphasize)
+  (setq-local nnus-article--buttonize-body
+              nnus-article-display-buttonized)
   (add-hook 'kill-buffer-hook #'nnus-article--on-kill nil t))
 
 (provide 'nnus-article)

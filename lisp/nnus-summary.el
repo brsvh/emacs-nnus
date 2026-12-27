@@ -46,6 +46,78 @@
 (declare-function nnus-article--refresh-buffer "nnus-article"
                   (&optional buffer preserve-pos))
 (declare-function nnus-article-install-delegation "nnus-article" ())
+(declare-function nnus-article--apply-caesar "nnus-article"
+                  (&optional arg))
+(declare-function nnus-article--toggle-wash-bool "nnus-article"
+                  (key label &optional arg))
+(declare-function nnus-article--apply-headers-mode "nnus-article"
+                  (mode))
+(defvar nnus-article-verbose-headers)
+(defvar nnus-article--buttonize-body)
+
+(dolist (fn '(nnus-article-remove-leading-whitespace
+              nnus-article-strip-trailing-space
+              nnus-article-strip-leading-space
+              nnus-article-strip-all-blank-lines
+              nnus-article-strip-blank-lines
+              nnus-article-strip-multiple-blank-lines
+              nnus-article-strip-leading-blank-lines
+              nnus-article-remove-trailing-blank-lines
+              nnus-article-date-user
+              nnus-article-date-iso8601
+              nnus-article-date-original
+              nnus-article-date-lapsed
+              nnus-article-date-english
+              nnus-article-date-local
+              nnus-article-date-ut
+              nnus-article-view-all-parts
+              nnus-article-buttonize-attachments-in-header
+              nnus-article-decode-charset
+              nnus-article-decode-mime-words
+              nnus-article-toggle-fonts
+              nnus-article-show-images
+              nnus-article-remove-images
+              nnus-article-emojize-symbols
+              nnus-article-fold-newsgroups
+              nnus-article-unfold-headers
+              nnus-article-fold-headers
+              nnus-article-highlight-signature
+              nnus-article-highlight-citation
+              nnus-article-highlight-headers
+              nnus-article-highlight
+              nnus-article-hide-citation-maybe
+              nnus-article-hide-pem
+              nnus-article-strip-banner
+              nnus-article-hide-list-identifiers
+              nnus-article-hide-citation-in-followups
+              nnus-article-hide-citation
+              nnus-article-hide-signature
+              nnus-article-hide-boring-headers
+              nnus-article-hide-headers
+              nnus-article-hide
+              nnus-article-outlook-deuglify
+              nnus-article-outlook-rearrange-citation
+              nnus-article-outlook-repair-attribution
+              nnus-article-outlook-unwrap-lines
+              nnus-article-treat-non-ascii
+              nnus-article-treat-smartquotes
+              nnus-article-strip-headers-in-body
+              nnus-article-wash-html
+              nnus-article-treat-ansi-sequences
+              nnus-article-decode-hz
+              nnus-article-de-base64-unreadable
+              nnus-article-de-quoted-unreadable
+              nnus-article-remove-cr
+              nnus-article-capitalize-sentences
+              nnus-article-toggle-truncate-lines
+              nnus-article-fill-long-lines
+              nnus-article-fill-cited-article
+              nnus-article-emphasize
+              nnus-article-treat-overstrike
+              nnus-article-add-buttons-to-head
+              nnus-article-add-buttons))
+  (unless (fboundp fn)
+    (autoload fn "nnus-article" nil t)))
 (declare-function nnus-bug "nnus-group" ())
 (declare-function nnus-info-find-node "nnus-group" ())
 (declare-function nnus-version "nnus" ())
@@ -2621,30 +2693,46 @@ If no article is selected, select the current Summary article first."
 
 (defun nnus-summary-show-article (&optional arg)
   "Force redisplay of the current article in `*nnus-article*'.
-With numeric prefix ARG, prompt for a charset override.  With a
-single prefix argument, display all headers without folding; with a
-double prefix argument, display raw RFC 5322 source."
+Resets any transient washing toggles.  With numeric prefix ARG,
+prompt for a charset override.  With a single prefix argument,
+display all headers without folding; with a double prefix argument,
+display raw RFC 5322 source."
   (interactive "P")
-  (cond
-   ((integerp arg)
-    (let ((cs (completing-read
-               "Charset override: "
-               '("utf-8" "gbk" "gb18030" "big5" "iso-8859-1"
-                 "windows-1252" "shift_jis" "euc-jp" "euc-kr"
-                 "koi8-r")
-               nil nil)))
-      (nnus-summary-select-article nil t nil cs t)))
-   ((and (consp arg) (>= (car arg) 16))
-    (nnus-summary-select-article 'all t t nil t))
-   (arg
-    (require 'nnus-article)
-    (let ((aid (nnus-summary--aid-at-point)))
-      (unless aid
-        (user-error "No article on current line"))
-      (let* ((row (nnus-summary--row-at-point))
-             (mflags (if row (nnus-summary--row-mflags row) 0))
-             (fetched-p (/= (logand mflags nnus-summary--mflag-fetched)
-                            0)))
+  (require 'nnus-article)
+  (let ((aid (nnus-summary--aid-at-point)))
+    (unless aid
+      (user-error "No article on current line"))
+    (let* ((row (nnus-summary--row-at-point))
+           (mflags (if row (nnus-summary--row-mflags row) 0))
+           (fetched-p (/= (logand mflags nnus-summary--mflag-fetched)
+                          0)))
+      (cond
+       ((integerp arg)
+        (let ((cs (completing-read
+                   "Charset override: "
+                   '("utf-8" "gbk" "gb18030" "big5" "iso-8859-1"
+                     "windows-1252" "shift_jis" "euc-jp" "euc-kr"
+                     "koi8-r")
+                   nil nil)))
+          (nnus-article-display
+           (current-buffer) aid
+           :select nil
+           :view nnus-summary--view
+           :group nnus-summary--gid
+           :charset cs
+           :reset-wash t
+           :fetched-p fetched-p)))
+       ((and (consp arg) (>= (car arg) 16))
+        (nnus-article-display
+         (current-buffer) aid
+         :select nil
+         :view nnus-summary--view
+         :group nnus-summary--gid
+         :headers 'all
+         :raw t
+         :reset-wash t
+         :fetched-p fetched-p))
+       (arg
         (nnus-article-display
          (current-buffer) aid
          :select nil
@@ -2652,9 +2740,17 @@ double prefix argument, display raw RFC 5322 source."
          :group nnus-summary--gid
          :headers 'all
          :quote-fold :false
-         :fetched-p fetched-p))))
-   (t
-    (nnus-summary-select-article 'standard t nil nil t))))
+         :reset-wash t
+         :fetched-p fetched-p))
+       (t
+        (nnus-article-display
+         (current-buffer) aid
+         :select nil
+         :view nnus-summary--view
+         :group nnus-summary--gid
+         :headers (if nnus-article-verbose-headers 'all 'standard)
+         :reset-wash t
+         :fetched-p fetched-p))))))
 
 (defun nnus-summary-toggle-header (&optional arg)
   "Toggle between standard and full RFC 5322 headers in Article.
@@ -2664,14 +2760,60 @@ Positive ARG forces full headers; negative ARG forces standard."
   (let* ((abuf (get-buffer nnus-article-buffer-name))
          (cur (if (buffer-live-p abuf)
                   (buffer-local-value 'nnus-article--headers-mode abuf)
-                'standard))
+                (if nnus-article-verbose-headers 'all 'standard)))
          (next (cond
                 ((and (integerp arg) (> arg 0)) 'all)
                 ((and (integerp arg) (< arg 0)) 'standard)
                 ((eq cur 'all) 'standard)
                 (t 'all))))
-    (nnus-summary-select-article next t nil nil t)
+    (nnus-article--apply-headers-mode next)
     (message "Article headers: %s" next)))
+
+(defun nnus-summary-verbose-headers (&optional arg)
+  "Toggle permanent full RFC 5322 header display (`W v').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (require 'nnus-article)
+  (let ((next (cond
+               ((null arg) (not nnus-article-verbose-headers))
+               ((eq arg '-) nil)
+               ((and (integerp arg) (<= arg 0)) nil)
+               (t t))))
+    (setq nnus-article-verbose-headers next)
+    (when (or (nnus-summary--aid-at-point)
+              (get-buffer nnus-article-buffer-name))
+      (nnus-article--apply-headers-mode (if next 'all 'standard)))
+    (message "Permanent verbose headers: %s" (if next "on" "off"))
+    next))
+
+(defun nnus-summary-caesar-message (&optional arg)
+  "Rotate the current article with a Caesar cipher.
+Defaults to ROT13; optional numeric prefix ARG sets the shift."
+  (interactive "P")
+  (require 'nnus-article)
+  (nnus-article--apply-caesar arg))
+
+(defun nnus-summary-idna-message (&optional arg)
+  "Toggle decoding IDNA (`xn--') domains in current article (`W i').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (require 'nnus-article)
+  (nnus-article--toggle-wash-bool :idna "IDNA decode" arg))
+
+(defun nnus-summary-morse-message (&optional arg)
+  "Toggle decoding Morse code in the current article (`W m').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (require 'nnus-article)
+  (nnus-article--toggle-wash-bool :morse "Morse decode" arg))
+
+(defun nnus-summary-stop-page-breaking (&optional arg)
+  "Toggle removing form-feed page breaks (`W l').
+With prefix ARG, positive enables and non-positive disables."
+  (interactive "P")
+  (require 'nnus-article)
+  (nnus-article--toggle-wash-bool
+   :stop_page_break "Stop page breaking" arg))
 
 (defun nnus-summary-select-article-buffer ()
   "Display the current article and select the `*nnus-article*' window."
@@ -2951,6 +3093,9 @@ With prefix argument SECONDARY, open with
         (not nnus-article-display-buttonized))
   (when-let* ((abuf (get-buffer nnus-article-buffer-name)))
     (when (buffer-live-p abuf)
+      (with-current-buffer abuf
+        (setq nnus-article--buttonize-body
+              nnus-article-display-buttonized))
       (nnus-article--refresh-buffer abuf t)))
   (message "Article buttonizing %s"
            (if nnus-article-display-buttonized "enabled" "disabled")))
@@ -3872,6 +4017,109 @@ LABEL is used in the echo-area feedback message."
 
 ;;;; Keymap and major mode
 
+(defvar-keymap nnus-summary-wash-empty-map
+  :doc "Sub-keymap for whitespace and empty-line washing (`W E *')."
+  "w" #'nnus-article-remove-leading-whitespace
+  "e" #'nnus-article-strip-trailing-space
+  "s" #'nnus-article-strip-leading-space
+  "A" #'nnus-article-strip-all-blank-lines
+  "a" #'nnus-article-strip-blank-lines
+  "m" #'nnus-article-strip-multiple-blank-lines
+  "l" #'nnus-article-strip-leading-blank-lines
+  "t" #'nnus-article-remove-trailing-blank-lines)
+
+(defvar-keymap nnus-summary-wash-time-map
+  :doc "Sub-keymap for Date header formatting washes (`W T *')."
+  "s" #'nnus-article-date-user
+  "i" #'nnus-article-date-iso8601
+  "o" #'nnus-article-date-original
+  "e" #'nnus-article-date-lapsed
+  "p" #'nnus-article-date-english
+  "l" #'nnus-article-date-local
+  "u" #'nnus-article-date-ut
+  "z" #'nnus-article-date-ut)
+
+(defvar-keymap nnus-summary-wash-mime-map
+  :doc "Sub-keymap for MIME decoding washes (`W M *')."
+  "v" #'nnus-article-view-all-parts
+  "h" #'nnus-article-buttonize-attachments-in-header
+  "c" #'nnus-article-decode-charset
+  "w" #'nnus-article-decode-mime-words)
+
+(defvar-keymap nnus-summary-wash-display-map
+  :doc "Sub-keymap for display, font, image, and emoji washes (`W D *')."
+  "F" #'nnus-article-toggle-fonts
+  "W" #'nnus-article-show-images
+  "D" #'nnus-article-remove-images
+  "e" #'nnus-article-emojize-symbols)
+
+(defvar-keymap nnus-summary-wash-header-fold-map
+  :doc "Sub-keymap for header folding washes (`W G *')."
+  "n" #'nnus-article-fold-newsgroups
+  "u" #'nnus-article-unfold-headers
+  "f" #'nnus-article-fold-headers)
+
+(defvar-keymap nnus-summary-wash-highlight-map
+  :doc "Sub-keymap for article highlight toggles (`W H *')."
+  "s" #'nnus-article-highlight-signature
+  "c" #'nnus-article-highlight-citation
+  "h" #'nnus-article-highlight-headers
+  "a" #'nnus-article-highlight)
+
+(defvar-keymap nnus-summary-wash-hide-map
+  :doc "Sub-keymap for hiding citations, signatures, and gruft (`W W *')."
+  "C-c" #'nnus-article-hide-citation-maybe
+  "P" #'nnus-article-hide-pem
+  "B" #'nnus-article-strip-banner
+  "l" #'nnus-article-hide-list-identifiers
+  "C" #'nnus-article-hide-citation-in-followups
+  "c" #'nnus-article-hide-citation
+  "s" #'nnus-article-hide-signature
+  "b" #'nnus-article-hide-boring-headers
+  "h" #'nnus-article-hide-headers
+  "a" #'nnus-article-hide)
+
+(defvar-keymap nnus-summary-wash-deuglify-map
+  :doc "Sub-keymap for Outlook deuglification washes (`W Y *')."
+  "f" #'nnus-article-outlook-deuglify
+  "c" #'nnus-article-outlook-rearrange-citation
+  "a" #'nnus-article-outlook-repair-attribution
+  "u" #'nnus-article-outlook-unwrap-lines)
+
+(defvar-keymap nnus-summary-wash-map
+  :doc "Prefix keymap for declarative article washing (`W *')."
+  "E" nnus-summary-wash-empty-map
+  "T" nnus-summary-wash-time-map
+  "M" nnus-summary-wash-mime-map
+  "D" nnus-summary-wash-display-map
+  "G" nnus-summary-wash-header-fold-map
+  "H" nnus-summary-wash-highlight-map
+  "W" nnus-summary-wash-hide-map
+  "Y" nnus-summary-wash-deuglify-map
+  "t" #'nnus-summary-toggle-header
+  "i" #'nnus-summary-idna-message
+  "U" #'nnus-article-treat-non-ascii
+  "d" #'nnus-article-treat-smartquotes
+  "a" #'nnus-article-strip-headers-in-body
+  "v" #'nnus-summary-verbose-headers
+  "m" #'nnus-summary-morse-message
+  "r" #'nnus-summary-caesar-message
+  "l" #'nnus-summary-stop-page-breaking
+  "h" #'nnus-article-wash-html
+  "A" #'nnus-article-treat-ansi-sequences
+  "Z" #'nnus-article-decode-hz
+  "6" #'nnus-article-de-base64-unreadable
+  "q" #'nnus-article-de-quoted-unreadable
+  "c" #'nnus-article-remove-cr
+  "C" #'nnus-article-capitalize-sentences
+  "L" #'nnus-article-toggle-truncate-lines
+  "Q" #'nnus-article-fill-long-lines
+  "w" #'nnus-article-fill-cited-article
+  "e" #'nnus-article-emphasize
+  "o" #'nnus-article-treat-overstrike
+  "B" #'nnus-article-add-buttons-to-head
+  "b" #'nnus-article-add-buttons)
+
 (defvar-keymap nnus-summary-mode-map
   :doc "Keymap for `nnus-summary-mode'."
   "<remap> <self-insert-command>" #'undefined
@@ -3922,7 +4170,8 @@ LABEL is used in the echo-area feedback message."
   "g" #'nnus-summary-show-article
   "A g" #'nnus-summary-show-article
   "t" #'nnus-summary-toggle-header
-  "W t" #'nnus-summary-toggle-header
+  "W" nnus-summary-wash-map
+  "C-c C-r" #'nnus-summary-caesar-message
   "h" #'nnus-summary-select-article-buffer
   "s" #'nnus-summary-isearch-article
   "A s" #'nnus-summary-isearch-article

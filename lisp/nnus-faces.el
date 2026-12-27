@@ -296,5 +296,25 @@
   "Face for clickable URL buttons in `*nnus-article*'."
   :group 'nnus-faces)
 
+(defface nnus-article-emphasis-bold
+  '((t :inherit bold))
+  "Face for emphasized `*bold*' text in `*nnus-article*'."
+  :group 'nnus-faces)
+
+(defface nnus-article-emphasis-italic
+  '((t :inherit italic))
+  "Face for emphasized `/italic/' text in `*nnus-article*'."
+  :group 'nnus-faces)
+
+(defface nnus-article-emphasis-underline
+  '((t :inherit underline))
+  "Face for emphasized `_underline_' text in `*nnus-article*'."
+  :group 'nnus-faces)
+
+(defface nnus-article-html-proportional
+  '((t :inherit variable-pitch))
+  "Face for HTML prose when proportional fonts are enabled."
+  :group 'nnus-faces)
+
 (provide 'nnus-faces)
 ;;; nnus-faces.el ends here
