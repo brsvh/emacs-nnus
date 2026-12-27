@@ -642,7 +642,6 @@ dependencies = [
  "encoding_rs",
  "html2text",
  "mail-parser",
- "nnus-core",
  "serde",
  "thiserror",
 ]
@@ -717,7 +716,6 @@ dependencies = [
  "sha2",
  "thiserror",
  "tokio",
- "tracing",
  "xxhash-rust",
  "zeroize",
 ]
