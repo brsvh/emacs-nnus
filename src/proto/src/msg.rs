@@ -2490,6 +2490,9 @@ pub enum MarkScopeWire {
     /// All unticked, non-dormant unread articles currently in the
     /// view (`M C`, `c`, `Z c`).
     UnreadOnly,
+    /// All articles in the view's base snapshot currently hidden by
+    /// active limits (`/ C`).
+    Excluded,
 }
 
 /// Parameters for `marks.apply`.
@@ -2536,6 +2539,186 @@ pub struct MarksApplyResult {
     /// called with `view`).
     #[serde(default)]
     pub process_count: u64,
+}
+
+/// Limit predicate or widening operation selector for
+/// `view.limit.push`.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewLimitOpWire {
+    /// Regexp match on `Subject` (`/ /`, `/ s`).
+    Subject,
+    /// Regexp match on `From` / author (`/ a`).
+    Author,
+    /// Regexp match on `From`, `To`, or `Cc` (`/ A`).
+    Address,
+    /// Regexp match on `To` or `Cc` only (`/ R`).
+    Recipient,
+    /// Regexp match on a named extra header in `article.extra`
+    /// (`/ x`).
+    Extra,
+    /// Unread articles (`x`, `/ u`; `strict = true` for `C-u`).
+    Unread,
+    /// Gnus mark character filter (`/ m`, `/ M`).
+    Marks,
+    /// Article age filter in midnight-delimited days (`/ t`).
+    Age,
+    /// Process/Prefix explicit article subset (`/ n`).
+    Articles,
+    /// Unseen articles (`/ .`).
+    Unseen,
+    /// Replied or unreplied articles (`/ r`).
+    Replied,
+    /// Singleton or multi-article threads (`/ S`).
+    Singletons,
+    /// Hide all dormant (`?`) articles (`/ d`).
+    ExcludeDormant,
+    /// Include all hidden dormant articles in the view's base set
+    /// (`/ D`).
+    IncludeDormant,
+    /// Hide dormant articles with no visible children (`/ c`).
+    ExcludeChildlessDormant,
+    /// Include (or restrict to, with `thread_only`) the current
+    /// article's thread and simplified-subject matches (`/ T`).
+    IncludeThread,
+    /// Apply the group's `display` predicate parameter (`/ p`).
+    DisplayPredicate,
+    /// Insert older/read articles from the group into the view
+    /// (`/ o`).
+    InsertOld,
+    /// Adopt or fetch newly arrived articles into the view (`/ N`).
+    InsertNew,
+}
+
+/// Parameters for `view.limit.push`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "wire DTO maps directly to independent limit flags"
+)]
+pub struct ViewLimitPushParams {
+    /// Target Summary view handle.
+    pub view: u64,
+    /// Limit operation to evaluate and push.
+    pub op: ViewLimitOpWire,
+    /// Regexp pattern for `subject`, `author`, `address`,
+    /// `recipient`, or `extra`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+    /// Extra header name for `op = "extra"` (e.g. `"To"`, `"Cc"`,
+    /// `"Keywords"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    /// Gnus mark character string for `op = "marks"` (e.g. `"!?"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marks: Option<String>,
+    /// When `true`, invert/exclude matches (`C-u` prefix).
+    #[serde(default)]
+    pub exclude: bool,
+    /// When `true` (default), perform case-insensitive regexp
+    /// matching (`case-fold-search`).
+    #[serde(default = "default_true")]
+    pub case_fold: bool,
+    /// When `true` with `op = "unread"`, keep strictly pure unread
+    /// articles only (`C-u / u`, `C-u x`).
+    #[serde(default)]
+    pub strict: bool,
+    /// When `true` with `op = "age"`, keep articles strictly younger
+    /// than `days` (`C-u / t`); default `false` keeps articles older
+    /// than or equal to `days`.
+    #[serde(default)]
+    pub younger: bool,
+    /// Day threshold for `op = "age"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub days: Option<i64>,
+    /// Explicit Unix timestamp cutoff computed in client local time
+    /// for `op = "age"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cutoff: Option<i64>,
+    /// Process/Prefix target selector (`op = "articles"` or
+    /// `op = "include-thread"` current anchor).
+    #[serde(default)]
+    pub targets: TargetsWire,
+    /// When `true` with `op = "include-thread"`, limit strictly to
+    /// the current thread (`C-u / T`).
+    #[serde(default)]
+    pub thread_only: bool,
+    /// Optional declarative display predicate overriding
+    /// `group_info.params.display` (`op = "display-predicate"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predicate: Option<Value>,
+    /// Explicit count of older articles to insert (`insert-old`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<usize>,
+    /// When `true` with `op = "insert-old"`, insert all older
+    /// articles without prompting (`C-u / o`).
+    #[serde(default)]
+    pub all: bool,
+    /// Auto-insert threshold for `op = "insert-old"` when neither
+    /// `count` nor `all` is set; if more older articles exist,
+    /// returns `prompt_needed = true` without mutating the stack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_auto: Option<usize>,
+    /// When `true` with `op = "insert-new"`, trigger a non-blocking
+    /// remote sync job if no newer local articles are waiting.
+    #[serde(default = "default_true")]
+    pub sync_remote: bool,
+}
+
+/// Parameters for `view.limit.pop`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewLimitPopParams {
+    /// Target Summary view handle.
+    pub view: u64,
+    /// When `true`, pop every limit frame back to the view's base
+    /// snapshot (`C-u / w`).
+    #[serde(default)]
+    pub all: bool,
+}
+
+/// Result returned by `view.limit.push` and `view.limit.pop`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewLimitResult {
+    /// Active snapshot version after the limit operation.
+    pub snap: u64,
+    /// Visible rows in the active snapshot.
+    pub total: usize,
+    /// Unread real articles in the active snapshot.
+    pub unread: usize,
+    /// Unseen real articles in the active snapshot.
+    pub unseen: usize,
+    /// Signed change in visible rows (`prev_total - new_total`;
+    /// negative when widening or popping adds rows).
+    pub removed: i64,
+    /// Active limit stack depth (`0` when unlimited).
+    pub depth: usize,
+    /// Short human-readable label for the top limit frame (empty
+    /// when unlimited).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    /// Count of candidate articles with `article.extra IS NULL`
+    /// during `/ A`, `/ R`, or `/ x` evaluation.
+    #[serde(default)]
+    pub unknown: usize,
+    /// Remaining process-marked articles in this view (updated when
+    /// `/ n` consumes `#`).
+    #[serde(default)]
+    pub process_count: u64,
+    /// True when `insert-old` exceeded `max_auto` and requires a
+    /// user count prompt before mutating the view.
+    #[serde(default)]
+    pub prompt_needed: bool,
+    /// Count of available older articles (`insert-old`) or newly
+    /// inserted articles (`insert-new`).
+    #[serde(default)]
+    pub available: usize,
+    /// True when the active snapshot changed and was pushed/popped.
+    #[serde(default)]
+    pub changed: bool,
+    /// Optional non-blocking sync job ID spawned by `insert-new`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<u64>,
 }
 
 /// Validate a client-supplied session identifier so it cannot escape
@@ -2788,6 +2971,25 @@ mod tests {
         assert_eq!(ar.depth, 1);
         assert_eq!(ar.limit, 500);
         assert!(!ar.server_wide);
+
+        let vlp: ViewLimitPushParams = serde_json::from_str(
+            r#"{"view":7,"op":"author","pattern":"alice"}"#,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(vlp.op, ViewLimitOpWire::Author);
+        assert!(vlp.case_fold);
+        assert!(!vlp.exclude);
+        assert!(vlp.sync_remote);
+
+        let pop: ViewLimitPopParams =
+            serde_json::from_str(r#"{"view":7}"#)
+                .map_err(|e| e.to_string())?;
+        assert!(!pop.all);
+
+        let excl: MarkScopeWire =
+            serde_json::from_str(r#""excluded""#)
+                .map_err(|e| e.to_string())?;
+        assert_eq!(excl, MarkScopeWire::Excluded);
         Ok(())
     }
 }

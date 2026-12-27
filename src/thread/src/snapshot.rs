@@ -369,8 +369,14 @@ impl WindowSlice {
 /// Two-version snapshot ring per open Summary view.
 #[derive(Debug, Default)]
 pub struct ViewSnapRing {
-    current: Option<Arc<ThreadSnapshot>>,
-    previous: Option<Arc<ThreadSnapshot>>,
+    current: Option<RingSlot>,
+    previous: Option<RingSlot>,
+}
+
+#[derive(Debug)]
+struct RingSlot {
+    snap: u64,
+    snapshot: Arc<ThreadSnapshot>,
 }
 
 impl ViewSnapRing {
@@ -386,14 +392,29 @@ impl ViewSnapRing {
     /// Push a newly built snapshot, evicting any version older than
     /// the previous snapshot.
     pub fn push(&mut self, snap: ThreadSnapshot) {
-        self.push_arc(Arc::new(snap));
+        let ver = snap.snap;
+        self.push_with_version(ver, Arc::new(snap));
     }
 
-    /// Push a shared snapshot, evicting any version older than the
-    /// previous snapshot.
+    /// Push a shared snapshot using its internal version number,
+    /// evicting any version older than the previous snapshot.
     pub fn push_arc(&mut self, snap: Arc<ThreadSnapshot>) {
+        let ver = snap.snap;
+        self.push_with_version(ver, snap);
+    }
+
+    /// Push a shared snapshot under an explicit monotonic `snap_ver`
+    /// without cloning the underlying entry array (O(1) limit pop).
+    pub fn push_with_version(
+        &mut self,
+        snap_ver: u64,
+        snapshot: Arc<ThreadSnapshot>,
+    ) {
         self.previous = self.current.take();
-        self.current = Some(snap);
+        self.current = Some(RingSlot {
+            snap: snap_ver,
+            snapshot,
+        });
     }
 
     /// Return the latest snapshot version, or `0` if empty.
@@ -405,13 +426,13 @@ impl ViewSnapRing {
     /// Borrow the latest retained snapshot, if any.
     #[must_use]
     pub fn current_snapshot(&self) -> Option<&ThreadSnapshot> {
-        self.current.as_deref()
+        self.current.as_ref().map(|s| s.snapshot.as_ref())
     }
 
     /// Clone a shared reference to the latest retained snapshot.
     #[must_use]
     pub fn current_arc(&self) -> Option<Arc<ThreadSnapshot>> {
-        self.current.as_ref().map(Arc::clone)
+        self.current.as_ref().map(|s| Arc::clone(&s.snapshot))
     }
 
     /// Update live `mflags` across every retained snapshot in the
@@ -422,10 +443,14 @@ impl ViewSnapRing {
         action: MarkAction,
     ) {
         if let Some(ref cur) = self.current {
-            cur.apply_mflags_action(aids, action);
+            cur.snapshot.apply_mflags_action(aids, action);
         }
-        if let Some(ref prev) = self.previous {
-            prev.apply_mflags_action(aids, action);
+        if let Some(ref prev) = self.previous
+            && !self.current.as_ref().is_some_and(|c| {
+                Arc::ptr_eq(&c.snapshot, &prev.snapshot)
+            })
+        {
+            prev.snapshot.apply_mflags_action(aids, action);
         }
     }
 
@@ -438,10 +463,16 @@ impl ViewSnapRing {
         clear_bits: u16,
     ) {
         if let Some(ref cur) = self.current {
-            cur.apply_mflags_bits(aids, set_bits, clear_bits);
+            cur.snapshot
+                .apply_mflags_bits(aids, set_bits, clear_bits);
         }
-        if let Some(ref prev) = self.previous {
-            prev.apply_mflags_bits(aids, set_bits, clear_bits);
+        if let Some(ref prev) = self.previous
+            && !self.current.as_ref().is_some_and(|c| {
+                Arc::ptr_eq(&c.snapshot, &prev.snapshot)
+            })
+        {
+            prev.snapshot
+                .apply_mflags_bits(aids, set_bits, clear_bits);
         }
     }
 
@@ -449,12 +480,16 @@ impl ViewSnapRing {
     /// snapshot in the ring, returning the current snapshot's new
     /// `mflags` if `aid` is present.
     pub fn apply_selected_ephemeral(&self, aid: u32) -> Option<u16> {
-        if let Some(ref prev) = self.previous {
-            let _ = prev.apply_selected_ephemeral(aid);
+        if let Some(ref prev) = self.previous
+            && !self.current.as_ref().is_some_and(|c| {
+                Arc::ptr_eq(&c.snapshot, &prev.snapshot)
+            })
+        {
+            let _ = prev.snapshot.apply_selected_ephemeral(aid);
         }
-        self.current
-            .as_ref()
-            .and_then(|cur| cur.apply_selected_ephemeral(aid))
+        self.current.as_ref().and_then(|cur| {
+            cur.snapshot.apply_selected_ephemeral(aid)
+        })
     }
 
     /// Fetch snapshot version `snap`, returning
@@ -471,12 +506,12 @@ impl ViewSnapRing {
         if let Some(ref cur) = self.current
             && cur.snap == snap
         {
-            return Ok(cur.as_ref());
+            return Ok(cur.snapshot.as_ref());
         }
         if let Some(ref prev) = self.previous
             && prev.snap == snap
         {
-            return Ok(prev.as_ref());
+            return Ok(prev.snapshot.as_ref());
         }
         Err(ThreadError::SnapExpired {
             requested: snap,
@@ -498,17 +533,243 @@ impl ViewSnapRing {
         if let Some(ref cur) = self.current
             && cur.snap == snap
         {
-            return Ok(Arc::clone(cur));
+            return Ok(Arc::clone(&cur.snapshot));
         }
         if let Some(ref prev) = self.previous
             && prev.snap == snap
         {
-            return Ok(Arc::clone(prev));
+            return Ok(Arc::clone(&prev.snapshot));
         }
         Err(ThreadError::SnapExpired {
             requested: snap,
             current: self.current_version(),
         })
+    }
+}
+
+/// Compact read-only arena of decoded `author`, `subject`, and sparse
+/// `extra` header JSON keyed by `aid` for fast in-memory limit and
+/// process-mark regex matching on large groups.
+#[derive(Debug, Default, Clone)]
+pub struct HeaderSlab {
+    aids: Vec<u32>,
+    slots_by_aid: Vec<(u32, u32)>,
+    author_bytes: Vec<u8>,
+    author_offs: Vec<u32>,
+    subject_bytes: Vec<u8>,
+    subject_offs: Vec<u32>,
+    extra_json: HashMap<u32, String>,
+}
+
+impl HeaderSlab {
+    /// Create an empty [`HeaderSlab`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            aids: Vec::new(),
+            slots_by_aid: Vec::new(),
+            author_bytes: Vec::new(),
+            author_offs: vec![0],
+            subject_bytes: Vec::new(),
+            subject_offs: vec![0],
+            extra_json: HashMap::new(),
+        }
+    }
+
+    /// Number of indexed articles in this slab.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.aids.len()
+    }
+
+    /// Whether this slab is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.aids.is_empty()
+    }
+
+    /// Approximate heap bytes occupied by this slab.
+    #[must_use]
+    pub fn approx_bytes(&self) -> usize {
+        let fixed = self.aids.capacity() * size_of::<u32>()
+            + self.slots_by_aid.capacity() * size_of::<(u32, u32)>()
+            + self.author_offs.capacity() * size_of::<u32>()
+            + self.subject_offs.capacity() * size_of::<u32>()
+            + self.author_bytes.capacity()
+            + self.subject_bytes.capacity();
+        let extra: usize = self
+            .extra_json
+            .values()
+            .map(|v| {
+                size_of::<u32>() + size_of::<String>() + v.capacity()
+            })
+            .sum();
+        fixed + extra
+    }
+
+    /// Borrow all `aid`s in linear slab slot order.
+    #[must_use]
+    pub fn aids(&self) -> &[u32] {
+        &self.aids
+    }
+
+    /// Look up the linear slot index for `aid` in O(log N).
+    #[must_use]
+    pub fn slot_of(&self, aid: u32) -> Option<usize> {
+        self.slots_by_aid
+            .binary_search_by_key(&aid, |&(k, _)| k)
+            .ok()
+            .map(|pos| self.slots_by_aid[pos].1 as usize)
+    }
+
+    /// Return the author string at linear `slot`.
+    #[must_use]
+    pub fn author_at(&self, slot: usize) -> &str {
+        let Some(&lo) = self.author_offs.get(slot) else {
+            return "";
+        };
+        let Some(&hi) = self.author_offs.get(slot + 1) else {
+            return "";
+        };
+        let slice = self
+            .author_bytes
+            .get(lo as usize..hi as usize)
+            .unwrap_or(&[]);
+        std::str::from_utf8(slice).unwrap_or("")
+    }
+
+    /// Return the subject string at linear `slot`.
+    #[must_use]
+    pub fn subject_at(&self, slot: usize) -> &str {
+        let Some(&lo) = self.subject_offs.get(slot) else {
+            return "";
+        };
+        let Some(&hi) = self.subject_offs.get(slot + 1) else {
+            return "";
+        };
+        let slice = self
+            .subject_bytes
+            .get(lo as usize..hi as usize)
+            .unwrap_or(&[]);
+        std::str::from_utf8(slice).unwrap_or("")
+    }
+
+    /// Look up the decoded `author` for `aid`.
+    #[must_use]
+    pub fn author(&self, aid: u32) -> Option<&str> {
+        self.slot_of(aid).map(|s| self.author_at(s))
+    }
+
+    /// Look up the decoded `subject` for `aid`.
+    #[must_use]
+    pub fn subject(&self, aid: u32) -> Option<&str> {
+        self.slot_of(aid).map(|s| self.subject_at(s))
+    }
+
+    /// Look up the optional raw `article.extra` JSON for `aid`.
+    #[must_use]
+    pub fn extra(&self, aid: u32) -> Option<&str> {
+        self.extra_json.get(&aid).map(String::as_str)
+    }
+
+    fn push_raw(
+        &mut self,
+        aid: u32,
+        author: &str,
+        subject: &str,
+        extra: Option<&str>,
+    ) {
+        let next_a =
+            self.author_bytes.len().saturating_add(author.len());
+        let next_s =
+            self.subject_bytes.len().saturating_add(subject.len());
+        let (Ok(end_a), Ok(end_s), Ok(slot)) = (
+            u32::try_from(next_a),
+            u32::try_from(next_s),
+            u32::try_from(self.aids.len()),
+        ) else {
+            return;
+        };
+        self.aids.push(aid);
+        self.slots_by_aid.push((aid, slot));
+        self.author_bytes.extend_from_slice(author.as_bytes());
+        self.author_offs.push(end_a);
+        self.subject_bytes.extend_from_slice(subject.as_bytes());
+        self.subject_offs.push(end_s);
+        if let Some(ex) = extra
+            && !ex.is_empty()
+        {
+            self.extra_json.insert(aid, ex.to_owned());
+        }
+    }
+
+    fn finalize_index(&mut self) {
+        self.slots_by_aid.sort_unstable_by_key(|&(aid, _)| aid);
+    }
+
+    fn compact_to(&self, keep: &HashSet<u32>) -> Self {
+        let mut out = Self::new();
+        out.aids.reserve(keep.len());
+        out.slots_by_aid.reserve(keep.len());
+        out.author_offs.reserve(keep.len());
+        out.subject_offs.reserve(keep.len());
+        for (slot, &aid) in self.aids.iter().enumerate() {
+            if keep.contains(&aid) {
+                out.push_raw(
+                    aid,
+                    self.author_at(slot),
+                    self.subject_at(slot),
+                    self.extra(aid),
+                );
+            }
+        }
+        out.finalize_index();
+        out
+    }
+
+    /// Append header metadata for any `aid` in `aids` that is not yet
+    /// present in this slab.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ThreadError`] on SQLite query failure.
+    pub fn extend_from_db(
+        &mut self,
+        reader: &StoreReader,
+        aids: &[u32],
+    ) -> Result<(), ThreadError> {
+        let missing: Vec<u32> = aids
+            .iter()
+            .copied()
+            .filter(|&a| self.slot_of(a).is_none())
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let mut added = false;
+        reader.with_conn(|conn| {
+            let mut stmt = conn.prepare_cached(concat!(
+                "SELECT COALESCE(author, ''), ",
+                "COALESCE(subject, ''), ",
+                "extra FROM article WHERE id = ?1"
+            ))?;
+            for aid in missing {
+                let row: Option<(String, String, Option<String>)> =
+                    stmt.query_row([i64::from(aid)], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })
+                    .optional()?;
+                if let Some((auth, subj, ex)) = row {
+                    self.push_raw(aid, &auth, &subj, ex.as_deref());
+                    added = true;
+                }
+            }
+            Ok(())
+        })?;
+        if added {
+            self.finalize_index();
+        }
+        Ok(())
     }
 }
 
@@ -602,7 +863,7 @@ impl ThreadSnapshot {
     ) -> Result<Self, ThreadError> {
         reader
             .with_conn(|conn| {
-                build_snapshot_in_conn(
+                let (s, _) = build_snapshot_in_conn(
                     conn,
                     group_id,
                     snap,
@@ -611,9 +872,229 @@ impl ThreadSnapshot {
                     collapsed_roots,
                     filter,
                     extra_aids,
-                )
+                    false,
+                )?;
+                Ok(s)
             })
             .map_err(ThreadError::from)
+    }
+
+    /// Build a versioned snapshot together with a compact
+    /// [`HeaderSlab`] in a single SQLite pass for sub-10ms regex
+    /// limit filtering on large groups.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ThreadError`] if the group does not exist or any
+    /// SQLite query fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "snapshot build accepts mode, sort, filter, extras"
+    )]
+    pub fn build_filtered_with_headers(
+        reader: &StoreReader,
+        group_id: GroupId,
+        snap: u64,
+        mode: ViewMode,
+        sort: SortOrder,
+        collapsed_roots: &HashSet<u32>,
+        filter: SnapshotFilter,
+        extra_aids: &HashSet<u32>,
+    ) -> Result<(Self, HeaderSlab), ThreadError> {
+        reader
+            .with_conn(|conn| {
+                let (s, slab) = build_snapshot_in_conn(
+                    conn,
+                    group_id,
+                    snap,
+                    mode,
+                    sort,
+                    collapsed_roots,
+                    filter,
+                    extra_aids,
+                    true,
+                )?;
+                Ok((s, slab.unwrap_or_default()))
+            })
+            .map_err(ThreadError::from)
+    }
+
+    /// Derive a new subset [`ThreadSnapshot`] purely in memory from
+    /// `keep_mask` (aligned 1-to-1 with `self.entries()`) in O(N)
+    /// time with zero SQLite queries.
+    ///
+    /// Excluded ancestors transparently reparent surviving children
+    /// to their nearest surviving ancestor (or promote to root),
+    /// recomputing `depth`, `root`, `tree_bits`, and wire `tflags`
+    /// while preserving current live `mflags`.
+    #[must_use]
+    pub fn derive_subset(
+        &self,
+        next_snap: u64,
+        keep_mask: &[bool],
+        collapsed_roots: &HashSet<u32>,
+    ) -> Self {
+        let kept_hint = keep_mask.iter().filter(|&&b| b).count();
+        if self.mode == ViewMode::Flat {
+            let mut entries: Vec<SnapshotEntry> =
+                Vec::with_capacity(kept_hint);
+            let mut live_mflags = Vec::with_capacity(kept_hint);
+            let mut aid_to_index = HashMap::with_capacity(kept_hint);
+            for (i, &orig) in self.entries.iter().enumerate() {
+                if !keep_mask.get(i).copied().unwrap_or(false) {
+                    continue;
+                }
+                let mf = self.mflags_at(i);
+                let pos = entries.len() as u32;
+                aid_to_index.insert(orig.aid, pos);
+                let mut e = orig;
+                e.mflags = mf;
+                e.parent = 0;
+                e.root = orig.aid;
+                e.depth = 0;
+                e.tree_bits = TREE_BIT_LAST_CHILD;
+                e.tflags =
+                    (orig.tflags & 0x00ff) | TFLAG_TREE_LAST_CHILD;
+                entries.push(e);
+                live_mflags.push(AtomicU16::new(mf));
+            }
+            return Self {
+                snap: next_snap,
+                group_id: self.group_id,
+                epoch: self.epoch,
+                mode: self.mode,
+                sort: self.sort,
+                entries,
+                live_mflags,
+                aid_to_index,
+                hidden_parents: HashMap::new(),
+            };
+        }
+
+        // Single-pass DFS ancestor-stack reparenting.
+        // Stack: (orig_depth, aid, new_depth, new_idx, new_root)
+        let mut anc_stack: Vec<(u16, u32, u16, usize, u32)> =
+            Vec::with_capacity(64);
+        let mut entries: Vec<SnapshotEntry> =
+            Vec::with_capacity(kept_hint);
+        let mut parent_pos: Vec<u32> = Vec::with_capacity(kept_hint);
+        let mut last_child_of: Vec<u32> =
+            Vec::with_capacity(kept_hint);
+
+        for (i, &orig) in self.entries.iter().enumerate() {
+            while anc_stack
+                .last()
+                .is_some_and(|&(od, _, _, _, _)| od >= orig.depth)
+            {
+                anc_stack.pop();
+            }
+            if !keep_mask.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            let mf = self.mflags_at(i);
+            let new_idx = entries.len();
+            let (new_parent, new_depth, new_root, p_idx) =
+                if let Some(&(_, p_aid, p_depth, p_new_idx, p_root)) =
+                    anc_stack.last()
+                {
+                    (
+                        p_aid,
+                        p_depth.saturating_add(1),
+                        p_root,
+                        p_new_idx as u32,
+                    )
+                } else {
+                    (0, 0, orig.aid, u32::MAX)
+                };
+            if p_idx != u32::MAX {
+                let pi = p_idx as usize;
+                entries[pi].tree_bits |= TREE_BIT_HAS_CHILDREN;
+                entries[pi].tflags |= TFLAG_TREE_HAS_CHILDREN;
+                last_child_of[pi] = new_idx as u32;
+            }
+            let base_tflags = orig.tflags & 0x00ff;
+            let (tree_bits, wire_tflags) = if new_depth == 0 {
+                (
+                    TREE_BIT_LAST_CHILD,
+                    base_tflags | TFLAG_TREE_LAST_CHILD,
+                )
+            } else {
+                (0, base_tflags)
+            };
+            entries.push(SnapshotEntry {
+                aid: orig.aid,
+                artnum: orig.artnum,
+                root: new_root,
+                parent: new_parent,
+                date: orig.date,
+                depth: new_depth,
+                tflags: wire_tflags,
+                mflags: mf,
+                tree_bits,
+            });
+            parent_pos.push(p_idx);
+            last_child_of.push(u32::MAX);
+            anc_stack.push((
+                orig.depth, orig.aid, new_depth, new_idx, new_root,
+            ));
+        }
+
+        for &lc in &last_child_of {
+            if lc != u32::MAX {
+                let idx = lc as usize;
+                entries[idx].tree_bits |= TREE_BIT_LAST_CHILD;
+                entries[idx].tflags |= TFLAG_TREE_LAST_CHILD;
+            }
+        }
+        drop(parent_pos);
+        drop(last_child_of);
+
+        // Apply optional collapsed roots, preserving hidden parents
+        // chains for anchor fallback.
+        let mut hidden_parents = HashMap::new();
+        if !collapsed_roots.is_empty() && !entries.is_empty() {
+            let mut visible = Vec::with_capacity(entries.len());
+            let mut hide_under_root: Option<u32> = None;
+            for mut e in entries {
+                if e.depth == 0 {
+                    if collapsed_roots.contains(&e.aid)
+                        && e.has_children()
+                    {
+                        e.tree_bits |= TREE_BIT_COLLAPSED;
+                        e.tflags |= TFLAG_TREE_COLLAPSED;
+                        hide_under_root = Some(e.aid);
+                    } else {
+                        hide_under_root = None;
+                    }
+                    visible.push(e);
+                } else if hide_under_root.is_some() {
+                    if e.parent != 0 {
+                        hidden_parents.insert(e.aid, e.parent);
+                    }
+                } else {
+                    visible.push(e);
+                }
+            }
+            entries = visible;
+        }
+
+        let mut aid_to_index = HashMap::with_capacity(entries.len());
+        let mut live_mflags = Vec::with_capacity(entries.len());
+        for (idx, e) in entries.iter().enumerate() {
+            aid_to_index.insert(e.aid, idx as u32);
+            live_mflags.push(AtomicU16::new(e.mflags));
+        }
+        Self {
+            snap: next_snap,
+            group_id: self.group_id,
+            epoch: self.epoch,
+            mode: self.mode,
+            sort: self.sort,
+            entries,
+            live_mflags,
+            aid_to_index,
+            hidden_parents,
+        }
     }
 
     /// Total visible entries in this snapshot.
@@ -869,7 +1350,7 @@ impl ThreadSnapshot {
     ///
     /// # Errors
     ///
-    /// Returns [`ThreadError::InvalidInput`] on invalid regex syntax
+    /// Returns [`ThreadError::InvalidArg`] on invalid regex syntax
     /// or [`ThreadError::Store`] on SQLite query failure.
     pub fn match_field_regex(
         &self,
@@ -877,8 +1358,29 @@ impl ThreadSnapshot {
         field: SnapshotMatchField,
         pattern: &str,
     ) -> Result<Vec<u32>, ThreadError> {
+        self.match_field_regex_with_slab(
+            reader, None, field, pattern, true,
+        )
+    }
+
+    /// Return all real group `aid`s in this snapshot whose selected
+    /// header field matches `pattern`, accelerating `Subject` and
+    /// `Author` lookups via `slab` when available.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ThreadError::InvalidArg`] on invalid regex syntax
+    /// or [`ThreadError::Store`] on SQLite query failure.
+    pub fn match_field_regex_with_slab(
+        &self,
+        reader: &StoreReader,
+        slab: Option<&HeaderSlab>,
+        field: SnapshotMatchField,
+        pattern: &str,
+        case_fold: bool,
+    ) -> Result<Vec<u32>, ThreadError> {
         let re = RegexBuilder::new(pattern)
-            .case_insensitive(true)
+            .case_insensitive(case_fold)
             .size_limit(4 * 1024 * 1024)
             .build()
             .map_err(|e| {
@@ -901,6 +1403,34 @@ impl ThreadSnapshot {
             let mut hits = Vec::new();
             for e in &self.entries {
                 if e.artnum > 0 && re.is_match(&e.date.to_string()) {
+                    hits.push(e.aid);
+                }
+            }
+            return Ok(hits);
+        }
+
+        if let Some(sb) = slab
+            && matches!(
+                field,
+                SnapshotMatchField::Subject
+                    | SnapshotMatchField::Author
+            )
+        {
+            let mut hits = Vec::new();
+            for e in &self.entries {
+                if e.artnum == 0 {
+                    continue;
+                }
+                let text = match field {
+                    SnapshotMatchField::Subject => {
+                        sb.subject(e.aid).unwrap_or("")
+                    }
+                    SnapshotMatchField::Author => {
+                        sb.author(e.aid).unwrap_or("")
+                    }
+                    _ => "",
+                };
+                if re.is_match(text) {
                     hits.push(e.aid);
                 }
             }
@@ -1155,9 +1685,36 @@ impl ThreadSnapshot {
         after: usize,
         process: Option<&RoaringBitmap>,
     ) -> Result<WindowSlice, ThreadError> {
+        self.slice_window_versioned(
+            self.snap, reader, anchor, at, prev_index, before, after,
+            process,
+        )
+    }
+
+    /// Resolve `anchor` and hydrate the requested window slice,
+    /// stamping `snap_ver` into the returned [`WindowSlice`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ThreadError`] if hydrating display columns fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "slicing takes version, anchor, span, and process"
+    )]
+    pub fn slice_window_versioned(
+        &self,
+        snap_ver: u64,
+        reader: &StoreReader,
+        anchor: Option<Aid>,
+        at: WindowAnchorPos,
+        prev_index: Option<usize>,
+        before: usize,
+        after: usize,
+        process: Option<&RoaringBitmap>,
+    ) -> Result<WindowSlice, ThreadError> {
         if self.entries.is_empty() {
             return Ok(WindowSlice {
-                snap: self.snap,
+                snap: snap_ver,
                 anchor: 0,
                 index: 0,
                 total: 0,
@@ -1243,7 +1800,7 @@ impl ThreadSnapshot {
         })?;
 
         Ok(WindowSlice {
-            snap: self.snap,
+            snap: snap_ver,
             anchor: self.entries[index].aid,
             index,
             total: self.entries.len(),
@@ -1414,7 +1971,11 @@ fn build_snapshot_in_conn(
     collapsed_roots: &HashSet<u32>,
     filter: SnapshotFilter,
     extra_aids: &HashSet<u32>,
-) -> Result<ThreadSnapshot, nnus_store::StoreError> {
+    collect_headers: bool,
+) -> Result<
+    (ThreadSnapshot, Option<HeaderSlab>),
+    nnus_store::StoreError,
+> {
     let epoch: i64 = conn
         .query_row(
             "SELECT epoch FROM group_info WHERE id = ?1",
@@ -1443,7 +2004,95 @@ fn build_snapshot_in_conn(
 
     let mut raw: Vec<RawRow> = Vec::new();
     let mut aid_to_raw: HashMap<u32, usize> = HashMap::new();
-    {
+    let mut slab = collect_headers.then(HeaderSlab::new);
+    if collect_headers {
+        let mut stmt = conn.prepare(concat!(
+            "SELECT mb.artnum, m.id, COALESCE(m.parent, 0), ",
+            "COALESCE(m.root, m.id), COALESCE(m.date, 0), ",
+            "m.thread_flags, m.state, ",
+            "COALESCE(m.author, ''), COALESCE(m.subject, ''), ",
+            "m.extra ",
+            "FROM group_article mb ",
+            "JOIN article m ON m.id = mb.aid ",
+            "WHERE mb.grp = ?1 AND mb.epoch = ?2 ",
+            "ORDER BY mb.artnum ASC"
+        ))?;
+        let mut rows = stmt.query((group_id.get(), epoch))?;
+        while let Some(r) = rows.next()? {
+            let num: i64 = r.get(0)?;
+            let aid: i64 = r.get(1)?;
+            let parent: i64 = r.get(2)?;
+            let root: i64 = r.get(3)?;
+            let date: i64 = r.get(4)?;
+            let tflags: i64 = r.get(5)?;
+            let state: i64 = r.get(6)?;
+            let Ok(aid32) = u32::try_from(aid) else {
+                continue;
+            };
+            if aid_to_raw.contains_key(&aid32) {
+                continue;
+            }
+            let num32 = u32::try_from(num).unwrap_or(0);
+            let par32 = u32::try_from(parent).unwrap_or(0);
+            let root32 = u32::try_from(root).unwrap_or(aid32);
+            let mut mflags = 0u16;
+            if !read_bm.contains(num32) {
+                mflags |= MFLAG_UNREAD;
+            }
+            if ticked_bm.contains(num32) {
+                mflags |= MFLAG_TICKED;
+            }
+            if dormant_bm.contains(num32) {
+                mflags |= MFLAG_DORMANT;
+            }
+            if state == 0 {
+                mflags |= MFLAG_SPARSE;
+            } else if state == 2 {
+                mflags |= MFLAG_FETCHED;
+            } else if state == 3 {
+                mflags |= MFLAG_PERSISTENT | MFLAG_FETCHED;
+            }
+            if expirable_bm.contains(num32) {
+                mflags |= MFLAG_EXPIRABLE;
+            }
+            if replied_bm.contains(num32) {
+                mflags |= MFLAG_REPLIED;
+            }
+            if forwarded_bm.contains(num32) {
+                mflags |= MFLAG_FORWARDED;
+            }
+            if saved_bm.contains(num32) {
+                mflags |= MFLAG_SAVED;
+            }
+            if !seen_bm.contains(num32) {
+                mflags |= MFLAG_UNSEEN;
+            }
+            if killed_bm.contains(num32) {
+                mflags |= MFLAG_KILLED;
+            }
+            if downloadable_bm.contains(num32) {
+                mflags |= MFLAG_DOWNLOADABLE;
+            }
+            if let Some(ref mut sb) = slab {
+                let auth = r.get_ref(7)?.as_str().unwrap_or("");
+                let subj = r.get_ref(8)?.as_str().unwrap_or("");
+                let ex =
+                    r.get_ref(9)?.as_str_or_null().ok().flatten();
+                sb.push_raw(aid32, auth, subj, ex);
+            }
+            let idx = raw.len();
+            aid_to_raw.insert(aid32, idx);
+            raw.push(RawRow {
+                aid: aid32,
+                num: num32,
+                parent: par32,
+                root: root32,
+                date,
+                tflags: (tflags & 0x00ff) as u16,
+                mflags,
+            });
+        }
+    } else {
         let mut stmt = conn.prepare(concat!(
             "SELECT mb.artnum, m.id, COALESCE(m.parent, 0), ",
             "COALESCE(m.root, m.id), COALESCE(m.date, 0), ",
@@ -1619,6 +2268,15 @@ fn build_snapshot_in_conn(
             aid_to_raw.insert(r.aid, idx);
         }
     }
+    if let Some(ref mut sb) = slab {
+        if raw.len().saturating_mul(2) < sb.len() {
+            let keep: HashSet<u32> =
+                raw.iter().map(|r| r.aid).collect();
+            *sb = sb.compact_to(&keep);
+        } else {
+            sb.finalize_index();
+        }
+    }
     // Pull in cross-group or external referred articles (`artnum=0`)
     // that are not members of this group's `group_article` table.
     if !extra_aids.is_empty() {
@@ -1632,36 +2290,63 @@ fn build_snapshot_in_conn(
             let mut sel = conn.prepare_cached(concat!(
                 "SELECT id, COALESCE(parent, 0), ",
                 "COALESCE(root, id), COALESCE(date, 0), ",
-                "thread_flags, state ",
+                "thread_flags, state, ",
+                "COALESCE(author, ''), COALESCE(subject, ''), extra ",
                 "FROM article WHERE id = ?1"
             ))?;
+            struct ExtArticleRow {
+                aid: i64,
+                par: i64,
+                root: i64,
+                date: i64,
+                tflags: i64,
+                state: i64,
+                auth: String,
+                subj: String,
+                extra: Option<String>,
+            }
+            let mut slab_dirty = false;
             for need in ext_ids {
-                let fetched: Option<(i64, i64, i64, i64, i64, i64)> =
-                    sel.query_row([i64::from(need)], |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get(1)?,
-                            r.get(2)?,
-                            r.get(3)?,
-                            r.get(4)?,
-                            r.get(5)?,
-                        ))
+                let fetched: Option<ExtArticleRow> = sel
+                    .query_row([i64::from(need)], |r| {
+                        Ok(ExtArticleRow {
+                            aid: r.get(0)?,
+                            par: r.get(1)?,
+                            root: r.get(2)?,
+                            date: r.get(3)?,
+                            tflags: r.get(4)?,
+                            state: r.get(5)?,
+                            auth: r.get(6)?,
+                            subj: r.get(7)?,
+                            extra: r.get(8)?,
+                        })
                     })
                     .optional()?;
-                if let Some((aid, par, root, date, tflags, state)) =
-                    fetched
-                    && let Ok(aid32) = u32::try_from(aid)
+                if let Some(ext) = fetched
+                    && let Ok(aid32) = u32::try_from(ext.aid)
                     && !aid_to_raw.contains_key(&aid32)
                 {
-                    let par32 = u32::try_from(par).unwrap_or(0);
-                    let root32 = u32::try_from(root).unwrap_or(aid32);
+                    let par32 = u32::try_from(ext.par).unwrap_or(0);
+                    let root32 =
+                        u32::try_from(ext.root).unwrap_or(aid32);
                     let mut mflags = 0u16;
-                    if state == 0 {
+                    if ext.state == 0 {
                         mflags |= MFLAG_SPARSE;
-                    } else if state == 2 {
+                    } else if ext.state == 2 {
                         mflags |= MFLAG_FETCHED;
-                    } else if state == 3 {
+                    } else if ext.state == 3 {
                         mflags |= MFLAG_PERSISTENT | MFLAG_FETCHED;
+                    }
+                    if let Some(ref mut sb) = slab
+                        && sb.slot_of(aid32).is_none()
+                    {
+                        sb.push_raw(
+                            aid32,
+                            &ext.auth,
+                            &ext.subj,
+                            ext.extra.as_deref(),
+                        );
+                        slab_dirty = true;
                     }
                     let idx = raw.len();
                     aid_to_raw.insert(aid32, idx);
@@ -1670,18 +2355,22 @@ fn build_snapshot_in_conn(
                         num: 0,
                         parent: par32,
                         root: root32,
-                        date,
-                        tflags: (tflags & 0x00ff) as u16,
+                        date: ext.date,
+                        tflags: (ext.tflags & 0x00ff) as u16,
                         mflags,
                     });
                 }
+            }
+            if slab_dirty && let Some(ref mut sb) = slab {
+                sb.finalize_index();
             }
         }
     }
 
     if mode == ViewMode::Flat {
-        return Ok(build_flat_snapshot(
-            group_id, epoch, snap, sort, raw,
+        return Ok((
+            build_flat_snapshot(group_id, epoch, snap, sort, raw),
+            slab,
         ));
     }
 
@@ -1996,17 +2685,20 @@ fn build_snapshot_in_conn(
 
     let live_mflags =
         entries.iter().map(|e| AtomicU16::new(e.mflags)).collect();
-    Ok(ThreadSnapshot {
-        snap,
-        group_id,
-        epoch,
-        mode,
-        sort,
-        entries,
-        live_mflags,
-        aid_to_index,
-        hidden_parents,
-    })
+    Ok((
+        ThreadSnapshot {
+            snap,
+            group_id,
+            epoch,
+            mode,
+            sort,
+            entries,
+            live_mflags,
+            aid_to_index,
+            hidden_parents,
+        },
+        slab,
+    ))
 }
 
 fn mflags_masks_for_action(action: MarkAction) -> (u16, u16) {

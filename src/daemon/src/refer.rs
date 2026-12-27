@@ -736,15 +736,15 @@ async fn apply_referred_to_view(
             spec.prev_snap.index_of(Aid::new(i64::from(a))).is_some()
         })
     {
-        return Some(spec.prev_snap.snap);
+        return Some(spec.prev_ver);
     }
 
     let db_path = state.meta_db_file.clone();
     let readers = Arc::clone(&state.readers);
-    let next_ver = spec.prev_snap.snap.saturating_add(1);
+    let next_ver = spec.prev_ver.saturating_add(1);
     let rebuilt = tokio::task::spawn_blocking(move || {
         with_reader_sync(&readers, &db_path, |reader| {
-            ThreadSnapshot::build_filtered_with_extras(
+            ThreadSnapshot::build_filtered_with_headers(
                 reader,
                 spec.group_id,
                 next_ver,
@@ -765,9 +765,14 @@ async fn apply_referred_to_view(
     .await;
 
     match rebuilt {
-        Ok(Ok(next_snap)) => state
-            .views
-            .push_referred_snapshot(vid, session, next_snap),
+        Ok(Ok((next_snap, next_slab))) => {
+            state.views.push_referred_snapshot(
+                vid,
+                session,
+                next_snap,
+                Some(Arc::new(next_slab)),
+            )
+        }
         Ok(Err((_, msg))) => {
             warn!(view = vid, error = %msg, "refer rebuild error");
             None

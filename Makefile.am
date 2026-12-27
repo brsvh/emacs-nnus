@@ -186,7 +186,8 @@ EXTRA_DIST = \
 	test/rust/tests/pack_storage.rs \
 	test/rust/tests/smoke.rs \
 	test/rust/tests/store_sqlite.rs \
-	test/rust/tests/thread_engine.rs
+	test/rust/tests/thread_engine.rs \
+	test/rust/tests/view_limit.rs
 
 .PHONY: \
 	all-local \

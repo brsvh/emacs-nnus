@@ -34,12 +34,12 @@ pub use rethread::{
     LogicalTuple, RethreadReport, logical_topology_tuples, rethread,
 };
 pub use snapshot::{
-    HydratedRow, MFLAG_DORMANT, MFLAG_DOWNLOADABLE, MFLAG_EXPIRABLE,
-    MFLAG_FETCHED, MFLAG_FORWARDED, MFLAG_KILLED, MFLAG_PERSISTENT,
-    MFLAG_PROCESSABLE, MFLAG_REPLIED, MFLAG_SAVED, MFLAG_SPARSE,
-    MFLAG_TICKED, MFLAG_UNREAD, MFLAG_UNSEEN, SUMMARY_COLS,
-    SnapshotEntry, SnapshotFilter, SnapshotMatchField, SortOrder,
-    TFLAG_TREE_COLLAPSED, TFLAG_TREE_HAS_CHILDREN,
+    HeaderSlab, HydratedRow, MFLAG_DORMANT, MFLAG_DOWNLOADABLE,
+    MFLAG_EXPIRABLE, MFLAG_FETCHED, MFLAG_FORWARDED, MFLAG_KILLED,
+    MFLAG_PERSISTENT, MFLAG_PROCESSABLE, MFLAG_REPLIED, MFLAG_SAVED,
+    MFLAG_SPARSE, MFLAG_TICKED, MFLAG_UNREAD, MFLAG_UNSEEN,
+    SUMMARY_COLS, SnapshotEntry, SnapshotFilter, SnapshotMatchField,
+    SortOrder, TFLAG_TREE_COLLAPSED, TFLAG_TREE_HAS_CHILDREN,
     TFLAG_TREE_LAST_CHILD, ThreadSnapshot, ViewMode, ViewSnapRing,
     WindowAnchorPos, WindowSlice, WindowSliceJson, WireSummaryRow,
     render_ascii_tree,
@@ -51,8 +51,12 @@ pub use stitch::{
     verify_thread_invariants,
 };
 pub use view::{
-    LimitPred, LimitRowMeta, LimitStack, NavDir, NavPred,
-    ProcessMarkState, SnapshotNavPred, TargetIntent,
-    normalize_series_key, resolve_targets, view_next, view_step,
-    view_step_snapshot,
+    HeaderLimitField, LimitEvalOutcome, LimitPred, LimitRowMeta,
+    LimitStack, NavDir, NavPred, ProcessMarkState, SnapshotNavPred,
+    TargetIntent, eval_age_limit, eval_display_predicate,
+    eval_exclude_childless_dormant, eval_header_regex_limit,
+    eval_include_dormant, eval_include_thread, eval_marks_limit,
+    eval_singletons_limit, eval_unread_limit, normalize_series_key,
+    primary_mark_char, resolve_targets, simplify_subject, view_next,
+    view_step, view_step_snapshot,
 };

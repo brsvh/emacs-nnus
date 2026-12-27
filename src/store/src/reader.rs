@@ -2804,6 +2804,59 @@ impl StoreReader {
             dict_path,
         }))
     }
+
+    /// Return the raw JSON `group_info.params` string for `group_id`,
+    /// if set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite query failure.
+    pub fn group_params(
+        &self,
+        group_id: GroupId,
+    ) -> Result<Option<String>, StoreError> {
+        let val: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT params FROM group_info WHERE id = ?1",
+                [group_id.get()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(val.flatten())
+    }
+
+    /// Return all `aid`s in `group_article` for `(group_id, epoch)`
+    /// ordered by descending `artnum` that are not present in
+    /// `exclude_aids` (used by `/ o` insert-old-articles).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite query failure.
+    pub fn group_absent_aids_desc(
+        &self,
+        group_id: GroupId,
+        epoch: i64,
+        exclude_aids: &std::collections::HashSet<u32>,
+    ) -> Result<Vec<u32>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(concat!(
+            "SELECT aid FROM group_article ",
+            "WHERE grp = ?1 AND epoch = ?2 ",
+            "ORDER BY artnum DESC"
+        ))?;
+        let rows = stmt.query_map((group_id.get(), epoch), |r| {
+            r.get::<_, i64>(0)
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Ok(aid) = u32::try_from(row?)
+                && !exclude_aids.contains(&aid)
+            {
+                out.push(aid);
+            }
+        }
+        Ok(out)
+    }
 }
 
 fn build_sql_like_pattern(raw: &str) -> String {
