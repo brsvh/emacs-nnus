@@ -830,7 +830,15 @@ pub(crate) async fn handle_view_window(
     .await;
 
     match sliced {
-        Ok(Ok(slice)) => {
+        Ok(Ok(mut slice)) => {
+            for row in &mut slice.rows {
+                row.subject = nnus_mime::decode_rfc2047_header(
+                    std::mem::take(&mut row.subject),
+                );
+                row.author = nnus_mime::decode_rfc2047_header(
+                    std::mem::take(&mut row.author),
+                );
+            }
             let wire = slice.to_wire_json();
             response_frame(id, &wire, Vec::new())
         }

@@ -2675,8 +2675,12 @@ fn parse_rfc5322_headers(
 
     for (name, val) in unfolded {
         match name.as_str() {
-            "subject" if subject.is_empty() => subject = val,
-            "from" if author.is_empty() => author = val,
+            "subject" if subject.is_empty() => {
+                subject = nnus_mime::decode_rfc2047_header(val);
+            }
+            "from" if author.is_empty() => {
+                author = nnus_mime::decode_rfc2047_header(val);
+            }
             "date" if date_raw.is_empty() => date_raw = val,
             "message-id" if mid_raw.is_empty() => mid_raw = val,
             "references" => {

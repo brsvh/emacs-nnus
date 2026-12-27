@@ -673,6 +673,17 @@
                                        (plist-get gl :rows))))
                     (should g2)
                     (should (= (aref g2 2) 0)))
+                  ;; Clear process marks, re-mark #1 unread, tick #2,
+                  ;; then verify `c' keeps ticked #2 + dormant #3
+                  ;; (`unread == 2') while `C' clears them all (`0').
+                  (nnus-summary-unmark-all-processable)
+                  (nnus-summary-beginning-of-buffer)
+                  (nnus-summary-clear-mark-forward 1)
+                  (nnus-summary-tick-article-forward 1)
+                  (should (= (nnus-summary-catchup nil t) 1))
+                  (should (= nnus-summary--unread 2))
+                  (should (= (nnus-summary-catchup-all t) 3))
+                  (should (= nnus-summary--unread 0))
                   (nnus-summary-exit-no-update)))
               ;; Verify SQLite store invariants via `nnusctl db verify'.
               (should
@@ -689,6 +700,37 @@
             (when (process-live-p daemon)
               (delete-process daemon)))
           (ignore-errors (delete-directory dir t)))))))
+
+(ert-deftest nnus-summary-view-grew-defers-adopt-off-filter-p ()
+  "Verify empty Summary `view.grew' defers `adopt-snap' off filter."
+  (let ((adopted nil)
+        (in-filter-when-adopted 'unset)
+        (fake-in-filter t))
+    (let ((buf (get-buffer-create nnus-summary-buffer-name)))
+      (unwind-protect
+          (progn
+            (with-current-buffer buf
+              (setq nnus-summary--view 42
+                    nnus-summary--total 0
+                    nnus-summary--snap-next nil
+                    nnus-summary--pending-new 0))
+            (cl-letf (((symbol-function 'nnus-summary--adopt-snap)
+                       (lambda (snap _keep)
+                         (setq adopted snap
+                               in-filter-when-adopted
+                               fake-in-filter))))
+              ;; Fire event synchronously as if inside IPC filter.
+              (nnus-summary--handle-event
+               "view.grew" '(:view 42 :snap_next 2 :pending 5))
+              ;; Must NOT have run synchronously on the filter stack.
+              (should-not adopted)
+              (setq fake-in-filter nil)
+              ;; Drain zero-delay timer off-filter.
+              (accept-process-output nil 0.05)
+              (should (eql adopted 2))
+              (should-not in-filter-when-adopted)))
+        (when (buffer-live-p buf)
+          (kill-buffer buf))))))
 
 (provide 'nnus-summary-tests)
 ;;; nnus-summary-tests.el ends here

@@ -1926,11 +1926,13 @@ fn convert_raw_overview(
     group: &str,
     raw: RawOverview,
 ) -> Option<OverviewRow> {
+    let subject = nnus_mime::decode_rfc2047_header(raw.subject);
+    let from = nnus_mime::decode_rfc2047_header(raw.from);
     OverviewRow::from_fields(
         group,
         raw.num,
-        raw.subject,
-        raw.from,
+        subject,
+        from,
         &raw.date,
         &raw.message_id,
         &raw.references,

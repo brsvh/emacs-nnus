@@ -1563,6 +1563,18 @@ screen row."
                          (nnus-summary--show-index
                           nnus-summary--anchor-index row))))))))))))
 
+(defun nnus-summary--schedule-adopt-snap (buf view-id snap)
+  "Schedule `nnus-summary--adopt-snap' off the IPC filter stack.
+Only adopts SNAP if BUF is live and still bound to VIEW-ID."
+  (run-at-time
+   0 nil
+   (lambda ()
+     (when (buffer-live-p buf)
+       (with-current-buffer buf
+         (when (and (eql nnus-summary--view view-id)
+                    (= nnus-summary--total 0))
+           (nnus-summary--adopt-snap snap nil)))))))
+
 (defun nnus-summary--handle-event (topic payload)
   "Handle unsolicited `nnusd' TOPIC PAYLOAD for `*nnus-summary*'."
   (when-let* ((buf (get-buffer nnus-summary-buffer-name)))
@@ -1579,7 +1591,8 @@ screen row."
                (if (= nnus-summary--total 0)
                    (progn
                      (setq nnus-summary--status nil)
-                     (nnus-summary--adopt-snap next-snap nil))
+                     (nnus-summary--schedule-adopt-snap
+                      buf nnus-summary--view next-snap))
                  (nnus-window-request-refresh buf)))))
           ("job.state"
            (when (and nnus-summary--sync-job
@@ -1592,8 +1605,8 @@ screen row."
                        nnus-summary--status nil)
                  (if (and (= nnus-summary--total 0)
                           nnus-summary--snap-next)
-                     (nnus-summary--adopt-snap
-                      nnus-summary--snap-next nil)
+                     (nnus-summary--schedule-adopt-snap
+                      buf nnus-summary--view nnus-summary--snap-next)
                    (nnus-window-request-refresh buf)))
                 ((equal st "failed")
                  (let ((err (or (plist-get payload :error)
@@ -2816,8 +2829,9 @@ Returns the daemon response plist."
   (unless nnus-summary--view
     (user-error "No active summary view"))
   (let ((params (list :view nnus-summary--view
-                      :targets targets
                       :op op)))
+    (when targets
+      (setq params (plist-put params :targets targets)))
     (when scope
       (setq params (plist-put params :scope scope)))
     (when include-protected

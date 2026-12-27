@@ -25,8 +25,8 @@ pub mod html;
 pub mod parts;
 
 pub use charset::{
-    DecodedText, decode_text_bytes, normalize_charset_label,
-    normalize_lf,
+    DecodedText, decode_rfc2047_header, decode_text_bytes,
+    normalize_charset_label, normalize_lf,
 };
 pub use classify::{
     MimeClass, has_binary_encoding, has_inline_pgp_encrypted,

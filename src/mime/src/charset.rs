@@ -255,6 +255,173 @@ pub fn decode_text_bytes(
     }
 }
 
+/// Decode RFC 2047 encoded-words (`=?charset?B|Q?text?=`) in a header
+/// value into UTF-8.
+///
+/// Takes ownership of `raw` so plain headers without `"=?"` return
+/// immediately with zero allocation.  Follows RFC 2047 §6.2 by
+/// collapsing linear whitespace between adjacent valid encoded-words,
+/// handles RFC 2231 language tags (`charset*lang`), and preserves
+/// malformed sequences verbatim without panicking.
+#[must_use]
+pub fn decode_rfc2047_header(raw: String) -> String {
+    if !raw.contains("=?") {
+        return raw;
+    }
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    let mut prev_encoded = false;
+    let mut pending_ws: Option<(usize, usize)> = None;
+
+    while i < len {
+        if bytes[i] == b'='
+            && i + 1 < len
+            && bytes[i + 1] == b'?'
+            && let Some((decoded, next_idx)) =
+                try_decode_rfc2047_word(&raw, i)
+        {
+            if !prev_encoded
+                && let Some((ws_start, ws_end)) = pending_ws.take()
+            {
+                out.push_str(&raw[ws_start..ws_end]);
+            } else {
+                pending_ws = None;
+            }
+            out.push_str(&decoded);
+            prev_encoded = true;
+            i = next_idx;
+            continue;
+        }
+
+        if prev_encoded && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            let ws_start = i;
+            while i < len && (bytes[i] == b' ' || bytes[i] == b'\t') {
+                i += 1;
+            }
+            pending_ws = Some((ws_start, i));
+            continue;
+        }
+
+        if let Some((ws_start, ws_end)) = pending_ws.take() {
+            out.push_str(&raw[ws_start..ws_end]);
+        }
+        prev_encoded = false;
+        let ch = raw[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    if let Some((ws_start, ws_end)) = pending_ws {
+        out.push_str(&raw[ws_start..ws_end]);
+    }
+    out
+}
+
+fn try_decode_rfc2047_word(
+    raw: &str,
+    start: usize,
+) -> Option<(String, usize)> {
+    let rest = raw.get(start + 2..)?;
+    let q1 = rest.find('?')?;
+    if q1 == 0 {
+        return None;
+    }
+    let charset = &rest[..q1];
+    if charset.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b'?') {
+        return None;
+    }
+    let after_q1 = rest.get(q1 + 1..)?;
+    let enc_byte = *after_q1.as_bytes().first()?;
+    if after_q1.as_bytes().get(1) != Some(&b'?') {
+        return None;
+    }
+    let after_q2 = after_q1.get(2..)?;
+    let end_rel = after_q2.find("?=")?;
+    let payload = &after_q2[..end_rel];
+    if payload.bytes().any(|b| b <= 0x20 || b == b'?') {
+        return None;
+    }
+    let decoded_bytes = match enc_byte.to_ascii_uppercase() {
+        b'B' => decode_b64_bytes(payload.as_bytes())?,
+        b'Q' => decode_q_bytes(payload.as_bytes()),
+        _ => return None,
+    };
+    let decoded = decode_text_bytes(&decoded_bytes, Some(charset));
+    let consumed = 2 + q1 + 1 + 2 + end_rel + 2;
+    Some((decoded.text, start + consumed))
+}
+
+fn decode_q_bytes(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < input.len() {
+        match input[i] {
+            b'_' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'=' if i + 2 < input.len() => {
+                if let (Some(hi), Some(lo)) =
+                    (hex_val(input[i + 1]), hex_val(input[i + 2]))
+                {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(b'=');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    }
+}
+
+fn decode_b64_bytes(input: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut acc = 0u32;
+    let mut bits = 0u8;
+    let mut saw_pad = false;
+    for &b in input {
+        if b == b'=' {
+            saw_pad = true;
+            continue;
+        }
+        if saw_pad {
+            return None;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,5 +478,37 @@ mod tests {
         let res5 = decode_text_bytes(utf8_bom_bad, None);
         assert_eq!(res5.text, "café\n");
         assert!(res5.non_utf8);
+    }
+
+    #[test]
+    fn decodes_rfc2047_headers_and_preserves_malformed() {
+        assert_eq!(
+            decode_rfc2047_header("Plain ASCII Subject".to_owned()),
+            "Plain ASCII Subject"
+        );
+        // Adjacent UTF-8 B + Q encoded words collapse separating LWS.
+        let subj = concat!(
+            "=?UTF-8?B?5rWL6K+V5Li76aKY?= ",
+            "=?UTF-8?Q?_caf=C3=A9?="
+        );
+        assert_eq!(
+            decode_rfc2047_header(subj.to_owned()),
+            "测试主题 café"
+        );
+        // Preserve space between encoded-word and literal address.
+        let from = "=?UTF-8?B?5byg5LiJ?= <zhang@example.test>";
+        assert_eq!(
+            decode_rfc2047_header(from.to_owned()),
+            "张三 <zhang@example.test>"
+        );
+        // RFC 2231 language tag and legacy GB2312 charset.
+        let gbk_word = "Re: =?gb2312*zh?Q?=D6=D0=CE=C4?=";
+        assert_eq!(
+            decode_rfc2047_header(gbk_word.to_owned()),
+            "Re: 中文"
+        );
+        // Malformed encoded-word falls back verbatim without panic.
+        let bad = "Keep =?UTF-8?X?oops?= and =?UTF-8?B?***?=";
+        assert_eq!(decode_rfc2047_header(bad.to_owned()), bad);
     }
 }
