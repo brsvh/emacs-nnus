@@ -14,6 +14,20 @@
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Underlying TCP/TLS stream and RFC 8054 DEFLATE codec wrappers.
+//!
+//! # Transport Invariants
+//!
+//! - [`BaseStream::Upgrading`] acts as a transient placeholder while
+//!   `std::mem::replace` moves a plain [`TcpStream`] into a
+//!   `tokio_rustls` TLS handshake during RFC 4642 `STARTTLS`.  If the
+//!   handshake fails or is cancelled, the stream stays `Upgrading` so
+//!   subsequent I/O fails closed with `BrokenPipe`.
+//! - [`BaseStream::tcp_ref`] reaches through `TlsStream` to the inner
+//!   TCP socket so Linux `TCP_QUICKACK` stays active under TLS.
+//! - [`DeflateCodec`] implements RFC 8054 raw DEFLATE (`zlib_header =
+//!   false`) with `Z_SYNC_FLUSH` per command/response boundary and
+//!   absorbs any pipelined bytes that arrived in the same packet as
+//!   the server's `206 Compression active` reply.
 
 use std::fmt;
 use std::io;
@@ -81,6 +95,11 @@ impl BaseStream {
         }
     }
 
+    /// Write all bytes and flush any TLS framing buffers.
+    ///
+    /// `TlsStream::write_all` buffers ciphertext in `rustls` until
+    /// explicitly flushed; omitting `flush()` stalls pipelined NNTP
+    /// commands waiting on server replies.
     pub(super) async fn write_all_and_flush(
         &mut self,
         src: &[u8],
@@ -161,6 +180,12 @@ impl DeflateCodec {
         Ok(out)
     }
 
+    /// Inflate at most `max_out` bytes (clamped to `[4 KiB, chunk]`)
+    /// from `raw_in` into `dst`.
+    ///
+    /// Bounding each decompression step prevents compression-bomb
+    /// payloads from expanding unboundedly before the transport
+    /// enforces per-line and per-article byte caps.
     pub(super) fn inflate_step(
         &mut self,
         dst: &mut Vec<u8>,

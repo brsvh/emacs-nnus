@@ -13,7 +13,19 @@
 // You should have received a copy of the GNU General Public License
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
-//! `nnusd` -- background mail and news daemon for `nnus`.
+//! `nnusd` -- background mail and news daemon for `nnus` (L3 binary).
+//!
+//! Serves the 18-byte framed Unix domain socket IPC protocol on a
+//! mode-`0600` socket guarded by an exclusive `flock` instance lock.
+//! After the `hello` handshake, each connection dispatches up to 16
+//! concurrent requests without head-of-line blocking, coordinates
+//! background network/maintenance tasks via per-server singleflight
+//! jobs ([`jobs::JobCoordinator`]), streams rate-limited unsolicited
+//! events ([`events::EventHub`]), maintains session-scoped Summary
+//! snapshot rings ([`views::ViewManager`]), manages `tmpfs` staging
+//! quotas ([`stage::StageManager`], never falling back to `/tmp`),
+//! and runs a dedicated background Tantivy indexing worker
+//! ([`search::spawn_index_worker`]).
 
 mod article;
 mod errors;

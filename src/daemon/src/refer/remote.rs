@@ -190,6 +190,9 @@ pub(super) struct JobReferOutcome {
     pub(super) remote_absent: bool,
 }
 
+/// Execute a singleflight remote read-only `ARTICLE <Message-ID>`
+/// referral job, commit stitched rows through `StoreWriter`, inject
+/// hits into live Summary views, and emit `article.referred`.
 pub(super) async fn run_remote_refer_job(
     state: Arc<DaemonState>,
     params: ArticleReferParams,

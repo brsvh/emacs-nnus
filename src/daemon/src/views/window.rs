@@ -35,6 +35,9 @@ use crate::errors::{
 };
 use crate::state::{DaemonState, StoreHandles};
 
+/// Handle `view.window`: slice an anchored viewport window from the
+/// active snapshot ring (returning `snap_expired` with latest
+/// version metadata on eviction) and hydrate display rows.
 pub(crate) async fn handle_view_window(
     id: u64,
     params_val: serde_json::Value,

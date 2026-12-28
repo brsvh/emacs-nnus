@@ -38,6 +38,9 @@ use super::{
 use crate::errors::{error_frame, map_sync_err_code, response_frame};
 use crate::state::DaemonState;
 
+/// Handle `server.upsert`: validate non-secret server parameters,
+/// atomically rewrite `config.toml`, reload runtime config, and
+/// synchronize the server row in `meta.sqlite`.
 pub(crate) async fn handle_server_upsert(
     id: u64,
     params_val: Value,
@@ -212,6 +215,9 @@ pub(crate) async fn handle_server_upsert(
     }
 }
 
+/// Handle `server.copy`: clone an existing server definition under a
+/// new name in `config.toml` and `meta.sqlite` without copying
+/// secrets.
 pub(crate) async fn handle_server_copy(
     id: u64,
     params_val: Value,
@@ -333,6 +339,9 @@ pub(crate) async fn handle_server_copy(
     }
 }
 
+/// Handle `server.remove`: remove a server from `config.toml`,
+/// snapshot it onto the daemon kill ring for `server.yank`, and
+/// evict its idle connections.
 pub(crate) async fn handle_server_remove(
     id: u64,
     params_val: Value,
@@ -443,6 +452,9 @@ pub(crate) async fn handle_server_remove(
     }
 }
 
+/// Handle `server.yank`: restore the most recently removed server
+/// entry from the daemon kill ring back into `config.toml` and
+/// `meta.sqlite`.
 pub(crate) async fn handle_server_yank(
     id: u64,
     params_val: Value,

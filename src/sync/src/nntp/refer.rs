@@ -372,6 +372,12 @@ async fn persist_refer_wave(
 /// via pipelined `ARTICLE <Message-ID>` waves (depth cap 74, 30-day
 /// `430` `remote_absent` cooldown, `provisional_parent` override).
 ///
+/// # Cancellation
+///
+/// Cancel-safe at depth-wave boundaries: each completed ancestor wave
+/// is flushed to `.nnpk` and stitched in one SQLite transaction, so
+/// cancellation preserves prior waves without corrupting threads.
+///
 /// # Errors
 ///
 /// Returns [`SyncError`] on network, pack, store, or thread failure.
@@ -639,6 +645,12 @@ async fn summarize_thread_counts(
 /// ancestors up to root and then iteratively fetching remaining
 /// `Sparse` or `Forgotten` members in the thread up to `cfg.limit`.
 ///
+/// # Cancellation
+///
+/// Cancel-safe at wave boundaries: completed ancestor and member
+/// waves stay durably stitched; dropping mid-wave discards the dirty
+/// pooled socket without partial commits.
+///
 /// # Errors
 ///
 /// Returns [`SyncError`] on network, pack, store, or thread failure.
@@ -791,6 +803,12 @@ pub async fn refer_thread(
 /// Fetch and stitch a single article by RFC 5322 `Message-ID`
 /// (`M-^`).  Returns immediately with zero network traffic when the
 /// body is already stored locally.
+///
+/// # Cancellation
+///
+/// Cancel-safe across network I/O: dropping before the pack flush and
+/// SQLite commit leaves store state unchanged and discards any dirty
+/// socket.
 ///
 /// # Errors
 ///

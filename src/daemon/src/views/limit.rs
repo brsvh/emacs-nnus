@@ -14,6 +14,17 @@
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
 //! `view.limit.push` and `view.limit.pop` RPC handlers.
+//!
+//! Maintains each Summary view's reversible limit stack
+//! (`LimitFrame`s) without mutating underlying SQLite state:
+//!
+//! - Pushing a filter narrows the visible `HeaderSlab` snapshot and
+//!   re-evaluates thread visibility while preserving active sort
+//!   order and folded subthreads.
+//! - Popping restores the previous `LimitFrame` in O(1) time.
+//! - Body/header full-text limits (`/ b`, `/ h`) delegate to the
+//!   local Tantivy index on `spawn_blocking` and report unindexed
+//!   body counts transparently without triggering remote fetches.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -47,6 +58,8 @@ use crate::errors::{
 };
 use crate::state::{DaemonState, StoreHandles};
 
+/// Format a concise human-readable badge label (e.g. `!/s patch`)
+/// describing a pushed limit operation for the Summary header line.
 pub(super) fn format_limit_label(
     params: &ViewLimitPushParams,
 ) -> String {
@@ -145,6 +158,8 @@ fn utc_midnight_cutoff(days: i64) -> i64 {
         .saturating_sub(days.saturating_sub(1).saturating_mul(86_400))
 }
 
+/// Build a `ViewLimitResult` payload for a no-op limit operation
+/// without advancing the snapshot version.
 pub(super) fn unchanged_limit_result(
     snap: &ThreadSnapshot,
     snap_ver: u64,

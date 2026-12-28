@@ -13,7 +13,16 @@
 // You should have received a copy of the GNU General Public License
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
-//! `nnusctl` -- command-line control utility for `nnus`.
+//! `nnusctl` -- command-line control and diagnostics utility for
+//! `nnusd` and the local data store (L3 binary).
+//!
+//! Keeps `stdout` strictly machine-parseable (`--json` safe; all
+//! logs and diagnostics go to `stderr`), enforces standardized exit
+//! codes (`0` success, `1` runtime/RPC error, `2` usage/argument
+//! error, `3` daemon not running), and probes the live `nnusd.lock`
+//! file before offline write commands targeting the default XDG
+//! database to prevent concurrent direct-write corruption unless
+//! `--db` or `--force-offline` is supplied.
 
 mod args;
 mod bench;

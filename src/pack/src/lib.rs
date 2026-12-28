@@ -13,7 +13,33 @@
 // You should have received a copy of the GNU General Public License
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
-//! Dual-pool `.nnpk` Zstd-compressed packfile engine for `nnus`.
+//! Dual-pool `.nnpk` Zstd-compressed packfile engine (L1).
+//!
+//! `nnus-pack` stores raw RFC 5322 article payloads in append-only,
+//! 8-byte-aligned `.nnpk` container files split across two storage
+//! pools ([`Pool::Persistent`] and [`Pool::Cache`]) with optional
+//! 64 KiB Zstd dictionaries ([`PackDict`]), `XXH3-64` integrity
+//! verification, speculative single-`pread` reads ([`PackReader`]),
+//! generational compaction ([`copy_live_records`]), and open-pack
+//! torn-tail recovery ([`fsck_pack`]).
+//!
+//! # Platform Boundary
+//!
+//! All Linux filesystem probes (`statfs` for `tmpfs`/quota detection
+//! and `FS_IOC_GETFLAGS`/`FS_IOC_SETFLAGS` for `FS_NOCOMP_FL` on
+//! btrfs) are isolated in this crate so `nnusd` and `nnusctl` share
+//! identical probe semantics without duplicating `unsafe` code.
+//!
+//! # Examples
+//!
+//! ```
+//! use nnus_pack::{Pool, align_up_8};
+//!
+//! assert_eq!(align_up_8(65), 72);
+//! assert_eq!(Pool::from_byte(0)?, Pool::Persistent);
+//! assert_eq!(Pool::from_byte(1)?, Pool::Cache);
+//! # Ok::<(), nnus_pack::PackError>(())
+//! ```
 
 mod compact;
 mod dict;

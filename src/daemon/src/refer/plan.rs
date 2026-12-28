@@ -34,6 +34,8 @@ use super::{
 };
 use crate::article::load_cached_raw_bytes;
 
+/// Walk up `article.parent` links from `start_aid` for at most
+/// `max_hops`, collecting local and `Sparse` ancestor rows.
 pub(super) fn collect_ancestor_chain(
     reader: &StoreReader,
     start_aid: i64,
@@ -66,6 +68,8 @@ pub(super) fn collect_ancestor_chain(
     Ok(out)
 }
 
+/// Parse `References`/`In-Reply-To` tokens for `start` and split
+/// them into locally known rows versus missing `Message-ID`s.
 pub(super) fn collect_references_candidates(
     reader: &StoreReader,
     start: &ReferArticleInfo,
@@ -127,6 +131,8 @@ pub(super) fn collect_references_candidates(
     Ok((known, missing_mids))
 }
 
+/// Collect locally readable article IDs belonging to the thread
+/// rooted at `root_id` (optionally scoped to `group_id`).
 pub(super) fn collect_thread_readable_aids(
     reader: &StoreReader,
     start_aid: i64,
@@ -172,6 +178,8 @@ pub(super) fn collect_thread_readable_aids(
     Ok((merged, truncated))
 }
 
+/// Plan an `article.refer` request locally on `spawn_blocking`,
+/// separating immediate hits, 430 cooldowns, and remote fetch needs.
 pub(super) fn plan_refer_local(
     reader: &StoreReader,
     default_cache_dir: &Path,

@@ -480,6 +480,8 @@ fn run_import(
     ExitCode::SUCCESS
 }
 
+/// Parse a decimal or `0x`-prefixed hexadecimal 64-bit pack
+/// location integer.
 pub(super) fn parse_i64(
     raw: &str,
 ) -> Result<i64, std::num::ParseIntError> {
@@ -519,6 +521,8 @@ fn next_pack_id(dir: &Path) -> Result<PackId, String> {
     PackId::new(next).map_err(|e| e.to_string())
 }
 
+/// Locate `pk-NNNNNN.nnpk` in `explicit_dir` or default XDG
+/// persistent and cache pack directories.
 pub(super) fn find_pack_file(
     explicit_dir: Option<&Path>,
     pack_id: PackId,
@@ -568,6 +572,8 @@ fn find_named_recursive(root: &Path, name: &str) -> Option<PathBuf> {
     None
 }
 
+/// Enumerate `.nnpk` files under `explicit` or both XDG persistent
+/// and cache pack directories in sorted order.
 pub(super) fn collect_pack_files(
     explicit: Option<&Path>,
 ) -> Result<Vec<PathBuf>, String> {

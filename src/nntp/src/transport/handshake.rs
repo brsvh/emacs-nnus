@@ -42,6 +42,11 @@ impl NntpConn<ReadOnly> {
     /// Connect to `endpoint` in strict read-only mode, negotiate
     /// `MODE READER`, `CAPABILITIES`, and `LIST OVERVIEW.FMT`.
     ///
+    /// # Cancellation
+    ///
+    /// Cancel-safe: dropping the future mid-handshake closes the
+    /// socket without mutating external state.
+    ///
     /// # Errors
     ///
     /// Returns [`NntpError`] if TCP connect, handshake, or protocol
@@ -59,6 +64,11 @@ impl NntpConn<ReadOnly> {
     /// Connect to `endpoint` in strict read-only mode with an
     /// explicit per-operation I/O timeout.
     ///
+    /// # Cancellation
+    ///
+    /// Cancel-safe: dropping the future mid-handshake closes the
+    /// socket without mutating external state.
+    ///
     /// # Errors
     ///
     /// Returns [`NntpError`] if TCP connect, timeout, handshake, or
@@ -74,6 +84,12 @@ impl NntpConn<ReadOnly> {
 
     /// Connect in strict read-only mode using full TLS, `STARTTLS`,
     /// `AUTHINFO`, and RFC 8054 `COMPRESS DEFLATE` negotiation.
+    ///
+    /// # Cancellation
+    ///
+    /// Cancel-safe: dropping during TCP, `STARTTLS`, `AUTHINFO`, or
+    /// `COMPRESS` closes the socket; credentials remain zeroized on
+    /// drop and never persist to disk.
     ///
     /// # Errors
     ///

@@ -37,6 +37,9 @@ use crate::errors::{error_frame, response_frame};
 use crate::search::apply_marks_in_search_view;
 use crate::state::DaemonState;
 
+/// Handle `view.thread` with `op = "kill"` (`T k` / `C-M-k`): apply
+/// subthread mark kills with Xref propagation and optionally hide
+/// killed rows from the active snapshot.
 pub(super) async fn handle_view_thread_kill(
     id: u64,
     params: &ViewThreadParams,
@@ -282,6 +285,9 @@ pub(super) async fn handle_view_thread_kill(
     response_frame(id, &out, Vec::new())
 }
 
+/// Handle `view.thread` with `op = "rethread"` (`T t`): recompute
+/// JWZ topology for a single thread component and refresh the live
+/// Summary snapshot.
 pub(super) async fn handle_view_thread_rethread(
     id: u64,
     params: &ViewThreadParams,

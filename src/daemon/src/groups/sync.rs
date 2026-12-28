@@ -89,6 +89,8 @@ pub(crate) fn submit_server_sync_job(
     )
 }
 
+/// Handle `sync.now`: dispatch per-server singleflight background
+/// overview sync jobs and immediately return `{job}` handles.
 pub(crate) async fn handle_sync_now(
     id: u64,
     params_val: serde_json::Value,
@@ -392,6 +394,8 @@ async fn run_server_sync_targets(
     (done, last_err)
 }
 
+/// Handle `group.backfill`: submit a singleflight background job to
+/// pull older overview headers or restore forgotten headers.
 pub(crate) async fn handle_group_backfill(
     id: u64,
     params_val: serde_json::Value,

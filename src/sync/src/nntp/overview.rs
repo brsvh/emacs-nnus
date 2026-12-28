@@ -255,6 +255,12 @@ type PendingWatermarkMap = HashMap<
 /// (`level = 8`) groups discovered by `sync_nntp_active_list` are
 /// never pulled automatically.
 ///
+/// # Cancellation
+///
+/// Cancel-safe at overview batch boundaries: committed batches remain
+/// stitched with valid `sync_range` watermarks so subsequent syncs
+/// resume cleanly; dropping mid-fetch discards dirty pooled sockets.
+///
 /// # Errors
 ///
 /// Returns [`SyncError`] on network, protocol, store, or thread

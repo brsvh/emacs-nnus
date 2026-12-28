@@ -34,6 +34,8 @@ use crate::state::DaemonState;
 
 const MAX_KILL_RING_ENTRIES: usize = 64;
 
+/// Handle `group.level`: update subscription level (`1..=9`) for one
+/// or more groups through `StoreWriter` and broadcast updated counts.
 pub(crate) async fn handle_group_level(
     id: u64,
     params_val: serde_json::Value,
@@ -102,6 +104,8 @@ pub(crate) async fn handle_group_level(
     }
 }
 
+/// Handle `group.subscribe`: toggle or set group subscription between
+/// subscribed (`3`) and unsubscribed (`6`) levels via `StoreWriter`.
 pub(crate) async fn handle_group_subscribe(
     id: u64,
     params_val: serde_json::Value,
@@ -165,6 +169,8 @@ pub(crate) async fn handle_group_subscribe(
     }
 }
 
+/// Handle `group.kill`: mark target groups killed (`level = 9`) and
+/// push a kill-ring snapshot for `group.yank`.
 pub(crate) async fn handle_group_kill(
     id: u64,
     params_val: serde_json::Value,
@@ -240,6 +246,8 @@ pub(crate) async fn handle_group_kill(
     }
 }
 
+/// Handle `group.yank`: pop the most recently killed group entry from
+/// the daemon kill ring and restore its previous level and position.
 pub(crate) async fn handle_group_yank(
     id: u64,
     params_val: serde_json::Value,
@@ -308,6 +316,8 @@ pub(crate) async fn handle_group_yank(
     }
 }
 
+/// Handle `group.move`: reposition one or more groups relative to an
+/// anchor row in flat `group_info.pos` ordering via `StoreWriter`.
 pub(crate) async fn handle_group_move(
     id: u64,
     params_val: serde_json::Value,
@@ -357,6 +367,8 @@ pub(crate) async fn handle_group_move(
     }
 }
 
+/// Handle `group.sort`: reorder groups by alphabet, unread count,
+/// level, or rank in a single `StoreWriter` transaction.
 pub(crate) async fn handle_group_sort(
     id: u64,
     params_val: serde_json::Value,
@@ -417,6 +429,9 @@ pub(crate) async fn handle_group_sort(
     }
 }
 
+/// Handle `group.catchup`: mark unread (and optionally ticked)
+/// articles read in target groups with Xref propagation and emit
+/// `group.counts`.
 pub(crate) async fn handle_group_catchup(
     id: u64,
     params_val: serde_json::Value,

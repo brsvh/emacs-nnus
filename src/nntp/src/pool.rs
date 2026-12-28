@@ -122,6 +122,12 @@ impl ServerPool {
     /// Acquire a pooled read-only connection, reusing a non-expired
     /// idle socket when available or opening a new connection.
     ///
+    /// # Cancellation
+    ///
+    /// Cancel-safe: dropping the future before completion releases
+    /// the semaphore permit and closes any partially opened socket
+    /// without polluting the idle pool.
+    ///
     /// # Errors
     ///
     /// Returns [`NntpError`] if acquiring a permit or establishing a
@@ -131,6 +137,11 @@ impl ServerPool {
     }
 
     /// Force a brand-new connection (skipping idle reuse).
+    ///
+    /// # Cancellation
+    ///
+    /// Cancel-safe: dropping the future releases the semaphore permit
+    /// and drops the half-connected socket cleanly.
     ///
     /// # Errors
     ///
@@ -183,6 +194,12 @@ impl ServerPool {
     /// Run an idempotent read-only operation against a pooled
     /// connection, transparently reconnecting and retrying at most
     /// once if the remote server dropped an idle connection.
+    ///
+    /// # Cancellation
+    ///
+    /// Cancel-safe: if dropped mid-command, [`PooledConn`]'s `Drop`
+    /// guard detects the in-flight dirty flag on [`NntpConn`] and
+    /// discards the socket instead of returning it to the idle pool.
     ///
     /// # Errors
     ///

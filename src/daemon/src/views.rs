@@ -69,6 +69,7 @@ const INLINE_COLLAPSE_THRESHOLD: usize = 4_096;
 type CrosspostCache = Arc<(String, HashMap<u32, String>)>;
 type ViewMap = HashMap<u64, Arc<StdMutex<ViewEntry>>>;
 
+/// Lock a `ViewEntry` mutex, recovering cleanly from poisoning.
 pub(super) fn lock_entry(
     entry: &StdMutex<ViewEntry>,
 ) -> MutexGuard<'_, ViewEntry> {
@@ -161,6 +162,9 @@ impl ViewEntry {
         out
     }
 
+    /// Propagate a [`MarkAction`] to `aids` across every unique
+    /// snapshot cached by this view (ring, base, uncollapsed,
+    /// pending, and limit frames).
     pub(super) fn apply_mflags_action_all(
         &self,
         aids: &[u32],
@@ -176,6 +180,8 @@ impl ViewEntry {
         }
     }
 
+    /// Apply raw mark flag bit set/clear masks to `aids` across
+    /// every unique snapshot cached by this view.
     pub(super) fn apply_mflags_bits_all(
         &self,
         aids: &[u32],
@@ -369,6 +375,8 @@ impl ViewManager {
         }
     }
 
+    /// Look up `view_id` owned by `session`, updating its LRU
+    /// access sequence if present.
     pub(super) fn get_owned(
         &self,
         view_id: u64,
@@ -384,6 +392,7 @@ impl ViewManager {
         Some(arc)
     }
 
+    /// Remove and return `view_id` only if owned by `session`.
     pub(super) fn remove_owned(
         &self,
         view_id: u64,
@@ -402,6 +411,8 @@ impl ViewManager {
             .retain(|_, arc| lock_entry(arc).session != session);
     }
 
+    /// Collect snapshot rebuild specifications for every non-search
+    /// Summary view currently tracking `gid`.
     pub(super) fn specs_for_group(
         &self,
         gid: GroupId,
@@ -426,6 +437,9 @@ impl ViewManager {
         out
     }
 
+    /// Advance `view_id` from `expected_prev_ver` to `next_snap`
+    /// (staging `pending_base` if a limit stack is active) and
+    /// return the new snapshot version on success.
     pub(super) fn push_next_snapshot(
         &self,
         view_id: u64,

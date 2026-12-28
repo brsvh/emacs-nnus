@@ -52,6 +52,9 @@ struct RenderRequest {
     sess: Option<String>,
 }
 
+/// Handle `article.get`: load or fetch raw bytes, apply declarative
+/// washing and MIME decoding on `spawn_blocking`, record selection
+/// marks when requested, and stage or inline payloads.
 pub(crate) async fn handle_article_get(
     id: u64,
     params_val: serde_json::Value,

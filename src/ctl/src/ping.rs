@@ -84,6 +84,8 @@ pub(crate) enum IpcError {
 }
 
 impl IpcError {
+    /// Map this IPC error to the CLI exit code (`3` if daemon is not
+    /// running, `1` for other runtime errors).
     pub(crate) fn exit_code(&self) -> ExitCode {
         match self {
             Self::DaemonNotRunning(_) => ExitCode::from(3),
@@ -91,6 +93,7 @@ impl IpcError {
         }
     }
 
+    /// Return the human-readable error message for `stderr`.
     pub(crate) fn message(&self) -> &str {
         match self {
             Self::DaemonNotRunning(m) | Self::Other(m) => m,
@@ -300,6 +303,8 @@ fn make_pattern(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i & 0xff) as u8).collect()
 }
 
+/// Send one framed JSON-RPC request over a connected UDS `stream`
+/// and decode its response frame (ignoring intervening events).
 pub(crate) fn rpc_call<T: Serialize>(
     stream: &mut UnixStream,
     id: u64,

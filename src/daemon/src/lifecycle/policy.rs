@@ -94,6 +94,8 @@ fn parse_fetch_mode(
     }
 }
 
+/// Resolve a target server row by explicit ID, name, or owning group
+/// for `agent.policy` offline/coverage mutations.
 pub(super) fn resolve_server_for_policy(
     reader: &StoreReader,
     sid: Option<i64>,
@@ -172,6 +174,8 @@ pub(super) fn resolve_server_for_policy(
     ))
 }
 
+/// Persist updated Agent category assignments into `group_info`
+/// metadata for the affected `group_ids`.
 pub(super) fn sync_group_agent_params(
     state: &DaemonState,
     cfg: &nnus_core::NnusConfig,

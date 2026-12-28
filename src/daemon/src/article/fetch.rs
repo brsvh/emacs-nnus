@@ -45,6 +45,9 @@ enum ArticleLoadOutcome {
     },
 }
 
+/// Load raw RFC 5322 article bytes from `.nnpk` on `spawn_blocking`,
+/// falling back to a singleflight on-demand read-only NNTP fetch when
+/// `allow_fetch` is true and the server is online.
 pub(super) async fn load_or_fetch_article(
     state: &DaemonState,
     aid: Aid,

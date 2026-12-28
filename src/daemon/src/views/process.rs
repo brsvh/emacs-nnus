@@ -29,6 +29,9 @@ use super::{
 use crate::errors::{error_frame, response_frame};
 use crate::state::DaemonState;
 
+/// Handle `view.process`: mutate session-local `#` process marks and
+/// their undo stack (single, range, subthread, regexp, series) in
+/// view memory without writing SQLite.
 pub(crate) async fn handle_view_process(
     id: u64,
     params_val: serde_json::Value,

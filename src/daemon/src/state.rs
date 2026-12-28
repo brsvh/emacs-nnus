@@ -71,6 +71,8 @@ pub(crate) struct StoreHandles {
 }
 
 impl StoreHandles {
+    /// Create lazy-initialized reader pool and writer handles for
+    /// `meta_db_file`.
     pub(crate) fn new(
         meta_db_file: PathBuf,
         initial_writer: Option<StoreWriter>,
@@ -86,10 +88,12 @@ impl StoreHandles {
         }
     }
 
+    /// Return the configured `meta.sqlite` file path.
     pub(crate) fn db_path(&self) -> &Path {
         &self.meta_db_file
     }
 
+    /// Return the shared read-only SQLite connection pool.
     pub(crate) fn reader_pool(&self) -> &StoreReaderPool {
         &self.readers
     }
@@ -205,6 +209,8 @@ pub(crate) struct WorkerHub {
 }
 
 impl WorkerHub {
+    /// Create a worker hub holding the shutdown flag, index wakeup
+    /// channel, and optional maintenance thread sender.
     pub(crate) fn new(
         maint_tx: Option<std::sync::mpsc::SyncSender<MaintTask>>,
     ) -> Self {
@@ -232,6 +238,8 @@ pub(crate) struct RuntimePolicyState {
 }
 
 impl RuntimePolicyState {
+    /// Create runtime policy state initialized with `initial_plugged`
+    /// and the config-reload watch broadcaster.
     pub(crate) fn new(
         config_reload_tx: watch::Sender<u64>,
         initial_plugged: bool,
@@ -316,6 +324,7 @@ impl DaemonState {
         self.backends.nntp_runtime()
     }
 
+    /// Return the configured `meta.sqlite` file path.
     pub(crate) fn db_path(&self) -> &Path {
         self.store.db_path()
     }

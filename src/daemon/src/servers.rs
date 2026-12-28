@@ -47,6 +47,8 @@ use crate::state::{DaemonState, StoreHandles};
 
 pub(super) const MAX_BROWSE_LIMIT: usize = 2_000;
 
+/// Obtain the shared `StoreWriter` handle and run synchronous write
+/// closure `f`, mapping store failures to IPC error tuples.
 pub(super) fn run_writer<F, T>(
     state: &DaemonState,
     f: F,
@@ -59,15 +61,21 @@ where
     state.store.with_writer(f)
 }
 
+/// Parse an optional cached `server.caps` JSON string into a JSON
+/// value, returning `None` if absent or malformed.
 pub(super) fn parse_caps_value(raw: Option<&str>) -> Option<Value> {
     raw.and_then(|s| serde_json::from_str::<Value>(s).ok())
 }
 
+/// Parse a redacted `server.config` JSON string, falling back to an
+/// empty JSON object on malformed input.
 pub(super) fn parse_config_value(raw: &str) -> Value {
     serde_json::from_str::<Value>(raw)
         .unwrap_or_else(|_| Value::Object(serde_json::Map::new()))
 }
 
+/// Resolve a server row from SQLite by numeric `sid` or unique
+/// `name`, returning `RpcErrorCode::NotFound` if absent.
 pub(super) fn resolve_server_row(
     store: &StoreHandles,
     sid: Option<i64>,
@@ -105,6 +113,7 @@ pub(super) fn resolve_server_row(
     })
 }
 
+/// Parse a server protocol kind string (defaulting to `"nntp"`).
 pub(super) fn parse_server_kind(
     raw: Option<&str>,
 ) -> Result<ServerKind, (RpcErrorCode, String)> {
@@ -120,6 +129,8 @@ pub(super) fn parse_server_kind(
     }
 }
 
+/// Parse an optional TLS mode string (`"implicit"`, `"starttls"`,
+/// `"none"`).
 pub(super) fn parse_tls_mode(
     raw: Option<&str>,
 ) -> Result<Option<TlsMode>, (RpcErrorCode, String)> {
@@ -135,6 +146,7 @@ pub(super) fn parse_tls_mode(
     }
 }
 
+/// Parse an optional compression mode string (`"auto"`, `"off"`).
 pub(super) fn parse_compress_mode(
     raw: Option<&str>,
 ) -> Result<Option<CompressMode>, (RpcErrorCode, String)> {
@@ -150,6 +162,8 @@ pub(super) fn parse_compress_mode(
     }
 }
 
+/// Parse an authentication mode string (`"proactive"`,
+/// `"on-demand"`).
 pub(super) fn parse_auth_mode(
     raw: Option<&str>,
 ) -> Result<AuthMode, (RpcErrorCode, String)> {
@@ -163,6 +177,8 @@ pub(super) fn parse_auth_mode(
     }
 }
 
+/// Sanitize an ad-hoc `host` and `port` into a valid temporary
+/// foreign server name prefixed with `"foreign-"`.
 pub(super) fn sanitize_foreign_name(host: &str, port: u16) -> String {
     let mut out = String::from("foreign-");
     for ch in host.chars() {
@@ -180,6 +196,8 @@ pub(super) fn sanitize_foreign_name(host: &str, port: u16) -> String {
     out
 }
 
+/// Handle `server.list`: return all persisted servers with redacted
+/// transport settings, state, and group counts.
 pub(crate) async fn handle_server_list(
     id: u64,
     _params_val: Value,
@@ -236,6 +254,8 @@ pub(crate) async fn handle_server_list(
     }
 }
 
+/// Handle `server.status`: return redacted transport config,
+/// capabilities, pool counters, and refresh policy for one server.
 pub(crate) async fn handle_server_status(
     id: u64,
     params_val: Value,
@@ -294,6 +314,9 @@ pub(crate) async fn handle_server_status(
     }
 }
 
+/// Handle `server.reload`: reload `config.toml`, synchronize server
+/// rows into SQLite, reset periodic refresh timers, and emit
+/// `server.state`.
 pub(crate) async fn handle_server_reload(
     id: u64,
     _params_val: Value,
@@ -335,6 +358,8 @@ pub(crate) async fn handle_server_reload(
     }
 }
 
+/// Handle `server.compact`: trigger a passive SQLite WAL checkpoint
+/// for the daemon database on `spawn_blocking`.
 pub(crate) async fn handle_server_compact(
     id: u64,
     params_val: Value,

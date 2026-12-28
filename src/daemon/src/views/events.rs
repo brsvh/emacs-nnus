@@ -24,6 +24,8 @@ use nnus_thread::{SnapshotSpec, ThreadSnapshot};
 
 use crate::state::DaemonState;
 
+/// Query updated unread/ticked counts for `gid` on `spawn_blocking`
+/// and broadcast `group.counts` plus `view.grew` notifications.
 pub(crate) async fn notify_group_updated(
     state: &Arc<DaemonState>,
     gid: GroupId,

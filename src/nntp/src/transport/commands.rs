@@ -33,6 +33,12 @@ impl NntpConn<ReadOnly> {
     /// Re-query `CAPABILITIES` on an open connection to verify wire
     /// liveness and refresh advertised server extensions.
     ///
+    /// # Cancellation
+    ///
+    /// Not reuse-safe if cancelled mid-command: sets the connection's
+    /// in-flight dirty flag so [`crate::PooledConn`] discards the
+    /// socket on drop instead of returning it to the idle pool.
+    ///
     /// # Errors
     ///
     /// Returns [`NntpError`] on I/O, timeout, or protocol failure.
@@ -51,6 +57,11 @@ impl NntpConn<ReadOnly> {
 
     /// List active newsgroups via `LIST ACTIVE`.
     ///
+    /// # Cancellation
+    ///
+    /// Not reuse-safe if cancelled mid-transfer: leaves the in-flight
+    /// dirty flag set so pooled connections are destroyed on drop.
+    ///
     /// # Errors
     ///
     /// Returns [`NntpError`] on I/O or protocol failure.
@@ -61,6 +72,11 @@ impl NntpConn<ReadOnly> {
     }
 
     /// List active newsgroups via RFC 3977 `LIST ACTIVE [wildmat]`.
+    ///
+    /// # Cancellation
+    ///
+    /// Not reuse-safe if cancelled mid-transfer: leaves the in-flight
+    /// dirty flag set so pooled connections are destroyed on drop.
     ///
     /// # Errors
     ///
@@ -131,6 +147,11 @@ impl NntpConn<ReadOnly> {
     /// Never issues non-whitelisted legacy `XGTITLE` on a
     /// [`ReadOnly`] connection.
     ///
+    /// # Cancellation
+    ///
+    /// Not reuse-safe if cancelled mid-transfer: leaves the in-flight
+    /// dirty flag set so pooled connections are destroyed on drop.
+    ///
     /// # Errors
     ///
     /// Returns [`NntpError`] on invalid wildmat argument, I/O error,
@@ -187,6 +208,11 @@ impl NntpConn<ReadOnly> {
 
     /// Select a newsgroup via `GROUP <group>`.
     ///
+    /// # Cancellation
+    ///
+    /// Not reuse-safe if cancelled mid-command: leaves the in-flight
+    /// dirty flag set so pooled connections are destroyed on drop.
+    ///
     /// # Errors
     ///
     /// Returns [`NntpError`] if the group does not exist (`411`) or
@@ -241,6 +267,11 @@ impl NntpConn<ReadOnly> {
     /// automatically falling back to pipelined `HDR` over declared
     /// `OVERVIEW.FMT` fields if `OVER` is unsupported (`500`).
     ///
+    /// # Cancellation
+    ///
+    /// Not reuse-safe if cancelled mid-pipeline: leaves the in-flight
+    /// dirty flag set so pooled connections are destroyed on drop.
+    ///
     /// # Errors
     ///
     /// Returns [`NntpError`] on I/O or unrecoverable protocol error.
@@ -269,6 +300,11 @@ impl NntpConn<ReadOnly> {
     }
 
     /// Execute pipelined `OVER a-b` commands for `ranges`.
+    ///
+    /// # Cancellation
+    ///
+    /// Not reuse-safe if cancelled mid-pipeline: leaves the in-flight
+    /// dirty flag set so pooled connections are destroyed on drop.
     ///
     /// # Errors
     ///
@@ -340,6 +376,11 @@ impl NntpConn<ReadOnly> {
     /// pipelined `HDR <field> a-b` (used for numbering-reset
     /// `HDR Message-ID` remapping and `500` `OVER` fallback).
     ///
+    /// # Cancellation
+    ///
+    /// Not reuse-safe if cancelled mid-pipeline: leaves the in-flight
+    /// dirty flag set so pooled connections are destroyed on drop.
+    ///
     /// # Errors
     ///
     /// Returns [`NntpError`] on I/O or protocol error.
@@ -401,6 +442,11 @@ impl NntpConn<ReadOnly> {
     /// Fallback overview fetch using pipelined `HDR` exclusively for
     /// fields declared in `LIST OVERVIEW.FMT` (never requests missing
     /// fields such as undeclared `Xref`).
+    ///
+    /// # Cancellation
+    ///
+    /// Not reuse-safe if cancelled mid-pipeline: leaves the in-flight
+    /// dirty flag set so pooled connections are destroyed on drop.
     ///
     /// # Errors
     ///
@@ -471,6 +517,11 @@ impl NntpConn<ReadOnly> {
     /// currently selected group using pipelined `ARTICLE <num>`
     /// waves (default 400 per wave, capped 1..=500).
     ///
+    /// # Cancellation
+    ///
+    /// Not reuse-safe if cancelled mid-wave: leaves the in-flight
+    /// dirty flag set so pooled connections are destroyed on drop.
+    ///
     /// # Errors
     ///
     /// Returns [`NntpError`] on I/O or unexpected protocol status.
@@ -537,6 +588,11 @@ impl NntpConn<ReadOnly> {
     /// Fetch one raw RFC 5322 article by `Message-ID`
     /// (`ARTICLE <mid>`).
     ///
+    /// # Cancellation
+    ///
+    /// Not reuse-safe if cancelled mid-transfer: leaves the in-flight
+    /// dirty flag set so pooled connections are destroyed on drop.
+    ///
     /// # Errors
     ///
     /// Returns [`NntpError`] on malformed ID, I/O, or protocol error.
@@ -586,6 +642,11 @@ impl NntpConn<ReadOnly> {
 
     /// Fetch multiple raw RFC 5322 articles by `Message-ID` in
     /// pipelined waves (e.g. one RTT per depth level during `refer`).
+    ///
+    /// # Cancellation
+    ///
+    /// Not reuse-safe if cancelled mid-wave: leaves the in-flight
+    /// dirty flag set so pooled connections are destroyed on drop.
     ///
     /// # Errors
     ///
@@ -652,6 +713,11 @@ impl NntpConn<ReadOnly> {
     }
 
     /// Gracefully send `QUIT` and return the session verb audit.
+    ///
+    /// # Cancellation
+    ///
+    /// Cancel-safe: consumes `self`, so dropping mid-`QUIT` simply
+    /// closes the underlying socket.
     ///
     /// # Errors
     ///

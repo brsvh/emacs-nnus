@@ -43,6 +43,8 @@ use crate::state::DaemonState;
 
 pub(super) const MAX_THREAD_REFER_LIMIT: usize = 50_000;
 
+/// Return `true` when `XFLAG_REMOTE_ABSENT` was recorded within the
+/// 30-day `430` cooldown window relative to `now`.
 pub(super) const fn is_in_cooldown(
     xflags: i64,
     arrived: Option<i64>,
@@ -59,6 +61,8 @@ pub(super) const fn is_in_cooldown(
     }
 }
 
+/// Return `true` when an article row is `Sparse` or `Forgotten` and
+/// thus requires remote referral to materialize headers/body.
 pub(super) const fn needs_refer_fetch(
     state: i64,
     xflags: i64,
@@ -81,6 +85,8 @@ pub(super) struct LocalPlan {
     pub(super) cache_dir: PathBuf,
 }
 
+/// Map a `StoreError` during referral planning to an IPC
+/// `(RpcErrorCode, String)` pair with `ctx` context.
 pub(super) fn map_store_rpc(
     ctx: &str,
     err: nnus_store::StoreError,

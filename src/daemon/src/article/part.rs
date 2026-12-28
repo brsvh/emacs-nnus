@@ -53,6 +53,9 @@ struct PartMeta {
 type PartWorkResult =
     Result<(ArticlePartResult, Vec<u8>), (RpcErrorCode, String)>;
 
+/// Handle `article.part`: materialize, save, stage (tmpfs
+/// HTML+cid), or repair a MIME part or raw/body/mbox article on
+/// `spawn_blocking`.
 pub(crate) async fn handle_article_part(
     id: u64,
     params_val: serde_json::Value,

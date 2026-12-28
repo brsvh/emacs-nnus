@@ -316,6 +316,8 @@ pub(crate) async fn handle_view_open(
     }
 }
 
+/// Submit a singleflight background overview sync job when opening
+/// an empty remote group in `view.open`.
 pub(super) fn submit_single_group_sync(
     state: &Arc<DaemonState>,
     target: &GroupViewMeta,

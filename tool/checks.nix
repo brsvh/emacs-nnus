@@ -43,6 +43,7 @@ let
       (projectRoot + /build-aux/check-elisp.el)
       (projectRoot + /build-aux/check-extra-dist.sh)
       (projectRoot + /build-aux/check-no-gnus.sh)
+      (projectRoot + /build-aux/check-rustdoc.sh)
       (projectRoot + /configure.ac)
       (projectRoot + /doc/fdl.texi)
       (projectRoot + /doc/nnus.texi)
@@ -76,6 +77,7 @@ let
       (projectRoot + /build-aux/check-elisp.el)
       (projectRoot + /build-aux/check-extra-dist.sh)
       (projectRoot + /build-aux/check-no-gnus.sh)
+      (projectRoot + /build-aux/check-rustdoc.sh)
       (projectRoot + /configure.ac)
       (projectRoot + /doc/fdl.texi)
       (projectRoot + /doc/nnus.texi)
@@ -154,7 +156,8 @@ in
         autogen.sh \
         build-aux/check-crate-dag.sh \
         build-aux/check-extra-dist.sh \
-        build-aux/check-no-gnus.sh
+        build-aux/check-no-gnus.sh \
+        build-aux/check-rustdoc.sh
     )
 
     mkdir -p "$out"

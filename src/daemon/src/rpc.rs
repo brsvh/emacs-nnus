@@ -77,6 +77,8 @@ pub(crate) struct RequestContext<'a> {
 }
 
 impl RequestContext<'_> {
+    /// Return the session ID authorized to create `stage/` files, or
+    /// `None` when staging is disabled for this connection.
     pub(crate) const fn stage_session(&self) -> Option<&str> {
         self.stage_session
     }
@@ -119,12 +121,14 @@ macro_rules! register_rpc {
 }
 
 impl MethodRegistry {
+    /// Create an empty RPC method dispatch registry.
     pub(crate) fn new() -> Self {
         Self {
             handlers: HashMap::new(),
         }
     }
 
+    /// Register an async handler function for RPC `method`.
     pub(crate) fn register(
         &mut self,
         method: &'static str,
@@ -133,10 +137,13 @@ impl MethodRegistry {
         self.handlers.insert(method, handler);
     }
 
+    /// Look up the registered handler for RPC `method`.
     pub(crate) fn get(&self, method: &str) -> Option<MethodHandler> {
         self.handlers.get(method).copied()
     }
 
+    /// Construct the default registry populated with all implemented
+    /// `nnusd` RPC methods.
     pub(crate) fn default_registry() -> Self {
         let mut reg = Self::new();
 

@@ -30,6 +30,8 @@ use serde_json::json;
 use crate::errors::{error_frame, pattern_matches, response_frame};
 use crate::state::DaemonState;
 
+/// Handle `topic.list`: return the hierarchical topic tree and
+/// ordered group-to-topic memberships on `spawn_blocking`.
 pub(crate) async fn handle_topic_list(
     id: u64,
     _params_val: serde_json::Value,
@@ -80,6 +82,8 @@ pub(crate) async fn handle_topic_list(
     }
 }
 
+/// Handle `topic.create`: create a new topic node under an optional
+/// parent via `StoreWriter`.
 pub(crate) async fn handle_topic_create(
     id: u64,
     params_val: serde_json::Value,
@@ -118,6 +122,7 @@ pub(crate) async fn handle_topic_create(
     }
 }
 
+/// Handle `topic.rename`: rename an existing topic via `StoreWriter`.
 pub(crate) async fn handle_topic_rename(
     id: u64,
     params_val: serde_json::Value,
@@ -152,6 +157,8 @@ pub(crate) async fn handle_topic_rename(
     }
 }
 
+/// Handle `topic.delete`: delete a topic and migrate its member
+/// groups to its parent topic in one `StoreWriter` transaction.
 pub(crate) async fn handle_topic_delete(
     id: u64,
     params_val: serde_json::Value,
@@ -185,6 +192,8 @@ pub(crate) async fn handle_topic_delete(
     }
 }
 
+/// Handle `topic.move`: move, copy, or remove groups across topics
+/// via `StoreWriter`.
 pub(crate) async fn handle_topic_move(
     id: u64,
     params_val: serde_json::Value,
@@ -268,6 +277,8 @@ pub(crate) async fn handle_topic_move(
     }
 }
 
+/// Handle `topic.indent`: reparent a topic deeper or shallower while
+/// rejecting cycles via `StoreWriter`.
 pub(crate) async fn handle_topic_indent(
     id: u64,
     params_val: serde_json::Value,
@@ -339,6 +350,8 @@ fn parse_hide_mode(
     }
 }
 
+/// Handle `topic.hide`: persist topic fold state (`hide`, `show`, or
+/// `toggle`) across restarts via `StoreWriter`.
 pub(crate) async fn handle_topic_hide(
     id: u64,
     params_val: serde_json::Value,

@@ -49,6 +49,8 @@ use crate::state::DaemonState;
 
 const MAX_DESC_EVENT_ROWS: usize = 500;
 
+/// Validate a `GroupSelector`, returning `Ok(None)` for `"all"` or
+/// `Ok(Some(ids))` for explicit group ID slices.
 pub(super) fn selector_ids(
     sel: &GroupSelector,
 ) -> Result<Option<&[i64]>, (RpcErrorCode, String)> {
@@ -64,6 +66,8 @@ pub(super) fn selector_ids(
     }
 }
 
+/// Handle `group.list`: query cached group rows and counts on
+/// `spawn_blocking` and return positional wire arrays.
 pub(crate) async fn handle_group_list(
     id: u64,
     params_val: serde_json::Value,
@@ -197,6 +201,9 @@ pub(crate) async fn handle_group_list(
     response_frame(id, &GroupListResult { cols, rows }, Vec::new())
 }
 
+/// Handle `group.describe`: return cached descriptions immediately
+/// and optionally dispatch a background `LIST NEWSGROUPS` refresh
+/// job according to TTL and `background_auth` policies.
 pub(crate) async fn handle_group_describe(
     id: u64,
     params_val: serde_json::Value,

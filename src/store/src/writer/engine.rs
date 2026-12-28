@@ -15,6 +15,20 @@
 
 //! Dedicated OS-thread [`WriterEngine`] loop and `global_marks`
 //! journal/snapshot commit coordinator.
+//!
+//! # Crash-Consistency Ordering (`W1`–`W4`)
+//!
+//! Every durable body write commits in strict order:
+//! 1. Callers append frames to `.nnpk` and `fdatasync` the packfile
+//!    before sending a [`WriteCmd`] over the bounded channel.
+//! 2. [`WriterEngine`] mutates `article`, `group_article`, `mark`,
+//!    `sync_range`, `index_queue`, and `global_marks_journal` inside
+//!    one SQLite `IMMEDIATE` transaction and executes `COMMIT`.
+//! 3. Only after SQLite `COMMIT` succeeds are the corresponding
+//!    deltas applied to the in-memory `GlobalMarks` bitmaps.
+//! 4. Once accumulated journal rows reach `JOURNAL_SNAPSHOT_BYTES`,
+//!    a full `global_marks` snapshot is persisted outside individual
+//!    command transactions to bound startup replay latency.
 
 use std::sync::mpsc;
 
@@ -34,6 +48,13 @@ pub(super) struct WriterEngine {
 }
 
 impl WriterEngine {
+    /// Initialize the writer engine and restore the monotonic
+    /// `index_queue` sequence watermark.
+    ///
+    /// Taking `max(MAX(index_queue.seq), meta['index_queue_seq'])`
+    /// plus `1` preserves strict monotonicity even after
+    /// `index_queue` drains empty (avoiding SQLite `AUTOINCREMENT`
+    /// table-lock overhead).
     pub(super) fn new(
         conn: Connection,
         global_marks: GlobalMarks,
@@ -66,6 +87,10 @@ impl WriterEngine {
         }
     }
 
+    /// Drain write commands serially on the `nnus-db-writer` OS
+    /// thread until `WriteCmd::Shutdown` or channel closure,
+    /// compacting `global_marks_journal` once it crosses the byte
+    /// threshold.
     pub(super) fn run(&mut self, rx: mpsc::Receiver<WriteCmd>) {
         for cmd in rx {
             if self.dispatch_cmd(cmd) {

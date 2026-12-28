@@ -13,7 +13,33 @@
 // You should have received a copy of the GNU General Public License
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
-//! Zero-I/O 18-byte wire framing and IPC message types for `nnus`.
+//! Zero-I/O 18-byte IPC wire framing and RPC payload schema (L0).
+//!
+//! `nnus-proto` defines the full-duplex Unix domain socket protocol
+//! shared by `nnusd`, `nnusctl`, and the GNU Emacs `nnus` frontend.
+//! Every wire frame begins with a fixed 18-byte [`FrameHeader`]:
+//!
+//! - bytes `0..8`: ASCII lowercase hexadecimal JSON payload length
+//!   (capped at [`MAX_JSON_BYTES`] = 4 MiB);
+//! - bytes `8..16`: ASCII lowercase hexadecimal binary blob length
+//!   (capped at [`MAX_BLOB_BYTES`] = 64 MiB);
+//! - byte `16`: [`FrameKind`] tag (`0x01` request, `0x02` response,
+//!   `0x03` unsolicited server event);
+//! - byte `17`: trailing newline (`b'\n'`).
+//!
+//! Payloads above [`STAGE_THRESHOLD_BYTES`] (32 KiB) bypass in-band
+//! blobs via per-session `tmpfs` staging files when available.
+//!
+//! # Examples
+//!
+//! ```
+//! use nnus_proto::{FrameHeader, FrameKind};
+//!
+//! let hdr = FrameHeader::new(FrameKind::Request, 42, 0)?;
+//! let wire = hdr.encode()?;
+//! assert_eq!(FrameHeader::decode(&wire)?, hdr);
+//! # Ok::<(), nnus_proto::ProtoError>(())
+//! ```
 
 mod error;
 mod frame;

@@ -13,7 +13,14 @@
 // You should have received a copy of the GNU General Public License
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
-//! NNTP client typestate shell and read-only transport verb guard.
+//! Async pipelined NNTP client, TLS/DEFLATE transport, and bounded
+//! connection pool (L1).
+//!
+//! Supports RFC 3977 pipelined `OVER`/`HDR`/`ARTICLE`, RFC 4642
+//! fail-closed `STARTTLS` (with `382` plaintext-injection guard),
+//! implicit NNTPS, RFC 4643 TLS-gated `AUTHINFO USER/PASS`, RFC 8054
+//! `COMPRESS DEFLATE`, Linux `TCP_QUICKACK`, and cancel-safe pooled
+//! connections ([`ServerPool`], [`PooledConn`]).
 //!
 //! Enforces double insurance against accidental writes to read-only
 //! NNTP archives:
@@ -24,12 +31,21 @@
 //!    permits only read-only NNTP verbs and rejects posting/transfer
 //!    commands before any bytes are written.
 //!
+//! # Examples
+//!
 //! ```rust,compile_fail
 //! use nnus_nntp::{NntpClient, ReadOnly};
 //!
 //! let mut client: NntpClient<ReadOnly> =
 //!     NntpClient::new_readonly("127.0.0.1:1119");
 //! let _ = client.post(b"From: a@b\r\n\r\nhello\r\n");
+//! ```
+//!
+//! ```
+//! use nnus_nntp::validate_readonly_command;
+//!
+//! assert!(validate_readonly_command("OVER 1-100").is_ok());
+//! assert!(validate_readonly_command("POST").is_err());
 //! ```
 
 mod overview;
@@ -282,6 +298,11 @@ impl NntpClient<ReadOnly> {
 
     /// Open a live async read-only NNTP connection to this client's
     /// endpoint.
+    ///
+    /// # Cancellation
+    ///
+    /// Cancel-safe: dropping the future mid-handshake closes the TCP
+    /// socket without leaking shared state.
     ///
     /// # Errors
     ///

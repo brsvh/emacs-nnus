@@ -29,6 +29,8 @@ use nnus_sync::{
 use crate::args::{ArgCursor, next_opt, take_opt, usage_error};
 use crate::server::{resolve_db_path, resolve_nntp_for_cli};
 
+/// Build a multi-threaded Tokio runtime for high-throughput CLI
+/// NNTP synchronization and fetch subcommands.
 pub(crate) fn build_runtime()
 -> Result<tokio::runtime::Runtime, String> {
     tokio::runtime::Builder::new_multi_thread()
@@ -37,6 +39,8 @@ pub(crate) fn build_runtime()
         .map_err(|e| format!("failed to start tokio runtime: {e}"))
 }
 
+/// Resolve the `.nnpk` cache pack directory from an explicit CLI
+/// override or XDG defaults.
 pub(crate) fn resolve_cache_dir(
     explicit: Option<&Path>,
 ) -> Result<PathBuf, String> {

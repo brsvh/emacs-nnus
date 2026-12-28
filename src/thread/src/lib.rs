@@ -14,7 +14,30 @@
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Incremental JWZ thread stitching, deterministic rethreading, and
-//! versioned anchored DFS snapshots (`nnus-thread`).
+//! versioned anchored DFS snapshots (L2).
+//!
+//! `nnus-thread` depends only on `nnus-core` and `nnus-store` (zero
+//! direct `rusqlite` dependency).  It maintains three SQLite tree
+//! invariants (`I1`: `parent(x) = y => root(x) = root(y)`; `I2`:
+//! `parent(x) IS NULL => root(x) = x`; `I3`: every `root` is itself
+//! a root, excluding disconnected cycles) via
+//! [`stitch_overview_batch`] and [`rethread`], and builds compact
+//! in-memory Summary views
+//! ([`ThreadSnapshot`], [`ViewSnapRing`], [`LimitStack`],
+//! [`ProcessMarkState`]) supporting O(1) anchored window slicing,
+//! limit push/pop, arbitrary-depth subthread folding, and 14 sort
+//! criteria.
+//!
+//! # Examples
+//!
+//! ```
+//! use nnus_thread::simplify_subject_re;
+//!
+//! assert_eq!(
+//!     simplify_subject_re("Re: Re: [PATCH] fix"),
+//!     "[PATCH] fix"
+//! );
+//! ```
 
 mod error;
 mod flags;

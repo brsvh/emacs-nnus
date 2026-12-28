@@ -67,6 +67,8 @@ fn resolve_db_and_index(
     Ok((db_path, idx_path))
 }
 
+/// Execute `nnusctl search` against the local Tantivy index and
+/// emit matching article summaries to `out`.
 pub(crate) fn run_search(
     rest: &[String],
     out: &mut impl Write,
@@ -324,6 +326,8 @@ pub(crate) fn run_search(
     ExitCode::SUCCESS
 }
 
+/// Execute `nnusctl index status|sync|rebuild` to inspect, replay,
+/// or rebuild the local Tantivy search index.
 pub(crate) fn run_index(
     rest: &[String],
     out: &mut impl Write,

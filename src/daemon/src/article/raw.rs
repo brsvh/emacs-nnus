@@ -27,6 +27,9 @@ use super::fetch::load_or_fetch_article;
 use crate::errors::{error_frame, response_frame};
 use crate::state::DaemonState;
 
+/// Handle `article.raw`: read unmodified RFC 5322 bytes from `.nnpk`
+/// on `spawn_blocking` and return them via tmpfs staging or in-band
+/// binary blob.
 pub(crate) async fn handle_article_raw(
     id: u64,
     params_val: serde_json::Value,

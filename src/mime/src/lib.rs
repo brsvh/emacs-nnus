@@ -13,8 +13,36 @@
 // You should have received a copy of the GNU General Public License
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
-//! `nnus-mime` -- tolerant RFC 5322 / MIME decoder, HTML sanitizer,
-//! RFC 3676 `format=flowed` normalizer, and part splitter.
+//! Tolerant RFC 5322 / MIME decoder, sanitizer, and washer (L1).
+//!
+//! `nnus-mime` transforms raw RFC 5322 bytes into structured,
+//! guaranteed UTF-8 + LF display blocks ([`DecodedArticle`],
+//! [`DecodedPart`]) without mutating on-disk packfiles.  Core
+//! stages include:
+//!
+//! - tolerant charset decoding and RFC 2047 header decoding
+//!   ([`charset`]);
+//! - RFC 3676 `format=flowed` unwrapping ([`flowed`]);
+//! - `ammonia`-backed HTML sanitization and Markdown/text rendering
+//!   ([`html`]);
+//! - 8-bit [`MimeClass`] classification and inline patch/PGP
+//!   detection ([`classify`]);
+//! - declarative article washing transforms ([`wash`], preserving
+//!   inline OpenPGP armor and unified diffs);
+//! - structured part splitting and attachment extraction ([`parts`],
+//!   [`decode`]).
+//!
+//! # Examples
+//!
+//! ```
+//! use nnus_mime::{caesar_rotate, decode_rfc2047_header};
+//!
+//! assert_eq!(caesar_rotate("uryyb", 13), "hello");
+//! assert_eq!(
+//!     decode_rfc2047_header("=?UTF-8?B?aGVsbG8=?=".to_owned()),
+//!     "hello"
+//! );
+//! ```
 
 pub mod charset;
 pub mod classify;

@@ -13,8 +13,38 @@
 // You should have received a copy of the GNU General Public License
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
-//! SQLite `STRICT` metadata engine and dual-space `RoaringBitmap`
-//! store for `nnus`.
+//! SQLite `STRICT` WAL metadata store and dual-space
+//! `RoaringBitmap` engine (L2).
+//!
+//! `nnus-store` owns all SQLite reads ([`StoreReader`],
+//! [`StoreReaderPool`]) and single-writer OS-thread commits
+//! ([`StoreWriter`]) across the 23-table `STRICT` schema
+//! (`meta.sqlite`).  Higher layers (`nnus-thread`, `nnus-index`,
+//! `nnus-sync`, `nnusd`, `nnusctl`) never query SQLite directly.
+//!
+//! # Invariants
+//!
+//! - **Single writer**: [`StoreWriter`] is cheaply `Clone` around
+//!   one dedicated OS thread (`nnus-db-writer`), enforcing ordered
+//!   pack `fdatasync` -> SQLite `COMMIT` -> in-memory [`GlobalMarks`]
+//!   update (`W1`–`W4`).
+//! - **Isolated mark spaces**: user marks ([`ArticleMark`]) live in
+//!   `mark` and never collide with protocol watermarks
+//!   ([`SyncRange`]) in `sync_range`; every `mark` commit updates
+//!   `global_marks_journal` before `COMMIT`.
+//! - **Startup recovery**: torn unsealed packfiles are repaired via
+//!   [`nnus_core::PackRepairer`] and journal deltas replay onto
+//!   `global_marks` before serving requests.
+//!
+//! # Examples
+//!
+//! ```
+//! use nnus_store::{normalize_mid, parse_num_ranges};
+//!
+//! assert_eq!(normalize_mid(" <a@example.org> "), "a@example.org");
+//! assert_eq!(parse_num_ranges("1,3-5")?, vec![1, 3, 4, 5]);
+//! # Ok::<(), nnus_store::StoreError>(())
+//! ```
 
 mod error;
 mod hash;

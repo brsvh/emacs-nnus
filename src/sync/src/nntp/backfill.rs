@@ -101,6 +101,12 @@ pub struct BackfillReport {
 /// Backfill historical overviews below `ov_low` or re-fetch
 /// `xflags.forgotten` headers in one newsgroup.
 ///
+/// # Cancellation
+///
+/// Cancel-safe at batch boundaries: completed overview batches remain
+/// durably stitched in SQLite, while an in-flight network batch is
+/// discarded cleanly without leaving partial state.
+///
 /// # Errors
 ///
 /// Returns [`SyncError`] on network, protocol, or store failure.

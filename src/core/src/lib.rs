@@ -13,7 +13,37 @@
 // You should have received a copy of the GNU General Public License
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
-//! Core domain types, errors, and pure XDG path resolution (L0).
+//! Core domain types, configuration schema, secret wrappers, and
+//! pure XDG path resolution (L0, zero I/O).
+//!
+//! `nnus-core` sits at the bottom of the workspace DAG and never
+//! depends on networking, SQLite, `tokio`, or `libc`.  All higher
+//! layers share its strong identifier newtypes ([`Aid`], [`GroupId`],
+//! [`ServerId`], [`Epoch`], [`PackId`], [`PackLoc`]), declarative
+//! TOML configuration types ([`NnusConfig`], [`ServerConfig`],
+//! [`AgentConfig`]), redacted [`SecretString`] credentials, and
+//! strict XDG directory resolution ([`XdgPaths`], [`RuntimePaths`]).
+//!
+//! # Invariants
+//!
+//! - [`PackLoc`] packs `(pack_id << 32) | (offset >> 3)` with
+//!   mandatory 8-byte alignment and rejects non-aligned offsets.
+//! - [`SecretString`] zeroizes memory on drop, prints
+//!   `"[REDACTED]"` in `Debug`, and omits `Display`/`Serialize`.
+//! - [`XdgPaths`] never creates dotfiles in `$HOME` and never falls
+//!   back to `/tmp` for runtime staging.
+//!
+//! # Examples
+//!
+//! ```
+//! use nnus_core::{PackId, PackLoc};
+//!
+//! let pid = PackId::new(3)?;
+//! let loc = PackLoc::new(pid, 64)?;
+//! assert_eq!(loc.pack_id(), pid);
+//! assert_eq!(loc.offset(), 64);
+//! # Ok::<(), nnus_core::CoreError>(())
+//! ```
 
 pub mod auth;
 pub mod config;

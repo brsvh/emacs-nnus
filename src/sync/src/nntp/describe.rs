@@ -49,6 +49,11 @@ pub struct DescribeGroupsReport {
 /// Fetch newsgroup descriptions via read-only `LIST NEWSGROUPS` and
 /// persist them into `group_info.{description, desc_fetched}`.
 ///
+/// # Cancellation
+///
+/// Cancel-safe across network I/O: dropping before the `StoreWriter`
+/// commit leaves cached descriptions untouched.
+///
 /// # Errors
 ///
 /// Returns [`SyncError`] on network, protocol, or store failure.
@@ -71,6 +76,11 @@ pub async fn fetch_nntp_descriptions(
 /// Fetch newsgroup descriptions using full transport/auth/pool
 /// configuration (`TLS`/`STARTTLS`/`AUTHINFO`/`COMPRESS DEFLATE`) and
 /// persist them into `group_info.{description, desc_fetched}`.
+///
+/// # Cancellation
+///
+/// Cancel-safe across network I/O: any pooled socket dropped
+/// mid-transfer is discarded and SQLite stays unchanged until commit.
 ///
 /// # Errors
 ///

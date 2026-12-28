@@ -92,6 +92,11 @@ pub struct ServerTestReport {
 /// `COMPRESS DEFLATE` negotiation against one NNTP server strictly
 /// in read-only mode.
 ///
+/// # Cancellation
+///
+/// Cancel-safe: performs read-only probing and closes the ephemeral
+/// connection if dropped before completion.
+///
 /// # Errors
 ///
 /// Returns [`SyncError`] on connection, TLS, authentication, or
@@ -109,6 +114,12 @@ pub async fn test_nntp_server(
 /// When `pool` is `Some`, acquires through the server pool so an
 /// opened connection warms the pool (verifying live responsiveness
 /// via `CAPABILITIES` when an idle socket is reused).
+///
+/// # Cancellation
+///
+/// Cancel-safe: any pooled connection dropped mid-probe is discarded
+/// by [`nnus_nntp::PooledConn`]'s dirty guard rather than returned
+/// to `pool`.
 ///
 /// # Errors
 ///
@@ -203,6 +214,12 @@ pub async fn probe_nntp_server(
 ///
 /// Never downloads any article overviews.
 ///
+/// # Cancellation
+///
+/// Cancel-safe across network I/O: if dropped before the single-
+/// transaction `StoreWriter` commit, SQLite remains unchanged and any
+/// dirty pooled connection is discarded.
+///
 /// # Errors
 ///
 /// Returns [`SyncError`] on network, authentication, protocol, or
@@ -284,6 +301,11 @@ pub async fn sync_nntp_active_list(
 
 /// Fetch raw read-only `LIST ACTIVE` entries from an NNTP server
 /// without modifying `group_info` (used for bogus-group detection).
+///
+/// # Cancellation
+///
+/// Cancel-safe: purely read-only network query; dropping mid-fetch
+/// discards any dirty pooled socket without mutating SQLite.
 ///
 /// # Errors
 ///

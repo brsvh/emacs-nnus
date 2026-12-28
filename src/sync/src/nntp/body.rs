@@ -177,6 +177,12 @@ pub enum ForgottenRestoreOutcome {
 /// Crossposted articles sharing an `aid` are downloaded and stored
 /// once; interrupted fetches resume cleanly without duplicate frames.
 ///
+/// # Cancellation
+///
+/// Cancel-safe at wave boundaries: every completed wave is flushed
+/// (`fdatasync`) and committed before the next wave begins; dropping
+/// mid-wave leaves previously committed bodies intact and resumable.
+///
 /// # Errors
 ///
 /// Returns [`SyncError`] on network, pack, or store failure.
@@ -522,6 +528,12 @@ async fn run_body_worker(
 /// Pair with [`persist_downloaded_article`] to append the payload to
 /// cache `.nnpk` and commit metadata in SQLite.
 ///
+/// # Cancellation
+///
+/// Cancel-safe: performs only read-only store lookup and network
+/// fetch; dropping mid-transfer discards the dirty socket without
+/// modifying `.nnpk` or SQLite.
+///
 /// # Errors
 ///
 /// Returns [`SyncError`] on store read, auth, or network failure.
@@ -679,6 +691,11 @@ pub fn persist_downloaded_article(
 /// read-only pipelined NNTP connection without holding any
 /// [`StoreWriter`] or cache-pack lock across network I/O.
 ///
+/// # Cancellation
+///
+/// Cancel-safe: holds no pack or writer locks across network I/O;
+/// dropping mid-wave discards the dirty pooled socket cleanly.
+///
 /// # Errors
 ///
 /// Returns [`SyncError`] on connection, authentication, or NNTP
@@ -812,6 +829,11 @@ pub fn persist_referred_articles_batch(
 /// `Sparse`) by `Message-ID` over a read-only connection and commit
 /// it durably into cache `.nnpk` and SQLite.
 ///
+/// # Cancellation
+///
+/// Cancel-safe across network I/O: if dropped before the blocking
+/// pack flush and SQLite commit, no partial state is written.
+///
 /// # Errors
 ///
 /// Returns [`SyncError`] on network, auth, pack, store, or thread
@@ -860,6 +882,11 @@ pub async fn fetch_nntp_article_configured(
 /// (`Overview` + `XFLAG_FORGOTTEN`) article by `Message-ID` over a
 /// read-only NNTP connection and restore headers and body.
 ///
+/// # Cancellation
+///
+/// Cancel-safe across network I/O: dropping before the blocking pack
+/// flush and SQLite commit leaves the `Forgotten` row unchanged.
+///
 /// # Errors
 ///
 /// Returns [`SyncError`] on network, pack, store, or thread failure.
@@ -881,6 +908,11 @@ pub async fn restore_forgotten_nntp_article(
 
 /// Explicitly fetch a single `Forgotten` article using full
 /// transport, credential, and pool configuration.
+///
+/// # Cancellation
+///
+/// Cancel-safe across network I/O: dropping before the blocking pack
+/// flush and SQLite commit leaves the `Forgotten` row unchanged.
 ///
 /// # Errors
 ///

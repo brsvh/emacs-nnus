@@ -30,6 +30,9 @@ use super::run_writer;
 use crate::errors::{error_frame, response_frame};
 use crate::state::DaemonState;
 
+/// Handle `group.bogus`: compare local groups against cached or
+/// freshly fetched `LIST ACTIVE` lists and optionally kill missing
+/// groups via `StoreWriter`.
 pub(crate) async fn handle_group_bogus(
     id: u64,
     params_val: Value,

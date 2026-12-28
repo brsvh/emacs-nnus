@@ -38,6 +38,8 @@ use crate::errors::{
 use crate::search::evaluate_within_view_blocking;
 use crate::state::DaemonState;
 
+/// Handle `view.limit.push` with `op = "insert-old"` (`/ o`): load
+/// older articles from SQLite into the active Summary snapshot.
 pub(super) async fn handle_limit_insert_old(
     id: u64,
     params: &ViewLimitPushParams,
@@ -313,6 +315,8 @@ pub(super) async fn handle_limit_insert_old(
     }
 }
 
+/// Handle `view.limit.push` with `op = "insert-new"` (`/ N`): adopt
+/// newly synced articles into the active Summary snapshot.
 pub(super) async fn handle_limit_insert_new(
     id: u64,
     params: &ViewLimitPushParams,

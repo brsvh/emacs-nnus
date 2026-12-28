@@ -14,6 +14,23 @@
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Async Unix domain socket IPC server for `nnusd`.
+//!
+//! # Concurrency and Anti-HOL Architecture
+//!
+//! - Enforces single-instance exclusivity via [`InstanceLock`]
+//!   (`flock`) and creates the Unix socket with mode `0600`.
+//! - Accepts up to `MAX_CONCURRENT_SESSIONS` (64) concurrent clients
+//!   via a global semaphore.
+//! - After the mandatory `hello` handshake, each connection spawns
+//!   per-request tasks bounded by `MAX_IN_FLIGHT_PER_CONN` (16) and
+//!   routes responses plus rate-limited server events through a
+//!   dedicated writer task so slow network/maintenance RPCs never
+//!   head-of-line block local queries (`ping`, `group.list`,
+//!   `view.window`, `marks.apply`).
+//! - On `SIGINT`/`SIGTERM`, signals the index and maintenance
+//!   workers, drains active connections with bounded timeouts,
+//!   evicts idle NNTP sockets, shuts down `StoreWriter`, and removes
+//!   all per-session `tmpfs` staging directories.
 
 use std::collections::HashMap;
 use std::fs;
@@ -78,6 +95,9 @@ pub(crate) async fn serve(
 
     let _lock = InstanceLock::acquire(&paths)?;
 
+    // Sync config.toml server definitions and sweep unpromoted
+    // ephemeral foreign browse servers from prior crashes before
+    // binding the UDS listener so clients observe a clean state.
     let store = StoreHandles::new(paths.meta_db_file.clone(), None);
     let has_cfg_servers = !nntp.config().servers.is_empty();
     if has_cfg_servers || paths.meta_db_file.exists() {
@@ -134,6 +154,9 @@ pub(crate) async fn serve(
         "nnusd listening"
     );
 
+    // Isolate low-priority background maintenance (pack compaction,
+    // heavy expiry sweeps) on a single dedicated OS thread so it
+    // never starves tokio's general `spawn_blocking` read pool.
     let (maint_tx, maint_rx) =
         std::sync::mpsc::sync_channel::<MaintTask>(32);
     let maint_join = std::thread::Builder::new()
@@ -209,6 +232,10 @@ pub(crate) async fn serve(
         }
     }
 
+    // Shutdown order: (1) flip atomic shutdown flag and drop the
+    // maintenance channel so workers exit cleanly, (2) drain live
+    // UDS tasks with a 2 s cap, (3) evict idle NNTP sockets, and
+    // (4) join OS threads, flush StoreWriter, and sweep stage/.
     info!("nnusd shutting down");
     state.workers.shutdown_flag.store(true, Ordering::Release);
     state.notify_index_dirty();
@@ -588,6 +615,8 @@ async fn handle_hello(
     response_frame(id, &result, Vec::new())
 }
 
+/// Handle `ping`: echo an optional binary payload via `tmpfs`
+/// staging or in-band blob to verify IPC framing and bypass mode.
 pub(crate) async fn handle_ping(
     id: u64,
     params_val: serde_json::Value,

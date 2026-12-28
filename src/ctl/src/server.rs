@@ -36,6 +36,8 @@ use crate::args::{ArgCursor, next_opt, take_opt, usage_error};
 const DEFAULT_NNTP_ENDPOINT: &str = "127.0.0.1:1119";
 const DEFAULT_BROWSE_LIMIT: usize = 50;
 
+/// Resolve the `config.toml` path from an explicit CLI override or
+/// XDG defaults.
 pub(crate) fn resolve_config_path(
     explicit: Option<&Path>,
 ) -> Result<PathBuf, String> {
@@ -46,6 +48,8 @@ pub(crate) fn resolve_config_path(
     Ok(xdg.config_file)
 }
 
+/// Resolve the `meta.sqlite` path from an explicit CLI override or
+/// XDG defaults.
 pub(crate) fn resolve_db_path(
     explicit: Option<&Path>,
 ) -> Result<PathBuf, String> {
@@ -56,6 +60,8 @@ pub(crate) fn resolve_db_path(
     Ok(xdg.meta_db)
 }
 
+/// Load `config.toml` into an [`NntpRuntime`] and report its path
+/// and whether the file existed on disk.
 pub(crate) fn load_runtime(
     explicit_config: Option<&Path>,
 ) -> Result<(PathBuf, bool, NntpRuntime), String> {
@@ -125,6 +131,8 @@ pub(crate) fn resolve_nntp_for_cli(
     ))
 }
 
+/// Build a single-threaded Tokio runtime for synchronous CLI
+/// subcommands that issue read-only NNTP probes.
 pub(super) fn build_runtime()
 -> Result<tokio::runtime::Runtime, String> {
     tokio::runtime::Builder::new_current_thread()

@@ -282,6 +282,9 @@ pub(crate) fn submit_server_active_job(
     Ok(job)
 }
 
+/// Handle `server.open`: clear offline/denied flags and dispatch a
+/// non-blocking singleflight capability probe job for one or all
+/// permanent servers.
 pub(crate) async fn handle_server_open(
     id: u64,
     params_val: Value,
@@ -432,6 +435,8 @@ pub(crate) async fn handle_server_open(
     )
 }
 
+/// Handle `server.close`: close, deny, or clear denials on target
+/// servers, evict idle pooled sockets, and broadcast `server.state`.
 pub(crate) async fn handle_server_close(
     id: u64,
     params_val: Value,
@@ -613,6 +618,9 @@ pub(crate) async fn handle_server_close(
     )
 }
 
+/// Handle `server.browse`: return paginated cached active groups
+/// immediately and dispatch a singleflight `LIST ACTIVE` refresh job
+/// for permanent or ephemeral foreign servers when needed.
 pub(crate) async fn handle_server_browse(
     id: u64,
     params_val: Value,

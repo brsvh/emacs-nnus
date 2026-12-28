@@ -36,6 +36,8 @@ struct FsckSummary {
     files: Vec<FsckReport>,
 }
 
+/// Execute `nnusctl pack cat` to decompress one `.nnpk` record to
+/// stdout with byte-exact fidelity.
 pub(super) fn run_cat(
     args: &[String],
     out: &mut impl Write,
@@ -160,6 +162,8 @@ pub(super) fn run_cat(
     ExitCode::SUCCESS
 }
 
+/// Execute `nnusctl pack fsck` to verify packfile headers, `XXH3`
+/// checksums, and footers, optionally repairing torn open tails.
 pub(super) fn run_fsck(
     args: &[String],
     out: &mut impl Write,

@@ -73,6 +73,7 @@ EXTRA_DIST = \
 	build-aux/check-elisp-privacy.el \
 	build-aux/check-extra-dist.sh \
 	build-aux/check-no-gnus.sh \
+	build-aux/check-rustdoc.sh \
 	src/core/Cargo.toml \
 	src/core/src/auth.rs \
 	src/core/src/config.rs \
@@ -393,6 +394,8 @@ rust-check: rust-build
 	$(CARGO) test $(CARGO_COMMON_FLAGS) --workspace --exclude nnus-bench
 	$(CARGO) clippy $(CARGO_COMMON_FLAGS) \
 		--workspace --all-targets -- -D warnings
+	CARGO="$(CARGO)" $(SHELL) "$(srcdir)/build-aux/check-rustdoc.sh" \
+		"$(srcdir)" "$(abs_top_builddir)/target"
 
 dag-check:
 	$(SHELL) "$(srcdir)/build-aux/check-crate-dag.sh" "$(srcdir)"

@@ -35,6 +35,10 @@ use crate::errors::{error_frame, map_store_err, response_frame};
 use crate::search::apply_marks_in_search_view;
 use crate::state::DaemonState;
 
+/// Handle `marks.apply`: resolve Process/Prefix targets, apply
+/// primary or secondary `ArticleMark` changes in one `StoreWriter`
+/// transaction with NNTP Xref propagation, sync sibling views, and
+/// broadcast `group.counts`.
 pub(crate) async fn handle_marks_apply(
     id: u64,
     params_val: serde_json::Value,

@@ -13,9 +13,37 @@
 // You should have received a copy of the GNU General Public License
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
-//! Full-text search index powered by Tantivy with CJK bigram and
-//! code-identifier tokenization, crash-safe queue replay, and
-//! global vs. group-scoped mark evaluation.
+//! Tantivy two-tier full-text search index and structured query
+//! engine (L2).
+//!
+//! `nnus-index` maintains a local Tantivy index under
+//! `$XDG_CACHE_HOME/nnus/index/` partitioned into two tiers:
+//! [`TIER_HEADER`] (all overview-synced articles) and [`TIER_BODY`]
+//! (fetched articles with quote/signature stripping via
+//! [`extract_searchable_body`]).  Text fields use the custom
+//! [`NnusTextTokenizer`] (Unicode word + CJK bigram tokenization)
+//! paired with [`extract_identifiers`] for code symbols.
+//!
+//! # Crash Safety and Mark Intersection
+//!
+//! - [`SearchIndex`] consumes `index_queue` monotonically and stores
+//!   the high-water sequence number inside Tantivy's
+//!   `PreparedCommit::set_payload` so crash recovery replays pending
+//!   entries idempotently without losing or duplicating documents.
+//! - Read/ticked/dormant/persistent `is:` predicates intersect
+//!   against fast-field `aid` bitmaps via [`AidFilter`] without
+//!   storing mutable mark state inside Tantivy segments.
+//!
+//! # Examples
+//!
+//! ```
+//! use nnus_index::parse_search_query;
+//!
+//! let q = parse_search_query("from:alice is:unread rust")?;
+//! assert!(!q.is_empty());
+//! assert!(!q.needs_body);
+//! # Ok::<(), nnus_index::IndexError>(())
+//! ```
 
 mod error;
 mod query;

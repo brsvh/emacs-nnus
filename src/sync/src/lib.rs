@@ -13,8 +13,37 @@
 // You should have received a copy of the GNU General Public License
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
-//! Multi-protocol synchronization and backfill orchestration
-//! (`nnus-sync`).
+//! Multi-protocol synchronization, credential resolution, and local
+//! storage lifecycle orchestration (L3).
+//!
+//! `nnus-sync` bridges protocol clients (`nnus-nntp`), storage
+//! engines (`nnus-pack`, `nnus-store`, `nnus-thread`, `nnus-mime`),
+//! and pluggable credential providers ([`CredentialCache`]) behind
+//! the unified [`ServerBackend`] / [`BackendHub`] abstraction.  It
+//! also owns dual-pool persistence migration
+//! ([`migrate_articles_pool`]), bitmap-preserving local cache expiry
+//! ([`run_local_expiry`]), and generational pack compaction
+//! ([`compact_pool`]).
+//!
+//! # Security and Concurrency Invariants
+//!
+//! - External credential commands execute via strict `argv` arrays
+//!   (never `sh -c`) and wrap secrets in `Zeroizing`.
+//! - All network and compression work completes outside the single
+//!   SQLite writer thread; only pre-flushed metadata commits pass to
+//!   [`nnus_store::StoreWriter`].
+//!
+//! # Examples
+//!
+//! ```
+//! use std::sync::Arc;
+//! use nnus_core::NnusConfig;
+//! use nnus_sync::{BackendHub, NntpRuntime};
+//!
+//! let rt = Arc::new(NntpRuntime::new(NnusConfig::default()));
+//! let hub = BackendHub::with_nntp(rt);
+//! assert!(hub.nntp_runtime().config().servers.is_empty());
+//! ```
 
 mod auth;
 mod backend;

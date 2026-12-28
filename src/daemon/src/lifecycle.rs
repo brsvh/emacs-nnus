@@ -28,6 +28,8 @@ pub(crate) use self::expire::handle_expire_run;
 pub(crate) use self::persist::handle_article_persist;
 pub(crate) use self::policy::handle_agent_policy;
 
+/// Log a warning and return `true` if a lifecycle job unexpectedly
+/// received job ID `0`.
 pub(super) fn warn_if_needed(jid: u64) -> bool {
     if jid == 0 {
         warn!("unexpected zero expire job id");

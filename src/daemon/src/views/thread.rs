@@ -39,6 +39,8 @@ use super::{
 use crate::errors::{error_frame, map_store_err, response_frame};
 use crate::state::DaemonState;
 
+/// Rebuild the visible `ThreadSnapshot` from `uncollapsed` after a
+/// fold or mode change on `spawn_blocking`.
 pub(super) async fn build_visible_async(
     uncollapsed: Arc<ThreadSnapshot>,
     next_ver: u64,
@@ -62,6 +64,8 @@ pub(super) async fn build_visible_async(
     .map_err(|e| format!("collapse task failed: {e}"))
 }
 
+/// Construct a `ViewThreadResult` summary payload from a rebuilt
+/// visible `ThreadSnapshot`.
 pub(super) fn thread_result_from_snap(
     snap: &ThreadSnapshot,
     ver: u64,

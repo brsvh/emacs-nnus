@@ -61,6 +61,7 @@ pub(crate) enum ServerJobKind {
 }
 
 impl ServerJobKind {
+    /// Return the canonical kebab-case wire name for this job kind.
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::ServerOpen => "server-open",
