@@ -62,10 +62,61 @@ Display help text and exit.
 .TP
 .BR \-V ", " \-\-version
 Display version information and exit.
+.SH CONCURRENCY AND RUNTIME
+.B nnusd
+accepts up to 64 concurrent client sessions and dispatches up to 16
+in-flight requests per connection without head-of-line blocking.
+SQLite writes serialize on a dedicated OS thread
+(\fBnnus\-db\-writer\fR), heavy compaction and expiry run on
+\fBnnus\-maint\-worker\fR, and Tantivy indexing runs on a dedicated
+background thread.
+Background remote jobs deduplicate per
+.BR "(server, kind, scope)" .
+.SH SIGNALS
+.TP
+.BR SIGINT ", " SIGTERM
+Stop accepting new connections, signal background index and maintenance
+workers, drain active connections (up to 2 seconds), evict idle NNTP
+sockets, shut down the SQLite writer cleanly, and remove per-session
+.I stage/
+directories.
+.SH EXIT STATUS
+.TP
+.B 0
+Clean shutdown or
+.BR \-\-help / \-\-version .
+.TP
+.B 1
+Startup, instance-lock, configuration, or runtime error.
+.TP
+.B 2
+Invalid command-line options.
+.SH FILES
+.TP
+.I $XDG_RUNTIME_DIR/nnus/nnusd.sock
+Default mode-0600 Unix domain socket (fallback:
+.IR $XDG_STATE_HOME/nnus/run/nnusd.sock ).
+.TP
+.I $XDG_RUNTIME_DIR/nnus/nnusd.lock
+Exclusive
+.BR flock (2)
+single-instance lock file.
+.TP
+.I $XDG_CONFIG_HOME/nnus/config.toml
+Declarative server, credential, and Agent configuration; see
+.BR nnus\-config (5).
+.SH SYSTEMD
+Run under a user-level
+.B systemd
+instance with
+.B "ExecStart=/usr/bin/env nnusd --foreground"
+and
+.BR Restart=on-failure .
 .SH COPYRIGHT
 Copyright \(co 2026 Bingshan Chang <chang@bingshan.org>.
 License GPLv3+: GNU GPL version 3 or later.
 .SH SEE ALSO
 .BR nnusctl (1),
-and the full documentation in the Texinfo manual
+.BR nnus\-config (5),
+and the full IPC and storage documentation in the Texinfo manual
 .BR info\ nnus .

@@ -1,0 +1,265 @@
+.TH NNUS-CONFIG 5 "December 2026" "nnus 0.1.0" "File Formats"
+.SH NAME
+nnus-config \- declarative TOML configuration file for nnusd and nnusctl
+.SH SYNOPSIS
+.I $XDG_CONFIG_HOME/nnus/config.toml
+.br
+(default:
+.IR ~/.config/nnus/config.toml )
+.SH DESCRIPTION
+.B config.toml
+defines global refresh and timeout defaults, declarative Agent prefetch
+and local cache expiry policies, upstream server transport settings,
+and pluggable credential providers for
+.BR nnusd (1)
+and
+.BR nnusctl (1).
+When the file does not exist, built-in defaults apply without error.
+Plaintext passwords must never be placed in
+.BR config.toml ;
+secrets are retrieved dynamically by credential providers, held in
+zeroized memory, and never written to
+.I meta.sqlite
+or transmitted over IPC.
+.PP
+Reload changes live into a running daemon via
+.B "nnusctl rpc server.reload"
+or
+.B server.reload
+from Emacs.
+Validate syntax and inspect redacted settings with
+.B "nnusctl config check"
+and
+.BR "nnusctl auth check" .
+.SH [general] SECTION
+Global defaults (seven policy keys may be overridden per server):
+.TP
+.BI default_overview_depth " = 5000"
+Initial overview sliding window depth for remote servers
+(\fB0\fR = unlimited).
+.TP
+.BI idle_timeout_secs " = 120"
+Idle connection pool eviction timeout in seconds.
+.TP
+.BI io_timeout_secs " = 30"
+Per-operation network I/O timeout in seconds.
+.TP
+.BI active_refresh " = \"ttl\""
+On-demand
+.B LIST ACTIVE
+revalidation mode:
+.BR ttl ,
+.BR manual ,
+or
+.BR always .
+.TP
+.BI active_ttl_secs " = 86400"
+Freshness TTL in seconds for cached active group lists (24 hours).
+.TP
+.BI description_refresh " = \"ttl\""
+On-demand
+.B LIST NEWSGROUPS
+revalidation mode:
+.BR ttl ,
+.BR manual ,
+or
+.BR always .
+.TP
+.BI description_ttl_secs " = 604800"
+Freshness TTL in seconds for cached newsgroup descriptions (7 days).
+.TP
+.BI background_auth " = \"warm-or-noninteractive\""
+Credential gate for silent background refreshes (explicit user actions
+bypass):
+.B warm-or-noninteractive
+(skip cold interactive decryptors to avoid unexpected
+.BR pinentry
+focus steals),
+.BR anonymous-only ,
+or
+.BR allow-cold .
+.TP
+.BI auto_sync_interval_secs " = 0"
+Periodic background overview sync interval in seconds
+(\fB0\fR = disabled).
+.TP
+.BI auto_active_interval_secs " = 0"
+Periodic background active-list refresh interval in seconds
+(\fB0\fR = disabled).
+.SH [agent] AND [agent.categories.<name>] SECTIONS
+Declarative offline prefetch and local cache expiry policies:
+.TP
+.BI plugged " = true"
+Global online (\fBtrue\fR) vs. unplugged (\fBfalse\fR) network gate.
+.TP
+.BI covered_servers " = []"
+Server names included in Agent session fetches (empty = all online
+non-denied NNTP servers).
+.TP
+.BI auto_persist_ticked " = false"
+When \fBtrue\fR, ticking an article automatically copies its body into
+the persistent
+.I .nnpk
+pool.
+.TP
+.B categories
+Named
+.BI [agent.categories. name ]
+tables (\fBdefault\fR applies to unassigned groups).
+Each category table supports:
+.B fetch_mode
+(\fBnone\fR, \fBrecent\fR, or \fBall\fR; default \fBnone\fR),
+.B recent_count
+(default \fB200\fR),
+.B max_bytes
+(default \fB0\fR = unlimited),
+.B max_lines
+(default \fB0\fR = unlimited),
+.B unread_only
+(default \fBtrue\fR),
+.B expire_read_days
+(default \fB7\fR; \fB0\fR disables),
+.B expire_unread_days
+(default \fB30\fR; \fB0\fR disables),
+.B expirable_wait_days
+(default \fB7\fR; \fB0\fR = immediate),
+.B forget_after_days
+(default \fB0\fR = keep headers), and
+.B groups
+(array of group names).
+.SH [servers.<name>] SECTION
+Server names match
+.B [A-Za-z0-9._-]+
+and cannot be
+.BR local .
+.TP
+.BI kind " = \"nntp\""
+Protocol kind (\fBnntp\fR; \fBimap\fR, \fBrss\fR, and \fBsmtp\fR are
+accepted by the schema).
+.TP
+.BI host " = \"hostname\""
+Required DNS hostname or IP address.
+.TP
+.BI port " = N"
+Optional TCP port (defaults: \fB563\fR for \fBimplicit\fR TLS,
+\fB119\fR for \fBstarttls\fR or \fBnone\fR).
+.TP
+.BI tls " = \"implicit\" | \"starttls\" | \"none\""
+Transport encryption mode (defaults to \fBnone\fR on loopback and
+\fBimplicit\fR on remote hosts).
+.TP
+.BI compress " = \"auto\" | \"off\""
+RFC 8054
+.B COMPRESS DEFLATE
+negotiation mode (defaults to \fBoff\fR on loopback and \fBauto\fR on
+remote hosts).
+.TP
+.BI read_only " = true"
+Enforce read-only NNTP transport verb whitelisting.
+.TP
+.BI allow_insecure_auth " = false"
+Allow
+.B AUTHINFO USER/PASS
+over plaintext TCP (\fBtls = "none"\fR).
+Disabled by default.
+.TP
+.BI max_conns " = N"
+Per-server pool concurrency ceiling (\fB1..=8\fR; defaults to \fB4\fR
+on loopback, \fB2\fR on remote hosts).
+.TP
+.BI overview_depth " = N"
+Per-server override of
+.BR general.default_overview_depth .
+.TP
+.B Per-server policy overrides
+Any server may override
+.BR idle_timeout_secs ,
+.BR io_timeout_secs ,
+.BR active_refresh ,
+.BR active_ttl_secs ,
+.BR description_refresh ,
+.BR description_ttl_secs ,
+.BR background_auth ,
+.BR auto_sync_interval_secs ,
+and
+.BR auto_active_interval_secs .
+.SH [servers.<name>.auth] SECTION
+Pluggable credential providers selected by
+.BR provider :
+.TP
+.B provider = "pass"
+Invokes
+.B pass show -- \fIentry\fR
+directly without a shell (forwarding GPG/pinentry environment
+variables).
+Fields: optional
+.B entry
+(omitting triggers unique suffix auto-discovery under
+.IR PASSWORD_STORE_DIR ),
+optional
+.BR username ,
+.B mode
+(\fBproactive\fR or \fBon-demand\fR), and optional
+.B timeout_secs
+(default \fB30\fR, max \fB300\fR).
+.TP
+.B provider = "command"
+Executes a non-empty
+.B argv
+array directly via
+.BR execve (2)
+(never
+.BR "sh -c" ).
+Fields: required
+.BR argv ,
+optional
+.BR username ,
+.B format
+(\fBfirst-line\fR or \fBpass-kv\fR),
+.BR mode ,
+and optional
+.BR timeout_secs .
+.TP
+.B provider = "authinfo"
+Parses Emacs
+.IR ~/.authinfo.gpg ,
+.IR ~/.authinfo ,
+or
+.I ~/.netrc
+(plaintext files must be mode \fB0600\fR/\fB0400\fR and outside
+.IR /tmp ).
+Fields: optional
+.BR file ,
+optional
+.BR username ,
+optional
+.BR port ,
+.BR mode ,
+and optional
+.BR timeout_secs .
+.TP
+.B provider = "file"
+Reads a password from a restricted file (mode \fB0600\fR/\fB0400\fR,
+never under
+.IR /tmp ).
+Fields: required
+.BR path ,
+required
+.BR username ,
+and
+.BR mode .
+.SH FILES
+.TP
+.I $XDG_CONFIG_HOME/nnus/config.toml
+Active declarative configuration file.
+.TP
+.I etc/config.toml.example
+Annotated example template distributed with nnus.
+.SH COPYRIGHT
+Copyright \(co 2026 Bingshan Chang <chang@bingshan.org>.
+License GPLv3+: GNU GPL version 3 or later.
+.SH SEE ALSO
+.BR nnusd (1),
+.BR nnusctl (1),
+and the full IPC, storage, and frontend reference in
+.BR "info nnus" .

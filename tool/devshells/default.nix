@@ -291,7 +291,7 @@ in
           max_line_length = 79;
         };
 
-        "*.1" = {
+        "{*.1,*.5}" = {
           indent_size = 2;
           indent_style = "space";
           max_line_length = 79;
@@ -589,6 +589,7 @@ in
 
             includes = [
               "*.1"
+              "*.5"
               "*.md"
               "*.org"
               "*.service"

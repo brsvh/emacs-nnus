@@ -33,7 +33,7 @@ BEGIN {
   in_list = 0
 }
 /^(EXTRA_DIST|dist_lisp_LISP|info_TEXINFOS)[[:space:]]*=/ ||
-/^(doc_nnus_TEXINFOS|dist_man1_MANS)[[:space:]]*=/ {
+/^(doc_nnus_TEXINFOS|dist_man[157]_MANS)[[:space:]]*=/ {
   in_list = 1
   sub(/^[^=]*=/, "")
 }

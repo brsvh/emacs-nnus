@@ -55,6 +55,7 @@
               (projectRoot + /Cargo.lock)
               (projectRoot + /Cargo.toml)
               (projectRoot + /build-aux/check-no-gnus.sh)
+              (projectRoot + /doc/nnus-config.5)
               (projectRoot + /doc/nnusctl.1)
               (projectRoot + /doc/nnusd.1)
               (projectRoot + /src)
@@ -105,6 +106,8 @@
           postInstall = ''
             install -Dm644 doc/nnusd.1 "$out/share/man/man1/nnusd.1"
             install -Dm644 doc/nnusctl.1 "$out/share/man/man1/nnusctl.1"
+            install -Dm644 doc/nnus-config.5 \
+              "$out/share/man/man5/nnus-config.5"
           '';
 
           preCheck = ''
@@ -182,6 +185,8 @@
             fileset = fileset.unions [
               (projectRoot + /NEWS)
               (projectRoot + /doc/agent-search.texi)
+              (projectRoot + /doc/config-ref.texi)
+              (projectRoot + /doc/daemon-ctl.texi)
               (projectRoot + /doc/fdl.texi)
               (projectRoot + /doc/frontend-ref.texi)
               (projectRoot + /doc/group-topic.texi)

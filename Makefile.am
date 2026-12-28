@@ -51,12 +51,15 @@ ELISP_CHECK_FILES = \
 info_TEXINFOS = doc/nnus.texi
 doc_nnus_TEXINFOS = \
 	doc/agent-search.texi \
+	doc/config-ref.texi \
+	doc/daemon-ctl.texi \
 	doc/fdl.texi \
 	doc/frontend-ref.texi \
 	doc/group-topic.texi \
 	doc/overview.texi \
 	doc/summary-article.texi
 dist_man1_MANS = doc/nnusd.1 doc/nnusctl.1
+dist_man5_MANS = doc/nnus-config.5
 
 EXTRA_DIST = \
 	COPYING \

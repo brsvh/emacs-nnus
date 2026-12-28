@@ -1,0 +1,316 @@
+@c Copyright (C) 2026 Bingshan Chang <chang@@bingshan.org>.
+@c Included by doc/nnus.texi: config.toml and credential reference.
+
+@node Configuration and Credentials Reference
+@chapter Configuration and Credentials Reference
+@cindex config.toml reference
+@cindex credentials reference
+
+  Declarative configuration for @command{nnusd} and @command{nnusctl}
+lives in @file{$XDG_CONFIG_HOME/nnus/config.toml} (default
+@file{~/.config/nnus/config.toml}, template in
+@file{etc/config.toml.example}).  When @file{config.toml} does not
+exist, built-in defaults apply without error.  Plaintext passwords
+must never be stored in @file{config.toml}; secrets are retrieved on
+demand by pluggable credential providers and held in zeroized memory.
+
+  Changes to @file{config.toml} take effect dynamically when
+@code{server.reload} is invoked (for example after editing from
+@samp{*nnus-server*} or calling @command{nnusctl rpc server.reload}),
+which synchronizes redacted metadata into @file{meta.sqlite} and
+resets optional periodic refresh timers.  See also
+@command{man 5 nnus-config}.
+
+@menu
+* General Configuration Section::     Global defaults and policies.
+* Agent Configuration Section::       Offline fetch and expiry.
+* Server Configuration Section::      Per-server transport settings.
+* Credential Provider Reference::     Pluggable auth and safety.
+@end menu
+
+@node General Configuration Section
+@section The @code{[general]} Section
+@cindex general configuration
+@cindex refresh policies
+@cindex background_auth
+
+  The @code{[general]} table sets global defaults for transport
+timeouts, initial overview sliding windows, on-demand cache
+revalidation, silent background credential gating, and optional
+periodic refresh timers.  Seven policy keys below can also be
+overridden inside any @code{[servers.@var{name}]} table.
+
+@vtable @code
+@item default_overview_depth
+Integer (default @code{5000}).  Initial overview sliding window depth
+for remote servers on first group synchronization.  Set to @code{0}
+for unlimited history; loopback servers default to @code{0} when
+@code{overview_depth} is omitted.
+
+@item idle_timeout_secs
+Integer seconds (default @code{120}).  Idle NNTP connection eviction
+timeout in the per-server connection pool.
+
+@item io_timeout_secs
+Integer seconds (default @code{30}).  Per-operation network I/O
+timeout for TCP/TLS reads, writes, and protocol handshakes.
+
+@item active_refresh
+String enum (default @code{"ttl"}).  On-demand cache revalidation
+policy for @code{LIST ACTIVE}: @code{"ttl"} (revalidate silently in
+background when older than @code{active_ttl_secs}), @code{"manual"}
+(only refresh on explicit user request or empty local cache), or
+@code{"always"} (return cache immediately and revalidate in
+background on every open).
+
+@item active_ttl_secs
+Integer seconds (default @code{86400}, 24 hours).  Freshness TTL for
+cached @code{LIST ACTIVE} group lists under @code{active_refresh =
+"ttl"}.
+
+@item description_refresh
+String enum (default @code{"ttl"}).  On-demand cache revalidation
+policy for @code{LIST NEWSGROUPS} descriptions (@code{"ttl"},
+@code{"manual"}, or @code{"always"}).
+
+@item description_ttl_secs
+Integer seconds (default @code{604800}, 7 days).  Freshness TTL for
+cached newsgroup descriptions under @code{description_refresh =
+"ttl"}.
+
+@item background_auth
+String enum (default @code{"warm-or-noninteractive"}).  Credential
+gate for silent background refreshes (TTL/always revalidation and
+periodic timers; explicit user commands bypass this gate):
+
+@table @code
+@item warm-or-noninteractive
+Allow anonymous servers, non-interactive secret files, and servers
+whose credentials are already warm in memory; skip cold interactive
+providers (such as @code{pass}/@code{gpg}) so @command{pinentry}
+never steals desktop focus unprompted.
+
+@item anonymous-only
+Allow silent background refreshes only on servers requiring no
+authentication.
+
+@item allow-cold
+Permit silent background tasks to invoke external decryptors even when
+the credential cache is cold.
+@end table
+
+@item auto_sync_interval_secs
+Integer seconds (default @code{0}, disabled).  Periodic background
+overview synchronization interval for online non-denied servers.
+
+@item auto_active_interval_secs
+Integer seconds (default @code{0}, disabled).  Periodic background
+@code{LIST ACTIVE} refresh interval for online non-denied servers.
+@end vtable
+
+@node Agent Configuration Section
+@section The @code{[agent]} and Category Sections
+@cindex Agent configuration
+@cindex expiry policy configuration
+
+  The @code{[agent]} table configures global online/offline status,
+covered servers, automatic persistent-pool promotion for ticked
+articles, and named fetch/expiry policy categories.
+
+@vtable @code
+@item plugged
+Boolean (default @code{true}).  Global online (@code{true}) versus
+unplugged/offline (@code{false}) gate mirrored by Emacs @kbd{J j}
+(@code{nnus-agent-toggle-plugged}).
+
+@item covered_servers
+Array of server names (default @code{[]}).  Restricts Agent session
+fetches (@code{agent.fetch}) to listed servers; an empty array covers
+all online non-denied NNTP servers.
+
+@item auto_persist_ticked
+Boolean (default @code{false}).  When @code{true}, ticking an article
+(@kbd{!}) automatically copies its body into the local persistent
+@file{.nnpk} pool.
+
+@item categories
+Map of named @code{[agent.categories.@var{name}]} tables.  Category
+@code{"default"} applies to all groups not explicitly listed in a
+custom category.  Every category table supports ten fields:
+
+@table @code
+@item fetch_mode
+String enum (default @code{"none"}): @code{"none"} (prefetch only
+@samp{@@}-downloadable articles), @code{"recent"} (prefetch latest
+@code{recent_count} articles), or @code{"all"} (prefetch all eligible
+articles).
+
+@item recent_count
+Integer (default @code{200}).  Maximum recent articles per group when
+@code{fetch_mode = "recent"}.
+
+@item max_bytes
+Integer bytes (default @code{0}, unlimited).  Skip prefetching bodies
+larger than this size when overview byte counts are known.
+
+@item max_lines
+Integer lines (default @code{0}, unlimited).  Skip prefetching bodies
+exceeding this line count.
+
+@item unread_only
+Boolean (default @code{true}).  When @code{true}, Agent prefetch
+considers only unread articles.
+
+@item expire_read_days
+Integer days (default @code{7}; @code{0} disables).  Evict cached
+bodies of read, non-ticked, non-dormant, non-persistent articles older
+than this age while keeping read bitmaps intact.
+
+@item expire_unread_days
+Integer days (default @code{30}; @code{0} disables).  Evict cached
+bodies of unread, non-ticked, non-dormant, non-persistent articles
+older than this age.
+
+@item expirable_wait_days
+Integer days (default @code{7}; @code{0} expires immediately).
+Waiting period before @samp{E}-marked articles have cached bodies
+evicted during @code{expire.run}.
+
+@item forget_after_days
+Integer days (default @code{0}, keep headers forever).  Opt-in age
+threshold after which overview headers may be forgotten
+(@code{XFLAG_FORGOTTEN}) when explicitly requested.
+
+@item groups
+Array of group name strings (default @code{[]}).  Groups explicitly
+assigned to this category.
+@end table
+@end vtable
+
+@node Server Configuration Section
+@section The @code{[servers.@var{name}]} Section
+@cindex server configuration
+@cindex allow_insecure_auth
+
+  Each @code{[servers.@var{name}]} table defines an upstream server.
+Server names must match @code{[A-Za-z0-9._-]+} (non-empty, not
+@code{"local"}).
+
+@vtable @code
+@item kind
+String enum (default @code{"nntp"}).  Server protocol kind:
+@code{"nntp"} (implemented read-only NNTP client); @code{"imap"},
+@code{"rss"}, and @code{"smtp"} are parsed by the configuration schema
+for upcoming backends.
+
+@item host
+Required string.  DNS hostname or IP address of the upstream server.
+
+@item port
+Optional integer (1--65535).  Defaults by @code{tls} mode: @code{563}
+for @code{implicit}, @code{119} for @code{starttls} or @code{none}.
+
+@item tls
+Optional string enum: @code{"implicit"} (immediate TLS on connect,
+e.g.@: port 563 or 443), @code{"starttls"} (plain connect with
+mandatory fail-closed RFC 4642 upgrade), or @code{"none"} (plaintext
+TCP).  Defaults to @code{"none"} for loopback hosts and
+@code{"implicit"} for remote hosts.
+
+@item compress
+Optional string enum: @code{"auto"} (negotiate RFC 8054
+@code{COMPRESS DEFLATE} after authentication when advertised) or
+@code{"off"}.  Defaults to @code{"off"} for loopback hosts and
+@code{"auto"} for remote hosts.
+
+@item read_only
+Boolean (default @code{true}).  Enforces compile-time and
+transport-layer read-only verb whitelisting on NNTP connections.
+
+@item allow_insecure_auth
+Boolean (default @code{false}).  By default, @code{AUTHINFO USER/PASS}
+is refused over plaintext TCP (@code{tls = "none"}).  Set to
+@code{true} only when connecting to a trusted local/loopback endpoint
+that intentionally authenticates without TLS.
+
+@item max_conns
+Optional integer (clamped to @code{1..=8}).  Maximum concurrent
+pooled connections to this server (defaults to @code{4} on loopback
+and @code{2} on remote servers).
+
+@item overview_depth
+Optional integer.  Per-server override of
+@code{general.default_overview_depth} (@code{0} = unlimited).
+
+@item auth
+Optional @code{[servers.@var{name}.auth]} table specifying the
+pluggable credential provider (@pxref{Credential Provider Reference}).
+@end vtable
+
+  Any @code{[servers.@var{name}]} table may also set per-server
+overrides for @code{idle_timeout_secs}, @code{io_timeout_secs},
+@code{active_refresh}, @code{active_ttl_secs},
+@code{description_refresh}, @code{description_ttl_secs},
+@code{background_auth}, @code{auto_sync_interval_secs}, and
+@code{auto_active_interval_secs}.
+
+@node Credential Provider Reference
+@section Credential Providers (@code{[servers.@var{name}.auth]})
+@cindex credential providers
+@cindex pass provider
+@cindex authinfo provider
+
+  Credentials are never passed over IPC, never written to
+@file{meta.sqlite}, never printed in logs, and held in memory using
+@code{SecretString} (@code{Zeroizing<String>}).  A shared
+singleflight @code{CredentialCache} avoids redundant decryptions and
+atomically invalidates cached credentials on NNTP @code{481}/@code{482}
+authentication errors (retrying at most once per request).
+
+  Select the provider via @code{provider} inside
+@code{[servers.@var{name}.auth]}:
+
+@table @code
+@item provider = "pass"
+Runs @command{pass show -- @var{entry}} directly without a shell,
+forwarding @env{GPG_TTY}, @env{DISPLAY}, @env{WAYLAND_DISPLAY},
+@env{DBUS_SESSION_BUS_ADDRESS}, @env{XDG_RUNTIME_DIR}, and
+@env{PASSWORD_STORE_DIR} for @command{gpg-agent}/@command{pinentry}.
+Fields: optional @code{entry} (when omitted, auto-discovers a unique
+matching @file{.gpg} file under
+@file{$@{PASSWORD_STORE_DIR:-~/.password-store@}/} following Emacs
+@file{auth-source-pass.el} suffix rules), optional @code{username}
+(otherwise parsed from @code{user:}/@code{username:}/@code{login:}
+metadata lines or the final path segment of
+@file{@var{host}/@var{account}}), @code{mode} (@code{"proactive"} or
+@code{"on-demand"}), and optional @code{timeout_secs} (default 30, max
+300).
+
+@item provider = "command"
+Executes an explicit non-empty @code{argv} array directly via
+@code{execve} (never invoking @command{sh -c}).  Fields: required
+@code{argv}, optional @code{username}, @code{format}
+(@code{"first-line"} default or @code{"pass-kv"}), @code{mode}, and
+optional @code{timeout_secs}.
+
+@item provider = "authinfo"
+Reads Emacs @file{~/.authinfo.gpg} (decrypted via @command{gpg}),
+@file{~/.authinfo}, or @file{~/.netrc} using standard
+@code{machine}/@code{login}/@code{password}/@code{port} quoting rules.
+Unencrypted files must have permissions @code{mode & 0o077 == 0}
+(@code{0600} or @code{0400}) and must not reside under @file{/tmp}.
+Fields: optional @code{file}, optional @code{username}, optional
+@code{port} (e.g.@: @code{"nntps"}), @code{mode}, and optional
+@code{timeout_secs}.
+
+@item provider = "file"
+Reads a single password line from a restricted local file (must be
+mode @code{0600} or @code{0400} and never under @file{/tmp}).  Fields:
+required @code{path}, required @code{username}, and @code{mode}.
+@end table
+
+  Authentication trigger @code{mode} controls when @code{AUTHINFO} is
+sent: @code{"proactive"} (default for servers whose anonymous
+@code{LIST ACTIVE} hides full hierarchies) authenticates immediately
+after TLS upgrade, while @code{"on-demand"} authenticates only after
+receiving a @code{480} challenge.

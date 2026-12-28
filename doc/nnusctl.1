@@ -112,30 +112,44 @@ and 3 when the daemon is not running.
 .I SCOPE
 .B \-\-input
 .I PATH
+[\fB\-\-dict\-id\fR \fIN\fR] [\fB\-\-size\fR \fIN\fR]
 [\fB\-\-out\fR \fIFILE\fR] [\fB\-\-json\fR]
-Train a 64 KiB Zstd dictionary from a directory of RFC 5322 files or an
-mbox archive.
+Train a 64 KiB (or
+.B \-\-size
+bytes) Zstd dictionary from a directory of RFC 5322 files or an mbox
+archive, tagged with optional numeric
+.IR dict\-id .
 .TP
 .B pack import
 .B \-\-pool
 persistent|cache
 .B \-\-input
 .I PATH
-[\fB\-\-dict\fR \fIFILE\fR] [\fB\-\-seal\fR] [\fB\-\-json\fR]
+[\fB\-\-dict\fR \fIFILE\fR] [\fB\-\-dict\-id\fR \fIN\fR]
+[\fB\-\-pack\-id\fR \fIN\fR] [\fB\-\-seal\fR] [\fB\-\-json\fR]
 Append raw RFC 5322 messages into a dual-pool
 .I .nnpk
-packfile and print assigned locations.
+packfile (with optional explicit
+.I dict\-id
+and
+.IR pack\-id )
+and print assigned locations.
 .TP
 .B pack cat
 .I LOC
 [\fB\-\-dir\fR \fIDIR\fR] [\fB\-\-dict\fR \fIFILE\fR]
+[\fB\-\-dict\-id\fR \fIN\fR] [\fB\-\-hint\-bytes\fR \fIN\fR]
 Decompress and write the unmodified raw message addressed by
 .I LOC
-to stdout.
+to stdout, using an optional initial speculative
+.B pread
+window of
+.I hint\-bytes
+bytes.
 .TP
 .B pack fsck
 [\fB\-\-dir\fR \fIPATH\fR] [\fB\-\-dict\fR \fIFILE\fR]
-[\fB\-\-repair\-open\fR] [\fB\-\-json\fR]
+[\fB\-\-dict\-id\fR \fIN\fR] [\fB\-\-repair\-open\fR] [\fB\-\-json\fR]
 Verify
 .I .nnpk
 record magic, XXH3 checksums, and sealed NNUSIDX1 footers, optionally
@@ -145,10 +159,13 @@ truncating torn trailing bytes on open packfiles.
 .I FILE
 .B \-\-server
 .I NAME
-[\fB\-\-db\fR \fIFILE\fR] [\fB\-\-batch\fR \fIN\fR] [\fB\-\-json\fR]
+[\fB\-\-db\fR \fIFILE\fR] [\fB\-\-batch\fR \fIN\fR]
+[\fB\-\-no\-stitch\fR] [\fB\-\-json\fR]
 Batch-import tab-separated overview rows into the 23-table STRICT
 .I meta.sqlite
-database through the single-writer engine.
+database through the single-writer engine (pass
+.B \-\-no\-stitch
+to skip incremental thread stitching).
 .TP
 .B db stats
 [\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
@@ -195,9 +212,20 @@ is specified.
 .TP
 .B topic
 \fBlist\fR|\fBcreate\fR|\fBrename\fR|\fBindent\fR|\fBmove\fR|\fBdelete\fR
-[\fIARGS\fR]
+[\fB\-\-parent\fR \fIID\fR] [\fB\-\-pos\fR \fIN\fR]
+[\fB\-\-topic\fR \fIID\fR|\fB\-\-none\fR]
+[\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
 Manage hierarchical group topics and group-to-topic assignments with
 cycle checking.
+Use
+.B \-\-parent
+and
+.B \-\-pos
+when creating or re-parenting topics, and
+.B \-\-topic
+or
+.B \-\-none
+to assign or unassign a group.
 .TP
 .B mark
 .B \-\-group
@@ -391,15 +419,43 @@ Decode every raw RFC 5322 file in
 and report MIME decoding throughput and 64 KiB patch latency.
 .SH OPTIONS
 .TP
+.BR \-\-force\-offline
+Bypass the active
+.BR nnusd (1)
+runtime instance lock check when running direct-write commands against
+the default XDG database.
+Use only when you have verified that no daemon is writing to the same
+database.
+.TP
 .BR \-h ", " \-\-help
 Display help text and exit.
 .TP
 .BR \-V ", " \-\-version
 Display version information and exit.
+.SH EXIT STATUS
+.TP
+.B 0
+Command completed successfully.
+.TP
+.B 1
+Runtime, I/O, storage, network, authentication, or RPC error.
+.TP
+.B 2
+Invalid command-line arguments, unknown subcommand, or malformed JSON
+parameters.
+.TP
+.B 3
+Daemon unavailable (cannot connect to
+.BR nnusd (1)
+socket) or refused concurrent write against the live default database
+while
+.BR nnusd (1)
+holds its lock.
 .SH COPYRIGHT
 Copyright \(co 2026 Bingshan Chang <chang@bingshan.org>.
 License GPLv3+: GNU GPL version 3 or later.
 .SH SEE ALSO
 .BR nnusd (1),
+.BR nnus-config (5),
 and the full documentation in the Texinfo manual
 .BR info\ nnus .

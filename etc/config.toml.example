@@ -80,6 +80,8 @@ port = 1119
 tls = "none"
 compress = "off"
 read_only = true
+# Disallow plaintext AUTHINFO unless explicitly enabled on loopback:
+allow_insecure_auth = false
 max_conns = 4
 overview_depth = 0
 
