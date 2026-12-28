@@ -32,7 +32,8 @@ use nnus_store::{
     ServerRow,
 };
 use nnus_sync::{
-    ResolvedNntpServer, probe_nntp_server, sync_nntp_active_list,
+    BackendServerRef, ResolvedNntpServer, ServerBackend,
+    sync_nntp_active_list,
 };
 use serde_json::{Value, json};
 use tracing::warn;
@@ -50,7 +51,7 @@ use crate::state::DaemonState;
 fn submit_server_open_job(
     state: Arc<DaemonState>,
     row: ServerRow,
-    resolved: ResolvedNntpServer,
+    backend: Arc<dyn ServerBackend>,
 ) -> u64 {
     let sid_i64 = row.id;
     let jobs = Arc::clone(&state.jobs);
@@ -62,8 +63,11 @@ fn submit_server_open_job(
         events,
         move |_job| async move {
             let sid = ServerId::new(sid_i64);
-            let pool = state.nntp().pool_for(&resolved);
-            match probe_nntp_server(&resolved, Some(&pool)).await {
+            let sref = BackendServerRef {
+                server_name: &row.name,
+                stored_config_json: Some(&row.config),
+            };
+            match backend.probe_server(sref).await {
                 Ok(rep) => {
                     let caps_val = json!({
                         "implementation": rep.implementation,
@@ -149,15 +153,16 @@ pub(crate) fn submit_server_active_job(
     row: ServerRow,
     resolved_override: Option<ResolvedNntpServer>,
 ) -> Result<u64, (RpcErrorCode, String)> {
-    let resolved = match resolved_override {
-        Some(r) => r,
-        None => state
+    let backend = state.backends.get_by_kind_str(&row.kind).cloned();
+    if resolved_override.is_none() && row.kind == "nntp" {
+        let _ = state
             .nntp()
             .resolve_nntp_server(&row.name, Some(&row.config))
-            .map_err(|e| (map_sync_err_code(&e), e.to_string()))?,
-    };
+            .map_err(|e| (map_sync_err_code(&e), e.to_string()))?;
+    }
     let sid_i64 = row.id;
     let srv_name = row.name.clone();
+    let srv_cfg = row.config.clone();
     let jobs = Arc::clone(&state.jobs);
     let events = Arc::clone(&state.events);
     let job = jobs.submit_singleflight(
@@ -166,7 +171,6 @@ pub(crate) fn submit_server_active_job(
         None,
         events,
         move |_job| async move {
-            let pool = state.nntp().pool_for(&resolved);
             state.events.emit_sync_progress(
                 SyncProgressEvent {
                     server: srv_name.clone(),
@@ -178,15 +182,46 @@ pub(crate) fn submit_server_active_job(
                 true,
             );
             let writer = state.shared_writer().await?;
-            match sync_nntp_active_list(
-                &writer,
-                &resolved,
-                Some(&pool),
-            )
-            .await
-            {
-                Ok(rep) => {
-                    let discovered = rep.groups_discovered;
+            let fetch_res: Result<usize, String> =
+                if let Some(resolved) = resolved_override {
+                    let pool = state.nntp().pool_for(&resolved);
+                    sync_nntp_active_list(
+                        &writer,
+                        &resolved,
+                        Some(&pool),
+                    )
+                    .await
+                    .map(|rep| rep.groups_discovered)
+                    .map_err(|e| e.to_string())
+                } else if let Some(be) = backend {
+                    let sref = BackendServerRef {
+                        server_name: &srv_name,
+                        stored_config_json: Some(&srv_cfg),
+                    };
+                    match be.fetch_active_entries(sref).await {
+                        Ok(entries) => {
+                            let count = entries.len();
+                            let w = writer.clone();
+                            let now = now_unix_secs();
+                            tokio::task::spawn_blocking(move || {
+                                w.upsert_active_groups(
+                                    ServerId::new(sid_i64),
+                                    entries,
+                                    now,
+                                )
+                            })
+                            .await
+                            .map_err(|e| e.to_string())?
+                            .map_err(|e| e.to_string())?;
+                            Ok(count)
+                        }
+                        Err(e) => Err(e.to_string()),
+                    }
+                } else {
+                    Err(format!("unsupported backend '{}'", row.kind))
+                };
+            match fetch_res {
+                Ok(discovered) => {
                     let store = state.store.clone();
                     let fresh =
                         tokio::task::spawn_blocking(move || {
@@ -343,43 +378,43 @@ pub(crate) async fn handle_server_open(
                 return error_frame(Some(id), code, msg);
             }
         }
-        if row.kind != "nntp" {
+        let Some(backend) =
+            state.backends.get_by_kind_str(&row.kind).cloned()
+        else {
             state.set_server_runtime_state(row.id, "opened", None);
             out_rows.push((row.id, "opened".to_owned()));
             last_state = "opened".to_owned();
             continue;
-        }
-        let resolved = match state
-            .nntp()
-            .resolve_nntp_server(&row.name, Some(&row.config))
-        {
-            Ok(r) => r,
-            Err(err) => {
-                let code = map_sync_err_code(&err);
-                let msg = err.to_string();
-                state.set_server_runtime_state(
-                    row.id,
-                    "error",
-                    Some(msg.clone()),
-                );
-                if !params.all {
-                    return error_frame(Some(id), code, msg);
-                }
-                warn!(
-                    server = %row.name,
-                    error = %msg,
-                    "server.open(all) failed resolving server"
-                );
-                last_state = "error".to_owned();
-                out_rows.push((row.id, "error".to_owned()));
-                continue;
-            }
         };
+        if row.kind == "nntp"
+            && let Err(err) = state
+                .nntp()
+                .resolve_nntp_server(&row.name, Some(&row.config))
+        {
+            let code = map_sync_err_code(&err);
+            let msg = err.to_string();
+            state.set_server_runtime_state(
+                row.id,
+                "error",
+                Some(msg.clone()),
+            );
+            if !params.all {
+                return error_frame(Some(id), code, msg);
+            }
+            warn!(
+                server = %row.name,
+                error = %msg,
+                "server.open(all) failed resolving server"
+            );
+            last_state = "error".to_owned();
+            out_rows.push((row.id, "error".to_owned()));
+            continue;
+        }
         state.set_server_runtime_state(row.id, "opening", None);
         let job = submit_server_open_job(
             Arc::clone(state),
             row.clone(),
-            resolved,
+            backend,
         );
         jobs.push(job);
         last_state = "opening".to_owned();

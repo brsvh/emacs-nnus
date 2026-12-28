@@ -2317,3 +2317,187 @@ async fn daemon_singleflight_policies_timers_and_ephemeral_gc()
     let _ = fs::remove_dir_all(&root);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_sync_now_and_marks_apply_preserve_store_verify()
+-> Result<(), String> {
+    use std::collections::BTreeMap;
+
+    let Some(nnusd) = find_bin("NNUSD_BIN", "nnusd") else {
+        return Ok(());
+    };
+    let Some(nnusctl) = find_bin("NNUSCTL_BIN", "nnusctl") else {
+        return Ok(());
+    };
+
+    let mut mock_state =
+        nnus_testkit::mock_nntp::MockNntpState::default();
+    let mut articles = BTreeMap::new();
+    for n in 1..=60u32 {
+        let mid = format!("<conc-{n}@sync.test>");
+        articles.insert(
+            n,
+            nnus_testkit::mock_nntp::MockArticle {
+                num: n,
+                subject: format!("Concurrent subject {n}"),
+                from: "Alice <alice@sync.test>".to_owned(),
+                date: "Mon, 01 Jun 2026 12:00:00 +0000".to_owned(),
+                message_id: mid.clone(),
+                references: String::new(),
+                bytes: 256,
+                lines: 4,
+                xref: Some(format!("conc.test comp.conc:{n}")),
+            },
+        );
+    }
+    mock_state.groups.insert(
+        "comp.conc".to_owned(),
+        nnus_testkit::mock_nntp::MockGroup {
+            low: 1,
+            high: 60,
+            status: Some("y".to_owned()),
+            description: Some("Concurrent test group".to_owned()),
+            articles,
+        },
+    );
+    let mock =
+        nnus_testkit::mock_nntp::MockNntpServer::start(mock_state)
+            .await
+            .map_err(|e| e.to_string())?;
+    let endpoint = mock.endpoint();
+    let (host, port) =
+        endpoint.split_once(':').ok_or("mock endpoint")?;
+
+    let root = make_temp_dir(&env::temp_dir(), "conc-sync-marks")?;
+    let db = root.join("meta.sqlite");
+    let sock = root.join("nnusd.sock");
+    let cfg_file = root.join("config.toml");
+    fs::write(
+        &cfg_file,
+        format!(
+            concat!(
+                "[servers.conc-srv]\n",
+                "kind = \"nntp\"\n",
+                "host = \"{host}\"\n",
+                "port = {port}\n",
+                "tls = \"none\"\n",
+                "compress = \"off\"\n"
+            ),
+            host = host,
+            port = port,
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut daemon = DaemonGuard::spawn_with_config(
+        &nnusd,
+        &sock,
+        Some(&db),
+        Some(&cfg_file),
+        None,
+        &root,
+        root.clone(),
+    )?;
+
+    let rpc_call = |method: String, params: String| {
+        let ctl = nnusctl.clone();
+        let sock_p = sock.clone();
+        tokio::task::spawn_blocking(move || {
+            let out = Command::new(&ctl)
+                .args(["rpc", "--socket"])
+                .arg(&sock_p)
+                .args([&method, &params])
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                return Err(format!(
+                    "rpc {method} failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+            serde_json::from_slice::<serde_json::Value>(&out.stdout)
+                .map_err(|e| e.to_string())
+        })
+    };
+
+    // Subscribe & seed initial overviews so marks.apply has targets.
+    let sub = rpc_call(
+        "group.subscribe".to_owned(),
+        r#"{"server":"conc-srv","names":["comp.conc"],"level":3}"#
+            .to_owned(),
+    )
+    .await
+    .map_err(|e| e.to_string())??;
+    let gid = sub["rows"][0][0].as_i64().ok_or("missing gid")?;
+
+    let _ = rpc_call(
+        "sync.now".to_owned(),
+        format!(r#"{{"groups":[{gid}]}}"#),
+    )
+    .await
+    .map_err(|e| e.to_string())??;
+
+    // Wait for initial sync so articles exist.
+    for _ in 0..50 {
+        let gl = rpc_call("group.list".to_owned(), "{}".to_owned())
+            .await
+            .map_err(|e| e.to_string())??;
+        let rows = gl["rows"].as_array().ok_or("rows")?;
+        if rows.iter().any(|r| {
+            r[0].as_i64() == Some(gid)
+                && r[5].as_i64().unwrap_or(0) >= 60
+        }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let open = rpc_call(
+        "view.open".to_owned(),
+        format!(r#"{{"group":{gid},"all":true}}"#),
+    )
+    .await
+    .map_err(|e| e.to_string())??;
+    let total = open["total"].as_u64().unwrap_or(0);
+    assert_eq!(total, 60);
+
+    // Run concurrent sync.now and rapid marks.apply against the
+    // single shared StoreWriter.
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..3 {
+        set.spawn(rpc_call(
+            "sync.now".to_owned(),
+            format!(r#"{{"groups":[{gid}]}}"#),
+        ));
+    }
+    for round in 0..12i64 {
+        let op = if round % 2 == 0 { "read" } else { "tick" };
+        let a1 = 1 + (round * 4) % 55;
+        let a2 = a1 + 1;
+        let a3 = a1 + 2;
+        let payload = serde_json::json!({
+            "group": gid,
+            "op": op,
+            "targets": {"aids": [a1, a2, a3]}
+        })
+        .to_string();
+        set.spawn(rpc_call("marks.apply".to_owned(), payload));
+    }
+    while let Some(res) = set.join_next().await {
+        let _ = res
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())??;
+    }
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    drop(mock);
+    let code = daemon.stop_gracefully()?;
+    assert_eq!(code, 0);
+
+    let reader = nnus_store::StoreReader::open(&db)
+        .map_err(|e| e.to_string())?;
+    let report = reader.verify().map_err(|e| e.to_string())?;
+    assert!(report.ok, "store verify drift: {:?}", report.errors);
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}

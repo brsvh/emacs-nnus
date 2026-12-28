@@ -22,7 +22,7 @@ mod sync;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use nnus_core::{RefreshPolicy, now_unix_secs};
+use nnus_core::{RefreshPolicy, ServerId, now_unix_secs};
 use nnus_proto::{
     GROUP_COLS, GroupDescribeParams, GroupDescribeResult,
     GroupDescriptionsEvent, GroupListParams, GroupListResult,
@@ -30,7 +30,7 @@ use nnus_proto::{
     SyncProgressEvent,
 };
 use nnus_store::{ServerRow, validate_group_level};
-use nnus_sync::fetch_nntp_descriptions_configured;
+use nnus_sync::BackendServerRef;
 
 pub(crate) use self::manage::{
     handle_group_catchup, handle_group_kill, handle_group_level,
@@ -273,6 +273,7 @@ pub(crate) async fn handle_group_describe(
         servers.into_iter().map(|s| (s.id, s)).collect();
 
     struct DescribeBatch {
+        srv_kind: String,
         srv_name: String,
         srv_cfg: String,
         gnames: Vec<String>,
@@ -281,7 +282,11 @@ pub(crate) async fn handle_group_describe(
 
     let mut by_server: BTreeMap<i64, DescribeBatch> = BTreeMap::new();
     for t in &targets {
-        if t.server_kind != "nntp" {
+        if state
+            .backends
+            .get_by_kind_str(&t.server_kind)
+            .is_none_or(|b| !b.capabilities().descriptions)
+        {
             continue;
         }
         let sid_i64 = t.server_id.get();
@@ -296,6 +301,7 @@ pub(crate) async fn handle_group_describe(
         }
         let entry = by_server.entry(sid_i64).or_insert_with(|| {
             DescribeBatch {
+                srv_kind: t.server_kind.clone(),
                 srv_name: t.server_name.clone(),
                 srv_cfg: t.server_config.clone(),
                 gnames: Vec::new(),
@@ -312,6 +318,7 @@ pub(crate) async fn handle_group_describe(
 
     for (sid_i64, batch) in by_server {
         let DescribeBatch {
+            srv_kind,
             srv_name,
             srv_cfg,
             gnames,
@@ -363,24 +370,25 @@ pub(crate) async fn handle_group_describe(
             continue;
         }
 
-        let resolved = match state
-            .nntp()
-            .resolve_nntp_server(&srv_name, Some(&srv_cfg))
-        {
-            Ok(r) => r,
-            Err(err) => {
-                if explicit_or_cold {
-                    return error_frame(
-                        Some(id),
-                        map_sync_err_code(&err),
-                        format!(
-                            "group.describe server config: {err}"
-                        ),
-                    );
-                }
-                continue;
-            }
+        let Some(backend) =
+            state.backends.get_by_kind_str(&srv_kind).cloned()
+        else {
+            continue;
         };
+        if srv_kind == "nntp"
+            && let Err(err) = state
+                .nntp()
+                .resolve_nntp_server(&srv_name, Some(&srv_cfg))
+        {
+            if explicit_or_cold {
+                return error_frame(
+                    Some(id),
+                    map_sync_err_code(&err),
+                    format!("group.describe server config: {err}"),
+                );
+            }
+            continue;
+        }
 
         let wildmat = if target_ids.is_some() && gnames.len() == 1 {
             Some(gnames[0].clone())
@@ -398,7 +406,6 @@ pub(crate) async fn handle_group_describe(
             scope,
             events,
             move |_job| async move {
-                let pool = st.nntp().pool_for(&resolved);
                 let grp_label =
                     wildmat.as_deref().unwrap_or("*").to_owned();
                 st.events.emit_sync_progress(
@@ -411,22 +418,34 @@ pub(crate) async fn handle_group_describe(
                     },
                     true,
                 );
+                let sref = BackendServerRef {
+                    server_name: &srv_name,
+                    stored_config_json: Some(&srv_cfg),
+                };
+                let pairs = backend
+                    .fetch_descriptions(sref, wildmat.as_deref())
+                    .await
+                    .map_err(|e| e.to_string())?;
                 let writer = st.shared_writer().await?;
-                let rep = fetch_nntp_descriptions_configured(
-                    &writer,
-                    &resolved,
-                    Some(&pool),
-                    wildmat.as_deref(),
-                )
-                .await
-                .map_err(|e| e.to_string())?;
+                let now = now_unix_secs();
+                let updated =
+                    tokio::task::spawn_blocking(move || {
+                        writer.update_group_descriptions(
+                            ServerId::new(sid_i64),
+                            pairs,
+                            now,
+                        )
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
 
                 st.events.emit_sync_progress(
                     SyncProgressEvent {
                         server: srv_name.clone(),
                         group: grp_label,
                         phase: "describe".to_owned(),
-                        done: rep.updated as u64,
+                        done: updated as u64,
                         total: gcount,
                     },
                     true,
@@ -485,7 +504,7 @@ pub(crate) async fn handle_group_describe(
                         },
                     );
                 }
-                Ok(Some(rep.updated as u64))
+                Ok(Some(updated as u64))
             },
         );
         if !jobs.contains(&jid) {

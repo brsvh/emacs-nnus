@@ -28,8 +28,8 @@ use nnus_store::{
     normalize_mid,
 };
 use nnus_sync::{
-    MAX_REFER_DEPTH, ResolvedNntpServer, extract_raw_reference_mids,
-    fetch_nntp_mids_pipelined, persist_referred_articles_batch,
+    BackendServerRef, MAX_REFER_DEPTH, extract_raw_reference_mids,
+    persist_referred_articles_batch,
 };
 
 use super::plan::{
@@ -104,7 +104,7 @@ async fn persist_wave(
 
 async fn fetch_and_persist_mids(
     state: &Arc<DaemonState>,
-    resolved: &ResolvedNntpServer,
+    server: &ReferServerRow,
     targets: Vec<(Option<Aid>, String)>,
     cache_dir: &Path,
     now: i64,
@@ -116,10 +116,19 @@ async fn fetch_and_persist_mids(
         targets.iter().map(|(_, m)| m.clone()).collect();
     // Network I/O runs lock-free without holding StoreWriter or
     // `restore_lock`.
-    let (results, _audit) =
-        fetch_nntp_mids_pipelined(state.nntp(), resolved, &mids)
-            .await
-            .map_err(|e| format!("NNTP refer failed: {e}"))?;
+    let backend = state
+        .backends
+        .get_by_kind_str("nntp")
+        .ok_or_else(|| "NNTP backend unavailable".to_owned())?;
+    let sref = BackendServerRef {
+        server_name: &server.name,
+        stored_config_json: Some(&server.config),
+    };
+    let results = backend
+        .fetch_mids(sref, &mids)
+        .await
+        .map_err(|e| format!("NNTP refer failed: {e}"))?
+        .results;
 
     let mut need_sparse: Vec<String> = Vec::new();
     for (aid_opt, mid) in &targets {
@@ -188,7 +197,7 @@ pub(super) async fn run_remote_refer_job(
     server: ReferServerRow,
     cache_dir: PathBuf,
 ) -> Result<JobReferOutcome, String> {
-    let resolved = state
+    let _ = state
         .nntp()
         .resolve_nntp_server(&server.name, Some(&server.config))
         .map_err(|e| format!("server config failed: {e}"))?;
@@ -206,7 +215,7 @@ pub(super) async fn run_remote_refer_job(
             let aid_opt = existing.as_ref().map(|a| Aid::new(a.aid));
             let (found_aids, n_ref, n_abs) = fetch_and_persist_mids(
                 &state,
-                &resolved,
+                &server,
                 vec![(aid_opt, norm.clone())],
                 &cache_dir,
                 now,
@@ -234,7 +243,7 @@ pub(super) async fn run_remote_refer_job(
                 let skip = (params.depth.unsigned_abs() as usize)
                     .clamp(1, MAX_REFER_DEPTH);
                 run_parent_negative_job(
-                    &state, &resolved, start_aid, skip, &cache_dir,
+                    &state, &server, start_aid, skip, &cache_dir,
                     now, &mut out,
                 )
                 .await?;
@@ -242,7 +251,7 @@ pub(super) async fn run_remote_refer_job(
                 let hops = (params.depth.unsigned_abs() as usize)
                     .clamp(1, MAX_REFER_DEPTH);
                 run_parent_positive_job(
-                    &state, &resolved, start_aid, hops, &cache_dir,
+                    &state, &server, start_aid, hops, &cache_dir,
                     now, &mut out,
                 )
                 .await?;
@@ -253,8 +262,7 @@ pub(super) async fn run_remote_refer_job(
             let start_aid =
                 params.aid.ok_or_else(|| "missing aid".to_owned())?;
             run_references_job(
-                &state, &resolved, start_aid, &cache_dir, now,
-                &mut out,
+                &state, &server, start_aid, &cache_dir, now, &mut out,
             )
             .await?;
         }
@@ -265,7 +273,7 @@ pub(super) async fn run_remote_refer_job(
             let limit = params.limit.clamp(1, MAX_THREAD_REFER_LIMIT);
             run_thread_job(
                 &state,
-                &resolved,
+                &server,
                 &ThreadReferScope {
                     start_aid,
                     group_id,
@@ -286,7 +294,7 @@ pub(super) async fn run_remote_refer_job(
 
 async fn run_parent_positive_job(
     state: &Arc<DaemonState>,
-    resolved: &ResolvedNntpServer,
+    server: &ReferServerRow,
     start_aid: i64,
     hops: usize,
     cache_dir: &Path,
@@ -339,7 +347,7 @@ async fn run_parent_positive_job(
 
         let (found, n_ref, n_abs) = fetch_and_persist_mids(
             state,
-            resolved,
+            server,
             vec![(aid_opt, mid)],
             cache_dir,
             now,
@@ -369,7 +377,7 @@ async fn run_parent_positive_job(
 
 async fn run_parent_negative_job(
     state: &Arc<DaemonState>,
-    resolved: &ResolvedNntpServer,
+    server: &ReferServerRow,
     start_aid: i64,
     skip: usize,
     cache_dir: &Path,
@@ -401,7 +409,7 @@ async fn run_parent_negative_job(
         let aid_opt = info.as_ref().map(|i| Aid::new(i.aid));
         let (found, n_ref, n_abs) = fetch_and_persist_mids(
             state,
-            resolved,
+            server,
             vec![(aid_opt, rm)],
             cache_dir,
             now,
@@ -441,7 +449,7 @@ async fn run_parent_negative_job(
             }
             let (found, n_ref, n_abs) = fetch_and_persist_mids(
                 state,
-                resolved,
+                server,
                 vec![(
                     Some(Aid::new(target.aid)),
                     target.mid.clone(),
@@ -478,7 +486,7 @@ async fn run_parent_negative_job(
         }
         let (found, n_ref, n_abs) = fetch_and_persist_mids(
             state,
-            resolved,
+            server,
             vec![(Some(Aid::new(tail.aid)), tail.mid.clone())],
             cache_dir,
             now,
@@ -497,7 +505,7 @@ async fn run_parent_negative_job(
 
 async fn run_references_job(
     state: &Arc<DaemonState>,
-    resolved: &ResolvedNntpServer,
+    server: &ReferServerRow,
     start_aid: i64,
     cache_dir: &Path,
     now: i64,
@@ -550,7 +558,7 @@ async fn run_references_job(
 
     if !targets.is_empty() {
         let (_found, n_ref, n_abs) = fetch_and_persist_mids(
-            state, resolved, targets, cache_dir, now,
+            state, server, targets, cache_dir, now,
         )
         .await?;
         out.referred += n_ref;
@@ -605,7 +613,7 @@ struct ThreadReferScope<'a> {
 
 async fn run_thread_job(
     state: &Arc<DaemonState>,
-    resolved: &ResolvedNntpServer,
+    server: &ReferServerRow,
     scope: &ThreadReferScope<'_>,
     out: &mut JobReferOutcome,
 ) -> Result<(), String> {
@@ -662,7 +670,7 @@ async fn run_thread_job(
         }
         let (_found, n_ref, n_abs) = fetch_and_persist_mids(
             state,
-            resolved,
+            server,
             wave,
             scope.cache_dir,
             scope.now,
@@ -727,7 +735,7 @@ async fn run_thread_job(
         }
         let (_found, n_ref, n_abs) = fetch_and_persist_mids(
             state,
-            resolved,
+            server,
             wave,
             scope.cache_dir,
             scope.now,
