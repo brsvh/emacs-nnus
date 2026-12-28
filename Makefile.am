@@ -71,6 +71,12 @@ EXTRA_DIST = \
 	src/core/Cargo.toml \
 	src/core/src/auth.rs \
 	src/core/src/config.rs \
+	src/core/src/config/agent.rs \
+	src/core/src/config/auth.rs \
+	src/core/src/config/general.rs \
+	src/core/src/config/redacted.rs \
+	src/core/src/config/server.rs \
+	src/core/src/config/tests.rs \
 	src/core/src/error.rs \
 	src/core/src/ids.rs \
 	src/core/src/lib.rs \
@@ -145,6 +151,17 @@ EXTRA_DIST = \
 	src/proto/src/frame.rs \
 	src/proto/src/lib.rs \
 	src/proto/src/msg.rs \
+	src/proto/src/msg/article.rs \
+	src/proto/src/msg/common.rs \
+	src/proto/src/msg/events.rs \
+	src/proto/src/msg/group.rs \
+	src/proto/src/msg/lifecycle.rs \
+	src/proto/src/msg/search.rs \
+	src/proto/src/msg/server.rs \
+	src/proto/src/msg/session.rs \
+	src/proto/src/msg/tests.rs \
+	src/proto/src/msg/topic.rs \
+	src/proto/src/msg/view.rs \
 	src/store/Cargo.toml \
 	src/store/src/error.rs \
 	src/store/src/hash.rs \

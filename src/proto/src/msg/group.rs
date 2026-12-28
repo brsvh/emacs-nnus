@@ -1,0 +1,421 @@
+// Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>
+
+// nnus is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+
+// nnus is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+// General Public License for more details.
+
+// You should have received a copy of the GNU General Public License
+// along with nnus.  If not, see <https://www.gnu.org/licenses/>.
+
+//! Group list, sync, backfill, subscription, sort, catch-up, and
+//! bogus payloads.
+
+use serde::{Deserialize, Serialize};
+
+/// Positional column labels returned by `group.list`.
+pub const GROUP_COLS: [&str; 11] = [
+    "gid",
+    "level",
+    "unread",
+    "ticked",
+    "total",
+    "name",
+    "active_status",
+    "kind",
+    "topic",
+    "pos",
+    "desc",
+];
+
+/// Positional wire tuple for one `group.list` row matching
+/// [`GROUP_COLS`].
+pub type GroupRowWire = (
+    i64,
+    i64,
+    i64,
+    u64,
+    u64,
+    String,
+    Option<String>,
+    i64,
+    Option<i64>,
+    i64,
+    Option<String>,
+);
+
+/// Selector accepting either `"all"` or an explicit list of group
+/// IDs (`[gid, ...]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum GroupSelector {
+    /// All matching groups (`"all"`).
+    All(String),
+    /// Explicit list of `group_info.id` values.
+    Ids(Vec<i64>),
+}
+
+impl Default for GroupSelector {
+    fn default() -> Self {
+        Self::All("all".to_owned())
+    }
+}
+
+/// Parameters for the `group.list` RPC.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct GroupListParams {
+    /// Maximum group level to include (`1..=9`, default `5`).
+    #[serde(default = "default_group_max_level")]
+    pub max_level: i64,
+    /// Minimum group level to include (`1..=9`, default `1`).
+    #[serde(default = "default_group_min_level")]
+    pub min_level: i64,
+    /// Optional server name filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    /// Optional topic ID filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<i64>,
+    /// Optional case-insensitive wildcard or substring name filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+    /// Optional group kind filter (`0..=6`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kinds: Option<Vec<i64>>,
+    /// Include cached `description` text in column 10 (`desc`).
+    #[serde(default)]
+    pub with_desc: bool,
+    /// Restrict results to groups with `unread > 0`.
+    #[serde(default)]
+    pub unread_only: bool,
+    /// Restrict results to groups with at least one ticked article.
+    #[serde(default)]
+    pub ticked_only: bool,
+    /// Restrict results to groups with at least one dormant article.
+    #[serde(default)]
+    pub dormant_only: bool,
+    /// Restrict to groups with at least one persistent article.
+    #[serde(default)]
+    pub persistent_only: bool,
+}
+
+/// Result returned by the `group.list` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupListResult {
+    /// Column labels matching [`GROUP_COLS`].
+    pub cols: Vec<String>,
+    /// Positional group rows.
+    pub rows: Vec<GroupRowWire>,
+}
+
+/// Parameters for the `group.describe` RPC.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct GroupDescribeParams {
+    /// Target groups (`[gid, ...]` or `"all"`).
+    #[serde(default)]
+    pub groups: GroupSelector,
+    /// Force network `LIST NEWSGROUPS` refresh even if cached.
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+/// Result returned by the `group.describe` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupDescribeResult {
+    /// Positional rows `[gid, description, desc_fetched]`.
+    pub rows: Vec<(i64, Option<String>, Option<i64>)>,
+    /// Singleflight background job IDs dispatched for refresh.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<u64>,
+    /// Reason when an automatic background refresh was skipped
+    /// (for example `"cold_auth"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_skipped: Option<String>,
+}
+
+/// Parameters for the `sync.now` RPC.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct SyncNowParams {
+    /// Target groups (`[gid, ...]` or `"all"`).
+    #[serde(default)]
+    pub groups: GroupSelector,
+    /// Optional maximum subscription level when `groups == "all"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level_max: Option<i64>,
+}
+
+/// Result returned by the `sync.now` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncNowResult {
+    /// Monotonic background job identifier.
+    pub job: u64,
+}
+
+/// Parameters for the `group.backfill` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupBackfillParams {
+    /// Target `group_info.id`.
+    pub group: i64,
+    /// Number of older overviews to pull below `ov_low - 1`.
+    #[serde(default = "default_backfill_count")]
+    pub count: u32,
+    /// When `true`, restore forgotten headers instead of pulling
+    /// below `ov_low`.
+    #[serde(default)]
+    pub refetch_forgotten: bool,
+}
+
+/// Result returned by the `group.backfill` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupBackfillResult {
+    /// Monotonic background job identifier.
+    pub job: u64,
+    /// Lower bound of requested backfill range, if known.
+    pub from: Option<i64>,
+    /// Upper bound of requested backfill range, if known.
+    pub to: Option<i64>,
+}
+
+/// Parameters for the `group.level` RPC.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct GroupLevelParams {
+    /// Target `group_info.id` values.
+    #[serde(default)]
+    pub targets: Vec<i64>,
+    /// Explicit target level (`1..=9`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<i64>,
+    /// When `true`, toggle subscription (`<=5 -> 6`, `>=6 -> 3`).
+    #[serde(default)]
+    pub toggle: bool,
+}
+
+/// Result returned by the `group.level` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupLevelResult {
+    /// Updated `(gid, level)` pairs.
+    pub rows: Vec<(i64, i64)>,
+}
+
+/// Parameters for the `group.subscribe` RPC.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct GroupSubscribeParams {
+    /// Owning server name.
+    pub server: String,
+    /// Group names to subscribe or ensure at `level`.
+    #[serde(default)]
+    pub names: Vec<String>,
+    /// Target subscription level (default `3`).
+    #[serde(default = "default_subscribe_level")]
+    pub level: i64,
+}
+
+/// Result returned by the `group.subscribe` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupSubscribeResult {
+    /// Updated `(gid, name, level)` triples.
+    pub rows: Vec<(i64, String, i64)>,
+}
+
+/// Parameters for the `group.kill` RPC.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct GroupKillParams {
+    /// Explicit `group_info.id` values to kill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targets: Option<Vec<i64>>,
+    /// Exact subscription level to kill (e.g. `8` for zombies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<i64>,
+    /// Kill all groups with level `<= level_max`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level_max: Option<i64>,
+}
+
+/// Result returned by the `group.kill` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupKillResult {
+    /// Identifiers of groups moved to level `9`.
+    pub killed: Vec<i64>,
+}
+
+/// Parameters for the `group.yank` RPC.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct GroupYankParams {
+    /// Optional `group_info.id` before which yanked groups go.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<i64>,
+    /// Number of kill-ring entries to yank (default `1`).
+    #[serde(default = "default_yank_count")]
+    pub count: usize,
+}
+
+/// Result returned by the `group.yank` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupYankResult {
+    /// Restored `(gid, level, pos)` triples.
+    pub rows: Vec<(i64, i64, i64)>,
+}
+
+/// Parameters for the `group.move` RPC.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct GroupMoveParams {
+    /// Target `group_info.id` to move.
+    pub gid: i64,
+    /// Relative signed offset (negative moves up, positive down).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta: Option<i64>,
+    /// Explicit destination `group_info.id` to insert before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<i64>,
+}
+
+/// Result returned by the `group.move` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupMoveResult {
+    /// Updated `(gid, pos)` pairs in persisted order.
+    pub rows: Vec<(i64, i64)>,
+}
+
+/// Wire sort key for the `group.sort` RPC.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum GroupSortKeyWire {
+    /// Sort alphabetically by full group name.
+    Alphabet,
+    /// Sort alphabetically by unprefixed real group name.
+    RealName,
+    /// Sort by unread article count.
+    Unread,
+    /// Sort by subscription level.
+    Level,
+    /// Sort by owning server/method name.
+    Method,
+    /// Sort by rank (level, then name).
+    Rank,
+    /// Sort by group score (unsupported until scoring lands).
+    Score,
+}
+
+/// Parameters for the `group.sort` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupSortParams {
+    /// Sorting criterion.
+    pub by: GroupSortKeyWire,
+    /// Reverse sort order when `true`.
+    #[serde(default)]
+    pub reverse: bool,
+    /// Optional subset of `group_info.id` values to sort in place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targets: Option<Vec<i64>>,
+}
+
+/// Result returned by the `group.sort` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupSortResult {
+    /// Updated `(gid, pos)` pairs in persisted order.
+    pub rows: Vec<(i64, i64)>,
+}
+
+/// Parameters for the `group.catchup` RPC.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct GroupCatchupParams {
+    /// Target `group_info.id` values.
+    #[serde(default)]
+    pub targets: Vec<i64>,
+    /// When `true`, mark ticked and dormant articles read as well.
+    #[serde(default)]
+    pub all: bool,
+    /// When `true`, clear all user marks and read ranges (`M-c`).
+    #[serde(default)]
+    pub clear: bool,
+}
+
+/// Result returned by the `group.catchup` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupCatchupResult {
+    /// Updated `(gid, unread)` pairs.
+    pub rows: Vec<(i64, i64)>,
+}
+
+/// Parameters for the `group.bogus` RPC (`b`).
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct GroupBogusParams {
+    /// Optional numeric `server.id` to scope the check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sid: Option<i64>,
+    /// Force a fresh `LIST ACTIVE` refresh via singleflight job.
+    #[serde(default)]
+    pub refresh: bool,
+    /// Maximum acceptable cache age in seconds before triggering a
+    /// `LIST ACTIVE` refresh job (`None` uses cached data only unless
+    /// `refresh` is `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cache_age_secs: Option<u64>,
+    /// Mark detected bogus groups as killed (`level = 9`) when
+    /// `true` and no refresh job is pending.
+    #[serde(default)]
+    pub kill: bool,
+}
+
+/// Result returned by the `group.bogus` RPC (`b`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupBogusResult {
+    /// Detected bogus subscribed groups `[gid, server, name]`.
+    pub bogus: Vec<(i64, String, String)>,
+    /// Group IDs marked killed when `kill` was `true`.
+    pub killed: Vec<i64>,
+    /// Singleflight `server-active` job IDs dispatched when active
+    /// caches needed refreshing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<u64>,
+    /// Optional reason when refresh was skipped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_skipped: Option<String>,
+}
+
+const fn default_group_max_level() -> i64 {
+    5
+}
+
+const fn default_group_min_level() -> i64 {
+    1
+}
+
+const fn default_backfill_count() -> u32 {
+    5000
+}
+
+const fn default_subscribe_level() -> i64 {
+    3
+}
+
+const fn default_yank_count() -> usize {
+    1
+}

@@ -1,0 +1,336 @@
+// Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>
+
+// nnus is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+
+// nnus is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+// General Public License for more details.
+
+// You should have received a copy of the GNU General Public License
+// along with nnus.  If not, see <https://www.gnu.org/licenses/>.
+
+use super::*;
+
+#[test]
+fn parses_multi_server_config_and_redacts_secrets()
+-> Result<(), CoreError> {
+    let raw = r#"
+[general]
+default_overview_depth = 5000
+idle_timeout_secs = 120
+io_timeout_secs = 30
+
+[servers.local-inn]
+kind = "nntp"
+host = "127.0.0.1"
+port = 1119
+tls = "none"
+compress = "off"
+read_only = true
+
+[servers.gmane]
+kind = "nntp"
+host = "news.gmane.io"
+port = 119
+tls = "starttls"
+compress = "auto"
+
+[servers.eternal-september]
+kind = "nntp"
+host = "news.eternal-september.org"
+port = 563
+tls = "implicit"
+compress = "auto"
+
+[servers.eternal-september.auth]
+provider = "pass"
+entry = "news.eternal-september.org/private-user"
+mode = "proactive"
+
+[servers.solani]
+kind = "nntp"
+host = "news.solani.org"
+port = 563
+tls = "implicit"
+
+[servers.solani.auth]
+provider = "pass"
+"#;
+    let cfg = NnusConfig::parse_toml(raw)?;
+    let Some(local) = cfg.server("local-inn") else {
+        return Err(CoreError::InvalidConfig(
+            "missing local-inn".to_owned(),
+        ));
+    };
+    assert_eq!(local.effective_overview_depth(&cfg.general), 0);
+    assert_eq!(local.effective_max_conns(), 4);
+
+    let Some(gmane) = cfg.server("gmane") else {
+        return Err(CoreError::InvalidConfig(
+            "missing gmane".to_owned(),
+        ));
+    };
+    assert_eq!(gmane.effective_tls(), TlsMode::Starttls);
+    assert_eq!(gmane.effective_port(), 119);
+    assert_eq!(gmane.effective_overview_depth(&cfg.general), 5000);
+
+    let Some(es) = cfg.server("eternal-september") else {
+        return Err(CoreError::InvalidConfig(
+            "missing eternal-september".to_owned(),
+        ));
+    };
+    let json = es.to_redacted_json(&cfg.general)?;
+    assert!(!json.contains("private-user"));
+    assert!(json.contains("\"provider\":\"pass\""));
+    assert!(json.contains("\"mode\":\"proactive\""));
+
+    let Some(solani) = cfg.server("solani") else {
+        return Err(CoreError::InvalidConfig(
+            "missing solani".to_owned(),
+        ));
+    };
+    assert!(matches!(
+        solani.auth,
+        Some(AuthConfig::Pass { entry: None, .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn rejects_shell_c_and_plaintext_auth_and_tmp_file() {
+    let shell_cfg = r#"
+[servers.bad]
+host = "news.example.org"
+port = 563
+tls = "implicit"
+[servers.bad.auth]
+provider = "command"
+username = "alice"
+argv = ["/bin/sh", "-c", "cat /secret"]
+"#;
+    assert!(NnusConfig::parse_toml(shell_cfg).is_err());
+
+    let plain_auth = r#"
+[servers.bad]
+host = "news.example.org"
+port = 119
+tls = "none"
+[servers.bad.auth]
+provider = "pass"
+"#;
+    assert!(NnusConfig::parse_toml(plain_auth).is_err());
+
+    let tmp_file = r#"
+[servers.bad]
+host = "news.example.org"
+port = 563
+tls = "implicit"
+[servers.bad.auth]
+provider = "file"
+username = "alice"
+path = "/tmp/nnus-secret"
+"#;
+    assert!(NnusConfig::parse_toml(tmp_file).is_err());
+
+    let reserved_local = r#"
+[servers.local]
+host = "127.0.0.1"
+"#;
+    assert!(NnusConfig::parse_toml(reserved_local).is_err());
+}
+
+#[test]
+fn serializes_and_roundtrips_config_and_server_snippet()
+-> Result<(), CoreError> {
+    let raw = r#"
+[general]
+default_overview_depth = 200
+idle_timeout_secs = 90
+io_timeout_secs = 25
+
+[servers.gmane]
+kind = "nntp"
+host = "news.gmane.io"
+port = 119
+tls = "starttls"
+compress = "auto"
+read_only = true
+"#;
+    let cfg = NnusConfig::parse_toml(raw)?;
+    let rendered = cfg.to_toml_string()?;
+    let reparsed = NnusConfig::parse_toml(&rendered)?;
+    assert_eq!(cfg, reparsed);
+
+    let Some(gmane) = cfg.server("gmane") else {
+        return Err(CoreError::InvalidConfig(
+            "missing gmane".to_owned(),
+        ));
+    };
+    let snippet = gmane.to_toml_snippet()?;
+    let restored = ServerConfig::parse_toml_snippet(
+        "gmane-copy",
+        &snippet,
+        &cfg.general,
+    )?;
+    assert_eq!(&restored, gmane);
+    Ok(())
+}
+
+#[test]
+fn parses_refresh_ttl_background_auth_and_timers()
+-> Result<(), CoreError> {
+    let raw = r#"
+[general]
+active_refresh = "manual"
+active_ttl_secs = 3600
+description_refresh = "always"
+description_ttl_secs = 7200
+background_auth = "anonymous-only"
+auto_sync_interval_secs = 600
+auto_active_interval_secs = 1800
+
+[servers.s1]
+kind = "nntp"
+host = "news.example.org"
+active_refresh = "ttl"
+active_ttl_secs = 120
+background_auth = "allow-cold"
+auto_active_interval_secs = 0
+
+[servers.s2]
+kind = "nntp"
+host = "news.example.net"
+[servers.s2.auth]
+provider = "file"
+path = "/etc/nnus/secret"
+username = "alice"
+"#;
+    let cfg = NnusConfig::parse_toml(raw)?;
+    assert_eq!(cfg.general.active_refresh, RefreshPolicy::Manual);
+    assert_eq!(cfg.general.active_ttl_secs, 3600);
+    assert_eq!(
+        cfg.general.description_refresh,
+        RefreshPolicy::Always
+    );
+    assert_eq!(cfg.general.description_ttl_secs, 7200);
+    assert_eq!(
+        cfg.general.background_auth,
+        BackgroundAuthPolicy::AnonymousOnly
+    );
+    assert_eq!(cfg.general.auto_sync_interval_secs, 600);
+    assert_eq!(cfg.general.auto_active_interval_secs, 1800);
+
+    let s1 = cfg.server("s1").ok_or_else(|| {
+        CoreError::InvalidConfig("missing s1".to_owned())
+    })?;
+    assert_eq!(
+        s1.effective_active_refresh(&cfg.general),
+        RefreshPolicy::Ttl
+    );
+    assert_eq!(s1.effective_active_ttl_secs(&cfg.general), 120);
+    assert_eq!(
+        s1.effective_background_auth(&cfg.general),
+        BackgroundAuthPolicy::AllowCold
+    );
+    assert_eq!(
+        s1.effective_auto_active_interval_secs(&cfg.general),
+        0
+    );
+    assert_eq!(
+        s1.effective_auto_sync_interval_secs(&cfg.general),
+        600
+    );
+
+    let s2 = cfg.server("s2").ok_or_else(|| {
+        CoreError::InvalidConfig("missing s2".to_owned())
+    })?;
+    assert!(
+        s2.auth.as_ref().is_some_and(AuthConfig::is_noninteractive)
+    );
+    assert_eq!(
+        s2.effective_active_refresh(&cfg.general),
+        RefreshPolicy::Manual
+    );
+
+    // Zero TTLs must be rejected both globally and per-server.
+    let bad_global = "[general]\nactive_ttl_secs = 0\n";
+    assert!(NnusConfig::parse_toml(bad_global).is_err());
+    let bad_srv = concat!(
+        "[servers.x]\nkind = \"nntp\"\n",
+        "host = \"news.example.org\"\n",
+        "description_ttl_secs = 0\n"
+    );
+    assert!(NnusConfig::parse_toml(bad_srv).is_err());
+    Ok(())
+}
+
+#[test]
+fn agent_config_parses_validates_and_resolves_categories()
+-> Result<(), CoreError> {
+    let raw = concat!(
+        "[agent]\n",
+        "plugged = false\n",
+        "covered_servers = [\"local-inn\"]\n",
+        "auto_persist_ticked = true\n",
+        "\n",
+        "[agent.categories.default]\n",
+        "fetch_mode = \"none\"\n",
+        "expire_read_days = 10\n",
+        "\n",
+        "[agent.categories.emacs]\n",
+        "fetch_mode = \"recent\"\n",
+        "recent_count = 50\n",
+        "max_bytes = 65536\n",
+        "max_lines = 500\n",
+        "unread_only = false\n",
+        "expire_read_days = 14\n",
+        "expire_unread_days = 60\n",
+        "expirable_wait_days = 3\n",
+        "forget_after_days = 90\n",
+        "groups = [\"gmane.emacs.devel\"]\n",
+    );
+    let mut cfg = NnusConfig::parse_toml(raw)?;
+    assert!(!cfg.agent.plugged);
+    assert!(cfg.agent.auto_persist_ticked);
+    assert!(cfg.agent.is_server_covered("local-inn"));
+
+    let (cat_name, cat) =
+        cfg.agent.effective_category_for_group("gmane.emacs.devel");
+    assert_eq!(cat_name, "emacs");
+    assert_eq!(cat.fetch_mode, AgentFetchMode::Recent);
+    assert_eq!(cat.recent_count, 50);
+    assert_eq!(cat.max_bytes, 65_536);
+    assert_eq!(cat.forget_after_days, 90);
+
+    let (def_name, def_cat) =
+        cfg.agent.effective_category_for_group("comp.security.ssh");
+    assert_eq!(def_name, "default");
+    assert_eq!(def_cat.expire_read_days, 10);
+
+    cfg.agent.assign_group("emacs", "comp.security.ssh");
+    assert_eq!(
+        cfg.agent
+            .effective_category_for_group("comp.security.ssh")
+            .0,
+        "emacs"
+    );
+    assert!(cfg.agent.unassign_group("comp.security.ssh"));
+    assert_eq!(
+        cfg.agent
+            .effective_category_for_group("comp.security.ssh")
+            .0,
+        "default"
+    );
+
+    let rendered = cfg.to_toml_string()?;
+    let reparsed = NnusConfig::parse_toml(&rendered)?;
+    assert_eq!(reparsed, cfg);
+
+    let bad_cat = "[agent.categories.\"bad name\"]\n";
+    assert!(NnusConfig::parse_toml(bad_cat).is_err());
+    Ok(())
+}
