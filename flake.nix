@@ -89,7 +89,7 @@
           ];
 
           meta = {
-            description = "Background daemon and CLI for Emacs nnus";
+            description = "Native daemon and CLI suite (nnusd, nnusctl)";
             homepage = "https://github.com/brsvh/emacs-nnus";
             license = licenses.gpl3Plus;
             mainProgram = "nnusctl";
@@ -198,7 +198,7 @@
           files = ''("lisp/*.el" "NEWS" "nnus.info")'';
 
           meta = {
-            description = "Daemon-backed mail and news reader for GNU Emacs";
+            description = "GNU Emacs Lisp mail and news reader frontend (nnus)";
             homepage = "https://github.com/brsvh/emacs-nnus";
             license = licenses.gpl3Plus;
             maintainers = with maintainers; [ brsvh ];
@@ -315,7 +315,7 @@
             apps = {
               default = {
                 meta = {
-                  description = "Command-line control utility for nnus";
+                  description = "Command-line control utility for nnusd";
                 };
 
                 program = getExe' pkgs.nnus "nnusctl";
@@ -324,7 +324,7 @@
 
               nnusctl = {
                 meta = {
-                  description = "Command-line control utility for nnus";
+                  description = "Command-line control utility for nnusd";
                 };
 
                 program = getExe' pkgs.nnus "nnusctl";
@@ -333,7 +333,7 @@
 
               nnusd = {
                 meta = {
-                  description = "Background mail and news daemon for nnus";
+                  description = "Background mail and news daemon (nnusd)";
                 };
 
                 program = getExe' pkgs.nnus "nnusd";
@@ -346,7 +346,10 @@
                 nnus
                 ;
 
+              # Native binary suite (nnusd, nnusctl, and man pages).
               default = pkgs.nnus;
+
+              # GNU Emacs Lisp frontend (Emacs package name: nnus).
               emacs-nnus = emacsPackages.nnus;
               emacs-textui = emacsPackages.textui;
             };

@@ -12,15 +12,21 @@ copy of the license is included in the file =doc/fdl.texi=.
 
 #+startup: noindent
 
-* emacs-nnus
+* nnus
 
 ~nnus~ is a modern, daemon-backed mail and news reader for GNU Emacs.
 It separates user interaction from protocol, storage, and indexing work:
 
-- ~lisp/nnus.el~ provides a lightweight GNU Emacs Lisp frontend.
-- ~nnusd~ (Rust) handles synchronization, storage, indexing, MIME,
-  cryptography, and outbound queuing.
-- ~nnusctl~ (Rust) provides command-line diagnostics and control.
+- ~nnus~ (~lisp/nnus.el~, ~M-x nnus~) is the GNU Emacs Lisp frontend.
+- ~nnusd~ (Rust) is the background daemon handling synchronization,
+  storage, indexing, MIME decoding, cryptography, and queuing.
+- ~nnusctl~ (Rust) is the command-line control and diagnostics utility
+  for ~nnusd~ and the local data store.
+
+In Nix and OS distribution packaging, ~packages.nnus~ (the default flake
+package) bundles the native binary suite (~nnusd~, ~nnusctl~, and man
+pages), while ~packages.emacs-nnus~ exports the GNU Emacs package
+(~emacsPackages.nnus~, Emacs package name ~nnus~).
 
 ** Getting Started
 
@@ -50,6 +56,9 @@ Useful ~configure~ options:
 - ~--enable-debug~ :: Build Rust crates in the debug profile.
 - ~--with-textui=DIR~ :: Add ~DIR~ to Emacs ~load-path~ for
   ~yibie/textui~.
+
+Component test targets include ~make check-engine~, ~make check-nnusd~,
+~make check-nnusctl~, and ~make check-nnus~.
 
 ** Development
 

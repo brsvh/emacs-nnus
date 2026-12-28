@@ -1,14 +1,16 @@
 .TH NNUSD 1 "December 2026" "nnus 0.1.0" "User Commands"
 .SH NAME
-nnusd \- background mail and news daemon for nnus
+nnusd \- background mail and news daemon
 .SH SYNOPSIS
 .B nnusd
 [\fIOPTION\fR]...
 .SH DESCRIPTION
 .B nnusd
-is the external background daemon for the GNU Emacs
+is the background Rust daemon serving the GNU Emacs
 .B nnus
-mail and news reader.
+mail and news frontend and the
+.BR nnusctl (1)
+control utility.
 It listens on a local Unix domain socket (mode 0600) protected by an
 exclusive
 .BR flock (2)

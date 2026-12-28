@@ -12,18 +12,16 @@ interfaces.
 ** Emacs frontend (nnus.el)
 
 *** Full-text Tantivy search, persistent search groups, and `/ b' / `/ h'.
-Extended 'nnus-group.el', 'nnus-server.el', and 'nnus-summary.el' with
-seven Gnus-aligned search bindings: ephemeral and saved search groups
-in '*nnus-group*' ('G G', 'G g' scoping by '#', topic subtree, group
-at point, or 'C-u' all groups), server-wide ephemeral search in
-'*nnus-server*' ('G'), persisting an active search Summary view
-('C-c C-p'), warping from a search hit to its origin group ('A W',
-also delegated from '*nnus-article*'), and Tantivy-backed body and
-header Summary limits ('/ b', '/ h' with 'C-u' exclusion and
-unindexed-body partial reporting).
+Added 'nnus-search.el' and bound seven Gnus-aligned search keys across
+'*nnus-group*' ('G G', 'G g' scoping by '#', topic subtree, group at
+point, or 'C-u' all groups), '*nnus-server*' ('G'), and
+'*nnus-summary*' ('C-c C-p' persisting an active search Summary view,
+'A W' warping from a search hit to its origin group and delegated from
+'*nnus-article*', and '/ b' / '/ h' Tantivy-backed body and header
+limits with 'C-u' exclusion and unindexed-body partial reporting).
 
 *** Persistent articles, declarative Agent categories, and local expiry.
-Added 'nnus-category.el' ('*nnus-category*' / 'nnus-category-mode') and
+Added 'nnus-agent.el' ('*nnus-category*' / 'nnus-category-mode') and
 extended 'nnus-group.el', 'nnus-topic.el', 'nnus-server.el',
 'nnus-summary.el', and 'nnus-window.el' with 53 Gnus-aligned bindings:
 persistent article pool migration and views ('*', 'M-*', '/ *', 'Y c',
@@ -78,18 +76,19 @@ user options 'nnus-refer-thread-limit' (default 500) and
 'nnus-refer-thread-use-search' (default nil).
 
 *** MIME parts, clickable buttons, article saving, and `X m' extract.
-Extended 'nnus-article.el', 'nnus-summary.el', and 'nnus-faces.el' with
-40 MIME part, button, and saving bindings ('K *', 'b', 'W M b', 'o',
-'C-o', 'O *', '|', 'X m', and the 14-key 'nnus-article-mime-button-map'
-on MIME buttons).  Supports full MIME buttonizing ('K b'), jumping
-('K j'), direct daemon-to-disk part and article saving in raw, body,
-and Unix mbox formats (recording persistent 'S' saved marks in Summary),
-Process/Prefix piping ('|', 'O p') and batch MIME extraction ('X m'),
-inlining ('K i'), charset/type reinterpretation ('K C', 'K t'), buffer
-copy ('K c'), async tmpfs-staged external viewing ('K e') and HTML+cid
-browsing ('K H', never falling back to '/tmp'), read-only strip refusal
-('K O', 'C-o'), and broken-multipart repair ('K m').  Added user
-options 'nnus-default-article-saver',
+Added 'nnus-mime.el' and extended 'nnus-article.el', 'nnus-summary.el',
+and 'nnus-faces.el' with 40 MIME part, button, and saving bindings
+('K *', 'b', 'W M b', 'o', 'C-o', 'O *', '|', 'X m', and the 14-key
+'nnus-article-mime-button-map' on MIME buttons).  Supports full MIME
+buttonizing ('K b'), jumping ('K j'), direct daemon-to-disk part and
+article saving in raw, body, and Unix mbox formats (recording
+persistent 'S' saved marks in Summary), Process/Prefix piping ('|',
+'O p') and batch MIME extraction ('X m'), inlining ('K i'),
+charset/type reinterpretation ('K C', 'K t'), buffer copy ('K c'),
+async tmpfs-staged external viewing ('K e') and HTML+cid browsing
+('K H', never falling back to '/tmp'), read-only strip refusal ('K O',
+'C-o'), and broken-multipart repair ('K m').  Added user options
+'nnus-default-article-saver',
 'nnus-summary-pipe-output-default-command',
 'nnus-article-save-directory', and 'nnus-mime-external-viewer'.
 
@@ -339,6 +338,12 @@ with '--db' and '--stage-session-quota' options and per-session/global
 LRU eviction for tmpfs staging files.
 
 ** Command-line utility (nnusctl)
+
+*** Active daemon lock guard for default-database write commands.
+Write commands targeting the default XDG database now probe the live
+'nnusd.lock' instance lock and refuse concurrent direct writes while
+'nnusd' is running unless '--db' or '--force-offline' is explicitly
+supplied.
 
 *** Full-text search and index administration subcommands.
 Added 'nnusctl search QUERY [--group SPEC]... [--server NAME] [--limit N]

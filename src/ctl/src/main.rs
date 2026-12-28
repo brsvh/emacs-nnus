@@ -45,11 +45,7 @@ use nnus_core::XdgPaths;
 
 fn print_help(out: &mut impl Write) {
     let _ = writeln!(out, "Usage: nnusctl [OPTION] | COMMAND [ARGS]");
-    let _ = writeln!(
-        out,
-        "Command-line utility for {}.",
-        nnus_core::PACKAGE_NAME
-    );
+    let _ = writeln!(out, "Command-line control utility for nnusd.");
     let _ = writeln!(out);
     let _ = writeln!(out, "Commands:");
     let _ = writeln!(

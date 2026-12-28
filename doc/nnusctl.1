@@ -1,6 +1,6 @@
 .TH NNUSCTL 1 "December 2026" "nnus 0.1.0" "User Commands"
 .SH NAME
-nnusctl \- command-line control utility for nnus
+nnusctl \- command-line control utility for nnusd
 .SH SYNOPSIS
 .B nnusctl
 [\fIOPTION\fR] | \fICOMMAND\fR [\fIARGS\fR]
@@ -8,7 +8,16 @@ nnusctl \- command-line control utility for nnus
 .B nnusctl
 is the command-line utility for controlling and inspecting
 .BR nnusd (1)
-and the local nnus environment.
+and the local data store.
+When
+.BR nnusd (1)
+holds its active runtime lock, write commands targeting the default XDG
+database refuse concurrent writes unless you stop the daemon, use
+.BR "nnusctl rpc" ,
+or explicitly pass
+.B \-\-db
+or
+.BR \-\-force\-offline .
 .SH COMMANDS
 .TP
 .BR doctor " [" \-\-json ]

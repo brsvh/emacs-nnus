@@ -65,10 +65,29 @@ Documentation License''.
 @node Overview
 @chapter Overview
 
-  @dfn{nnus} splits mail and news handling into two layers: a
-lightweight GNU Emacs Lisp user interface (@file{nnus.el}) and an
-external Rust daemon (@command{nnusd}) responsible for synchronization,
-storage, indexing, MIME decoding, and outbound queuing.
+  @dfn{nnus} splits mail and news handling into three cooperating
+components:
+
+@itemize @bullet
+@item
+@code{nnus} (@file{lisp/nnus.el}, started with @kbd{M-x nnus}), the
+lightweight GNU Emacs Lisp user interface with a hierarchical
+@kbd{M-x customize-group @key{RET} nnus @key{RET}} option tree.
+
+@item
+@command{nnusd}, the external Rust background daemon responsible for
+synchronization, storage, indexing, @acronym{MIME} decoding, and
+queuing.
+
+@item
+@command{nnusctl}, the command-line control and diagnostics utility for
+@command{nnusd} and the local data store.
+@end itemize
+
+  At the distribution and Nix packaging layer, @code{nnus} bundles the
+native binary suite (@command{nnusd}, @command{nnusctl}, and manual
+pages), while Nix exposes the GNU Emacs Lisp package separately as
+@code{emacs-nnus} (whose Emacs package name remains @code{nnus}).
 
 @node Checking Your Environment
 @chapter Checking Your Environment
@@ -2404,9 +2423,13 @@ Output version information and exit.
 @node Invoking nnusctl
 @chapter Invoking @command{nnusctl}
 
-  The @command{nnusctl} utility inspects and administers the local
-@code{nnus} environment and daemon.  Run @command{nnusctl}
-@option{--help} to list all options.
+  The @command{nnusctl} utility controls and inspects @command{nnusd}
+and the local data store.  When @command{nnusd} is running and holds
+its instance lock, subcommands that write directly to the default
+@acronym{XDG} database refuse concurrent writes; use
+@command{nnusctl rpc}, stop @command{nnusd}, or explicitly pass
+@option{--db} or @option{--force-offline} for offline maintenance.
+Run @command{nnusctl --help} to list all options.
 
 @table @code
 @item doctor [--json]

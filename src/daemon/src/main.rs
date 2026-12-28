@@ -216,7 +216,7 @@ fn print_help(out: &mut impl Write) {
     let _ = writeln!(out, "Usage: nnusd [OPTION]...");
     let _ = writeln!(
         out,
-        "Background daemon for {}.",
+        "Background mail and news daemon for {}.",
         nnus_core::PACKAGE_NAME
     );
     let _ = writeln!(out);
