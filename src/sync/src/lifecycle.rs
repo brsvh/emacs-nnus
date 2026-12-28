@@ -19,6 +19,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nnus_core::{AgentConfig, Aid, GroupId, PackId};
@@ -75,6 +77,8 @@ pub struct CompactConfig {
     pub force: bool,
     /// Optional Unix timestamp override for deterministic tests.
     pub now_secs: Option<i64>,
+    /// Optional cooperative cancellation token checked between packs.
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 /// Summary returned by [`compact_pool`].
@@ -111,6 +115,41 @@ pub struct ExpireConfig {
     pub agent: AgentConfig,
     /// Optional Unix timestamp override for deterministic tests.
     pub now_secs: Option<i64>,
+    /// Optional cooperative cancellation token checked across stages.
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+/// Maximum number of `article.loc` updates committed in a single
+/// SQLite transaction during pool migration or compaction so
+/// foreground `marks.apply` writes stay single-digit millisecond.
+const LOC_MIGRATION_BATCH_SIZE: usize = 512;
+
+fn is_cancelled(cancel: Option<&Arc<AtomicBool>>) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::Acquire))
+}
+
+fn commit_loc_migrations_chunked(
+    store_writer: &StoreWriter,
+    migrations: Vec<ArticleLocMigration>,
+    pack_update: TargetPackUpdate,
+) -> Result<usize, SyncError> {
+    if migrations.len() <= LOC_MIGRATION_BATCH_SIZE {
+        return Ok(store_writer
+            .migrate_article_locs(migrations, pack_update)?);
+    }
+    let mut total = 0usize;
+    let mut iter = migrations.into_iter();
+    let mut first = Some(pack_update);
+    loop {
+        let chunk: Vec<ArticleLocMigration> =
+            iter.by_ref().take(LOC_MIGRATION_BATCH_SIZE).collect();
+        if chunk.is_empty() {
+            break;
+        }
+        let upd = first.take().unwrap_or(TargetPackUpdate::None);
+        total += store_writer.migrate_article_locs(chunk, upd)?;
+    }
+    Ok(total)
 }
 
 /// Summary returned by [`run_local_expiry`].
@@ -515,9 +554,12 @@ pub fn migrate_articles_pool(
         }
     };
 
-    // Atomic SQLite commit and in-memory global_marks update.
-    report.migrated =
-        store_writer.migrate_article_locs(migrations, pack_update)?;
+    // Atomic micro-batched SQLite commits and global_marks updates.
+    report.migrated = commit_loc_migrations_chunked(
+        store_writer,
+        migrations,
+        pack_update,
+    )?;
     Ok(report)
 }
 
@@ -701,6 +743,9 @@ pub fn compact_pool(
         sealed_packs.iter().map(|p| p.generation).max().unwrap_or(1);
 
     for pack in sealed_packs {
+        if is_cancelled(cfg.cancel.as_ref()) {
+            break;
+        }
         let live_rows = reader.pack_live_articles(pack.id)?;
         let old_file_bytes = fs::metadata(&pack.path)
             .map(|m| m.len())
@@ -799,6 +844,12 @@ pub fn compact_pool(
             });
         }
 
+        if is_cancelled(cfg.cancel.as_ref()) {
+            drop(target.writer);
+            let _ = fs::remove_file(&target.path);
+            break;
+        }
+
         // Seal compacted pack (footer + header fdatasync).
         let seal_rep = target.writer.seal()?;
         let pack_update = TargetPackUpdate::Upsert(PackMetaUpdate {
@@ -816,9 +867,14 @@ pub fn compact_pool(
             sealed: Some(now_secs),
         });
 
-        // Commit SQLite loc updates, then mark old pack dead and
-        // THEN unlink old file.
-        store_writer.migrate_article_locs(migrations, pack_update)?;
+        // Commit SQLite loc updates in micro-batches so concurrent
+        // marks.apply stays millisecond-grade, then mark old pack
+        // dead and THEN unlink old file.
+        commit_loc_migrations_chunked(
+            store_writer,
+            migrations,
+            pack_update,
+        )?;
         store_writer.mark_pack_dead(pack.id)?;
         let _ = fs::remove_file(&pack.path);
 
@@ -960,26 +1016,57 @@ pub fn run_local_expiry(
         .iter()
         .filter_map(|it| u32::try_from(it.aid.get()).ok())
         .collect();
-    let bodies_expired =
-        store_writer.expire_article_bodies(body_items)?;
-    let headers_forgotten =
-        store_writer.forget_article_headers(forget_aids)?;
+    let mut bodies_expired = 0usize;
+    let mut body_iter = body_items.into_iter();
+    loop {
+        if is_cancelled(cfg.cancel.as_ref()) {
+            break;
+        }
+        let chunk: Vec<ExpireBodyItem> = body_iter
+            .by_ref()
+            .take(LOC_MIGRATION_BATCH_SIZE)
+            .collect();
+        if chunk.is_empty() {
+            break;
+        }
+        bodies_expired +=
+            store_writer.expire_article_bodies(chunk)?;
+    }
 
-    let compaction = if cfg.compact {
-        compact_pool(
-            store_writer,
-            reader,
-            &CompactConfig {
-                pool: Pool::Cache,
-                pool_dir: cfg.cache_dir.clone(),
-                level: None,
-                force: false,
-                now_secs: Some(now_secs),
-            },
-        )?
-    } else {
-        CompactReport::default()
-    };
+    let mut headers_forgotten = 0usize;
+    let mut forget_iter = forget_aids.into_iter();
+    loop {
+        if is_cancelled(cfg.cancel.as_ref()) {
+            break;
+        }
+        let chunk: Vec<Aid> = forget_iter
+            .by_ref()
+            .take(LOC_MIGRATION_BATCH_SIZE)
+            .collect();
+        if chunk.is_empty() {
+            break;
+        }
+        headers_forgotten +=
+            store_writer.forget_article_headers(chunk)?;
+    }
+
+    let compaction =
+        if cfg.compact && !is_cancelled(cfg.cancel.as_ref()) {
+            compact_pool(
+                store_writer,
+                reader,
+                &CompactConfig {
+                    pool: Pool::Cache,
+                    pool_dir: cfg.cache_dir.clone(),
+                    level: None,
+                    force: false,
+                    now_secs: Some(now_secs),
+                    cancel: cfg.cancel.clone(),
+                },
+            )?
+        } else {
+            CompactReport::default()
+        };
 
     Ok(ExpireReport {
         groups: selected.len(),
@@ -1145,6 +1232,7 @@ mod tests {
                 cache_dir: cache_dir.clone(),
                 agent: AgentConfig::default(),
                 now_secs: Some(1_767_225_600),
+                cancel: None,
             },
         )
         .map_err(|e| e.to_string())?;
@@ -1190,6 +1278,7 @@ mod tests {
                 level: Some(19),
                 force: true,
                 now_secs: Some(1_767_225_600),
+                cancel: None,
             },
         )
         .map_err(|e| e.to_string())?;
@@ -1214,6 +1303,23 @@ mod tests {
             String::from_utf8_lossy(&read19.raw)
                 .contains("unique-payload-19-xyz-")
         );
+
+        // Cooperative cancellation skips work and leaves DB intact.
+        let cancel = Arc::new(AtomicBool::new(true));
+        let cancelled_rep = compact_pool(
+            &w,
+            &rdr,
+            &CompactConfig {
+                pool: Pool::Persistent,
+                pool_dir: pers_dir.clone(),
+                level: Some(19),
+                force: true,
+                now_secs: Some(1_767_225_600),
+                cancel: Some(cancel),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(cancelled_rep.packs_compacted, 0);
 
         w.shutdown().map_err(|e| e.to_string())?;
         let v = rdr.verify().map_err(|e| e.to_string())?;

@@ -354,6 +354,155 @@ pub(crate) async fn handle_article_persist(
 
     let mut fetched_online = 0usize;
     let mut offline_blocked = 0usize;
+    let mut persist_job: Option<u64> = None;
+    let mut pending_fetch = 0usize;
+
+    // Non-blocking background fetch path for `Overview -> Persistent`
+    // when the caller requests `sync == false`.
+    if to_persistent && !mig.needs_fetch.is_empty() && !params.sync {
+        let rows_bg = std::mem::take(&mut mig.needs_fetch);
+        pending_fetch = rows_bg.len();
+        let st_bg = Arc::clone(state);
+        let ev_bg = Arc::clone(&state.events);
+        let scope = rows_bg
+            .first()
+            .map(|r| format!("a{}:{}", r.aid.get(), rows_bg.len()));
+        let jid = state.jobs.submit_singleflight(
+            0,
+            ServerJobKind::PersistFetch,
+            scope,
+            ev_bg,
+            move |_job| async move {
+                let mut downloaded: Vec<(Aid, Vec<u8>)> = Vec::new();
+                for row in &rows_bg {
+                    if row.mid.is_empty() {
+                        continue;
+                    }
+                    let db_l = st_bg.meta_db_file.clone();
+                    let readers_l = Arc::clone(&st_bg.readers);
+                    let aid = row.aid;
+                    let srv_info =
+                        tokio::task::spawn_blocking(move || {
+                            with_reader_sync(&readers_l, &db_l, |r| {
+                                let Some((sid, sname, _, _)) = r
+                                    .article_primary_group(aid)
+                                    .map_err(|e| {
+                                        (
+                                            RpcErrorCode::StoreError,
+                                            format!(
+                                                "group lookup: {e}"
+                                            ),
+                                        )
+                                    })?
+                                else {
+                                    return Ok(None);
+                                };
+                                let srv = r
+                                    .server_by_id(sid)
+                                    .map_err(|e| {
+                                        (
+                                            RpcErrorCode::StoreError,
+                                            format!(
+                                                "server lookup: {e}"
+                                            ),
+                                        )
+                                    })?;
+                                Ok(srv.map(|s| {
+                                    (
+                                        sid.get(),
+                                        sname,
+                                        s.config,
+                                        s.state,
+                                    )
+                                }))
+                            })
+                        })
+                        .await;
+
+                    let Some((sid, sname, sconfig, sstate)) =
+                        (match srv_info {
+                            Ok(Ok(v)) => v,
+                            _ => None,
+                        })
+                    else {
+                        continue;
+                    };
+                    if st_bg.is_server_network_blocked(sid, sstate) {
+                        continue;
+                    }
+                    let Ok(resolved_srv) = st_bg
+                        .nntp
+                        .resolve_nntp_server(&sname, Some(&sconfig))
+                    else {
+                        continue;
+                    };
+                    let pool = st_bg.nntp.pool_for(&resolved_srv);
+                    if let Ok(
+                        nnus_sync::ArticleDownload::Downloaded {
+                            raw,
+                            ..
+                        },
+                    ) = download_nntp_article_configured(
+                        &st_bg.meta_db_file,
+                        row.aid,
+                        &resolved_srv,
+                        Some(&pool),
+                    )
+                    .await
+                    {
+                        downloaded.push((row.aid, raw));
+                    }
+                }
+                if downloaded.is_empty() {
+                    return Ok(Some(0));
+                }
+                let downloaded_aids: Vec<u32> = downloaded
+                    .iter()
+                    .filter_map(|(a, _)| u32::try_from(a.get()).ok())
+                    .collect();
+                let db_s = st_bg.meta_db_file.clone();
+                let pers_dir_s = st_bg.persistent_dir.clone();
+                let writer_s = Arc::clone(&st_bg.writer);
+                let readers_s = Arc::clone(&st_bg.readers);
+                let (cnt, _) =
+                    tokio::task::spawn_blocking(move || {
+                        with_writer_sync(&writer_s, &db_s, |w| {
+                            with_reader_sync(&readers_s, &db_s, |r| {
+                            store_downloaded_persistent_articles(
+                                w,
+                                r,
+                                &downloaded,
+                                &pers_dir_s,
+                            )
+                            .map_err(|e| {
+                                (
+                                    map_sync_err_code(&e),
+                                    format!(
+                                        "store persistent failed: {e}"
+                                    ),
+                                )
+                            })
+                        })
+                        .map_err(|(_, msg)| {
+                            nnus_store::StoreError::InvalidInput(msg)
+                        })
+                        })
+                    })
+                    .await
+                    .map_err(|e| format!("persist task failed: {e}"))?
+                    .map_err(|(_, msg)| msg)?;
+                if !downloaded_aids.is_empty() {
+                    st_bg.views.set_persistent_bit_for_aids(
+                        &downloaded_aids,
+                        true,
+                    );
+                    st_bg.notify_index_dirty();
+                }
+                Ok(Some(cnt as u64))
+            },
+        );
+        persist_job = Some(jid);
+    }
 
     // Online fetch path for `Overview -> Persistent` when plugged.
     if to_persistent && !mig.needs_fetch.is_empty() {
@@ -524,6 +673,8 @@ pub(crate) async fn handle_article_persist(
         already: mig.already,
         skipped: mig.skipped,
         moved_bytes: mig.moved_bytes,
+        job: persist_job,
+        pending_fetch,
     };
     response_frame(id, &result, Vec::new())
 }
@@ -1709,6 +1860,9 @@ pub(crate) async fn handle_expire_run(
                             cache_dir: eff_cache,
                             agent: agent.clone(),
                             now_secs: None,
+                            cancel: Some(Arc::clone(
+                                &st.shutdown_flag,
+                            )),
                         },
                     )
                     .map_err(|e| {
@@ -1726,7 +1880,7 @@ pub(crate) async fn handle_expire_run(
     };
 
     if params.sync {
-        let rep = match tokio::task::spawn_blocking(run_once).await {
+        let rep = match state.run_on_maint_worker(run_once).await {
             Ok(Ok(r)) => r,
             Ok(Err((code, msg))) => {
                 return error_frame(Some(id), code, msg);
@@ -1766,14 +1920,15 @@ pub(crate) async fn handle_expire_run(
         None,
         ev,
         move |_job| async move {
-            let rep = tokio::task::spawn_blocking(run_once)
-                .await
-                .map_err(|e| format!("expire task failed: {e}"))?
+            let rep = st_bg
+                .run_on_maint_worker(run_once)
+                .await?
                 .map_err(|(_, msg)| msg)?;
             if !rep.expired_aids.is_empty() {
                 st_bg
                     .views
                     .clear_fetched_bit_for_aids(&rep.expired_aids);
+                st_bg.notify_index_dirty();
             }
             let count = rep.bodies_expired + rep.headers_forgotten;
             Ok(Some(count as u64))

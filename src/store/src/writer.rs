@@ -20,6 +20,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::Path;
+use std::sync::Mutex;
 use std::sync::mpsc::{self, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -267,6 +268,9 @@ pub enum TargetPackUpdate {
         /// Optional seal timestamp when transitioning to sealed.
         sealed: Option<i64>,
     },
+    /// Do not modify `pack` metadata (used for follow-up chunks in a
+    /// micro-batched location migration after the initial update).
+    None,
 }
 
 /// Atomic cross-pool or compaction relocation for a single article.
@@ -881,7 +885,7 @@ pub fn persist_group_descriptions(
 /// Handle to the dedicated single-writer OS thread for `meta.sqlite`.
 pub struct StoreWriter {
     tx: SyncSender<WriteCmd>,
-    join: Option<JoinHandle<()>>,
+    join: Mutex<Option<JoinHandle<()>>>,
     recovery: RecoveryReport,
 }
 
@@ -955,7 +959,7 @@ impl StoreWriter {
             .map_err(|_| StoreError::WriterClosed)??;
         Ok(Self {
             tx,
-            join: Some(handle),
+            join: Mutex::new(Some(handle)),
             recovery,
         })
     }
@@ -2374,9 +2378,11 @@ impl StoreWriter {
     /// # Errors
     ///
     /// Returns [`StoreError`] if flushing fails.
-    pub fn shutdown(mut self) -> Result<(), StoreError> {
+    pub fn shutdown(self) -> Result<(), StoreError> {
         let res = self.call(|reply| WriteCmd::Shutdown { reply });
-        if let Some(handle) = self.join.take() {
+        if let Ok(mut guard) = self.join.lock()
+            && let Some(handle) = guard.take()
+        {
             let _ = handle.join();
         }
         res
@@ -2396,7 +2402,9 @@ impl StoreWriter {
 
 impl Drop for StoreWriter {
     fn drop(&mut self) {
-        if let Some(handle) = self.join.take() {
+        if let Ok(mut guard) = self.join.lock()
+            && let Some(handle) = guard.take()
+        {
             let (rtx, rrx) = mpsc::channel();
             let _ = self.tx.send(WriteCmd::Shutdown { reply: rtx });
             let _ = rrx.recv();
@@ -7660,6 +7668,7 @@ impl WriterEngine {
                     ),
                 )?;
             }
+            TargetPackUpdate::None => {}
         }
 
         let mut migrated = 0usize;

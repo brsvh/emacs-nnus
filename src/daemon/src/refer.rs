@@ -28,7 +28,7 @@ use nnus_proto::{
 };
 use nnus_store::{
     ArticleState, ReferArticleInfo, ReferServerRow,
-    SERVER_STATE_DISABLED, StoreReader, StoreWriter, XFLAG_FORGOTTEN,
+    SERVER_STATE_DISABLED, StoreReader, XFLAG_FORGOTTEN,
     XFLAG_REMOTE_ABSENT, mid_hash, normalize_mid,
 };
 use nnus_sync::{
@@ -39,7 +39,9 @@ use nnus_sync::{
 use nnus_thread::{ThreadSnapshot, decode_refs_hashes};
 use tracing::warn;
 
-use crate::groups::{map_sync_err_code, with_reader_sync};
+use crate::groups::{
+    get_or_open_writer, map_sync_err_code, with_reader_sync,
+};
 use crate::jobs::ServerJobKind;
 use crate::server::{
     ServerState, error_frame, load_cached_raw_bytes, response_frame,
@@ -795,17 +797,8 @@ async fn ensure_sparse_aids_for_mids(
     let writer_slot = Arc::clone(&state.writer);
     let db_path = state.meta_db_file.clone();
     tokio::task::spawn_blocking(move || -> Result<_, String> {
-        let mut guard = writer_slot
-            .lock()
-            .map_err(|_| "store writer lock poisoned".to_owned())?;
-        if guard.is_none() {
-            let w = StoreWriter::open(&db_path)
-                .map_err(|e| format!("failed opening store: {e}"))?;
-            *guard = Some(w);
-        }
-        let Some(ref writer) = *guard else {
-            return Err("store writer unavailable".to_owned());
-        };
+        let writer = get_or_open_writer(&writer_slot, &db_path)
+            .map_err(|(_, msg)| msg)?;
         let mut out = Vec::with_capacity(mids.len());
         for mid in mids {
             let norm = normalize_mid(&mid).to_owned();
@@ -845,19 +838,10 @@ async fn persist_wave(
     let writer_slot = Arc::clone(&state.writer);
     let db_path = state.meta_db_file.clone();
     tokio::task::spawn_blocking(move || -> Result<_, String> {
-        let mut guard = writer_slot
-            .lock()
-            .map_err(|_| "store writer lock poisoned".to_owned())?;
-        if guard.is_none() {
-            let w = StoreWriter::open(&db_path)
-                .map_err(|e| format!("failed opening store: {e}"))?;
-            *guard = Some(w);
-        }
-        let Some(ref writer) = *guard else {
-            return Err("store writer unavailable".to_owned());
-        };
+        let writer = get_or_open_writer(&writer_slot, &db_path)
+            .map_err(|(_, msg)| msg)?;
         persist_referred_articles_batch(
-            writer, found, absent, &cache_dir, None, now,
+            &writer, found, absent, &cache_dir, None, now,
         )
         .map_err(|e| format!("refer persist failed: {e}"))
     })

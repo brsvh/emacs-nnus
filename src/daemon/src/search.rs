@@ -18,6 +18,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::thread;
 use std::time::Duration;
 
 use nnus_core::{Aid, GroupId, ServerId};
@@ -39,8 +41,6 @@ use nnus_thread::{
 };
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
-use tokio::sync::watch;
-use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use crate::groups::{
@@ -275,66 +275,66 @@ pub(crate) fn sync_index_if_small_blocking(
     Ok(())
 }
 
-/// Spawn the background non-blocking Tantivy index worker that runs
-/// startup recovery and drains `index_queue` whenever mutations
-/// occur.
+/// Spawn the dedicated OS-thread Tantivy worker (`nnus-index-worker`)
+/// so background rebuilds and queue commits never contend with
+/// Tokio's foreground `spawn_blocking` pool.
 pub(crate) fn spawn_index_worker(
     state: Arc<ServerState>,
-    mut shutdown_rx: watch::Receiver<bool>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        // Initial non-blocking startup catch-up if DB already exists.
-        if state.meta_db_file.exists() {
-            let st = Arc::clone(&state);
-            let _ = tokio::task::spawn_blocking(move || {
-                run_worker_cycle(&st);
-            })
-            .await;
-        }
+) -> Option<thread::JoinHandle<()>> {
+    thread::Builder::new()
+        .name("nnus-index-worker".to_owned())
+        .spawn(move || {
+            if state.meta_db_file.exists()
+                && !state.shutdown_flag.load(Ordering::Acquire)
+            {
+                run_worker_cycle(&state);
+            }
 
-        loop {
-            tokio::select! {
-                changed = shutdown_rx.changed() => {
-                    if changed.is_err() || *shutdown_rx.borrow() {
+            let poll = Duration::from_secs(INDEX_WORKER_POLL_SECS);
+            let debounce =
+                Duration::from_millis(INDEX_WORKER_DEBOUNCE_MS);
+            loop {
+                if state.shutdown_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                let woke_dirty = {
+                    let (lock, cvar) = &*state.index_wakeup;
+                    let Ok(mut dirty) = lock.lock() else {
+                        break;
+                    };
+                    if !*dirty {
+                        let Ok((guard, _)) =
+                            cvar.wait_timeout(dirty, poll)
+                        else {
+                            break;
+                        };
+                        dirty = guard;
+                    }
+                    let was_dirty = *dirty;
+                    *dirty = false;
+                    was_dirty
+                };
+                if state.shutdown_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                if woke_dirty {
+                    thread::sleep(debounce);
+                    if state.shutdown_flag.load(Ordering::Acquire) {
                         break;
                     }
                 }
-                () = state.index_notify.notified() => {
-                    tokio::time::sleep(Duration::from_millis(
-                        INDEX_WORKER_DEBOUNCE_MS,
-                    ))
-                    .await;
-                    if *shutdown_rx.borrow() {
-                        break;
-                    }
-                    let st = Arc::clone(&state);
-                    let _ = tokio::task::spawn_blocking(move || {
-                        run_worker_cycle(&st);
-                    })
-                    .await;
-                }
-                () = tokio::time::sleep(Duration::from_secs(
-                    INDEX_WORKER_POLL_SECS,
-                )) => {
-                    if *shutdown_rx.borrow() {
-                        break;
-                    }
-                    if !state.meta_db_file.exists() {
-                        continue;
-                    }
-                    let st = Arc::clone(&state);
-                    let _ = tokio::task::spawn_blocking(move || {
-                        run_worker_cycle(&st);
-                    })
-                    .await;
+                if state.meta_db_file.exists() {
+                    run_worker_cycle(&state);
                 }
             }
-        }
-    })
+        })
+        .ok()
 }
 
 fn run_worker_cycle(state: &ServerState) {
-    if !state.meta_db_file.exists() {
+    if !state.meta_db_file.exists()
+        || state.shutdown_flag.load(Ordering::Acquire)
+    {
         return;
     }
     let idx = match get_or_open_search_index(state) {
@@ -364,7 +364,9 @@ fn run_worker_cycle(state: &ServerState) {
     if !should_work {
         return;
     }
-    match idx.recover_or_sync(&reader) {
+    match idx
+        .recover_or_sync_cancellable(&reader, &state.shutdown_flag)
+    {
         Ok(rep) => {
             if rep.applied_seq > 0 {
                 let _ = with_writer_sync(

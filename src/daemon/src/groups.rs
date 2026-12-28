@@ -1120,31 +1120,35 @@ pub(crate) fn map_store_err(
     }
 }
 
-pub(crate) fn with_writer_sync<F, T>(
-    writer_slot: &StdMutex<Option<StoreWriter>>,
+pub(crate) fn get_or_open_writer(
+    writer_slot: &StdMutex<Option<Arc<StoreWriter>>>,
     db_path: &Path,
-    f: F,
-) -> Result<T, (RpcErrorCode, String)>
-where
-    F: FnOnce(&StoreWriter) -> Result<T, StoreError>,
-{
+) -> Result<Arc<StoreWriter>, (RpcErrorCode, String)> {
     let mut guard = writer_slot.lock().map_err(|_| {
         (
             RpcErrorCode::InternalError,
             "store writer lock poisoned".to_owned(),
         )
     })?;
-    if guard.is_none() {
-        let w = StoreWriter::open(db_path).map_err(map_store_err)?;
-        *guard = Some(w);
+    if let Some(ref writer) = *guard {
+        return Ok(Arc::clone(writer));
     }
-    let Some(ref writer) = *guard else {
-        return Err((
-            RpcErrorCode::InternalError,
-            "store writer unavailable".to_owned(),
-        ));
-    };
-    f(writer).map_err(map_store_err)
+    let w =
+        Arc::new(StoreWriter::open(db_path).map_err(map_store_err)?);
+    *guard = Some(Arc::clone(&w));
+    Ok(w)
+}
+
+pub(crate) fn with_writer_sync<F, T>(
+    writer_slot: &StdMutex<Option<Arc<StoreWriter>>>,
+    db_path: &Path,
+    f: F,
+) -> Result<T, (RpcErrorCode, String)>
+where
+    F: FnOnce(&StoreWriter) -> Result<T, StoreError>,
+{
+    let writer = get_or_open_writer(writer_slot, db_path)?;
+    f(&writer).map_err(map_store_err)
 }
 
 pub(crate) async fn handle_group_level(

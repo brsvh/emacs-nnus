@@ -55,6 +55,8 @@ pub(crate) enum ServerJobKind {
     AgentFetch,
     /// Local cache/header expiry and compaction (`expire.run`).
     Expire,
+    /// On-demand download for uncached `article.persist` (`*`).
+    PersistFetch,
 }
 
 impl ServerJobKind {
@@ -68,6 +70,7 @@ impl ServerJobKind {
             Self::ArticleRefer => "refer",
             Self::AgentFetch => "agent-fetch",
             Self::Expire => "expire",
+            Self::PersistFetch => "persist-fetch",
         }
     }
 }

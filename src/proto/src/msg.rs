@@ -2980,6 +2980,10 @@ pub struct ArticlePersistParams {
     /// (matches Gnus `*` / `M-*` behavior).
     #[serde(default = "default_true")]
     pub clear_process: bool,
+    /// When `false`, dispatch online fetches for uncached `Overview`
+    /// articles in a background job and return immediately.
+    #[serde(default = "default_true")]
+    pub sync: bool,
 }
 
 /// Result returned by `article.persist` and `article.unpersist`.
@@ -3003,6 +3007,13 @@ pub struct ArticlePersistResult {
     /// Total compressed bytes moved into the target pool.
     #[serde(default)]
     pub moved_bytes: u64,
+    /// Optional background job ID fetching uncached articles when
+    /// `sync == false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<u64>,
+    /// Number of uncached articles queued for background persistence.
+    #[serde(default)]
+    pub pending_fetch: usize,
 }
 
 /// Operation discriminator for `agent.policy`.

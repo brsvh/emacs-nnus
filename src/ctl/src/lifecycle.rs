@@ -227,6 +227,7 @@ pub(crate) fn run_expire(
             cache_dir: eff_cache,
             agent: cfg.agent,
             now_secs: None,
+            cancel: None,
         },
     ) {
         Ok(r) => r,
@@ -397,6 +398,7 @@ pub(crate) fn run_compact(
             level,
             force,
             now_secs: None,
+            cancel: None,
         },
     ) {
         Ok(r) => r,

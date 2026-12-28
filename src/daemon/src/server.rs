@@ -57,7 +57,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{
-    Mutex as AsyncMutex, Notify, Semaphore, broadcast, mpsc, watch,
+    Mutex as AsyncMutex, Semaphore, broadcast, mpsc, watch,
 };
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
@@ -770,6 +770,14 @@ fn dispatch_article_refer<'a>(
 
 pub(crate) type KillRing = Arc<StdMutex<Vec<Vec<(i64, i64)>>>>;
 
+pub(crate) struct MaintTask(Box<dyn FnOnce() + Send>);
+
+impl fmt::Debug for MaintTask {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MaintTask")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ServerRuntimeInfo {
     pub(crate) state: String,
@@ -790,10 +798,14 @@ pub(crate) struct ServerState {
     pub(crate) jobs: Arc<JobCoordinator>,
     pub(crate) config_reload_tx: watch::Sender<u64>,
     pub(crate) events: Arc<EventHub>,
-    pub(crate) writer: Arc<StdMutex<Option<StoreWriter>>>,
+    pub(crate) writer: Arc<StdMutex<Option<Arc<StoreWriter>>>>,
     pub(crate) readers: Arc<StdMutex<Vec<StoreReader>>>,
     pub(crate) search_index: Arc<StdMutex<Option<Arc<SearchIndex>>>>,
-    pub(crate) index_notify: Arc<Notify>,
+    pub(crate) index_wakeup:
+        Arc<(StdMutex<bool>, std::sync::Condvar)>,
+    pub(crate) shutdown_flag: Arc<AtomicBool>,
+    pub(crate) maint_tx:
+        StdMutex<Option<std::sync::mpsc::SyncSender<MaintTask>>>,
     pub(crate) kill_ring: KillRing,
     pub(crate) show_empty_topics: Arc<AtomicBool>,
     pub(crate) plugged: Arc<AtomicBool>,
@@ -841,7 +853,12 @@ impl ServerState {
             writer: Arc::new(StdMutex::new(None)),
             readers: Arc::new(StdMutex::new(Vec::new())),
             search_index: Arc::new(StdMutex::new(None)),
-            index_notify: Arc::new(Notify::new()),
+            index_wakeup: Arc::new((
+                StdMutex::new(false),
+                std::sync::Condvar::new(),
+            )),
+            shutdown_flag: Arc::new(AtomicBool::new(false)),
+            maint_tx: StdMutex::new(None),
             kill_ring: Arc::new(StdMutex::new(Vec::new())),
             show_empty_topics: Arc::new(AtomicBool::new(true)),
             plugged: Arc::new(AtomicBool::new(true)),
@@ -854,7 +871,48 @@ impl ServerState {
         }
     }
     pub(crate) fn notify_index_dirty(&self) {
-        self.index_notify.notify_one();
+        let (lock, cvar) = &*self.index_wakeup;
+        if let Ok(mut dirty) = lock.lock() {
+            *dirty = true;
+            cvar.notify_one();
+        }
+    }
+
+    /// Run a heavy maintenance closure (expiry/compaction) on the
+    /// dedicated `nnus-maint-worker` OS thread instead of Tokio's
+    /// foreground `spawn_blocking` pool.
+    pub(crate) async fn run_on_maint_worker<F, T>(
+        &self,
+        f: F,
+    ) -> Result<T, String>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let tx_opt = match self.maint_tx.lock() {
+            Ok(g) => g.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        if let Some(tx) = tx_opt {
+            let (rtx, rrx) = tokio::sync::oneshot::channel();
+            let job = MaintTask(Box::new(move || {
+                let _ = rtx.send(f());
+            }));
+            let sent = tokio::task::spawn_blocking(move || {
+                tx.send(job).is_ok()
+            })
+            .await
+            .unwrap_or(false);
+            if !sent {
+                return Err("maintenance worker closed".to_owned());
+            }
+            rrx.await
+                .map_err(|_| "maintenance worker stopped".to_owned())
+        } else {
+            tokio::task::spawn_blocking(f)
+                .await
+                .map_err(|e| format!("maintenance task failed: {e}"))
+        }
     }
     pub(crate) fn notify_config_reload(&self) {
         self.config_reload_tx.send_modify(|v| {
@@ -1058,7 +1116,7 @@ pub(crate) async fn serve(
                     "synced server definitions to store"
                 );
             }
-            Some(writer)
+            Some(Arc::new(writer))
         } else {
             None
         };
@@ -1084,6 +1142,17 @@ pub(crate) async fn serve(
         "nnusd listening"
     );
 
+    let (maint_tx, maint_rx) =
+        std::sync::mpsc::sync_channel::<MaintTask>(32);
+    let maint_join = std::thread::Builder::new()
+        .name("nnus-maint-worker".to_owned())
+        .spawn(move || {
+            for task in maint_rx {
+                (task.0)();
+            }
+        })
+        .ok();
+
     let initial_plugged = nntp.config().agent.plugged;
     let (config_reload_tx, config_reload_rx) = watch::channel(0u64);
     let state = Arc::new(ServerState {
@@ -1101,7 +1170,12 @@ pub(crate) async fn serve(
         writer: Arc::new(StdMutex::new(initial_writer)),
         readers: Arc::new(StdMutex::new(Vec::new())),
         search_index: Arc::new(StdMutex::new(None)),
-        index_notify: Arc::new(Notify::new()),
+        index_wakeup: Arc::new((
+            StdMutex::new(false),
+            std::sync::Condvar::new(),
+        )),
+        shutdown_flag: Arc::new(AtomicBool::new(false)),
+        maint_tx: StdMutex::new(Some(maint_tx)),
         kill_ring: Arc::new(StdMutex::new(Vec::new())),
         show_empty_topics: Arc::new(AtomicBool::new(true)),
         plugged: Arc::new(AtomicBool::new(initial_plugged)),
@@ -1115,8 +1189,7 @@ pub(crate) async fn serve(
         config_reload_rx,
         shutdown_rx.clone(),
     );
-    let index_worker_task =
-        spawn_index_worker(Arc::clone(&state), shutdown_rx.clone());
+    let index_worker_join = spawn_index_worker(Arc::clone(&state));
     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_SESSIONS));
     let mut tasks = JoinSet::new();
 
@@ -1154,14 +1227,14 @@ pub(crate) async fn serve(
     }
 
     info!("nnusd shutting down");
+    state.shutdown_flag.store(true, Ordering::Release);
+    state.notify_index_dirty();
+    if let Ok(mut guard) = state.maint_tx.lock() {
+        let _ = guard.take();
+    }
     let _ =
         tokio::time::timeout(Duration::from_secs(1), scheduler_task)
             .await;
-    let _ = tokio::time::timeout(
-        Duration::from_secs(2),
-        index_worker_task,
-    )
-    .await;
     let drain = async { while tasks.join_next().await.is_some() {} };
     if tokio::time::timeout(Duration::from_secs(2), drain)
         .await
@@ -1175,13 +1248,20 @@ pub(crate) async fn serve(
     let writer_cleanup = Arc::clone(&state.writer);
     let readers_cleanup = Arc::clone(&state.readers);
     let _ = tokio::task::spawn_blocking(move || {
+        if let Some(h) = index_worker_join {
+            let _ = h.join();
+        }
+        if let Some(h) = maint_join {
+            let _ = h.join();
+        }
         if let Ok(mut guard) = readers_cleanup.lock() {
             guard.clear();
         }
         if let Ok(mut guard) = writer_cleanup.lock()
             && let Some(w) = guard.take()
+            && let Ok(owned) = Arc::try_unwrap(w)
         {
-            let _ = w.shutdown();
+            let _ = owned.shutdown();
         }
         stage_cleanup.drop_all_sessions();
     })
@@ -2972,31 +3052,12 @@ async fn load_or_fetch_article(
         let db_for_persist = db_path.to_path_buf();
         let cache_for_persist = eff_cache_dir;
         tokio::task::spawn_blocking(move || {
-            let mut guard = writer_slot.lock().map_err(|_| {
-                (
-                    RpcErrorCode::InternalError,
-                    "store writer lock poisoned".to_owned(),
-                )
-            })?;
-            if guard.is_none() {
-                let w = StoreWriter::open(&db_for_persist).map_err(
-                    |e| {
-                        (
-                            RpcErrorCode::StoreError,
-                            format!("failed opening store: {e}"),
-                        )
-                    },
-                )?;
-                *guard = Some(w);
-            }
-            let Some(ref writer) = *guard else {
-                return Err((
-                    RpcErrorCode::InternalError,
-                    "store writer unavailable".to_owned(),
-                ));
-            };
+            let writer = crate::groups::get_or_open_writer(
+                &writer_slot,
+                &db_for_persist,
+            )?;
             nnus_sync::persist_downloaded_article(
-                writer,
+                &writer,
                 aid,
                 download,
                 &cache_for_persist,
@@ -3358,7 +3419,12 @@ mod tests {
             writer: Arc::new(StdMutex::new(None)),
             readers: Arc::new(StdMutex::new(Vec::new())),
             search_index: Arc::new(StdMutex::new(None)),
-            index_notify: Arc::new(Notify::new()),
+            index_wakeup: Arc::new((
+                StdMutex::new(false),
+                std::sync::Condvar::new(),
+            )),
+            shutdown_flag: Arc::new(AtomicBool::new(false)),
+            maint_tx: StdMutex::new(None),
             kill_ring: Arc::new(StdMutex::new(Vec::new())),
             show_empty_topics: Arc::new(AtomicBool::new(true)),
             plugged: Arc::new(AtomicBool::new(true)),
@@ -3620,7 +3686,12 @@ mod tests {
             writer: Arc::new(StdMutex::new(None)),
             readers: Arc::new(StdMutex::new(Vec::new())),
             search_index: Arc::new(StdMutex::new(None)),
-            index_notify: Arc::new(Notify::new()),
+            index_wakeup: Arc::new((
+                StdMutex::new(false),
+                std::sync::Condvar::new(),
+            )),
+            shutdown_flag: Arc::new(AtomicBool::new(false)),
+            maint_tx: StdMutex::new(None),
             kill_ring: Arc::new(StdMutex::new(Vec::new())),
             show_empty_topics: Arc::new(AtomicBool::new(true)),
             plugged: Arc::new(AtomicBool::new(true)),

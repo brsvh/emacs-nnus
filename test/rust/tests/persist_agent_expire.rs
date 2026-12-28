@@ -668,7 +668,43 @@ fn persist_agent_offline_fetch_expire_and_cli_end_to_end()
         String::from_utf8_lossy(&ok_cmp.stderr)
     );
 
+    // 11. Non-blocking `article.persist` (`sync: false`) on uncached
+    //     #6 returns a background job ID immediately and moves the
+    //     downloaded body into `Pool::Persistent`.
+    let async_pers = cli.call(
+        "article.persist",
+        json!({
+            "aids": [aids[5]],
+            "sync": false
+        }),
+    )?;
+    assert_eq!(
+        async_pers.get("pending_fetch").and_then(Value::as_u64),
+        Some(1)
+    );
+    let _pjob =
+        async_pers.get("job").and_then(Value::as_u64).ok_or_else(
+            || "expected background persist job".to_owned(),
+        )?;
+
     let rdr = StoreReader::open(&db).map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut persisted_ok = false;
+    while Instant::now() < deadline {
+        if let Some(rec) = rdr
+            .article_record(nnus_core::Aid::new(aids[5]))
+            .map_err(|e| e.to_string())?
+            && rec.state == ArticleState::Persistent.as_i64()
+        {
+            persisted_ok = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        persisted_ok,
+        "background persist job did not promote article #6"
+    );
     let v = rdr.verify().map_err(|e| e.to_string())?;
     assert!(v.ok, "store verify failed: {v:?}");
     assert!(v.global_marks_exact);
