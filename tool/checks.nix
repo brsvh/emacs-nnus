@@ -39,6 +39,8 @@ let
       (projectRoot + /README)
       (projectRoot + /autogen.sh)
       (projectRoot + /build-aux/check-crate-dag.sh)
+      (projectRoot + /build-aux/check-doc-sync.el)
+      (projectRoot + /build-aux/check-doc-sync.sh)
       (projectRoot + /build-aux/check-elisp-docs.el)
       (projectRoot + /build-aux/check-elisp-privacy.el)
       (projectRoot + /build-aux/check-elisp.el)
@@ -85,6 +87,8 @@ let
       (projectRoot + /README)
       (projectRoot + /autogen.sh)
       (projectRoot + /build-aux/check-crate-dag.sh)
+      (projectRoot + /build-aux/check-doc-sync.el)
+      (projectRoot + /build-aux/check-doc-sync.sh)
       (projectRoot + /build-aux/check-elisp-docs.el)
       (projectRoot + /build-aux/check-elisp-privacy.el)
       (projectRoot + /build-aux/check-elisp.el)
@@ -179,6 +183,7 @@ in
       ${getExe shellcheck} \
         autogen.sh \
         build-aux/check-crate-dag.sh \
+        build-aux/check-doc-sync.sh \
         build-aux/check-extra-dist.sh \
         build-aux/check-no-gnus.sh \
         build-aux/check-rustdoc.sh

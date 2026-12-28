@@ -6448,3 +6448,33 @@ with @code{(ANCHOR)} after @code{textui-refresh}; should return non-nil
 when the anchor was found.
 Buffer-local variable defined in @file{nnus-window.el}.
 @end defvar
+
+  Each major and minor mode also provides its standard Emacs mode hook:
+
+@defvar nnus-article-mode-hook
+Normal hook run after entering @code{nnus-article-mode}.
+@end defvar
+
+@defvar nnus-browse-mode-hook
+Normal hook run after entering @code{nnus-browse-mode}.
+@end defvar
+
+@defvar nnus-category-mode-hook
+Normal hook run after entering @code{nnus-category-mode}.
+@end defvar
+
+@defvar nnus-group-mode-hook
+Normal hook run after entering @code{nnus-group-mode}.
+@end defvar
+
+@defvar nnus-server-mode-hook
+Normal hook run after entering @code{nnus-server-mode}.
+@end defvar
+
+@defvar nnus-summary-mode-hook
+Normal hook run after entering @code{nnus-summary-mode}.
+@end defvar
+
+@defvar nnus-topic-mode-hook
+Normal hook run after entering or leaving @code{nnus-topic-mode}.
+@end defvar

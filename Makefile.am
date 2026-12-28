@@ -27,6 +27,7 @@ dist_lisp_LISP = \
 AM_ELCFLAGS = -L "$(srcdir)/lisp" $(EMACS_TEXTUI_FLAG)
 ELISP_CHECK_FILES = \
 	$(dist_lisp_LISP) \
+	build-aux/check-doc-sync.el \
 	build-aux/check-elisp.el \
 	build-aux/check-elisp-docs.el \
 	build-aux/check-elisp-privacy.el \
@@ -82,6 +83,8 @@ EXTRA_DIST = \
 	tool/formatter.nix \
 	tool/devshells/default.nix \
 	build-aux/check-crate-dag.sh \
+	build-aux/check-doc-sync.el \
+	build-aux/check-doc-sync.sh \
 	build-aux/check-elisp.el \
 	build-aux/check-elisp-docs.el \
 	build-aux/check-elisp-privacy.el \
@@ -376,6 +379,7 @@ EXTRA_DIST = \
 	clean-local \
 	dag-check \
 	dist-check \
+	doc-check \
 	elisp-check \
 	gnus-check \
 	install-exec-local \
@@ -417,6 +421,10 @@ dag-check:
 dist-check:
 	$(SHELL) "$(srcdir)/build-aux/check-extra-dist.sh" "$(srcdir)"
 
+doc-check:
+	EMACS="$(EMACS)" TEXTUI_DIR="$(TEXTUI_DIR)" \
+		$(SHELL) "$(srcdir)/build-aux/check-doc-sync.sh" "$(srcdir)"
+
 gnus-check:
 	$(SHELL) "$(srcdir)/build-aux/check-no-gnus.sh" \
 		"$(srcdir)/lisp" "$(srcdir)/test/nnus" "$(srcdir)/test/bench"
@@ -455,7 +463,7 @@ check-nnusctl: rust-build
 
 check-nnus: elisp-check
 
-check-local: dag-check dist-check rust-check gnus-check elisp-check
+check-local: dag-check dist-check doc-check rust-check gnus-check elisp-check
 
 check-live:
 	$(CARGO) test $(CARGO_COMMON_FLAGS) $(CARGO_PROFILE_FLAG) \
