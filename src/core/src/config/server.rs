@@ -15,17 +15,20 @@
 
 //! Per-server configuration model under `[servers.<name>]`.
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
 use super::auth::AuthConfig;
 use super::general::{
-    BackgroundAuthPolicy, DEFAULT_LOCAL_MAX_CONNS,
+    BackgroundAuthPolicy, BodyStorage, DEFAULT_LOCAL_MAX_CONNS,
     DEFAULT_REMOTE_MAX_CONNS, GeneralConfig, MAX_SERVER_CONNS,
     RefreshPolicy,
 };
 use super::redacted::{RedactedAuthConfig, RedactedServerConfig};
 use super::{is_loopback_host, validate_server_name};
 use crate::CoreError;
+use crate::xdg::expand_tilde_path;
 
 const fn default_read_only() -> bool {
     true
@@ -46,6 +49,8 @@ pub enum ServerKind {
     Rss,
     /// Outbound SMTP submission server.
     Smtp,
+    /// Local external Maildir tree (`offlineimap` / `mbsync`).
+    Maildir,
 }
 
 impl ServerKind {
@@ -57,6 +62,59 @@ impl ServerKind {
             Self::Imap => "imap",
             Self::Rss => "rss",
             Self::Smtp => "smtp",
+            Self::Maildir => "maildir",
+        }
+    }
+}
+
+/// Directory traversal layout for `kind = "maildir"` servers.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MaildirLayout {
+    /// Automatically detect nested directories and Maildir++ dots.
+    #[default]
+    Auto,
+    /// Standard hierarchical subdirectories (`Work/Lists`).
+    Nested,
+    /// Courier/Dovecot Maildir++ dot-prefixed folders
+    /// (`.Work.Lists`).
+    Maildirpp,
+}
+
+impl MaildirLayout {
+    /// Return the canonical TOML/JSON value string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Nested => "nested",
+            Self::Maildirpp => "maildirpp",
+        }
+    }
+}
+
+/// Deletion behavior for writable Maildir servers.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MaildirDeleteMode {
+    /// Mark messages with Maildir `T` (trashed) flag without unlink.
+    #[default]
+    TrashFlag,
+    /// Immediately unlink deleted messages from disk.
+    Unlink,
+}
+
+impl MaildirDeleteMode {
+    /// Return the canonical TOML/JSON value string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TrashFlag => "trash-flag",
+            Self::Unlink => "unlink",
         }
     }
 }
@@ -122,8 +180,21 @@ pub struct ServerConfig {
     /// Upstream server protocol kind.
     #[serde(default)]
     pub kind: ServerKind,
-    /// Hostname or IP literal.
+    /// Hostname or IP literal (empty for `kind = "maildir"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub host: String,
+    /// Local Maildir root directory for `kind = "maildir"` servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Folder discovery layout for `kind = "maildir"` servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<MaildirLayout>,
+    /// Deletion mode for `kind = "maildir"` servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete_mode: Option<MaildirDeleteMode>,
+    /// Optional per-server body storage override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_storage: Option<BodyStorage>,
     /// Optional TCP port (defaults according to kind and TLS mode).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
@@ -227,19 +298,92 @@ impl ServerConfig {
                 ServerKind::Rss,
                 TlsMode::Implicit | TlsMode::Starttls,
             ) => 443,
+            (ServerKind::Maildir, _) => 0,
         }
     }
 
     /// Return the formatted `host:port` endpoint string (bracketing
-    /// IPv6 literals).
+    /// IPv6 literals), or the Maildir path for `kind = "maildir"`.
     #[must_use]
     pub fn endpoint(&self) -> String {
+        if self.kind == ServerKind::Maildir {
+            return self.path.clone().unwrap_or_default();
+        }
         let port = self.effective_port();
         if self.host.contains(':') && !self.host.starts_with('[') {
             format!("[{}]:{port}", self.host)
         } else {
             format!("{}:{port}", self.host)
         }
+    }
+
+    /// Return the effective body storage backend for this server.
+    #[must_use]
+    pub fn effective_body_storage(
+        &self,
+        general: &GeneralConfig,
+    ) -> BodyStorage {
+        if self.kind == ServerKind::Maildir {
+            BodyStorage::Maildir
+        } else {
+            self.body_storage.unwrap_or(general.body_storage)
+        }
+    }
+
+    /// Return the effective Maildir folder layout.
+    #[must_use]
+    pub fn effective_layout(&self) -> MaildirLayout {
+        self.layout.unwrap_or_default()
+    }
+
+    /// Return the effective Maildir deletion mode.
+    #[must_use]
+    pub fn effective_delete_mode(&self) -> MaildirDeleteMode {
+        self.delete_mode.unwrap_or_default()
+    }
+
+    /// Resolve and tilde-expand the local Maildir root directory for
+    /// `kind = "maildir"` servers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] if `path` is missing or invalid.
+    pub fn resolved_maildir_path(
+        &self,
+    ) -> Result<Option<PathBuf>, CoreError> {
+        if self.kind != ServerKind::Maildir {
+            return Ok(None);
+        }
+        let Some(ref raw) = self.path else {
+            return Err(CoreError::InvalidConfig(
+                "maildir server requires a non-empty path".to_owned(),
+            ));
+        };
+        expand_tilde_path(raw).map(Some)
+    }
+
+    /// Return non-blocking configuration advisories for this server.
+    #[must_use]
+    pub fn warnings(
+        &self,
+        name: &str,
+        general: &GeneralConfig,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.kind == ServerKind::Nntp
+            && self.effective_body_storage(general)
+                == BodyStorage::Maildir
+        {
+            out.push(format!(
+                concat!(
+                    "servers.{name}: body_storage = \"maildir\" on ",
+                    "NNTP increases inode usage and per-file ",
+                    "fdatasync write overhead compared to .nnpk"
+                ),
+                name = name
+            ));
+        }
+        out
     }
 
     /// Return the effective compression negotiation policy.
@@ -381,13 +525,54 @@ impl ServerConfig {
         name: &str,
         general: &GeneralConfig,
     ) -> Result<(), CoreError> {
-        let host = self.host.trim();
-        if host.is_empty()
-            || host.bytes().any(|b| b <= 0x20 || b == 0x7f)
-        {
-            return Err(CoreError::InvalidConfig(format!(
-                "servers.{name}.host is empty or invalid"
-            )));
+        if self.kind == ServerKind::Maildir {
+            let raw_path = self.path.as_deref().map(str::trim);
+            match raw_path {
+                Some(p)
+                    if !p.is_empty()
+                        && !p
+                            .bytes()
+                            .any(|b| b < 0x20 || b == 0x7f)
+                        && (p.starts_with('/')
+                            || p == "~"
+                            || p.starts_with("~/")) => {}
+                _ => {
+                    return Err(CoreError::InvalidConfig(format!(
+                        concat!(
+                            "servers.{name}.path must be an ",
+                            "absolute or '~/' Maildir directory"
+                        ),
+                        name = name
+                    )));
+                }
+            }
+            if self.auth.is_some() {
+                return Err(CoreError::InvalidConfig(format!(
+                    concat!(
+                        "servers.{name}: maildir servers do not ",
+                        "accept remote auth credentials"
+                    ),
+                    name = name
+                )));
+            }
+        } else {
+            if self.path.is_some() {
+                return Err(CoreError::InvalidConfig(format!(
+                    concat!(
+                        "servers.{name}.path is only valid when ",
+                        "kind = \"maildir\""
+                    ),
+                    name = name
+                )));
+            }
+            let host = self.host.trim();
+            if host.is_empty()
+                || host.bytes().any(|b| b <= 0x20 || b == 0x7f)
+            {
+                return Err(CoreError::InvalidConfig(format!(
+                    "servers.{name}.host is empty or invalid"
+                )));
+            }
         }
         if self.port == Some(0) {
             return Err(CoreError::InvalidConfig(format!(
@@ -454,6 +639,12 @@ impl ServerConfig {
     ) -> RedactedServerConfig {
         RedactedServerConfig {
             host: self.host.clone(),
+            path: self.path.clone(),
+            layout: (self.kind == ServerKind::Maildir)
+                .then(|| self.effective_layout()),
+            delete_mode: (self.kind == ServerKind::Maildir)
+                .then(|| self.effective_delete_mode()),
+            body_storage: self.effective_body_storage(general),
             port: self.effective_port(),
             endpoint: self.endpoint(),
             tls: self.effective_tls(),

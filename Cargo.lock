@@ -1049,6 +1049,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nnus-maildir"
+version = "0.2.0"
+dependencies = [
+ "nnus-core",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "nnus-mime"
 version = "0.2.0"
 dependencies = [

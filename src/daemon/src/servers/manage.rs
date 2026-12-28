@@ -146,6 +146,10 @@ pub(crate) async fn handle_server_upsert(
     let srv_cfg = ServerConfig {
         kind,
         host: params.host.trim().to_owned(),
+        path: None,
+        layout: None,
+        delete_mode: None,
+        body_storage: None,
         port: params.port,
         tls,
         compress,
@@ -278,6 +282,10 @@ pub(crate) async fn handle_server_copy(
             ServerConfig {
                 kind: ServerKind::Nntp,
                 host: resolved.connect.host,
+                path: None,
+                layout: None,
+                delete_mode: None,
+                body_storage: None,
                 port: Some(resolved.connect.port),
                 tls: Some(resolved.connect.tls),
                 compress: Some(resolved.connect.compress),

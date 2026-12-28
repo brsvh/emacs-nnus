@@ -658,6 +658,10 @@ pub(crate) async fn handle_server_browse(
         let srv_cfg = ServerConfig {
             kind: ServerKind::Nntp,
             host: host_raw.to_owned(),
+            path: None,
+            layout: None,
+            delete_mode: None,
+            body_storage: None,
             port: params.foreign_port,
             tls,
             compress: None,

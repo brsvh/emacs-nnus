@@ -734,6 +734,10 @@ mod tests {
             ServerConfig {
                 kind: ServerKind::Nntp,
                 host: "news.gmane.io".to_owned(),
+                path: None,
+                layout: None,
+                delete_mode: None,
+                body_storage: None,
                 port: Some(119),
                 tls: Some(nnus_core::TlsMode::Starttls),
                 compress: Some(nnus_core::CompressMode::Auto),
@@ -766,6 +770,10 @@ mod tests {
             ServerConfig {
                 kind: ServerKind::Nntp,
                 host: "127.0.0.1".to_owned(),
+                path: None,
+                layout: None,
+                delete_mode: None,
+                body_storage: None,
                 port: Some(1119),
                 tls: Some(nnus_core::TlsMode::None),
                 compress: Some(nnus_core::CompressMode::Off),

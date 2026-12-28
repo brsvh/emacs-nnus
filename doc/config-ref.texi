@@ -41,6 +41,12 @@ periodic refresh timers.  Seven policy keys below can also be
 overridden inside any @code{[servers.@var{name}]} table.
 
 @vtable @code
+@item body_storage
+String enum (default @code{"nnpk"}).  Default managed body storage
+format: @code{"nnpk"} (dual-pool Zstd packfiles) or @code{"maildir"}
+(one-file-per-message Maildir under
+@file{$XDG_DATA_HOME/nnus/maildir/}).
+
 @item default_overview_depth
 Integer (default @code{5000}).  Initial overview sliding window depth
 for remote servers on first group synchronization.  Set to @code{0}
@@ -199,12 +205,34 @@ Server names must match @code{[A-Za-z0-9._-]+} (non-empty, not
 @vtable @code
 @item kind
 String enum (default @code{"nntp"}).  Server protocol kind:
-@code{"nntp"} (implemented read-only NNTP client); @code{"imap"},
-@code{"rss"}, and @code{"smtp"} are parsed by the configuration schema
-for upcoming backends.
+@code{"nntp"} (read-only NNTP client), @code{"maildir"} (local
+external Maildir tree), or @code{"imap"}, @code{"rss"}, and
+@code{"smtp"} (reserved schema values).
 
 @item host
-Required string.  DNS hostname or IP address of the upstream server.
+DNS hostname or IP address of the upstream server.  Required for
+network servers; omitted when @code{kind = "maildir"}.
+
+@item path
+Local Maildir root directory path (required when @code{kind =
+"maildir"}, disallowed on other kinds).  Must be an absolute path or
+start with @file{~/}.
+
+@item layout
+Optional string enum for @code{kind = "maildir"} (default
+@code{"auto"}): folder traversal layout (@code{"auto"},
+@code{"nested"}, or @code{"maildirpp"}).
+
+@item delete_mode
+Optional string enum for @code{kind = "maildir"} (default
+@code{"trash-flag"}): mark deleted messages with Maildir @samp{T}
+(@code{"trash-flag"}) or unlink immediately (@code{"unlink"}).
+
+@item body_storage
+Optional per-server override of @code{general.body_storage}
+(@code{"nnpk"} or @code{"maildir"}).  Setting @code{"maildir"} on an
+@code{"nntp"} server emits a non-blocking inode and write-throughput
+advisory in @command{nnusctl config check} and @command{doctor}.
 
 @item port
 Optional integer (1--65535).  Defaults by @code{tls} mode: @code{563}

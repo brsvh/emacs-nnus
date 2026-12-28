@@ -20,17 +20,32 @@ use serde::{Deserialize, Serialize};
 
 use super::auth::AuthMode;
 use super::general::{
-    BackgroundAuthPolicy, RefreshPolicy, default_active_ttl_secs,
-    default_description_ttl_secs,
+    BackgroundAuthPolicy, BodyStorage, RefreshPolicy,
+    default_active_ttl_secs, default_description_ttl_secs,
 };
-use super::server::{CompressMode, TlsMode};
+use super::server::{
+    CompressMode, MaildirDeleteMode, MaildirLayout, TlsMode,
+};
 
 /// Strictly non-sensitive metadata persisted into SQLite
 /// `server.config`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RedactedServerConfig {
-    /// Target hostname or IP literal.
+    /// Target hostname or IP literal (empty for local Maildir).
+    #[serde(default)]
     pub host: String,
+    /// Local filesystem root path for `kind = "maildir"` servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Folder discovery layout for `kind = "maildir"` servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<MaildirLayout>,
+    /// Deletion semantics for `kind = "maildir"` servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete_mode: Option<MaildirDeleteMode>,
+    /// Effective body storage backend (`"nnpk"` or `"maildir"`).
+    #[serde(default)]
+    pub body_storage: BodyStorage,
     /// Effective TCP port.
     pub port: u16,
     /// Formatted `host:port` endpoint.

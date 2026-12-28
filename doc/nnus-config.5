@@ -34,6 +34,9 @@ and
 .SH [general] SECTION
 Global defaults (seven policy keys may be overridden per server):
 .TP
+.BI body_storage " = \"nnpk\" | \"maildir\""
+Default managed body storage backend (default \fBnnpk\fR).
+.TP
 .BI default_overview_depth " = 5000"
 Initial overview sliding window depth for remote servers
 (\fB0\fR = unlimited).
@@ -133,12 +136,30 @@ Server names match
 and cannot be
 .BR local .
 .TP
-.BI kind " = \"nntp\""
-Protocol kind (\fBnntp\fR; \fBimap\fR, \fBrss\fR, and \fBsmtp\fR are
-accepted by the schema).
+.BI kind " = \"nntp\" | \"maildir\""
+Protocol kind (\fBnntp\fR, \fBmaildir\fR; \fBimap\fR, \fBrss\fR, and
+\fBsmtp\fR are accepted by the schema).
 .TP
 .BI host " = \"hostname\""
-Required DNS hostname or IP address.
+DNS hostname or IP address (required for network servers; omitted when
+\fBkind = "maildir"\fR).
+.TP
+.BI path " = \"/path/to/Maildir\""
+Local Maildir root directory (required when \fBkind = "maildir"\fR;
+must be absolute or start with \fB~/\fR).
+.TP
+.BI layout " = \"auto\" | \"nested\" | \"maildirpp\""
+Folder discovery layout for \fBkind = "maildir"\fR (default
+\fBauto\fR).
+.TP
+.BI delete_mode " = \"trash-flag\" | \"unlink\""
+Deletion mode for writable Maildir servers (default
+\fBtrash-flag\fR).
+.TP
+.BI body_storage " = \"nnpk\" | \"maildir\""
+Per-server override of \fBgeneral.body_storage\fR.
+Using \fBmaildir\fR on an \fBnntp\fR server triggers a non-blocking
+inode and write-throughput warning.
 .TP
 .BI port " = N"
 Optional TCP port (defaults: \fB563\fR for \fBimplicit\fR TLS,

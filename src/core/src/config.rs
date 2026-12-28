@@ -34,7 +34,7 @@ use crate::CoreError;
 pub use agent::{AgentCategoryConfig, AgentConfig, AgentFetchMode};
 pub use auth::{AuthConfig, AuthMode, CommandOutputFormat};
 pub use general::{
-    BackgroundAuthPolicy, DEFAULT_ACTIVE_TTL_SECS,
+    BackgroundAuthPolicy, BodyStorage, DEFAULT_ACTIVE_TTL_SECS,
     DEFAULT_AGENT_CATEGORY, DEFAULT_AGENT_RECENT_COUNT,
     DEFAULT_AUTH_TIMEOUT_SECS, DEFAULT_DESCRIPTION_TTL_SECS,
     DEFAULT_EXPIRABLE_WAIT_DAYS, DEFAULT_EXPIRE_READ_DAYS,
@@ -44,7 +44,10 @@ pub use general::{
     MAX_AUTH_TIMEOUT_SECS, MAX_SERVER_CONNS, RefreshPolicy,
 };
 pub use redacted::{RedactedAuthConfig, RedactedServerConfig};
-pub use server::{CompressMode, ServerConfig, ServerKind, TlsMode};
+pub use server::{
+    CompressMode, MaildirDeleteMode, MaildirLayout, ServerConfig,
+    ServerKind, TlsMode,
+};
 
 /// Top-level `config.toml` document.
 #[derive(
@@ -120,6 +123,17 @@ impl NnusConfig {
     #[must_use]
     pub fn server(&self, name: &str) -> Option<&ServerConfig> {
         self.servers.get(name)
+    }
+
+    /// Collect non-blocking configuration advisories across all
+    /// configured servers.
+    #[must_use]
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (name, srv) in &self.servers {
+            out.extend(srv.warnings(name, &self.general));
+        }
+        out
     }
 
     /// Validate and serialize this configuration to canonical TOML.

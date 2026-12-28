@@ -127,10 +127,37 @@ impl BackgroundAuthPolicy {
     }
 }
 
+/// Managed body storage backend for local caching and archives.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BodyStorage {
+    /// Default `.nnpk` dual-pool Zstd packfiles.
+    #[default]
+    Nnpk,
+    /// Standard one-file-per-message Maildir directory storage.
+    Maildir,
+}
+
+impl BodyStorage {
+    /// Return the canonical TOML/JSON value string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Nnpk => "nnpk",
+            Self::Maildir => "maildir",
+        }
+    }
+}
+
 /// Global configuration defaults under `[general]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GeneralConfig {
+    /// Default managed body storage format (`"nnpk"` or `"maildir"`).
+    #[serde(default)]
+    pub body_storage: BodyStorage,
     /// Default remote initial overview depth (`0` = unlimited).
     #[serde(default = "default_overview_depth")]
     pub default_overview_depth: u64,
@@ -168,6 +195,7 @@ pub struct GeneralConfig {
 impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
+            body_storage: BodyStorage::default(),
             default_overview_depth: DEFAULT_OVERVIEW_DEPTH,
             idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
             io_timeout_secs: DEFAULT_IO_TIMEOUT_SECS,

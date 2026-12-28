@@ -184,6 +184,13 @@ EXTRA_DIST = \
 	src/index/src/schema.rs \
 	src/index/src/tokenizer.rs \
 	src/index/src/worker.rs \
+	src/maildir/Cargo.toml \
+	src/maildir/src/discovery.rs \
+	src/maildir/src/error.rs \
+	src/maildir/src/filename.rs \
+	src/maildir/src/io.rs \
+	src/maildir/src/lib.rs \
+	src/maildir/src/scan.rs \
 	src/mime/Cargo.toml \
 	src/mime/src/charset.rs \
 	src/mime/src/classify.rs \

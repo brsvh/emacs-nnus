@@ -14,8 +14,9 @@ awk '
 function layer_of(name) {
   if (name == "nnus-core" || name == "nnus-proto") return 0
   if (name == "nnus-pack" || name == "nnus-mime" ||
-      name == "nnus-crypto" || name == "nnus-nntp" ||
-      name == "nnus-imap" || name == "nnus-feed") return 1
+      name == "nnus-maildir" || name == "nnus-crypto" ||
+      name == "nnus-nntp" || name == "nnus-imap" ||
+      name == "nnus-feed") return 1
   if (name == "nnus-store" || name == "nnus-thread" ||
       name == "nnus-index") return 2
   if (name == "nnus-queue" || name == "nnus-sync" ||

@@ -72,6 +72,8 @@ pub struct XdgPaths {
     pub meta_db: PathBuf,
     /// Permanent packfile persistent directory (`persistent/`).
     pub persistent_dir: PathBuf,
+    /// Managed Maildir directory (`$XDG_DATA_HOME/nnus/maildir`).
+    pub maildir_dir: PathBuf,
     /// Zstd dictionary directory (`dict/`).
     pub dict_dir: PathBuf,
     /// Rebuildable cache directory (`$XDG_CACHE_HOME/nnus`).
@@ -151,6 +153,7 @@ impl XdgPaths {
             config_dir,
             meta_db: data_dir.join("meta.sqlite"),
             persistent_dir: data_dir.join("persistent"),
+            maildir_dir: data_dir.join("maildir"),
             dict_dir: data_dir.join("dict"),
             data_dir,
             cache_pack_dir: cache_dir.join("cache"),
@@ -169,6 +172,61 @@ fn absolute_path(raw: OsString) -> Option<PathBuf> {
     }
     let path = PathBuf::from(raw);
     path.is_absolute().then_some(path)
+}
+
+/// Expand a leading `~` or `~/` using `HOME` and validate that the
+/// resulting path is absolute and free of control characters.
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidConfig`] if `raw` is empty, contains
+/// control characters, or is relative without a `~/` prefix, or
+/// [`CoreError::MissingBaseDir`] if `~/` is used while `HOME` is
+/// unset or relative.
+pub fn expand_tilde_path(raw: &str) -> Result<PathBuf, CoreError> {
+    expand_tilde_path_with(raw, |k| env::var_os(k))
+}
+
+/// Pure testable variant of [`expand_tilde_path`] using caller
+/// environment lookup `lookup`.
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidConfig`] or
+/// [`CoreError::MissingBaseDir`].
+pub fn expand_tilde_path_with<F>(
+    raw: &str,
+    mut lookup: F,
+) -> Result<PathBuf, CoreError>
+where
+    F: FnMut(&str) -> Option<OsString>,
+{
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(CoreError::InvalidConfig(
+            "path is empty or contains control characters".to_owned(),
+        ));
+    }
+    if trimmed == "~" {
+        return lookup("HOME")
+            .and_then(absolute_path)
+            .ok_or(CoreError::MissingBaseDir("HOME"));
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home = lookup("HOME")
+            .and_then(absolute_path)
+            .ok_or(CoreError::MissingBaseDir("HOME"))?;
+        return Ok(home.join(rest));
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_absolute() {
+        return Err(CoreError::InvalidConfig(format!(
+            "path '{trimmed}' must be absolute or start with '~/'"
+        )));
+    }
+    Ok(path)
 }
 
 fn resolve_base(

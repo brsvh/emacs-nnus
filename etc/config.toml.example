@@ -8,6 +8,8 @@
 # authinfo, or restricted 0600 file outside /tmp).
 
 [general]
+# Default managed body storage ("nnpk" or "maildir").
+body_storage = "nnpk"
 # Initial overview sliding window for remote servers (0 = unlimited).
 default_overview_depth = 5000
 # Idle connection eviction timeout in seconds.
@@ -84,6 +86,15 @@ read_only = true
 allow_insecure_auth = false
 max_conns = 4
 overview_depth = 0
+
+# External local Maildir tree (offlineimap / mbsync), mounted in place
+# without duplicating bodies into .nnpk:
+# [servers.personal-mail]
+# kind = "maildir"
+# path = "~/Mail/personal"
+# layout = "auto"         # "auto", "nested", or "maildirpp"
+# delete_mode = "trash-flag"  # "trash-flag" or "unlink"
+# body_storage = "maildir"
 
 # Public mailing-list bridge (anonymous STARTTLS + RFC 8054 DEFLATE).
 [servers.gmane]

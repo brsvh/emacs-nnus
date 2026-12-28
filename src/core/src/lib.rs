@@ -59,7 +59,7 @@ pub use auth::{
 };
 pub use config::{
     AgentCategoryConfig, AgentConfig, AgentFetchMode, AuthConfig,
-    AuthMode, BackgroundAuthPolicy, CommandOutputFormat,
+    AuthMode, BackgroundAuthPolicy, BodyStorage, CommandOutputFormat,
     CompressMode, DEFAULT_ACTIVE_TTL_SECS, DEFAULT_AGENT_CATEGORY,
     DEFAULT_AGENT_RECENT_COUNT, DEFAULT_AUTH_TIMEOUT_SECS,
     DEFAULT_DESCRIPTION_TTL_SECS, DEFAULT_EXPIRABLE_WAIT_DAYS,
@@ -67,10 +67,10 @@ pub use config::{
     DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_IO_TIMEOUT_SECS,
     DEFAULT_LOCAL_MAX_CONNS, DEFAULT_OVERVIEW_DEPTH,
     DEFAULT_REMOTE_MAX_CONNS, GeneralConfig, MAX_AUTH_TIMEOUT_SECS,
-    MAX_SERVER_CONNS, NnusConfig, RedactedAuthConfig,
-    RedactedServerConfig, RefreshPolicy, ServerConfig, ServerKind,
-    TlsMode, is_disallowed_tmp_path, is_loopback_host,
-    validate_category_name, validate_server_name,
+    MAX_SERVER_CONNS, MaildirDeleteMode, MaildirLayout, NnusConfig,
+    RedactedAuthConfig, RedactedServerConfig, RefreshPolicy,
+    ServerConfig, ServerKind, TlsMode, is_disallowed_tmp_path,
+    is_loopback_host, validate_category_name, validate_server_name,
 };
 pub use error::CoreError;
 pub use ids::{Aid, Epoch, GroupId, PackId, PackLoc, ServerId};
@@ -79,7 +79,9 @@ pub use pack::{
 };
 pub use secret::{Credentials, REDACTED_VALUE, SecretString};
 pub use time::now_unix_secs;
-pub use xdg::{RuntimePaths, XdgPaths};
+pub use xdg::{
+    RuntimePaths, XdgPaths, expand_tilde_path, expand_tilde_path_with,
+};
 
 /// Package name.
 pub const PACKAGE_NAME: &str = "nnus";

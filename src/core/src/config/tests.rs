@@ -334,3 +334,89 @@ fn agent_config_parses_validates_and_resolves_categories()
     assert!(NnusConfig::parse_toml(bad_cat).is_err());
     Ok(())
 }
+
+#[test]
+fn maildir_server_config_validates_and_warns_on_nntp_maildir()
+-> Result<(), CoreError> {
+    let raw = concat!(
+        "[general]\n",
+        "body_storage = \"nnpk\"\n",
+        "\n",
+        "[servers.work]\n",
+        "kind = \"maildir\"\n",
+        "path = \"~/Mail/work\"\n",
+        "layout = \"maildirpp\"\n",
+        "delete_mode = \"trash-flag\"\n",
+        "\n",
+        "[servers.nntp-md]\n",
+        "kind = \"nntp\"\n",
+        "host = \"127.0.0.1\"\n",
+        "port = 1119\n",
+        "body_storage = \"maildir\"\n",
+    );
+    let cfg = NnusConfig::parse_toml(raw)?;
+    assert_eq!(cfg.general.body_storage, BodyStorage::Nnpk);
+
+    let work = cfg.server("work").ok_or_else(|| {
+        CoreError::InvalidConfig("missing work".to_owned())
+    })?;
+    assert_eq!(work.kind, ServerKind::Maildir);
+    assert_eq!(work.effective_layout(), MaildirLayout::Maildirpp);
+    assert_eq!(
+        work.effective_delete_mode(),
+        MaildirDeleteMode::TrashFlag
+    );
+    assert_eq!(
+        work.effective_body_storage(&cfg.general),
+        BodyStorage::Maildir
+    );
+    assert_eq!(work.effective_port(), 0);
+    assert_eq!(work.endpoint(), "~/Mail/work");
+    let red = work.redacted(&cfg.general);
+    assert_eq!(red.path.as_deref(), Some("~/Mail/work"));
+    assert_eq!(red.body_storage, BodyStorage::Maildir);
+
+    // Non-blocking warning on NNTP with body_storage = "maildir".
+    let warns = cfg.warnings();
+    assert_eq!(warns.len(), 1);
+    assert!(warns[0].contains("nntp-md"));
+
+    // Relative path rejected on maildir.
+    let bad_rel = concat!(
+        "[servers.bad]\n",
+        "kind = \"maildir\"\n",
+        "path = \"relative/Mail\"\n",
+    );
+    assert!(NnusConfig::parse_toml(bad_rel).is_err());
+
+    // Auth rejected on maildir.
+    let bad_auth = concat!(
+        "[servers.bad]\n",
+        "kind = \"maildir\"\n",
+        "path = \"/tmp/md\"\n",
+        "[servers.bad.auth]\n",
+        "provider = \"pass\"\n",
+    );
+    assert!(NnusConfig::parse_toml(bad_auth).is_err());
+
+    // `path` rejected on non-maildir server.
+    let bad_nntp = concat!(
+        "[servers.bad]\n",
+        "kind = \"nntp\"\n",
+        "host = \"127.0.0.1\"\n",
+        "path = \"/tmp/md\"\n",
+    );
+    assert!(NnusConfig::parse_toml(bad_nntp).is_err());
+
+    // Tilde expansion helper works without touching real $HOME.
+    let expanded =
+        crate::expand_tilde_path_with("~/Mail/work", |k| {
+            (k == "HOME")
+                .then(|| std::ffi::OsString::from("/home/alice"))
+        })?;
+    assert_eq!(
+        expanded,
+        std::path::PathBuf::from("/home/alice/Mail/work")
+    );
+    Ok(())
+}
