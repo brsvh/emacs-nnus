@@ -30,7 +30,7 @@ use nnus_store::{
 };
 use nnus_sync::{
     BackfillConfig, SyncConfig, backfill_nntp_group,
-    sync_nntp_overviews,
+    resolve_maildir_server, sync_maildir_folder, sync_nntp_overviews,
 };
 use tokio::task::JoinSet;
 use tracing::warn;
@@ -169,9 +169,12 @@ pub(crate) async fn handle_sync_now(
             let Some(srv) = srv_by_id.get(&sid_i64) else {
                 return false;
             };
-            t.server_kind == "nntp"
-                && !state
-                    .is_server_network_blocked(sid_i64, srv.state)
+            matches!(t.server_kind.as_str(), "nntp" | "maildir")
+                && !state.is_server_blocked_for_kind(
+                    sid_i64,
+                    &t.server_kind,
+                    srv.state,
+                )
                 && (!is_all || !srv.ephemeral)
         })
         .collect();
@@ -306,53 +309,19 @@ async fn run_server_sync_targets(
     let mut last_err: Option<String> = None;
 
     for t in targets {
-        let resolved = match state.nntp().resolve_nntp_server(
-            &t.server_name,
-            Some(&t.server_config),
-        ) {
-            Ok(r) => r,
-            Err(err) => {
-                warn!(
-                    job,
-                    server = %t.server_name,
-                    group = %t.group_name,
-                    error = %err,
-                    "sync.now server resolution failed"
-                );
-                state.set_server_runtime_state(
-                    sid_i64,
-                    "error",
-                    Some(err.to_string()),
-                );
-                last_err = Some(err.to_string());
-                continue;
-            }
-        };
-        let pool = state.nntp().pool_for(&resolved);
-        let mut cfg =
-            SyncConfig::from_resolved(&resolved, Some(pool));
-        cfg.group = Some(t.group_name.clone());
-        cfg.max_conns = cfg.max_conns.min(2);
+        let sync_res: Result<&'static str, String> =
+            if t.server_kind == "maildir" {
+                sync_single_maildir_target(job, sid_i64, &t, state)
+                    .await
+                    .map(|()| "maildir")
+            } else {
+                sync_single_nntp_target(job, sid_i64, &t, state)
+                    .await
+                    .map(|()| "overview")
+            };
 
-        let writer = match state.shared_writer().await {
-            Ok(w) => w,
-            Err(err) => {
-                state.set_server_runtime_state(
-                    sid_i64,
-                    "error",
-                    Some(err),
-                );
-                continue;
-            }
-        };
-        match sync_nntp_overviews(
-            &writer,
-            state.store.reader_pool(),
-            &cfg,
-        )
-        .await
-        {
-            Ok(_rep) => {
+        match sync_res {
+            Ok(phase) => {
                 state.set_server_runtime_state(
                     sid_i64, "opened", None,
                 );
@@ -361,7 +330,7 @@ async fn run_server_sync_targets(
                     SyncProgressEvent {
                         server: t.server_name.clone(),
                         group: t.group_name.clone(),
-                        phase: "overview".to_owned(),
+                        phase: phase.to_owned(),
                         done,
                         total,
                     },
@@ -384,14 +353,79 @@ async fn run_server_sync_targets(
                 state.set_server_runtime_state(
                     sid_i64,
                     "error",
-                    Some(err.to_string()),
+                    Some(err.clone()),
                 );
-                last_err = Some(err.to_string());
+                last_err = Some(err);
             }
         }
     }
 
     (done, last_err)
+}
+
+async fn sync_single_maildir_target(
+    _job: u64,
+    _sid_i64: i64,
+    t: &GroupSyncTarget,
+    state: &Arc<DaemonState>,
+) -> Result<(), String> {
+    let resolved = resolve_maildir_server(
+        state.nntp(),
+        &t.server_name,
+        Some(&t.server_config),
+    )
+    .map_err(|e| e.to_string())?;
+    let store = state.store.clone();
+    let gid = t.group_id;
+    let gname = t.group_name.clone();
+    tokio::task::spawn_blocking(move || {
+        store
+            .with_writer_and_reader(|w, r| {
+                sync_maildir_folder(
+                    w, r, &resolved, gid, &gname, false,
+                )
+                .map(|_| ())
+                .map_err(|e| (map_sync_err_code(&e), e.to_string()))
+            })
+            .map_err(|(_, msg)| msg)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+async fn sync_single_nntp_target(
+    job: u64,
+    sid_i64: i64,
+    t: &GroupSyncTarget,
+    state: &Arc<DaemonState>,
+) -> Result<(), String> {
+    let resolved = state
+        .nntp()
+        .resolve_nntp_server(&t.server_name, Some(&t.server_config))
+        .map_err(|err| {
+            warn!(
+                job,
+                server = %t.server_name,
+                group = %t.group_name,
+                error = %err,
+                "sync.now server resolution failed"
+            );
+            state.set_server_runtime_state(
+                sid_i64,
+                "error",
+                Some(err.to_string()),
+            );
+            err.to_string()
+        })?;
+    let pool = state.nntp().pool_for(&resolved);
+    let mut cfg = SyncConfig::from_resolved(&resolved, Some(pool));
+    cfg.group = Some(t.group_name.clone());
+    cfg.max_conns = cfg.max_conns.min(2);
+    let writer = state.shared_writer().await?;
+    sync_nntp_overviews(&writer, state.store.reader_pool(), &cfg)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 /// Handle `group.backfill`: submit a singleflight background job to

@@ -444,6 +444,19 @@ impl WriterEngine {
             [server.get()],
         )?;
         if !entries.is_empty() {
+            let srv_kind: String = tx
+                .query_row(
+                    "SELECT kind FROM server WHERE id = ?1",
+                    [server.get()],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or_default();
+            let grp_kind: i64 = match srv_kind.as_str() {
+                "imap" | "maildir" => 1,
+                "rss" => 2,
+                _ => 0,
+            };
             let mut next_pos: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(pos), 0) FROM group_info",
                 [],
@@ -469,7 +482,7 @@ impl WriterEngine {
                     "server, name, kind, level, active_low, ",
                     "active_high, active_status, first_seen, ",
                     "active_seen, pos",
-                    ") VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, ",
+                    ") VALUES (?1, ?2, ?9, ?3, ?4, ?5, ?6, ",
                     "?7, ?7, ?8) ",
                     "ON CONFLICT(server, name) DO UPDATE SET ",
                     "active_low = excluded.active_low, ",
@@ -497,6 +510,7 @@ impl WriterEngine {
                         entry.status.as_str(),
                         now,
                         pos,
+                        grp_kind,
                     ))?;
                 }
             }

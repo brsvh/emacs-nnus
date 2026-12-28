@@ -50,6 +50,7 @@ mod backend;
 mod body;
 mod error;
 mod lifecycle;
+mod maildir;
 mod nntp;
 
 pub use auth::{AuthCheckReport, CredentialCache, load_config_file};
@@ -64,6 +65,10 @@ pub use lifecycle::{
     CompactConfig, CompactReport, ExpireConfig, ExpireReport,
     PersistMigrationReport, compact_pool, migrate_articles_pool,
     run_local_expiry, store_downloaded_persistent_articles,
+};
+pub use maildir::{
+    MaildirBackend, MaildirSyncReport, ResolvedMaildirServer,
+    resolve_maildir_server, sync_maildir_folder, sync_maildir_server,
 };
 pub use nntp::{
     ActiveListSyncReport, ArticleDownload, ArticleFetchOutcome,

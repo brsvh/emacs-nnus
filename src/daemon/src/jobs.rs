@@ -381,15 +381,18 @@ async fn fire_due_timers(
         let Some(srv) = servers.get(&sid) else {
             continue;
         };
-        if srv.kind != "nntp"
+        if !matches!(srv.kind.as_str(), "nntp" | "maildir")
             || srv.ephemeral
-            || state.is_server_network_blocked(srv.id, srv.state)
+            || state.is_server_blocked_for_kind(
+                srv.id, &srv.kind, srv.state,
+            )
         {
             continue;
         }
-        if !state
-            .nntp()
-            .allows_background_auth(&srv.name, Some(&srv.config))
+        if srv.kind == "nntp"
+            && !state
+                .nntp()
+                .allows_background_auth(&srv.name, Some(&srv.config))
         {
             debug!(
                 server = %srv.name,

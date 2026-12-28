@@ -463,6 +463,26 @@ impl DaemonState {
             || self.is_server_explicitly_offline(sid, db_state)
     }
 
+    /// Return whether operations for server `sid` of `kind` are
+    /// currently blocked.
+    ///
+    /// Local `maildir` and `local` servers already reside on disk and
+    /// ignore global network `unplugged` mode (`J j`), respecting
+    /// only per-server `denied` or explicit `offline` state.
+    pub(crate) fn is_server_blocked_for_kind(
+        &self,
+        sid: i64,
+        kind: &str,
+        db_state: i64,
+    ) -> bool {
+        if matches!(kind, "maildir" | "local") {
+            self.is_server_denied(sid, db_state)
+                || self.is_server_explicitly_offline(sid, db_state)
+        } else {
+            self.is_server_network_blocked(sid, db_state)
+        }
+    }
+
     pub(crate) fn set_server_runtime_state(
         &self,
         sid: i64,

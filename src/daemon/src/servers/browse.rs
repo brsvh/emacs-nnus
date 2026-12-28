@@ -346,7 +346,11 @@ pub(crate) async fn handle_server_open(
         }
     };
 
-    if !state.is_plugged() {
+    if !state.is_plugged()
+        && targets
+            .iter()
+            .all(|s| !matches!(s.kind.as_str(), "local" | "maildir"))
+    {
         return error_frame(
             Some(id),
             RpcErrorCode::SyncError,
@@ -364,6 +368,11 @@ pub(crate) async fn handle_server_open(
             state.set_server_runtime_state(row.id, "opened", None);
             out_rows.push((row.id, "opened".to_owned()));
             last_state = "opened".to_owned();
+            continue;
+        }
+        if !state.is_plugged() && row.kind != "maildir" {
+            out_rows.push((row.id, "offline".to_owned()));
+            last_state = "offline".to_owned();
             continue;
         }
         if row.state != SERVER_STATE_OK {
@@ -798,8 +807,10 @@ pub(crate) async fn handle_server_browse(
     let mut job: Option<u64> = None;
     let mut refresh_skipped: Option<String> = None;
 
-    if row.kind == "nntp" {
-        if state.is_server_network_blocked(row.id, row.state) {
+    if matches!(row.kind.as_str(), "nntp" | "maildir") {
+        if state
+            .is_server_blocked_for_kind(row.id, &row.kind, row.state)
+        {
             if explicit_refresh {
                 return error_frame(
                     Some(id),
@@ -839,10 +850,12 @@ pub(crate) async fn handle_server_browse(
                 _ => false,
             };
             if should_revalidate {
-                if state.nntp().allows_background_auth(
-                    &row.name,
-                    Some(&row.config),
-                ) {
+                let auth_ok = row.kind == "maildir"
+                    || state.nntp().allows_background_auth(
+                        &row.name,
+                        Some(&row.config),
+                    );
+                if auth_ok {
                     if let Ok(jid) = submit_server_active_job(
                         Arc::clone(state),
                         row.clone(),

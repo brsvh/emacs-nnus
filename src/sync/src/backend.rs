@@ -31,6 +31,7 @@ use nnus_core::ServerKind;
 use nnus_store::ActiveGroupEntry;
 
 use crate::SyncError;
+use crate::maildir::MaildirBackend;
 use crate::nntp::{
     NntpRuntime, ResolvedNntpServer, ServerTestReport,
     fetch_nntp_active_entries, fetch_nntp_mids_pipelined,
@@ -223,7 +224,8 @@ pub struct BackendHub {
 }
 
 impl BackendHub {
-    /// Construct a [`BackendHub`] with [`NntpBackend`] registered.
+    /// Construct a [`BackendHub`] with the built-in [`NntpBackend`]
+    /// and [`MaildirBackend`] registered.
     #[must_use]
     pub fn with_nntp(nntp: Arc<NntpRuntime>) -> Self {
         let mut backends: HashMap<
@@ -233,6 +235,10 @@ impl BackendHub {
         backends.insert(
             ServerKind::Nntp.as_str(),
             Arc::new(NntpBackend::new(Arc::clone(&nntp))),
+        );
+        backends.insert(
+            ServerKind::Maildir.as_str(),
+            Arc::new(MaildirBackend::new(Arc::clone(&nntp))),
         );
         Self { nntp, backends }
     }

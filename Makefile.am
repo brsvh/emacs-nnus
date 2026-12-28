@@ -299,6 +299,7 @@ EXTRA_DIST = \
 	src/sync/src/lifecycle/persist.rs \
 	src/sync/src/lifecycle/target.rs \
 	src/sync/src/lifecycle/tests.rs \
+	src/sync/src/maildir.rs \
 	src/sync/src/nntp.rs \
 	src/sync/src/nntp/active.rs \
 	src/sync/src/nntp/backfill.rs \
@@ -362,6 +363,7 @@ EXTRA_DIST = \
 	test/nnusd/tests/article_wash_mime.rs \
 	test/nnusd/tests/groups_topics_servers.rs \
 	test/nnusd/tests/ipc_runtime.rs \
+	test/nnusd/tests/maildir_e2e.rs \
 	test/nnusd/tests/persist_agent_expire.rs \
 	test/nnusd/tests/search_tantivy.rs \
 	test/nnusd/tests/view_limit.rs \

@@ -48,6 +48,7 @@ pub use describe::{
     fetch_nntp_descriptions_configured,
 };
 pub use headers::extract_raw_reference_mids;
+pub(crate) use headers::parse_rfc5322_headers;
 pub use overview::{
     OverviewSyncReport, SyncConfig, sync_nntp_overviews,
 };

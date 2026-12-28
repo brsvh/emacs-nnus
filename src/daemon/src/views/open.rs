@@ -269,15 +269,20 @@ pub(crate) async fn handle_view_open(
                 header_slab: Some(Arc::new(*slab)),
             });
 
-            // Zero-cache remote NNTP group (e.g. Browse RET or G M):
-            // dispatch a non-blocking singleflight sync so
-            // `view.grew` populates the view as headers arrive.
+            // Zero-cache remote NNTP or local Maildir group (e.g.
+            // Browse RET or G M): dispatch a non-blocking
+            // singleflight sync so `view.grew` populates the view as
+            // headers arrive.
             let job = if params.auto_sync
                 && target.ov_high == 0
                 && total == 0
-                && target.server_kind == "nntp"
-                && !state.is_server_network_blocked(
+                && matches!(
+                    target.server_kind.as_str(),
+                    "nntp" | "maildir"
+                )
+                && !state.is_server_blocked_for_kind(
                     target.server_id.get(),
+                    &target.server_kind,
                     target.server_state,
                 ) {
                 submit_single_group_sync(state, &target)
@@ -316,12 +321,15 @@ pub(crate) async fn handle_view_open(
     }
 }
 
-/// Submit a singleflight background overview sync job when opening
-/// an empty remote group in `view.open`.
+/// Submit a singleflight background sync job when opening an empty
+/// NNTP or Maildir group in `view.open` or requesting `/ N`.
 pub(super) fn submit_single_group_sync(
     state: &Arc<DaemonState>,
     target: &GroupViewMeta,
 ) -> Option<u64> {
+    if target.server_kind == "maildir" {
+        return submit_single_maildir_sync(state, target);
+    }
     let resolved = state
         .nntp()
         .resolve_nntp_server(
@@ -397,6 +405,93 @@ pub(super) fn submit_single_group_sync(
                         Some(err.to_string()),
                     );
                     Err(err.to_string())
+                }
+            }
+        },
+    );
+    Some(job)
+}
+
+fn submit_single_maildir_sync(
+    state: &Arc<DaemonState>,
+    target: &GroupViewMeta,
+) -> Option<u64> {
+    let resolved = nnus_sync::resolve_maildir_server(
+        state.nntp(),
+        &target.server_name,
+        Some(&target.server_config),
+    )
+    .ok()?;
+    let st = Arc::clone(state);
+    let sid = target.server_id.get();
+    let gid = target.group_id;
+    let sname = target.server_name.clone();
+    let gname = target.group_name.clone();
+    let events = Arc::clone(&state.events);
+    let job = state.jobs.submit_singleflight(
+        sid,
+        ServerJobKind::SyncOverview,
+        Some(gname.clone()),
+        events,
+        move |job_id| async move {
+            let lock = st.jobs.server_sync_lock(sid);
+            let _guard = lock.lock().await;
+            let store = st.store.clone();
+            let gname_scan = gname.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                store
+                    .with_writer_and_reader(|w, r| {
+                        nnus_sync::sync_maildir_folder(
+                            w,
+                            r,
+                            &resolved,
+                            gid,
+                            &gname_scan,
+                            false,
+                        )
+                        .map_err(|e| {
+                            (
+                                crate::errors::map_sync_err_code(&e),
+                                e.to_string(),
+                            )
+                        })
+                    })
+                    .map_err(|(_, msg)| msg)
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            match res {
+                Ok(rep) => {
+                    st.set_server_runtime_state(sid, "opened", None);
+                    st.events.emit_sync_progress(
+                        nnus_proto::SyncProgressEvent {
+                            server: sname,
+                            group: gname,
+                            phase: "maildir".to_owned(),
+                            done: 1,
+                            total: 1,
+                        },
+                        true,
+                    );
+                    st.emit_counts_for_groups(&[gid.get()], true)
+                        .await;
+                    notify_group_updated(&st, gid).await;
+                    st.notify_index_dirty();
+                    Ok(Some(rep.added as u64))
+                }
+                Err(err) => {
+                    warn!(
+                        job = job_id,
+                        group = %gname,
+                        error = %err,
+                        "on-demand maildir view sync failed"
+                    );
+                    st.set_server_runtime_state(
+                        sid,
+                        "error",
+                        Some(err.clone()),
+                    );
+                    Err(err)
                 }
             }
         },

@@ -20,15 +20,16 @@ use nnus_store::{
     parse_rfc2822_timestamp, subj_hash,
 };
 
-pub(super) struct ParsedArticleHeaders {
-    pub(super) subject: String,
-    pub(super) author: String,
-    pub(super) date: Option<i64>,
-    pub(super) ref_mids: Vec<String>,
-    pub(super) refs_blob: Option<Vec<u8>>,
-    pub(super) refs_malformed: bool,
-    pub(super) subj_h: Option<i64>,
-    pub(super) lines: i64,
+pub(crate) struct ParsedArticleHeaders {
+    pub(crate) mid: String,
+    pub(crate) subject: String,
+    pub(crate) author: String,
+    pub(crate) date: Option<i64>,
+    pub(crate) ref_mids: Vec<String>,
+    pub(crate) refs_blob: Option<Vec<u8>>,
+    pub(crate) refs_malformed: bool,
+    pub(crate) subj_h: Option<i64>,
+    pub(crate) lines: i64,
 }
 
 /// Extract ordered normalized `<Message-ID>` tokens from the raw
@@ -38,7 +39,7 @@ pub fn extract_raw_reference_mids(raw: &[u8]) -> Vec<String> {
     parse_rfc5322_headers(raw, "").ref_mids
 }
 
-pub(super) fn parse_rfc5322_headers(
+pub(crate) fn parse_rfc5322_headers(
     raw: &[u8],
     fallback_mid: &str,
 ) -> ParsedArticleHeaders {
@@ -131,6 +132,7 @@ pub(super) fn parse_rfc5322_headers(
     };
 
     ParsedArticleHeaders {
+        mid: norm_mid.to_owned(),
         subject,
         author,
         date: parse_rfc2822_timestamp(&date_raw),

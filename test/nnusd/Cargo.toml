@@ -10,6 +10,7 @@ publish = false
 [dev-dependencies]
 nnus-core.workspace = true
 nnus-index.workspace = true
+nnus-maildir.workspace = true
 nnus-mime.workspace = true
 nnus-pack.workspace = true
 nnus-proto.workspace = true

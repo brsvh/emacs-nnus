@@ -120,6 +120,7 @@ pub(super) fn parse_server_kind(
     match raw.map(str::trim).unwrap_or("nntp") {
         "" | "nntp" => Ok(ServerKind::Nntp),
         "imap" => Ok(ServerKind::Imap),
+        "maildir" => Ok(ServerKind::Maildir),
         "rss" => Ok(ServerKind::Rss),
         "smtp" => Ok(ServerKind::Smtp),
         other => Err((
