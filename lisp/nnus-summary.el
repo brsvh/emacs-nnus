@@ -2750,13 +2750,6 @@ When NO-HISTORY is non-nil, update current article without pushing."
                  w))))
      (t nil))))
 
-(defun nnus-summary--displayed-aid ()
-  "Return the `aid' currently displayed in `*nnus-article*', or nil."
-  (let ((abuf (and (boundp 'nnus-article-buffer-name)
-                   (get-buffer nnus-article-buffer-name))))
-    (when (buffer-live-p abuf)
-      (buffer-local-value 'nnus-article--aid abuf))))
-
 (defun nnus-summary--article-showing-current-p ()
   "Return non-nil if `*nnus-article*' has loaded the row at point."
   (let ((aid (nnus-summary--aid-at-point))
@@ -5130,6 +5123,42 @@ day one, matching classic newsreader age limiting."
                  (nnus-ipc-should-wait-p t nil)))
        (> nnus-summary--total nnus-summary--async-view-threshold)))
 
+(defun nnus-summary--run-view-op-async
+    (method params status on-ok err-fallback)
+  "Dispatch view RPC METHOD with PARAMS asynchronously for current view.
+Displays STATUS while running, runs ON-OK with the decoded result when
+the view and sequence still match, or logs ERR-FALLBACK on RPC error."
+  (let* ((buf (current-buffer))
+         (vid nnus-summary--view)
+         (seq nnus-summary--view-op-seq))
+    (setq nnus-summary--status status)
+    (nnus-summary--repaint-header-in-place)
+    (nnus-ipc-call-async
+     method params
+     (lambda (res _blob)
+       (when (and (buffer-live-p buf)
+                  (eql vid (buffer-local-value
+                            'nnus-summary--view buf))
+                  (eql seq (buffer-local-value
+                            'nnus-summary--view-op-seq buf)))
+         (with-current-buffer buf
+           (setq nnus-summary--status nil)
+           (funcall on-ok res))))
+     (lambda (err)
+       (when (and (buffer-live-p buf)
+                  (eql vid (buffer-local-value
+                            'nnus-summary--view buf))
+                  (eql seq (buffer-local-value
+                            'nnus-summary--view-op-seq buf)))
+         (with-current-buffer buf
+           (setq nnus-summary--status nil)
+           (nnus-summary--repaint-header-in-place)
+           (message "nnus: %s"
+                    (or (plist-get err :msg)
+                        (plist-get err :code)
+                        err-fallback))))))
+    nil))
+
 (defun nnus-summary--report-limit-result (res)
   "Apply and announce `view.limit.push' result RES."
   (let ((unk (or (plist-get res :unknown) 0))
@@ -5151,40 +5180,13 @@ Returns the full daemon response plist (or nil when dispatched
 asynchronously on large views)."
   (unless nnus-summary--view
     (user-error "No active summary view"))
-  (let* ((buf (current-buffer))
-         (vid nnus-summary--view)
-         (params (append (list :view vid :op op) args)))
+  (let ((params (append (list :view nnus-summary--view :op op) args)))
     (setq nnus-summary--view-op-seq (1+ nnus-summary--view-op-seq))
     (if (and (nnus-summary--async-view-op-p)
              (not (member op '("insert-old" "insert-new"))))
-        (let ((seq nnus-summary--view-op-seq))
-          (setq nnus-summary--status "filtering...")
-          (nnus-summary--repaint-header-in-place)
-          (nnus-ipc-call-async
-           "view.limit.push" params
-           (lambda (res _blob)
-             (when (and (buffer-live-p buf)
-                        (eql vid (buffer-local-value
-                                  'nnus-summary--view buf))
-                        (eql seq (buffer-local-value
-                                  'nnus-summary--view-op-seq buf)))
-               (with-current-buffer buf
-                 (setq nnus-summary--status nil)
-                 (nnus-summary--report-limit-result res))))
-           (lambda (err)
-             (when (and (buffer-live-p buf)
-                        (eql vid (buffer-local-value
-                                  'nnus-summary--view buf))
-                        (eql seq (buffer-local-value
-                                  'nnus-summary--view-op-seq buf)))
-               (with-current-buffer buf
-                 (setq nnus-summary--status nil)
-                 (nnus-summary--repaint-header-in-place)
-                 (message "nnus: %s"
-                          (or (plist-get err :msg)
-                              (plist-get err :code)
-                              "Limit failed"))))))
-          nil)
+        (nnus-summary--run-view-op-async
+         "view.limit.push" params "filtering..."
+         #'nnus-summary--report-limit-result "Limit failed")
       (condition-case err
           (let ((res (car (nnus-ipc-call "view.limit.push" params))))
             (nnus-summary--report-limit-result res))
@@ -5664,43 +5666,18 @@ Applies results with KEEP-SCREEN-ROW and optional ON-DONE callback
 guarded by `nnus-summary--view-op-seq'."
   (unless nnus-summary--view
     (user-error "No active summary view"))
-  (let* ((buf (current-buffer))
-         (vid nnus-summary--view)
-         (params (append (list :view vid :op op) args))
-         (seq (setq nnus-summary--view-op-seq
-                    (1+ nnus-summary--view-op-seq))))
-    (setq nnus-summary--status "threading...")
-    (nnus-summary--repaint-header-in-place)
-    (nnus-ipc-call-async
-     "view.thread" params
-     (lambda (res _blob)
-       (when (and (buffer-live-p buf)
-                  (eql vid (buffer-local-value
-                            'nnus-summary--view buf))
-                  (eql seq (buffer-local-value
-                            'nnus-summary--view-op-seq buf)))
-         (with-current-buffer buf
-           (setq nnus-summary--status nil)
-           (if on-done
-               (funcall on-done res)
-             (when (eq (plist-get res :changed) t)
-               (nnus-summary--apply-thread-result
-                res keep-screen-row))
-             (nnus-summary--repaint-header-in-place)))))
-     (lambda (err)
-       (when (and (buffer-live-p buf)
-                  (eql vid (buffer-local-value
-                            'nnus-summary--view buf))
-                  (eql seq (buffer-local-value
-                            'nnus-summary--view-op-seq buf)))
-         (with-current-buffer buf
-           (setq nnus-summary--status nil)
-           (nnus-summary--repaint-header-in-place)
-           (message "nnus: %s"
-                    (or (plist-get err :msg)
-                        (plist-get err :code)
-                        "Thread operation failed"))))))
-    nil))
+  (setq nnus-summary--view-op-seq (1+ nnus-summary--view-op-seq))
+  (nnus-summary--run-view-op-async
+   "view.thread"
+   (append (list :view nnus-summary--view :op op) args)
+   "threading..."
+   (lambda (res)
+     (if on-done
+         (funcall on-done res)
+       (when (eq (plist-get res :changed) t)
+         (nnus-summary--apply-thread-result res keep-screen-row))
+       (nnus-summary--repaint-header-in-place)))
+   "Thread operation failed"))
 
 (defun nnus-summary--apply-thread-result
     (res &optional keep-screen-row)
@@ -5964,45 +5941,19 @@ When REVERSE is non-nil, invert the order.  EXTRA-HEADER names the
 target header when BY is \"extra\"."
   (unless nnus-summary--view
     (user-error "No active summary view"))
-  (let* ((buf (current-buffer))
-         (vid nnus-summary--view)
-         (params (list :view vid
-                       :by by
-                       :reverse (if reverse t :false)
-                       :case_fold (if case-fold-search t :false))))
+  (let ((params (list :view nnus-summary--view
+                      :by by
+                      :reverse (if reverse t :false)
+                      :case_fold (if case-fold-search t :false))))
     (when (and (stringp extra-header)
                (not (string-empty-p extra-header)))
       (setq params (plist-put params :header extra-header)))
     (setq nnus-summary--view-op-seq (1+ nnus-summary--view-op-seq))
     (if (nnus-summary--async-view-op-p)
-        (let ((seq nnus-summary--view-op-seq))
-          (setq nnus-summary--status "sorting...")
-          (nnus-summary--repaint-header-in-place)
-          (nnus-ipc-call-async
-           "view.sort" params
-           (lambda (res _blob)
-             (when (and (buffer-live-p buf)
-                        (eql vid (buffer-local-value
-                                  'nnus-summary--view buf))
-                        (eql seq (buffer-local-value
-                                  'nnus-summary--view-op-seq buf)))
-               (with-current-buffer buf
-                 (setq nnus-summary--status nil)
-                 (nnus-summary--apply-sort-result by res))))
-           (lambda (err)
-             (when (and (buffer-live-p buf)
-                        (eql vid (buffer-local-value
-                                  'nnus-summary--view buf))
-                        (eql seq (buffer-local-value
-                                  'nnus-summary--view-op-seq buf)))
-               (with-current-buffer buf
-                 (setq nnus-summary--status nil)
-                 (nnus-summary--repaint-header-in-place)
-                 (message "nnus: %s"
-                          (or (plist-get err :msg)
-                              (plist-get err :code)
-                              "Sort failed"))))))
-          nil)
+        (nnus-summary--run-view-op-async
+         "view.sort" params "sorting..."
+         (lambda (res) (nnus-summary--apply-sort-result by res))
+         "Sort failed")
       (let ((res (car (nnus-ipc-call "view.sort" params))))
         (nnus-summary--apply-sort-result by res)))))
 

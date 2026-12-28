@@ -128,5 +128,14 @@ Return the live daemon process once SOCK accepts connections."
     (when (processp proc)
       (accept-process-output nil 0.01))))
 
+(defun nnus-test-kill-buffers (&optional names)
+  "Kill live `*nnus-*' buffers listed in NAMES (or default UI buffers)."
+  (dolist (name (or names '("*nnus-article*" "*nnus-summary*"
+                            "*nnus-server*" "*nnus-browse*"
+                            "*nnus-category*" "*nnus-group*")))
+    (when-let* ((buf (get-buffer name)))
+      (when (buffer-live-p buf)
+        (kill-buffer buf)))))
+
 (provide 'nnus-test-helpers)
 ;;; nnus-test-helpers.el ends here

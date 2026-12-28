@@ -201,11 +201,7 @@
                       (should (= nnus-summary--total 1))
                       (should (eq nnus-summary--return-to 'server))
                       (nnus-summary-exit)))))))
-        (dolist (name '("*nnus-article*" "*nnus-summary*"
-                        "*nnus-server*" "*nnus-group*"))
-          (when-let* ((b (get-buffer name)))
-            (when (buffer-live-p b)
-              (kill-buffer b))))
+        (nnus-test-kill-buffers)
         (nnus-ipc-close-connection)
         (nnus-test-stop-daemon daemon)
         (delete-directory dir t)))))
