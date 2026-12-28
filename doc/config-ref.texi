@@ -205,9 +205,9 @@ Server names must match @code{[A-Za-z0-9._-]+} (non-empty, not
 @vtable @code
 @item kind
 String enum (default @code{"nntp"}).  Server protocol kind:
-@code{"nntp"} (read-only NNTP client), @code{"maildir"} (local
-external Maildir tree), or @code{"imap"}, @code{"rss"}, and
-@code{"smtp"} (reserved schema values).
+@code{"nntp"} (read-only NNTP client), @code{"imap"} (read-only IMAP
+incremental sync client), @code{"maildir"} (local external Maildir
+tree), or @code{"rss"} and @code{"smtp"} (reserved schema values).
 
 @item host
 DNS hostname or IP address of the upstream server.  Required for
@@ -235,25 +235,29 @@ Optional per-server override of @code{general.body_storage}
 advisory in @command{nnusctl config check} and @command{doctor}.
 
 @item port
-Optional integer (1--65535).  Defaults by @code{tls} mode: @code{563}
-for @code{implicit}, @code{119} for @code{starttls} or @code{none}.
+Optional integer (1--65535).  Defaults by @code{kind} and @code{tls}
+mode: NNTP uses @code{563} (@code{implicit}) or @code{119}
+(@code{starttls}/@code{none}); IMAP uses @code{993} (@code{implicit})
+or @code{143} (@code{starttls}/@code{none}).
 
 @item tls
 Optional string enum: @code{"implicit"} (immediate TLS on connect,
-e.g.@: port 563 or 443), @code{"starttls"} (plain connect with
-mandatory fail-closed RFC 4642 upgrade), or @code{"none"} (plaintext
-TCP).  Defaults to @code{"none"} for loopback hosts and
-@code{"implicit"} for remote hosts.
+e.g.@: port 563, 993, or 443), @code{"starttls"} (plain connect with
+mandatory fail-closed upgrade on ports 119 or 143), or @code{"none"}
+(plaintext TCP).  Defaults to @code{"none"} for loopback hosts,
+@code{"starttls"} for NNTP port 119 / IMAP port 143, and
+@code{"implicit"} otherwise.
 
 @item compress
-Optional string enum: @code{"auto"} (negotiate RFC 8054
-@code{COMPRESS DEFLATE} after authentication when advertised) or
-@code{"off"}.  Defaults to @code{"off"} for loopback hosts and
-@code{"auto"} for remote hosts.
+Optional string enum: @code{"auto"} (negotiate RFC 8054/4978
+@code{COMPRESS DEFLATE} after authentication when advertised),
+@code{"on"}, or @code{"off"}.  Defaults to @code{"off"} for loopback
+hosts and @code{"auto"} for remote hosts.
 
 @item read_only
 Boolean (default @code{true}).  Enforces compile-time and
-transport-layer read-only verb whitelisting on NNTP connections.
+transport-layer read-only verb whitelisting on NNTP and IMAP
+connections.
 
 @item allow_insecure_auth
 Boolean (default @code{false}).  By default, @code{AUTHINFO USER/PASS}
@@ -269,6 +273,22 @@ and @code{2} on remote servers).
 @item overview_depth
 Optional integer.  Per-server override of
 @code{general.default_overview_depth} (@code{0} = unlimited).
+
+@item idle
+Optional boolean for @code{kind = "imap"} (default @code{true}).
+Enables the background RFC 2177 @code{IDLE} push listener in
+@command{nnusd}, gated by @code{background_auth}.
+
+@item idle_mailboxes
+Optional array of mailbox names for @code{kind = "imap"} (default
+@code{["INBOX"]}).  Mailboxes monitored by the background @code{IDLE}
+listener.
+
+@item idle_renew_secs
+Optional integer for @code{kind = "imap"} (default @code{1500},
+range @code{1..=1740}).  Interval in seconds at which the daemon
+issues @code{DONE} and re-enters @code{IDLE} to stay within RFC 2177
+and NAT timeout ceilings.
 
 @item auth
 Optional @code{[servers.@var{name}.auth]} table specifying the

@@ -26,9 +26,17 @@ use super::general::{
     RefreshPolicy,
 };
 use super::redacted::{RedactedAuthConfig, RedactedServerConfig};
-use super::{is_loopback_host, validate_server_name};
+use super::{
+    is_loopback_host, validate_non_control, validate_server_name,
+};
 use crate::CoreError;
 use crate::xdg::expand_tilde_path;
+
+/// Default RFC 2177 IMAP `IDLE` renewal interval (25 minutes).
+pub const DEFAULT_IMAP_IDLE_RENEW_SECS: u64 = 1_500;
+
+/// Maximum RFC 2177 IMAP `IDLE` renewal interval (29 minutes).
+pub const MAX_IMAP_IDLE_RENEW_SECS: u64 = 1_740;
 
 const fn default_read_only() -> bool {
     true
@@ -247,6 +255,18 @@ pub struct ServerConfig {
     /// (`0` = disabled).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_active_interval_secs: Option<u64>,
+    /// Enable RFC 2177 background `IDLE` push listener (`kind =
+    /// "imap"` only; defaults to `true` for IMAP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle: Option<bool>,
+    /// Mailboxes watched by background IMAP `IDLE` (`kind = "imap"`
+    /// only; defaults to `["INBOX"]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_mailboxes: Option<Vec<String>>,
+    /// RFC 2177 `IDLE` re-issue interval in seconds (`1..=1740`,
+    /// `kind = "imap"` only; defaults to `1500`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_renew_secs: Option<u64>,
     /// Optional pluggable credential source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<AuthConfig>,
@@ -268,8 +288,9 @@ impl ServerConfig {
         if self.is_loopback() {
             return TlsMode::None;
         }
-        match self.port {
-            Some(119) => TlsMode::Starttls,
+        match (self.kind, self.port) {
+            (ServerKind::Nntp, Some(119))
+            | (ServerKind::Imap, Some(143)) => TlsMode::Starttls,
             _ => TlsMode::Implicit,
         }
     }
@@ -514,6 +535,35 @@ impl ServerConfig {
             .unwrap_or(general.auto_active_interval_secs)
     }
 
+    /// Return whether RFC 2177 background `IDLE` is enabled.
+    #[must_use]
+    pub fn effective_idle(&self) -> bool {
+        if self.kind != ServerKind::Imap {
+            return false;
+        }
+        self.idle.unwrap_or(true)
+    }
+
+    /// Return the list of mailboxes watched by background IMAP
+    /// `IDLE`.
+    #[must_use]
+    pub fn effective_idle_mailboxes(&self) -> Vec<String> {
+        if self.kind != ServerKind::Imap {
+            return Vec::new();
+        }
+        match &self.idle_mailboxes {
+            Some(list) if !list.is_empty() => list.clone(),
+            _ => vec!["INBOX".to_owned()],
+        }
+    }
+
+    /// Return the effective RFC 2177 `IDLE` renewal interval in
+    /// seconds.
+    #[must_use]
+    pub fn effective_idle_renew_secs(&self) -> u64 {
+        self.idle_renew_secs.unwrap_or(DEFAULT_IMAP_IDLE_RENEW_SECS)
+    }
+
     /// Validate all invariants for this server definition.
     ///
     /// # Errors
@@ -609,6 +659,37 @@ impl ServerConfig {
                 "servers.{name}.description_ttl_secs must be >= 1"
             )));
         }
+        if self.kind != ServerKind::Imap {
+            if self.idle.is_some()
+                || self.idle_mailboxes.is_some()
+                || self.idle_renew_secs.is_some()
+            {
+                return Err(CoreError::InvalidConfig(format!(
+                    concat!(
+                        "servers.{name}: idle, idle_mailboxes, and ",
+                        "idle_renew_secs are only valid when ",
+                        "kind = \"imap\""
+                    ),
+                    name = name
+                )));
+            }
+        } else {
+            let renew = self.effective_idle_renew_secs();
+            if renew == 0 || renew > MAX_IMAP_IDLE_RENEW_SECS {
+                return Err(CoreError::InvalidConfig(format!(
+                    concat!(
+                        "servers.{0}.idle_renew_secs ",
+                        "must be within 1..={1}"
+                    ),
+                    name, MAX_IMAP_IDLE_RENEW_SECS
+                )));
+            }
+            if let Some(mboxes) = &self.idle_mailboxes {
+                for mb in mboxes {
+                    validate_non_control(name, "idle_mailboxes", mb)?;
+                }
+            }
+        }
         if let Some(auth) = &self.auth {
             auth.validate(name)?;
             if self.effective_tls() == TlsMode::None
@@ -667,6 +748,12 @@ impl ServerConfig {
                 .effective_auto_sync_interval_secs(general),
             auto_active_interval_secs: self
                 .effective_auto_active_interval_secs(general),
+            idle: (self.kind == ServerKind::Imap)
+                .then(|| self.effective_idle()),
+            idle_mailboxes: (self.kind == ServerKind::Imap)
+                .then(|| self.effective_idle_mailboxes()),
+            idle_renew_secs: (self.kind == ServerKind::Imap)
+                .then(|| self.effective_idle_renew_secs()),
             auth: self.auth.as_ref().map(|a| RedactedAuthConfig {
                 provider: a.provider_name().to_owned(),
                 mode: a.mode(),

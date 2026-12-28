@@ -487,3 +487,69 @@ fn feeds_config_parses_validates_and_enforces_interval_floor()
     assert!(NnusConfig::parse_toml(dup_name).is_err());
     Ok(())
 }
+
+#[test]
+fn imap_server_config_defaults_and_validation()
+-> Result<(), CoreError> {
+    let raw = concat!(
+        "[servers.fastmail]\n",
+        "kind = \"imap\"\n",
+        "host = \"imap.fastmail.com\"\n",
+        "\n",
+        "[servers.starttls-imap]\n",
+        "kind = \"imap\"\n",
+        "host = \"mail.example.org\"\n",
+        "port = 143\n",
+        "idle = false\n",
+        "idle_mailboxes = [\"INBOX\", \"Work\"]\n",
+        "idle_renew_secs = 900\n",
+    );
+    let cfg = NnusConfig::parse_toml(raw)?;
+
+    let fm = cfg.server("fastmail").ok_or_else(|| {
+        CoreError::InvalidConfig("missing fastmail".to_owned())
+    })?;
+    assert_eq!(fm.kind, ServerKind::Imap);
+    assert_eq!(fm.effective_tls(), TlsMode::Implicit);
+    assert_eq!(fm.effective_port(), 993);
+    assert!(fm.effective_idle());
+    assert_eq!(fm.effective_idle_mailboxes(), vec!["INBOX"]);
+    assert_eq!(
+        fm.effective_idle_renew_secs(),
+        DEFAULT_IMAP_IDLE_RENEW_SECS
+    );
+    let red = fm.redacted(&cfg.general);
+    assert_eq!(red.idle, Some(true));
+    assert_eq!(
+        red.idle_renew_secs,
+        Some(DEFAULT_IMAP_IDLE_RENEW_SECS)
+    );
+
+    let st = cfg.server("starttls-imap").ok_or_else(|| {
+        CoreError::InvalidConfig("missing starttls-imap".to_owned())
+    })?;
+    assert_eq!(st.effective_tls(), TlsMode::Starttls);
+    assert_eq!(st.effective_port(), 143);
+    assert!(!st.effective_idle());
+    assert_eq!(st.effective_idle_mailboxes(), vec!["INBOX", "Work"]);
+    assert_eq!(st.effective_idle_renew_secs(), 900);
+
+    // Non-IMAP server rejects idle options.
+    let bad_nntp = concat!(
+        "[servers.n]\n",
+        "kind = \"nntp\"\n",
+        "host = \"127.0.0.1\"\n",
+        "idle = true\n",
+    );
+    assert!(NnusConfig::parse_toml(bad_nntp).is_err());
+
+    // Out-of-range idle_renew_secs rejected.
+    let bad_renew = concat!(
+        "[servers.i]\n",
+        "kind = \"imap\"\n",
+        "host = \"127.0.0.1\"\n",
+        "idle_renew_secs = 1800\n",
+    );
+    assert!(NnusConfig::parse_toml(bad_renew).is_err());
+    Ok(())
+}

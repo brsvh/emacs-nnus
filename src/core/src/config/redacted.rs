@@ -87,6 +87,15 @@ pub struct RedactedServerConfig {
     /// Effective periodic active-list refresh interval in seconds.
     #[serde(default)]
     pub auto_active_interval_secs: u64,
+    /// Effective IMAP `IDLE` enabled flag (`kind = "imap"` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle: Option<bool>,
+    /// Effective IMAP `IDLE` mailbox list (`kind = "imap"` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_mailboxes: Option<Vec<String>>,
+    /// Effective IMAP `IDLE` renewal interval (`kind = "imap"` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_renew_secs: Option<u64>,
     /// Redacted authentication summary when configured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth: Option<RedactedAuthConfig>,

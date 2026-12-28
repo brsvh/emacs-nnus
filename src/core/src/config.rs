@@ -50,8 +50,9 @@ pub use general::{
 };
 pub use redacted::{RedactedAuthConfig, RedactedServerConfig};
 pub use server::{
-    CompressMode, MaildirDeleteMode, MaildirLayout, ServerConfig,
-    ServerKind, TlsMode,
+    CompressMode, DEFAULT_IMAP_IDLE_RENEW_SECS,
+    MAX_IMAP_IDLE_RENEW_SECS, MaildirDeleteMode, MaildirLayout,
+    ServerConfig, ServerKind, TlsMode,
 };
 
 /// Top-level `config.toml` document.

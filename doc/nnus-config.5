@@ -136,8 +136,8 @@ Server names match
 and cannot be
 .BR local .
 .TP
-.BI kind " = \"nntp\" | \"maildir\""
-Protocol kind (\fBnntp\fR, \fBmaildir\fR; \fBimap\fR, \fBrss\fR, and
+.BI kind " = \"nntp\" | \"imap\" | \"maildir\""
+Protocol kind (\fBnntp\fR, \fBimap\fR, \fBmaildir\fR; \fBrss\fR and
 \fBsmtp\fR are accepted by the schema).
 .TP
 .BI host " = \"hostname\""
@@ -162,21 +162,21 @@ Using \fBmaildir\fR on an \fBnntp\fR server triggers a non-blocking
 inode and write-throughput warning.
 .TP
 .BI port " = N"
-Optional TCP port (defaults: \fB563\fR for \fBimplicit\fR TLS,
-\fB119\fR for \fBstarttls\fR or \fBnone\fR).
+Optional TCP port (defaults: NNTP \fB563\fR/\fB119\fR, IMAP
+\fB993\fR/\fB143\fR for \fBimplicit\fR vs. \fBstarttls\fR/\fBnone\fR).
 .TP
 .BI tls " = \"implicit\" | \"starttls\" | \"none\""
-Transport encryption mode (defaults to \fBnone\fR on loopback and
-\fBimplicit\fR on remote hosts).
+Transport encryption mode (defaults to \fBnone\fR on loopback,
+\fBstarttls\fR on NNTP 119 / IMAP 143, and \fBimplicit\fR otherwise).
 .TP
-.BI compress " = \"auto\" | \"off\""
-RFC 8054
+.BI compress " = \"auto\" | \"on\" | \"off\""
+RFC 8054/4978
 .B COMPRESS DEFLATE
 negotiation mode (defaults to \fBoff\fR on loopback and \fBauto\fR on
 remote hosts).
 .TP
 .BI read_only " = true"
-Enforce read-only NNTP transport verb whitelisting.
+Enforce read-only NNTP and IMAP transport verb whitelisting.
 .TP
 .BI allow_insecure_auth " = false"
 Allow
@@ -191,6 +191,18 @@ on loopback, \fB2\fR on remote hosts).
 .BI overview_depth " = N"
 Per-server override of
 .BR general.default_overview_depth .
+.TP
+.BI idle " = true"
+For \fBkind = "imap"\fR, enable background RFC 2177 \fBIDLE\fR push
+listening in \fBnnusd\fR (gated by \fBbackground_auth\fR).
+.TP
+.BI idle_mailboxes " = [\"INBOX\"]"
+For \fBkind = "imap"\fR, mailbox names monitored by background
+\fBIDLE\fR.
+.TP
+.BI idle_renew_secs " = 1500"
+For \fBkind = "imap"\fR, seconds before renewing \fBIDLE\fR
+(\fB1..=1740\fR).
 .TP
 .B Per-server policy overrides
 Any server may override

@@ -754,6 +754,9 @@ mod tests {
                 background_auth: None,
                 auto_sync_interval_secs: None,
                 auto_active_interval_secs: None,
+                idle: None,
+                idle_mailboxes: None,
+                idle_renew_secs: None,
                 auth: None,
             },
         );
@@ -790,6 +793,9 @@ mod tests {
                 background_auth: None,
                 auto_sync_interval_secs: None,
                 auto_active_interval_secs: None,
+                idle: None,
+                idle_mailboxes: None,
+                idle_renew_secs: None,
                 auth: None,
             },
         );

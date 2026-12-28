@@ -96,6 +96,22 @@ overview_depth = 0
 # delete_mode = "trash-flag"  # "trash-flag" or "unlink"
 # body_storage = "maildir"
 
+# Read-only IMAP mailbox server (IMAPS :993, CONDSTORE/QRESYNC/IDLE):
+# [servers.work-imap]
+# kind = "imap"
+# host = "imap.example.org"
+# port = 993
+# tls = "implicit"
+# compress = "auto"
+# read_only = true
+# idle = true
+# idle_mailboxes = ["INBOX"]
+# idle_renew_secs = 1500
+# [servers.work-imap.auth]
+# provider = "pass"
+# entry = "imap.example.org/<account>"
+# mode = "proactive"
+
 # Declarative RSS / Atom / JSON Feed subscriptions (commented out):
 # [[feeds]]
 # url = "https://planet.emacslife.com/atom.xml"

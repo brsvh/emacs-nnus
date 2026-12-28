@@ -1215,6 +1215,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "nnus-imap"
+version = "0.2.0"
+dependencies = [
+ "flate2",
+ "nnus-core",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
+ "serde",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
 name = "nnus-index"
 version = "0.2.0"
 dependencies = [
