@@ -120,6 +120,7 @@ EXTRA_DIST = \
 	src/ctl/src/lock.rs \
 	src/ctl/src/maildir.rs \
 	src/ctl/src/main.rs \
+	src/ctl/src/oplog.rs \
 	src/ctl/src/pack.rs \
 	src/ctl/src/pack/inspect.rs \
 	src/ctl/src/ping.rs \
@@ -138,10 +139,12 @@ EXTRA_DIST = \
 	src/daemon/src/article/get.rs \
 	src/daemon/src/article/part.rs \
 	src/daemon/src/article/raw.rs \
+	src/daemon/src/article/transfer.rs \
 	src/daemon/src/errors.rs \
 	src/daemon/src/events.rs \
 	src/daemon/src/feeds.rs \
 	src/daemon/src/groups.rs \
+	src/daemon/src/groups/lifecycle.rs \
 	src/daemon/src/groups/manage.rs \
 	src/daemon/src/groups/sync.rs \
 	src/daemon/src/imap_idle.rs \
@@ -152,6 +155,7 @@ EXTRA_DIST = \
 	src/daemon/src/lifecycle/persist.rs \
 	src/daemon/src/lifecycle/policy.rs \
 	src/daemon/src/main.rs \
+	src/daemon/src/oplog.rs \
 	src/daemon/src/refer.rs \
 	src/daemon/src/refer/plan.rs \
 	src/daemon/src/refer/remote.rs \

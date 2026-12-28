@@ -345,6 +345,7 @@ pub(crate) async fn handle_marks_apply(
     for &(sg, _) in &res.xref {
         changed_gids.push(sg);
     }
+    state.notify_oplog_dirty();
     state.emit_counts_for_groups(&changed_gids, true).await;
 
     let out = MarksApplyResult {

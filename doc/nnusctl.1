@@ -189,6 +189,27 @@ is given.
 [\fB\-\-db\fR \fIFILE\fR]
 Export configured feed groups and topic hierarchies as OPML 2.0 XML.
 .TP
+.B oplog status
+[\fB\-\-db\fR \fIFILE\fR] [\fB\-\-group\fR \fIGID\fR]
+[\fB\-\-state\fR \fISTATE\fR] [\fB\-\-limit\fR \fIN\fR]
+[\fB\-\-json\fR]
+Report
+.I sync_oplog
+queue statistics and rows filtered by optional group or state
+(\fBpending\fR, \fBinflight\fR, \fBdone\fR, \fBconflict\fR, or
+\fBfailed\fR).
+.TP
+.B oplog flush
+[\fB\-\-socket\fR \fIFILE\fR] [\fB\-\-db\fR \fIFILE\fR]
+[\fB\-\-config\fR \fIFILE\fR] [\fB\-\-group\fR \fIGID\fR]
+[\fB\-\-force\-offline\fR] [\fB\-\-json\fR]
+Drain pending
+.I sync_oplog
+write-back operations via a live
+.B nnusd
+socket or directly offline when no daemon holds
+.IR nnusd.lock .
+.TP
 .B db import-tsv
 .I FILE
 .B \-\-server

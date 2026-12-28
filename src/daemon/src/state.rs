@@ -30,8 +30,10 @@ use nnus_store::{
     SERVER_STATE_DISABLED, SERVER_STATE_ERROR, SERVER_STATE_OFFLINE,
     StoreError, StoreReader, StoreReaderPool, StoreWriter,
 };
-use nnus_sync::{BackendHub, FeedHttpClient, NntpRuntime};
-use tokio::sync::{Mutex as AsyncMutex, watch};
+use nnus_sync::{
+    BackendHub, FeedHttpClient, NntpRuntime, TransferContext,
+};
+use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 
 use crate::errors::map_store_err;
 use crate::events::EventHub;
@@ -203,6 +205,7 @@ impl StoreHandles {
 pub(crate) struct WorkerHub {
     pub(crate) search_index: Arc<StdMutex<Option<Arc<SearchIndex>>>>,
     pub(crate) index_wakeup: Arc<(StdMutex<bool>, Condvar)>,
+    pub(crate) oplog_wakeup: Arc<Notify>,
     pub(crate) shutdown_flag: Arc<AtomicBool>,
     pub(crate) maint_tx:
         StdMutex<Option<std::sync::mpsc::SyncSender<MaintTask>>>,
@@ -210,7 +213,8 @@ pub(crate) struct WorkerHub {
 
 impl WorkerHub {
     /// Create a worker hub holding the shutdown flag, index wakeup
-    /// channel, and optional maintenance thread sender.
+    /// channel, oplog drainer notifier, and optional maintenance
+    /// thread sender.
     pub(crate) fn new(
         maint_tx: Option<std::sync::mpsc::SyncSender<MaintTask>>,
     ) -> Self {
@@ -220,6 +224,7 @@ impl WorkerHub {
                 StdMutex::new(false),
                 Condvar::new(),
             )),
+            oplog_wakeup: Arc::new(Notify::new()),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
             maint_tx: StdMutex::new(maint_tx),
         }
@@ -347,6 +352,36 @@ impl DaemonState {
             *dirty = true;
             cvar.notify_one();
         }
+    }
+
+    pub(crate) fn notify_oplog_dirty(&self) {
+        self.workers.oplog_wakeup.notify_one();
+    }
+
+    pub(crate) async fn transfer_context(
+        &self,
+    ) -> Result<TransferContext, (RpcErrorCode, String)> {
+        let store = self.store.clone();
+        let writer =
+            tokio::task::spawn_blocking(move || store.writer())
+                .await
+                .map_err(|e| {
+                    (RpcErrorCode::InternalError, e.to_string())
+                })??;
+        let data_dir = self
+            .persistent_dir
+            .parent()
+            .or_else(|| self.db_path().parent())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        Ok(TransferContext {
+            runtime: Arc::clone(self.nntp()),
+            writer,
+            reader_pool: self.store.reader_pool().clone(),
+            data_dir,
+            persistent_dir: self.persistent_dir.clone(),
+            cache_dir: self.cache_pack_dir.clone(),
+        })
     }
 
     /// Run a heavy maintenance closure (expiry/compaction) on the

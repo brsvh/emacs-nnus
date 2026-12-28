@@ -61,6 +61,8 @@ pub(crate) enum ServerJobKind {
     /// Syndication feed discovery and conditional-GET poll
     /// (`feed.add` / periodic feed refresh).
     FeedPoll,
+    /// Writable mailbox expunge (`group.expunge`).
+    Expunge,
 }
 
 impl ServerJobKind {
@@ -77,6 +79,7 @@ impl ServerJobKind {
             Self::Expire => "expire",
             Self::PersistFetch => "persist-fetch",
             Self::FeedPoll => "feed-poll",
+            Self::Expunge => "expunge",
         }
     }
 }

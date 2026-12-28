@@ -229,6 +229,7 @@ async fn apply_article_selection(
         sel.marked_read,
     );
     if sel.marked_read {
+        state.notify_oplog_dirty();
         for (sg, saids) in &sel.xref_aids {
             state.views.apply_read_bit_for_group(
                 GroupId::new(*sg),

@@ -22,7 +22,10 @@ use nnus_proto::{
     ExpireRunParams, ExpireRunResult, GroupSelector, RawFrame,
     RpcErrorCode,
 };
-use nnus_sync::{ExpireConfig, run_local_expiry};
+use nnus_sync::{
+    ExpireConfig, MailExpiryReport, run_local_expiry,
+    run_writable_mail_expiry,
+};
 use serde_json::Value;
 
 use super::warn_if_needed;
@@ -55,6 +58,7 @@ pub(crate) async fn handle_expire_run(
         }
     };
 
+    let mail_targets = target_groups.clone();
     let run_once = {
         let st = Arc::clone(state);
         move || -> Result<
@@ -112,6 +116,36 @@ pub(crate) async fn handle_expire_run(
         if !rep.expired_aids.is_empty() {
             state.views.clear_fetched_bit_for_aids(&rep.expired_aids);
         }
+        let mail_rep = match state.transfer_context().await {
+            Ok(ctx) => {
+                let agent = state.nntp().config().agent;
+                match run_writable_mail_expiry(
+                    &ctx,
+                    &agent,
+                    &mail_targets,
+                    params.now,
+                    None,
+                )
+                .await
+                {
+                    Ok(m) => m,
+                    Err(err) => {
+                        return error_frame(
+                            Some(id),
+                            map_sync_err_code(&err),
+                            format!("mail expire failed: {err}"),
+                        );
+                    }
+                }
+            }
+            Err(_) => MailExpiryReport::default(),
+        };
+        if mail_rep.oplog_enqueued > 0 {
+            state.notify_oplog_dirty();
+        }
+        if mail_rep.mail_expired > 0 || mail_rep.mail_archived > 0 {
+            state.notify_index_dirty();
+        }
         return response_frame(
             id,
             &ExpireRunResult {
@@ -123,8 +157,8 @@ pub(crate) async fn handle_expire_run(
                 packs_deleted: rep.compaction.packs_deleted,
                 bytes_reclaimed: rep.compaction.bytes_reclaimed,
                 bytes_copied: rep.compaction.bytes_copied,
-                mail_expired: 0,
-                mail_archived: 0,
+                mail_expired: mail_rep.mail_expired,
+                mail_archived: mail_rep.mail_archived,
             },
             Vec::new(),
         );
@@ -148,7 +182,32 @@ pub(crate) async fn handle_expire_run(
                     .clear_fetched_bit_for_aids(&rep.expired_aids);
                 st_bg.notify_index_dirty();
             }
-            let count = rep.bodies_expired + rep.headers_forgotten;
+            let mail_rep = match st_bg.transfer_context().await {
+                Ok(ctx) => {
+                    let agent = st_bg.nntp().config().agent;
+                    run_writable_mail_expiry(
+                        &ctx,
+                        &agent,
+                        &mail_targets,
+                        params.now,
+                        None,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?
+                }
+                Err(_) => MailExpiryReport::default(),
+            };
+            if mail_rep.oplog_enqueued > 0 {
+                st_bg.notify_oplog_dirty();
+            }
+            if mail_rep.mail_expired > 0 || mail_rep.mail_archived > 0
+            {
+                st_bg.notify_index_dirty();
+            }
+            let count = rep.bodies_expired
+                + rep.headers_forgotten
+                + mail_rep.mail_expired
+                + mail_rep.mail_archived;
             Ok(Some(count as u64))
         },
     );

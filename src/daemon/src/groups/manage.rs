@@ -476,6 +476,9 @@ pub(crate) async fn handle_group_catchup(
 
     match res {
         Ok(Ok(rows)) => {
+            if !params.clear {
+                state.notify_oplog_dirty();
+            }
             let updated_gids: Vec<i64> =
                 rows.iter().map(|&(g, _)| g).collect();
             let store = state.store.clone();

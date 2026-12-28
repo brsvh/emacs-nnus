@@ -34,6 +34,7 @@ mod group;
 mod lifecycle;
 mod lock;
 mod maildir;
+mod oplog;
 mod pack;
 mod ping;
 mod refer;
@@ -97,6 +98,10 @@ fn print_help(out: &mut impl Write) {
     let _ = writeln!(
         out,
         "  maildir COMMAND  export or import standard Maildir folders"
+    );
+    let _ = writeln!(
+        out,
+        "  oplog COMMAND    inspect or flush sync_oplog write-back"
     );
     let _ = writeln!(
         out,
@@ -407,6 +412,7 @@ fn run(
         Some("rpc") => run_rpc(&args[1..], out, err),
         Some("pack") => pack::run(&args[1..], out, err),
         Some("maildir") => maildir::run_maildir(&args[1..], out, err),
+        Some("oplog") => oplog::run(&args[1..], out, err),
         Some("feed") => feed::run_feed(&args[1..], out, err),
         Some("db") => db::run_db(&args[1..], out, err),
         Some("group") => group::run_group(&args[1..], out, err),
@@ -617,6 +623,13 @@ mod tests {
             &["feed", "opml-import", "f.opml", "--db", ""],
             &["feed", "opml-export", "--out", ""],
             &["feed", "opml-export", "--db", ""],
+            &["oplog"],
+            &["oplog", "status", "--db", ""],
+            &["oplog", "status", "--state", "bogus"],
+            &["oplog", "status", "--limit", "0"],
+            &["oplog", "flush", "--socket", ""],
+            &["oplog", "flush", "--db", ""],
+            &["oplog", "flush", "--config", ""],
         ];
         for argv in cases {
             let args: Vec<String> =

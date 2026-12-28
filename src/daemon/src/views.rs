@@ -892,6 +892,67 @@ impl ViewManager {
     pub(super) fn count(&self) -> usize {
         self.lock_views().len()
     }
+
+    /// Return the owning `group_info.id` for `view_id` owned by
+    /// `session`, if open.
+    pub(crate) fn group_id_for_view(
+        &self,
+        view_id: u64,
+        session: &str,
+    ) -> Option<GroupId> {
+        let entry = self.get_owned(view_id, session)?;
+        let g = lock_entry(&entry);
+        Some(g.group_id)
+    }
+
+    /// Resolve Process/Prefix or explicit `aids` targets inside
+    /// `view_id` for `article.{move,copy,delete}`, consuming process
+    /// marks when the process-set branch matched and `clear_process`
+    /// is `true`.
+    pub(crate) fn resolve_transfer_targets(
+        &self,
+        view_id: u64,
+        session: &str,
+        targets: Option<&TargetsWire>,
+        explicit_aids: &[i64],
+        clear_process: bool,
+    ) -> Result<(GroupId, Vec<Aid>), (RpcErrorCode, String)> {
+        let Some(entry) = self.get_owned(view_id, session) else {
+            return Err((
+                RpcErrorCode::StaleView,
+                format!("view {view_id} is closed or invalid"),
+            ));
+        };
+        let mut g = lock_entry(&entry);
+        let gid = g.group_id;
+        if !explicit_aids.is_empty() {
+            let aids = explicit_aids
+                .iter()
+                .copied()
+                .filter(|&a| a > 0)
+                .map(Aid::new)
+                .collect();
+            return Ok((gid, aids));
+        }
+        let Some(snap) = g.ring.current_arc() else {
+            return Err((
+                RpcErrorCode::StaleView,
+                format!("view {view_id} has no active snapshot"),
+            ));
+        };
+        let default_targets = TargetsWire::default();
+        let tw = targets.unwrap_or(&default_targets);
+        let (resolved_u32, used_proc) =
+            resolve_wire_targets(&snap, tw, &g.process, false);
+        if clear_process && used_proc {
+            g.process.consume();
+        }
+        let aids = resolved_u32
+            .into_iter()
+            .map(|a| Aid::new(i64::from(a)))
+            .collect();
+        Ok((gid, aids))
+    }
 }
 
 pub(super) const fn map_mode(mode: ViewModeWire) -> ViewMode {

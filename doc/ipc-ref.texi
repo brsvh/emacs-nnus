@@ -165,7 +165,7 @@ Result: @code{enabled}, @code{root}, @code{session_quota_bytes},
 @code{sessions}, @code{evictions}, @code{evicted_bytes}.
 @end table
 
-@subheading Articles and Referral (4 Methods)
+@subheading Articles and Referral (7 Methods)
 
 @table @code
 @item article.get
@@ -246,9 +246,48 @@ Params: @code{aid} (required except in @code{"mid"} mode), @code{mode}
 @code{aids}, @code{target_aid}, @code{root}, @code{referred},
 @code{marked_absent}, @code{skipped_cooldown}, @code{truncated},
 @code{remote_absent}.  Async completions emit @code{article.referred}.
+
+@item article.move
+@cindex article.move (RPC)
+Move one or more articles between writable groups (@code{local},
+@code{maildir}, or @code{imap}), auto-creating the destination group
+when @code{create_target} is @code{true} (default).  Cross-backend
+moves to @code{local} archive groups durably write and commit the
+destination @file{.nnpk} persistent frame or managed Maildir file
+before queuing source @code{sync_oplog} removal.  Params: @code{view},
+@code{group}, @code{targets}, @code{aids}, @code{to_gid},
+@code{to_group}, @code{to_server}, @code{create_target},
+@code{clear_process}, @code{sync}.  Result: @code{resolved},
+@code{moved}, @code{target_gid}, @code{target_group},
+@code{created_target}, @code{queued_oplog}, @code{job}, @code{unread}.
+Rejects NNTP, RSS, and @code{read_only = true} servers with
+@code{read_only_server}.
+
+@item article.copy
+@cindex article.copy (RPC)
+Copy (@code{B c}), crosspost (@code{crosspost: true}, @code{B B}),
+import from file (@code{import_file}, @code{B i}), or import raw
+@acronym{RFC} 5322 bytes attached as the request frame binary blob
+(@code{B I}) into a writable group.  Params: @code{view}, @code{group},
+@code{targets}, @code{aids}, @code{to_gid}, @code{to_group},
+@code{to_server}, @code{crosspost}, @code{import_file},
+@code{create_target}, @code{clear_process}, @code{sync}.  Result:
+@code{resolved}, @code{copied}, @code{target_gid},
+@code{target_group}, @code{created_target}, @code{queued_oplog},
+@code{job}, @code{imported_aid}.
+
+@item article.delete
+@cindex article.delete (RPC)
+Delete one or more articles from a writable group (@code{B DEL}),
+removing local rows immediately and enqueuing asynchronous
+@code{sync_oplog} removal (Maildir @code{trash-flag}/@code{unlink} or
+@acronym{IMAP} @code{\Deleted} + @code{UID EXPUNGE}).  Params:
+@code{view}, @code{group}, @code{targets}, @code{aids},
+@code{clear_process}, @code{sync}.  Result: @code{resolved},
+@code{deleted}, @code{queued_oplog}, @code{job}, @code{unread}.
 @end table
 
-@subheading Groups and Synchronization (13 Methods)
+@subheading Groups and Synchronization (17 Methods)
 
 @table @code
 @item group.list
@@ -348,6 +387,38 @@ optionally triggering a singleflight refresh or killing them.  Params:
 @code{sid}, @code{refresh}, @code{max_cache_age_secs}, @code{kill}.
 Result: @code{bogus} (@code{[[gid, server, name], ...]}),
 @code{killed}, @code{jobs}, @code{refresh_skipped}.
+
+@item group.create
+@cindex group.create (RPC)
+Create a new writable folder, mailbox, or @code{local} archive group
+(@code{G m}).  Params: @code{server}, @code{name}, optional
+@code{kind}, optional @code{level} (default @code{3}).  Result:
+@code{gid}, @code{server}, @code{name}, @code{kind}, @code{level}.
+Rejects @code{nntp}, @code{rss}, @code{read_only = true}, and reserved
+@code{local} system group names (@code{drafts}, @code{queue}).
+
+@item group.rename
+@cindex group.rename (RPC)
+Rename an existing writable folder, mailbox, or @code{local} archive
+group (@code{G r}).  Params: @code{gid}, @code{new_name}.  Result:
+@code{gid}, @code{old_name}, @code{name}.
+
+@item group.delete
+@cindex group.delete (RPC)
+Delete a writable folder, mailbox, or @code{local} archive group
+(@code{G DEL} / Browse @kbd{@key{DELETE}}), clearing its pending
+@code{sync_oplog} rows and reconciling @code{global_marks}.  Refuses
+non-empty groups unless @code{force: true}.  Params: @code{gid},
+@code{force}, @code{sync}.  Result: @code{gid}, @code{deleted},
+@code{cleared_oplog}, @code{job}.
+
+@item group.expunge
+@cindex group.expunge (RPC)
+Permanently expunge trashed Maildir (@code{:2,...T}) files or
+@acronym{IMAP} @code{\Deleted} messages in a writable group
+(@code{G x}).  Dispatches a non-blocking singleflight job for remote
+@acronym{IMAP} unless @code{sync: true}.  Params: @code{gid},
+@code{sync}.  Result: @code{gid}, @code{expunged}, @code{job}.
 @end table
 
 @subheading Topics (7 Methods)

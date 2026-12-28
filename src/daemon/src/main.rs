@@ -35,6 +35,7 @@ mod groups;
 mod imap_idle;
 mod jobs;
 mod lifecycle;
+mod oplog;
 mod refer;
 mod rpc;
 mod runtime;

@@ -20,8 +20,12 @@ mod fetch;
 mod get;
 mod part;
 mod raw;
+mod transfer;
 
 pub(crate) use fetch::load_cached_raw_bytes;
 pub(crate) use get::handle_article_get;
 pub(crate) use part::handle_article_part;
 pub(crate) use raw::handle_article_raw;
+pub(crate) use transfer::{
+    handle_article_copy, handle_article_delete, handle_article_move,
+};

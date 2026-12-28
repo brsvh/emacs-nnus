@@ -226,6 +226,10 @@ pub(crate) async fn serve(
         config_reload_rx,
         shutdown_rx.clone(),
     );
+    let oplog_task = crate::oplog::spawn_oplog_worker(
+        Arc::clone(&state),
+        shutdown_rx.clone(),
+    );
     let index_worker_join = spawn_index_worker(Arc::clone(&state));
     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_SESSIONS));
     let mut tasks = JoinSet::new();
@@ -270,6 +274,7 @@ pub(crate) async fn serve(
     info!("nnusd shutting down");
     state.workers.shutdown_flag.store(true, Ordering::Release);
     state.notify_index_dirty();
+    state.notify_oplog_dirty();
     if let Ok(mut guard) = state.workers.maint_tx.lock() {
         let _ = guard.take();
     }
@@ -279,6 +284,8 @@ pub(crate) async fn serve(
     let _ =
         tokio::time::timeout(Duration::from_secs(2), imap_idle_task)
             .await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), oplog_task)
+        .await;
     let drain = async { while tasks.join_next().await.is_some() {} };
     if tokio::time::timeout(Duration::from_secs(2), drain)
         .await

@@ -46,7 +46,13 @@ pub(crate) fn map_sync_err_code(err: &SyncError) -> RpcErrorCode {
         match err {
             SyncError::Store(_) => RpcErrorCode::StoreError,
             SyncError::Pack(_) => RpcErrorCode::PackError,
-            SyncError::InvalidArg(_) => RpcErrorCode::InvalidParams,
+            SyncError::InvalidArg(_)
+            | SyncError::GroupNotEmpty(_) => {
+                RpcErrorCode::InvalidParams
+            }
+            SyncError::ReadOnlyServer(_) => {
+                RpcErrorCode::ReadOnlyServer
+            }
             _ => RpcErrorCode::SyncError,
         }
     }

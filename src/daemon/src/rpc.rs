@@ -25,14 +25,16 @@ use std::sync::Arc;
 use nnus_proto::{RawFrame, RpcErrorCode};
 
 use crate::article::{
-    handle_article_get, handle_article_part, handle_article_raw,
+    handle_article_copy, handle_article_delete, handle_article_get,
+    handle_article_move, handle_article_part, handle_article_raw,
 };
 use crate::errors::{error_frame, response_frame};
 use crate::feeds::handle_feed_add;
 use crate::groups::{
-    handle_group_backfill, handle_group_catchup,
-    handle_group_describe, handle_group_kill, handle_group_level,
-    handle_group_list, handle_group_move, handle_group_sort,
+    handle_group_backfill, handle_group_catchup, handle_group_create,
+    handle_group_delete, handle_group_describe, handle_group_expunge,
+    handle_group_kill, handle_group_level, handle_group_list,
+    handle_group_move, handle_group_rename, handle_group_sort,
     handle_group_subscribe, handle_group_yank, handle_sync_now,
 };
 use crate::lifecycle::{
@@ -243,6 +245,30 @@ impl MethodRegistry {
                 })
             }
         );
+        register_rpc!(
+            reg,
+            "article.move" => session handle_article_move
+        );
+        register_rpc!(
+            reg,
+            "article.copy" => custom |ctx, params, blob| {
+                Box::pin(async move {
+                    let sess_id = ctx.session_id.to_owned();
+                    handle_article_copy(
+                        ctx.id,
+                        params,
+                        blob,
+                        ctx.state,
+                        &sess_id,
+                    )
+                    .await
+                })
+            }
+        );
+        register_rpc!(
+            reg,
+            "article.delete" => session handle_article_delete
+        );
 
         // Groups & sync.
         register_rpc!(reg, "group.list" => state handle_group_list);
@@ -270,6 +296,22 @@ impl MethodRegistry {
             "group.catchup" => state handle_group_catchup
         );
         register_rpc!(reg, "group.bogus" => state handle_group_bogus);
+        register_rpc!(
+            reg,
+            "group.create" => state handle_group_create
+        );
+        register_rpc!(
+            reg,
+            "group.rename" => state handle_group_rename
+        );
+        register_rpc!(
+            reg,
+            "group.delete" => state handle_group_delete
+        );
+        register_rpc!(
+            reg,
+            "group.expunge" => state handle_group_expunge
+        );
 
         // Topics.
         register_rpc!(reg, "topic.list" => state handle_topic_list);

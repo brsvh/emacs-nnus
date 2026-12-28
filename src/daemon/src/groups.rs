@@ -16,6 +16,7 @@
 //! Group listing, description, sync, backfill, and group-management
 //! RPC handlers for `nnusd`.
 
+mod lifecycle;
 mod manage;
 mod sync;
 
@@ -32,6 +33,10 @@ use nnus_proto::{
 use nnus_store::{ServerRow, validate_group_level};
 use nnus_sync::BackendServerRef;
 
+pub(crate) use self::lifecycle::{
+    handle_group_create, handle_group_delete, handle_group_expunge,
+    handle_group_rename,
+};
 pub(crate) use self::manage::{
     handle_group_catchup, handle_group_kill, handle_group_level,
     handle_group_move, handle_group_sort, handle_group_subscribe,

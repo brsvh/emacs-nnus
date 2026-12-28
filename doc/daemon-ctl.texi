@@ -272,6 +272,21 @@ creation; supports @option{--level @var{n}}, @option{--interval
 (supporting @option{--out @var{file}}, @option{--title @var{title}},
 and @option{--db @var{file}}).
 
+@item oplog status [@var{options}]
+@itemx oplog flush [@var{options}]
+Inspect or drain the durable @code{sync_oplog} write-back queue for
+writable @acronym{IMAP} and Maildir servers.  @code{oplog status}
+reports queue counts across @code{pending}, @code{inflight},
+@code{done}, @code{conflict}, and @code{failed} states and lists
+matching rows (supporting @option{--db @var{file}}, @option{--group
+@var{gid}}, @option{--state @var{state}}, @option{--limit @var{n}},
+and @option{--json}).  @code{oplog flush} drains pending entries via a
+running @command{nnusd} socket (@option{--socket @var{file}}) or
+offline when no daemon holds @file{nnusd.lock} (supporting
+@option{--db @var{file}}, @option{--config @var{file}},
+@option{--group @var{gid}}, @option{--force-offline}, and
+@option{--json}).
+
 @item db import-tsv @var{file} --server @var{name} [@var{options}]
 Batch-import tab-separated overview lines into @file{meta.sqlite}
 through the single-writer @code{STRICT} store engine and incrementally

@@ -32,6 +32,7 @@ use nnus_sync::write_config_atomic;
 use serde_json::Value;
 
 use crate::errors::{error_frame, map_sync_err_code, response_frame};
+use crate::oplog::drain_oplog_for_daemon;
 use crate::state::DaemonState;
 
 fn category_to_wire(
@@ -279,6 +280,9 @@ pub(crate) async fn handle_agent_policy(
             }
             state.nntp().replace_config(cfg.clone());
             state.notify_config_reload();
+            if next {
+                state.notify_oplog_dirty();
+            }
             let res = build_policy_result(state, &cfg);
             response_frame(id, &res, Vec::new())
         }
@@ -361,6 +365,9 @@ pub(crate) async fn handle_agent_policy(
                 next_rt_state,
                 None,
             );
+            if !next_offline {
+                state.notify_oplog_dirty();
+            }
             let cfg = state.nntp().config();
             let mut res = build_policy_result(state, &cfg);
             res.sid = Some(srv.id);
@@ -497,6 +504,16 @@ pub(crate) async fn handle_agent_policy(
             }
             if let Some(v) = params.forget_after_days {
                 entry.forget_after_days = v;
+            }
+            if let Some(ref target) = params.mail_expiry_target {
+                let t = target.trim();
+                entry.mail_expiry_target = if t.is_empty()
+                    || t.eq_ignore_ascii_case("none")
+                {
+                    None
+                } else {
+                    Some(t.to_owned())
+                };
             }
             if let Some(mut gnames) = params.group_names {
                 gnames.retain(|g| !g.trim().is_empty());
@@ -782,9 +799,20 @@ pub(crate) async fn handle_agent_policy(
                         .to_owned(),
                 );
             }
+            let rep = match drain_oplog_for_daemon(state, None).await
+            {
+                Ok(r) => r,
+                Err(msg) => {
+                    return error_frame(
+                        Some(id),
+                        RpcErrorCode::SyncError,
+                        format!("sync-flags failed: {msg}"),
+                    );
+                }
+            };
             let cfg = state.nntp().config();
             let mut res = build_policy_result(state, &cfg);
-            res.synced_flags = 0;
+            res.synced_flags = rep.rows_completed + rep.rows_conflict;
             response_frame(id, &res, Vec::new())
         }
     }

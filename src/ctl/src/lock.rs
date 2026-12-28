@@ -139,7 +139,9 @@ mod tests {
         let explicit = dir.join("explicit.sqlite");
         ensure_no_active_daemon_for_default_db(Some(&explicit))?;
 
-        // Releasing exclusive lock allows probe again.
+        // Explicitly unlock before dropping so a concurrent test
+        // child `fork()` cannot briefly retain the `flock`.
+        holder.unlock().map_err(|e| e.to_string())?;
         drop(holder);
         probe_daemon_lock(&lock_path)?;
 
