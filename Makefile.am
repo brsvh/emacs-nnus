@@ -16,6 +16,7 @@ dist_lisp_LISP = \
 	lisp/nnus-faces.el \
 	lisp/nnus-group.el \
 	lisp/nnus-ipc.el \
+	lisp/nnus-mime.el \
 	lisp/nnus-server.el \
 	lisp/nnus-summary.el \
 	lisp/nnus-topic.el \

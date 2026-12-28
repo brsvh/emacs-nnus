@@ -29,13 +29,15 @@
 ;;; Code:
 
 (require 'browse-url)
-(require 'nnus-util)
 (require 'button)
 (require 'cl-lib)
 (require 'mail-extr)
+(require 'nnus-article)
 (require 'nnus-category)
 (require 'nnus-faces)
 (require 'nnus-ipc)
+(require 'nnus-mime)
+(require 'nnus-util)
 (require 'nnus-window)
 (require 'seq)
 (require 'subr-x)
@@ -43,112 +45,6 @@
 (require 'time-date)
 (require 'wid-edit)
 
-(declare-function nnus-article-display "nnus-article"
-                  (summary-buf aid &rest args))
-(declare-function nnus-article-close "nnus-article" ())
-(declare-function nnus-article-collect-urls "nnus-article" ())
-(declare-function nnus-article--refresh-buffer "nnus-article"
-                  (&optional buffer preserve-pos))
-(declare-function nnus-article-install-delegation "nnus-article" ())
-(declare-function nnus-article--apply-caesar "nnus-article"
-                  (&optional arg))
-(declare-function nnus-article--toggle-wash-bool "nnus-article"
-                  (key label &optional arg))
-(declare-function nnus-article--apply-headers-mode "nnus-article"
-                  (mode))
-(declare-function nnus-article--wash-context "nnus-article" ())
-(declare-function nnus-article--redisplay-washed "nnus-article"
-                  (ctx &optional preserve-pos))
-(declare-function nnus-article--reply-bytes "nnus-article" (reply))
-(declare-function nnus-article--pipe-bytes-to-command "nnus-article"
-                  (bytes command &optional out))
-(declare-function nnus-article--default-part-filename "nnus-article"
-                  (aid part))
-(declare-function nnus-article--sync-saved-mark "nnus-article"
-                  (sum aid res))
-(declare-function nnus-article--read-charset "nnus-article"
-                  (prompt))
-(defvar nnus-article-verbose-headers)
-(defvar nnus-article-save-directory)
-(defvar nnus-article--buttonize-body)
-(defvar nnus-article--mime-buttons-all)
-(defvar nnus-article--wash)
-
-(eval-and-compile
-  (dolist (fn '(nnus-article-remove-leading-whitespace
-                nnus-article-strip-trailing-space
-                nnus-article-strip-leading-space
-                nnus-article-strip-all-blank-lines
-                nnus-article-strip-blank-lines
-                nnus-article-strip-multiple-blank-lines
-                nnus-article-strip-leading-blank-lines
-                nnus-article-remove-trailing-blank-lines
-                nnus-article-date-user
-                nnus-article-date-iso8601
-                nnus-article-date-original
-                nnus-article-date-lapsed
-                nnus-article-date-english
-                nnus-article-date-local
-                nnus-article-date-ut
-                nnus-article-view-all-parts
-                nnus-article-buttonize-attachments-in-header
-                nnus-article-decode-charset
-                nnus-article-decode-mime-words
-                nnus-article-toggle-fonts
-                nnus-article-show-images
-                nnus-article-remove-images
-                nnus-article-emojize-symbols
-                nnus-article-fold-newsgroups
-                nnus-article-unfold-headers
-                nnus-article-fold-headers
-                nnus-article-highlight-signature
-                nnus-article-highlight-citation
-                nnus-article-highlight-headers
-                nnus-article-highlight
-                nnus-article-hide-citation-maybe
-                nnus-article-hide-pem
-                nnus-article-strip-banner
-                nnus-article-hide-list-identifiers
-                nnus-article-hide-citation-in-followups
-                nnus-article-hide-citation
-                nnus-article-hide-signature
-                nnus-article-hide-boring-headers
-                nnus-article-hide-headers
-                nnus-article-hide
-                nnus-article-outlook-deuglify
-                nnus-article-outlook-rearrange-citation
-                nnus-article-outlook-repair-attribution
-                nnus-article-outlook-unwrap-lines
-                nnus-article-treat-non-ascii
-                nnus-article-treat-smartquotes
-                nnus-article-strip-headers-in-body
-                nnus-article-wash-html
-                nnus-article-treat-ansi-sequences
-                nnus-article-decode-hz
-                nnus-article-de-base64-unreadable
-                nnus-article-de-quoted-unreadable
-                nnus-article-remove-cr
-                nnus-article-capitalize-sentences
-                nnus-article-toggle-truncate-lines
-                nnus-article-fill-long-lines
-                nnus-article-fill-cited-article
-                nnus-article-emphasize
-                nnus-article-treat-overstrike
-                nnus-article-add-buttons-to-head
-                nnus-article-add-buttons
-                nnus-article-view-part
-                nnus-article-jump-to-part
-                nnus-article-save-part
-                nnus-article-save-part-and-strip
-                nnus-article-copy-part
-                nnus-article-inline-part
-                nnus-article-view-part-externally
-                nnus-article-view-part-as-type
-                nnus-article-view-part-as-charset
-                nnus-article-pipe-part
-                nnus-article-browse-html-article))
-    (unless (fboundp fn)
-      (autoload fn "nnus-article" nil t))))
 (declare-function nnus-version "nnus" ())
 (declare-function nnus-group-next-unread-group "nnus-group"
                   (&optional n))
@@ -286,12 +182,6 @@ Used by `nnus-summary-limit-to-display-predicate' (`/ p') when
 non-nil.  Accepts strings (`\"all\"', `\"default\"', `\"unread\"',
 `\"ticked\"', etc.), integers, or combinator vectors such as
 `[\"or\" \"ticked\" \"replied\"]'.")
-
-(defvar nnus-article-buffer-name)
-(defvar nnus-article-display-buttonized)
-(defvar nnus-article--headers-mode)
-(defvar nnus-article--aid)
-(defvar nnus-article--status)
 
 (defvar nnus-summary-buffer-name "*nnus-summary*"
   "Name of the nnus Summary buffer.")
@@ -2736,14 +2626,11 @@ When NO-HISTORY is non-nil, update current article without pushing."
 (defun nnus-summary--article-showing-current-p ()
   "Return non-nil if `*nnus-article*' has loaded the row at point."
   (let ((aid (nnus-summary--aid-at-point))
-        (awin (nnus-summary--article-window nil))
-        (abuf (and (boundp 'nnus-article-buffer-name)
-                   (get-buffer nnus-article-buffer-name))))
+        (awin (nnus-summary--article-window nil)))
     (and aid
          (window-live-p awin)
-         (buffer-live-p abuf)
-         (eql aid (buffer-local-value 'nnus-article--aid abuf))
-         (null (buffer-local-value 'nnus-article--status abuf)))))
+         (eql aid (nnus-article-current-aid))
+         (nnus-article-ready-p))))
 
 (defun nnus-summary-select-article
     (&optional all-headers force raw charset no-history sync on-ready)
@@ -2753,7 +2640,6 @@ even when already shown; RAW requests raw RFC 5322 source; CHARSET
 overrides MIME charset decoding; NO-HISTORY skips history push; SYNC
 forces synchronous fetch; ON-READY runs when article display finishes."
   (interactive)
-  (require 'nnus-article)
   (let ((aid (nnus-summary--aid-at-point)))
     (unless aid
       (user-error "No article on current line"))
@@ -2770,9 +2656,7 @@ forces synchronous fetch; ON-READY runs when article display finishes."
       (if already
           (when-let* ((abuf (get-buffer nnus-article-buffer-name)))
             (when (and (functionp on-ready)
-                       (buffer-live-p abuf)
-                       (null (buffer-local-value
-                              'nnus-article--status abuf)))
+                       (nnus-article-ready-p abuf))
               (funcall on-ready abuf)))
         (nnus-summary--record-article-history aid no-history)
         (nnus-article-display
@@ -3272,7 +3156,6 @@ prompt for a charset override.  With a single prefix argument,
 display all headers without folding; with a double prefix argument,
 display raw RFC 5322 source."
   (interactive "P")
-  (require 'nnus-article)
   (let ((aid (nnus-summary--aid-at-point)))
     (unless aid
       (user-error "No article on current line"))
@@ -3282,7 +3165,7 @@ display raw RFC 5322 source."
                           0)))
       (cond
        ((integerp arg)
-        (let ((cs (nnus-article--read-charset "Charset override: ")))
+        (let ((cs (nnus-mime-read-charset "Charset override: ")))
           (nnus-article-display
            (current-buffer) aid
            :select nil
@@ -3325,24 +3208,19 @@ display raw RFC 5322 source."
   "Toggle between standard and full RFC 5322 headers in Article.
 Positive ARG forces full headers; negative ARG forces standard."
   (interactive "P")
-  (require 'nnus-article)
-  (let* ((abuf (get-buffer nnus-article-buffer-name))
-         (cur (if (buffer-live-p abuf)
-                  (buffer-local-value 'nnus-article--headers-mode abuf)
-                (if nnus-article-verbose-headers 'all 'standard)))
+  (let* ((cur (nnus-article-headers-mode))
          (next (cond
                 ((and (integerp arg) (> arg 0)) 'all)
                 ((and (integerp arg) (< arg 0)) 'standard)
                 ((eq cur 'all) 'standard)
                 (t 'all))))
-    (nnus-article--apply-headers-mode next)
+    (nnus-article-apply-headers-mode next)
     (message "Article headers: %s" next)))
 
 (defun nnus-summary-verbose-headers (&optional arg)
   "Toggle permanent full RFC 5322 header display (`W v').
 With prefix ARG, positive enables and non-positive disables."
   (interactive "P")
-  (require 'nnus-article)
   (let ((next (cond
                ((null arg) (not nnus-article-verbose-headers))
                ((eq arg '-) nil)
@@ -3351,7 +3229,7 @@ With prefix ARG, positive enables and non-positive disables."
     (setq nnus-article-verbose-headers next)
     (when (or (nnus-summary--aid-at-point)
               (get-buffer nnus-article-buffer-name))
-      (nnus-article--apply-headers-mode (if next 'all 'standard)))
+      (nnus-article-apply-headers-mode (if next 'all 'standard)))
     (message "Permanent verbose headers: %s" (if next "on" "off"))
     next))
 
@@ -3359,29 +3237,25 @@ With prefix ARG, positive enables and non-positive disables."
   "Rotate the current article with a Caesar cipher.
 Defaults to ROT13; optional numeric prefix ARG sets the shift."
   (interactive "P")
-  (require 'nnus-article)
-  (nnus-article--apply-caesar arg))
+  (nnus-article-apply-caesar arg))
 
 (defun nnus-summary-idna-message (&optional arg)
   "Toggle decoding IDNA (`xn--') domains in current article (`W i').
 With prefix ARG, positive enables and non-positive disables."
   (interactive "P")
-  (require 'nnus-article)
-  (nnus-article--toggle-wash-bool :idna "IDNA decode" arg))
+  (nnus-article-toggle-wash-bool :idna "IDNA decode" arg))
 
 (defun nnus-summary-morse-message (&optional arg)
   "Toggle decoding Morse code in the current article (`W m').
 With prefix ARG, positive enables and non-positive disables."
   (interactive "P")
-  (require 'nnus-article)
-  (nnus-article--toggle-wash-bool :morse "Morse decode" arg))
+  (nnus-article-toggle-wash-bool :morse "Morse decode" arg))
 
 (defun nnus-summary-stop-page-breaking (&optional arg)
   "Toggle removing form-feed page breaks (`W l').
 With prefix ARG, positive enables and non-positive disables."
   (interactive "P")
-  (require 'nnus-article)
-  (nnus-article--toggle-wash-bool
+  (nnus-article-toggle-wash-bool
    :stop_page_break "Stop page breaking" arg))
 
 (defun nnus-summary-select-article-buffer ()
@@ -3646,7 +3520,6 @@ With SECONDARY non-nil, use `browse-url-secondary-browser-function'."
 With prefix argument SECONDARY, open with
 `browse-url-secondary-browser-function'."
   (interactive "P")
-  (require 'nnus-article)
   (if (nnus-summary--article-showing-current-p)
       (nnus-summary--pick-and-browse-url secondary)
     (nnus-summary-select-article
@@ -3657,15 +3530,9 @@ With prefix argument SECONDARY, open with
 (defun nnus-summary-toggle-display-buttonized ()
   "Toggle clickable URL and fold buttons in `*nnus-article*'."
   (interactive)
-  (require 'nnus-article)
   (setq nnus-article-display-buttonized
         (not nnus-article-display-buttonized))
-  (when-let* ((abuf (get-buffer nnus-article-buffer-name)))
-    (when (buffer-live-p abuf)
-      (with-current-buffer abuf
-        (setq nnus-article--buttonize-body
-              nnus-article-display-buttonized))
-      (nnus-article--refresh-buffer abuf t)))
+  (nnus-article-set-buttonize-body nnus-article-display-buttonized)
   (message "Article buttonizing %s"
            (if nnus-article-display-buttonized "enabled" "disabled")))
 
@@ -4610,7 +4477,6 @@ marks (pushed and cleared) > current article."
 
 (defun nnus-summary--default-save-file (format)
   "Compute a default filename for saving in FORMAT."
-  (require 'nnus-article)
   (let* ((dir (or nnus-article-save-directory default-directory))
          (base (if (and (stringp nnus-summary--group-name)
                         (not (string-empty-p nnus-summary--group-name)))
@@ -4637,52 +4503,11 @@ marks (pushed and cleared) > current article."
             found))
         aids)))
 
-(defun nnus-summary--save-articles-async
-    (buf aids idx format append final total-bytes first)
-  "Asynchronously save AIDS from IDX into FINAL using FORMAT in BUF.
-APPEND, TOTAL-BYTES, and FIRST track batch append and byte totals."
-  (if (>= idx (length aids))
-      (message "Saved %d article%s to %s (%d bytes)"
-               (length aids) (if (= (length aids) 1) "" "s")
-               final total-bytes)
-    (let* ((aid (aref aids idx))
-           (eff-append (or append (not first)))
-           (view (and (buffer-live-p buf)
-                      (buffer-local-value 'nnus-summary--view buf)))
-           (gid (and (buffer-live-p buf)
-                     (buffer-local-value 'nnus-summary--gid buf)))
-           (params (list :aid aid
-                         :op "save"
-                         :format format
-                         :dest final
-                         :append (if eff-append t :false)
-                         :mark_saved t
-                         :fetch t)))
-      (when view
-        (setq params (plist-put params :view view)))
-      (when gid
-        (setq params (plist-put params :group gid)))
-      (nnus-ipc-call-async
-       "article.part" params
-       (lambda (res _blob)
-         (when (buffer-live-p buf)
-           (nnus-article--sync-saved-mark buf aid res))
-         (nnus-summary--save-articles-async
-          buf aids (1+ idx) format append final
-          (+ total-bytes (or (plist-get res :bytes) 0))
-          nil))
-       (lambda (err)
-         (message "nnus: save failed for article %d: %s"
-                  aid (or (plist-get err :msg)
-                          (plist-get err :code)
-                          "error")))))))
-
 (defun nnus-summary--save-articles-with-format
     (format append &optional arg filename)
   "Save Process/Prefix articles for ARG in FORMAT to FILENAME.
 When APPEND is non-nil, append to FILENAME; when nil, overwrite on the
 first article and append subsequent articles in the batch."
-  (require 'nnus-article)
   (let* ((aids (nnus-summary--resolve-work-aids arg))
          (def-file (nnus-summary--default-save-file format))
          (def-dir (file-name-directory def-file))
@@ -4699,45 +4524,11 @@ first article and append subsequent articles in the batch."
                 def-dir def-file nil def-name))))
          (final (if (file-directory-p dest)
                     (expand-file-name def-name dest)
-                  dest))
-         (do-async
-          (and (not (and (fboundp 'nnus-ipc-should-wait-p)
-                         (nnus-ipc-should-wait-p t nil)))
-               (not (nnus-summary--aids-all-fetched-p aids)))))
-    (if do-async
-        (progn
-          (message "Saving %d article%s to %s in background..."
-                   (length aids) (if (= (length aids) 1) "" "s")
-                   final)
-          (nnus-summary--save-articles-async
-           (current-buffer) aids 0 format append final 0 t)
-          final)
-      (let ((total-bytes 0)
-            (first t))
-        (seq-doseq (aid aids)
-          (let* ((eff-append (or append (not first)))
-                 (params (list :aid aid
-                               :op "save"
-                               :format format
-                               :dest final
-                               :append (if eff-append t :false)
-                               :mark_saved t
-                               :fetch t)))
-            (when nnus-summary--view
-              (setq params (plist-put params :view nnus-summary--view)))
-            (when nnus-summary--gid
-              (setq params (plist-put params :group nnus-summary--gid)))
-            (let* ((reply (nnus-ipc-call "article.part" params))
-                   (res (car reply)))
-              (setq total-bytes (+ total-bytes
-                                   (or (plist-get res :bytes) 0))
-                    first nil)
-              (nnus-article--sync-saved-mark
-               (current-buffer) aid res))))
-        (message "Saved %d article%s to %s (%d bytes)"
-                 (length aids) (if (= (length aids) 1) "" "s")
-                 final total-bytes)
-        final))))
+                  dest)))
+    (nnus-mime-save-articles
+     (current-buffer) nnus-summary--view nnus-summary--gid
+     aids format append final
+     (nnus-summary--aids-all-fetched-p aids))))
 
 ;;;###autoload
 (defun nnus-summary-save-article (&optional arg filename)
@@ -4780,34 +4571,12 @@ Overwrites FILENAME when it already exists."
   (interactive "P")
   (nnus-summary--save-articles-with-format "body" nil arg filename))
 
-(defun nnus-summary--pipe-articles-async (aids idx fmt cmd chunks)
-  "Fetch AIDS asynchronously from IDX in FMT and pipe CHUNKS to CMD."
-  (if (>= idx (length aids))
-      (let ((payload (apply #'concat (nreverse chunks))))
-        (nnus-article--pipe-bytes-to-command payload cmd))
-    (let ((aid (aref aids idx)))
-      (nnus-ipc-call-async
-       "article.part"
-       (list :aid aid :op "pipe" :format fmt :fetch t)
-       (lambda (res blob)
-         (let ((got (nnus-article--reply-bytes (cons res blob))))
-           (if (eq (car got) 'notice)
-               (message "%s" (cdr got))
-             (nnus-summary--pipe-articles-async
-              aids (1+ idx) fmt cmd (cons (cdr got) chunks)))))
-       (lambda (err)
-         (message "nnus: pipe fetch failed for article %d: %s"
-                  aid (or (plist-get err :msg)
-                          (plist-get err :code)
-                          "error")))))))
-
 ;;;###autoload
 (defun nnus-summary-pipe-output (&optional arg command)
   "Pipe Process/Prefix articles for ARG into shell COMMAND (`|', `O p').
 Honors `nnus-summary-pipe-output-default-command' and symbolic prefix
 `r' (raw full RFC 5322 headers)."
   (interactive "P")
-  (require 'nnus-article)
   (let* ((aids (nnus-summary--resolve-work-aids arg))
          (cmd (or command
                   nnus-summary-pipe-output-default-command
@@ -4817,119 +4586,11 @@ Honors `nnus-summary-pipe-output-default-command' and symbolic prefix
                            (if (= (length aids) 1) "" "s")))))
          (fmt (if (memq nnus-summary--symbolic-arg '(?b b))
                   "body"
-                "raw"))
-         (do-async
-          (and (not (and (fboundp 'nnus-ipc-should-wait-p)
-                         (nnus-ipc-should-wait-p t nil)))
-               (not (nnus-summary--aids-all-fetched-p aids)))))
+                "raw")))
     (when (string-empty-p (string-trim cmd))
       (user-error "Shell command must not be empty"))
-    (if do-async
-        (progn
-          (message "Fetching %d article%s for pipe in background..."
-                   (length aids) (if (= (length aids) 1) "" "s"))
-          (nnus-summary--pipe-articles-async aids 0 fmt cmd nil)
-          'pending)
-      (let ((chunks nil))
-        (seq-doseq (aid aids)
-          (let* ((reply (nnus-ipc-call
-                         "article.part"
-                         (list :aid aid
-                               :op "pipe"
-                               :format fmt
-                               :fetch t)))
-                 (got (nnus-article--reply-bytes reply)))
-            (when (eq (car got) 'notice)
-              (user-error "%s" (cdr got)))
-            (push (cdr got) chunks)))
-        (let ((payload (apply #'concat (nreverse chunks))))
-          (nnus-article--pipe-bytes-to-command payload cmd))))))
-
-(defun nnus-summary--unique-part-path (dir name)
-  "Return a non-colliding file path for NAME inside DIR."
-  (let* ((cand (expand-file-name name dir))
-         (stem (file-name-sans-extension name))
-         (ext (file-name-extension name t))
-         (n 2))
-    (while (file-exists-p cand)
-      (setq cand (expand-file-name
-                  (format "%s-%d%s" stem n (or ext ""))
-                  dir)
-            n (1+ n)))
-    cand))
-
-(defun nnus-summary--save-parts-queue-async
-    (buf aids idx rx reverse target-dir saved)
-  "Asynchronously fetch AIDS from IDX in BUF and save matching parts.
-RX, REVERSE, TARGET-DIR, and SAVED track MIME filter and output state."
-  (if (>= idx (length aids))
-      (message "Saved %d MIME part%s matching %s into %s"
-               saved (if (= saved 1) "" "s") rx target-dir)
-    (let ((aid (aref aids idx)))
-      (nnus-ipc-call-async
-       "article.get"
-       (list :aid aid :headers "standard" :select :false :fetch t)
-       (lambda (res _blob)
-         (let ((parts (or (plist-get res :parts) []))
-               (matches nil))
-           (seq-doseq (part parts)
-             (let* ((mime (or (plist-get part :mime) ""))
-                    (pid (plist-get part :id))
-                    (ok (if reverse
-                            (not (string-match-p rx mime))
-                          (string-match-p rx mime))))
-               (when (and pid ok)
-                 (push part matches))))
-           (nnus-summary--save-matched-parts-async
-            buf aid (nreverse matches) target-dir
-            (lambda (n)
-              (nnus-summary--save-parts-queue-async
-               buf aids (1+ idx) rx reverse target-dir (+ saved n))))))
-       (lambda (err)
-         (message "nnus: part scan failed for article %d: %s"
-                  aid (or (plist-get err :msg)
-                          (plist-get err :code)
-                          "error"))
-         (nnus-summary--save-parts-queue-async
-          buf aids (1+ idx) rx reverse target-dir saved))))))
-
-(defun nnus-summary--save-matched-parts-async
-    (buf aid parts target-dir on-done &optional count)
-  "Asynchronously save PARTS of AID for BUF into TARGET-DIR.
-Invokes ON-DONE with accumulated saved COUNT when finished."
-  (let ((acc (or count 0)))
-    (if (null parts)
-        (funcall on-done acc)
-      (let* ((part (car parts))
-             (pid (plist-get part :id))
-             (fname (nnus-article--default-part-filename aid part))
-             (dest (nnus-summary--unique-part-path target-dir fname))
-             (view (and (buffer-live-p buf)
-                        (buffer-local-value 'nnus-summary--view buf)))
-             (gid (and (buffer-live-p buf)
-                       (buffer-local-value 'nnus-summary--gid buf)))
-             (params (list :aid aid
-                           :part pid
-                           :op "save"
-                           :format "part"
-                           :dest dest
-                           :append :false
-                           :mark_saved t
-                           :fetch t)))
-        (when view
-          (setq params (plist-put params :view view)))
-        (when gid
-          (setq params (plist-put params :group gid)))
-        (nnus-ipc-call-async
-         "article.part" params
-         (lambda (sres _blob)
-           (when (buffer-live-p buf)
-             (nnus-article--sync-saved-mark buf aid sres))
-           (nnus-summary--save-matched-parts-async
-            buf aid (cdr parts) target-dir on-done (1+ acc)))
-         (lambda (_err)
-           (nnus-summary--save-matched-parts-async
-            buf aid (cdr parts) target-dir on-done acc)))))))
+    (nnus-mime-pipe-articles
+     aids fmt cmd (nnus-summary--aids-all-fetched-p aids))))
 
 ;;;###autoload
 (defun nnus-summary-save-parts (type dir &optional arg reverse)
@@ -4940,70 +4601,17 @@ When REVERSE is non-nil, save parts whose MIME type does not match TYPE."
                       nil nil ".*")
          (read-directory-name
           "Save parts into directory: "
-          (progn
-            (require 'nnus-article)
-            (or nnus-article-save-directory default-directory)))
+          (or nnus-article-save-directory default-directory))
          current-prefix-arg))
-  (require 'nnus-article)
   (let* ((rx (if (string-empty-p (string-trim (or type "")))
                  ".*"
                type))
          (target-dir (expand-file-name dir))
-         (aids (nnus-summary--resolve-work-aids arg))
-         (do-async
-          (and (not (and (fboundp 'nnus-ipc-should-wait-p)
-                         (nnus-ipc-should-wait-p t nil)))
-               (not (nnus-summary--aids-all-fetched-p aids)))))
-    (unless (file-directory-p target-dir)
-      (make-directory target-dir t))
-    (if do-async
-        (progn
-          (message "Saving MIME parts matching %s in background..." rx)
-          (nnus-summary--save-parts-queue-async
-           (current-buffer) aids 0 rx reverse target-dir 0)
-          'pending)
-      (let ((saved 0))
-        (seq-doseq (aid aids)
-          (let* ((reply (nnus-ipc-call
-                         "article.get"
-                         (list :aid aid
-                               :headers "standard"
-                               :select :false
-                               :fetch t)))
-                 (parts (or (plist-get (car reply) :parts) [])))
-            (seq-doseq (part parts)
-              (let* ((mime (or (plist-get part :mime) ""))
-                     (pid (plist-get part :id))
-                     (matched (if reverse
-                                  (not (string-match-p rx mime))
-                                (string-match-p rx mime))))
-                (when (and pid matched)
-                  (let* ((fname (nnus-article--default-part-filename
-                                 aid part))
-                         (dest (nnus-summary--unique-part-path
-                                target-dir fname))
-                         (params (list :aid aid
-                                       :part pid
-                                       :op "save"
-                                       :format "part"
-                                       :dest dest
-                                       :append :false
-                                       :mark_saved t
-                                       :fetch t)))
-                    (when nnus-summary--view
-                      (setq params (plist-put params :view
-                                              nnus-summary--view)))
-                    (when nnus-summary--gid
-                      (setq params (plist-put params :group
-                                              nnus-summary--gid)))
-                    (let ((sreply (nnus-ipc-call
-                                   "article.part" params)))
-                      (nnus-article--sync-saved-mark
-                       (current-buffer) aid (car sreply))
-                      (setq saved (1+ saved)))))))))
-        (message "Saved %d MIME part%s matching %s into %s"
-                 saved (if (= saved 1) "" "s") rx target-dir)
-        saved))))
+         (aids (nnus-summary--resolve-work-aids arg)))
+    (nnus-mime-save-matching-parts
+     (current-buffer) nnus-summary--view nnus-summary--gid
+     aids rx reverse target-dir
+     (nnus-summary--aids-all-fetched-p aids))))
 
 ;;;###autoload
 (defun nnus-summary-display-buttonized (&optional show-all-parts)
@@ -5011,36 +4619,16 @@ When REVERSE is non-nil, save parts whose MIME type does not match TYPE."
 With prefix argument SHOW-ALL-PARTS, also expand all branches of
 `multipart/alternative'."
   (interactive "P")
-  (require 'nnus-article)
-  (let* ((ctx (nnus-article--wash-context))
-         (abuf (nth 1 ctx))
-         (same-p (nth 3 ctx))
-         (need-rpc (or (not same-p) (and show-all-parts t))))
-    (with-current-buffer abuf
-      (setq nnus-article--mime-buttons-all t)
-      (when show-all-parts
-        (setq nnus-article--wash
-              (plist-put (copy-sequence nnus-article--wash)
-                         :view_all_parts t))))
-    (if need-rpc
-        (nnus-article--redisplay-washed ctx t)
-      (nnus-article--refresh-buffer abuf t))
-    (message "Article MIME buttons: %s"
-             (if show-all-parts "all parts" "enabled"))))
+  (nnus-article-enable-mime-buttons show-all-parts)
+  (message "Article MIME buttons: %s"
+           (if show-all-parts "all parts" "enabled")))
 
 ;;;###autoload
 (defun nnus-summary-repair-multipart ()
   "Repair a broken multipart article missing `Content-Type' (`K m')."
   (interactive)
-  (require 'nnus-article)
-  (let* ((ctx (nnus-article--wash-context))
-         (abuf (nth 1 ctx)))
-    (with-current-buffer abuf
-      (setq nnus-article--wash
-            (plist-put (copy-sequence nnus-article--wash)
-                       :repair_multipart t)))
-    (nnus-article--redisplay-washed ctx t)
-    (message "Repaired broken multipart structure")))
+  (nnus-article-repair-multipart)
+  (message "Repaired broken multipart structure"))
 
 ;;;; Limiting commands (`/' prefix and `x')
 
@@ -6785,8 +6373,61 @@ With prefix argument ALL, fetch all unfetched articles in the view."
   (add-hook 'nnus-ipc-event-functions #'nnus-summary--handle-event)
   (add-hook 'kill-buffer-hook #'nnus-summary--on-kill nil t))
 
-(when (fboundp 'nnus-article-install-delegation)
-  (nnus-article-install-delegation))
+(defun nnus-summary--on-article-selected (summary-buf aid res)
+  "Update SUMMARY-BUF after `article.get' RES returns for AID."
+  (when (buffer-live-p summary-buf)
+    (with-current-buffer summary-buf
+      (nnus-summary--apply-article-selection aid res))))
+
+(defun nnus-summary--on-mime-saved (summary-buf aid res)
+  "Reflect `article.part' RES saved-mark update into SUMMARY-BUF for AID."
+  (when (buffer-live-p summary-buf)
+    (with-current-buffer summary-buf
+      (let ((new-mf (plist-get res :mflags)))
+        (if (integerp new-mf)
+            (nnus-summary--apply-local-mflags
+             (vector aid) (lambda (_old) new-mf))
+          (nnus-summary--apply-local-mflags
+           (vector aid)
+           (lambda (old) (logior old nnus-mflag-saved))))))))
+
+(defun nnus-summary--article-context (sum-hint aid-hint)
+  "Return Summary context plist for SUM-HINT and AID-HINT."
+  (let* ((sum
+          (cond
+           ((derived-mode-p 'nnus-summary-mode) (current-buffer))
+           ((buffer-live-p sum-hint) sum-hint)
+           (t (get-buffer nnus-summary-buffer-name))))
+         (aid (or aid-hint
+                  (and (buffer-live-p sum)
+                       (with-current-buffer sum
+                         (nnus-summary--aid-at-point)))))
+         (view (and (buffer-live-p sum)
+                    (buffer-local-value 'nnus-summary--view sum)))
+         (gid (and (buffer-live-p sum)
+                   (buffer-local-value 'nnus-summary--gid sum)))
+         (fetched-p
+          (and aid (buffer-live-p sum)
+               (with-current-buffer sum
+                 (let ((row (nnus-summary--row-at-point)))
+                   (and row
+                        (eql (nnus-summary--row-aid row) aid)
+                        (/= (logand (nnus-summary--row-mflags row)
+                                    nnus-mflag-fetched)
+                            0)))))))
+    (list :summary sum
+          :aid aid
+          :view view
+          :group gid
+          :fetched-p fetched-p)))
+
+(add-hook 'nnus-article-selected-functions
+          #'nnus-summary--on-article-selected)
+(add-hook 'nnus-mime-saved-functions
+          #'nnus-summary--on-mime-saved)
+(setq nnus-article-summary-context-function
+      #'nnus-summary--article-context)
+(nnus-article-install-delegation nnus-summary-mode-map)
 
 (provide 'nnus-summary)
 ;;; nnus-summary.el ends here

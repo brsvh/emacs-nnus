@@ -37,6 +37,7 @@
 (require 'nnus-category)
 (require 'nnus-group)
 (require 'nnus-ipc)
+(require 'nnus-mime)
 (require 'nnus-summary)
 (require 'nnus-util)
 (require 'package)

@@ -1035,7 +1035,7 @@
 
 (ert-deftest nnus-article-charset-completion-category-p ()
   "MIME charset completion declares custom category (not MULE charset)."
-  (let* ((table (nnus-article--charset-completion-table))
+  (let* ((table (nnus-mime-charset-completion-table))
          (meta (completion-metadata "" table nil)))
     (should (eq (completion-metadata-get meta 'category)
                 'nnus-mime-charset))
@@ -1693,7 +1693,7 @@
   "Verify shell piping returns immediately without blocking Emacs."
   (let* ((out-name "*nnus-pipe-nonblock-test*")
          (t0 (float-time))
-         (proc (nnus-article--pipe-bytes-to-command
+         (proc (nnus-mime-pipe-bytes-to-command
                 "hello-async" "sleep 0.25 && wc -c" out-name))
          (elapsed-ms (* 1000.0 (- (float-time) t0))))
     (unwind-protect
