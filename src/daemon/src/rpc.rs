@@ -24,6 +24,9 @@ use std::sync::Arc;
 
 use nnus_proto::{RawFrame, RpcErrorCode};
 
+use crate::article::{
+    handle_article_get, handle_article_part, handle_article_raw,
+};
 use crate::errors::{error_frame, response_frame};
 use crate::groups::{
     handle_group_backfill, handle_group_catchup,
@@ -37,10 +40,7 @@ use crate::lifecycle::{
 };
 use crate::refer::handle_article_refer;
 use crate::search::{handle_search_query, handle_search_save};
-use crate::server::{
-    handle_article_get, handle_article_part, handle_article_raw,
-    handle_ping,
-};
+use crate::server::handle_ping;
 use crate::servers::{
     handle_group_bogus, handle_server_browse, handle_server_close,
     handle_server_compact, handle_server_copy, handle_server_list,

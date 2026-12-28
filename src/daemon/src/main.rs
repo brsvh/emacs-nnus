@@ -15,6 +15,7 @@
 
 //! `nnusd` -- background mail and news daemon for `nnus`.
 
+mod article;
 mod errors;
 mod events;
 mod groups;

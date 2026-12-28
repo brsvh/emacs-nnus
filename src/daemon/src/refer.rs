@@ -38,9 +38,9 @@ use nnus_sync::{
 use nnus_thread::{SnapshotSpec, ThreadSnapshot, decode_refs_hashes};
 use tracing::warn;
 
+use crate::article::load_cached_raw_bytes;
 use crate::errors::{error_frame, map_sync_err_code, response_frame};
 use crate::jobs::ServerJobKind;
-use crate::server::load_cached_raw_bytes;
 use crate::state::DaemonState;
 
 const MAX_THREAD_REFER_LIMIT: usize = 50_000;
