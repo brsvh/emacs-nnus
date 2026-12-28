@@ -17,24 +17,14 @@
 //! `thread`, `mid`), `article.referred` events, `430` cooldown, and
 //! non-blocking singleflight NNTP referral.
 
-use std::fs;
-use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use nnus_proto::{
-    FrameHeader, FrameKind, HEADER_LEN, PROTOCOL_VERSION, RawFrame,
-};
 use nnus_store::{
     MarkOp, StoreReader, StoreWriter, XFLAG_REMOTE_ABSENT,
     parse_overview_tsv_line,
 };
-use nnus_testkit::harness::find_bin;
+use nnus_testkit::harness::{RpcClient, TestDaemon, secure_temp_dir};
 use nnus_testkit::mock_nntp::{MockNntpServer, MockNntpState};
 use nnus_thread::{
     THREAD_FLAG_PROVISIONAL_PARENT, import_and_stitch_overviews,
@@ -42,224 +32,19 @@ use nnus_thread::{
 };
 use serde_json::{Value, json};
 
-static SEQ: AtomicU64 = AtomicU64::new(1);
-
 fn temp_dir(label: &str) -> Result<PathBuf, String> {
-    let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "nnus-refer-it-{label}-{}-{n}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
-        .map_err(|e| e.to_string())?;
-    Ok(dir)
+    secure_temp_dir("refer-it", label)
 }
 
-struct DaemonProc {
-    child: Child,
-    cleanup_dir: PathBuf,
-}
-
-impl DaemonProc {
-    fn start(
-        dir: &Path,
-        db: &Path,
-        sock: &Path,
-    ) -> Result<Self, String> {
-        let nnusd = find_bin("NNUSD", "nnusd")
-            .ok_or_else(|| "missing nnusd binary".to_owned())?;
-        let state_dir = dir.join("state");
-        fs::create_dir_all(&state_dir).map_err(|e| e.to_string())?;
-        let mut child = Command::new(nnusd)
-            .arg("--foreground")
-            .arg("--socket")
-            .arg(sock)
-            .arg("--db")
-            .arg(db)
-            .env("XDG_STATE_HOME", &state_dir)
-            .env("XDG_CONFIG_HOME", &state_dir)
-            .env("XDG_CACHE_HOME", dir.join("cache-home"))
-            .env_remove("XDG_RUNTIME_DIR")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| e.to_string())?;
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if sock.exists() && UnixStream::connect(sock).is_ok() {
-                return Ok(Self {
-                    child,
-                    cleanup_dir: dir.to_path_buf(),
-                });
-            }
-            if let Ok(Some(st)) = child.try_wait() {
-                return Err(format!("nnusd exited early: {st}"));
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-        Err("timed out waiting for nnusd socket".to_owned())
-    }
-}
-
-impl Drop for DaemonProc {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = fs::remove_dir_all(&self.cleanup_dir);
-    }
-}
-
-struct IpcClient {
-    stream: UnixStream,
-    next_id: u64,
-    pending_events: Vec<(String, Value)>,
-}
-
-impl IpcClient {
-    fn connect(sock: &Path, session: &str) -> Result<Self, String> {
-        let stream =
-            UnixStream::connect(sock).map_err(|e| e.to_string())?;
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .map_err(|e| e.to_string())?;
-        stream
-            .set_write_timeout(Some(Duration::from_secs(5)))
-            .map_err(|e| e.to_string())?;
-        let mut cli = Self {
-            stream,
-            next_id: 1,
-            pending_events: Vec::new(),
-        };
-        let _ = cli.call(
-            "hello",
-            json!({
-                "proto": PROTOCOL_VERSION,
-                "client": "nnus-refer-test",
-                "session": session,
-                "stage": false,
-            }),
-        )?;
-        Ok(cli)
-    }
-
-    fn send_req(
-        &mut self,
-        method: &str,
-        params: Value,
-    ) -> Result<u64, String> {
-        let id = self.next_id;
-        self.next_id += 1;
-        let env = json!({ "i": id, "m": method, "p": params });
-        let frame =
-            RawFrame::from_json(FrameKind::Request, &env, Vec::new())
-                .map_err(|e| e.to_string())?;
-        let hdr = frame
-            .header()
-            .and_then(|h| h.encode())
-            .map_err(|e| e.to_string())?;
-        self.stream.write_all(&hdr).map_err(|e| e.to_string())?;
-        self.stream
-            .write_all(&frame.json)
-            .map_err(|e| e.to_string())?;
-        self.stream.flush().map_err(|e| e.to_string())?;
-        Ok(id)
-    }
-
-    fn read_frame(&mut self) -> Result<RawFrame, String> {
-        let mut hbuf = [0u8; HEADER_LEN];
-        self.stream
-            .read_exact(&mut hbuf)
-            .map_err(|e| e.to_string())?;
-        let hdr =
-            FrameHeader::decode(&hbuf).map_err(|e| e.to_string())?;
-        let mut json = vec![0u8; hdr.json_len];
-        self.stream
-            .read_exact(&mut json)
-            .map_err(|e| e.to_string())?;
-        let mut blob = vec![0u8; hdr.blob_len];
-        self.stream
-            .read_exact(&mut blob)
-            .map_err(|e| e.to_string())?;
-        Ok(RawFrame {
-            kind: hdr.kind,
-            json,
-            blob,
-        })
-    }
-
-    fn call(
-        &mut self,
-        method: &str,
-        params: Value,
-    ) -> Result<Value, String> {
-        let id = self.send_req(method, params)?;
-        loop {
-            let f = self.read_frame()?;
-            let val: Value = serde_json::from_slice(&f.json)
-                .map_err(|e| e.to_string())?;
-            match f.kind {
-                FrameKind::Event => {
-                    let topic = val["m"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned();
-                    self.pending_events
-                        .push((topic, val["p"].clone()));
-                }
-                FrameKind::Response => {
-                    if val["i"].as_u64() == Some(id) {
-                        return Ok(val["r"].clone());
-                    }
-                }
-                FrameKind::Error => {
-                    return Err(format!("RPC error: {val}"));
-                }
-                FrameKind::Request => {
-                    return Err("unexpected request frame".to_owned());
-                }
-            }
-        }
-    }
-
-    fn wait_referred_event(
-        &mut self,
-        job_id: u64,
-    ) -> Result<Value, String> {
-        if let Some(pos) =
-            self.pending_events.iter().position(|(t, p)| {
-                t == "article.referred"
-                    && p["job"].as_u64() == Some(job_id)
-            })
-        {
-            return Ok(self.pending_events.remove(pos).1);
-        }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            let f = self.read_frame()?;
-            let val: Value = serde_json::from_slice(&f.json)
-                .map_err(|e| e.to_string())?;
-            if f.kind == FrameKind::Event {
-                let topic =
-                    val["m"].as_str().unwrap_or_default().to_owned();
-                let payload = val["p"].clone();
-                if topic == "article.referred"
-                    && payload["job"].as_u64() == Some(job_id)
-                {
-                    return Ok(payload);
-                }
-                self.pending_events.push((topic, payload));
-            }
-        }
-        Err(format!(
-            "timed out waiting for article.referred job {job_id}"
-        ))
-    }
+fn wait_referred_event(
+    cli: &mut RpcClient,
+    job_id: u64,
+) -> Result<Value, String> {
+    cli.wait_event(
+        "article.referred",
+        |p| p["job"].as_u64() == Some(job_id),
+        Duration::from_secs(5),
+    )
 }
 
 fn make_raw_article(
@@ -314,7 +99,7 @@ fn overview_row(
 }
 
 fn window_aids_and_depths(
-    cli: &mut IpcClient,
+    cli: &mut RpcClient,
     view: u64,
     snap: u64,
 ) -> Result<Vec<(i64, i64)>, String> {
@@ -395,8 +180,12 @@ async fn refer_local_read_parent_and_fast_path() -> Result<(), String>
         (gid.get(), root_aid, child_aid)
     };
 
-    let _daemon = DaemonProc::start(&dir, &db, &sock)?;
-    let mut cli = IpcClient::connect(&sock, "refer-local-1")?;
+    let _daemon = TestDaemon::start(&dir, &db, None, &sock, true)?;
+    let mut cli = RpcClient::connect(
+        &sock,
+        "nnus-refer-test",
+        "refer-local-1",
+    )?;
 
     let opened = cli.call(
         "view.open",
@@ -612,8 +401,12 @@ async fn refer_parent_depths_refs_override_thread_mid_and_cooldown()
         (gid_lab.get(), child_a, child_prov, reply1, reply2)
     };
 
-    let _daemon = DaemonProc::start(&dir, &db, &sock)?;
-    let mut cli = IpcClient::connect(&sock, "refer-remote-1")?;
+    let _daemon = TestDaemon::start(&dir, &db, None, &sock, true)?;
+    let mut cli = RpcClient::connect(
+        &sock,
+        "nnus-refer-test",
+        "refer-remote-1",
+    )?;
     let opened = cli.call(
         "view.open",
         json!({ "group": gid_lab, "include_read": false }),
@@ -641,7 +434,7 @@ async fn refer_parent_depths_refs_override_thread_mid_and_cooldown()
         "ping suffered HOL behind remote article.refer"
     );
 
-    let ev_neg = cli.wait_referred_event(job_neg)?;
+    let ev_neg = wait_referred_event(&mut cli, job_neg)?;
     assert!(ev_neg["error"].is_null());
     assert_eq!(ev_neg["referred"], json!(1));
     let grand_aid =
@@ -669,7 +462,7 @@ async fn refer_parent_depths_refs_override_thread_mid_and_cooldown()
     )?;
     assert_eq!(r_pos["done"], json!(false));
     let job_pos = r_pos["job"].as_u64().ok_or("missing job_pos")?;
-    let ev_pos = cli.wait_referred_event(job_pos)?;
+    let ev_pos = wait_referred_event(&mut cli, job_pos)?;
     assert_eq!(ev_pos["referred"], json!(1));
     assert_eq!(ev_pos["target_aid"], json!(grand_aid));
     assert_eq!(ev_pos["aids"].as_array().map(Vec::len), Some(2));
@@ -688,7 +481,7 @@ async fn refer_parent_depths_refs_override_thread_mid_and_cooldown()
     assert_eq!(r_refs["done"], json!(false));
     let job_refs =
         r_refs["job"].as_u64().ok_or("missing job_refs")?;
-    let ev_refs = cli.wait_referred_event(job_refs)?;
+    let ev_refs = wait_referred_event(&mut cli, job_refs)?;
     assert!(ev_refs["error"].is_null());
     assert_eq!(ev_refs["referred"], json!(1));
     assert_eq!(ev_refs["marked_absent"], json!(1));
@@ -805,7 +598,7 @@ async fn refer_parent_depths_refs_override_thread_mid_and_cooldown()
     )?;
     assert_eq!(r_mid["done"], json!(false));
     let job_mid = r_mid["job"].as_u64().ok_or("missing job_mid")?;
-    let ev_mid = cli.wait_referred_event(job_mid)?;
+    let ev_mid = wait_referred_event(&mut cli, job_mid)?;
     assert_eq!(ev_mid["referred"], json!(1));
     let ext_aid =
         ev_mid["target_aid"].as_i64().ok_or("missing ext_aid")?;
@@ -826,7 +619,7 @@ async fn refer_parent_depths_refs_override_thread_mid_and_cooldown()
     )?;
     assert_eq!(r_430_a["done"], json!(false));
     let job_430 = r_430_a["job"].as_u64().ok_or("missing job_430")?;
-    let ev_430 = cli.wait_referred_event(job_430)?;
+    let ev_430 = wait_referred_event(&mut cli, job_430)?;
     assert_eq!(ev_430["marked_absent"], json!(1));
     assert_eq!(ev_430["remote_absent"], json!(true));
     assert!(ev_430["target_aid"].is_null());

@@ -18,17 +18,20 @@
 
 use std::env;
 use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::Child;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use nnus_proto::{
-    FrameKind, RawFrame, RequestEnvelope, ResponseEnvelope,
+    FrameHeader, FrameKind, HEADER_LEN, PROTOCOL_VERSION, RawFrame,
+    RequestEnvelope, ResponseEnvelope,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -152,6 +155,279 @@ pub fn wait_for_socket(sock: &Path, timeout: Duration) -> bool {
         thread::sleep(Duration::from_millis(20));
     }
     false
+}
+
+/// Create a clean unique test directory with `0700` permissions.
+///
+/// # Errors
+///
+/// Returns an error string if directory creation or chmod fails.
+pub fn secure_temp_dir(
+    prefix: &str,
+    label: &str,
+) -> Result<PathBuf, String> {
+    let dir = temp_dir(prefix, label)?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+/// Managed foreground `nnusd` test process with optional directory
+/// cleanup on drop.
+#[derive(Debug)]
+pub struct TestDaemon {
+    child: Child,
+    cleanup_dir: Option<PathBuf>,
+}
+
+impl TestDaemon {
+    /// Spawn `nnusd --foreground` isolated inside `dir` and wait for
+    /// `sock` to accept connections.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if `nnusd` cannot be located, exits
+    /// early, or fails to bind `sock` within 5 seconds.
+    pub fn start(
+        dir: &Path,
+        db: &Path,
+        config: Option<&Path>,
+        sock: &Path,
+        cleanup_on_drop: bool,
+    ) -> Result<Self, String> {
+        let nnusd = find_bin("NNUSD", "nnusd")
+            .ok_or_else(|| "missing nnusd binary".to_owned())?;
+        let state_dir = dir.join("state");
+        fs::create_dir_all(&state_dir).map_err(|e| e.to_string())?;
+        let _ = fs::remove_file(sock);
+
+        let mut cmd = Command::new(nnusd);
+        cmd.arg("--foreground")
+            .arg("--socket")
+            .arg(sock)
+            .arg("--db")
+            .arg(db);
+        if let Some(cfg) = config {
+            cmd.arg("--config").arg(cfg);
+        }
+        let mut child = cmd
+            .env("XDG_STATE_HOME", &state_dir)
+            .env("XDG_CONFIG_HOME", &state_dir)
+            .env("XDG_CACHE_HOME", dir.join("cache-home"))
+            .env("XDG_DATA_HOME", dir.join("data-home"))
+            .env_remove("XDG_RUNTIME_DIR")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("spawn nnusd failed: {e}"))?;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if sock.exists() && UnixStream::connect(sock).is_ok() {
+                return Ok(Self {
+                    child,
+                    cleanup_dir: cleanup_on_drop
+                        .then(|| dir.to_path_buf()),
+                });
+            }
+            if let Some(st) =
+                child.try_wait().map_err(|e| e.to_string())?
+            {
+                return Err(format!("nnusd exited early: {st}"));
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        Err("timed out waiting for nnusd socket".to_owned())
+    }
+
+    /// Terminate and reap the daemon child process immediately.
+    pub fn stop(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for TestDaemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(dir) = &self.cleanup_dir {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Synchronous UDS JSON-RPC client for `nnusd` integration tests that
+/// buffers unsolicited event frames for later inspection.
+#[derive(Debug)]
+pub struct RpcClient {
+    stream: UnixStream,
+    next_id: u64,
+    pending_events: Vec<(String, Value)>,
+}
+
+impl RpcClient {
+    /// Connect to `sock`, configure I/O timeouts, and complete the
+    /// `hello` handshake.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string on connect or `hello` failure.
+    pub fn connect(
+        sock: &Path,
+        client_name: &str,
+        session: &str,
+    ) -> Result<Self, String> {
+        let stream = UnixStream::connect(sock)
+            .map_err(|e| format!("connect {sock:?}: {e}"))?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .map_err(|e| e.to_string())?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .map_err(|e| e.to_string())?;
+        let mut cli = Self {
+            stream,
+            next_id: 1,
+            pending_events: Vec::new(),
+        };
+        let _ = cli.call(
+            "hello",
+            json!({
+                "proto": PROTOCOL_VERSION,
+                "client": client_name,
+                "session": session,
+                "stage": false,
+            }),
+        )?;
+        Ok(cli)
+    }
+
+    fn read_frame(&mut self) -> Result<RawFrame, String> {
+        let mut hbuf = [0u8; HEADER_LEN];
+        self.stream
+            .read_exact(&mut hbuf)
+            .map_err(|e| e.to_string())?;
+        let hdr =
+            FrameHeader::decode(&hbuf).map_err(|e| e.to_string())?;
+        let mut jbuf = vec![0u8; hdr.json_len];
+        self.stream
+            .read_exact(&mut jbuf)
+            .map_err(|e| e.to_string())?;
+        let mut bbuf = vec![0u8; hdr.blob_len];
+        if hdr.blob_len > 0 {
+            self.stream
+                .read_exact(&mut bbuf)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(RawFrame {
+            kind: hdr.kind,
+            json: jbuf,
+            blob: bbuf,
+        })
+    }
+
+    /// Invoke `method` with `params` and return the result value `r`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if the daemon replies with an error
+    /// frame or an I/O failure occurs.
+    pub fn call(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, String> {
+        let (kind, val) = self.call_raw(method, params)?;
+        if kind != FrameKind::Response {
+            return Err(format!("RPC {method} error: {val}"));
+        }
+        Ok(val.get("r").cloned().unwrap_or(Value::Null))
+    }
+
+    /// Invoke `method` with `params` and return the raw reply frame
+    /// kind and decoded JSON envelope.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string on I/O or decoding failure.
+    pub fn call_raw(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> Result<(FrameKind, Value), String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let payload = json!({ "i": id, "m": method, "p": params });
+        let frame = RawFrame::from_json(
+            FrameKind::Request,
+            &payload,
+            Vec::new(),
+        )
+        .map_err(|e| e.to_string())?;
+        let mut wire = Vec::new();
+        frame.encode_into(&mut wire).map_err(|e| e.to_string())?;
+        self.stream.write_all(&wire).map_err(|e| e.to_string())?;
+        self.stream.flush().map_err(|e| e.to_string())?;
+
+        loop {
+            let f = self.read_frame()?;
+            let val: Value = serde_json::from_slice(&f.json)
+                .map_err(|e| e.to_string())?;
+            if f.kind == FrameKind::Event {
+                let topic =
+                    val["m"].as_str().unwrap_or_default().to_owned();
+                self.pending_events.push((topic, val["p"].clone()));
+                continue;
+            }
+            if val.get("i").and_then(Value::as_u64) == Some(id) {
+                return Ok((f.kind, val));
+            }
+        }
+    }
+
+    /// Wait up to `timeout` for a buffered or incoming event with
+    /// matching `topic` satisfying `pred`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string on timeout or I/O failure.
+    pub fn wait_event<F>(
+        &mut self,
+        topic: &str,
+        mut pred: F,
+        timeout: Duration,
+    ) -> Result<Value, String>
+    where
+        F: FnMut(&Value) -> bool,
+    {
+        if let Some(pos) = self
+            .pending_events
+            .iter()
+            .position(|(t, p)| t == topic && pred(p))
+        {
+            return Ok(self.pending_events.remove(pos).1);
+        }
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            let f = self.read_frame()?;
+            let val: Value = serde_json::from_slice(&f.json)
+                .map_err(|e| e.to_string())?;
+            if f.kind == FrameKind::Event {
+                let ev_topic =
+                    val["m"].as_str().unwrap_or_default().to_owned();
+                let payload = val["p"].clone();
+                if ev_topic == topic && pred(&payload) {
+                    return Ok(payload);
+                }
+                self.pending_events.push((ev_topic, payload));
+            }
+        }
+        Err(format!("timed out waiting for event '{topic}'"))
+    }
 }
 
 /// Perform one synchronous JSON-RPC request/response roundtrip over

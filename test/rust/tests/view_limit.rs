@@ -18,184 +18,22 @@
 //! `scope = "excluded"`), live mark preservation across pop,
 //! `extra IS NULL` unknown reporting, and non-blocking `/ o` + `/ N`.
 
-use std::fs;
-use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
+use std::io::Write;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use nnus_proto::{
-    FrameHeader, FrameKind, HEADER_LEN, PROTOCOL_VERSION, RawFrame,
-};
+use nnus_proto::FrameKind;
 use nnus_store::{
     MarkAction, StoreReader, StoreWriter, parse_overview_tsv_line,
 };
-use nnus_testkit::harness::find_bin;
+use nnus_testkit::harness::{RpcClient, TestDaemon, secure_temp_dir};
 use nnus_thread::import_and_stitch_overviews;
-use serde_json::{Value, json};
-use std::net::TcpListener;
-
-static SEQ: AtomicU64 = AtomicU64::new(1);
+use serde_json::json;
 
 fn temp_dir(label: &str) -> Result<PathBuf, String> {
-    let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "nnus-limit-it-{label}-{}-{n}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
-        .map_err(|e| e.to_string())?;
-    Ok(dir)
-}
-
-struct DaemonProc {
-    child: Child,
-    cleanup_dir: PathBuf,
-}
-
-impl DaemonProc {
-    fn start(
-        dir: &Path,
-        db: &Path,
-        sock: &Path,
-    ) -> Result<Self, String> {
-        let nnusd = find_bin("NNUSD", "nnusd")
-            .ok_or_else(|| "missing nnusd binary".to_owned())?;
-        let state_dir = dir.join("state");
-        fs::create_dir_all(&state_dir).map_err(|e| e.to_string())?;
-        let mut child = Command::new(nnusd)
-            .arg("--foreground")
-            .arg("--socket")
-            .arg(sock)
-            .arg("--db")
-            .arg(db)
-            .env("XDG_STATE_HOME", &state_dir)
-            .env("XDG_CONFIG_HOME", &state_dir)
-            .env("XDG_CACHE_HOME", dir.join("cache-home"))
-            .env_remove("XDG_RUNTIME_DIR")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("spawn nnusd failed: {e}"))?;
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if UnixStream::connect(sock).is_ok() {
-                return Ok(Self {
-                    child,
-                    cleanup_dir: dir.to_path_buf(),
-                });
-            }
-            if let Ok(Some(st)) = child.try_wait() {
-                return Err(format!("nnusd exited early: {st}"));
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        let _ = child.kill();
-        Err("timed out waiting for nnusd socket".to_owned())
-    }
-}
-
-impl Drop for DaemonProc {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = fs::remove_dir_all(&self.cleanup_dir);
-    }
-}
-
-struct RpcClient {
-    stream: UnixStream,
-    next_id: u64,
-}
-
-impl RpcClient {
-    fn connect(sock: &Path, session: &str) -> Result<Self, String> {
-        let stream =
-            UnixStream::connect(sock).map_err(|e| e.to_string())?;
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .map_err(|e| e.to_string())?;
-        let mut client = Self { stream, next_id: 1 };
-        let _ = client.call(
-            "hello",
-            json!({
-                "proto": PROTOCOL_VERSION,
-                "client": "nnus-limit-test",
-                "session": session
-            }),
-        )?;
-        Ok(client)
-    }
-
-    fn call(
-        &mut self,
-        method: &str,
-        params: Value,
-    ) -> Result<Value, String> {
-        let (kind, body) = self.call_raw(method, params)?;
-        if kind != FrameKind::Response {
-            return Err(format!("RPC {method} error: {body}"));
-        }
-        Ok(body["r"].clone())
-    }
-
-    fn call_raw(
-        &mut self,
-        method: &str,
-        params: Value,
-    ) -> Result<(FrameKind, Value), String> {
-        let id = self.next_id;
-        self.next_id += 1;
-        let payload = serde_json::to_vec(&json!({
-            "i": id,
-            "m": method,
-            "p": params,
-        }))
-        .map_err(|e| e.to_string())?;
-        let raw = RawFrame {
-            kind: FrameKind::Request,
-            json: payload,
-            blob: Vec::new(),
-        };
-        let mut wire = Vec::new();
-        raw.encode_into(&mut wire).map_err(|e| e.to_string())?;
-        self.stream.write_all(&wire).map_err(|e| e.to_string())?;
-
-        loop {
-            let mut hdr_buf = [0u8; HEADER_LEN];
-            self.stream
-                .read_exact(&mut hdr_buf)
-                .map_err(|e| e.to_string())?;
-            let hdr = FrameHeader::decode(&hdr_buf)
-                .map_err(|e| e.to_string())?;
-            let mut json_buf = vec![0u8; hdr.json_len];
-            self.stream
-                .read_exact(&mut json_buf)
-                .map_err(|e| e.to_string())?;
-            let mut blob_buf = vec![0u8; hdr.blob_len];
-            if hdr.blob_len > 0 {
-                self.stream
-                    .read_exact(&mut blob_buf)
-                    .map_err(|e| e.to_string())?;
-            }
-            if hdr.kind == FrameKind::Event {
-                continue;
-            }
-            let val: Value = serde_json::from_slice(&json_buf)
-                .map_err(|e| e.to_string())?;
-            if val["i"].as_u64() == Some(id) {
-                return Ok((hdr.kind, val));
-            }
-        }
-    }
+    secure_temp_dir("limit-it", label)
 }
 
 fn seed_limit_corpus(
@@ -356,8 +194,9 @@ fn limit_stack_narrowing_extra_unknown_pop_and_live_marks()
     let db = dir.join("meta.sqlite");
     let sock = dir.join("nnusd.sock");
     let (gid_a, _gid_b, aids) = seed_limit_corpus(&db)?;
-    let _daemon = DaemonProc::start(&dir, &db, &sock)?;
-    let mut rpc = RpcClient::connect(&sock, "sess-limit")?;
+    let _daemon = TestDaemon::start(&dir, &db, None, &sock, true)?;
+    let mut rpc =
+        RpcClient::connect(&sock, "nnus-limit-test", "sess-limit")?;
 
     let opened = rpc
         .call("view.open", json!({ "group": gid_a, "all": true }))?;
@@ -490,8 +329,9 @@ fn limit_marks_age_singletons_dormant_thread_display_and_catchup()
     let db = dir.join("meta.sqlite");
     let sock = dir.join("nnusd.sock");
     let (gid_a, gid_b, aids) = seed_limit_corpus(&db)?;
-    let _daemon = DaemonProc::start(&dir, &db, &sock)?;
-    let mut rpc = RpcClient::connect(&sock, "sess-ops")?;
+    let _daemon = TestDaemon::start(&dir, &db, None, &sock, true)?;
+    let mut rpc =
+        RpcClient::connect(&sock, "nnus-limit-test", "sess-ops")?;
 
     let opened = rpc
         .call("view.open", json!({ "group": gid_a, "all": true }))?;
@@ -766,8 +606,9 @@ fn limit_insert_old_prompt_and_insert_new_nonblocking()
         .map_err(|e| e.to_string())?;
     w.shutdown().map_err(|e| e.to_string())?;
 
-    let _daemon = DaemonProc::start(&dir, &db, &sock)?;
-    let mut rpc = RpcClient::connect(&sock, "sess-oldnew")?;
+    let _daemon = TestDaemon::start(&dir, &db, None, &sock, true)?;
+    let mut rpc =
+        RpcClient::connect(&sock, "nnus-limit-test", "sess-oldnew")?;
 
     let opened = rpc.call(
         "view.open",

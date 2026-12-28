@@ -19,190 +19,26 @@
 //! `expire` / `compact` against a live `nnusd` daemon.
 
 use std::fs;
-use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
-use nnus_proto::{
-    FrameHeader, FrameKind, HEADER_LEN, PROTOCOL_VERSION, RawFrame,
-};
+use nnus_proto::FrameKind;
 use nnus_store::{
     ArticleState, FetchedBodyUpdate, MarkOp, OverviewRow,
     PACK_STATE_SEALED, PackMetaUpdate, StoreReader, StoreWriter,
 };
-use nnus_testkit::harness::find_bin;
+use nnus_testkit::harness::{
+    RpcClient, TestDaemon, find_bin, secure_temp_dir,
+};
 use nnus_testkit::mock_nntp::{
     MockArticle, MockGroup, MockNntpServer, MockNntpState,
 };
 use nnus_thread::import_and_stitch_overviews;
 use serde_json::{Value, json};
 
-static SEQ: AtomicU64 = AtomicU64::new(1);
-
 fn temp_dir(label: &str) -> Result<PathBuf, String> {
-    let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "nnus-persist-agent-it-{label}-{}-{n}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
-        .map_err(|e| e.to_string())?;
-    Ok(dir)
-}
-
-struct DaemonProc {
-    child: Child,
-    cleanup_dir: PathBuf,
-}
-
-impl DaemonProc {
-    fn start(
-        dir: &Path,
-        db: &Path,
-        cfg: &Path,
-        sock: &Path,
-    ) -> Result<Self, String> {
-        let nnusd = find_bin("NNUSD", "nnusd")
-            .ok_or_else(|| "missing nnusd binary".to_owned())?;
-        let state_dir = dir.join("state");
-        fs::create_dir_all(&state_dir).map_err(|e| e.to_string())?;
-        let mut child = Command::new(nnusd)
-            .arg("--foreground")
-            .arg("--socket")
-            .arg(sock)
-            .arg("--db")
-            .arg(db)
-            .arg("--config")
-            .arg(cfg)
-            .env("XDG_STATE_HOME", &state_dir)
-            .env("XDG_CONFIG_HOME", &state_dir)
-            .env("XDG_CACHE_HOME", dir.join("cache-home"))
-            .env("XDG_DATA_HOME", dir.join("data-home"))
-            .env_remove("XDG_RUNTIME_DIR")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("spawn nnusd failed: {e}"))?;
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !sock.exists() {
-            if let Some(st) =
-                child.try_wait().map_err(|e| e.to_string())?
-            {
-                return Err(format!("nnusd exited early: {st}"));
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(
-                    "timed out waiting for nnusd sock".to_owned()
-                );
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-
-        Ok(Self {
-            child,
-            cleanup_dir: dir.to_path_buf(),
-        })
-    }
-}
-
-impl Drop for DaemonProc {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = fs::remove_dir_all(&self.cleanup_dir);
-    }
-}
-
-struct RpcClient {
-    stream: UnixStream,
-    next_id: u64,
-}
-
-impl RpcClient {
-    fn connect(sock: &Path, session: &str) -> Result<Self, String> {
-        let stream = UnixStream::connect(sock)
-            .map_err(|e| format!("connect {sock:?}: {e}"))?;
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .map_err(|e| e.to_string())?;
-        let mut cli = Self { stream, next_id: 1 };
-        let _ = cli.call(
-            "hello",
-            json!({
-                "proto": PROTOCOL_VERSION,
-                "client": "nnus-testkit/0.1",
-                "session": session
-            }),
-        )?;
-        Ok(cli)
-    }
-
-    fn call(
-        &mut self,
-        method: &str,
-        params: Value,
-    ) -> Result<Value, String> {
-        let (kind, body) = self.call_raw(method, params)?;
-        if kind == FrameKind::Error {
-            return Err(format!("RPC {method} error: {body}"));
-        }
-        Ok(body.get("r").cloned().unwrap_or(Value::Null))
-    }
-
-    fn call_raw(
-        &mut self,
-        method: &str,
-        params: Value,
-    ) -> Result<(FrameKind, Value), String> {
-        let id = self.next_id;
-        self.next_id += 1;
-        let req = json!({ "i": id, "m": method, "p": params });
-        let frame =
-            RawFrame::from_json(FrameKind::Request, &req, Vec::new())
-                .map_err(|e| e.to_string())?;
-        let mut wire = Vec::new();
-        frame.encode_into(&mut wire).map_err(|e| e.to_string())?;
-        self.stream.write_all(&wire).map_err(|e| e.to_string())?;
-        self.stream.flush().map_err(|e| e.to_string())?;
-
-        loop {
-            let mut hdr_buf = [0u8; HEADER_LEN];
-            self.stream
-                .read_exact(&mut hdr_buf)
-                .map_err(|e| e.to_string())?;
-            let hdr = FrameHeader::decode(&hdr_buf)
-                .map_err(|e| e.to_string())?;
-            let mut jbuf = vec![0u8; hdr.json_len];
-            self.stream
-                .read_exact(&mut jbuf)
-                .map_err(|e| e.to_string())?;
-            if hdr.blob_len > 0 {
-                let mut bbuf = vec![0u8; hdr.blob_len];
-                self.stream
-                    .read_exact(&mut bbuf)
-                    .map_err(|e| e.to_string())?;
-            }
-            if hdr.kind == FrameKind::Event {
-                continue;
-            }
-            let val: Value = serde_json::from_slice(&jbuf)
-                .map_err(|e| e.to_string())?;
-            if val.get("i").and_then(Value::as_u64) == Some(id) {
-                return Ok((hdr.kind, val));
-            }
-        }
-    }
+    secure_temp_dir("persist-agent-it", label)
 }
 
 fn seed_demo_db(
@@ -390,8 +226,10 @@ fn persist_agent_offline_fetch_expire_and_cli_end_to_end()
     .map_err(|e| e.to_string())?;
 
     let (gid, aids) = seed_demo_db(&dir, &db, &endpoint)?;
-    let _daemon = DaemonProc::start(&dir, &db, &cfg, &sock)?;
-    let mut cli = RpcClient::connect(&sock, "persist-e2e")?;
+    let _daemon =
+        TestDaemon::start(&dir, &db, Some(&cfg), &sock, true)?;
+    let mut cli =
+        RpcClient::connect(&sock, "nnus-testkit/0.1", "persist-e2e")?;
 
     // Open Summary view showing all 6 rows.
     let vopen = cli.call(
