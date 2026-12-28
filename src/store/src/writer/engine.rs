@@ -781,6 +781,98 @@ impl WriterEngine {
             WriteCmd::PruneIndexQueue { max_seq, reply } => {
                 let _ = reply.send(self.prune_index_queue(max_seq));
             }
+            WriteCmd::EnqueueOplog { entries, reply } => {
+                let _ = reply.send(self.enqueue_oplog(&entries));
+            }
+            WriteCmd::ClaimPendingOplog {
+                group,
+                limit,
+                reply,
+            } => {
+                let _ = reply
+                    .send(self.claim_pending_oplog(group, limit));
+            }
+            WriteCmd::CompleteOplogBatch { completions, reply } => {
+                let _ = reply
+                    .send(self.complete_oplog_batch(&completions));
+            }
+            WriteCmd::ResetInflightOplog { reply } => {
+                let _ = reply.send(self.reset_inflight_oplog());
+            }
+            WriteCmd::PruneDoneOplog {
+                older_than_unix,
+                reply,
+            } => {
+                let _ = reply
+                    .send(self.prune_done_oplog(older_than_unix));
+            }
+            WriteCmd::ClearGroupOplog { group, reply } => {
+                let _ = reply.send(self.clear_group_oplog(group));
+            }
+            WriteCmd::UpdateImapWritebackState {
+                group,
+                epoch,
+                sflag_updates,
+                highest_modseq,
+                reply,
+            } => {
+                let _ = reply.send(self.update_imap_writeback_state(
+                    group,
+                    epoch,
+                    &sflag_updates,
+                    highest_modseq,
+                ));
+            }
+            WriteCmd::CommitMaildirWriteback {
+                group,
+                epoch,
+                renames,
+                removed_artnums,
+                cur_mtime_ns,
+                new_mtime_ns,
+                now,
+                reply,
+            } => {
+                let _ = reply.send(self.commit_maildir_writeback(
+                    group,
+                    epoch,
+                    &renames,
+                    &removed_artnums,
+                    cur_mtime_ns,
+                    new_mtime_ns,
+                    now,
+                ));
+            }
+            WriteCmd::RenameGroup {
+                group,
+                new_name,
+                new_maildir_rel_path,
+                reply,
+            } => {
+                let _ = reply.send(self.rename_group(
+                    group,
+                    &new_name,
+                    new_maildir_rel_path.as_deref(),
+                ));
+            }
+            WriteCmd::DeleteGroupCascade { group, reply } => {
+                let _ = reply.send(self.delete_group_cascade(group));
+            }
+            WriteCmd::RemoveGroupArticlesLocal {
+                group,
+                epoch,
+                artnums,
+                oplog_ops,
+                reply,
+            } => {
+                let _ = reply.send(self.remove_group_articles_local(
+                    group, epoch, &artnums, &oplog_ops,
+                ));
+            }
+            WriteCmd::AttachArticleToGroup { req, reply } => {
+                let _ =
+                    reply.send(self.attach_article_to_group(&req));
+            }
             WriteCmd::WithWriteTx { job, reply } => {
                 let res = (|| -> Result<(), StoreError> {
                     let tx = self.conn.transaction()?;

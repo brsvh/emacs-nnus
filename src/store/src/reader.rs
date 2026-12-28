@@ -22,6 +22,7 @@ mod imap;
 mod index;
 mod maildir;
 mod marks;
+pub(crate) mod oplog;
 mod pack;
 mod server;
 mod topic;

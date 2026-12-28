@@ -29,12 +29,14 @@ use super::marks_global::{
     persist_bitmap_global_marks_in_tx, recalc_global_marks_in_tx,
     write_group_mark_bitmap,
 };
+use super::oplog::enqueue_flag_oplog_in_tx;
 use super::types::MarkUpdateResult;
 use crate::StoreError;
 use crate::hash::{normalize_subject, subj_hash};
 use crate::marks::{
     ArticleMark, GlobalMarkKind, GlobalMarks, MarkOp,
 };
+use crate::oplog::{OplogOp, server_is_oplog_writable};
 use crate::recovery::{
     compute_aid_global_state, compute_group_unread,
     load_all_agg_group_marks, load_group_mark_bitmap,
@@ -119,22 +121,66 @@ impl WriterEngine {
         all: bool,
     ) -> Result<MarkUpdateResult, StoreError> {
         let tx = self.conn.transaction()?;
-        let (server_id, server_kind, epoch): (i64, String, i64) = tx
+        let (
+            server_id,
+            server_kind,
+            server_cfg,
+            epoch,
+            highest_modseq,
+        ): (i64, String, String, i64, Option<i64>) = tx
             .query_row(
                 concat!(
-                    "SELECT g.server, s.kind, g.epoch ",
+                    "SELECT g.server, s.kind, s.config, g.epoch, ",
+                    "g.highest_modseq ",
                     "FROM group_info g JOIN server s ",
                     "ON s.id = g.server WHERE g.id = ?1"
                 ),
                 [group.get()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                    ))
+                },
             )
             .optional()?
             .ok_or_else(|| {
                 StoreError::NotFound(format!("group {}", group.get()))
             })?;
 
-        let scan = scan_catchup_group(&tx, group, epoch, all)?;
+        let track_oplog =
+            server_is_oplog_writable(&server_kind, &server_cfg);
+        let scan =
+            scan_catchup_group(&tx, group, epoch, all, track_oplog)?;
+        if !scan.newly_read_nums.is_empty() {
+            enqueue_flag_oplog_in_tx(
+                &tx,
+                group,
+                epoch,
+                highest_modseq,
+                &server_kind,
+                &server_cfg,
+                OplogOp::AddFlags,
+                "S",
+                &scan.newly_read_nums,
+            )?;
+        }
+        if !scan.unticked_nums.is_empty() {
+            enqueue_flag_oplog_in_tx(
+                &tx,
+                group,
+                epoch,
+                highest_modseq,
+                &server_kind,
+                &server_cfg,
+                OplogOp::RemoveFlags,
+                "F",
+                &scan.unticked_nums,
+            )?;
+        }
         let any_changed = !scan.read_aid_bm.is_empty()
             || !scan.unticked_aids.is_empty()
             || !scan.undormant_aids.is_empty();
@@ -376,6 +422,8 @@ struct CatchupScan {
     read_aid_bm: RoaringBitmap,
     unticked_aids: Vec<u32>,
     undormant_aids: Vec<u32>,
+    newly_read_nums: Vec<u32>,
+    unticked_nums: Vec<u32>,
 }
 
 fn scan_catchup_group(
@@ -383,6 +431,7 @@ fn scan_catchup_group(
     group: GroupId,
     epoch: i64,
     all: bool,
+    track_oplog: bool,
 ) -> Result<CatchupScan, StoreError> {
     let (_, mut read_ver, mut read_bm) =
         load_group_mark_bitmap(tx, group.get(), ArticleMark::Read)?;
@@ -398,6 +447,8 @@ fn scan_catchup_group(
     let mut read_aid_acc = RunAccumulator::new();
     let mut unticked_aids = Vec::new();
     let mut undormant_aids = Vec::new();
+    let mut newly_read_nums = Vec::new();
+    let mut unticked_nums = Vec::new();
     let mut new_unread = 0i64;
     let mut affected_nums = 0usize;
     let read_empty = read_bm.is_empty();
@@ -422,15 +473,20 @@ fn scan_catchup_group(
                 if !already_read {
                     read_acc.push(&mut read_bm, n);
                     affected_nums += 1;
+                    if track_oplog {
+                        newly_read_nums.push(n);
+                    }
                     if let Some(a) = aid_u32 {
                         read_aid_acc.push_only(a);
                     }
                 }
-                if !tick_empty
-                    && tick_bm.remove(n)
-                    && let Some(a) = aid_u32
-                {
-                    unticked_aids.push(a);
+                if !tick_empty && tick_bm.remove(n) {
+                    if track_oplog {
+                        unticked_nums.push(n);
+                    }
+                    if let Some(a) = aid_u32 {
+                        unticked_aids.push(a);
+                    }
                 }
                 if !dorm_empty
                     && dorm_bm.remove(n)
@@ -449,6 +505,9 @@ fn scan_catchup_group(
                 } else if !already_read {
                     read_acc.push(&mut read_bm, n);
                     affected_nums += 1;
+                    if track_oplog {
+                        newly_read_nums.push(n);
+                    }
                     if let Some(a) = aid_u32 {
                         read_aid_acc.push_only(a);
                     }
@@ -502,6 +561,8 @@ fn scan_catchup_group(
         read_aid_bm,
         unticked_aids,
         undormant_aids,
+        newly_read_nums,
+        unticked_nums,
     })
 }
 

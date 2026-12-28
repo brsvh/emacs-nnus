@@ -49,6 +49,7 @@
 mod error;
 mod hash;
 mod marks;
+mod oplog;
 mod reader;
 mod recovery;
 mod schema;
@@ -66,6 +67,11 @@ pub use marks::{
     ArticleMark, GlobalMarkKind, GlobalMarks, JournalOp, MarkAction,
     MarkOp, SyncRange, deserialize_bitmap, parse_num_ranges,
     serialize_bitmap,
+};
+pub use oplog::{
+    ArticleTransferMarks, MailExpiryCandidate, NewOplogEntry,
+    OplogCompletion, OplogOp, OplogRow, OplogState, OplogStats,
+    mark_to_oplog_flag, server_is_oplog_writable,
 };
 pub use reader::{
     AgentFetchCandidate, ArticleLocHint, ArticleLocRow,
@@ -108,15 +114,17 @@ pub use thread_ops::{
     ThreadInvariantStats, ThreadWriteTx,
 };
 pub use writer::{
-    ActiveGroupEntry, ArticleLocMigration, EpochRemapResult,
+    ActiveGroupEntry, ArticleLocMigration, AttachArticleRequest,
+    AttachArticleResult, AttachMaildirEntry, AttachNewMessage,
+    AttachPackUpdate, DeleteGroupResult, EpochRemapResult,
     ExpireBodyItem, FeedGroupUpsert, FeedNewEntry, FeedPollCommit,
     FeedPollCommitResult, FeedStateUpdate, FeedUpdatedEntry,
     FetchedBodyUpdate, ImapFlagChange, ImapNewMessage, ImapSyncBatch,
     ImapSyncBatchResult, ImportBatchResult, MaildirEntryRefresh,
     MaildirNewEntry, MaildirRemovedEntry, MaildirScanCommit,
-    MaildirScanResult, MaildirUpdatedEntry, MarkBatchResult,
-    MarkUpdateResult, OverviewRow, PackMetaUpdate,
-    ReferredArticleUpdate, SelectArticleResult, StoreWriter,
-    TargetPackUpdate, parse_overview_tsv_line,
+    MaildirScanResult, MaildirUpdatedEntry, MaildirWritebackRename,
+    MarkBatchResult, MarkUpdateResult, OverviewRow, PackMetaUpdate,
+    ReferredArticleUpdate, RemoveArticlesResult, SelectArticleResult,
+    StoreWriter, TargetPackUpdate, parse_overview_tsv_line,
     persist_group_descriptions,
 };

@@ -22,6 +22,11 @@ use roaring::RoaringBitmap;
 use rusqlite::Transaction;
 
 use super::imap::{ImapSyncBatch, ImapSyncBatchResult};
+use super::oplog::MaildirWritebackRename;
+use super::transfer::{
+    AttachArticleRequest, AttachArticleResult, DeleteGroupResult,
+    RemoveArticlesResult,
+};
 use super::types::{
     ActiveGroupEntry, ArticleLocMigration, EpochRemapResult,
     ExpireBodyItem, FeedGroupUpsert, FeedPollCommit,
@@ -33,6 +38,9 @@ use super::types::{
 };
 use crate::StoreError;
 use crate::marks::{GlobalMarks, MarkAction, MarkOp, SyncRange};
+use crate::oplog::{
+    NewOplogEntry, OplogCompletion, OplogOp, OplogRow,
+};
 use crate::state::GroupSortKey;
 
 pub(super) type Reply<T> = mpsc::Sender<Result<T, StoreError>>;
@@ -456,6 +464,68 @@ pub(super) enum WriteCmd {
         params_json: String,
         level: i64,
         reply: Reply<GroupId>,
+    },
+    EnqueueOplog {
+        entries: Vec<NewOplogEntry>,
+        reply: Reply<Vec<i64>>,
+    },
+    ClaimPendingOplog {
+        group: GroupId,
+        limit: usize,
+        reply: Reply<Vec<OplogRow>>,
+    },
+    CompleteOplogBatch {
+        completions: Vec<OplogCompletion>,
+        reply: Reply<usize>,
+    },
+    ResetInflightOplog {
+        reply: Reply<usize>,
+    },
+    PruneDoneOplog {
+        older_than_unix: i64,
+        reply: Reply<usize>,
+    },
+    ClearGroupOplog {
+        group: GroupId,
+        reply: Reply<usize>,
+    },
+    UpdateImapWritebackState {
+        group: GroupId,
+        epoch: Epoch,
+        sflag_updates: Vec<(u32, i64, Option<u64>)>,
+        highest_modseq: Option<u64>,
+        reply: Reply<()>,
+    },
+    CommitMaildirWriteback {
+        group: GroupId,
+        epoch: Epoch,
+        renames: Vec<MaildirWritebackRename>,
+        removed_artnums: Vec<u32>,
+        cur_mtime_ns: i64,
+        new_mtime_ns: i64,
+        now: i64,
+        reply: Reply<()>,
+    },
+    RenameGroup {
+        group: GroupId,
+        new_name: String,
+        new_maildir_rel_path: Option<String>,
+        reply: Reply<String>,
+    },
+    DeleteGroupCascade {
+        group: GroupId,
+        reply: Reply<DeleteGroupResult>,
+    },
+    RemoveGroupArticlesLocal {
+        group: GroupId,
+        epoch: Epoch,
+        artnums: Vec<u32>,
+        oplog_ops: Vec<(u32, OplogOp, Option<String>)>,
+        reply: Reply<RemoveArticlesResult>,
+    },
+    AttachArticleToGroup {
+        req: Box<AttachArticleRequest>,
+        reply: Reply<AttachArticleResult>,
     },
     WithWriteTx {
         job: WriteTxJob,

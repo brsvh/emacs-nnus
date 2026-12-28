@@ -167,7 +167,7 @@ initialization seeds three keys in @code{meta}
 (@code{schema_version = 1}, @code{marks_seq = 0},
 @code{index_seq_tail = 0}) and the built-in @code{local} server row.
 
-@subheading Active Runtime Tables (21 Tables)
+@subheading Active Runtime Tables (22 Tables)
 
 @table @code
 @item meta
@@ -321,21 +321,26 @@ keywords and Gmail @code{X-GM-LABELS} names.
 @code{(grp, epoch, artnum, kw, PRIMARY KEY (grp, epoch, artnum, kw))
 WITHOUT ROWID, STRICT}.  Associates custom IMAP keywords and Gmail
 labels with active-epoch @code{group_article} rows.
+
+@item sync_oplog
+@code{(seq INTEGER PRIMARY KEY, grp, epoch, artnum, op, arg,
+base_modseq, state DEFAULT 0, tries DEFAULT 0, created, error)} with
+partial index @code{sync_oplog_pending(grp, state) WHERE state IN (0,
+1)}.  Durable write-back queue for writable IMAP and Maildir servers:
+@code{op = 1} add flags, @code{2} remove flags, @code{3} move,
+@code{4} copy, @code{5} expunge, @code{6} add keyword, @code{7} remove
+keyword; @code{state = 0} pending, @code{1} in-flight (reset to
+pending on startup crash recovery), @code{2} done, @code{3} conflict,
+@code{4} failed.
 @end table
 
-@subheading Schema-Reserved Tables (4 Tables, Inactive)
+@subheading Schema-Reserved Tables (3 Tables, Inactive)
 
-  The following 4 @code{STRICT} tables are created in @file{schema.sql}
+  The following 3 @code{STRICT} tables are created in @file{schema.sql}
 and checked by @command{nnusctl db verify}, but have no active runtime
 write paths in version @value{VERSION}:
 
 @table @code
-@item sync_oplog
-@code{(seq INTEGER PRIMARY KEY, grp, epoch, artnum, op, arg,
-base_modseq, state DEFAULT 0, tries DEFAULT 0, created, error)} with
-partial index @code{sync_oplog_pending(grp, state)}.  Schema-reserved
-in version @value{VERSION}; inactive at runtime.
-
 @item draft
 @code{(id INTEGER PRIMARY KEY, reply_to, headers, body_loc,
 attachments, updated, flags DEFAULT 0)}.  Schema-reserved in version

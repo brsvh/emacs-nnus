@@ -22,11 +22,15 @@ use nnus_core::GroupId;
 use roaring::RoaringBitmap;
 use rusqlite::{OptionalExtension, Transaction};
 
+use super::oplog::enqueue_flag_oplog_in_tx;
 use super::types::MarkUpdateResult;
 use crate::StoreError;
 use crate::marks::{
     ArticleMark, GlobalMarkKind, GlobalMarks, JournalOp, MarkOp,
     SyncRange, encode_aids_blob, serialize_bitmap,
+};
+use crate::oplog::{
+    OplogOp, mark_to_oplog_flag, server_is_oplog_writable,
 };
 use crate::recovery::{
     compute_aid_global_state, compute_group_unread,
@@ -475,15 +479,30 @@ pub(super) fn apply_marks_in_tx(
     nums: &[u32],
     op: MarkOp,
 ) -> Result<(MarkUpdateResult, HashSet<i64>), StoreError> {
-    let (server_id, server_kind, epoch): (i64, String, i64) = tx
+    let (server_id, server_kind, server_cfg, epoch, highest_modseq): (
+        i64,
+        String,
+        String,
+        i64,
+        Option<i64>,
+    ) = tx
         .query_row(
             concat!(
-                "SELECT f.server, a.kind, f.epoch ",
+                "SELECT f.server, a.kind, a.config, f.epoch, ",
+                "f.highest_modseq ",
                 "FROM group_info f JOIN server a ",
                 "ON a.id = f.server WHERE f.id = ?1"
             ),
             [group.get()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                ))
+            },
         )
         .optional()?
         .ok_or_else(|| {
@@ -494,11 +513,19 @@ pub(super) fn apply_marks_in_tx(
     let (_, mut version, mut bm) =
         load_group_mark_bitmap(tx, group.get(), kind)?;
 
+    let writable =
+        server_is_oplog_writable(&server_kind, &server_cfg);
+    let flag_ch = mark_to_oplog_flag(kind);
+    let mut changed_nums = if writable && flag_ch.is_some() {
+        Vec::with_capacity(nums.len())
+    } else {
+        Vec::new()
+    };
     for &n in nums {
-        if set_bit {
-            bm.insert(n);
-        } else {
-            bm.remove(n);
+        let flipped =
+            if set_bit { bm.insert(n) } else { bm.remove(n) };
+        if flipped && writable && flag_ch.is_some() {
+            changed_nums.push(n);
         }
     }
     version += 1;
@@ -510,6 +537,29 @@ pub(super) fn apply_marks_in_tx(
         version,
         &bm,
     )?;
+
+    if let Some(ch) = flag_ch
+        && !changed_nums.is_empty()
+    {
+        let oplog_op = if set_bit {
+            OplogOp::AddFlags
+        } else {
+            OplogOp::RemoveFlags
+        };
+        let mut buf = [0u8; 4];
+        let flag_str = ch.encode_utf8(&mut buf);
+        enqueue_flag_oplog_in_tx(
+            tx,
+            group,
+            epoch,
+            highest_modseq,
+            &server_kind,
+            &server_cfg,
+            oplog_op,
+            flag_str,
+            &changed_nums,
+        )?;
+    }
 
     let unread = if kind == ArticleMark::Read {
         let new_unread =

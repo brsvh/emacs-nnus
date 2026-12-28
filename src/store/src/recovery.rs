@@ -51,6 +51,9 @@ pub struct RecoveryReport {
     pub spot_checked: usize,
     /// Whether `global_marks` was rebuilt from ground truth.
     pub rebuilt_global_marks: bool,
+    /// Number of interrupted `InFlight` `sync_oplog` rows reset to
+    /// `Pending` during startup recovery.
+    pub oplog_inflight_reset: usize,
 }
 
 /// Read current `meta.marks_seq` (defaults to `0`).
@@ -642,6 +645,11 @@ pub(crate) fn recover_connection(
         tx.commit()?;
         report.rebuilt_global_marks = true;
     }
+
+    report.oplog_inflight_reset = conn.execute(
+        "UPDATE sync_oplog SET state = 0 WHERE state = 1",
+        [],
+    )?;
 
     Ok((gm, report))
 }

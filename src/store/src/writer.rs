@@ -28,10 +28,12 @@ mod maildir;
 mod marks;
 mod marks_bulk;
 mod marks_global;
+mod oplog;
 mod overview;
 mod pack;
 mod server;
 mod topic;
+mod transfer;
 mod types;
 
 #[cfg(test)]
@@ -58,6 +60,12 @@ use crate::schema::init_schema;
 pub use imap::{
     ImapFlagChange, ImapNewMessage, ImapSyncBatch,
     ImapSyncBatchResult,
+};
+pub use oplog::MaildirWritebackRename;
+pub use transfer::{
+    AttachArticleRequest, AttachArticleResult, AttachMaildirEntry,
+    AttachNewMessage, AttachPackUpdate, DeleteGroupResult,
+    RemoveArticlesResult,
 };
 pub use types::{
     ActiveGroupEntry, ArticleLocMigration, EpochRemapResult,

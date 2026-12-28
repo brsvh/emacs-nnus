@@ -282,6 +282,7 @@ EXTRA_DIST = \
 	src/store/src/hash.rs \
 	src/store/src/lib.rs \
 	src/store/src/marks.rs \
+	src/store/src/oplog.rs \
 	src/store/src/reader.rs \
 	src/store/src/reader/article.rs \
 	src/store/src/reader/feed.rs \
@@ -290,6 +291,7 @@ EXTRA_DIST = \
 	src/store/src/reader/index.rs \
 	src/store/src/reader/maildir.rs \
 	src/store/src/reader/marks.rs \
+	src/store/src/reader/oplog.rs \
 	src/store/src/reader/pack.rs \
 	src/store/src/reader/server.rs \
 	src/store/src/reader/topic.rs \
@@ -314,11 +316,13 @@ EXTRA_DIST = \
 	src/store/src/writer/marks.rs \
 	src/store/src/writer/marks_bulk.rs \
 	src/store/src/writer/marks_global.rs \
+	src/store/src/writer/oplog.rs \
 	src/store/src/writer/overview.rs \
 	src/store/src/writer/pack.rs \
 	src/store/src/writer/server.rs \
 	src/store/src/writer/tests.rs \
 	src/store/src/writer/topic.rs \
+	src/store/src/writer/transfer.rs \
 	src/store/src/writer/types.rs \
 	src/sync/Cargo.toml \
 	src/sync/src/auth.rs \

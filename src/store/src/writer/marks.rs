@@ -30,12 +30,16 @@ use super::marks_global::{
     persist_bitmap_global_marks_in_tx, recalc_global_marks_in_tx,
     remove_runs, write_group_mark_bitmap,
 };
+use super::oplog::enqueue_flag_oplog_in_tx;
 use super::types::{
     MarkBatchResult, MarkUpdateResult, SelectArticleResult,
 };
 use crate::StoreError;
 use crate::marks::{
     ArticleMark, GlobalMarkKind, GlobalMarks, MarkAction, MarkOp,
+};
+use crate::oplog::{
+    OplogOp, mark_to_oplog_flag, server_is_oplog_writable,
 };
 use crate::recovery::{
     load_all_agg_group_marks, load_group_mark_bitmap,
@@ -179,20 +183,32 @@ impl WriterEngine {
         action: MarkAction,
     ) -> Result<MarkBatchResult, StoreError> {
         let tx = self.conn.transaction()?;
-        let (server_id, server_kind, epoch, old_unread): (
-            i64,
-            String,
-            i64,
-            i64,
-        ) = tx
+        let (
+            server_id,
+            server_kind,
+            server_cfg,
+            epoch,
+            old_unread,
+            highest_modseq,
+        ): (i64, String, String, i64, i64, Option<i64>) = tx
             .query_row(
                 concat!(
-                    "SELECT g.server, s.kind, g.epoch, g.unread ",
+                    "SELECT g.server, s.kind, s.config, g.epoch, ",
+                    "g.unread, g.highest_modseq ",
                     "FROM group_info g JOIN server s ",
                     "ON s.id = g.server WHERE g.id = ?1"
                 ),
                 [group.get()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
             )
             .optional()?
             .ok_or_else(|| {
@@ -226,15 +242,34 @@ impl WriterEngine {
 
         let (affected_aids, primary_nums) =
             collect_primary_targets(aids, &loaded.primary_aid_to_num);
-        let (new_unread, last_ver) = apply_primary_mark_transitions(
-            &tx,
-            group,
-            epoch,
-            old_unread,
-            &primary_nums,
-            set_kinds,
-            clear_kinds,
-        )?;
+        let track_oplog =
+            server_is_oplog_writable(&server_kind, &server_cfg);
+        let (new_unread, last_ver, oplog_deltas) =
+            apply_primary_mark_transitions(
+                &tx,
+                group,
+                epoch,
+                old_unread,
+                &primary_nums,
+                set_kinds,
+                clear_kinds,
+                track_oplog,
+            )?;
+        for (op, flag_ch, nums) in oplog_deltas {
+            let mut buf = [0u8; 4];
+            let flag_str = flag_ch.encode_utf8(&mut buf);
+            enqueue_flag_oplog_in_tx(
+                &tx,
+                group,
+                epoch,
+                highest_modseq,
+                &server_kind,
+                &server_cfg,
+                op,
+                flag_str,
+                &nums,
+            )?;
+        }
         let (xref, xref_aids) = match read_effect {
             Some(set_read) if propagates_read => {
                 propagate_batch_xref_read(
@@ -285,20 +320,32 @@ impl WriterEngine {
         aid: u32,
     ) -> Result<SelectArticleResult, StoreError> {
         let tx = self.conn.transaction()?;
-        let (server_id, server_kind, epoch, old_unread): (
-            i64,
-            String,
-            i64,
-            i64,
-        ) = tx
+        let (
+            server_id,
+            server_kind,
+            server_cfg,
+            epoch,
+            old_unread,
+            highest_modseq,
+        ): (i64, String, String, i64, i64, Option<i64>) = tx
             .query_row(
                 concat!(
-                    "SELECT g.server, s.kind, g.epoch, g.unread ",
+                    "SELECT g.server, s.kind, s.config, g.epoch, ",
+                    "g.unread, g.highest_modseq ",
                     "FROM group_info g JOIN server s ",
                     "ON s.id = g.server WHERE g.id = ?1"
                 ),
                 [group.get()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
             )
             .optional()?
             .ok_or_else(|| {
@@ -394,6 +441,17 @@ impl WriterEngine {
             tx.execute(
                 "UPDATE group_info SET unread = ?1 WHERE id = ?2",
                 (nu, group.get()),
+            )?;
+            enqueue_flag_oplog_in_tx(
+                &tx,
+                group,
+                epoch,
+                highest_modseq,
+                &server_kind,
+                &server_cfg,
+                OplogOp::AddFlags,
+                "S",
+                &[num_u32],
             )?;
             nu
         } else {
@@ -784,6 +842,9 @@ fn collect_primary_targets(
     (affected_aids, primary_nums)
 }
 
+type PrimaryMarkDelta = (OplogOp, char, Vec<u32>);
+
+#[allow(clippy::too_many_arguments)]
 fn apply_primary_mark_transitions(
     tx: &Transaction<'_>,
     group: GroupId,
@@ -792,17 +853,32 @@ fn apply_primary_mark_transitions(
     primary_nums: &[u32],
     set_kinds: &[ArticleMark],
     clear_kinds: &[ArticleMark],
-) -> Result<(i64, i64), StoreError> {
+    track_oplog: bool,
+) -> Result<(i64, i64, Vec<PrimaryMarkDelta>), StoreError> {
     let mut last_ver = 0i64;
     let mut new_unread = old_unread;
+    let mut deltas: Vec<PrimaryMarkDelta> = Vec::new();
     for &kind in set_kinds {
         let (_, mut ver, mut bm) =
             load_group_mark_bitmap(tx, group.get(), kind)?;
+        let flag_ch = if track_oplog {
+            mark_to_oplog_flag(kind)
+        } else {
+            None
+        };
         if kind == ArticleMark::Read {
             let mut newly_read = 0i64;
+            let mut changed = if flag_ch.is_some() {
+                Vec::with_capacity(primary_nums.len())
+            } else {
+                Vec::new()
+            };
             for &n in primary_nums {
                 if bm.insert(n) {
                     newly_read += 1;
+                    if flag_ch.is_some() {
+                        changed.push(n);
+                    }
                 }
             }
             new_unread = old_unread.saturating_sub(newly_read);
@@ -816,6 +892,30 @@ fn apply_primary_mark_transitions(
                     ver,
                     &bm,
                 )?;
+            }
+            if let Some(ch) = flag_ch
+                && !changed.is_empty()
+            {
+                deltas.push((OplogOp::AddFlags, ch, changed));
+            }
+        } else if let Some(ch) = flag_ch {
+            let mut changed = Vec::new();
+            for &n in primary_nums {
+                if bm.insert(n) {
+                    changed.push(n);
+                }
+            }
+            if !changed.is_empty() {
+                ver += 1;
+                write_group_mark_bitmap(
+                    tx,
+                    group.get(),
+                    kind,
+                    epoch,
+                    ver,
+                    &bm,
+                )?;
+                deltas.push((OplogOp::AddFlags, ch, changed));
             }
         } else {
             let before = bm.len();
@@ -840,11 +940,24 @@ fn apply_primary_mark_transitions(
         if bm.is_empty() {
             continue;
         }
+        let flag_ch = if track_oplog {
+            mark_to_oplog_flag(kind)
+        } else {
+            None
+        };
         if kind == ArticleMark::Read {
             let mut newly_unread = 0i64;
+            let mut changed = if flag_ch.is_some() {
+                Vec::with_capacity(primary_nums.len())
+            } else {
+                Vec::new()
+            };
             for &n in primary_nums {
                 if bm.remove(n) {
                     newly_unread += 1;
+                    if flag_ch.is_some() {
+                        changed.push(n);
+                    }
                 }
             }
             new_unread = old_unread.saturating_add(newly_unread);
@@ -858,6 +971,30 @@ fn apply_primary_mark_transitions(
                     ver,
                     &bm,
                 )?;
+            }
+            if let Some(ch) = flag_ch
+                && !changed.is_empty()
+            {
+                deltas.push((OplogOp::RemoveFlags, ch, changed));
+            }
+        } else if let Some(ch) = flag_ch {
+            let mut changed = Vec::new();
+            for &n in primary_nums {
+                if bm.remove(n) {
+                    changed.push(n);
+                }
+            }
+            if !changed.is_empty() {
+                ver += 1;
+                write_group_mark_bitmap(
+                    tx,
+                    group.get(),
+                    kind,
+                    epoch,
+                    ver,
+                    &bm,
+                )?;
+                deltas.push((OplogOp::RemoveFlags, ch, changed));
             }
         } else {
             let before = bm.len();
@@ -882,7 +1019,7 @@ fn apply_primary_mark_transitions(
             (new_unread, group.get()),
         )?;
     }
-    Ok((new_unread, last_ver))
+    Ok((new_unread, last_ver, deltas))
 }
 
 type BatchXrefOut = (Vec<(i64, i64)>, Vec<(i64, Vec<u32>)>);
