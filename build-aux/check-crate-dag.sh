@@ -28,14 +28,7 @@ function is_test_crate(name) {
           name == "nnus-bench" || name ~ /^nnus-.*-tests$/)
 }
 
-function is_baseline_allowed(src, dep) {
-  # Temporary baseline edge removed during architecture cleanup.
-  if (src == "nnus-thread" && dep == "rusqlite") return 1
-  return 0
-}
-
 function fail_edge(src, dep, msg) {
-  if (is_baseline_allowed(src, dep)) return
   printf "check-crate-dag: %s -> %s: %s\n", src, dep, msg > "/dev/stderr"
   errors++
 }

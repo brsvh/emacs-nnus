@@ -2422,6 +2422,29 @@ impl StoreWriter {
         out_rx.recv().map_err(|_| StoreError::WriterClosed)
     }
 
+    /// Execute a typed threading mutation closure inside a single
+    /// SQLite write transaction on the dedicated writer thread
+    /// without exposing `rusqlite` to callers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the closure, transaction commit, or
+    /// writer channel fails.
+    pub fn with_thread_tx<F, T>(&self, f: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(
+                &mut crate::ThreadWriteTx<'_>,
+            ) -> Result<T, StoreError>
+            + Send
+            + 'static,
+        T: Send + 'static,
+    {
+        self.with_write_tx(move |tx| {
+            let mut adapter = crate::ThreadWriteTx::new(tx);
+            f(&mut adapter)
+        })
+    }
+
     /// Persist `global_marks` snapshot and prune applied journal.
     ///
     /// # Errors

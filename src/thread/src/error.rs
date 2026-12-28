@@ -27,10 +27,6 @@ pub enum ThreadError {
     #[error("store error: {0}")]
     Store(#[from] StoreError),
 
-    /// Direct SQLite query error.
-    #[error("sqlite error: {0}")]
-    Sqlite(#[from] rusqlite::Error),
-
     /// Requested snapshot version has been evicted from the 2-version
     /// view ring.
     #[error(

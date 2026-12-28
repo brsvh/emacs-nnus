@@ -68,9 +68,9 @@ pub use state::{
 };
 pub use thread_ops::{
     ArticleSnapshotRow, ArticleTopologyNode, GroupSnapshotHeaders,
-    GroupSnapshotRow, HydratedArticleRow, StoredLogicalTuple,
-    ThreadFlagMasks, ThreadInvariantStats,
-    verify_thread_invariants_in_conn,
+    GroupSnapshotRow, HydratedArticleRow, RethreadArticleRow,
+    RootArticleRefs, StoredLogicalTuple, ThreadFlagMasks,
+    ThreadInvariantStats, ThreadWriteTx,
 };
 pub use writer::{
     ActiveGroupEntry, ArticleLocMigration, EpochRemapResult,

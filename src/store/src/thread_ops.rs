@@ -20,6 +20,10 @@
 //! caller via closures so 347k-row snapshot builds incur zero extra
 //! intermediate allocations.
 
+mod write;
+
+pub use write::{RethreadArticleRow, RootArticleRefs, ThreadWriteTx};
+
 use std::collections::{HashMap, HashSet};
 
 use nnus_core::GroupId;
@@ -189,7 +193,7 @@ pub struct StoredLogicalTuple {
 /// # Errors
 ///
 /// Returns [`StoreError::Sqlite`] on query failure.
-pub fn verify_thread_invariants_in_conn(
+pub(crate) fn verify_thread_invariants_in_conn(
     conn: &Connection,
     masks: ThreadFlagMasks,
 ) -> Result<ThreadInvariantStats, StoreError> {
