@@ -800,6 +800,11 @@ groups using @code{nnus-group-sort-default}.
 @code{nnus-group-sort-selected-groups-by-unread} --- Sort process/prefix
 target groups by unread count with ARG.
 
+@item G R
+@kindex G R @r{(Group)}
+@code{nnus-group-make-rss-group} --- Subscribe to an RSS, Atom, or JSON
+Feed group at URL (@code{G R}).
+
 @item G S a
 @kindex G S a @r{(Group)}
 @code{nnus-group-sort-groups-by-alphabet} --- Sort all groups
@@ -4769,6 +4774,9 @@ List all groups containing ticked articles.
 
 @item nnus-group-list-zombies
 List all zombie newsgroups (level 8).
+
+@item nnus-group-make-rss-group
+Subscribe to an RSS, Atom, or JSON Feed group at URL (@code{G R}).
 
 @item nnus-group-mark-buffer
 Process-mark all currently displayed groups in @code{*nnus-group*}.

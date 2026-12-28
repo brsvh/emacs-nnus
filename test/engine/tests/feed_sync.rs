@@ -473,3 +473,170 @@ async fn feed_discovery_304_revisions_ssrf_opml_and_concurrent_poll()
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "release performance benchmark: 100-feed incremental poll"]
+async fn bench_100_feeds_incremental_poll()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::time::Instant;
+
+    let dir = secure_temp_dir("feed-bench", "100feeds")?;
+    let db = dir.join("meta.sqlite");
+    let cache = dir.join("cache");
+    let writer = StoreWriter::open(&db)?;
+    let pool = StoreReaderPool::new(&db, 8);
+    let reader = StoreReader::open(&db)?;
+
+    let round = Arc::new(AtomicUsize::new(1));
+    let round_srv = Arc::clone(&round);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let r_arc = Arc::clone(&round_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let inm = req.lines().find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("if-none-match")
+                        .then(|| v.trim().to_owned())
+                });
+                let idx: usize = path
+                    .trim_start_matches("/f/")
+                    .parse()
+                    .unwrap_or(0);
+                let cur_round = r_arc.load(Ordering::Acquire);
+                // 90% of feeds remain unchanged (304); 10% publish a
+                // fresh entry each incremental round.
+                let ver = if idx < 10 { cur_round } else { 1 };
+                let etag = format!("\"f-{idx}-v{ver}\"");
+                let resp = if inm.as_deref() == Some(etag.as_str()) {
+                    format!(
+                        concat!(
+                            "HTTP/1.1 304 Not Modified\r\n",
+                            "ETag: {0}\r\n\r\n"
+                        ),
+                        etag
+                    )
+                } else {
+                    let body = format!(
+                        concat!(
+                            "{{\"version\":",
+                            "\"https://jsonfeed.org/version/1.1\",",
+                            "\"title\":\"Bench Feed {0}\",",
+                            "\"items\":[{{\"id\":\"e-{0}-{1}\",",
+                            "\"title\":\"Post {0} v{1}\",",
+                            "\"content_html\":",
+                            "\"<p>Payload {0} round {1}</p>\"}}]}}"
+                        ),
+                        idx, ver
+                    );
+                    format!(
+                        concat!(
+                            "HTTP/1.1 200 OK\r\n",
+                            "Content-Type: application/feed+json\r\n",
+                            "ETag: {0}\r\n",
+                            "Content-Length: {1}\r\n\r\n{2}"
+                        ),
+                        etag,
+                        body.len(),
+                        body
+                    )
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let client = FeedHttpClient::with_test_policy(true, None);
+    let mut gids = Vec::with_capacity(100);
+    for i in 0..100 {
+        let reg = register_feed_group(
+            &writer,
+            &reader,
+            &AddFeedOptions {
+                url: format!("http://{addr}/f/{i}"),
+                name: Some(format!("bench-feed-{i:03}")),
+                html_url: None,
+                interval_secs: None,
+                level: None,
+                topic_path: Vec::new(),
+                refresh_unread_on_update: false,
+            },
+        )?;
+        gids.push(reg.group_id);
+    }
+
+    // Initial full populate of all 100 feeds.
+    let t_init = Instant::now();
+    let init_res = poll_feeds_concurrent(
+        &writer, &pool, &client, &cache, &gids, true, 16,
+    )
+    .await;
+    let init_ms = t_init.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(init_res.len(), 100);
+    assert!(
+        init_res
+            .iter()
+            .all(|r| r.as_ref().is_ok_and(|x| x.added == 1))
+    );
+
+    // 3 incremental poll rounds (90 x 304 + 10 x new item).
+    let mut inc_ms = Vec::with_capacity(3);
+    for r in 2..=4 {
+        round.store(r, Ordering::Release);
+        let t0 = Instant::now();
+        let res = poll_feeds_concurrent(
+            &writer, &pool, &client, &cache, &gids, true, 16,
+        )
+        .await;
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let n_304 = res
+            .iter()
+            .filter(|x| x.as_ref().is_ok_and(|p| p.not_modified))
+            .count();
+        let n_added: usize = res
+            .iter()
+            .filter_map(|x| x.as_ref().ok().map(|p| p.added))
+            .sum();
+        assert_eq!(n_304, 90);
+        assert_eq!(n_added, 10);
+        inc_ms.push(elapsed_ms);
+    }
+    inc_ms.sort_by(|a, b| a.total_cmp(b));
+    let median_ms = inc_ms[1];
+    println!(
+        concat!(
+            "BENCH_100_FEEDS init_ms={0:.2} ",
+            "inc_runs_ms={1:?} inc_median_ms={2:.2}"
+        ),
+        init_ms, inc_ms, median_ms
+    );
+    assert!(
+        median_ms <= 2000.0,
+        "100-feed incremental poll exceeded 2000 ms: {median_ms:.2}"
+    );
+
+    let verify = reader.verify()?;
+    assert!(verify.ok, "verify errors: {:?}", verify.errors);
+    drop(reader);
+    writer.shutdown()?;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

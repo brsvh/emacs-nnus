@@ -212,6 +212,14 @@ and dormant read (@kbd{C}), or clear all user marks and read ranges
 @item t
 Toggle @code{nnus-topic-mode}, organizing @file{*nnus-group*} into a
 nested, foldable topic hierarchy persisted in @command{nnusd}.
+
+@item G R
+Subscribe to an RSS, Atom, or JSON Feed URL, website URL (with HTML
+@code{<link rel="alternate">} auto-discovery), or explicit local
+@file{file://} path (@code{nnus-group-make-rss-group}).  With
+@kbd{C-u G R}, also prompt for an explicit group name; otherwise adopt
+the feed's discovered @code{<title>}.  Discovery and initial polling
+run asynchronously in @command{nnusd} without blocking Emacs.
 @end table
 
 @cindex topic mode

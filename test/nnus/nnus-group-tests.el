@@ -98,7 +98,7 @@
                    "S t" "S s" "S l" "S k" "S w" "S y" "S z" "S C-k"
                    "M m" "M u" "M U" "M b" "M r" "M w"
                    "G S a" "G S n" "G S u" "G S l" "G S m"
-                   "G S r" "G S s"
+                   "G S r" "G S s" "G R"
                    "G P a" "G P n" "G P u" "G P l" "G P m"
                    "G P r" "G P s"
                    "A !" "A ?" "A l" "A M" "A m" "A d" "A a"
@@ -454,6 +454,143 @@
         (setq display-buffer-alist orig-alist)
         (when (get-buffer nnus-group-buffer-name)
           (kill-buffer nnus-group-buffer-name))))))
+
+(ert-deftest nnus-group-make-rss-group-async-p ()
+  "Verify `G R' dispatches `feed.add' asynchronously without blocking."
+  (let* ((orig-alist display-buffer-alist)
+         (nnus-window--saved-config nil)
+         (rows (nnus-group-test--sample-rows))
+         (async-calls nil))
+    (cl-letf (((symbol-function 'nnus-ipc-ensure-connection)
+               (lambda () 'fake))
+              ((symbol-function 'nnus-ipc-connected-p) (lambda () t))
+              ((symbol-function 'nnus-ipc-call)
+               (nnus-group-test--fake-call rows))
+              ((symbol-function 'nnus-ipc-call-async)
+               (lambda (method &optional params callback _err-cb _blob)
+                 (push (list method params) async-calls)
+                 (pcase method
+                   ("feed.add"
+                    (funcall
+                     callback
+                     (list :gid 99
+                           :name (or (plist-get params :name)
+                                     "Example Feed")
+                           :url (plist-get params :url)
+                           :job 42)
+                     ""))
+                   ("group.list"
+                    (funcall
+                     callback
+                     (list :rows
+                           (vconcat
+                            (append
+                             rows
+                             (list (vector 99 3 4 0 4
+                                           "Example Feed" nil 2
+                                           nil 99 "Desc")))))
+                     ""))))))
+      (unwind-protect
+          (let ((buf (nnus-group-open t)))
+            (with-current-buffer buf
+              (should-error (nnus-group-make-rss-group "   ")
+                            :type 'user-error)
+              (let ((t0 (float-time)))
+                (nnus-group-make-rss-group
+                 "https://planet.emacslife.com/atom.xml")
+                (should (< (- (float-time) t0) 0.03)))
+              (should (assoc "feed.add" async-calls))
+              (should (equal (plist-get
+                              (cadr (assoc "feed.add" async-calls))
+                              :sync)
+                             :false))
+              (should-not (plist-get
+                           (cadr (assoc "feed.add" async-calls))
+                           :name))
+              (should (gethash 99 nnus-group--index))
+              ;; Explicit name via `C-u G R'.
+              (setq async-calls nil)
+              (nnus-group-make-rss-group
+               "https://example.org/rss.xml" "my.rss")
+              (should (equal (plist-get
+                              (cadr (assoc "feed.add" async-calls))
+                              :name)
+                             "my.rss"))
+              ;; `job.state' done for `feed-poll' schedules off-stack
+              ;; async reload (never calls sync `nnus-ipc-call').
+              (setq async-calls nil)
+              (nnus-group--handle-event
+               "job.state"
+               '(:job 42 :kind "feed-poll" :state "done" :count 4))
+              (accept-process-output nil 0.02)
+              (should (assoc "group.list" async-calls)))
+            (nnus-window-quit t))
+        (setq display-buffer-alist orig-alist)
+        (when (get-buffer nnus-group-buffer-name)
+          (kill-buffer nnus-group-buffer-name))))))
+
+(ert-deftest nnus-group-make-rss-group-live-daemon-p ()
+  "End-to-end `G R' test against a live `nnusd' with a local Atom file."
+  (let ((nnusd (nnus-test-find-nnusd)))
+    (skip-unless nnusd)
+    (let* ((dir (make-temp-file "nnus-el-feed-" t))
+           (db (expand-file-name "meta.sqlite" dir))
+           (sock (expand-file-name "nnusd.sock" dir))
+           (atom (expand-file-name "live.atom" dir))
+           (process-environment (nnus-test-sandbox-env dir))
+           (nnus-socket-file sock)
+           (orig-alist display-buffer-alist)
+           (nnus-window--saved-config nil)
+           (daemon nil))
+      (with-temp-file atom
+        (insert
+         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+         "<feed xmlns=\"http://www.w3.org/2005/Atom\">\n"
+         "  <title>Emacs Live Atom</title>\n"
+         "  <id>urn:uuid:el-live-atom</id>\n"
+         "  <updated>2026-01-01T00:00:00Z</updated>\n"
+         "  <entry>\n"
+         "    <title>Live Feed Entry</title>\n"
+         "    <id>el-guid-1</id>\n"
+         "    <updated>2026-01-01T01:00:00Z</updated>\n"
+         "    <content type=\"html\">&lt;p&gt;Hello&lt;/p&gt;</content>\n"
+         "  </entry>\n"
+         "</feed>\n"))
+      (unwind-protect
+          (progn
+            (setq daemon (nnus-test-start-daemon
+                          "nnus-feed-live" nnusd sock db))
+            (let ((buf (nnus-group-open t)))
+              (with-current-buffer buf
+                (let ((t0 (float-time)))
+                  (nnus-group-make-rss-group
+                   (concat "file://" atom))
+                  (should (< (- (float-time) t0) 0.03)))
+                ;; Wait up to 3s for async `feed.add' + `feed-poll'.
+                (let ((deadline (+ (float-time) 3.0)))
+                  (while (and (< (float-time) deadline)
+                              (not (cl-some
+                                    (lambda (r)
+                                      (and (equal
+                                            (nnus-group-row-name r)
+                                            "Emacs Live Atom")
+                                           (= (nnus-group-row-unread r)
+                                              1)))
+                                    nnus-group--rows)))
+                    (accept-process-output nil 0.02)))
+                (should (cl-some
+                         (lambda (r)
+                           (and (equal (nnus-group-row-name r)
+                                       "Emacs Live Atom")
+                                (= (nnus-group-row-unread r) 1)))
+                         nnus-group--rows)))
+              (nnus-window-quit t)))
+        (nnus-ipc-close-connection)
+        (setq display-buffer-alist orig-alist)
+        (when (get-buffer nnus-group-buffer-name)
+          (kill-buffer nnus-group-buffer-name))
+        (nnus-test-stop-daemon daemon)
+        (ignore-errors (delete-directory dir t))))))
 
 (provide 'nnus-group-tests)
 ;;; nnus-group-tests.el ends here

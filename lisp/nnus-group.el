@@ -1850,6 +1850,95 @@ returns immediately without blocking Emacs."
              (if job (format " (job #%d)" job) ""))
     res))
 
+(defun nnus-group--reload-async (buf &optional keep-gid)
+  "Reload the active group listing in BUF asynchronously via IPC.
+When KEEP-GID is non-nil, move point to KEEP-GID after refresh."
+  (when (and (buffer-live-p buf) (nnus-ipc-connected-p))
+    (with-current-buffer buf
+      (let* ((query nnus-group--last-query)
+             (params (or (plist-get query :params)
+                         (list :min_level 1
+                               :max_level nnus-group-default-level
+                               :with_desc t)))
+             (name-rx (plist-get query :name-rx))
+             (desc-rx (plist-get query :desc-rx)))
+        (nnus-ipc-call-async
+         "group.list"
+         params
+         (lambda (res _blob)
+           (when (buffer-live-p buf)
+             (with-current-buffer buf
+               (let* ((raw (plist-get res :rows))
+                      (all (if (vectorp raw)
+                               (append raw nil)
+                             raw))
+                      (rows
+                       (cl-loop
+                        for row in all
+                        for rname = (nnus-group-row-name row)
+                        for desc = (or (nnus-group-row-desc row) "")
+                        when (and (or (null name-rx)
+                                      (string-match-p name-rx rname))
+                                  (or (null desc-rx)
+                                      (string-match-p desc-rx rname)
+                                      (string-match-p desc-rx desc)))
+                        collect row)))
+                 (nnus-group-set-rows
+                  rows nil nil keep-gid))))))))))
+
+;;;###autoload
+(defun nnus-group-make-rss-group (url &optional name)
+  "Subscribe to an RSS, Atom, or JSON Feed group at URL (`G R').
+URL may be an `https://' or `http://' feed or website address (with
+HTML `<link rel=\"alternate\">' auto-discovery), or an explicit local
+`file://' path.  By default, the feed's discovered `<title>' becomes
+the group name; with prefix argument (`C-u G R'), also prompt for an
+explicit group NAME.  Dispatches `feed.add' asynchronously without
+blocking Emacs and refreshes `*nnus-group*' as discovery and polling
+complete."
+  (interactive
+   (let* ((raw-url (read-string "Feed URL or path: "))
+          (raw-name (when current-prefix-arg
+                      (read-string
+                       "Feed group name (empty for feed title): "))))
+     (list raw-url raw-name)))
+  (let ((trimmed-url (string-trim (or url "")))
+        (trimmed-name (string-trim (or name ""))))
+    (when (string-empty-p trimmed-url)
+      (user-error "Feed URL must not be empty"))
+    (nnus-ipc-ensure-connection)
+    (let* ((buf (current-buffer))
+           (params (append
+                    (list :url trimmed-url :sync :false)
+                    (unless (string-empty-p trimmed-name)
+                      (list :name trimmed-name)))))
+      (nnus-group-set-status "adding feed...")
+      (nnus-ipc-call-async
+       "feed.add"
+       params
+       (lambda (res _blob)
+         (let ((gid (plist-get res :gid))
+               (gname (or (plist-get res :name) trimmed-url))
+               (job (plist-get res :job)))
+           (when (buffer-live-p buf)
+             (with-current-buffer buf
+               (when job
+                 (nnus-group-set-status
+                  (format "feed-poll job #%d" job)))
+               (nnus-group--reload-async buf gid)))
+           (message "Subscribed to feed `%s'%s"
+                    gname
+                    (if job
+                        (format " (polling job #%d)" job)
+                      ""))))
+       (lambda (err)
+         (let ((msg (or (and (listp err) (plist-get err :msg))
+                        (format "%s" err))))
+           (when (buffer-live-p buf)
+             (with-current-buffer buf
+               (nnus-group-set-status (format "feed failed: %s" msg))))
+           (message "Feed subscription failed: %s" msg)))))))
+
 ;;;; Daemon event handling
 
 (defun nnus-group--handle-event (topic payload)
@@ -1889,11 +1978,15 @@ returns immediately without blocking Emacs."
              (nnus-window-request-refresh buf)))
           ("job.state"
            (let ((state (plist-get payload :state))
+                 (kind (plist-get payload :kind))
                  (err (plist-get payload :error)))
              (cond
               ((equal state "done")
                (setq nnus-group--status nil)
-               (nnus-window-request-refresh buf))
+               (nnus-window-request-refresh buf)
+               (when (equal kind "feed-poll")
+                 (run-at-time
+                  0 nil #'nnus-group--reload-async buf)))
               ((equal state "failed")
                (setq nnus-group--status
                      (format "failed: %s" (or err "error")))
@@ -2068,6 +2161,7 @@ returns immediately without blocking Emacs."
   "M-RET" #'nnus-group-quick-select-group
   "C-M-<return>" #'nnus-group-select-group-ephemerally
   "G M" #'nnus-group-read-ephemeral-group
+  "G R" #'nnus-group-make-rss-group
   "G G" #'nnus-group-read-ephemeral-search-group
   "G g" #'nnus-group-make-search-group
   "<mouse-2>" #'nnus-mouse-pick-group

@@ -9,7 +9,32 @@ interfaces.
 
 * Changes in nnus 0.2.0 (Unreleased)
 
+** Emacs frontend (nnus.el)
+
+*** Non-blocking RSS / Atom / JSON Feed subscriptions ('G R').
+Added 'nnus-group-make-rss-group' bound to 'G R' in '*nnus-group*',
+prompting for a feed URL, website URL (with HTML
+'<link rel="alternate">' auto-discovery), or explicit local 'file://'
+path (with 'C-u G R' also prompting for a custom group name).  Runs
+the 'feed.add' RPC asynchronously so Emacs never blocks while the
+daemon discovers and polls the feed, refreshing '*nnus-group*'
+automatically when the background 'feed-poll' job completes.
+
 ** Daemon (nnusd) and storage engine
+
+*** RSS / Atom / JSON Feed backend, 'feed.add' RPC, and revision tracking.
+Added the zero-unsafe 'nnus-feed' crate (pure-Rust 'hyper' + 'rustls'
+'ring' with pre-connect DNS/IP SSRF blocking, bounded gzip/deflate
+decompression, HTML '<link rel="alternate">' discovery, OPML 1.0/2.0
+support, and deterministic RFC 5322 HTML synthesis using
+'<sha256_20(guid)@feed-<gid>.nnus.invalid>' pseudo Message-IDs).
+Activated 'feed_state', 'feed_item', and 'article_rev' in
+'meta.sqlite', registered 'FeedBackend' under the lazily created
+built-in 'feeds' server, added the 'feed.add' RPC (55 RPCs total),
+concurrent conditional-GET ('304') polling with shared '.nnpk' flushes,
+exponential error backoff, periodic due-feed polling, offline support
+for user-explicit 'file://' feeds under 'J j', and append-only
+revision snapshots preserving read marks by default.
 
 *** Read-only external Maildir backend and dual-track body resolution.
 Added the zero-unsafe 'nnus-maildir' crate, 'maildir_entry' and
@@ -29,6 +54,15 @@ local '.nnpk' 'Pool::Persistent' without modifying the Maildir file,
 and 'M-*' releases the persistent copy back to Maildir.
 
 ** Control utility (nnusctl) and configuration
+
+*** Declarative '[[feeds]]' config, 'nnusctl feed', and OPML support.
+Added '[[feeds]]' entries in 'config.toml' ('url', 'name',
+'interval_secs', 'level', 'topic', 'refresh_unread_on_update'),
+enforcing a 900-second minimum interval on remote HTTP(S) feeds while
+allowing faster local 'file://' sources.  Added 'nnusctl feed add',
+'nnusctl feed list', 'nnusctl feed opml-import' (mapping nested OPML
+folders to topics by default; pass '--no-topics' to opt out),
+'nnusctl feed opml-export', and 'nnusctl sync --server feeds'.
 
 *** Lossless 'nnusctl maildir export' / 'import' and Maildir sync.
 Added 'nnusctl maildir export --group G --dest DIR' (atomic

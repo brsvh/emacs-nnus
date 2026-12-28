@@ -8,11 +8,13 @@
 @cindex NNTP support
 
   Version @value{VERSION} of @code{nnus} implements an asynchronous,
-pipelined, strictly read-only @acronym{NNTP} client (@code{nnus-nntp})
-together with tolerant @acronym{RFC} 5322 / @acronym{MIME} decoding
-(@code{nnus-mime}).  Other transport backends (@code{imap},
-@code{rss}, @code{smtp}) are recognized in the configuration schema
-but are not yet active at runtime.
+pipelined, strictly read-only @acronym{NNTP} client (@code{nnus-nntp}),
+a read-only external Maildir scanner (@code{nnus-maildir}), an
+SSRF-hardened @acronym{RSS}/Atom/@acronym{JSON} Feed client
+(@code{nnus-feed}), and tolerant @acronym{RFC} 5322 / @acronym{MIME}
+decoding (@code{nnus-mime}).  Other transport backends (@code{imap},
+@code{smtp}) are recognized in the configuration schema but are not yet
+active at runtime.
 
 @menu
 * Protocol RFC Compliance Matrix::  Implemented RFCs and boundaries.
@@ -86,6 +88,18 @@ while keeping code blocks, unified diffs, and signatures intact.
 Decodes @code{~@{...~@}} escapes cleanly to UTF-8 via
 @code{encoding_rs::GB18030} when @kbd{W Z} is enabled, without the
 multibyte buffer error affecting built-in Emacs @code{rfc1843-decode}.
+
+@item RFC 4287 (Atom) / RSS 0.9--2.0 / JSON Feed 1.1 / OPML 2.0
+Parsed via @code{nnus-feed} over pure-Rust @code{hyper} + @code{rustls}
+(@code{ring}) with pre-connect DNS/IP SSRF blocking (rejecting
+loopback, RFC 1918, link-local, CGNAT, ULA, and IPv4-mapped private
+targets), explicit-only local @file{file://} sources (forbidden in
+redirects and HTML @code{<link rel="alternate">} auto-discovery),
+conditional @code{GET} (@code{ETag}/@code{Last-Modified}, @code{304}),
+bounded gzip/deflate decompression, deterministic
+@code{<sha256_20(guid)@@feed-@var{gid}.nnus.invalid>} pseudo
+@code{Message-ID}s, and append-only @code{article_rev} revision
+tracking preserving read marks by default.
 @end table
 
 @node NNTP Protocol Features
