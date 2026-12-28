@@ -18,6 +18,7 @@
 mod article;
 mod group;
 mod index;
+mod maildir;
 mod marks;
 mod pack;
 mod server;
@@ -36,15 +37,16 @@ use crate::schema::apply_pragmas;
 
 pub use types::{
     AgentFetchCandidate, ArticleLocRow, ArticleOrigin, ArticleRecord,
-    BrowseGroupPage, BrowseGroupRow, DbStats, ExpiryCandidateRow,
-    FetchSelector, GlobalMarkCounts, GroupDescription,
-    GroupEpochInfo, GroupSummary, GroupSyncState, GroupSyncTarget,
-    GroupViewMeta, GroupWireRow, IndexArticleRow, IndexQueueEntry,
-    IndexQueueStats, MessageLookup, PackFileLocation, PackRow,
-    PendingBodyTarget, PrimaryGroupInfo, ReferArticleInfo,
-    ReferServerRow, ServerRow, SparseCandidate, SummaryRow,
-    TableStat, TopicMemberRecord, TopicRecord, TopicWireList,
-    VerifyReport,
+    BodyLocator, BrowseGroupPage, BrowseGroupRow, DbStats,
+    ExpiryCandidateRow, FetchSelector, GlobalMarkCounts,
+    GroupDescription, GroupEpochInfo, GroupExportEntry, GroupSummary,
+    GroupSyncState, GroupSyncTarget, GroupViewMeta, GroupWireRow,
+    IndexArticleRow, IndexQueueEntry, IndexQueueStats,
+    MaildirBodyLocation, MaildirEntryRow, MaildirFolderStateRow,
+    MessageLookup, PackFileLocation, PackRow, PendingBodyTarget,
+    PrimaryGroupInfo, ReferArticleInfo, ReferServerRow, ServerRow,
+    SparseCandidate, SummaryRow, TableStat, TopicMemberRecord,
+    TopicRecord, TopicWireList, VerifyReport,
 };
 
 /// Read-only WAL handle to `meta.sqlite`.

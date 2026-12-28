@@ -18,7 +18,7 @@
 use std::fs;
 use std::path::Path;
 
-use nnus_core::{Aid, PackId, PackLoc};
+use nnus_core::{Aid, Epoch, GroupId, PackId, PackLoc};
 use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 
@@ -298,6 +298,145 @@ pub struct EpochRemapResult {
     pub marks_migrated: usize,
     /// Total mark bits that could not be matched in the new epoch.
     pub marks_dropped: usize,
+}
+
+/// Relocation cache refresh applied after an `ENOENT` filename
+/// lookup finds a renamed/moved Maildir message file on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaildirEntryRefresh {
+    /// Group identifier (`group_info.id`).
+    pub group_id: GroupId,
+    /// Active group epoch.
+    pub epoch: Epoch,
+    /// Article number inside `(group_id, epoch)`.
+    pub artnum: u32,
+    /// Relocated subdirectory (`"cur"` or `"new"`).
+    pub subdir: String,
+    /// Updated complete Maildir filename.
+    pub filename: String,
+    /// Optional numeric `,U=<uid>` token.
+    pub uid: Option<i64>,
+    /// Canonical `:2,<flags>` string observed on disk.
+    pub disk_flags: String,
+    /// Message byte size on disk.
+    pub size: i64,
+    /// File modification timestamp in Unix nanoseconds.
+    pub mtime_ns: i64,
+}
+
+/// Newly discovered Maildir message ready for atomic scan commit.
+#[derive(Debug, Clone)]
+pub struct MaildirNewEntry {
+    /// Subdirectory (`"cur"` or `"new"`).
+    pub subdir: String,
+    /// Complete Maildir filename inside `subdir`.
+    pub filename: String,
+    /// Prefix before `:2,` preserving `,U=`, `,FMD5=`, `,S=` tokens.
+    pub base_prefix: String,
+    /// Optional numeric `,U=<uid>` token.
+    pub uid: Option<i64>,
+    /// Canonical `:2,<flags>` string observed on disk.
+    pub disk_flags: String,
+    /// Raw RFC 5322 byte size on disk.
+    pub size: i64,
+    /// File modification timestamp in Unix nanoseconds.
+    pub mtime_ns: i64,
+    /// Normalized `Message-ID` (or deterministic fallback ID).
+    pub mid: String,
+    /// `XXH3-64` hash of normalized `mid`.
+    pub mid_h: i64,
+    /// Decoded UTF-8 subject line.
+    pub subject: String,
+    /// Decoded UTF-8 author line.
+    pub author: String,
+    /// Parsed `Date` UTC Unix timestamp (seconds), if valid.
+    pub date: Option<i64>,
+    /// Packed little-endian `u64` `mid_h` `References` BLOB.
+    pub refs: Option<Vec<u8>>,
+    /// Ordered, deduplicated normalized `References` `Message-ID`s.
+    pub ref_mids: Vec<String>,
+    /// True if raw `References` contained any malformed token.
+    pub refs_malformed: bool,
+    /// Subject hash populated only when `refs` is `None`.
+    pub subj_h: Option<i64>,
+    /// Message line count.
+    pub lines: Option<i64>,
+    /// Optional 8-bit `article.mime_class` bitmask.
+    pub mime_class: Option<i64>,
+    /// Optional JSON extra headers (`to`, `cc`, `keywords`).
+    pub extra: Option<String>,
+    /// Optional `XXH3-128` hash of raw RFC 5322 bytes.
+    pub body_h: Option<[u8; 16]>,
+}
+
+/// Existing Maildir entry whose subdir, filename, or flags changed
+/// externally on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaildirUpdatedEntry {
+    /// Existing local article number.
+    pub artnum: u32,
+    /// Existing global article identifier.
+    pub aid: Aid,
+    /// Updated subdirectory (`"cur"` or `"new"`).
+    pub subdir: String,
+    /// Updated complete Maildir filename.
+    pub filename: String,
+    /// Optional numeric `,U=<uid>` token.
+    pub uid: Option<i64>,
+    /// Previously cached canonical `:2,<flags>` baseline string.
+    pub old_disk_flags: String,
+    /// Newly observed canonical `:2,<flags>` string.
+    pub new_disk_flags: String,
+    /// Message byte size on disk.
+    pub size: i64,
+    /// File modification timestamp in Unix nanoseconds.
+    pub mtime_ns: i64,
+}
+
+/// Maildir entry that vanished from both `cur/` and `new/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MaildirRemovedEntry {
+    /// Existing local article number to remove.
+    pub artnum: u32,
+    /// Existing global article identifier.
+    pub aid: Aid,
+}
+
+/// Transactional input batch for
+/// [`crate::StoreWriter::commit_maildir_scan`].
+#[derive(Debug, Clone)]
+pub struct MaildirScanCommit {
+    /// Target Maildir group identifier.
+    pub group_id: GroupId,
+    /// Relative folder path beneath the Maildir server root.
+    pub rel_path: String,
+    /// Nanosecond `mtime` of `<folder>/cur` captured at scan time.
+    pub cur_mtime_ns: i64,
+    /// Nanosecond `mtime` of `<folder>/new` captured at scan time.
+    pub new_mtime_ns: i64,
+    /// Scan completion Unix timestamp (seconds).
+    pub scanned_at: i64,
+    /// Newly discovered messages to insert.
+    pub added: Vec<MaildirNewEntry>,
+    /// Existing messages whose filename/subdir/flags changed.
+    pub updated: Vec<MaildirUpdatedEntry>,
+    /// Existing messages removed from disk.
+    pub removed: Vec<MaildirRemovedEntry>,
+}
+
+/// Summary returned after committing one Maildir folder scan.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct MaildirScanResult {
+    /// Number of newly inserted entries.
+    pub added: usize,
+    /// Number of existing entries updated in place.
+    pub updated: usize,
+    /// Number of vanished entries removed.
+    pub removed: usize,
+    /// Updated `group_info.unread` count.
+    pub unread: i64,
+    /// Global `Aid` values newly added during this scan.
+    pub added_aids: Vec<Aid>,
 }
 
 impl OverviewRow {

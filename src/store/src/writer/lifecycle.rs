@@ -68,7 +68,11 @@ impl StoreWriter {
     ///
     /// Preserves `article.mime_class`, skips any article protected by
     /// `Persistent`/`Ticked`/`Dormant`, decrements source pack live
-    /// counters, and enqueues `index_queue(op = 3)`.
+    /// counters, and enqueues `index_queue(op = 3)`.  When an article
+    /// also has a live `maildir_entry` row (cross-protocol duplicate
+    /// `Message-ID`), `article.loc` is cleared and cache pack
+    /// counters are decremented while preserving `article.state =
+    /// Fetched` and keeping the full-text body indexed.
     ///
     /// # Errors
     ///
@@ -78,6 +82,25 @@ impl StoreWriter {
         items: Vec<ExpireBodyItem>,
     ) -> Result<usize, StoreError> {
         self.call(|reply| WriteCmd::ExpireArticleBodies {
+            items,
+            reply,
+        })
+    }
+
+    /// Release `Pool::Persistent` copies of articles backed by a live
+    /// `maildir_entry` (`Persistent -> Fetched`, `article.loc =
+    /// NULL`) without copying bytes into `Pool::Cache`, decrementing
+    /// persistent pack live counters and updating
+    /// `global_marks[Persistent]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or channel failure.
+    pub fn release_persistent_to_maildir(
+        &self,
+        items: Vec<ExpireBodyItem>,
+    ) -> Result<usize, StoreError> {
+        self.call(|reply| WriteCmd::ReleasePersistentToMaildir {
             items,
             reply,
         })
@@ -273,9 +296,16 @@ impl WriterEngine {
         let fetched_st = ArticleState::Fetched.as_i64();
         let overview_st = ArticleState::Overview.as_i64();
         {
+            let mut has_md = tx.prepare_cached(
+                "SELECT 1 FROM maildir_entry WHERE aid = ?1 LIMIT 1",
+            )?;
             let mut upd_art = tx.prepare_cached(concat!(
                 "UPDATE article SET loc = NULL, state = ?1 ",
                 "WHERE id = ?2 AND state = ?3 AND loc = ?4"
+            ))?;
+            let mut clr_loc_only = tx.prepare_cached(concat!(
+                "UPDATE article SET loc = NULL ",
+                "WHERE id = ?1 AND state = ?2 AND loc = ?3"
             ))?;
             let mut dec_pack = tx.prepare_cached(concat!(
                 "UPDATE pack SET ",
@@ -310,6 +340,25 @@ impl WriterEngine {
                 {
                     continue;
                 }
+                let backed_by_maildir = has_md
+                    .query_row([item.aid.get()], |_| Ok(true))
+                    .optional()?
+                    .unwrap_or(false);
+                if backed_by_maildir {
+                    let changed = clr_loc_only.execute((
+                        item.aid.get(),
+                        fetched_st,
+                        item.old_loc.as_raw(),
+                    ))?;
+                    if changed > 0 {
+                        dec_pack.execute((
+                            item.comp_bytes.max(0),
+                            i64::from(item.old_loc.pack_id().get()),
+                        ))?;
+                        expired += 1;
+                    }
+                    continue;
+                }
                 let changed = upd_art.execute((
                     overview_st,
                     item.aid.get(),
@@ -334,6 +383,67 @@ impl WriterEngine {
         Ok(expired)
     }
 
+    pub(super) fn release_persistent_to_maildir(
+        &mut self,
+        items: &[ExpireBodyItem],
+    ) -> Result<usize, StoreError> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        let mut released = 0usize;
+        let mut affected = HashSet::new();
+        let fetched_st = ArticleState::Fetched.as_i64();
+        let persistent_st = ArticleState::Persistent.as_i64();
+        {
+            let mut has_md = tx.prepare_cached(
+                "SELECT 1 FROM maildir_entry WHERE aid = ?1 LIMIT 1",
+            )?;
+            let mut upd_art = tx.prepare_cached(concat!(
+                "UPDATE article SET loc = NULL, state = ?1 ",
+                "WHERE id = ?2 AND state = ?3 AND loc = ?4"
+            ))?;
+            let mut dec_pack = tx.prepare_cached(concat!(
+                "UPDATE pack SET ",
+                "live_frames = MAX(0, live_frames - 1), ",
+                "live_bytes = MAX(0, live_bytes - ?1) ",
+                "WHERE id = ?2"
+            ))?;
+
+            for item in items {
+                let backed_by_maildir = has_md
+                    .query_row([item.aid.get()], |_| Ok(true))
+                    .optional()?
+                    .unwrap_or(false);
+                if !backed_by_maildir {
+                    continue;
+                }
+                let changed = upd_art.execute((
+                    fetched_st,
+                    item.aid.get(),
+                    persistent_st,
+                    item.old_loc.as_raw(),
+                ))?;
+                if changed > 0 {
+                    dec_pack.execute((
+                        item.comp_bytes.max(0),
+                        i64::from(item.old_loc.pack_id().get()),
+                    ))?;
+                    affected.insert(item.aid.get());
+                    released += 1;
+                }
+            }
+        }
+        let pending = recalc_global_marks_in_tx(
+            &tx,
+            &self.global_marks,
+            &affected,
+        )?;
+        tx.commit()?;
+        self.apply_pending_global_marks(pending);
+        Ok(released)
+    }
+
     pub(super) fn forget_article_headers(
         &mut self,
         aids: &[Aid],
@@ -351,7 +461,11 @@ impl WriterEngine {
                 "refs = NULL, extra = NULL, ",
                 "xflags = xflags | ?1 ",
                 "WHERE id = ?2 AND state = ?3 ",
-                "AND (xflags & ?1) = 0"
+                "AND (xflags & ?1) = 0 ",
+                "AND NOT EXISTS (",
+                "  SELECT 1 FROM maildir_entry me ",
+                "  WHERE me.aid = article.id",
+                ")"
             ))?;
             let mut next_iq =
                 next_index_seq_in_tx(&tx, self.next_index_seq)?;

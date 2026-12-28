@@ -17,7 +17,7 @@
 
 use std::path::PathBuf;
 
-use nnus_core::{Aid, GroupId, PackId, PackLoc, ServerId};
+use nnus_core::{Aid, Epoch, GroupId, PackId, PackLoc, ServerId};
 use roaring::RoaringBitmap;
 use serde::Serialize;
 
@@ -665,9 +665,9 @@ pub struct VerifyReport {
     pub ok: bool,
     /// Result of `PRAGMA integrity_check`.
     pub integrity_check: String,
-    /// Number of `STRICT` tables verified (expected 20).
+    /// Number of `STRICT` tables verified (expected 25).
     pub strict_tables: usize,
-    /// Whether all 20 expected tables exist and are `STRICT`.
+    /// Whether all 25 expected tables exist and are `STRICT`.
     pub all_strict: bool,
     /// Number of groups whose cached `unread` differed from truth.
     pub unread_mismatches: usize,
@@ -676,4 +676,103 @@ pub struct VerifyReport {
     pub global_marks_exact: bool,
     /// Human-readable error details if `ok == false`.
     pub errors: Vec<String>,
+}
+
+/// Persisted Maildir folder scan cursor (`maildir_folder_state`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaildirFolderStateRow {
+    /// Group identifier (`group_info.id`).
+    pub group_id: GroupId,
+    /// Relative folder path beneath the Maildir server root.
+    pub rel_path: String,
+    /// Cached nanosecond `mtime` of `<folder>/cur`.
+    pub cur_mtime_ns: i64,
+    /// Cached nanosecond `mtime` of `<folder>/new`.
+    pub new_mtime_ns: i64,
+    /// Unix timestamp (seconds) of the last completed scan.
+    pub last_scan: i64,
+}
+
+/// Persisted Maildir message sidecar row (`maildir_entry`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaildirEntryRow {
+    /// Group identifier (`group_info.id`).
+    pub group_id: GroupId,
+    /// Active group epoch.
+    pub epoch: Epoch,
+    /// Monotonic local article number in `(group_id, epoch)`.
+    pub artnum: u32,
+    /// Deduplicated global article identifier (`article.id`).
+    pub aid: Aid,
+    /// Subdirectory (`"cur"` or `"new"`).
+    pub subdir: String,
+    /// Complete Maildir filename inside `subdir`.
+    pub filename: String,
+    /// Prefix before `:2,` preserving `,U=`, `,FMD5=`, `,S=` tokens.
+    pub base_prefix: String,
+    /// Optional numeric `,U=<uid>` token.
+    pub uid: Option<i64>,
+    /// Last scanned canonical `:2,<flags>` baseline string.
+    pub disk_flags: String,
+    /// Message byte size on disk.
+    pub size: i64,
+    /// File modification timestamp in Unix nanoseconds.
+    pub mtime_ns: i64,
+}
+
+/// Resolved Maildir message location joined with server config and
+/// folder relative path for `BodyResolver`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaildirBodyLocation {
+    /// Group identifier (`group_info.id`).
+    pub group_id: GroupId,
+    /// Active group epoch.
+    pub epoch: Epoch,
+    /// Article number inside `(group_id, epoch)`.
+    pub artnum: u32,
+    /// Global article identifier (`article.id`).
+    pub aid: Aid,
+    /// Owning Maildir server name (`server.name`).
+    pub server_name: String,
+    /// Redacted server configuration JSON (`server.config`).
+    pub server_config: String,
+    /// Folder relative path beneath the Maildir server root.
+    pub rel_path: String,
+    /// Subdirectory (`"cur"` or `"new"`).
+    pub subdir: String,
+    /// Cached Maildir filename.
+    pub filename: String,
+    /// Prefix before `:2,` for `ENOENT` relocation.
+    pub base_prefix: String,
+    /// Cached canonical `:2,<flags>` baseline string.
+    pub disk_flags: String,
+}
+
+/// Local physical storage locator returned by
+/// [`crate::StoreReader::body_locator_for_aid`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BodyLocator {
+    /// Raw RFC 5322 body stored in a `.nnpk` packfile.
+    Pack(PackLoc),
+    /// Raw RFC 5322 body stored in an external or managed Maildir.
+    Maildir(MaildirBodyLocation),
+}
+
+/// Active-epoch article and mark flags for lossless Maildir export.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupExportEntry {
+    /// Active-epoch article number.
+    pub artnum: u32,
+    /// Global article identifier.
+    pub aid: Aid,
+    /// Normalized `Message-ID`.
+    pub mid: String,
+    /// Whether `ArticleMark::Read` (`S`) is set.
+    pub read: bool,
+    /// Whether `ArticleMark::Ticked` (`F`) is set.
+    pub ticked: bool,
+    /// Whether `ArticleMark::Replied` (`R`) is set.
+    pub replied: bool,
+    /// Whether `ArticleMark::Forwarded` (`P`) is set.
+    pub forwarded: bool,
 }

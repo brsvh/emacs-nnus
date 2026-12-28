@@ -137,7 +137,7 @@ impl StoreReader {
         })
     }
 
-    /// Run `PRAGMA integrity_check`, check all 23 `STRICT` tables,
+    /// Run `PRAGMA integrity_check`, check all 25 `STRICT` tables,
     /// check `group_info.unread`, and verify `global_marks`
     /// bit-for-bit against `mark` + `group_article` +
     /// `article.state == 3`.

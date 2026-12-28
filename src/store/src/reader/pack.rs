@@ -450,8 +450,10 @@ impl StoreReader {
             "FROM group_article ga ",
             "JOIN group_info g ",
             "  ON g.id = ga.grp AND g.epoch = ga.epoch ",
+            "JOIN server s ON s.id = g.server ",
             "JOIN article a ON a.id = ga.aid ",
-            "WHERE ga.grp = ?1 AND a.state IN (1, 2, 3) ",
+            "WHERE ga.grp = ?1 AND s.kind <> 'maildir' ",
+            "  AND a.state IN (1, 2, 3) ",
             "ORDER BY ga.artnum ASC"
         ))?;
         let mut rows = stmt.query([group_id.get()])?;

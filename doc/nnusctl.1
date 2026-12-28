@@ -161,7 +161,7 @@ truncating torn trailing bytes on open packfiles.
 .I NAME
 [\fB\-\-db\fR \fIFILE\fR] [\fB\-\-batch\fR \fIN\fR]
 [\fB\-\-no\-stitch\fR] [\fB\-\-json\fR]
-Batch-import tab-separated overview rows into the 23-table STRICT
+Batch-import tab-separated overview rows into the 25-table STRICT
 .I meta.sqlite
 database through the single-writer engine (pass
 .B \-\-no\-stitch
@@ -174,7 +174,7 @@ group epochs, and global_marks bitmap counts.
 .TP
 .B db verify
 [\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
-Verify SQLite integrity_check, confirm all 23 tables are STRICT, and
+Verify SQLite integrity_check, confirm all 25 tables are STRICT, and
 validate bit-exact mark and global_marks consistency.
 .TP
 .B group list

@@ -13,7 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
-//! Complete 23-table SQLite `STRICT` DDL and WAL PRAGMA setup.
+//! Complete 25-table SQLite `STRICT` DDL and WAL PRAGMA setup.
 
 use rusqlite::{Connection, OptionalExtension};
 
@@ -34,8 +34,8 @@ pub const BUILTIN_LOCAL_SERVER: &str = "local";
 /// Kind of the built-in local server row seeded during schema init.
 pub const BUILTIN_LOCAL_SERVER_KIND: &str = "local";
 
-/// All 23 `STRICT` tables in `meta.sqlite`.
-pub const EXPECTED_TABLES: [&str; 23] = [
+/// All 25 `STRICT` tables in `meta.sqlite`.
+pub const EXPECTED_TABLES: [&str; 25] = [
     "article",
     "article_rev",
     "crypto_status",
@@ -50,6 +50,8 @@ pub const EXPECTED_TABLES: [&str; 23] = [
     "group_topic",
     "index_queue",
     "keyword",
+    "maildir_entry",
+    "maildir_folder_state",
     "mark",
     "meta",
     "pack",
@@ -92,7 +94,7 @@ pub fn apply_pragmas(
     Ok(())
 }
 
-/// Initialize all 23 `STRICT` tables, secondary indexes, and initial
+/// Initialize all 25 `STRICT` tables, secondary indexes, and initial
 /// `meta` keys if absent, rejecting databases with a mismatched
 /// `meta.schema_version`.
 ///
@@ -175,7 +177,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_23_tables_are_created_strict_and_meta_preserves_text()
+    fn all_25_tables_are_created_strict_and_meta_preserves_text()
     -> Result<(), StoreError> {
         let mut conn = Connection::open_in_memory()?;
         init_schema(&mut conn)?;
@@ -292,6 +294,86 @@ mod tests {
         assert!(
             plan.contains("group_info_level_pos"),
             "expected group_info_level_pos in plan, got: {plan}"
+        );
+
+        // Maildir server kind, maildir_entry CHECK, and indexes.
+        conn.execute(
+            concat!(
+                "INSERT INTO server(kind, name, config) ",
+                "VALUES ('maildir', 'local-md', ",
+                "'{\"path\":\"/tmp\"}')",
+            ),
+            [],
+        )?;
+        let md_sid: i64 = conn.query_row(
+            "SELECT id FROM server WHERE name = 'local-md'",
+            [],
+            |r| r.get(0),
+        )?;
+        conn.execute(
+            concat!(
+                "INSERT INTO group_info(server, name, kind, level) ",
+                "VALUES (?1, 'INBOX', 1, 3)",
+            ),
+            [md_sid],
+        )?;
+        let md_gid: i64 = conn.query_row(
+            "SELECT id FROM group_info WHERE server = ?1",
+            [md_sid],
+            |r| r.get(0),
+        )?;
+        conn.execute(
+            concat!(
+                "INSERT INTO maildir_folder_state(",
+                "grp, rel_path, cur_mtime_ns, new_mtime_ns, ",
+                "last_scan) VALUES (?1, 'INBOX', 10, 20, 30)",
+            ),
+            [md_gid],
+        )?;
+        let bad_sub = conn.execute(
+            concat!(
+                "INSERT INTO maildir_entry(",
+                "grp, epoch, artnum, aid, subdir, filename, ",
+                "base_prefix, disk_flags, size, mtime_ns) ",
+                "VALUES (?1, 0, 1, 1, 'tmp', 'x', 'x', '', 1, 1)",
+            ),
+            [md_gid],
+        );
+        assert!(bad_sub.is_err());
+        conn.execute(
+            concat!(
+                "INSERT INTO maildir_entry(",
+                "grp, epoch, artnum, aid, subdir, filename, ",
+                "base_prefix, uid, disk_flags, size, mtime_ns) ",
+                "VALUES (?1, 0, 1, 1, 'cur', 'a,U=1:2,S', ",
+                "'a,U=1', 1, 'S', 42, 99)",
+            ),
+            [md_gid],
+        )?;
+        let pk_plan: String = conn.query_row(
+            concat!(
+                "EXPLAIN QUERY PLAN ",
+                "SELECT filename FROM maildir_entry ",
+                "WHERE grp = ?1 AND epoch = 0 AND artnum = 1",
+            ),
+            [md_gid],
+            |r| r.get(3),
+        )?;
+        assert!(
+            pk_plan.contains("PRIMARY KEY"),
+            "expected PRIMARY KEY in plan, got: {pk_plan}"
+        );
+        let aid_plan: String = conn.query_row(
+            concat!(
+                "EXPLAIN QUERY PLAN ",
+                "SELECT filename FROM maildir_entry WHERE aid = 1",
+            ),
+            [],
+            |r| r.get(3),
+        )?;
+        assert!(
+            aid_plan.contains("maildir_entry_aid"),
+            "expected maildir_entry_aid in plan, got: {aid_plan}"
         );
         Ok(())
     }

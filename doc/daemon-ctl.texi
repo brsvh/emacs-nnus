@@ -260,7 +260,7 @@ Display per-table and per-index SQLite @code{dbstat} sizes, bytes per
 row, active group epochs, and @code{global_marks} bitmap counts.
 
 @item db verify [@option{--db} @var{file}] [@option{--json}]
-Verify @code{PRAGMA integrity_check}, confirm all 23 tables are
+Verify @code{PRAGMA integrity_check}, confirm all 25 tables are
 @code{STRICT}, check cached group unread counts, and validate
 bit-exact consistency between @code{mark} and @code{global_marks}.
 

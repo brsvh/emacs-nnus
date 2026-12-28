@@ -18,7 +18,7 @@
 //!
 //! `nnus-store` owns all SQLite reads ([`StoreReader`],
 //! [`StoreReaderPool`]) and single-writer OS-thread commits
-//! ([`StoreWriter`]) across the 23-table `STRICT` schema
+//! ([`StoreWriter`]) across the 25-table `STRICT` schema
 //! (`meta.sqlite`).  Higher layers (`nnus-thread`, `nnus-index`,
 //! `nnus-sync`, `nnusd`, `nnusctl`) never query SQLite directly.
 //!
@@ -69,15 +69,17 @@ pub use marks::{
 };
 pub use reader::{
     AgentFetchCandidate, ArticleLocRow, ArticleOrigin, ArticleRecord,
-    BrowseGroupPage, BrowseGroupRow, DbStats, ExpiryCandidateRow,
-    FetchSelector, GlobalMarkCounts, GroupDescription,
-    GroupEpochInfo, GroupSummary, GroupSyncState, GroupSyncTarget,
-    GroupViewMeta, GroupWireRow, IndexArticleRow, IndexQueueEntry,
-    IndexQueueStats, MessageLookup, PackFileLocation, PackRow,
-    PendingBodyTarget, PrimaryGroupInfo, ReferArticleInfo,
-    ReferServerRow, ServerRow, SparseCandidate, StoreReader,
-    StoreReaderPool, SummaryRow, TableStat, TopicMemberRecord,
-    TopicRecord, TopicWireList, VerifyReport,
+    BodyLocator, BrowseGroupPage, BrowseGroupRow, DbStats,
+    ExpiryCandidateRow, FetchSelector, GlobalMarkCounts,
+    GroupDescription, GroupEpochInfo, GroupExportEntry, GroupSummary,
+    GroupSyncState, GroupSyncTarget, GroupViewMeta, GroupWireRow,
+    IndexArticleRow, IndexQueueEntry, IndexQueueStats,
+    MaildirBodyLocation, MaildirEntryRow, MaildirFolderStateRow,
+    MessageLookup, PackFileLocation, PackRow, PendingBodyTarget,
+    PrimaryGroupInfo, ReferArticleInfo, ReferServerRow, ServerRow,
+    SparseCandidate, StoreReader, StoreReaderPool, SummaryRow,
+    TableStat, TopicMemberRecord, TopicRecord, TopicWireList,
+    VerifyReport,
 };
 pub use recovery::RecoveryReport;
 pub use schema::{
@@ -105,6 +107,8 @@ pub use thread_ops::{
 pub use writer::{
     ActiveGroupEntry, ArticleLocMigration, EpochRemapResult,
     ExpireBodyItem, FetchedBodyUpdate, ImportBatchResult,
+    MaildirEntryRefresh, MaildirNewEntry, MaildirRemovedEntry,
+    MaildirScanCommit, MaildirScanResult, MaildirUpdatedEntry,
     MarkBatchResult, MarkUpdateResult, OverviewRow, PackMetaUpdate,
     ReferredArticleUpdate, SelectArticleResult, StoreWriter,
     TargetPackUpdate, parse_overview_tsv_line,

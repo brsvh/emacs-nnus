@@ -8,7 +8,7 @@
 
   @code{nnus} splits local state cleanly into three specialized stores:
 append-only Zstd-compressed @file{.nnpk} packfiles for unmodified raw
-@acronym{RFC} 5322 article bytes, a 23-table SQLite @code{STRICT} WAL
+@acronym{RFC} 5322 article bytes, a 25-table SQLite @code{STRICT} WAL
 database (@file{meta.sqlite}) for metadata, threading, and
 @code{RoaringBitmap} marks, and a rebuildable two-tier Tantivy
 full-text index (@file{$XDG_CACHE_HOME/nnus/index/}).  This chapter
@@ -17,7 +17,7 @@ invariants.
 
 @menu
 * Packfile Binary Format::      .nnpk headers, records, PackLoc.
-* SQLite Metadata Schema::      23 STRICT tables, enums, bitmaps.
+* SQLite Metadata Schema::      25 STRICT tables, enums, bitmaps.
 * Full-Text Index Architecture::  Tantivy schema, tokenizers, replay.
 @end menu
 
@@ -148,7 +148,7 @@ truncated back to the last valid @code{XXH3}-verified record boundary.
 @cindex RoaringBitmap marks
 
   @file{$XDG_DATA_HOME/nnus/meta.sqlite} uses @code{schema_version =
-1} across 23 @code{STRICT} tables managed through a single dedicated
+1} across 25 @code{STRICT} tables managed through a single dedicated
 writer thread (@code{nnus-db-writer}) and concurrent read-only
 connections.  Writer connections configure:
 
@@ -167,7 +167,7 @@ initialization seeds three keys in @code{meta}
 (@code{schema_version = 1}, @code{marks_seq = 0},
 @code{index_seq_tail = 0}) and the built-in @code{local} server row.
 
-@subheading Active Runtime Tables (14 Tables)
+@subheading Active Runtime Tables (16 Tables)
 
 @table @code
 @item meta
@@ -177,12 +177,12 @@ Stores @code{schema_version}, @code{marks_seq},
 
 @item server
 @code{(id INTEGER PRIMARY KEY, kind TEXT CHECK (kind IN
-('nntp','imap','rss','smtp','local')), name TEXT UNIQUE, config TEXT,
-caps TEXT, state INTEGER DEFAULT 0, active_fetched INTEGER, ephemeral
-INTEGER DEFAULT 0 CHECK (ephemeral IN (0, 1)))}.  Stores strictly
-redacted server definitions (never passwords).  @code{state}: @code{0}
-OK, @code{1} auth needed, @code{2} disabled/denied, @code{3} error,
-@code{4} offline.
+('nntp','imap','rss','smtp','local','maildir')), name TEXT UNIQUE,
+config TEXT, caps TEXT, state INTEGER DEFAULT 0, active_fetched
+INTEGER, ephemeral INTEGER DEFAULT 0 CHECK (ephemeral IN (0, 1)))}.
+Stores strictly redacted server definitions (never passwords).
+@code{state}: @code{0} OK, @code{1} auth needed, @code{2}
+disabled/denied, @code{3} error, @code{4} offline.
 
 @item group_info
 @code{(id INTEGER PRIMARY KEY, server INTEGER REFERENCES server(id),
@@ -275,6 +275,23 @@ REFERENCES topic(id), pos INTEGER DEFAULT 0, hidden INTEGER DEFAULT
 INTEGER REFERENCES topic(id) ON DELETE CASCADE, pos INTEGER DEFAULT 0,
 PRIMARY KEY (grp, topic)) WITHOUT ROWID, STRICT}.  Ordered many-to-one
 or many-to-many group-to-topic assignments.
+
+@item maildir_entry
+@code{(grp INTEGER, epoch INTEGER DEFAULT 0, artnum INTEGER, aid
+INTEGER, subdir TEXT CHECK (subdir IN ('cur', 'new')), filename TEXT,
+base_prefix TEXT, uid INTEGER, disk_flags TEXT DEFAULT '', size
+INTEGER, mtime_ns INTEGER, PRIMARY KEY (grp, epoch, artnum)) WITHOUT
+ROWID, STRICT}.  Secondary index: @code{maildir_entry_aid(aid)}.
+Maps Maildir group article numbers to on-disk message filenames and
+tracks the last scanned @code{:2,@var{flags}} baseline so incremental
+rescans apply only external flag deltas.
+
+@item maildir_folder_state
+@code{(grp INTEGER PRIMARY KEY REFERENCES group_info(id) ON DELETE
+CASCADE, rel_path TEXT, cur_mtime_ns INTEGER DEFAULT 0, new_mtime_ns
+INTEGER DEFAULT 0, last_scan INTEGER DEFAULT 0)}.  Stores the relative
+folder path and nanosecond @file{cur}/@file{new} modification
+timestamps used for fast-skip directory checks.
 @end table
 
 @subheading Schema-Reserved Tables (9 Tables, Inactive)

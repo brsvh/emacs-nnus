@@ -22,6 +22,7 @@ mod group;
 mod group_data;
 mod group_order;
 mod lifecycle;
+mod maildir;
 mod marks;
 mod marks_bulk;
 mod marks_global;
@@ -55,6 +56,8 @@ use crate::schema::init_schema;
 pub use types::{
     ActiveGroupEntry, ArticleLocMigration, EpochRemapResult,
     ExpireBodyItem, FetchedBodyUpdate, ImportBatchResult,
+    MaildirEntryRefresh, MaildirNewEntry, MaildirRemovedEntry,
+    MaildirScanCommit, MaildirScanResult, MaildirUpdatedEntry,
     MarkBatchResult, MarkUpdateResult, OverviewRow, PackMetaUpdate,
     ReferredArticleUpdate, SelectArticleResult, TargetPackUpdate,
     parse_overview_tsv_line, persist_group_descriptions,
@@ -121,7 +124,7 @@ impl fmt::Debug for StoreWriter {
 }
 
 impl StoreWriter {
-    /// Open or create `db_path`, initialize all 23 `STRICT` tables,
+    /// Open or create `db_path`, initialize all 25 `STRICT` tables,
     /// run startup crash recovery (without packfile inspection), and
     /// spawn the dedicated single-writer thread.
     ///
@@ -136,7 +139,7 @@ impl StoreWriter {
         Self::open_with_pack_repair(db_path, None)
     }
 
-    /// Open or create `db_path`, initialize all 23 `STRICT` tables,
+    /// Open or create `db_path`, initialize all 25 `STRICT` tables,
     /// run startup crash recovery using optional `pack_repairer`, and
     /// spawn the dedicated single-writer thread.
     ///

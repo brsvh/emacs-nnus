@@ -1,5 +1,5 @@
 -- Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>
--- Complete 23-table SQLite STRICT schema for nnus (schema_version = 1).
+-- Complete 25-table SQLite STRICT schema for nnus (schema_version = 1).
 
 CREATE TABLE IF NOT EXISTS meta(
   key   TEXT PRIMARY KEY,
@@ -9,7 +9,7 @@ CREATE TABLE IF NOT EXISTS meta(
 CREATE TABLE IF NOT EXISTS server(
   id             INTEGER PRIMARY KEY,
   kind           TEXT NOT NULL CHECK (
-    kind IN ('nntp','imap','rss','smtp','local')
+    kind IN ('nntp','imap','rss','smtp','local','maildir')
   ),
   name           TEXT NOT NULL UNIQUE,
   config         TEXT NOT NULL,
@@ -274,3 +274,29 @@ CREATE TABLE IF NOT EXISTS group_topic(
   pos   INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (grp, topic)
 ) WITHOUT ROWID, STRICT;
+
+CREATE TABLE IF NOT EXISTS maildir_entry(
+  grp         INTEGER NOT NULL,
+  epoch       INTEGER NOT NULL DEFAULT 0,
+  artnum      INTEGER NOT NULL,
+  aid         INTEGER NOT NULL,
+  subdir      TEXT NOT NULL CHECK (subdir IN ('cur', 'new')),
+  filename    TEXT NOT NULL,
+  base_prefix TEXT NOT NULL,
+  uid         INTEGER,
+  disk_flags  TEXT NOT NULL DEFAULT '',
+  size        INTEGER NOT NULL,
+  mtime_ns    INTEGER NOT NULL,
+  PRIMARY KEY (grp, epoch, artnum)
+) WITHOUT ROWID, STRICT;
+
+CREATE INDEX IF NOT EXISTS maildir_entry_aid
+  ON maildir_entry(aid);
+
+CREATE TABLE IF NOT EXISTS maildir_folder_state(
+  grp          INTEGER PRIMARY KEY REFERENCES group_info(id) ON DELETE CASCADE,
+  rel_path     TEXT NOT NULL,
+  cur_mtime_ns INTEGER NOT NULL DEFAULT 0,
+  new_mtime_ns INTEGER NOT NULL DEFAULT 0,
+  last_scan    INTEGER NOT NULL DEFAULT 0
+) STRICT;

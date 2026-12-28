@@ -24,6 +24,7 @@ use rusqlite::Transaction;
 use super::types::{
     ActiveGroupEntry, ArticleLocMigration, EpochRemapResult,
     ExpireBodyItem, FetchedBodyUpdate, ImportBatchResult,
+    MaildirEntryRefresh, MaildirScanCommit, MaildirScanResult,
     MarkBatchResult, MarkUpdateResult, OverviewRow, PackMetaUpdate,
     ReferredArticleUpdate, SelectArticleResult, TargetPackUpdate,
 };
@@ -376,6 +377,26 @@ pub(super) enum WriteCmd {
     ExpireArticleBodies {
         items: Vec<ExpireBodyItem>,
         reply: Reply<usize>,
+    },
+    ReleasePersistentToMaildir {
+        items: Vec<ExpireBodyItem>,
+        reply: Reply<usize>,
+    },
+    UpsertMaildirFolderState {
+        group: GroupId,
+        rel_path: String,
+        cur_mtime_ns: i64,
+        new_mtime_ns: i64,
+        last_scan: i64,
+        reply: Reply<()>,
+    },
+    RefreshMaildirEntryLocation {
+        refresh: MaildirEntryRefresh,
+        reply: Reply<bool>,
+    },
+    CommitMaildirScan {
+        commit: MaildirScanCommit,
+        reply: Reply<MaildirScanResult>,
     },
     ForgetArticleHeaders {
         aids: Vec<Aid>,

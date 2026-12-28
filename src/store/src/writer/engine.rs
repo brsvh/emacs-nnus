@@ -686,6 +686,37 @@ impl WriterEngine {
                 let _ =
                     reply.send(self.expire_article_bodies(&items));
             }
+            WriteCmd::ReleasePersistentToMaildir { items, reply } => {
+                let _ = reply
+                    .send(self.release_persistent_to_maildir(&items));
+            }
+            WriteCmd::UpsertMaildirFolderState {
+                group,
+                rel_path,
+                cur_mtime_ns,
+                new_mtime_ns,
+                last_scan,
+                reply,
+            } => {
+                let _ = reply.send(self.upsert_maildir_folder_state(
+                    group,
+                    &rel_path,
+                    cur_mtime_ns,
+                    new_mtime_ns,
+                    last_scan,
+                ));
+            }
+            WriteCmd::RefreshMaildirEntryLocation {
+                refresh,
+                reply,
+            } => {
+                let _ = reply.send(
+                    self.refresh_maildir_entry_location(&refresh),
+                );
+            }
+            WriteCmd::CommitMaildirScan { commit, reply } => {
+                let _ = reply.send(self.commit_maildir_scan(&commit));
+            }
             WriteCmd::ForgetArticleHeaders { aids, reply } => {
                 let _ =
                     reply.send(self.forget_article_headers(&aids));

@@ -565,7 +565,7 @@ fn cli_extended_marks_preserve_global_marks_and_verify()
         .map_err(|e| e.to_string())?;
     assert_eq!(vj["ok"], true);
     assert_eq!(vj["all_strict"], true);
-    assert_eq!(vj["strict_tables"], 23);
+    assert_eq!(vj["strict_tables"], 25);
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())
