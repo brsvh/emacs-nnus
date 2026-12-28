@@ -27,6 +27,7 @@ mod verify;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use rusqlite::{Connection, OpenFlags};
 
@@ -95,5 +96,73 @@ impl StoreReader {
         F: FnOnce(&Connection) -> Result<T, StoreError>,
     {
         f(&self.conn)
+    }
+}
+
+/// Thread-safe pool of warm read-only WAL [`StoreReader`] handles.
+///
+/// Checking out a reader reuses an idle connection when available
+/// and lazily opens a fresh connection otherwise; connections return
+/// to the pool only after `Ok` closures so errored handles are
+/// discarded.
+#[derive(Clone)]
+pub struct StoreReaderPool {
+    db_path: Arc<PathBuf>,
+    max_idle: usize,
+    idle: Arc<Mutex<Vec<StoreReader>>>,
+}
+
+impl fmt::Debug for StoreReaderPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoreReaderPool")
+            .field("db_path", &self.db_path)
+            .field("max_idle", &self.max_idle)
+            .finish_non_exhaustive()
+    }
+}
+
+impl StoreReaderPool {
+    /// Create a pool backed by `db_path` retaining up to `max_idle`
+    /// warm readers.
+    #[must_use]
+    pub fn new(db_path: impl Into<PathBuf>, max_idle: usize) -> Self {
+        Self {
+            db_path: Arc::new(db_path.into()),
+            max_idle: max_idle.max(1),
+            idle: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Return the database path served by this pool.
+    #[must_use]
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    /// Execute `f` with a checked-out [`StoreReader`], returning the
+    /// reader to the pool if `f` succeeds and capacity remains.
+    ///
+    /// # Errors
+    ///
+    /// Returns `E` when opening a reader fails or `f` returns an
+    /// error.
+    pub fn with_reader<F, T, E>(&self, f: F) -> Result<T, E>
+    where
+        F: FnOnce(&StoreReader) -> Result<T, E>,
+        E: From<StoreError>,
+    {
+        let pooled = self.idle.lock().ok().and_then(|mut g| g.pop());
+        let reader = match pooled {
+            Some(r) => r,
+            None => StoreReader::open(&self.db_path)?,
+        };
+        let out = f(&reader);
+        if out.is_ok()
+            && let Ok(mut g) = self.idle.lock()
+            && g.len() < self.max_idle
+        {
+            g.push(reader);
+        }
+        out
     }
 }

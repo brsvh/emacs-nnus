@@ -17,6 +17,7 @@
 //! (`nnus-sync`).
 
 mod auth;
+mod backend;
 mod body;
 mod error;
 mod lifecycle;
@@ -24,6 +25,11 @@ mod nntp;
 mod runtime;
 
 pub use auth::{AuthCheckReport, CredentialCache, load_config_file};
+pub use backend::{
+    BackendCapabilities, BackendFuture, BackendHub,
+    BackendMidFetchResult, BackendServerRef, NntpBackend,
+    ServerBackend,
+};
 pub use body::{
     ArticleDownload, ArticleFetchOutcome, BodyBenchReport,
     BodyFetchReport, DEFAULT_REFER_THREAD_LIMIT, FetchConfig,

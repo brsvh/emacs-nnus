@@ -216,10 +216,19 @@ EXTRA_DIST = \
 	src/store/src/writer/types.rs \
 	src/sync/Cargo.toml \
 	src/sync/src/auth.rs \
+	src/sync/src/auth/authinfo.rs \
+	src/sync/src/auth/providers.rs \
+	src/sync/src/auth/tests.rs \
+	src/sync/src/backend.rs \
 	src/sync/src/body.rs \
 	src/sync/src/error.rs \
 	src/sync/src/lib.rs \
 	src/sync/src/lifecycle.rs \
+	src/sync/src/lifecycle/compact.rs \
+	src/sync/src/lifecycle/expire.rs \
+	src/sync/src/lifecycle/persist.rs \
+	src/sync/src/lifecycle/target.rs \
+	src/sync/src/lifecycle/tests.rs \
 	src/sync/src/nntp.rs \
 	src/sync/src/runtime.rs \
 	src/thread/Cargo.toml \

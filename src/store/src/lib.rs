@@ -46,8 +46,8 @@ pub use reader::{
     IndexQueueStats, MessageLookup, PackFileLocation, PackRow,
     PendingBodyTarget, PrimaryGroupInfo, ReferArticleInfo,
     ReferServerRow, ServerRow, SparseCandidate, StoreReader,
-    SummaryRow, TableStat, TopicMemberRecord, TopicRecord,
-    TopicWireList, VerifyReport,
+    StoreReaderPool, SummaryRow, TableStat, TopicMemberRecord,
+    TopicRecord, TopicWireList, VerifyReport,
 };
 pub use recovery::RecoveryReport;
 pub use schema::{
