@@ -689,7 +689,10 @@ impl SearchIndex {
     ) -> Result<SearchOutcome, IndexError> {
         let parsed = parse_search_query(&req.query)?;
 
-        if self.is_rebuilding() {
+        let fallback_needed = self.is_rebuilding()
+            || (self.needs_rebuild()
+                && !store.index_articles_batch(0, 1)?.is_empty());
+        if fallback_needed {
             let scope_groups = match &req.scope {
                 SearchScope::All => None,
                 SearchScope::Groups(gs) => Some(gs.clone()),
@@ -1359,6 +1362,19 @@ mod tests {
         let cancel_rep =
             idx2.recover_or_sync_cancellable(&reader, &cancelled)?;
         assert_eq!(cancel_rep.entries_processed, 0);
+
+        // 12. Fresh empty index (`needs_rebuild == true`) on a
+        //     non-empty store falls back to SQLite `LIKE` search
+        //     with `partial = true` before the background worker
+        //     starts rebuilding.
+        let cold_dir = dir.join("index-cold");
+        let cold_idx = SearchIndex::open_or_create(&cold_dir)?;
+        assert!(cold_idx.needs_rebuild());
+        assert!(!cold_idx.is_rebuilding());
+        let fb = cold_idx
+            .search(&reader, &SearchRequest::global("Crossposted"))?;
+        assert!(fb.partial);
+        assert_eq!(fb.aids, vec![u32::try_from(aid3).unwrap_or(0)]);
 
         let _ = writer.shutdown();
         let _ = fs::remove_dir_all(&dir);
