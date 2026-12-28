@@ -474,6 +474,12 @@ non-nil.  Accepts strings (`\"all\"', `\"default\"', `\"unread\"',
 (defvar-local nnus-summary--last-search-regexp nil
   "Most recent regexp used for cross-article Summary search.")
 
+(defconst nnus-summary--async-view-threshold 5000
+  "Row count above which view limit/thread/sort RPCs run asynchronously.")
+
+(defvar-local nnus-summary--view-op-seq 0
+  "Monotonic token discarding stale async limit/thread/sort replies.")
+
 (defvar-local nnus-summary--closed nil
   "Non-nil once `view.close' has been sent for this buffer.")
 
@@ -1805,14 +1811,16 @@ viewport updates in place without a full `textui-refresh'."
 (defun nnus-summary--schedule-adopt-snap (buf view-id snap)
   "Schedule `nnus-summary--adopt-snap' off the IPC filter stack.
 Only adopts SNAP if BUF is live and still bound to VIEW-ID."
-  (run-at-time
-   0 nil
-   (lambda ()
-     (when (buffer-live-p buf)
-       (with-current-buffer buf
-         (when (and (eql nnus-summary--view view-id)
-                    (= nnus-summary--total 0))
-           (nnus-summary--adopt-snap snap nil)))))))
+  (when view-id
+    (run-at-time
+     0 nil
+     (lambda ()
+       (when (buffer-live-p buf)
+         (with-current-buffer buf
+           (when (and view-id
+                      (eql nnus-summary--view view-id)
+                      (= nnus-summary--total 0))
+             (nnus-summary--adopt-snap snap nil))))))))
 
 (defun nnus-summary--handle-event (topic payload)
   "Handle unsolicited `nnusd' TOPIC PAYLOAD for `*nnus-summary*'."
@@ -1848,13 +1856,14 @@ Only adopts SNAP if BUF is live and still bound to VIEW-ID."
                           nnus-summary--snap-next)
                      (nnus-summary--schedule-adopt-snap
                       buf nnus-summary--view nnus-summary--snap-next)
-                   (let ((vid nnus-summary--view))
+                   (when-let* ((vid nnus-summary--view))
                      (run-at-time
                       0 nil
                       (lambda ()
                         (when (buffer-live-p buf)
                           (with-current-buffer buf
-                            (when (eql nnus-summary--view vid)
+                            (when (and vid
+                                       (eql nnus-summary--view vid))
                               (nnus-summary--refresh-visible-from-daemon)
                               (nnus-summary--repaint-header-in-place)))))))))
                 ((equal st "failed")
@@ -1897,14 +1906,16 @@ Only adopts SNAP if BUF is live and still bound to VIEW-ID."
                               (nnus-summary--apply-refer-outcome
                                mode payload sel-p)))))))
                  (when-let* ((snap (plist-get payload :snap)))
-                   (when (and (integerp snap)
+                   (when (and vid
+                              (integerp snap)
                               (not (eql snap nnus-summary--snap)))
                      (run-at-time
                       0 nil
                       (lambda ()
                         (when (buffer-live-p buf)
                           (with-current-buffer buf
-                            (when (eql nnus-summary--view vid)
+                            (when (and vid
+                                       (eql nnus-summary--view vid))
                               (nnus-summary--adopt-snap
                                snap t)))))))))))))))))
 
@@ -1927,7 +1938,8 @@ article numbers into `mark[seen]'."
 (defun nnus-summary--on-kill ()
   "Release timers, hooks, and daemon view handle when buffer dies."
   (setq nnus-summary--open-seq (1+ nnus-summary--open-seq)
-        nnus-summary--search-seq (1+ nnus-summary--search-seq))
+        nnus-summary--search-seq (1+ nnus-summary--search-seq)
+        nnus-summary--view-op-seq (1+ nnus-summary--view-op-seq))
   (when (timerp nnus-summary--resize-timer)
     (cancel-timer nnus-summary--resize-timer))
   (setq nnus-summary--resize-timer nil)
@@ -2162,13 +2174,15 @@ the view opens; SYNC forces a synchronous `view.open' RPC."
            (mode nnus-summary-default-mode)
            (sort nnus-summary-default-sort)
            (return-to 'group)
-           title (limit 10000) select-first)
+           title (limit 10000) select-first sync)
   "Open an ephemeral search Summary buffer matching QUERY.
 SCOPE is `\"all\"', `(:groups [GID ...])', or `(:server SID)'.
 MODE and SORT select thread layout and ordering; RETURN-TO chooses
 `group', `server', or `browse' on exit; TITLE overrides the buffer
 header title; LIMIT caps returned hits; SELECT-FIRST opens the
-landing article immediately."
+landing article immediately.  When SYNC is nil and the wait policy
+is non-blocking, opens `*nnus-summary*' immediately and applies
+results asynchronously."
   (let ((trimmed (string-trim (or query ""))))
     (when (string-empty-p trimmed)
       (user-error "Search query must not be empty"))
@@ -2177,37 +2191,101 @@ landing article immediately."
       (when (buffer-live-p old)
         (with-current-buffer old
           (setq nnus-summary--search-seq
-                (1+ nnus-summary--search-seq))
+                (1+ nnus-summary--search-seq)
+                nnus-summary--view-op-seq
+                (1+ nnus-summary--view-op-seq))
           (nnus-summary--close-daemon-view nil))))
     (let ((params (list :q trimmed
                         :scope (or scope "all")
                         :mode (symbol-name (or mode 'threaded))
                         :sort (symbol-name (or sort 'activity))
-                        :limit (max 1 (or limit 10000)))))
+                        :limit (max 1 (or limit 10000))))
+          (do-sync (or sync
+                       (and (fboundp 'nnus-ipc-should-wait-p)
+                            (nnus-ipc-should-wait-p t t)))))
       (when (and (stringp title) (not (string-empty-p title)))
         (setq params (plist-put params :title title)))
-      (let* ((res (car (nnus-ipc-call "search.query" params)))
-             (buf (nnus-window-open-role
-                   'summary nnus-summary-buffer-name
-                   #'nnus-summary-mode #'nnus-summary--render nil))
-             (total (or (plist-get res :total) 0))
-             (part (eq (plist-get res :partial) t))
-             (unidx (or (plist-get res :unindexed) 0)))
-        (with-current-buffer buf
-          (setq nnus-summary--open-seq
-                (1+ nnus-summary--open-seq)))
-        (nnus-summary--apply-open-result
-         buf res mode sort t nil return-to nil nil
-         select-first nil nil nil)
-        (cond
-         ((and (= total 0) part (> unidx 0))
-          (message "No search matches (partial: %d unindexed)" unidx))
-         ((= total 0)
-          (message "No articles matched search query"))
-         ((and part (> unidx 0))
-          (message "Search matched %d article%s (partial: %d unindexed)"
-                   total (if (= total 1) "" "s") unidx)))
-        buf))))
+      (cl-flet ((apply-search (buf res)
+                  (let ((total (or (plist-get res :total) 0))
+                        (part (eq (plist-get res :partial) t))
+                        (unidx (or (plist-get res :unindexed) 0)))
+                    (nnus-summary--apply-open-result
+                     buf res mode sort t nil return-to nil nil
+                     select-first nil nil nil)
+                    (cond
+                     ((and (= total 0) part (> unidx 0))
+                      (message
+                       "No search matches (partial: %d unindexed)"
+                       unidx))
+                     ((= total 0)
+                      (message "No articles matched search query"))
+                     ((and part (> unidx 0))
+                      (message
+                       "Search matched %d article%s (partial: %d unindexed)"
+                       total (if (= total 1) "" "s") unidx))))))
+        (if do-sync
+            (let* ((res (car (nnus-ipc-call "search.query" params)))
+                   (buf (nnus-window-open-role
+                         'summary nnus-summary-buffer-name
+                         #'nnus-summary-mode #'nnus-summary--render nil)))
+              (with-current-buffer buf
+                (setq nnus-summary--open-seq
+                      (1+ nnus-summary--open-seq)))
+              (apply-search buf res)
+              buf)
+          (let* ((buf (nnus-window-open-role
+                       'summary nnus-summary-buffer-name
+                       #'nnus-summary-mode #'nnus-summary--render nil))
+                 (seq nil))
+            (with-current-buffer buf
+              (setq nnus-summary--open-seq (1+ nnus-summary--open-seq)
+                    seq nnus-summary--open-seq
+                    nnus-summary--view nil
+                    nnus-summary--snap 0
+                    nnus-summary--snap-next nil
+                    nnus-summary--pending-new 0
+                    nnus-summary--gid nil
+                    nnus-summary--group-name
+                    (or title (format "search: %s" trimmed))
+                    nnus-summary--return-to (or return-to 'group)
+                    nnus-summary--total 0
+                    nnus-summary--unread 0
+                    nnus-summary--unseen 0
+                    nnus-summary--rows []
+                    nnus-summary--guides []
+                    nnus-summary--window-cache nil
+                    nnus-summary--header-widget nil
+                    nnus-summary--rows-widget nil
+                    nnus-summary--footer-widget nil
+                    nnus-summary--status "searching..."
+                    nnus-summary--closed nil)
+              (nnus-summary--refresh-buffer buf))
+            (nnus-ipc-call-async
+             "search.query" params
+             (lambda (res _blob)
+               (if (and (buffer-live-p buf)
+                        (eql seq (buffer-local-value
+                                  'nnus-summary--open-seq buf)))
+                   (apply-search buf res)
+                 (when-let* ((vh (plist-get res :view)))
+                   (when (and (integerp vh) (nnus-ipc-connected-p))
+                     (nnus-ipc-call-async
+                      "view.close"
+                      (list :view vh :merge_seen :false)
+                      #'ignore #'ignore)))))
+             (lambda (err)
+               (when (and (buffer-live-p buf)
+                          (eql seq (buffer-local-value
+                                    'nnus-summary--open-seq buf)))
+                 (let ((msg (or (plist-get err :msg)
+                                (plist-get err :code)
+                                "search failed")))
+                   (with-current-buffer buf
+                     (setq nnus-summary--status
+                           (format "search failed: %s" msg))
+                     (nnus-summary--refresh-buffer buf))
+                   (message "nnus: %s" msg)))))
+            buf))))))
 
 ;;;; Interactive virtual scrolling commands
 
@@ -4568,6 +4646,61 @@ marks (pushed and cleared) > current article."
                  (_ base))))
     (expand-file-name name dir)))
 
+(defun nnus-summary--aids-all-fetched-p (aids)
+  "Return non-nil when every article in AIDS is known fetched locally."
+  (and (> (length aids) 0)
+       (cl-every
+        (lambda (aid)
+          (let ((found nil))
+            (seq-doseq (row nnus-summary--rows)
+              (when (eql (nnus-summary--row-aid row) aid)
+                (setq found
+                      (/= (logand (nnus-summary--row-mflags row)
+                                  nnus-summary--mflag-fetched)
+                          0))))
+            found))
+        aids)))
+
+(defun nnus-summary--save-articles-async
+    (buf aids idx format append final total-bytes first)
+  "Asynchronously save AIDS from IDX into FINAL using FORMAT in BUF.
+APPEND, TOTAL-BYTES, and FIRST track batch append and byte totals."
+  (if (>= idx (length aids))
+      (message "Saved %d article%s to %s (%d bytes)"
+               (length aids) (if (= (length aids) 1) "" "s")
+               final total-bytes)
+    (let* ((aid (aref aids idx))
+           (eff-append (or append (not first)))
+           (view (and (buffer-live-p buf)
+                      (buffer-local-value 'nnus-summary--view buf)))
+           (gid (and (buffer-live-p buf)
+                     (buffer-local-value 'nnus-summary--gid buf)))
+           (params (list :aid aid
+                         :op "save"
+                         :format format
+                         :dest final
+                         :append (if eff-append t :false)
+                         :mark_saved t
+                         :fetch t)))
+      (when view
+        (setq params (plist-put params :view view)))
+      (when gid
+        (setq params (plist-put params :group gid)))
+      (nnus-ipc-call-async
+       "article.part" params
+       (lambda (res _blob)
+         (when (buffer-live-p buf)
+           (nnus-article--sync-saved-mark buf aid res))
+         (nnus-summary--save-articles-async
+          buf aids (1+ idx) format append final
+          (+ total-bytes (or (plist-get res :bytes) 0))
+          nil))
+       (lambda (err)
+         (message "nnus: save failed for article %d: %s"
+                  aid (or (plist-get err :msg)
+                          (plist-get err :code)
+                          "error")))))))
+
 (defun nnus-summary--save-articles-with-format
     (format append &optional arg filename)
   "Save Process/Prefix articles for ARG in FORMAT to FILENAME.
@@ -4591,31 +4724,44 @@ first article and append subsequent articles in the batch."
          (final (if (file-directory-p dest)
                     (expand-file-name def-name dest)
                   dest))
-         (total-bytes 0)
-         (first t))
-    (seq-doseq (aid aids)
-      (let* ((eff-append (or append (not first)))
-             (params (list :aid aid
-                           :op "save"
-                           :format format
-                           :dest final
-                           :append (if eff-append t :false)
-                           :mark_saved t
-                           :fetch t)))
-        (when nnus-summary--view
-          (setq params (plist-put params :view nnus-summary--view)))
-        (when nnus-summary--gid
-          (setq params (plist-put params :group nnus-summary--gid)))
-        (let* ((reply (nnus-ipc-call "article.part" params))
-               (res (car reply)))
-          (setq total-bytes (+ total-bytes
-                               (or (plist-get res :bytes) 0))
-                first nil)
-          (nnus-article--sync-saved-mark (current-buffer) aid res))))
-    (message "Saved %d article%s to %s (%d bytes)"
-             (length aids) (if (= (length aids) 1) "" "s")
-             final total-bytes)
-    final))
+         (do-async
+          (and (not (and (fboundp 'nnus-ipc-should-wait-p)
+                         (nnus-ipc-should-wait-p t nil)))
+               (not (nnus-summary--aids-all-fetched-p aids)))))
+    (if do-async
+        (progn
+          (message "Saving %d article%s to %s in background..."
+                   (length aids) (if (= (length aids) 1) "" "s")
+                   final)
+          (nnus-summary--save-articles-async
+           (current-buffer) aids 0 format append final 0 t)
+          final)
+      (let ((total-bytes 0)
+            (first t))
+        (seq-doseq (aid aids)
+          (let* ((eff-append (or append (not first)))
+                 (params (list :aid aid
+                               :op "save"
+                               :format format
+                               :dest final
+                               :append (if eff-append t :false)
+                               :mark_saved t
+                               :fetch t)))
+            (when nnus-summary--view
+              (setq params (plist-put params :view nnus-summary--view)))
+            (when nnus-summary--gid
+              (setq params (plist-put params :group nnus-summary--gid)))
+            (let* ((reply (nnus-ipc-call "article.part" params))
+                   (res (car reply)))
+              (setq total-bytes (+ total-bytes
+                                   (or (plist-get res :bytes) 0))
+                    first nil)
+              (nnus-article--sync-saved-mark
+               (current-buffer) aid res))))
+        (message "Saved %d article%s to %s (%d bytes)"
+                 (length aids) (if (= (length aids) 1) "" "s")
+                 final total-bytes)
+        final))))
 
 ;;;###autoload
 (defun nnus-summary-save-article (&optional arg filename)
@@ -4658,6 +4804,27 @@ Overwrites FILENAME when it already exists."
   (interactive "P")
   (nnus-summary--save-articles-with-format "body" nil arg filename))
 
+(defun nnus-summary--pipe-articles-async (aids idx fmt cmd chunks)
+  "Fetch AIDS asynchronously from IDX in FMT and pipe CHUNKS to CMD."
+  (if (>= idx (length aids))
+      (let ((payload (apply #'concat (nreverse chunks))))
+        (nnus-article--pipe-bytes-to-command payload cmd))
+    (let ((aid (aref aids idx)))
+      (nnus-ipc-call-async
+       "article.part"
+       (list :aid aid :op "pipe" :format fmt :fetch t)
+       (lambda (res blob)
+         (let ((got (nnus-article--reply-bytes (cons res blob))))
+           (if (eq (car got) 'notice)
+               (message "%s" (cdr got))
+             (nnus-summary--pipe-articles-async
+              aids (1+ idx) fmt cmd (cons (cdr got) chunks)))))
+       (lambda (err)
+         (message "nnus: pipe fetch failed for article %d: %s"
+                  aid (or (plist-get err :msg)
+                          (plist-get err :code)
+                          "error")))))))
+
 ;;;###autoload
 (defun nnus-summary-pipe-output (&optional arg command)
   "Pipe Process/Prefix articles for ARG into shell COMMAND (`|', `O p').
@@ -4675,22 +4842,32 @@ Honors `nnus-summary-pipe-output-default-command' and symbolic prefix
          (fmt (if (memq nnus-summary--symbolic-arg '(?b b))
                   "body"
                 "raw"))
-         (chunks nil))
+         (do-async
+          (and (not (and (fboundp 'nnus-ipc-should-wait-p)
+                         (nnus-ipc-should-wait-p t nil)))
+               (not (nnus-summary--aids-all-fetched-p aids)))))
     (when (string-empty-p (string-trim cmd))
       (user-error "Shell command must not be empty"))
-    (seq-doseq (aid aids)
-      (let* ((reply (nnus-ipc-call
-                     "article.part"
-                     (list :aid aid
-                           :op "pipe"
-                           :format fmt
-                           :fetch t)))
-             (got (nnus-article--reply-bytes reply)))
-        (when (eq (car got) 'notice)
-          (user-error "%s" (cdr got)))
-        (push (cdr got) chunks)))
-    (let ((payload (apply #'concat (nreverse chunks))))
-      (nnus-article--pipe-bytes-to-command payload cmd))))
+    (if do-async
+        (progn
+          (message "Fetching %d article%s for pipe in background..."
+                   (length aids) (if (= (length aids) 1) "" "s"))
+          (nnus-summary--pipe-articles-async aids 0 fmt cmd nil)
+          'pending)
+      (let ((chunks nil))
+        (seq-doseq (aid aids)
+          (let* ((reply (nnus-ipc-call
+                         "article.part"
+                         (list :aid aid
+                               :op "pipe"
+                               :format fmt
+                               :fetch t)))
+                 (got (nnus-article--reply-bytes reply)))
+            (when (eq (car got) 'notice)
+              (user-error "%s" (cdr got)))
+            (push (cdr got) chunks)))
+        (let ((payload (apply #'concat (nreverse chunks))))
+          (nnus-article--pipe-bytes-to-command payload cmd))))))
 
 (defun nnus-summary--unique-part-path (dir name)
   "Return a non-colliding file path for NAME inside DIR."
@@ -4704,6 +4881,79 @@ Honors `nnus-summary-pipe-output-default-command' and symbolic prefix
                   dir)
             n (1+ n)))
     cand))
+
+(defun nnus-summary--save-parts-queue-async
+    (buf aids idx rx reverse target-dir saved)
+  "Asynchronously fetch AIDS from IDX in BUF and save matching parts.
+RX, REVERSE, TARGET-DIR, and SAVED track MIME filter and output state."
+  (if (>= idx (length aids))
+      (message "Saved %d MIME part%s matching %s into %s"
+               saved (if (= saved 1) "" "s") rx target-dir)
+    (let ((aid (aref aids idx)))
+      (nnus-ipc-call-async
+       "article.get"
+       (list :aid aid :headers "standard" :select :false :fetch t)
+       (lambda (res _blob)
+         (let ((parts (or (plist-get res :parts) []))
+               (matches nil))
+           (seq-doseq (part parts)
+             (let* ((mime (or (plist-get part :mime) ""))
+                    (pid (plist-get part :id))
+                    (ok (if reverse
+                            (not (string-match-p rx mime))
+                          (string-match-p rx mime))))
+               (when (and pid ok)
+                 (push part matches))))
+           (nnus-summary--save-matched-parts-async
+            buf aid (nreverse matches) target-dir
+            (lambda (n)
+              (nnus-summary--save-parts-queue-async
+               buf aids (1+ idx) rx reverse target-dir (+ saved n))))))
+       (lambda (err)
+         (message "nnus: part scan failed for article %d: %s"
+                  aid (or (plist-get err :msg)
+                          (plist-get err :code)
+                          "error"))
+         (nnus-summary--save-parts-queue-async
+          buf aids (1+ idx) rx reverse target-dir saved))))))
+
+(defun nnus-summary--save-matched-parts-async
+    (buf aid parts target-dir on-done &optional count)
+  "Asynchronously save PARTS of AID for BUF into TARGET-DIR.
+Invokes ON-DONE with accumulated saved COUNT when finished."
+  (let ((acc (or count 0)))
+    (if (null parts)
+        (funcall on-done acc)
+      (let* ((part (car parts))
+             (pid (plist-get part :id))
+             (fname (nnus-article--default-part-filename aid part))
+             (dest (nnus-summary--unique-part-path target-dir fname))
+             (view (and (buffer-live-p buf)
+                        (buffer-local-value 'nnus-summary--view buf)))
+             (gid (and (buffer-live-p buf)
+                       (buffer-local-value 'nnus-summary--gid buf)))
+             (params (list :aid aid
+                           :part pid
+                           :op "save"
+                           :format "part"
+                           :dest dest
+                           :append :false
+                           :mark_saved t
+                           :fetch t)))
+        (when view
+          (setq params (plist-put params :view view)))
+        (when gid
+          (setq params (plist-put params :group gid)))
+        (nnus-ipc-call-async
+         "article.part" params
+         (lambda (sres _blob)
+           (when (buffer-live-p buf)
+             (nnus-article--sync-saved-mark buf aid sres))
+           (nnus-summary--save-matched-parts-async
+            buf aid (cdr parts) target-dir on-done (1+ acc)))
+         (lambda (_err)
+           (nnus-summary--save-matched-parts-async
+            buf aid (cdr parts) target-dir on-done acc)))))))
 
 ;;;###autoload
 (defun nnus-summary-save-parts (type dir &optional arg reverse)
@@ -4724,49 +4974,60 @@ When REVERSE is non-nil, save parts whose MIME type does not match TYPE."
                type))
          (target-dir (expand-file-name dir))
          (aids (nnus-summary--resolve-work-aids arg))
-         (saved 0))
+         (do-async
+          (and (not (and (fboundp 'nnus-ipc-should-wait-p)
+                         (nnus-ipc-should-wait-p t nil)))
+               (not (nnus-summary--aids-all-fetched-p aids)))))
     (unless (file-directory-p target-dir)
       (make-directory target-dir t))
-    (seq-doseq (aid aids)
-      (let* ((reply (nnus-ipc-call
-                     "article.get"
-                     (list :aid aid
-                           :headers "standard"
-                           :select :false
-                           :fetch t)))
-             (parts (or (plist-get (car reply) :parts) [])))
-        (seq-doseq (part parts)
-          (let* ((mime (or (plist-get part :mime) ""))
-                 (pid (plist-get part :id))
-                 (matched (if reverse
-                              (not (string-match-p rx mime))
-                            (string-match-p rx mime))))
-            (when (and pid matched)
-              (let* ((fname (nnus-article--default-part-filename
-                             aid part))
-                     (dest (nnus-summary--unique-part-path
-                            target-dir fname))
-                     (params (list :aid aid
-                                   :part pid
-                                   :op "save"
-                                   :format "part"
-                                   :dest dest
-                                   :append :false
-                                   :mark_saved t
-                                   :fetch t)))
-                (when nnus-summary--view
-                  (setq params (plist-put params :view
-                                          nnus-summary--view)))
-                (when nnus-summary--gid
-                  (setq params (plist-put params :group
-                                          nnus-summary--gid)))
-                (let ((sreply (nnus-ipc-call "article.part" params)))
-                  (nnus-article--sync-saved-mark
-                   (current-buffer) aid (car sreply))
-                  (setq saved (1+ saved)))))))))
-    (message "Saved %d MIME part%s matching %s into %s"
-             saved (if (= saved 1) "" "s") rx target-dir)
-    saved))
+    (if do-async
+        (progn
+          (message "Saving MIME parts matching %s in background..." rx)
+          (nnus-summary--save-parts-queue-async
+           (current-buffer) aids 0 rx reverse target-dir 0)
+          'pending)
+      (let ((saved 0))
+        (seq-doseq (aid aids)
+          (let* ((reply (nnus-ipc-call
+                         "article.get"
+                         (list :aid aid
+                               :headers "standard"
+                               :select :false
+                               :fetch t)))
+                 (parts (or (plist-get (car reply) :parts) [])))
+            (seq-doseq (part parts)
+              (let* ((mime (or (plist-get part :mime) ""))
+                     (pid (plist-get part :id))
+                     (matched (if reverse
+                                  (not (string-match-p rx mime))
+                                (string-match-p rx mime))))
+                (when (and pid matched)
+                  (let* ((fname (nnus-article--default-part-filename
+                                 aid part))
+                         (dest (nnus-summary--unique-part-path
+                                target-dir fname))
+                         (params (list :aid aid
+                                       :part pid
+                                       :op "save"
+                                       :format "part"
+                                       :dest dest
+                                       :append :false
+                                       :mark_saved t
+                                       :fetch t)))
+                    (when nnus-summary--view
+                      (setq params (plist-put params :view
+                                              nnus-summary--view)))
+                    (when nnus-summary--gid
+                      (setq params (plist-put params :group
+                                              nnus-summary--gid)))
+                    (let ((sreply (nnus-ipc-call
+                                   "article.part" params)))
+                      (nnus-article--sync-saved-mark
+                       (current-buffer) aid (car sreply))
+                      (setq saved (1+ saved)))))))))
+        (message "Saved %d MIME part%s matching %s into %s"
+                 saved (if (= saved 1) "" "s") rx target-dir)
+        saved))))
 
 ;;;###autoload
 (defun nnus-summary-display-buttonized (&optional show-all-parts)
@@ -4863,40 +5124,85 @@ day one, matching classic newsreader age limiting."
       (nnus-summary--adopt-snap snap nil))
     res))
 
+(defun nnus-summary--async-view-op-p ()
+  "Return non-nil when heavy view operations should run asynchronously."
+  (and (not (and (fboundp 'nnus-ipc-should-wait-p)
+                 (nnus-ipc-should-wait-p t nil)))
+       (> nnus-summary--total nnus-summary--async-view-threshold)))
+
+(defun nnus-summary--report-limit-result (res)
+  "Apply and announce `view.limit.push' result RES."
+  (let ((unk (or (plist-get res :unknown) 0))
+        (part (eq (plist-get res :partial) t))
+        (unidx (or (plist-get res :unindexed) 0)))
+    (nnus-summary--apply-limit-result res)
+    (cond
+     ((and (eq (plist-get res :changed) t) part (> unidx 0))
+      (message "Limit: %d articles (partial: %d unindexed)"
+               (or (plist-get res :total) 0) unidx))
+     ((and (eq (plist-get res :changed) t) (> unk 0))
+      (message "Limit: %d articles (%d unknown)"
+               (or (plist-get res :total) 0) unk)))
+    res))
+
 (defun nnus-summary--limit-push (op &rest args)
   "Push limit OP with keyword ARGS via `view.limit.push'.
-Returns the full daemon response plist."
+Returns the full daemon response plist (or nil when dispatched
+asynchronously on large views)."
   (unless nnus-summary--view
     (user-error "No active summary view"))
-  (let ((params (append (list :view nnus-summary--view :op op) args)))
-    (condition-case err
-        (let* ((res (car (nnus-ipc-call "view.limit.push" params)))
-               (unk (or (plist-get res :unknown) 0))
-               (part (eq (plist-get res :partial) t))
-               (unidx (or (plist-get res :unindexed) 0)))
-          (nnus-summary--apply-limit-result res)
-          (cond
-           ((and (eq (plist-get res :changed) t) part (> unidx 0))
-            (message "Limit: %d articles (partial: %d unindexed)"
-                     (or (plist-get res :total) 0) unidx))
-           ((and (eq (plist-get res :changed) t) (> unk 0))
-            (message "Limit: %d articles (%d unknown)"
-                     (or (plist-get res :total) 0) unk)))
-          res)
-      (nnus-ipc-rpc-error
-       (let* ((code (nth 1 err))
-              (msg (or (nth 2 err) "Limit failed"))
-              (data (nth 3 err))
-              (unk (and (listp data) (plist-get data :unknown)))
-              (unidx (and (listp data) (plist-get data :unindexed))))
-         (cond
-          ((and (equal code "not_found")
-                (integerp unidx) (> unidx 0))
-           (user-error "%s (%d unindexed)" msg unidx))
-          ((and (equal code "not_found")
-                (integerp unk) (> unk 0))
-           (user-error "%s (%d unknown)" msg unk))
-          (t (user-error "%s" msg))))))))
+  (let* ((buf (current-buffer))
+         (vid nnus-summary--view)
+         (params (append (list :view vid :op op) args)))
+    (setq nnus-summary--view-op-seq (1+ nnus-summary--view-op-seq))
+    (if (and (nnus-summary--async-view-op-p)
+             (not (member op '("insert-old" "insert-new"))))
+        (let ((seq nnus-summary--view-op-seq))
+          (setq nnus-summary--status "filtering...")
+          (nnus-summary--repaint-header-in-place)
+          (nnus-ipc-call-async
+           "view.limit.push" params
+           (lambda (res _blob)
+             (when (and (buffer-live-p buf)
+                        (eql vid (buffer-local-value
+                                  'nnus-summary--view buf))
+                        (eql seq (buffer-local-value
+                                  'nnus-summary--view-op-seq buf)))
+               (with-current-buffer buf
+                 (setq nnus-summary--status nil)
+                 (nnus-summary--report-limit-result res))))
+           (lambda (err)
+             (when (and (buffer-live-p buf)
+                        (eql vid (buffer-local-value
+                                  'nnus-summary--view buf))
+                        (eql seq (buffer-local-value
+                                  'nnus-summary--view-op-seq buf)))
+               (with-current-buffer buf
+                 (setq nnus-summary--status nil)
+                 (nnus-summary--repaint-header-in-place)
+                 (message "nnus: %s"
+                          (or (plist-get err :msg)
+                              (plist-get err :code)
+                              "Limit failed"))))))
+          nil)
+      (condition-case err
+          (let ((res (car (nnus-ipc-call "view.limit.push" params))))
+            (nnus-summary--report-limit-result res))
+        (nnus-ipc-rpc-error
+         (let* ((code (nth 1 err))
+                (msg (or (nth 2 err) "Limit failed"))
+                (data (nth 3 err))
+                (unk (and (listp data) (plist-get data :unknown)))
+                (unidx (and (listp data)
+                            (plist-get data :unindexed))))
+           (cond
+            ((and (equal code "not_found")
+                  (integerp unidx) (> unidx 0))
+             (user-error "%s (%d unindexed)" msg unidx))
+            ((and (equal code "not_found")
+                  (integerp unk) (> unk 0))
+             (user-error "%s (%d unknown)" msg unk))
+            (t (user-error "%s" msg)))))))))
 
 (defun nnus-summary--limit-regex-push (op pattern not-matching &rest extra)
   "Push regexp limit OP matching PATTERN with NOT-MATCHING and EXTRA.
@@ -5091,7 +5397,7 @@ With prefix argument THREADSP, limit to multi-article threads."
   (interactive "P")
   (let ((res (nnus-summary--limit-push
               "singletons" :exclude (if threadsp t :false))))
-    (unless (eq (plist-get res :changed) t)
+    (when (and res (not (eq (plist-get res :changed) t)))
       (message "No messages matched"))
     (plist-get res :removed)))
 
@@ -5319,8 +5625,7 @@ view."
       (nnus-summary-open :group origin-gid
                          :all t
                          :anchor-aid aid
-                         :return-to 'group
-                         :sync t)
+                         :return-to 'group)
       (message "Warped to %s (article %d)" origin-name origin-num))))
 
 ;;;###autoload
@@ -5331,6 +5636,8 @@ restore the view's base snapshot."
   (interactive "P")
   (unless nnus-summary--view
     (user-error "No active summary view"))
+  (setq nnus-summary--view-op-seq (1+ nnus-summary--view-op-seq)
+        nnus-summary--status nil)
   (condition-case err
       (let ((res (car (nnus-ipc-call
                        "view.limit.pop"
@@ -5349,6 +5656,51 @@ restore the view's base snapshot."
     (user-error "No active summary view"))
   (let ((params (append (list :view nnus-summary--view :op op) args)))
     (car (nnus-ipc-call "view.thread" params))))
+
+(defun nnus-summary--thread-rpc-async
+    (op args keep-screen-row &optional on-done)
+  "Dispatch `view.thread' for OP and ARGS asynchronously on large views.
+Applies results with KEEP-SCREEN-ROW and optional ON-DONE callback
+guarded by `nnus-summary--view-op-seq'."
+  (unless nnus-summary--view
+    (user-error "No active summary view"))
+  (let* ((buf (current-buffer))
+         (vid nnus-summary--view)
+         (params (append (list :view vid :op op) args))
+         (seq (setq nnus-summary--view-op-seq
+                    (1+ nnus-summary--view-op-seq))))
+    (setq nnus-summary--status "threading...")
+    (nnus-summary--repaint-header-in-place)
+    (nnus-ipc-call-async
+     "view.thread" params
+     (lambda (res _blob)
+       (when (and (buffer-live-p buf)
+                  (eql vid (buffer-local-value
+                            'nnus-summary--view buf))
+                  (eql seq (buffer-local-value
+                            'nnus-summary--view-op-seq buf)))
+         (with-current-buffer buf
+           (setq nnus-summary--status nil)
+           (if on-done
+               (funcall on-done res)
+             (when (eq (plist-get res :changed) t)
+               (nnus-summary--apply-thread-result
+                res keep-screen-row))
+             (nnus-summary--repaint-header-in-place)))))
+     (lambda (err)
+       (when (and (buffer-live-p buf)
+                  (eql vid (buffer-local-value
+                            'nnus-summary--view buf))
+                  (eql seq (buffer-local-value
+                            'nnus-summary--view-op-seq buf)))
+         (with-current-buffer buf
+           (setq nnus-summary--status nil)
+           (nnus-summary--repaint-header-in-place)
+           (message "nnus: %s"
+                    (or (plist-get err :msg)
+                        (plist-get err :code)
+                        "Thread operation failed"))))))
+    nil))
 
 (defun nnus-summary--apply-thread-result
     (res &optional keep-screen-row)
@@ -5413,22 +5765,26 @@ When KEEP-SCREEN-ROW is non-nil, keep the landing row's screen line."
   "Collapse all top-level threads that have children (`T H')."
   (interactive)
   (let* ((aid (nnus-summary--aid-at-point))
-         (args (when aid (list :aid aid)))
-         (res (apply #'nnus-summary--thread-rpc "collapse-all" args)))
-    (when (eq (plist-get res :changed) t)
-      (nnus-summary--apply-thread-result res nil))
-    (eq (plist-get res :changed) t)))
+         (args (when aid (list :aid aid))))
+    (if (nnus-summary--async-view-op-p)
+        (nnus-summary--thread-rpc-async "collapse-all" args nil)
+      (let ((res (apply #'nnus-summary--thread-rpc "collapse-all" args)))
+        (when (eq (plist-get res :changed) t)
+          (nnus-summary--apply-thread-result res nil))
+        (eq (plist-get res :changed) t)))))
 
 ;;;###autoload
 (defun nnus-summary-show-all-threads ()
   "Expand all collapsed threads in `*nnus-summary*' (`T S')."
   (interactive)
   (let* ((aid (nnus-summary--aid-at-point))
-         (args (when aid (list :aid aid)))
-         (res (apply #'nnus-summary--thread-rpc "expand-all" args)))
-    (when (eq (plist-get res :changed) t)
-      (nnus-summary--apply-thread-result res t))
-    (eq (plist-get res :changed) t)))
+         (args (when aid (list :aid aid))))
+    (if (nnus-summary--async-view-op-p)
+        (nnus-summary--thread-rpc-async "expand-all" args t)
+      (let ((res (apply #'nnus-summary--thread-rpc "expand-all" args)))
+        (when (eq (plist-get res :changed) t)
+          (nnus-summary--apply-thread-result res t))
+        (eq (plist-get res :changed) t)))))
 
 ;;;###autoload
 (defun nnus-summary-toggle-threads (&optional arg)
@@ -5445,13 +5801,21 @@ zero or negative, switch to flat display."
                           (if (> (prefix-numeric-value arg) 0)
                               t
                             :false)))))
-    (let* ((res (apply #'nnus-summary--thread-rpc
-                       "toggle-threading" params))
-           (mode-str (plist-get res :mode)))
-      (nnus-summary--apply-thread-result res nil)
-      (message "Threading is now %s"
-               (if (equal mode-str "flat") "off" "on"))
-      (not (equal mode-str "flat")))))
+    (if (nnus-summary--async-view-op-p)
+        (nnus-summary--thread-rpc-async
+         "toggle-threading" params nil
+         (lambda (res)
+           (let ((mode-str (plist-get res :mode)))
+             (nnus-summary--apply-thread-result res nil)
+             (message "Threading is now %s"
+                      (if (equal mode-str "flat") "off" "on")))))
+      (let* ((res (apply #'nnus-summary--thread-rpc
+                         "toggle-threading" params))
+             (mode-str (plist-get res :mode)))
+        (nnus-summary--apply-thread-result res nil)
+        (message "Threading is now %s"
+                 (if (equal mode-str "flat") "off" "on"))
+        (not (equal mode-str "flat"))))))
 
 ;;;###autoload
 (defun nnus-summary-kill-thread (&optional unmark)
@@ -5568,43 +5932,79 @@ unfulfilled step count."
 
 ;;;; Summary sorting commands (`C-c C-s *')
 
+(defun nnus-summary--apply-sort-result (by res)
+  "Apply and announce `view.sort' response RES for criterion BY."
+  (let ((snap (plist-get res :snap))
+        (total (or (plist-get res :total) 0))
+        (unread (plist-get res :unread))
+        (unseen (plist-get res :unseen))
+        (label (or (plist-get res :label) ""))
+        (unk (or (plist-get res :unknown) 0)))
+    (setq nnus-summary--sort-label label
+          nnus-summary--total total)
+    (when (integerp unread)
+      (setq nnus-summary--unread unread))
+    (when (integerp unseen)
+      (setq nnus-summary--unseen unseen))
+    (when (integerp snap)
+      (nnus-summary--adopt-snap snap nil nil t))
+    (cond
+     ((equal by "original")
+      (message "Sorted by original order"))
+     ((> unk 0)
+      (message "Sorted by %s (%d without header sorted last)"
+               label unk))
+     (t
+      (message "Sorted by %s" label)))
+    res))
+
 (defun nnus-summary--sort-by (by &optional reverse extra-header)
   "Sort `*nnus-summary*' by criterion BY via daemon `view.sort'.
 When REVERSE is non-nil, invert the order.  EXTRA-HEADER names the
 target header when BY is \"extra\"."
   (unless nnus-summary--view
     (user-error "No active summary view"))
-  (let ((params (list :view nnus-summary--view
-                      :by by
-                      :reverse (if reverse t :false)
-                      :case_fold (if case-fold-search t :false))))
+  (let* ((buf (current-buffer))
+         (vid nnus-summary--view)
+         (params (list :view vid
+                       :by by
+                       :reverse (if reverse t :false)
+                       :case_fold (if case-fold-search t :false))))
     (when (and (stringp extra-header)
                (not (string-empty-p extra-header)))
       (setq params (plist-put params :header extra-header)))
-    (let* ((res (car (nnus-ipc-call "view.sort" params)))
-           (snap (plist-get res :snap))
-           (total (or (plist-get res :total) 0))
-           (unread (plist-get res :unread))
-           (unseen (plist-get res :unseen))
-           (label (or (plist-get res :label) ""))
-           (unk (or (plist-get res :unknown) 0)))
-      (setq nnus-summary--sort-label label
-            nnus-summary--total total)
-      (when (integerp unread)
-        (setq nnus-summary--unread unread))
-      (when (integerp unseen)
-        (setq nnus-summary--unseen unseen))
-      (when (integerp snap)
-        (nnus-summary--adopt-snap snap nil nil t))
-      (cond
-       ((equal by "original")
-        (message "Sorted by original order"))
-       ((> unk 0)
-        (message "Sorted by %s (%d without header sorted last)"
-                 label unk))
-       (t
-        (message "Sorted by %s" label)))
-      res)))
+    (setq nnus-summary--view-op-seq (1+ nnus-summary--view-op-seq))
+    (if (nnus-summary--async-view-op-p)
+        (let ((seq nnus-summary--view-op-seq))
+          (setq nnus-summary--status "sorting...")
+          (nnus-summary--repaint-header-in-place)
+          (nnus-ipc-call-async
+           "view.sort" params
+           (lambda (res _blob)
+             (when (and (buffer-live-p buf)
+                        (eql vid (buffer-local-value
+                                  'nnus-summary--view buf))
+                        (eql seq (buffer-local-value
+                                  'nnus-summary--view-op-seq buf)))
+               (with-current-buffer buf
+                 (setq nnus-summary--status nil)
+                 (nnus-summary--apply-sort-result by res))))
+           (lambda (err)
+             (when (and (buffer-live-p buf)
+                        (eql vid (buffer-local-value
+                                  'nnus-summary--view buf))
+                        (eql seq (buffer-local-value
+                                  'nnus-summary--view-op-seq buf)))
+               (with-current-buffer buf
+                 (setq nnus-summary--status nil)
+                 (nnus-summary--repaint-header-in-place)
+                 (message "nnus: %s"
+                          (or (plist-get err :msg)
+                              (plist-get err :code)
+                              "Sort failed"))))))
+          nil)
+      (let ((res (car (nnus-ipc-call "view.sort" params))))
+        (nnus-summary--apply-sort-result by res)))))
 
 ;;;###autoload
 (defun nnus-summary-sort-by-number (&optional reverse)
@@ -5731,15 +6131,20 @@ follows Gnus Process/Prefix rules."
          (used-process (and (plist-get targets :process)
                             (> nnus-summary--process-count 0)))
          (method (if to-persistent "article.persist" "article.unpersist"))
+         (sync-p (and (fboundp 'nnus-ipc-should-wait-p)
+                      (nnus-ipc-should-wait-p t nil)))
          (res (car (nnus-ipc-call
                     method
                     (list :view nnus-summary--view
                           :targets targets
-                          :clear_process t))))
+                          :clear_process t
+                          :sync (if sync-p t :false)))))
          (resolved (or (plist-get res :resolved) []))
          (migrated (or (plist-get res :migrated) 0))
          (already (or (plist-get res :already) 0))
-         (skipped (or (plist-get res :skipped) 0)))
+         (skipped (or (plist-get res :skipped) 0))
+         (pending (or (plist-get res :pending_fetch) 0))
+         (job (plist-get res :job)))
     (when (use-region-p)
       (deactivate-mark))
     (when used-process
@@ -5750,7 +6155,7 @@ follows Gnus Process/Prefix rules."
          (logand mf (lognot nnus-summary--mflag-processable))))
       (nnus-summary--repaint-footer-in-place))
     (when (and (> migrated 0) (> (length resolved) 0))
-      (if (= skipped 0)
+      (if (and (= skipped 0) (= pending 0))
           (nnus-summary--apply-local-mflags
            resolved
            (lambda (mf)
@@ -5760,20 +6165,31 @@ follows Gnus Process/Prefix rules."
                          nnus-summary--mflag-fetched)
                (logand mf (lognot nnus-summary--mflag-persistent)))))
         (nnus-summary--refresh-visible-from-daemon)))
+    (when (and (> pending 0) job)
+      (setq nnus-summary--sync-job job
+            nnus-summary--status (format "persisting #%d..." job))
+      (nnus-summary--repaint-header-in-place))
     (when (not used-process)
       (let ((step (if arg (prefix-numeric-value arg) 1)))
         (when (/= step 0)
           (nnus-summary-next-line step))))
-    (message "%s %d article%s%s%s"
-             (if to-persistent "Persisted" "Unpersisted")
-             migrated
-             (if (= migrated 1) "" "s")
-             (if (> already 0)
-                 (format " (%d already)" already)
-               "")
-             (if (> skipped 0)
-                 (format " (%d skipped)" skipped)
-               ""))
+    (if (> pending 0)
+        (message "Persisting %d article%s in background%s%s"
+                 pending (if (= pending 1) "" "s")
+                 (if job (format " (job #%d)" job) "")
+                 (if (> migrated 0)
+                     (format " (%d local done)" migrated)
+                   ""))
+      (message "%s %d article%s%s%s"
+               (if to-persistent "Persisted" "Unpersisted")
+               migrated
+               (if (= migrated 1) "" "s")
+               (if (> already 0)
+                   (format " (%d already)" already)
+                 "")
+               (if (> skipped 0)
+                   (format " (%d skipped)" skipped)
+                 "")))
     res))
 
 ;;;###autoload
@@ -5802,10 +6218,12 @@ follows Gnus Process/Prefix rules."
     (condition-case nil
         (let* ((res (nnus-summary--limit-push "include-persistent"))
                (added (max 0 (- nnus-summary--total prev))))
-          (if (> added 0)
-              (message "Inserted %d persistent article%s"
-                       added (if (= added 1) "" "s"))
-            (message "No additional persistent articles for this group"))
+          (when res
+            (if (> added 0)
+                (message "Inserted %d persistent article%s"
+                         added (if (= added 1) "" "s"))
+              (message
+               "No additional persistent articles for this group")))
           res)
       (user-error
        (message "No persistent articles for this group")

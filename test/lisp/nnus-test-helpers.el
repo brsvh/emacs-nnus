@@ -118,5 +118,15 @@ Return the live daemon process once SOCK accepts connections."
     (and (buffer-live-p buf)
          (buffer-local-value 'nnus-summary--view buf))))
 
+(defun nnus-test-wait-pipe-done (proc &optional timeout)
+  "Wait up to TIMEOUT seconds for asynchronous pipe PROC to finish."
+  (let ((deadline (+ (float-time) (or timeout 3.0))))
+    (while (and (processp proc)
+                (process-live-p proc)
+                (< (float-time) deadline))
+      (accept-process-output proc 0.02))
+    (when (processp proc)
+      (accept-process-output nil 0.01))))
+
 (provide 'nnus-test-helpers)
 ;;; nnus-test-helpers.el ends here

@@ -1257,7 +1257,8 @@
                       (setq copy-buf nil)
                       (pop-to-buffer sbuf)
                       ;; `K |' pipes part #2 bytes into `wc -c'.
-                      (nnus-article-pipe-part 2 "wc -c")
+                      (nnus-test-wait-pipe-done
+                       (nnus-article-pipe-part 2 "wc -c"))
                       (with-current-buffer "*Shell Command Output*"
                         (should (= (string-to-number
                                     (string-trim (buffer-string)))
@@ -1321,7 +1322,9 @@
                                        "^Subject:" (buffer-string)))
                           (should (string-match-p
                                    "From line in body" (buffer-string))))
-                        (nnus-summary-pipe-output nil "grep -c '^Subject:'")
+                        (nnus-test-wait-pipe-done
+                         (nnus-summary-pipe-output
+                          nil "grep -c '^Subject:'"))
                         (with-current-buffer "*Shell Command Output*"
                           (should (= (string-to-number
                                       (string-trim (buffer-string)))
@@ -1685,6 +1688,26 @@
               (delete-process mock-srv))
             (nnus-test-stop-daemon daemon)
             (ignore-errors (delete-directory dir t))))))))
+
+(ert-deftest nnus-article-pipe-nonblocking-p ()
+  "Verify shell piping returns immediately without blocking Emacs."
+  (let* ((out-name "*nnus-pipe-nonblock-test*")
+         (t0 (float-time))
+         (proc (nnus-article--pipe-bytes-to-command
+                "hello-async" "sleep 0.25 && wc -c" out-name))
+         (elapsed-ms (* 1000.0 (- (float-time) t0))))
+    (unwind-protect
+        (progn
+          (should (processp proc))
+          (should (< elapsed-ms 30.0))
+          (nnus-test-wait-pipe-done proc 3.0)
+          (with-current-buffer out-name
+            (should (= (string-to-number (string-trim (buffer-string)))
+                       11))))
+      (when (and (processp proc) (process-live-p proc))
+        (delete-process proc))
+      (when (get-buffer out-name)
+        (kill-buffer out-name)))))
 
 (provide 'nnus-article-tests)
 ;;; nnus-article-tests.el ends here

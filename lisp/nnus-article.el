@@ -2478,28 +2478,38 @@ collapse it."
       buf)))
 
 (defun nnus-article--pipe-bytes-to-command (bytes command &optional out)
-  "Pipe unibyte BYTES into shell COMMAND, showing output in OUT buffer."
+  "Pipe unibyte BYTES asynchronously into shell COMMAND.
+Output is collected in OUT buffer (default `*Shell Command Output*').
+Returns the live child process without blocking Emacs."
   (let* ((out-name (or out "*Shell Command Output*"))
          (out-buf (get-buffer-create out-name))
-         (exit-code nil))
+         (proc nil))
     (with-current-buffer out-buf
       (let ((inhibit-read-only t))
         (erase-buffer)))
-    (with-temp-buffer
-      (set-buffer-multibyte nil)
-      (insert bytes)
-      (let ((coding-system-for-write 'binary))
-        (setq exit-code
-              (call-process-region
-               (point-min) (point-max)
-               shell-file-name nil out-buf nil
-               shell-command-switch command))))
-    (with-current-buffer out-buf
-      (goto-char (point-min))
-      (if (> (buffer-size) 0)
-          (display-buffer out-buf)
-        (message "Command `%s' finished (exit %s)" command exit-code)))
-    exit-code))
+    (setq proc
+          (make-process
+           :name "nnus-pipe"
+           :buffer out-buf
+           :command (list shell-file-name shell-command-switch command)
+           :coding '(utf-8-unix . binary)
+           :connection-type 'pipe
+           :noquery t
+           :sentinel
+           (lambda (p _event)
+             (when (memq (process-status p) '(exit signal))
+               (let ((code (process-exit-status p)))
+                 (when (buffer-live-p out-buf)
+                   (with-current-buffer out-buf
+                     (goto-char (point-min))
+                     (if (> (buffer-size) 0)
+                         (display-buffer out-buf)
+                       (message "Command `%s' finished (exit %s)"
+                                command code)))))))))
+    (when (process-live-p proc)
+      (process-send-string proc bytes)
+      (process-send-eof proc))
+    proc))
 
 (defun nnus-article--pipe-part-internal (ctx part &optional command)
   "Pipe MIME PART in CTX into shell COMMAND."

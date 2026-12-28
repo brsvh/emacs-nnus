@@ -114,6 +114,7 @@
               (with-current-buffer gbuf
                 (let ((sbuf (nnus-group-read-ephemeral-search-group
                              "中文搜索" '(4))))
+                  (should (nnus-test-wait-summary-open sbuf 5.0))
                   (with-current-buffer sbuf
                     (should (= nnus-summary--total 1))
                     (should (equal nnus-summary--search-query
@@ -134,6 +135,7 @@
                     ;; 3. `A W' warps to the origin group at that aid.
                     (let ((hit-aid (nnus-summary--aid-at-point)))
                       (nnus-warp-to-article)
+                      (should (nnus-test-wait-summary-open sbuf 5.0))
                       (should (equal nnus-summary--group-name
                                      "comp.search.cjk"))
                       (should (eql (nnus-summary--aid-at-point)
@@ -194,6 +196,7 @@
                   (should (nnus-server--goto-sid found))
                   (let ((sbuf (nnus-server-read-ephemeral-search-group
                                "from:alice")))
+                    (should (nnus-test-wait-summary-open sbuf 5.0))
                     (with-current-buffer sbuf
                       (should (= nnus-summary--total 1))
                       (should (eq nnus-summary--return-to 'server))

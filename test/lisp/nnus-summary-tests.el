@@ -1259,5 +1259,28 @@
           (ignore-errors (delete-directory dir t))
           (setq display-buffer-alist orig-alist))))))
 
+(ert-deftest nnus-summary-closed-view-ignores-job-done-p ()
+  "Verify `job.state' after Summary exit never adopts a nil view."
+  (let ((adopted nil)
+        (buf (get-buffer-create nnus-summary-buffer-name)))
+    (unwind-protect
+        (progn
+          (with-current-buffer buf
+            (setq nnus-summary--view nil
+                  nnus-summary--sync-job 77
+                  nnus-summary--snap-next 2
+                  nnus-summary--status "syncing #77..."))
+          (cl-letf (((symbol-function 'nnus-summary--adopt-snap)
+                     (lambda (&rest _) (setq adopted t)))
+                    ((symbol-function
+                      'nnus-summary--repaint-header-in-place)
+                     #'ignore))
+            (nnus-summary--handle-event
+             "job.state" '(:job 77 :state "done"))
+            (accept-process-output nil 0.05)
+            (should-not adopted)))
+      (when (buffer-live-p buf)
+        (kill-buffer buf)))))
+
 (provide 'nnus-summary-tests)
 ;;; nnus-summary-tests.el ends here
