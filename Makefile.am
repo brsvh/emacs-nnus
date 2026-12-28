@@ -11,12 +11,13 @@ RUST_BINS = nnusd nnusctl
 
 # GNU Emacs Lisp frontend
 dist_lisp_LISP = \
+	lisp/nnus-agent.el \
 	lisp/nnus-article.el \
-	lisp/nnus-category.el \
 	lisp/nnus-faces.el \
 	lisp/nnus-group.el \
 	lisp/nnus-ipc.el \
 	lisp/nnus-mime.el \
+	lisp/nnus-search.el \
 	lisp/nnus-server.el \
 	lisp/nnus-summary.el \
 	lisp/nnus-topic.el \

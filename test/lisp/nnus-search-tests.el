@@ -30,6 +30,7 @@
 (require 'nnus-article)
 (require 'nnus-group)
 (require 'nnus-ipc)
+(require 'nnus-search)
 (require 'nnus-server)
 (require 'nnus-summary)
 (require 'nnus-test-helpers)

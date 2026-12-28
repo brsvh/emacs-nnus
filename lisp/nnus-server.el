@@ -28,21 +28,29 @@
 ;;; Code:
 
 (require 'cl-lib)
-(require 'nnus-util)
-(require 'nnus-category)
 (require 'nnus-faces)
 (require 'nnus-group)
 (require 'nnus-ipc)
+(require 'nnus-util)
 (require 'nnus-window)
 (require 'seq)
 (require 'subr-x)
 (require 'textui)
 (require 'wid-edit)
 
+(autoload 'nnus-agent-apply-policy-result "nnus-agent"
+  "Sync cached plugged state and covered servers from policy reply."
+  nil)
+(autoload 'nnus-agent-add-server "nnus-agent"
+  "Enroll the server at point in declarative Agent coverage." t)
+(autoload 'nnus-agent-remove-server "nnus-agent"
+  "Remove the server at point from declarative Agent coverage." t)
+(autoload 'nnus-agent-toggle-plugged "nnus-agent"
+  "Toggle whether nnus is plugged or unplugged." t)
+(autoload 'nnus-server-read-ephemeral-search-group "nnus-search"
+  "Search all groups on the server at point." t)
 (autoload 'nnus-summary-open "nnus-summary"
   "Open `*nnus-summary*' for a newsgroup." nil)
-(autoload 'nnus-summary-open-search "nnus-summary"
-  "Open `*nnus-summary*' for an ephemeral search query." nil)
 (autoload 'nnus-summary-resolve-selection "nnus-summary"
   "Resolve article selection counts for entering a newsgroup." nil)
 
@@ -661,6 +669,16 @@ server to persistent."
              sid pages)))
 
 ;;;###autoload
+(defun nnus-server-current-info ()
+  "Return `(SID . NAME)' for the server at point, or signal `user-error'."
+  (let* ((sid (nnus-server--require-sid))
+         (row (and nnus-server--index
+                   (gethash sid nnus-server--index)))
+         (name (if row
+                   (nnus-server--row-name row)
+                 (format "server#%d" sid))))
+    (cons sid name)))
+
 (defun nnus-server-offline-server ()
   "Set the server at point offline so nnus skips network I/O."
   (interactive)
@@ -673,40 +691,10 @@ server to persistent."
                     (list :op "set-server-offline"
                           :sid sid
                           :offline t)))))
-    (nnus-agent--apply-policy-result res)
+    (nnus-agent-apply-policy-result res)
     (when row (aset row 3 "offline"))
     (nnus-window-refresh-preserving-anchor (current-buffer))
     (message "Set server %s offline" name)))
-
-;;;###autoload
-(defun nnus-agent-add-server ()
-  "Enroll the server at point in declarative Agent coverage."
-  (interactive)
-  (let* ((sid (nnus-server--require-sid))
-         (row (and nnus-server--index
-                   (gethash sid nnus-server--index)))
-         (name (if row (nnus-server--row-name row) (format "%d" sid)))
-         (res (car (nnus-ipc-call
-                    "agent.policy"
-                    (list :op "server-enroll" :sid sid)))))
-    (nnus-agent--apply-policy-result res)
-    (nnus-window-refresh-preserving-anchor (current-buffer))
-    (message "Enrolled server %s in Agent" name)))
-
-;;;###autoload
-(defun nnus-agent-remove-server ()
-  "Remove the server at point from declarative Agent coverage."
-  (interactive)
-  (let* ((sid (nnus-server--require-sid))
-         (row (and nnus-server--index
-                   (gethash sid nnus-server--index)))
-         (name (if row (nnus-server--row-name row) (format "%d" sid)))
-         (res (car (nnus-ipc-call
-                    "agent.policy"
-                    (list :op "server-remove" :sid sid)))))
-    (nnus-agent--apply-policy-result res)
-    (nnus-window-refresh-preserving-anchor (current-buffer))
-    (message "Removed server %s from Agent" name)))
 
 (defun nnus-server-add-server
     (name host port tls compress auth-provider)
@@ -916,24 +904,6 @@ Saving the file automatically invokes `server.reload' in `nnusd'."
                (setq nnus-server--status
                      (format "failed: %s" (or err "error")))
                (nnus-window-request-refresh buf))))))))))
-
-(defun nnus-server-read-ephemeral-search-group (query)
-  "Search all groups on the server at point for QUERY (`G')."
-  (interactive
-   (let* ((sid (nnus-server--require-sid))
-          (row (and nnus-server--index (gethash sid nnus-server--index)))
-          (sname (if row (nnus-server--row-name row)
-                   (format "server#%d" sid))))
-     (list (read-string (format "Search %s: " sname)))))
-  (let* ((sid (nnus-server--require-sid))
-         (row (and nnus-server--index (gethash sid nnus-server--index)))
-         (sname (if row (nnus-server--row-name row)
-                  (format "server#%d" sid))))
-    (nnus-summary-open-search
-     query
-     :scope (list :server sid)
-     :return-to 'server
-     :title (format "search[%s]: %s" sname (string-trim query)))))
 
 (defun nnus-server--on-kill ()
   "Remove server event hook when `*nnus-server*' is killed."

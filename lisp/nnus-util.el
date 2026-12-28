@@ -89,6 +89,9 @@
   :type 'boolean
   :group 'nnus)
 
+(defvar nnus-plugged t
+  "Non-nil when nnus is plugged (online) and allowed to use network.")
+
 ;;;; Wire Mark & Thread Flag Constants
 
 (defconst nnus-mflag-unread (ash 1 0)

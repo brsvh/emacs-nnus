@@ -1,4 +1,4 @@
-;;; nnus-category.el --- Declarative Agent policy buffer for nnus -*- lexical-binding: t; -*-
+;;; nnus-agent.el --- Declarative Agent and Category buffer for nnus -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>
 
@@ -19,30 +19,34 @@
 
 ;;; Commentary:
 
-;; Declarative Agent policy buffer (`*nnus-category*') rendered via
-;; `yibie/textui', backed by the `[agent]' tables in `config.toml' and
-;; the daemon `agent.policy' RPC.  Also owns the shared plugged state
-;; (`nnus-plugged') and `nnus-expert-user' confirmation preference.
+;; Declarative Agent commands across `*nnus-group*', `*nnus-server*',
+;; and `*nnus-summary*', together with the `*nnus-category*' policy
+;; buffer (`nnus-category-mode') backed by `[agent]' in `config.toml'
+;; and the daemon `agent.policy' / `agent.fetch' RPCs.
 
 ;;; Code:
 
 (require 'cl-lib)
-(require 'nnus-util)
 (require 'nnus-faces)
+(require 'nnus-group)
 (require 'nnus-ipc)
+(require 'nnus-server)
+(require 'nnus-summary)
+(require 'nnus-util)
 (require 'nnus-window)
 (require 'seq)
 (require 'subr-x)
 (require 'textui)
 (require 'wid-edit)
 
+;;;; Constants, hooks, and shared Agent state
 
 (defconst nnus-category-buffer-name "*nnus-category*"
   "Name of the nnus declarative Agent category buffer.")
 
-
-(defvar nnus-plugged t
-  "Non-nil when nnus is plugged (online) and allowed to use network.")
+(defvar nnus-agent-state-changed-hook
+  (list #'nnus-agent-refresh-open-buffers)
+  "Hook run after Agent plugged or server-offline state changes.")
 
 (defvar nnus-agent--covered-servers nil
   "List of server names currently enrolled under Agent coverage.")
@@ -50,7 +54,7 @@
 (defvar-local nnus-category--rows nil
   "Cached vector of Agent category plists shown in `*nnus-category*'.")
 
-(defun nnus-agent--refresh-open-buffers ()
+(defun nnus-agent-refresh-open-buffers ()
   "Request coalesced refreshes on open nnus buffers displaying status."
   (dolist (name '("*nnus-group*" "*nnus-server*"
                   "*nnus-summary*" "*nnus-category*"))
@@ -59,7 +63,7 @@
         (with-current-buffer buf
           (nnus-window-request-refresh buf))))))
 
-(defun nnus-agent--apply-policy-result (res)
+(defun nnus-agent-apply-policy-result (res)
   "Sync cached plugged state and covered servers from policy RES."
   (when res
     (let ((plugged (plist-get res :plugged))
@@ -73,7 +77,7 @@
   "Query daemon `agent.policy' to refresh `nnus-plugged' and servers."
   (when (nnus-ipc-connected-p)
     (condition-case nil
-        (nnus-agent--apply-policy-result
+        (nnus-agent-apply-policy-result
          (car (nnus-ipc-call "agent.policy" '(:op "list"))))
       (error nil))))
 
@@ -85,13 +89,264 @@ With numeric prefix ARG, plug when positive and unplug otherwise."
   (let* ((target (if arg
                      (if (> (prefix-numeric-value arg) 0) t :false)
                    (if nnus-plugged :false t)))
-         (res (nnus-agent--apply-policy-result
+         (res (nnus-agent-apply-policy-result
                (car (nnus-ipc-call
                      "agent.policy"
                      (list :op "set-plugged" :plugged target))))))
-    (nnus-agent--refresh-open-buffers)
+    (run-hooks 'nnus-agent-state-changed-hook)
     (message "nnus is now %s" (if nnus-plugged "plugged" "unplugged"))
     res))
+
+;;;; Group Agent commands (`J *' in `*nnus-group*')
+
+;;;###autoload
+(defun nnus-agent-toggle-group-plugged ()
+  "Toggle offline status of the server owning the group at point."
+  (interactive)
+  (let ((gid (nnus-group-gid-at-point)))
+    (unless gid
+      (user-error "No group on current line"))
+    (let* ((res (nnus-agent-apply-policy-result
+                 (car (nnus-ipc-call
+                       "agent.policy"
+                       (list :op "set-server-offline"
+                             :groups (vector gid))))))
+           (st (or (plist-get res :server_state) "closed")))
+      (run-hooks 'nnus-agent-state-changed-hook)
+      (message "Server for group is now %s" st)
+      res)))
+
+;;;###autoload
+(defun nnus-agent-add-group (category &optional arg)
+  "Assign process/prefix target groups to Agent CATEGORY (`J a').
+Optional prefix ARG selects target groups via process/prefix rules."
+  (interactive
+   (let* ((res (nnus-agent-apply-policy-result
+                (car (nnus-ipc-call "agent.policy" '(:op "list")))))
+          (cats (plist-get res :categories))
+          (names (cl-loop for c across (or cats [])
+                          for n = (plist-get c :name)
+                          when (and (stringp n)
+                                    (not (equal n "default")))
+                          collect n)))
+     (list (completing-read "Agent category: " names nil nil)
+           current-prefix-arg)))
+  (let* ((cat (string-trim category))
+         (gids (nnus-group-work-groups arg)))
+    (when (string-empty-p cat)
+      (user-error "Category name cannot be empty"))
+    (let ((res (nnus-agent-apply-policy-result
+                (car (nnus-ipc-call
+                      "agent.policy"
+                      (list :op "group-assign"
+                            :category cat
+                            :groups (vconcat gids)))))))
+      (nnus-group-clear-process-marks gids)
+      (when (derived-mode-p 'textui-mode)
+        (textui-refresh (current-buffer)))
+      (message "Assigned %d group%s to category %s"
+               (length gids)
+               (if (= (length gids) 1) "" "s")
+               cat)
+      res)))
+
+;;;###autoload
+(defun nnus-agent-remove-group (&optional arg)
+  "Remove process/prefix target groups from their Agent category (`J r').
+Optional prefix ARG selects target groups via process/prefix rules."
+  (interactive "P")
+  (let* ((gids (nnus-group-work-groups arg))
+         (res (nnus-agent-apply-policy-result
+               (car (nnus-ipc-call
+                     "agent.policy"
+                     (list :op "group-unassign"
+                           :groups (vconcat gids)))))))
+    (nnus-group-clear-process-marks gids)
+    (when (derived-mode-p 'textui-mode)
+      (textui-refresh (current-buffer)))
+    (message "Returned %d group%s to default Agent category"
+             (length gids) (if (= (length gids) 1) "" "s"))
+    res))
+
+;;;###autoload
+(defun nnus-agent-fetch-session ()
+  "Fetch policy-eligible and downloadable bodies across all groups."
+  (interactive)
+  (let* ((res (car (nnus-ipc-call
+                    "agent.fetch"
+                    '(:session t :sync :false))))
+         (job (plist-get res :job))
+         (planned (or (plist-get res :planned) 0)))
+    (if (= planned 0)
+        (message "Agent fetch: no eligible unfetched articles")
+      (when job
+        (nnus-group-set-status
+         (format "agent-fetch #%d (%d)" job planned)))
+      (message "Started Agent session fetch for %d article%s%s"
+               planned (if (= planned 1) "" "s")
+               (if job (format " (job #%d)" job) "")))
+    res))
+
+;;;###autoload
+(defun nnus-agent-fetch-groups (&optional arg)
+  "Fetch policy-eligible bodies for process/prefix target groups (`J u').
+Optional prefix ARG selects target groups via process/prefix rules."
+  (interactive "P")
+  (let* ((gids (nnus-group-work-groups arg))
+         (res (car (nnus-ipc-call
+                    "agent.fetch"
+                    (list :groups (vconcat gids) :sync :false))))
+         (job (plist-get res :job))
+         (planned (or (plist-get res :planned) 0)))
+    (nnus-group-clear-process-marks gids)
+    (if (= planned 0)
+        (message "Agent fetch: no eligible unfetched articles")
+      (when job
+        (nnus-group-set-status
+         (format "agent-fetch #%d (%d)" job planned)))
+      (message "Started Agent fetch for %d article%s across %d group%s%s"
+               planned (if (= planned 1) "" "s")
+               (length gids) (if (= (length gids) 1) "" "s")
+               (if job (format " (job #%d)" job) "")))
+    res))
+
+;;;###autoload
+(defun nnus-agent-synchronize-flags ()
+  "Synchronize pending offline flags with remote servers (`J Y')."
+  (interactive)
+  (let* ((res (nnus-agent-apply-policy-result
+               (car (nnus-ipc-call
+                     "agent.policy"
+                     '(:op "sync-flags")))))
+         (synced (or (plist-get res :synced_flags) 0)))
+    (message "Synchronized %d offline flag%s"
+             synced (if (= synced 1) "" "s"))
+    res))
+
+;;;; Server Agent commands (`J a' / `J r' in `*nnus-server*')
+
+;;;###autoload
+(defun nnus-agent-add-server ()
+  "Enroll the server at point in declarative Agent coverage."
+  (interactive)
+  (let* ((info (nnus-server-current-info))
+         (sid (car info))
+         (name (cdr info))
+         (res (car (nnus-ipc-call
+                    "agent.policy"
+                    (list :op "server-enroll" :sid sid)))))
+    (nnus-agent-apply-policy-result res)
+    (nnus-window-refresh-preserving-anchor (current-buffer))
+    (message "Enrolled server %s in Agent" name)))
+
+;;;###autoload
+(defun nnus-agent-remove-server ()
+  "Remove the server at point from declarative Agent coverage."
+  (interactive)
+  (let* ((info (nnus-server-current-info))
+         (sid (car info))
+         (name (cdr info))
+         (res (car (nnus-ipc-call
+                    "agent.policy"
+                    (list :op "server-remove" :sid sid)))))
+    (nnus-agent-apply-policy-result res)
+    (nnus-window-refresh-preserving-anchor (current-buffer))
+    (message "Removed server %s from Agent" name)))
+
+;;;; Summary Agent commands (`@', `J *' in `*nnus-summary*')
+
+;;;###autoload
+(defun nnus-agent-mark-article (&optional n)
+  "Mark the next N articles as downloadable (`%') (`J #')."
+  (interactive "p")
+  (nnus-summary-mark-forward (or n 1) "downloadable" nil))
+
+;;;###autoload
+(defun nnus-agent-unmark-article (&optional n)
+  "Remove the downloadable (`%') mark from the next N articles (`J M-#')."
+  (interactive "p")
+  (nnus-summary-mark-forward (or n 1) "undownloadable" nil))
+
+;;;###autoload
+(defun nnus-agent-toggle-mark (&optional n)
+  "Toggle the downloadable (`%') mark on the next N articles (`@')."
+  (interactive "p")
+  (unless (nnus-summary-current-view)
+    (user-error "No active summary view"))
+  (let* ((count (or n 1))
+         (dir (if (< count 0) -1 1)))
+    (dotimes (_ (abs count))
+      (let ((aid (nnus-summary-aid-at-point))
+            (mf (nnus-summary-current-mflags)))
+        (unless (and aid mf)
+          (user-error "No article on current line"))
+        (let* ((is-dl (/= (logand mf nnus-mflag-downloadable) 0))
+               (op (if is-dl "undownloadable" "downloadable")))
+          (nnus-summary-apply-marks op (list :current aid))
+          (nnus-summary-next-line dir))))))
+
+;;;###autoload
+(defun nnus-agent-catchup ()
+  "Mark all unhandled unread articles in this group as read (`J c').
+Spares persistent, fetched, downloadable, ticked, and dormant articles."
+  (interactive)
+  (let* ((res (nnus-summary-apply-marks "read" nil "unhandled"))
+         (cnt (length (or (plist-get res :resolved) []))))
+    (message "Marked %d unhandled article%s as read"
+             cnt (if (= cnt 1) "" "s"))
+    cnt))
+
+(defun nnus-agent--dispatch-summary-fetch (params label)
+  "Dispatch non-blocking `agent.fetch' with PARAMS and status LABEL."
+  (let* ((res (car (nnus-ipc-call "agent.fetch" params)))
+         (job (plist-get res :job))
+         (planned (or (plist-get res :planned) 0)))
+    (if (= planned 0)
+        (message "Agent fetch (%s): no unfetched articles" label)
+      (when job
+        (nnus-summary-set-job-status
+         job (format "agent-fetch #%d (%d)" job planned)))
+      (message "Started Agent fetch (%s) for %d article%s%s"
+               label planned (if (= planned 1) "" "s")
+               (if job (format " (job #%d)" job) "")))
+    res))
+
+;;;###autoload
+(defun nnus-agent-summary-fetch-series (&optional arg)
+  "Fetch process-marked (or prefix ARG) articles into local cache (`J s')."
+  (interactive "P")
+  (let ((view (nnus-summary-current-view)))
+    (unless view
+      (user-error "No active summary view"))
+    (let ((targets (nnus-summary-work-targets arg)))
+      (nnus-agent--dispatch-summary-fetch
+       (list :view view :targets targets :sync :false)
+       "series"))))
+
+;;;###autoload
+(defun nnus-agent-summary-fetch-group ()
+  "Fetch all downloadable (`%') articles in this group (`J u')."
+  (interactive)
+  (let ((view (nnus-summary-current-view)))
+    (unless view
+      (user-error "No active summary view"))
+    (nnus-agent--dispatch-summary-fetch
+     (list :view view :downloadable_only t :sync :false)
+     "downloadable")))
+
+;;;###autoload
+(defun nnus-agent-fetch-group (&optional all)
+  "Fetch policy-eligible unfetched articles in this group (`J S').
+With prefix argument ALL, fetch all unfetched articles in the view."
+  (interactive "P")
+  (let ((view (nnus-summary-current-view)))
+    (unless view
+      (user-error "No active summary view"))
+    (nnus-agent--dispatch-summary-fetch
+     (list :view view
+           :all (if all t :false)
+           :sync :false)
+     (if all "all" "policy"))))
 
 ;;;; `*nnus-category*' rendering
 
@@ -238,7 +493,7 @@ With numeric prefix ARG, plug when positive and unplug otherwise."
 
 (defun nnus-category--reload ()
   "Reload Agent categories from `nnusd' and refresh `*nnus-category*'."
-  (let* ((res (nnus-agent--apply-policy-result
+  (let* ((res (nnus-agent-apply-policy-result
                (car (nnus-ipc-call "agent.policy" '(:op "list")))))
          (cats (plist-get res :categories))
          (anchor (nnus-category--name-at-point)))
@@ -249,14 +504,14 @@ With numeric prefix ARG, plug when positive and unplug otherwise."
         (nnus-category--goto-first)))
     res))
 
-;;;; Interactive commands
+;;;; Interactive `*nnus-category*' commands
 
 ;;;###autoload
 (defun nnus-enter-category-buffer ()
   "Open the `*nnus-category*' declarative Agent policy buffer."
   (interactive)
   (nnus-ipc-ensure-connection)
-  (let* ((res (nnus-agent--apply-policy-result
+  (let* ((res (nnus-agent-apply-policy-result
                (car (nnus-ipc-call "agent.policy" '(:op "list")))))
          (cats (plist-get res :categories))
          (buf (nnus-window-open-role
@@ -282,7 +537,7 @@ With numeric prefix ARG, plug when positive and unplug otherwise."
   (let ((trimmed (string-trim name)))
     (when (string-empty-p trimmed)
       (user-error "Category name cannot be empty"))
-    (nnus-agent--apply-policy-result
+    (nnus-agent-apply-policy-result
      (car (nnus-ipc-call
            "agent.policy"
            (list :op "category-upsert" :category trimmed))))
@@ -300,7 +555,7 @@ With numeric prefix ARG, plug when positive and unplug otherwise."
       (user-error "No category on current line"))
     (when (string-empty-p dst)
       (user-error "New category name cannot be empty"))
-    (nnus-agent--apply-policy-result
+    (nnus-agent-apply-policy-result
      (car (nnus-ipc-call
            "agent.policy"
            (list :op "category-copy" :category src :to dst))))
@@ -317,7 +572,7 @@ With numeric prefix ARG, plug when positive and unplug otherwise."
       (user-error "No category on current line"))
     (when (equal name "default")
       (user-error "Cannot delete built-in default category"))
-    (nnus-agent--apply-policy-result
+    (nnus-agent-apply-policy-result
      (car (nnus-ipc-call
            "agent.policy"
            (list :op "category-delete" :category name))))
@@ -348,7 +603,7 @@ With numeric prefix ARG, plug when positive and unplug otherwise."
               (or (plist-get cat :max_lines) 0)))
          (uo (if (y-or-n-p "Fetch unread articles only? ")
                  t :false)))
-    (nnus-agent--apply-policy-result
+    (nnus-agent-apply-policy-result
      (car (nnus-ipc-call
            "agent.policy"
            (list :op "category-upsert"
@@ -379,7 +634,7 @@ With numeric prefix ARG, plug when positive and unplug otherwise."
                     (lambda (s) (not (string-empty-p s)))
                     (mapcar #'string-trim
                             (split-string raw "," t)))))
-      (nnus-agent--apply-policy-result
+      (nnus-agent-apply-policy-result
        (car (nnus-ipc-call
              "agent.policy"
              (list :op "category-upsert"
@@ -417,7 +672,7 @@ With numeric prefix ARG, plug when positive and unplug otherwise."
          (fg (read-number
               "Forget overview headers after days (0 = disabled): "
               (or (plist-get cat :forget_after_days) 0))))
-    (nnus-agent--apply-policy-result
+    (nnus-agent-apply-policy-result
      (car (nnus-ipc-call
            "agent.policy"
            (list :op "category-upsert"
@@ -443,7 +698,7 @@ With numeric prefix ARG, plug when positive and unplug otherwise."
     (when (buffer-live-p cbuf)
       (kill-buffer cbuf))))
 
-;;;; Keymap and major mode (22 Gnus Category bindings)
+;;;; Keymap and major mode
 
 (defvar-keymap nnus-category-mode-map
   :doc "Keymap for `nnus-category-mode'."
@@ -480,5 +735,5 @@ With numeric prefix ARG, plug when positive and unplug otherwise."
   (setq-local nnus-window-restore-anchor-function
               #'nnus-category--goto-name))
 
-(provide 'nnus-category)
-;;; nnus-category.el ends here
+(provide 'nnus-agent)
+;;; nnus-agent.el ends here

@@ -33,7 +33,6 @@
 (require 'cl-lib)
 (require 'mail-extr)
 (require 'nnus-article)
-(require 'nnus-category)
 (require 'nnus-faces)
 (require 'nnus-ipc)
 (require 'nnus-mime)
@@ -44,6 +43,31 @@
 (require 'textui)
 (require 'time-date)
 (require 'wid-edit)
+
+(autoload 'nnus-agent-toggle-plugged "nnus-agent"
+  "Toggle whether nnus is plugged or unplugged." t)
+(autoload 'nnus-agent-mark-article "nnus-agent"
+  "Mark articles as downloadable." t)
+(autoload 'nnus-agent-unmark-article "nnus-agent"
+  "Remove the downloadable mark from articles." t)
+(autoload 'nnus-agent-toggle-mark "nnus-agent"
+  "Toggle the downloadable mark on articles." t)
+(autoload 'nnus-agent-catchup "nnus-agent"
+  "Mark unhandled unread articles as read." t)
+(autoload 'nnus-agent-summary-fetch-series "nnus-agent"
+  "Fetch process-marked articles into local cache." t)
+(autoload 'nnus-agent-summary-fetch-group "nnus-agent"
+  "Fetch downloadable articles in this group." t)
+(autoload 'nnus-agent-fetch-group "nnus-agent"
+  "Fetch policy-eligible unfetched articles in this group." t)
+(autoload 'nnus-summary-limit-to-bodies "nnus-search"
+  "Limit Summary to articles whose indexed bodies match a query." t)
+(autoload 'nnus-summary-limit-to-headers "nnus-search"
+  "Limit Summary to articles whose indexed headers match a query." t)
+(autoload 'nnus-summary-make-group-from-search "nnus-search"
+  "Persist the active search view as a permanent search group." t)
+(autoload 'nnus-warp-to-article "nnus-search"
+  "Jump from a search Summary hit to its origin group." t)
 
 (declare-function nnus-version "nnus" ())
 (declare-function nnus-group-next-unread-group "nnus-group"
@@ -2629,6 +2653,61 @@ When NO-HISTORY is non-nil, update current article without pushing."
     (and (buffer-live-p buf)
          (buffer-local-value 'nnus-summary--gid buf))))
 
+(defun nnus-summary-current-view ()
+  "Return the active daemon view handle in the current Summary buffer."
+  nnus-summary--view)
+
+(defun nnus-summary-aid-at-point ()
+  "Return the article ID on the current Summary line, or nil."
+  (nnus-summary--aid-at-point))
+
+(defun nnus-summary-current-mflags ()
+  "Return the wire mark bitmask of the Summary row at point, or nil."
+  (when-let* ((row (nnus-summary--row-at-point)))
+    (nnus-summary--row-mflags row)))
+
+(defun nnus-summary-mark-forward (n op goto-unread-p)
+  "Apply mark operation OP to N articles and optionally step unread.
+GOTO-UNREAD-P controls stepping to the next unread row."
+  (nnus-summary--mark-forward n op goto-unread-p))
+
+(defun nnus-summary-apply-marks (op targets &optional scope)
+  "Apply daemon mark operation OP to TARGETS within optional SCOPE."
+  (nnus-summary--apply-marks-rpc op targets scope))
+
+(defun nnus-summary-work-targets (&optional arg)
+  "Resolve process/prefix target selector plist for ARG."
+  (nnus-summary--work-targets arg))
+
+(defun nnus-summary-limit-push (op &rest args)
+  "Push a Summary limit operation OP with keyword ARGS."
+  (apply #'nnus-summary--limit-push op args))
+
+(defun nnus-summary-set-job-status (job status)
+  "Record active background JOB and banner STATUS in `*nnus-summary*'."
+  (setq nnus-summary--sync-job job
+        nnus-summary--status status)
+  (nnus-summary--repaint-header-in-place))
+
+(defun nnus-summary-search-info ()
+  "Return active search view metadata plist for `*nnus-summary*'."
+  (list :query nnus-summary--search-query
+        :scope nnus-summary--search-scope
+        :group-name nnus-summary--group-name))
+
+(defun nnus-summary-origin-at-point ()
+  "Return `(AID ORIGIN-GID ORIGIN-NAME ORIGIN-NUM)' for point, or nil."
+  (let* ((aid (nnus-summary--aid-at-point))
+         (idx (nnus-summary--index-at-point))
+         (rel (and idx (- idx nnus-summary--start-index)))
+         (orig (and rel
+                    (vectorp nnus-summary--origins)
+                    (>= rel 0)
+                    (< rel (length nnus-summary--origins))
+                    (aref nnus-summary--origins rel))))
+    (when (and aid orig (vectorp orig) (>= (length orig) 3))
+      (list aid (aref orig 0) (aref orig 1) (aref orig 2)))))
+
 (defun nnus-summary--article-showing-current-p ()
   "Return non-nil if `*nnus-article*' has loaded the row at point."
   (let ((aid (nnus-summary--aid-at-point))
@@ -5113,101 +5192,6 @@ on a remote NNTP server, starts a non-blocking background sync."
       0))))
 
 ;;;###autoload
-(defun nnus-summary-limit-to-bodies (query &optional not-matching)
-  "Limit `*nnus-summary*' to articles whose indexed bodies match QUERY.
-Powered by the local Tantivy body-tier index without downloading
-unfetched articles; reports unindexed body counts when partial.
-When NOT-MATCHING (prefix argument) is non-nil, exclude matches."
-  (interactive
-   (list (read-string
-          (if current-prefix-arg
-              "Exclude body (query): "
-            "Limit to body (query): "))
-         current-prefix-arg))
-  (let ((trimmed (string-trim (or query ""))))
-    (unless (string-empty-p trimmed)
-      (plist-get
-       (nnus-summary--limit-push
-        "body"
-        :pattern trimmed
-        :exclude (if not-matching t :false))
-       :removed))))
-
-;;;###autoload
-(defun nnus-summary-limit-to-headers (query &optional not-matching)
-  "Limit `*nnus-summary*' to articles whose indexed headers match QUERY.
-When NOT-MATCHING (prefix argument) is non-nil, exclude matches."
-  (interactive
-   (list (read-string
-          (if current-prefix-arg
-              "Exclude headers (query): "
-            "Limit to headers (query): "))
-         current-prefix-arg))
-  (let ((trimmed (string-trim (or query ""))))
-    (unless (string-empty-p trimmed)
-      (plist-get
-       (nnus-summary--limit-push
-        "headers"
-        :pattern trimmed
-        :exclude (if not-matching t :false))
-       :removed))))
-
-;;;###autoload
-(defun nnus-summary-make-group-from-search (name)
-  "Persist the active search view as a permanent search group NAME.
-Signals `user-error' when the current Summary buffer is not a search
-view."
-  (interactive
-   (progn
-     (unless (and (stringp nnus-summary--search-query)
-                  (not (string-empty-p nnus-summary--search-query)))
-       (user-error "%s is not a search group" nnus-summary--group-name))
-     (list (read-string "Search group name: "))))
-  (unless (and (stringp nnus-summary--search-query)
-               (not (string-empty-p nnus-summary--search-query)))
-    (user-error "%s is not a search group" nnus-summary--group-name))
-  (let ((trimmed (string-trim (or name ""))))
-    (when (string-empty-p trimmed)
-      (user-error "Search group name must not be empty"))
-    (let* ((res (car (nnus-ipc-call
-                      "search.save"
-                      (list :name trimmed
-                            :q nnus-summary--search-query
-                            :scope (or nnus-summary--search-scope
-                                       "all")))))
-           (gid (plist-get res :gid)))
-      (when (fboundp 'nnus-group-reload)
-        (when-let* ((gbuf (get-buffer "*nnus-group*")))
-          (when (buffer-live-p gbuf)
-            (with-current-buffer gbuf
-              (ignore-errors (nnus-group-reload))))))
-      (message "Saved search group %s (gid %d)" trimmed gid)
-      res)))
-
-;;;###autoload
-(defun nnus-warp-to-article ()
-  "Jump from a search Summary hit to its origin group (`A W')."
-  (interactive)
-  (let* ((aid (nnus-summary--aid-at-point))
-         (idx (nnus-summary--index-at-point))
-         (rel (and idx (- idx nnus-summary--start-index)))
-         (orig (and rel
-                    (vectorp nnus-summary--origins)
-                    (>= rel 0)
-                    (< rel (length nnus-summary--origins))
-                    (aref nnus-summary--origins rel))))
-    (unless (and aid orig (vectorp orig) (>= (length orig) 3))
-      (user-error "No origin group for current article"))
-    (let ((origin-gid (aref orig 0))
-          (origin-name (aref orig 1))
-          (origin-num (aref orig 2)))
-      (nnus-summary-open :group origin-gid
-                         :all t
-                         :anchor-aid aid
-                         :return-to 'group)
-      (message "Warped to %s (article %d)" origin-name origin-num))))
-
-;;;###autoload
 (defun nnus-summary-pop-limit (&optional total)
   "Restore the previous Summary limit (`/ w').
 With prefix argument TOTAL (`C-u / w'), pop all active limits and
@@ -5801,99 +5785,6 @@ When NOW is non-nil, expire `E'-marked articles immediately."
              (format "Expire all E-marked articles in %s now? "
                      nnus-summary--group-name)))
     (nnus-summary--run-expire t)))
-
-;;;###autoload
-(defun nnus-agent-mark-article (&optional n)
-  "Mark the next N articles as downloadable (`%') (`J #')."
-  (interactive "p")
-  (nnus-summary--mark-forward (or n 1) "downloadable" nil))
-
-;;;###autoload
-(defun nnus-agent-unmark-article (&optional n)
-  "Remove the downloadable (`%') mark from the next N articles (`J M-#')."
-  (interactive "p")
-  (nnus-summary--mark-forward (or n 1) "undownloadable" nil))
-
-;;;###autoload
-(defun nnus-agent-toggle-mark (&optional n)
-  "Toggle the downloadable (`%') mark on the next N articles (`@')."
-  (interactive "p")
-  (unless nnus-summary--view
-    (user-error "No active summary view"))
-  (let* ((count (or n 1))
-         (dir (if (< count 0) -1 1)))
-    (dotimes (_ (abs count))
-      (let ((aid (nnus-summary--aid-at-point))
-            (row (nnus-summary--row-at-point)))
-        (unless (and aid row)
-          (user-error "No article on current line"))
-        (let* ((mf (nnus-summary--row-mflags row))
-               (is-dl (/= (logand mf nnus-mflag-downloadable) 0))
-               (op (if is-dl "undownloadable" "downloadable")))
-          (nnus-summary--apply-marks-rpc op (list :current aid))
-          (nnus-summary-next-line dir))))))
-
-;;;###autoload
-(defun nnus-agent-catchup ()
-  "Mark all unhandled unread articles in this group as read (`J c').
-Spares persistent, fetched, downloadable, ticked, and dormant articles."
-  (interactive)
-  (let* ((res (nnus-summary--apply-marks-rpc "read" nil "unhandled"))
-         (cnt (length (or (plist-get res :resolved) []))))
-    (message "Marked %d unhandled article%s as read"
-             cnt (if (= cnt 1) "" "s"))
-    cnt))
-
-(defun nnus-summary--dispatch-agent-fetch (params label)
-  "Dispatch non-blocking `agent.fetch' with PARAMS and status LABEL."
-  (let* ((res (car (nnus-ipc-call "agent.fetch" params)))
-         (job (plist-get res :job))
-         (planned (or (plist-get res :planned) 0)))
-    (if (= planned 0)
-        (message "Agent fetch (%s): no unfetched articles" label)
-      (when job
-        (setq nnus-summary--sync-job job
-              nnus-summary--status
-              (format "agent-fetch #%d (%d)" job planned))
-        (nnus-summary--repaint-header-in-place))
-      (message "Started Agent fetch (%s) for %d article%s%s"
-               label planned (if (= planned 1) "" "s")
-               (if job (format " (job #%d)" job) "")))
-    res))
-
-;;;###autoload
-(defun nnus-agent-summary-fetch-series (&optional arg)
-  "Fetch process-marked (or prefix ARG) articles into local cache (`J s')."
-  (interactive "P")
-  (unless nnus-summary--view
-    (user-error "No active summary view"))
-  (let ((targets (nnus-summary--work-targets arg)))
-    (nnus-summary--dispatch-agent-fetch
-     (list :view nnus-summary--view :targets targets :sync :false)
-     "series")))
-
-;;;###autoload
-(defun nnus-agent-summary-fetch-group ()
-  "Fetch all downloadable (`%') articles in this group (`J u')."
-  (interactive)
-  (unless nnus-summary--view
-    (user-error "No active summary view"))
-  (nnus-summary--dispatch-agent-fetch
-   (list :view nnus-summary--view :downloadable_only t :sync :false)
-   "downloadable"))
-
-;;;###autoload
-(defun nnus-agent-fetch-group (&optional all)
-  "Fetch policy-eligible unfetched articles in this group (`J S').
-With prefix argument ALL, fetch all unfetched articles in the view."
-  (interactive "P")
-  (unless nnus-summary--view
-    (user-error "No active summary view"))
-  (nnus-summary--dispatch-agent-fetch
-   (list :view nnus-summary--view
-         :all (if all t :false)
-         :sync :false)
-   (if all "all" "policy")))
 
 ;;;; Keymap and major mode
 

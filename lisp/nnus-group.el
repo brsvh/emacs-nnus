@@ -28,17 +28,38 @@
 ;;; Code:
 
 (require 'cl-lib)
-(require 'nnus-util)
 (require 'info)
-(require 'nnus-category)
 (require 'nnus-faces)
 (require 'nnus-ipc)
+(require 'nnus-util)
 (require 'nnus-window)
 (require 'seq)
 (require 'subr-x)
 (require 'textui)
 (require 'wid-edit)
 
+(autoload 'nnus-agent-sync-state "nnus-agent"
+  "Refresh cached plugged state and covered servers from `nnusd'." nil)
+(autoload 'nnus-agent-toggle-plugged "nnus-agent"
+  "Toggle whether nnus is plugged or unplugged." t)
+(autoload 'nnus-agent-toggle-group-plugged "nnus-agent"
+  "Toggle offline status of the server owning the group at point." t)
+(autoload 'nnus-enter-category-buffer "nnus-agent"
+  "Open the `*nnus-category*' declarative Agent policy buffer." t)
+(autoload 'nnus-agent-add-group "nnus-agent"
+  "Assign target groups to an Agent category." t)
+(autoload 'nnus-agent-remove-group "nnus-agent"
+  "Return target groups to the default Agent category." t)
+(autoload 'nnus-agent-fetch-session "nnus-agent"
+  "Fetch policy-eligible bodies across all groups." t)
+(autoload 'nnus-agent-fetch-groups "nnus-agent"
+  "Fetch policy-eligible bodies for target groups." t)
+(autoload 'nnus-agent-synchronize-flags "nnus-agent"
+  "Synchronize pending offline flags with remote servers." t)
+(autoload 'nnus-group-read-ephemeral-search-group "nnus-search"
+  "Open an ephemeral search Summary buffer." t)
+(autoload 'nnus-group-make-search-group "nnus-search"
+  "Create a persistent search group." t)
 (autoload 'nnus-topic-mode "nnus-topic"
   "Minor mode for organizing `*nnus-group*' into foldable topics." t)
 (autoload 'nnus-group-enter-server-mode "nnus-server"
@@ -1157,88 +1178,14 @@ articles."
                        :ephemeral t
                        :return-to 'group)))
 
-(defun nnus-group--search-scope-at-point (&optional arg)
-  "Resolve `(SCOPE . MARKED-GIDS)' for Group search commands with ARG.
-Prefix ARG searches all groups.  Otherwise uses `#` process-marked
-groups, the topic subtree when point is on a topic heading, the group
-at point, or all groups if none applies."
-  (let ((marked
-         (and (hash-table-p nnus-group--process-marks)
-              (> (hash-table-count nnus-group--process-marks) 0)
-              (cl-loop for row in nnus-group--rows
-                       for gid = (nnus-group-row-gid row)
-                       when (gethash gid nnus-group--process-marks)
-                       collect gid))))
-    (cond
-     (arg (cons "all" nil))
-     (marked (cons (list :groups (vconcat marked)) marked))
-     ((and (bound-and-true-p nnus-topic-mode)
-           (fboundp 'nnus-topic-tid-at-point)
-           (nnus-topic-tid-at-point))
-      (let ((sub (nnus-topic-subtree-gids
-                  (nnus-topic-tid-at-point))))
-        (if sub
-            (cons (list :groups (vconcat sub)) nil)
-          (cons "all" nil))))
-     ((nnus-group-gid-at-point)
-      (cons (list :groups (vector (nnus-group-gid-at-point))) nil))
-     (t (cons "all" nil)))))
-
-;;;###autoload
-(defun nnus-group-read-ephemeral-search-group (query &optional arg)
-  "Open an ephemeral search Summary buffer matching QUERY (`G G').
-By default scopes to `#` process-marked groups, the current topic
-subtree, or the group at point.  With prefix argument ARG (`C-u'),
-search across all groups."
-  (interactive
-   (list (read-string
-          (if current-prefix-arg
-              "Search all groups: "
-            "Search query: "))
-         current-prefix-arg))
-  (let* ((resolved (nnus-group--search-scope-at-point arg))
-         (scope (car resolved))
-         (marked (cdr resolved)))
-    (when marked
-      (nnus-group-clear-process-marks marked)
-      (when (derived-mode-p 'textui-mode)
-        (textui-refresh (current-buffer))))
-    (nnus-summary-open-search query
-                              :scope scope
-                              :return-to 'group)))
-
-;;;###autoload
-(defun nnus-group-make-search-group (name query &optional arg)
-  "Create a persistent search group NAME for QUERY (`G g').
-Scope follows process marks, topic subtree, group at point, or all
-groups when prefix argument ARG (`C-u') is non-nil."
-  (interactive
-   (list (read-string "Search group name: ")
-         (read-string
-          (if current-prefix-arg
-              "Search all groups query: "
-            "Search query: "))
-         current-prefix-arg))
-  (let ((trimmed-name (string-trim (or name "")))
-        (trimmed-query (string-trim (or query ""))))
-    (when (string-empty-p trimmed-name)
-      (user-error "Search group name must not be empty"))
-    (when (string-empty-p trimmed-query)
-      (user-error "Search query must not be empty"))
-    (let* ((resolved (nnus-group--search-scope-at-point arg))
-           (scope (car resolved))
-           (marked (cdr resolved))
-           (res (car (nnus-ipc-call
-                      "search.save"
-                      (list :name trimmed-name
-                            :q trimmed-query
-                            :scope scope))))
-           (gid (plist-get res :gid)))
-      (when marked
-        (nnus-group-clear-process-marks marked))
-      (nnus-group-reload gid)
-      (message "Created search group %s (gid %d)" trimmed-name gid)
-      res)))
+(defun nnus-group-marked-gids ()
+  "Return process-marked group IDs in displayed buffer order, or nil."
+  (and (hash-table-p nnus-group--process-marks)
+       (> (hash-table-count nnus-group--process-marks) 0)
+       (cl-loop for row in nnus-group--rows
+                for gid = (nnus-group-row-gid row)
+                when (gethash gid nnus-group--process-marks)
+                collect gid)))
 
 (defun nnus-mouse-pick-group (event)
   "Select the newsgroup clicked by mouse EVENT."
@@ -1895,132 +1842,6 @@ Optional prefix ARG selects target groups via process/prefix rules."
       (nnus-window-request-refresh (current-buffer) 0.01))
     (message "Started local expiry for all groups%s"
              (if job (format " (job #%d)" job) ""))
-    res))
-
-;;;###autoload
-(defun nnus-agent-toggle-group-plugged ()
-  "Toggle offline status of the server owning the group at point."
-  (interactive)
-  (let ((gid (nnus-group-gid-at-point)))
-    (unless gid
-      (user-error "No group on current line"))
-    (let* ((res (nnus-agent--apply-policy-result
-                 (car (nnus-ipc-call
-                       "agent.policy"
-                       (list :op "set-server-offline"
-                             :groups (vector gid))))))
-           (st (or (plist-get res :server_state) "closed")))
-      (nnus-agent--refresh-open-buffers)
-      (message "Server for group is now %s" st)
-      res)))
-
-;;;###autoload
-(defun nnus-agent-add-group (category &optional arg)
-  "Assign process/prefix target groups to Agent CATEGORY (`J a').
-Optional prefix ARG selects target groups via process/prefix rules."
-  (interactive
-   (let* ((res (nnus-agent--apply-policy-result
-                (car (nnus-ipc-call "agent.policy" '(:op "list")))))
-          (cats (plist-get res :categories))
-          (names (cl-loop for c across (or cats [])
-                          for n = (plist-get c :name)
-                          when (and (stringp n)
-                                    (not (equal n "default")))
-                          collect n)))
-     (list (completing-read "Agent category: " names nil nil)
-           current-prefix-arg)))
-  (let* ((cat (string-trim category))
-         (gids (nnus-group-work-groups arg)))
-    (when (string-empty-p cat)
-      (user-error "Category name cannot be empty"))
-    (let ((res (nnus-agent--apply-policy-result
-                (car (nnus-ipc-call
-                      "agent.policy"
-                      (list :op "group-assign"
-                            :category cat
-                            :groups (vconcat gids)))))))
-      (nnus-group-clear-process-marks gids)
-      (when (derived-mode-p 'textui-mode)
-        (textui-refresh (current-buffer)))
-      (message "Assigned %d group%s to category %s"
-               (length gids)
-               (if (= (length gids) 1) "" "s")
-               cat)
-      res)))
-
-;;;###autoload
-(defun nnus-agent-remove-group (&optional arg)
-  "Remove process/prefix target groups from their Agent category (`J r').
-Optional prefix ARG selects target groups via process/prefix rules."
-  (interactive "P")
-  (let* ((gids (nnus-group-work-groups arg))
-         (res (nnus-agent--apply-policy-result
-               (car (nnus-ipc-call
-                     "agent.policy"
-                     (list :op "group-unassign"
-                           :groups (vconcat gids)))))))
-    (nnus-group-clear-process-marks gids)
-    (when (derived-mode-p 'textui-mode)
-      (textui-refresh (current-buffer)))
-    (message "Returned %d group%s to default Agent category"
-             (length gids) (if (= (length gids) 1) "" "s"))
-    res))
-
-;;;###autoload
-(defun nnus-agent-fetch-session ()
-  "Fetch policy-eligible and downloadable bodies across all groups."
-  (interactive)
-  (let* ((res (car (nnus-ipc-call
-                    "agent.fetch"
-                    '(:session t :sync :false))))
-         (job (plist-get res :job))
-         (planned (or (plist-get res :planned) 0)))
-    (if (= planned 0)
-        (message "Agent fetch: no eligible unfetched articles")
-      (when job
-        (setq nnus-group--status
-              (format "agent-fetch #%d (%d)" job planned))
-        (nnus-window-request-refresh (current-buffer) 0.01))
-      (message "Started Agent session fetch for %d article%s%s"
-               planned (if (= planned 1) "" "s")
-               (if job (format " (job #%d)" job) "")))
-    res))
-
-;;;###autoload
-(defun nnus-agent-fetch-groups (&optional arg)
-  "Fetch policy-eligible bodies for process/prefix target groups (`J u').
-Optional prefix ARG selects target groups via process/prefix rules."
-  (interactive "P")
-  (let* ((gids (nnus-group-work-groups arg))
-         (res (car (nnus-ipc-call
-                    "agent.fetch"
-                    (list :groups (vconcat gids) :sync :false))))
-         (job (plist-get res :job))
-         (planned (or (plist-get res :planned) 0)))
-    (nnus-group-clear-process-marks gids)
-    (if (= planned 0)
-        (message "Agent fetch: no eligible unfetched articles")
-      (when job
-        (setq nnus-group--status
-              (format "agent-fetch #%d (%d)" job planned))
-        (nnus-window-request-refresh (current-buffer) 0.01))
-      (message "Started Agent fetch for %d article%s across %d group%s%s"
-               planned (if (= planned 1) "" "s")
-               (length gids) (if (= (length gids) 1) "" "s")
-               (if job (format " (job #%d)" job) "")))
-    res))
-
-;;;###autoload
-(defun nnus-agent-synchronize-flags ()
-  "Synchronize pending offline flags with remote servers (`J Y')."
-  (interactive)
-  (let* ((res (nnus-agent--apply-policy-result
-               (car (nnus-ipc-call
-                     "agent.policy"
-                     '(:op "sync-flags")))))
-         (synced (or (plist-get res :synced_flags) 0)))
-    (message "Synchronized %d offline flag%s"
-             synced (if (= synced 1) "" "s"))
     res))
 
 ;;;; Daemon event handling
