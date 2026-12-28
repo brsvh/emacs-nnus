@@ -48,10 +48,10 @@ use crate::schema::{
     BUILTIN_LOCAL_SERVER, BUILTIN_LOCAL_SERVER_KIND, init_schema,
 };
 use crate::state::{
-    ArticleState, GroupSortKey, LEVEL_DEFAULT_SUBSCRIBED,
-    LEVEL_DEFAULT_UNSUBSCRIBED, LEVEL_KILLED, LEVEL_ZOMBIE,
-    XFLAG_FORGOTTEN, XFLAG_REMOTE_ABSENT, is_group_subscribed,
-    validate_group_level,
+    ArticleState, GroupKind, GroupSortKey, LEVEL_DEFAULT_SUBSCRIBED,
+    LEVEL_DEFAULT_UNSUBSCRIBED, LEVEL_KILLED, LEVEL_SUBSCRIBED_MAX,
+    LEVEL_ZOMBIE, XFLAG_FORGOTTEN, XFLAG_REMOTE_ABSENT,
+    is_group_subscribed, validate_group_level,
 };
 
 const WRITER_QUEUE_CAP: usize = 64;
@@ -750,6 +750,16 @@ enum WriteCmd {
         bytes: i64,
         sealed_at: i64,
         reply: Reply<()>,
+    },
+    PruneIndexQueue {
+        max_seq: i64,
+        reply: Reply<usize>,
+    },
+    SaveSearchGroup {
+        name: String,
+        params_json: String,
+        level: i64,
+        reply: Reply<GroupId>,
     },
     WithWriteTx {
         job: WriteTxJob,
@@ -2266,6 +2276,50 @@ impl StoreWriter {
         })
     }
 
+    /// Delete applied `index_queue` rows with `seq <= max_seq`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or channel failure.
+    pub fn prune_index_queue(
+        &self,
+        max_seq: i64,
+    ) -> Result<usize, StoreError> {
+        self.call(|reply| WriteCmd::PruneIndexQueue {
+            max_seq,
+            reply,
+        })
+    }
+
+    /// Create or update a persistent search group
+    /// (`GroupKind::Search`) owned by the built-in `local` server,
+    /// storing `params_json` in `group_info.params`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidInput`] if `name` is empty,
+    /// `level` is outside `1..=9`, or a non-search group on `local`
+    /// already owns `name`.
+    pub fn save_search_group(
+        &self,
+        name: &str,
+        params_json: &str,
+        level: i64,
+    ) -> Result<GroupId, StoreError> {
+        let lv = validate_group_level(level)?;
+        if name.trim().is_empty() {
+            return Err(StoreError::InvalidInput(
+                "search group name cannot be empty".to_owned(),
+            ));
+        }
+        self.call(|reply| WriteCmd::SaveSearchGroup {
+            name: name.trim().to_owned(),
+            params_json: params_json.to_owned(),
+            level: lv,
+            reply,
+        })
+    }
+
     /// Execute `f` inside a SQLite write transaction on the dedicated
     /// single-writer thread.
     ///
@@ -2934,6 +2988,22 @@ impl WriterEngine {
                         reply.send(self.set_pack_sealed(
                             pack_id, bytes, sealed_at,
                         ));
+                }
+                WriteCmd::PruneIndexQueue { max_seq, reply } => {
+                    let _ =
+                        reply.send(self.prune_index_queue(max_seq));
+                }
+                WriteCmd::SaveSearchGroup {
+                    name,
+                    params_json,
+                    level,
+                    reply,
+                } => {
+                    let _ = reply.send(self.save_search_group(
+                        &name,
+                        &params_json,
+                        level,
+                    ));
                 }
                 WriteCmd::WithWriteTx { job, reply } => {
                     let res = (|| -> Result<(), StoreError> {
@@ -7742,6 +7812,114 @@ impl WriterEngine {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    fn prune_index_queue(
+        &mut self,
+        max_seq: i64,
+    ) -> Result<usize, StoreError> {
+        let tx = self.conn.transaction()?;
+        let deleted = tx.execute(
+            "DELETE FROM index_queue WHERE seq <= ?1",
+            [max_seq],
+        )?;
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    fn save_search_group(
+        &mut self,
+        name: &str,
+        params_json: &str,
+        level: i64,
+    ) -> Result<GroupId, StoreError> {
+        let tx = self.conn.transaction()?;
+        let local_sid: i64 = match tx
+            .query_row(
+                "SELECT id FROM server WHERE name = ?1 AND kind = ?2",
+                (BUILTIN_LOCAL_SERVER, BUILTIN_LOCAL_SERVER_KIND),
+                |r| r.get(0),
+            )
+            .optional()?
+        {
+            Some(id) => id,
+            None => {
+                tx.execute(
+                    concat!(
+                        "INSERT INTO server(kind, name, config) ",
+                        "VALUES (?1, ?2, '{}')"
+                    ),
+                    (BUILTIN_LOCAL_SERVER_KIND, BUILTIN_LOCAL_SERVER),
+                )?;
+                tx.last_insert_rowid()
+            }
+        };
+
+        let search_kind = GroupKind::Search.as_i64();
+        let existing: Option<(i64, i64, i64)> = tx
+            .query_row(
+                concat!(
+                    "SELECT id, kind, level FROM group_info ",
+                    "WHERE server = ?1 AND name = ?2"
+                ),
+                (local_sid, name),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let gid = match existing {
+            Some((id, kind, cur_level)) => {
+                if kind != search_kind {
+                    return Err(StoreError::InvalidInput(format!(
+                        concat!(
+                            "local group '{}' already exists ",
+                            "with kind {}, not search"
+                        ),
+                        name, kind
+                    )));
+                }
+                let next_level = if cur_level > LEVEL_SUBSCRIBED_MAX {
+                    level
+                } else {
+                    cur_level
+                };
+                tx.execute(
+                    concat!(
+                        "UPDATE group_info ",
+                        "SET params = ?1, level = ?2 WHERE id = ?3"
+                    ),
+                    (params_json, next_level, id),
+                )?;
+                id
+            }
+            None => {
+                let next_pos: i64 = tx.query_row(
+                    concat!(
+                        "SELECT COALESCE(MAX(pos), 0) + 1 ",
+                        "FROM group_info"
+                    ),
+                    [],
+                    |r| r.get(0),
+                )?;
+                tx.execute(
+                    concat!(
+                        "INSERT INTO group_info(",
+                        "server, name, kind, level, pos, params",
+                        ") VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+                    ),
+                    (
+                        local_sid,
+                        name,
+                        search_kind,
+                        level,
+                        next_pos,
+                        params_json,
+                    ),
+                )?;
+                tx.last_insert_rowid()
+            }
+        };
+        tx.commit()?;
+        Ok(GroupId::new(gid))
     }
 
     fn snapshot_global_marks(&mut self) -> Result<i64, StoreError> {

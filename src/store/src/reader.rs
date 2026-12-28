@@ -16,7 +16,7 @@
 //! Read-only WAL snapshot queries, `dbstat` accounting, and full
 //! store verification (`nnusctl db stats` / `nnusctl db verify`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -29,7 +29,8 @@ use serde::Serialize;
 use crate::StoreError;
 use crate::hash::{mid_hash, normalize_mid};
 use crate::marks::{
-    ArticleMark, GlobalMarkKind, SyncRange, deserialize_bitmap,
+    ArticleMark, GlobalMarkKind, GlobalMarks, SyncRange,
+    deserialize_bitmap,
 };
 use crate::recovery::{
     compute_group_unread, load_and_replay_global_marks,
@@ -41,7 +42,7 @@ use crate::schema::{
     apply_pragmas,
 };
 use crate::state::{
-    ArticleState, LEVEL_SUBSCRIBED_MAX, PostingPolicy,
+    ArticleState, GroupKind, LEVEL_SUBSCRIBED_MAX, PostingPolicy,
     XFLAG_FORGOTTEN, is_group_subscribed, posting_allowed,
     validate_group_level,
 };
@@ -65,6 +66,77 @@ pub struct GroupViewMeta {
     pub server_state: i64,
     /// Highest synced overview article number (`0` when unsynced).
     pub ov_high: i64,
+    /// Group kind (`0` newsgroup, `3` search, etc.).
+    pub group_kind: i64,
+    /// Optional raw `group_info.params` JSON.
+    pub group_params: Option<String>,
+}
+
+/// One pending change entry from `index_queue`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct IndexQueueEntry {
+    /// Monotonic queue sequence number.
+    pub seq: i64,
+    /// Target article identifier.
+    pub aid: Aid,
+    /// Operation code (`1` header, `2` body, `3` drop_body, `4` del).
+    pub op: i64,
+}
+
+/// Summary statistics for `index_queue`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct IndexQueueStats {
+    /// Total queued change entries awaiting prune.
+    pub pending: u64,
+    /// Minimum pending sequence number, if any.
+    pub min_seq: Option<i64>,
+    /// Maximum pending sequence number, if any.
+    pub max_seq: Option<i64>,
+}
+
+/// Article metadata and active group/server memberships needed to
+/// build or update one Tantivy search document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexArticleRow {
+    /// Global article identifier (`article.id`).
+    pub aid: Aid,
+    /// Residency state (`0..=3`).
+    pub state: i64,
+    /// Extended flag bitmask (`article.xflags`).
+    pub xflags: i64,
+    /// Article UTC timestamp (`article.date`).
+    pub date: Option<i64>,
+    /// Decoded UTF-8 subject (`article.subject`).
+    pub subject: Option<String>,
+    /// Decoded UTF-8 author (`article.author`).
+    pub author: Option<String>,
+    /// Optional JSON extra headers (`article.extra`).
+    pub extra: Option<String>,
+    /// Normalized `Message-ID` without angle brackets.
+    pub mid: String,
+    /// Packed `.nnpk` location when a body is present.
+    pub loc: Option<PackLoc>,
+    /// Raw RFC 5322 byte length hint, if recorded.
+    pub bytes: Option<u64>,
+    /// Stored 8-bit `article.mime_class`, if classified.
+    pub mime_class: Option<u32>,
+    /// All active-epoch `group_info.id` values containing `aid`.
+    pub groups: Vec<i64>,
+    /// Deduplicated owning `server.id` values for active groups.
+    pub servers: Vec<i64>,
+}
+
+/// Active-epoch origin group membership for a search-hit article.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ArticleOrigin {
+    /// Active group identifier (`group_info.id`).
+    pub group_id: GroupId,
+    /// Active group name (`group_info.name`).
+    pub group_name: String,
+    /// Owning server identifier (`group_info.server`).
+    pub server_id: ServerId,
+    /// Group-local article number (`group_article.artnum`).
+    pub artnum: u32,
 }
 
 /// Full metadata record for displaying one article (`article.get`).
@@ -722,58 +794,35 @@ impl StoreReader {
         &self,
         group_id: GroupId,
     ) -> Result<Option<GroupViewMeta>, StoreError> {
-        let row: Option<(
-            i64,
-            String,
-            String,
-            String,
-            String,
-            i64,
-            i64,
-        )> = self
+        let row = self
             .conn
             .query_row(
                 concat!(
                     "SELECT g.server, g.name, s.name, s.kind, ",
-                    "s.config, s.state, g.ov_high ",
+                    "s.config, s.state, g.ov_high, g.kind, ",
+                    "g.params ",
                     "FROM group_info g ",
                     "JOIN server s ON s.id = g.server ",
                     "WHERE g.id = ?1"
                 ),
                 [group_id.get()],
                 |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                    ))
+                    Ok(GroupViewMeta {
+                        group_id,
+                        server_id: ServerId::new(r.get(0)?),
+                        group_name: r.get(1)?,
+                        server_name: r.get(2)?,
+                        server_kind: r.get(3)?,
+                        server_config: r.get(4)?,
+                        server_state: r.get(5)?,
+                        ov_high: r.get(6)?,
+                        group_kind: r.get(7)?,
+                        group_params: r.get(8)?,
+                    })
                 },
             )
             .optional()?;
-        Ok(row.map(
-            |(
-                sid,
-                group_name,
-                server_name,
-                server_kind,
-                server_config,
-                server_state,
-                ov_high,
-            )| GroupViewMeta {
-                group_id,
-                server_id: ServerId::new(sid),
-                group_name,
-                server_name,
-                server_kind,
-                server_config,
-                server_state,
-                ov_high,
-            },
-        ))
+        Ok(row)
     }
 
     /// Resolve `anchor_aid`'s normalized subject hash and all `aid`s
@@ -3467,6 +3516,609 @@ impl StoreReader {
         }
         Ok(out)
     }
+
+    /// Return up to `limit` pending `index_queue` rows with
+    /// `seq > after_seq` ordered by ascending `seq`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite query failure.
+    pub fn index_queue_after(
+        &self,
+        after_seq: i64,
+        limit: usize,
+    ) -> Result<Vec<IndexQueueEntry>, StoreError> {
+        let lim = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = self.conn.prepare_cached(concat!(
+            "SELECT seq, aid, op FROM index_queue ",
+            "WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2"
+        ))?;
+        let mut rows = stmt.query((after_seq, lim))?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(IndexQueueEntry {
+                seq: r.get(0)?,
+                aid: Aid::new(r.get(1)?),
+                op: r.get(2)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Return pending count and `(min_seq, max_seq)` bounds of
+    /// `index_queue`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite query failure.
+    pub fn index_queue_stats(
+        &self,
+    ) -> Result<IndexQueueStats, StoreError> {
+        let (cnt, min_seq, max_seq): (i64, Option<i64>, Option<i64>) =
+            self.conn.query_row(
+                concat!(
+                    "SELECT COUNT(*), MIN(seq), MAX(seq) ",
+                    "FROM index_queue"
+                ),
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+        Ok(IndexQueueStats {
+            pending: u64::try_from(cnt).unwrap_or(0),
+            min_seq,
+            max_seq,
+        })
+    }
+
+    /// Load indexable metadata and active-epoch `(group, server)`
+    /// memberships for explicit `aids`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite query failure.
+    pub fn index_articles_by_aids(
+        &self,
+        aids: &[Aid],
+    ) -> Result<Vec<IndexArticleRow>, StoreError> {
+        if aids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut art_stmt = self.conn.prepare_cached(concat!(
+            "SELECT id, state, xflags, date, subject, author, ",
+            "extra, mid, loc, bytes, mime_class ",
+            "FROM article WHERE id = ?1"
+        ))?;
+        let mut mem_stmt = self.conn.prepare_cached(concat!(
+            "SELECT ga.grp, g.server FROM group_article ga ",
+            "JOIN group_info g ",
+            "  ON g.id = ga.grp AND g.epoch = ga.epoch ",
+            "WHERE ga.aid = ?1 ORDER BY ga.grp ASC"
+        ))?;
+        let mut out = Vec::with_capacity(aids.len());
+        for &aid in aids {
+            let row = art_stmt
+                .query_row([aid.get()], map_index_article_row)
+                .optional()?;
+            let Some(mut item) = row else {
+                continue;
+            };
+            let mut mrows = mem_stmt.query([aid.get()])?;
+            while let Some(mr) = mrows.next()? {
+                let gid: i64 = mr.get(0)?;
+                let sid: i64 = mr.get(1)?;
+                if !item.groups.contains(&gid) {
+                    item.groups.push(gid);
+                }
+                if !item.servers.contains(&sid) {
+                    item.servers.push(sid);
+                }
+            }
+            out.push(item);
+        }
+        Ok(out)
+    }
+
+    /// Stream up to `limit` non-sparse, non-forgotten articles with
+    /// `id > after_aid` together with their active-epoch `(group,
+    /// server)` memberships for full search index rebuilds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite query failure.
+    pub fn index_articles_batch(
+        &self,
+        after_aid: i64,
+        limit: usize,
+    ) -> Result<Vec<IndexArticleRow>, StoreError> {
+        let lim = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut art_stmt = self.conn.prepare_cached(concat!(
+            "SELECT id, state, xflags, date, subject, author, ",
+            "extra, mid, loc, bytes, mime_class ",
+            "FROM article ",
+            "WHERE id > ?1 AND state > 0 AND (xflags & ?2) = 0 ",
+            "ORDER BY id ASC LIMIT ?3"
+        ))?;
+        let mut rows =
+            art_stmt.query((after_aid, XFLAG_FORGOTTEN, lim))?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(map_index_article_row(r)?);
+        }
+        if out.is_empty() {
+            return Ok(out);
+        }
+
+        let lo = out[0].aid.get();
+        let hi = out[out.len() - 1].aid.get();
+        let mut idx_by_aid: HashMap<i64, usize> =
+            HashMap::with_capacity(out.len());
+        for (idx, item) in out.iter().enumerate() {
+            idx_by_aid.insert(item.aid.get(), idx);
+        }
+        let mut mem_stmt = self.conn.prepare_cached(concat!(
+            "SELECT ga.aid, ga.grp, g.server ",
+            "FROM group_article ga ",
+            "JOIN group_info g ",
+            "  ON g.id = ga.grp AND g.epoch = ga.epoch ",
+            "WHERE ga.aid >= ?1 AND ga.aid <= ?2 ",
+            "ORDER BY ga.aid ASC, ga.grp ASC"
+        ))?;
+        let mut mrows = mem_stmt.query((lo, hi))?;
+        while let Some(mr) = mrows.next()? {
+            let aid_i64: i64 = mr.get(0)?;
+            if let Some(&pos) = idx_by_aid.get(&aid_i64) {
+                let gid: i64 = mr.get(1)?;
+                let sid: i64 = mr.get(2)?;
+                let item = &mut out[pos];
+                if !item.groups.contains(&gid) {
+                    item.groups.push(gid);
+                }
+                if !item.servers.contains(&sid) {
+                    item.servers.push(sid);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Load and replay current `global_marks` bitmaps from SQLite
+    /// (rebuilding from truth if the snapshot is absent).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite query or bitmap decode error.
+    pub fn load_global_marks(
+        &self,
+    ) -> Result<GlobalMarks, StoreError> {
+        match load_and_replay_global_marks(&self.conn)? {
+            Some((gm, _)) => Ok(gm),
+            None => rebuild_global_marks_from_truth(&self.conn),
+        }
+    }
+
+    /// Load active-epoch `(epoch, bitmap)` for `(group_id, kind)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite query or bitmap decode error.
+    pub fn group_mark_bitmap(
+        &self,
+        group_id: GroupId,
+        kind: ArticleMark,
+    ) -> Result<(i64, RoaringBitmap), StoreError> {
+        let (epoch, _, bm) =
+            load_group_mark_bitmap(&self.conn, group_id.get(), kind)?;
+        Ok((epoch, bm))
+    }
+
+    /// Evaluate a group-scoped `ArticleMark` predicate over active
+    /// `group_article` rows strictly within `group_ids`.
+    ///
+    /// Semantics:
+    /// - `ArticleMark::Read` with `negated == true` (`is:unread`):
+    ///   `aid` has at least one active row in `group_ids` not in
+    ///   `mark(grp, Read)`.
+    /// - `ArticleMark::Read` with `negated == false` (`is:read`):
+    ///   `aid` has at least one active row in `group_ids` and ALL
+    ///   active rows in `group_ids` are in `mark(grp, Read)`.
+    /// - `ArticleMark::Seen` with `negated == true` (`is:unseen`):
+    ///   `aid` has at least one active row in `group_ids` not in
+    ///   `mark(grp, Seen)`.
+    /// - All other marks: `negated == false` matches if ANY active
+    ///   row in `group_ids` carries `mark`; `negated == true` matches
+    ///   if at least one active row exists in `group_ids` and NONE
+    ///   carries `mark`.
+    ///
+    /// Chooses candidate-driven lookup when `candidate_aids` is
+    /// small (`<= 20_000`) and group scan otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite query failure.
+    pub fn scoped_mark_aids(
+        &self,
+        group_ids: &[GroupId],
+        mark: ArticleMark,
+        negated: bool,
+        candidate_aids: Option<&RoaringBitmap>,
+    ) -> Result<RoaringBitmap, StoreError> {
+        if group_ids.is_empty() {
+            return Ok(RoaringBitmap::new());
+        }
+        let mut bms: HashMap<i64, (i64, RoaringBitmap)> =
+            HashMap::with_capacity(group_ids.len());
+        for &gid in group_ids {
+            let (epoch, _, bm) =
+                load_group_mark_bitmap(&self.conn, gid.get(), mark)?;
+            bms.insert(gid.get(), (epoch, bm));
+        }
+
+        let exists_unmarked_semantics = negated
+            && matches!(mark, ArticleMark::Read | ArticleMark::Seen);
+        let all_marked_semantics =
+            !negated && matches!(mark, ArticleMark::Read);
+
+        if let Some(cands) = candidate_aids
+            && cands.len() <= 20_000
+        {
+            let mut stmt = self.conn.prepare_cached(concat!(
+                "SELECT ga.grp, ga.artnum FROM group_article ga ",
+                "JOIN group_info g ",
+                "  ON g.id = ga.grp AND g.epoch = ga.epoch ",
+                "WHERE ga.aid = ?1"
+            ))?;
+            let mut out = RoaringBitmap::new();
+            for aid in cands.iter() {
+                let mut rows = stmt.query([i64::from(aid)])?;
+                let mut has_in_scope = false;
+                let mut any_marked = false;
+                let mut any_unmarked = false;
+                while let Some(r) = rows.next()? {
+                    let grp: i64 = r.get(0)?;
+                    let Some((_, bm)) = bms.get(&grp) else {
+                        continue;
+                    };
+                    let Ok(artnum) =
+                        u32::try_from(r.get::<_, i64>(1)?)
+                    else {
+                        continue;
+                    };
+                    has_in_scope = true;
+                    if bm.contains(artnum) {
+                        any_marked = true;
+                    } else {
+                        any_unmarked = true;
+                    }
+                }
+                if !has_in_scope {
+                    continue;
+                }
+                let matched = if exists_unmarked_semantics {
+                    any_unmarked
+                } else if all_marked_semantics {
+                    !any_unmarked
+                } else if negated {
+                    !any_marked
+                } else {
+                    any_marked
+                };
+                if matched {
+                    out.insert(aid);
+                }
+            }
+            return Ok(out);
+        }
+
+        let mut seen_in_scope = RoaringBitmap::new();
+        let mut any_marked = RoaringBitmap::new();
+        let mut any_unmarked = RoaringBitmap::new();
+        let mut stmt = self.conn.prepare_cached(concat!(
+            "SELECT artnum, aid FROM group_article ",
+            "WHERE grp = ?1 AND epoch = ?2"
+        ))?;
+        for (&gid, (epoch, bm)) in &bms {
+            let mut rows = stmt.query((gid, *epoch))?;
+            while let Some(r) = rows.next()? {
+                let Ok(artnum) = u32::try_from(r.get::<_, i64>(0)?)
+                else {
+                    continue;
+                };
+                let Ok(aid) = u32::try_from(r.get::<_, i64>(1)?)
+                else {
+                    continue;
+                };
+                if let Some(cands) = candidate_aids
+                    && !cands.contains(aid)
+                {
+                    continue;
+                }
+                seen_in_scope.insert(aid);
+                if bm.contains(artnum) {
+                    any_marked.insert(aid);
+                } else {
+                    any_unmarked.insert(aid);
+                }
+            }
+        }
+        if exists_unmarked_semantics {
+            Ok(any_unmarked)
+        } else if all_marked_semantics {
+            Ok(seen_in_scope - any_unmarked)
+        } else if negated {
+            Ok(seen_in_scope - any_marked)
+        } else {
+            Ok(any_marked)
+        }
+    }
+
+    /// Return all non-search `group_info.id` values belonging to
+    /// `server_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite query failure.
+    pub fn group_ids_for_server(
+        &self,
+        server_id: ServerId,
+    ) -> Result<Vec<GroupId>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(concat!(
+            "SELECT id FROM group_info ",
+            "WHERE server = ?1 AND kind <> ?2 ",
+            "ORDER BY id ASC"
+        ))?;
+        let mut rows = stmt
+            .query((server_id.get(), GroupKind::Search.as_i64()))?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(GroupId::new(r.get(0)?));
+        }
+        Ok(out)
+    }
+
+    /// Resolve a `group:` search pattern (exact name first, then
+    /// case-insensitive substring or wildcard `*`/`?` match) to
+    /// matching non-search `GroupId`s.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite query failure.
+    pub fn group_ids_matching_pattern(
+        &self,
+        pattern: &str,
+    ) -> Result<Vec<GroupId>, StoreError> {
+        let trimmed = pattern.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let search_kind = GroupKind::Search.as_i64();
+        if !trimmed.contains('*') && !trimmed.contains('?') {
+            let mut exact_stmt =
+                self.conn.prepare_cached(concat!(
+                    "SELECT id FROM group_info ",
+                    "WHERE lower(name) = lower(?1) AND kind <> ?2 ",
+                    "ORDER BY id ASC"
+                ))?;
+            let mut rows =
+                exact_stmt.query((trimmed, search_kind))?;
+            let mut exact = Vec::new();
+            while let Some(r) = rows.next()? {
+                exact.push(GroupId::new(r.get(0)?));
+            }
+            if !exact.is_empty() {
+                return Ok(exact);
+            }
+        }
+        let like = build_sql_like_pattern(trimmed);
+        let mut stmt = self.conn.prepare_cached(concat!(
+            "SELECT id FROM group_info ",
+            "WHERE lower(name) LIKE ?1 ESCAPE '\\' ",
+            "AND kind <> ?2 ORDER BY id ASC"
+        ))?;
+        let mut rows = stmt.query((like, search_kind))?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(GroupId::new(r.get(0)?));
+        }
+        Ok(out)
+    }
+
+    /// Look up `article.id`s matching a `mid:` query value (exact
+    /// indexed `(mid_h, mid)` lookup when no wildcards are present,
+    /// or `LIKE` match for `*`/`?` wildcards).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite query failure.
+    pub fn lookup_aids_by_mid_pattern(
+        &self,
+        raw_pattern: &str,
+    ) -> Result<Vec<Aid>, StoreError> {
+        let norm = normalize_mid(raw_pattern);
+        if norm.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !norm.contains('*') && !norm.contains('?') {
+            return Ok(self
+                .lookup_by_mid(norm)?
+                .map(|m| vec![Aid::new(m.aid)])
+                .unwrap_or_default());
+        }
+        let like = build_sql_like_pattern(norm);
+        let mut stmt = self.conn.prepare_cached(concat!(
+            "SELECT id FROM article ",
+            "WHERE lower(mid) LIKE ?1 ESCAPE '\\' ",
+            "AND state > 0 AND (xflags & ?2) = 0 ",
+            "ORDER BY id ASC LIMIT 10000"
+        ))?;
+        let mut rows = stmt.query((like, XFLAG_FORGOTTEN))?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(Aid::new(r.get(0)?));
+        }
+        Ok(out)
+    }
+
+    /// Return active-epoch origin memberships for each `aid` in
+    /// `aids`, optionally restricted to `scope_groups`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite query failure.
+    pub fn article_active_memberships(
+        &self,
+        aids: &[Aid],
+        scope_groups: Option<&[GroupId]>,
+    ) -> Result<HashMap<u32, Vec<ArticleOrigin>>, StoreError> {
+        let mut out: HashMap<u32, Vec<ArticleOrigin>> =
+            HashMap::with_capacity(aids.len());
+        if aids.is_empty() {
+            return Ok(out);
+        }
+        let scope_set: Option<HashSet<i64>> = scope_groups
+            .map(|gs| gs.iter().map(|g| g.get()).collect());
+        let mut stmt = self.conn.prepare_cached(concat!(
+            "SELECT ga.grp, g.name, g.server, ga.artnum ",
+            "FROM group_article ga ",
+            "JOIN group_info g ",
+            "  ON g.id = ga.grp AND g.epoch = ga.epoch ",
+            "WHERE ga.aid = ?1 ORDER BY ga.grp ASC"
+        ))?;
+        for &aid in aids {
+            let Ok(aid_u32) = u32::try_from(aid.get()) else {
+                continue;
+            };
+            let mut rows = stmt.query([aid.get()])?;
+            let mut list = Vec::new();
+            while let Some(r) = rows.next()? {
+                let gid: i64 = r.get(0)?;
+                if let Some(ref allow) = scope_set
+                    && !allow.contains(&gid)
+                {
+                    continue;
+                }
+                let Ok(artnum) = u32::try_from(r.get::<_, i64>(3)?)
+                else {
+                    continue;
+                };
+                list.push(ArticleOrigin {
+                    group_id: GroupId::new(gid),
+                    group_name: r.get(1)?,
+                    server_id: ServerId::new(r.get(2)?),
+                    artnum,
+                });
+            }
+            if !list.is_empty() {
+                out.insert(aid_u32, list);
+            }
+        }
+        Ok(out)
+    }
+
+    /// SQLite `LIKE` header fallback used while the full-text index
+    /// is rebuilding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite query failure.
+    pub fn like_search_fallback(
+        &self,
+        terms: &[String],
+        scope_groups: Option<&[GroupId]>,
+        limit: usize,
+    ) -> Result<Vec<u32>, StoreError> {
+        let cap = limit.max(1);
+        let likes: Vec<String> = terms
+            .iter()
+            .filter(|t| !t.trim().is_empty())
+            .map(|t| build_sql_like_pattern(t.trim()))
+            .collect();
+        let scope_set: Option<HashSet<i64>> = scope_groups
+            .map(|gs| gs.iter().map(|g| g.get()).collect());
+        let mut stmt = self.conn.prepare_cached(concat!(
+            "SELECT a.id, a.subject, a.author ",
+            "FROM article a ",
+            "WHERE a.state > 0 AND (a.xflags & ?1) = 0 ",
+            "ORDER BY COALESCE(a.date, 0) DESC, a.id DESC"
+        ))?;
+        let mut mem_stmt = self.conn.prepare_cached(concat!(
+            "SELECT ga.grp FROM group_article ga ",
+            "JOIN group_info g ",
+            "  ON g.id = ga.grp AND g.epoch = ga.epoch ",
+            "WHERE ga.aid = ?1"
+        ))?;
+        let mut rows = stmt.query([XFLAG_FORGOTTEN])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            if out.len() >= cap {
+                break;
+            }
+            let aid_i64: i64 = r.get(0)?;
+            let Ok(aid) = u32::try_from(aid_i64) else {
+                continue;
+            };
+            let subj = r
+                .get::<_, Option<String>>(1)?
+                .unwrap_or_default()
+                .to_lowercase();
+            let auth = r
+                .get::<_, Option<String>>(2)?
+                .unwrap_or_default()
+                .to_lowercase();
+            let matched = likes.iter().all(|pat| {
+                let needle = pat.trim_matches('%');
+                needle.is_empty()
+                    || subj.contains(needle)
+                    || auth.contains(needle)
+            });
+            if !matched {
+                continue;
+            }
+            if let Some(ref allow) = scope_set {
+                let mut mrows = mem_stmt.query([aid_i64])?;
+                let mut in_scope = false;
+                while let Some(mr) = mrows.next()? {
+                    if allow.contains(&mr.get::<_, i64>(0)?) {
+                        in_scope = true;
+                        break;
+                    }
+                }
+                if !in_scope {
+                    continue;
+                }
+            }
+            out.push(aid);
+        }
+        Ok(out)
+    }
+}
+
+fn map_index_article_row(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<IndexArticleRow> {
+    let loc = r
+        .get::<_, Option<i64>>(8)?
+        .and_then(|v| PackLoc::from_raw(v).ok());
+    let bytes = r
+        .get::<_, Option<i64>>(9)?
+        .and_then(|v| u64::try_from(v).ok());
+    let mime_class = r
+        .get::<_, Option<i64>>(10)?
+        .and_then(|v| u32::try_from(v).ok());
+    Ok(IndexArticleRow {
+        aid: Aid::new(r.get(0)?),
+        state: r.get(1)?,
+        xflags: r.get(2)?,
+        date: r.get(3)?,
+        subject: r.get(4)?,
+        author: r.get(5)?,
+        extra: r.get(6)?,
+        mid: r.get(7)?,
+        loc,
+        bytes,
+        mime_class,
+        groups: Vec::new(),
+        servers: Vec::new(),
+    })
 }
 
 fn build_sql_like_pattern(raw: &str) -> String {

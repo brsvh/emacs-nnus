@@ -1,0 +1,22 @@
+[package]
+name = "nnus-index"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+nnus-core.workspace = true
+nnus-mime.workspace = true
+nnus-pack.workspace = true
+nnus-store.workspace = true
+roaring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tantivy.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

@@ -37,12 +37,13 @@ pub use marks::{
     serialize_bitmap,
 };
 pub use reader::{
-    AgentFetchCandidate, ArticleLocRow, ArticleRecord,
+    AgentFetchCandidate, ArticleLocRow, ArticleOrigin, ArticleRecord,
     BrowseGroupPage, BrowseGroupRow, DbStats, ExpiryCandidateRow,
     FetchSelector, GlobalMarkCounts, GroupDescription,
     GroupEpochInfo, GroupSummary, GroupSyncState, GroupSyncTarget,
-    GroupViewMeta, GroupWireRow, MessageLookup, PackFileLocation,
-    PackRow, PendingBodyTarget, PrimaryGroupInfo, ReferArticleInfo,
+    GroupViewMeta, GroupWireRow, IndexArticleRow, IndexQueueEntry,
+    IndexQueueStats, MessageLookup, PackFileLocation, PackRow,
+    PendingBodyTarget, PrimaryGroupInfo, ReferArticleInfo,
     ReferServerRow, ServerRow, SparseCandidate, StoreReader,
     SummaryRow, TableStat, TopicMemberRecord, TopicRecord,
     TopicWireList, VerifyReport,
