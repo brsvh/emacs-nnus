@@ -698,7 +698,7 @@ pub(crate) async fn handle_server_browse(
             port: params.foreign_port,
             tls,
             compress: None,
-            read_only: true,
+            read_only: Some(true),
             allow_insecure_auth: false,
             max_conns: Some(2),
             overview_depth: None,

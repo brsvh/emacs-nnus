@@ -21,6 +21,11 @@ mod handshake;
 mod idle;
 mod stream;
 mod wire;
+mod write;
+
+pub use write::{
+    AppendResult, CopyMoveResult, StoreFlagAction, StoreResult,
+};
 
 use std::fmt;
 use std::marker::PhantomData;

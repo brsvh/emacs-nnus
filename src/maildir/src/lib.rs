@@ -57,6 +57,7 @@ pub mod error;
 pub mod filename;
 pub mod io;
 pub mod scan;
+pub mod write;
 
 pub use discovery::{
     DiscoveredFolder, discover_folders, is_maildir_dir,
@@ -74,4 +75,9 @@ pub use io::{
 pub use scan::{
     FolderMtimes, ScannedName, scan_folder_names, stat_file_meta,
     stat_folder_mtimes,
+};
+pub use write::{
+    WrittenMaildirEntry, create_folder, delete_folder,
+    deliver_cross_folder, expunge_trashed, folder_rel_path,
+    rename_folder, rename_same_folder, unlink_entry,
 };

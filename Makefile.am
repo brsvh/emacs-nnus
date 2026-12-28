@@ -202,6 +202,7 @@ EXTRA_DIST = \
 	src/imap/src/transport/idle.rs \
 	src/imap/src/transport/stream.rs \
 	src/imap/src/transport/wire.rs \
+	src/imap/src/transport/write.rs \
 	src/imap/src/types.rs \
 	src/index/Cargo.toml \
 	src/index/src/error.rs \
@@ -221,6 +222,7 @@ EXTRA_DIST = \
 	src/maildir/src/io.rs \
 	src/maildir/src/lib.rs \
 	src/maildir/src/scan.rs \
+	src/maildir/src/write.rs \
 	src/mime/Cargo.toml \
 	src/mime/src/charset.rs \
 	src/mime/src/classify.rs \

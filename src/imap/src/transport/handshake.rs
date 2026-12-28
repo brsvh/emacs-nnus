@@ -37,8 +37,8 @@ use crate::codec::parse::{
 use crate::codec::utf7::format_quoted_arg;
 use crate::tls::{build_tls_connector, server_name_for_host};
 use crate::{
-    ImapCapabilities, ImapConnectConfig, ImapError, ReadOnly,
-    VerbAudit,
+    ImapCapabilities, ImapConnectConfig, ImapError, Mode, ReadOnly,
+    ReadWrite, VerbAudit,
 };
 
 impl ImapConn<ReadOnly> {
@@ -61,6 +61,37 @@ impl ImapConn<ReadOnly> {
     /// Returns [`ImapError`] on connect, TLS, authentication,
     /// compression, timeout, or protocol failure.
     pub async fn connect_readonly_configured(
+        cfg: ImapConnectConfig,
+        auth: Option<Arc<dyn CredentialSource>>,
+    ) -> Result<Self, ImapError> {
+        Self::connect_mode_configured(cfg, auth).await
+    }
+}
+
+impl ImapConn<ReadWrite> {
+    /// Open and negotiate a writable IMAP connection supporting
+    /// `SELECT`, `UID STORE`, `UID COPY`, `UID MOVE`, `EXPUNGE`,
+    /// `APPEND`, `CREATE`, `RENAME`, and `DELETE`.
+    ///
+    /// Uses the same TLS, fail-closed `STARTTLS`, credential,
+    /// `COMPRESS=DEFLATE`, and `ENABLE QRESYNC`/`CONDSTORE`
+    /// negotiation sequence as
+    /// [`ImapConn::connect_readonly_configured`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ImapError`] on connect, TLS, authentication,
+    /// compression, timeout, or protocol failure.
+    pub async fn connect_readwrite_configured(
+        cfg: ImapConnectConfig,
+        auth: Option<Arc<dyn CredentialSource>>,
+    ) -> Result<Self, ImapError> {
+        Self::connect_mode_configured(cfg, auth).await
+    }
+}
+
+impl<M: Mode> ImapConn<M> {
+    async fn connect_mode_configured(
         cfg: ImapConnectConfig,
         auth: Option<Arc<dyn CredentialSource>>,
     ) -> Result<Self, ImapError> {

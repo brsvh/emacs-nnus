@@ -49,6 +49,7 @@ fn category_to_wire(
         expire_unread_days: cat.expire_unread_days,
         expirable_wait_days: cat.expirable_wait_days,
         forget_after_days: cat.forget_after_days,
+        mail_expiry_target: cat.mail_expiry_target,
         groups: cat.groups,
     }
 }

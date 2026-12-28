@@ -60,4 +60,21 @@ pub enum MaildirError {
         /// Prefix before `:2,` used for relocation.
         base_prefix: String,
     },
+
+    /// Attempted to create or rename onto an existing folder.
+    #[error("maildir folder already exists: '{0}'")]
+    FolderExists(PathBuf),
+
+    /// Attempted to delete a non-empty Maildir folder without
+    /// `force: true`.
+    #[error(
+        "maildir folder '{path}' is not empty ({count} messages); \
+        pass force to delete"
+    )]
+    FolderNotEmpty {
+        /// Folder path that still contains messages.
+        path: PathBuf,
+        /// Count of remaining messages in `cur/` and `new/`.
+        count: usize,
+    },
 }

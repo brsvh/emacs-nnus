@@ -30,7 +30,9 @@ mod view;
 mod tests;
 
 pub use article::{
-    ArticleGetParams, ArticleGetResult, ArticleHeadersWire,
+    ArticleCopyParams, ArticleCopyResult, ArticleDeleteParams,
+    ArticleDeleteResult, ArticleGetParams, ArticleGetResult,
+    ArticleHeadersWire, ArticleMoveParams, ArticleMoveResult,
     ArticlePartOpWire, ArticlePartParams, ArticlePartResult,
     ArticlePartWire, ArticleRawParams, ArticleRawResult,
     ArticleReferModeWire, ArticleReferParams, ArticleReferResult,
@@ -49,10 +51,13 @@ pub use events::{
 pub use group::{
     FeedAddParams, FeedAddResult, GROUP_COLS, GroupBackfillParams,
     GroupBackfillResult, GroupBogusParams, GroupBogusResult,
-    GroupCatchupParams, GroupCatchupResult, GroupDescribeParams,
-    GroupDescribeResult, GroupKillParams, GroupKillResult,
+    GroupCatchupParams, GroupCatchupResult, GroupCreateParams,
+    GroupCreateResult, GroupDeleteParams, GroupDeleteResult,
+    GroupDescribeParams, GroupDescribeResult, GroupExpungeParams,
+    GroupExpungeResult, GroupKillParams, GroupKillResult,
     GroupLevelParams, GroupLevelResult, GroupListParams,
-    GroupListResult, GroupMoveParams, GroupMoveResult, GroupRowWire,
+    GroupListResult, GroupMoveParams, GroupMoveResult,
+    GroupRenameParams, GroupRenameResult, GroupRowWire,
     GroupSelector, GroupSortKeyWire, GroupSortParams,
     GroupSortResult, GroupSubscribeParams, GroupSubscribeResult,
     GroupYankParams, GroupYankResult, SyncNowParams, SyncNowResult,

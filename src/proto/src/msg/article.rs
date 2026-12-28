@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::common::default_true;
+use super::view::TargetsWire;
 
 /// Wire header visibility mode for `article.get`.
 #[derive(Serialize, Deserialize)]
@@ -647,6 +648,191 @@ pub struct ArticleReferResult {
     /// (`430` or active 30-day cooldown).
     #[serde(default)]
     pub remote_absent: bool,
+}
+
+/// Parameters for the `article.move` RPC (`B m`).
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct ArticleMoveParams {
+    /// Active Summary view handle resolving `targets`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<u64>,
+    /// Explicit source group ID when called without `view`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<i64>,
+    /// Process/Prefix target specification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targets: Option<TargetsWire>,
+    /// Explicit article IDs (CLI/direct calls).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aids: Vec<i64>,
+    /// Destination group numeric ID (takes precedence over
+    /// `to_group`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_gid: Option<i64>,
+    /// Destination group name (optional `server:group` form or
+    /// server-relative name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_group: Option<String>,
+    /// Optional explicit destination server name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_server: Option<String>,
+    /// Auto-create destination group when absent (default `true`).
+    #[serde(default = "default_true")]
+    pub create_target: bool,
+    /// Clear process marks on moved articles (default `true`).
+    #[serde(default = "default_true")]
+    pub clear_process: bool,
+    /// Wait synchronously for oplog flush when `true` (CLI/tests).
+    #[serde(default)]
+    pub sync: bool,
+}
+
+/// Result returned by `article.move` (`B m`).
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct ArticleMoveResult {
+    /// Resolved article IDs targeted by the move.
+    pub resolved: Vec<i64>,
+    /// Number of articles moved to the destination group.
+    pub moved: usize,
+    /// Destination group ID.
+    pub target_gid: i64,
+    /// Destination group name.
+    pub target_group: String,
+    /// True when the destination group was auto-created.
+    #[serde(default)]
+    pub created_target: bool,
+    /// Number of asynchronous `sync_oplog` operations enqueued.
+    #[serde(default)]
+    pub queued_oplog: usize,
+    /// Optional background oplog drain job ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<u64>,
+    /// Updated source group unread count, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread: Option<i64>,
+}
+
+/// Parameters for the `article.copy` RPC (`B c`, `B B`, `B i`,
+/// `B I`).
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct ArticleCopyParams {
+    /// Active Summary view handle resolving `targets`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<u64>,
+    /// Explicit source or import destination group ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<i64>,
+    /// Process/Prefix target specification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targets: Option<TargetsWire>,
+    /// Explicit article IDs (CLI/direct calls).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aids: Vec<i64>,
+    /// Destination group numeric ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_gid: Option<i64>,
+    /// Destination group name (`server:group` or relative name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_group: Option<String>,
+    /// Optional explicit destination server name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_server: Option<String>,
+    /// True when invoked as `B B` (crosspost to destination mail
+    /// group).
+    #[serde(default)]
+    pub crosspost: bool,
+    /// Optional local file path containing a raw RFC 5322 message
+    /// to import into the target group (`B i`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_file: Option<String>,
+    /// Auto-create destination group when absent (default `true`).
+    #[serde(default = "default_true")]
+    pub create_target: bool,
+    /// Clear process marks on copied articles (default `true`).
+    #[serde(default = "default_true")]
+    pub clear_process: bool,
+    /// Wait synchronously for oplog flush when `true` (CLI/tests).
+    #[serde(default)]
+    pub sync: bool,
+}
+
+/// Result returned by `article.copy` (`B c`, `B B`, `B i`, `B I`).
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct ArticleCopyResult {
+    /// Resolved article IDs targeted by the copy or import.
+    pub resolved: Vec<i64>,
+    /// Number of articles copied or imported.
+    pub copied: usize,
+    /// Destination group ID.
+    pub target_gid: i64,
+    /// Destination group name.
+    pub target_group: String,
+    /// True when the destination group was auto-created.
+    #[serde(default)]
+    pub created_target: bool,
+    /// Number of asynchronous `sync_oplog` operations enqueued.
+    #[serde(default)]
+    pub queued_oplog: usize,
+    /// Optional background oplog drain job ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<u64>,
+    /// Newly imported/created article ID (`B i` / `B I`), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_aid: Option<i64>,
+}
+
+/// Parameters for the `article.delete` RPC (`B DEL` / `B <delete>` /
+/// `B <backspace>`).
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct ArticleDeleteParams {
+    /// Active Summary view handle resolving `targets`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<u64>,
+    /// Explicit source group ID when called without `view`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<i64>,
+    /// Process/Prefix target specification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targets: Option<TargetsWire>,
+    /// Explicit article IDs (CLI/direct calls).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aids: Vec<i64>,
+    /// Clear process marks on deleted articles (default `true`).
+    #[serde(default = "default_true")]
+    pub clear_process: bool,
+    /// Wait synchronously for oplog flush when `true` (CLI/tests).
+    #[serde(default)]
+    pub sync: bool,
+}
+
+/// Result returned by `article.delete` (`B DEL`).
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct ArticleDeleteResult {
+    /// Resolved article IDs targeted for deletion.
+    pub resolved: Vec<i64>,
+    /// Number of articles removed from the source group.
+    pub deleted: usize,
+    /// Number of asynchronous `sync_oplog` operations enqueued.
+    #[serde(default)]
+    pub queued_oplog: usize,
+    /// Optional background oplog drain job ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<u64>,
+    /// Updated source group unread count, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread: Option<i64>,
 }
 
 fn default_article_prefer() -> Vec<String> {

@@ -29,9 +29,9 @@ use crate::types::{
     ImapBodyFetch, ImapFlagUpdate, ImapHeaderSummary, MailboxEntry,
     MailboxStatus, SelectedMailbox, format_uid_set,
 };
-use crate::{ImapError, ReadOnly};
+use crate::{ImapError, Mode};
 
-impl ImapConn<ReadOnly> {
+impl<M: Mode> ImapConn<M> {
     /// Query `CAPABILITY` and refresh [`Self::capabilities`].
     ///
     /// # Errors

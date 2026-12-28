@@ -551,5 +551,58 @@ fn imap_server_config_defaults_and_validation()
         "idle_renew_secs = 1800\n",
     );
     assert!(NnusConfig::parse_toml(bad_renew).is_err());
+
+    // Effective read_only defaults: true for NNTP, false for IMAP
+    // and Maildir unless explicitly overridden; mail_expiry_target
+    // defaults to disabled (None).
+    let ro_cfg = NnusConfig::parse_toml(concat!(
+        "[agent.categories.default]\n",
+        "mail_expiry_target = \"none\"\n",
+        "[agent.categories.arch]\n",
+        "mail_expiry_target = \"local:archive.2026\"\n",
+        "groups = [\"INBOX\"]\n",
+        "[servers.nntp-def]\n",
+        "kind = \"nntp\"\n",
+        "host = \"127.0.0.1\"\n",
+        "[servers.imap-def]\n",
+        "kind = \"imap\"\n",
+        "host = \"127.0.0.1\"\n",
+        "[servers.imap-ro]\n",
+        "kind = \"imap\"\n",
+        "host = \"127.0.0.1\"\n",
+        "read_only = true\n",
+        "[servers.md-def]\n",
+        "kind = \"maildir\"\n",
+        "path = \"/tmp/md\"\n",
+    ))?;
+    assert!(
+        ro_cfg
+            .server("nntp-def")
+            .is_some_and(ServerConfig::effective_read_only)
+    );
+    assert!(
+        !ro_cfg
+            .server("imap-def")
+            .is_some_and(ServerConfig::effective_read_only)
+    );
+    assert!(
+        ro_cfg
+            .server("imap-ro")
+            .is_some_and(ServerConfig::effective_read_only)
+    );
+    assert!(
+        !ro_cfg
+            .server("md-def")
+            .is_some_and(ServerConfig::effective_read_only)
+    );
+    let (_, def_cat) =
+        ro_cfg.agent.effective_category_for_group("other");
+    assert_eq!(def_cat.effective_mail_expiry_target(), None);
+    let (_, arch_cat) =
+        ro_cfg.agent.effective_category_for_group("INBOX");
+    assert_eq!(
+        arch_cat.effective_mail_expiry_target(),
+        Some("local:archive.2026")
+    );
     Ok(())
 }

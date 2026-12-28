@@ -187,6 +187,14 @@ Integer days (default @code{0}, keep headers forever).  Opt-in age
 threshold after which overview headers may be forgotten
 (@code{XFLAG_FORGOTTEN}) when explicitly requested.
 
+@item mail_expiry_target
+Optional string (default @code{"none"}, disabled).  Explicit expiry
+target for @samp{E}-marked articles in writable @code{imap} and
+@code{maildir} groups: @code{"none"} disables mail deletion/archiving,
+@code{"delete"} queues remote delete or Maildir trash-flag/unlink via
+@code{sync_oplog}, and any other string names a destination archive
+group (such as @code{"local:archive.2026"}).
+
 @item groups
 Array of group name strings (default @code{[]}).  Groups explicitly
 assigned to this category.
@@ -255,9 +263,11 @@ Optional string enum: @code{"auto"} (negotiate RFC 8054/4978
 hosts and @code{"auto"} for remote hosts.
 
 @item read_only
-Boolean (default @code{true}).  Enforces compile-time and
-transport-layer read-only verb whitelisting on NNTP and IMAP
-connections.
+Optional boolean.  Defaults to @code{true} for @code{nntp},
+@code{rss}, and @code{smtp} servers, and @code{false} for writable
+@code{imap} and @code{maildir} servers when omitted.  Setting
+@code{read_only = true} explicitly locks an @code{imap} or
+@code{maildir} server against write-back and folder mutations.
 
 @item allow_insecure_auth
 Boolean (default @code{false}).  By default, @code{AUTHINFO USER/PASS}

@@ -27,11 +27,18 @@ use std::time::{Duration, Instant};
 use nnus_core::CredentialSource;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::{ImapConn, ImapConnectConfig, ImapError, ReadOnly};
+use crate::{
+    ImapConn, ImapConnectConfig, ImapError, ReadOnly, ReadWrite,
+};
 
 /// Boxed `Send` future returned by [`ImapPool::with_retry`]
 /// operation closures.
 pub type ImapPoolFuture<'a, T> =
+    Pin<Box<dyn Future<Output = Result<T, ImapError>> + Send + 'a>>;
+
+/// Boxed `Send` future returned by [`ImapRwPool::with_retry`]
+/// operation closures.
+pub type ImapRwPoolFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, ImapError>> + Send + 'a>>;
 
 #[derive(Debug)]
@@ -312,6 +319,254 @@ impl Drop for PooledImapConn {
         };
         if guard.len() < self.inner.max_conns {
             guard.push(IdleConn {
+                conn,
+                last_used: Instant::now(),
+            });
+        }
+    }
+}
+
+#[derive(Debug)]
+struct IdleRwConn {
+    conn: ImapConn<ReadWrite>,
+    last_used: Instant,
+}
+
+#[derive(Debug)]
+struct RwPoolInner {
+    config: ImapConnectConfig,
+    auth: Option<Arc<dyn CredentialSource>>,
+    semaphore: Arc<Semaphore>,
+    idle: StdMutex<Vec<IdleRwConn>>,
+    idle_timeout: Duration,
+    max_conns: usize,
+}
+
+/// Bounded writable IMAP connection pool for background `sync_oplog`
+/// write-back and folder lifecycle mutations.
+#[derive(Clone)]
+pub struct ImapRwPool {
+    inner: Arc<RwPoolInner>,
+}
+
+impl fmt::Debug for ImapRwPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImapRwPool")
+            .field("server_name", &self.inner.config.server_name)
+            .field("endpoint", &self.inner.config.endpoint())
+            .field("max_conns", &self.inner.max_conns)
+            .finish()
+    }
+}
+
+impl ImapRwPool {
+    /// Create a writable IMAP pool enforcing at most `max_conns`
+    /// concurrent live sockets.
+    #[must_use]
+    pub fn new(
+        config: ImapConnectConfig,
+        auth: Option<Arc<dyn CredentialSource>>,
+        max_conns: usize,
+        idle_timeout: Duration,
+    ) -> Self {
+        let cap = max_conns.max(1);
+        Self {
+            inner: Arc::new(RwPoolInner {
+                config,
+                auth,
+                semaphore: Arc::new(Semaphore::new(cap)),
+                idle: StdMutex::new(Vec::new()),
+                idle_timeout,
+                max_conns: cap,
+            }),
+        }
+    }
+
+    /// Return the underlying connection configuration.
+    #[must_use]
+    pub fn config(&self) -> &ImapConnectConfig {
+        &self.inner.config
+    }
+
+    /// Return checked-out writable connection count.
+    #[must_use]
+    pub fn in_use_count(&self) -> usize {
+        self.inner
+            .max_conns
+            .saturating_sub(self.inner.semaphore.available_permits())
+    }
+
+    /// Return cached idle writable connection count.
+    #[must_use]
+    pub fn idle_count(&self) -> usize {
+        let guard = match self.inner.idle.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.len()
+    }
+
+    /// Acquire a pooled writable IMAP connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ImapError`] on semaphore or connection failure.
+    pub async fn acquire(
+        &self,
+    ) -> Result<PooledImapRwConn, ImapError> {
+        self.acquire_inner(false).await
+    }
+
+    /// Force a brand-new writable IMAP connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ImapError`] on semaphore or connection failure.
+    pub async fn acquire_fresh(
+        &self,
+    ) -> Result<PooledImapRwConn, ImapError> {
+        self.acquire_inner(true).await
+    }
+
+    async fn acquire_inner(
+        &self,
+        force_fresh: bool,
+    ) -> Result<PooledImapRwConn, ImapError> {
+        let permit = Arc::clone(&self.inner.semaphore)
+            .acquire_owned()
+            .await
+            .map_err(|_| ImapError::ConnectionPoisoned)?;
+
+        if !force_fresh && let Some(conn) = self.pop_valid_idle() {
+            return Ok(PooledImapRwConn {
+                conn: Some(conn),
+                _permit: permit,
+                inner: Arc::clone(&self.inner),
+            });
+        }
+
+        let conn = ImapConn::connect_readwrite_configured(
+            self.inner.config.clone(),
+            self.inner.auth.clone(),
+        )
+        .await?;
+        Ok(PooledImapRwConn {
+            conn: Some(conn),
+            _permit: permit,
+            inner: Arc::clone(&self.inner),
+        })
+    }
+
+    /// Run a writable IMAP operation with 1-shot retry on stale
+    /// disconnect.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ImapError`] on protocol or I/O failure.
+    pub async fn with_retry<F, T>(
+        &self,
+        mut op: F,
+    ) -> Result<T, ImapError>
+    where
+        F: for<'a> FnMut(
+                &'a mut ImapConn<ReadWrite>,
+            ) -> ImapRwPoolFuture<'a, T>
+            + Send,
+    {
+        let mut pooled = self.acquire().await?;
+        let first = match pooled.conn_mut() {
+            Some(c) => op(c).await,
+            None => Err(ImapError::ConnectionPoisoned),
+        };
+        match first {
+            Ok(val) => Ok(val),
+            Err(err) if is_retryable_disconnect(&err) => {
+                pooled.discard();
+                drop(pooled);
+                let mut fresh = self.acquire_fresh().await?;
+                match fresh.conn_mut() {
+                    Some(c) => op(c).await,
+                    None => Err(ImapError::ConnectionPoisoned),
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Evict all cached idle writable connections immediately.
+    pub fn evict_all_idle(&self) {
+        let dropped: Vec<IdleRwConn> = {
+            let mut guard = match self.inner.idle.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            std::mem::take(&mut *guard)
+        };
+        drop(dropped);
+    }
+
+    fn pop_valid_idle(&self) -> Option<ImapConn<ReadWrite>> {
+        let now = Instant::now();
+        let mut stale = Vec::new();
+        let chosen = {
+            let mut guard = match self.inner.idle.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let mut result = None;
+            while let Some(item) = guard.pop() {
+                if item.conn.is_poisoned()
+                    || now.duration_since(item.last_used)
+                        >= self.inner.idle_timeout
+                {
+                    stale.push(item);
+                } else {
+                    result = Some(item.conn);
+                    break;
+                }
+            }
+            result
+        };
+        drop(stale);
+        chosen
+    }
+}
+
+/// Guard holding a checked-out writable IMAP connection.
+#[derive(Debug)]
+pub struct PooledImapRwConn {
+    conn: Option<ImapConn<ReadWrite>>,
+    _permit: OwnedSemaphorePermit,
+    inner: Arc<RwPoolInner>,
+}
+
+impl PooledImapRwConn {
+    /// Borrow the underlying writable connection mutably.
+    #[must_use]
+    pub fn conn_mut(&mut self) -> Option<&mut ImapConn<ReadWrite>> {
+        self.conn.as_mut()
+    }
+
+    /// Drop the socket without returning it to the idle pool.
+    pub fn discard(&mut self) {
+        let _ = self.conn.take();
+    }
+}
+
+impl Drop for PooledImapRwConn {
+    fn drop(&mut self) {
+        let Some(conn) = self.conn.take() else {
+            return;
+        };
+        if conn.is_poisoned() {
+            return;
+        }
+        let mut guard = match self.inner.idle.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.len() < self.inner.max_conns {
+            guard.push(IdleRwConn {
                 conn,
                 last_used: Instant::now(),
             });

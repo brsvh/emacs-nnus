@@ -112,6 +112,7 @@ pub(crate) fn parse_capabilities_str(
             "IDLE" => caps.idle = true,
             "COMPRESS=DEFLATE" => caps.compress_deflate = true,
             "UIDPLUS" => caps.uidplus = true,
+            "MOVE" => caps.move_ext = true,
             "LITERAL+" => caps.literal_plus = true,
             "LITERAL-" => caps.literal_minus = true,
             "LIST-STATUS" => caps.list_status = true,

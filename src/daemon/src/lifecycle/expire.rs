@@ -123,6 +123,8 @@ pub(crate) async fn handle_expire_run(
                 packs_deleted: rep.compaction.packs_deleted,
                 bytes_reclaimed: rep.compaction.bytes_reclaimed,
                 bytes_copied: rep.compaction.bytes_copied,
+                mail_expired: 0,
+                mail_archived: 0,
             },
             Vec::new(),
         );

@@ -62,6 +62,9 @@ expire_unread_days = 30
 expirable_wait_days = 7
 # Optional overview header forgetting (0 = keep headers forever):
 forget_after_days = 0
+# Optional writable mail E-mark expiry target ("none" disables,
+# "delete" deletes, or e.g. "local:archive.2026" archives to .nnpk):
+mail_expiry_target = "none"
 
 # Example custom category (managed interactively via `J c' / `J a'):
 # [agent.categories.high-priority]

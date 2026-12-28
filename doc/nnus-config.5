@@ -127,7 +127,11 @@ Each category table supports:
 .B expirable_wait_days
 (default \fB7\fR; \fB0\fR = immediate),
 .B forget_after_days
-(default \fB0\fR = keep headers), and
+(default \fB0\fR = keep headers),
+.B mail_expiry_target
+(default \fBnone\fR = disabled; \fBdelete\fR or an archive group name
+such as \fBlocal:archive.2026\fR for writable \fBimap\fR/\fBmaildir\fR
+groups), and
 .B groups
 (array of group names).
 .SH [servers.<name>] SECTION
@@ -175,8 +179,10 @@ RFC 8054/4978
 negotiation mode (defaults to \fBoff\fR on loopback and \fBauto\fR on
 remote hosts).
 .TP
-.BI read_only " = true"
-Enforce read-only NNTP and IMAP transport verb whitelisting.
+.BI read_only " = true | false"
+Optional read-only safeguard override (defaults to \fBtrue\fR for
+\fBnntp\fR/\fBrss\fR/\fBsmtp\fR and \fBfalse\fR for writable
+\fBimap\fR/\fBmaildir\fR servers when omitted).
 .TP
 .BI allow_insecure_auth " = false"
 Allow

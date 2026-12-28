@@ -63,8 +63,14 @@ pub use codec::{
     decode_modified_utf7, encode_modified_utf7,
     parse_imap_internaldate,
 };
-pub use pool::{ImapPool, ImapPoolFuture, PooledImapConn};
-pub use transport::{ExamineOptions, FetchHeaderOptions, ImapConn};
+pub use pool::{
+    ImapPool, ImapPoolFuture, ImapRwPool, ImapRwPoolFuture,
+    PooledImapConn, PooledImapRwConn,
+};
+pub use transport::{
+    AppendResult, CopyMoveResult, ExamineOptions, FetchHeaderOptions,
+    ImapConn, StoreFlagAction, StoreResult,
+};
 pub use types::{
     IMAP_FLAG_ANSWERED, IMAP_FLAG_DELETED, IMAP_FLAG_DRAFT,
     IMAP_FLAG_FLAGGED, IMAP_FLAG_SEEN, IdleOutcome, ImapAddress,
@@ -168,7 +174,8 @@ pub enum ImapError {
     ConnectionPoisoned,
 }
 
-/// Sealed marker trait distinguishing read-only IMAP connections.
+/// Sealed marker trait distinguishing read-only and read-write IMAP
+/// connections.
 pub trait Mode: private::Sealed + Send + Sync + 'static {
     /// Return `true` when mutating IMAP verbs are forbidden.
     fn is_readonly() -> bool;
@@ -177,6 +184,7 @@ pub trait Mode: private::Sealed + Send + Sync + 'static {
 mod private {
     pub trait Sealed {}
     impl Sealed for super::ReadOnly {}
+    impl Sealed for super::ReadWrite {}
 }
 
 /// Compile-time capability marker for strictly read-only IMAP
@@ -187,6 +195,18 @@ pub struct ReadOnly;
 impl Mode for ReadOnly {
     fn is_readonly() -> bool {
         true
+    }
+}
+
+/// Compile-time capability marker for writable IMAP sessions
+/// (`SELECT`, `UID STORE`, `UID COPY`, `UID MOVE`, `EXPUNGE`,
+/// `APPEND`, `CREATE`, `RENAME`, `DELETE`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReadWrite;
+
+impl Mode for ReadWrite {
+    fn is_readonly() -> bool {
+        false
     }
 }
 

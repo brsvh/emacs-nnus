@@ -455,6 +455,112 @@ pub struct FeedAddResult {
     pub unread: i64,
 }
 
+/// Parameters for the `group.create` RPC (`G m`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupCreateParams {
+    /// Target writable server name (`local`, an `imap` server, or a
+    /// `maildir` server).
+    pub server: String,
+    /// New group or folder name.
+    pub name: String,
+    /// Optional `group_info.kind` override (defaults to `Archive` on
+    /// `local` and `Mailbox` on `imap`/`maildir`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<i64>,
+    /// Initial subscription level (`1..=9`, default `3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<i64>,
+}
+
+/// Result returned by `group.create` (`G m`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupCreateResult {
+    /// Created group identifier.
+    pub gid: i64,
+    /// Owning server name.
+    pub server: String,
+    /// Created group name.
+    pub name: String,
+    /// Group kind code (`1` Mailbox, `6` Archive, etc.).
+    pub kind: i64,
+    /// Assigned subscription level.
+    pub level: i64,
+}
+
+/// Parameters for the `group.rename` RPC (`G r`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupRenameParams {
+    /// Target group identifier.
+    pub gid: i64,
+    /// New folder/group name on the same server.
+    pub new_name: String,
+}
+
+/// Result returned by `group.rename` (`G r`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupRenameResult {
+    /// Renamed group identifier.
+    pub gid: i64,
+    /// Previous group name.
+    pub old_name: String,
+    /// Updated group name.
+    pub name: String,
+}
+
+/// Parameters for the `group.delete` RPC (`G DEL` / `G <delete>` /
+/// Browse `<delete>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupDeleteParams {
+    /// Target group identifier.
+    pub gid: i64,
+    /// Required to delete non-empty folders/groups or delete
+    /// folders on the upstream server (`C-u`).
+    #[serde(default)]
+    pub force: bool,
+    /// Wait synchronously for backend folder deletion (default
+    /// `false` for non-blocking IMAP deletion).
+    #[serde(default)]
+    pub sync: bool,
+}
+
+/// Result returned by `group.delete`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupDeleteResult {
+    /// Deleted group identifier.
+    pub gid: i64,
+    /// True when deletion completed immediately.
+    pub deleted: bool,
+    /// Number of pending `sync_oplog` entries cleared for the group.
+    #[serde(default)]
+    pub cleared_oplog: usize,
+    /// Optional background job ID when deletion runs asynchronously.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<u64>,
+}
+
+/// Parameters for the `group.expunge` RPC (`G x`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupExpungeParams {
+    /// Target group identifier.
+    pub gid: i64,
+    /// Wait synchronously for expunge completion (CLI/tests).
+    #[serde(default)]
+    pub sync: bool,
+}
+
+/// Result returned by `group.expunge` (`G x`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupExpungeResult {
+    /// Target group identifier.
+    pub gid: i64,
+    /// Number of messages expunged (when synchronous).
+    #[serde(default)]
+    pub expunged: usize,
+    /// Optional background job ID when asynchronous.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<u64>,
+}
+
 const fn default_group_max_level() -> i64 {
     5
 }

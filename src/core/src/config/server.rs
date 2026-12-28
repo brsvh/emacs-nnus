@@ -38,10 +38,6 @@ pub const DEFAULT_IMAP_IDLE_RENEW_SECS: u64 = 1_500;
 /// Maximum RFC 2177 IMAP `IDLE` renewal interval (29 minutes).
 pub const MAX_IMAP_IDLE_RENEW_SECS: u64 = 1_740;
 
-const fn default_read_only() -> bool {
-    true
-}
-
 /// Supported upstream server protocols.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -214,9 +210,12 @@ pub struct ServerConfig {
     /// `auto` on remote servers).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compress: Option<CompressMode>,
-    /// Enforce read-only client typestate and verb guard.
-    #[serde(default = "default_read_only")]
-    pub read_only: bool,
+    /// Optional read-only safeguard override.
+    ///
+    /// Defaults to `true` for NNTP/RSS/SMTP servers and `false` for
+    /// writable `imap` and `maildir` servers when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
     /// Explicitly opt in to sending `AUTHINFO` over unencrypted TCP.
     #[serde(default)]
     pub allow_insecure_auth: bool,
@@ -273,6 +272,20 @@ pub struct ServerConfig {
 }
 
 impl ServerConfig {
+    /// Return whether write-back operations are prohibited on this
+    /// server (`true` by default for `nntp`/`rss`/`smtp`, `false` by
+    /// default for `imap`/`maildir` unless explicitly locked).
+    #[must_use]
+    pub const fn effective_read_only(&self) -> bool {
+        match self.read_only {
+            Some(v) => v,
+            None => !matches!(
+                self.kind,
+                ServerKind::Imap | ServerKind::Maildir
+            ),
+        }
+    }
+
     /// Return whether `host` targets a local loopback interface.
     #[must_use]
     pub fn is_loopback(&self) -> bool {
@@ -730,7 +743,7 @@ impl ServerConfig {
             endpoint: self.endpoint(),
             tls: self.effective_tls(),
             compress: self.effective_compress(),
-            read_only: self.read_only,
+            read_only: self.effective_read_only(),
             allow_insecure_auth: self.allow_insecure_auth,
             max_conns: self.effective_max_conns(),
             overview_depth: self.effective_overview_depth(general),

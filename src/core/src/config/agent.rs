@@ -108,6 +108,13 @@ pub struct AgentCategoryConfig {
     /// (`0` disables automatic header forgetting).
     #[serde(default)]
     pub forget_after_days: u32,
+    /// Optional expiry target for `E`-marked articles in writable
+    /// mail backends (`imap` / `maildir`): `None` or `"none"`
+    /// disables mail deletion/archiving (default), `"delete"` marks
+    /// deleted/trashed via `sync_oplog`, and any other value names a
+    /// destination archive group (e.g. `"local:archive.2026"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail_expiry_target: Option<String>,
     /// Newsgroup names explicitly assigned to this category.
     #[serde(default)]
     pub groups: Vec<String>,
@@ -125,18 +132,43 @@ impl Default for AgentCategoryConfig {
             expire_unread_days: DEFAULT_EXPIRE_UNREAD_DAYS,
             expirable_wait_days: DEFAULT_EXPIRABLE_WAIT_DAYS,
             forget_after_days: 0,
+            mail_expiry_target: None,
             groups: Vec::new(),
         }
     }
 }
 
 impl AgentCategoryConfig {
+    /// Return the normalized writable-mail expiry target, or `None`
+    /// when disabled (`None`, empty, or `"none"`).
+    #[must_use]
+    pub fn effective_mail_expiry_target(&self) -> Option<&str> {
+        let raw = self.mail_expiry_target.as_deref()?.trim();
+        if raw.is_empty() || raw.eq_ignore_ascii_case("none") {
+            None
+        } else {
+            Some(raw)
+        }
+    }
+
     /// Validate category fields.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::InvalidConfig`] on invalid group entries.
+    /// Returns [`CoreError::InvalidConfig`] on invalid group entries
+    /// or malformed `mail_expiry_target`.
     pub fn validate(&self, name: &str) -> Result<(), CoreError> {
+        if let Some(ref target) = self.mail_expiry_target
+            && target.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
+            return Err(CoreError::InvalidConfig(format!(
+                concat!(
+                    "agent.categories.{0}.mail_expiry_target ",
+                    "contains control characters"
+                ),
+                name
+            )));
+        }
         for grp in &self.groups {
             if grp.trim().is_empty()
                 || grp.bytes().any(|b| b < 0x20 || b == 0x7f)

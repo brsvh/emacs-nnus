@@ -65,6 +65,8 @@ pub struct ImapCapabilities {
     pub compress_deflate: bool,
     /// Server supports `UIDPLUS` (RFC 4315).
     pub uidplus: bool,
+    /// Server supports `MOVE` (RFC 6851).
+    pub move_ext: bool,
     /// Server supports `LITERAL+` (RFC 7888).
     pub literal_plus: bool,
     /// Server supports `LITERAL-` (RFC 7888).
