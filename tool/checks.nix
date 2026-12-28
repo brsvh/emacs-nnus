@@ -38,7 +38,10 @@ let
       (projectRoot + /NEWS)
       (projectRoot + /README)
       (projectRoot + /autogen.sh)
+      (projectRoot + /build-aux/check-crate-dag.sh)
+      (projectRoot + /build-aux/check-elisp-privacy.el)
       (projectRoot + /build-aux/check-elisp.el)
+      (projectRoot + /build-aux/check-extra-dist.sh)
       (projectRoot + /build-aux/check-no-gnus.sh)
       (projectRoot + /configure.ac)
       (projectRoot + /doc/fdl.texi)
@@ -67,7 +70,10 @@ let
       (projectRoot + /NEWS)
       (projectRoot + /README)
       (projectRoot + /autogen.sh)
+      (projectRoot + /build-aux/check-crate-dag.sh)
+      (projectRoot + /build-aux/check-elisp-privacy.el)
       (projectRoot + /build-aux/check-elisp.el)
+      (projectRoot + /build-aux/check-extra-dist.sh)
       (projectRoot + /build-aux/check-no-gnus.sh)
       (projectRoot + /configure.ac)
       (projectRoot + /doc/fdl.texi)
@@ -142,7 +148,11 @@ in
       cd "$work"
       ${getExe formatter} --fail-on-change
       ${getExe editorconfig-checker} -exclude '^\.editorconfig$'
-      ${getExe shellcheck} autogen.sh build-aux/check-no-gnus.sh
+      ${getExe shellcheck} \
+        autogen.sh \
+        build-aux/check-crate-dag.sh \
+        build-aux/check-extra-dist.sh \
+        build-aux/check-no-gnus.sh
     )
 
     mkdir -p "$out"

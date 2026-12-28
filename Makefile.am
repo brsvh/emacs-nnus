@@ -25,6 +25,7 @@ AM_ELCFLAGS = -L "$(srcdir)/lisp" $(EMACS_TEXTUI_FLAG)
 ELISP_CHECK_FILES = \
 	$(dist_lisp_LISP) \
 	build-aux/check-elisp.el \
+	build-aux/check-elisp-privacy.el \
 	test/lisp/run-tests.el \
 	test/lisp/nnus-test-helpers.el \
 	test/lisp/nnus-tests.el \
@@ -62,7 +63,10 @@ EXTRA_DIST = \
 	tool/flake-module.nix \
 	tool/formatter.nix \
 	tool/devshells/default.nix \
+	build-aux/check-crate-dag.sh \
 	build-aux/check-elisp.el \
+	build-aux/check-elisp-privacy.el \
+	build-aux/check-extra-dist.sh \
 	build-aux/check-no-gnus.sh \
 	src/core/Cargo.toml \
 	src/core/src/auth.rs \
@@ -220,6 +224,8 @@ EXTRA_DIST = \
 	check-live-external \
 	check-local \
 	clean-local \
+	dag-check \
+	dist-check \
 	elisp-check \
 	gnus-check \
 	install-exec-local \
@@ -253,6 +259,12 @@ rust-check: rust-build
 	$(CARGO) clippy $(CARGO_COMMON_FLAGS) \
 		--workspace --all-targets -- -D warnings
 
+dag-check:
+	$(SHELL) "$(srcdir)/build-aux/check-crate-dag.sh" "$(srcdir)"
+
+dist-check:
+	$(SHELL) "$(srcdir)/build-aux/check-extra-dist.sh" "$(srcdir)"
+
 gnus-check:
 	$(SHELL) "$(srcdir)/build-aux/check-no-gnus.sh" \
 		"$(srcdir)/lisp" "$(srcdir)/test/lisp" "$(srcdir)/test/bench"
@@ -264,12 +276,15 @@ elisp-check: rust-build
 		-l "$(srcdir)/build-aux/check-elisp.el" "$(srcdir)/$$f" \
 		|| exit $$?; \
 	done
+	$(EMACS) --batch -Q \
+		-l "$(srcdir)/build-aux/check-elisp-privacy.el" \
+		-- --max-cross-pairs 62 --max-cycles 1 "$(srcdir)/lisp"
 	NNUSCTL_BIN="$(CARGO_BIN_DIR)/nnusctl" \
 	NNUSD_BIN="$(CARGO_BIN_DIR)/nnusd" \
 	$(EMACS) --batch -Q -L "$(srcdir)/lisp" $(EMACS_TEXTUI_FLAG) \
 	-l "$(srcdir)/test/lisp/run-tests.el"
 
-check-local: rust-check gnus-check elisp-check
+check-local: dag-check dist-check rust-check gnus-check elisp-check
 
 check-live:
 	$(CARGO) test $(CARGO_COMMON_FLAGS) $(CARGO_PROFILE_FLAG) \
