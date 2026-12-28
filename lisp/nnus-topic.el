@@ -27,6 +27,7 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'nnus-util)
 (require 'nnus-faces)
 (require 'nnus-group)
 (require 'nnus-ipc)

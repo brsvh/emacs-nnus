@@ -29,6 +29,7 @@
 ;;; Code:
 
 (require 'browse-url)
+(require 'nnus-util)
 (require 'button)
 (require 'cl-lib)
 (require 'mail-extr)
@@ -148,8 +149,6 @@
                 nnus-article-browse-html-article))
     (unless (fboundp fn)
       (autoload fn "nnus-article" nil t))))
-(declare-function nnus-bug "nnus-group" ())
-(declare-function nnus-info-find-node "nnus-group" ())
 (declare-function nnus-version "nnus" ())
 (declare-function nnus-group-next-unread-group "nnus-group"
                   (&optional n))
@@ -168,32 +167,32 @@ prompt for how many articles to fetch, matching classic newsreader
 defaults.  Set to nil to open without prompting."
   :type '(choice (const :tag "Never prompt" nil)
                  integer)
-  :group 'nnus)
+  :group 'nnus-summary)
 
 (defcustom nnus-large-ephemeral-newsgroup 200
   "Article count threshold for prompting on ephemeral group entry.
 Set to nil to open ephemeral groups without prompting."
   :type '(choice (const :tag "Never prompt" nil)
                  integer)
-  :group 'nnus)
+  :group 'nnus-summary)
 
 (defcustom nnus-summary-default-mode 'threaded
   "Default thread display layout when opening `*nnus-summary*'."
   :type '(choice (const :tag "Threaded" threaded)
                  (const :tag "Flat" flat))
-  :group 'nnus)
+  :group 'nnus-summary)
 
 (defcustom nnus-summary-default-sort 'activity
   "Default sort order when opening `*nnus-summary*'."
   :type '(choice (const :tag "Most recent activity" activity)
                  (const :tag "Date" date)
                  (const :tag "Article number" artnum))
-  :group 'nnus)
+  :group 'nnus-summary)
 
 (defcustom nnus-summary-date-format "%Y-%m-%d"
   "Format string passed to `format-time-string' for Summary dates."
   :type 'string
-  :group 'nnus)
+  :group 'nnus-summary)
 
 (defcustom nnus-summary-goto-unread t
   "Controls unread stepping after marking articles read or expirable.
@@ -202,37 +201,37 @@ move to the immediately adjacent row instead."
   :type '(choice (const :tag "Advance to next unread" t)
                  (const :tag "Never skip read articles" never)
                  (const :tag "Adjacent row" nil))
-  :group 'nnus)
+  :group 'nnus-summary)
 
 (defcustom nnus-interactive-catchup t
   "When non-nil, ask confirmation before catching up a whole group."
   :type 'boolean
-  :group 'nnus)
+  :group 'nnus-summary)
 
 (defcustom nnus-process-mark-toggle nil
   "When non-nil, `#` toggles an existing process mark off."
   :type 'boolean
-  :group 'nnus)
+  :group 'nnus-summary)
 
 (defcustom nnus-auto-select-first t
   "When non-nil, entering a group with `SPC' opens the first unread."
   :type 'boolean
-  :group 'nnus)
+  :group 'nnus-summary)
 
 (defcustom nnus-auto-select-next t
   "When non-nil, `SPC' at the end of an article selects the next unread."
   :type 'boolean
-  :group 'nnus)
+  :group 'nnus-summary)
 
 (defcustom nnus-paging-select-next t
   "When non-nil, paging past the end of an article moves to the next."
   :type 'boolean
-  :group 'nnus)
+  :group 'nnus-summary)
 
 (defcustom nnus-summary-stop-at-end-of-message nil
   "When non-nil, `SPC' stops at end of message instead of advancing."
   :type 'boolean
-  :group 'nnus)
+  :group 'nnus-summary)
 
 (defcustom nnus-default-article-saver #'nnus-summary-save-article-mail
   "Default article saver function called by `o' and `O o'.
@@ -248,38 +247,38 @@ Defaults to `nnus-summary-save-article-mail' (Unix mbox format)."
                  (function-item :tag "Overwrite body file"
                                 nnus-summary-write-article-body-file)
                  function)
-  :group 'nnus)
+  :group 'nnus-summary)
 
 (defcustom nnus-summary-pipe-output-default-command nil
   "Default shell command used by `nnus-summary-pipe-output' (`|').
 When nil, prompt interactively for the command."
   :type '(choice (const :tag "Prompt each time" nil)
                  string)
-  :group 'nnus)
+  :group 'nnus-summary)
 
 (defcustom nnus-refer-thread-limit 500
   "Maximum number of articles fetched by `nnus-summary-refer-thread'.
 Set to t for no practical limit."
   :type '(choice (const :tag "Unlimited" t)
                  integer)
-  :group 'nnus)
+  :group 'nnus-summary)
 
 (defcustom nnus-refer-thread-use-search nil
   "When non-nil, `A T' includes thread replies across the server.
 A non-numeric prefix argument (`C-u A T') toggles this choice for
 the current invocation."
   :type 'boolean
-  :group 'nnus)
+  :group 'nnus-summary)
 
 (defcustom nnus-summary-extra-headers '("To" "Cc" "Keywords")
   "List of extra header names offered by completion for `/ x' and sort."
   :type '(repeat string)
-  :group 'nnus)
+  :group 'nnus-summary)
 
 (defcustom nnus-thread-hide-killed t
   "When non-nil, `T k' hides killed or expirable subthreads."
   :type 'boolean
-  :group 'nnus)
+  :group 'nnus-summary)
 
 (defvar-local nnus-summary-display-predicate nil
   "Optional buffer-local display predicate overriding group params.
@@ -302,22 +301,6 @@ non-nil.  Accepts strings (`\"all\"', `\"default\"', `\"unread\"',
 
 ;;;; Bitmask constants matching `nnus-thread' wire flags
 
-(defvar nnus-summary--mflag-unread (ash 1 0))
-(defvar nnus-summary--mflag-ticked (ash 1 1))
-(defvar nnus-summary--mflag-dormant (ash 1 2))
-(defvar nnus-summary--mflag-sparse (ash 1 3))
-(defvar nnus-summary--mflag-persistent (ash 1 4))
-(defvar nnus-summary--mflag-expirable (ash 1 5))
-(defvar nnus-summary--mflag-replied (ash 1 6))
-(defvar nnus-summary--mflag-forwarded (ash 1 7))
-(defvar nnus-summary--mflag-saved (ash 1 8))
-(defvar nnus-summary--mflag-unseen (ash 1 9))
-(defvar nnus-summary--mflag-processable (ash 1 10))
-(defvar nnus-summary--mflag-killed (ash 1 11))
-(defvar nnus-summary--mflag-downloadable (ash 1 12))
-(defvar nnus-summary--mflag-fetched (ash 1 13))
-
-(defvar nnus-summary--tflag-collapsed (ash 1 10))
 
 ;;;; Buffer-local Summary view state
 
@@ -687,22 +670,22 @@ Returns a plist `(:all BOOL :last INT-OR-NIL)' or nil if aborted."
 
 (defun nnus-summary--mark-strings (mflags)
   "Return `(TEXT . FACE)' for the 3-character mark column of MFLAGS."
-  (let* ((sparse (/= (logand mflags nnus-summary--mflag-sparse) 0))
-         (ticked (/= (logand mflags nnus-summary--mflag-ticked) 0))
-         (dormant (/= (logand mflags nnus-summary--mflag-dormant) 0))
-         (unread (/= (logand mflags nnus-summary--mflag-unread) 0))
-         (killed (/= (logand mflags nnus-summary--mflag-killed) 0))
-         (exp (/= (logand mflags nnus-summary--mflag-expirable) 0))
-         (unseen (/= (logand mflags nnus-summary--mflag-unseen) 0))
-         (replied (/= (logand mflags nnus-summary--mflag-replied) 0))
+  (let* ((sparse (/= (logand mflags nnus-mflag-sparse) 0))
+         (ticked (/= (logand mflags nnus-mflag-ticked) 0))
+         (dormant (/= (logand mflags nnus-mflag-dormant) 0))
+         (unread (/= (logand mflags nnus-mflag-unread) 0))
+         (killed (/= (logand mflags nnus-mflag-killed) 0))
+         (exp (/= (logand mflags nnus-mflag-expirable) 0))
+         (unseen (/= (logand mflags nnus-mflag-unseen) 0))
+         (replied (/= (logand mflags nnus-mflag-replied) 0))
          (forwarded
-          (/= (logand mflags nnus-summary--mflag-forwarded) 0))
-         (saved (/= (logand mflags nnus-summary--mflag-saved) 0))
+          (/= (logand mflags nnus-mflag-forwarded) 0))
+         (saved (/= (logand mflags nnus-mflag-saved) 0))
          (persist
-          (/= (logand mflags nnus-summary--mflag-persistent) 0))
+          (/= (logand mflags nnus-mflag-persistent) 0))
          (downloadable
-          (/= (logand mflags nnus-summary--mflag-downloadable) 0))
-         (proc (/= (logand mflags nnus-summary--mflag-processable) 0))
+          (/= (logand mflags nnus-mflag-downloadable) 0))
+         (proc (/= (logand mflags nnus-mflag-processable) 0))
          (c1 (cond
               (sparse "?")
               (ticked "!")
@@ -732,15 +715,15 @@ Returns a plist `(:all BOOL :last INT-OR-NIL)' or nil if aborted."
 (defun nnus-summary--subject-face (mflags)
   "Return the primary semantic face for a Summary row's MFLAGS."
   (cond
-   ((/= (logand mflags nnus-summary--mflag-sparse) 0)
+   ((/= (logand mflags nnus-mflag-sparse) 0)
     'nnus-summary-sparse)
-   ((/= (logand mflags nnus-summary--mflag-ticked) 0)
+   ((/= (logand mflags nnus-mflag-ticked) 0)
     'nnus-summary-ticked)
-   ((/= (logand mflags nnus-summary--mflag-dormant) 0)
+   ((/= (logand mflags nnus-mflag-dormant) 0)
     'nnus-summary-dormant)
-   ((/= (logand mflags nnus-summary--mflag-killed) 0)
+   ((/= (logand mflags nnus-mflag-killed) 0)
     'nnus-summary-killed)
-   ((/= (logand mflags nnus-summary--mflag-unread) 0)
+   ((/= (logand mflags nnus-mflag-unread) 0)
     'nnus-summary-unread)
    (t 'nnus-summary-read)))
 
@@ -820,7 +803,7 @@ Returns a plist `(:all BOOL :last INT-OR-NIL)' or nil if aborted."
                             author-w))
                  (guide (if (< i g-len) (aref guides i) ""))
                  (collapsed
-                  (/= (logand tflags nnus-summary--tflag-collapsed) 0))
+                  (/= (logand tflags nnus-tflag-collapsed) 0))
                  (prefix (if collapsed
                              (concat guide "[+] ")
                            guide))
@@ -1311,58 +1294,58 @@ Returns non-nil on success, or nil if a full refresh is required."
 
 (defun nnus-summary--mflags-for-op (mflags op)
   "Return updated MFLAGS after applying mark OP string."
-  (let ((primary (logior nnus-summary--mflag-ticked
-                         nnus-summary--mflag-dormant
-                         nnus-summary--mflag-expirable
-                         nnus-summary--mflag-killed)))
+  (let ((primary (logior nnus-mflag-ticked
+                         nnus-mflag-dormant
+                         nnus-mflag-expirable
+                         nnus-mflag-killed)))
     (pcase op
       ("read"
-       (logand mflags (lognot (logior nnus-summary--mflag-unread
+       (logand mflags (lognot (logior nnus-mflag-unread
                                       primary))))
       ((or "unread" "clear")
        (logior (logand mflags (lognot primary))
-               nnus-summary--mflag-unread))
+               nnus-mflag-unread))
       ("tick"
        (logior (logand mflags (lognot primary))
-               nnus-summary--mflag-unread
-               nnus-summary--mflag-ticked))
+               nnus-mflag-unread
+               nnus-mflag-ticked))
       ("untick"
-       (logand mflags (lognot nnus-summary--mflag-ticked)))
+       (logand mflags (lognot nnus-mflag-ticked)))
       ("dormant"
        (logior (logand mflags (lognot primary))
-               nnus-summary--mflag-unread
-               nnus-summary--mflag-dormant))
+               nnus-mflag-unread
+               nnus-mflag-dormant))
       ("undormant"
-       (logand mflags (lognot nnus-summary--mflag-dormant)))
+       (logand mflags (lognot nnus-mflag-dormant)))
       ("expirable"
        (logior (logand mflags
-                       (lognot (logior nnus-summary--mflag-unread
+                       (lognot (logior nnus-mflag-unread
                                        primary)))
-               nnus-summary--mflag-expirable))
+               nnus-mflag-expirable))
       ("unexpirable"
-       (logand mflags (lognot nnus-summary--mflag-expirable)))
+       (logand mflags (lognot nnus-mflag-expirable)))
       ("killed"
        (logior (logand mflags
-                       (lognot (logior nnus-summary--mflag-unread
+                       (lognot (logior nnus-mflag-unread
                                        primary)))
-               nnus-summary--mflag-killed))
+               nnus-mflag-killed))
       ("unkilled"
-       (logand mflags (lognot nnus-summary--mflag-killed)))
-      ("replied" (logior mflags nnus-summary--mflag-replied))
+       (logand mflags (lognot nnus-mflag-killed)))
+      ("replied" (logior mflags nnus-mflag-replied))
       ("unreplied"
-       (logand mflags (lognot nnus-summary--mflag-replied)))
-      ("forwarded" (logior mflags nnus-summary--mflag-forwarded))
+       (logand mflags (lognot nnus-mflag-replied)))
+      ("forwarded" (logior mflags nnus-mflag-forwarded))
       ("unforwarded"
-       (logand mflags (lognot nnus-summary--mflag-forwarded)))
-      ("saved" (logior mflags nnus-summary--mflag-saved))
+       (logand mflags (lognot nnus-mflag-forwarded)))
+      ("saved" (logior mflags nnus-mflag-saved))
       ("unsaved"
-       (logand mflags (lognot nnus-summary--mflag-saved)))
-      ("seen" (logand mflags (lognot nnus-summary--mflag-unseen)))
-      ("unseen" (logior mflags nnus-summary--mflag-unseen))
+       (logand mflags (lognot nnus-mflag-saved)))
+      ("seen" (logand mflags (lognot nnus-mflag-unseen)))
+      ("unseen" (logior mflags nnus-mflag-unseen))
       ("downloadable"
-       (logior mflags nnus-summary--mflag-downloadable))
+       (logior mflags nnus-mflag-downloadable))
       ("undownloadable"
-       (logand mflags (lognot nnus-summary--mflag-downloadable)))
+       (logand mflags (lognot nnus-mflag-downloadable)))
       (_ mflags))))
 
 (defun nnus-summary--apply-local-mflags (aids fn)
@@ -2636,7 +2619,7 @@ With prefix argument ALL, reopen with read articles included."
         (delete-window swin)
         (select-window target-win))
        ((and (window-live-p swin) (buffer-live-p ret-buf))
-        (nnus-window--assign swin ret ret-buf)
+        (nnus-window-assign swin ret ret-buf)
         (select-window swin))
        ((window-live-p target-win)
         (select-window target-win))))
@@ -2713,7 +2696,7 @@ With prefix argument ALL, reopen with read articles included."
      (fetched
       (nnus-summary--apply-local-mflags
        (vector aid)
-       (lambda (old) (logior old nnus-summary--mflag-fetched)))))))
+       (lambda (old) (logior old nnus-mflag-fetched)))))))
 
 (defun nnus-summary--record-article-history (aid &optional no-history)
   "Record transition to AID in `nnus-summary--article-history'.
@@ -2744,7 +2727,7 @@ When NO-HISTORY is non-nil, update current article without pushing."
       (and (buffer-live-p abuf)
            (or (get-buffer-window abuf t)
                (let ((sw (selected-window))
-                     (w (nnus-window--display-in-role abuf nil)))
+                     (w (nnus-window-display-in-role abuf nil)))
                  (when (window-live-p sw)
                    (select-window sw))
                  w))))
@@ -2776,7 +2759,7 @@ forces synchronous fetch; ON-READY runs when article display finishes."
       (user-error "No article on current line"))
     (let* ((row (nnus-summary--row-at-point))
            (mflags (if row (nnus-summary--row-mflags row) 0))
-           (fetched-p (/= (logand mflags nnus-summary--mflag-fetched)
+           (fetched-p (/= (logand mflags nnus-mflag-fetched)
                           0))
            (subj (and row (nnus-summary--row-subject row)))
            (already (and (not force)
@@ -2821,7 +2804,7 @@ rows first for zero-RPC hot-cache cruise."
         (while (and (>= i 0) (< i n) (not found))
           (let ((r (aref nnus-summary--rows i)))
             (when (/= (logand (nnus-summary--row-mflags r)
-                              nnus-summary--mflag-unread)
+                              nnus-mflag-unread)
                       0)
               (setq found (+ nnus-summary--start-index i))))
           (setq i (+ i step)))
@@ -3295,7 +3278,7 @@ display raw RFC 5322 source."
       (user-error "No article on current line"))
     (let* ((row (nnus-summary--row-at-point))
            (mflags (if row (nnus-summary--row-mflags row) 0))
-           (fetched-p (/= (logand mflags nnus-summary--mflag-fetched)
+           (fetched-p (/= (logand mflags nnus-mflag-fetched)
                           0)))
       (cond
        ((integerp arg)
@@ -3769,7 +3752,7 @@ jump to the next/previous unread article; otherwise move one row."
           (while (and (>= i 0) (< i n) (not hit))
             (when (/= (logand (nnus-summary--row-mflags
                                (aref nnus-summary--rows i))
-                              nnus-summary--mflag-unread)
+                              nnus-mflag-unread)
                       0)
               (setq hit (+ nnus-summary--start-index i)))
             (setq i (+ i dir)))
@@ -3810,7 +3793,7 @@ Returns the daemon response plist."
            resolved
            (lambda (mf)
              (logand (nnus-summary--mflags-for-op mf op)
-                     (lognot nnus-summary--mflag-processable))))
+                     (lognot nnus-mflag-processable))))
         (nnus-summary--apply-local-mflags
          resolved
          (lambda (mf) (nnus-summary--mflags-for-op mf op))))
@@ -4115,11 +4098,11 @@ process mark instead."
            (lambda (mf)
              (pcase op
                ("clear"
-                (logand mf (lognot nnus-summary--mflag-processable)))
+                (logand mf (lognot nnus-mflag-processable)))
                ("toggle"
-                (logxor mf nnus-summary--mflag-processable))
+                (logxor mf nnus-mflag-processable))
                (_
-                (logior mf nnus-summary--mflag-processable)))))
+                (logior mf nnus-mflag-processable)))))
           (nnus-summary-next-line count))))))
 
 (defun nnus-summary-unmark-as-processable (&optional n)
@@ -4135,7 +4118,7 @@ process mark instead."
     (nnus-summary--apply-local-mflags
      'all
      (lambda (mf)
-       (logand mf (lognot nnus-summary--mflag-processable))))
+       (logand mf (lognot nnus-mflag-processable))))
     (message "Unmarked %d process-marked article%s"
              (length prev) (if (= (length prev) 1) "" "s"))))
 
@@ -4174,7 +4157,7 @@ process mark instead."
     (nnus-summary--apply-local-mflags
      'all
      (lambda (mf)
-       (logand mf (lognot nnus-summary--mflag-processable))))
+       (logand mf (lognot nnus-mflag-processable))))
     (message "Killed process marks (stack depth %d)"
              (or (plist-get res :stack_depth) 0))))
 
@@ -4184,7 +4167,7 @@ process mark instead."
   (let ((res (nnus-summary--process-rpc "all")))
     (nnus-summary--apply-local-mflags
      'all
-     (lambda (mf) (logior mf nnus-summary--mflag-processable)))
+     (lambda (mf) (logior mf nnus-mflag-processable)))
     (message "Marked %d articles" (or (plist-get res :count) 0))))
 
 (defun nnus-summary-mark-all-series ()
@@ -4206,7 +4189,7 @@ process mark instead."
            (resolved (or (plist-get res :resolved) [])))
       (nnus-summary--apply-local-mflags
        resolved
-       (lambda (mf) (logior mf nnus-summary--mflag-processable)))
+       (lambda (mf) (logior mf nnus-mflag-processable)))
       (message "Marked %d article%s in series"
                (length resolved)
                (if (= (length resolved) 1) "" "s")))))
@@ -4232,7 +4215,7 @@ process mark instead."
            (resolved (or (plist-get res :resolved) [])))
       (nnus-summary--apply-local-mflags
        resolved
-       (lambda (mf) (logior mf nnus-summary--mflag-processable)))
+       (lambda (mf) (logior mf nnus-mflag-processable)))
       (message "Marked %d article%s in subthread"
                (length resolved)
                (if (= (length resolved) 1) "" "s")))))
@@ -4249,7 +4232,7 @@ process mark instead."
       (nnus-summary--apply-local-mflags
        resolved
        (lambda (mf)
-         (logand mf (lognot nnus-summary--mflag-processable))))
+         (logand mf (lognot nnus-mflag-processable))))
       (message "Unmarked %d article%s in subthread"
                (length resolved)
                (if (= (length resolved) 1) "" "s")))))
@@ -4265,7 +4248,7 @@ process mark instead."
            (resolved (or (plist-get res :resolved) [])))
       (nnus-summary--apply-local-mflags
        resolved
-       (lambda (mf) (logior mf nnus-summary--mflag-processable)))
+       (lambda (mf) (logior mf nnus-mflag-processable)))
       (deactivate-mark)
       (message "Marked %d article%s in region"
                (length resolved)
@@ -4283,7 +4266,7 @@ process mark instead."
       (nnus-summary--apply-local-mflags
        resolved
        (lambda (mf)
-         (logand mf (lognot nnus-summary--mflag-processable))))
+         (logand mf (lognot nnus-mflag-processable))))
       (deactivate-mark)
       (message "Unmarked %d article%s in region"
                (length resolved)
@@ -4300,8 +4283,8 @@ When UNMARK is non-nil, remove the process mark instead."
      resolved
      (lambda (mf)
        (if unmark
-           (logand mf (lognot nnus-summary--mflag-processable))
-         (logior mf nnus-summary--mflag-processable))))
+           (logand mf (lognot nnus-mflag-processable))
+         (logior mf nnus-mflag-processable))))
     (message "%s %d article%s matching %s"
              (if unmark "Unmarked" "Marked")
              (length resolved)
@@ -4418,7 +4401,7 @@ marks (pushed and cleared) > current article."
           (nnus-summary--apply-local-mflags
            'all
            (lambda (mf)
-             (logand mf (lognot nnus-summary--mflag-processable)))))
+             (logand mf (lognot nnus-mflag-processable)))))
         (when (use-region-p)
           (deactivate-mark))
         (nnus-summary--run-command-on-aids cmd aids)))))
@@ -4620,7 +4603,7 @@ marks (pushed and cleared) > current article."
       (nnus-summary--apply-local-mflags
        'all
        (lambda (mf)
-         (logand mf (lognot nnus-summary--mflag-processable)))))
+         (logand mf (lognot nnus-mflag-processable)))))
     (when (use-region-p)
       (deactivate-mark))
     aids))
@@ -4649,7 +4632,7 @@ marks (pushed and cleared) > current article."
               (when (eql (nnus-summary--row-aid row) aid)
                 (setq found
                       (/= (logand (nnus-summary--row-mflags row)
-                                  nnus-summary--mflag-fetched)
+                                  nnus-mflag-fetched)
                           0))))
             found))
         aids)))
@@ -5084,12 +5067,12 @@ day one, matching classic newsreader age limiting."
     (seq-doseq (row nnus-summary--rows)
       (let* ((mf (nnus-summary--row-mflags row))
              (ch (cond
-                  ((/= (logand mf nnus-summary--mflag-sparse) 0) "Q")
-                  ((/= (logand mf nnus-summary--mflag-ticked) 0) "!")
-                  ((/= (logand mf nnus-summary--mflag-dormant) 0) "?")
-                  ((/= (logand mf nnus-summary--mflag-expirable) 0) "E")
-                  ((/= (logand mf nnus-summary--mflag-killed) 0) "K")
-                  ((/= (logand mf nnus-summary--mflag-unread) 0) " ")
+                  ((/= (logand mf nnus-mflag-sparse) 0) "Q")
+                  ((/= (logand mf nnus-mflag-ticked) 0) "!")
+                  ((/= (logand mf nnus-mflag-dormant) 0) "?")
+                  ((/= (logand mf nnus-mflag-expirable) 0) "E")
+                  ((/= (logand mf nnus-mflag-killed) 0) "K")
+                  ((/= (logand mf nnus-mflag-unread) 0) " ")
                   (t "R"))))
         (cl-pushnew ch cands :test #'equal)))
     (completing-read prompt cands nil nil)))
@@ -6103,7 +6086,7 @@ follows Gnus Process/Prefix rules."
       (nnus-summary--apply-local-mflags
        'all
        (lambda (mf)
-         (logand mf (lognot nnus-summary--mflag-processable))))
+         (logand mf (lognot nnus-mflag-processable))))
       (nnus-summary--repaint-footer-in-place))
     (when (and (> migrated 0) (> (length resolved) 0))
       (if (and (= skipped 0) (= pending 0))
@@ -6112,9 +6095,9 @@ follows Gnus Process/Prefix rules."
            (lambda (mf)
              (if to-persistent
                  (logior mf
-                         nnus-summary--mflag-persistent
-                         nnus-summary--mflag-fetched)
-               (logand mf (lognot nnus-summary--mflag-persistent)))))
+                         nnus-mflag-persistent
+                         nnus-mflag-fetched)
+               (logand mf (lognot nnus-mflag-persistent)))))
         (nnus-summary--refresh-visible-from-daemon)))
     (when (and (> pending 0) job)
       (setq nnus-summary--sync-job job
@@ -6251,7 +6234,7 @@ When NOW is non-nil, expire `E'-marked articles immediately."
         (unless (and aid row)
           (user-error "No article on current line"))
         (let* ((mf (nnus-summary--row-mflags row))
-               (is-dl (/= (logand mf nnus-summary--mflag-downloadable) 0))
+               (is-dl (/= (logand mf nnus-mflag-downloadable) 0))
                (op (if is-dl "undownloadable" "downloadable")))
           (nnus-summary--apply-marks-rpc op (list :current aid))
           (nnus-summary-next-line dir))))))

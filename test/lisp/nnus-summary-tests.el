@@ -152,9 +152,9 @@
              (depth (if (= (mod i 4) 0) 0 1))
              (tflags (if (= (mod i 4) 0) (ash 1 9) (ash 1 8)))
              (mflags (if (= (mod i 2) 0)
-                         (logior nnus-summary--mflag-unread
-                                 nnus-summary--mflag-unseen)
-                       nnus-summary--mflag-unseen)))
+                         (logior nnus-mflag-unread
+                                 nnus-mflag-unseen)
+                       nnus-mflag-unseen)))
         (aset v i (vector aid depth tflags mflags
                           (+ 1735000000 (* i 60))
                           (+ 10 i)
@@ -712,7 +712,7 @@
                                            :blob (vector
                                                   0 (string-bytes b))))
                              :unread 2
-                             :mflags nnus-summary--mflag-fetched
+                             :mflags nnus-mflag-fetched
                              :thread '(:parent nil :root 1001 :depth 0))
                        b)))
                    ("view.close"

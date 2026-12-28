@@ -325,18 +325,18 @@
          (nnus-summary-stop-at-end-of-message nil)
          (rows (vector
                 (vector 101 0 0
-                        (logior nnus-summary--mflag-unread
-                                nnus-summary--mflag-unseen
-                                nnus-summary--mflag-fetched)
+                        (logior nnus-mflag-unread
+                                nnus-mflag-unseen
+                                nnus-mflag-fetched)
                         1735000001 4 "Alice <a@ex>" "First" 0)
                 (vector 102 0 0
-                        (logior nnus-summary--mflag-unread
-                                nnus-summary--mflag-unseen
-                                nnus-summary--mflag-fetched)
+                        (logior nnus-mflag-unread
+                                nnus-mflag-unseen
+                                nnus-mflag-fetched)
                         1735000002 4 "Bob <b@ex>" "Second needle" 0)
                 (vector 103 0 0
-                        (logior nnus-summary--mflag-unread
-                                nnus-summary--mflag-unseen)
+                        (logior nnus-mflag-unread
+                                nnus-mflag-unseen)
                         1735000003 4 "Carol <c@ex>" "Cold remote" 0)))
          (async-cbs nil)
          (get-calls nil)
@@ -392,7 +392,7 @@
                                            :lines 1
                                            :blob (vector 0 blen)))
                              :unread (if (= aid 101) 2 1)
-                             :mflags nnus-summary--mflag-fetched
+                             :mflags nnus-mflag-fetched
                              :thread '(:parent nil :root 101 :depth 0))
                        b)))
                    (_ (cons nil ""))))))
@@ -615,7 +615,7 @@
                   (should (= nnus-summary--unread 2))
                   (let ((r2 (nnus-summary--row-at-point)))
                     (should (/= (logand (nnus-summary--row-mflags r2)
-                                        nnus-summary--mflag-ticked)
+                                        nnus-mflag-ticked)
                                 0)))
                   ;; `SPC' advances to #3 and caches it.
                   (nnus-summary-next-page)
@@ -1304,7 +1304,7 @@
                         (let ((row (nnus-summary--row-at-point)))
                           (should (/= (logand
                                        (nnus-summary--row-mflags row)
-                                       nnus-summary--mflag-saved)
+                                       nnus-mflag-saved)
                                       0)))
                         (nnus-summary-write-article-file nil rf)
                         (nnus-summary-save-article-file nil rf)

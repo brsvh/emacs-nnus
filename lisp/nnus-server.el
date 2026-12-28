@@ -28,6 +28,7 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'nnus-util)
 (require 'nnus-category)
 (require 'nnus-faces)
 (require 'nnus-group)
@@ -57,7 +58,7 @@
 (defcustom nnus-browse-page-size 500
   "Number of groups fetched per page in `*nnus-browse*'."
   :type 'integer
-  :group 'nnus)
+  :group 'nnus-server)
 
 (defcustom nnus-group-bogus-cache-seconds 300
   "Maximum cache age in seconds reused by `nnus-group-check-bogus-groups'.
@@ -65,7 +66,7 @@ When all subscribed NNTP servers have an active list fresher than
 this window and no prefix argument is given, bogus groups are
 checked immediately against SQLite without re-fetching."
   :type 'integer
-  :group 'nnus)
+  :group 'nnus-server)
 
 (defcustom nnus-group-bogus-confirm-policy 'focused
   "Confirmation policy when `nnus-group-check-bogus-groups' finds hits.
@@ -81,7 +82,7 @@ immediately without prompting."
                  always)
           (const :tag "Report only without killing" report)
           (const :tag "Auto-kill without prompting" auto-kill))
-  :group 'nnus)
+  :group 'nnus-server)
 
 (defcustom nnus-browse-foreign-retention 'on-exit
   "Retention policy for unsubscribed foreign servers browsed via `B'.
@@ -95,7 +96,7 @@ server to persistent."
                  on-exit)
           (const :tag "Keep for current daemon session" session)
           (const :tag "Persist across restarts" persistent))
-  :group 'nnus)
+  :group 'nnus-server)
 
 (defvar nnus-server--kill-ring nil
   "Stack of `(NAME . TOML-SNIPPET)' pairs killed from `*nnus-server*'.")
@@ -860,7 +861,7 @@ Saving the file automatically invokes `server.reload' in `nnusd'."
   (let ((sbuf (current-buffer))
         (gbuf (get-buffer nnus-group-buffer-name)))
     (when (buffer-live-p gbuf)
-      (let ((win (nnus-window--display-in-role gbuf nil)))
+      (let ((win (nnus-window-display-in-role gbuf nil)))
         (select-window win)))
     (when (buffer-live-p sbuf)
       (kill-buffer sbuf))))
@@ -1583,7 +1584,7 @@ Optional prefix argument ALL controls article selection."
                            (get-buffer nnus-server-buffer-name))
                       (get-buffer nnus-group-buffer-name))))
       (when (buffer-live-p target)
-        (let ((win (nnus-window--display-in-role target nil)))
+        (let ((win (nnus-window-display-in-role target nil)))
           (select-window win))))
     (when (buffer-live-p bbuf)
       (kill-buffer bbuf))))

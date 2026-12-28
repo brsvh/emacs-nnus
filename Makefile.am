@@ -19,6 +19,7 @@ dist_lisp_LISP = \
 	lisp/nnus-server.el \
 	lisp/nnus-summary.el \
 	lisp/nnus-topic.el \
+	lisp/nnus-util.el \
 	lisp/nnus-window.el \
 	lisp/nnus.el
 AM_ELCFLAGS = -L "$(srcdir)/lisp" $(EMACS_TEXTUI_FLAG)

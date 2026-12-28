@@ -38,14 +38,10 @@
 (require 'nnus-group)
 (require 'nnus-ipc)
 (require 'nnus-summary)
+(require 'nnus-util)
 (require 'package)
 (require 'seq)
 (require 'subr-x)
-
-(defgroup nnus nil
-  "Modern daemon-backed mail and news reader."
-  :group 'applications
-  :prefix "nnus-")
 
 (defconst nnus-version "0.1.0"
   "Version string of the nnus Emacs frontend.")

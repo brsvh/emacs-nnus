@@ -26,6 +26,7 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'nnus-util)
 (require 'json)
 (require 'seq)
 (require 'subr-x)
@@ -49,17 +50,17 @@ absolute, falling back to `$XDG_STATE_HOME/nnus/run/nnusd.sock'
 without ever using `/tmp'."
   :type '(choice (const :tag "Default XDG socket" nil)
                  (file :tag "Socket file"))
-  :group 'nnus)
+  :group 'nnus-ipc)
 
 (defcustom nnus-ipc-auto-start nil
   "When non-nil, start `nnusd' automatically if the socket is absent."
   :type 'boolean
-  :group 'nnus)
+  :group 'nnus-ipc)
 
 (defcustom nnus-ipc-timeout 60.0
   "Default timeout in seconds for synchronous `nnusd' RPC calls."
   :type 'number
-  :group 'nnus)
+  :group 'nnus-ipc)
 
 (defcustom nnus-remote-wait-policy 'non-blocking
   "Frontend wait behavior for background remote `nnusd' jobs.
@@ -74,7 +75,7 @@ open and refresh commands to finish."
                  wait-empty)
           (const :tag "Wait on explicit open/refresh"
                  wait-explicit))
-  :group 'nnus)
+  :group 'nnus-ipc)
 
 (defvar nnus-ipc-event-functions nil
   "Abnormal hook run on unsolicited daemon `KIND = e' events.

@@ -31,6 +31,7 @@
 ;;; Code:
 
 (require 'browse-url)
+(require 'nnus-util)
 (require 'button)
 (require 'cl-lib)
 (require 'diff-mode)
@@ -44,8 +45,6 @@
 (require 'textui)
 (require 'wid-edit)
 
-(declare-function nnus-bug "nnus-group" ())
-(declare-function nnus-info-find-node "nnus-group" ())
 (declare-function nnus-summary-next-page "nnus-summary"
                   (&optional lines circular stop))
 (declare-function nnus-summary-prev-page "nnus-summary"
@@ -60,71 +59,70 @@
                   "nnus-summary" (aids fn))
 (declare-function nnus-summary--repaint-header-in-place
                   "nnus-summary" ())
-(defvar nnus-summary--mflag-saved)
 
 (defcustom nnus-article-display-buttonized t
   "When non-nil, highlight URLs and fold toggles as clickable buttons."
   :type 'boolean
-  :group 'nnus)
+  :group 'nnus-article)
 
 (defcustom nnus-article-fold-quotes t
   "When non-nil, initially fold long contiguous quoted passages."
   :type 'boolean
-  :group 'nnus)
+  :group 'nnus-article)
 
 (defcustom nnus-article-max-inline-bytes (* 1024 1024)
   "Byte threshold above which text or diff parts start folded."
   :type 'integer
-  :group 'nnus)
+  :group 'nnus-article)
 
 (defcustom nnus-article-max-diff-fontify-lines 2000
   "Maximum lines of a diff part highlighted synchronously."
   :type 'integer
-  :group 'nnus)
+  :group 'nnus-article)
 
 (defcustom nnus-article-image-max-rows 20
   "Maximum text rows allocated to an inline image part."
   :type 'integer
-  :group 'nnus)
+  :group 'nnus-article)
 
 (defcustom nnus-article-truncate-lines t
   "Keep `truncate-lines' enabled in `*nnus-article*' for raw diffs."
   :type 'boolean
-  :group 'nnus)
+  :group 'nnus-article)
 
 (defcustom nnus-article-date-user-format "%a, %b %d %Y %T %Z"
   "Time format string used by `nnus-article-date-user' (`W T s')."
   :type 'string
-  :group 'nnus)
+  :group 'nnus-article)
 
 (defcustom nnus-article-verbose-headers nil
   "When non-nil, permanently display all RFC 5322 headers (`W v')."
   :type 'boolean
-  :group 'nnus)
+  :group 'nnus-article)
 
 (defcustom nnus-article-emphasize nil
   "When non-nil, highlight `*bold*', `/italic/', and `_underline_'."
   :type 'boolean
-  :group 'nnus)
+  :group 'nnus-article)
 
 (defcustom nnus-article-proportional-fonts nil
   "When non-nil, use proportional fonts for rendered HTML prose."
   :type 'boolean
-  :group 'nnus)
+  :group 'nnus-article)
 
 (defcustom nnus-article-save-directory nil
   "Default directory when saving articles or MIME parts.
 When nil, default to the current `default-directory'."
   :type '(choice (const :tag "Current directory" nil)
                  directory)
-  :group 'nnus)
+  :group 'nnus-article)
 
 (defcustom nnus-mime-external-viewer nil
   "Optional external viewer command for MIME parts (`K e').
 When nil, look up `mailcap-mime-info' and fall back to `xdg-open'."
   :type '(choice (const :tag "Auto-detect viewer" nil)
                  string)
-  :group 'nnus)
+  :group 'nnus-mime)
 
 (defvar nnus-article-buffer-name "*nnus-article*"
   "Name of the nnus Article buffer.")
@@ -1364,7 +1362,7 @@ Signals `user-error' if no article is selected or under Summary point."
                               (eql (nnus-summary--row-aid row) aid)
                               (/= (logand
                                    (nnus-summary--row-mflags row)
-                                   nnus-summary--mflag-fetched)
+                                   nnus-mflag-fetched)
                                   0))))))))
       (unless same-p
         (with-current-buffer abuf
@@ -2303,7 +2301,7 @@ resolving PART.  Signals `user-error' if PART-NUM does not exist."
              (vector aid) (lambda (_old) new-mf))
           (nnus-summary--apply-local-mflags
            (vector aid)
-           (lambda (old) (logior old nnus-summary--mflag-saved))))))))
+           (lambda (old) (logior old nnus-mflag-saved))))))))
 
 (defun nnus-article--call-part-rpc (ctx op &rest extra)
   "Invoke `article.part' for CTX with operation OP and EXTRA params.
@@ -2852,7 +2850,7 @@ parts in the displayed article."
          (abuf (nth 1 ctx))
          (pid (plist-get (nth 1 pair) :id))
          (awin (or (get-buffer-window abuf t)
-                   (nnus-window--display-in-role abuf nil))))
+                   (nnus-window-display-in-role abuf nil))))
     (when (window-live-p awin)
       (select-window awin))
     (with-current-buffer abuf
@@ -3091,7 +3089,7 @@ At the end of the article, delegate to `nnus-summary-next-page' so
     (unless (buffer-live-p sum)
       (user-error "No summary buffer"))
     (let ((win (or (get-buffer-window sum t)
-                   (nnus-window--display-in-role sum nil))))
+                   (nnus-window-display-in-role sum nil))))
       (select-window win))))
 
 (defun nnus-article-describe-briefly ()

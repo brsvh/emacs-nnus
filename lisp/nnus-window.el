@@ -28,6 +28,7 @@
 ;;; Code:
 
 (require 'nnus-ipc)
+(require 'nnus-util)
 (require 'seq)
 (require 'subr-x)
 (require 'textui)
@@ -36,18 +37,18 @@
 (defcustom nnus-window-group-width 32
   "Column width of the left `*nnus-group*' pane when split."
   :type 'integer
-  :group 'nnus)
+  :group 'nnus-window)
 
 (defcustom nnus-window-refresh-delay 0.1
   "Coalescing delay in seconds for background view refreshes."
   :type 'number
-  :group 'nnus)
+  :group 'nnus-window)
 
 (defvar nnus-window--saved-config nil
   "Window configuration saved before entering nnus.")
 
 (defvar nnus-window--display-rule
-  '("\\`\\*nnus-" (nnus-window--display-in-role))
+  '("\\`\\*nnus-" (nnus-window-display-in-role))
   "Entry installed at the front of `display-buffer-alist'.")
 
 (defvar-local nnus-window-role nil
@@ -89,7 +90,7 @@ non-nil when the anchor was found.")
               (eq (window-parameter win 'nnus-role) role))
             (window-list frame 'no-minibuf)))
 
-(defun nnus-window--assign (win role buffer)
+(defun nnus-window-assign (win role buffer)
   "Display BUFFER in WIN and tag WIN with `nnus-role' ROLE."
   (set-window-dedicated-p win nil)
   (set-window-buffer win buffer)
@@ -175,12 +176,12 @@ non-nil when the anchor was found.")
            (set-window-parameter win 'nnus-role role)
            win)))))
 
-(defun nnus-window--display-in-role (buffer _alist)
+(defun nnus-window-display-in-role (buffer _alist)
   "Display nnus BUFFER in its role window for `display-buffer-alist'."
   (let* ((role (or (buffer-local-value 'nnus-window-role buffer)
                    'group))
          (win (nnus-window--ensure-role-window role)))
-    (nnus-window--assign win role buffer)))
+    (nnus-window-assign win role buffer)))
 
 (defun nnus-window--cancel-refresh-timer ()
   "Cancel any pending coalesced refresh timer for the current buffer."
@@ -282,7 +283,7 @@ window width.  Returns the opened buffer."
       (setq-local nnus-window-role role)
       (add-hook 'kill-buffer-hook
                 #'nnus-window--cancel-refresh-timer nil t))
-    (setq win (nnus-window--display-in-role buf nil))
+    (setq win (nnus-window-display-in-role buf nil))
     (select-window win)
     (textui-open buffer-name render-fn initial-state)
     buf))

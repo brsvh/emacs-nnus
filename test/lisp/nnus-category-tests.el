@@ -214,19 +214,19 @@
                 (nnus-agent-toggle-mark 1)
                 (should (/= (logand (nnus-summary--row-mflags
                                      (aref nnus-summary--rows 0))
-                                    nnus-summary--mflag-downloadable)
+                                    nnus-mflag-downloadable)
                             0))
                 ;; `J #' marks row 1 downloadable; `J M-#' clears it.
                 (nnus-agent-mark-article 1)
                 (should (/= (logand (nnus-summary--row-mflags
                                      (aref nnus-summary--rows 1))
-                                    nnus-summary--mflag-downloadable)
+                                    nnus-mflag-downloadable)
                             0))
                 (nnus-summary-previous-line 1)
                 (nnus-agent-unmark-article 1)
                 (should (= (logand (nnus-summary--row-mflags
                                     (aref nnus-summary--rows 1))
-                                   nnus-summary--mflag-downloadable)
+                                   nnus-mflag-downloadable)
                            0))
                 ;; `J c' marks unhandled articles (rows 1..3) read,
                 ;; sparing downloadable row 0!
@@ -238,7 +238,7 @@
                 (should (= (nnus-summary-expire-thread) 2))
                 (should (/= (logand (nnus-summary--row-mflags
                                      (aref nnus-summary--rows 0))
-                                    nnus-summary--mflag-expirable)
+                                    nnus-mflag-expirable)
                             0))
                 ;; `B e' and `B C-M-e' return jobs cleanly.
                 (let ((eres (nnus-summary-expire-articles-now)))

@@ -1,0 +1,162 @@
+;;; nnus-util.el --- Shared utilities and constants for nnus -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>
+
+;; This file is not part of GNU Emacs.
+
+;; This file is free software: you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published
+;; by the Free Software Foundation, either version 3 of the License,
+;; or (at your option) any later version.
+
+;; This file is distributed in the hope that it will be useful, but
+;; WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+;; General Public License for more details.
+
+;; You should have received a copy of the GNU General Public License
+;; along with this file.  If not, see <https://www.gnu.org/licenses/>.
+
+;;; Commentary:
+
+;; Base customization group hierarchy, shared article/thread flag
+;; bitmasks, and general commands shared across all nnus Lisp modules.
+
+;;; Code:
+
+;;;; Customization Groups
+
+(defgroup nnus nil
+  "Modern daemon-backed mail and news reader."
+  :group 'applications
+  :prefix "nnus-")
+
+(defgroup nnus-ipc nil
+  "Unix socket IPC settings for communicating with `nnusd'."
+  :group 'nnus
+  :prefix "nnus-")
+
+(defgroup nnus-window nil
+  "Role-based window layout and refresh settings for nnus."
+  :group 'nnus
+  :prefix "nnus-window-")
+
+(defgroup nnus-faces nil
+  "Faces used by nnus buffers."
+  :group 'nnus
+  :group 'faces
+  :prefix "nnus-")
+
+(defgroup nnus-group nil
+  "Group and Topic buffer settings for nnus."
+  :group 'nnus
+  :prefix "nnus-group-")
+
+(defgroup nnus-server nil
+  "Server and Browse buffer settings for nnus."
+  :group 'nnus
+  :prefix "nnus-server-")
+
+(defgroup nnus-summary nil
+  "Summary buffer threading, marks, and navigation settings."
+  :group 'nnus
+  :prefix "nnus-summary-")
+
+(defgroup nnus-article nil
+  "Article buffer display and washing settings for nnus."
+  :group 'nnus
+  :prefix "nnus-article-")
+
+(defgroup nnus-mime nil
+  "MIME part display, button, and saving settings for nnus."
+  :group 'nnus
+  :prefix "nnus-mime-")
+
+(defgroup nnus-agent nil
+  "Offline Agent policy, persistence, and expiry settings."
+  :group 'nnus
+  :prefix "nnus-")
+
+(defgroup nnus-search nil
+  "Full-text search and saved search group settings for nnus."
+  :group 'nnus
+  :prefix "nnus-search-")
+
+;;;; Shared User Options
+
+(defcustom nnus-expert-user nil
+  "When non-nil, skip confirmation prompts for destructive actions."
+  :type 'boolean
+  :group 'nnus)
+
+;;;; Wire Mark & Thread Flag Constants
+
+(defconst nnus-mflag-unread (ash 1 0)
+  "Article mark bit: unread.")
+
+(defconst nnus-mflag-ticked (ash 1 1)
+  "Article mark bit: ticked (`!').")
+
+(defconst nnus-mflag-dormant (ash 1 2)
+  "Article mark bit: dormant (`?').")
+
+(defconst nnus-mflag-sparse (ash 1 3)
+  "Article mark bit: sparse placeholder (`Q').")
+
+(defconst nnus-mflag-persistent (ash 1 4)
+  "Article mark bit: persistent (`*').")
+
+(defconst nnus-mflag-expirable (ash 1 5)
+  "Article mark bit: expirable (`E').")
+
+(defconst nnus-mflag-replied (ash 1 6)
+  "Article mark bit: replied (`A').")
+
+(defconst nnus-mflag-forwarded (ash 1 7)
+  "Article mark bit: forwarded (`F').")
+
+(defconst nnus-mflag-saved (ash 1 8)
+  "Article mark bit: saved (`S').")
+
+(defconst nnus-mflag-unseen (ash 1 9)
+  "Article mark bit: unseen in current session (`.').")
+
+(defconst nnus-mflag-processable (ash 1 10)
+  "Article mark bit: process-marked (`#').")
+
+(defconst nnus-mflag-killed (ash 1 11)
+  "Article mark bit: killed (`K').")
+
+(defconst nnus-mflag-downloadable (ash 1 12)
+  "Article mark bit: marked for offline download (`%').")
+
+(defconst nnus-mflag-fetched (ash 1 13)
+  "Article mark bit: full body cached locally.")
+
+(defconst nnus-tflag-last-child (ash 1 8)
+  "Thread flag bit: last sibling under its parent.")
+
+(defconst nnus-tflag-has-children (ash 1 9)
+  "Thread flag bit: node has child articles.")
+
+(defconst nnus-tflag-collapsed (ash 1 10)
+  "Thread flag bit: subthread is folded.")
+
+;;;; Shared Commands
+
+;;;###autoload
+(defun nnus-info-find-node ()
+  "Open the nnus Texinfo manual in Info."
+  (interactive)
+  (info "(nnus)"))
+
+;;;###autoload
+(defun nnus-bug ()
+  "Display instructions for reporting a bug in nnus."
+  (interactive)
+  (message
+   "Report nnus %s issues at https://github.com/brsvh/emacs-nnus"
+   (or (bound-and-true-p nnus-version) "0.1.0")))
+
+(provide 'nnus-util)
+;;; nnus-util.el ends here

@@ -27,6 +27,7 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'nnus-util)
 (require 'nnus-faces)
 (require 'nnus-ipc)
 (require 'nnus-window)
@@ -35,16 +36,10 @@
 (require 'textui)
 (require 'wid-edit)
 
-(declare-function nnus-bug "nnus-group" ())
-(declare-function nnus-info-find-node "nnus-group" ())
 
 (defconst nnus-category-buffer-name "*nnus-category*"
   "Name of the nnus declarative Agent category buffer.")
 
-(defcustom nnus-expert-user nil
-  "When non-nil, skip confirmation prompts for destructive actions."
-  :type 'boolean
-  :group 'nnus)
 
 (defvar nnus-plugged t
   "Non-nil when nnus is plugged (online) and allowed to use network.")
@@ -443,7 +438,7 @@ With numeric prefix ARG, plug when positive and unplug otherwise."
   (let ((cbuf (current-buffer))
         (gbuf (get-buffer "*nnus-group*")))
     (when (buffer-live-p gbuf)
-      (let ((win (nnus-window--display-in-role gbuf nil)))
+      (let ((win (nnus-window-display-in-role gbuf nil)))
         (select-window win)))
     (when (buffer-live-p cbuf)
       (kill-buffer cbuf))))

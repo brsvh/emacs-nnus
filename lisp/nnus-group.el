@@ -28,6 +28,7 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'nnus-util)
 (require 'info)
 (require 'nnus-category)
 (require 'nnus-faces)
@@ -67,12 +68,12 @@
 (defcustom nnus-group-default-level 5
   "Default maximum subscription level listed in `*nnus-group*'."
   :type 'integer
-  :group 'nnus)
+  :group 'nnus-group)
 
 (defcustom nnus-group-show-descriptions t
   "When non-nil, display group descriptions when window width allows."
   :type 'boolean
-  :group 'nnus)
+  :group 'nnus-group)
 
 (defcustom nnus-group-sort-default "alphabet"
   "Default sort key used by `nnus-group-sort-groups'."
@@ -82,12 +83,12 @@
                  (const "level")
                  (const "method")
                  (const "rank"))
-  :group 'nnus)
+  :group 'nnus-group)
 
 (defcustom nnus-group-confirm-clear-data t
   "When non-nil, prompt interactively before clearing all group marks."
   :type 'boolean
-  :group 'nnus)
+  :group 'nnus-group)
 
 (defvar-local nnus-group--rows nil
   "List of positional group row vectors currently displayed.")
@@ -1017,16 +1018,6 @@ With prefix argument REFRESH, force a server `LIST NEWSGROUPS' query."
   (interactive)
   (message "nnus %s" (or (bound-and-true-p nnus-version) "0.1.0")))
 
-(defun nnus-info-find-node ()
-  "Open the nnus Texinfo manual in Info."
-  (interactive)
-  (info "(nnus)"))
-
-(defun nnus-bug ()
-  "Display instructions for reporting a bug in nnus."
-  (interactive)
-  (message "Report nnus %s issues at https://github.com/brsvh/emacs-nnus"
-           (or (bound-and-true-p nnus-version) "0.1.0")))
 
 (defun nnus-symbolic-argument (char)
   "Read symbolic prefix CHAR and execute the following key command."
@@ -1057,7 +1048,7 @@ When SELECT-FIRST is non-nil, auto-display the landing article."
              (buffer-live-p existing)
              (eql (buffer-local-value 'nnus-summary--gid existing)
                   gid))
-        (let ((win (nnus-window--display-in-role existing nil)))
+        (let ((win (nnus-window-display-in-role existing nil)))
           (select-window win)
           existing)
       (let ((sel (nnus-summary-resolve-selection

@@ -25,11 +25,7 @@
 
 ;;; Code:
 
-(defgroup nnus-faces nil
-  "Faces used by nnus buffers."
-  :group 'nnus
-  :group 'faces
-  :prefix "nnus-")
+(require 'nnus-util)
 
 (defface nnus-header
   '((t :inherit bold))
