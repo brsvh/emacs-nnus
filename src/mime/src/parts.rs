@@ -174,16 +174,18 @@ pub fn split_text_into_parts(
             if !is_encrypted {
                 append_noquote(noquote_out, &block);
             }
-            parts.push(make_text_part(
-                next_id,
-                PartKind::Text,
-                mime,
-                charset_orig,
-                None,
-                false,
-                (idx - start) as u32,
-                block,
-            ));
+            parts.push(
+                TextPartSpec {
+                    kind: PartKind::Text,
+                    mime,
+                    charset_orig,
+                    depth: None,
+                    fold: false,
+                    lines: (idx - start) as u32,
+                    text: block,
+                }
+                .build(next_id),
+            );
             continue;
         }
 
@@ -286,16 +288,18 @@ pub fn split_text_into_parts(
         if line == "-- " || (line == "--" && idx + 1 < lines.len()) {
             let sig = lines[idx..].join("\n");
             let sig_lines = (lines.len() - idx) as u32;
-            parts.push(make_text_part(
-                next_id,
-                PartKind::Signature,
-                mime,
-                charset_orig,
-                None,
-                false,
-                sig_lines,
-                sig,
-            ));
+            parts.push(
+                TextPartSpec {
+                    kind: PartKind::Signature,
+                    mime,
+                    charset_orig,
+                    depth: None,
+                    fold: false,
+                    lines: sig_lines,
+                    text: sig,
+                }
+                .build(next_id),
+            );
             break;
         }
 
@@ -313,16 +317,18 @@ pub fn split_text_into_parts(
             }
             let block = lines[start..idx].join("\n");
             append_noquote(noquote_out, &block);
-            parts.push(make_text_part(
-                next_id,
-                PartKind::Diff,
-                "text/x-diff",
-                charset_orig,
-                None,
-                false,
-                (idx - start) as u32,
-                block,
-            ));
+            parts.push(
+                TextPartSpec {
+                    kind: PartKind::Diff,
+                    mime: "text/x-diff",
+                    charset_orig,
+                    depth: None,
+                    fold: false,
+                    lines: (idx - start) as u32,
+                    text: block,
+                }
+                .build(next_id),
+            );
             continue;
         }
 
@@ -339,16 +345,18 @@ pub fn split_text_into_parts(
             }
             let block = lines[start..idx].join("\n");
             append_noquote(noquote_out, &block);
-            parts.push(make_text_part(
-                next_id,
-                PartKind::Code,
-                mime,
-                charset_orig,
-                None,
-                false,
-                (idx - start) as u32,
-                block,
-            ));
+            parts.push(
+                TextPartSpec {
+                    kind: PartKind::Code,
+                    mime,
+                    charset_orig,
+                    depth: None,
+                    fold: false,
+                    lines: (idx - start) as u32,
+                    text: block,
+                }
+                .build(next_id),
+            );
             continue;
         }
 
@@ -366,16 +374,18 @@ pub fn split_text_into_parts(
             }
             let count = (idx - start) as u32;
             let block = lines[start..idx].join("\n");
-            parts.push(make_text_part(
-                next_id,
-                PartKind::Quote,
-                mime,
-                charset_orig,
-                Some(max_depth),
-                quote_fold && count >= 4,
-                count,
-                block,
-            ));
+            parts.push(
+                TextPartSpec {
+                    kind: PartKind::Quote,
+                    mime,
+                    charset_orig,
+                    depth: Some(max_depth),
+                    fold: quote_fold && count >= 4,
+                    lines: count,
+                    text: block,
+                }
+                .build(next_id),
+            );
             continue;
         }
 
@@ -395,16 +405,18 @@ pub fn split_text_into_parts(
             }
             let block = lines[start..idx].join("\n");
             append_noquote(noquote_out, &block);
-            parts.push(make_text_part(
-                next_id,
-                PartKind::Code,
-                mime,
-                charset_orig,
-                None,
-                false,
-                (idx - start) as u32,
-                block,
-            ));
+            parts.push(
+                TextPartSpec {
+                    kind: PartKind::Code,
+                    mime,
+                    charset_orig,
+                    depth: None,
+                    fold: false,
+                    lines: (idx - start) as u32,
+                    text: block,
+                }
+                .build(next_id),
+            );
             continue;
         }
 
@@ -432,50 +444,51 @@ pub fn split_text_into_parts(
         let block = lines[start..idx].join("\n");
         if !block.trim().is_empty() || parts.is_empty() {
             append_noquote(noquote_out, &block);
-            parts.push(make_text_part(
-                next_id,
-                PartKind::Text,
-                mime,
-                charset_orig,
-                None,
-                false,
-                (idx - start) as u32,
-                block,
-            ));
+            parts.push(
+                TextPartSpec {
+                    kind: PartKind::Text,
+                    mime,
+                    charset_orig,
+                    depth: None,
+                    fold: false,
+                    lines: (idx - start) as u32,
+                    text: block,
+                }
+                .build(next_id),
+            );
         }
     }
 
     parts
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper constructing decoded text ArticlePart"
-)]
-fn make_text_part(
-    next_id: &mut u32,
+struct TextPartSpec<'a> {
     kind: PartKind,
-    mime: &str,
-    charset_orig: Option<&str>,
+    mime: &'a str,
+    charset_orig: Option<&'a str>,
     depth: Option<u16>,
     fold: bool,
     lines: u32,
     text: String,
-) -> DecodedPart {
-    let id = *next_id;
-    *next_id += 1;
-    DecodedPart {
-        id,
-        kind,
-        mime: mime.to_owned(),
-        charset_orig: charset_orig.map(str::to_owned),
-        name: None,
-        depth,
-        fold,
-        lines: Some(lines),
-        width: None,
-        height: None,
-        payload: PartPayload::Text(text),
+}
+
+impl TextPartSpec<'_> {
+    fn build(self, next_id: &mut u32) -> DecodedPart {
+        let id = *next_id;
+        *next_id += 1;
+        DecodedPart {
+            id,
+            kind: self.kind,
+            mime: self.mime.to_owned(),
+            charset_orig: self.charset_orig.map(str::to_owned),
+            name: None,
+            depth: self.depth,
+            fold: self.fold,
+            lines: Some(self.lines),
+            width: None,
+            height: None,
+            payload: PartPayload::Text(self.text),
+        }
     }
 }
 

@@ -116,6 +116,10 @@ EXTRA_DIST = \
 	src/index/src/error.rs \
 	src/index/src/lib.rs \
 	src/index/src/query.rs \
+	src/index/src/query/collectors.rs \
+	src/index/src/query/eval.rs \
+	src/index/src/query/parser.rs \
+	src/index/src/query/tests.rs \
 	src/index/src/schema.rs \
 	src/index/src/tokenizer.rs \
 	src/index/src/worker.rs \
@@ -129,6 +133,12 @@ EXTRA_DIST = \
 	src/mime/src/lib.rs \
 	src/mime/src/parts.rs \
 	src/mime/src/wash.rs \
+	src/mime/src/wash/dates.rs \
+	src/mime/src/wash/decode.rs \
+	src/mime/src/wash/headers.rs \
+	src/mime/src/wash/outlook.rs \
+	src/mime/src/wash/tests.rs \
+	src/mime/src/wash/text.rs \
 	src/nntp/Cargo.toml \
 	src/nntp/src/lib.rs \
 	src/nntp/src/overview.rs \
@@ -136,6 +146,11 @@ EXTRA_DIST = \
 	src/nntp/src/pool.rs \
 	src/nntp/src/tls.rs \
 	src/nntp/src/transport.rs \
+	src/nntp/src/transport/commands.rs \
+	src/nntp/src/transport/handshake.rs \
+	src/nntp/src/transport/stream.rs \
+	src/nntp/src/transport/tests.rs \
+	src/nntp/src/transport/wire.rs \
 	src/pack/Cargo.toml \
 	src/pack/src/compact.rs \
 	src/pack/src/dict.rs \
