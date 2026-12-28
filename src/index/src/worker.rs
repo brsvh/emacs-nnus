@@ -42,7 +42,9 @@ use crate::query::{
     SearchOutcome, SearchRequest, SearchScope, execute_search,
     parse_search_query,
 };
-use crate::schema::{IndexSchema, TIER_BODY, TIER_HEADER};
+use crate::schema::{
+    IndexSchema, MCLASS_UNKNOWN, TIER_BODY, TIER_HEADER,
+};
 use crate::tokenizer::{
     extract_searchable_body, register_tokenizers,
 };
@@ -338,6 +340,37 @@ impl SearchIndex {
         store: &StoreReader,
         force_merge: bool,
     ) -> Result<SyncIndexReport, IndexError> {
+        self.sync_from_queue_inner(store, force_merge, None, 1)
+    }
+
+    /// Like [`SearchIndex::sync_from_queue`], checking `cancel`
+    /// between batches so daemon shutdown stops promptly without
+    /// spawning excess indexing threads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError`] on SQLite, pack, or Tantivy failure.
+    pub fn sync_from_queue_cancellable(
+        &self,
+        store: &StoreReader,
+        force_merge: bool,
+        cancel: &AtomicBool,
+    ) -> Result<SyncIndexReport, IndexError> {
+        self.sync_from_queue_inner(
+            store,
+            force_merge,
+            Some(cancel),
+            1,
+        )
+    }
+
+    fn sync_from_queue_inner(
+        &self,
+        store: &StoreReader,
+        force_merge: bool,
+        cancel: Option<&AtomicBool>,
+        writer_threads: usize,
+    ) -> Result<SyncIndexReport, IndexError> {
         let _guard = match self.writer_lock.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
@@ -351,6 +384,9 @@ impl SearchIndex {
         let mut idx_writer: Option<IndexWriter> = None;
 
         loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                break;
+            }
             let cur_seq = self.applied_seq();
             let batch = store
                 .index_queue_after(cur_seq, QUEUE_BATCH_LIMIT)?;
@@ -379,8 +415,10 @@ impl SearchIndex {
             let iw = match idx_writer {
                 Some(ref mut w) => w,
                 None => {
-                    let w =
-                        self.index.writer(INCREMENTAL_WRITER_HEAP)?;
+                    let w = self.index.writer_with_num_threads(
+                        writer_threads.max(1),
+                        INCREMENTAL_WRITER_HEAP,
+                    )?;
                     idx_writer.insert(w)
                 }
             };
@@ -438,12 +476,16 @@ impl SearchIndex {
             }
         }
 
-        if force_merge {
+        if force_merge
+            && !cancel.is_some_and(|c| c.load(Ordering::Acquire))
+        {
             let iw = match idx_writer {
                 Some(ref mut w) => w,
                 None => {
-                    let w =
-                        self.index.writer(INCREMENTAL_WRITER_HEAP)?;
+                    let w = self.index.writer_with_num_threads(
+                        writer_threads.max(1),
+                        INCREMENTAL_WRITER_HEAP,
+                    )?;
                     idx_writer.insert(w)
                 }
             };
@@ -471,8 +513,13 @@ impl SearchIndex {
         store: &StoreReader,
         force_merge: bool,
     ) -> Result<RebuildIndexReport, IndexError> {
-        let Some(report) =
-            self.rebuild_full_inner(store, force_merge, false)?
+        let Some(report) = self.rebuild_full_inner(
+            store,
+            force_merge,
+            false,
+            None,
+            None,
+        )?
         else {
             return Ok(RebuildIndexReport {
                 docs_indexed: 0,
@@ -499,11 +546,16 @@ impl SearchIndex {
         store: &StoreReader,
         force_merge: bool,
         only_if_needed: bool,
+        cancel: Option<&AtomicBool>,
+        writer_threads: Option<usize>,
     ) -> Result<Option<RebuildIndexReport>, IndexError> {
         let _guard = match self.writer_lock.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Ok(None);
+        }
         if only_if_needed
             && !self.needs_rebuild.load(Ordering::Acquire)
         {
@@ -526,8 +578,13 @@ impl SearchIndex {
             None
         };
 
-        let mut iw: IndexWriter =
-            self.index.writer(REBUILD_WRITER_HEAP)?;
+        let mut iw: IndexWriter = match writer_threads {
+            Some(n) => self.index.writer_with_num_threads(
+                n.max(1),
+                REBUILD_WRITER_HEAP,
+            )?,
+            None => self.index.writer(REBUILD_WRITER_HEAP)?,
+        };
         iw.delete_all_documents()?;
 
         let mut pack_cache = PackReaderCache::new();
@@ -537,6 +594,10 @@ impl SearchIndex {
         let mut rows = first_batch;
 
         while !rows.is_empty() {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                drop(iw);
+                return Ok(None);
+            }
             let batch_len = rows.len();
             for row in &rows {
                 after_aid = row.aid.get();
@@ -568,6 +629,11 @@ impl SearchIndex {
             )?;
         }
 
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            drop(iw);
+            return Ok(None);
+        }
+
         let mut prepared = iw.prepare_commit()?;
         let payload =
             serde_json::to_string(&CommitPayload { seq: high_seq })?;
@@ -576,15 +642,22 @@ impl SearchIndex {
         let _ = iw.wait_merging_threads();
 
         if force_merge {
-            let mut mw: IndexWriter =
-                self.index.writer(INCREMENTAL_WRITER_HEAP)?;
+            let mut mw: IndexWriter = match writer_threads {
+                Some(n) => self.index.writer_with_num_threads(
+                    n.max(1),
+                    INCREMENTAL_WRITER_HEAP,
+                )?,
+                None => self.index.writer(INCREMENTAL_WRITER_HEAP)?,
+            };
             merge_all_segments(&self.index, &self.reader, &mut mw)?;
             let _ = mw.wait_merging_threads();
         } else {
             self.reader.reload()?;
-            if let Ok(mw) = self
-                .index
-                .writer::<TantivyDocument>(INCREMENTAL_WRITER_HEAP)
+            if let Ok(mw) =
+                self.index.writer_with_num_threads::<TantivyDocument>(
+                    1,
+                    INCREMENTAL_WRITER_HEAP,
+                )
             {
                 let _ = mw.garbage_collect_files().wait();
             }
@@ -661,15 +734,53 @@ impl SearchIndex {
         &self,
         store: &StoreReader,
     ) -> Result<SyncIndexReport, IndexError> {
+        self.recover_or_sync_inner(store, None, None)
+    }
+
+    /// Background daemon variant of [`SearchIndex::recover_or_sync`]
+    /// constrained to a single indexing thread and checking `cancel`
+    /// between batches.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError`] on SQLite, pack, or Tantivy failure.
+    pub fn recover_or_sync_cancellable(
+        &self,
+        store: &StoreReader,
+        cancel: &AtomicBool,
+    ) -> Result<SyncIndexReport, IndexError> {
+        self.recover_or_sync_inner(store, Some(cancel), Some(1))
+    }
+
+    fn recover_or_sync_inner(
+        &self,
+        store: &StoreReader,
+        cancel: Option<&AtomicBool>,
+        writer_threads: Option<usize>,
+    ) -> Result<SyncIndexReport, IndexError> {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Ok(SyncIndexReport {
+                applied_seq: self.applied_seq(),
+                ..SyncIndexReport::default()
+            });
+        }
         if self.needs_rebuild() {
             let has_articles =
                 !store.index_articles_batch(0, 1)?.is_empty();
             if has_articles {
-                if let Some(rep) =
-                    self.rebuild_full_inner(store, false, true)?
-                {
-                    let sync_rep =
-                        self.sync_from_queue(store, false)?;
+                if let Some(rep) = self.rebuild_full_inner(
+                    store,
+                    false,
+                    true,
+                    cancel,
+                    writer_threads,
+                )? {
+                    let sync_rep = self.sync_from_queue_inner(
+                        store,
+                        false,
+                        cancel,
+                        writer_threads.unwrap_or(1),
+                    )?;
                     return Ok(SyncIndexReport {
                         entries_processed: rep.docs_indexed
                             + sync_rep.entries_processed,
@@ -681,11 +792,22 @@ impl SearchIndex {
                         applied_seq: sync_rep.applied_seq,
                     });
                 }
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return Ok(SyncIndexReport {
+                        applied_seq: self.applied_seq(),
+                        ..SyncIndexReport::default()
+                    });
+                }
             } else {
                 self.needs_rebuild.store(false, Ordering::Release);
             }
         }
-        self.sync_from_queue(store, false)
+        self.sync_from_queue_inner(
+            store,
+            false,
+            cancel,
+            writer_threads.unwrap_or(1),
+        )
     }
 }
 
@@ -803,6 +925,8 @@ fn build_document(
         for bit in mc.bit_positions() {
             doc.add_u64(schema.mclass, u64::from(bit));
         }
+    } else {
+        doc.add_u64(schema.mclass, MCLASS_UNKNOWN);
     }
 
     let mut indexed_body = false;
@@ -1217,11 +1341,24 @@ mod tests {
         let st_del = idx2.status(&reader)?;
         assert_eq!(st_del.docs, 2);
 
-        // 10. Full rebuild matches exact live document count.
+        // 10. Full rebuild matches exact live document count, and
+        //     unclassified overview rows index MCLASS_UNKNOWN (255).
         let rb = idx2.rebuild_full(&reader, true)?;
         let _ = writer.prune_index_queue(rb.applied_seq)?;
         assert_eq!(rb.docs_indexed, 2);
         assert_eq!(rb.bodies_indexed, 0);
+        let searcher = idx2.reader.searcher();
+        let unk_freq = searcher.doc_freq(&Term::from_field_u64(
+            idx2.schema.mclass,
+            MCLASS_UNKNOWN,
+        ))?;
+        assert_eq!(unk_freq, 1);
+
+        // 11. Cooperative cancellation exits cleanly without work.
+        let cancelled = AtomicBool::new(true);
+        let cancel_rep =
+            idx2.recover_or_sync_cancellable(&reader, &cancelled)?;
+        assert_eq!(cancel_rep.entries_processed, 0);
 
         let _ = writer.shutdown();
         let _ = fs::remove_dir_all(&dir);
