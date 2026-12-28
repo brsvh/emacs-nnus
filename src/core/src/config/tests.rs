@@ -420,3 +420,70 @@ fn maildir_server_config_validates_and_warns_on_nntp_maildir()
     );
     Ok(())
 }
+
+#[test]
+fn feeds_config_parses_validates_and_enforces_interval_floor()
+-> Result<(), CoreError> {
+    let raw = concat!(
+        "[[feeds]]\n",
+        "url = \"https://planet.emacslife.com/atom.xml\"\n",
+        "name = \"planet.emacslife\"\n",
+        "interval_secs = 60\n",
+        "level = 2\n",
+        "topic = \"News\"\n",
+        "\n",
+        "[[feeds]]\n",
+        "url = \"file:///var/local/sample.xml\"\n",
+        "interval_secs = 30\n",
+        "refresh_unread_on_update = true\n",
+    );
+    let cfg = NnusConfig::parse_toml(raw)?;
+    assert_eq!(cfg.feeds.len(), 2);
+
+    assert!(!cfg.feeds[0].is_local_source());
+    assert_eq!(
+        cfg.feeds[0].effective_interval_secs(),
+        MIN_REMOTE_FEED_INTERVAL_SECS
+    );
+    assert_eq!(cfg.feeds[0].effective_level(), 2);
+    assert!(!cfg.feeds[0].refresh_unread_on_update);
+
+    assert!(cfg.feeds[1].is_local_source());
+    assert_eq!(cfg.feeds[1].effective_interval_secs(), 30);
+    assert_eq!(cfg.feeds[1].effective_level(), 3);
+    assert!(cfg.feeds[1].refresh_unread_on_update);
+
+    let rendered = cfg.to_toml_string()?;
+    let reparsed = NnusConfig::parse_toml(&rendered)?;
+    assert_eq!(reparsed, cfg);
+
+    // Unsupported scheme rejected.
+    let bad_scheme = "[[feeds]]\nurl = \"ftp://example.org/rss\"\n";
+    assert!(NnusConfig::parse_toml(bad_scheme).is_err());
+
+    // Zero interval and out-of-range level rejected.
+    let bad_iv = concat!(
+        "[[feeds]]\n",
+        "url = \"https://example.org/rss\"\n",
+        "interval_secs = 0\n",
+    );
+    assert!(NnusConfig::parse_toml(bad_iv).is_err());
+    let bad_lv = concat!(
+        "[[feeds]]\n",
+        "url = \"https://example.org/rss\"\n",
+        "level = 10\n",
+    );
+    assert!(NnusConfig::parse_toml(bad_lv).is_err());
+
+    // Duplicate explicit names rejected.
+    let dup_name = concat!(
+        "[[feeds]]\n",
+        "url = \"https://a.example/feed\"\n",
+        "name = \"same\"\n",
+        "[[feeds]]\n",
+        "url = \"https://b.example/feed\"\n",
+        "name = \"same\"\n",
+    );
+    assert!(NnusConfig::parse_toml(dup_name).is_err());
+    Ok(())
+}

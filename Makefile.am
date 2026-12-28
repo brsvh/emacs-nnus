@@ -96,6 +96,7 @@ EXTRA_DIST = \
 	src/core/src/config.rs \
 	src/core/src/config/agent.rs \
 	src/core/src/config/auth.rs \
+	src/core/src/config/feed.rs \
 	src/core/src/config/general.rs \
 	src/core/src/config/redacted.rs \
 	src/core/src/config/server.rs \
@@ -174,6 +175,15 @@ EXTRA_DIST = \
 	src/daemon/src/views/thread.rs \
 	src/daemon/src/views/thread_edit.rs \
 	src/daemon/src/views/window.rs \
+	src/feed/Cargo.toml \
+	src/feed/src/discover.rs \
+	src/feed/src/error.rs \
+	src/feed/src/http.rs \
+	src/feed/src/lib.rs \
+	src/feed/src/opml.rs \
+	src/feed/src/parse.rs \
+	src/feed/src/ssrf.rs \
+	src/feed/src/synth.rs \
 	src/index/Cargo.toml \
 	src/index/src/error.rs \
 	src/index/src/lib.rs \

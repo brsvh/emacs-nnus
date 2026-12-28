@@ -96,6 +96,15 @@ overview_depth = 0
 # delete_mode = "trash-flag"  # "trash-flag" or "unlink"
 # body_storage = "maildir"
 
+# Declarative RSS / Atom / JSON Feed subscriptions (commented out):
+# [[feeds]]
+# url = "https://planet.emacslife.com/atom.xml"
+# name = "Planet Emacsen"
+# interval_secs = 900
+# level = 3
+# topic = "Feeds"
+# refresh_unread_on_update = false
+
 # Public mailing-list bridge (anonymous STARTTLS + RFC 8054 DEFLATE).
 [servers.gmane]
 kind = "nntp"

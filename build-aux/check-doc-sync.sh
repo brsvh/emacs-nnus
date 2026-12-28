@@ -130,7 +130,7 @@ check_items_in_texi "SQLite table" "$TMP_DIR/tables.txt" \
 
 # 5. All config.toml fields -> doc/config-ref.texi, nnus-config.5, example
 awk '
-  /pub struct (GeneralConfig|ServerConfig)[[:space:]]*\{/ ||
+  /pub struct (GeneralConfig|ServerConfig|FeedConfig)[[:space:]]*\{/ ||
   /pub struct (AgentConfig|AgentCategoryConfig)[[:space:]]*\{/ {
     in_st = 1
     next
@@ -147,6 +147,7 @@ awk '
   }
 ' "$SRC_ROOT/src/core/src/config/general.rs" \
   "$SRC_ROOT/src/core/src/config/server.rs" \
+  "$SRC_ROOT/src/core/src/config/feed.rs" \
   "$SRC_ROOT/src/core/src/config/agent.rs" >"$TMP_DIR/cfg_raw.txt"
 awk '
   /pub enum AuthConfig[[:space:]]*\{/ {

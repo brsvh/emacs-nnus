@@ -269,6 +269,36 @@ required
 .BR username ,
 and
 .BR mode .
+.SH FEEDS SECTION
+Each
+.B [[feeds]]
+table declares a syndicated RSS, Atom, or JSON Feed subscription
+managed under the built-in
+.B feeds
+server:
+.TP
+.B url
+Required feed URL (\fBhttps://\fR, \fBhttp://\fR, explicit
+\fBfile://\fR, or absolute/\fB~/\fR path).  HTML pages support
+\fB<link rel="alternate">\fR discovery while rejecting redirects or
+discovered links to \fBfile://\fR, loopback, or private IP ranges.
+.TP
+.B name
+Optional logical group name overriding the discovered feed title.
+.TP
+.B interval_secs
+Optional integer poll interval in seconds (default \fB900\fR; remote
+HTTP(S) feeds enforce a 900-second minimum floor).
+.TP
+.B level
+Optional subscription level (\fB1..=9\fR, default \fB3\fR).
+.TP
+.B topic
+Optional Group-buffer topic name for this feed.
+.TP
+.B refresh_unread_on_update
+Boolean (default \fBfalse\fR).  Keep read entries read when an entry's
+content changes and writes a new \fBarticle_rev\fR revision.
 .SH FILES
 .TP
 .I $XDG_CONFIG_HOME/nnus/config.toml

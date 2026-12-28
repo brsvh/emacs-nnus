@@ -275,6 +275,45 @@ Optional @code{[servers.@var{name}.auth]} table specifying the
 pluggable credential provider (@pxref{Credential Provider Reference}).
 @end vtable
 
+@subheading Declarative Feed Subscriptions (@code{[[feeds]]})
+@cindex feeds configuration
+@cindex RSS, Atom, and JSON Feed config
+
+  Each @code{[[feeds]]} array-of-tables entry declares a syndicated
+RSS, Atom, or JSON Feed subscription synchronized under the built-in
+@code{feeds} server on daemon startup and @code{server.reload}:
+
+@vtable @code
+@item url
+Required string: @code{https://}, @code{http://}, or explicit local
+@code{file://} / absolute / @file{~/} path (HTML pages automatically
+discover @code{<link rel="alternate">} feed URLs while blocking
+cross-scheme redirects to @code{file://}, loopback, or private IP
+ranges).
+
+@item name
+Optional string overriding the discovered feed title as the logical
+group name.
+
+@item interval_secs
+Optional integer poll interval in seconds (default @code{900}; remote
+@code{http(s)://} feeds enforce a @code{900}-second floor, whereas
+local files allow smaller intervals).
+
+@item level
+Optional integer subscription level (@code{1}--@code{9}, default
+@code{3}).
+
+@item topic
+Optional string topic name assigning the feed group into a Group-buffer
+topic.
+
+@item refresh_unread_on_update
+Boolean (default @code{false}).  When @code{false}, updated feed
+entries record a new revision in @code{article_rev} without clearing
+the user's existing @code{Read} mark.
+@end vtable
+
   Any @code{[servers.@var{name}]} table may also set per-server
 overrides for @code{idle_timeout_secs}, @code{io_timeout_secs},
 @code{active_refresh}, @code{active_ttl_secs},

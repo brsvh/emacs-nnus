@@ -64,13 +64,15 @@ pub use config::{
     DEFAULT_AGENT_RECENT_COUNT, DEFAULT_AUTH_TIMEOUT_SECS,
     DEFAULT_DESCRIPTION_TTL_SECS, DEFAULT_EXPIRABLE_WAIT_DAYS,
     DEFAULT_EXPIRE_READ_DAYS, DEFAULT_EXPIRE_UNREAD_DAYS,
-    DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_IO_TIMEOUT_SECS,
-    DEFAULT_LOCAL_MAX_CONNS, DEFAULT_OVERVIEW_DEPTH,
-    DEFAULT_REMOTE_MAX_CONNS, GeneralConfig, MAX_AUTH_TIMEOUT_SECS,
-    MAX_SERVER_CONNS, MaildirDeleteMode, MaildirLayout, NnusConfig,
-    RedactedAuthConfig, RedactedServerConfig, RefreshPolicy,
-    ServerConfig, ServerKind, TlsMode, is_disallowed_tmp_path,
-    is_loopback_host, validate_category_name, validate_server_name,
+    DEFAULT_FEED_INTERVAL_SECS, DEFAULT_IDLE_TIMEOUT_SECS,
+    DEFAULT_IO_TIMEOUT_SECS, DEFAULT_LOCAL_MAX_CONNS,
+    DEFAULT_OVERVIEW_DEPTH, DEFAULT_REMOTE_MAX_CONNS, FeedConfig,
+    GeneralConfig, MAX_AUTH_TIMEOUT_SECS, MAX_FEED_BACKOFF_SECS,
+    MAX_SERVER_CONNS, MIN_REMOTE_FEED_INTERVAL_SECS,
+    MaildirDeleteMode, MaildirLayout, NnusConfig, RedactedAuthConfig,
+    RedactedServerConfig, RefreshPolicy, ServerConfig, ServerKind,
+    TlsMode, is_disallowed_tmp_path, is_loopback_host,
+    validate_category_name, validate_server_name,
 };
 pub use error::CoreError;
 pub use ids::{Aid, Epoch, GroupId, PackId, PackLoc, ServerId};

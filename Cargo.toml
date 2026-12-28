@@ -20,13 +20,23 @@ license = "GPL-3.0-or-later"
 [workspace.dependencies]
 ammonia = "4"
 encoding_rs = "0.8"
+feed-rs = "2"
 flate2 = { version = "1", default-features = false, features = [
   "rust_backend",
 ] }
 html2text = "0.17"
+html5ever = "0.40"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false, features = [
+  "client",
+  "http1",
+] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 libc = "0.2"
 mail-parser = { version = "1.1", features = ["full_encoding"] }
 nnus-core = { path = "src/core" }
+nnus-feed = { path = "src/feed" }
 nnus-index = { path = "src/index" }
 nnus-maildir = { path = "src/maildir" }
 nnus-mime = { path = "src/mime" }
@@ -37,6 +47,7 @@ nnus-store = { path = "src/store" }
 nnus-sync = { path = "src/sync" }
 nnus-test-support = { path = "test/support" }
 nnus-thread = { path = "src/thread" }
+quick-xml = "0.41"
 rcgen = { version = "0.13", default-features = false, features = [
   "pem",
   "ring",
@@ -84,6 +95,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
   "env-filter",
   "fmt",
 ] }
+url = "2.5"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 zeroize = "1"
 zstd = { version = "0.13", default-features = false, features = [

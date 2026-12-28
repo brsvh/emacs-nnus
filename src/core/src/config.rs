@@ -17,6 +17,7 @@
 
 mod agent;
 mod auth;
+mod feed;
 mod general;
 mod redacted;
 mod server;
@@ -33,6 +34,10 @@ use crate::CoreError;
 
 pub use agent::{AgentCategoryConfig, AgentConfig, AgentFetchMode};
 pub use auth::{AuthConfig, AuthMode, CommandOutputFormat};
+pub use feed::{
+    DEFAULT_FEED_INTERVAL_SECS, FeedConfig, MAX_FEED_BACKOFF_SECS,
+    MIN_REMOTE_FEED_INTERVAL_SECS,
+};
 pub use general::{
     BackgroundAuthPolicy, BodyStorage, DEFAULT_ACTIVE_TTL_SECS,
     DEFAULT_AGENT_CATEGORY, DEFAULT_AGENT_RECENT_COUNT,
@@ -67,6 +72,9 @@ pub struct NnusConfig {
     /// Named server definitions keyed by server name.
     #[serde(default)]
     pub servers: BTreeMap<String, ServerConfig>,
+    /// Declarative RSS / Atom / JSON Feed subscriptions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub feeds: Vec<FeedConfig>,
 }
 
 impl NnusConfig {
@@ -114,6 +122,19 @@ impl NnusConfig {
         for (name, srv) in &self.servers {
             validate_server_name(name)?;
             srv.validate(name, &self.general)?;
+        }
+        let mut seen_feed_names =
+            std::collections::BTreeSet::<&str>::new();
+        for (idx, feed) in self.feeds.iter().enumerate() {
+            feed.validate(idx)?;
+            if let Some(ref name) = feed.name
+                && !seen_feed_names.insert(name.trim())
+            {
+                return Err(CoreError::InvalidConfig(format!(
+                    "duplicate feeds[].name '{}'",
+                    name.trim()
+                )));
+            }
         }
         self.agent.validate()?;
         Ok(())
