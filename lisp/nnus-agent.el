@@ -170,7 +170,9 @@ Optional prefix ARG selects target groups via process/prefix rules."
 
 ;;;###autoload
 (defun nnus-agent-fetch-session ()
-  "Fetch policy-eligible and downloadable bodies across all groups."
+  "Fetch policy-eligible and downloadable bodies across all groups.
+Starts an asynchronous background `agent.fetch' job in `nnusd' and
+returns immediately without blocking Emacs."
   (interactive)
   (let* ((res (car (nnus-ipc-call
                     "agent.fetch"
@@ -190,7 +192,9 @@ Optional prefix ARG selects target groups via process/prefix rules."
 ;;;###autoload
 (defun nnus-agent-fetch-groups (&optional arg)
   "Fetch policy-eligible bodies for process/prefix target groups (`J u').
-Optional prefix ARG selects target groups via process/prefix rules."
+Optional prefix ARG selects target groups via process/prefix rules.
+Starts an asynchronous background `agent.fetch' job in `nnusd' and
+returns immediately without blocking Emacs."
   (interactive "P")
   (let* ((gids (nnus-group-work-groups arg))
          (res (car (nnus-ipc-call

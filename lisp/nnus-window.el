@@ -35,12 +35,16 @@
 (require 'wid-edit)
 
 (defcustom nnus-window-group-width 32
-  "Column width of the left `*nnus-group*' pane when split."
+  "Column width of the left `*nnus-group*' pane when split.
+Used by `nnus-window-open-role' when arranging the group and
+summary/article panes side by side."
   :type 'integer
   :group 'nnus-window)
 
 (defcustom nnus-window-refresh-delay 0.1
-  "Coalescing delay in seconds for background view refreshes."
+  "Coalescing delay in seconds for background view refreshes.
+Multiple daemon push events arriving within this window collapse into
+a single anchor-preserving `textui-refresh' to keep typing responsive."
   :type 'number
   :group 'nnus-window)
 

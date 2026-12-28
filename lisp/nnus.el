@@ -26,8 +26,15 @@
 
 ;;; Commentary:
 
-;; Entrypoint for nnus, a lightweight GNU Emacs frontend backed by the
-;; external `nnusd' daemon.
+;; Top-level entry point for nnus, a lightweight GNU Emacs mail and
+;; news reader frontend backed by the external `nnusd' daemon.
+;;
+;; This library loads the subsystem modules (`nnus-group',
+;; `nnus-summary', `nnus-article', `nnus-mime', `nnus-server',
+;; `nnus-topic', `nnus-agent', `nnus-search', `nnus-ipc',
+;; `nnus-window', `nnus-faces', `nnus-util'), registers the global
+;; `nnus-user-agent' mail user agent, and provides `nnus',
+;; `nnus-check-env', `nnus-ping', and `nnus-version'.
 
 ;;; Code:
 
@@ -58,12 +65,16 @@
   "Functions expected from `yibie/textui' when loaded.")
 
 (defcustom nnus-ctl-program "nnusctl"
-  "Name or file path of the `nnusctl' control executable."
+  "Name or file path of the `nnusctl' control executable.
+Invoked by `nnus-check-env' to probe XDG paths, `tmpfs' staging
+eligibility, `FS_NOCOMP_FL', SQLite, and GnuPG availability."
   :type 'string
   :group 'nnus)
 
 (defcustom nnus-daemon-program "nnusd"
-  "Name or file path of the `nnusd' daemon executable."
+  "Name or file path of the `nnusd' daemon executable.
+Started automatically when `nnus-ipc-auto-start' is non-nil and
+the Unix domain socket is absent."
   :type 'string
   :group 'nnus)
 

@@ -21,6 +21,11 @@
 
 ;; Full-text Tantivy search commands across Group (`G G', `G g'),
 ;; Server (`G'), and Summary (`/ b', `/ h', `C-c C-p', `A W').
+;;
+;; All queries execute locally against `nnusd' via `search.query' and
+;; `search.save' without downloading uncached bodies; persisted search
+;; groups live under the built-in `local' server and support warping
+;; back to the origin group (`A W') and cross-group mark routing.
 
 ;;; Code:
 
@@ -42,7 +47,7 @@
 
 (defun nnus-search--group-scope-at-point (&optional arg)
   "Resolve `(SCOPE . MARKED-GIDS)' for Group search commands with ARG.
-Prefix ARG searches all groups.  Otherwise uses `#` process-marked
+Prefix ARG searches all groups.  Otherwise uses `#' process-marked
 groups, the topic subtree when point is on a topic heading, the group
 at point, or all groups if none applies."
   (let ((marked (nnus-group-marked-gids)))

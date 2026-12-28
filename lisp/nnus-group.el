@@ -941,7 +941,8 @@ Optional prefix ARG is forwarded to level-based selectors."
 
 (defun nnus-group-describe-group (&optional refresh)
   "Display the description of the group at point.
-With prefix argument REFRESH, re-fetch descriptions from the server."
+With prefix argument REFRESH, force a non-blocking background
+`LIST NEWSGROUPS' refresh job and update when daemon events arrive."
   (interactive "P")
   (let ((row (nnus-group--row-at-point)))
     (unless row
@@ -1005,7 +1006,8 @@ Returns the count of updated groups."
 
 (defun nnus-group-describe-all-groups (&optional refresh)
   "Fetch descriptions for all groups and display them.
-With prefix argument REFRESH, force a server `LIST NEWSGROUPS' query."
+With prefix argument REFRESH, dispatch a non-blocking background
+`LIST NEWSGROUPS' job and refresh `*nnus-group*' asynchronously."
   (interactive "P")
   (let* ((res (car (nnus-ipc-call
                     "group.describe"
@@ -1808,7 +1810,9 @@ Optional prefix ARG selects target groups via process/prefix rules."
 ;;;###autoload
 (defun nnus-group-expire-articles (&optional arg)
   "Run local cache expiry and compaction on process/prefix groups.
-Optional prefix ARG selects target groups via process/prefix rules."
+Optional prefix ARG selects target groups via process/prefix rules.
+Submits an asynchronous background `expire.run' job in `nnusd' and
+returns immediately without blocking Emacs."
   (interactive "P")
   (let* ((gids (nnus-group-work-groups arg))
          (res (car (nnus-ipc-call
@@ -1830,7 +1834,9 @@ Optional prefix ARG selects target groups via process/prefix rules."
 
 ;;;###autoload
 (defun nnus-group-expire-all-groups ()
-  "Run local cache expiry and compaction across all groups."
+  "Run local cache expiry and compaction across all groups.
+Submits an asynchronous background `expire.run' job in `nnusd' and
+returns immediately without blocking Emacs."
   (interactive)
   (let* ((res (car (nnus-ipc-call
                     "expire.run"

@@ -19,9 +19,12 @@
 
 ;;; Commentary:
 
-;; Semantic face definitions for nnus views.  All faces inherit only
-;; from core Emacs `faces.el' faces so light and dark themes work
-;; without hardcoded RGB colors.
+;; Theme-neutral semantic face definitions for all nnus buffers
+;; (`*nnus-group*', `*nnus-server*', `*nnus-browse*',
+;; `*nnus-summary*', `*nnus-article*', and `*nnus-category*').
+;; Every face inherits strictly from core Emacs `faces.el' faces
+;; without hardcoded RGB colors or Gnus face inheritance so light and
+;; dark themes work out of the box.
 
 ;;; Code:
 

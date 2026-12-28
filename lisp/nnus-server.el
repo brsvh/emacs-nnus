@@ -467,7 +467,9 @@ server to persistent."
           (aset row 3 st))))))
 
 (defun nnus-server-open-server ()
-  "Open the server at point and probe its capabilities."
+  "Open the server at point and probe its capabilities.
+Clears offline or denied state and starts a non-blocking background
+probe job, updating `*nnus-server*' when `server.state' arrives."
   (interactive)
   (let* ((sid (nnus-server--require-sid))
          (row (and nnus-server--index (gethash sid nnus-server--index)))
@@ -495,7 +497,9 @@ server to persistent."
       (message "Server %s state: %s" name st))))
 
 (defun nnus-server-open-all-servers ()
-  "Open all non-local permanent servers."
+  "Open all non-local permanent servers.
+Starts non-blocking background probe jobs per server and refreshes
+`*nnus-server*' in place as `server.state' events arrive."
   (interactive)
   (let* ((res (car (nnus-ipc-call "server.open" (list :all t))))
          (rows (plist-get res :rows))
@@ -597,7 +601,8 @@ server to persistent."
     (display-buffer buf)))
 
 (defun nnus-server-scan-server ()
-  "Scan subscribed groups on the server at point via `sync.now'."
+  "Scan subscribed groups on the server at point via `sync.now'.
+Dispatches a non-blocking background overview sync job in `nnusd'."
   (interactive)
   (let* ((sid (nnus-server--require-sid))
          (row (and nnus-server--index (gethash sid nnus-server--index)))
@@ -626,7 +631,9 @@ server to persistent."
                  (if (= (length gids) 1) "" "s"))))))
 
 (defun nnus-server-regenerate-server ()
-  "Refresh the active group list of the server at point."
+  "Refresh the active group list of the server at point.
+Submits a non-blocking background `LIST ACTIVE' job and updates
+server counts asynchronously upon completion."
   (interactive)
   (let* ((sid (nnus-server--require-sid))
          (res (car (nnus-ipc-call
@@ -1355,7 +1362,9 @@ When NO-REVALIDATE is non-nil, skip background TTL revalidation."
   (nnus-browse--load-page 0 nil nil t))
 
 (defun nnus-browse-refresh ()
-  "Refresh the server active list and reload the current browse page."
+  "Refresh the server active list and reload the current browse page.
+Dispatches a non-blocking background `LIST ACTIVE' job (honoring
+`nnus-remote-wait-policy') and repaints in place on completion."
   (interactive)
   (let* ((res (nnus-browse--load-page nnus-browse--offset t nil nil))
          (job (plist-get res :job)))
@@ -1433,7 +1442,8 @@ When NO-REVALIDATE is non-nil, skip background TTL revalidation."
 
 (defun nnus-browse-describe-group (&optional refresh)
   "Display the description of the group at point in `*nnus-browse*'.
-With prefix argument REFRESH, re-fetch from the server."
+With prefix argument REFRESH, dispatch a non-blocking background
+`LIST NEWSGROUPS' job and update asynchronously on completion."
   (interactive "P")
   (let* ((idx (or (nnus-browse--idx-at-point)
                   (user-error "No group on current line")))
@@ -1667,7 +1677,10 @@ active list, and RETURN-TO chooses `server' or `group' on exit."
 
 ;;;###autoload
 (defun nnus-group-browse-foreign-server (host port tls)
-  "Browse a foreign read-only NNTP server at HOST, PORT, and TLS."
+  "Browse a foreign read-only NNTP server at HOST, PORT, and TLS.
+Opens `*nnus-browse*' immediately with any cached rows and starts a
+non-blocking background `LIST ACTIVE' job (honoring
+`nnus-remote-wait-policy')."
   (interactive
    (let* ((h (read-string "Foreign NNTP host: "))
           (tl (completing-read
@@ -1793,7 +1806,9 @@ With prefix argument REFRESH, re-fetch `LIST ACTIVE' from the server."
 
 ;;;###autoload
 (defun nnus-group-find-new-groups ()
-  "Scan non-denied permanent NNTP servers for newly available groups."
+  "Scan non-denied permanent NNTP servers for newly available groups.
+Starts non-blocking background `LIST ACTIVE' jobs per server and
+refreshes open views as completion events arrive."
   (interactive)
   (nnus-ipc-ensure-connection)
   (let* ((rows (nnus-server--query-rows))
@@ -1899,8 +1914,9 @@ defer briefly via an idle timer before falling back to a message."
   "Check subscribed groups for bogus or removed server entries.
 Reuses cached server active lists fresher than
 `nnus-group-bogus-cache-seconds' unless prefix argument
-FORCE-REFRESH is non-nil.  Confirmation behavior is controlled by
-`nnus-group-bogus-confirm-policy'."
+FORCE-REFRESH is non-nil (in which case stale servers refresh via
+non-blocking background jobs).  Confirmation behavior is controlled
+by `nnus-group-bogus-confirm-policy'."
   (interactive "P")
   (nnus-ipc-ensure-connection)
   (let* ((params (if force-refresh

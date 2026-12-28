@@ -19,9 +19,14 @@
 
 ;;; Commentary:
 
-;; Fixed 18-byte hexadecimal frame codec and hardened process filter
-;; for communicating with the external `nnusd' daemon over a local
-;; Unix domain socket.
+;; Fixed 18-byte hexadecimal frame codec, hardened process filter,
+;; and shared persistent Unix domain socket client for `nnusd'.
+;;
+;; Enforces hard wire limits (`4 MiB' JSON header, `64 MiB' in-band
+;; blob), prevents self-deadlock by asserting `nnus-ipc--in-filter'
+;; is nil before synchronous waits, dispatches async callbacks and
+;; unsolicited server events off the process filter stack via
+;; `run-at-time', and manages configurable job wait policies.
 
 ;;; Code:
 
@@ -53,12 +58,16 @@ without ever using `/tmp'."
   :group 'nnus-ipc)
 
 (defcustom nnus-ipc-auto-start nil
-  "When non-nil, start `nnusd' automatically if the socket is absent."
+  "When non-nil, start `nnusd' automatically if the socket is absent.
+Launches `nnus-daemon-program' in foreground mode as an external
+process and waits for the Unix domain socket before handshaking."
   :type 'boolean
   :group 'nnus-ipc)
 
 (defcustom nnus-ipc-timeout 60.0
-  "Default timeout in seconds for synchronous `nnusd' RPC calls."
+  "Default timeout in seconds for synchronous `nnusd' RPC calls.
+Applies to `nnus-ipc-request' and `nnus-ipc-call' when no explicit
+timeout argument is passed; raise on slow links if using modal wait."
   :type 'number
   :group 'nnus-ipc)
 

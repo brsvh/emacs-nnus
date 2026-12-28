@@ -28,6 +28,7 @@ AM_ELCFLAGS = -L "$(srcdir)/lisp" $(EMACS_TEXTUI_FLAG)
 ELISP_CHECK_FILES = \
 	$(dist_lisp_LISP) \
 	build-aux/check-elisp.el \
+	build-aux/check-elisp-docs.el \
 	build-aux/check-elisp-privacy.el \
 	test/nnus/run-tests.el \
 	test/nnus/nnus-test-helpers.el \
@@ -70,6 +71,7 @@ EXTRA_DIST = \
 	tool/devshells/default.nix \
 	build-aux/check-crate-dag.sh \
 	build-aux/check-elisp.el \
+	build-aux/check-elisp-docs.el \
 	build-aux/check-elisp-privacy.el \
 	build-aux/check-extra-dist.sh \
 	build-aux/check-no-gnus.sh \
@@ -414,6 +416,8 @@ elisp-check: rust-build
 		-l "$(srcdir)/build-aux/check-elisp.el" "$(srcdir)/$$f" \
 		|| exit $$?; \
 	done
+	$(EMACS) --batch -Q \
+		-l "$(srcdir)/build-aux/check-elisp-docs.el" "$(srcdir)/lisp"
 	$(EMACS) --batch -Q \
 		-l "$(srcdir)/build-aux/check-elisp-privacy.el" \
 		-- --max-cross-pairs 0 --max-cycles 0 "$(srcdir)/lisp"

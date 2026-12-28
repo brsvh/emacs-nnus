@@ -19,8 +19,11 @@
 
 ;;; Commentary:
 
-;; Base customization group hierarchy, shared article/thread flag
-;; bitmasks, and general commands shared across all nnus Lisp modules.
+;; Shared customization group hierarchy (`M-x customize-group RET
+;; nnus'), wire-level article mark and thread flag bitmasks matching
+;; `nnus-thread' and `nnusd', and common user commands (`nnus-bug',
+;; `nnus-info-find-node').  This module has zero `nnus-*'
+;; dependencies so every higher layer can require it without cycles.
 
 ;;; Code:
 
@@ -85,7 +88,9 @@
 ;;;; Shared User Options
 
 (defcustom nnus-expert-user nil
-  "When non-nil, skip confirmation prompts for destructive actions."
+  "When non-nil, skip confirmation prompts for destructive actions.
+Affects group catch-up, Agent category deletion, and similar
+high-impact commands where Gnus honors `gnus-expert-user'."
   :type 'boolean
   :group 'nnus)
 

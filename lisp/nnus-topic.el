@@ -687,7 +687,9 @@ Optional prefix ARG selects groups via process/prefix rules."
     (nnus-group-catchup-current arg)))
 
 (defun nnus-topic-get-new-news-this-topic (&optional n)
-  "Sync the topic subtree at point, or N groups starting at point."
+  "Sync the topic subtree at point, or N groups starting at point.
+Submits a non-blocking background `sync.now' job in `nnusd' and
+updates `*nnus-group*' asynchronously as counts arrive."
   (interactive "p")
   (if-let* ((tid (nnus-topic-tid-at-point)))
       (let ((gids (nnus-topic-subtree-gids tid nil)))
@@ -705,7 +707,9 @@ Optional prefix ARG selects groups via process/prefix rules."
 
 ;;;###autoload
 (defun nnus-topic-expire-articles (&optional n)
-  "Expire local articles in the topic at point, or N groups."
+  "Expire local articles in the topic at point, or N groups.
+With prefix argument N on a group row, expire N groups; starts an
+asynchronous background `expire.run' job in `nnusd'."
   (interactive "P")
   (if-let* ((tid (nnus-topic-tid-at-point)))
       (let ((gids (nnus-topic-subtree-gids tid nil)))

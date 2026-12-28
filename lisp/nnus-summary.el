@@ -129,7 +129,7 @@ move to the immediately adjacent row instead."
   :group 'nnus-summary)
 
 (defcustom nnus-process-mark-toggle nil
-  "When non-nil, `#` toggles an existing process mark off."
+  "When non-nil, `#' toggles an existing process mark off."
   :type 'boolean
   :group 'nnus-summary)
 
@@ -2300,7 +2300,8 @@ With prefix argument ARG, restore the split role layout."
 
 (defun nnus-summary-describe-group (&optional refresh)
   "Describe the current newsgroup in the echo area.
-With prefix argument REFRESH, re-fetch descriptions from the server."
+With prefix argument REFRESH, dispatch a non-blocking background
+`LIST NEWSGROUPS' job and display the result when it completes."
   (interactive "P")
   (unless nnus-summary--gid
     (user-error "No active group in summary"))
@@ -2415,7 +2416,9 @@ With prefix argument ALL, include read articles or prompt per
 
 (defun nnus-summary-rescan-group (&optional all)
   "Adopt any pending `+N new' snapshot and rescan group from server.
-With prefix argument ALL, reopen with read articles included."
+Starts a non-blocking background `sync.now' job for the current
+group and adopts new rows when `view.grew' arrives.  With prefix
+argument ALL, reopen the group with read articles included."
   (interactive "P")
   (unless nnus-summary--gid
     (user-error "No active summary group"))
@@ -2558,7 +2561,7 @@ With prefix argument ALL, reopen with read articles included."
        (lambda (old) (logior old nnus-mflag-fetched)))))))
 
 (defun nnus-summary--record-article-history (aid &optional no-history)
-  "Record transition to AID in `nnus-summary--article-history'.
+  "Record transition to AID in the summary state article history.
 When NO-HISTORY is non-nil, update current article without pushing."
   (unless no-history
     (when (and nnus-summary--current-article
@@ -3378,7 +3381,7 @@ With prefix argument REGEXP-P, use `isearch-forward-regexp'."
   "Continue chained async article search in BUF for REGEXP at IDX.
 Walks in direction DIR across TOTAL articles using SLICE-START and
 SLICE-ROWS, aborting cleanly when BUF dies or SEQ no longer matches
-`nnus-summary--search-seq'."
+the buffer's active search sequence counter."
   (when (and (buffer-live-p buf)
              (eql seq (nnus-summary--s-search-seq (nnus-summary--st buf))))
     (with-current-buffer buf
@@ -4186,7 +4189,7 @@ When UNMARK is non-nil, remove the process mark instead."
              regexp)))
 
 (defun nnus-summary-unmark-by-regexp (regexp)
-  "Remove `#` process mark from articles matching REGEXP."
+  "Remove `#' process mark from articles matching REGEXP."
   (interactive "sUnmark (regexp): ")
   (nnus-summary-mark-by-regexp regexp t))
 
@@ -5164,7 +5167,7 @@ restore the view's base snapshot."
     (op args keep-screen-row &optional on-done)
   "Dispatch `view.thread' for OP and ARGS asynchronously on large views.
 Applies results with KEEP-SCREEN-ROW and optional ON-DONE callback
-guarded by `nnus-summary--view-op-seq'."
+guarded by the buffer's active view-operation sequence counter."
   (unless nnus-summary--view
     (user-error "No active summary view"))
   (setf (nnus-summary--s-view-op-seq (nnus-summary--st)) (1+ (nnus-summary--s-view-op-seq (nnus-summary--st))))
@@ -5566,7 +5569,9 @@ With prefix argument REVERSE, invert the shuffled order."
 
 ;;;###autoload
 (defun nnus-summary-sort-by-original (&optional _reverse)
-  "Restore the initial default Summary sort order."
+  "Restore the initial default Summary sort order.
+Optional prefix argument _REVERSE is accepted for key binding
+consistency with other sort commands and is ignored."
   (interactive "P")
   (nnus-summary--sort-by "original" nil))
 
