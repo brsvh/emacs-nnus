@@ -59,7 +59,10 @@
               (projectRoot + /doc/nnusd.1)
               (projectRoot + /src)
               (projectRoot + /test/bench)
-              (projectRoot + /test/rust)
+              (projectRoot + /test/engine)
+              (projectRoot + /test/nnusd)
+              (projectRoot + /test/nnusctl)
+              (projectRoot + /test/support)
             ];
 
             root = projectRoot;

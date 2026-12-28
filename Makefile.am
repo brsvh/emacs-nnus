@@ -29,19 +29,21 @@ ELISP_CHECK_FILES = \
 	$(dist_lisp_LISP) \
 	build-aux/check-elisp.el \
 	build-aux/check-elisp-privacy.el \
-	test/lisp/run-tests.el \
-	test/lisp/nnus-test-helpers.el \
-	test/lisp/nnus-tests.el \
-	test/lisp/nnus-article-tests.el \
-	test/lisp/nnus-category-tests.el \
-	test/lisp/nnus-env-tests.el \
-	test/lisp/nnus-ipc-tests.el \
-	test/lisp/nnus-window-tests.el \
-	test/lisp/nnus-group-tests.el \
-	test/lisp/nnus-search-tests.el \
-	test/lisp/nnus-server-tests.el \
-	test/lisp/nnus-summary-tests.el \
-	test/lisp/nnus-topic-tests.el \
+	test/nnus/run-tests.el \
+	test/nnus/nnus-test-helpers.el \
+	test/nnus/nnus-tests.el \
+	test/nnus/nnus-agent-tests.el \
+	test/nnus/nnus-article-tests.el \
+	test/nnus/nnus-env-tests.el \
+	test/nnus/nnus-group-tests.el \
+	test/nnus/nnus-ipc-tests.el \
+	test/nnus/nnus-mime-tests.el \
+	test/nnus/nnus-search-tests.el \
+	test/nnus/nnus-server-tests.el \
+	test/nnus/nnus-summary-tests.el \
+	test/nnus/nnus-topic-tests.el \
+	test/nnus/nnus-util-tests.el \
+	test/nnus/nnus-window-tests.el \
 	test/bench/nnus-bench.el
 
 # GNU Texinfo & man documentation
@@ -295,50 +297,67 @@ EXTRA_DIST = \
 	test/bench/benches/thread.rs \
 	test/bench/nnus-bench.el \
 	test/bench/src/lib.rs \
-	test/lisp/nnus-article-tests.el \
-	test/lisp/nnus-category-tests.el \
-	test/lisp/nnus-env-tests.el \
-	test/lisp/nnus-group-tests.el \
-	test/lisp/nnus-ipc-tests.el \
-	test/lisp/nnus-search-tests.el \
-	test/lisp/nnus-server-tests.el \
-	test/lisp/nnus-summary-tests.el \
-	test/lisp/nnus-test-helpers.el \
-	test/lisp/nnus-tests.el \
-	test/lisp/nnus-topic-tests.el \
-	test/lisp/nnus-window-tests.el \
-	test/lisp/run-tests.el \
-	test/rust/Cargo.toml \
-	test/rust/src/bin/mock-nntp-fixture.rs \
-	test/rust/src/harness.rs \
-	test/rust/src/lib.rs \
-	test/rust/src/mock_nntp.rs \
-	test/rust/src/mock_tls_nntp.rs \
-	test/rust/tests/article_refer.rs \
-	test/rust/tests/cli_env.rs \
-	test/rust/tests/daemon_ipc.rs \
-	test/rust/tests/mime_article.rs \
-	test/rust/tests/nntp_bodies.rs \
-	test/rust/tests/nntp_external_live.rs \
-	test/rust/tests/nntp_overview.rs \
-	test/rust/tests/nntp_transport.rs \
-	test/rust/tests/pack_storage.rs \
-	test/rust/tests/persist_agent_expire.rs \
-	test/rust/tests/search_tantivy.rs \
-	test/rust/tests/smoke.rs \
-	test/rust/tests/store_sqlite.rs \
-	test/rust/tests/thread_engine.rs \
-	test/rust/tests/view_limit.rs \
-	test/rust/tests/view_thread_sort.rs
+	test/engine/Cargo.toml \
+	test/engine/src/lib.rs \
+	test/engine/tests/mime_decode.rs \
+	test/engine/tests/nntp_bodies.rs \
+	test/engine/tests/nntp_external_live.rs \
+	test/engine/tests/nntp_overview.rs \
+	test/engine/tests/nntp_transport.rs \
+	test/engine/tests/pack_storage.rs \
+	test/engine/tests/smoke.rs \
+	test/engine/tests/store_sqlite.rs \
+	test/engine/tests/thread_engine.rs \
+	test/nnus/nnus-agent-tests.el \
+	test/nnus/nnus-article-tests.el \
+	test/nnus/nnus-env-tests.el \
+	test/nnus/nnus-group-tests.el \
+	test/nnus/nnus-ipc-tests.el \
+	test/nnus/nnus-mime-tests.el \
+	test/nnus/nnus-search-tests.el \
+	test/nnus/nnus-server-tests.el \
+	test/nnus/nnus-summary-tests.el \
+	test/nnus/nnus-test-helpers.el \
+	test/nnus/nnus-tests.el \
+	test/nnus/nnus-topic-tests.el \
+	test/nnus/nnus-util-tests.el \
+	test/nnus/nnus-window-tests.el \
+	test/nnus/run-tests.el \
+	test/nnusctl/Cargo.toml \
+	test/nnusctl/src/lib.rs \
+	test/nnusctl/tests/cli_env.rs \
+	test/nnusctl/tests/cli_rpc.rs \
+	test/nnusd/Cargo.toml \
+	test/nnusd/src/lib.rs \
+	test/nnusd/tests/article_fetch_stage.rs \
+	test/nnusd/tests/article_refer.rs \
+	test/nnusd/tests/article_wash_mime.rs \
+	test/nnusd/tests/groups_topics_servers.rs \
+	test/nnusd/tests/ipc_runtime.rs \
+	test/nnusd/tests/persist_agent_expire.rs \
+	test/nnusd/tests/search_tantivy.rs \
+	test/nnusd/tests/view_limit.rs \
+	test/nnusd/tests/view_thread_sort.rs \
+	test/support/Cargo.toml \
+	test/support/src/bin/mock-nntp-fixture.rs \
+	test/support/src/daemon_guard.rs \
+	test/support/src/harness.rs \
+	test/support/src/lib.rs \
+	test/support/src/mock_nntp.rs \
+	test/support/src/mock_tls_nntp.rs
 
 .PHONY: \
 	all-local \
 	bench \
 	bench-elisp \
 	bench-rust \
+	check-engine \
 	check-live \
 	check-live-external \
 	check-local \
+	check-nnus \
+	check-nnusctl \
+	check-nnusd \
 	clean-local \
 	dag-check \
 	dist-check \
@@ -383,11 +402,11 @@ dist-check:
 
 gnus-check:
 	$(SHELL) "$(srcdir)/build-aux/check-no-gnus.sh" \
-		"$(srcdir)/lisp" "$(srcdir)/test/lisp" "$(srcdir)/test/bench"
+		"$(srcdir)/lisp" "$(srcdir)/test/nnus" "$(srcdir)/test/bench"
 
 elisp-check: rust-build
 	@for f in $(ELISP_CHECK_FILES); do \
-		$(EMACS) --batch -Q -L "$(srcdir)/lisp" -L "$(srcdir)/test/lisp" \
+		$(EMACS) --batch -Q -L "$(srcdir)/lisp" -L "$(srcdir)/test/nnus" \
 		$(EMACS_TEXTUI_FLAG) \
 		-l "$(srcdir)/build-aux/check-elisp.el" "$(srcdir)/$$f" \
 		|| exit $$?; \
@@ -398,20 +417,37 @@ elisp-check: rust-build
 	NNUSCTL_BIN="$(CARGO_BIN_DIR)/nnusctl" \
 	NNUSD_BIN="$(CARGO_BIN_DIR)/nnusd" \
 	$(EMACS) --batch -Q -L "$(srcdir)/lisp" $(EMACS_TEXTUI_FLAG) \
-	-l "$(srcdir)/test/lisp/run-tests.el"
+	-l "$(srcdir)/test/nnus/run-tests.el"
+
+check-engine: rust-build
+	NNUSCTL_BIN="$(CARGO_BIN_DIR)/nnusctl" \
+	NNUSD_BIN="$(CARGO_BIN_DIR)/nnusd" \
+	$(CARGO) test $(CARGO_COMMON_FLAGS) -p nnus-engine-tests
+
+check-nnusd: rust-build
+	NNUSCTL_BIN="$(CARGO_BIN_DIR)/nnusctl" \
+	NNUSD_BIN="$(CARGO_BIN_DIR)/nnusd" \
+	$(CARGO) test $(CARGO_COMMON_FLAGS) -p nnus-daemon-tests
+
+check-nnusctl: rust-build
+	NNUSCTL_BIN="$(CARGO_BIN_DIR)/nnusctl" \
+	NNUSD_BIN="$(CARGO_BIN_DIR)/nnusd" \
+	$(CARGO) test $(CARGO_COMMON_FLAGS) -p nnus-ctl-tests
+
+check-nnus: elisp-check
 
 check-local: dag-check dist-check rust-check gnus-check elisp-check
 
 check-live:
 	$(CARGO) test $(CARGO_COMMON_FLAGS) $(CARGO_PROFILE_FLAG) \
-		-p nnus-testkit --test nntp_overview --test nntp_bodies \
+		-p nnus-engine-tests --test nntp_overview --test nntp_bodies \
 		-- --ignored
 
 check-live-external: rust-build
 	NNUS_LIVE_EXTERNAL=1 \
 	NNUSCTL_BIN="$(CARGO_BIN_DIR)/nnusctl" \
 	$(CARGO) test $(CARGO_COMMON_FLAGS) $(CARGO_PROFILE_FLAG) \
-	-p nnus-testkit --test nntp_external_live \
+	-p nnus-engine-tests --test nntp_external_live \
 	-- --ignored --nocapture
 
 bench-rust:

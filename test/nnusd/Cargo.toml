@@ -1,0 +1,25 @@
+[package]
+name = "nnus-daemon-tests"
+authors.workspace = true
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dev-dependencies]
+nnus-core.workspace = true
+nnus-index.workspace = true
+nnus-mime.workspace = true
+nnus-pack.workspace = true
+nnus-proto.workspace = true
+nnus-store.workspace = true
+nnus-sync.workspace = true
+nnus-test-support.workspace = true
+nnus-thread.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

@@ -1,5 +1,12 @@
 [workspace]
-members = ["src/*", "test/rust", "test/bench"]
+members = [
+  "src/*",
+  "test/support",
+  "test/engine",
+  "test/nnusd",
+  "test/nnusctl",
+  "test/bench",
+]
 default-members = ["src/*"]
 resolver = "3"
 
@@ -27,6 +34,7 @@ nnus-pack = { path = "src/pack" }
 nnus-proto = { path = "src/proto" }
 nnus-store = { path = "src/store" }
 nnus-sync = { path = "src/sync" }
+nnus-test-support = { path = "test/support" }
 nnus-thread = { path = "src/thread" }
 rcgen = { version = "0.13", default-features = false, features = [
   "pem",

@@ -986,6 +986,53 @@ dependencies = [
 ]
 
 [[package]]
+name = "nnus-ctl-tests"
+version = "0.1.0"
+dependencies = [
+ "nnus-nntp",
+ "nnus-proto",
+ "nnus-test-support",
+ "serde_json",
+]
+
+[[package]]
+name = "nnus-daemon-tests"
+version = "0.1.0"
+dependencies = [
+ "nnus-core",
+ "nnus-index",
+ "nnus-mime",
+ "nnus-pack",
+ "nnus-proto",
+ "nnus-store",
+ "nnus-sync",
+ "nnus-test-support",
+ "nnus-thread",
+ "rusqlite",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "nnus-engine-tests"
+version = "0.1.0"
+dependencies = [
+ "nnus-core",
+ "nnus-mime",
+ "nnus-nntp",
+ "nnus-pack",
+ "nnus-store",
+ "nnus-sync",
+ "nnus-test-support",
+ "nnus-thread",
+ "rusqlite",
+ "rustls",
+ "serde_json",
+ "sha2",
+ "tokio",
+]
+
+[[package]]
 name = "nnus-index"
 version = "0.1.0"
 dependencies = [
@@ -1088,26 +1135,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "nnus-testkit"
+name = "nnus-test-support"
 version = "0.1.0"
 dependencies = [
  "flate2",
  "libc",
- "nnus-core",
- "nnus-index",
- "nnus-mime",
- "nnus-nntp",
- "nnus-pack",
  "nnus-proto",
  "nnus-store",
  "nnus-sync",
- "nnus-thread",
  "rcgen",
- "rusqlite",
  "rustls",
  "rustls-pki-types",
  "serde_json",
- "sha2",
  "tokio",
  "tokio-rustls",
 ]
