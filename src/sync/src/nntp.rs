@@ -18,7 +18,6 @@
 
 mod active;
 mod backfill;
-mod bench;
 mod body;
 mod describe;
 mod headers;
@@ -34,11 +33,6 @@ pub use active::{
 };
 pub use backfill::{
     BackfillConfig, BackfillReport, backfill_nntp_group,
-};
-pub use bench::{
-    BodyBenchReport, NntpBenchReport, ReferBenchReport,
-    bench_nntp_bodies_readonly, bench_nntp_overview_readonly,
-    bench_nntp_refer_readonly,
 };
 pub use body::{
     ArticleDownload, ArticleFetchOutcome, BodyFetchReport,

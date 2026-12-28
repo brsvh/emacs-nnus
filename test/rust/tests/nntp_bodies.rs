@@ -27,11 +27,10 @@ use nnus_core::Aid;
 use nnus_pack::{FsckOptions, PackReader, fsck_pack};
 use nnus_store::{FetchSelector, StoreReader, StoreWriter};
 use nnus_sync::{
-    BodyBenchReport, BodyFetchReport, FetchConfig,
-    OverviewSyncReport, REMOTE_ABSENT_COOLDOWN_SECS,
-    ReferArticleConfig, ReferArticleReport, ReferConfig, ReferDepth,
-    ReferReport, ReferThreadConfig, ReferThreadReport, SyncConfig,
-    SyncError, bench_nntp_refer_readonly,
+    BodyFetchReport, FetchConfig, OverviewSyncReport,
+    REMOTE_ABSENT_COOLDOWN_SECS, ReferArticleConfig,
+    ReferArticleReport, ReferConfig, ReferDepth, ReferReport,
+    ReferThreadConfig, ReferThreadReport, SyncConfig, SyncError,
 };
 use nnus_testkit::harness::{find_nnusctl, with_test_store};
 use nnus_testkit::mock_nntp::{
@@ -89,25 +88,6 @@ async fn refer_article(
 ) -> Result<ReferArticleReport, SyncError> {
     with_test_store(db, |w, r| async move {
         nnus_sync::refer_article(&w, &r, cfg).await
-    })
-    .await
-}
-
-async fn bench_nntp_bodies_readonly(
-    endpoint: &str,
-    group: Option<&str>,
-    limit: Option<usize>,
-    work_dir: &Path,
-    dict_path: Option<&Path>,
-    max_conns: usize,
-) -> Result<BodyBenchReport, SyncError> {
-    let db = work_dir.join("meta.sqlite");
-    let cache = work_dir.join("cache");
-    with_test_store(&db, |w, _r| async move {
-        nnus_sync::bench_nntp_bodies_readonly(
-            &w, endpoint, group, limit, &cache, dict_path, max_conns,
-        )
-        .await
     })
     .await
 }
@@ -818,23 +798,42 @@ async fn consumer_missing_dict_error_is_not_masked_by_channel_close()
         "expected Io error from missing dict, got {err:?}"
     );
 
-    let bench_err = bench_nntp_bodies_readonly(
-        &srv.endpoint(),
-        Some("g.md"),
-        Some(4),
-        &dir.join("bench-out"),
-        Some(&missing_dict),
-        2,
-    )
-    .await
-    .err()
-    .ok_or_else(|| {
-        "expected bench error on missing dict".to_owned()
-    })?;
-    assert!(
-        matches!(bench_err, nnus_sync::SyncError::Io(_)),
-        "expected Io error from bench missing dict, got {bench_err:?}"
-    );
+    if let Some(ctl) = find_nnusctl() {
+        let ep = srv.endpoint();
+        let md = missing_dict.clone();
+        let out = tokio::task::spawn_blocking(move || {
+            Command::new(ctl)
+                .args([
+                    "bench",
+                    "nntp",
+                    &ep,
+                    "--read-only",
+                    "--suite",
+                    "bodies",
+                    "--group",
+                    "g.md",
+                    "--limit",
+                    "4",
+                    "--conns",
+                    "2",
+                    "--dict",
+                ])
+                .arg(&md)
+                .output()
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        assert!(
+            !out.status.success(),
+            "expected bench failure on missing dict"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("bench nntp:"),
+            "unexpected stderr: {stderr}"
+        );
+    }
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())
@@ -845,40 +844,63 @@ async fn consumer_missing_dict_error_is_not_masked_by_channel_close()
 #[tokio::test]
 #[ignore = "requires local read-only INN archive at 127.0.0.1:1119"]
 async fn live_1119_bodies_and_refer_bench() -> Result<(), String> {
-    let dir = temp_dir("live-bodies")?;
-    let hrep = bench_nntp_refer_readonly(
-        "127.0.0.1:1119",
-        Some("gmane.emacs.devel"),
-        200,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-    assert!(hrep.strictly_readonly);
-    assert_eq!(hrep.found, 200);
+    let ctl = find_nnusctl()
+        .ok_or_else(|| "missing built nnusctl binary".to_owned())?;
+    let h_out = Command::new(&ctl)
+        .args([
+            "bench",
+            "nntp",
+            "127.0.0.1:1119",
+            "--read-only",
+            "--suite",
+            "refer",
+            "--group",
+            "gmane.emacs.devel",
+            "--limit",
+            "200",
+            "--json",
+        ])
+        .output()
+        .map_err(|e| e.to_string())?;
     assert!(
-        hrep.p50_ms <= 1.0,
-        "refer P50 {:.3}ms > 1.0ms",
-        hrep.p50_ms
+        h_out.status.success(),
+        "refer bench failed: {}",
+        String::from_utf8_lossy(&h_out.stderr)
     );
+    let hrep: serde_json::Value =
+        serde_json::from_slice(&h_out.stdout)
+            .map_err(|e| e.to_string())?;
+    assert_eq!(hrep["strictly_readonly"].as_bool(), Some(true));
+    assert_eq!(hrep["found"].as_u64(), Some(200));
+    let p50 = hrep["p50_ms"].as_f64().unwrap_or(f64::INFINITY);
+    assert!(p50 <= 1.0, "refer P50 {p50:.3}ms > 1.0ms");
 
-    let brep = bench_nntp_bodies_readonly(
-        "127.0.0.1:1119",
-        None,
-        None,
-        &dir,
-        None,
-        4,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-    let _ = fs::remove_dir_all(&dir);
-    assert!(brep.strictly_readonly);
-    assert_eq!(brep.articles, 195_207);
+    let b_out = Command::new(&ctl)
+        .args([
+            "bench",
+            "nntp",
+            "127.0.0.1:1119",
+            "--read-only",
+            "--suite",
+            "bodies",
+            "--conns",
+            "4",
+            "--json",
+        ])
+        .output()
+        .map_err(|e| e.to_string())?;
     assert!(
-        brep.articles_per_sec >= 5_000.0,
-        "bodies rate {:.1}/s < 5000/s",
-        brep.articles_per_sec
+        b_out.status.success(),
+        "bodies bench failed: {}",
+        String::from_utf8_lossy(&b_out.stderr)
     );
+    let brep: serde_json::Value =
+        serde_json::from_slice(&b_out.stdout)
+            .map_err(|e| e.to_string())?;
+    assert_eq!(brep["strictly_readonly"].as_bool(), Some(true));
+    assert_eq!(brep["articles"].as_u64(), Some(195_207));
+    let rate = brep["articles_per_sec"].as_f64().unwrap_or(0.0);
+    assert!(rate >= 5_000.0, "bodies rate {rate:.1}/s < 5000/s");
     Ok(())
 }
 

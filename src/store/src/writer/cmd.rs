@@ -353,6 +353,11 @@ pub(super) enum WriteCmd {
         pack_meta: Option<PackMetaUpdate>,
         reply: Reply<usize>,
     },
+    RecordBenchBodies {
+        rows: Vec<(i64, i64, [u8; 16], i64)>,
+        pack_meta: Option<PackMetaUpdate>,
+        reply: Reply<()>,
+    },
     UpgradeReferredArticles {
         updates: Vec<ReferredArticleUpdate>,
         pack_meta: Option<PackMetaUpdate>,

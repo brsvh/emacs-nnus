@@ -85,6 +85,7 @@ EXTRA_DIST = \
 	src/core/src/time.rs \
 	src/core/src/xdg.rs \
 	src/ctl/Cargo.toml \
+	src/ctl/src/bench.rs \
 	src/ctl/src/db.rs \
 	src/ctl/src/doctor.rs \
 	src/ctl/src/group.rs \
@@ -231,7 +232,6 @@ EXTRA_DIST = \
 	src/sync/src/nntp.rs \
 	src/sync/src/nntp/active.rs \
 	src/sync/src/nntp/backfill.rs \
-	src/sync/src/nntp/bench.rs \
 	src/sync/src/nntp/body.rs \
 	src/sync/src/nntp/describe.rs \
 	src/sync/src/nntp/headers.rs \

@@ -619,6 +619,17 @@ impl WriterEngine {
                     pack_meta.as_ref(),
                 ));
             }
+            WriteCmd::RecordBenchBodies {
+                rows,
+                pack_meta,
+                reply,
+            } => {
+                let _ =
+                    reply.send(self.record_bench_bodies(
+                        &rows,
+                        pack_meta.as_ref(),
+                    ));
+            }
             WriteCmd::UpgradeReferredArticles {
                 updates,
                 pack_meta,

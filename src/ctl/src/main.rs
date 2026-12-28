@@ -15,6 +15,7 @@
 
 //! `nnusctl` -- command-line control utility for `nnus`.
 
+mod bench;
 mod db;
 mod doctor;
 mod group;
@@ -488,7 +489,7 @@ fn run(
         Some("search") => search::run_search(&args[1..], out, err),
         Some("index") => search::run_index(&args[1..], out, err),
         Some("stage") => show::run_stage(&args[1..], out, err),
-        Some("bench") => sync::run_bench(&args[1..], out, err),
+        Some("bench") => bench::run_bench(&args[1..], out, err),
         Some(other) => {
             let _ = writeln!(
                 err,

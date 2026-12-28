@@ -26,7 +26,6 @@ use nnus_store::{MarkOp, StoreReader, StoreWriter};
 use nnus_sync::{
     ActiveListSyncReport, BackfillConfig, BackfillReport,
     OverviewSyncReport, ResolvedNntpServer, SyncConfig, SyncError,
-    bench_nntp_overview_readonly,
 };
 use nnus_testkit::harness::{find_nnusctl, with_test_store};
 use nnus_testkit::mock_nntp::{
@@ -947,22 +946,39 @@ async fn backfill_refetch_forgotten_stitches_provisional_override()
 #[tokio::test]
 #[ignore = "requires local read-only INN archive at 127.0.0.1:1119"]
 async fn live_1119_readonly_bench_and_audit() -> Result<(), String> {
-    let rep = bench_nntp_overview_readonly(
-        "127.0.0.1:1119",
-        None,
-        4,
-        1_000,
-        64,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-    assert!(rep.strictly_readonly);
-    assert!(rep.rows >= 1_500_000);
-    assert!(rep.secs <= 15.0, "download took {:.2}s > 15s", rep.secs);
+    let ctl = find_nnusctl()
+        .ok_or_else(|| "missing built nnusctl binary".to_owned())?;
+    let out = Command::new(ctl)
+        .args([
+            "bench",
+            "nntp",
+            "127.0.0.1:1119",
+            "--read-only",
+            "--suite",
+            "overview",
+            "--conns",
+            "4",
+            "--batch",
+            "1000",
+            "--json",
+        ])
+        .output()
+        .map_err(|e| e.to_string())?;
     assert!(
-        !rep.audit.counts.contains_key("HDR"),
-        "live overview bench should use OVER, not HDR: {:?}",
-        rep.audit
+        out.status.success(),
+        "overview bench failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rep: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| e.to_string())?;
+    assert_eq!(rep["strictly_readonly"].as_bool(), Some(true));
+    assert!(rep["rows"].as_u64().unwrap_or(0) >= 1_500_000);
+    let secs = rep["secs"].as_f64().unwrap_or(f64::INFINITY);
+    assert!(secs <= 15.0, "download took {secs:.2}s > 15s");
+    assert!(
+        rep["audit"]["counts"].get("HDR").is_none(),
+        "live overview bench should use OVER, not HDR: {}",
+        rep["audit"]
     );
     Ok(())
 }

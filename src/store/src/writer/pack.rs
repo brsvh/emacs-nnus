@@ -120,6 +120,24 @@ impl StoreWriter {
         })
     }
 
+    /// Insert synthetic benchmark article body rows and optional pack
+    /// metadata in a single write transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on SQLite or channel failure.
+    pub fn record_bench_bodies(
+        &self,
+        rows: Vec<(i64, i64, [u8; 16], i64)>,
+        pack_meta: Option<PackMetaUpdate>,
+    ) -> Result<(), StoreError> {
+        self.call(|reply| WriteCmd::RecordBenchBodies {
+            rows,
+            pack_meta,
+            reply,
+        })
+    }
+
     /// Upgrade referred sparse/overview rows in-place to
     /// [`ArticleState::Fetched`]
     /// Upgrade referred articles, updating headers, `loc`, `body_h`,
@@ -548,6 +566,31 @@ impl WriterEngine {
         self.next_index_seq =
             self.next_index_seq.max(watermark.saturating_add(1));
         Ok(deleted)
+    }
+
+    pub(super) fn record_bench_bodies(
+        &mut self,
+        rows: &[(i64, i64, [u8; 16], i64)],
+        pack_meta: Option<&PackMetaUpdate>,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        if let Some(meta) = pack_meta {
+            upsert_pack_in_tx(&tx, meta)?;
+        }
+        {
+            let mut ins = tx.prepare_cached(concat!(
+                "INSERT INTO article(",
+                "id, mid_h, state, xflags, thread_flags, root, ",
+                "loc, body_h, bytes, mid",
+                ") VALUES (?1, ?1, 2, 0, 0, ?1, ?2, ?3, ?4, ?5)"
+            ))?;
+            for &(aid, loc, ref bh, bytes) in rows {
+                let mid = format!("bench-{aid}@nnus.local");
+                ins.execute((aid, loc, bh.as_slice(), bytes, mid))?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 }
 
