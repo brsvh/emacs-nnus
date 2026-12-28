@@ -2411,14 +2411,36 @@ struct WriterEngine {
     conn: Connection,
     global_marks: GlobalMarks,
     journal_bytes: usize,
+    next_index_seq: i64,
 }
 
 impl WriterEngine {
     fn new(conn: Connection, global_marks: GlobalMarks) -> Self {
+        let iq_max: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM index_queue",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let meta_max: i64 = conn
+            .query_row(
+                concat!(
+                    "SELECT CAST(value AS INTEGER) FROM meta ",
+                    "WHERE key = 'index_queue_seq'"
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or(0);
         Self {
             conn,
             global_marks,
             journal_bytes: 0,
+            next_index_seq: iq_max.max(meta_max).saturating_add(1),
         }
     }
 
@@ -4359,6 +4381,8 @@ impl WriterEngine {
             [],
             |r| r.get(0),
         )?;
+        let mut next_iq =
+            next_index_seq_in_tx(&tx, self.next_index_seq)?;
 
         {
             let mut group_existing_marks: HashMap<
@@ -4402,9 +4426,10 @@ impl WriterEngine {
                 "?10, ?11, ?12",
                 ")"
             ))?;
-            let mut ins_iq = tx.prepare_cached(
-                "INSERT INTO index_queue(aid, op) VALUES (?1, ?2)",
-            )?;
+            let mut ins_iq = tx.prepare_cached(concat!(
+                "INSERT INTO index_queue(seq, aid, op) ",
+                "VALUES (?1, ?2, ?3)"
+            ))?;
             let mut ins_mem = tx.prepare_cached(concat!(
                 "INSERT OR IGNORE INTO group_article(",
                 "grp, epoch, artnum, aid, sflags",
@@ -4463,7 +4488,11 @@ impl WriterEngine {
                             id,
                             sparse_st,
                         ))?;
-                        ins_iq.execute((id, 1i64))?;
+                        ins_iq.execute((
+                            alloc_seq(&mut next_iq),
+                            id,
+                            1i64,
+                        ))?;
                         messages_inserted += 1;
                         (id, None)
                     }
@@ -4485,7 +4514,11 @@ impl WriterEngine {
                             overview_st,
                             XFLAG_FORGOTTEN,
                         ))?;
-                        ins_iq.execute((id, 1i64))?;
+                        ins_iq.execute((
+                            alloc_seq(&mut next_iq),
+                            id,
+                            1i64,
+                        ))?;
                         (id, None)
                     }
                     Some((id, st, _)) => (id, Some(st)),
@@ -4513,7 +4546,11 @@ impl WriterEngine {
                             &row.author,
                             row.refs.as_deref(),
                         ))?;
-                        ins_iq.execute((assigned, 1i64))?;
+                        ins_iq.execute((
+                            alloc_seq(&mut next_iq),
+                            assigned,
+                            1i64,
+                        ))?;
                         messages_inserted += 1;
                         (assigned, None)
                     }
@@ -4531,7 +4568,11 @@ impl WriterEngine {
                         && st >= 1
                     {
                         let op: i64 = if st >= 2 { 2 } else { 1 };
-                        ins_iq.execute((aid, op))?;
+                        ins_iq.execute((
+                            alloc_seq(&mut next_iq),
+                            aid,
+                            op,
+                        ))?;
                     }
                     group_articles_inserted += 1;
                     group_added_nums
@@ -4671,6 +4712,7 @@ impl WriterEngine {
             &affected_aids,
         )?;
         tx.commit()?;
+        self.next_index_seq = next_iq;
         self.apply_pending_global_marks(pending);
 
         Ok(ImportBatchResult {
@@ -6325,13 +6367,16 @@ impl WriterEngine {
         if let Some(prev) = displaced_aid {
             affected.insert(prev);
         }
-        enqueue_group_reindex_in_tx(&tx, &affected)?;
+        let mut next_iq =
+            next_index_seq_in_tx(&tx, self.next_index_seq)?;
+        enqueue_group_reindex_in_tx(&tx, &affected, &mut next_iq)?;
         let pending = recalc_global_marks_in_tx(
             &tx,
             &self.global_marks,
             &affected,
         )?;
         tx.commit()?;
+        self.next_index_seq = next_iq;
         self.apply_pending_global_marks(pending);
         Ok(())
     }
@@ -6410,13 +6455,16 @@ impl WriterEngine {
             )?;
         }
 
-        enqueue_group_reindex_in_tx(&tx, &affected)?;
+        let mut next_iq =
+            next_index_seq_in_tx(&tx, self.next_index_seq)?;
+        enqueue_group_reindex_in_tx(&tx, &affected, &mut next_iq)?;
         let pending = recalc_global_marks_in_tx(
             &tx,
             &self.global_marks,
             &affected,
         )?;
         tx.commit()?;
+        self.next_index_seq = next_iq;
         self.apply_pending_global_marks(pending);
         Ok(deleted)
     }
@@ -6532,7 +6580,14 @@ impl WriterEngine {
                 ),
                 (group.get(), new_epoch.get()),
             )?;
-            enqueue_group_reindex_in_tx(&tx, &affected)?;
+            let mut next_iq =
+                next_index_seq_in_tx(&tx, self.next_index_seq)?;
+            enqueue_group_reindex_in_tx(
+                &tx,
+                &affected,
+                &mut next_iq,
+            )?;
+            self.next_index_seq = next_iq;
         } else {
             tx.execute(
                 "UPDATE group_info SET epoch = ?1 WHERE id = ?2",
@@ -6615,11 +6670,17 @@ impl WriterEngine {
                 "UPDATE article SET root = ?1 WHERE id = ?1",
                 [new_id],
             )?;
+            let mut next_iq =
+                next_index_seq_in_tx(&tx, self.next_index_seq)?;
             if state >= 1 {
                 tx.execute(
-                    "INSERT INTO index_queue(aid, op) VALUES (?1, 1)",
-                    [new_id],
+                    concat!(
+                        "INSERT INTO index_queue(seq, aid, op) ",
+                        "VALUES (?1, ?2, 1)"
+                    ),
+                    (alloc_seq(&mut next_iq), new_id),
                 )?;
+                self.next_index_seq = next_iq;
             }
             new_id
         };
@@ -7149,7 +7210,13 @@ impl WriterEngine {
                 reindex_aids.insert(aid);
             }
         }
-        enqueue_group_reindex_in_tx(&tx, &reindex_aids)?;
+        let mut next_iq =
+            next_index_seq_in_tx(&tx, self.next_index_seq)?;
+        enqueue_group_reindex_in_tx(
+            &tx,
+            &reindex_aids,
+            &mut next_iq,
+        )?;
 
         let pending = recalc_global_marks_in_tx(
             &tx,
@@ -7157,6 +7224,7 @@ impl WriterEngine {
             &affected,
         )?;
         tx.commit()?;
+        self.next_index_seq = next_iq;
         self.apply_pending_global_marks(pending);
 
         Ok(EpochRemapResult {
@@ -7192,9 +7260,12 @@ impl WriterEngine {
                 "subj_h = ?6, subject = ?7, author = ?8, refs = ?9 ",
                 "WHERE id = ?10 AND state = ?11"
             ))?;
-            let mut ins_iq = tx.prepare_cached(
-                "INSERT INTO index_queue(aid, op) VALUES (?1, 1)",
-            )?;
+            let mut next_iq =
+                next_index_seq_in_tx(&tx, self.next_index_seq)?;
+            let mut ins_iq = tx.prepare_cached(concat!(
+                "INSERT INTO index_queue(seq, aid, op) ",
+                "VALUES (?1, ?2, 1)"
+            ))?;
             let clr_forgotten = !XFLAG_FORGOTTEN;
             let overview_st = ArticleState::Overview.as_i64();
             for row in rows {
@@ -7223,11 +7294,15 @@ impl WriterEngine {
                         overview_st,
                     ))?;
                     if n > 0 {
-                        ins_iq.execute([aid])?;
+                        ins_iq.execute((
+                            alloc_seq(&mut next_iq),
+                            aid,
+                        ))?;
                         restored += 1;
                     }
                 }
             }
+            self.next_index_seq = next_iq;
         }
         tx.commit()?;
         Ok(restored)
@@ -7414,9 +7489,12 @@ impl WriterEngine {
                 "WHERE id = ?9 AND state > ?10 ",
                 "AND (xflags & ?11) = 0"
             ))?;
-            let mut iq = tx.prepare_cached(
-                "INSERT INTO index_queue(aid, op) VALUES (?1, 2)",
-            )?;
+            let mut next_iq =
+                next_index_seq_in_tx(&tx, self.next_index_seq)?;
+            let mut iq = tx.prepare_cached(concat!(
+                "INSERT INTO index_queue(seq, aid, op) ",
+                "VALUES (?1, ?2, 2)"
+            ))?;
             for u in updates {
                 let n = upd.execute((
                     persist_st,
@@ -7432,10 +7510,14 @@ impl WriterEngine {
                     XFLAG_FORGOTTEN,
                 ))?;
                 if n > 0 {
-                    iq.execute([u.aid.get()])?;
+                    iq.execute((
+                        alloc_seq(&mut next_iq),
+                        u.aid.get(),
+                    ))?;
                     changed += n;
                 }
             }
+            self.next_index_seq = next_iq;
         }
         tx.commit()?;
         Ok(changed)
@@ -7466,9 +7548,12 @@ impl WriterEngine {
                 "subject = ?11, author = ?12, refs = ?13, ",
                 "subj_h = ?14, xflags = xflags & ?15 WHERE id = ?16"
             ))?;
-            let mut iq = tx.prepare_cached(
-                "INSERT INTO index_queue(aid, op) VALUES (?1, 2)",
-            )?;
+            let mut next_iq =
+                next_index_seq_in_tx(&tx, self.next_index_seq)?;
+            let mut iq = tx.prepare_cached(concat!(
+                "INSERT INTO index_queue(seq, aid, op) ",
+                "VALUES (?1, ?2, 2)"
+            ))?;
             for u in updates {
                 let n = upd.execute((
                     persist_st,
@@ -7489,10 +7574,14 @@ impl WriterEngine {
                     u.aid.get(),
                 ))?;
                 if n > 0 {
-                    iq.execute([u.aid.get()])?;
+                    iq.execute((
+                        alloc_seq(&mut next_iq),
+                        u.aid.get(),
+                    ))?;
                     upgraded += n;
                 }
             }
+            self.next_index_seq = next_iq;
         }
         tx.commit()?;
         Ok(upgraded)
@@ -7595,9 +7684,12 @@ impl WriterEngine {
                 "xflags = (xflags & ?7) ",
                 "WHERE id = ?8"
             ))?;
-            let mut ins_idx = tx.prepare_cached(
-                "INSERT INTO index_queue(aid, op) VALUES (?1, ?2)",
-            )?;
+            let mut next_iq =
+                next_index_seq_in_tx(&tx, self.next_index_seq)?;
+            let mut ins_idx = tx.prepare_cached(concat!(
+                "INSERT INTO index_queue(seq, aid, op) ",
+                "VALUES (?1, ?2, ?3)"
+            ))?;
 
             for item in updates {
                 let current_loc: Option<i64> = cur_stmt
@@ -7635,10 +7727,15 @@ impl WriterEngine {
                     migrated += 1;
                     affected.insert(item.aid.get());
                     if let Some(op) = item.index_op {
-                        ins_idx.execute((item.aid.get(), op))?;
+                        ins_idx.execute((
+                            alloc_seq(&mut next_iq),
+                            item.aid.get(),
+                            op,
+                        ))?;
                     }
                 }
             }
+            self.next_index_seq = next_iq;
         }
 
         let pending = recalc_global_marks_in_tx(
@@ -7673,9 +7770,12 @@ impl WriterEngine {
                 "live_bytes = MAX(0, live_bytes - ?1) ",
                 "WHERE id = ?2"
             ))?;
-            let mut ins_idx = tx.prepare_cached(
-                "INSERT INTO index_queue(aid, op) VALUES (?1, 3)",
-            )?;
+            let mut next_iq =
+                next_index_seq_in_tx(&tx, self.next_index_seq)?;
+            let mut ins_idx = tx.prepare_cached(concat!(
+                "INSERT INTO index_queue(seq, aid, op) ",
+                "VALUES (?1, ?2, 3)"
+            ))?;
 
             for item in items {
                 let Ok(aid_u32) = u32::try_from(item.aid.get())
@@ -7708,10 +7808,14 @@ impl WriterEngine {
                         item.comp_bytes.max(0),
                         i64::from(item.old_loc.pack_id().get()),
                     ))?;
-                    ins_idx.execute([item.aid.get()])?;
+                    ins_idx.execute((
+                        alloc_seq(&mut next_iq),
+                        item.aid.get(),
+                    ))?;
                     expired += 1;
                 }
             }
+            self.next_index_seq = next_iq;
         }
         tx.commit()?;
         Ok(expired)
@@ -7736,9 +7840,12 @@ impl WriterEngine {
                 "WHERE id = ?2 AND state = ?3 ",
                 "AND (xflags & ?1) = 0"
             ))?;
-            let mut ins_idx = tx.prepare_cached(
-                "INSERT INTO index_queue(aid, op) VALUES (?1, 4)",
-            )?;
+            let mut next_iq =
+                next_index_seq_in_tx(&tx, self.next_index_seq)?;
+            let mut ins_idx = tx.prepare_cached(concat!(
+                "INSERT INTO index_queue(seq, aid, op) ",
+                "VALUES (?1, ?2, 4)"
+            ))?;
             for &aid in aids {
                 let Ok(aid_u32) = u32::try_from(aid.get()) else {
                     continue;
@@ -7764,10 +7871,14 @@ impl WriterEngine {
                     overview_st,
                 ))?;
                 if changed > 0 {
-                    ins_idx.execute([aid.get()])?;
+                    ins_idx.execute((
+                        alloc_seq(&mut next_iq),
+                        aid.get(),
+                    ))?;
                     forgotten += 1;
                 }
             }
+            self.next_index_seq = next_iq;
         }
         tx.commit()?;
         Ok(forgotten)
@@ -7819,11 +7930,30 @@ impl WriterEngine {
         max_seq: i64,
     ) -> Result<usize, StoreError> {
         let tx = self.conn.transaction()?;
+        let prev_max: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM index_queue",
+            [],
+            |r| r.get(0),
+        )?;
+        let watermark =
+            max_seq.max(prev_max).max(self.next_index_seq - 1);
+        tx.execute(
+            concat!(
+                "INSERT INTO meta(key, value) ",
+                "VALUES ('index_queue_seq', ?1) ",
+                "ON CONFLICT(key) DO UPDATE SET value = CAST(",
+                "MAX(CAST(value AS INTEGER), ",
+                "CAST(excluded.value AS INTEGER)) AS TEXT)"
+            ),
+            [watermark.to_string()],
+        )?;
         let deleted = tx.execute(
             "DELETE FROM index_queue WHERE seq <= ?1",
             [max_seq],
         )?;
         tx.commit()?;
+        self.next_index_seq =
+            self.next_index_seq.max(watermark.saturating_add(1));
         Ok(deleted)
     }
 
@@ -7946,9 +8076,28 @@ impl WriterEngine {
 /// Computes changed `global_marks` bits for `affected_aids` in `tx`
 /// and writes `global_marks_journal` + `meta.marks_seq` without
 /// mutating `global_marks` until after `COMMIT`.
+fn next_index_seq_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    floor: i64,
+) -> Result<i64, StoreError> {
+    let db_max: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(seq), 0) FROM index_queue",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(floor.max(db_max.saturating_add(1)))
+}
+
+const fn alloc_seq(next_seq: &mut i64) -> i64 {
+    let cur = *next_seq;
+    *next_seq = cur.saturating_add(1);
+    cur
+}
+
 fn enqueue_group_reindex_in_tx(
     tx: &rusqlite::Transaction<'_>,
     affected_aids: &HashSet<i64>,
+    next_seq: &mut i64,
 ) -> Result<(), StoreError> {
     if affected_aids.is_empty() {
         return Ok(());
@@ -7959,9 +8108,10 @@ fn enqueue_group_reindex_in_tx(
     let mut sel_state = tx.prepare_cached(
         "SELECT state, xflags FROM article WHERE id = ?1",
     )?;
-    let mut ins_iq = tx.prepare_cached(
-        "INSERT INTO index_queue(aid, op) VALUES (?1, ?2)",
-    )?;
+    let mut ins_iq = tx.prepare_cached(concat!(
+        "INSERT INTO index_queue(seq, aid, op) ",
+        "VALUES (?1, ?2, ?3)"
+    ))?;
     for aid in sorted {
         let Some((state, xflags)) = sel_state
             .query_row([aid], |r| {
@@ -7985,7 +8135,7 @@ fn enqueue_group_reindex_in_tx(
             } else {
                 1
             };
-            ins_iq.execute((aid, op))?;
+            ins_iq.execute((alloc_seq(next_seq), aid, op))?;
         }
     }
     Ok(())
@@ -12115,6 +12265,79 @@ mod tests {
         assert!(v.ok, "verify failed: {v:?}");
         assert!(v.global_marks_exact);
 
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn index_queue_seq_stays_monotonic_after_full_prune_and_reopen()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "nnus-store-iq-mono-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let db = dir.join("meta.sqlite");
+        let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let sid = w
+            .ensure_server("nntp", "srv", "{}")
+            .map_err(|e| e.to_string())?;
+        let _gid = w
+            .ensure_group(sid, "comp.test", 0)
+            .map_err(|e| e.to_string())?;
+        let mk = |n: u32, mid: &str| OverviewRow {
+            group_name: "comp.test".to_owned(),
+            artnum: n,
+            subject: format!("Subj {n}"),
+            author: "Alice <a@t>".to_owned(),
+            date: Some(1_700_000_000 + i64::from(n)),
+            mid: mid.to_owned(),
+            mid_h: mid_hash(mid),
+            refs: None,
+            ref_mids: Vec::new(),
+            refs_malformed: false,
+            subj_h: None,
+            bytes: Some(128),
+            lines: Some(4),
+            sflags: 0,
+        };
+        let _ = w
+            .import_overviews(
+                sid,
+                vec![mk(1, "<iq-m1@t>"), mk(2, "<iq-m2@t>")],
+            )
+            .map_err(|e| e.to_string())?;
+        let rdr =
+            StoreReader::open(&db).map_err(|e| e.to_string())?;
+        let before =
+            rdr.index_queue_entries().map_err(|e| e.to_string())?;
+        assert_eq!(before.len(), 2);
+        let high = before[1].0;
+        assert!(high >= 2);
+        let pruned =
+            w.prune_index_queue(high).map_err(|e| e.to_string())?;
+        assert_eq!(pruned, 2);
+        assert!(
+            rdr.index_queue_entries()
+                .map_err(|e| e.to_string())?
+                .is_empty()
+        );
+        w.shutdown().map_err(|e| e.to_string())?;
+
+        let w2 = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let _ = w2
+            .import_overviews(sid, vec![mk(3, "<iq-m3@t>")])
+            .map_err(|e| e.to_string())?;
+        let after =
+            rdr.index_queue_entries().map_err(|e| e.to_string())?;
+        assert_eq!(after.len(), 1);
+        assert!(
+            after[0].0 > high,
+            "expected seq > {high}, got {}",
+            after[0].0
+        );
+        w2.shutdown().map_err(|e| e.to_string())?;
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
