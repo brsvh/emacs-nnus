@@ -52,9 +52,14 @@
   "Check subscribed groups for bogus or removed entries." t)
 (autoload 'nnus-summary-open "nnus-summary"
   "Open `*nnus-summary*' for a newsgroup." nil)
+(autoload 'nnus-summary-open-search "nnus-summary"
+  "Open `*nnus-summary*' for an ephemeral search query." nil)
 (autoload 'nnus-summary-resolve-selection "nnus-summary"
   "Resolve Gnus-compatible article count selection for group entry."
   nil)
+(declare-function nnus-topic--tid-at-point "nnus-topic" ())
+(declare-function nnus-topic--subtree-gids "nnus-topic"
+                  (tid &optional displayed-only))
 
 (defconst nnus-group-buffer-name "*nnus-group*"
   "Name of the nnus group list buffer.")
@@ -1144,6 +1149,89 @@ articles."
                        :ephemeral t
                        :return-to 'group)))
 
+(defun nnus-group--search-scope-at-point (&optional arg)
+  "Resolve `(SCOPE . MARKED-GIDS)' for Group search commands with ARG.
+Prefix ARG searches all groups.  Otherwise uses `#` process-marked
+groups, the topic subtree when point is on a topic heading, the group
+at point, or all groups if none applies."
+  (let ((marked
+         (and (hash-table-p nnus-group--process-marks)
+              (> (hash-table-count nnus-group--process-marks) 0)
+              (cl-loop for row in nnus-group--rows
+                       for gid = (nnus-group--row-gid row)
+                       when (gethash gid nnus-group--process-marks)
+                       collect gid))))
+    (cond
+     (arg (cons "all" nil))
+     (marked (cons (list :groups (vconcat marked)) marked))
+     ((and (bound-and-true-p nnus-topic-mode)
+           (fboundp 'nnus-topic--tid-at-point)
+           (nnus-topic--tid-at-point))
+      (let ((sub (nnus-topic--subtree-gids
+                  (nnus-topic--tid-at-point))))
+        (if sub
+            (cons (list :groups (vconcat sub)) nil)
+          (cons "all" nil))))
+     ((nnus-group--gid-at-point)
+      (cons (list :groups (vector (nnus-group--gid-at-point))) nil))
+     (t (cons "all" nil)))))
+
+;;;###autoload
+(defun nnus-group-read-ephemeral-search-group (query &optional arg)
+  "Open an ephemeral search Summary buffer matching QUERY (`G G').
+By default scopes to `#` process-marked groups, the current topic
+subtree, or the group at point.  With prefix argument ARG (`C-u'),
+search across all groups."
+  (interactive
+   (list (read-string
+          (if current-prefix-arg
+              "Search all groups: "
+            "Search query: "))
+         current-prefix-arg))
+  (let* ((resolved (nnus-group--search-scope-at-point arg))
+         (scope (car resolved))
+         (marked (cdr resolved)))
+    (when marked
+      (nnus-group--clear-process-marks marked)
+      (when (derived-mode-p 'textui-mode)
+        (textui-refresh (current-buffer))))
+    (nnus-summary-open-search query
+                              :scope scope
+                              :return-to 'group)))
+
+;;;###autoload
+(defun nnus-group-make-search-group (name query &optional arg)
+  "Create a persistent search group NAME for QUERY (`G g').
+Scope follows process marks, topic subtree, group at point, or all
+groups when prefix argument ARG (`C-u') is non-nil."
+  (interactive
+   (list (read-string "Search group name: ")
+         (read-string
+          (if current-prefix-arg
+              "Search all groups query: "
+            "Search query: "))
+         current-prefix-arg))
+  (let ((trimmed-name (string-trim (or name "")))
+        (trimmed-query (string-trim (or query ""))))
+    (when (string-empty-p trimmed-name)
+      (user-error "Search group name must not be empty"))
+    (when (string-empty-p trimmed-query)
+      (user-error "Search query must not be empty"))
+    (let* ((resolved (nnus-group--search-scope-at-point arg))
+           (scope (car resolved))
+           (marked (cdr resolved))
+           (res (car (nnus-ipc-call
+                      "search.save"
+                      (list :name trimmed-name
+                            :q trimmed-query
+                            :scope scope))))
+           (gid (plist-get res :gid)))
+      (when marked
+        (nnus-group--clear-process-marks marked))
+      (nnus-group--reload-from-daemon gid)
+      (message "Created search group %s (gid %d)" trimmed-name gid)
+      res)))
+
 (defun nnus-mouse-pick-group (event)
   "Select the newsgroup clicked by mouse EVENT."
   (interactive "e")
@@ -1216,10 +1304,9 @@ articles."
   (interactive)
   (nnus-window-quit))
 
-(defun nnus-group-restart ()
-  "Reconnect to `nnusd' and reload the current group listing."
-  (interactive)
-  (nnus-ipc-reconnect)
+(defun nnus-group--reload-from-daemon (&optional keep-gid)
+  "Reload `*nnus-group*' rows from `nnusd' using the active query.
+Optional KEEP-GID moves point to that group after refreshing."
   (let* ((query (or nnus-group--last-query
                     (list :params (list :min_level 1
                                         :max_level
@@ -1229,7 +1316,14 @@ articles."
                 (plist-get query :params)
                 (plist-get query :name-rx)
                 (plist-get query :desc-rx))))
-    (nnus-group--set-rows rows nil query)
+    (nnus-group--set-rows rows nil query keep-gid)
+    rows))
+
+(defun nnus-group-restart ()
+  "Reconnect to `nnusd' and reload the current group listing."
+  (interactive)
+  (nnus-ipc-reconnect)
+  (let ((rows (nnus-group--reload-from-daemon)))
     (run-hooks 'nnus-group-after-reload-hook)
     (message "Reconnected to nnusd and reloaded %d groups"
              (length rows))))
@@ -2139,6 +2233,8 @@ Optional prefix ARG selects target groups via process/prefix rules."
   "M-RET" #'nnus-group-quick-select-group
   "C-M-<return>" #'nnus-group-select-group-ephemerally
   "G M" #'nnus-group-read-ephemeral-group
+  "G G" #'nnus-group-read-ephemeral-search-group
+  "G g" #'nnus-group-make-search-group
   "<mouse-2>" #'nnus-mouse-pick-group
   "<follow-link>" 'mouse-face)
 

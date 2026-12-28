@@ -54,6 +54,7 @@ Documentation License''.
 * Summary Buffer::              Anchored virtual scrolling summaries.
 * Article Buffer::              Reading articles and key delegation.
 * Persistent Articles and Agent::  Persistent storage and expiry.
+* Searching and Search Groups:: Full-text search and saved queries.
 * NNTP Support::                Read-only NNTP transport and limits.
 * Invoking nnusd::              Running the background daemon.
 * Invoking nnusctl::            Command-line control utility.
@@ -1945,6 +1946,142 @@ In @file{*nnus-group*}, run local expiry and compaction across all
 groups (@code{nnus-group-expire-all-groups}).
 @end table
 
+@node Searching and Search Groups
+@chapter Searching and Search Groups
+
+@cindex full-text search
+@cindex search groups
+@cindex Tantivy index
+  @command{nnusd} maintains a two-tier full-text search index under
+@file{$XDG_CACHE_HOME/nnus/index/} driven asynchronously from the
+SQLite @code{index_queue} table.  Every synced overview header enters
+the header tier immediately (subject, author, recipients, date,
+groups, and server); fetched and persistent article bodies upgrade to
+the body tier with quoted blocks and signatures stripped, @acronym{CJK}
+bigram tokenization, and extracted source-code identifiers.  While a
+large index rebuild is in progress, queries transparently degrade to
+non-blocking SQLite header matching.
+
+@section Query Syntax
+
+  Queries support plain terms, double-quoted phrases, boolean
+@code{OR}, negation with a leading @samp{-}, and field prefixes:
+
+@table @code
+@item from:@var{term}
+@itemx author:@var{term}
+@itemx to:@var{term}
+@itemx recipient:@var{term}
+@itemx subject:@var{term}
+@itemx s:@var{term}
+Match article headers (recipients use @code{article.extra} when
+available).
+
+@item body:@var{term}
+@itemx ident:@var{symbol}
+Match decoded body text (excluding quoted blocks and signatures) or
+extracted source-code identifiers such as @samp{ident:foo::bar_baz}
+and @samp{ident:json_parse_buffer}.
+
+@item date:@var{from}..@var{to}
+@itemx since:@var{spec}
+@itemx before:@var{spec}
+Filter by article timestamp using @acronym{ISO}-8601 dates
+(@samp{YYYY}, @samp{YYYY-MM}, or @samp{YYYY-MM-DD}) or relative ages
+(@samp{7d}, @samp{2w}, @samp{6m}, @samp{1y}).
+
+@item has:attachment
+@itemx has:patch
+@itemx has:image
+@itemx has:html
+@itemx has:signed
+@itemx has:encrypted
+@itemx has:binary
+Filter by the 8-bit @code{mime_class} bitmask preserved across local
+body expiry.
+
+@item is:unread
+@itemx is:read
+@itemx is:ticked
+@itemx is:dormant
+@itemx is:expirable
+@itemx is:replied
+@itemx is:persistent
+@itemx is:fetched
+Filter by article state or mark bitmaps.  Global searches evaluate
+@code{is:unread} against @code{global_marks[read_all]}; group-scoped
+searches evaluate per-group @code{mark} bitmaps and intersect them
+with the active search scope.
+
+@item mid:@var{message-id}
+Look up exact @code{Message-ID} values directly via the SQLite hash
+index (wildcards @samp{*} and @samp{?} fall back to pattern matching).
+@end table
+
+@section Interactive Search Commands
+
+@findex nnus-group-read-ephemeral-search-group
+@findex nnus-group-make-search-group
+@findex nnus-server-read-ephemeral-search-group
+@findex nnus-summary-make-group-from-search
+@findex nnus-warp-to-article
+@findex nnus-summary-limit-to-bodies
+@findex nnus-summary-limit-to-headers
+  Search groups and body/header limits follow classic Gnus keybindings
+across @file{*nnus-group*}, @file{*nnus-server*},
+@file{*nnus-summary*}, and @file{*nnus-article*}:
+
+@table @kbd
+@item G G
+In @file{*nnus-group*}, prompt for a query and open an ephemeral
+search Summary buffer (@code{nnus-group-read-ephemeral-search-group}).
+The default scope covers @samp{#} process-marked groups, the current
+topic subtree when point is on a topic heading, or the group at point.
+With a prefix argument (@kbd{C-u G G}), search across all groups.
+
+@item G g
+In @file{*nnus-group*}, prompt for a group name and query to create a
+persistent search group stored under the built-in @code{local} server
+(@code{nnus-group-make-search-group}).  Saved search groups remain
+visible in @file{*nnus-group*} across daemon restarts and execute
+their stored query when selected.
+
+@item G
+In @file{*nnus-server*}, prompt for a query and open an ephemeral
+search Summary buffer scoped to all groups belonging to the server at
+point (@code{nnus-server-read-ephemeral-search-group}).
+
+@item C-c C-p
+In an ephemeral search @file{*nnus-summary*}, persist the active query
+and scope as a named permanent search group under @code{local}
+(@code{nnus-summary-make-group-from-search}).  Signals a user error
+outside a search group.
+
+@item A W
+In a search @file{*nnus-summary*} (or delegated from
+@file{*nnus-article*}), jump directly to the current hit's origin
+newsgroup positioned on that article (@code{nnus-warp-to-article}).
+
+@item / b
+In @file{*nnus-summary*} (or @file{*nnus-article*}), narrow the
+current view to articles whose indexed bodies match a query
+(@code{nnus-summary-limit-to-bodies}, excluding matches with
+@kbd{C-u / b}).  Never downloads unfetched articles over the network;
+when unfetched articles exist in the view, reports the unindexed count
+as partial results.  Pop the limit with @kbd{/ w}.
+
+@item / h
+In @file{*nnus-summary*} (or @file{*nnus-article*}), narrow the
+current view to articles whose indexed headers match a query
+(@code{nnus-summary-limit-to-headers}, excluding matches with
+@kbd{C-u / h}).
+@end table
+
+  Selecting or marking articles inside a search Summary buffer routes
+the mark updates to the matching origin group(s) (plus @acronym{NNTP}
+@code{Xref} siblings) and broadcasts live unread counts back to
+@file{*nnus-group*}.
+
 @node NNTP Support
 @chapter NNTP Support
 
@@ -2246,6 +2383,11 @@ path.
 Read server and credential configuration from @var{file} instead of
 @file{$XDG_CONFIG_HOME/nnus/config.toml}.
 
+@item --index-dir=@var{dir}
+Store the Tantivy full-text search index in @var{dir} instead of
+@file{$XDG_CACHE_HOME/nnus/index} (or @file{index/} next to
+@option{--db}).
+
 @item --stage-session-quota=@var{bytes}
 Override the per-session @code{tmpfs} @file{stage/} LRU quota ceiling
 (default 256 MiB, clamped to 10% of @code{tmpfs}).
@@ -2499,6 +2641,22 @@ below 50%).  Supports @option{--level @var{n}} (1--22),
 @option{--force} (seal and compact fragmented open packs),
 @option{--db @var{file}}, @option{--cache-dir @var{dir}},
 @option{--persistent-dir @var{dir}}, and @option{--json}.
+
+@item search @var{query} [@var{options}]
+Execute a structured full-text query against the local Tantivy index
+and print matching article IDs, origin groups, authors, and subjects.
+Supports @option{--group @var{spec}} (repeatable), @option{--server
+@var{name}}, @option{--limit @var{n}} (default @code{10000}),
+@option{--db @var{file}}, @option{--index-dir @var{dir}}, and
+@option{--json}.
+
+@item index status|sync|rebuild [@var{options}]
+Inspect search index document counts, tier breakdown, on-disk size,
+and pending @code{index_queue} backlog (@code{status}); replay pending
+queue entries idempotently (@code{sync}); or rebuild the full index
+from @file{meta.sqlite} and @file{.nnpk} packfiles (@code{rebuild}).
+Supports @option{--force-merge}, @option{--db @var{file}},
+@option{--index-dir @var{dir}}, and @option{--json}.
 
 @item bench nntp @var{host:port} --read-only --suite @var{suite}
 Run a strict read-only NNTP regression benchmark against

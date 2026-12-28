@@ -11,6 +11,17 @@ interfaces.
 
 ** Emacs frontend (nnus.el)
 
+*** Full-text Tantivy search, persistent search groups, and `/ b' / `/ h'.
+Extended 'nnus-group.el', 'nnus-server.el', and 'nnus-summary.el' with
+seven Gnus-aligned search bindings: ephemeral and saved search groups
+in '*nnus-group*' ('G G', 'G g' scoping by '#', topic subtree, group
+at point, or 'C-u' all groups), server-wide ephemeral search in
+'*nnus-server*' ('G'), persisting an active search Summary view
+('C-c C-p'), warping from a search hit to its origin group ('A W',
+also delegated from '*nnus-article*'), and Tantivy-backed body and
+header Summary limits ('/ b', '/ h' with 'C-u' exclusion and
+unindexed-body partial reporting).
+
 *** Persistent articles, declarative Agent categories, and local expiry.
 Added 'nnus-category.el' ('*nnus-category*' / 'nnus-category-mode') and
 extended 'nnus-group.el', 'nnus-topic.el', 'nnus-server.el',
@@ -196,6 +207,18 @@ catch-up, sync, and topic-scoped sorting ('T S *').
 
 ** Daemon (nnusd)
 
+*** Full-text Tantivy index worker and search RPCs.
+Added the 'nnus-index' crate (Tantivy 0.27 pure-Rust index with
+two-tier header/body indexing, CJK bigram and source-identifier
+tokenizers, quote/signature stripping, structured query parser,
+fast-field RoaringBitmap mark filtering, crash-safe 'index_queue'
+replay, and SQLite 'LIKE' fallback during large rebuilds) plus
+background indexing worker, '--index-dir' option, 'search.query',
+'search.save' (persistent search groups under built-in 'local'
+server), 'view.open' saved-search execution, 'view.window' origin
+tuples for 'A W', cross-group mark routing from search views, and
+'body'/'headers' operations on 'view.limit.push'.
+
 *** Persistent pool migration, Agent policy/fetch, and local expiry RPCs.
 Added 'article.persist', 'article.unpersist', 'agent.policy',
 'agent.fetch', and 'expire.run' RPCs along with 'group.list'
@@ -316,6 +339,12 @@ with '--db' and '--stage-session-quota' options and per-session/global
 LRU eviction for tmpfs staging files.
 
 ** Command-line utility (nnusctl)
+
+*** Full-text search and index administration subcommands.
+Added 'nnusctl search QUERY [--group SPEC]... [--server NAME] [--limit N]
+[--db FILE] [--index-dir DIR] [--json]' and 'nnusctl index
+status|sync|rebuild [--force-merge] [--db FILE] [--index-dir DIR]
+[--json]'.
 
 *** Local cache expiry and dual-pool compaction subcommands.
 Added 'nnusctl expire [--group NAME]... [--all] [--now] [--no-compact]

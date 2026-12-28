@@ -329,6 +329,38 @@ packfiles in the cache or persistent pool using raw pass-through or
 recompression at Zstd level
 .IR N .
 .TP
+.B search
+.I QUERY
+[\fB\-\-group\fR \fISPEC\fR]... [\fB\-\-server\fR \fINAME\fR]
+[\fB\-\-limit\fR \fIN\fR]
+[\fB\-\-db\fR \fIFILE\fR] [\fB\-\-index\-dir\fR \fIDIR\fR]
+[\fB\-\-json\fR]
+Execute a structured full-text query (supporting prefixes such as
+.BR from: ,
+.BR to: ,
+.BR subject: ,
+.BR body: ,
+.BR ident: ,
+.BR date: ,
+.BR has: ,
+.BR is: ,
+and
+.BR mid: )
+against the local Tantivy index.
+.TP
+.B index
+\fBstatus\fR|\fBsync\fR|\fBrebuild\fR
+[\fB\-\-force\-merge\fR]
+[\fB\-\-db\fR \fIFILE\fR] [\fB\-\-index\-dir\fR \fIDIR\fR]
+[\fB\-\-json\fR]
+Inspect the Tantivy search index, replay pending
+.I index_queue
+entries idempotently, or perform a full rebuild from
+.I meta.sqlite
+and
+.I .nnpk
+packfiles.
+.TP
 .B bench nntp
 .I HOST:PORT
 .B \-\-read\-only

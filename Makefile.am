@@ -34,6 +34,7 @@ ELISP_CHECK_FILES = \
 	test/lisp/nnus-ipc-tests.el \
 	test/lisp/nnus-window-tests.el \
 	test/lisp/nnus-group-tests.el \
+	test/lisp/nnus-search-tests.el \
 	test/lisp/nnus-server-tests.el \
 	test/lisp/nnus-summary-tests.el \
 	test/lisp/nnus-topic-tests.el \
@@ -80,6 +81,7 @@ EXTRA_DIST = \
 	src/ctl/src/pack.rs \
 	src/ctl/src/ping.rs \
 	src/ctl/src/platform.rs \
+	src/ctl/src/search.rs \
 	src/ctl/src/server.rs \
 	src/ctl/src/show.rs \
 	src/ctl/src/sync.rs \
@@ -93,11 +95,19 @@ EXTRA_DIST = \
 	src/daemon/src/main.rs \
 	src/daemon/src/refer.rs \
 	src/daemon/src/runtime.rs \
+	src/daemon/src/search.rs \
 	src/daemon/src/server.rs \
 	src/daemon/src/servers.rs \
 	src/daemon/src/stage.rs \
 	src/daemon/src/topics.rs \
 	src/daemon/src/views.rs \
+	src/index/Cargo.toml \
+	src/index/src/error.rs \
+	src/index/src/lib.rs \
+	src/index/src/query.rs \
+	src/index/src/schema.rs \
+	src/index/src/tokenizer.rs \
+	src/index/src/worker.rs \
 	src/mime/Cargo.toml \
 	src/mime/src/charset.rs \
 	src/mime/src/classify.rs \
@@ -170,6 +180,7 @@ EXTRA_DIST = \
 	test/lisp/nnus-env-tests.el \
 	test/lisp/nnus-group-tests.el \
 	test/lisp/nnus-ipc-tests.el \
+	test/lisp/nnus-search-tests.el \
 	test/lisp/nnus-server-tests.el \
 	test/lisp/nnus-summary-tests.el \
 	test/lisp/nnus-test-helpers.el \
@@ -193,6 +204,7 @@ EXTRA_DIST = \
 	test/rust/tests/nntp_transport.rs \
 	test/rust/tests/pack_storage.rs \
 	test/rust/tests/persist_agent_expire.rs \
+	test/rust/tests/search_tantivy.rs \
 	test/rust/tests/smoke.rs \
 	test/rust/tests/store_sqlite.rs \
 	test/rust/tests/thread_engine.rs \

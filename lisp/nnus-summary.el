@@ -364,7 +364,22 @@ non-nil.  Accepts strings (`\"all\"', `\"default\"', `\"unread\"',
   "Non-nil when this Summary view is ephemeral (never writes `seen').")
 
 (defvar-local nnus-summary--return-to 'group
-  "Source buffer role (`group' or `browse') restored on exit.")
+  "Source buffer role (`group', `browse', or `server') restored on exit.")
+
+(defvar-local nnus-summary--search-query nil
+  "Active search query string for search views, or nil.")
+
+(defvar-local nnus-summary--search-scope nil
+  "Active search scope wire value for search views, or nil.")
+
+(defvar-local nnus-summary--search-partial nil
+  "Non-nil when the current search view returned partial results.")
+
+(defvar-local nnus-summary--search-unindexed 0
+  "Count of unindexed articles reported for the active search view.")
+
+(defvar-local nnus-summary--origins nil
+  "Vector of `[GID GROUP ARTNUM]' origins aligned with displayed rows.")
 
 (defvar-local nnus-summary--total 0
   "Total visible rows in the active snapshot.")
@@ -1144,9 +1159,20 @@ Returns non-nil on success, or nil if a full refresh is required."
     ""))
 
 (defun nnus-summary--header-badges ()
-  "Return combined Summary header mode, sort, and limit badges."
+  "Return combined Summary header mode, search, sort, and limit badges."
   (concat
    (if nnus-plugged "" "  [UNPLUGGED]")
+   (if (and (stringp nnus-summary--search-query)
+            (not (string-empty-p nnus-summary--search-query)))
+       (format "  [search: %s]"
+               (nnus-summary--fit-width
+                nnus-summary--search-query 32))
+     "")
+   (if (and nnus-summary--search-partial
+            (> nnus-summary--search-unindexed 0))
+       (format "  [partial: %d unindexed]"
+               nnus-summary--search-unindexed)
+     "")
    (if nnus-summary--ephemeral "  [ephemeral]" "")
    (if (eq nnus-summary--mode 'flat) "  [flat]" "")
    (if (and (stringp nnus-summary--sort-label)
@@ -1525,6 +1551,7 @@ Returns non-nil if TARGET-INDEX is currently rendered."
          (s-start (plist-get slice :start))
          (s-rows (plist-get slice :rows))
          (s-guides (plist-get slice :guides))
+         (s-origins (plist-get slice :origins))
          (s-len (length s-rows))
          (max-start (max 0 (- total page-h)))
          (clamped-start (max s-start (min view-start max-start)))
@@ -1534,6 +1561,10 @@ Returns non-nil if TARGET-INDEX is currently rendered."
          (vis-guides (if (>= (length s-guides) rel-end)
                          (cl-subseq s-guides rel-beg rel-end)
                        (make-vector (length vis-rows) "")))
+         (vis-origins
+          (when (and (vectorp s-origins)
+                     (>= (length s-origins) rel-end))
+            (cl-subseq s-origins rel-beg rel-end)))
          (vis-n (length vis-rows))
          (clamped-target
           (if (> vis-n 0)
@@ -1544,6 +1575,7 @@ Returns non-nil if TARGET-INDEX is currently rendered."
           nnus-summary--start-index clamped-start
           nnus-summary--rows vis-rows
           nnus-summary--guides vis-guides
+          nnus-summary--origins vis-origins
           nnus-summary--last-page-h page-h
           nnus-summary--anchor-index clamped-target
           nnus-summary--anchor-aid
@@ -1602,6 +1634,7 @@ the corresponding `view.window' RPC parameters."
            (snap (plist-get res :snap))
            (rows (or (plist-get res :rows) []))
            (guides (or (plist-get res :guides) []))
+           (origins (plist-get res :origins))
            (total (or (plist-get res :total) 0))
            (idx (or (plist-get res :index) 0))
            (anc (plist-get res :anchor))
@@ -1620,7 +1653,8 @@ the corresponding `view.window' RPC parameters."
                         :total total
                         :fallback (eq (plist-get res :fallback) t)
                         :rows rows
-                        :guides guides)))
+                        :guides guides
+                        :origins origins)))
       (setq nnus-summary--snap snap
             nnus-summary--total total)
       (nnus-summary--cache-put slice)
@@ -1634,6 +1668,7 @@ the corresponding `view.window' RPC parameters."
         (progn
           (setq nnus-summary--rows []
                 nnus-summary--guides []
+                nnus-summary--origins nil
                 nnus-summary--start-index 0
                 nnus-summary--anchor-index 0
                 nnus-summary--anchor-aid nil)
@@ -1918,7 +1953,11 @@ and invokes ON-READY."
         (unread (or (plist-get res :unread) 0))
         (unseen (or (plist-get res :unseen) 0))
         (eph (eq (plist-get res :ephemeral) t))
-        (job (plist-get res :job)))
+        (job (plist-get res :job))
+        (sq (or (plist-get res :search_query) (plist-get res :query)))
+        (sc (or (plist-get res :search_scope) (plist-get res :scope)))
+        (spart (eq (plist-get res :partial) t))
+        (sunidx (or (plist-get res :unindexed) 0)))
     (with-current-buffer buf
       (setq nnus-summary--view vh
             nnus-summary--snap snap
@@ -1933,6 +1972,11 @@ and invokes ON-READY."
             nnus-summary--last last
             nnus-summary--ephemeral eph
             nnus-summary--return-to (or return-to 'group)
+            nnus-summary--search-query sq
+            nnus-summary--search-scope sc
+            nnus-summary--search-partial spart
+            nnus-summary--search-unindexed sunidx
+            nnus-summary--origins nil
             nnus-summary--total total
             nnus-summary--unread unread
             nnus-summary--unseen unseen
@@ -2110,6 +2154,59 @@ the view opens; SYNC forces a synchronous `view.open' RPC."
                        (format "open failed: %s" msg))
                  (nnus-summary--refresh-buffer buf))
                (message "nnus: %s" msg)))))
+        buf))))
+
+;;;###autoload
+(cl-defun nnus-summary-open-search
+    (query &key (scope "all")
+           (mode nnus-summary-default-mode)
+           (sort nnus-summary-default-sort)
+           (return-to 'group)
+           title (limit 10000) select-first)
+  "Open an ephemeral search Summary buffer matching QUERY.
+SCOPE is `\"all\"', `(:groups [GID ...])', or `(:server SID)'.
+MODE and SORT select thread layout and ordering; RETURN-TO chooses
+`group', `server', or `browse' on exit; TITLE overrides the buffer
+header title; LIMIT caps returned hits; SELECT-FIRST opens the
+landing article immediately."
+  (let ((trimmed (string-trim (or query ""))))
+    (when (string-empty-p trimmed)
+      (user-error "Search query must not be empty"))
+    (nnus-ipc-ensure-connection)
+    (when-let* ((old (get-buffer nnus-summary-buffer-name)))
+      (when (buffer-live-p old)
+        (with-current-buffer old
+          (setq nnus-summary--search-seq
+                (1+ nnus-summary--search-seq))
+          (nnus-summary--close-daemon-view nil))))
+    (let ((params (list :q trimmed
+                        :scope (or scope "all")
+                        :mode (symbol-name (or mode 'threaded))
+                        :sort (symbol-name (or sort 'activity))
+                        :limit (max 1 (or limit 10000)))))
+      (when (and (stringp title) (not (string-empty-p title)))
+        (setq params (plist-put params :title title)))
+      (let* ((res (car (nnus-ipc-call "search.query" params)))
+             (buf (nnus-window-open-role
+                   'summary nnus-summary-buffer-name
+                   #'nnus-summary-mode #'nnus-summary--render nil))
+             (total (or (plist-get res :total) 0))
+             (part (eq (plist-get res :partial) t))
+             (unidx (or (plist-get res :unindexed) 0)))
+        (with-current-buffer buf
+          (setq nnus-summary--open-seq
+                (1+ nnus-summary--open-seq)))
+        (nnus-summary--apply-open-result
+         buf res mode sort t nil return-to nil nil
+         select-first nil nil nil)
+        (cond
+         ((and (= total 0) part (> unidx 0))
+          (message "No search matches (partial: %d unindexed)" unidx))
+         ((= total 0)
+          (message "No articles matched search query"))
+         ((and part (> unidx 0))
+          (message "Search matched %d article%s (partial: %d unindexed)"
+                   total (if (= total 1) "" "s") unidx)))
         buf))))
 
 ;;;; Interactive virtual scrolling commands
@@ -2338,28 +2435,38 @@ With prefix argument REFRESH, re-fetch descriptions from the server."
 (defun nnus-summary-prepare ()
   "Regenerate the current Summary snapshot without losing position."
   (interactive)
-  (unless nnus-summary--gid
+  (cond
+   ((and nnus-summary--search-query
+         (or (null nnus-summary--gid) (= nnus-summary--gid 0)))
+    (nnus-summary-open-search nnus-summary--search-query
+                              :scope nnus-summary--search-scope
+                              :mode nnus-summary--mode
+                              :sort nnus-summary--sort
+                              :return-to nnus-summary--return-to
+                              :title nnus-summary--group-name))
+   ((not nnus-summary--gid)
     (user-error "No active summary group"))
-  (let ((anchor nnus-summary--anchor-aid)
-        (screen-row (max 0 (- nnus-summary--anchor-index
-                              nnus-summary--start-index)))
-        (gid nnus-summary--gid)
-        (all nnus-summary--all)
-        (last nnus-summary--last)
-        (eph nnus-summary--ephemeral)
-        (mode nnus-summary--mode)
-        (sort nnus-summary--sort)
-        (ret nnus-summary--return-to))
-    (nnus-summary-open :group gid
-                       :all all
-                       :last last
-                       :ephemeral eph
-                       :mode mode
-                       :sort sort
-                       :return-to ret
-                       :auto-sync nil
-                       :anchor-aid anchor
-                       :screen-row screen-row)))
+   (t
+    (let ((anchor nnus-summary--anchor-aid)
+          (screen-row (max 0 (- nnus-summary--anchor-index
+                                nnus-summary--start-index)))
+          (gid nnus-summary--gid)
+          (all nnus-summary--all)
+          (last nnus-summary--last)
+          (eph nnus-summary--ephemeral)
+          (mode nnus-summary--mode)
+          (sort nnus-summary--sort)
+          (ret nnus-summary--return-to))
+      (nnus-summary-open :group gid
+                         :all all
+                         :last last
+                         :ephemeral eph
+                         :mode mode
+                         :sort sort
+                         :return-to ret
+                         :auto-sync nil
+                         :anchor-aid anchor
+                         :screen-row screen-row)))))
 
 (defun nnus-summary-reselect-current-group (&optional all)
   "Exit and reselect the current newsgroup.
@@ -2436,9 +2543,12 @@ With prefix argument ALL, reopen with read articles included."
     (let ((swin (nnus-window-find-role 'summary))
           (target-win (or (nnus-window-find-role ret)
                           (nnus-window-find-role 'group)
+                          (nnus-window-find-role 'server)
                           (nnus-window-find-role 'browse)))
           (ret-buf (or (and (eq ret 'browse)
                             (get-buffer "*nnus-browse*"))
+                       (and (eq ret 'server)
+                            (get-buffer "*nnus-server*"))
                        (get-buffer "*nnus-group*"))))
       (cond
        ((and (window-live-p swin)
@@ -4761,21 +4871,32 @@ Returns the full daemon response plist."
   (let ((params (append (list :view nnus-summary--view :op op) args)))
     (condition-case err
         (let* ((res (car (nnus-ipc-call "view.limit.push" params)))
-               (unk (or (plist-get res :unknown) 0)))
+               (unk (or (plist-get res :unknown) 0))
+               (part (eq (plist-get res :partial) t))
+               (unidx (or (plist-get res :unindexed) 0)))
           (nnus-summary--apply-limit-result res)
-          (when (and (eq (plist-get res :changed) t) (> unk 0))
+          (cond
+           ((and (eq (plist-get res :changed) t) part (> unidx 0))
+            (message "Limit: %d articles (partial: %d unindexed)"
+                     (or (plist-get res :total) 0) unidx))
+           ((and (eq (plist-get res :changed) t) (> unk 0))
             (message "Limit: %d articles (%d unknown)"
-                     (or (plist-get res :total) 0) unk))
+                     (or (plist-get res :total) 0) unk)))
           res)
       (nnus-ipc-rpc-error
        (let* ((code (nth 1 err))
               (msg (or (nth 2 err) "Limit failed"))
               (data (nth 3 err))
-              (unk (and (listp data) (plist-get data :unknown))))
-         (if (and (equal code "not_found")
-                  (integerp unk) (> unk 0))
-             (user-error "%s (%d unknown)" msg unk)
-           (user-error "%s" msg)))))))
+              (unk (and (listp data) (plist-get data :unknown)))
+              (unidx (and (listp data) (plist-get data :unindexed))))
+         (cond
+          ((and (equal code "not_found")
+                (integerp unidx) (> unidx 0))
+           (user-error "%s (%d unindexed)" msg unidx))
+          ((and (equal code "not_found")
+                (integerp unk) (> unk 0))
+           (user-error "%s (%d unknown)" msg unk))
+          (t (user-error "%s" msg))))))))
 
 (defun nnus-summary--limit-regex-push (op pattern not-matching &rest extra)
   "Push regexp limit OP matching PATTERN with NOT-MATCHING and EXTRA.
@@ -5105,6 +5226,102 @@ on a remote NNTP server, starts a non-blocking background sync."
      (t
       (message "No gnus is bad news")
       0))))
+
+;;;###autoload
+(defun nnus-summary-limit-to-bodies (query &optional not-matching)
+  "Limit `*nnus-summary*' to articles whose indexed bodies match QUERY.
+Powered by the local Tantivy body-tier index without downloading
+unfetched articles; reports unindexed body counts when partial.
+When NOT-MATCHING (prefix argument) is non-nil, exclude matches."
+  (interactive
+   (list (read-string
+          (if current-prefix-arg
+              "Exclude body (query): "
+            "Limit to body (query): "))
+         current-prefix-arg))
+  (let ((trimmed (string-trim (or query ""))))
+    (unless (string-empty-p trimmed)
+      (plist-get
+       (nnus-summary--limit-push
+        "body"
+        :pattern trimmed
+        :exclude (if not-matching t :false))
+       :removed))))
+
+;;;###autoload
+(defun nnus-summary-limit-to-headers (query &optional not-matching)
+  "Limit `*nnus-summary*' to articles whose indexed headers match QUERY.
+When NOT-MATCHING (prefix argument) is non-nil, exclude matches."
+  (interactive
+   (list (read-string
+          (if current-prefix-arg
+              "Exclude headers (query): "
+            "Limit to headers (query): "))
+         current-prefix-arg))
+  (let ((trimmed (string-trim (or query ""))))
+    (unless (string-empty-p trimmed)
+      (plist-get
+       (nnus-summary--limit-push
+        "headers"
+        :pattern trimmed
+        :exclude (if not-matching t :false))
+       :removed))))
+
+;;;###autoload
+(defun nnus-summary-make-group-from-search (name)
+  "Persist the active search view as a permanent search group NAME.
+Signals `user-error' when the current Summary buffer is not a search
+view."
+  (interactive
+   (progn
+     (unless (and (stringp nnus-summary--search-query)
+                  (not (string-empty-p nnus-summary--search-query)))
+       (user-error "%s is not a search group" nnus-summary--group-name))
+     (list (read-string "Search group name: "))))
+  (unless (and (stringp nnus-summary--search-query)
+               (not (string-empty-p nnus-summary--search-query)))
+    (user-error "%s is not a search group" nnus-summary--group-name))
+  (let ((trimmed (string-trim (or name ""))))
+    (when (string-empty-p trimmed)
+      (user-error "Search group name must not be empty"))
+    (let* ((res (car (nnus-ipc-call
+                      "search.save"
+                      (list :name trimmed
+                            :q nnus-summary--search-query
+                            :scope (or nnus-summary--search-scope
+                                       "all")))))
+           (gid (plist-get res :gid)))
+      (when (fboundp 'nnus-group--reload-from-daemon)
+        (when-let* ((gbuf (get-buffer "*nnus-group*")))
+          (when (buffer-live-p gbuf)
+            (with-current-buffer gbuf
+              (ignore-errors (nnus-group--reload-from-daemon))))))
+      (message "Saved search group %s (gid %d)" trimmed gid)
+      res)))
+
+;;;###autoload
+(defun nnus-warp-to-article ()
+  "Jump from a search Summary hit to its origin group (`A W')."
+  (interactive)
+  (let* ((aid (nnus-summary--aid-at-point))
+         (idx (nnus-summary--index-at-point))
+         (rel (and idx (- idx nnus-summary--start-index)))
+         (orig (and rel
+                    (vectorp nnus-summary--origins)
+                    (>= rel 0)
+                    (< rel (length nnus-summary--origins))
+                    (aref nnus-summary--origins rel))))
+    (unless (and aid orig (vectorp orig) (>= (length orig) 3))
+      (user-error "No origin group for current article"))
+    (let ((origin-gid (aref orig 0))
+          (origin-name (aref orig 1))
+          (origin-num (aref orig 2)))
+      (nnus-summary-open :group origin-gid
+                         :all t
+                         :anchor-aid aid
+                         :return-to 'group
+                         :sync t)
+      (message "Warped to %s (article %d)" origin-name origin-num))))
 
 ;;;###autoload
 (defun nnus-summary-pop-limit (&optional total)
@@ -5876,6 +6093,8 @@ With prefix argument ALL, fetch all unfetched articles in the view."
   "A" #'nnus-summary-limit-to-address
   "R" #'nnus-summary-limit-to-recipient
   "x" #'nnus-summary-limit-to-extra
+  "b" #'nnus-summary-limit-to-bodies
+  "h" #'nnus-summary-limit-to-headers
   "u" #'nnus-summary-limit-to-unread
   "m" #'nnus-summary-limit-to-marks
   "M" #'nnus-summary-limit-exclude-marks
@@ -6032,7 +6251,9 @@ With prefix argument ALL, fetch all unfetched articles in the view."
   "A r" #'nnus-summary-refer-parent-article
   "A R" #'nnus-summary-refer-references
   "A T" #'nnus-summary-refer-thread
+  "A W" #'nnus-warp-to-article
   "M-^" #'nnus-summary-refer-article
+  "C-c C-p" #'nnus-summary-make-group-from-search
   ;; Article selection navigation.
   "n" #'nnus-summary-next-unread-article
   "G n" #'nnus-summary-next-unread-article
