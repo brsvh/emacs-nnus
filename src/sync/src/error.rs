@@ -17,6 +17,7 @@
 
 use nnus_core::{AuthError, CoreError};
 use nnus_feed::FeedError;
+use nnus_imap::ImapError;
 use nnus_maildir::MaildirError;
 use nnus_nntp::NntpError;
 use nnus_pack::PackError;
@@ -47,6 +48,10 @@ pub enum SyncError {
     /// RSS / Atom / JSON Feed fetch, discovery, or parse error.
     #[error("feed error: {0}")]
     Feed(#[from] FeedError),
+
+    /// IMAP transport, authentication, or protocol error.
+    #[error("imap error: {0}")]
+    Imap(#[from] ImapError),
 
     /// Packfile storage error.
     #[error("pack error: {0}")]
@@ -89,6 +94,7 @@ impl SyncError {
                     NntpError::Auth(_)
                         | NntpError::InsecureAuthDisallowed
                 )
+                | Self::Imap(ImapError::Auth(_))
         )
     }
 
@@ -99,6 +105,7 @@ impl SyncError {
             self,
             Self::Auth(AuthError::Timeout(_))
                 | Self::Nntp(NntpError::Timeout)
+                | Self::Imap(ImapError::Timeout)
                 | Self::Feed(FeedError::Timeout(_))
         )
     }

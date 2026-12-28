@@ -30,6 +30,7 @@ use nnus_core::{
     GeneralConfig, NnusConfig, RedactedServerConfig, RefreshPolicy,
     ServerConfig, ServerKind,
 };
+use nnus_imap::{ImapConnectConfig, ImapPool};
 use nnus_nntp::{
     DEFAULT_IO_TIMEOUT, NntpConn, NntpConnectConfig, PooledConn,
     ServerPool, VerbAudit,
@@ -261,6 +262,7 @@ struct RuntimeInner {
 pub struct NntpRuntime {
     inner: StdRwLock<RuntimeInner>,
     pools: StdMutex<HashMap<String, ServerPool>>,
+    imap_pools: StdMutex<HashMap<String, ImapPool>>,
 }
 
 impl fmt::Debug for NntpRuntime {
@@ -287,6 +289,7 @@ impl NntpRuntime {
         Self {
             inner: StdRwLock::new(RuntimeInner { config, creds }),
             pools: StdMutex::new(HashMap::new()),
+            imap_pools: StdMutex::new(HashMap::new()),
         }
     }
 
@@ -341,6 +344,14 @@ impl NntpRuntime {
             pool.evict_all_idle();
         }
         pools.clear();
+        let mut ipools = match self.imap_pools.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for pool in ipools.values() {
+            pool.evict_all_idle();
+        }
+        ipools.clear();
     }
 
     /// Return the effective refresh, TTL, cold-auth, and periodic
@@ -540,6 +551,37 @@ impl NntpRuntime {
         pool
     }
 
+    /// Return (or create) the bounded [`ImapPool`] for `server_name`.
+    #[must_use]
+    pub fn imap_pool_for(
+        &self,
+        server_name: &str,
+        connect: &ImapConnectConfig,
+        auth: Option<Arc<dyn CredentialSource>>,
+        max_conns: usize,
+        idle_timeout: Duration,
+    ) -> ImapPool {
+        let mut guard = match self.imap_pools.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(existing) = guard.get(server_name)
+            && existing.config().endpoint() == connect.endpoint()
+            && existing.config().tls == connect.tls
+            && existing.config().compress == connect.compress
+        {
+            return existing.clone();
+        }
+        let pool = ImapPool::new(
+            connect.clone(),
+            auth,
+            max_conns,
+            idle_timeout,
+        );
+        guard.insert(server_name.to_owned(), pool.clone());
+        pool
+    }
+
     /// Evict cached idle connections and drop the pool entry for
     /// `server_name`.
     pub fn evict_server(&self, server_name: &str) {
@@ -548,6 +590,13 @@ impl NntpRuntime {
             Err(poisoned) => poisoned.into_inner(),
         };
         if let Some(pool) = guard.remove(server_name) {
+            pool.evict_all_idle();
+        }
+        let mut iguard = match self.imap_pools.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(pool) = iguard.remove(server_name) {
             pool.evict_all_idle();
         }
     }
@@ -572,6 +621,13 @@ impl NntpRuntime {
             Err(poisoned) => poisoned.into_inner(),
         };
         for pool in guard.values() {
+            pool.evict_all_idle();
+        }
+        let iguard = match self.imap_pools.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for pool in iguard.values() {
             pool.evict_all_idle();
         }
     }

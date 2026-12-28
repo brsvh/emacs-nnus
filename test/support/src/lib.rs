@@ -17,6 +17,7 @@
 
 pub mod daemon_guard;
 pub mod harness;
+pub mod mock_imap;
 pub mod mock_nntp;
 pub mod mock_tls_nntp;
 

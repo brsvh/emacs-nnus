@@ -32,6 +32,7 @@ use nnus_store::ActiveGroupEntry;
 
 use crate::SyncError;
 use crate::feed::FeedBackend;
+use crate::imap::ImapBackend;
 use crate::maildir::MaildirBackend;
 use crate::nntp::{
     NntpRuntime, ResolvedNntpServer, ServerTestReport,
@@ -240,6 +241,10 @@ impl BackendHub {
         backends.insert(
             ServerKind::Maildir.as_str(),
             Arc::new(MaildirBackend::new(Arc::clone(&nntp))),
+        );
+        backends.insert(
+            ServerKind::Imap.as_str(),
+            Arc::new(ImapBackend::new(Arc::clone(&nntp))),
         );
         backends
             .insert(ServerKind::Rss.as_str(), Arc::new(FeedBackend));

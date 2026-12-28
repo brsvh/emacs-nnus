@@ -1328,6 +1328,7 @@ version = "0.2.0"
 dependencies = [
  "nnus-core",
  "nnus-feed",
+ "nnus-imap",
  "nnus-index",
  "nnus-maildir",
  "nnus-mime",
@@ -1352,6 +1353,7 @@ version = "0.2.0"
 dependencies = [
  "flate2",
  "libc",
+ "nnus-imap",
  "nnus-proto",
  "nnus-store",
  "nnus-sync",

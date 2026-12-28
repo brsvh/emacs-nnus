@@ -50,6 +50,7 @@ mod backend;
 mod body;
 mod error;
 mod feed;
+mod imap;
 mod lifecycle;
 mod maildir;
 mod nntp;
@@ -71,6 +72,12 @@ pub use feed::{
     parse_feed_group_params, parse_topic_path, poll_feed_group,
     poll_feeds_concurrent, register_feed_group,
     sync_declarative_feeds_to_store,
+};
+pub use imap::{
+    ImapBackend, ImapMailboxSyncReport, ImapServerSyncReport,
+    ImapSyncPath, ResolvedImapServer, download_imap_article,
+    fetch_imap_bodies, probe_imap_server, resolve_imap_server,
+    sync_imap_active_list, sync_imap_mailbox, sync_imap_server,
 };
 pub use lifecycle::{
     CompactConfig, CompactReport, ExpireConfig, ExpireReport,

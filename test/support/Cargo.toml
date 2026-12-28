@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 flate2.workspace = true
 libc.workspace = true
+nnus-imap.workspace = true
 nnus-proto.workspace = true
 nnus-store.workspace = true
 nnus-sync.workspace = true
