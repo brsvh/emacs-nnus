@@ -60,6 +60,8 @@ Documentation License''.
 * Invoking nnusd::              Running the background daemon.
 * Invoking nnusctl::            Command-line control utility.
 * Configuration and Credentials Reference::  config.toml and auth.
+* IPC Protocol Reference::      18-byte framing, 54 RPCs, events.
+* On-Disk Formats and Indexing Reference::  .nnpk, SQLite, Tantivy.
 * Key Index::                   Index of Emacs key bindings.
 * Command and Function Index::  Index of commands and functions.
 * Variable and Option Index::   Index of options, faces, and hooks.
@@ -346,6 +348,8 @@ implemented.
 
 @include daemon-ctl.texi
 @include config-ref.texi
+@include ipc-ref.texi
+@include formats-ref.texi
 
 @node Key Index
 @unnumbered Key Index

@@ -54,8 +54,10 @@ doc_nnus_TEXINFOS = \
 	doc/config-ref.texi \
 	doc/daemon-ctl.texi \
 	doc/fdl.texi \
+	doc/formats-ref.texi \
 	doc/frontend-ref.texi \
 	doc/group-topic.texi \
+	doc/ipc-ref.texi \
 	doc/overview.texi \
 	doc/summary-article.texi
 dist_man1_MANS = doc/nnusd.1 doc/nnusctl.1

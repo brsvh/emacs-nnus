@@ -1,0 +1,467 @@
+@c Copyright (C) 2026 Bingshan Chang <chang@@bingshan.org>.
+@c Included by doc/nnus.texi: .nnpk, meta.sqlite, and Tantivy formats.
+
+@node On-Disk Formats and Indexing Reference
+@chapter On-Disk Formats and Indexing Reference
+@cindex on-disk formats
+@cindex storage architecture
+
+  @code{nnus} splits local state cleanly into three specialized stores:
+append-only Zstd-compressed @file{.nnpk} packfiles for unmodified raw
+@acronym{RFC} 5322 article bytes, a 23-table SQLite @code{STRICT} WAL
+database (@file{meta.sqlite}) for metadata, threading, and
+@code{RoaringBitmap} marks, and a rebuildable two-tier Tantivy
+full-text index (@file{$XDG_CACHE_HOME/nnus/index/}).  This chapter
+documents their exact byte layouts, schemas, and crash-safety
+invariants.
+
+@menu
+* Packfile Binary Format::      .nnpk headers, records, PackLoc.
+* SQLite Metadata Schema::      23 STRICT tables, enums, bitmaps.
+* Full-Text Index Architecture::  Tantivy schema, tokenizers, replay.
+@end menu
+
+@node Packfile Binary Format
+@section The @file{.nnpk} Binary Packfile Format
+@cindex nnpk binary format
+@cindex PackLoc encoding
+@cindex FS_NOCOMP_FL
+
+  Every stored raw message is compressed as an independent Zstd frame
+and appended to an 8-byte-aligned @file{.nnpk} packfile so random
+reads require a single @code{pread} system call and unmodified raw
+bytes are always recoverable byte-for-byte.  All multi-byte integers
+are little-endian.
+
+@subheading Dual Storage Pools and @code{FS_NOCOMP_FL}
+
+  Packfiles belong to one of two disjoint pools:
+
+@table @code
+@item Pool::Persistent (tag @code{0})
+Stored under @file{$XDG_DATA_HOME/nnus/persistent/}.  Holds articles
+marked persistent (@kbd{*}), targeting @code{256 MiB} per packfile
+before sealing.  Compaction triggers when the live-byte survival ratio
+@code{live_bytes / bytes} falls below @code{0.50}, recompressing live
+frames at Zstd level @code{19}.
+
+@item Pool::Cache (tag @code{1})
+Stored under @file{$XDG_CACHE_HOME/nnus/cache/}.  Holds disposable
+generational cache bodies, targeting @code{64 MiB} per packfile before
+rotation.  Compaction triggers when @code{live_bytes / bytes} falls
+below @code{0.25} (bounding write amplification to at most
+@code{1 / 0.75 = 1.33}) using zero-recompress raw frame copy whenever
+source and destination share the same dictionary ID.
+@end table
+
+  On Linux, @code{nnus-pack} applies @code{FS_NOCOMP_FL} via
+@code{ioctl(FS_IOC_SETFLAGS)} on pack directories so filesystems such
+as @code{btrfs} with @code{compress=zstd:1} do not waste CPU
+attempting to recompress already Zstd-compressed packfiles.
+
+@subheading 64-Byte @code{FileHeader}
+
+@example
+Offset  Size  Field        Description
+0..8       8  magic        ASCII "NNUSPK01"
+8..10      2  version      u16 format version (1)
+10..12     2  flags        u16 bitmask (0x0001 = FLAG_SEALED)
+12..13     1  pool         u8 (0 = persistent, 1 = cache)
+13..16     3  reserved     Zero bytes
+16..24     8  pack_id      u64 positive 31-bit pack ID (1..2^31-1)
+24..28     4  dict_id      u32 bound zdict.id (0 = no dictionary)
+28..36     8  dict_sha256  First 8 bytes of dictionary SHA-256
+36..44     8  created      i64 creation Unix timestamp (seconds)
+44..64    20  reserved     Zero bytes
+@end example
+
+@subheading 32-Byte @code{RecordHeader} and Payload
+
+  Every record begins at an 8-byte-aligned offset @code{>= 64}:
+
+@example
+Offset  Size  Field      Description
+0..4       4  magic      u32 0x46554E4E (little-endian "NNUF")
+4..5       1  kind       u8 (1=ArticleRaw, 2=Revision,
+                            3=Tombstone, 4=Outgoing)
+5..6       1  codec      u8 (0=Stored, 1=Zstd, 2=ZstdDict)
+6..8       2  rflags     u16 (0 = unmodified raw RFC 5322 bytes)
+8..16      8  aid        i64 global article.id
+16..20     4  raw_len    u32 uncompressed byte length
+20..24     4  comp_len   u32 stored payload byte length
+24..32     8  raw_xxh3   u64 XXH3-64 checksum of raw bytes
+32..      ..  payload    comp_len bytes + 0..7 zero padding to align 8
+@end example
+
+@subheading Sealed @code{NNUSIDX1} Footer
+
+  When a packfile is sealed (@code{FLAG_SEALED} set in
+@code{FileHeader.flags}), a contiguous array of 24-byte
+@code{FooterEntry} records is appended followed by a 32-byte
+@code{FooterTrailer}:
+
+@example
+FooterEntry (24 bytes each):
+  0..8   aid       i64
+  8..16  offset    u64 (8-byte-aligned record start)
+  16..20 comp_len  u32
+  20..24 raw_len   u32
+
+FooterTrailer (final 32 bytes of file):
+  0..8   magic         ASCII "NNUSIDX1"
+  8..16  count         u64 number of FooterEntry records
+  16..24 index_offset  u64 byte offset where FooterEntry array starts
+  24..32 entries_xxh3  u64 XXH3-64 over all raw FooterEntry bytes
+@end example
+
+@subheading @code{PackLoc}, Speculative @code{pread}, and Recovery
+
+  SQLite stores record locations in a single signed 64-bit integer
+@code{PackLoc}:
+
+@example
+PackLoc = ((pack_id as i64) << 32) | ((offset >> 3) as i64)
+@end example
+
+  Because @code{pack_id} is constrained to @code{1 ..= 2^31 - 1} and
+every record offset is 8-byte aligned, @code{PackLoc} is always
+strictly positive and addresses up to @code{32 GiB - 8} bytes per
+packfile.  Single-article reads compute a speculative @code{pread}
+window of @code{clamp(round_up_4K(32 + raw_hint/2 + 512), 4 KiB,
+256 KiB)} (or @code{16 KiB} without a hint) so typical messages finish
+in one syscall; if @code{32 + comp_len} exceeds the window, a single
+exact follow-up read fetches the remainder.
+
+  Zstd dictionaries are 64 KiB files stored under
+@file{$XDG_DATA_HOME/nnus/dict/} and verified against the
+@code{dict_sha256} prefix in @code{FileHeader}.  Writes always follow
+a crash-safe order: append frames and @code{fdatasync} the packfile
+first, commit updated @code{loc} and @code{state} in SQLite second,
+and unlink dead packfiles only after SQLite @code{COMMIT}.  On startup
+recovery, unsealed open packfiles with torn trailing bytes are
+truncated back to the last valid @code{XXH3}-verified record boundary.
+
+@node SQLite Metadata Schema
+@section SQLite Metadata Database (@file{meta.sqlite})
+@cindex meta.sqlite schema
+@cindex STRICT tables
+@cindex RoaringBitmap marks
+
+  @file{$XDG_DATA_HOME/nnus/meta.sqlite} uses @code{schema_version =
+1} across 23 @code{STRICT} tables managed through a single dedicated
+writer thread (@code{nnus-db-writer}) and concurrent read-only
+connections.  Writer connections configure:
+
+@example
+PRAGMA page_size = 4096;
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+PRAGMA wal_autocheckpoint = 4000;
+PRAGMA cache_size = -65536;
+PRAGMA busy_timeout = 5000;
+@end example
+
+  Reader connections add @code{PRAGMA query_only = ON}.  Schema
+initialization seeds three keys in @code{meta}
+(@code{schema_version = 1}, @code{marks_seq = 0},
+@code{index_seq_tail = 0}) and the built-in @code{local} server row.
+
+@subheading Active Runtime Tables (14 Tables)
+
+@table @code
+@item meta
+@code{(key TEXT PRIMARY KEY, value ANY) WITHOUT ROWID, STRICT}.
+Stores @code{schema_version}, @code{marks_seq},
+@code{index_seq_tail}, and @code{index_queue_seq}.
+
+@item server
+@code{(id INTEGER PRIMARY KEY, kind TEXT CHECK (kind IN
+('nntp','imap','rss','smtp','local')), name TEXT UNIQUE, config TEXT,
+caps TEXT, state INTEGER DEFAULT 0, active_fetched INTEGER, ephemeral
+INTEGER DEFAULT 0 CHECK (ephemeral IN (0, 1)))}.  Stores strictly
+redacted server definitions (never passwords).  @code{state}: @code{0}
+OK, @code{1} auth needed, @code{2} disabled/denied, @code{3} error,
+@code{4} offline.
+
+@item group_info
+@code{(id INTEGER PRIMARY KEY, server INTEGER REFERENCES server(id),
+name TEXT, kind INTEGER, epoch INTEGER DEFAULT 0, active_low INTEGER,
+active_high INTEGER, active_count INTEGER, active_status TEXT,
+first_seen INTEGER, active_seen INTEGER, ov_low INTEGER, ov_high
+INTEGER DEFAULT 0, highest_modseq INTEGER, next_num INTEGER DEFAULT 1,
+params TEXT, level INTEGER DEFAULT 3 CHECK (level BETWEEN 1 AND 9),
+unread INTEGER DEFAULT 0, pos INTEGER DEFAULT 0, description TEXT,
+desc_fetched INTEGER, UNIQUE(server, name))}.  Indexed by
+@code{group_info_level_pos(level, pos, id)}.  @code{kind}: @code{0}
+Newsgroup, @code{1} Mailbox, @code{2} Feed, @code{3} Search, @code{4}
+Queue, @code{5} Drafts, @code{6} Archive.  @code{level}: @code{1..5}
+subscribed, @code{6..7} unsubscribed, @code{8} zombie, @code{9}
+killed.
+
+@item article
+@code{(id INTEGER PRIMARY KEY, mid_h INTEGER, state INTEGER, xflags
+INTEGER DEFAULT 0, thread_flags INTEGER DEFAULT 0, date INTEGER,
+arrived INTEGER, parent INTEGER, root INTEGER, bytes INTEGER, lines
+INTEGER, mime_class INTEGER, loc INTEGER, body_h BLOB, subj_h INTEGER,
+mid TEXT, subject TEXT, author TEXT, refs BLOB, extra TEXT)}.
+Indexed by @code{article_mid_h(mid_h)}, partial
+@code{article_parent(parent)}, @code{article_root_date(root, date)},
+and partial @code{article_subjfb(subj_h, date)}.  @code{refs} packs
+little-endian @code{u64} @code{mid_h} hashes.
+
+@item group_article
+@code{(grp INTEGER, epoch INTEGER DEFAULT 0, artnum INTEGER, aid
+INTEGER, sflags INTEGER DEFAULT 0, modseq INTEGER, PRIMARY KEY (grp,
+epoch, artnum)) WITHOUT ROWID, STRICT}.  Secondary index:
+@code{group_article_aid(aid)}.
+
+@item mark
+@code{(grp INTEGER, kind INTEGER, epoch INTEGER, bitmap BLOB, version
+INTEGER, PRIMARY KEY (grp, kind)) WITHOUT ROWID, STRICT}.  Stores
+portable @code{RoaringBitmap}s of @code{artnum}s for user marks
+(@code{ArticleMark}): @code{0} Read, @code{1} Ticked, @code{2}
+Dormant, @code{3} Expirable, @code{4} Killed, @code{5} Replied,
+@code{6} Seen, @code{7} Forwarded, @code{8} Saved, @code{9}
+Downloadable.
+
+@item sync_range
+@code{(grp INTEGER, kind INTEGER, epoch INTEGER, bitmap BLOB, version
+INTEGER, PRIMARY KEY (grp, kind)) WITHOUT ROWID, STRICT}.  Strictly
+separate from @code{mark} so user operations never corrupt protocol
+watermarks.  @code{SyncRange}: @code{0} @code{OvSynced}, @code{1}
+@code{ServerGone}.
+
+@item global_marks
+@code{(kind INTEGER PRIMARY KEY, bitmap BLOB, built_seq INTEGER)}.
+Global @code{aid}-space aggregated @code{RoaringBitmap}s: @code{0}
+@code{ReadAll} (every active-epoch @code{group_article} is read),
+@code{1} @code{TickedAny}, @code{2} @code{DormantAny}, @code{3}
+@code{Persistent} (@code{article.state = 3}).
+
+@item global_marks_journal
+@code{(seq INTEGER PRIMARY KEY, kind INTEGER, op INTEGER, aids BLOB)}.
+Transactional append log (@code{op = 1} Set, @code{op = 2} Clear;
+packed little-endian @code{u32} @code{aid}s) keeping in-memory
+@code{global_marks} bit-exact with @code{mark}.
+
+@item zdict
+@code{(id INTEGER PRIMARY KEY, scope TEXT, sha256 BLOB UNIQUE, path
+TEXT, samples INTEGER, created INTEGER)}.  Registry of trained Zstd
+dictionaries.
+
+@item pack
+@code{(id INTEGER PRIMARY KEY, pool INTEGER, generation INTEGER, path
+TEXT UNIQUE, dict INTEGER REFERENCES zdict(id), level INTEGER, state
+INTEGER, frames INTEGER DEFAULT 0, bytes INTEGER DEFAULT 0,
+live_frames INTEGER DEFAULT 0, live_bytes INTEGER DEFAULT 0, created
+INTEGER, sealed INTEGER)}.  Indexed by
+@code{pack_pool_state(pool, state, generation)}.  @code{state}:
+@code{0} open, @code{1} sealed, @code{2} compacting, @code{3} dead.
+
+@item index_queue
+@code{(seq INTEGER PRIMARY KEY, aid INTEGER, op INTEGER)}.  Durable
+Tantivy work log populated inside SQLite write transactions:
+@code{op = 1} header upsert, @code{2} body upsert, @code{3} body
+expired (downgrade to header), @code{4} delete.
+
+@item topic
+@code{(id INTEGER PRIMARY KEY, name TEXT UNIQUE, parent INTEGER
+REFERENCES topic(id), pos INTEGER DEFAULT 0, hidden INTEGER DEFAULT
+0)}.  Hierarchical Group-buffer topics.
+
+@item group_topic
+@code{(grp INTEGER REFERENCES group_info(id) ON DELETE CASCADE, topic
+INTEGER REFERENCES topic(id) ON DELETE CASCADE, pos INTEGER DEFAULT 0,
+PRIMARY KEY (grp, topic)) WITHOUT ROWID, STRICT}.  Ordered many-to-one
+or many-to-many group-to-topic assignments.
+@end table
+
+@subheading Schema-Reserved Tables (9 Tables, Inactive in 0.1.0)
+
+  The following 9 @code{STRICT} tables are created in @file{schema.sql}
+and checked by @command{nnusctl db verify}, but have no active runtime
+write paths in version 0.1.0:
+
+@table @code
+@item keyword
+@code{(id INTEGER PRIMARY KEY, server INTEGER, name TEXT,
+UNIQUE(server, name))}.  Schema-reserved in version 0.1.0; inactive at
+runtime.
+
+@item group_article_kw
+@code{(grp, epoch, artnum, kw, PRIMARY KEY (grp, epoch, artnum, kw))
+WITHOUT ROWID, STRICT}.  Schema-reserved in version 0.1.0; inactive at
+runtime.
+
+@item article_rev
+@code{(aid, rev, loc, body_h BLOB, seen, PRIMARY KEY (aid, rev))
+WITHOUT ROWID, STRICT}.  Schema-reserved in version 0.1.0; inactive at
+runtime.
+
+@item feed_item
+@code{(grp, guid_h, guid, aid, content_h BLOB, updated, PRIMARY KEY
+(grp, guid_h, guid)) WITHOUT ROWID, STRICT}.  Schema-reserved in
+version 0.1.0; inactive at runtime.
+
+@item feed_state
+@code{(grp INTEGER PRIMARY KEY, etag, last_modified, last_fetch,
+next_fetch, http_status, error)}.  Schema-reserved in version 0.1.0;
+inactive at runtime.
+
+@item sync_oplog
+@code{(seq INTEGER PRIMARY KEY, grp, epoch, artnum, op, arg,
+base_modseq, state DEFAULT 0, tries DEFAULT 0, created, error)} with
+partial index @code{sync_oplog_pending(grp, state)}.  Schema-reserved
+in version 0.1.0; inactive at runtime.
+
+@item draft
+@code{(id INTEGER PRIMARY KEY, reply_to, headers, body_loc,
+attachments, updated, flags DEFAULT 0)}.  Schema-reserved in version
+0.1.0; inactive at runtime.
+
+@item send_queue
+@code{(id INTEGER PRIMARY KEY, kind, server REFERENCES server(id), mid
+UNIQUE, loc, envelope, state, attempts DEFAULT 0, next_try,
+last_error, reply, gcc, created, updated)} with index
+@code{send_queue_due(state, next_try)}.  Schema-reserved in version
+0.1.0; inactive at runtime.
+
+@item crypto_status
+@code{(aid, part, kind, status, signer, fpr, checked, trust_gen,
+PRIMARY KEY (aid, part)) WITHOUT ROWID, STRICT}.  Schema-reserved in
+version 0.1.0; inactive at runtime.
+@end table
+
+@subheading Article Residency and Flag Bitmasks
+
+@table @code
+@item article.state
+@code{0} = @code{Sparse} (placeholder synthesized from
+@code{References}), @code{1} = @code{Overview} (header metadata only),
+@code{2} = @code{Fetched} (body in @code{Pool::Cache}), @code{3} =
+@code{Persistent} (body in @code{Pool::Persistent}, immune to expiry).
+
+@item article.xflags
+Bit 0 (@code{1}): @code{XFLAG_REMOTE_ABSENT} (NNTP @code{430}, 30-day
+cooldown); Bit 1 (@code{2}): @code{XFLAG_SERVER_GONE} (below
+@code{active_low}); Bit 2 (@code{4}): @code{XFLAG_FORGOTTEN} (header
+metadata forgotten); Bit 3 (@code{8}): @code{XFLAG_HAS_REVISIONS}.
+
+@item article.thread_flags
+Bit 0 (@code{1}): @code{THREAD_FLAG_SUBJECT_FALLBACK} (linked via
+30-day bounded subject fallback); Bit 1 (@code{2}):
+@code{THREAD_FLAG_CYCLE_BROKEN}; Bit 2 (@code{4}):
+@code{THREAD_FLAG_REFS_INCONSISTENT}; Bit 3 (@code{8}):
+@code{THREAD_FLAG_REFS_MALFORMED}; Bit 4 (@code{16}):
+@code{THREAD_FLAG_PROVISIONAL_PARENT} (inferred on a sparse node,
+overridable when the authoritative header arrives).
+
+@item article.mime_class
+8-bit classification bitmask: Bit 0 (@code{1}) @code{MULTIPART}, Bit 1
+(@code{2}) @code{HTML}, Bit 2 (@code{4}) @code{ATTACHMENT}, Bit 3
+(@code{8}) @code{SIGNED}, Bit 4 (@code{16}) @code{ENCRYPTED}, Bit 5
+(@code{32}) @code{PATCH}, Bit 6 (@code{64}) @code{NON_UTF8}, Bit 7
+(@code{128}) @code{BINARY} (anchored @code{yEnc} or @code{uuencode}).
+@end table
+
+@node Full-Text Index Architecture
+@section Tantivy Full-Text Index Architecture
+@cindex Tantivy index schema
+@cindex tokenizers, nnus_text and nnus_ident
+@cindex index_queue crash recovery
+
+  The full-text index under @file{$XDG_CACHE_HOME/nnus/index/} is a
+disposable, rebuildable cache whose authoritative sources remain
+@file{meta.sqlite} and @file{.nnpk}.  No field is marked
+@code{stored = true}; queries harvest matching @code{aid}s via
+fast-field columnar collectors and hydrate display columns from
+SQLite.
+
+@subheading Two-Tier Document Schema (11 Fields)
+
+  Every indexable article (@code{state >= 1} and not
+@code{XFLAG_FORGOTTEN}) produces one Tantivy document at either
+@code{tier = 0} (@code{TIER_HEADER}: metadata and headers only) or
+@code{tier = 1} (@code{TIER_BODY}: adds decoded unquoted body text and
+extracted code identifiers):
+
+@table @code
+@item aid (u64, INDEXED | FAST)
+Global @code{article.id}; term deletion key on upserts.
+
+@item group (u64 multi-value, INDEXED)
+All active-epoch @code{group_info.id} values containing this article.
+
+@item server (u64 multi-value, INDEXED)
+All owning @code{server.id} values containing this article.
+
+@item date (i64, FAST)
+Article Unix timestamp used for date-range filtering and newest-first
+top-K ranking.
+
+@item tier (u64, FAST)
+@code{0} (header tier) or @code{1} (body tier).
+
+@item subject (text, nnus_text, WithFreqsAndPositions, no fieldnorms)
+Decoded @code{Subject} header.
+
+@item from (text, nnus_addr, Basic, no fieldnorms)
+Decoded @code{From} header.
+
+@item to (text, nnus_addr, Basic, no fieldnorms)
+Decoded @code{To} and @code{Cc} headers from @code{article.extra}.
+
+@item body (text, nnus_text, WithFreqsAndPositions, no fieldnorms)
+Unquoted plain/HTML body text truncated safely at a UTF-8 boundary to
+at most @code{32 KiB} (quoted lines are excluded so replies do not
+pollute search hits).
+
+@item ident (text, nnus_ident, Basic, no fieldnorms)
+Up to 512 deduplicated source-code identifiers extracted from unquoted
+body text matching @code{[A-Za-z_][A-Za-z0-9_]*} chained by @code{::},
+@code{->}, or @code{.} (length 3--64 bytes containing @code{_}, a
+digit, a connector, or internal camelCase).
+
+@item mclass (u64 multi-value, INDEXED)
+Set bit indices (@code{0..7}) of @code{article.mime_class}, or
+sentinel @code{255} (@code{MCLASS_UNKNOWN}) when unclassified.
+@end table
+
+@subheading Custom Tokenizers and Query Execution
+
+  Three tokenizers are registered on the index:
+@code{nnus_text} (emitting overlapping CJK bigrams for Han, Hiragana,
+Katakana, and Hangul runs with consecutive positions for phrase
+search, plus unstemmed lowercased Latin/alphanumeric tokens up to
+40 bytes while dropping long numeric/hex noise), @code{nnus_addr}
+(@code{SimpleTokenizer} + @code{LowerCaser}, up to 64 bytes), and
+@code{nnus_ident} (@code{WhitespaceTokenizer} + @code{LowerCaser}, up
+to 64 bytes).
+
+  Structured queries support field prefixes @code{from:}
+(@code{author:}), @code{to:} (@code{recipient:}), @code{subject:}
+(@code{s:}), @code{body:}, @code{ident:}, @code{headers:},
+@code{mid:}, @code{group:}, @code{date:}, @code{since:},
+@code{before:}, @code{has:}, and @code{is:} (@code{mark:}), plus
+@code{"quoted phrases"}, @code{-} negation, and @code{OR}/@code{AND}.
+Execution runs through custom fast-field collectors
+(@code{BoundedAidCollector} and @code{BitmapAidCollector}) that
+intersect @code{global_marks} and @code{within_view}
+@code{RoaringBitmap}s inline without scoring overhead.
+
+@subheading Crash-Safe @code{index_queue} Replay and Rebuild Fallback
+
+  The background index thread reads @code{index_queue} batches (up to
+10,000 rows per batch, coalescing duplicate @code{aid}s), builds
+documents outside the SQLite writer lock, and commits via Tantivy
+@code{PreparedCommit::set_payload("@{\"seq\": @var{max_seq}@}")}.
+Only after Tantivy commits does the worker ask @code{StoreWriter} to
+delete rows with @code{seq <= max_seq} while persisting
+@code{meta.index_queue_seq} so sequences never regress if the queue
+empties.  If a crash occurs between Tantivy commit and SQLite pruning,
+startup reads @code{applied_seq} from Tantivy's commit payload and
+skips already-applied entries idempotently.  If a large full rebuild
+is in progress, concurrent searches transparently fall back to a
+scoped SQLite @code{LIKE} header query and return @code{partial: true}
+so interactive queries never block.
