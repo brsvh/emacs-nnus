@@ -260,13 +260,27 @@ nnusctl refer --mid '<example@@host.invalid>' --server local-inn
 compile time and transport level.
 
 @item
+@strong{Read-only local Maildir engine:} External Maildir trees
+maintained by tools such as @command{offlineimap} or @command{mbsync}
+are mounted in place (@code{kind = "maildir"}) with zero body copies
+into @file{.nnpk}, nanosecond @file{cur}/@file{new} @code{mtime}
+fast-skip, @code{ENOENT} prefix relocation, @code{GroupLocal} marks
+with external @code{disk_flags} delta sync, strict @code{Expiry}
+immunity, native Tantivy body indexing, and lossless
+@command{nnusctl maildir export}/@command{import}.  Unread files in
+@file{new/} are never forcibly moved to @file{cur/}, and pressing
+@kbd{*} copies raw bytes into @code{Pool::Persistent} without deleting
+the Maildir file.
+
+@item
 @strong{Implemented buffers and transports:} Interactive
 @file{*nnus-group*} (including Topic mode), @file{*nnus-server*},
 @file{*nnus-browse*}, @file{*nnus-category*}, @file{*nnus-summary*},
-and @file{*nnus-article*} buffers are implemented over local storage
-and read-only NNTP.  Maildir, RSS/Atom/JSON feeds, IMAP, Compose,
-OpenPGP/S-MIME verification, and outbound sending are not yet active
-in @value{VERSION}.
+and @file{*nnus-article*} buffers are implemented over local storage,
+read-only local Maildir, and read-only NNTP.  RSS/Atom/JSON feeds,
+IMAP, bidirectional Maildir flag write-back, Compose, OpenPGP/S-MIME
+verification, and outbound sending are not yet active in
+@value{VERSION}.
 @end itemize
 
 @node Special Behaviors and Gnus Differences

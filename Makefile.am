@@ -116,6 +116,7 @@ EXTRA_DIST = \
 	src/ctl/src/group.rs \
 	src/ctl/src/lifecycle.rs \
 	src/ctl/src/lock.rs \
+	src/ctl/src/maildir.rs \
 	src/ctl/src/main.rs \
 	src/ctl/src/pack.rs \
 	src/ctl/src/pack/inspect.rs \
@@ -300,6 +301,7 @@ EXTRA_DIST = \
 	src/sync/src/lifecycle/target.rs \
 	src/sync/src/lifecycle/tests.rs \
 	src/sync/src/maildir.rs \
+	src/sync/src/maildir/transfer.rs \
 	src/sync/src/nntp.rs \
 	src/sync/src/nntp/active.rs \
 	src/sync/src/nntp/backfill.rs \
@@ -355,6 +357,7 @@ EXTRA_DIST = \
 	test/nnusctl/Cargo.toml \
 	test/nnusctl/src/lib.rs \
 	test/nnusctl/tests/cli_env.rs \
+	test/nnusctl/tests/cli_maildir.rs \
 	test/nnusctl/tests/cli_rpc.rs \
 	test/nnusd/Cargo.toml \
 	test/nnusd/src/lib.rs \

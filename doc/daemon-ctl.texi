@@ -322,17 +322,45 @@ Verify thread invariants I1--I3 across @file{meta.sqlite}.  With
 and cleaning up orphaned sparse rows (supporting @option{--group
 @var{id-or-name}}, @option{--db @var{file}}, and @option{--json}).
 
-@item sync --overview [@var{options}]
-Synchronize NNTP overview headers into @file{meta.sqlite} using
-@code{LIST OVERVIEW.FMT} preflight, pipelined @code{OVER} (falling back
-to @code{HDR} over declared fields when @code{OVER} is unsupported),
-Linux @code{TCP_QUICKACK}, numbering-reset epoch remapping, and thread
-stitching.  Without @option{--group}, only subscribed groups (levels
-@code{1}--@code{5}) are synchronized.  Supports @option{--server
-@var{name}}, @option{--group @var{group}}, @option{--endpoint
-@var{host:port}}, @option{--config @var{file}},
+@item maildir export --group @var{g} --dest @var{dir} [@var{options}]
+Export all locally readable messages from group @var{g} (whether stored
+in @file{.nnpk} or another Maildir) to standard Maildir directory
+@var{dir} via atomic @file{tmp/} @arrow{} @code{fdatasync} @arrow{}
+@file{cur/@var{base}:2,@var{flags}} delivery, preserving @code{S},
+@code{F}, @code{R}, and @code{P} flags without modifying source data.
+Supports @option{--server @var{name}}, @option{--db @var{file}}, and
+@option{--json}.
+
+@item maildir import --src @var{dir} --group @var{g} [@var{options}]
+Import all messages from standard Maildir directory @var{dir}
+(@file{cur/} and @file{new/}) into local @file{.nnpk} packfiles and
+@file{meta.sqlite} under group @var{g}, preserving @code{:2,@var{flags}}
+and stitching threads.  Defaults to @option{--pool persistent} under the
+built-in @code{local} server (pass @option{--pool cache} to target the
+cache pool, @option{--server @var{name}} to override the server,
+@option{--persistent-dir @var{dir}}, @option{--cache-dir @var{dir}},
+@option{--dict @var{file}}, @option{--db @var{file}}, and
+@option{--json}).  Source files remain untouched unless
+@option{--consume} is explicitly specified, in which case source files
+are unlinked strictly after pack @code{fdatasync} and SQLite
+@code{COMMIT} both succeed.
+
+@item sync [--overview] [@var{options}]
+Synchronize NNTP overview headers (requiring @option{--overview}) or
+scan a configured local Maildir server into @file{meta.sqlite}.  For
+NNTP servers, performs @code{LIST OVERVIEW.FMT} preflight, pipelined
+@code{OVER} (falling back to @code{HDR} over declared fields when
+@code{OVER} is unsupported), Linux @code{TCP_QUICKACK},
+numbering-reset epoch remapping, and thread stitching.  For Maildir
+servers, scans subscribed folders in place (auto-discovering folders
+at level @code{3} when the server has no groups yet) without moving
+unread @file{new/} messages.  Without @option{--group}, only
+subscribed groups (levels @code{1}--@code{5}) are synchronized.
+Supports @option{--server @var{name}}, @option{--group @var{group}},
+@option{--endpoint @var{host:port}}, @option{--config @var{file}},
 @option{--overview-depth @var{n}}, @option{--conns @var{n}},
-@option{--batch @var{n}}, @option{--db @var{file}}, and @option{--json}.
+@option{--batch @var{n}}, @option{--db @var{file}}, and
+@option{--json}.
 
 @item backfill --group @var{group} [@var{options}]
 Pull historical NNTP overviews downward from @code{ov_low - 1}

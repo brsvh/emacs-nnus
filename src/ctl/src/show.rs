@@ -26,13 +26,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use nnus_core::{Aid, XdgPaths};
 use nnus_mime::{DecodeOptions, PartKind, decode_article};
-use nnus_pack::{PackDict, PackReader};
 use nnus_proto::{
     ArticleGetParams, ArticleGetResult, ArticlePartWire,
     ArticleRawParams, ArticleRawResult, ArticleThreadWire,
     HelloParams, HelloResult, PROTOCOL_VERSION, StageStatsResult,
 };
 use nnus_store::{ArticleState, StoreReader, XFLAG_FORGOTTEN};
+use nnus_sync::BodyResolver;
 use serde::Serialize;
 
 pub(crate) use self::bench_mime::run_bench_mime;
@@ -544,47 +544,31 @@ fn show_standalone(
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("article {aid} not found"))?;
     }
-    let Some(loc) = rec.loc else {
+    let mut resolver = BodyResolver::new();
+    let Some(raw_bytes) = resolver
+        .read_raw_with_loc(&reader, Aid::new(aid), rec.loc, rec.bytes)
+        .map_err(|e| e.to_string())?
+    else {
         return Err(format!(
             "article {aid} has no cached body (state={})",
             rec.state
         ));
     };
-    let Some(ploc) = reader
-        .pack_location(loc.pack_id())
-        .map_err(|e| e.to_string())?
-    else {
-        return Err(format!("pack {} not registered", loc.pack_id()));
-    };
-    let dict = if let Some(ref dp) = ploc.dict_path {
-        Some(
-            PackDict::load(ploc.dict_id, &ploc.dict_scope, dp)
-                .map_err(|e| e.to_string())?,
-        )
-    } else {
-        None
-    };
-    let pr = PackReader::open(&ploc.path, dict.as_ref())
-        .map_err(|e| e.to_string())?;
-    let pack_rec = pr
-        .read_at(loc.offset(), rec.bytes)
-        .map_err(|e| e.to_string())?;
 
     if raw {
         if json {
             let meta = RawShowJson {
                 aid,
-                bytes: pack_rec.raw.len(),
+                bytes: raw_bytes.len(),
                 mode: "standalone".to_owned(),
-                text: String::from_utf8_lossy(&pack_rec.raw)
+                text: String::from_utf8_lossy(&raw_bytes)
                     .into_owned(),
             };
             serde_json::to_writer_pretty(&mut *out, &meta)
                 .map_err(|e| e.to_string())?;
             writeln!(out).map_err(|e| e.to_string())?;
         } else {
-            out.write_all(&pack_rec.raw)
-                .map_err(|e| e.to_string())?;
+            out.write_all(&raw_bytes).map_err(|e| e.to_string())?;
         }
         return Ok(());
     }
@@ -594,7 +578,7 @@ fn show_standalone(
         quote_fold,
         ..DecodeOptions::default()
     };
-    let decoded = decode_article(&pack_rec.raw, &opts);
+    let decoded = decode_article(&raw_bytes, &opts);
 
     if json {
         let parts = decoded

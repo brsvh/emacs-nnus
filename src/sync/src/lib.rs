@@ -67,7 +67,9 @@ pub use lifecycle::{
     run_local_expiry, store_downloaded_persistent_articles,
 };
 pub use maildir::{
-    MaildirBackend, MaildirSyncReport, ResolvedMaildirServer,
+    MaildirBackend, MaildirExportReport, MaildirImportOptions,
+    MaildirImportReport, MaildirSyncReport, ResolvedMaildirServer,
+    export_group_to_maildir, import_maildir_to_pack,
     resolve_maildir_server, sync_maildir_folder, sync_maildir_server,
 };
 pub use nntp::{

@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 nnus-core.workspace = true
 nnus-index.workspace = true
+nnus-maildir.workspace = true
 nnus-mime.workspace = true
 nnus-nntp.workspace = true
 nnus-pack.workspace = true

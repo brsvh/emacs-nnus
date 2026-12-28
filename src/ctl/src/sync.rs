@@ -19,15 +19,17 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use nnus_core::XdgPaths;
-use nnus_store::StoreReaderPool;
+use nnus_core::{ServerKind, XdgPaths};
+use nnus_store::{StoreReader, StoreReaderPool};
 use nnus_sync::{
     BackfillConfig, SyncConfig, backfill_nntp_group,
-    sync_nntp_overviews,
+    resolve_maildir_server, sync_maildir_server, sync_nntp_overviews,
 };
 
 use crate::args::{ArgCursor, next_opt, take_opt, usage_error};
-use crate::server::{resolve_db_path, resolve_nntp_for_cli};
+use crate::server::{
+    load_runtime, resolve_db_path, resolve_nntp_for_cli,
+};
 
 /// Build a multi-threaded Tokio runtime for high-throughput CLI
 /// NNTP synchronization and fetch subcommands.
@@ -137,11 +139,6 @@ pub(crate) fn run_sync(
     }
     take_opt!(cur.finish(), err);
 
-    if !overview {
-        let _ = writeln!(err, "sync: --overview is required");
-        return ExitCode::from(2);
-    }
-
     let db = match resolve_db_path(db_path.as_deref()) {
         Ok(p) => p,
         Err(e) => {
@@ -149,6 +146,27 @@ pub(crate) fn run_sync(
             return ExitCode::FAILURE;
         }
     };
+
+    if endpoint_opt.is_none()
+        && let Some(code) = try_run_maildir_sync(
+            config_opt.as_deref(),
+            db_path.as_deref(),
+            &db,
+            &server_name,
+            group.as_deref(),
+            json,
+            out,
+            err,
+        )
+    {
+        return code;
+    }
+
+    if !overview {
+        let _ = writeln!(err, "sync: --overview is required");
+        return ExitCode::from(2);
+    }
+
     let resolved = match resolve_nntp_for_cli(
         config_opt.as_deref(),
         &db,
@@ -232,6 +250,108 @@ pub(crate) fn run_sync(
     } else {
         ExitCode::FAILURE
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CLI dispatch context for Maildir sync"
+)]
+fn try_run_maildir_sync(
+    config_opt: Option<&Path>,
+    explicit_db: Option<&Path>,
+    db: &Path,
+    server_name: &str,
+    group: Option<&str>,
+    json: bool,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Option<ExitCode> {
+    let runtime = match load_runtime(config_opt) {
+        Ok((_, _, rt)) => rt,
+        Err(_) => return None,
+    };
+    let in_cfg = runtime
+        .config()
+        .servers
+        .get(server_name)
+        .is_some_and(|s| s.kind == ServerKind::Maildir);
+    let db_cfg = if !in_cfg && db.exists() {
+        StoreReader::open(db)
+            .ok()
+            .and_then(|r| {
+                r.server_by_name(server_name).ok().flatten()
+            })
+            .filter(|s| s.kind == "maildir")
+            .map(|s| s.config)
+    } else {
+        None
+    };
+    if !in_cfg && db_cfg.is_none() {
+        return None;
+    }
+
+    let resolved = match resolve_maildir_server(
+        &runtime,
+        server_name,
+        db_cfg.as_deref(),
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = writeln!(err, "sync: {e}");
+            return Some(ExitCode::FAILURE);
+        }
+    };
+    let writer = match crate::lock::open_writer(explicit_db, db) {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = writeln!(err, "sync: {e}");
+            return Some(ExitCode::FAILURE);
+        }
+    };
+    let reader = match StoreReader::open(db) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = writer.shutdown();
+            let _ = writeln!(err, "sync: {e}");
+            return Some(ExitCode::FAILURE);
+        }
+    };
+    let res = sync_maildir_server(
+        &writer, &reader, &resolved, group, false,
+    );
+    let _ = writer.shutdown();
+
+    let report = match res {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = writeln!(err, "sync: {e}");
+            return Some(ExitCode::FAILURE);
+        }
+    };
+    if json {
+        if let Err(e) =
+            serde_json::to_writer_pretty(&mut *out, &report)
+        {
+            let _ = writeln!(err, "sync: {e}");
+            return Some(ExitCode::FAILURE);
+        }
+        let _ = writeln!(out);
+    } else {
+        let _ = writeln!(
+            out,
+            concat!(
+                "synced maildir server={} scanned={} skipped={} ",
+                "added={} updated={} removed={}"
+            ),
+            report.server,
+            report.groups_scanned,
+            report.groups_skipped,
+            report.added,
+            report.updated,
+            report.removed
+        );
+    }
+    Some(ExitCode::SUCCESS)
 }
 
 /// Dispatch `nnusctl backfill --group GROUP --count N [OPTIONS]`.

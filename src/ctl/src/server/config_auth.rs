@@ -58,6 +58,7 @@ struct ConfigCheckOutput {
     exists: bool,
     general: GeneralReport,
     servers: Vec<ConfigServerEntry>,
+    warnings: Vec<String>,
 }
 
 /// Dispatch `nnusctl config check [--config FILE] [--json]`.
@@ -143,6 +144,7 @@ fn run_config_check(
         exists,
         general: GeneralReport::from(&cfg.general),
         servers,
+        warnings: cfg.warnings(),
     };
 
     if json {
@@ -156,31 +158,47 @@ fn run_config_check(
     } else {
         let _ = writeln!(
             out,
-            "config={} exists={} servers={}",
+            "config={} exists={} servers={} warnings={}",
             report.path,
             report.exists,
-            report.servers.len()
+            report.servers.len(),
+            report.warnings.len(),
         );
         for s in &report.servers {
-            let auth_desc = s
-                .redacted
-                .auth
-                .as_ref()
-                .map_or("none", |a| a.provider.as_str());
-            let _ = writeln!(
-                out,
-                concat!(
-                    "  {}\tkind={}\tendpoint={}\ttls={}\t",
-                    "compress={}\tread_only={}\tauth={}"
-                ),
-                s.name,
-                s.kind,
-                s.redacted.endpoint,
-                s.redacted.tls.as_str(),
-                s.redacted.compress.as_str(),
-                s.redacted.read_only,
-                auth_desc,
-            );
+            if s.kind == "maildir" {
+                let path_str =
+                    s.redacted.path.as_deref().unwrap_or("");
+                let layout_str =
+                    s.redacted.layout.map_or("auto", |l| l.as_str());
+                let _ = writeln!(
+                    out,
+                    "  {}\tkind=maildir\tpath={}\tlayout={}",
+                    s.name, path_str, layout_str,
+                );
+            } else {
+                let auth_desc = s
+                    .redacted
+                    .auth
+                    .as_ref()
+                    .map_or("none", |a| a.provider.as_str());
+                let _ = writeln!(
+                    out,
+                    concat!(
+                        "  {}\tkind={}\tendpoint={}\ttls={}\t",
+                        "compress={}\tread_only={}\tauth={}"
+                    ),
+                    s.name,
+                    s.kind,
+                    s.redacted.endpoint,
+                    s.redacted.tls.as_str(),
+                    s.redacted.compress.as_str(),
+                    s.redacted.read_only,
+                    auth_desc,
+                );
+            }
+        }
+        for w in &report.warnings {
+            let _ = writeln!(out, "warning: {w}");
         }
     }
     ExitCode::SUCCESS

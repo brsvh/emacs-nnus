@@ -7,6 +7,40 @@ This file describes user-visible changes in nnus, organized by
 component.  See the manual '(nnus)' for configuration and Lisp
 interfaces.
 
+* Changes in nnus 0.2.0 (Unreleased)
+
+** Daemon (nnusd) and storage engine
+
+*** Read-only external Maildir backend and dual-track body resolution.
+Added the zero-unsafe 'nnus-maildir' crate, 'maildir_entry' and
+'maildir_folder_state' STRICT tables (25 tables total), and
+'BodyResolver' / 'RawBodyReader' dual-track body loading across
+'nnusd', 'nnus-index', and 'nnusctl'.  Mounted 'kind = "maildir"'
+servers (supporting Nested and Maildir++ layouts, '~/' path expansion,
+and symlink-cycle protection) scan in place with nanosecond 'mtime'
+fast-skip, remain accessible when globally unplugged ('J j'), never
+move unread 'new/' files to 'cur/', apply only external 'disk_flags'
+deltas so local read marks never revert, use 'GroupLocal' marks,
+relocate concurrently renamed files on 'ENOENT', index bodies natively
+in Tantivy, and are strictly exempt from 'Expiry' at both SQL and
+backend layers (with cross-protocol 'Message-ID' expiry protection).
+Pressing '*' on an external Maildir message copies raw bytes into
+local '.nnpk' 'Pool::Persistent' without modifying the Maildir file,
+and 'M-*' releases the persistent copy back to Maildir.
+
+** Control utility (nnusctl) and configuration
+
+*** Lossless 'nnusctl maildir export' / 'import' and Maildir sync.
+Added 'nnusctl maildir export --group G --dest DIR' (atomic
+'tmp/ -> fdatasync -> cur/<base>:2,<flags>') and 'nnusctl maildir
+import --src DIR --group G [--pool persistent|cache] [--consume]'
+(non-destructive by default; '--consume' unlinks source files strictly
+after pack 'fdatasync' and SQLite commit succeed).  Extended 'nnusctl
+sync', 'nnusctl show', 'nnusctl index sync|rebuild', 'nnusctl config
+check', and 'nnusctl doctor' to support Maildir servers, report
+'maildir_dir', and surface non-blocking configuration advisories (such
+as setting 'body_storage = "maildir"' on an NNTP server).
+
 * Changes in nnus 0.1.0
 
 ** Emacs frontend (nnus.el)

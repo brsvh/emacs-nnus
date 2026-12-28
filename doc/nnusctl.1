@@ -260,7 +260,51 @@ Render an ASCII discussion tree slice or versioned JSON snapshot for
 Check thread invariants I1\-I3 or deterministically recompute thread
 topology in (COALESCE(date, 0), mid) order while preserving article IDs.
 .TP
-.B sync \-\-overview
+.B maildir export
+.B \-\-group
+.I GROUP
+.B \-\-dest
+.I DIR
+[\fB\-\-server\fR \fINAME\fR]
+[\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
+Export all locally readable messages in
+.I GROUP
+to standard Maildir directory
+.I DIR
+via atomic
+.IR tmp/ \-> fdatasync \-> cur/
+delivery while mapping user marks to
+.BI :2, flags
+without modifying source data.
+.TP
+.B maildir import
+.B \-\-src
+.I DIR
+.B \-\-group
+.I GROUP
+[\fB\-\-server\fR \fINAME\fR]
+[\fB\-\-pool\fR \fBpersistent\fR|\fBcache\fR]
+[\fB\-\-consume\fR]
+[\fB\-\-db\fR \fIFILE\fR]
+[\fB\-\-persistent\-dir\fR \fIDIR\fR]
+[\fB\-\-cache\-dir\fR \fIDIR\fR]
+[\fB\-\-dict\fR \fIFILE\fR] [\fB\-\-json\fR]
+Import messages from standard Maildir directory
+.I DIR
+into local
+.I .nnpk
+packfiles and
+.I meta.sqlite
+preserving
+.BI :2, flags
+and stitching threads.  Source files are never removed unless
+.B \-\-consume
+is explicitly given, in which case removal occurs strictly after pack
+.BR fdatasync (2)
+and SQLite commit succeed.
+.TP
+.B sync
+[\fB\-\-overview\fR]
 [\fB\-\-server\fR \fINAME\fR]
 [\fB\-\-group\fR \fIGROUP\fR]
 [\fB\-\-endpoint\fR \fIHOST:PORT\fR]
@@ -269,10 +313,17 @@ topology in (COALESCE(date, 0), mid) order while preserving article IDs.
 [\fB\-\-conns\fR \fIN\fR]
 [\fB\-\-batch\fR \fIN\fR]
 [\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
-Synchronize NNTP overviews for explicit or subscribed groups using
-config.toml transport/credentials, OVERVIEW.FMT preflight, pipelined
-OVER (or HDR fallback), overview_depth windowing, epoch remap, and
-thread stitching.
+Synchronize NNTP overviews (requiring
+.BR \-\-overview )
+or scan a configured local Maildir server into
+.IR meta.sqlite .
+NNTP sync uses config.toml transport/credentials, OVERVIEW.FMT
+preflight, pipelined OVER (or HDR fallback), overview_depth windowing,
+epoch remap, and thread stitching; Maildir sync scans subscribed
+folders in place (auto-discovering folders at level 3 when empty)
+without moving unread
+.I new/
+messages.
 .TP
 .B backfill
 .B \-\-group

@@ -989,10 +989,12 @@ dependencies = [
 name = "nnus-ctl-tests"
 version = "0.2.0"
 dependencies = [
+ "nnus-maildir",
  "nnus-nntp",
  "nnus-proto",
  "nnus-test-support",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -1182,6 +1184,7 @@ version = "0.2.0"
 dependencies = [
  "nnus-core",
  "nnus-index",
+ "nnus-maildir",
  "nnus-mime",
  "nnus-nntp",
  "nnus-pack",

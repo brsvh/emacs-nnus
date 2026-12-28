@@ -124,6 +124,10 @@ pub(crate) struct DoctorReport {
     pub(crate) stage_bypass_threshold_bytes: usize,
     /// Hard IPC binary payload limit (64 MiB).
     pub(crate) wire_max_blob_bytes: usize,
+    /// Non-blocking configuration advisories (for example NNTP with
+    /// Maildir body storage).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) warnings: Vec<String>,
 }
 
 /// Collect a full [`DoctorReport`] from the resolved [`XdgPaths`].
@@ -144,6 +148,8 @@ pub(crate) fn collect(paths: XdgPaths) -> DoctorReport {
         gpg: probe_tool("gpg", &["--version"]),
         gpg_agent: probe_tool("gpg-agent", &["--version"]),
     };
+    let warnings = nnus_sync::load_config_file(&paths.config_file)
+        .map_or_else(|_| Vec::new(), |c| c.warnings());
 
     DoctorReport {
         package: PACKAGE_NAME.to_owned(),
@@ -155,6 +161,7 @@ pub(crate) fn collect(paths: XdgPaths) -> DoctorReport {
         tools,
         stage_bypass_threshold_bytes: STAGE_BYPASS_THRESHOLD,
         wire_max_blob_bytes: WIRE_MAX_BLOB_BYTES,
+        warnings,
     }
 }
 
@@ -289,6 +296,11 @@ pub(crate) fn write_human(
     );
     let _ = writeln!(
         out,
+        "maildir:      {}",
+        report.paths.maildir_dir.display()
+    );
+    let _ = writeln!(
+        out,
         "log:          {}",
         report.paths.log_dir.display()
     );
@@ -319,4 +331,7 @@ pub(crate) fn write_human(
             .as_deref()
             .unwrap_or("not found")
     );
+    for w in &report.warnings {
+        let _ = writeln!(out, "warning:      {w}");
+    }
 }

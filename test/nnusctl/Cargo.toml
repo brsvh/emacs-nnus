@@ -8,10 +8,12 @@ license.workspace = true
 publish = false
 
 [dev-dependencies]
+nnus-maildir.workspace = true
 nnus-nntp.workspace = true
 nnus-proto.workspace = true
 nnus-test-support.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 
 [lints]
 workspace = true

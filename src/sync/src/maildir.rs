@@ -13,8 +13,8 @@
 // You should have received a copy of the GNU General Public License
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
-//! Read-only external Maildir [`ServerBackend`] and incremental
-//! folder sync engine.
+//! External Maildir [`ServerBackend`], incremental scanner, and
+//! lossless Maildir export/import routines.
 //!
 //! # Read-Only and Zero-Copy Invariants
 //!
@@ -28,6 +28,13 @@
 //! - External flag updates apply strictly as deltas against cached
 //!   `maildir_entry.disk_flags`, so locally applied `Read` marks
 //!   never revert on rescan.
+
+mod transfer;
+
+pub use transfer::{
+    MaildirExportReport, MaildirImportOptions, MaildirImportReport,
+    export_group_to_maildir, import_maildir_to_pack,
+};
 
 use std::collections::{HashMap, HashSet};
 use std::fs;

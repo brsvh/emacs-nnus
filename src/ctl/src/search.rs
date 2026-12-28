@@ -467,9 +467,12 @@ pub(crate) fn run_index(
                     return ExitCode::FAILURE;
                 }
             };
-            let rep = match index
-                .sync_from_queue(&reader, force_merge)
-            {
+            let mut resolver = nnus_sync::BodyResolver::new();
+            let rep = match index.sync_from_queue_with_reader(
+                &reader,
+                force_merge,
+                &mut resolver,
+            ) {
                 Ok(r) => r,
                 Err(e) => {
                     let _ = writeln!(err, "nnusctl index sync: {e}");
@@ -526,7 +529,12 @@ pub(crate) fn run_index(
                     return ExitCode::FAILURE;
                 }
             };
-            let rep = match index.rebuild_full(&reader, force_merge) {
+            let mut resolver = nnus_sync::BodyResolver::new();
+            let rep = match index.rebuild_full_with_reader(
+                &reader,
+                force_merge,
+                &mut resolver,
+            ) {
                 Ok(r) => r,
                 Err(e) => {
                     let _ =

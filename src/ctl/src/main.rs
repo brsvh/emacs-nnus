@@ -32,6 +32,7 @@ mod fetch;
 mod group;
 mod lifecycle;
 mod lock;
+mod maildir;
 mod pack;
 mod ping;
 mod refer;
@@ -91,6 +92,10 @@ fn print_help(out: &mut impl Write) {
     let _ = writeln!(
         out,
         "  pack COMMAND     offline .nnpk packfile and dictionary ops"
+    );
+    let _ = writeln!(
+        out,
+        "  maildir COMMAND  export or import standard Maildir folders"
     );
     let _ = writeln!(
         out,
@@ -396,6 +401,7 @@ fn run(
         Some("ping") => run_ping(&args[1..], out, err),
         Some("rpc") => run_rpc(&args[1..], out, err),
         Some("pack") => pack::run(&args[1..], out, err),
+        Some("maildir") => maildir::run_maildir(&args[1..], out, err),
         Some("db") => db::run_db(&args[1..], out, err),
         Some("group") => group::run_group(&args[1..], out, err),
         Some("topic") => topic::run_topic(&args[1..], out, err),
@@ -582,6 +588,14 @@ mod tests {
             &["index", "status", "--index-dir", ""],
             &["index", "sync", "--db", ""],
             &["index", "rebuild", "--index-dir", ""],
+            &["maildir", "export", "--group", ""],
+            &["maildir", "export", "--group", "g", "--dest", ""],
+            &["maildir", "import", "--src", ""],
+            &["maildir", "import", "--src", "d", "--group", ""],
+            &[
+                "maildir", "import", "--src", "d", "--group", "g",
+                "--pool", "bad",
+            ],
         ];
         for argv in cases {
             let args: Vec<String> =
