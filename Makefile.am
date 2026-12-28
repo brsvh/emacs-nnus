@@ -59,6 +59,7 @@ doc_nnus_TEXINFOS = \
 	doc/group-topic.texi \
 	doc/ipc-ref.texi \
 	doc/overview.texi \
+	doc/protocols-behavior.texi \
 	doc/summary-article.texi
 dist_man1_MANS = doc/nnusd.1 doc/nnusctl.1
 dist_man5_MANS = doc/nnus-config.5

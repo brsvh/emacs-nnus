@@ -194,6 +194,7 @@
               (projectRoot + /doc/ipc-ref.texi)
               (projectRoot + /doc/nnus.texi)
               (projectRoot + /doc/overview.texi)
+              (projectRoot + /doc/protocols-behavior.texi)
               (projectRoot + /doc/summary-article.texi)
               (projectRoot + /lisp)
             ];
