@@ -1128,6 +1128,8 @@ name = "nnus-sync"
 version = "0.2.0"
 dependencies = [
  "nnus-core",
+ "nnus-index",
+ "nnus-maildir",
  "nnus-mime",
  "nnus-nntp",
  "nnus-pack",

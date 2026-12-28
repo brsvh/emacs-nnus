@@ -18,12 +18,12 @@
 use std::path::{Path, PathBuf};
 
 use nnus_core::Aid;
-use nnus_pack::{PackDict, PackReader};
 use nnus_proto::RpcErrorCode;
 use nnus_store::{
-    ArticleRecord, SERVER_STATE_DISABLED, SERVER_STATE_OFFLINE,
-    StoreReader,
+    SERVER_STATE_DISABLED, SERVER_STATE_OFFLINE, StoreReader,
+    StoreWriter,
 };
+use nnus_sync::BodyResolver;
 
 use crate::errors::map_sync_err_code;
 use crate::state::DaemonState;
@@ -45,9 +45,10 @@ enum ArticleLoadOutcome {
     },
 }
 
-/// Load raw RFC 5322 article bytes from `.nnpk` on `spawn_blocking`,
-/// falling back to a singleflight on-demand read-only NNTP fetch when
-/// `allow_fetch` is true and the server is online.
+/// Load raw RFC 5322 article bytes from local storage (`.nnpk` or
+/// Maildir) on `spawn_blocking`, falling back to a singleflight
+/// on-demand read-only NNTP fetch when `allow_fetch` is true and the
+/// server is online.
 pub(super) async fn load_or_fetch_article(
     state: &DaemonState,
     aid: Aid,
@@ -125,8 +126,9 @@ pub(super) async fn load_or_fetch_article(
         matches!(outcome, nnus_sync::ArticleFetchOutcome::Fetched(_));
     let store = state.store.clone();
     let art = tokio::task::spawn_blocking(move || {
+        let writer = store.writer().ok();
         store.with_reader(|reader| {
-            load_raw_article_with_reader(reader, aid)
+            load_raw_article_with_reader(reader, writer, aid)
         })
     })
     .await
@@ -148,9 +150,11 @@ async fn probe_local_article(
     let store = state.store.clone();
     let plugged = state.is_plugged();
     tokio::task::spawn_blocking(move || {
+        let writer = store.writer().ok();
         store.with_reader(|reader| {
             load_raw_article_or_fetch_hint_with_reader(
                 reader,
+                writer,
                 &default_cache,
                 aid,
                 allow_fetch,
@@ -202,6 +206,7 @@ async fn persist_downloaded(
 
 fn load_raw_article_or_fetch_hint_with_reader(
     reader: &StoreReader,
+    writer: Option<StoreWriter>,
     default_cache_dir: &Path,
     aid: Aid,
     allow_fetch: bool,
@@ -219,60 +224,77 @@ fn load_raw_article_or_fetch_hint_with_reader(
             format!("article {aid} not found"),
         ));
     };
-    let Some(loc) = rec.loc else {
-        if allow_fetch
-            && !rec.mid.is_empty()
-            && let Some((server_name, server_config, srv_state)) =
-                reader
-                    .article_server_status_by_kind(aid, "nntp")
-                    .map_err(|e| {
-                        (
-                            RpcErrorCode::StoreError,
-                            format!("server lookup: {e}"),
-                        )
-                    })?
-        {
-            if !plugged {
-                return Err((
-                    RpcErrorCode::BodyUnavailable,
-                    "nnus is unplugged (offline)".to_owned(),
-                ));
-            }
-            if srv_state == SERVER_STATE_DISABLED
-                || srv_state == SERVER_STATE_OFFLINE
-            {
-                return Err((
-                    RpcErrorCode::BodyUnavailable,
-                    format!(
-                        "server '{server_name}' is denied or offline"
-                    ),
-                ));
-            }
-            let cache_dir = reader
-                .cache_pack_dir_hint()
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| default_cache_dir.to_path_buf());
-            return Ok(ArticleLoadOutcome::RemoteFetch {
-                server_name,
-                server_config,
-                cache_dir,
-            });
-        }
-        return Err((
-            RpcErrorCode::BodyUnavailable,
-            format!(
-                "article {aid} has no cached body (state={})",
-                rec.state
-            ),
-        ));
+
+    let mut resolver = match writer {
+        Some(w) => BodyResolver::with_writer(w),
+        None => BodyResolver::new(),
     };
-    let art = read_cached_article(reader, &rec, loc)?;
-    Ok(ArticleLoadOutcome::Cached(art))
+    if let Some(raw) = resolver
+        .read_raw_with_loc(reader, aid, rec.loc, rec.bytes)
+        .map_err(|e| {
+            (map_sync_err_code(&e), format!("body read failed: {e}"))
+        })?
+    {
+        return Ok(ArticleLoadOutcome::Cached(LoadedArticle {
+            state: rec.state,
+            parent: rec.parent,
+            root: rec.root,
+            depth: rec.depth,
+            raw,
+        }));
+    }
+
+    if allow_fetch
+        && !rec.mid.is_empty()
+        && let Some((server_name, server_config, srv_state)) = reader
+            .article_server_status_by_kind(aid, "nntp")
+            .map_err(|e| {
+                (
+                    RpcErrorCode::StoreError,
+                    format!("server lookup: {e}"),
+                )
+            })?
+    {
+        if !plugged {
+            return Err((
+                RpcErrorCode::BodyUnavailable,
+                "nnus is unplugged (offline)".to_owned(),
+            ));
+        }
+        if srv_state == SERVER_STATE_DISABLED
+            || srv_state == SERVER_STATE_OFFLINE
+        {
+            return Err((
+                RpcErrorCode::BodyUnavailable,
+                format!(
+                    "server '{server_name}' is denied or offline"
+                ),
+            ));
+        }
+        let cache_dir = reader
+            .cache_pack_dir_hint()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| default_cache_dir.to_path_buf());
+        return Ok(ArticleLoadOutcome::RemoteFetch {
+            server_name,
+            server_config,
+            cache_dir,
+        });
+    }
+
+    Err((
+        RpcErrorCode::BodyUnavailable,
+        format!(
+            "article {aid} has no cached body (state={})",
+            rec.state
+        ),
+    ))
 }
 
 fn load_raw_article_with_reader(
     reader: &StoreReader,
+    writer: Option<StoreWriter>,
     aid: Aid,
 ) -> Result<LoadedArticle, (RpcErrorCode, String)> {
     let Some(rec) = reader.article_record(aid).map_err(|e| {
@@ -287,7 +309,16 @@ fn load_raw_article_with_reader(
             format!("article {aid} not found"),
         ));
     };
-    let Some(loc) = rec.loc else {
+    let mut resolver = match writer {
+        Some(w) => BodyResolver::with_writer(w),
+        None => BodyResolver::new(),
+    };
+    let Some(raw) = resolver
+        .read_raw_with_loc(reader, aid, rec.loc, rec.bytes)
+        .map_err(|e| {
+            (map_sync_err_code(&e), format!("body read failed: {e}"))
+        })?
+    else {
         return Err((
             RpcErrorCode::BodyUnavailable,
             format!(
@@ -296,61 +327,23 @@ fn load_raw_article_with_reader(
             ),
         ));
     };
-    read_cached_article(reader, &rec, loc)
-}
-
-/// Read raw RFC 5322 bytes for `aid` when already cached in `.nnpk`,
-/// returning `None` if uncached or unreadable.
-pub(crate) fn load_cached_raw_bytes(
-    reader: &StoreReader,
-    aid: Aid,
-) -> Option<Vec<u8>> {
-    load_raw_article_with_reader(reader, aid)
-        .ok()
-        .map(|a| a.raw)
-}
-
-fn read_cached_article(
-    reader: &StoreReader,
-    rec: &ArticleRecord,
-    loc: nnus_core::PackLoc,
-) -> Result<LoadedArticle, (RpcErrorCode, String)> {
-    let Some(ploc) =
-        reader.pack_location(loc.pack_id()).map_err(|e| {
-            (RpcErrorCode::StoreError, format!("pack lookup: {e}"))
-        })?
-    else {
-        return Err((
-            RpcErrorCode::PackMissing,
-            format!("pack {} not registered", loc.pack_id()),
-        ));
-    };
-    let dict = if let Some(ref dp) = ploc.dict_path {
-        Some(
-            PackDict::load(ploc.dict_id, &ploc.dict_scope, dp)
-                .map_err(|e| {
-                    (
-                        RpcErrorCode::PackError,
-                        format!("dict load: {e}"),
-                    )
-                })?,
-        )
-    } else {
-        None
-    };
-    let pr =
-        PackReader::open(&ploc.path, dict.as_ref()).map_err(|e| {
-            (RpcErrorCode::PackError, format!("pack open: {e}"))
-        })?;
-    let pack_rec =
-        pr.read_at(loc.offset(), rec.bytes).map_err(|e| {
-            (RpcErrorCode::PackError, format!("pack read: {e}"))
-        })?;
     Ok(LoadedArticle {
         state: rec.state,
         parent: rec.parent,
         root: rec.root,
         depth: rec.depth,
-        raw: pack_rec.raw,
+        raw,
     })
+}
+
+/// Read raw RFC 5322 bytes for `aid` from `.nnpk` or Maildir when
+/// locally available, returning `None` if uncached or unreadable.
+pub(crate) fn load_cached_raw_bytes(
+    reader: &StoreReader,
+    aid: Aid,
+) -> Option<Vec<u8>> {
+    BodyResolver::new()
+        .read_raw_for_aid(reader, aid, None)
+        .ok()
+        .flatten()
 }

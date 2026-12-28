@@ -16,6 +16,7 @@
 //! Non-exhaustive error types for `nnus-sync`.
 
 use nnus_core::{AuthError, CoreError};
+use nnus_maildir::MaildirError;
 use nnus_nntp::NntpError;
 use nnus_pack::PackError;
 use nnus_store::StoreError;
@@ -37,6 +38,10 @@ pub enum SyncError {
     /// NNTP transport or protocol error.
     #[error("nntp error: {0}")]
     Nntp(#[from] NntpError),
+
+    /// Local Maildir filesystem or filename error.
+    #[error("maildir error: {0}")]
+    Maildir(#[from] MaildirError),
 
     /// Packfile storage error.
     #[error("pack error: {0}")]

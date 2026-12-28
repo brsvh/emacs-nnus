@@ -26,13 +26,14 @@ use nnus_pack::{
     copy_live_records,
 };
 use nnus_store::{
-    ArticleLocMigration, ArticleLocRow, ArticleState,
+    ArticleLocMigration, ArticleLocRow, ArticleState, ExpireBodyItem,
     PACK_STATE_OPEN, PACK_STATE_SEALED, PackMetaUpdate, StoreReader,
     StoreWriter, TargetPackUpdate,
 };
 use xxhash_rust::xxh3::xxh3_128;
 
 use crate::SyncError;
+use crate::body::BodyResolver;
 use crate::nntp::classify_extra;
 
 use super::target::{
@@ -67,6 +68,8 @@ pub fn migrate_articles_pool(
 
     let rows = reader.article_locs(aids)?;
     let mut to_move: Vec<ArticleLocRow> = Vec::new();
+    let mut maildir_to_persist: Vec<ArticleLocRow> = Vec::new();
+    let mut maildir_to_release: Vec<ArticleLocRow> = Vec::new();
     for row in rows {
         if to_persistent {
             if row.state == ArticleState::Persistent.as_i64() {
@@ -75,6 +78,11 @@ pub fn migrate_articles_pool(
                 && row.loc.is_some()
             {
                 to_move.push(row);
+            } else if row.state == ArticleState::Fetched.as_i64()
+                && row.loc.is_none()
+                && reader.has_live_maildir_entry(row.aid)?
+            {
+                maildir_to_persist.push(row);
             } else if row.state == ArticleState::Overview.as_i64() {
                 report.needs_fetch.push(row);
             } else {
@@ -83,10 +91,33 @@ pub fn migrate_articles_pool(
         } else if row.state == ArticleState::Persistent.as_i64()
             && row.loc.is_some()
         {
-            to_move.push(row);
+            if reader.has_live_maildir_entry(row.aid)? {
+                maildir_to_release.push(row);
+            } else {
+                to_move.push(row);
+            }
         } else {
             report.already += 1;
         }
+    }
+
+    if !maildir_to_persist.is_empty() {
+        persist_maildir_copies(
+            store_writer,
+            reader,
+            &maildir_to_persist,
+            persistent_dir,
+            &mut report,
+        )?;
+    }
+
+    if !maildir_to_release.is_empty() {
+        release_maildir_persistent_copies(
+            store_writer,
+            reader,
+            &maildir_to_release,
+            &mut report,
+        )?;
     }
 
     if to_move.is_empty() {
@@ -239,12 +270,92 @@ pub fn migrate_articles_pool(
     };
 
     // Atomic micro-batched SQLite commits and global_marks updates.
-    report.migrated = commit_loc_migrations_chunked(
+    report.migrated += commit_loc_migrations_chunked(
         store_writer,
         migrations,
         pack_update,
     )?;
     Ok(report)
+}
+
+fn persist_maildir_copies(
+    store_writer: &StoreWriter,
+    reader: &StoreReader,
+    rows: &[ArticleLocRow],
+    persistent_dir: &Path,
+    report: &mut PersistMigrationReport,
+) -> Result<(), SyncError> {
+    let mut resolver =
+        BodyResolver::with_writer(store_writer.clone());
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        let hint = row.bytes.and_then(|b| u64::try_from(b).ok());
+        match resolver
+            .read_raw_with_loc(reader, row.aid, None, hint)?
+        {
+            Some(raw) => items.push((row.aid, raw)),
+            None => report.skipped += 1,
+        }
+    }
+    if items.is_empty() {
+        return Ok(());
+    }
+    let (migrated, moved_bytes) =
+        store_downloaded_persistent_articles(
+            store_writer,
+            reader,
+            &items,
+            persistent_dir,
+        )?;
+    report.migrated += migrated;
+    report.moved_bytes =
+        report.moved_bytes.saturating_add(moved_bytes);
+    for (aid, _) in &items {
+        if let Ok(a32) = u32::try_from(aid.get()) {
+            report.migrated_aids.push(a32);
+        }
+    }
+    Ok(())
+}
+
+fn release_maildir_persistent_copies(
+    store_writer: &StoreWriter,
+    reader: &StoreReader,
+    rows: &[ArticleLocRow],
+    report: &mut PersistMigrationReport,
+) -> Result<(), SyncError> {
+    let mut readers: HashMap<PackId, PackReader> = HashMap::new();
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(old_loc) = row.loc else {
+            continue;
+        };
+        let comp_bytes = open_cached_reader(
+            &mut readers,
+            reader,
+            old_loc.pack_id(),
+        )?
+        .and_then(|pr| pr.read_record_header_loc(old_loc).ok())
+        .map_or(0, |h| i64::from(h.comp_len));
+        items.push(ExpireBodyItem {
+            aid: row.aid,
+            old_loc,
+            comp_bytes,
+        });
+    }
+    drop(readers);
+    if items.is_empty() {
+        return Ok(());
+    }
+    let released =
+        store_writer.release_persistent_to_maildir(items.clone())?;
+    report.migrated += released;
+    for item in &items {
+        if let Ok(a32) = u32::try_from(item.aid.get()) {
+            report.migrated_aids.push(a32);
+        }
+    }
+    Ok(())
 }
 
 /// Write freshly downloaded raw RFC 5322 bodies into

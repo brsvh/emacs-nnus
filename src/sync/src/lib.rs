@@ -47,6 +47,7 @@
 
 mod auth;
 mod backend;
+mod body;
 mod error;
 mod lifecycle;
 mod nntp;
@@ -57,6 +58,7 @@ pub use backend::{
     BackendMidFetchResult, BackendServerRef, NntpBackend,
     ServerBackend,
 };
+pub use body::BodyResolver;
 pub use error::SyncError;
 pub use lifecycle::{
     CompactConfig, CompactReport, ExpireConfig, ExpireReport,

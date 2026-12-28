@@ -152,18 +152,55 @@ impl Drop for RebuildFlagGuard<'_> {
     }
 }
 
-struct PackReaderCache {
+/// Strategy for loading raw RFC 5322 article bytes during Tantivy
+/// body-tier indexing (`TIER_BODY`).
+///
+/// The default [`PackBodyReader`] resolves `.nnpk` packfiles via
+/// `article.loc`; higher layers (such as `nnus-sync::BodyResolver`)
+/// implement this trait to transparently read both `.nnpk` and
+/// external/managed Maildir files.
+pub trait RawBodyReader {
+    /// Read raw RFC 5322 bytes for `row`, returning `None` if no
+    /// local body is currently readable.
+    fn read_raw(
+        &mut self,
+        store: &StoreReader,
+        row: &IndexArticleRow,
+    ) -> Option<Vec<u8>>;
+}
+
+/// Default [`RawBodyReader`] resolving `.nnpk` packfiles via
+/// `article.loc` with a bounded [`PackReader`] cache.
+pub struct PackBodyReader {
     readers: HashMap<u32, PackReader>,
 }
 
-impl PackReaderCache {
-    fn new() -> Self {
+impl fmt::Debug for PackBodyReader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PackBodyReader")
+            .field("cached_readers", &self.readers.len())
+            .finish()
+    }
+}
+
+impl Default for PackBodyReader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PackBodyReader {
+    /// Construct an empty `.nnpk` body reader cache.
+    #[must_use]
+    pub fn new() -> Self {
         Self {
             readers: HashMap::new(),
         }
     }
+}
 
-    fn read_body(
+impl RawBodyReader for PackBodyReader {
+    fn read_raw(
         &mut self,
         store: &StoreReader,
         row: &IndexArticleRow,
@@ -340,7 +377,37 @@ impl SearchIndex {
         store: &StoreReader,
         force_merge: bool,
     ) -> Result<SyncIndexReport, IndexError> {
-        self.sync_from_queue_inner(store, force_merge, None, 1)
+        let mut reader = PackBodyReader::new();
+        self.sync_from_queue_inner(
+            store,
+            force_merge,
+            None,
+            1,
+            &mut reader,
+        )
+    }
+
+    /// Like [`SearchIndex::sync_from_queue`], using a caller-supplied
+    /// [`RawBodyReader`] (e.g. dual-track `.nnpk` + Maildir
+    /// resolver).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError`] on SQLite, body read, or Tantivy
+    /// failure.
+    pub fn sync_from_queue_with_reader(
+        &self,
+        store: &StoreReader,
+        force_merge: bool,
+        body_reader: &mut dyn RawBodyReader,
+    ) -> Result<SyncIndexReport, IndexError> {
+        self.sync_from_queue_inner(
+            store,
+            force_merge,
+            None,
+            1,
+            body_reader,
+        )
     }
 
     /// Like [`SearchIndex::sync_from_queue`], checking `cancel`
@@ -356,11 +423,36 @@ impl SearchIndex {
         force_merge: bool,
         cancel: &AtomicBool,
     ) -> Result<SyncIndexReport, IndexError> {
+        let mut reader = PackBodyReader::new();
         self.sync_from_queue_inner(
             store,
             force_merge,
             Some(cancel),
             1,
+            &mut reader,
+        )
+    }
+
+    /// Like [`SearchIndex::sync_from_queue_cancellable`], using a
+    /// caller-supplied [`RawBodyReader`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError`] on SQLite, body read, or Tantivy
+    /// failure.
+    pub fn sync_from_queue_cancellable_with_reader(
+        &self,
+        store: &StoreReader,
+        force_merge: bool,
+        cancel: &AtomicBool,
+        body_reader: &mut dyn RawBodyReader,
+    ) -> Result<SyncIndexReport, IndexError> {
+        self.sync_from_queue_inner(
+            store,
+            force_merge,
+            Some(cancel),
+            1,
+            body_reader,
         )
     }
 
@@ -370,6 +462,7 @@ impl SearchIndex {
         force_merge: bool,
         cancel: Option<&AtomicBool>,
         writer_threads: usize,
+        body_reader: &mut dyn RawBodyReader,
     ) -> Result<SyncIndexReport, IndexError> {
         let _guard = match self.writer_lock.lock() {
             Ok(g) => g,
@@ -380,7 +473,6 @@ impl SearchIndex {
             applied_seq: self.applied_seq(),
             ..SyncIndexReport::default()
         };
-        let mut pack_cache = PackReaderCache::new();
         let mut idx_writer: Option<IndexWriter> = None;
 
         loop {
@@ -442,12 +534,11 @@ impl SearchIndex {
                     continue;
                 }
                 let allow_body = op != 3
-                    && row.state >= ArticleState::Fetched.as_i64()
-                    && row.loc.is_some();
+                    && row.state >= ArticleState::Fetched.as_i64();
                 let (doc, indexed_body) = build_document(
                     &self.schema,
                     store,
-                    &mut pack_cache,
+                    body_reader,
                     row,
                     allow_body,
                 );
@@ -513,12 +604,30 @@ impl SearchIndex {
         store: &StoreReader,
         force_merge: bool,
     ) -> Result<RebuildIndexReport, IndexError> {
+        let mut reader = PackBodyReader::new();
+        self.rebuild_full_with_reader(store, force_merge, &mut reader)
+    }
+
+    /// Like [`SearchIndex::rebuild_full`], using a caller-supplied
+    /// [`RawBodyReader`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError`] on SQLite, body read, or Tantivy
+    /// failure.
+    pub fn rebuild_full_with_reader(
+        &self,
+        store: &StoreReader,
+        force_merge: bool,
+        body_reader: &mut dyn RawBodyReader,
+    ) -> Result<RebuildIndexReport, IndexError> {
         let Some(report) = self.rebuild_full_inner(
             store,
             force_merge,
             false,
             None,
             None,
+            body_reader,
         )?
         else {
             return Ok(RebuildIndexReport {
@@ -530,7 +639,11 @@ impl SearchIndex {
         };
 
         // Drain any writes committed concurrently during rebuild.
-        let sync_rep = self.sync_from_queue(store, false)?;
+        let sync_rep = self.sync_from_queue_with_reader(
+            store,
+            false,
+            body_reader,
+        )?;
         Ok(RebuildIndexReport {
             docs_indexed: report.docs_indexed
                 + sync_rep.docs_upserted,
@@ -548,6 +661,7 @@ impl SearchIndex {
         only_if_needed: bool,
         cancel: Option<&AtomicBool>,
         writer_threads: Option<usize>,
+        body_reader: &mut dyn RawBodyReader,
     ) -> Result<Option<RebuildIndexReport>, IndexError> {
         let _guard = match self.writer_lock.lock() {
             Ok(g) => g,
@@ -587,7 +701,6 @@ impl SearchIndex {
         };
         iw.delete_all_documents()?;
 
-        let mut pack_cache = PackReaderCache::new();
         let mut after_aid = 0i64;
         let mut docs_indexed = 0usize;
         let mut bodies_indexed = 0usize;
@@ -604,13 +717,12 @@ impl SearchIndex {
                 if !is_indexable_row(row) {
                     continue;
                 }
-                let allow_body = row.state
-                    >= ArticleState::Fetched.as_i64()
-                    && row.loc.is_some();
+                let allow_body =
+                    row.state >= ArticleState::Fetched.as_i64();
                 let (doc, has_body) = build_document(
                     &self.schema,
                     store,
-                    &mut pack_cache,
+                    body_reader,
                     row,
                     allow_body,
                 );
@@ -737,7 +849,23 @@ impl SearchIndex {
         &self,
         store: &StoreReader,
     ) -> Result<SyncIndexReport, IndexError> {
-        self.recover_or_sync_inner(store, None, None)
+        let mut reader = PackBodyReader::new();
+        self.recover_or_sync_inner(store, None, None, &mut reader)
+    }
+
+    /// Like [`SearchIndex::recover_or_sync`], using a caller-supplied
+    /// [`RawBodyReader`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError`] on SQLite, body read, or Tantivy
+    /// failure.
+    pub fn recover_or_sync_with_reader(
+        &self,
+        store: &StoreReader,
+        body_reader: &mut dyn RawBodyReader,
+    ) -> Result<SyncIndexReport, IndexError> {
+        self.recover_or_sync_inner(store, None, None, body_reader)
     }
 
     /// Background daemon variant of [`SearchIndex::recover_or_sync`]
@@ -752,7 +880,34 @@ impl SearchIndex {
         store: &StoreReader,
         cancel: &AtomicBool,
     ) -> Result<SyncIndexReport, IndexError> {
-        self.recover_or_sync_inner(store, Some(cancel), Some(1))
+        let mut reader = PackBodyReader::new();
+        self.recover_or_sync_inner(
+            store,
+            Some(cancel),
+            Some(1),
+            &mut reader,
+        )
+    }
+
+    /// Like [`SearchIndex::recover_or_sync_cancellable`], using a
+    /// caller-supplied [`RawBodyReader`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError`] on SQLite, body read, or Tantivy
+    /// failure.
+    pub fn recover_or_sync_cancellable_with_reader(
+        &self,
+        store: &StoreReader,
+        cancel: &AtomicBool,
+        body_reader: &mut dyn RawBodyReader,
+    ) -> Result<SyncIndexReport, IndexError> {
+        self.recover_or_sync_inner(
+            store,
+            Some(cancel),
+            Some(1),
+            body_reader,
+        )
     }
 
     fn recover_or_sync_inner(
@@ -760,6 +915,7 @@ impl SearchIndex {
         store: &StoreReader,
         cancel: Option<&AtomicBool>,
         writer_threads: Option<usize>,
+        body_reader: &mut dyn RawBodyReader,
     ) -> Result<SyncIndexReport, IndexError> {
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             return Ok(SyncIndexReport {
@@ -777,12 +933,14 @@ impl SearchIndex {
                     true,
                     cancel,
                     writer_threads,
+                    body_reader,
                 )? {
                     let sync_rep = self.sync_from_queue_inner(
                         store,
                         false,
                         cancel,
                         writer_threads.unwrap_or(1),
+                        body_reader,
                     )?;
                     return Ok(SyncIndexReport {
                         entries_processed: rep.docs_indexed
@@ -810,6 +968,7 @@ impl SearchIndex {
             false,
             cancel,
             writer_threads.unwrap_or(1),
+            body_reader,
         )
     }
 }
@@ -886,7 +1045,7 @@ fn is_indexable_row(row: &IndexArticleRow) -> bool {
 fn build_document(
     schema: &IndexSchema,
     store: &StoreReader,
-    pack_cache: &mut PackReaderCache,
+    body_reader: &mut dyn RawBodyReader,
     row: &IndexArticleRow,
     allow_body: bool,
 ) -> (TantivyDocument, bool) {
@@ -933,7 +1092,7 @@ fn build_document(
     }
 
     let mut indexed_body = false;
-    if allow_body && let Some(raw) = pack_cache.read_body(store, row)
+    if allow_body && let Some(raw) = body_reader.read_raw(store, row)
     {
         let (body, ident) = extract_searchable_body(&raw);
         if !body.is_empty() {

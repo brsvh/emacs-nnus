@@ -36,6 +36,7 @@ use nnus_store::{
     ArticleOrigin, BUILTIN_LOCAL_SERVER, LEVEL_DEFAULT_SUBSCRIBED,
     MarkAction,
 };
+use nnus_sync::BodyResolver;
 use nnus_thread::{
     HeaderSlab, SUMMARY_COLS, SearchSnapshotSpec, SortOrder,
     ThreadSnapshot, ViewMode,
@@ -205,8 +206,9 @@ pub(crate) fn sync_index_if_small_blocking(
             let applied = state
                 .store
                 .with_reader(|r| {
+                    let mut resolver = BodyResolver::new();
                     Ok(idx
-                        .recover_or_sync(r)
+                        .recover_or_sync_with_reader(r, &mut resolver)
                         .map_or(0, |s| s.applied_seq))
                 })
                 .unwrap_or(0);
@@ -219,7 +221,9 @@ pub(crate) fn sync_index_if_small_blocking(
         }
         if count_check <= INLINE_REBUILD_LIMIT {
             let rep = state.store.with_reader(|r| {
-                idx.recover_or_sync(r).map_err(map_index_err)
+                let mut resolver = BodyResolver::new();
+                idx.recover_or_sync_with_reader(r, &mut resolver)
+                    .map_err(map_index_err)
             })?;
             if rep.applied_seq > 0 {
                 let _ = state.store.with_writer(|w| {
@@ -242,7 +246,9 @@ pub(crate) fn sync_index_if_small_blocking(
     }
     if pending <= INLINE_QUEUE_SYNC_LIMIT {
         let rep = state.store.with_reader(|r| {
-            idx.sync_from_queue(r, false).map_err(map_index_err)
+            let mut resolver = BodyResolver::new();
+            idx.sync_from_queue_with_reader(r, false, &mut resolver)
+                .map_err(map_index_err)
         })?;
         if rep.applied_seq > 0 {
             let _ = state.store.with_writer(|w| {
@@ -345,9 +351,11 @@ fn run_worker_cycle(state: &DaemonState) {
         if !should_work {
             return Ok(None);
         }
-        idx.recover_or_sync_cancellable(
+        let mut resolver = BodyResolver::new();
+        idx.recover_or_sync_cancellable_with_reader(
             reader,
             &state.workers.shutdown_flag,
+            &mut resolver,
         )
         .map(Some)
         .map_err(map_index_err)

@@ -52,6 +52,12 @@ pub fn run_local_expiry(
     cfg: &ExpireConfig,
 ) -> Result<ExpireReport, SyncError> {
     let now_secs = cfg.now_secs.unwrap_or_else(now_unix_secs);
+    let maildir_servers: HashSet<i64> = reader
+        .server_list()?
+        .into_iter()
+        .filter(|s| s.kind == "maildir")
+        .map(|s| s.id)
+        .collect();
     let all_groups =
         reader.group_list(nnus_store::LEVEL_KILLED, false)?;
     let target_set: Option<HashSet<i64>> = if cfg.groups.is_empty() {
@@ -60,10 +66,16 @@ pub fn run_local_expiry(
         Some(cfg.groups.iter().map(|g| g.get()).collect())
     };
 
+    // External Maildir servers are strictly exempt from Expiry at
+    // both backend and SQL layers so user mail files are never
+    // evicted or unlinked.
     let selected: Vec<(GroupId, String)> = all_groups
         .into_iter()
         .filter(|g| {
-            target_set.as_ref().is_none_or(|set| set.contains(&g.id))
+            !maildir_servers.contains(&g.server_id)
+                && target_set
+                    .as_ref()
+                    .is_none_or(|set| set.contains(&g.id))
         })
         .map(|g| (GroupId::new(g.id), g.name))
         .collect();

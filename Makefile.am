@@ -290,6 +290,7 @@ EXTRA_DIST = \
 	src/sync/src/auth/providers.rs \
 	src/sync/src/auth/tests.rs \
 	src/sync/src/backend.rs \
+	src/sync/src/body.rs \
 	src/sync/src/error.rs \
 	src/sync/src/lib.rs \
 	src/sync/src/lifecycle.rs \

@@ -63,5 +63,6 @@ pub use tokenizer::{
     NnusTextTokenizer, extract_identifiers, extract_searchable_body,
 };
 pub use worker::{
-    IndexStatus, RebuildIndexReport, SearchIndex, SyncIndexReport,
+    IndexStatus, PackBodyReader, RawBodyReader, RebuildIndexReport,
+    SearchIndex, SyncIndexReport,
 };
