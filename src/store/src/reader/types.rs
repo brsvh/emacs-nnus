@@ -202,7 +202,8 @@ pub struct TableStat {
     pub pages: i64,
 }
 
-/// Server metadata row returned by [`StoreReader::server_list`].
+/// Server metadata row returned by
+/// [`crate::StoreReader::server_list`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ServerRow {
     /// Server primary key (`server.id`).
@@ -227,7 +228,8 @@ pub struct ServerRow {
     pub subscribed_count: i64,
 }
 
-/// Single group entry returned by [`StoreReader::group_browse_page`].
+/// Single group entry returned by
+/// [`crate::StoreReader::group_browse_page`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BrowseGroupRow {
     /// Group database ID (`group_info.id`).
@@ -251,7 +253,7 @@ pub struct BrowseGroupRow {
 }
 
 /// Paginated browse result returned by
-/// [`StoreReader::group_browse_page`].
+/// [`crate::StoreReader::group_browse_page`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BrowseGroupPage {
     /// Owning server identifier (`server.id`).
@@ -266,7 +268,7 @@ pub struct BrowseGroupPage {
     pub rows: Vec<BrowseGroupRow>,
 }
 
-/// Row returned by [`StoreReader::group_list`].
+/// Row returned by [`crate::StoreReader::group_list`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GroupSummary {
     /// Group database ID.
@@ -365,7 +367,7 @@ pub struct GroupSyncTarget {
 }
 
 /// Group description record returned by
-/// [`StoreReader::group_descriptions`].
+/// [`crate::StoreReader::group_descriptions`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GroupDescription {
     /// Group primary key (`group_info.id`).
@@ -401,7 +403,7 @@ pub struct TopicRecord {
 }
 
 /// Topics and ordered memberships returned by
-/// [`StoreReader::topic_list_wire`].
+/// [`crate::StoreReader::topic_list_wire`].
 pub type TopicWireList = (Vec<TopicRecord>, Vec<TopicMemberRecord>);
 
 /// Ordered topic membership entry from `group_topic`.
@@ -571,7 +573,7 @@ pub struct AgentFetchCandidate {
     pub is_downloadable: bool,
 }
 
-/// Selector for [`StoreReader::pending_body_targets`].
+/// Selector for [`crate::StoreReader::pending_body_targets`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FetchSelector {
     /// Most recent `N` articles in the group (by `num DESC`).

@@ -218,7 +218,8 @@ pub struct ReferredArticleUpdate {
     pub subj_h: Option<i64>,
 }
 
-/// Target pack update for [`StoreWriter::migrate_article_locs`].
+/// Target pack update for
+/// [`crate::StoreWriter::migrate_article_locs`].
 #[derive(Debug, Clone)]
 pub enum TargetPackUpdate {
     /// Insert or replace full metadata for a new or freshly sealed

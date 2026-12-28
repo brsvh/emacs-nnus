@@ -26,6 +26,13 @@ use std::time::{Duration, Instant};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Create an isolated mode-`0700` temporary directory under `base`
+/// tagged with `label`, PID, and a monotonic sequence number.
+///
+/// # Errors
+///
+/// Returns an error string if creating the directory or setting
+/// permissions fails.
 pub fn make_temp_dir(
     base: &Path,
     label: &str,
@@ -41,6 +48,8 @@ pub fn make_temp_dir(
     Ok(dir)
 }
 
+/// RAII guard owning a spawned `nnusd` child process and its
+/// temporary directory, terminating and cleaning up on drop.
 #[derive(Debug)]
 pub struct DaemonGuard {
     child: Child,
@@ -48,6 +57,13 @@ pub struct DaemonGuard {
 }
 
 impl DaemonGuard {
+    /// Spawn a foreground `nnusd` instance listening on `sock`
+    /// without custom database or configuration overrides.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if spawning fails or `sock` does not
+    /// accept connections within 5 seconds.
     pub fn spawn(
         nnusd: &Path,
         sock: &Path,
@@ -65,6 +81,13 @@ impl DaemonGuard {
         )
     }
 
+    /// Spawn a foreground `nnusd` instance with an optional custom
+    /// SQLite database path `db`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if spawning fails or `sock` does not
+    /// accept connections within 5 seconds.
     pub fn spawn_with_db(
         nnusd: &Path,
         sock: &Path,
@@ -84,6 +107,14 @@ impl DaemonGuard {
         )
     }
 
+    /// Spawn a foreground `nnusd` instance with optional SQLite
+    /// `db` and TOML `config` overrides, waiting until `sock` accepts
+    /// connections.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if spawning fails, the daemon exits
+    /// early, or `sock` does not become reachable within 5 seconds.
     pub fn spawn_with_config(
         nnusd: &Path,
         sock: &Path,
@@ -133,6 +164,13 @@ impl DaemonGuard {
         Err(format!("timed out waiting for {}", sock.display()))
     }
 
+    /// Send `SIGTERM` to the managed `nnusd` child process and return
+    /// its exit status code.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if converting the child PID or waiting
+    /// on the child process fails.
     pub fn stop_gracefully(&mut self) -> Result<i32, String> {
         #[cfg(unix)]
         {

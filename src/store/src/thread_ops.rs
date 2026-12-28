@@ -132,8 +132,9 @@ pub struct HydratedArticleRow {
     pub state: i64,
 }
 
-/// Bitmask constants passed to [`verify_thread_invariants_in_conn`]
-/// so `nnus-store` does not duplicate `nnus-thread` flag constants.
+/// Bitmask constants passed to
+/// [`crate::StoreReader::verify_thread_invariants`] so `nnus-store`
+/// does not duplicate `nnus-thread` flag constants.
 #[derive(Debug, Clone, Copy)]
 pub struct ThreadFlagMasks {
     /// Bit indicating a broken reference cycle.
