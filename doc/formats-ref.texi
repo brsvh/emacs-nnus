@@ -277,60 +277,60 @@ PRIMARY KEY (grp, topic)) WITHOUT ROWID, STRICT}.  Ordered many-to-one
 or many-to-many group-to-topic assignments.
 @end table
 
-@subheading Schema-Reserved Tables (9 Tables, Inactive in 0.1.0)
+@subheading Schema-Reserved Tables (9 Tables, Inactive)
 
   The following 9 @code{STRICT} tables are created in @file{schema.sql}
 and checked by @command{nnusctl db verify}, but have no active runtime
-write paths in version 0.1.0:
+write paths in version @value{VERSION}:
 
 @table @code
 @item keyword
 @code{(id INTEGER PRIMARY KEY, server INTEGER, name TEXT,
-UNIQUE(server, name))}.  Schema-reserved in version 0.1.0; inactive at
-runtime.
+UNIQUE(server, name))}.  Schema-reserved in version @value{VERSION};
+inactive at runtime.
 
 @item group_article_kw
 @code{(grp, epoch, artnum, kw, PRIMARY KEY (grp, epoch, artnum, kw))
-WITHOUT ROWID, STRICT}.  Schema-reserved in version 0.1.0; inactive at
-runtime.
+WITHOUT ROWID, STRICT}.  Schema-reserved in version @value{VERSION};
+inactive at runtime.
 
 @item article_rev
 @code{(aid, rev, loc, body_h BLOB, seen, PRIMARY KEY (aid, rev))
-WITHOUT ROWID, STRICT}.  Schema-reserved in version 0.1.0; inactive at
-runtime.
+WITHOUT ROWID, STRICT}.  Schema-reserved in version @value{VERSION};
+inactive at runtime.
 
 @item feed_item
 @code{(grp, guid_h, guid, aid, content_h BLOB, updated, PRIMARY KEY
 (grp, guid_h, guid)) WITHOUT ROWID, STRICT}.  Schema-reserved in
-version 0.1.0; inactive at runtime.
+version @value{VERSION}; inactive at runtime.
 
 @item feed_state
 @code{(grp INTEGER PRIMARY KEY, etag, last_modified, last_fetch,
-next_fetch, http_status, error)}.  Schema-reserved in version 0.1.0;
-inactive at runtime.
+next_fetch, http_status, error)}.  Schema-reserved in version
+@value{VERSION}; inactive at runtime.
 
 @item sync_oplog
 @code{(seq INTEGER PRIMARY KEY, grp, epoch, artnum, op, arg,
 base_modseq, state DEFAULT 0, tries DEFAULT 0, created, error)} with
 partial index @code{sync_oplog_pending(grp, state)}.  Schema-reserved
-in version 0.1.0; inactive at runtime.
+in version @value{VERSION}; inactive at runtime.
 
 @item draft
 @code{(id INTEGER PRIMARY KEY, reply_to, headers, body_loc,
 attachments, updated, flags DEFAULT 0)}.  Schema-reserved in version
-0.1.0; inactive at runtime.
+@value{VERSION}; inactive at runtime.
 
 @item send_queue
 @code{(id INTEGER PRIMARY KEY, kind, server REFERENCES server(id), mid
 UNIQUE, loc, envelope, state, attempts DEFAULT 0, next_try,
 last_error, reply, gcc, created, updated)} with index
 @code{send_queue_due(state, next_try)}.  Schema-reserved in version
-0.1.0; inactive at runtime.
+@value{VERSION}; inactive at runtime.
 
 @item crypto_status
 @code{(aid, part, kind, status, signer, fpr, checked, trust_gen,
 PRIMARY KEY (aid, part)) WITHOUT ROWID, STRICT}.  Schema-reserved in
-version 0.1.0; inactive at runtime.
+version @value{VERSION}; inactive at runtime.
 @end table
 
 @subheading Article Residency and Flag Bitmasks

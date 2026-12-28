@@ -7,9 +7,9 @@
 @cindex external protocols
 @cindex NNTP support
 
-  Version 0.1.0 of @code{nnus} implements an asynchronous, pipelined,
-strictly read-only @acronym{NNTP} client (@code{nnus-nntp}) together
-with tolerant @acronym{RFC} 5322 / @acronym{MIME} decoding
+  Version @value{VERSION} of @code{nnus} implements an asynchronous,
+pipelined, strictly read-only @acronym{NNTP} client (@code{nnus-nntp})
+together with tolerant @acronym{RFC} 5322 / @acronym{MIME} decoding
 (@code{nnus-mime}).  Other transport backends (@code{imap},
 @code{rss}, @code{smtp}) are recognized in the configuration schema
 but are not yet active at runtime.
@@ -250,7 +250,7 @@ nnusctl refer --mid '<example@@host.invalid>' --server local-inn
 @node NNTP Current Limitations
 @section Current Limitations
 
-  Keep the following boundaries in mind for version 0.1.0:
+  Keep the following boundaries in mind for version @value{VERSION}:
 
 @itemize @bullet
 @item
@@ -266,7 +266,7 @@ compile time and transport level.
 and @file{*nnus-article*} buffers are implemented over local storage
 and read-only NNTP.  Maildir, RSS/Atom/JSON feeds, IMAP, Compose,
 OpenPGP/S-MIME verification, and outbound sending are not yet active
-in 0.1.0.
+in @value{VERSION}.
 @end itemize
 
 @node Special Behaviors and Gnus Differences

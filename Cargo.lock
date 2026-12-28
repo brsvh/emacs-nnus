@@ -966,7 +966,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nnus-bench"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nnus-core",
  "nnus-pack",
@@ -976,7 +976,7 @@ dependencies = [
 
 [[package]]
 name = "nnus-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -987,7 +987,7 @@ dependencies = [
 
 [[package]]
 name = "nnus-ctl-tests"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nnus-nntp",
  "nnus-proto",
@@ -997,7 +997,7 @@ dependencies = [
 
 [[package]]
 name = "nnus-daemon-tests"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nnus-core",
  "nnus-index",
@@ -1015,7 +1015,7 @@ dependencies = [
 
 [[package]]
 name = "nnus-engine-tests"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nnus-core",
  "nnus-mime",
@@ -1034,7 +1034,7 @@ dependencies = [
 
 [[package]]
 name = "nnus-index"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nnus-core",
  "nnus-mime",
@@ -1050,7 +1050,7 @@ dependencies = [
 
 [[package]]
 name = "nnus-mime"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ammonia",
  "encoding_rs",
@@ -1062,7 +1062,7 @@ dependencies = [
 
 [[package]]
 name = "nnus-nntp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "libc",
@@ -1080,7 +1080,7 @@ dependencies = [
 
 [[package]]
 name = "nnus-pack"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "nnus-core",
@@ -1093,7 +1093,7 @@ dependencies = [
 
 [[package]]
 name = "nnus-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1102,7 +1102,7 @@ dependencies = [
 
 [[package]]
 name = "nnus-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nnus-core",
  "nnus-pack",
@@ -1116,7 +1116,7 @@ dependencies = [
 
 [[package]]
 name = "nnus-sync"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nnus-core",
  "nnus-mime",
@@ -1136,7 +1136,7 @@ dependencies = [
 
 [[package]]
 name = "nnus-test-support"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "libc",
@@ -1153,7 +1153,7 @@ dependencies = [
 
 [[package]]
 name = "nnus-thread"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nnus-core",
  "nnus-store",
@@ -1166,7 +1166,7 @@ dependencies = [
 
 [[package]]
 name = "nnusctl"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nnus-core",
  "nnus-index",
@@ -1185,7 +1185,7 @@ dependencies = [
 
 [[package]]
 name = "nnusd"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "nnus-core",

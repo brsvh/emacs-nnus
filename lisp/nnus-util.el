@@ -164,7 +164,7 @@ high-impact commands where Gnus honors `gnus-expert-user'."
   (interactive)
   (message
    "Report nnus %s issues at https://github.com/brsvh/emacs-nnus"
-   (or (bound-and-true-p nnus-version) "0.1.0")))
+   (or (bound-and-true-p nnus-version) "0.2.0")))
 
 (provide 'nnus-util)
 ;;; nnus-util.el ends here

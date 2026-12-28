@@ -226,8 +226,8 @@ fi
 
 # 9. Texinfo zero-warning build, 4 printed indexes, and public doc hygiene
 cat >"$TMP_DIR/version.texi" <<'EOF'
-@set EDITION 0.1.0
-@set VERSION 0.1.0
+@set EDITION 0.2.0
+@set VERSION 0.2.0
 EOF
 "$MAKEINFO_BIN" -I "$DOC_DIR" -I "$TMP_DIR" --no-split --error-limit=0 \
   -o "$TMP_DIR/nnus.info" "$DOC_DIR/nnus.texi" || STATUS=1

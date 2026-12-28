@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 pub struct HelloParams {
     /// Wire protocol version requested by the client.
     pub proto: u32,
-    /// Client program identifier (for example `"nnus.el/0.1.0"`).
+    /// Client program identifier (for example `"nnus.el/0.2.0"`).
     pub client: String,
     /// Optional Emacs version string.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -34,7 +34,7 @@ pub struct HelloParams {
 /// Result returned by the `hello` handshake RPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HelloResult {
-    /// Daemon identifier and version (for example `"nnusd/0.1.0"`).
+    /// Daemon identifier and version (for example `"nnusd/0.2.0"`).
     pub server: String,
     /// Negotiated wire protocol version.
     pub proto: u32,

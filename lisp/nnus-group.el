@@ -1057,7 +1057,7 @@ With prefix argument REFRESH, dispatch a non-blocking background
 (defun nnus-group-version ()
   "Display the nnus version string in the echo area."
   (interactive)
-  (message "nnus %s" (or (bound-and-true-p nnus-version) "0.1.0")))
+  (message "nnus %s" (or (bound-and-true-p nnus-version) "0.2.0")))
 
 
 (defun nnus-symbolic-argument (char)
