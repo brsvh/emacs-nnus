@@ -220,6 +220,24 @@ Subscribe to an RSS, Atom, or JSON Feed URL, website URL (with HTML
 @kbd{C-u G R}, also prompt for an explicit group name; otherwise adopt
 the feed's discovered @code{<title>}.  Discovery and initial polling
 run asynchronously in @command{nnusd} without blocking Emacs.
+
+@item G m
+@itemx G r
+@itemx G DEL
+@itemx G <delete>
+@itemx G x
+Manage writable groups and folders on @code{local}, writable Maildir,
+and writable @acronym{IMAP} servers asynchronously without blocking
+Emacs: create a group (@kbd{G m}, @code{nnus-group-make-group}; with
+@kbd{C-u} also prompt for subscription level), rename the group at
+point (@kbd{G r}, @code{nnus-group-rename-group}), delete it with
+double confirmation (@kbd{G DEL} or @kbd{G <delete>},
+@code{nnus-group-delete-group}; @kbd{C-u} forces deletion of non-empty
+folders and articles), or expunge trashed/deleted articles (@kbd{G x},
+@code{nnus-group-expunge-group}, unlinking Maildir @samp{:2,...T}
+files or dispatching an @acronym{IMAP} @code{EXPUNGE} background job).
+Read-only @acronym{NNTP}, Feed, and built-in system groups are always
+rejected.
 @end table
 
 @cindex topic mode

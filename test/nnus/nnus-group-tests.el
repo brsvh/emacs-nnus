@@ -99,6 +99,7 @@
                    "M m" "M u" "M U" "M b" "M r" "M w"
                    "G S a" "G S n" "G S u" "G S l" "G S m"
                    "G S r" "G S s" "G R"
+                   "G m" "G r" "G DEL" "G <delete>" "G x"
                    "G P a" "G P n" "G P u" "G P l" "G P m"
                    "G P r" "G P s"
                    "A !" "A ?" "A l" "A M" "A m" "A d" "A a"
@@ -591,6 +592,95 @@
           (kill-buffer nnus-group-buffer-name))
         (nnus-test-stop-daemon daemon)
         (ignore-errors (delete-directory dir t))))))
+
+(ert-deftest nnus-group-writable-lifecycle-async-p ()
+  "Verify `G m', `G r', `G DEL', and `G x' dispatch asynchronously."
+  (let* ((orig-alist display-buffer-alist)
+         (nnus-window--saved-config nil)
+         (rows (nnus-group-test--sample-rows))
+         (async-calls nil))
+    (cl-letf (((symbol-function 'nnus-ipc-ensure-connection)
+               (lambda () 'fake))
+              ((symbol-function 'nnus-ipc-connected-p) (lambda () t))
+              ((symbol-function 'nnus-ipc-call)
+               (nnus-group-test--fake-call rows))
+              ((symbol-function 'nnus-ipc-call-async)
+               (lambda (method &optional params callback _err-cb _blob)
+                 (push (list method params) async-calls)
+                 (pcase method
+                   ("group.create"
+                    (funcall callback
+                             (list :gid 88
+                                   :server (plist-get params :server)
+                                   :name (plist-get params :name)
+                                   :kind 1 :level 3)
+                             ""))
+                   ("group.rename"
+                    (funcall callback
+                             (list :gid (plist-get params :gid)
+                                   :old_name "comp.lang.rust"
+                                   :name (plist-get params :new_name))
+                             ""))
+                   ("group.delete"
+                    (funcall callback
+                             (list :gid (plist-get params :gid)
+                                   :deleted t :cleared_oplog 0)
+                             ""))
+                   ("group.expunge"
+                    (funcall callback
+                             (list :gid (plist-get params :gid)
+                                   :expunged 0 :job 51)
+                             ""))
+                   ("group.list"
+                    (funcall callback
+                             (list :rows (vconcat rows)) ""))))))
+      (unwind-protect
+          (let ((buf (nnus-group-open t)))
+            (with-current-buffer buf
+              ;; `G m'
+              (nnus-group-make-group "archive.2026" "local" 2)
+              (let ((c (cadr (assoc "group.create" async-calls))))
+                (should (equal (plist-get c :server) "local"))
+                (should (equal (plist-get c :name) "archive.2026"))
+                (should (= (plist-get c :level) 2)))
+              ;; `G r'
+              (setq async-calls nil)
+              (nnus-group-goto-gid 1)
+              (nnus-group-rename-group "archive.renamed")
+              (let ((r (cadr (assoc "group.rename" async-calls))))
+                (should (= (plist-get r :gid) 1))
+                (should (equal (plist-get r :new_name)
+                               "archive.renamed")))
+              ;; `G DEL' with and without force prefix.
+              (setq async-calls nil)
+              (nnus-group-goto-gid 1)
+              (nnus-group-delete-group nil)
+              (should (eq (plist-get
+                           (cadr (assoc "group.delete" async-calls))
+                           :force)
+                          :false))
+              (setq async-calls nil)
+              (nnus-group-delete-group '(4))
+              (should (eq (plist-get
+                           (cadr (assoc "group.delete" async-calls))
+                           :force)
+                          t))
+              ;; `G x' async IMAP job + completion reload.
+              (setq async-calls nil)
+              (nnus-group-expunge-group)
+              (let ((x (cadr (assoc "group.expunge" async-calls))))
+                (should (= (plist-get x :gid) 1))
+                (should (eq (plist-get x :sync) :false)))
+              (setq async-calls nil)
+              (nnus-group--handle-event
+               "job.state"
+               '(:job 51 :kind "expunge" :state "done" :count 3))
+              (accept-process-output nil 0.02)
+              (should (assoc "group.list" async-calls)))
+            (nnus-window-quit t))
+        (setq display-buffer-alist orig-alist)
+        (when (get-buffer nnus-group-buffer-name)
+          (kill-buffer nnus-group-buffer-name))))))
 
 (provide 'nnus-group-tests)
 ;;; nnus-group-tests.el ends here

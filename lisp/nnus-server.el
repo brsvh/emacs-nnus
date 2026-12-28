@@ -1538,11 +1538,69 @@ Optional prefix argument ALL controls article selection."
   (interactive "P")
   (nnus-browse--open-group-at-point all))
 
+(defun nnus-browse-delete-group (&optional force)
+  "Delete the browsed writable group at point (`<delete>').
+With prefix argument FORCE, also delete non-empty folders and all
+their articles.  Prompts for double confirmation interactively and
+dispatches `group.delete' asynchronously without blocking Emacs."
+  (interactive "P")
+  (let* ((idx (or (nnus-browse--idx-at-point)
+                  (user-error "No group on current line")))
+         (row (nth idx nnus-browse--rows))
+         (name (nnus-browse--row-name row))
+         (force-p (and force t))
+         (buf (current-buffer))
+         (gres (car (nnus-ipc-call
+                     "group.list"
+                     (list :min_level 1
+                           :max_level 9
+                           :server nnus-browse--server-name
+                           :pattern name))))
+         (grows (plist-get gres :rows))
+         (gid nil))
+    (when (vectorp grows)
+      (dotimes (i (length grows))
+        (let ((gr (aref grows i)))
+          (when (equal (aref gr 5) name)
+            (setq gid (aref gr 0))))))
+    (unless gid
+      (user-error "Group `%s' is not registered locally" name))
+    (when (or (not (called-interactively-p 'interactive))
+              (and (yes-or-no-p
+                    (format
+                     "Delete group `%s'%s? "
+                     name
+                     (if force-p " and ALL its articles" "")))
+                   (yes-or-no-p
+                    (format "Really permanently delete `%s'? " name))))
+      (setq nnus-browse--status (format "deleting %s..." name))
+      (nnus-window-request-refresh buf 0.01)
+      (nnus-ipc-call-async
+       "group.delete"
+       (list :gid gid :force (if force-p t :false))
+       (lambda (_res _blob)
+         (when (buffer-live-p buf)
+           (with-current-buffer buf
+             (setq nnus-browse--dirty-groups t
+                   nnus-browse--status nil)
+             (nnus-browse--load-page
+              nnus-browse--offset nnus-browse--pattern nil)))
+         (message "Deleted group `%s'" name))
+       (lambda (err)
+         (let ((msg (or (and (listp err) (plist-get err :msg))
+                        (format "%s" err))))
+           (when (buffer-live-p buf)
+             (with-current-buffer buf
+               (setq nnus-browse--status
+                     (format "delete failed: %s" msg))
+               (nnus-window-request-refresh buf 0.01)))
+           (message "Delete group failed: %s" msg)))))))
+
 (defun nnus-browse-describe-briefly ()
   "Display a one-line summary of `*nnus-browse*' keys."
   (interactive)
   (message
-   "RET:read u:sub/unsub d:desc /:filter g:refresh [/]:page q:exit"))
+   "RET:read u:sub/unsub d:desc <delete>:del /:filter g:refresh q:exit"))
 
 (defun nnus-browse-exit ()
   "Exit `*nnus-browse*' and return to `*nnus-server*' or `*nnus-group*'."
@@ -1590,7 +1648,7 @@ Optional prefix argument ALL controls article selection."
   "P" #'nnus-browse-prev-group
   "M-p" #'nnus-browse-prev-group
   "DEL" #'nnus-browse-prev-group
-  "<delete>" #'nnus-browse-prev-group
+  "<delete>" #'nnus-browse-delete-group
   "u" #'nnus-browse-toggle-subscription-at-point
   "RET" #'nnus-browse-select-group
   "=" #'nnus-browse-select-group

@@ -1939,6 +1939,204 @@ complete."
                (nnus-group-set-status (format "feed failed: %s" msg))))
            (message "Feed subscription failed: %s" msg)))))))
 
+;;;; Writable group lifecycle commands (`G m', `G r', `G DEL', `G x')
+
+(defun nnus-group--writable-server-names ()
+  "Return candidate writable server names from `nnusd', or `(\"local\")'."
+  (let* ((res (ignore-errors (car (nnus-ipc-call "server.list"))))
+         (rows (plist-get res :rows))
+         (names nil))
+    (when (vectorp rows)
+      (dotimes (i (length rows))
+        (let* ((r (aref rows i))
+               (kind (aref r 1))
+               (name (aref r 2)))
+          (when (member kind '("local" "maildir" "imap"))
+            (push name names)))))
+    (or (nreverse names) '("local"))))
+
+;;;###autoload
+(defun nnus-group-make-group (name &optional server level)
+  "Create a writable group or folder NAME on SERVER (`G m').
+SERVER defaults to `\"local\"' (or any configured writable Maildir or
+IMAP server).  With prefix argument (`C-u G m'), also prompt for
+subscription LEVEL (1..9, default 3).  Dispatches `group.create'
+asynchronously without blocking Emacs and refreshes `*nnus-group*'."
+  (interactive
+   (let* ((raw-name (read-string "Group name: "))
+          (servers (nnus-group--writable-server-names))
+          (srv (completing-read
+                (format "Server (default %s): " (car servers))
+                servers nil nil nil nil (car servers)))
+          (lvl (when current-prefix-arg
+                 (read-number "Subscription level (1-9): " 3))))
+     (list raw-name srv lvl)))
+  (let ((gname (string-trim (or name "")))
+        (sname (string-trim (or server "local"))))
+    (when (string-empty-p gname)
+      (user-error "Group name must not be empty"))
+    (when (string-empty-p sname)
+      (setq sname "local"))
+    (nnus-ipc-ensure-connection)
+    (let* ((buf (current-buffer))
+           (params (append
+                    (list :server sname :name gname)
+                    (when (integerp level)
+                      (list :level level)))))
+      (nnus-group-set-status (format "creating %s..." gname))
+      (nnus-ipc-call-async
+       "group.create"
+       params
+       (lambda (res _blob)
+         (let ((gid (plist-get res :gid))
+               (created-name (or (plist-get res :name) gname))
+               (created-srv (or (plist-get res :server) sname)))
+           (when (buffer-live-p buf)
+             (with-current-buffer buf
+               (nnus-group-set-status nil)
+               (nnus-group--reload-async buf gid)))
+           (message "Created group `%s' on %s"
+                    created-name created-srv)))
+       (lambda (err)
+         (let ((msg (or (and (listp err) (plist-get err :msg))
+                        (format "%s" err))))
+           (when (buffer-live-p buf)
+             (with-current-buffer buf
+               (nnus-group-set-status
+                (format "create failed: %s" msg))))
+           (message "Create group failed: %s" msg)))))))
+
+;;;###autoload
+(defun nnus-group-rename-group (new-name &optional gid)
+  "Rename the writable group at point (or GID) to NEW-NAME (`G r').
+Read-only NNTP, Feed, and built-in system groups are rejected by
+`nnusd'.  Dispatches `group.rename' asynchronously without blocking
+Emacs and refreshes `*nnus-group*' on completion."
+  (interactive
+   (let ((row (nnus-group--row-at-point)))
+     (unless row
+       (user-error "No group on current line"))
+     (let ((old (nnus-group-row-name row)))
+       (list (read-string (format "Rename %s to: " old) old)
+             (nnus-group-row-gid row)))))
+  (let* ((row (if gid
+                  (nnus-group-row-by-gid gid)
+                (nnus-group--row-at-point)))
+         (target-gid (or gid (and row (nnus-group-row-gid row))))
+         (trimmed (string-trim (or new-name ""))))
+    (unless target-gid
+      (user-error "No group on current line"))
+    (when (string-empty-p trimmed)
+      (user-error "New group name must not be empty"))
+    (nnus-ipc-ensure-connection)
+    (let ((buf (current-buffer)))
+      (nnus-group-set-status (format "renaming to %s..." trimmed))
+      (nnus-ipc-call-async
+       "group.rename"
+       (list :gid target-gid :new_name trimmed)
+       (lambda (res _blob)
+         (let ((old (or (plist-get res :old_name) ""))
+               (now (or (plist-get res :name) trimmed)))
+           (when (buffer-live-p buf)
+             (with-current-buffer buf
+               (nnus-group-set-status nil)
+               (nnus-group--reload-async buf target-gid)))
+           (message "Renamed group `%s' to `%s'" old now)))
+       (lambda (err)
+         (let ((msg (or (and (listp err) (plist-get err :msg))
+                        (format "%s" err))))
+           (when (buffer-live-p buf)
+             (with-current-buffer buf
+               (nnus-group-set-status
+                (format "rename failed: %s" msg))))
+           (message "Rename group failed: %s" msg)))))))
+
+;;;###autoload
+(defun nnus-group-delete-group (&optional force)
+  "Delete the writable group or folder at point (`G DEL', `G <delete>').
+With prefix argument FORCE, also delete non-empty folders and all
+their articles.  Prompts for double confirmation interactively;
+read-only NNTP, Feed, and built-in system groups are always rejected.
+Dispatches `group.delete' asynchronously without blocking Emacs."
+  (interactive "P")
+  (let ((row (nnus-group--row-at-point)))
+    (unless row
+      (user-error "No group on current line"))
+    (let* ((gid (nnus-group-row-gid row))
+           (name (nnus-group-row-name row))
+           (force-p (and force t))
+           (buf (current-buffer)))
+      (when (or (not (called-interactively-p 'interactive))
+                (and (yes-or-no-p
+                      (format
+                       "Delete group `%s'%s? "
+                       name
+                       (if force-p " and ALL its articles" "")))
+                     (yes-or-no-p
+                      (format
+                       "Really permanently delete `%s'? " name))))
+        (nnus-ipc-ensure-connection)
+        (nnus-group-set-status (format "deleting %s..." name))
+        (nnus-ipc-call-async
+         "group.delete"
+         (list :gid gid :force (if force-p t :false))
+         (lambda (_res _blob)
+           (when (buffer-live-p buf)
+             (with-current-buffer buf
+               (nnus-group-set-status nil)
+               (nnus-group--reload-async buf)))
+           (message "Deleted group `%s'" name))
+         (lambda (err)
+           (let ((msg (or (and (listp err) (plist-get err :msg))
+                          (format "%s" err))))
+             (when (buffer-live-p buf)
+               (with-current-buffer buf
+                 (nnus-group-set-status
+                  (format "delete failed: %s" msg))))
+             (message "Delete group failed: %s" msg))))))))
+
+;;;###autoload
+(defun nnus-group-expunge-group ()
+  "Expunge deleted messages in the writable group at point (`G x').
+On Maildir groups this unlinks trashed (`:2,...T') files; on IMAP
+groups it submits an asynchronous background `EXPUNGE' job without
+blocking Emacs."
+  (interactive)
+  (let ((row (nnus-group--row-at-point)))
+    (unless row
+      (user-error "No group on current line"))
+    (let ((gid (nnus-group-row-gid row))
+          (name (nnus-group-row-name row))
+          (buf (current-buffer)))
+      (nnus-ipc-ensure-connection)
+      (nnus-group-set-status (format "expunging %s..." name))
+      (nnus-ipc-call-async
+       "group.expunge"
+       (list :gid gid :sync :false)
+       (lambda (res _blob)
+         (let ((job (plist-get res :job))
+               (expunged (or (plist-get res :expunged) 0)))
+           (when (buffer-live-p buf)
+             (with-current-buffer buf
+               (if job
+                   (nnus-group-set-status
+                    (format "expunge job #%d" job))
+                 (nnus-group-set-status nil)
+                 (nnus-group--reload-async buf gid))))
+           (if job
+               (message "Expunging `%s' in background (job #%d)..."
+                        name job)
+             (message "Expunged %d article%s in `%s'"
+                      expunged (if (= expunged 1) "" "s") name))))
+       (lambda (err)
+         (let ((msg (or (and (listp err) (plist-get err :msg))
+                        (format "%s" err))))
+           (when (buffer-live-p buf)
+             (with-current-buffer buf
+               (nnus-group-set-status
+                (format "expunge failed: %s" msg))))
+           (message "Expunge failed: %s" msg)))))))
+
 ;;;; Daemon event handling
 
 (defun nnus-group--handle-event (topic payload)
@@ -1984,7 +2182,7 @@ complete."
               ((equal state "done")
                (setq nnus-group--status nil)
                (nnus-window-request-refresh buf)
-               (when (equal kind "feed-poll")
+               (when (member kind '("feed-poll" "expunge"))
                  (run-at-time
                   0 nil #'nnus-group--reload-async buf)))
               ((equal state "failed")
@@ -2164,6 +2362,11 @@ complete."
   "G R" #'nnus-group-make-rss-group
   "G G" #'nnus-group-read-ephemeral-search-group
   "G g" #'nnus-group-make-search-group
+  "G m" #'nnus-group-make-group
+  "G r" #'nnus-group-rename-group
+  "G DEL" #'nnus-group-delete-group
+  "G <delete>" #'nnus-group-delete-group
+  "G x" #'nnus-group-expunge-group
   "<mouse-2>" #'nnus-mouse-pick-group
   "<follow-link>" 'mouse-face)
 

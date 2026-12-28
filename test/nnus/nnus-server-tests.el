@@ -61,6 +61,10 @@
                  "?" "L" "N" "P" "Q" "d" "l" "n" "p" "q" "u"
                  "DEL" "<delete>" "/" "g" "[" "]" "<" ">"))
     (should (commandp (keymap-lookup nnus-browse-mode-map key))))
+  (should (eq (keymap-lookup nnus-browse-mode-map "<delete>")
+              #'nnus-browse-delete-group))
+  (should (eq (keymap-lookup nnus-browse-mode-map "DEL")
+              #'nnus-browse-prev-group))
   ;; Zero `C-c C-g' or `C-c <letter>' in Server or Browse maps.
   (dolist (map (list nnus-server-mode-map nnus-browse-mode-map))
     (should-not (commandp (keymap-lookup map "C-c C-g")))
@@ -566,6 +570,51 @@
               (funcall deferred-cb)
               (should (= (length remove-calls) 2))
               (should (= (plist-get (car remove-calls) :sid) 56))))
+        (setq display-buffer-alist orig-alist)
+        (when (get-buffer nnus-browse-buffer-name)
+          (kill-buffer nnus-browse-buffer-name))))))
+
+(ert-deftest nnus-browse-delete-group-async-p ()
+  "Verify Browse `<delete>' dispatches async `group.delete' cleanly."
+  (let* ((orig-alist display-buffer-alist)
+         (async-calls nil)
+         (browse-rows (list (vector "Archive" "y" 1 5 5 3 nil))))
+    (cl-letf (((symbol-function 'nnus-ipc-ensure-connection)
+               (lambda () 'fake))
+              ((symbol-function 'nnus-ipc-connected-p) (lambda () t))
+              ((symbol-function 'nnus-ipc-call)
+               (lambda (method &optional _params _blob _timeout)
+                 (pcase method
+                   ("server.browse"
+                    (cons (list :sid 2
+                                :server "mail"
+                                :total (length browse-rows)
+                                :offset 0
+                                :rows (vconcat browse-rows))
+                          ""))
+                   ("group.list"
+                    (cons (list :rows
+                                (vector
+                                 (vector 12 3 0 0 5 "Archive"
+                                         "y" 1 nil 0 nil)))
+                          ""))
+                   (_ (cons nil "")))))
+              ((symbol-function 'nnus-ipc-call-async)
+               (lambda (method &optional params callback _err _blob)
+                 (push (list method params) async-calls)
+                 (when (equal method "group.delete")
+                   (setq browse-rows nil)
+                   (funcall callback
+                            '(:gid 12 :deleted t :cleared_oplog 0)
+                            "")))))
+      (unwind-protect
+          (let ((buf (nnus-browse-open 2 nil nil 'server)))
+            (with-current-buffer buf
+              (nnus-browse-delete-group '(4))
+              (let ((del (cadr (assoc "group.delete" async-calls))))
+                (should (= (plist-get del :gid) 12))
+                (should (eq (plist-get del :force) t)))
+              (should nnus-browse--dirty-groups)))
         (setq display-buffer-alist orig-alist)
         (when (get-buffer nnus-browse-buffer-name)
           (kill-buffer nnus-browse-buffer-name))))))

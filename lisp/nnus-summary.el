@@ -5731,6 +5731,354 @@ When NOW is non-nil, expire `E'-marked articles immediately."
                      nnus-summary--group-name)))
     (nnus-summary--run-expire t)))
 
+(defvar nnus-summary--last-move-target nil
+  "Last destination group name chosen for `B m', `B c', or `B B'.")
+
+(defvar-local nnus-summary--create-ctx nil
+  "Target context plist `(:buf :view :gid :group)' for `B I' compose.")
+
+(defun nnus-summary--read-target-group (prompt)
+  "Read a destination group name with PROMPT and cached completion."
+  (let* ((res (ignore-errors
+                (car (nnus-ipc-call
+                      "group.list"
+                      '(:min_level 1 :max_level 9)))))
+         (rows (plist-get res :rows))
+         (names nil))
+    (when (vectorp rows)
+      (dotimes (i (length rows))
+        (push (aref (aref rows i) 5) names)))
+    (setq names (nreverse names))
+    (let* ((def nnus-summary--last-move-target)
+           (full (if (and def (not (string-empty-p def)))
+                     (format "%s (default %s): " prompt def)
+                   (format "%s: " prompt)))
+           (choice (string-trim
+                    (completing-read full names nil nil nil nil def))))
+      (when (string-empty-p choice)
+        (user-error "Destination group must not be empty"))
+      (setq nnus-summary--last-move-target choice)
+      choice)))
+
+(defun nnus-summary--clear-local-process-marks ()
+  "Clear local process mark visual state in `*nnus-summary*'."
+  (setq nnus-summary--process-count 0)
+  (nnus-summary--apply-local-mflags
+   'all
+   (lambda (mf)
+     (logand mf (lognot nnus-mflag-processable))))
+  (nnus-summary--repaint-footer-in-place))
+
+(defun nnus-summary--sync-after-mutation (buf view-id &optional aid)
+  "Adopt pending snapshot or refresh visible rows in BUF for VIEW-ID.
+When AID is non-nil, anchor the refreshed view on AID."
+  (when (buffer-live-p buf)
+    (with-current-buffer buf
+      (when (and view-id (eql nnus-summary--view view-id))
+        (setq nnus-summary--status nil)
+        (if nnus-summary--snap-next
+            (nnus-summary--adopt-snap
+             nnus-summary--snap-next (null aid) aid)
+          (nnus-summary--refresh-visible-from-daemon)
+          (nnus-summary--repaint-header-in-place))))))
+
+(defun nnus-summary--transfer-articles
+    (method label to-group &optional arg extra-params)
+  "Dispatch writable transfer RPC METHOD for Process/Prefix ARG.
+LABEL names the operation in status messages, TO-GROUP specifies the
+destination group (supporting `SERVER:GROUP' or bare names), and
+EXTRA-PARAMS appends method-specific plist keys.  Executes
+asynchronously without blocking Emacs."
+  (unless nnus-summary--view
+    (user-error "No active summary view"))
+  (let* ((dst (string-trim (or to-group "")))
+         (targets (nnus-summary--work-targets arg))
+         (used-process (and (plist-get targets :process)
+                            (> nnus-summary--process-count 0)))
+         (buf (current-buffer))
+         (vid nnus-summary--view)
+         (params (append
+                  (list :view vid
+                        :targets targets
+                        :to_group dst
+                        :create_target t
+                        :clear_process t
+                        :sync :false)
+                  extra-params)))
+    (when (string-empty-p dst)
+      (user-error "Destination group must not be empty"))
+    (when (use-region-p)
+      (deactivate-mark))
+    (setq nnus-summary--status (format "%s..." label))
+    (nnus-summary--repaint-header-in-place)
+    (nnus-ipc-call-async
+     method
+     params
+     (lambda (res _blob)
+       (let* ((moved (plist-get res :moved))
+              (copied (plist-get res :copied))
+              (cnt (or moved copied 0))
+              (tgrp (or (plist-get res :target_group) dst))
+              (queued (or (plist-get res :queued_oplog) 0)))
+         (when (buffer-live-p buf)
+           (with-current-buffer buf
+             (when (eql nnus-summary--view vid)
+               (when used-process
+                 (nnus-summary--clear-local-process-marks))
+               (if moved
+                   (nnus-summary--sync-after-mutation buf vid)
+                 (setq nnus-summary--status nil)
+                 (nnus-summary--repaint-header-in-place)))))
+         (message "%s %d article%s to `%s'%s"
+                  (capitalize label)
+                  cnt
+                  (if (= cnt 1) "" "s")
+                  tgrp
+                  (if (> queued 0)
+                      (format " (%d queued for background sync)" queued)
+                    ""))))
+     (lambda (err)
+       (let ((msg (or (and (listp err) (plist-get err :msg))
+                      (format "%s" err))))
+         (when (buffer-live-p buf)
+           (with-current-buffer buf
+             (when (eql nnus-summary--view vid)
+               (setq nnus-summary--status nil)
+               (nnus-summary--repaint-header-in-place))))
+         (message "%s failed: %s" (capitalize label) msg))))))
+
+;;;###autoload
+(defun nnus-summary-move-article (&optional n to-group)
+  "Move Process/Prefix target articles to TO-GROUP (`B m').
+Prefix argument N follows Gnus Process/Prefix rules (positive moves
+N next articles, negative moves N previous, nil uses `#` process
+marks or current article).  Dispatches `article.move' asynchronously
+without blocking Emacs; read-only NNTP and Feed sources are rejected."
+  (interactive
+   (list current-prefix-arg
+         (nnus-summary--read-target-group "Move article to")))
+  (nnus-summary--transfer-articles "article.move" "moved" to-group n))
+
+;;;###autoload
+(defun nnus-summary-copy-article (&optional n to-group)
+  "Copy Process/Prefix target articles to TO-GROUP (`B c').
+Prefix argument N follows Gnus Process/Prefix rules (positive copies
+N next articles, negative copies N previous, nil uses `#` process
+marks or current article).  Dispatches `article.copy' asynchronously
+without blocking Emacs."
+  (interactive
+   (list current-prefix-arg
+         (nnus-summary--read-target-group "Copy article to")))
+  (nnus-summary--transfer-articles "article.copy" "copied" to-group n))
+
+;;;###autoload
+(defun nnus-summary-crosspost-article (&optional n to-group)
+  "Crosspost Process/Prefix target articles into TO-GROUP (`B B').
+Prefix argument N follows Gnus Process/Prefix rules.  Adds the target
+articles to TO-GROUP sharing the same canonical article record and
+delivers asynchronously via `article.copy' without blocking Emacs."
+  (interactive
+   (list current-prefix-arg
+         (nnus-summary--read-target-group "Crosspost article to")))
+  (nnus-summary--transfer-articles
+   "article.copy" "crossposted" to-group n '(:crosspost t)))
+
+;;;###autoload
+(defun nnus-summary-delete-article (&optional n)
+  "Delete Process/Prefix target articles in a writable group (`B DEL').
+Prefix argument N follows Gnus Process/Prefix rules (positive deletes
+N next articles, negative deletes N previous, nil uses `#` process
+marks or current article).  Prompts for confirmation unless
+`nnus-expert-user' is non-nil and dispatches `article.delete'
+asynchronously without blocking Emacs."
+  (interactive "P")
+  (unless nnus-summary--view
+    (user-error "No active summary view"))
+  (let* ((targets (nnus-summary--work-targets n))
+         (used-process (and (plist-get targets :process)
+                            (> nnus-summary--process-count 0)))
+         (buf (current-buffer))
+         (vid nnus-summary--view)
+         (gname nnus-summary--group-name))
+    (when (or nnus-expert-user
+              (not (called-interactively-p 'interactive))
+              (yes-or-no-p
+               (format "Delete target article(s) in `%s'? " gname)))
+      (when (use-region-p)
+        (deactivate-mark))
+      (setq nnus-summary--status "deleting...")
+      (nnus-summary--repaint-header-in-place)
+      (nnus-ipc-call-async
+       "article.delete"
+       (list :view vid
+             :targets targets
+             :clear_process t
+             :sync :false)
+       (lambda (res _blob)
+         (let ((cnt (or (plist-get res :deleted) 0))
+               (queued (or (plist-get res :queued_oplog) 0)))
+           (when (buffer-live-p buf)
+             (with-current-buffer buf
+               (when (eql nnus-summary--view vid)
+                 (when used-process
+                   (nnus-summary--clear-local-process-marks))
+                 (nnus-summary--sync-after-mutation buf vid))))
+           (message "Deleted %d article%s%s"
+                    cnt (if (= cnt 1) "" "s")
+                    (if (> queued 0)
+                        (format " (%d queued for background sync)"
+                                queued)
+                      ""))))
+       (lambda (err)
+         (let ((msg (or (and (listp err) (plist-get err :msg))
+                        (format "%s" err))))
+           (when (buffer-live-p buf)
+             (with-current-buffer buf
+               (when (eql nnus-summary--view vid)
+                 (setq nnus-summary--status nil)
+                 (nnus-summary--repaint-header-in-place))))
+           (message "Delete failed: %s" msg)))))))
+
+;;;###autoload
+(defun nnus-summary-import-article (file)
+  "Import an RFC 5322 FILE into the current writable group (`B i').
+Dispatches `article.copy' with `:import_file' asynchronously without
+blocking Emacs and refreshes `*nnus-summary*' when the import lands."
+  (interactive "fImport RFC 5322 file: ")
+  (unless nnus-summary--gid
+    (user-error "No active summary group"))
+  (let ((path (expand-file-name file))
+        (buf (current-buffer))
+        (vid nnus-summary--view)
+        (gid nnus-summary--gid)
+        (gname nnus-summary--group-name))
+    (unless (file-regular-p path)
+      (user-error "Not a regular file: %s" path))
+    (setq nnus-summary--status "importing...")
+    (nnus-summary--repaint-header-in-place)
+    (nnus-ipc-call-async
+     "article.copy"
+     (list :view vid
+           :group gid
+           :import_file path
+           :sync :false)
+     (lambda (res _blob)
+       (let ((aid (plist-get res :imported_aid)))
+         (nnus-summary--sync-after-mutation buf vid aid)
+         (message "Imported `%s' into `%s'"
+                  (file-name-nondirectory path) gname)))
+     (lambda (err)
+       (let ((msg (or (and (listp err) (plist-get err :msg))
+                      (format "%s" err))))
+         (when (buffer-live-p buf)
+           (with-current-buffer buf
+             (when (eql nnus-summary--view vid)
+               (setq nnus-summary--status nil)
+               (nnus-summary--repaint-header-in-place))))
+         (message "Import failed: %s" msg))))))
+
+(defun nnus-summary--submit-created-blob (buf vid gid gname raw-text)
+  "Encode RAW-TEXT as unibyte UTF-8 and submit `B I' to GID in BUF.
+VID is the Summary view ID and GNAME is the display group name."
+  (let* ((norm (replace-regexp-in-string
+                "\r?\n" "\r\n" raw-text t t))
+         (blob (encode-coding-string norm 'utf-8-unix)))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (when (eql nnus-summary--view vid)
+          (setq nnus-summary--status "creating article...")
+          (nnus-summary--repaint-header-in-place))))
+    (nnus-ipc-call-async
+     "article.copy"
+     (list :view vid :group gid :sync :false)
+     (lambda (res _blob)
+       (let ((aid (plist-get res :imported_aid)))
+         (nnus-summary--sync-after-mutation buf vid aid)
+         (message "Created article in `%s'" gname)))
+     (lambda (err)
+       (let ((msg (or (and (listp err) (plist-get err :msg))
+                      (format "%s" err))))
+         (when (buffer-live-p buf)
+           (with-current-buffer buf
+             (when (eql nnus-summary--view vid)
+               (setq nnus-summary--status nil)
+               (nnus-summary--repaint-header-in-place))))
+         (message "Create article failed: %s" msg)))
+     blob)))
+
+(defun nnus-summary-create-submit ()
+  "Submit the temporary `B I' article buffer asynchronously."
+  (interactive)
+  (let ((ctx nnus-summary--create-ctx)
+        (raw (buffer-substring-no-properties (point-min) (point-max))))
+    (unless ctx
+      (user-error "No target group associated with this buffer"))
+    (when (string-empty-p (string-trim raw))
+      (user-error "Article buffer is empty"))
+    (let ((sbuf (plist-get ctx :buf))
+          (vid (plist-get ctx :view))
+          (gid (plist-get ctx :gid))
+          (gname (plist-get ctx :group)))
+      (kill-buffer (current-buffer))
+      (nnus-summary--submit-created-blob sbuf vid gid gname raw))))
+
+(defun nnus-summary-create-cancel ()
+  "Cancel temporary `B I' article creation and kill the buffer."
+  (interactive)
+  (kill-buffer (current-buffer))
+  (message "Cancelled article creation"))
+
+(defvar-keymap nnus-summary-create-mode-map
+  :doc "Keymap for `nnus-summary-create-mode' (`B I' compose buffer)."
+  "C-c C-c" #'nnus-summary-create-submit
+  "C-c C-k" #'nnus-summary-create-cancel)
+
+(define-derived-mode nnus-summary-create-mode text-mode "nnus-Create"
+  "Lightweight major mode for creating a raw RFC 5322 article (`B I').
+Use \\<nnus-summary-create-mode-map>\\[nnus-summary-create-submit] to
+submit the message asynchronously to the target writable group, or
+\\[nnus-summary-create-cancel] to abort.")
+
+;;;###autoload
+(defun nnus-summary-create-article (&optional raw-text)
+  "Create a new RFC 5322 article in the current writable group (`B I').
+Interactively opens `*nnus-create-article*' in
+`nnus-summary-create-mode', where
+\\<nnus-summary-create-mode-map>\\[nnus-summary-create-submit] submits
+via asynchronous `article.copy' without blocking Emacs and
+\\[nnus-summary-create-cancel] cancels.  When RAW-TEXT is passed
+programmatically, submits RAW-TEXT directly as an asynchronous unibyte
+blob."
+  (interactive)
+  (unless nnus-summary--gid
+    (user-error "No active summary group"))
+  (let ((sbuf (current-buffer))
+        (vid nnus-summary--view)
+        (gid nnus-summary--gid)
+        (gname nnus-summary--group-name))
+    (if (stringp raw-text)
+        (nnus-summary--submit-created-blob
+         sbuf vid gid gname raw-text)
+      (let ((cbuf (get-buffer-create "*nnus-create-article*"))
+            (from (format "%s <%s>"
+                          (or user-full-name "User")
+                          (or user-mail-address "user@localhost")))
+            (date (format-time-string
+                   "%a, %d %b %Y %H:%M:%S %z")))
+        (with-current-buffer cbuf
+          (erase-buffer)
+          (nnus-summary-create-mode)
+          (setq nnus-summary--create-ctx
+                (list :buf sbuf :view vid :gid gid :group gname))
+          (insert (format "From: %s\nSubject: " from))
+          (let ((subj-pt (point)))
+            (insert (format "\nDate: %s\n\n" date))
+            (goto-char subj-pt)))
+        (pop-to-buffer cbuf)
+        (message
+         "Compose article for `%s'; C-c C-c to submit, C-c C-k to cancel"
+         gname)))))
+
 ;;;; Keymap and major mode
 
 (defvar-keymap nnus-summary-wash-empty-map
@@ -5916,6 +6264,14 @@ When NOW is non-nil, expire `E'-marked articles immediately."
 
 (defvar-keymap nnus-summary-backend-map
   :doc "Prefix keymap for Summary backend commands (`B *')."
+  "m" #'nnus-summary-move-article
+  "c" #'nnus-summary-copy-article
+  "B" #'nnus-summary-crosspost-article
+  "DEL" #'nnus-summary-delete-article
+  "<delete>" #'nnus-summary-delete-article
+  "<backspace>" #'nnus-summary-delete-article
+  "i" #'nnus-summary-import-article
+  "I" #'nnus-summary-create-article
   "e" #'nnus-summary-expire-articles
   "C-M-e" #'nnus-summary-expire-articles-now)
 

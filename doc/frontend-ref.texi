@@ -139,8 +139,9 @@ TextUI @code{:text} elements.  Daemon push events coalesce over
 @cindex keymaps reference
 @cindex Article to Summary delegation
 
-  @code{nnus} defines six derived major modes (all descending from
-@code{textui-mode}) and one buffer-local minor mode:
+  @code{nnus} defines seven derived major modes (six descending from
+@code{textui-mode} plus @code{nnus-summary-create-mode} descending
+from @code{text-mode}) and one buffer-local minor mode:
 
 @table @code
 @item nnus-article-mode
@@ -168,6 +169,11 @@ and folders in nnus.
 Major mode in @file{nnus-server.el}. Major mode for managing nnus
 upstream servers.
 
+@item nnus-summary-create-mode
+@findex nnus-summary-create-mode
+Major mode in @file{nnus-summary.el}. Lightweight major mode for
+creating a raw @acronym{RFC} 5322 article (@kbd{B I}).
+
 @item nnus-summary-mode
 @findex nnus-summary-mode
 Major mode in @file{nnus-summary.el}. Major mode for viewing anchored
@@ -187,7 +193,7 @@ via @code{read-key-sequence-vector} while preserving
 @code{current-prefix-arg}, digits, @kbd{C-u}, @kbd{M-x}, and
 @kbd{C-c}/@kbd{C-x}/@kbd{C-h} prefixes).
 
-  The following 28 public keymap variables are defined across
+  The following 29 public keymap variables are defined across
 @file{lisp/} (top-level mode maps and prefix submaps):
 
 @table @code
@@ -237,6 +243,11 @@ commands (@code{J *}).
 Defined in @file{nnus-summary.el}. Prefix keymap for Summary backend
 commands (@code{B *}).
 
+@item nnus-summary-create-mode-map
+@vindex nnus-summary-create-mode-map
+Defined in @file{nnus-summary.el}. Keymap for
+@code{nnus-summary-create-mode} (@code{B I} compose buffer).
+
 @item nnus-summary-extract-map
 @vindex nnus-summary-extract-map
 Defined in @file{nnus-summary.el}. Prefix keymap for MIME part batch
@@ -251,6 +262,11 @@ Defined in @file{nnus-summary.el}. Prefix keymap for Summary limit stack
 @vindex nnus-summary-mime-map
 Defined in @file{nnus-summary.el}. Prefix keymap for MIME part commands
 (@code{K *}).
+
+@item nnus-summary-create-mode
+@findex nnus-summary-create-mode
+Major mode in @file{nnus-summary.el}. Lightweight major mode for
+creating a raw @acronym{RFC} 5322 article (@kbd{B I}).
 
 @item nnus-summary-mode-map
 @vindex nnus-summary-mode-map
@@ -755,6 +771,16 @@ unread group without entering it.
 @code{nnus-group-find-new-groups} --- Scan non-denied permanent NNTP
 servers for newly available groups.
 
+@item G <delete>
+@kindex G <delete> @r{(Group)}
+@code{nnus-group-delete-group} --- Delete the writable group or folder
+at point (@code{C-u} forces deletion of non-empty groups).
+
+@item G @key{DEL}
+@kindex G @key{DEL} @r{(Group)}
+@code{nnus-group-delete-group} --- Delete the writable group or folder
+at point (@code{C-u} forces deletion of non-empty groups).
+
 @item G G
 @kindex G G @r{(Group)}
 @code{nnus-group-read-ephemeral-search-group} --- Open an ephemeral
@@ -844,6 +870,21 @@ count (REVERSE with prefix).
 @kindex G g @r{(Group)}
 @code{nnus-group-make-search-group} --- Create a persistent search group
 NAME for QUERY (@code{G g}).
+
+@item G m
+@kindex G m @r{(Group)}
+@code{nnus-group-make-group} --- Create a writable group or folder NAME
+on SERVER (@code{G m}).
+
+@item G r
+@kindex G r @r{(Group)}
+@code{nnus-group-rename-group} --- Rename the writable group at point
+to NEW-NAME (@code{G r}).
+
+@item G x
+@kindex G x @r{(Group)}
+@code{nnus-group-expunge-group} --- Expunge deleted messages in the
+writable group at point (@code{G x}).
 
 @item H d
 @kindex H d @r{(Group)}
@@ -1610,8 +1651,8 @@ command.
 
 @item <delete>
 @kindex <delete> @r{(Browse)}
-@code{nnus-browse-prev-group} --- Move point up ARG groups in
-@code{*nnus-browse*}, stepping pages.
+@code{nnus-browse-delete-group} --- Delete the browsed writable group
+at point (@code{C-u} forces deletion of non-empty groups).
 
 @item =
 @kindex = @r{(Browse)}
@@ -2145,15 +2186,55 @@ inside @code{*nnus-article*}.
 @code{nnus-summary-browse-url} --- Scan the displayed article for URLs
 and browse the chosen link.
 
+@item B <backspace>
+@kindex B <backspace> @r{(Summary)}
+@code{nnus-summary-delete-article} --- Delete Process/Prefix target
+articles in a writable group (@code{B DEL}).
+
+@item B <delete>
+@kindex B <delete> @r{(Summary)}
+@code{nnus-summary-delete-article} --- Delete Process/Prefix target
+articles in a writable group (@code{B DEL}).
+
+@item B B
+@kindex B B @r{(Summary)}
+@code{nnus-summary-crosspost-article} --- Crosspost Process/Prefix
+target articles into TO-GROUP (@code{B B}).
+
 @item B C-M-e
 @kindex B C-M-e @r{(Summary)}
 @code{nnus-summary-expire-articles-now} --- Immediately expire
 @code{E}-marked local articles in this group (@code{B C-M-e}).
 
+@item B @key{DEL}
+@kindex B @key{DEL} @r{(Summary)}
+@code{nnus-summary-delete-article} --- Delete Process/Prefix target
+articles in a writable group (@code{B DEL}).
+
+@item B I
+@kindex B I @r{(Summary)}
+@code{nnus-summary-create-article} --- Create a new @acronym{RFC} 5322
+article in the current writable group (@code{B I}).
+
+@item B c
+@kindex B c @r{(Summary)}
+@code{nnus-summary-copy-article} --- Copy Process/Prefix target
+articles to TO-GROUP (@code{B c}).
+
 @item B e
 @kindex B e @r{(Summary)}
 @code{nnus-summary-expire-articles} --- Run local cache expiry and
 compaction for the current group (@code{B e}).
+
+@item B i
+@kindex B i @r{(Summary)}
+@code{nnus-summary-import-article} --- Import an @acronym{RFC} 5322
+FILE into the current writable group (@code{B i}).
+
+@item B m
+@kindex B m @r{(Summary)}
+@code{nnus-summary-move-article} --- Move Process/Prefix target
+articles to TO-GROUP (@code{B m}).
 
 @item C-M-b
 @kindex C-M-b @r{(Summary)}
@@ -4691,6 +4772,10 @@ Mark all articles including ticked and dormant read in targets.
 @item nnus-group-clear-data
 Clear all user marks and read ranges in process/prefix groups.
 
+@item nnus-group-delete-group
+Delete the writable group or folder at point (@code{G DEL},
+@code{G <delete>}).
+
 @item nnus-group-describe-all-groups
 Fetch descriptions for all groups and display them.
 
@@ -4711,6 +4796,9 @@ Run local cache expiry and compaction across all groups.
 
 @item nnus-group-expire-articles
 Run local cache expiry and compaction on process/prefix groups.
+
+@item nnus-group-expunge-group
+Expunge deleted messages in the writable group at point (@code{G x}).
 
 @item nnus-group-first-unread-group
 Move cursor to the first displayed group with unread articles.
@@ -4775,6 +4863,9 @@ List all groups containing ticked articles.
 @item nnus-group-list-zombies
 List all zombie newsgroups (level 8).
 
+@item nnus-group-make-group
+Create a writable group or folder NAME on SERVER (@code{G m}).
+
 @item nnus-group-make-rss-group
 Subscribe to an RSS, Atom, or JSON Feed group at URL (@code{G R}).
 
@@ -4829,8 +4920,14 @@ Reconnect to @code{nnusd} and reload the current group listing.
 @item nnus-group-save-newsrc
 Confirm that group state is persisted continuously in SQLite WAL.
 
+@item nnus-group-rename-group
+Rename the writable group at point (or GID) to NEW-NAME (@code{G r}).
+
 @item nnus-group-select-group
 Select the newsgroup at point without auto-selecting an article.
+
+@item nnus-group-rename-group
+Rename the writable group at point (or GID) to NEW-NAME (@code{G r}).
 
 @item nnus-group-select-group-ephemerally
 Select the current group ephemerally without updating marks.
@@ -5031,6 +5128,9 @@ Jump from a search Summary hit to its origin group (@code{A W}).
 @subheading Commands in @file{nnus-server.el}
 
 @ftable @code
+@item nnus-browse-delete-group
+Delete the browsed writable group at point (@code{<delete>}).
+
 @item nnus-browse-describe-briefly
 Display a one-line summary of @code{*nnus-browse*} keys.
 
@@ -5219,6 +5319,30 @@ Clear primary marks from N articles backward.
 @item nnus-summary-clear-mark-forward
 Clear primary marks from N articles forward (backward if negative).
 
+@item nnus-summary-copy-article
+Copy Process/Prefix target articles to TO-GROUP (@code{B c}).
+
+@item nnus-summary-create-article
+Create a new @acronym{RFC} 5322 article in the current writable group
+(@code{B I}).
+
+@item nnus-summary-create-cancel
+Cancel temporary @code{B I} article creation and kill the buffer.
+
+@item nnus-summary-create-mode
+Lightweight major mode for creating a raw @acronym{RFC} 5322 article
+(@code{B I}).
+
+@item nnus-summary-create-submit
+Submit the temporary @code{B I} article buffer asynchronously.
+
+@item nnus-summary-crosspost-article
+Crosspost Process/Prefix target articles into TO-GROUP (@code{B B}).
+
+@item nnus-summary-delete-article
+Delete Process/Prefix target articles in a writable group
+(@code{B DEL}).
+
 @item nnus-summary-describe-briefly
 Display a brief summary of @code{*nnus-summary*} keybindings.
 
@@ -5284,6 +5408,10 @@ Collapse the subthread rooted at the current article (@code{T h}).
 @item nnus-summary-idna-message
 Toggle decoding IDNA (@code{xn--}) domains in current article
 (@code{W i}).
+
+@item nnus-summary-import-article
+Import an @acronym{RFC} 5322 FILE into the current writable group
+(@code{B i}).
 
 @item nnus-summary-insert-cached-articles
 Insert all persistent (@code{*}) articles for this group (@code{Y c}).
@@ -5420,6 +5548,9 @@ Set the `#` process mark on all articles downwards in this thread.
 
 @item nnus-summary-morse-message
 Toggle decoding Morse code in the current article (@code{W m}).
+
+@item nnus-summary-move-article
+Move Process/Prefix target articles to TO-GROUP (@code{B m}).
 
 @item nnus-summary-next-article
 Select the Nth next article in @code{*nnus-summary*}.
@@ -6477,6 +6608,10 @@ Normal hook run after entering @code{nnus-group-mode}.
 
 @defvar nnus-server-mode-hook
 Normal hook run after entering @code{nnus-server-mode}.
+@end defvar
+
+@defvar nnus-summary-create-mode-hook
+Normal hook run after entering @code{nnus-summary-create-mode}.
 @end defvar
 
 @defvar nnus-summary-mode-hook

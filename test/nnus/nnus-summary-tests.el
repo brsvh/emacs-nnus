@@ -1282,5 +1282,112 @@
       (when (buffer-live-p buf)
         (kill-buffer buf)))))
 
+(ert-deftest nnus-summary-backend-b-commands-and-create-mode-p ()
+  "Verify `B m/c/B/DEL/i/I' bindings, async RPCs, and compose buffer."
+  ;; Keymap bindings in Summary and delegation from Article.
+  (dolist (pair '(("B m" . nnus-summary-move-article)
+                  ("B c" . nnus-summary-copy-article)
+                  ("B B" . nnus-summary-crosspost-article)
+                  ("B DEL" . nnus-summary-delete-article)
+                  ("B <delete>" . nnus-summary-delete-article)
+                  ("B <backspace>" . nnus-summary-delete-article)
+                  ("B i" . nnus-summary-import-article)
+                  ("B I" . nnus-summary-create-article)))
+    (should (eq (keymap-lookup nnus-summary-mode-map (car pair))
+                (cdr pair))))
+  (should (eq (keymap-lookup nnus-article-mode-map "B")
+              #'nnus-article-read-summary-keys))
+  (should (eq (keymap-lookup nnus-summary-create-mode-map "C-c C-c")
+              #'nnus-summary-create-submit))
+  (should (eq (keymap-lookup nnus-summary-create-mode-map "C-c C-k")
+              #'nnus-summary-create-cancel))
+
+  ;; Async RPC dispatch for B m, B c, B B, B DEL, B i, and B I.
+  (let ((calls nil)
+        (tmp (make-temp-file "nnus-bi-test-" nil ".eml"))
+        (sbuf (get-buffer-create nnus-summary-buffer-name)))
+    (with-temp-file tmp
+      (insert "From: a@example\r\nSubject: Hi\r\n\r\nBody\r\n"))
+    (unwind-protect
+        (with-current-buffer sbuf
+          (nnus-summary-mode)
+          (setq nnus-summary--view 11
+                nnus-summary--gid 4
+                nnus-summary--group-name "INBOX"
+                nnus-summary--anchor-aid 101
+                nnus-summary--process-count 0)
+          (cl-letf (((symbol-function 'nnus-summary--aid-at-point)
+                     (lambda () 101))
+                    ((symbol-function
+                      'nnus-summary--repaint-header-in-place)
+                     #'ignore)
+                    ((symbol-function
+                      'nnus-summary--refresh-visible-from-daemon)
+                     #'ignore)
+                    ((symbol-function 'nnus-ipc-call-async)
+                     (lambda (method &optional params cb _err blob)
+                       (push (list method params blob) calls)
+                       (pcase method
+                         ("article.move"
+                          (funcall cb '(:moved 1 :target_group "Arc"
+                                               :queued_oplog 1)
+                                   ""))
+                         ("article.copy"
+                          (funcall cb '(:copied 1 :target_group "Arc"
+                                                :imported_aid 205
+                                                :queued_oplog 1)
+                                   ""))
+                         ("article.delete"
+                          (funcall cb '(:deleted 1 :queued_oplog 1)
+                                   ""))))))
+            (nnus-summary-move-article nil "local:Arc")
+            (should (equal (caar calls) "article.move"))
+            (should (equal (plist-get (cadar calls) :to_group)
+                           "local:Arc"))
+
+            (nnus-summary-copy-article 2 "local:Arc")
+            (should (equal (caar calls) "article.copy"))
+            (should-not (plist-get (cadar calls) :crosspost))
+
+            (nnus-summary-crosspost-article nil "mail:Lists")
+            (should (equal (caar calls) "article.copy"))
+            (should (eq (plist-get (cadar calls) :crosspost) t))
+
+            (nnus-summary-delete-article nil)
+            (should (equal (caar calls) "article.delete"))
+
+            (nnus-summary-import-article tmp)
+            (should (equal (caar calls) "article.copy"))
+            (should (equal (plist-get (cadar calls) :import_file)
+                           (expand-file-name tmp)))
+
+            ;; `B I' interactive buffer submit (`C-c C-c') and cancel.
+            (nnus-summary-create-article)
+            (let ((cbuf (get-buffer "*nnus-create-article*")))
+              (should (buffer-live-p cbuf))
+              (with-current-buffer cbuf
+                (should (derived-mode-p 'nnus-summary-create-mode))
+                (insert "Created Subject\n\nHello body")
+                (nnus-summary-create-submit))
+              (should-not (buffer-live-p cbuf))
+              (should (equal (caar calls) "article.copy"))
+              (let ((sent-blob (caddr (car calls))))
+                (should (stringp sent-blob))
+                (should-not (multibyte-string-p sent-blob))
+                (should (string-match-p "Created Subject" sent-blob))))
+
+            (set-buffer sbuf)
+            (nnus-summary-create-article)
+            (let ((cbuf (get-buffer "*nnus-create-article*")))
+              (should (buffer-live-p cbuf))
+              (with-current-buffer cbuf
+                (nnus-summary-create-cancel))
+              (should-not (buffer-live-p cbuf)))))
+      (ignore-errors (delete-file tmp))
+      (when (buffer-live-p sbuf)
+        (kill-buffer sbuf))
+      (when-let* ((cb (get-buffer "*nnus-create-article*")))
+        (kill-buffer cb)))))
+
 (provide 'nnus-summary-tests)
 ;;; nnus-summary-tests.el ends here

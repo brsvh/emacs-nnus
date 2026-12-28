@@ -207,9 +207,47 @@ global mark bitmaps byte-for-byte unchanged and preserving
 @code{mime_class}.  When a sealed cache pack's live survival ratio
 falls below 25%, compaction copies surviving frames into a fresh pack
 (bounded write amplification at most 1.4), commits SQLite, and
-unlinks the dead packfile.
+unlinks the dead packfile.  On writable @acronym{IMAP} and Maildir
+groups, explicit @samp{E}-marked mail expiry is disabled by default
+(@code{mail_expiry_target = "none"}) and runs only when explicitly
+configured to @code{"delete"} or a local archive group; waiting days
+are measured from @code{COALESCE(arrived, date)} (or immediately with
+@kbd{B C-M-e}).
+
+  Writable @acronym{IMAP}, Maildir, and local archive groups also
+support Gnus @kbd{B} backend article operations asynchronously via
+@code{sync_oplog} without blocking Emacs:
 
 @table @kbd
+@item B m
+@itemx B c
+@itemx B B
+Move (@kbd{B m}, @code{nnus-summary-move-article}), copy (@kbd{B c},
+@code{nnus-summary-copy-article}), or crosspost (@kbd{B B},
+@code{nnus-summary-crosspost-article}) Process/Prefix target articles
+to a destination group (creating missing writable destination groups
+automatically).  Moving or copying from a writable Maildir or
+@acronym{IMAP} folder into a local @file{.nnpk} archive group persists
+the message into @code{Pool::Persistent} before enqueuing any source
+removal.
+
+@item B DEL
+@itemx B <delete>
+@itemx B <backspace>
+Delete Process/Prefix target articles in a writable group
+(@code{nnus-summary-delete-article}), prompting with @code{yes-or-no-p}
+unless @code{nnus-expert-user} is non-@code{nil}.  Maildir deletion
+defaults to adding the @samp{T} trash flag (@code{delete_mode =
+"trash-flag"}) until expunged via @kbd{G x}.
+
+@item B i
+@itemx B I
+Import an existing @acronym{RFC} 5322 file (@kbd{B i},
+@code{nnus-summary-import-article}) or compose and submit a fresh
+@acronym{RFC} 5322 message in @code{nnus-summary-create-mode}
+(@kbd{B I}, @code{nnus-summary-create-article}; press @kbd{C-c C-c} to
+submit or @kbd{C-c C-k} to cancel) into the current writable group.
+
 @item B e
 Run non-blocking local expiry and cache compaction on the current
 Summary group respecting each category's wait days
