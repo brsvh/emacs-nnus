@@ -15,13 +15,17 @@
 
 //! `nnusctl` -- command-line control utility for `nnus`.
 
+mod args;
 mod bench;
 mod db;
 mod doctor;
+mod fetch;
 mod group;
 mod lifecycle;
+mod lock;
 mod pack;
 mod ping;
+mod refer;
 mod search;
 mod server;
 mod show;
@@ -34,8 +38,10 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use nnus_core::XdgPaths;
 use nnus_proto::PingMode;
+
+use crate::args::{ArgCursor, next_opt, take_opt, usage_error};
+use nnus_core::XdgPaths;
 
 fn print_help(out: &mut impl Write) {
     let _ = writeln!(out, "Usage: nnusctl [OPTION] | COMMAND [ARGS]");
@@ -217,11 +223,10 @@ fn run_ping(
     let mut bytes: usize = 0;
     let mut mode = PingMode::Auto;
     let mut json = false;
-    let mut idx = 0usize;
+    let mut cur = ArgCursor::new("nnusctl ping", rest);
 
-    while idx < rest.len() {
-        let arg = rest[idx].as_str();
-        match arg {
+    loop {
+        match next_opt!(cur, err) {
             "-h" | "--help" => {
                 let _ = writeln!(
                     out,
@@ -235,73 +240,14 @@ fn run_ping(
             "--json" => json = true,
             "--stage" => mode = PingMode::Stage,
             "--inband" => mode = PingMode::Inband,
-            "--bytes" => {
-                idx += 1;
-                let Some(val) = rest.get(idx) else {
-                    let _ = writeln!(
-                        err,
-                        "nnusctl ping: '--bytes' requires an integer"
-                    );
-                    return ExitCode::from(2);
-                };
-                match val.parse::<usize>() {
-                    Ok(n) => bytes = n,
-                    Err(_) => {
-                        let _ = writeln!(
-                            err,
-                            "nnusctl ping: invalid byte count '{val}'"
-                        );
-                        return ExitCode::from(2);
-                    }
-                }
-            }
-            _ if arg.starts_with("--bytes=") => {
-                let val = &arg["--bytes=".len()..];
-                match val.parse::<usize>() {
-                    Ok(n) => bytes = n,
-                    Err(_) => {
-                        let _ = writeln!(
-                            err,
-                            "nnusctl ping: invalid byte count '{val}'"
-                        );
-                        return ExitCode::from(2);
-                    }
-                }
-            }
+            "--bytes" => bytes = take_opt!(cur.parse("--bytes"), err),
             "--socket" => {
-                idx += 1;
-                let Some(val) =
-                    rest.get(idx).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "nnusctl ping: '--socket' requires a path"
-                    );
-                    return ExitCode::from(2);
-                };
-                socket = Some(PathBuf::from(val));
+                socket = Some(take_opt!(cur.path("--socket"), err));
             }
-            _ if arg.starts_with("--socket=") => {
-                let val = &arg["--socket=".len()..];
-                if val.is_empty() {
-                    let _ = writeln!(
-                        err,
-                        "nnusctl ping: '--socket' requires a path"
-                    );
-                    return ExitCode::from(2);
-                }
-                socket = Some(PathBuf::from(val));
-            }
-            other => {
-                let _ = writeln!(
-                    err,
-                    "nnusctl ping: unrecognized option '{other}'"
-                );
-                return ExitCode::from(2);
-            }
+            other => return usage_error(err, cur.unknown(other)),
         }
-        idx += 1;
     }
+    take_opt!(cur.finish(), err);
 
     let opts = ping::PingOptions {
         socket,
@@ -340,11 +286,10 @@ fn run_rpc(
 ) -> ExitCode {
     let mut socket: Option<PathBuf> = None;
     let mut positionals: Vec<String> = Vec::new();
-    let mut idx = 0usize;
+    let mut cur = ArgCursor::new("nnusctl rpc", rest);
 
-    while idx < rest.len() {
-        let arg = rest[idx].as_str();
-        match arg {
+    loop {
+        match next_opt!(cur, err) {
             "-h" | "--help" => {
                 let _ = writeln!(
                     out,
@@ -356,40 +301,15 @@ fn run_rpc(
                 return ExitCode::SUCCESS;
             }
             "--socket" => {
-                idx += 1;
-                let Some(val) =
-                    rest.get(idx).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "nnusctl rpc: '--socket' requires a path"
-                    );
-                    return ExitCode::from(2);
-                };
-                socket = Some(PathBuf::from(val));
+                socket = Some(take_opt!(cur.path("--socket"), err));
             }
-            _ if arg.starts_with("--socket=") => {
-                let val = &arg["--socket=".len()..];
-                if val.is_empty() {
-                    let _ = writeln!(
-                        err,
-                        "nnusctl rpc: '--socket' requires a path"
-                    );
-                    return ExitCode::from(2);
-                }
-                socket = Some(PathBuf::from(val));
+            arg if arg.starts_with('-') => {
+                return usage_error(err, cur.unknown(arg));
             }
-            _ if arg.starts_with('-') => {
-                let _ = writeln!(
-                    err,
-                    "nnusctl rpc: unrecognized option '{arg}'"
-                );
-                return ExitCode::from(2);
-            }
-            _ => positionals.push(arg.to_owned()),
+            arg => positionals.push(arg.to_owned()),
         }
-        idx += 1;
     }
+    take_opt!(cur.finish(), err);
 
     let Some(method) = positionals.first().filter(|m| !m.is_empty())
     else {
@@ -479,12 +399,12 @@ fn run(
         Some("fsck") => thread::run_fsck(&args[1..], out, err),
         Some("sync") => sync::run_sync(&args[1..], out, err),
         Some("backfill") => sync::run_backfill(&args[1..], out, err),
-        Some("fetch") => sync::run_fetch(&args[1..], out, err),
+        Some("fetch") => fetch::run_fetch(&args[1..], out, err),
         Some("expire") => lifecycle::run_expire(&args[1..], out, err),
         Some("compact") => {
             lifecycle::run_compact(&args[1..], out, err)
         }
-        Some("refer") => sync::run_refer(&args[1..], out, err),
+        Some("refer") => refer::run_refer(&args[1..], out, err),
         Some("show") => show::run_show(&args[1..], out, err),
         Some("search") => search::run_search(&args[1..], out, err),
         Some("index") => search::run_index(&args[1..], out, err),

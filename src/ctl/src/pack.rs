@@ -15,17 +15,21 @@
 
 //! `nnusctl pack` offline `.nnpk` packfile and dict subcommands.
 
+mod inspect;
+
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use nnus_core::{Aid, PackId, PackLoc, XdgPaths};
+use nnus_core::{Aid, PackId, XdgPaths};
 use nnus_pack::{
-    DICT_SIZE_BYTES, FsckOptions, FsckReport, PackDict, PackReader,
-    PackWriter, Pool, RecordKind, fsck_pack,
+    DICT_SIZE_BYTES, PackDict, PackWriter, Pool, RecordKind,
 };
 use serde::Serialize;
+
+use self::inspect::{run_cat, run_fsck};
+use crate::args::{ArgCursor, next_opt, take_opt, usage_error};
 
 #[derive(Debug, Serialize)]
 struct DictTrainReport {
@@ -57,14 +61,6 @@ struct ImportReport {
     comp_bytes: u64,
     ratio: f64,
     items: Vec<ImportedItem>,
-}
-
-#[derive(Debug, Serialize)]
-struct FsckSummary {
-    ok: bool,
-    checked: usize,
-    repaired: usize,
-    files: Vec<FsckReport>,
 }
 
 /// Dispatch `nnusctl pack <subcommand>`.
@@ -125,10 +121,10 @@ fn run_dict_train(
     let mut dict_id: u32 = 1;
     let mut size: usize = DICT_SIZE_BYTES;
     let mut json = false;
-    let mut i = 0;
+    let mut cur = ArgCursor::new("nnusctl pack dict-train", args);
 
-    while i < args.len() {
-        match args[i].as_str() {
+    loop {
+        match next_opt!(cur, err) {
             "-h" | "--help" => {
                 let _ = writeln!(
                     out,
@@ -142,90 +138,36 @@ fn run_dict_train(
             }
             "--json" => json = true,
             "--scope" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = writeln!(
-                        err,
-                        "nnusctl pack dict-train: --scope needs value"
-                    );
-                    return ExitCode::from(2);
-                };
-                scope = Some(v.clone());
+                scope = Some(
+                    take_opt!(cur.value("--scope"), err).to_owned(),
+                );
             }
             "--input" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "nnusctl pack dict-train: --input needs path"
-                    );
-                    return ExitCode::from(2);
-                };
-                input = Some(PathBuf::from(v));
+                input = Some(take_opt!(cur.path("--input"), err));
             }
             "--out" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "nnusctl pack dict-train: --out needs path"
-                    );
-                    return ExitCode::from(2);
-                };
-                out_path = Some(PathBuf::from(v));
+                out_path = Some(take_opt!(cur.path("--out"), err));
             }
             "--dict-id" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = writeln!(
+                let n: u32 = take_opt!(cur.parse("--dict-id"), err);
+                if n == 0 {
+                    return usage_error(
                         err,
-                        "nnusctl pack dict-train: --dict-id needs u32"
+                        "dict-train: --dict-id must be positive",
                     );
-                    return ExitCode::from(2);
-                };
-                match v.parse::<u32>() {
-                    Ok(n) if n > 0 => dict_id = n,
-                    _ => {
-                        let _ = writeln!(
-                            err,
-                            "dict-train: invalid id '{v}'"
-                        );
-                        return ExitCode::from(2);
-                    }
                 }
+                dict_id = n;
             }
             "--size" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = writeln!(
-                        err,
-                        "nnusctl pack dict-train: --size needs bytes"
-                    );
-                    return ExitCode::from(2);
-                };
-                match v.parse::<usize>() {
-                    Ok(n) if n > 0 => size = n,
-                    _ => {
-                        let _ = writeln!(
-                            err,
-                            "dict-train: invalid size '{v}'"
-                        );
-                        return ExitCode::from(2);
-                    }
-                }
-            }
-            other => {
-                let _ = writeln!(
-                    err,
-                    "dict-train: unknown option '{other}'"
+                size = take_opt!(
+                    cur.parse_positive_usize("--size"),
+                    err
                 );
-                return ExitCode::from(2);
             }
+            other => return usage_error(err, cur.unknown(other)),
         }
-        i += 1;
     }
+    take_opt!(cur.finish(), err);
 
     let (Some(scope), Some(input)) = (scope, input) else {
         let _ = writeln!(
@@ -318,10 +260,10 @@ fn run_import(
     let mut pack_id_arg: Option<u32> = None;
     let mut seal = false;
     let mut json = false;
-    let mut i = 0;
+    let mut cur = ArgCursor::new("nnusctl pack import", args);
 
-    while i < args.len() {
-        match args[i].as_str() {
+    loop {
+        match next_opt!(cur, err) {
             "-h" | "--help" => {
                 let _ = writeln!(
                     out,
@@ -337,108 +279,51 @@ fn run_import(
             "--seal" => seal = true,
             "--json" => json = true,
             "--pool" => {
-                i += 1;
-                match args.get(i).map(String::as_str) {
-                    Some("persistent") => {
-                        pool = Some(Pool::Persistent);
-                    }
-                    Some("cache") => pool = Some(Pool::Cache),
+                let v = take_opt!(cur.value("--pool"), err);
+                match v {
+                    "persistent" => pool = Some(Pool::Persistent),
+                    "cache" => pool = Some(Pool::Cache),
                     other => {
-                        let _ = writeln!(
+                        return usage_error(
                             err,
-                            "nnusctl pack import: invalid pool {:?}",
-                            other
+                            format!(
+                                concat!(
+                                    "nnusctl pack import: ",
+                                    "invalid pool '{other}'"
+                                ),
+                                other = other
+                            ),
                         );
-                        return ExitCode::from(2);
                     }
                 }
             }
             "--input" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "nnusctl pack import: --input needs path"
-                    );
-                    return ExitCode::from(2);
-                };
-                input = Some(PathBuf::from(v));
+                input = Some(take_opt!(cur.path("--input"), err));
             }
             "--dir" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "nnusctl pack import: --dir needs path"
-                    );
-                    return ExitCode::from(2);
-                };
-                dir = Some(PathBuf::from(v));
+                dir = Some(take_opt!(cur.path("--dir"), err));
             }
             "--dict" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "nnusctl pack import: --dict needs path"
-                    );
-                    return ExitCode::from(2);
-                };
-                dict_path = Some(PathBuf::from(v));
+                dict_path = Some(take_opt!(cur.path("--dict"), err));
             }
             "--dict-id" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = writeln!(
+                let n: u32 = take_opt!(cur.parse("--dict-id"), err);
+                if n == 0 {
+                    return usage_error(
                         err,
-                        "nnusctl pack import: --dict-id needs u32"
+                        "import: --dict-id must be positive",
                     );
-                    return ExitCode::from(2);
-                };
-                match v.parse::<u32>() {
-                    Ok(n) if n > 0 => dict_id = n,
-                    _ => {
-                        let _ = writeln!(
-                            err,
-                            "import: invalid dict id '{v}'"
-                        );
-                        return ExitCode::from(2);
-                    }
                 }
+                dict_id = n;
             }
             "--pack-id" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = writeln!(
-                        err,
-                        "nnusctl pack import: --pack-id needs u32"
-                    );
-                    return ExitCode::from(2);
-                };
-                match v.parse::<u32>() {
-                    Ok(n) => pack_id_arg = Some(n),
-                    Err(_) => {
-                        let _ = writeln!(
-                            err,
-                            "import: invalid pack id '{v}'"
-                        );
-                        return ExitCode::from(2);
-                    }
-                }
+                pack_id_arg =
+                    Some(take_opt!(cur.parse("--pack-id"), err));
             }
-            other => {
-                let _ = writeln!(
-                    err,
-                    "nnusctl pack import: unknown option '{other}'"
-                );
-                return ExitCode::from(2);
-            }
+            other => return usage_error(err, cur.unknown(other)),
         }
-        i += 1;
     }
+    take_opt!(cur.finish(), err);
 
     let (Some(pool), Some(input)) = (pool, input) else {
         let _ = writeln!(
@@ -595,355 +480,9 @@ fn run_import(
     ExitCode::SUCCESS
 }
 
-fn run_cat(
-    args: &[String],
-    out: &mut impl Write,
-    err: &mut impl Write,
-) -> ExitCode {
-    let mut loc_raw: Option<i64> = None;
-    let mut dir: Option<PathBuf> = None;
-    let mut dict_path: Option<PathBuf> = None;
-    let mut dict_id: u32 = 1;
-    let mut hint_bytes: Option<u64> = None;
-    let mut i = 0;
-
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
-                let _ = writeln!(
-                    out,
-                    concat!(
-                        "Usage: nnusctl pack cat LOC ",
-                        "[--dir DIR] [--dict FILE] [--dict-id N] ",
-                        "[--hint-bytes N]"
-                    )
-                );
-                return ExitCode::SUCCESS;
-            }
-            "--dir" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "nnusctl pack cat: --dir needs path"
-                    );
-                    return ExitCode::from(2);
-                };
-                dir = Some(PathBuf::from(v));
-            }
-            "--dict" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "nnusctl pack cat: --dict needs path"
-                    );
-                    return ExitCode::from(2);
-                };
-                dict_path = Some(PathBuf::from(v));
-            }
-            "--dict-id" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = writeln!(
-                        err,
-                        "nnusctl pack cat: --dict-id needs u32"
-                    );
-                    return ExitCode::from(2);
-                };
-                match v.parse::<u32>() {
-                    Ok(n) if n > 0 => dict_id = n,
-                    _ => {
-                        let _ = writeln!(
-                            err,
-                            "nnusctl pack cat: invalid dict id '{v}'"
-                        );
-                        return ExitCode::from(2);
-                    }
-                }
-            }
-            "--hint-bytes" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = writeln!(
-                        err,
-                        "nnusctl pack cat: --hint-bytes needs u64"
-                    );
-                    return ExitCode::from(2);
-                };
-                match v.parse::<u64>() {
-                    Ok(n) => hint_bytes = Some(n),
-                    Err(_) => {
-                        let _ = writeln!(
-                            err,
-                            "nnusctl pack cat: invalid hint '{v}'"
-                        );
-                        return ExitCode::from(2);
-                    }
-                }
-            }
-            other if !other.starts_with('-') && loc_raw.is_none() => {
-                match parse_i64(other) {
-                    Ok(v) => loc_raw = Some(v),
-                    Err(_) => {
-                        let _ = writeln!(
-                            err,
-                            "nnusctl pack cat: invalid loc '{other}'"
-                        );
-                        return ExitCode::from(2);
-                    }
-                }
-            }
-            other => {
-                let _ = writeln!(
-                    err,
-                    "nnusctl pack cat: unknown option '{other}'"
-                );
-                return ExitCode::from(2);
-            }
-        }
-        i += 1;
-    }
-
-    let Some(raw) = loc_raw else {
-        let _ = writeln!(err, "nnusctl pack cat: LOC is required");
-        return ExitCode::from(2);
-    };
-
-    let loc = match PackLoc::from_raw(raw) {
-        Ok(l) => l,
-        Err(e) => {
-            let _ = writeln!(err, "nnusctl pack cat: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let pack_file =
-        match find_pack_file(dir.as_deref(), loc.pack_id()) {
-            Ok(p) => p,
-            Err(e) => {
-                let _ = writeln!(err, "nnusctl pack cat: {e}");
-                return ExitCode::FAILURE;
-            }
-        };
-
-    let dict = match dict_path {
-        Some(p) => match PackDict::load(dict_id, "cli", &p) {
-            Ok(d) => Some(d),
-            Err(e) => {
-                let _ = writeln!(err, "nnusctl pack cat: {e}");
-                return ExitCode::FAILURE;
-            }
-        },
-        None => None,
-    };
-
-    let reader = match PackReader::open(&pack_file, dict.as_ref()) {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = writeln!(err, "nnusctl pack cat: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let rec = match reader.read_loc(loc, hint_bytes) {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = writeln!(err, "nnusctl pack cat: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    if let Err(e) = out.write_all(&rec.raw) {
-        let _ = writeln!(err, "nnusctl pack cat: {e}");
-        return ExitCode::FAILURE;
-    }
-    ExitCode::SUCCESS
-}
-
-fn run_fsck(
-    args: &[String],
-    out: &mut impl Write,
-    err: &mut impl Write,
-) -> ExitCode {
-    let mut target: Option<PathBuf> = None;
-    let mut dict_path: Option<PathBuf> = None;
-    let mut dict_id: u32 = 1;
-    let mut repair_open = false;
-    let mut json = false;
-    let mut i = 0;
-
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
-                let _ = writeln!(
-                    out,
-                    concat!(
-                        "Usage: nnusctl pack fsck [--dir PATH] ",
-                        "[--dict FILE] [--dict-id N] ",
-                        "[--repair-open] [--json]"
-                    )
-                );
-                return ExitCode::SUCCESS;
-            }
-            "--repair-open" => repair_open = true,
-            "--json" => json = true,
-            "--dir" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "nnusctl pack fsck: --dir needs path"
-                    );
-                    return ExitCode::from(2);
-                };
-                target = Some(PathBuf::from(v));
-            }
-            "--dict" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "nnusctl pack fsck: --dict needs path"
-                    );
-                    return ExitCode::from(2);
-                };
-                dict_path = Some(PathBuf::from(v));
-            }
-            "--dict-id" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = writeln!(
-                        err,
-                        "nnusctl pack fsck: --dict-id needs u32"
-                    );
-                    return ExitCode::from(2);
-                };
-                match v.parse::<u32>() {
-                    Ok(n) if n > 0 => dict_id = n,
-                    _ => {
-                        let _ = writeln!(
-                            err,
-                            "nnusctl pack fsck: invalid dict id '{v}'"
-                        );
-                        return ExitCode::from(2);
-                    }
-                }
-            }
-            other => {
-                let _ = writeln!(
-                    err,
-                    "nnusctl pack fsck: unknown option '{other}'"
-                );
-                return ExitCode::from(2);
-            }
-        }
-        i += 1;
-    }
-
-    let dict = match dict_path {
-        Some(p) => match PackDict::load(dict_id, "cli", &p) {
-            Ok(d) => Some(d),
-            Err(e) => {
-                let _ = writeln!(err, "nnusctl pack fsck: {e}");
-                return ExitCode::FAILURE;
-            }
-        },
-        None => None,
-    };
-
-    let files = match collect_pack_files(target.as_deref()) {
-        Ok(f) => f,
-        Err(e) => {
-            let _ = writeln!(err, "nnusctl pack fsck: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let mut reports = Vec::with_capacity(files.len());
-    let mut all_ok = true;
-    let mut repaired_count = 0usize;
-
-    for file in files {
-        match fsck_pack(
-            &file,
-            dict.as_ref(),
-            FsckOptions { repair_open },
-        ) {
-            Ok(rep) => {
-                if !rep.ok {
-                    all_ok = false;
-                }
-                if rep.repaired {
-                    repaired_count += 1;
-                }
-                reports.push(rep);
-            }
-            Err(e) => {
-                all_ok = false;
-                reports.push(FsckReport {
-                    path: file,
-                    pack_id: 0,
-                    pool: "unknown".to_owned(),
-                    sealed: false,
-                    ok: false,
-                    valid_records: 0,
-                    first_corrupt_offset: Some(0),
-                    repaired: false,
-                    truncated_bytes: 0,
-                    detail: Some(e.to_string()),
-                });
-            }
-        }
-    }
-
-    let summary = FsckSummary {
-        ok: all_ok,
-        checked: reports.len(),
-        repaired: repaired_count,
-        files: reports,
-    };
-
-    if json {
-        if let Err(e) =
-            serde_json::to_writer_pretty(&mut *out, &summary)
-        {
-            let _ = writeln!(err, "nnusctl pack fsck: {e}");
-            return ExitCode::FAILURE;
-        }
-        let _ = writeln!(out);
-    } else {
-        for rep in &summary.files {
-            let status = if rep.repaired {
-                "REPAIRED"
-            } else if rep.ok {
-                "OK"
-            } else {
-                "CORRUPT"
-            };
-            let _ = writeln!(
-                out,
-                "{status} {} id={} records={} sealed={}",
-                rep.path.display(),
-                rep.pack_id,
-                rep.valid_records,
-                rep.sealed
-            );
-        }
-    }
-
-    if summary.ok {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
-}
-
-fn parse_i64(raw: &str) -> Result<i64, std::num::ParseIntError> {
+pub(super) fn parse_i64(
+    raw: &str,
+) -> Result<i64, std::num::ParseIntError> {
     if let Some(hex) =
         raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X"))
     {
@@ -980,7 +519,7 @@ fn next_pack_id(dir: &Path) -> Result<PackId, String> {
     PackId::new(next).map_err(|e| e.to_string())
 }
 
-fn find_pack_file(
+pub(super) fn find_pack_file(
     explicit_dir: Option<&Path>,
     pack_id: PackId,
 ) -> Result<PathBuf, String> {
@@ -1029,7 +568,7 @@ fn find_named_recursive(root: &Path, name: &str) -> Option<PathBuf> {
     None
 }
 
-fn collect_pack_files(
+pub(super) fn collect_pack_files(
     explicit: Option<&Path>,
 ) -> Result<Vec<PathBuf>, String> {
     let mut out = Vec::new();

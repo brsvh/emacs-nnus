@@ -85,17 +85,24 @@ EXTRA_DIST = \
 	src/core/src/time.rs \
 	src/core/src/xdg.rs \
 	src/ctl/Cargo.toml \
+	src/ctl/src/args.rs \
 	src/ctl/src/bench.rs \
 	src/ctl/src/db.rs \
 	src/ctl/src/doctor.rs \
+	src/ctl/src/fetch.rs \
 	src/ctl/src/group.rs \
 	src/ctl/src/lifecycle.rs \
+	src/ctl/src/lock.rs \
 	src/ctl/src/main.rs \
 	src/ctl/src/pack.rs \
+	src/ctl/src/pack/inspect.rs \
 	src/ctl/src/ping.rs \
+	src/ctl/src/refer.rs \
 	src/ctl/src/search.rs \
 	src/ctl/src/server.rs \
+	src/ctl/src/server/config_auth.rs \
 	src/ctl/src/show.rs \
+	src/ctl/src/show/bench_mime.rs \
 	src/ctl/src/sync.rs \
 	src/ctl/src/thread.rs \
 	src/ctl/src/topic.rs \

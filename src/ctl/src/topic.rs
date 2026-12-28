@@ -17,22 +17,14 @@
 //! `indent`, `move`, `delete`).
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
-use nnus_core::XdgPaths;
-use nnus_store::{StoreReader, StoreWriter};
+use nnus_store::StoreReader;
 use serde::Serialize;
 
-fn resolve_db_path(
-    explicit: Option<&Path>,
-) -> Result<PathBuf, String> {
-    if let Some(p) = explicit {
-        return Ok(p.to_path_buf());
-    }
-    let paths = XdgPaths::from_env().map_err(|e| e.to_string())?;
-    Ok(paths.meta_db)
-}
+use crate::args::{ArgCursor, next_opt, take_opt, usage_error};
+use crate::server::resolve_db_path;
 
 fn print_topic_help(out: &mut impl Write) {
     let _ = writeln!(out, "Usage: nnusctl topic COMMAND [ARGS]");
@@ -125,10 +117,10 @@ fn run_topic_list(
 ) -> ExitCode {
     let mut db_path: Option<PathBuf> = None;
     let mut json = false;
-    let mut i = 0;
+    let mut cur = ArgCursor::new("topic list", args);
 
-    while i < args.len() {
-        match args[i].as_str() {
+    loop {
+        match next_opt!(cur, err) {
             "-h" | "--help" => {
                 let _ = writeln!(
                     out,
@@ -138,27 +130,12 @@ fn run_topic_list(
             }
             "--json" => json = true,
             "--db" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "topic list: --db requires path"
-                    );
-                    return ExitCode::from(2);
-                };
-                db_path = Some(PathBuf::from(v));
+                db_path = Some(take_opt!(cur.path("--db"), err));
             }
-            other => {
-                let _ = writeln!(
-                    err,
-                    "topic list: unknown option '{other}'"
-                );
-                return ExitCode::from(2);
-            }
+            other => return usage_error(err, cur.unknown(other)),
         }
-        i += 1;
     }
+    take_opt!(cur.finish(), err);
 
     let db = match resolve_db_path(db_path.as_deref()) {
         Ok(p) => p,
@@ -219,10 +196,10 @@ fn run_topic_create(
     let mut pos: i64 = 0;
     let mut db_path: Option<PathBuf> = None;
     let mut json = false;
-    let mut i = 0;
+    let mut cur = ArgCursor::new("topic create", args);
 
-    while i < args.len() {
-        match args[i].as_str() {
+    loop {
+        match next_opt!(cur, err) {
             "-h" | "--help" => {
                 let _ = writeln!(
                     out,
@@ -236,62 +213,28 @@ fn run_topic_create(
             }
             "--json" => json = true,
             "--parent" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "topic create: --parent requires topic"
-                    );
-                    return ExitCode::from(2);
-                };
-                parent_spec = Some(v.clone());
+                parent_spec = Some(
+                    take_opt!(cur.non_empty("--parent"), err)
+                        .to_owned(),
+                );
             }
-            "--pos" => {
-                i += 1;
-                let Some(v) =
-                    args.get(i).and_then(|s| s.parse::<i64>().ok())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "topic create: --pos requires integer"
-                    );
-                    return ExitCode::from(2);
-                };
-                pos = v;
-            }
+            "--pos" => pos = take_opt!(cur.parse("--pos"), err),
             "--db" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "topic create: --db requires path"
-                    );
-                    return ExitCode::from(2);
-                };
-                db_path = Some(PathBuf::from(v));
+                db_path = Some(take_opt!(cur.path("--db"), err));
             }
             arg if !arg.starts_with('-') && name.is_none() => {
                 if arg.trim().is_empty() {
-                    let _ = writeln!(
+                    return usage_error(
                         err,
-                        "topic create: NAME must not be empty"
+                        "topic create: NAME must not be empty",
                     );
-                    return ExitCode::from(2);
                 }
                 name = Some(arg.to_owned());
             }
-            other => {
-                let _ = writeln!(
-                    err,
-                    "topic create: unknown argument '{other}'"
-                );
-                return ExitCode::from(2);
-            }
+            other => return usage_error(err, cur.unknown(other)),
         }
-        i += 1;
     }
+    take_opt!(cur.finish(), err);
 
     let Some(name) = name else {
         let _ = writeln!(err, "topic create: NAME is required");
@@ -331,13 +274,14 @@ fn run_topic_create(
         None
     };
 
-    let writer = match StoreWriter::open(&db) {
-        Ok(w) => w,
-        Err(e) => {
-            let _ = writeln!(err, "topic create: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let writer =
+        match crate::lock::open_writer(db_path.as_deref(), &db) {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = writeln!(err, "topic create: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
     let id = match writer.topic_create(&name, parent_id, pos) {
         Ok(id) => id,
         Err(e) => {
@@ -372,10 +316,10 @@ fn run_topic_rename(
     let mut new_name: Option<String> = None;
     let mut db_path: Option<PathBuf> = None;
     let mut json = false;
-    let mut i = 0;
+    let mut cur = ArgCursor::new("topic rename", args);
 
-    while i < args.len() {
-        match args[i].as_str() {
+    loop {
+        match next_opt!(cur, err) {
             "-h" | "--help" => {
                 let _ = writeln!(
                     out,
@@ -388,16 +332,7 @@ fn run_topic_rename(
             }
             "--json" => json = true,
             "--db" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "topic rename: --db requires path"
-                    );
-                    return ExitCode::from(2);
-                };
-                db_path = Some(PathBuf::from(v));
+                db_path = Some(take_opt!(cur.path("--db"), err));
             }
             arg if !arg.starts_with('-') => {
                 if topic_spec.is_none() {
@@ -405,23 +340,18 @@ fn run_topic_rename(
                 } else if new_name.is_none() {
                     new_name = Some(arg.to_owned());
                 } else {
-                    let _ = writeln!(
+                    return usage_error(
                         err,
-                        "topic rename: unexpected argument '{arg}'"
+                        format!(
+                            "topic rename: extra argument '{arg}'"
+                        ),
                     );
-                    return ExitCode::from(2);
                 }
             }
-            other => {
-                let _ = writeln!(
-                    err,
-                    "topic rename: unknown option '{other}'"
-                );
-                return ExitCode::from(2);
-            }
+            other => return usage_error(err, cur.unknown(other)),
         }
-        i += 1;
     }
+    take_opt!(cur.finish(), err);
 
     let (Some(spec), Some(name)) = (topic_spec, new_name) else {
         let _ = writeln!(
@@ -457,13 +387,14 @@ fn run_topic_rename(
     };
     drop(reader);
 
-    let writer = match StoreWriter::open(&db) {
-        Ok(w) => w,
-        Err(e) => {
-            let _ = writeln!(err, "topic rename: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let writer =
+        match crate::lock::open_writer(db_path.as_deref(), &db) {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = writeln!(err, "topic rename: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
     if let Err(e) = writer.topic_rename(tid, &name) {
         let _ = writeln!(err, "topic rename: {e}");
         return ExitCode::FAILURE;
@@ -497,10 +428,10 @@ fn run_topic_indent(
     let mut pos: Option<i64> = None;
     let mut db_path: Option<PathBuf> = None;
     let mut json = false;
-    let mut i = 0;
+    let mut cur = ArgCursor::new("topic indent", args);
 
-    while i < args.len() {
-        match args[i].as_str() {
+    loop {
+        match next_opt!(cur, err) {
             "-h" | "--help" => {
                 let _ = writeln!(
                     out,
@@ -515,55 +446,22 @@ fn run_topic_indent(
             "--json" => json = true,
             "--root" => make_root = true,
             "--parent" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "topic indent: --parent requires topic"
-                    );
-                    return ExitCode::from(2);
-                };
-                parent_spec = Some(v.clone());
+                parent_spec = Some(
+                    take_opt!(cur.non_empty("--parent"), err)
+                        .to_owned(),
+                );
             }
-            "--pos" => {
-                i += 1;
-                let Some(v) =
-                    args.get(i).and_then(|s| s.parse::<i64>().ok())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "topic indent: --pos requires integer"
-                    );
-                    return ExitCode::from(2);
-                };
-                pos = Some(v);
-            }
+            "--pos" => pos = Some(take_opt!(cur.parse("--pos"), err)),
             "--db" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "topic indent: --db requires path"
-                    );
-                    return ExitCode::from(2);
-                };
-                db_path = Some(PathBuf::from(v));
+                db_path = Some(take_opt!(cur.path("--db"), err));
             }
             arg if !arg.starts_with('-') && topic_spec.is_none() => {
                 topic_spec = Some(arg.to_owned());
             }
-            other => {
-                let _ = writeln!(
-                    err,
-                    "topic indent: unknown argument '{other}'"
-                );
-                return ExitCode::from(2);
-            }
+            other => return usage_error(err, cur.unknown(other)),
         }
-        i += 1;
     }
+    take_opt!(cur.finish(), err);
 
     let Some(spec) = topic_spec else {
         let _ = writeln!(err, "topic indent: TOPIC is required");
@@ -622,13 +520,14 @@ fn run_topic_indent(
     };
     drop(reader);
 
-    let writer = match StoreWriter::open(&db) {
-        Ok(w) => w,
-        Err(e) => {
-            let _ = writeln!(err, "topic indent: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let writer =
+        match crate::lock::open_writer(db_path.as_deref(), &db) {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = writeln!(err, "topic indent: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
     if let Err(e) = writer.topic_indent(tid, parent_id, pos) {
         let _ = writeln!(err, "topic indent: {e}");
         return ExitCode::FAILURE;
@@ -663,10 +562,10 @@ fn run_topic_move(
     let mut pos: i64 = 0;
     let mut db_path: Option<PathBuf> = None;
     let mut json = false;
-    let mut i = 0;
+    let mut cur = ArgCursor::new("topic move", args);
 
-    while i < args.len() {
-        match args[i].as_str() {
+    loop {
+        match next_opt!(cur, err) {
             "-h" | "--help" => {
                 let _ = writeln!(
                     out,
@@ -681,67 +580,28 @@ fn run_topic_move(
             "--json" => json = true,
             "--none" => clear_topic = true,
             "--topic" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "topic move: --topic requires topic"
-                    );
-                    return ExitCode::from(2);
-                };
-                topic_spec = Some(v.clone());
+                topic_spec = Some(
+                    take_opt!(cur.non_empty("--topic"), err)
+                        .to_owned(),
+                );
             }
             "--server" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "topic move: --server requires name"
-                    );
-                    return ExitCode::from(2);
-                };
-                server_name = Some(v.clone());
+                server_name = Some(
+                    take_opt!(cur.non_empty("--server"), err)
+                        .to_owned(),
+                );
             }
-            "--pos" => {
-                i += 1;
-                let Some(v) =
-                    args.get(i).and_then(|s| s.parse::<i64>().ok())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "topic move: --pos requires integer"
-                    );
-                    return ExitCode::from(2);
-                };
-                pos = v;
-            }
+            "--pos" => pos = take_opt!(cur.parse("--pos"), err),
             "--db" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "topic move: --db requires path"
-                    );
-                    return ExitCode::from(2);
-                };
-                db_path = Some(PathBuf::from(v));
+                db_path = Some(take_opt!(cur.path("--db"), err));
             }
             arg if !arg.starts_with('-') && group_spec.is_none() => {
                 group_spec = Some(arg.to_owned());
             }
-            other => {
-                let _ = writeln!(
-                    err,
-                    "topic move: unknown argument '{other}'"
-                );
-                return ExitCode::from(2);
-            }
+            other => return usage_error(err, cur.unknown(other)),
         }
-        i += 1;
     }
+    take_opt!(cur.finish(), err);
 
     let Some(gspec) = group_spec else {
         let _ = writeln!(err, "topic move: GROUP is required");
@@ -805,13 +665,14 @@ fn run_topic_move(
     };
     drop(reader);
 
-    let writer = match StoreWriter::open(&db) {
-        Ok(w) => w,
-        Err(e) => {
-            let _ = writeln!(err, "topic move: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let writer =
+        match crate::lock::open_writer(db_path.as_deref(), &db) {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = writeln!(err, "topic move: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
     if let Err(e) = writer.topic_move_group(gid, tid, pos) {
         let _ = writeln!(err, "topic move: {e}");
         return ExitCode::FAILURE;
@@ -842,10 +703,10 @@ fn run_topic_delete(
     let mut topic_spec: Option<String> = None;
     let mut db_path: Option<PathBuf> = None;
     let mut json = false;
-    let mut i = 0;
+    let mut cur = ArgCursor::new("topic delete", args);
 
-    while i < args.len() {
-        match args[i].as_str() {
+    loop {
+        match next_opt!(cur, err) {
             "-h" | "--help" => {
                 let _ = writeln!(
                     out,
@@ -858,30 +719,15 @@ fn run_topic_delete(
             }
             "--json" => json = true,
             "--db" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "topic delete: --db requires path"
-                    );
-                    return ExitCode::from(2);
-                };
-                db_path = Some(PathBuf::from(v));
+                db_path = Some(take_opt!(cur.path("--db"), err));
             }
             arg if !arg.starts_with('-') && topic_spec.is_none() => {
                 topic_spec = Some(arg.to_owned());
             }
-            other => {
-                let _ = writeln!(
-                    err,
-                    "topic delete: unknown argument '{other}'"
-                );
-                return ExitCode::from(2);
-            }
+            other => return usage_error(err, cur.unknown(other)),
         }
-        i += 1;
     }
+    take_opt!(cur.finish(), err);
 
     let Some(spec) = topic_spec else {
         let _ = writeln!(err, "topic delete: TOPIC is required");
@@ -914,13 +760,14 @@ fn run_topic_delete(
     };
     drop(reader);
 
-    let writer = match StoreWriter::open(&db) {
-        Ok(w) => w,
-        Err(e) => {
-            let _ = writeln!(err, "topic delete: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let writer =
+        match crate::lock::open_writer(db_path.as_deref(), &db) {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = writeln!(err, "topic delete: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
     if let Err(e) = writer.topic_delete(tid) {
         let _ = writeln!(err, "topic delete: {e}");
         return ExitCode::FAILURE;

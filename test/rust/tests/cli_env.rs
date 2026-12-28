@@ -162,3 +162,75 @@ fn nnusctl_doctor_disables_stage_on_non_tmpfs_runtime_dir()
     );
     Ok(())
 }
+
+#[test]
+fn nnusctl_default_db_write_blocked_by_active_nnusd_lock()
+-> Result<(), String> {
+    use std::fs::OpenOptions;
+
+    let Some(ctl) = find_nnusctl_bin() else {
+        return Ok(());
+    };
+    let root = unique_temp_dir("ctl-lock-guard")
+        .map_err(|e| e.to_string())?;
+    let rt_dir = root.join("runtime");
+    let data_dir = root.join("data");
+    let state_dir = root.join("state");
+    let cache_dir = root.join("cache");
+    let cfg_dir = root.join("config");
+    let lock_dir = rt_dir.join("nnus");
+    fs::create_dir_all(&lock_dir).map_err(|e| e.to_string())?;
+    let lock_file = lock_dir.join("nnusd.lock");
+
+    // Hold exclusive flock simulating a live nnusd instance.
+    let holder = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_file)
+        .map_err(|e| e.to_string())?;
+    holder.try_lock().map_err(|e| e.to_string())?;
+
+    // Writing to default XDG DB without --db must fail cleanly.
+    let blocked = Command::new(&ctl)
+        .args(["topic", "create", "Blocked"])
+        .env("XDG_RUNTIME_DIR", &rt_dir)
+        .env("XDG_DATA_HOME", &data_dir)
+        .env("XDG_STATE_HOME", &state_dir)
+        .env("XDG_CACHE_HOME", &cache_dir)
+        .env("XDG_CONFIG_HOME", &cfg_dir)
+        .output()
+        .map_err(|e| e.to_string())?;
+    assert!(
+        !blocked.status.success(),
+        "default-DB write must fail while nnusd.lock is held"
+    );
+    let stderr = String::from_utf8_lossy(&blocked.stderr);
+    assert!(
+        stderr.contains("active nnusd holds"),
+        "expected lock guidance on stderr, got: {stderr}"
+    );
+
+    // Explicit --db must still succeed while nnusd.lock is held.
+    let explicit_db = root.join("offline.sqlite");
+    let allowed = Command::new(&ctl)
+        .args(["topic", "create", "Offline", "--db"])
+        .arg(&explicit_db)
+        .env("XDG_RUNTIME_DIR", &rt_dir)
+        .env("XDG_DATA_HOME", &data_dir)
+        .env("XDG_STATE_HOME", &state_dir)
+        .env("XDG_CACHE_HOME", &cache_dir)
+        .env("XDG_CONFIG_HOME", &cfg_dir)
+        .output()
+        .map_err(|e| e.to_string())?;
+    assert!(
+        allowed.status.success(),
+        "explicit --db write must succeed: {}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+
+    drop(holder);
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}

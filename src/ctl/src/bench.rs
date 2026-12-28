@@ -36,6 +36,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use xxhash_rust::xxh3::xxh3_128;
 
+use crate::args::{ArgCursor, next_opt, take_opt, usage_error};
+
 const DEFAULT_ARTICLE_BATCH: usize = 400;
 const BODY_CHANNEL_CAP: usize = 8;
 const BODY_FLUSH_THRESHOLD: usize = 1000;
@@ -184,10 +186,10 @@ fn run_bench_nntp(
     let mut conns = 4usize;
     let mut batch = 1_000u32;
     let mut json = false;
-    let mut i = 0usize;
+    let mut cur = ArgCursor::new("bench nntp", args);
 
-    while i < args.len() {
-        match args[i].as_str() {
+    loop {
+        match next_opt!(cur, err) {
             "-h" | "--help" => {
                 let _ = writeln!(
                     out,
@@ -203,114 +205,49 @@ fn run_bench_nntp(
             "--read-only" => read_only = true,
             "--json" => json = true,
             "--suite" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = writeln!(
-                        err,
-                        "bench nntp: --suite requires a value"
-                    );
-                    return ExitCode::from(2);
-                };
-                suite = Some(v.clone());
+                suite = Some(
+                    take_opt!(cur.value("--suite"), err).to_owned(),
+                );
             }
             "--group" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = writeln!(
-                        err,
-                        "bench nntp: --group requires a group name"
-                    );
-                    return ExitCode::from(2);
-                };
-                group = Some(v.clone());
+                group = Some(
+                    take_opt!(cur.value("--group"), err).to_owned(),
+                );
             }
             "--limit" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = writeln!(
-                        err,
-                        "bench nntp: --limit requires an integer"
-                    );
-                    return ExitCode::from(2);
-                };
-                match v.parse::<usize>() {
-                    Ok(n) if n > 0 => limit = Some(n),
-                    _ => {
-                        let _ = writeln!(
-                            err,
-                            "bench nntp: invalid --limit '{v}'"
-                        );
-                        return ExitCode::from(2);
-                    }
-                }
+                limit = Some(take_opt!(
+                    cur.parse_positive_usize("--limit"),
+                    err
+                ));
             }
             "--dict" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "bench nntp: --dict requires a path"
-                    );
-                    return ExitCode::from(2);
-                };
-                dict_path = Some(PathBuf::from(v));
+                dict_path = Some(take_opt!(cur.path("--dict"), err));
             }
             "--conns" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = writeln!(
-                        err,
-                        "bench nntp: --conns requires an integer"
-                    );
-                    return ExitCode::from(2);
-                };
-                match v.parse::<usize>() {
-                    Ok(n) if n > 0 => conns = n,
-                    _ => {
-                        let _ = writeln!(
-                            err,
-                            "bench nntp: invalid --conns '{v}'"
-                        );
-                        return ExitCode::from(2);
-                    }
-                }
+                conns = take_opt!(
+                    cur.parse_positive_usize("--conns"),
+                    err
+                );
             }
             "--batch" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = writeln!(
+                let n: u32 = take_opt!(cur.parse("--batch"), err);
+                if n == 0 {
+                    return usage_error(
                         err,
-                        "bench nntp: --batch requires an integer"
+                        "bench nntp: --batch must be positive",
                     );
-                    return ExitCode::from(2);
-                };
-                match v.parse::<u32>() {
-                    Ok(n) if n > 0 => batch = n,
-                    _ => {
-                        let _ = writeln!(
-                            err,
-                            "bench nntp: invalid --batch '{v}'"
-                        );
-                        return ExitCode::from(2);
-                    }
                 }
+                batch = n;
             }
             other
                 if !other.starts_with('-') && endpoint.is_none() =>
             {
                 endpoint = Some(other.to_owned());
             }
-            other => {
-                let _ = writeln!(
-                    err,
-                    "bench nntp: unknown option '{other}'"
-                );
-                return ExitCode::from(2);
-            }
+            other => return usage_error(err, cur.unknown(other)),
         }
-        i += 1;
     }
+    take_opt!(cur.finish(), err);
 
     let Some(ep) = endpoint else {
         let _ = writeln!(err, "bench nntp: HOST:PORT is required");

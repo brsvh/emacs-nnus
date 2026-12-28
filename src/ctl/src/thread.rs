@@ -17,25 +17,18 @@
 
 use std::collections::HashSet;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
-use nnus_core::{Aid, GroupId, XdgPaths};
-use nnus_store::{StoreReader, StoreWriter};
+use nnus_core::{Aid, GroupId};
+use nnus_store::StoreReader;
 use nnus_thread::{
     SortOrder, ThreadSnapshot, ViewMode, WindowAnchorPos,
     render_ascii_tree, rethread, verify_thread_invariants,
 };
 
-fn resolve_db_path(
-    explicit: Option<&Path>,
-) -> Result<PathBuf, String> {
-    if let Some(p) = explicit {
-        return Ok(p.to_path_buf());
-    }
-    let xdg = XdgPaths::from_env().map_err(|e| e.to_string())?;
-    Ok(xdg.meta_db)
-}
+use crate::args::{ArgCursor, next_opt, take_opt, usage_error};
+use crate::server::resolve_db_path;
 
 /// Dispatch `nnusctl thread <subcommand>`.
 pub(crate) fn run_thread(
@@ -79,10 +72,10 @@ fn run_thread_dump(
     let mut sort = SortOrder::Activity;
     let mut mode = ViewMode::Threaded;
     let mut json = false;
-    let mut i = 0usize;
+    let mut cur = ArgCursor::new("thread dump", args);
 
-    while i < args.len() {
-        match args[i].as_str() {
+    loop {
+        match next_opt!(cur, err) {
             "-h" | "--help" => {
                 let _ = writeln!(
                     out,
@@ -99,141 +92,70 @@ fn run_thread_dump(
             }
             "--json" => json = true,
             "--db" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "thread dump: --db requires a path"
-                    );
-                    return ExitCode::from(2);
-                };
-                db_path = Some(PathBuf::from(v));
+                db_path = Some(take_opt!(cur.path("--db"), err));
             }
             "--anchor" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = writeln!(
+                let n: i64 = take_opt!(cur.parse("--anchor"), err);
+                if n <= 0 {
+                    return usage_error(
                         err,
-                        "thread dump: --anchor requires an aid"
+                        format!("thread dump: invalid anchor '{n}'"),
                     );
-                    return ExitCode::from(2);
-                };
-                match v.parse::<i64>() {
-                    Ok(n) if n > 0 => anchor = Some(Aid::new(n)),
-                    _ => {
-                        let _ = writeln!(
-                            err,
-                            "thread dump: invalid anchor '{v}'"
-                        );
-                        return ExitCode::from(2);
-                    }
                 }
+                anchor = Some(Aid::new(n));
             }
             "--at" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = writeln!(
-                        err,
-                        "thread dump: --at requires a position"
-                    );
-                    return ExitCode::from(2);
-                };
-                at = match v.as_str() {
+                let v = take_opt!(cur.value("--at"), err);
+                at = match v {
                     "first" => WindowAnchorPos::First,
                     "last" => WindowAnchorPos::Last,
                     "unread-first" | "first-unread" => {
                         WindowAnchorPos::UnreadFirst
                     }
                     other => {
-                        let _ = writeln!(
+                        return usage_error(
                             err,
-                            "thread dump: invalid --at '{other}'"
+                            format!(
+                                "thread dump: invalid --at '{other}'"
+                            ),
                         );
-                        return ExitCode::from(2);
                     }
                 };
             }
             "--before" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = writeln!(
-                        err,
-                        "thread dump: --before requires an integer"
-                    );
-                    return ExitCode::from(2);
-                };
-                match v.parse::<usize>() {
-                    Ok(n) => before = n,
-                    Err(_) => {
-                        let _ = writeln!(
-                            err,
-                            "thread dump: invalid --before '{v}'"
-                        );
-                        return ExitCode::from(2);
-                    }
-                }
+                before = take_opt!(cur.parse("--before"), err);
             }
             "--after" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = writeln!(
-                        err,
-                        "thread dump: --after requires an integer"
-                    );
-                    return ExitCode::from(2);
-                };
-                match v.parse::<usize>() {
-                    Ok(n) => after = n,
-                    Err(_) => {
-                        let _ = writeln!(
-                            err,
-                            "thread dump: invalid --after '{v}'"
-                        );
-                        return ExitCode::from(2);
-                    }
-                }
+                after = take_opt!(cur.parse("--after"), err);
             }
             "--sort" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = writeln!(
-                        err,
-                        "thread dump: --sort requires a mode"
-                    );
-                    return ExitCode::from(2);
-                };
-                sort = match v.as_str() {
+                let v = take_opt!(cur.value("--sort"), err);
+                sort = match v {
                     "activity" => SortOrder::Activity,
                     "date" => SortOrder::Date,
                     "artnum" | "num" => SortOrder::Artnum,
                     other => {
-                        let _ = writeln!(
+                        return usage_error(
                             err,
-                            "thread dump: invalid --sort '{other}'"
+                            format!(
+                                "thread dump: bad --sort '{other}'"
+                            ),
                         );
-                        return ExitCode::from(2);
                     }
                 };
             }
             "--mode" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = writeln!(
-                        err,
-                        "thread dump: --mode requires threaded|flat"
-                    );
-                    return ExitCode::from(2);
-                };
-                mode = match v.as_str() {
+                let v = take_opt!(cur.value("--mode"), err);
+                mode = match v {
                     "threaded" => ViewMode::Threaded,
                     "flat" => ViewMode::Flat,
                     other => {
-                        let _ = writeln!(
+                        return usage_error(
                             err,
-                            "thread dump: invalid --mode '{other}'"
+                            format!(
+                                "thread dump: bad --mode '{other}'"
+                            ),
                         );
-                        return ExitCode::from(2);
                     }
                 };
             }
@@ -243,16 +165,10 @@ fn run_thread_dump(
             {
                 group_spec = Some(other.to_owned());
             }
-            other => {
-                let _ = writeln!(
-                    err,
-                    "thread dump: unknown option '{other}'"
-                );
-                return ExitCode::from(2);
-            }
+            other => return usage_error(err, cur.unknown(other)),
         }
-        i += 1;
     }
+    take_opt!(cur.finish(), err);
 
     let Some(spec) = group_spec else {
         let _ = writeln!(err, "thread dump: GROUP is required");
@@ -337,10 +253,10 @@ pub(crate) fn run_fsck(
     let mut group_spec: Option<String> = None;
     let mut db_path: Option<PathBuf> = None;
     let mut json = false;
-    let mut i = 0usize;
+    let mut cur = ArgCursor::new("fsck", args);
 
-    while i < args.len() {
-        match args[i].as_str() {
+    loop {
+        match next_opt!(cur, err) {
             "-h" | "--help" => {
                 let _ = writeln!(
                     out,
@@ -354,34 +270,17 @@ pub(crate) fn run_fsck(
             "--rethread" => do_rethread = true,
             "--json" => json = true,
             "--group" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = writeln!(
-                        err,
-                        "fsck: --group requires an id or name"
-                    );
-                    return ExitCode::from(2);
-                };
-                group_spec = Some(v.clone());
+                group_spec = Some(
+                    take_opt!(cur.value("--group"), err).to_owned(),
+                );
             }
             "--db" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ =
-                        writeln!(err, "fsck: --db requires a path");
-                    return ExitCode::from(2);
-                };
-                db_path = Some(PathBuf::from(v));
+                db_path = Some(take_opt!(cur.path("--db"), err));
             }
-            other => {
-                let _ =
-                    writeln!(err, "fsck: unknown option '{other}'");
-                return ExitCode::from(2);
-            }
+            other => return usage_error(err, cur.unknown(other)),
         }
-        i += 1;
     }
+    take_opt!(cur.finish(), err);
 
     let db = match resolve_db_path(db_path.as_deref()) {
         Ok(p) => p,
@@ -419,13 +318,14 @@ pub(crate) fn run_fsck(
                 None
             };
 
-        let writer = match StoreWriter::open(&db) {
-            Ok(w) => w,
-            Err(e) => {
-                let _ = writeln!(err, "fsck: {e}");
-                return ExitCode::FAILURE;
-            }
-        };
+        let writer =
+            match crate::lock::open_writer(db_path.as_deref(), &db) {
+                Ok(w) => w,
+                Err(e) => {
+                    let _ = writeln!(err, "fsck: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
         let report = match rethread(&writer, group_id) {
             Ok(r) => r,
             Err(e) => {

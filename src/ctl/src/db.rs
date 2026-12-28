@@ -17,14 +17,13 @@
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use nnus_core::{GroupId, XdgPaths};
+use nnus_core::GroupId;
 use nnus_store::{
-    MarkOp, StoreReader, StoreWriter, parse_num_ranges,
-    parse_overview_tsv_line,
+    MarkOp, StoreReader, parse_num_ranges, parse_overview_tsv_line,
 };
 use nnus_thread::import_and_stitch_overviews;
 use serde::Serialize;
@@ -84,15 +83,8 @@ fn print_db_help(out: &mut impl Write) {
     );
 }
 
-fn resolve_db_path(
-    explicit: Option<&Path>,
-) -> Result<PathBuf, String> {
-    if let Some(p) = explicit {
-        return Ok(p.to_path_buf());
-    }
-    let xdg = XdgPaths::from_env().map_err(|e| e.to_string())?;
-    Ok(xdg.meta_db)
-}
+use crate::args::{ArgCursor, next_opt, take_opt, usage_error};
+use crate::server::resolve_db_path;
 
 fn run_import_tsv(
     args: &[String],
@@ -105,10 +97,10 @@ fn run_import_tsv(
     let mut batch_size = DEFAULT_BATCH_SIZE;
     let mut stitch = true;
     let mut json = false;
-    let mut i = 0;
+    let mut cur = ArgCursor::new("db import-tsv", args);
 
-    while i < args.len() {
-        match args[i].as_str() {
+    loop {
+        match next_opt!(cur, err) {
             "-h" | "--help" => {
                 let _ = writeln!(
                     out,
@@ -123,70 +115,34 @@ fn run_import_tsv(
             "--json" => json = true,
             "--no-stitch" => stitch = false,
             "--server" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = writeln!(
-                        err,
-                        "db import-tsv: --server requires a name"
-                    );
-                    return ExitCode::from(2);
-                };
-                server_name = Some(v.clone());
+                server_name = Some(
+                    take_opt!(cur.value("--server"), err).to_owned(),
+                );
             }
             "--db" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "db import-tsv: --db requires a path"
-                    );
-                    return ExitCode::from(2);
-                };
-                db_path = Some(PathBuf::from(v));
+                db_path = Some(take_opt!(cur.path("--db"), err));
             }
             "--batch" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = writeln!(
-                        err,
-                        "db import-tsv: --batch requires an integer"
-                    );
-                    return ExitCode::from(2);
-                };
-                match v.parse::<usize>() {
-                    Ok(n) if n > 0 => batch_size = n,
-                    _ => {
-                        let _ = writeln!(
-                            err,
-                            "db import-tsv: invalid batch '{v}'"
-                        );
-                        return ExitCode::from(2);
-                    }
-                }
+                batch_size = take_opt!(
+                    cur.parse_positive_usize("--batch"),
+                    err
+                );
             }
             other
                 if !other.starts_with('-') && tsv_path.is_none() =>
             {
                 if other.is_empty() {
-                    let _ = writeln!(
+                    return usage_error(
                         err,
-                        "db import-tsv: FILE path cannot be empty"
+                        "db import-tsv: FILE path cannot be empty",
                     );
-                    return ExitCode::from(2);
                 }
                 tsv_path = Some(PathBuf::from(other));
             }
-            other => {
-                let _ = writeln!(
-                    err,
-                    "db import-tsv: unknown option '{other}'"
-                );
-                return ExitCode::from(2);
-            }
+            other => return usage_error(err, cur.unknown(other)),
         }
-        i += 1;
     }
+    take_opt!(cur.finish(), err);
 
     let (Some(tsv), Some(server)) = (tsv_path, server_name) else {
         let _ = writeln!(
@@ -212,13 +168,14 @@ fn run_import_tsv(
         }
     };
 
-    let writer = match StoreWriter::open(&db) {
-        Ok(w) => w,
-        Err(e) => {
-            let _ = writeln!(err, "db import-tsv: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let writer =
+        match crate::lock::open_writer(db_path.as_deref(), &db) {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = writeln!(err, "db import-tsv: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
 
     let acct_id = match writer.ensure_server("nntp", &server, "{}") {
         Ok(id) => id,
@@ -363,10 +320,10 @@ fn run_stats(
 ) -> ExitCode {
     let mut db_path: Option<PathBuf> = None;
     let mut json = false;
-    let mut i = 0;
+    let mut cur = ArgCursor::new("db stats", args);
 
-    while i < args.len() {
-        match args[i].as_str() {
+    loop {
+        match next_opt!(cur, err) {
             "-h" | "--help" => {
                 let _ = writeln!(
                     out,
@@ -376,25 +333,12 @@ fn run_stats(
             }
             "--json" => json = true,
             "--db" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ =
-                        writeln!(err, "db stats: --db requires path");
-                    return ExitCode::from(2);
-                };
-                db_path = Some(PathBuf::from(v));
+                db_path = Some(take_opt!(cur.path("--db"), err));
             }
-            other => {
-                let _ = writeln!(
-                    err,
-                    "db stats: unknown option '{other}'"
-                );
-                return ExitCode::from(2);
-            }
+            other => return usage_error(err, cur.unknown(other)),
         }
-        i += 1;
     }
+    take_opt!(cur.finish(), err);
 
     let db = match resolve_db_path(db_path.as_deref()) {
         Ok(p) => p,
@@ -464,10 +408,10 @@ fn run_verify(
 ) -> ExitCode {
     let mut db_path: Option<PathBuf> = None;
     let mut json = false;
-    let mut i = 0;
+    let mut cur = ArgCursor::new("db verify", args);
 
-    while i < args.len() {
-        match args[i].as_str() {
+    loop {
+        match next_opt!(cur, err) {
             "-h" | "--help" => {
                 let _ = writeln!(
                     out,
@@ -477,27 +421,12 @@ fn run_verify(
             }
             "--json" => json = true,
             "--db" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "db verify: --db requires path"
-                    );
-                    return ExitCode::from(2);
-                };
-                db_path = Some(PathBuf::from(v));
+                db_path = Some(take_opt!(cur.path("--db"), err));
             }
-            other => {
-                let _ = writeln!(
-                    err,
-                    "db verify: unknown option '{other}'"
-                );
-                return ExitCode::from(2);
-            }
+            other => return usage_error(err, cur.unknown(other)),
         }
-        i += 1;
     }
+    take_opt!(cur.finish(), err);
 
     let db = match resolve_db_path(db_path.as_deref()) {
         Ok(p) => p,
@@ -568,10 +497,10 @@ pub(crate) fn run_mark(
     let mut op: Option<MarkOp> = None;
     let mut db_path: Option<PathBuf> = None;
     let mut json = false;
-    let mut i = 0;
+    let mut cur = ArgCursor::new("mark", args);
 
-    while i < args.len() {
-        match args[i].as_str() {
+    loop {
+        match next_opt!(cur, err) {
             "-h" | "--help" => {
                 let _ = writeln!(
                     out,
@@ -584,64 +513,39 @@ pub(crate) fn run_mark(
             }
             "--json" => json = true,
             "--group" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ =
-                        writeln!(err, "mark: --group requires id");
-                    return ExitCode::from(2);
-                };
-                match v.parse::<i64>() {
-                    Ok(n) if n > 0 => group_id = Some(n),
-                    _ => {
-                        let _ = writeln!(
-                            err,
-                            "mark: invalid group id '{v}'"
-                        );
-                        return ExitCode::from(2);
-                    }
+                let n: i64 = take_opt!(cur.parse("--group"), err);
+                if n <= 0 {
+                    return usage_error(
+                        err,
+                        format!("mark: invalid group id '{n}'"),
+                    );
                 }
+                group_id = Some(n);
             }
             "--nums" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ =
-                        writeln!(err, "mark: --nums requires ranges");
-                    return ExitCode::from(2);
-                };
-                nums_spec = Some(v.clone());
+                nums_spec = Some(
+                    take_opt!(cur.value("--nums"), err).to_owned(),
+                );
             }
             "--op" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = writeln!(err, "mark: --op requires name");
-                    return ExitCode::from(2);
-                };
+                let v = take_opt!(cur.value("--op"), err);
                 match MarkOp::parse(v) {
                     Some(parsed) => op = Some(parsed),
                     None => {
-                        let _ =
-                            writeln!(err, "mark: unknown op '{v}'");
-                        return ExitCode::from(2);
+                        return usage_error(
+                            err,
+                            format!("mark: unknown op '{v}'"),
+                        );
                     }
                 }
             }
             "--db" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(err, "mark: --db requires path");
-                    return ExitCode::from(2);
-                };
-                db_path = Some(PathBuf::from(v));
+                db_path = Some(take_opt!(cur.path("--db"), err));
             }
-            other => {
-                let _ =
-                    writeln!(err, "mark: unknown option '{other}'");
-                return ExitCode::from(2);
-            }
+            other => return usage_error(err, cur.unknown(other)),
         }
-        i += 1;
     }
+    take_opt!(cur.finish(), err);
 
     let (Some(gid), Some(spec), Some(mark_op)) =
         (group_id, nums_spec, op)
@@ -669,13 +573,14 @@ pub(crate) fn run_mark(
         }
     };
 
-    let writer = match StoreWriter::open(&db) {
-        Ok(w) => w,
-        Err(e) => {
-            let _ = writeln!(err, "mark: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let writer =
+        match crate::lock::open_writer(db_path.as_deref(), &db) {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = writeln!(err, "mark: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
 
     let res =
         match writer.apply_marks(GroupId::new(gid), nums, mark_op) {

@@ -21,30 +21,13 @@ use std::process::ExitCode;
 
 use nnus_core::{GroupId, XdgPaths};
 use nnus_pack::Pool;
-use nnus_store::{LEVEL_KILLED, StoreReader, StoreWriter};
+use nnus_store::{LEVEL_KILLED, StoreReader};
 use nnus_sync::{
     CompactConfig, ExpireConfig, compact_pool, load_config_file,
     run_local_expiry,
 };
 
-fn require_non_empty_opt<'a>(
-    args: &'a [String],
-    idx: &mut usize,
-    flag: &str,
-    err: &mut impl Write,
-) -> Result<&'a str, ExitCode> {
-    *idx += 1;
-    let Some(val) = args.get(*idx) else {
-        let _ = writeln!(err, "option '{flag}' requires a value");
-        return Err(ExitCode::from(2));
-    };
-    if val.is_empty() {
-        let _ =
-            writeln!(err, "option '{flag}' value cannot be empty");
-        return Err(ExitCode::from(2));
-    }
-    Ok(val.as_str())
-}
+use crate::args::{ArgCursor, next_opt, take_opt, usage_error};
 
 fn resolve_db_and_dirs(
     explicit_db: Option<PathBuf>,
@@ -90,9 +73,9 @@ pub(crate) fn run_expire(
     let mut forget_headers = false;
     let mut json_out = false;
 
-    let mut idx = 0usize;
-    while idx < args.len() {
-        match args[idx].as_str() {
+    let mut cur = ArgCursor::new("expire", args);
+    loop {
+        match next_opt!(cur, err) {
             "-h" | "--help" => {
                 let _ = writeln!(
                     out,
@@ -105,55 +88,31 @@ pub(crate) fn run_expire(
                 );
                 return ExitCode::SUCCESS;
             }
-            "--db" => {
-                let Ok(v) = require_non_empty_opt(
-                    args, &mut idx, "--db", err,
-                ) else {
-                    return ExitCode::from(2);
-                };
-                db_opt = Some(PathBuf::from(v));
-            }
+            "--db" => db_opt = Some(take_opt!(cur.path("--db"), err)),
             "--cache-dir" => {
-                let Ok(v) = require_non_empty_opt(
-                    args,
-                    &mut idx,
-                    "--cache-dir",
-                    err,
-                ) else {
-                    return ExitCode::from(2);
-                };
-                cache_opt = Some(PathBuf::from(v));
+                cache_opt =
+                    Some(take_opt!(cur.path("--cache-dir"), err));
             }
             "--config" => {
-                let Ok(v) = require_non_empty_opt(
-                    args, &mut idx, "--config", err,
-                ) else {
-                    return ExitCode::from(2);
-                };
-                cfg_opt = Some(PathBuf::from(v));
+                cfg_opt = Some(take_opt!(cur.path("--config"), err));
             }
             "--group" => {
-                let Ok(v) = require_non_empty_opt(
-                    args, &mut idx, "--group", err,
-                ) else {
-                    return ExitCode::from(2);
-                };
-                groups.push(v.to_owned());
+                groups.push(
+                    take_opt!(cur.non_empty("--group"), err)
+                        .to_owned(),
+                );
             }
             "--all" => groups.clear(),
             "--now" => now = true,
             "--no-compact" => compact = false,
             "--forget-headers" => forget_headers = true,
             "--json" => json_out = true,
-            other => {
-                let _ =
-                    writeln!(err, "expire: unknown option '{other}'");
-                return ExitCode::from(2);
-            }
+            other => return usage_error(err, cur.unknown(other)),
         }
-        idx += 1;
     }
+    take_opt!(cur.finish(), err);
 
+    let explicit_db = db_opt.clone();
     let (db_path, cache_dir, _, cfg_path) =
         match resolve_db_and_dirs(db_opt, cache_opt, None, cfg_opt) {
             Ok(v) => v,
@@ -171,9 +130,9 @@ pub(crate) fn run_expire(
         }
     };
 
-    let writer = match StoreWriter::open_with_pack_repair(
+    let writer = match crate::lock::open_writer_with_pack_repair(
+        explicit_db.as_deref(),
         &db_path,
-        Some(std::sync::Arc::new(nnus_pack::PackFsckRepairer)),
     ) {
         Ok(w) => w,
         Err(e) => {
@@ -278,9 +237,9 @@ pub(crate) fn run_compact(
     let mut force = false;
     let mut json_out = false;
 
-    let mut idx = 0usize;
-    while idx < args.len() {
-        match args[idx].as_str() {
+    let mut cur = ArgCursor::new("compact", args);
+    loop {
+        match next_opt!(cur, err) {
             "-h" | "--help" => {
                 let _ = writeln!(
                     out,
@@ -298,65 +257,32 @@ pub(crate) fn run_compact(
             "--force" => force = true,
             "--json" => json_out = true,
             "--level" => {
-                let Ok(v) = require_non_empty_opt(
-                    args, &mut idx, "--level", err,
-                ) else {
-                    return ExitCode::from(2);
-                };
-                match v.parse::<i32>() {
-                    Ok(lv) if (1..=22).contains(&lv) => {
-                        level = Some(lv);
-                    }
-                    _ => {
-                        let _ = writeln!(
-                            err,
-                            "compact: --level must be in 1..=22"
-                        );
-                        return ExitCode::from(2);
-                    }
+                let lv: i32 = take_opt!(cur.parse("--level"), err);
+                if !(1..=22).contains(&lv) {
+                    return usage_error(
+                        err,
+                        "compact: --level must be in 1..=22",
+                    );
                 }
+                level = Some(lv);
             }
-            "--db" => {
-                let Ok(v) = require_non_empty_opt(
-                    args, &mut idx, "--db", err,
-                ) else {
-                    return ExitCode::from(2);
-                };
-                db_opt = Some(PathBuf::from(v));
-            }
+            "--db" => db_opt = Some(take_opt!(cur.path("--db"), err)),
             "--cache-dir" => {
-                let Ok(v) = require_non_empty_opt(
-                    args,
-                    &mut idx,
-                    "--cache-dir",
-                    err,
-                ) else {
-                    return ExitCode::from(2);
-                };
-                cache_opt = Some(PathBuf::from(v));
+                cache_opt =
+                    Some(take_opt!(cur.path("--cache-dir"), err));
             }
             "--persistent-dir" => {
-                let Ok(v) = require_non_empty_opt(
-                    args,
-                    &mut idx,
-                    "--persistent-dir",
-                    err,
-                ) else {
-                    return ExitCode::from(2);
-                };
-                pers_opt = Some(PathBuf::from(v));
+                pers_opt = Some(take_opt!(
+                    cur.path("--persistent-dir"),
+                    err
+                ));
             }
-            other => {
-                let _ = writeln!(
-                    err,
-                    "compact: unknown option '{other}'"
-                );
-                return ExitCode::from(2);
-            }
+            other => return usage_error(err, cur.unknown(other)),
         }
-        idx += 1;
     }
+    take_opt!(cur.finish(), err);
 
+    let explicit_db = db_opt.clone();
     let (db_path, cache_dir, pers_dir, _) = match resolve_db_and_dirs(
         db_opt, cache_opt, pers_opt, None,
     ) {
@@ -367,9 +293,9 @@ pub(crate) fn run_compact(
         }
     };
 
-    let writer = match StoreWriter::open_with_pack_repair(
+    let writer = match crate::lock::open_writer_with_pack_repair(
+        explicit_db.as_deref(),
         &db_path,
-        Some(std::sync::Arc::new(nnus_pack::PackFsckRepairer)),
     ) {
         Ok(w) => w,
         Err(e) => {

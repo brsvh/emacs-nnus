@@ -13,23 +13,25 @@
 // You should have received a copy of the GNU General Public License
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
-//! `nnusctl config`, `nnusctl auth`, and `nnusctl server`
-//! subcommands plus shared `config.toml` resolution helpers.
+//! `nnusctl server` subcommands and shared `config.toml` resolution.
+
+mod config_auth;
 
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use nnus_core::{
-    GeneralConfig, RedactedServerConfig, ServerId, XdgPaths,
-};
-use nnus_store::{BrowseGroupPage, StoreReader, StoreWriter};
+use nnus_core::{RedactedServerConfig, ServerId, XdgPaths};
+use nnus_store::{BrowseGroupPage, StoreReader};
 use nnus_sync::{
-    ActiveListSyncReport, AuthCheckReport, NntpRuntime,
-    ResolvedNntpServer, sync_nntp_active_list, test_nntp_server,
+    ActiveListSyncReport, NntpRuntime, ResolvedNntpServer,
+    sync_nntp_active_list, test_nntp_server,
 };
 use serde::Serialize;
+
+pub(crate) use self::config_auth::{run_auth, run_config};
+use crate::args::{ArgCursor, next_opt, take_opt, usage_error};
 
 const DEFAULT_NNTP_ENDPOINT: &str = "127.0.0.1:1119";
 const DEFAULT_BROWSE_LIMIT: usize = 50;
@@ -123,384 +125,12 @@ pub(crate) fn resolve_nntp_for_cli(
     ))
 }
 
-fn build_runtime() -> Result<tokio::runtime::Runtime, String> {
+pub(super) fn build_runtime()
+-> Result<tokio::runtime::Runtime, String> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("failed to start tokio runtime: {e}"))
-}
-
-#[derive(Debug, Serialize)]
-struct GeneralReport {
-    default_overview_depth: u64,
-    idle_timeout_secs: u64,
-    io_timeout_secs: u64,
-}
-
-impl From<&GeneralConfig> for GeneralReport {
-    fn from(g: &GeneralConfig) -> Self {
-        Self {
-            default_overview_depth: g.default_overview_depth,
-            idle_timeout_secs: g.idle_timeout_secs,
-            io_timeout_secs: g.io_timeout_secs,
-        }
-    }
-}
-
-#[derive(Debug, Serialize)]
-struct ConfigServerEntry {
-    name: String,
-    kind: String,
-    #[serde(flatten)]
-    redacted: RedactedServerConfig,
-}
-
-#[derive(Debug, Serialize)]
-struct ConfigCheckOutput {
-    ok: bool,
-    path: String,
-    exists: bool,
-    general: GeneralReport,
-    servers: Vec<ConfigServerEntry>,
-}
-
-/// Dispatch `nnusctl config check [--config FILE] [--json]`.
-pub(crate) fn run_config(
-    args: &[String],
-    out: &mut impl Write,
-    err: &mut impl Write,
-) -> ExitCode {
-    match args.first().map(String::as_str) {
-        Some("-h" | "--help") | None => {
-            let _ = writeln!(
-                out,
-                concat!(
-                    "Usage: nnusctl config check ",
-                    "[--config FILE] [--json]"
-                )
-            );
-            ExitCode::SUCCESS
-        }
-        Some("check") => run_config_check(&args[1..], out, err),
-        Some(other) => {
-            let _ =
-                writeln!(err, "config: unknown subcommand '{other}'");
-            ExitCode::from(2)
-        }
-    }
-}
-
-fn run_config_check(
-    args: &[String],
-    out: &mut impl Write,
-    err: &mut impl Write,
-) -> ExitCode {
-    let mut config_opt: Option<PathBuf> = None;
-    let mut json = false;
-    let mut i = 0usize;
-
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
-                let _ = writeln!(
-                    out,
-                    concat!(
-                        "Usage: nnusctl config check ",
-                        "[--config FILE] [--json]"
-                    )
-                );
-                return ExitCode::SUCCESS;
-            }
-            "--json" => json = true,
-            "--config" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "config check: --config requires a path"
-                    );
-                    return ExitCode::from(2);
-                };
-                config_opt = Some(PathBuf::from(v));
-            }
-            other if other.starts_with("--config=") => {
-                let v = &other["--config=".len()..];
-                if v.is_empty() {
-                    let _ = writeln!(
-                        err,
-                        "config check: --config requires a path"
-                    );
-                    return ExitCode::from(2);
-                }
-                config_opt = Some(PathBuf::from(v));
-            }
-            other => {
-                let _ = writeln!(
-                    err,
-                    "config check: unknown option '{other}'"
-                );
-                return ExitCode::from(2);
-            }
-        }
-        i += 1;
-    }
-
-    let (path, exists, runtime) =
-        match load_runtime(config_opt.as_deref()) {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = writeln!(err, "config check: {e}");
-                return ExitCode::FAILURE;
-            }
-        };
-
-    let cfg = runtime.config();
-    let servers: Vec<ConfigServerEntry> = cfg
-        .servers
-        .iter()
-        .map(|(name, srv)| ConfigServerEntry {
-            name: name.clone(),
-            kind: srv.kind.as_str().to_owned(),
-            redacted: srv.redacted(&cfg.general),
-        })
-        .collect();
-
-    let report = ConfigCheckOutput {
-        ok: true,
-        path: path.display().to_string(),
-        exists,
-        general: GeneralReport::from(&cfg.general),
-        servers,
-    };
-
-    if json {
-        if let Err(e) =
-            serde_json::to_writer_pretty(&mut *out, &report)
-        {
-            let _ = writeln!(err, "config check: {e}");
-            return ExitCode::FAILURE;
-        }
-        let _ = writeln!(out);
-    } else {
-        let _ = writeln!(
-            out,
-            "config={} exists={} servers={}",
-            report.path,
-            report.exists,
-            report.servers.len()
-        );
-        for s in &report.servers {
-            let auth_desc = s
-                .redacted
-                .auth
-                .as_ref()
-                .map_or("none", |a| a.provider.as_str());
-            let _ = writeln!(
-                out,
-                concat!(
-                    "  {}\tkind={}\tendpoint={}\ttls={}\t",
-                    "compress={}\tread_only={}\tauth={}"
-                ),
-                s.name,
-                s.kind,
-                s.redacted.endpoint,
-                s.redacted.tls.as_str(),
-                s.redacted.compress.as_str(),
-                s.redacted.read_only,
-                auth_desc,
-            );
-        }
-    }
-    ExitCode::SUCCESS
-}
-
-#[derive(Debug, Serialize)]
-struct AuthCheckOutput {
-    ok: bool,
-    checks: Vec<AuthCheckReport>,
-}
-
-/// Dispatch `nnusctl auth check [--server NAME] [--config FILE]`.
-pub(crate) fn run_auth(
-    args: &[String],
-    out: &mut impl Write,
-    err: &mut impl Write,
-) -> ExitCode {
-    match args.first().map(String::as_str) {
-        Some("-h" | "--help") | None => {
-            let _ = writeln!(
-                out,
-                concat!(
-                    "Usage: nnusctl auth check [--server NAME] ",
-                    "[--config FILE] [--json]"
-                )
-            );
-            ExitCode::SUCCESS
-        }
-        Some("check") => run_auth_check(&args[1..], out, err),
-        Some(other) => {
-            let _ =
-                writeln!(err, "auth: unknown subcommand '{other}'");
-            ExitCode::from(2)
-        }
-    }
-}
-
-fn run_auth_check(
-    args: &[String],
-    out: &mut impl Write,
-    err: &mut impl Write,
-) -> ExitCode {
-    let mut server_opt: Option<String> = None;
-    let mut config_opt: Option<PathBuf> = None;
-    let mut json = false;
-    let mut i = 0usize;
-
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => {
-                let _ = writeln!(
-                    out,
-                    concat!(
-                        "Usage: nnusctl auth check [--server NAME] ",
-                        "[--config FILE] [--json]"
-                    )
-                );
-                return ExitCode::SUCCESS;
-            }
-            "--json" => json = true,
-            "--server" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "auth check: --server requires a name"
-                    );
-                    return ExitCode::from(2);
-                };
-                server_opt = Some(v.clone());
-            }
-            "--config" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "auth check: --config requires a path"
-                    );
-                    return ExitCode::from(2);
-                };
-                config_opt = Some(PathBuf::from(v));
-            }
-            other if other.starts_with("--config=") => {
-                let v = &other["--config=".len()..];
-                if v.is_empty() {
-                    let _ = writeln!(
-                        err,
-                        "auth check: --config requires a path"
-                    );
-                    return ExitCode::from(2);
-                }
-                config_opt = Some(PathBuf::from(v));
-            }
-            other => {
-                let _ = writeln!(
-                    err,
-                    "auth check: unknown option '{other}'"
-                );
-                return ExitCode::from(2);
-            }
-        }
-        i += 1;
-    }
-
-    let (_, _, runtime) = match load_runtime(config_opt.as_deref()) {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = writeln!(err, "auth check: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let targets: Vec<String> = if let Some(name) = server_opt {
-        vec![name]
-    } else {
-        runtime
-            .config()
-            .servers
-            .iter()
-            .filter(|(_, srv)| srv.auth.is_some())
-            .map(|(name, _)| name.clone())
-            .collect()
-    };
-
-    let rt = match build_runtime() {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = writeln!(err, "auth check: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let creds = runtime.credentials();
-    let checks: Vec<AuthCheckReport> = rt.block_on(async {
-        let mut results = Vec::with_capacity(targets.len());
-        for name in &targets {
-            results.push(creds.check_server(name).await);
-        }
-        results
-    });
-
-    let all_ok = checks.iter().all(|c| c.ok);
-    let output = AuthCheckOutput { ok: all_ok, checks };
-
-    if json {
-        if let Err(e) =
-            serde_json::to_writer_pretty(&mut *out, &output)
-        {
-            let _ = writeln!(err, "auth check: {e}");
-            return ExitCode::FAILURE;
-        }
-        let _ = writeln!(out);
-    } else if output.checks.is_empty() {
-        let _ = writeln!(
-            out,
-            "no authenticated servers configured in config.toml"
-        );
-    } else {
-        for c in &output.checks {
-            let prov = c.provider.as_deref().unwrap_or("none");
-            let mode =
-                c.mode.map_or("none", nnus_core::AuthMode::as_str);
-            let user_str = c.username_mask.as_deref().unwrap_or("-");
-            if let Some(ref e) = c.error {
-                let _ = writeln!(
-                    out,
-                    concat!(
-                        "{}\tprovider={}\tmode={}\tok=false\t",
-                        "user={}\terror={}"
-                    ),
-                    c.server, prov, mode, user_str, e
-                );
-            } else {
-                let _ = writeln!(
-                    out,
-                    concat!(
-                        "{}\tprovider={}\tmode={}\tok=true\t",
-                        "user={}"
-                    ),
-                    c.server, prov, mode, user_str
-                );
-            }
-        }
-    }
-
-    if all_ok {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
 }
 
 /// Dispatch `nnusctl server list|test|browse [OPTIONS]`.
@@ -563,10 +193,10 @@ fn run_server_list(
     let mut db_opt: Option<PathBuf> = None;
     let mut config_opt: Option<PathBuf> = None;
     let mut json = false;
-    let mut i = 0usize;
+    let mut cur = ArgCursor::new("server list", args);
 
-    while i < args.len() {
-        match args[i].as_str() {
+    loop {
+        match next_opt!(cur, err) {
             "-h" | "--help" => {
                 let _ = writeln!(
                     out,
@@ -579,39 +209,16 @@ fn run_server_list(
             }
             "--json" => json = true,
             "--db" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "server list: --db requires a path"
-                    );
-                    return ExitCode::from(2);
-                };
-                db_opt = Some(PathBuf::from(v));
+                db_opt = Some(take_opt!(cur.path("--db"), err));
             }
             "--config" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "server list: --config requires a path"
-                    );
-                    return ExitCode::from(2);
-                };
-                config_opt = Some(PathBuf::from(v));
+                config_opt =
+                    Some(take_opt!(cur.path("--config"), err));
             }
-            other => {
-                let _ = writeln!(
-                    err,
-                    "server list: unknown option '{other}'"
-                );
-                return ExitCode::from(2);
-            }
+            other => return usage_error(err, cur.unknown(other)),
         }
-        i += 1;
     }
+    take_opt!(cur.finish(), err);
 
     let (_, _, runtime) = match load_runtime(config_opt.as_deref()) {
         Ok(v) => v,
@@ -759,10 +366,10 @@ fn run_server_test(
     let mut db_opt: Option<PathBuf> = None;
     let mut endpoint_opt: Option<String> = None;
     let mut json = false;
-    let mut i = 0usize;
+    let mut cur = ArgCursor::new("server test", args);
 
-    while i < args.len() {
-        match args[i].as_str() {
+    loop {
+        match next_opt!(cur, err) {
             "-h" | "--help" => {
                 let _ = writeln!(
                     out,
@@ -776,52 +383,23 @@ fn run_server_test(
             }
             "--json" => json = true,
             "--server" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "server test: --server requires a name"
-                    );
-                    return ExitCode::from(2);
-                };
-                server_opt = Some(v.clone());
+                server_opt = Some(
+                    take_opt!(cur.non_empty("--server"), err)
+                        .to_owned(),
+                );
             }
             "--config" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "server test: --config requires a path"
-                    );
-                    return ExitCode::from(2);
-                };
-                config_opt = Some(PathBuf::from(v));
+                config_opt =
+                    Some(take_opt!(cur.path("--config"), err));
             }
             "--db" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "server test: --db requires a path"
-                    );
-                    return ExitCode::from(2);
-                };
-                db_opt = Some(PathBuf::from(v));
+                db_opt = Some(take_opt!(cur.path("--db"), err));
             }
             "--endpoint" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "server test: --endpoint requires HOST:PORT"
-                    );
-                    return ExitCode::from(2);
-                };
-                endpoint_opt = Some(v.clone());
+                endpoint_opt = Some(
+                    take_opt!(cur.non_empty("--endpoint"), err)
+                        .to_owned(),
+                );
             }
             other
                 if !other.starts_with('-')
@@ -829,16 +407,10 @@ fn run_server_test(
             {
                 server_opt = Some(other.to_owned());
             }
-            other => {
-                let _ = writeln!(
-                    err,
-                    "server test: unknown option '{other}'"
-                );
-                return ExitCode::from(2);
-            }
+            other => return usage_error(err, cur.unknown(other)),
         }
-        i += 1;
     }
+    take_opt!(cur.finish(), err);
 
     let Some(server_name) = server_opt else {
         let _ = writeln!(err, "server test: --server NAME required");
@@ -940,10 +512,10 @@ fn run_server_browse(
     let mut limit = DEFAULT_BROWSE_LIMIT;
     let mut refresh = false;
     let mut json = false;
-    let mut i = 0usize;
+    let mut cur = ArgCursor::new("server browse", args);
 
-    while i < args.len() {
-        match args[i].as_str() {
+    loop {
+        match next_opt!(cur, err) {
             "-h" | "--help" => {
                 let _ = writeln!(
                     out,
@@ -960,103 +532,37 @@ fn run_server_browse(
             "--json" => json = true,
             "--refresh" => refresh = true,
             "--server" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "server browse: --server requires a name"
-                    );
-                    return ExitCode::from(2);
-                };
-                server_opt = Some(v.clone());
+                server_opt = Some(
+                    take_opt!(cur.non_empty("--server"), err)
+                        .to_owned(),
+                );
             }
             "--config" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "server browse: --config requires a path"
-                    );
-                    return ExitCode::from(2);
-                };
-                config_opt = Some(PathBuf::from(v));
+                config_opt =
+                    Some(take_opt!(cur.path("--config"), err));
             }
             "--db" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "server browse: --db requires a path"
-                    );
-                    return ExitCode::from(2);
-                };
-                db_opt = Some(PathBuf::from(v));
+                db_opt = Some(take_opt!(cur.path("--db"), err));
             }
             "--endpoint" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "server browse: --endpoint requires HOST:PORT"
-                    );
-                    return ExitCode::from(2);
-                };
-                endpoint_opt = Some(v.clone());
+                endpoint_opt = Some(
+                    take_opt!(cur.non_empty("--endpoint"), err)
+                        .to_owned(),
+                );
             }
             "--pattern" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = writeln!(
-                        err,
-                        "server browse: --pattern requires text"
-                    );
-                    return ExitCode::from(2);
-                };
-                pattern = Some(v.clone());
+                pattern = Some(
+                    take_opt!(cur.value("--pattern"), err).to_owned(),
+                );
             }
             "--offset" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = writeln!(
-                        err,
-                        "server browse: --offset requires an integer"
-                    );
-                    return ExitCode::from(2);
-                };
-                match v.parse::<usize>() {
-                    Ok(n) => offset = n,
-                    Err(_) => {
-                        let _ = writeln!(
-                            err,
-                            "server browse: invalid --offset '{v}'"
-                        );
-                        return ExitCode::from(2);
-                    }
-                }
+                offset = take_opt!(cur.parse("--offset"), err);
             }
             "--limit" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = writeln!(
-                        err,
-                        "server browse: --limit requires an integer"
-                    );
-                    return ExitCode::from(2);
-                };
-                match v.parse::<usize>() {
-                    Ok(n) if n > 0 => limit = n,
-                    _ => {
-                        let _ = writeln!(
-                            err,
-                            "server browse: invalid --limit '{v}'"
-                        );
-                        return ExitCode::from(2);
-                    }
-                }
+                limit = take_opt!(
+                    cur.parse_positive_usize("--limit"),
+                    err
+                );
             }
             other
                 if !other.starts_with('-')
@@ -1064,16 +570,10 @@ fn run_server_browse(
             {
                 server_opt = Some(other.to_owned());
             }
-            other => {
-                let _ = writeln!(
-                    err,
-                    "server browse: unknown option '{other}'"
-                );
-                return ExitCode::from(2);
-            }
+            other => return usage_error(err, cur.unknown(other)),
         }
-        i += 1;
     }
+    take_opt!(cur.finish(), err);
 
     let Some(server_name) = server_opt else {
         let _ =
@@ -1124,13 +624,14 @@ fn run_server_browse(
                 return ExitCode::FAILURE;
             }
         };
-        let writer = match StoreWriter::open(&db) {
-            Ok(w) => w,
-            Err(e) => {
-                let _ = writeln!(err, "server browse: {e}");
-                return ExitCode::FAILURE;
-            }
-        };
+        let writer =
+            match crate::lock::open_writer(db_opt.as_deref(), &db) {
+                Ok(w) => w,
+                Err(e) => {
+                    let _ = writeln!(err, "server browse: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
         let res = rt.block_on(sync_nntp_active_list(
             &writer, &resolved, None,
         ));

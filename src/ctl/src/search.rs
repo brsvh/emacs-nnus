@@ -24,8 +24,10 @@ use nnus_core::{Aid, GroupId, ServerId, XdgPaths};
 use nnus_index::{
     SearchIndex, SearchMode, SearchRequest, SearchScope,
 };
-use nnus_store::{StoreReader, StoreWriter};
+use nnus_store::StoreReader;
 use serde::Serialize;
+
+use crate::args::{ArgCursor, next_opt, take_opt, usage_error};
 
 #[derive(Debug, Serialize)]
 struct SearchHitJson {
@@ -65,42 +67,6 @@ fn resolve_db_and_index(
     Ok((db_path, idx_path))
 }
 
-fn parse_path_arg(
-    rest: &[String],
-    idx: &mut usize,
-    flag: &str,
-) -> Result<PathBuf, String> {
-    let arg = rest[*idx].as_str();
-    let val = if let Some(v) = arg.strip_prefix(&format!("{flag}=")) {
-        v
-    } else {
-        *idx += 1;
-        rest.get(*idx).map(String::as_str).unwrap_or("")
-    };
-    if val.is_empty() {
-        return Err(format!("option '{flag}' requires a path"));
-    }
-    Ok(PathBuf::from(val))
-}
-
-fn parse_str_arg(
-    rest: &[String],
-    idx: &mut usize,
-    flag: &str,
-) -> Result<String, String> {
-    let arg = rest[*idx].as_str();
-    let val = if let Some(v) = arg.strip_prefix(&format!("{flag}=")) {
-        v
-    } else {
-        *idx += 1;
-        rest.get(*idx).map(String::as_str).unwrap_or("")
-    };
-    if val.trim().is_empty() {
-        return Err(format!("option '{flag}' requires a value"));
-    }
-    Ok(val.to_owned())
-}
-
 pub(crate) fn run_search(
     rest: &[String],
     out: &mut impl Write,
@@ -113,11 +79,10 @@ pub(crate) fn run_search(
     let mut db: Option<PathBuf> = None;
     let mut index_dir: Option<PathBuf> = None;
     let mut json = false;
-    let mut idx = 0usize;
+    let mut cur = ArgCursor::new("nnusctl search", rest);
 
-    while idx < rest.len() {
-        let arg = rest[idx].as_str();
-        match arg {
+    loop {
+        match next_opt!(cur, err) {
             "-h" | "--help" => {
                 let _ = writeln!(
                     out,
@@ -131,127 +96,44 @@ pub(crate) fn run_search(
                 return ExitCode::SUCCESS;
             }
             "--json" => json = true,
-            "--db" => match parse_path_arg(rest, &mut idx, "--db") {
-                Ok(p) => db = Some(p),
-                Err(m) => {
-                    let _ = writeln!(err, "nnusctl search: {m}");
-                    return ExitCode::from(2);
-                }
-            },
-            _ if arg.starts_with("--db=") => {
-                match parse_path_arg(rest, &mut idx, "--db") {
-                    Ok(p) => db = Some(p),
-                    Err(m) => {
-                        let _ = writeln!(err, "nnusctl search: {m}");
-                        return ExitCode::from(2);
-                    }
-                }
-            }
+            "--db" => db = Some(take_opt!(cur.path("--db"), err)),
             "--index-dir" => {
-                match parse_path_arg(rest, &mut idx, "--index-dir") {
-                    Ok(p) => index_dir = Some(p),
-                    Err(m) => {
-                        let _ = writeln!(err, "nnusctl search: {m}");
-                        return ExitCode::from(2);
-                    }
-                }
-            }
-            _ if arg.starts_with("--index-dir=") => {
-                match parse_path_arg(rest, &mut idx, "--index-dir") {
-                    Ok(p) => index_dir = Some(p),
-                    Err(m) => {
-                        let _ = writeln!(err, "nnusctl search: {m}");
-                        return ExitCode::from(2);
-                    }
-                }
+                index_dir =
+                    Some(take_opt!(cur.path("--index-dir"), err));
             }
             "--group" => {
-                match parse_str_arg(rest, &mut idx, "--group") {
-                    Ok(g) => group_specs.push(g),
-                    Err(m) => {
-                        let _ = writeln!(err, "nnusctl search: {m}");
-                        return ExitCode::from(2);
-                    }
+                let g = take_opt!(cur.non_empty("--group"), err);
+                if g.trim().is_empty() {
+                    return usage_error(
+                        err,
+                        "nnusctl search: --group requires a value",
+                    );
                 }
-            }
-            _ if arg.starts_with("--group=") => {
-                match parse_str_arg(rest, &mut idx, "--group") {
-                    Ok(g) => group_specs.push(g),
-                    Err(m) => {
-                        let _ = writeln!(err, "nnusctl search: {m}");
-                        return ExitCode::from(2);
-                    }
-                }
+                group_specs.push(g.to_owned());
             }
             "--server" => {
-                match parse_str_arg(rest, &mut idx, "--server") {
-                    Ok(s) => server_spec = Some(s),
-                    Err(m) => {
-                        let _ = writeln!(err, "nnusctl search: {m}");
-                        return ExitCode::from(2);
-                    }
+                let s = take_opt!(cur.non_empty("--server"), err);
+                if s.trim().is_empty() {
+                    return usage_error(
+                        err,
+                        "nnusctl search: --server requires a value",
+                    );
                 }
-            }
-            _ if arg.starts_with("--server=") => {
-                match parse_str_arg(rest, &mut idx, "--server") {
-                    Ok(s) => server_spec = Some(s),
-                    Err(m) => {
-                        let _ = writeln!(err, "nnusctl search: {m}");
-                        return ExitCode::from(2);
-                    }
-                }
+                server_spec = Some(s.to_owned());
             }
             "--limit" => {
-                let val =
-                    match parse_str_arg(rest, &mut idx, "--limit") {
-                        Ok(v) => v,
-                        Err(m) => {
-                            let _ =
-                                writeln!(err, "nnusctl search: {m}");
-                            return ExitCode::from(2);
-                        }
-                    };
-                match val.parse::<usize>() {
-                    Ok(n) if n > 0 => limit = n,
-                    _ => {
-                        let _ = writeln!(
-                            err,
-                            concat!(
-                                "nnusctl search: '--limit' must ",
-                                "be positive"
-                            )
-                        );
-                        return ExitCode::from(2);
-                    }
-                }
-            }
-            _ if arg.starts_with("--limit=") => {
-                let val = &arg["--limit=".len()..];
-                match val.parse::<usize>() {
-                    Ok(n) if n > 0 => limit = n,
-                    _ => {
-                        let _ = writeln!(
-                            err,
-                            concat!(
-                                "nnusctl search: '--limit' must ",
-                                "be positive"
-                            )
-                        );
-                        return ExitCode::from(2);
-                    }
-                }
+                limit = take_opt!(
+                    cur.parse_positive_usize("--limit"),
+                    err
+                );
             }
             other if other.starts_with("--") => {
-                let _ = writeln!(
-                    err,
-                    "nnusctl search: unrecognized option '{other}'"
-                );
-                return ExitCode::from(2);
+                return usage_error(err, cur.unknown(other));
             }
             pos => query_parts.push(pos.to_owned()),
         }
-        idx += 1;
     }
+    take_opt!(cur.finish(), err);
 
     let query = query_parts.join(" ");
     if query.trim().is_empty() {
@@ -467,62 +349,27 @@ pub(crate) fn run_index(
     let mut index_dir: Option<PathBuf> = None;
     let mut force_merge = false;
     let mut json = false;
-    let mut idx = 1usize;
+    let mut cur = ArgCursor::new("nnusctl index", &rest[1..]);
 
-    while idx < rest.len() {
-        let arg = rest[idx].as_str();
-        match arg {
+    loop {
+        match next_opt!(cur, err) {
             "-h" | "--help" => {
                 print_index_help(out);
                 return ExitCode::SUCCESS;
             }
             "--json" => json = true,
             "--force-merge" => force_merge = true,
-            "--db" => match parse_path_arg(rest, &mut idx, "--db") {
-                Ok(p) => db = Some(p),
-                Err(m) => {
-                    let _ = writeln!(err, "nnusctl index: {m}");
-                    return ExitCode::from(2);
-                }
-            },
-            _ if arg.starts_with("--db=") => {
-                match parse_path_arg(rest, &mut idx, "--db") {
-                    Ok(p) => db = Some(p),
-                    Err(m) => {
-                        let _ = writeln!(err, "nnusctl index: {m}");
-                        return ExitCode::from(2);
-                    }
-                }
-            }
+            "--db" => db = Some(take_opt!(cur.path("--db"), err)),
             "--index-dir" => {
-                match parse_path_arg(rest, &mut idx, "--index-dir") {
-                    Ok(p) => index_dir = Some(p),
-                    Err(m) => {
-                        let _ = writeln!(err, "nnusctl index: {m}");
-                        return ExitCode::from(2);
-                    }
-                }
+                index_dir =
+                    Some(take_opt!(cur.path("--index-dir"), err));
             }
-            _ if arg.starts_with("--index-dir=") => {
-                match parse_path_arg(rest, &mut idx, "--index-dir") {
-                    Ok(p) => index_dir = Some(p),
-                    Err(m) => {
-                        let _ = writeln!(err, "nnusctl index: {m}");
-                        return ExitCode::from(2);
-                    }
-                }
-            }
-            other => {
-                let _ = writeln!(
-                    err,
-                    "nnusctl index {sub}: unknown option '{other}'"
-                );
-                return ExitCode::from(2);
-            }
+            other => return usage_error(err, cur.unknown(other)),
         }
-        idx += 1;
     }
+    take_opt!(cur.finish(), err);
 
+    let explicit_db = db.clone();
     let (db_path, idx_path) =
         match resolve_db_and_index(db, index_dir) {
             Ok(pair) => pair,
@@ -626,7 +473,10 @@ pub(crate) fn run_index(
                 }
             };
             if rep.applied_seq > 0
-                && let Ok(writer) = StoreWriter::open(&db_path)
+                && let Ok(writer) = crate::lock::open_writer(
+                    explicit_db.as_deref(),
+                    &db_path,
+                )
             {
                 let _ = writer.prune_index_queue(rep.applied_seq);
                 let _ = writer.shutdown();
@@ -681,7 +531,10 @@ pub(crate) fn run_index(
                 }
             };
             if rep.applied_seq > 0
-                && let Ok(writer) = StoreWriter::open(&db_path)
+                && let Ok(writer) = crate::lock::open_writer(
+                    explicit_db.as_deref(),
+                    &db_path,
+                )
             {
                 let _ = writer.prune_index_queue(rep.applied_seq);
                 let _ = writer.shutdown();

@@ -20,23 +20,15 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use nnus_core::XdgPaths;
 use nnus_nntp::VerbAudit;
 use nnus_store::{
-    GroupDescription, LEVEL_SUBSCRIBED_MAX, StoreReader, StoreWriter,
+    GroupDescription, LEVEL_SUBSCRIBED_MAX, StoreReader,
     is_group_subscribed, validate_group_level,
 };
 use serde::Serialize;
 
-fn resolve_db_path(
-    explicit: Option<&Path>,
-) -> Result<PathBuf, String> {
-    if let Some(p) = explicit {
-        return Ok(p.to_path_buf());
-    }
-    let paths = XdgPaths::from_env().map_err(|e| e.to_string())?;
-    Ok(paths.meta_db)
-}
+use crate::args::{ArgCursor, next_opt, take_opt, usage_error};
+use crate::server::resolve_db_path;
 
 fn print_group_help(out: &mut impl Write) {
     let _ = writeln!(out, "Usage: nnusctl group COMMAND [ARGS]");
@@ -123,10 +115,10 @@ fn run_group_list(
     let mut with_counts = true;
     let mut db_path: Option<PathBuf> = None;
     let mut json = false;
-    let mut i = 0;
+    let mut cur = ArgCursor::new("group list", args);
 
-    while i < args.len() {
-        match args[i].as_str() {
+    loop {
+        match next_opt!(cur, err) {
             "-h" | "--help" => {
                 let _ = writeln!(
                     out,
@@ -142,51 +134,26 @@ fn run_group_list(
             "--with-counts" => with_counts = true,
             "--no-counts" => with_counts = false,
             "--max-level" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = writeln!(
-                        err,
-                        "group list: --max-level requires 1..=9"
-                    );
-                    return ExitCode::from(2);
-                };
-                match v
-                    .parse::<i64>()
-                    .ok()
-                    .and_then(|n| validate_group_level(n).ok())
-                {
-                    Some(lv) => max_level = lv,
-                    None => {
-                        let _ = writeln!(
+                let n: i64 = take_opt!(cur.parse("--max-level"), err);
+                match validate_group_level(n) {
+                    Ok(lv) => max_level = lv,
+                    Err(_) => {
+                        return usage_error(
                             err,
-                            "group list: invalid level '{v}' (1..=9)"
+                            format!(
+                                "group list: bad level '{n}' (1..=9)"
+                            ),
                         );
-                        return ExitCode::from(2);
                     }
                 }
             }
             "--db" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "group list: --db requires path"
-                    );
-                    return ExitCode::from(2);
-                };
-                db_path = Some(PathBuf::from(v));
+                db_path = Some(take_opt!(cur.path("--db"), err));
             }
-            other => {
-                let _ = writeln!(
-                    err,
-                    "group list: unknown option '{other}'"
-                );
-                return ExitCode::from(2);
-            }
+            other => return usage_error(err, cur.unknown(other)),
         }
-        i += 1;
     }
+    take_opt!(cur.finish(), err);
 
     let db = match resolve_db_path(db_path.as_deref()) {
         Ok(p) => p,
@@ -249,10 +216,10 @@ fn run_group_level(
     let mut server_name: Option<String> = None;
     let mut db_path: Option<PathBuf> = None;
     let mut json = false;
-    let mut i = 0;
+    let mut cur = ArgCursor::new("group level", args);
 
-    while i < args.len() {
-        match args[i].as_str() {
+    loop {
+        match next_opt!(cur, err) {
             "-h" | "--help" => {
                 let _ = writeln!(
                     out,
@@ -265,37 +232,21 @@ fn run_group_level(
             }
             "--json" => json = true,
             "--server" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "group level: --server requires name"
-                    );
-                    return ExitCode::from(2);
-                };
-                server_name = Some(v.clone());
+                server_name = Some(
+                    take_opt!(cur.non_empty("--server"), err)
+                        .to_owned(),
+                );
             }
             "--db" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "group level: --db requires path"
-                    );
-                    return ExitCode::from(2);
-                };
-                db_path = Some(PathBuf::from(v));
+                db_path = Some(take_opt!(cur.path("--db"), err));
             }
             arg if !arg.starts_with('-') => {
                 if group_spec.is_none() {
                     if arg.is_empty() {
-                        let _ = writeln!(
+                        return usage_error(
                             err,
-                            "group level: GROUP must not be empty"
+                            "group level: GROUP must not be empty",
                         );
-                        return ExitCode::from(2);
                     }
                     group_spec = Some(arg.to_owned());
                 } else if level_spec.is_none() {
@@ -306,35 +257,31 @@ fn run_group_level(
                     {
                         Some(lv) => level_spec = Some(lv),
                         None => {
-                            let _ = writeln!(
+                            return usage_error(
                                 err,
-                                concat!(
-                                    "group level: invalid level ",
-                                    "'{}' (1..=9)"
+                                format!(
+                                    concat!(
+                                        "group level: invalid level ",
+                                        "'{arg}' (1..=9)"
+                                    ),
+                                    arg = arg
                                 ),
-                                arg
                             );
-                            return ExitCode::from(2);
                         }
                     }
                 } else {
-                    let _ = writeln!(
+                    return usage_error(
                         err,
-                        "group level: unexpected argument '{arg}'"
+                        format!(
+                            "group level: unexpected argument '{arg}'"
+                        ),
                     );
-                    return ExitCode::from(2);
                 }
             }
-            other => {
-                let _ = writeln!(
-                    err,
-                    "group level: unknown option '{other}'"
-                );
-                return ExitCode::from(2);
-            }
+            other => return usage_error(err, cur.unknown(other)),
         }
-        i += 1;
     }
+    take_opt!(cur.finish(), err);
 
     let (Some(spec), Some(level)) = (group_spec, level_spec) else {
         let _ = writeln!(
@@ -377,13 +324,14 @@ fn run_group_level(
     };
     drop(reader);
 
-    let writer = match StoreWriter::open(&db) {
-        Ok(w) => w,
-        Err(e) => {
-            let _ = writeln!(err, "group level: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let writer =
+        match crate::lock::open_writer(db_path.as_deref(), &db) {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = writeln!(err, "group level: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
     let prev = match writer.set_group_level(gid, level) {
         Ok(p) => p,
         Err(e) => {
@@ -475,10 +423,10 @@ fn run_group_describe(
     let mut refresh = false;
     let mut db_path: Option<PathBuf> = None;
     let mut json = false;
-    let mut i = 0;
+    let mut cur = ArgCursor::new("group describe", args);
 
-    while i < args.len() {
-        match args[i].as_str() {
+    loop {
+        match next_opt!(cur, err) {
             "-h" | "--help" => {
                 let _ = writeln!(
                     out,
@@ -494,75 +442,34 @@ fn run_group_describe(
             "--json" => json = true,
             "--refresh" => refresh = true,
             "--server" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "group describe: --server requires name"
-                    );
-                    return ExitCode::from(2);
-                };
-                server_name = Some(v.clone());
+                server_name = Some(
+                    take_opt!(cur.non_empty("--server"), err)
+                        .to_owned(),
+                );
             }
             "--group" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "group describe: --group requires name"
-                    );
-                    return ExitCode::from(2);
-                };
-                group_name = Some(v.clone());
+                group_name = Some(
+                    take_opt!(cur.non_empty("--group"), err)
+                        .to_owned(),
+                );
             }
             "--endpoint" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "group describe: --endpoint requires value"
-                    );
-                    return ExitCode::from(2);
-                };
-                endpoint = Some(v.clone());
+                endpoint = Some(
+                    take_opt!(cur.non_empty("--endpoint"), err)
+                        .to_owned(),
+                );
             }
             "--config" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "group describe: --config requires path"
-                    );
-                    return ExitCode::from(2);
-                };
-                config_opt = Some(PathBuf::from(v));
+                config_opt =
+                    Some(take_opt!(cur.path("--config"), err));
             }
             "--db" => {
-                i += 1;
-                let Some(v) = args.get(i).filter(|v| !v.is_empty())
-                else {
-                    let _ = writeln!(
-                        err,
-                        "group describe: --db requires path"
-                    );
-                    return ExitCode::from(2);
-                };
-                db_path = Some(PathBuf::from(v));
+                db_path = Some(take_opt!(cur.path("--db"), err));
             }
-            other => {
-                let _ = writeln!(
-                    err,
-                    "group describe: unknown option '{other}'"
-                );
-                return ExitCode::from(2);
-            }
+            other => return usage_error(err, cur.unknown(other)),
         }
-        i += 1;
     }
+    take_opt!(cur.finish(), err);
 
     let started = Instant::now();
     let db = match resolve_db_path(db_path.as_deref()) {
@@ -623,13 +530,14 @@ fn run_group_describe(
                 return ExitCode::FAILURE;
             }
         };
-        let writer = match StoreWriter::open(&db) {
-            Ok(w) => w,
-            Err(e) => {
-                let _ = writeln!(err, "group describe: {e}");
-                return ExitCode::FAILURE;
-            }
-        };
+        let writer =
+            match crate::lock::open_writer(db_path.as_deref(), &db) {
+                Ok(w) => w,
+                Err(e) => {
+                    let _ = writeln!(err, "group describe: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
         let res = rt.block_on(
             nnus_sync::fetch_nntp_descriptions_configured(
                 &writer,
