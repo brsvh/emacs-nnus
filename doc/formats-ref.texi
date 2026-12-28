@@ -167,7 +167,7 @@ initialization seeds three keys in @code{meta}
 (@code{schema_version = 1}, @code{marks_seq = 0},
 @code{index_seq_tail = 0}) and the built-in @code{local} server row.
 
-@subheading Active Runtime Tables (19 Tables)
+@subheading Active Runtime Tables (21 Tables)
 
 @table @code
 @item meta
@@ -311,25 +311,25 @@ locally.
 last_fetch INTEGER, next_fetch INTEGER, http_status INTEGER, error
 TEXT)}.  Stores HTTP conditional-@code{GET} validators, poll schedule,
 and exponential-backoff error state per feed group.
+
+@item keyword
+@code{(id INTEGER PRIMARY KEY, server INTEGER, name TEXT,
+UNIQUE(server, name))}.  Server-scoped registry of custom IMAP
+keywords and Gmail @code{X-GM-LABELS} names.
+
+@item group_article_kw
+@code{(grp, epoch, artnum, kw, PRIMARY KEY (grp, epoch, artnum, kw))
+WITHOUT ROWID, STRICT}.  Associates custom IMAP keywords and Gmail
+labels with active-epoch @code{group_article} rows.
 @end table
 
-@subheading Schema-Reserved Tables (6 Tables, Inactive)
+@subheading Schema-Reserved Tables (4 Tables, Inactive)
 
-  The following 6 @code{STRICT} tables are created in @file{schema.sql}
+  The following 4 @code{STRICT} tables are created in @file{schema.sql}
 and checked by @command{nnusctl db verify}, but have no active runtime
 write paths in version @value{VERSION}:
 
 @table @code
-@item keyword
-@code{(id INTEGER PRIMARY KEY, server INTEGER, name TEXT,
-UNIQUE(server, name))}.  Schema-reserved in version @value{VERSION};
-inactive at runtime.
-
-@item group_article_kw
-@code{(grp, epoch, artnum, kw, PRIMARY KEY (grp, epoch, artnum, kw))
-WITHOUT ROWID, STRICT}.  Schema-reserved in version @value{VERSION};
-inactive at runtime.
-
 @item sync_oplog
 @code{(seq INTEGER PRIMARY KEY, grp, epoch, artnum, op, arg,
 base_modseq, state DEFAULT 0, tries DEFAULT 0, created, error)} with

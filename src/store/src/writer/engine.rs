@@ -726,6 +726,41 @@ impl WriterEngine {
             WriteCmd::CommitFeedPoll { commit, reply } => {
                 let _ = reply.send(self.commit_feed_poll(&commit));
             }
+            WriteCmd::UpdateImapMailboxParams {
+                server,
+                params,
+                reply,
+            } => {
+                let _ = reply.send(
+                    self.update_imap_mailbox_params(server, &params),
+                );
+            }
+            WriteCmd::BeginImapUidvalidityReset {
+                group,
+                new_uidvalidity,
+                now,
+                reply,
+            } => {
+                let _ =
+                    reply.send(self.begin_imap_uidvalidity_reset(
+                        group,
+                        new_uidvalidity,
+                        now,
+                    ));
+            }
+            WriteCmd::CommitImapSyncBatch { batch, reply } => {
+                let _ =
+                    reply.send(self.commit_imap_sync_batch(&batch));
+            }
+            WriteCmd::PruneImapOrphanEpochs {
+                group,
+                cutoff_unix,
+                reply,
+            } => {
+                let _ = reply.send(
+                    self.prune_imap_orphan_epochs(group, cutoff_unix),
+                );
+            }
             WriteCmd::ForgetArticleHeaders { aids, reply } => {
                 let _ =
                     reply.send(self.forget_article_headers(&aids));

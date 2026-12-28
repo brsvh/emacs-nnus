@@ -22,6 +22,7 @@ mod feed;
 mod group;
 mod group_data;
 mod group_order;
+mod imap;
 mod lifecycle;
 mod maildir;
 mod marks;
@@ -54,6 +55,10 @@ use crate::marks::GlobalMarks;
 use crate::recovery::{RecoveryReport, recover_connection};
 use crate::schema::init_schema;
 
+pub use imap::{
+    ImapFlagChange, ImapNewMessage, ImapSyncBatch,
+    ImapSyncBatchResult,
+};
 pub use types::{
     ActiveGroupEntry, ArticleLocMigration, EpochRemapResult,
     ExpireBodyItem, FeedGroupUpsert, FeedNewEntry, FeedPollCommit,

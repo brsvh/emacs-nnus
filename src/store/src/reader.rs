@@ -18,6 +18,7 @@
 mod article;
 mod feed;
 mod group;
+mod imap;
 mod index;
 mod maildir;
 mod marks;
@@ -36,6 +37,7 @@ use rusqlite::{Connection, OpenFlags};
 use crate::StoreError;
 use crate::schema::apply_pragmas;
 
+pub use imap::{ImapArticleLocation, ImapGroupSyncState};
 pub use types::{
     AgentFetchCandidate, ArticleLocHint, ArticleLocRow,
     ArticleOrigin, ArticleRecord, ArticleRevRow, BodyLocator,

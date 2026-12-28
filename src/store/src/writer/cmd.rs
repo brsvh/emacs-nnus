@@ -21,6 +21,7 @@ use nnus_core::{Aid, Epoch, GroupId, PackId, ServerId};
 use roaring::RoaringBitmap;
 use rusqlite::Transaction;
 
+use super::imap::{ImapSyncBatch, ImapSyncBatchResult};
 use super::types::{
     ActiveGroupEntry, ArticleLocMigration, EpochRemapResult,
     ExpireBodyItem, FeedGroupUpsert, FeedPollCommit,
@@ -411,6 +412,26 @@ pub(super) enum WriteCmd {
     CommitFeedPoll {
         commit: Box<FeedPollCommit>,
         reply: Reply<FeedPollCommitResult>,
+    },
+    UpdateImapMailboxParams {
+        server: ServerId,
+        params: Vec<(String, String)>,
+        reply: Reply<usize>,
+    },
+    BeginImapUidvalidityReset {
+        group: GroupId,
+        new_uidvalidity: u32,
+        now: i64,
+        reply: Reply<Epoch>,
+    },
+    CommitImapSyncBatch {
+        batch: Box<ImapSyncBatch>,
+        reply: Reply<ImapSyncBatchResult>,
+    },
+    PruneImapOrphanEpochs {
+        group: GroupId,
+        cutoff_unix: i64,
+        reply: Reply<usize>,
     },
     ForgetArticleHeaders {
         aids: Vec<Aid>,
