@@ -168,6 +168,15 @@ EXTRA_DIST = \
 	src/store/src/lib.rs \
 	src/store/src/marks.rs \
 	src/store/src/reader.rs \
+	src/store/src/reader/article.rs \
+	src/store/src/reader/group.rs \
+	src/store/src/reader/index.rs \
+	src/store/src/reader/marks.rs \
+	src/store/src/reader/pack.rs \
+	src/store/src/reader/server.rs \
+	src/store/src/reader/topic.rs \
+	src/store/src/reader/types.rs \
+	src/store/src/reader/verify.rs \
 	src/store/src/recovery.rs \
 	src/store/src/schema.rs \
 	src/store/src/schema.sql \
