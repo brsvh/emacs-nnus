@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use nnus_core::{Aid, GroupId, ServerId};
 use nnus_index::{
-    IndexError, SearchIndex, SearchMode, SearchOutcome,
+    AidFilter, IndexError, SearchIndex, SearchMode, SearchOutcome,
     SearchRequest, SearchScope, parse_search_query,
 };
 use nnus_proto::{
@@ -39,7 +39,6 @@ use nnus_store::{
 use nnus_thread::{
     HeaderSlab, SUMMARY_COLS, SortOrder, ThreadSnapshot, ViewMode,
 };
-use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
@@ -502,7 +501,7 @@ pub(crate) fn evaluate_within_view_blocking(
     state: &ServerState,
     query: &str,
     mode: SearchMode,
-    within_aids: RoaringBitmap,
+    within_aids: AidFilter,
 ) -> Result<SearchOutcome, (RpcErrorCode, String)> {
     let _ = parse_search_query(query).map_err(map_index_err)?;
     let idx = get_or_open_search_index(state)?;

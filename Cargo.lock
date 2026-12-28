@@ -1157,7 +1157,6 @@ dependencies = [
  "nnus-store",
  "nnus-sync",
  "nnus-thread",
- "roaring",
  "serde",
  "serde_json",
  "tokio",

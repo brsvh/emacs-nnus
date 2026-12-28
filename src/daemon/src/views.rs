@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nnus_core::{Aid, GroupId, ServerId};
-use nnus_index::SearchMode;
+use nnus_index::{AidFilter, SearchMode};
 use nnus_proto::{
     MarkOpWire, MarkScopeWire, MarksApplyParams, MarksApplyResult,
     RawFrame, RpcErrorCode, SearchScopeWire, TargetsWire,
@@ -57,7 +57,6 @@ use nnus_thread::{
     thread_step_down, thread_step_sibling, thread_step_up,
     thread_top_index, view_step, view_step_snapshot,
 };
-use roaring::RoaringBitmap;
 use serde_json::json;
 use tracing::warn;
 
@@ -670,20 +669,20 @@ impl ViewManager {
         g.ring.current_snapshot().map(|s| s.unread_count() as i64)
     }
 
-    /// Collect all real `aid`s in `view_id`'s active snapshot into a
-    /// [`RoaringBitmap`] for `within_view` search evaluation.
+    /// Collect all real `aid`s in `view_id`'s active snapshot into an
+    /// [`AidFilter`] for `within_view` search evaluation.
     pub(crate) fn real_aids_bitmap(
         &self,
         view_id: u64,
         session: &str,
-    ) -> Option<RoaringBitmap> {
+    ) -> Option<AidFilter> {
         let arc = self.get_owned(view_id, session)?;
         let g = match arc.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
         let snap = g.ring.current_snapshot()?;
-        let mut bm = RoaringBitmap::new();
+        let mut bm = AidFilter::new();
         for e in snap.entries() {
             if e.artnum > 0 {
                 bm.insert(e.aid);
@@ -4301,7 +4300,7 @@ async fn handle_limit_index_search(
         return response_frame(id, &res, Vec::new());
     }
 
-    let mut within = RoaringBitmap::new();
+    let mut within = AidFilter::new();
     for e in cur_snap.entries() {
         if e.artnum > 0 {
             within.insert(e.aid);

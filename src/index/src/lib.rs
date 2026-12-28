@@ -25,7 +25,7 @@ mod worker;
 
 pub use error::IndexError;
 pub use query::{
-    ParsedQuery, SearchMode, SearchOutcome, SearchRequest,
+    AidFilter, ParsedQuery, SearchMode, SearchOutcome, SearchRequest,
     SearchScope, parse_search_query,
 };
 pub use schema::{

@@ -66,6 +66,53 @@ pub enum SearchMode {
     HeadersOnly,
 }
 
+/// Opaque candidate `aid` filter set used to restrict search
+/// evaluation to an open view without exposing bitmap crate types to
+/// higher-layer callers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AidFilter(RoaringBitmap);
+
+impl AidFilter {
+    /// Construct an empty candidate filter.
+    #[must_use]
+    pub fn new() -> Self {
+        Self(RoaringBitmap::new())
+    }
+
+    /// Insert one article ID into the candidate set.
+    pub fn insert(&mut self, aid: u32) -> bool {
+        self.0.insert(aid)
+    }
+
+    /// Return `true` when `aid` is in the candidate set.
+    #[must_use]
+    pub fn contains(&self, aid: u32) -> bool {
+        self.0.contains(aid)
+    }
+
+    /// Return the number of candidate article IDs in the set.
+    #[must_use]
+    pub fn len(&self) -> u64 {
+        self.0.len()
+    }
+
+    /// Return `true` when the candidate set contains no article IDs.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) const fn as_bitmap(&self) -> &RoaringBitmap {
+        &self.0
+    }
+}
+
+impl FromIterator<u32> for AidFilter {
+    fn from_iter<T: IntoIterator<Item = u32>>(iter: T) -> Self {
+        Self(RoaringBitmap::from_iter(iter))
+    }
+}
+
 /// Request passed to [`crate::SearchIndex::search`].
 #[derive(Debug, Clone)]
 pub struct SearchRequest {
@@ -79,7 +126,7 @@ pub struct SearchRequest {
     pub limit: usize,
     /// Optional explicit set of candidate `aid`s (for `within_view`
     /// limit evaluation).
-    pub within_aids: Option<RoaringBitmap>,
+    pub within_aids: Option<AidFilter>,
 }
 
 impl SearchRequest {
@@ -908,11 +955,13 @@ pub(crate) fn execute_search(
         });
     }
 
+    let within_bm =
+        req.within_aids.as_ref().map(AidFilter::as_bitmap);
     let unindexed = count_unindexed(
         searcher,
         schema,
         &req.scope,
-        req.within_aids.as_ref(),
+        within_bm,
         need_body_tier,
     )?;
     let partial = unindexed > 0;
@@ -923,9 +972,7 @@ pub(crate) fn execute_search(
             base_q.as_ref(),
             &BoundedAidCollector {
                 limit,
-                include_filter: req
-                    .within_aids
-                    .as_ref()
+                include_filter: within_bm
                     .map(|b| Arc::new(b.clone())),
                 exclude_filter: None,
             },
@@ -954,7 +1001,7 @@ pub(crate) fn execute_search(
             reader,
             &parsed.branches[0],
             req.mode,
-            req.within_aids.as_ref(),
+            within_bm,
             limit,
             partial,
             unindexed,
@@ -978,7 +1025,7 @@ pub(crate) fn execute_search(
             &req.scope,
             scope_groups.as_deref(),
             req.mode,
-            req.within_aids.as_ref(),
+            within_bm,
             &mut cached_gm,
         )?;
         for (aid, date) in branch_dates {

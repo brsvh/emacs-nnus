@@ -1008,7 +1008,6 @@ mod tests {
         ExpireBodyItem, FetchedBodyUpdate, MarkOp, OverviewRow,
         PackMetaUpdate, StoreWriter,
     };
-    use roaring::RoaringBitmap;
 
     use super::*;
     use crate::query::SearchMode;
@@ -1267,7 +1266,7 @@ mod tests {
         );
 
         // 6. within_aids BodyOnly reports partial + unindexed.
-        let mut within = RoaringBitmap::new();
+        let mut within = crate::AidFilter::new();
         within.insert(u32::try_from(aid1).unwrap_or(0));
         within.insert(u32::try_from(aid2).unwrap_or(0));
         within.insert(u32::try_from(aid3).unwrap_or(0));
