@@ -74,6 +74,7 @@ EXTRA_DIST = \
 	src/core/src/error.rs \
 	src/core/src/ids.rs \
 	src/core/src/lib.rs \
+	src/core/src/pack.rs \
 	src/core/src/secret.rs \
 	src/core/src/time.rs \
 	src/core/src/xdg.rs \

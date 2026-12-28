@@ -93,7 +93,11 @@ pub(crate) fn open_or_init_reader(
     db_path: &Path,
 ) -> Result<StoreReader, (RpcErrorCode, String)> {
     if !db_path.exists() {
-        let writer = StoreWriter::open(db_path).map_err(|e| {
+        let writer = StoreWriter::open_with_pack_repair(
+            db_path,
+            Some(Arc::new(nnus_pack::PackFsckRepairer)),
+        )
+        .map_err(|e| {
             (
                 RpcErrorCode::StoreError,
                 format!("failed initializing store: {e}"),
@@ -1125,8 +1129,13 @@ pub(crate) fn get_or_open_writer(
     if let Some(ref writer) = *guard {
         return Ok(Arc::clone(writer));
     }
-    let w =
-        Arc::new(StoreWriter::open(db_path).map_err(map_store_err)?);
+    let w = Arc::new(
+        StoreWriter::open_with_pack_repair(
+            db_path,
+            Some(Arc::new(nnus_pack::PackFsckRepairer)),
+        )
+        .map_err(map_store_err)?,
+    );
     *guard = Some(Arc::clone(&w));
     Ok(w)
 }

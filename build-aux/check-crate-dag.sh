@@ -30,9 +30,7 @@ function is_test_crate(name) {
 
 function is_baseline_allowed(src, dep) {
   # Temporary baseline edges removed during architecture cleanup.
-  if (src == "nnus-store" && dep == "nnus-pack") return 1
   if (src == "nnus-thread" && dep == "rusqlite") return 1
-  if (src == "nnusctl" && dep == "rusqlite") return 1
   if (src == "nnusd" && dep == "roaring") return 1
   return 0
 }

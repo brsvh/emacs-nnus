@@ -171,7 +171,10 @@ pub(crate) fn run_expire(
         }
     };
 
-    let writer = match StoreWriter::open(&db_path) {
+    let writer = match StoreWriter::open_with_pack_repair(
+        &db_path,
+        Some(std::sync::Arc::new(nnus_pack::PackFsckRepairer)),
+    ) {
         Ok(w) => w,
         Err(e) => {
             let _ = writeln!(err, "expire: store open failed: {e}");
@@ -364,7 +367,10 @@ pub(crate) fn run_compact(
         }
     };
 
-    let writer = match StoreWriter::open(&db_path) {
+    let writer = match StoreWriter::open_with_pack_repair(
+        &db_path,
+        Some(std::sync::Arc::new(nnus_pack::PackFsckRepairer)),
+    ) {
         Ok(w) => w,
         Err(e) => {
             let _ = writeln!(err, "compact: store open failed: {e}");

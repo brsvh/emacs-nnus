@@ -19,6 +19,7 @@ pub mod auth;
 pub mod config;
 pub mod error;
 pub mod ids;
+pub mod pack;
 pub mod secret;
 pub mod time;
 pub mod xdg;
@@ -43,6 +44,9 @@ pub use config::{
 };
 pub use error::CoreError;
 pub use ids::{Aid, Epoch, GroupId, PackId, PackLoc, ServerId};
+pub use pack::{
+    OpenPackRepairOutcome, OpenPackRepairRequest, PackRepairer,
+};
 pub use secret::{Credentials, REDACTED_VALUE, SecretString};
 pub use time::now_unix_secs;
 pub use xdg::{RuntimePaths, XdgPaths};

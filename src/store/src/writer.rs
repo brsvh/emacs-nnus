@@ -20,12 +20,13 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use nnus_core::{
-    Aid, Epoch, GroupId, PackId, PackLoc, ServerId, now_unix_secs,
+    Aid, Epoch, GroupId, PackId, PackLoc, PackRepairer, ServerId,
+    now_unix_secs,
 };
 use roaring::RoaringBitmap;
 use rusqlite::{Connection, OptionalExtension, Transaction};
@@ -900,14 +901,32 @@ impl fmt::Debug for StoreWriter {
 
 impl StoreWriter {
     /// Open or create `db_path`, initialize all 23 `STRICT` tables,
-    /// run startup crash recovery, and spawn the dedicated
-    /// single-writer thread.
+    /// run startup crash recovery (without packfile inspection), and
+    /// spawn the dedicated single-writer thread.
+    ///
+    /// Pass a [`PackRepairer`] via [`Self::open_with_pack_repair`]
+    /// when open `.nnpk` packfiles must also be repaired on startup.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError`] if opening, initializing, or recovering
     /// the database fails.
     pub fn open(db_path: &Path) -> Result<Self, StoreError> {
+        Self::open_with_pack_repair(db_path, None)
+    }
+
+    /// Open or create `db_path`, initialize all 23 `STRICT` tables,
+    /// run startup crash recovery using optional `pack_repairer`, and
+    /// spawn the dedicated single-writer thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if opening, initializing, or recovering
+    /// the database fails.
+    pub fn open_with_pack_repair(
+        db_path: &Path,
+        pack_repairer: Option<Arc<dyn PackRepairer>>,
+    ) -> Result<Self, StoreError> {
         if db_path.as_os_str().is_empty() {
             return Err(StoreError::InvalidInput(
                 "database path cannot be empty".to_owned(),
@@ -940,14 +959,16 @@ impl StoreWriter {
                     let _ = init_tx.send(Err(e));
                     return;
                 }
-                let (global_marks, report) =
-                    match recover_connection(&mut conn) {
-                        Ok(pair) => pair,
-                        Err(e) => {
-                            let _ = init_tx.send(Err(e));
-                            return;
-                        }
-                    };
+                let (global_marks, report) = match recover_connection(
+                    &mut conn,
+                    pack_repairer.as_deref(),
+                ) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        let _ = init_tx.send(Err(e));
+                        return;
+                    }
+                };
                 let _ = init_tx.send(Ok(report));
 
                 let mut engine =
@@ -9081,7 +9102,11 @@ mod tests {
         w.shutdown().map_err(|e| e.to_string())?;
 
         // Reopen triggers startup recovery with dictionary loaded.
-        let w2 = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let w2 = StoreWriter::open_with_pack_repair(
+            &db,
+            Some(Arc::new(nnus_pack::PackFsckRepairer)),
+        )
+        .map_err(|e| e.to_string())?;
         let rep = w2.recovery_report();
         assert_eq!(rep.open_packs_checked, 1);
         assert_eq!(rep.open_packs_repaired, 1);
@@ -9204,7 +9229,11 @@ mod tests {
         .map_err(|e| e.to_string())?;
         w.shutdown().map_err(|e| e.to_string())?;
 
-        let w2 = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let w2 = StoreWriter::open_with_pack_repair(
+            &db,
+            Some(Arc::new(nnus_pack::PackFsckRepairer)),
+        )
+        .map_err(|e| e.to_string())?;
         let st2: i64 = w2
             .with_write_tx(|tx| {
                 Ok(tx.query_row(
@@ -9403,7 +9432,11 @@ mod tests {
         .map_err(|e| e.to_string())?;
         w.shutdown().map_err(|e| e.to_string())?;
 
-        let w2 = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let w2 = StoreWriter::open_with_pack_repair(
+            &db,
+            Some(Arc::new(nnus_pack::PackFsckRepairer)),
+        )
+        .map_err(|e| e.to_string())?;
         assert!(!p1.exists(), "0-byte unreferenced pack not removed");
         let (st1, frames2, bytes2): (i64, i64, i64) = w2
             .with_write_tx(|tx| {
@@ -12258,7 +12291,11 @@ mod tests {
                 .map_err(|e| e.to_string())?;
             f.sync_data().map_err(|e| e.to_string())?;
         }
-        let w2 = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let w2 = StoreWriter::open_with_pack_repair(
+            &db,
+            Some(Arc::new(nnus_pack::PackFsckRepairer)),
+        )
+        .map_err(|e| e.to_string())?;
         assert!(w2.recovery_report().open_packs_repaired >= 1);
         w2.shutdown().map_err(|e| e.to_string())?;
 

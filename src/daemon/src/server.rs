@@ -1096,7 +1096,10 @@ pub(crate) async fn serve(
                 (StoreWriter, usize, usize),
                 nnus_sync::SyncError,
             > {
-                let w = StoreWriter::open(&db_for_sync)?;
+                let w = StoreWriter::open_with_pack_repair(
+                    &db_for_sync,
+                    Some(Arc::new(nnus_pack::PackFsckRepairer)),
+                )?;
                 let n = if has_cfg_servers {
                     rt_for_sync.sync_servers_to_store(&w)?
                 } else {

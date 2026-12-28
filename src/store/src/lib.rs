@@ -51,7 +51,7 @@ pub use reader::{
 pub use recovery::RecoveryReport;
 pub use schema::{
     BUILTIN_LOCAL_SERVER, BUILTIN_LOCAL_SERVER_KIND, EXPECTED_TABLES,
-    SCHEMA_VERSION, apply_pragmas, init_schema,
+    SCHEMA_VERSION, apply_pragmas, init_schema, sqlite_version,
 };
 pub use state::{
     ArticleState, DRAFT_FLAG_UNSENDABLE, GroupKind, GroupSortKey,

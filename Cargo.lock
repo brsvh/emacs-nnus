@@ -1130,7 +1130,6 @@ dependencies = [
 name = "nnusctl"
 version = "0.1.0"
 dependencies = [
- "libc",
  "nnus-core",
  "nnus-index",
  "nnus-mime",
@@ -1140,7 +1139,6 @@ dependencies = [
  "nnus-store",
  "nnus-sync",
  "nnus-thread",
- "rusqlite",
  "serde",
  "serde_json",
  "tokio",

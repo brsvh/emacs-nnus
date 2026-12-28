@@ -22,6 +22,12 @@ use crate::StoreError;
 /// Current `meta.sqlite` schema version.
 pub const SCHEMA_VERSION: i64 = 1;
 
+/// Return the linked `libsqlite3` `(version_number, version_string)`.
+#[must_use]
+pub fn sqlite_version() -> (i32, &'static str) {
+    (rusqlite::version_number(), rusqlite::version())
+}
+
 /// Name of the built-in local server row seeded during schema init.
 pub const BUILTIN_LOCAL_SERVER: &str = "local";
 

@@ -18,6 +18,9 @@
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 
+use nnus_core::{
+    OpenPackRepairOutcome, OpenPackRepairRequest, PackRepairer,
+};
 use serde::Serialize;
 
 use crate::dict::PackDict;
@@ -58,6 +61,56 @@ pub struct FsckReport {
     pub truncated_bytes: u64,
     /// Diagnostic detail when `ok == false` or `repaired == true`.
     pub detail: Option<String>,
+}
+
+/// Concrete [`PackRepairer`] implementation delegating to
+/// [`fsck_pack`] with `repair_open = true`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PackFsckRepairer;
+
+impl PackRepairer for PackFsckRepairer {
+    fn repair_open_pack(
+        &self,
+        req: &OpenPackRepairRequest<'_>,
+    ) -> Result<OpenPackRepairOutcome, String> {
+        let dict = if req.dict_id > 0
+            && !req.dict_path.as_os_str().is_empty()
+        {
+            Some(
+                PackDict::load(
+                    req.dict_id,
+                    req.dict_scope,
+                    req.dict_path,
+                )
+                .map_err(|e| {
+                    format!(
+                        "recovery dict load for {}: {e}",
+                        req.path.display()
+                    )
+                })?,
+            )
+        } else {
+            None
+        };
+        let rep = fsck_pack(
+            req.path,
+            dict.as_ref(),
+            FsckOptions { repair_open: true },
+        )
+        .map_err(|e| {
+            format!(
+                "recovery fsck failed for {}: {e}",
+                req.path.display()
+            )
+        })?;
+        Ok(OpenPackRepairOutcome {
+            ok: rep.ok,
+            valid_records: rep.valid_records,
+            sealed: rep.sealed,
+            repaired: rep.repaired,
+            first_corrupt_offset: rep.first_corrupt_offset,
+        })
+    }
 }
 
 /// Verify every record (`NNUF` magic, Zstd decode, `raw_xxh3`) and

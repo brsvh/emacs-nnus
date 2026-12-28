@@ -39,7 +39,9 @@ pub use format::{
     PERSISTENT_TARGET_BYTES, Pool, RECORD_HEADER_LEN, RECORD_MAGIC,
     RecordHeader, RecordKind, align_up_8, speculative_window,
 };
-pub use fsck::{FsckOptions, FsckReport, fsck_pack};
+pub use fsck::{
+    FsckOptions, FsckReport, PackFsckRepairer, fsck_pack,
+};
 pub use platform::{
     FsProbe, NocompProbe, STAGE_SESSION_MAX_BYTES, init_pack_dir,
     is_owner_only_dir, nearest_existing_ancestor, probe_fs,

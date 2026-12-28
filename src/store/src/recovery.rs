@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-use nnus_pack::{FsckOptions, PackDict, fsck_pack};
+use nnus_core::{OpenPackRepairRequest, PackRepairer};
 use roaring::RoaringBitmap;
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde::Serialize;
@@ -443,6 +443,7 @@ pub(crate) fn compute_group_unread(
 /// Returns [`StoreError`] on SQLite failure.
 pub(crate) fn recover_connection(
     conn: &mut Connection,
+    pack_repairer: Option<&dyn PackRepairer>,
 ) -> Result<(GlobalMarks, RecoveryReport), StoreError> {
     let mut report = RecoveryReport::default();
 
@@ -513,42 +514,23 @@ pub(crate) fn recover_connection(
                 }
             }
 
-            let dict = if row.dict_id > 0
-                && !row.dict_path.trim().is_empty()
-            {
-                let did =
-                    u32::try_from(row.dict_id).map_err(|_| {
-                        StoreError::InvalidInput(
-                            "zdict id overflow".to_owned(),
-                        )
-                    })?;
-                Some(
-                    PackDict::load(
-                        did,
-                        &row.dict_scope,
-                        Path::new(&row.dict_path),
-                    )
-                    .map_err(|e| {
-                        StoreError::InvalidInput(format!(
-                            "recovery dict load for {}: {e}",
-                            row.path
-                        ))
-                    })?,
-                )
-            } else {
-                None
+            let Some(repairer) = pack_repairer else {
+                continue;
             };
-            let rep = fsck_pack(
-                path,
-                dict.as_ref(),
-                FsckOptions { repair_open: true },
-            )
-            .map_err(|e| {
-                StoreError::InvalidInput(format!(
-                    "recovery fsck failed for {}: {e}",
-                    row.path
-                ))
+            let did = u32::try_from(row.dict_id).map_err(|_| {
+                StoreError::InvalidInput(
+                    "zdict id overflow".to_owned(),
+                )
             })?;
+            let req = OpenPackRepairRequest {
+                path,
+                dict_id: did,
+                dict_scope: &row.dict_scope,
+                dict_path: Path::new(row.dict_path.trim()),
+            };
+            let rep = repairer
+                .repair_open_pack(&req)
+                .map_err(StoreError::InvalidInput)?;
             if !rep.ok {
                 return Err(StoreError::InvalidInput(format!(
                     concat!(

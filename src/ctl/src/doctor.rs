@@ -134,9 +134,9 @@ pub(crate) fn collect(paths: XdgPaths) -> DoctorReport {
         persistent: probe_nocomp(&paths.persistent_dir),
         cache: probe_nocomp(&paths.cache_pack_dir),
     };
-    let version_number = rusqlite::version_number();
+    let (version_number, version_str) = nnus_store::sqlite_version();
     let sqlite = SqliteReport {
-        version: rusqlite::version().to_owned(),
+        version: version_str.to_owned(),
         version_number,
         strict_supported: version_number >= MIN_SQLITE_VERSION_NUMBER,
     };
