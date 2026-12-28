@@ -35,7 +35,7 @@ use nnus_sync::{
     extract_raw_reference_mids, fetch_nntp_mids_pipelined,
     persist_referred_articles_batch,
 };
-use nnus_thread::{ThreadSnapshot, decode_refs_hashes};
+use nnus_thread::{SnapshotSpec, ThreadSnapshot, decode_refs_hashes};
 use tracing::warn;
 
 use crate::groups::{
@@ -739,15 +739,17 @@ async fn apply_referred_to_view(
     let next_ver = spec.prev_ver.saturating_add(1);
     let rebuilt = tokio::task::spawn_blocking(move || {
         with_reader_sync(&readers, &db_path, |reader| {
-            ThreadSnapshot::build_filtered_with_headers(
+            ThreadSnapshot::build_with_headers(
                 reader,
-                spec.group_id,
-                next_ver,
-                spec.mode,
-                spec.sort,
-                &spec.collapsed_roots,
-                spec.filter,
-                &spec.referred_aids,
+                &SnapshotSpec {
+                    group_id: spec.group_id,
+                    snap: next_ver,
+                    mode: spec.mode,
+                    sort: spec.sort,
+                    collapsed_roots: &spec.collapsed_roots,
+                    filter: spec.filter,
+                    extra_aids: &spec.referred_aids,
+                },
             )
             .map_err(|e| {
                 (

@@ -23,6 +23,7 @@ mod reader;
 mod recovery;
 mod schema;
 mod state;
+mod thread_ops;
 mod writer;
 
 pub use error::StoreError;
@@ -64,6 +65,12 @@ pub use state::{
     SERVER_STATE_OK, XFLAG_FORGOTTEN, XFLAG_HAS_REVISIONS,
     XFLAG_REMOTE_ABSENT, XFLAG_SERVER_GONE, is_group_subscribed,
     posting_allowed, validate_group_level,
+};
+pub use thread_ops::{
+    ArticleSnapshotRow, ArticleTopologyNode, GroupSnapshotHeaders,
+    GroupSnapshotRow, HydratedArticleRow, StoredLogicalTuple,
+    ThreadFlagMasks, ThreadInvariantStats,
+    verify_thread_invariants_in_conn,
 };
 pub use writer::{
     ActiveGroupEntry, ArticleLocMigration, EpochRemapResult,

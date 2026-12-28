@@ -142,12 +142,7 @@ fn provisional_parent_override_updates_subtree_root()
 
     // Before C and Z arrive, verify C and Z carry provisional_parent.
     let reader = StoreReader::open(&db).map_err(|e| e.to_string())?;
-    let tuples_before = reader
-        .with_conn(|c| {
-            logical_topology_tuples(c).map_err(|e| {
-                nnus_store::StoreError::InvalidInput(e.to_string())
-            })
-        })
+    let tuples_before = logical_topology_tuples(&reader)
         .map_err(|e| e.to_string())?;
     let by_mid_before: HashMap<_, _> =
         tuples_before.iter().map(|t| (t.mid.as_str(), t)).collect();
@@ -187,21 +182,11 @@ fn provisional_parent_override_updates_subtree_root()
     assert_eq!(st2.provisional_overrides, 2);
     writer.shutdown().map_err(|e| e.to_string())?;
 
-    let inv = reader
-        .with_conn(|c| {
-            verify_thread_invariants(c).map_err(|e| {
-                nnus_store::StoreError::InvalidInput(e.to_string())
-            })
-        })
+    let inv = verify_thread_invariants(&reader)
         .map_err(|e| e.to_string())?;
     assert!(inv.ok, "invariants broken: {inv:?}");
 
-    let tuples = reader
-        .with_conn(|c| {
-            logical_topology_tuples(c).map_err(|e| {
-                nnus_store::StoreError::InvalidInput(e.to_string())
-            })
-        })
+    let tuples = logical_topology_tuples(&reader)
         .map_err(|e| e.to_string())?;
     let by_mid: HashMap<_, _> =
         tuples.iter().map(|t| (t.mid.as_str(), t)).collect();
@@ -376,14 +361,7 @@ fn twenty_random_shuffles_produce_identical_rethread_topology()
             .map_err(|e| e.to_string())?;
         assert_eq!(aids_before, aids_after, "rethread mutated aids");
 
-        let tuples = reader
-            .with_conn(|c| {
-                logical_topology_tuples(c).map_err(|e| {
-                    nnus_store::StoreError::InvalidInput(
-                        e.to_string(),
-                    )
-                })
-            })
+        let tuples = logical_topology_tuples(&reader)
             .map_err(|e| e.to_string())?;
 
         if let Some(ref expected) = canonical {
@@ -501,12 +479,7 @@ fn subject_fallback_respects_30d_window_and_group_params()
 
     let _ = f_on;
     let reader = StoreReader::open(&db).map_err(|e| e.to_string())?;
-    let tuples = reader
-        .with_conn(|c| {
-            logical_topology_tuples(c).map_err(|e| {
-                nnus_store::StoreError::InvalidInput(e.to_string())
-            })
-        })
+    let tuples = logical_topology_tuples(&reader)
         .map_err(|e| e.to_string())?;
     let by_mid: HashMap<_, _> =
         tuples.iter().map(|t| (t.mid.as_str(), t)).collect();

@@ -501,24 +501,19 @@ async fn refer_parent_depths_refs_override_thread_mid_and_cooldown()
             .ok_or("missing wrong-root")?;
         assert_eq!(mid_info.parent, Some(true_root.aid));
         assert_ne!(wrong_root.xflags & XFLAG_REMOTE_ABSENT, 0);
-        let (tf, inv_ok): (i64, bool) = r
+        let tf: i64 = r
             .with_conn(|c| {
-                let tf: i64 = c.query_row(
+                Ok(c.query_row(
                     "SELECT thread_flags FROM article WHERE id = ?1",
                     [mid_info.aid],
                     |row| row.get(0),
-                )?;
-                let inv =
-                    verify_thread_invariants(c).map_err(|e| {
-                        nnus_store::StoreError::InvalidInput(
-                            e.to_string(),
-                        )
-                    })?;
-                Ok((tf, inv.ok))
+                )?)
             })
             .map_err(|e| e.to_string())?;
+        let inv = verify_thread_invariants(&r)
+            .map_err(|e| e.to_string())?;
         assert_eq!(tf & THREAD_FLAG_PROVISIONAL_PARENT, 0);
-        assert!(inv_ok, "thread invariants must hold after override");
+        assert!(inv.ok, "thread invariants must hold after override");
     }
 
     // 4. `A T` (`thread`) group-scoped vs `server_wide` + `limit`.

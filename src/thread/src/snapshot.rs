@@ -25,11 +25,10 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use nnus_core::{Aid, GroupId};
 use nnus_store::{
     ArticleMark, ArticleOrigin, GlobalMarkKind, MarkAction,
-    StoreReader, deserialize_bitmap,
+    StoreError, StoreReader,
 };
 use regex::RegexBuilder;
 use roaring::RoaringBitmap;
-use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 
 use crate::ThreadError;
@@ -802,45 +801,17 @@ impl HeaderSlab {
             return Ok(());
         }
         let mut added = false;
-        reader.with_conn(|conn| {
-            let mut stmt = conn.prepare_cached(concat!(
-                "SELECT COALESCE(author, ''), ",
-                "COALESCE(subject, ''), ",
-                "COALESCE(lines, 0), COALESCE(bytes, 0), ",
-                "extra FROM article WHERE id = ?1"
-            ))?;
-            for aid in missing {
-                let row: Option<(
-                    String,
-                    String,
-                    i64,
-                    i64,
-                    Option<String>,
-                )> = stmt
-                    .query_row([i64::from(aid)], |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get(1)?,
-                            r.get(2)?,
-                            r.get(3)?,
-                            r.get(4)?,
-                        ))
-                    })
-                    .optional()?;
-                if let Some((auth, subj, lines, bytes, ex)) = row {
-                    self.push_raw(
-                        aid,
-                        &auth,
-                        &subj,
-                        u32::try_from(lines).unwrap_or(0),
-                        u32::try_from(bytes).unwrap_or(0),
-                        ex.as_deref(),
-                    );
-                    added = true;
-                }
-            }
-            Ok(())
-        })?;
+        for row in reader.load_article_snapshot_rows(&missing)? {
+            self.push_raw(
+                row.aid,
+                &row.author,
+                &row.subject,
+                row.lines,
+                row.bytes,
+                row.extra.as_deref(),
+            );
+            added = true;
+        }
         if added {
             self.finalize_index();
         }
@@ -858,9 +829,71 @@ struct RawRow {
     mflags: u16,
 }
 
+/// Parameters for building a group [`ThreadSnapshot`] with optional
+/// filtering and session-referred extra articles.
+#[derive(Debug, Clone, Copy)]
+pub struct SnapshotSpec<'a> {
+    /// Target group ID.
+    pub group_id: GroupId,
+    /// Snapshot version number.
+    pub snap: u64,
+    /// Threaded vs. flat presentation mode.
+    pub mode: ViewMode,
+    /// Root/article ordering.
+    pub sort: SortOrder,
+    /// Collapsed thread root AIDs.
+    pub collapsed_roots: &'a HashSet<u32>,
+    /// Read/dormant/count filter.
+    pub filter: SnapshotFilter,
+    /// Session-referred AIDs injected even if read or cross-group.
+    pub extra_aids: &'a HashSet<u32>,
+}
+
+/// Parameters for building a virtual search [`ThreadSnapshot`] and
+/// [`HeaderSlab`].
+#[derive(Debug, Clone, Copy)]
+pub struct SearchSnapshotSpec<'a> {
+    /// Virtual search group ID (or `GroupId::new(0)` for ephemeral).
+    pub group_id: GroupId,
+    /// Snapshot version number.
+    pub snap: u64,
+    /// Threaded vs. flat presentation mode.
+    pub mode: ViewMode,
+    /// Root/article ordering.
+    pub sort: SortOrder,
+    /// Collapsed thread root AIDs.
+    pub collapsed_roots: &'a HashSet<u32>,
+    /// Matched candidate article IDs.
+    pub aids: &'a [u32],
+    /// Origin group memberships per matched article.
+    pub origins_by_aid: &'a HashMap<u32, Vec<ArticleOrigin>>,
+    /// When `true`, compute marks strictly from origin groups rather
+    /// than global marks.
+    pub scoped_groups: bool,
+}
+
+/// Parameters for slicing a hydrated Summary window around an anchor.
+#[derive(Debug, Clone, Copy)]
+pub struct WindowSliceSpec<'a> {
+    /// Snapshot version stamped into the returned [`WindowSlice`].
+    pub snap_ver: u64,
+    /// Explicit anchor `aid`, if any.
+    pub anchor: Option<Aid>,
+    /// Fallback anchor position when `anchor` is absent or gone.
+    pub at: WindowAnchorPos,
+    /// Previous anchor index for clamp fallback.
+    pub prev_index: Option<usize>,
+    /// Number of rows to hydrate before the anchor.
+    pub before: usize,
+    /// Number of rows to hydrate after the anchor.
+    pub after: usize,
+    /// Optional session process-mark bitmap (`#`).
+    pub process: Option<&'a RoaringBitmap>,
+}
+
 impl ThreadSnapshot {
-    /// Build a versioned DFS or flat snapshot for `group_id` using
-    /// a read-only WAL [`StoreReader`].
+    /// Build a versioned DFS or flat snapshot for `group_id` using a
+    /// read-only WAL [`StoreReader`].
     ///
     /// # Errors
     ///
@@ -902,56 +935,33 @@ impl ThreadSnapshot {
         collapsed_roots: &HashSet<u32>,
         filter: SnapshotFilter,
     ) -> Result<Self, ThreadError> {
-        Self::build_filtered_with_extras(
+        let empty = HashSet::new();
+        Self::build_with_spec(
             reader,
-            group_id,
-            snap,
-            mode,
-            sort,
-            collapsed_roots,
-            filter,
-            &HashSet::new(),
+            &SnapshotSpec {
+                group_id,
+                snap,
+                mode,
+                sort,
+                collapsed_roots,
+                filter,
+                extra_aids: &empty,
+            },
         )
     }
 
-    /// Build a versioned DFS or flat snapshot for `group_id` with an
-    /// explicit [`SnapshotFilter`] and session-referred `extra_aids`
-    /// injected even if read, outside `limit_count`, or cross-group.
+    /// Build a versioned DFS or flat snapshot from [`SnapshotSpec`].
     ///
     /// # Errors
     ///
     /// Returns [`ThreadError`] if the group does not exist or any
     /// SQLite query fails.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "snapshot build accepts mode, sort, filter, extras"
-    )]
-    pub fn build_filtered_with_extras(
+    pub fn build_with_spec(
         reader: &StoreReader,
-        group_id: GroupId,
-        snap: u64,
-        mode: ViewMode,
-        sort: SortOrder,
-        collapsed_roots: &HashSet<u32>,
-        filter: SnapshotFilter,
-        extra_aids: &HashSet<u32>,
+        spec: &SnapshotSpec<'_>,
     ) -> Result<Self, ThreadError> {
-        reader
-            .with_conn(|conn| {
-                let (s, _) = build_snapshot_in_conn(
-                    conn,
-                    group_id,
-                    snap,
-                    mode,
-                    sort,
-                    collapsed_roots,
-                    filter,
-                    extra_aids,
-                    false,
-                )?;
-                Ok(s)
-            })
-            .map_err(ThreadError::from)
+        let (s, _) = build_group_snapshot(reader, spec, false)?;
+        Ok(s)
     }
 
     /// Build a versioned snapshot together with a compact
@@ -962,36 +972,12 @@ impl ThreadSnapshot {
     ///
     /// Returns [`ThreadError`] if the group does not exist or any
     /// SQLite query fails.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "snapshot build accepts mode, sort, filter, extras"
-    )]
-    pub fn build_filtered_with_headers(
+    pub fn build_with_headers(
         reader: &StoreReader,
-        group_id: GroupId,
-        snap: u64,
-        mode: ViewMode,
-        sort: SortOrder,
-        collapsed_roots: &HashSet<u32>,
-        filter: SnapshotFilter,
-        extra_aids: &HashSet<u32>,
+        spec: &SnapshotSpec<'_>,
     ) -> Result<(Self, HeaderSlab), ThreadError> {
-        reader
-            .with_conn(|conn| {
-                let (s, slab) = build_snapshot_in_conn(
-                    conn,
-                    group_id,
-                    snap,
-                    mode,
-                    sort,
-                    collapsed_roots,
-                    filter,
-                    extra_aids,
-                    true,
-                )?;
-                Ok((s, slab.unwrap_or_default()))
-            })
-            .map_err(ThreadError::from)
+        let (s, slab) = build_group_snapshot(reader, spec, true)?;
+        Ok((s, slab.unwrap_or_default()))
     }
 
     /// Build a versioned snapshot and [`HeaderSlab`] over an explicit
@@ -1002,40 +988,16 @@ impl ThreadSnapshot {
     /// # Errors
     ///
     /// Returns [`ThreadError`] on SQLite query failure.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "search snapshot builder takes mode, sort, and scope"
-    )]
     pub fn build_search_with_headers(
         reader: &StoreReader,
-        group_id: GroupId,
-        snap: u64,
-        mode: ViewMode,
-        sort: SortOrder,
-        collapsed_roots: &HashSet<u32>,
-        aids: &[u32],
-        origins_by_aid: &HashMap<u32, Vec<ArticleOrigin>>,
-        scoped_groups: bool,
+        spec: &SearchSnapshotSpec<'_>,
     ) -> Result<(Self, HeaderSlab), ThreadError> {
-        let global_marks = if scoped_groups {
+        let global_marks = if spec.scoped_groups {
             None
         } else {
             Some(reader.load_global_marks()?)
         };
-        reader
-            .with_conn(|conn| {
-                build_search_snapshot_in_conn(
-                    conn,
-                    group_id,
-                    snap,
-                    mode,
-                    sort,
-                    collapsed_roots,
-                    aids,
-                    origins_by_aid,
-                    global_marks.as_ref(),
-                )
-            })
+        build_search_snapshot(reader, spec, global_marks.as_ref())
             .map_err(ThreadError::from)
     }
 
@@ -1659,52 +1621,36 @@ impl ThreadSnapshot {
             return Ok(hits);
         }
 
+        let real_aids: Vec<u32> = self
+            .entries
+            .iter()
+            .filter(|e| e.artnum != 0)
+            .map(|e| e.aid)
+            .collect();
         let mut matching = Vec::new();
-        reader.with_conn(|conn| {
-            let mut stmt = conn.prepare_cached(concat!(
-                "SELECT COALESCE(subject, ''), ",
-                "COALESCE(author, ''), ",
-                "COALESCE(lines, 0), mid ",
-                "FROM article WHERE id = ?1"
-            ))?;
-            for e in &self.entries {
-                if e.artnum == 0 {
-                    continue;
-                }
-                let row: Option<(String, String, i64, String)> = stmt
-                    .query_row([i64::from(e.aid)], |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get(1)?,
-                            r.get(2)?,
-                            r.get(3)?,
-                        ))
-                    })
-                    .optional()?;
-                let Some((subj, auth, lines, mid)) = row else {
-                    continue;
-                };
+        reader.for_each_article_match_fields(
+            &real_aids,
+            |aid, subj, auth, lines, mid| {
                 let matched = match field {
-                    SnapshotMatchField::Subject => re.is_match(&subj),
-                    SnapshotMatchField::Author => re.is_match(&auth),
+                    SnapshotMatchField::Subject => re.is_match(subj),
+                    SnapshotMatchField::Author => re.is_match(auth),
                     SnapshotMatchField::Lines => {
                         re.is_match(&lines.to_string())
                     }
-                    SnapshotMatchField::Mid => re.is_match(&mid),
+                    SnapshotMatchField::Mid => re.is_match(mid),
                     SnapshotMatchField::Any => {
-                        re.is_match(&subj)
-                            || re.is_match(&auth)
-                            || re.is_match(&mid)
+                        re.is_match(subj)
+                            || re.is_match(auth)
+                            || re.is_match(mid)
                     }
                     SnapshotMatchField::Artnum
                     | SnapshotMatchField::Date => false,
                 };
                 if matched {
-                    matching.push(e.aid);
+                    matching.push(aid);
                 }
-            }
-            Ok(())
-        })?;
+            },
+        )?;
         Ok(matching)
     }
 
@@ -1723,56 +1669,35 @@ impl ThreadSnapshot {
             return Ok(Vec::new());
         }
         let mut keys: HashSet<String> = HashSet::new();
-        reader.with_conn(|conn| {
-            let mut sel = conn.prepare_cached(concat!(
-                "SELECT COALESCE(subject, '') ",
-                "FROM article WHERE id = ?1"
-            ))?;
-            for &aid in seed_aids {
-                if let Some(subj) = sel
-                    .query_row([i64::from(aid)], |r| {
-                        r.get::<_, String>(0)
-                    })
-                    .optional()?
-                {
-                    let key =
-                        crate::view::normalize_series_key(&subj);
-                    if !key.is_empty() {
-                        keys.insert(key);
-                    }
+        reader.for_each_article_subject(
+            seed_aids,
+            |_aid, subj| {
+                let key = crate::view::normalize_series_key(subj);
+                if !key.is_empty() {
+                    keys.insert(key);
                 }
-            }
-            Ok(())
-        })?;
+            },
+        )?;
         if keys.is_empty() {
             return Ok(Vec::new());
         }
 
+        let real_aids: Vec<u32> = self
+            .entries
+            .iter()
+            .filter(|e| e.artnum != 0)
+            .map(|e| e.aid)
+            .collect();
         let mut matched = Vec::new();
-        reader.with_conn(|conn| {
-            let mut sel = conn.prepare_cached(concat!(
-                "SELECT COALESCE(subject, '') ",
-                "FROM article WHERE id = ?1"
-            ))?;
-            for e in &self.entries {
-                if e.artnum == 0 {
-                    continue;
+        reader.for_each_article_subject(
+            &real_aids,
+            |aid, subj| {
+                let key = crate::view::normalize_series_key(subj);
+                if keys.contains(&key) {
+                    matched.push(aid);
                 }
-                if let Some(subj) = sel
-                    .query_row([i64::from(e.aid)], |r| {
-                        r.get::<_, String>(0)
-                    })
-                    .optional()?
-                {
-                    let key =
-                        crate::view::normalize_series_key(&subj);
-                    if keys.contains(&key) {
-                        matched.push(e.aid);
-                    }
-                }
-            }
-            Ok(())
-        })?;
+            },
+        )?;
         Ok(matched)
     }
 
@@ -1788,29 +1713,28 @@ impl ThreadSnapshot {
     ) -> Result<Vec<u32>, ThreadError> {
         let mut order: Vec<String> = Vec::new();
         let mut buckets: HashMap<String, Vec<u32>> = HashMap::new();
-        reader.with_conn(|conn| {
-            let mut sel = conn.prepare_cached(concat!(
-                "SELECT COALESCE(subject, '') ",
-                "FROM article WHERE id = ?1"
-            ))?;
-            for e in &self.entries {
-                if e.artnum == 0 {
-                    continue;
-                }
-                let subj = sel
-                    .query_row([i64::from(e.aid)], |r| {
-                        r.get::<_, String>(0)
-                    })
-                    .optional()?
-                    .unwrap_or_default();
-                let key = crate::view::normalize_series_key(&subj);
-                if !buckets.contains_key(&key) {
-                    order.push(key.clone());
-                }
-                buckets.entry(key).or_default().push(e.aid);
+        let real_aids: Vec<u32> = self
+            .entries
+            .iter()
+            .filter(|e| e.artnum != 0)
+            .map(|e| e.aid)
+            .collect();
+        let mut subjects: HashMap<u32, String> =
+            HashMap::with_capacity(real_aids.len());
+        reader.for_each_article_subject(
+            &real_aids,
+            |aid, subj| {
+                subjects.insert(aid, subj.to_owned());
+            },
+        )?;
+        for aid in real_aids {
+            let subj = subjects.get(&aid).map_or("", String::as_str);
+            let key = crate::view::normalize_series_key(subj);
+            if !buckets.contains_key(&key) {
+                order.push(key.clone());
             }
-            Ok(())
-        })?;
+            buckets.entry(key).or_default().push(aid);
+        }
         let mut out = Vec::with_capacity(self.entries.len());
         for key in order {
             if let Some(mut v) = buckets.remove(&key) {
@@ -1882,58 +1806,38 @@ impl ThreadSnapshot {
         before: usize,
         after: usize,
     ) -> Result<WindowSlice, ThreadError> {
-        self.slice_window_with_process(
-            reader, anchor, at, prev_index, before, after, None,
+        self.slice_window_with_spec(
+            reader,
+            &WindowSliceSpec {
+                snap_ver: self.snap,
+                anchor,
+                at,
+                prev_index,
+                before,
+                after,
+                process: None,
+            },
         )
     }
 
-    /// Resolve `anchor` and hydrate the requested window slice with
-    /// live `mflags` and optional session `process` marks.
+    /// Resolve `spec.anchor` and hydrate the requested window slice,
+    /// stamping `spec.snap_ver` and optional session `process` marks.
     ///
     /// # Errors
     ///
     /// Returns [`ThreadError`] if hydrating display columns fails.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "slicing takes anchor, span, and process overlay"
-    )]
-    pub fn slice_window_with_process(
+    pub fn slice_window_with_spec(
         &self,
         reader: &StoreReader,
-        anchor: Option<Aid>,
-        at: WindowAnchorPos,
-        prev_index: Option<usize>,
-        before: usize,
-        after: usize,
-        process: Option<&RoaringBitmap>,
+        spec: &WindowSliceSpec<'_>,
     ) -> Result<WindowSlice, ThreadError> {
-        self.slice_window_versioned(
-            self.snap, reader, anchor, at, prev_index, before, after,
-            process,
-        )
-    }
-
-    /// Resolve `anchor` and hydrate the requested window slice,
-    /// stamping `snap_ver` into the returned [`WindowSlice`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ThreadError`] if hydrating display columns fails.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "slicing takes version, anchor, span, and process"
-    )]
-    pub fn slice_window_versioned(
-        &self,
-        snap_ver: u64,
-        reader: &StoreReader,
-        anchor: Option<Aid>,
-        at: WindowAnchorPos,
-        prev_index: Option<usize>,
-        before: usize,
-        after: usize,
-        process: Option<&RoaringBitmap>,
-    ) -> Result<WindowSlice, ThreadError> {
+        let snap_ver = spec.snap_ver;
+        let anchor = spec.anchor;
+        let at = spec.at;
+        let prev_index = spec.prev_index;
+        let before = spec.before;
+        let after = spec.after;
+        let process = spec.process;
         if self.entries.is_empty() {
             return Ok(WindowSlice {
                 snap: snap_ver,
@@ -1955,71 +1859,46 @@ impl ThreadSnapshot {
             .min(self.entries.len());
 
         let slice = &self.entries[start..end];
+        let slice_aids: Vec<u32> =
+            slice.iter().map(|e| e.aid).collect();
+        let loaded = reader.load_hydrated_articles(&slice_aids)?;
         let mut hydrated = Vec::with_capacity(slice.len());
 
-        reader.with_conn(|conn| {
-            let mut stmt = conn.prepare_cached(concat!(
-                "SELECT COALESCE(lines, 0), COALESCE(author, ''), ",
-                "COALESCE(subject, ''), mid, state ",
-                "FROM article WHERE id = ?1"
-            ))?;
-            for (offset, &base_entry) in slice.iter().enumerate() {
-                let mut entry = base_entry;
-                let mut mf = self.mflags_at(start + offset);
-                if process.is_some_and(|bm| bm.contains(entry.aid)) {
-                    mf |= MFLAG_PROCESSABLE;
-                } else {
-                    mf &= !MFLAG_PROCESSABLE;
-                }
-                entry.mflags = mf;
-                let (lines, author, subject, mid, state): (
-                    i64,
-                    String,
-                    String,
-                    String,
-                    i64,
-                ) = stmt
-                    .query_row([i64::from(entry.aid)], |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get(1)?,
-                            r.get(2)?,
-                            r.get(3)?,
-                            r.get(4)?,
-                        ))
-                    })
-                    .optional()?
-                    .unwrap_or_else(|| {
-                        (
-                            0,
-                            String::new(),
-                            String::new(),
-                            String::new(),
-                            0,
-                        )
-                    });
-
-                let (disp_author, disp_subject) = if state == 0 {
-                    (
-                        "<sparse>".to_owned(),
-                        format!("[missing <{mid}>]"),
-                    )
-                } else {
-                    (author, subject)
-                };
-
-                let guide = self.compute_guide_prefix(start + offset);
-                hydrated.push(HydratedRow {
-                    entry,
-                    lines,
-                    author: disp_author,
-                    subject: disp_subject,
-                    score: 0,
-                    guide_prefix: guide,
-                });
+        for (offset, (&base_entry, row_opt)) in
+            slice.iter().zip(loaded).enumerate()
+        {
+            let mut entry = base_entry;
+            let mut mf = self.mflags_at(start + offset);
+            if process.is_some_and(|bm| bm.contains(entry.aid)) {
+                mf |= MFLAG_PROCESSABLE;
+            } else {
+                mf &= !MFLAG_PROCESSABLE;
             }
-            Ok(())
-        })?;
+            entry.mflags = mf;
+            let (lines, disp_author, disp_subject) = match row_opt {
+                Some(row) if row.state == 0 => (
+                    row.lines,
+                    "<sparse>".to_owned(),
+                    format!("[missing <{}>]", row.mid),
+                ),
+                Some(row) => (row.lines, row.author, row.subject),
+                None => (
+                    0,
+                    "<sparse>".to_owned(),
+                    "[missing <>]".to_owned(),
+                ),
+            };
+
+            let guide = self.compute_guide_prefix(start + offset);
+            hydrated.push(HydratedRow {
+                entry,
+                lines,
+                author: disp_author,
+                subject: disp_subject,
+                score: 0,
+                guide_prefix: guide,
+            });
+        }
 
         Ok(WindowSlice {
             snap: snap_ver,
@@ -2062,40 +1941,13 @@ impl ThreadSnapshot {
                 }
                 // Fallback 2: walk SQLite article.parent chain for
                 // nearest visible ancestor in the same thread.
-                let db_anc: Option<usize> =
-                    reader.with_conn(|conn| {
-                        let mut sel =
-                            conn.prepare_cached(concat!(
-                                "SELECT parent FROM article ",
-                                "WHERE id = ?1"
-                            ))?;
-                        let mut visited_db: HashSet<i64> =
-                            HashSet::new();
-                        let mut node = Some(target_aid.get());
-                        for _ in 0..65_536 {
-                            let Some(id) = node else {
-                                break;
-                            };
-                            if !visited_db.insert(id) {
-                                break;
-                            }
-                            let par: Option<i64> = sel
-                                .query_row([id], |r| r.get(0))
-                                .optional()?
-                                .flatten();
-                            if let Some(p_id) = par
-                                && let Ok(p32) = u32::try_from(p_id)
-                                && let Some(&idx) =
-                                    self.aid_to_index.get(&p32)
-                            {
-                                return Ok(Some(idx as usize));
-                            }
-                            node = par;
-                        }
-                        Ok(None)
-                    })?;
-                if let Some(idx) = db_anc {
-                    return Ok((idx, true));
+                if let Some(p32) = reader.find_visible_ancestor(
+                    target_aid.get(),
+                    65_536,
+                    |p| self.aid_to_index.contains_key(&p),
+                )? && let Some(&idx) = self.aid_to_index.get(&p32)
+                {
+                    return Ok((idx as usize, true));
                 }
             }
             // Fallback 3: nearest +/- 1 neighbor around prev_index.
@@ -2157,272 +2009,138 @@ impl ThreadSnapshot {
     }
 }
 
-fn load_all_group_marks(
-    conn: &Connection,
-    group_id: i64,
-    epoch: i64,
-) -> Result<[RoaringBitmap; 10], nnus_store::StoreError> {
-    let mut bms: [RoaringBitmap; 10] =
-        std::array::from_fn(|_| RoaringBitmap::new());
-    let mut stmt = conn.prepare(concat!(
-        "SELECT kind, bitmap FROM mark ",
-        "WHERE grp = ?1 AND epoch = ?2"
-    ))?;
-    let rows = stmt.query_map((group_id, epoch), |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
-    })?;
-    for row in rows {
-        let (kind_raw, blob) = row?;
-        if let Some(kind) = ArticleMark::from_i64(kind_raw) {
-            bms[kind as usize] = deserialize_bitmap(&blob)?;
-        }
+const fn state_mflags(state: i64) -> u16 {
+    if state == 0 {
+        MFLAG_SPARSE
+    } else if state == 2 {
+        MFLAG_FETCHED
+    } else if state == 3 {
+        MFLAG_PERSISTENT | MFLAG_FETCHED
+    } else {
+        0
     }
-    Ok(bms)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal snapshot builder receives view configuration"
-)]
-fn build_snapshot_in_conn(
-    conn: &Connection,
-    group_id: GroupId,
-    snap: u64,
-    mode: ViewMode,
-    sort: SortOrder,
-    collapsed_roots: &HashSet<u32>,
-    filter: SnapshotFilter,
-    extra_aids: &HashSet<u32>,
-    collect_headers: bool,
-) -> Result<
-    (ThreadSnapshot, Option<HeaderSlab>),
-    nnus_store::StoreError,
-> {
-    let epoch: i64 = conn
-        .query_row(
-            "SELECT epoch FROM group_info WHERE id = ?1",
-            [group_id.get()],
-            |r| r.get(0),
-        )
-        .optional()?
-        .ok_or_else(|| {
-            nnus_store::StoreError::NotFound(format!(
-                "group {}",
-                group_id.get()
-            ))
-        })?;
+fn compute_group_mflags(
+    marks: &[RoaringBitmap; 10],
+    num32: u32,
+    state: i64,
+) -> u16 {
+    let mut mflags = state_mflags(state);
+    if !marks[ArticleMark::Read as usize].contains(num32) {
+        mflags |= MFLAG_UNREAD;
+    }
+    if marks[ArticleMark::Ticked as usize].contains(num32) {
+        mflags |= MFLAG_TICKED;
+    }
+    if marks[ArticleMark::Dormant as usize].contains(num32) {
+        mflags |= MFLAG_DORMANT;
+    }
+    if marks[ArticleMark::Expirable as usize].contains(num32) {
+        mflags |= MFLAG_EXPIRABLE;
+    }
+    if marks[ArticleMark::Replied as usize].contains(num32) {
+        mflags |= MFLAG_REPLIED;
+    }
+    if marks[ArticleMark::Forwarded as usize].contains(num32) {
+        mflags |= MFLAG_FORWARDED;
+    }
+    if marks[ArticleMark::Saved as usize].contains(num32) {
+        mflags |= MFLAG_SAVED;
+    }
+    if !marks[ArticleMark::Seen as usize].contains(num32) {
+        mflags |= MFLAG_UNSEEN;
+    }
+    if marks[ArticleMark::Killed as usize].contains(num32) {
+        mflags |= MFLAG_KILLED;
+    }
+    if marks[ArticleMark::Downloadable as usize].contains(num32) {
+        mflags |= MFLAG_DOWNLOADABLE;
+    }
+    mflags
+}
 
-    let marks = load_all_group_marks(conn, group_id.get(), epoch)?;
-    let read_bm = &marks[ArticleMark::Read as usize];
-    let ticked_bm = &marks[ArticleMark::Ticked as usize];
-    let dormant_bm = &marks[ArticleMark::Dormant as usize];
-    let expirable_bm = &marks[ArticleMark::Expirable as usize];
-    let killed_bm = &marks[ArticleMark::Killed as usize];
-    let replied_bm = &marks[ArticleMark::Replied as usize];
-    let seen_bm = &marks[ArticleMark::Seen as usize];
-    let forwarded_bm = &marks[ArticleMark::Forwarded as usize];
-    let saved_bm = &marks[ArticleMark::Saved as usize];
-    let downloadable_bm = &marks[ArticleMark::Downloadable as usize];
-
-    let mut raw: Vec<RawRow> = Vec::new();
-    let mut aid_to_raw: HashMap<u32, usize> = HashMap::new();
-    let mut slab = collect_headers.then(HeaderSlab::new);
-    if collect_headers {
-        let mut stmt = conn.prepare(concat!(
-            "SELECT mb.artnum, m.id, COALESCE(m.parent, 0), ",
-            "COALESCE(m.root, m.id), COALESCE(m.date, 0), ",
-            "m.thread_flags, m.state, ",
-            "COALESCE(m.author, ''), COALESCE(m.subject, ''), ",
-            "COALESCE(m.lines, 0), COALESCE(m.bytes, 0), ",
-            "m.extra ",
-            "FROM group_article mb ",
-            "JOIN article m ON m.id = mb.aid ",
-            "WHERE mb.grp = ?1 AND mb.epoch = ?2 ",
-            "ORDER BY mb.artnum ASC"
-        ))?;
-        let mut rows = stmt.query((group_id.get(), epoch))?;
-        while let Some(r) = rows.next()? {
-            let num: i64 = r.get(0)?;
-            let aid: i64 = r.get(1)?;
-            let parent: i64 = r.get(2)?;
-            let root: i64 = r.get(3)?;
-            let date: i64 = r.get(4)?;
-            let tflags: i64 = r.get(5)?;
-            let state: i64 = r.get(6)?;
-            let Ok(aid32) = u32::try_from(aid) else {
-                continue;
-            };
-            if aid_to_raw.contains_key(&aid32) {
-                continue;
+fn compute_search_mflags(
+    aid32: u32,
+    state: i64,
+    origins: &[ArticleOrigin],
+    group_marks_cache: &HashMap<i64, [RoaringBitmap; 10]>,
+    global_marks: Option<&nnus_store::GlobalMarks>,
+) -> u16 {
+    let mut mflags = state_mflags(state);
+    if let Some(gm) = global_marks {
+        if !gm.bitmap(GlobalMarkKind::ReadAll).contains(aid32) {
+            mflags |= MFLAG_UNREAD;
+        }
+        if gm.bitmap(GlobalMarkKind::TickedAny).contains(aid32) {
+            mflags |= MFLAG_TICKED;
+        }
+        if gm.bitmap(GlobalMarkKind::DormantAny).contains(aid32) {
+            mflags |= MFLAG_DORMANT;
+        }
+        if gm.bitmap(GlobalMarkKind::Persistent).contains(aid32) {
+            mflags |= MFLAG_PERSISTENT | MFLAG_FETCHED;
+        }
+        for orig in origins {
+            if let Some(bms) =
+                group_marks_cache.get(&orig.group_id.get())
+            {
+                let n = orig.artnum;
+                if bms[ArticleMark::Expirable as usize].contains(n) {
+                    mflags |= MFLAG_EXPIRABLE;
+                }
+                if bms[ArticleMark::Replied as usize].contains(n) {
+                    mflags |= MFLAG_REPLIED;
+                }
+                if bms[ArticleMark::Forwarded as usize].contains(n) {
+                    mflags |= MFLAG_FORWARDED;
+                }
+                if bms[ArticleMark::Saved as usize].contains(n) {
+                    mflags |= MFLAG_SAVED;
+                }
+                if !bms[ArticleMark::Seen as usize].contains(n) {
+                    mflags |= MFLAG_UNSEEN;
+                }
+                if bms[ArticleMark::Killed as usize].contains(n) {
+                    mflags |= MFLAG_KILLED;
+                }
+                if bms[ArticleMark::Downloadable as usize].contains(n)
+                {
+                    mflags |= MFLAG_DOWNLOADABLE;
+                }
             }
-            let num32 = u32::try_from(num).unwrap_or(0);
-            let par32 = u32::try_from(parent).unwrap_or(0);
-            let root32 = u32::try_from(root).unwrap_or(aid32);
-            let mut mflags = 0u16;
-            if !read_bm.contains(num32) {
-                mflags |= MFLAG_UNREAD;
-            }
-            if ticked_bm.contains(num32) {
-                mflags |= MFLAG_TICKED;
-            }
-            if dormant_bm.contains(num32) {
-                mflags |= MFLAG_DORMANT;
-            }
-            if state == 0 {
-                mflags |= MFLAG_SPARSE;
-            } else if state == 2 {
-                mflags |= MFLAG_FETCHED;
-            } else if state == 3 {
-                mflags |= MFLAG_PERSISTENT | MFLAG_FETCHED;
-            }
-            if expirable_bm.contains(num32) {
-                mflags |= MFLAG_EXPIRABLE;
-            }
-            if replied_bm.contains(num32) {
-                mflags |= MFLAG_REPLIED;
-            }
-            if forwarded_bm.contains(num32) {
-                mflags |= MFLAG_FORWARDED;
-            }
-            if saved_bm.contains(num32) {
-                mflags |= MFLAG_SAVED;
-            }
-            if !seen_bm.contains(num32) {
-                mflags |= MFLAG_UNSEEN;
-            }
-            if killed_bm.contains(num32) {
-                mflags |= MFLAG_KILLED;
-            }
-            if downloadable_bm.contains(num32) {
-                mflags |= MFLAG_DOWNLOADABLE;
-            }
-            if let Some(ref mut sb) = slab {
-                let auth = r.get_ref(7)?.as_str().unwrap_or("");
-                let subj = r.get_ref(8)?.as_str().unwrap_or("");
-                let lines = r.get::<_, i64>(9).unwrap_or(0);
-                let bytes = r.get::<_, i64>(10).unwrap_or(0);
-                let ex =
-                    r.get_ref(11)?.as_str_or_null().ok().flatten();
-                sb.push_raw(
-                    aid32,
-                    auth,
-                    subj,
-                    u32::try_from(lines).unwrap_or(0),
-                    u32::try_from(bytes).unwrap_or(0),
-                    ex,
-                );
-            }
-            let idx = raw.len();
-            aid_to_raw.insert(aid32, idx);
-            raw.push(RawRow {
-                aid: aid32,
-                num: num32,
-                parent: par32,
-                root: root32,
-                date,
-                tflags: (tflags & 0x00ff) as u16,
-                mflags,
-            });
         }
     } else {
-        let mut stmt = conn.prepare(concat!(
-            "SELECT mb.artnum, m.id, COALESCE(m.parent, 0), ",
-            "COALESCE(m.root, m.id), COALESCE(m.date, 0), ",
-            "m.thread_flags, m.state ",
-            "FROM group_article mb ",
-            "JOIN article m ON m.id = mb.aid ",
-            "WHERE mb.grp = ?1 AND mb.epoch = ?2 ",
-            "ORDER BY mb.artnum ASC"
-        ))?;
-        let rows = stmt.query_map((group_id.get(), epoch), |r| {
-            let num: i64 = r.get(0)?;
-            let aid: i64 = r.get(1)?;
-            let parent: i64 = r.get(2)?;
-            let root: i64 = r.get(3)?;
-            let date: i64 = r.get(4)?;
-            let tflags: i64 = r.get(5)?;
-            let state: i64 = r.get(6)?;
-            Ok((num, aid, parent, root, date, tflags, state))
-        })?;
-        for row in rows {
-            let (num, aid, parent, root, date, tflags, state) = row?;
-            let Ok(aid32) = u32::try_from(aid) else {
-                continue;
-            };
-            let num32 = u32::try_from(num).unwrap_or(0);
-            let par32 = u32::try_from(parent).unwrap_or(0);
-            let root32 = u32::try_from(root).unwrap_or(aid32);
-            let mut mflags = 0u16;
-            if !read_bm.contains(num32) {
-                mflags |= MFLAG_UNREAD;
+        for orig in origins {
+            if let Some(bms) =
+                group_marks_cache.get(&orig.group_id.get())
+            {
+                mflags |=
+                    compute_group_mflags(bms, orig.artnum, state);
             }
-            if ticked_bm.contains(num32) {
-                mflags |= MFLAG_TICKED;
-            }
-            if dormant_bm.contains(num32) {
-                mflags |= MFLAG_DORMANT;
-            }
-            if state == 0 {
-                mflags |= MFLAG_SPARSE;
-            } else if state == 2 {
-                mflags |= MFLAG_FETCHED;
-            } else if state == 3 {
-                mflags |= MFLAG_PERSISTENT | MFLAG_FETCHED;
-            }
-            if expirable_bm.contains(num32) {
-                mflags |= MFLAG_EXPIRABLE;
-            }
-            if replied_bm.contains(num32) {
-                mflags |= MFLAG_REPLIED;
-            }
-            if forwarded_bm.contains(num32) {
-                mflags |= MFLAG_FORWARDED;
-            }
-            if saved_bm.contains(num32) {
-                mflags |= MFLAG_SAVED;
-            }
-            if !seen_bm.contains(num32) {
-                mflags |= MFLAG_UNSEEN;
-            }
-            if killed_bm.contains(num32) {
-                mflags |= MFLAG_KILLED;
-            }
-            if downloadable_bm.contains(num32) {
-                mflags |= MFLAG_DOWNLOADABLE;
-            }
-
-            if aid_to_raw.contains_key(&aid32) {
-                continue;
-            }
-            let idx = raw.len();
-            aid_to_raw.insert(aid32, idx);
-            raw.push(RawRow {
-                aid: aid32,
-                num: num32,
-                parent: par32,
-                root: root32,
-                date,
-                tflags: (tflags & 0x00ff) as u16,
-                mflags,
-            });
         }
     }
+    mflags
+}
 
-    // Preserve extra ticked / dormant / referred rows when `Y t`,
-    // `Y d`, or `article.refer` pulls them into a capped or
-    // unread-only view.
+fn apply_snapshot_filter(
+    raw: &mut Vec<RawRow>,
+    aid_to_raw: &mut HashMap<u32, usize>,
+    slab: &mut Option<HeaderSlab>,
+    filter: SnapshotFilter,
+    extra_aids: &HashSet<u32>,
+) {
     let mut forced_extra: Vec<RawRow> = Vec::new();
     if filter.include_all_ticked
         || filter.include_all_dormant
         || !extra_aids.is_empty()
     {
-        for r in &raw {
+        for r in raw.iter() {
             let want_t = filter.include_all_ticked
                 && (r.mflags & MFLAG_TICKED) != 0;
             let want_d = filter.include_all_dormant
                 && (r.mflags & MFLAG_DORMANT) != 0;
-            let want_e = extra_aids.contains(&r.aid);
-            if want_t || want_d || want_e {
+            if want_t || want_d || extra_aids.contains(&r.aid) {
                 forced_extra.push(RawRow {
                     aid: r.aid,
                     num: r.num,
@@ -2437,12 +2155,9 @@ fn build_snapshot_in_conn(
     }
 
     if !filter.include_read {
-        // Strict Gnus dormant rule: dormant articles stay hidden on
-        // unread-only entry unless their thread contains an unread
-        // non-dormant article or `include_all_dormant` is set.
         let mut unread_roots: HashSet<u32> = HashSet::new();
         if !filter.include_all_dormant {
-            for r in &raw {
+            for r in raw.iter() {
                 if (r.mflags & MFLAG_UNREAD) != 0
                     && (r.mflags & MFLAG_DORMANT) == 0
                 {
@@ -2464,6 +2179,7 @@ fn build_snapshot_in_conn(
             }
         });
     }
+
     if let Some(limit) = filter.limit_count {
         if limit == 0 {
             raw.clear();
@@ -2479,6 +2195,7 @@ fn build_snapshot_in_conn(
             raw.truncate(keep);
         }
     }
+
     if !forced_extra.is_empty() {
         let existing: HashSet<u32> =
             raw.iter().map(|r| r.aid).collect();
@@ -2493,6 +2210,7 @@ fn build_snapshot_in_conn(
             raw.sort_unstable_by_key(|r| (r.num, r.aid));
         }
     }
+
     if filter.is_filtered() || !extra_aids.is_empty() {
         aid_to_raw.clear();
         aid_to_raw.reserve(raw.len() + extra_aids.len());
@@ -2500,7 +2218,8 @@ fn build_snapshot_in_conn(
             aid_to_raw.insert(r.aid, idx);
         }
     }
-    if let Some(ref mut sb) = slab {
+
+    if let Some(sb) = slab {
         if raw.len().saturating_mul(2) < sb.len() {
             let keep: HashSet<u32> =
                 raw.iter().map(|r| r.aid).collect();
@@ -2509,263 +2228,223 @@ fn build_snapshot_in_conn(
             sb.finalize_index();
         }
     }
-    // Pull in cross-group or external referred articles (`artnum=0`)
-    // that are not members of this group's `group_article` table.
-    if !extra_aids.is_empty() {
-        let mut ext_ids: Vec<u32> = extra_aids
-            .iter()
-            .copied()
-            .filter(|id| !aid_to_raw.contains_key(id))
-            .collect();
-        ext_ids.sort_unstable();
-        if !ext_ids.is_empty() {
-            let mut sel = conn.prepare_cached(concat!(
-                "SELECT id, COALESCE(parent, 0), ",
-                "COALESCE(root, id), COALESCE(date, 0), ",
-                "thread_flags, state, ",
-                "COALESCE(author, ''), COALESCE(subject, ''), ",
-                "COALESCE(lines, 0), COALESCE(bytes, 0), extra ",
-                "FROM article WHERE id = ?1"
-            ))?;
-            struct ExtArticleRow {
-                aid: i64,
-                par: i64,
-                root: i64,
-                date: i64,
-                tflags: i64,
-                state: i64,
-                auth: String,
-                subj: String,
-                lines: i64,
-                bytes: i64,
-                extra: Option<String>,
-            }
-            let mut slab_dirty = false;
-            for need in ext_ids {
-                let fetched: Option<ExtArticleRow> = sel
-                    .query_row([i64::from(need)], |r| {
-                        Ok(ExtArticleRow {
-                            aid: r.get(0)?,
-                            par: r.get(1)?,
-                            root: r.get(2)?,
-                            date: r.get(3)?,
-                            tflags: r.get(4)?,
-                            state: r.get(5)?,
-                            auth: r.get(6)?,
-                            subj: r.get(7)?,
-                            lines: r.get(8)?,
-                            bytes: r.get(9)?,
-                            extra: r.get(10)?,
-                        })
-                    })
-                    .optional()?;
-                if let Some(ext) = fetched
-                    && let Ok(aid32) = u32::try_from(ext.aid)
-                    && !aid_to_raw.contains_key(&aid32)
-                {
-                    let par32 = u32::try_from(ext.par).unwrap_or(0);
-                    let root32 =
-                        u32::try_from(ext.root).unwrap_or(aid32);
-                    let mut mflags = 0u16;
-                    if ext.state == 0 {
-                        mflags |= MFLAG_SPARSE;
-                    } else if ext.state == 2 {
-                        mflags |= MFLAG_FETCHED;
-                    } else if ext.state == 3 {
-                        mflags |= MFLAG_PERSISTENT | MFLAG_FETCHED;
-                    }
-                    if let Some(ref mut sb) = slab
-                        && sb.slot_of(aid32).is_none()
-                    {
-                        sb.push_raw(
-                            aid32,
-                            &ext.auth,
-                            &ext.subj,
-                            u32::try_from(ext.lines).unwrap_or(0),
-                            u32::try_from(ext.bytes).unwrap_or(0),
-                            ext.extra.as_deref(),
-                        );
-                        slab_dirty = true;
-                    }
-                    let idx = raw.len();
-                    aid_to_raw.insert(aid32, idx);
-                    raw.push(RawRow {
-                        aid: aid32,
-                        num: 0,
-                        parent: par32,
-                        root: root32,
-                        date: ext.date,
-                        tflags: (ext.tflags & 0x00ff) as u16,
-                        mflags,
-                    });
-                }
-            }
-            if slab_dirty && let Some(ref mut sb) = slab {
-                sb.finalize_index();
-            }
-        }
-    }
+}
 
-    if mode == ViewMode::Flat {
+fn append_external_referred_rows(
+    reader: &StoreReader,
+    extra_aids: &HashSet<u32>,
+    raw: &mut Vec<RawRow>,
+    aid_to_raw: &mut HashMap<u32, usize>,
+    slab: &mut Option<HeaderSlab>,
+) -> Result<(), StoreError> {
+    if extra_aids.is_empty() {
+        return Ok(());
+    }
+    let mut ext_ids: Vec<u32> = extra_aids
+        .iter()
+        .copied()
+        .filter(|id| !aid_to_raw.contains_key(id))
+        .collect();
+    if ext_ids.is_empty() {
+        return Ok(());
+    }
+    ext_ids.sort_unstable();
+    let mut slab_dirty = false;
+    for ext in reader.load_article_snapshot_rows(&ext_ids)? {
+        if aid_to_raw.contains_key(&ext.aid) {
+            continue;
+        }
+        if let Some(sb) = slab
+            && sb.slot_of(ext.aid).is_none()
+        {
+            sb.push_raw(
+                ext.aid,
+                &ext.author,
+                &ext.subject,
+                ext.lines,
+                ext.bytes,
+                ext.extra.as_deref(),
+            );
+            slab_dirty = true;
+        }
+        let idx = raw.len();
+        aid_to_raw.insert(ext.aid, idx);
+        raw.push(RawRow {
+            aid: ext.aid,
+            num: 0,
+            parent: ext.parent,
+            root: ext.root,
+            date: ext.date,
+            tflags: ext.tflags,
+            mflags: state_mflags(ext.state),
+        });
+    }
+    if slab_dirty && let Some(sb) = slab {
+        sb.finalize_index();
+    }
+    Ok(())
+}
+
+fn reparent_through_missing(
+    reader: &StoreReader,
+    raw: &mut [RawRow],
+    aid_to_raw: &HashMap<u32, usize>,
+) -> Result<(), StoreError> {
+    let mut resolved: HashMap<u32, u32> = HashMap::new();
+    for r in raw.iter_mut() {
+        if r.parent == 0 || aid_to_raw.contains_key(&r.parent) {
+            continue;
+        }
+        r.parent = reader.resolve_nearest_included_parent(
+            r.aid,
+            r.parent,
+            &mut resolved,
+            |cand| aid_to_raw.contains_key(&cand),
+        )?;
+    }
+    Ok(())
+}
+
+fn build_group_snapshot(
+    reader: &StoreReader,
+    spec: &SnapshotSpec<'_>,
+    collect_headers: bool,
+) -> Result<(ThreadSnapshot, Option<HeaderSlab>), StoreError> {
+    let epoch =
+        reader.group_epoch(spec.group_id)?.ok_or_else(|| {
+            StoreError::NotFound(format!(
+                "group {}",
+                spec.group_id.get()
+            ))
+        })?;
+    let marks = reader.load_all_group_marks(spec.group_id, epoch)?;
+
+    let mut raw: Vec<RawRow> = Vec::new();
+    let mut aid_to_raw: HashMap<u32, usize> = HashMap::new();
+    let mut slab = collect_headers.then(HeaderSlab::new);
+
+    reader.for_each_group_snapshot_row(
+        spec.group_id,
+        epoch,
+        collect_headers,
+        |row| {
+            if aid_to_raw.contains_key(&row.aid) {
+                return;
+            }
+            let mflags =
+                compute_group_mflags(&marks, row.artnum, row.state);
+            if let (Some(sb), Some(hdr)) = (&mut slab, row.headers) {
+                sb.push_raw(
+                    row.aid,
+                    hdr.author,
+                    hdr.subject,
+                    hdr.lines,
+                    hdr.bytes,
+                    hdr.extra,
+                );
+            }
+            let idx = raw.len();
+            aid_to_raw.insert(row.aid, idx);
+            raw.push(RawRow {
+                aid: row.aid,
+                num: row.artnum,
+                parent: row.parent,
+                root: row.root,
+                date: row.date,
+                tflags: row.tflags,
+                mflags,
+            });
+        },
+    )?;
+
+    apply_snapshot_filter(
+        &mut raw,
+        &mut aid_to_raw,
+        &mut slab,
+        spec.filter,
+        spec.extra_aids,
+    );
+    append_external_referred_rows(
+        reader,
+        spec.extra_aids,
+        &mut raw,
+        &mut aid_to_raw,
+        &mut slab,
+    )?;
+
+    if spec.mode == ViewMode::Flat {
         return Ok((
-            build_flat_snapshot(group_id, epoch, snap, sort, raw),
+            build_flat_snapshot(
+                spec.group_id,
+                epoch,
+                spec.snap,
+                spec.sort,
+                raw,
+            ),
             slab,
         ));
     }
 
-    // For unfiltered group snapshots, pull in missing ancestor nodes
-    // (state=0 sparse or cross-posted parents) so DFS stays intact.
-    // For filtered snapshots (`!include_read` or `limit_count`), keep
-    // the exact filtered article set and re-parent through excluded
-    // ancestors to the nearest included ancestor.
-    if !filter.is_filtered() {
-        let mut missing: Vec<u32> = Vec::new();
-        for r in &raw {
-            if r.parent != 0 && !aid_to_raw.contains_key(&r.parent) {
-                missing.push(r.parent);
-            }
-        }
+    if !spec.filter.is_filtered() {
+        let missing: Vec<u32> = raw
+            .iter()
+            .filter_map(|r| {
+                (r.parent != 0 && !aid_to_raw.contains_key(&r.parent))
+                    .then_some(r.parent)
+            })
+            .collect();
         if !missing.is_empty() {
-            let mut sel = conn.prepare_cached(concat!(
-                "SELECT id, COALESCE(parent, 0), ",
-                "COALESCE(root, id), ",
-                "COALESCE(date, 0), thread_flags, state ",
-                "FROM article WHERE id = ?1"
-            ))?;
-            let mut cursor = 0usize;
-            while cursor < missing.len() {
-                let need = missing[cursor];
-                cursor += 1;
-                if aid_to_raw.contains_key(&need) {
+            let present: HashSet<u32> =
+                aid_to_raw.keys().copied().collect();
+            for anc in reader
+                .load_missing_thread_ancestors(missing, &present)?
+            {
+                if aid_to_raw.contains_key(&anc.aid) {
                     continue;
                 }
-                let fetched: Option<(i64, i64, i64, i64, i64, i64)> =
-                    sel.query_row([i64::from(need)], |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get(1)?,
-                            r.get(2)?,
-                            r.get(3)?,
-                            r.get(4)?,
-                            r.get(5)?,
-                        ))
-                    })
-                    .optional()?;
-                if let Some((aid, par, root, date, tflags, state)) =
-                    fetched
-                    && let Ok(aid32) = u32::try_from(aid)
-                {
-                    let par32 = u32::try_from(par).unwrap_or(0);
-                    let root32 = u32::try_from(root).unwrap_or(aid32);
-                    let mut mflags = 0u16;
-                    if state == 0 {
-                        mflags |= MFLAG_SPARSE;
-                    } else if state == 2 {
-                        mflags |= MFLAG_FETCHED;
-                    } else if state == 3 {
-                        mflags |= MFLAG_PERSISTENT | MFLAG_FETCHED;
-                    }
-                    let idx = raw.len();
-                    aid_to_raw.insert(aid32, idx);
-                    raw.push(RawRow {
-                        aid: aid32,
-                        num: 0,
-                        parent: par32,
-                        root: root32,
-                        date,
-                        tflags: (tflags & 0x00ff) as u16,
-                        mflags,
-                    });
-                    if par32 != 0 && !aid_to_raw.contains_key(&par32)
-                    {
-                        missing.push(par32);
-                    }
-                }
+                let idx = raw.len();
+                aid_to_raw.insert(anc.aid, idx);
+                raw.push(RawRow {
+                    aid: anc.aid,
+                    num: 0,
+                    parent: anc.parent,
+                    root: anc.root,
+                    date: anc.date,
+                    tflags: anc.tflags,
+                    mflags: state_mflags(anc.state),
+                });
             }
         }
     } else if !raw.is_empty() {
-        let mut sel = conn.prepare_cached(
-            "SELECT COALESCE(parent, 0) FROM article WHERE id = ?1",
-        )?;
-        let mut resolved: HashMap<u32, u32> = HashMap::new();
-        for r in &mut raw {
-            if r.parent == 0 || aid_to_raw.contains_key(&r.parent) {
-                continue;
-            }
-            let mut chain: Vec<u32> = Vec::new();
-            let mut cur = r.parent;
-            let mut target = 0u32;
-            for _ in 0..1024 {
-                if cur == 0 {
-                    break;
-                }
-                if cur == r.aid {
-                    target = 0;
-                    break;
-                }
-                if aid_to_raw.contains_key(&cur) {
-                    target = cur;
-                    break;
-                }
-                if let Some(&cached) = resolved.get(&cur) {
-                    target = if cached == r.aid { 0 } else { cached };
-                    break;
-                }
-                if chain.contains(&cur) {
-                    break;
-                }
-                chain.push(cur);
-                let next: Option<i64> = sel
-                    .query_row([i64::from(cur)], |row| row.get(0))
-                    .optional()?;
-                cur = next
-                    .and_then(|v| u32::try_from(v).ok())
-                    .unwrap_or(0);
-            }
-            for node in chain {
-                resolved.insert(node, target);
-            }
-            r.parent = target;
-        }
+        reparent_through_missing(reader, &mut raw, &aid_to_raw)?;
     }
 
-    let (ts, _) = assemble_threaded_snapshot(
-        group_id,
+    let ctx = AssemblySpec {
+        group_id: spec.group_id,
         epoch,
-        snap,
-        mode,
-        sort,
-        collapsed_roots,
-        raw,
-        &aid_to_raw,
-    );
+        snap: spec.snap,
+        mode: spec.mode,
+        sort: spec.sort,
+        collapsed_roots: spec.collapsed_roots,
+    };
+    let (ts, _) = assemble_threaded_snapshot(&ctx, raw, &aid_to_raw);
     Ok((ts, slab))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "search snapshot builder aggregates marks and headers"
-)]
-fn build_search_snapshot_in_conn(
-    conn: &Connection,
-    group_id: GroupId,
-    snap: u64,
-    mode: ViewMode,
-    sort: SortOrder,
-    collapsed_roots: &HashSet<u32>,
-    aids: &[u32],
-    origins_by_aid: &HashMap<u32, Vec<ArticleOrigin>>,
+fn build_search_snapshot(
+    reader: &StoreReader,
+    spec: &SearchSnapshotSpec<'_>,
     global_marks: Option<&nnus_store::GlobalMarks>,
-) -> Result<(ThreadSnapshot, HeaderSlab), nnus_store::StoreError> {
+) -> Result<(ThreadSnapshot, HeaderSlab), StoreError> {
     let mut slab = HeaderSlab::new();
-    if aids.is_empty() {
+    if spec.aids.is_empty() {
         return Ok((
             ThreadSnapshot::from_entries(
-                snap,
-                group_id,
+                spec.snap,
+                spec.group_id,
                 1,
-                mode,
-                sort,
+                spec.mode,
+                spec.sort,
                 Vec::new(),
                 HashMap::new(),
             ),
@@ -2773,288 +2452,119 @@ fn build_search_snapshot_in_conn(
         ));
     }
 
-    // Cache per-group mark bitmaps lazily for all origin groups
-    // referenced by matched articles.
     let mut group_marks_cache: HashMap<i64, [RoaringBitmap; 10]> =
         HashMap::new();
-    let mut epoch_stmt = conn.prepare_cached(
-        "SELECT epoch FROM group_info WHERE id = ?1",
-    )?;
-    for origins in origins_by_aid.values() {
+    for origins in spec.origins_by_aid.values() {
         for orig in origins {
             let gid_i64 = orig.group_id.get();
             if group_marks_cache.contains_key(&gid_i64) {
                 continue;
             }
-            if let Some(ep) = epoch_stmt
-                .query_row([gid_i64], |r| r.get::<_, i64>(0))
-                .optional()?
-            {
-                let bms = load_all_group_marks(conn, gid_i64, ep)?;
+            if let Some(ep) = reader.group_epoch(orig.group_id)? {
+                let bms =
+                    reader.load_all_group_marks(orig.group_id, ep)?;
                 group_marks_cache.insert(gid_i64, bms);
             }
         }
     }
 
-    let mut raw: Vec<RawRow> = Vec::with_capacity(aids.len());
+    let mut unique_aids: Vec<u32> =
+        Vec::with_capacity(spec.aids.len());
+    let mut seen: HashSet<u32> =
+        HashSet::with_capacity(spec.aids.len());
+    for &aid32 in spec.aids {
+        if seen.insert(aid32) {
+            unique_aids.push(aid32);
+        }
+    }
+
+    let mut raw: Vec<RawRow> = Vec::with_capacity(unique_aids.len());
     let mut aid_to_raw: HashMap<u32, usize> =
-        HashMap::with_capacity(aids.len());
-    let mut art_stmt = conn.prepare_cached(concat!(
-        "SELECT id, COALESCE(parent, 0), COALESCE(root, id), ",
-        "COALESCE(date, 0), thread_flags, state, ",
-        "COALESCE(author, ''), COALESCE(subject, ''), ",
-        "COALESCE(lines, 0), COALESCE(bytes, 0), extra ",
-        "FROM article WHERE id = ?1"
-    ))?;
-
-    for &aid32 in aids {
-        if aid_to_raw.contains_key(&aid32) {
-            continue;
-        }
-        let fetched = art_stmt
-            .query_row([i64::from(aid32)], |r| {
-                Ok((
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, String>(7)?,
-                    r.get::<_, i64>(8)?,
-                    r.get::<_, i64>(9)?,
-                    r.get::<_, Option<String>>(10)?,
-                ))
-            })
-            .optional()?;
-        let Some((
-            parent,
-            root,
-            date,
-            tflags,
-            state,
-            auth,
-            subj,
-            lines,
-            bytes,
-            extra,
-        )) = fetched
-        else {
-            continue;
-        };
-
-        let origins = origins_by_aid
-            .get(&aid32)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        // Use the primary origin artnum (or non-zero `aid32`) so
-        // Summary operations treat matched search rows as real.
-        let num32 =
-            origins.first().map_or(aid32.max(1), |o| o.artnum.max(1));
-
-        let mut mflags = 0u16;
-        if state == 0 {
-            mflags |= MFLAG_SPARSE;
-        } else if state == 2 {
-            mflags |= MFLAG_FETCHED;
-        } else if state == 3 {
-            mflags |= MFLAG_PERSISTENT | MFLAG_FETCHED;
-        }
-
-        if let Some(gm) = global_marks {
-            if !gm.bitmap(GlobalMarkKind::ReadAll).contains(aid32) {
-                mflags |= MFLAG_UNREAD;
-            }
-            if gm.bitmap(GlobalMarkKind::TickedAny).contains(aid32) {
-                mflags |= MFLAG_TICKED;
-            }
-            if gm.bitmap(GlobalMarkKind::DormantAny).contains(aid32) {
-                mflags |= MFLAG_DORMANT;
-            }
-            if gm.bitmap(GlobalMarkKind::Persistent).contains(aid32) {
-                mflags |= MFLAG_PERSISTENT | MFLAG_FETCHED;
-            }
-            for orig in origins {
-                if let Some(bms) =
-                    group_marks_cache.get(&orig.group_id.get())
-                {
-                    let n = orig.artnum;
-                    if bms[ArticleMark::Expirable as usize]
-                        .contains(n)
-                    {
-                        mflags |= MFLAG_EXPIRABLE;
-                    }
-                    if bms[ArticleMark::Replied as usize].contains(n)
-                    {
-                        mflags |= MFLAG_REPLIED;
-                    }
-                    if bms[ArticleMark::Forwarded as usize]
-                        .contains(n)
-                    {
-                        mflags |= MFLAG_FORWARDED;
-                    }
-                    if bms[ArticleMark::Saved as usize].contains(n) {
-                        mflags |= MFLAG_SAVED;
-                    }
-                    if !bms[ArticleMark::Seen as usize].contains(n) {
-                        mflags |= MFLAG_UNSEEN;
-                    }
-                    if bms[ArticleMark::Killed as usize].contains(n) {
-                        mflags |= MFLAG_KILLED;
-                    }
-                    if bms[ArticleMark::Downloadable as usize]
-                        .contains(n)
-                    {
-                        mflags |= MFLAG_DOWNLOADABLE;
-                    }
-                }
-            }
-        } else {
-            for orig in origins {
-                if let Some(bms) =
-                    group_marks_cache.get(&orig.group_id.get())
-                {
-                    let n = orig.artnum;
-                    if !bms[ArticleMark::Read as usize].contains(n) {
-                        mflags |= MFLAG_UNREAD;
-                    }
-                    if bms[ArticleMark::Ticked as usize].contains(n) {
-                        mflags |= MFLAG_TICKED;
-                    }
-                    if bms[ArticleMark::Dormant as usize].contains(n)
-                    {
-                        mflags |= MFLAG_DORMANT;
-                    }
-                    if bms[ArticleMark::Expirable as usize]
-                        .contains(n)
-                    {
-                        mflags |= MFLAG_EXPIRABLE;
-                    }
-                    if bms[ArticleMark::Replied as usize].contains(n)
-                    {
-                        mflags |= MFLAG_REPLIED;
-                    }
-                    if bms[ArticleMark::Forwarded as usize]
-                        .contains(n)
-                    {
-                        mflags |= MFLAG_FORWARDED;
-                    }
-                    if bms[ArticleMark::Saved as usize].contains(n) {
-                        mflags |= MFLAG_SAVED;
-                    }
-                    if !bms[ArticleMark::Seen as usize].contains(n) {
-                        mflags |= MFLAG_UNSEEN;
-                    }
-                    if bms[ArticleMark::Killed as usize].contains(n) {
-                        mflags |= MFLAG_KILLED;
-                    }
-                    if bms[ArticleMark::Downloadable as usize]
-                        .contains(n)
-                    {
-                        mflags |= MFLAG_DOWNLOADABLE;
-                    }
-                }
-            }
-        }
-
+        HashMap::with_capacity(unique_aids.len());
+    for art in reader.load_article_snapshot_rows(&unique_aids)? {
+        let origins = spec
+            .origins_by_aid
+            .get(&art.aid)
+            .map_or(&[][..], Vec::as_slice);
+        let num32 = origins
+            .first()
+            .map_or(art.aid.max(1), |o| o.artnum.max(1));
+        let mflags = compute_search_mflags(
+            art.aid,
+            art.state,
+            origins,
+            &group_marks_cache,
+            global_marks,
+        );
         slab.push_raw(
-            aid32,
-            &auth,
-            &subj,
-            u32::try_from(lines).unwrap_or(0),
-            u32::try_from(bytes).unwrap_or(0),
-            extra.as_deref(),
+            art.aid,
+            &art.author,
+            &art.subject,
+            art.lines,
+            art.bytes,
+            art.extra.as_deref(),
         );
         let idx = raw.len();
-        aid_to_raw.insert(aid32, idx);
+        aid_to_raw.insert(art.aid, idx);
         raw.push(RawRow {
-            aid: aid32,
+            aid: art.aid,
             num: num32,
-            parent: u32::try_from(parent).unwrap_or(0),
-            root: u32::try_from(root).unwrap_or(aid32),
-            date,
-            tflags: (tflags & 0x00ff) as u16,
+            parent: art.parent,
+            root: art.root,
+            date: art.date,
+            tflags: art.tflags,
             mflags,
         });
     }
     slab.finalize_index();
 
-    if mode == ViewMode::Flat {
+    if spec.mode == ViewMode::Flat {
         return Ok((
-            build_flat_snapshot(group_id, 1, snap, sort, raw),
+            build_flat_snapshot(
+                spec.group_id,
+                1,
+                spec.snap,
+                spec.sort,
+                raw,
+            ),
             slab,
         ));
     }
 
-    // Reparent through non-matched ancestors to the nearest matched
-    // ancestor so search-hit replies thread neatly together.
-    let mut par_stmt = conn.prepare_cached(
-        "SELECT COALESCE(parent, 0) FROM article WHERE id = ?1",
-    )?;
-    let mut resolved: HashMap<u32, u32> = HashMap::new();
-    for r in &mut raw {
-        if r.parent == 0 || aid_to_raw.contains_key(&r.parent) {
-            continue;
-        }
-        let mut chain: Vec<u32> = Vec::new();
-        let mut cur = r.parent;
-        let mut target = 0u32;
-        for _ in 0..1024 {
-            if cur == 0 || cur == r.aid {
-                target = 0;
-                break;
-            }
-            if aid_to_raw.contains_key(&cur) {
-                target = cur;
-                break;
-            }
-            if let Some(&cached) = resolved.get(&cur) {
-                target = if cached == r.aid { 0 } else { cached };
-                break;
-            }
-            if chain.contains(&cur) {
-                break;
-            }
-            chain.push(cur);
-            let next: Option<i64> = par_stmt
-                .query_row([i64::from(cur)], |row| row.get(0))
-                .optional()?;
-            cur =
-                next.and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
-        }
-        for node in chain {
-            resolved.insert(node, target);
-        }
-        r.parent = target;
-    }
+    reparent_through_missing(reader, &mut raw, &aid_to_raw)?;
 
-    let (ts, _) = assemble_threaded_snapshot(
-        group_id,
-        1,
-        snap,
-        mode,
-        sort,
-        collapsed_roots,
-        raw,
-        &aid_to_raw,
-    );
+    let ctx = AssemblySpec {
+        group_id: spec.group_id,
+        epoch: 1,
+        snap: spec.snap,
+        mode: spec.mode,
+        sort: spec.sort,
+        collapsed_roots: spec.collapsed_roots,
+    };
+    let (ts, _) = assemble_threaded_snapshot(&ctx, raw, &aid_to_raw);
     Ok((ts, slab))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared CSR DFS threaded snapshot assembly"
-)]
-fn assemble_threaded_snapshot(
+struct AssemblySpec<'a> {
     group_id: GroupId,
     epoch: i64,
     snap: u64,
     mode: ViewMode,
     sort: SortOrder,
-    collapsed_roots: &HashSet<u32>,
+    collapsed_roots: &'a HashSet<u32>,
+}
+
+fn assemble_threaded_snapshot(
+    ctx: &AssemblySpec<'_>,
     raw: Vec<RawRow>,
     aid_to_raw: &HashMap<u32, usize>,
 ) -> (ThreadSnapshot, ()) {
+    let group_id = ctx.group_id;
+    let epoch = ctx.epoch;
+    let snap = ctx.snap;
+    let mode = ctx.mode;
+    let sort = ctx.sort;
+    let collapsed_roots = ctx.collapsed_roots;
     let n = raw.len();
     let mut parent_idx: Vec<u32> = vec![u32::MAX; n];
     let mut child_counts: Vec<u32> = vec![0; n];

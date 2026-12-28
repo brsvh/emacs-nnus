@@ -703,7 +703,7 @@ pub struct VerifyReport {
 /// Read-only WAL handle to `meta.sqlite`.
 pub struct StoreReader {
     path: PathBuf,
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 impl fmt::Debug for StoreReader {

@@ -620,6 +620,290 @@ impl ThreadSnapshot {
     }
 }
 
+fn propagate_max_u64(vals: &mut [u64], parent_idx: &[u32]) {
+    for i in (0..vals.len()).rev() {
+        let p = parent_idx[i];
+        if p != u32::MAX && vals[i] > vals[p as usize] {
+            vals[p as usize] = vals[i];
+        }
+    }
+}
+
+fn propagate_max_i64(vals: &mut [i64], parent_idx: &[u32]) {
+    for i in (0..vals.len()).rev() {
+        let p = parent_idx[i];
+        if p != u32::MAX && vals[i] > vals[p as usize] {
+            vals[p as usize] = vals[i];
+        }
+    }
+}
+
+fn propagate_max_u32(vals: &mut [u32], parent_idx: &[u32]) {
+    for i in (0..vals.len()).rev() {
+        let p = parent_idx[i];
+        if p != u32::MAX && vals[i] > vals[p as usize] {
+            vals[p as usize] = vals[i];
+        }
+    }
+}
+
+fn build_original_sort_keys(
+    entries: &[SnapshotEntry],
+    order: SortOrder,
+    parent_idx: &[u32],
+    is_threaded: bool,
+) -> PrecomputedKeys {
+    let mut max_date = Vec::new();
+    let mut max_num = Vec::new();
+    if is_threaded && order == SortOrder::Activity {
+        max_date = entries.iter().map(|e| e.date).collect();
+        propagate_max_i64(&mut max_date, parent_idx);
+    } else if is_threaded && order == SortOrder::Artnum {
+        max_num = entries.iter().map(|e| e.artnum).collect();
+        propagate_max_u32(&mut max_num, parent_idx);
+    }
+    PrecomputedKeys::Original {
+        order,
+        max_date,
+        max_num,
+    }
+}
+
+fn build_size_sort_keys(
+    snap: &ThreadSnapshot,
+    want_lines: bool,
+    slab: Option<&HeaderSlab>,
+    reader: &StoreReader,
+) -> Result<PrecomputedKeys, ThreadError> {
+    let entries = snap.entries();
+    let mut vals = vec![0u64; entries.len()];
+    if let Some(sb) = slab {
+        for (i, e) in entries.iter().enumerate() {
+            let v = if want_lines {
+                sb.lines(e.aid).unwrap_or(0)
+            } else {
+                sb.bytes(e.aid).unwrap_or(0)
+            };
+            vals[i] = u64::from(v);
+        }
+    } else {
+        reader.for_each_group_size_fields(
+            snap.group_id,
+            snap.epoch,
+            |aid, lines, bytes| {
+                if let Some(idx) =
+                    snap.index_of(Aid::new(i64::from(aid)))
+                {
+                    vals[idx] =
+                        if want_lines { lines } else { bytes };
+                }
+            },
+        )?;
+    }
+    Ok(PrecomputedKeys::U64 {
+        vals,
+        desc_default: false,
+    })
+}
+
+fn normalize_header_key(raw: &str, is_author: bool) -> &str {
+    if is_author {
+        extract_author_sort_key(raw)
+    } else {
+        simplify_subject_re(raw)
+    }
+}
+
+fn build_header_sort_keys(
+    snap: &ThreadSnapshot,
+    is_author: bool,
+    case_fold: bool,
+    slab: Option<&HeaderSlab>,
+    reader: &StoreReader,
+) -> Result<PrecomputedKeys, ThreadError> {
+    let entries = snap.entries();
+    let n = entries.len();
+    let mut arena = KeyArena::with_capacity(n, n.saturating_mul(24));
+    if let Some(sb) = slab {
+        for e in entries {
+            let raw = if is_author {
+                sb.author(e.aid).unwrap_or("")
+            } else {
+                sb.subject(e.aid).unwrap_or("")
+            };
+            arena.push_str(
+                normalize_header_key(raw, is_author),
+                case_fold,
+            );
+        }
+    } else {
+        let mut raw_vec = vec![String::new(); n];
+        reader.for_each_group_header_fields(
+            snap.group_id,
+            snap.epoch,
+            false,
+            |aid, subj, auth, _| {
+                if let Some(idx) =
+                    snap.index_of(Aid::new(i64::from(aid)))
+                {
+                    raw_vec[idx] = if is_author {
+                        auth.to_owned()
+                    } else {
+                        subj.to_owned()
+                    };
+                }
+            },
+        )?;
+        for raw in &raw_vec {
+            arena.push_str(
+                normalize_header_key(raw, is_author),
+                case_fold,
+            );
+        }
+    }
+    Ok(PrecomputedKeys::Str {
+        arena,
+        missing_last: false,
+    })
+}
+
+fn build_newsgroups_sort_keys(
+    snap: &ThreadSnapshot,
+    case_fold: bool,
+    reader: &StoreReader,
+    crossposts: Option<&(String, HashMap<u32, String>)>,
+) -> Result<PrecomputedKeys, ThreadError> {
+    let entries = snap.entries();
+    let owned_cp;
+    let (primary, map) = if let Some((p, m)) = crossposts {
+        (p.as_str(), m)
+    } else {
+        owned_cp = reader
+            .group_crosspost_names(snap.group_id, snap.epoch)
+            .map_err(ThreadError::from)?;
+        (owned_cp.0.as_str(), &owned_cp.1)
+    };
+    let mut arena = KeyArena::with_capacity(
+        entries.len(),
+        entries.len().saturating_mul(primary.len().max(16)),
+    );
+    for e in entries {
+        let ng = map.get(&e.aid).map_or(primary, String::as_str);
+        arena.push_str(ng, case_fold);
+    }
+    Ok(PrecomputedKeys::Str {
+        arena,
+        missing_last: false,
+    })
+}
+
+fn push_extra_sort_val(
+    arena: &mut KeyArena,
+    val: Option<String>,
+    extract_addr: bool,
+    case_fold: bool,
+    unknown: &mut usize,
+) {
+    match val {
+        Some(ref s) => {
+            let norm = if extract_addr {
+                extract_author_sort_key(s)
+            } else {
+                s.as_str()
+            };
+            arena.push_opt(Some(norm), case_fold);
+        }
+        None => {
+            *unknown += 1;
+            arena.push_opt(None, case_fold);
+        }
+    }
+}
+
+fn build_extra_sort_keys(
+    snap: &ThreadSnapshot,
+    header_name: &str,
+    case_fold: bool,
+    slab: Option<&HeaderSlab>,
+    reader: &StoreReader,
+    crossposts: Option<&(String, HashMap<u32, String>)>,
+) -> Result<(PrecomputedKeys, usize), ThreadError> {
+    let entries = snap.entries();
+    let n = entries.len();
+    let extract_addr = header_name.eq_ignore_ascii_case("to")
+        || header_name.eq_ignore_ascii_case("cc");
+    let fallback_ng = header_name.eq_ignore_ascii_case("newsgroups");
+
+    let mut arena = KeyArena::with_capacity(n, 0);
+    arena.present.reserve(n);
+    let mut unknown = 0usize;
+
+    let fallback_for = |aid: u32| -> Option<String> {
+        if fallback_ng {
+            crossposts.map(|(p, m)| {
+                m.get(&aid).cloned().unwrap_or_else(|| p.clone())
+            })
+        } else {
+            None
+        }
+    };
+
+    if let Some(sb) = slab {
+        let has_extra = sb.extra_len() > 0;
+        for e in entries {
+            let val = if has_extra {
+                sb.extra(e.aid)
+                    .and_then(|r| extract_extra_value(r, header_name))
+            } else {
+                None
+            }
+            .or_else(|| fallback_for(e.aid));
+            push_extra_sort_val(
+                &mut arena,
+                val,
+                extract_addr,
+                case_fold,
+                &mut unknown,
+            );
+        }
+    } else {
+        let mut extras_by_idx: Vec<Option<String>> = vec![None; n];
+        reader.for_each_group_header_fields(
+            snap.group_id,
+            snap.epoch,
+            true,
+            |aid, _, _, extra| {
+                if let Some(idx) =
+                    snap.index_of(Aid::new(i64::from(aid)))
+                {
+                    extras_by_idx[idx] = extra.and_then(|j| {
+                        extract_extra_value(j, header_name)
+                    });
+                }
+            },
+        )?;
+        for (i, e) in entries.iter().enumerate() {
+            let val = extras_by_idx[i]
+                .take()
+                .or_else(|| fallback_for(e.aid));
+            push_extra_sort_val(
+                &mut arena,
+                val,
+                extract_addr,
+                case_fold,
+                &mut unknown,
+            );
+        }
+    }
+    Ok((
+        PrecomputedKeys::Str {
+            arena,
+            missing_last: true,
+        },
+        unknown,
+    ))
+}
+
 fn build_sort_keys(
     snap: &ThreadSnapshot,
     spec: &SortSpec,
@@ -630,30 +914,23 @@ fn build_sort_keys(
     is_threaded: bool,
 ) -> Result<(PrecomputedKeys, usize), ThreadError> {
     let entries = snap.entries();
-    let n = entries.len();
 
     match &spec.key {
-        SortKey::Number => {
-            let vals =
-                entries.iter().map(|e| u64::from(e.artnum)).collect();
-            Ok((
-                PrecomputedKeys::U64 {
-                    vals,
-                    desc_default: false,
-                },
-                0,
-            ))
-        }
+        SortKey::Number => Ok((
+            PrecomputedKeys::U64 {
+                vals: entries
+                    .iter()
+                    .map(|e| u64::from(e.artnum))
+                    .collect(),
+                desc_default: false,
+            },
+            0,
+        )),
         SortKey::MostRecentNumber => {
             let mut vals: Vec<u64> =
                 entries.iter().map(|e| u64::from(e.artnum)).collect();
             if is_threaded {
-                for i in (0..n).rev() {
-                    let p = parent_idx[i];
-                    if p != u32::MAX && vals[i] > vals[p as usize] {
-                        vals[p as usize] = vals[i];
-                    }
-                }
+                propagate_max_u64(&mut vals, parent_idx);
             }
             Ok((
                 PrecomputedKeys::U64 {
@@ -663,26 +940,18 @@ fn build_sort_keys(
                 0,
             ))
         }
-        SortKey::Date => {
-            let vals = entries.iter().map(|e| e.date).collect();
-            Ok((
-                PrecomputedKeys::I64 {
-                    vals,
-                    desc_default: false,
-                },
-                0,
-            ))
-        }
+        SortKey::Date => Ok((
+            PrecomputedKeys::I64 {
+                vals: entries.iter().map(|e| e.date).collect(),
+                desc_default: false,
+            },
+            0,
+        )),
         SortKey::MostRecentDate => {
             let mut vals: Vec<i64> =
                 entries.iter().map(|e| e.date).collect();
             if is_threaded {
-                for i in (0..n).rev() {
-                    let p = parent_idx[i];
-                    if p != u32::MAX && vals[i] > vals[p as usize] {
-                        vals[p as usize] = vals[i];
-                    }
-                }
+                propagate_max_i64(&mut vals, parent_idx);
             }
             Ok((
                 PrecomputedKeys::I64 {
@@ -692,335 +961,92 @@ fn build_sort_keys(
                 0,
             ))
         }
-        SortKey::Marks => {
-            let vals = entries
-                .iter()
-                .enumerate()
-                .map(|(i, &e)| {
-                    u64::from(primary_mark_char(e, snap.mflags_at(i))
-                        as u32)
-                })
-                .collect();
-            Ok((
-                PrecomputedKeys::U64 {
-                    vals,
-                    desc_default: false,
-                },
-                0,
-            ))
-        }
-        SortKey::Random => {
-            let seed = spec.seed;
-            let vals = entries
-                .iter()
-                .map(|e| {
-                    splitmix64(
-                        seed ^ u64::from(e.aid)
-                            .wrapping_mul(0x9E37_79B9_7F4A_7C15),
-                    )
-                })
-                .collect();
-            Ok((
-                PrecomputedKeys::U64 {
-                    vals,
-                    desc_default: false,
-                },
-                0,
-            ))
-        }
-        SortKey::Original(order) => {
-            let mut max_date = Vec::new();
-            let mut max_num = Vec::new();
-            if is_threaded && *order == SortOrder::Activity {
-                max_date = entries.iter().map(|e| e.date).collect();
-                for i in (0..n).rev() {
-                    let p = parent_idx[i];
-                    if p != u32::MAX
-                        && max_date[i] > max_date[p as usize]
-                    {
-                        max_date[p as usize] = max_date[i];
-                    }
-                }
-            } else if is_threaded && *order == SortOrder::Artnum {
-                max_num = entries.iter().map(|e| e.artnum).collect();
-                for i in (0..n).rev() {
-                    let p = parent_idx[i];
-                    if p != u32::MAX
-                        && max_num[i] > max_num[p as usize]
-                    {
-                        max_num[p as usize] = max_num[i];
-                    }
-                }
-            }
-            Ok((
-                PrecomputedKeys::Original {
-                    order: *order,
-                    max_date,
-                    max_num,
-                },
-                0,
-            ))
-        }
-        SortKey::Lines | SortKey::Chars => {
-            let want_lines = matches!(spec.key, SortKey::Lines);
-            let mut vals = vec![0u64; n];
-            if let Some(sb) = slab {
-                for (i, e) in entries.iter().enumerate() {
-                    let v = if want_lines {
-                        sb.lines(e.aid).unwrap_or(0)
-                    } else {
-                        sb.bytes(e.aid).unwrap_or(0)
-                    };
-                    vals[i] = u64::from(v);
-                }
-            } else {
-                reader.with_conn(|conn| {
-                    let mut stmt = conn.prepare_cached(concat!(
-                        "SELECT mb.aid, COALESCE(m.lines, 0), ",
-                        "COALESCE(m.bytes, 0) ",
-                        "FROM group_article mb ",
-                        "JOIN article m ON m.id = mb.aid ",
-                        "WHERE mb.grp = ?1 AND mb.epoch = ?2"
-                    ))?;
-                    let mut rows = stmt
-                        .query((snap.group_id.get(), snap.epoch))?;
-                    while let Some(r) = rows.next()? {
-                        let aid_i64: i64 = r.get(0)?;
-                        let Ok(aid) = u32::try_from(aid_i64) else {
-                            continue;
-                        };
-                        if let Some(idx) =
-                            snap.index_of(Aid::new(i64::from(aid)))
-                        {
-                            let raw_v: i64 = if want_lines {
-                                r.get(1)?
-                            } else {
-                                r.get(2)?
-                            };
-                            vals[idx] =
-                                u64::try_from(raw_v).unwrap_or(0);
-                        }
-                    }
-                    Ok(())
-                })?;
-            }
-            Ok((
-                PrecomputedKeys::U64 {
-                    vals,
-                    desc_default: false,
-                },
-                0,
-            ))
-        }
-        SortKey::Author | SortKey::Subject => {
-            let is_author = matches!(spec.key, SortKey::Author);
-            let mut arena =
-                KeyArena::with_capacity(n, n.saturating_mul(24));
-            if let Some(sb) = slab {
-                for e in entries {
-                    let raw = if is_author {
-                        sb.author(e.aid).unwrap_or("")
-                    } else {
-                        sb.subject(e.aid).unwrap_or("")
-                    };
-                    let norm = if is_author {
-                        extract_author_sort_key(raw)
-                    } else {
-                        simplify_subject_re(raw)
-                    };
-                    arena.push_str(norm, spec.case_fold);
-                }
-            } else {
-                let mut raw_vec = vec![String::new(); n];
-                reader.with_conn(|conn| {
-                    let mut stmt = conn.prepare_cached(concat!(
-                        "SELECT mb.aid, COALESCE(m.author, ''), ",
-                        "COALESCE(m.subject, '') ",
-                        "FROM group_article mb ",
-                        "JOIN article m ON m.id = mb.aid ",
-                        "WHERE mb.grp = ?1 AND mb.epoch = ?2"
-                    ))?;
-                    let mut rows = stmt
-                        .query((snap.group_id.get(), snap.epoch))?;
-                    while let Some(r) = rows.next()? {
-                        let aid_i64: i64 = r.get(0)?;
-                        let Ok(aid) = u32::try_from(aid_i64) else {
-                            continue;
-                        };
-                        if let Some(idx) =
-                            snap.index_of(Aid::new(i64::from(aid)))
-                        {
-                            raw_vec[idx] = if is_author {
-                                r.get(1)?
-                            } else {
-                                r.get(2)?
-                            };
-                        }
-                    }
-                    Ok(())
-                })?;
-                for raw in &raw_vec {
-                    let norm = if is_author {
-                        extract_author_sort_key(raw)
-                    } else {
-                        simplify_subject_re(raw)
-                    };
-                    arena.push_str(norm, spec.case_fold);
-                }
-            }
-            Ok((
-                PrecomputedKeys::Str {
-                    arena,
-                    missing_last: false,
-                },
-                0,
-            ))
-        }
-        SortKey::Newsgroups => {
-            let owned_cp;
-            let (primary, map) = if let Some((p, m)) = crossposts {
-                (p.as_str(), m)
-            } else {
-                owned_cp = reader
-                    .group_crosspost_names(snap.group_id, snap.epoch)
-                    .map_err(ThreadError::from)?;
-                (owned_cp.0.as_str(), &owned_cp.1)
-            };
-            let mut arena = KeyArena::with_capacity(
-                n,
-                n.saturating_mul(primary.len().max(16)),
-            );
-            for e in entries {
-                let ng =
-                    map.get(&e.aid).map_or(primary, String::as_str);
-                arena.push_str(ng, spec.case_fold);
-            }
-            Ok((
-                PrecomputedKeys::Str {
-                    arena,
-                    missing_last: false,
-                },
-                0,
-            ))
-        }
-        SortKey::Recipient | SortKey::Extra(_) => {
-            let header_name = match &spec.key {
-                SortKey::Recipient => "to",
-                SortKey::Extra(h) => h.as_str(),
-                _ => "to",
-            };
-            let extract_addr = header_name.eq_ignore_ascii_case("to")
-                || header_name.eq_ignore_ascii_case("cc");
-            let fallback_ng =
-                header_name.eq_ignore_ascii_case("newsgroups");
-
-            let mut arena = KeyArena::with_capacity(n, 0);
-            arena.present.reserve(n);
-            let mut unknown = 0usize;
-
-            if let Some(sb) = slab {
-                let has_extra = sb.extra_len() > 0;
-                for e in entries {
-                    let val = if has_extra {
-                        sb.extra(e.aid).and_then(|raw| {
-                            extract_extra_value(raw, header_name)
-                        })
-                    } else {
-                        None
-                    };
-                    let val = val.or_else(|| {
-                        if fallback_ng {
-                            crossposts.map(|(p, m)| {
-                                m.get(&e.aid)
-                                    .cloned()
-                                    .unwrap_or_else(|| p.clone())
-                            })
-                        } else {
-                            None
-                        }
-                    });
-                    match val {
-                        Some(ref s) => {
-                            let norm = if extract_addr {
-                                extract_author_sort_key(s)
-                            } else {
-                                s.as_str()
-                            };
-                            arena
-                                .push_opt(Some(norm), spec.case_fold);
-                        }
-                        None => {
-                            unknown += 1;
-                            arena.push_opt(None, spec.case_fold);
-                        }
-                    }
-                }
-            } else {
-                let mut extras_by_idx: Vec<Option<String>> =
-                    vec![None; n];
-                reader.with_conn(|conn| {
-                    let mut stmt = conn.prepare_cached(concat!(
-                        "SELECT mb.aid, m.extra ",
-                        "FROM group_article mb ",
-                        "JOIN article m ON m.id = mb.aid ",
-                        "WHERE mb.grp = ?1 AND mb.epoch = ?2 ",
-                        "AND m.extra IS NOT NULL"
-                    ))?;
-                    let mut rows = stmt
-                        .query((snap.group_id.get(), snap.epoch))?;
-                    while let Some(r) = rows.next()? {
-                        let aid_i64: i64 = r.get(0)?;
-                        let Ok(aid) = u32::try_from(aid_i64) else {
-                            continue;
-                        };
-                        if let Some(idx) =
-                            snap.index_of(Aid::new(i64::from(aid)))
-                        {
-                            let raw: Option<String> = r.get(1)?;
-                            extras_by_idx[idx] = raw.and_then(|j| {
-                                extract_extra_value(&j, header_name)
-                            });
-                        }
-                    }
-                    Ok(())
-                })?;
-                for (i, e) in entries.iter().enumerate() {
-                    let val = extras_by_idx[i].take().or_else(|| {
-                        if fallback_ng {
-                            crossposts.map(|(p, m)| {
-                                m.get(&e.aid)
-                                    .cloned()
-                                    .unwrap_or_else(|| p.clone())
-                            })
-                        } else {
-                            None
-                        }
-                    });
-                    match val {
-                        Some(ref s) => {
-                            let norm = if extract_addr {
-                                extract_author_sort_key(s)
-                            } else {
-                                s.as_str()
-                            };
-                            arena
-                                .push_opt(Some(norm), spec.case_fold);
-                        }
-                        None => {
-                            unknown += 1;
-                            arena.push_opt(None, spec.case_fold);
-                        }
-                    }
-                }
-            }
-            Ok((
-                PrecomputedKeys::Str {
-                    arena,
-                    missing_last: true,
-                },
-                unknown,
-            ))
-        }
+        SortKey::Marks => Ok((
+            PrecomputedKeys::U64 {
+                vals: entries
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &e)| {
+                        u64::from(primary_mark_char(
+                            e,
+                            snap.mflags_at(i),
+                        ) as u32)
+                    })
+                    .collect(),
+                desc_default: false,
+            },
+            0,
+        )),
+        SortKey::Random => Ok((
+            PrecomputedKeys::U64 {
+                vals: entries
+                    .iter()
+                    .map(|e| {
+                        splitmix64(
+                            spec.seed
+                                ^ u64::from(e.aid).wrapping_mul(
+                                    0x9E37_79B9_7F4A_7C15,
+                                ),
+                        )
+                    })
+                    .collect(),
+                desc_default: false,
+            },
+            0,
+        )),
+        SortKey::Original(order) => Ok((
+            build_original_sort_keys(
+                entries,
+                *order,
+                parent_idx,
+                is_threaded,
+            ),
+            0,
+        )),
+        SortKey::Lines | SortKey::Chars => Ok((
+            build_size_sort_keys(
+                snap,
+                matches!(spec.key, SortKey::Lines),
+                slab,
+                reader,
+            )?,
+            0,
+        )),
+        SortKey::Author | SortKey::Subject => Ok((
+            build_header_sort_keys(
+                snap,
+                matches!(spec.key, SortKey::Author),
+                spec.case_fold,
+                slab,
+                reader,
+            )?,
+            0,
+        )),
+        SortKey::Newsgroups => Ok((
+            build_newsgroups_sort_keys(
+                snap,
+                spec.case_fold,
+                reader,
+                crossposts,
+            )?,
+            0,
+        )),
+        SortKey::Recipient => build_extra_sort_keys(
+            snap,
+            "to",
+            spec.case_fold,
+            slab,
+            reader,
+            crossposts,
+        ),
+        SortKey::Extra(header) => build_extra_sort_keys(
+            snap,
+            header,
+            spec.case_fold,
+            slab,
+            reader,
+            crossposts,
+        ),
     }
 }
 
@@ -1035,7 +1061,9 @@ mod tests {
     };
 
     use super::*;
-    use crate::{SnapshotFilter, import_and_stitch_overviews};
+    use crate::{
+        SnapshotFilter, SnapshotSpec, import_and_stitch_overviews,
+    };
 
     fn test_db_path(label: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1198,18 +1226,20 @@ mod tests {
 
         let reader =
             StoreReader::open(&db).map_err(|e| e.to_string())?;
-        let (snap, slab) =
-            ThreadSnapshot::build_filtered_with_headers(
-                &reader,
-                gid,
-                1,
-                ViewMode::Threaded,
-                SortOrder::Date,
-                &HashSet::new(),
-                SnapshotFilter::all(),
-                &HashSet::new(),
-            )
-            .map_err(|e| e.to_string())?;
+        let empty = HashSet::new();
+        let (snap, slab) = ThreadSnapshot::build_with_headers(
+            &reader,
+            &SnapshotSpec {
+                group_id: gid,
+                snap: 1,
+                mode: ViewMode::Threaded,
+                sort: SortOrder::Date,
+                collapsed_roots: &empty,
+                filter: SnapshotFilter::all(),
+                extra_aids: &empty,
+            },
+        )
+        .map_err(|e| e.to_string())?;
 
         let artnums = |s: &ThreadSnapshot| -> Vec<u32> {
             s.entries().iter().map(|e| e.artnum).collect()
@@ -1357,18 +1387,19 @@ mod tests {
         assert_eq!(artnums(&by_marks.snapshot), vec![1, 4, 2, 3]);
 
         // 8. Flat mode MostRecentNumber is ascending (1, 2, 3, 4).
-        let (flat, flat_slab) =
-            ThreadSnapshot::build_filtered_with_headers(
-                &reader,
-                gid,
-                10,
-                ViewMode::Flat,
-                SortOrder::Date,
-                &HashSet::new(),
-                SnapshotFilter::all(),
-                &HashSet::new(),
-            )
-            .map_err(|e| e.to_string())?;
+        let (flat, flat_slab) = ThreadSnapshot::build_with_headers(
+            &reader,
+            &SnapshotSpec {
+                group_id: gid,
+                snap: 10,
+                mode: ViewMode::Flat,
+                sort: SortOrder::Date,
+                collapsed_roots: &empty,
+                filter: SnapshotFilter::all(),
+                extra_aids: &empty,
+            },
+        )
+        .map_err(|e| e.to_string())?;
         let flat_mrn = flat
             .resort(
                 11,

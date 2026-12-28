@@ -184,26 +184,12 @@ async fn refer_430_cooldown_and_provisional_parent_override()
 
     {
         let r = StoreReader::open(&db).map_err(|e| e.to_string())?;
-        let inv = r
-            .with_conn(|c| {
-                verify_thread_invariants(c).map_err(|e| {
-                    nnus_store::StoreError::InvalidInput(
-                        e.to_string(),
-                    )
-                })
-            })
+        let inv = verify_thread_invariants(&r)
             .map_err(|e| e.to_string())?;
         assert!(inv.ok, "invariants failed: {inv:?}");
 
-        let tuples = r
-            .with_conn(|c| {
-                logical_topology_tuples(c).map_err(|e| {
-                    nnus_store::StoreError::InvalidInput(
-                        e.to_string(),
-                    )
-                })
-            })
-            .map_err(|e| e.to_string())?;
+        let tuples =
+            logical_topology_tuples(&r).map_err(|e| e.to_string())?;
         let by_mid: HashMap<_, _> =
             tuples.iter().map(|t| (t.mid.as_str(), t)).collect();
         assert_eq!(

@@ -670,11 +670,7 @@ pub async fn sync_nntp_overviews(
 
     let invariants_ok = tokio::task::spawn_blocking(move || {
         let r = StoreReader::open(&db_owned)?;
-        let inv = r.with_conn(|c| {
-            verify_thread_invariants(c).map_err(|e| {
-                nnus_store::StoreError::InvalidInput(e.to_string())
-            })
-        })?;
+        let inv = verify_thread_invariants(&r)?;
         Ok::<bool, SyncError>(inv.ok)
     })
     .await

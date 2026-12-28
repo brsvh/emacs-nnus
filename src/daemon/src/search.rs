@@ -37,7 +37,8 @@ use nnus_store::{
     MarkAction,
 };
 use nnus_thread::{
-    HeaderSlab, SUMMARY_COLS, SortOrder, ThreadSnapshot, ViewMode,
+    HeaderSlab, SUMMARY_COLS, SearchSnapshotSpec, SortOrder,
+    ThreadSnapshot, ViewMode,
 };
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
@@ -460,16 +461,19 @@ pub(crate) fn execute_and_build_search_view_blocking(
                 })
                 .collect();
 
+        let empty_c = HashSet::new();
         let (snap, slab) = ThreadSnapshot::build_search_with_headers(
             reader,
-            group_id,
-            1,
-            mode,
-            sort,
-            &HashSet::new(),
-            &outcome.aids,
-            &all_memberships,
-            scope_groups.is_some(),
+            &SearchSnapshotSpec {
+                group_id,
+                snap: 1,
+                mode,
+                sort,
+                collapsed_roots: &empty_c,
+                aids: &outcome.aids,
+                origins_by_aid: &all_memberships,
+                scoped_groups: scope_groups.is_some(),
+            },
         )
         .map_err(|e| {
             (

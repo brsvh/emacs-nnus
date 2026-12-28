@@ -24,7 +24,6 @@ use nnus_core::Aid;
 use nnus_store::StoreReader;
 use regex::RegexBuilder;
 use roaring::RoaringBitmap;
-use rusqlite::OptionalExtension;
 use serde_json::Value;
 
 use crate::{
@@ -1029,31 +1028,18 @@ pub fn eval_header_regex_limit(
     }
 
     // Fallback: single SQLite scan over the group's active epoch.
-    reader.with_conn(|conn| {
-        let mut stmt = conn.prepare_cached(concat!(
-            "SELECT mb.aid, COALESCE(m.subject, ''), ",
-            "COALESCE(m.author, ''), m.extra ",
-            "FROM group_article mb ",
-            "JOIN article m ON m.id = mb.aid ",
-            "WHERE mb.grp = ?1 AND mb.epoch = ?2"
-        ))?;
-        let mut rows =
-            stmt.query((snap.group_id.get(), snap.epoch))?;
-        while let Some(r) = rows.next()? {
-            let aid_i64: i64 = r.get(0)?;
-            let Ok(aid) = u32::try_from(aid_i64) else {
-                continue;
-            };
+    reader.for_each_group_header_fields(
+        snap.group_id,
+        snap.epoch,
+        false,
+        |aid, subj, auth, extra| {
             let Some(idx) = snap.index_of(Aid::new(i64::from(aid)))
             else {
-                continue;
+                return;
             };
             if snap.entry_at(idx).is_none_or(|e| e.artnum == 0) {
-                continue;
+                return;
             }
-            let subj = r.get_ref(1)?.as_str().unwrap_or("");
-            let auth = r.get_ref(2)?.as_str().unwrap_or("");
-            let extra = r.get_ref(3)?.as_str_or_null().ok().flatten();
             let hit = match field {
                 HeaderLimitField::Subject => re.is_match(subj),
                 HeaderLimitField::Author => re.is_match(auth),
@@ -1080,9 +1066,8 @@ pub fn eval_header_regex_limit(
                 keep_mask[idx] = !exclude;
                 matched += 1;
             }
-        }
-        Ok(())
-    })?;
+        },
+    )?;
 
     Ok(LimitEvalOutcome {
         keep_mask,
@@ -1324,19 +1309,7 @@ pub fn eval_include_thread(
     {
         s.to_owned()
     } else {
-        reader.with_conn(|conn| {
-            let s: Option<String> = conn
-                .query_row(
-                    concat!(
-                        "SELECT COALESCE(subject, '') ",
-                        "FROM article WHERE id = ?1"
-                    ),
-                    [i64::from(current_aid)],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            Ok(s.unwrap_or_default())
-        })?
+        reader.article_subject(current_aid)?.unwrap_or_default()
     };
     let target_simple = simplify_subject(&cur_subj);
 
@@ -1351,29 +1324,16 @@ pub fn eval_include_thread(
                 }
             }
         } else {
-            reader.with_conn(|conn| {
-                let mut stmt = conn.prepare_cached(concat!(
-                    "SELECT mb.aid, COALESCE(m.subject, '') ",
-                    "FROM group_article mb ",
-                    "JOIN article m ON m.id = mb.aid ",
-                    "WHERE mb.grp = ?1 AND mb.epoch = ?2"
-                ))?;
-                let mut rows = stmt.query((
-                    base_snap.group_id.get(),
-                    base_snap.epoch,
-                ))?;
-                while let Some(r) = rows.next()? {
-                    let aid_i64: i64 = r.get(0)?;
-                    let Ok(aid) = u32::try_from(aid_i64) else {
-                        continue;
-                    };
-                    let subj = r.get_ref(1)?.as_str().unwrap_or("");
+            reader.for_each_group_header_fields(
+                base_snap.group_id,
+                base_snap.epoch,
+                false,
+                |aid, subj, _, _| {
                     if simplify_subject(subj) == target_simple {
                         subj_matches.insert(aid);
                     }
-                }
-                Ok(())
-            })?;
+                },
+            )?;
         }
     }
 
@@ -2195,18 +2155,20 @@ mod tests {
             .map_err(|e| e.to_string())?;
         let reader =
             StoreReader::open(&db).map_err(|e| e.to_string())?;
-        let (base, slab) =
-            ThreadSnapshot::build_filtered_with_headers(
-                &reader,
-                gid,
-                1,
-                ViewMode::Threaded,
-                crate::SortOrder::Artnum,
-                &HashSet::new(),
-                crate::SnapshotFilter::all(),
-                &HashSet::new(),
-            )
-            .map_err(|e| e.to_string())?;
+        let empty = HashSet::new();
+        let (base, slab) = ThreadSnapshot::build_with_headers(
+            &reader,
+            &crate::SnapshotSpec {
+                group_id: gid,
+                snap: 1,
+                mode: ViewMode::Threaded,
+                sort: crate::SortOrder::Artnum,
+                collapsed_roots: &empty,
+                filter: crate::SnapshotFilter::all(),
+                extra_aids: &empty,
+            },
+        )
+        .map_err(|e| e.to_string())?;
         assert_eq!(base.len(), 6);
         assert_eq!(slab.len(), 6);
         let aids: Vec<u32> =
@@ -2226,18 +2188,19 @@ mod tests {
             .map_err(|e| e.to_string())?;
         w.shutdown().map_err(|e| e.to_string())?;
 
-        let (snap, slab) =
-            ThreadSnapshot::build_filtered_with_headers(
-                &reader,
-                gid,
-                2,
-                ViewMode::Threaded,
-                crate::SortOrder::Artnum,
-                &HashSet::new(),
-                crate::SnapshotFilter::all(),
-                &HashSet::new(),
-            )
-            .map_err(|e| e.to_string())?;
+        let (snap, slab) = ThreadSnapshot::build_with_headers(
+            &reader,
+            &crate::SnapshotSpec {
+                group_id: gid,
+                snap: 2,
+                mode: ViewMode::Threaded,
+                sort: crate::SortOrder::Artnum,
+                collapsed_roots: &empty,
+                filter: crate::SnapshotFilter::all(),
+                extra_aids: &empty,
+            },
+        )
+        .map_err(|e| e.to_string())?;
 
         // 1. Author limit ("alice") skips intermediate parent B and
         //    reparents C directly under A at depth 1.

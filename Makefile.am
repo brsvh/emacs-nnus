@@ -155,6 +155,7 @@ EXTRA_DIST = \
 	src/store/src/schema.rs \
 	src/store/src/schema.sql \
 	src/store/src/state.rs \
+	src/store/src/thread_ops.rs \
 	src/store/src/writer.rs \
 	src/sync/Cargo.toml \
 	src/sync/src/auth.rs \

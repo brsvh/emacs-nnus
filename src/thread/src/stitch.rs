@@ -20,8 +20,9 @@ use std::collections::{HashMap, HashSet};
 
 use nnus_core::{Aid, ServerId};
 use nnus_store::{
-    ImportBatchResult, OverviewRow, StoreError, StoreWriter,
-    is_reply_subject, mid_hash,
+    ImportBatchResult, OverviewRow, StoreError, StoreReader,
+    StoreWriter, ThreadFlagMasks, ThreadInvariantStats,
+    is_reply_subject, mid_hash, verify_thread_invariants_in_conn,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde::Serialize;
@@ -794,104 +795,52 @@ fn resolve_group_params_cached(
     Ok(triple)
 }
 
+fn thread_flag_masks() -> ThreadFlagMasks {
+    ThreadFlagMasks {
+        cycle_broken: THREAD_FLAG_CYCLE_BROKEN,
+        subject_fallback: THREAD_FLAG_SUBJECT_FALLBACK,
+        refs_inconsistent: THREAD_FLAG_REFS_INCONSISTENT,
+        refs_malformed: THREAD_FLAG_REFS_MALFORMED,
+        provisional_parent: THREAD_FLAG_PROVISIONAL_PARENT,
+    }
+}
+
+fn report_from_stats(s: ThreadInvariantStats) -> InvariantReport {
+    InvariantReport {
+        ok: s.i1_violations == 0
+            && s.i2_violations == 0
+            && s.i3_violations == 0,
+        i1_violations: s.i1_violations,
+        i2_violations: s.i2_violations,
+        i3_violations: s.i3_violations,
+        real_messages: s.real_messages,
+        sparse: s.sparse,
+        cycles_broken: s.cycles_broken,
+        subject_fallbacks: s.subject_fallbacks,
+        refs_inconsistent: s.refs_inconsistent,
+        refs_malformed: s.refs_malformed,
+        provisional_parents: s.provisional_parents,
+    }
+}
+
+pub(crate) fn verify_thread_invariants_on_conn(
+    conn: &Connection,
+) -> Result<InvariantReport, ThreadError> {
+    let stats =
+        verify_thread_invariants_in_conn(conn, thread_flag_masks())?;
+    Ok(report_from_stats(stats))
+}
+
 /// Verify tree invariants I1–I3 and collect threading diagnostics on
-/// `conn` (read-only connections or write transactions).
+/// `reader`.
 ///
 /// # Errors
 ///
-/// Returns [`ThreadError::Sqlite`] if any query fails.
+/// Returns [`ThreadError::Store`] if any query fails.
 pub fn verify_thread_invariants(
-    conn: &Connection,
+    reader: &StoreReader,
 ) -> Result<InvariantReport, ThreadError> {
-    let i1_violations: i64 = conn.query_row(
-        concat!(
-            "SELECT count(*) FROM article c ",
-            "JOIN article p ON c.parent = p.id ",
-            "WHERE c.root IS NULL OR p.root IS NULL ",
-            "OR c.root <> p.root"
-        ),
-        [],
-        |r| r.get(0),
-    )?;
-    let i2_violations: i64 = conn.query_row(
-        concat!(
-            "SELECT count(*) FROM article ",
-            "WHERE parent IS NULL AND (root IS NULL OR root <> id)"
-        ),
-        [],
-        |r| r.get(0),
-    )?;
-    let i3_violations: i64 = conn.query_row(
-        concat!(
-            "SELECT count(*) FROM article m ",
-            "LEFT JOIN article r ON m.root = r.id ",
-            "WHERE r.id IS NULL OR r.parent IS NOT NULL"
-        ),
-        [],
-        |r| r.get(0),
-    )?;
-
-    let (
-        real_messages,
-        sparse,
-        cycles_broken,
-        subject_fallbacks,
-        refs_inconsistent,
-        refs_malformed,
-        provisional_parents,
-    ) = conn.query_row(
-        concat!(
-            "SELECT ",
-            "COALESCE(SUM(CASE WHEN state > ?6 ",
-            "THEN 1 ELSE 0 END), 0), ",
-            "COALESCE(SUM(CASE WHEN state = ?6 ",
-            "THEN 1 ELSE 0 END), 0), ",
-            "COALESCE(SUM(CASE WHEN (thread_flags & ?1) <> 0 ",
-            "THEN 1 ELSE 0 END), 0), ",
-            "COALESCE(SUM(CASE WHEN (thread_flags & ?2) <> 0 ",
-            "THEN 1 ELSE 0 END), 0), ",
-            "COALESCE(SUM(CASE WHEN (thread_flags & ?3) <> 0 ",
-            "THEN 1 ELSE 0 END), 0), ",
-            "COALESCE(SUM(CASE WHEN (thread_flags & ?4) <> 0 ",
-            "THEN 1 ELSE 0 END), 0), ",
-            "COALESCE(SUM(CASE WHEN (thread_flags & ?5) <> 0 ",
-            "THEN 1 ELSE 0 END), 0) ",
-            "FROM article"
-        ),
-        (
-            THREAD_FLAG_CYCLE_BROKEN,
-            THREAD_FLAG_SUBJECT_FALLBACK,
-            THREAD_FLAG_REFS_INCONSISTENT,
-            THREAD_FLAG_REFS_MALFORMED,
-            THREAD_FLAG_PROVISIONAL_PARENT,
-            nnus_store::ArticleState::Sparse.as_i64(),
-        ),
-        |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-                r.get(6)?,
-            ))
-        },
-    )?;
-
-    Ok(InvariantReport {
-        ok: i1_violations == 0
-            && i2_violations == 0
-            && i3_violations == 0,
-        i1_violations,
-        i2_violations,
-        i3_violations,
-        real_messages,
-        sparse,
-        cycles_broken,
-        subject_fallbacks,
-        refs_inconsistent,
-        refs_malformed,
-        provisional_parents,
-    })
+    let stats =
+        reader.verify_thread_invariants(thread_flag_masks())?;
+    Ok(report_from_stats(stats))
 }

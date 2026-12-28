@@ -935,11 +935,7 @@ pub async fn refer_ancestors(
 
     let invariants_ok = tokio::task::spawn_blocking(move || {
         let r = StoreReader::open(&db_owned)?;
-        let inv = r.with_conn(|c| {
-            verify_thread_invariants(c).map_err(|e| {
-                nnus_store::StoreError::InvalidInput(e.to_string())
-            })
-        })?;
+        let inv = verify_thread_invariants(&r)?;
         Ok::<bool, SyncError>(inv.ok)
     })
     .await
@@ -1472,51 +1468,49 @@ pub async fn refer_thread(
                     )?,
                     None => None,
                 };
-                r.with_conn(|c| {
-                    let tot: i64 = c.query_row(
-                        concat!(
-                            "SELECT COUNT(*) FROM article ",
-                            "WHERE root = ?1 OR id = ?1"
-                        ),
-                        [root_aid],
-                        |row| row.get(0),
-                    )?;
-                    let gcnt: i64 = if grp.is_some() {
-                        if let Some(gid) = scoped_gid {
-                            c.query_row(
-                                concat!(
-                                    "SELECT COUNT(DISTINCT ga.aid) ",
-                                    "FROM group_article ga ",
-                                    "JOIN group_info g ",
-                                    "ON g.id = ga.grp ",
-                                    "AND g.epoch = ga.epoch ",
-                                    "JOIN article a ",
-                                    "ON a.id = ga.aid ",
-                                    "WHERE g.id = ?1 ",
-                                    "AND (a.root = ?2 OR a.id = ?2)"
-                                ),
-                                (gid.get(), root_aid),
-                                |row| row.get(0),
-                            )?
+                let (tot, gcnt) = r
+                    .with_conn(|c| {
+                        let tot: i64 = c.query_row(
+                            concat!(
+                                "SELECT COUNT(*) FROM article ",
+                                "WHERE root = ?1 OR id = ?1"
+                            ),
+                            [root_aid],
+                            |row| row.get(0),
+                        )?;
+                        let gcnt: i64 = if grp.is_some() {
+                            if let Some(gid) = scoped_gid {
+                                c.query_row(
+                                    concat!(
+                                        "SELECT COUNT(DISTINCT ",
+                                        "ga.aid) ",
+                                        "FROM group_article ga ",
+                                        "JOIN group_info g ",
+                                        "ON g.id = ga.grp ",
+                                        "AND g.epoch = ga.epoch ",
+                                        "JOIN article a ",
+                                        "ON a.id = ga.aid ",
+                                        "WHERE g.id = ?1 ",
+                                        "AND (a.root = ?2 ",
+                                        "OR a.id = ?2)"
+                                    ),
+                                    (gid.get(), root_aid),
+                                    |row| row.get(0),
+                                )?
+                            } else {
+                                0
+                            }
                         } else {
-                            0
-                        }
-                    } else {
-                        tot
-                    };
-                    let inv =
-                        verify_thread_invariants(c).map_err(|e| {
-                            nnus_store::StoreError::InvalidInput(
-                                e.to_string(),
-                            )
-                        })?;
-                    Ok((
-                        usize::try_from(tot).unwrap_or(0),
-                        usize::try_from(gcnt).unwrap_or(0),
-                        inv.ok,
-                    ))
-                })
-                .map_err(SyncError::from)
+                            tot
+                        };
+                        Ok((
+                            usize::try_from(tot).unwrap_or(0),
+                            usize::try_from(gcnt).unwrap_or(0),
+                        ))
+                    })
+                    .map_err(SyncError::from)?;
+                let inv = verify_thread_invariants(&r)?;
+                Ok((tot, gcnt, inv.ok))
             }
         })
         .await
@@ -1793,11 +1787,7 @@ pub async fn refer_article(
 
     let inv_ok = tokio::task::spawn_blocking(move || {
         let r = StoreReader::open(&db_owned)?;
-        let inv = r.with_conn(|c| {
-            verify_thread_invariants(c).map_err(|e| {
-                nnus_store::StoreError::InvalidInput(e.to_string())
-            })
-        })?;
+        let inv = verify_thread_invariants(&r)?;
         Ok::<bool, SyncError>(inv.ok)
     })
     .await

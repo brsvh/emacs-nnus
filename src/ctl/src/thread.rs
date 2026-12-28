@@ -484,11 +484,7 @@ pub(crate) fn run_fsck(
             return ExitCode::FAILURE;
         }
     };
-    let inv = match reader.with_conn(|conn| {
-        verify_thread_invariants(conn).map_err(|e| {
-            nnus_store::StoreError::InvalidInput(e.to_string())
-        })
-    }) {
+    let inv = match verify_thread_invariants(&reader) {
         Ok(r) => r,
         Err(e) => {
             let _ = writeln!(err, "fsck: {e}");

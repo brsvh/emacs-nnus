@@ -46,10 +46,11 @@ use nnus_thread::{
     HeaderLimitField, HeaderSlab, MFLAG_DORMANT, MFLAG_DOWNLOADABLE,
     MFLAG_FETCHED, MFLAG_PERSISTENT, MFLAG_PROCESSABLE,
     MFLAG_REPLIED, MFLAG_TICKED, MFLAG_UNREAD, MFLAG_UNSEEN, NavDir,
-    ProcessMarkState, SUMMARY_COLS, SnapshotFilter,
-    SnapshotMatchField, SnapshotNavPred, SortKey, SortOrder,
-    SortSpec, TargetIntent, ThreadError, ThreadSnapshot, ViewMode,
-    ViewSnapRing, WindowAnchorPos, eval_age_limit,
+    ProcessMarkState, SUMMARY_COLS, SearchSnapshotSpec,
+    SnapshotFilter, SnapshotMatchField, SnapshotNavPred,
+    SnapshotSpec, SortKey, SortOrder, SortSpec, TargetIntent,
+    ThreadError, ThreadSnapshot, ViewMode, ViewSnapRing,
+    WindowAnchorPos, WindowSliceSpec, eval_age_limit,
     eval_display_predicate, eval_exclude_childless_dormant,
     eval_header_regex_limit, eval_include_dormant,
     eval_include_thread, eval_marks_limit, eval_singletons_limit,
@@ -1303,23 +1304,25 @@ pub(crate) async fn handle_view_open(
             });
         }
         let reader = open_or_init_reader(&st.meta_db_file)?;
-        let (snap, slab) =
-            ThreadSnapshot::build_filtered_with_headers(
-                &reader,
-                target.group_id,
-                1,
+        let empty = HashSet::new();
+        let (snap, slab) = ThreadSnapshot::build_with_headers(
+            &reader,
+            &SnapshotSpec {
+                group_id: target.group_id,
+                snap: 1,
                 mode,
                 sort,
-                &HashSet::new(),
+                collapsed_roots: &empty,
                 filter,
-                &HashSet::new(),
+                extra_aids: &empty,
+            },
+        )
+        .map_err(|e| {
+            (
+                RpcErrorCode::StoreError,
+                format!("failed building snapshot: {e}"),
             )
-            .map_err(|e| {
-                (
-                    RpcErrorCode::StoreError,
-                    format!("failed building snapshot: {e}"),
-                )
-            })?;
+        })?;
         Ok::<_, (RpcErrorCode, String)>(BuiltViewKind::Group {
             target,
             snap: Box::new(snap),
@@ -1590,15 +1593,17 @@ pub(crate) async fn handle_view_window(
     let req_snap = params.snap;
     let sliced = tokio::task::spawn_blocking(move || {
         with_reader_sync(&readers, &db_path, |reader| {
-            snap.slice_window_versioned(
-                req_snap,
+            snap.slice_window_with_spec(
                 reader,
-                anchor,
-                at,
-                prev_index,
-                before,
-                after,
-                Some(&proc_bm),
+                &WindowSliceSpec {
+                    snap_ver: req_snap,
+                    anchor,
+                    at,
+                    prev_index,
+                    before,
+                    after,
+                    process: Some(&proc_bm),
+                },
             )
             .map_err(|e| {
                 (
@@ -2700,16 +2705,19 @@ pub(crate) async fn notify_group_updated(
         let extras = spec.referred_aids.clone();
         let rebuilt = tokio::task::spawn_blocking(move || {
             let reader = StoreReader::open(&db_path).ok()?;
+            let empty_c = HashSet::new();
             let (mut next, slab) =
-                ThreadSnapshot::build_filtered_with_headers(
+                ThreadSnapshot::build_with_headers(
                     &reader,
-                    spec.group_id,
-                    next_ver,
-                    spec.mode,
-                    spec.sort,
-                    &HashSet::new(),
-                    spec.filter,
-                    &extras,
+                    &SnapshotSpec {
+                        group_id: spec.group_id,
+                        snap: next_ver,
+                        mode: spec.mode,
+                        sort: spec.sort,
+                        collapsed_roots: &empty_c,
+                        filter: spec.filter,
+                        extra_aids: &extras,
+                    },
                 )
                 .ok()?;
             if let Some(ref sspec) = active_sort {
@@ -3602,15 +3610,17 @@ async fn handle_limit_insert_old(
             let next_ver = cur_ver.saturating_add(1);
             let empty_c: HashSet<u32> = HashSet::new();
             let (mut new_base, new_slab) =
-                ThreadSnapshot::build_filtered_with_headers(
+                ThreadSnapshot::build_with_headers(
                     reader,
-                    gid,
-                    next_ver,
-                    mode,
-                    sort,
-                    &empty_c,
-                    filter,
-                    &next_extras,
+                    &SnapshotSpec {
+                        group_id: gid,
+                        snap: next_ver,
+                        mode,
+                        sort,
+                        collapsed_roots: &empty_c,
+                        filter,
+                        extra_aids: &next_extras,
+                    },
                 )
                 .map_err(|e| {
                     (
@@ -3827,16 +3837,19 @@ async fn handle_limit_insert_new(
                 let target = reader
                     .group_view_meta(gid)
                     .map_err(map_store_err)?;
+                let empty_c = HashSet::new();
                 let (mut nb, ns) =
-                    ThreadSnapshot::build_filtered_with_headers(
+                    ThreadSnapshot::build_with_headers(
                         reader,
-                        gid,
-                        next_ver,
-                        mode,
-                        sort,
-                        &HashSet::new(),
-                        filter,
-                        &referred,
+                        &SnapshotSpec {
+                            group_id: gid,
+                            snap: next_ver,
+                            mode,
+                            sort,
+                            collapsed_roots: &empty_c,
+                            filter,
+                            extra_aids: &referred,
+                        },
                     )
                     .map_err(|e| {
                         (
@@ -4099,15 +4112,17 @@ async fn handle_limit_persistent(
                         next_extras.insert(a);
                     }
                     let (mut nb, ns) =
-                        ThreadSnapshot::build_filtered_with_headers(
+                        ThreadSnapshot::build_with_headers(
                             reader,
-                            gid,
-                            next_ver,
-                            mode,
-                            sort,
-                            &empty_c,
-                            filter,
-                            &next_extras,
+                            &SnapshotSpec {
+                                group_id: gid,
+                                snap: next_ver,
+                                mode,
+                                sort,
+                                collapsed_roots: &empty_c,
+                                filter,
+                                extra_aids: &next_extras,
+                            },
                         )
                         .map_err(|e| {
                             (
@@ -5173,68 +5188,74 @@ async fn handle_view_thread_toggle(
     let rebuilt = tokio::task::spawn_blocking(move || {
         with_reader_sync(&readers, &db_path, |reader| {
             let empty_c: HashSet<u32> = HashSet::new();
-            let (mut new_base, new_slab) = if let Some(ref smeta) =
-                search_opt
-            {
-                let aid_objs: Vec<Aid> = smeta
-                    .all_aids
-                    .iter()
-                    .map(|&a| Aid::new(i64::from(a)))
-                    .collect();
-                let mems = reader
-                    .article_active_memberships(
-                        &aid_objs,
-                        smeta.scope_groups.as_deref(),
-                    )
-                    .map_err(map_store_err)?;
-                let (s, sb) =
-                    ThreadSnapshot::build_search_with_headers(
+            let (mut new_base, new_slab) =
+                if let Some(ref smeta) = search_opt {
+                    let aid_objs: Vec<Aid> = smeta
+                        .all_aids
+                        .iter()
+                        .map(|&a| Aid::new(i64::from(a)))
+                        .collect();
+                    let mems = reader
+                        .article_active_memberships(
+                            &aid_objs,
+                            smeta.scope_groups.as_deref(),
+                        )
+                        .map_err(map_store_err)?;
+                    let (s, sb) =
+                        ThreadSnapshot::build_search_with_headers(
+                            reader,
+                            &SearchSnapshotSpec {
+                                group_id: gid,
+                                snap: next_ver,
+                                mode: next_mode,
+                                sort: default_sort,
+                                collapsed_roots: &empty_c,
+                                aids: &smeta.all_aids,
+                                origins_by_aid: &mems,
+                                scoped_groups: smeta
+                                    .scope_groups
+                                    .is_some(),
+                            },
+                        )
+                        .map_err(|e| {
+                            (RpcErrorCode::StoreError, e.to_string())
+                        })?;
+                    (s, Some(Arc::new(sb)))
+                } else if slab_opt.is_some() {
+                    let s = ThreadSnapshot::build_with_spec(
                         reader,
-                        gid,
-                        next_ver,
-                        next_mode,
-                        default_sort,
-                        &empty_c,
-                        &smeta.all_aids,
-                        &mems,
-                        smeta.scope_groups.is_some(),
+                        &SnapshotSpec {
+                            group_id: gid,
+                            snap: next_ver,
+                            mode: next_mode,
+                            sort: default_sort,
+                            collapsed_roots: &empty_c,
+                            filter,
+                            extra_aids: &referred,
+                        },
                     )
                     .map_err(|e| {
                         (RpcErrorCode::StoreError, e.to_string())
                     })?;
-                (s, Some(Arc::new(sb)))
-            } else if slab_opt.is_some() {
-                let s = ThreadSnapshot::build_filtered_with_extras(
-                    reader,
-                    gid,
-                    next_ver,
-                    next_mode,
-                    default_sort,
-                    &empty_c,
-                    filter,
-                    &referred,
-                )
-                .map_err(|e| {
-                    (RpcErrorCode::StoreError, e.to_string())
-                })?;
-                (s, slab_opt)
-            } else {
-                let (s, sb) =
-                    ThreadSnapshot::build_filtered_with_headers(
+                    (s, slab_opt)
+                } else {
+                    let (s, sb) = ThreadSnapshot::build_with_headers(
                         reader,
-                        gid,
-                        next_ver,
-                        next_mode,
-                        default_sort,
-                        &empty_c,
-                        filter,
-                        &referred,
+                        &SnapshotSpec {
+                            group_id: gid,
+                            snap: next_ver,
+                            mode: next_mode,
+                            sort: default_sort,
+                            collapsed_roots: &empty_c,
+                            filter,
+                            extra_aids: &referred,
+                        },
                     )
                     .map_err(|e| {
                         (RpcErrorCode::StoreError, e.to_string())
                     })?;
-                (s, Some(Arc::new(sb)))
-            };
+                    (s, Some(Arc::new(sb)))
+                };
 
             if let Some(ref sspec) = active_sort {
                 new_base = new_base
@@ -5676,35 +5697,38 @@ async fn handle_view_thread_rethread(
         with_reader_sync(&st.readers, &st.meta_db_file, |reader| {
             let empty_c: HashSet<u32> = HashSet::new();
             let (mut new_base, new_slab) = if slab_opt.is_some() {
-                let s = ThreadSnapshot::build_filtered_with_extras(
+                let s = ThreadSnapshot::build_with_spec(
                     reader,
-                    gid,
-                    next_ver,
-                    ViewMode::Threaded,
-                    default_sort,
-                    &empty_c,
-                    filter,
-                    &referred,
+                    &SnapshotSpec {
+                        group_id: gid,
+                        snap: next_ver,
+                        mode: ViewMode::Threaded,
+                        sort: default_sort,
+                        collapsed_roots: &empty_c,
+                        filter,
+                        extra_aids: &referred,
+                    },
                 )
                 .map_err(|e| {
                     (RpcErrorCode::StoreError, e.to_string())
                 })?;
                 (s, slab_opt)
             } else {
-                let (s, sb) =
-                    ThreadSnapshot::build_filtered_with_headers(
-                        reader,
-                        gid,
-                        next_ver,
-                        ViewMode::Threaded,
-                        default_sort,
-                        &empty_c,
+                let (s, sb) = ThreadSnapshot::build_with_headers(
+                    reader,
+                    &SnapshotSpec {
+                        group_id: gid,
+                        snap: next_ver,
+                        mode: ViewMode::Threaded,
+                        sort: default_sort,
+                        collapsed_roots: &empty_c,
                         filter,
-                        &referred,
-                    )
-                    .map_err(|e| {
-                        (RpcErrorCode::StoreError, e.to_string())
-                    })?;
+                        extra_aids: &referred,
+                    },
+                )
+                .map_err(|e| {
+                    (RpcErrorCode::StoreError, e.to_string())
+                })?;
                 (s, Some(Arc::new(sb)))
             };
             if let Some(ref sspec) = active_sort {

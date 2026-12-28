@@ -20,9 +20,11 @@
 use std::collections::{HashMap, HashSet};
 
 use nnus_core::GroupId;
-use nnus_store::{StoreError, StoreWriter, is_reply_subject};
+use nnus_store::{
+    StoreError, StoreReader, StoreWriter, is_reply_subject,
+};
 use roaring::RoaringBitmap;
-use rusqlite::{Connection, Transaction};
+use rusqlite::Transaction;
 use serde::Serialize;
 
 use crate::ThreadError;
@@ -32,7 +34,9 @@ use crate::flags::{
     THREAD_FLAG_REFS_MALFORMED, THREAD_FLAG_SUBJECT_FALLBACK,
     decode_refs_hashes, group_allows_subject_fallback,
 };
-use crate::stitch::{InvariantReport, verify_thread_invariants};
+use crate::stitch::{
+    InvariantReport, verify_thread_invariants_on_conn,
+};
 
 const NONE_IDX: u32 = u32::MAX;
 const BIT_REPLY_SUBJ: u8 = 1 << 0;
@@ -1455,7 +1459,7 @@ fn rethread_in_tx(
         }
     }
 
-    let invariants = verify_thread_invariants(tx)
+    let invariants = verify_thread_invariants_on_conn(tx)
         .map_err(|e| StoreError::InvalidInput(e.to_string()))?;
 
     Ok(RethreadReport {
@@ -1474,30 +1478,20 @@ fn rethread_in_tx(
 ///
 /// # Errors
 ///
-/// Returns [`ThreadError::Sqlite`] on query failure.
+/// Returns [`ThreadError::Store`] on query failure.
 pub fn logical_topology_tuples(
-    conn: &Connection,
+    reader: &StoreReader,
 ) -> Result<Vec<LogicalTuple>, ThreadError> {
-    let mut stmt = conn.prepare(concat!(
-        "SELECT m.mid, p.mid, r.mid, m.thread_flags ",
-        "FROM article m ",
-        "LEFT JOIN article p ON m.parent = p.id ",
-        "JOIN article r ON m.root = r.id ",
-        "ORDER BY m.mid"
-    ))?;
-    let rows = stmt.query_map([], |r| {
-        Ok(LogicalTuple {
-            mid: r.get(0)?,
-            parent_mid: r.get(1)?,
-            root_mid: r.get(2)?,
-            thread_flags: r.get(3)?,
+    let rows = reader.logical_topology_tuples()?;
+    Ok(rows
+        .into_iter()
+        .map(|r| LogicalTuple {
+            mid: r.mid,
+            parent_mid: r.parent_mid,
+            root_mid: r.root_mid,
+            thread_flags: r.thread_flags,
         })
-    })?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
-    }
-    Ok(out)
+        .collect())
 }
 
 #[cfg(test)]
