@@ -50,8 +50,8 @@ use crate::groups::{
 use crate::server::{ServerState, error_frame, response_frame};
 use crate::views::SearchViewMeta;
 
-const INLINE_REBUILD_LIMIT: usize = 5_000;
-const INLINE_QUEUE_SYNC_LIMIT: u64 = 5_000;
+const INLINE_REBUILD_LIMIT: usize = 256;
+const INLINE_QUEUE_SYNC_LIMIT: u64 = 256;
 const INDEX_WORKER_POLL_SECS: u64 = 5;
 const INDEX_WORKER_DEBOUNCE_MS: u64 = 50;
 
