@@ -80,6 +80,16 @@ pub enum SyncError {
     /// Invalid configuration or missing group.
     #[error("invalid sync argument: {0}")]
     InvalidArg(String),
+
+    /// Write operation attempted against a read-only server or
+    /// non-writable protocol (such as NNTP or RSS).
+    #[error("read-only server: {0}")]
+    ReadOnlyServer(String),
+
+    /// Group/folder deletion requested without `force` while
+    /// messages remain.
+    #[error("group is not empty: {0}")]
+    GroupNotEmpty(String),
 }
 
 impl SyncError {

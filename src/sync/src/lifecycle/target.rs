@@ -81,29 +81,29 @@ pub(super) fn load_pack_dict(
     Ok(Some(PackDict::load(dict_id, scope, dp)?))
 }
 
-pub(super) struct OpenedTargetPack {
-    pub(super) writer: PackWriter,
-    pub(super) pack_id: PackId,
-    pub(super) path: PathBuf,
-    pub(super) generation: i64,
-    pub(super) dict_id: u32,
-    pub(super) level: i32,
-    pub(super) is_new: bool,
+pub(crate) struct OpenedTargetPack {
+    pub(crate) writer: PackWriter,
+    pub(crate) pack_id: PackId,
+    pub(crate) path: PathBuf,
+    pub(crate) generation: i64,
+    pub(crate) dict_id: u32,
+    pub(crate) level: i32,
+    pub(crate) is_new: bool,
 }
 
 /// Parameters for opening or creating a destination packfile.
-pub(super) struct TargetPackOpenSpec<'a> {
-    pub(super) pool: Pool,
-    pub(super) pool_dir: &'a Path,
-    pub(super) generation: i64,
-    pub(super) dict: Option<&'a PackDict>,
-    pub(super) dict_id: u32,
-    pub(super) level: i32,
-    pub(super) allow_reuse_open: bool,
-    pub(super) now_secs: i64,
+pub(crate) struct TargetPackOpenSpec<'a> {
+    pub(crate) pool: Pool,
+    pub(crate) pool_dir: &'a Path,
+    pub(crate) generation: i64,
+    pub(crate) dict: Option<&'a PackDict>,
+    pub(crate) dict_id: u32,
+    pub(crate) level: i32,
+    pub(crate) allow_reuse_open: bool,
+    pub(crate) now_secs: i64,
 }
 
-pub(super) fn open_or_create_target_pack(
+pub(crate) fn open_or_create_target_pack(
     store_writer: &StoreWriter,
     reader: &StoreReader,
     spec: &TargetPackOpenSpec<'_>,

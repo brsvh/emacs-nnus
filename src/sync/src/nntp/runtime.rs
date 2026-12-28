@@ -30,7 +30,7 @@ use nnus_core::{
     GeneralConfig, NnusConfig, RedactedServerConfig, RefreshPolicy,
     ServerConfig, ServerKind,
 };
-use nnus_imap::{ImapConnectConfig, ImapPool};
+use nnus_imap::{ImapConnectConfig, ImapPool, ImapRwPool};
 use nnus_nntp::{
     DEFAULT_IO_TIMEOUT, NntpConn, NntpConnectConfig, PooledConn,
     ServerPool, VerbAudit,
@@ -263,6 +263,7 @@ pub struct NntpRuntime {
     inner: StdRwLock<RuntimeInner>,
     pools: StdMutex<HashMap<String, ServerPool>>,
     imap_pools: StdMutex<HashMap<String, ImapPool>>,
+    imap_rw_pools: StdMutex<HashMap<String, ImapRwPool>>,
 }
 
 impl fmt::Debug for NntpRuntime {
@@ -290,6 +291,7 @@ impl NntpRuntime {
             inner: StdRwLock::new(RuntimeInner { config, creds }),
             pools: StdMutex::new(HashMap::new()),
             imap_pools: StdMutex::new(HashMap::new()),
+            imap_rw_pools: StdMutex::new(HashMap::new()),
         }
     }
 
@@ -352,6 +354,14 @@ impl NntpRuntime {
             pool.evict_all_idle();
         }
         ipools.clear();
+        let mut rwpools = match self.imap_rw_pools.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for pool in rwpools.values() {
+            pool.evict_all_idle();
+        }
+        rwpools.clear();
     }
 
     /// Return the effective refresh, TTL, cold-auth, and periodic
@@ -582,6 +592,38 @@ impl NntpRuntime {
         pool
     }
 
+    /// Return (or create) the bounded writable [`ImapRwPool`] for
+    /// `server_name`.
+    #[must_use]
+    pub fn imap_rw_pool_for(
+        &self,
+        server_name: &str,
+        connect: &ImapConnectConfig,
+        auth: Option<Arc<dyn CredentialSource>>,
+        max_conns: usize,
+        idle_timeout: Duration,
+    ) -> ImapRwPool {
+        let mut guard = match self.imap_rw_pools.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(existing) = guard.get(server_name)
+            && existing.config().endpoint() == connect.endpoint()
+            && existing.config().tls == connect.tls
+            && existing.config().compress == connect.compress
+        {
+            return existing.clone();
+        }
+        let pool = ImapRwPool::new(
+            connect.clone(),
+            auth,
+            max_conns,
+            idle_timeout,
+        );
+        guard.insert(server_name.to_owned(), pool.clone());
+        pool
+    }
+
     /// Evict cached idle connections and drop the pool entry for
     /// `server_name`.
     pub fn evict_server(&self, server_name: &str) {
@@ -597,6 +639,13 @@ impl NntpRuntime {
             Err(poisoned) => poisoned.into_inner(),
         };
         if let Some(pool) = iguard.remove(server_name) {
+            pool.evict_all_idle();
+        }
+        let mut rwguard = match self.imap_rw_pools.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(pool) = rwguard.remove(server_name) {
             pool.evict_all_idle();
         }
     }
@@ -619,7 +668,14 @@ impl NntpRuntime {
         let imap = iguard
             .get(server_name)
             .map_or(0, |p| p.in_use_count() + p.idle_count());
-        nntp + imap
+        let rwguard = match self.imap_rw_pools.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let imap_rw = rwguard
+            .get(server_name)
+            .map_or(0, |p| p.in_use_count() + p.idle_count());
+        nntp + imap + imap_rw
     }
 
     /// Evict all cached idle connections across every server pool.
@@ -636,6 +692,13 @@ impl NntpRuntime {
             Err(poisoned) => poisoned.into_inner(),
         };
         for pool in iguard.values() {
+            pool.evict_all_idle();
+        }
+        let rwguard = match self.imap_rw_pools.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for pool in rwguard.values() {
             pool.evict_all_idle();
         }
     }

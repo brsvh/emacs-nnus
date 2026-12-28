@@ -29,8 +29,13 @@
 //!   `maildir_entry.disk_flags`, so locally applied `Read` marks
 //!   never revert on rescan.
 
+mod managed;
 mod transfer;
 
+pub(crate) use managed::transfer_marks_to_maildir_flags;
+pub use managed::{
+    deliver_to_managed_maildir, managed_maildir_folder_path,
+};
 pub use transfer::{
     MaildirExportReport, MaildirImportOptions, MaildirImportReport,
     export_group_to_maildir, import_maildir_to_pack,
@@ -43,8 +48,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use nnus_core::{
-    Epoch, GroupId, MaildirLayout, ServerKind, expand_tilde_path,
-    now_unix_secs,
+    Epoch, GroupId, MaildirDeleteMode, MaildirLayout, ServerKind,
+    expand_tilde_path, now_unix_secs,
 };
 use nnus_maildir::{
     ScannedName, discover_folders, scan_folder_names, stat_file_meta,
@@ -80,6 +85,10 @@ pub struct ResolvedMaildirServer {
     pub root_path: PathBuf,
     /// Folder discovery layout (`Auto`, `Nested`, or `Maildirpp`).
     pub layout: MaildirLayout,
+    /// Deletion behavior (`TrashFlag` or `Unlink`).
+    pub delete_mode: MaildirDeleteMode,
+    /// True when writes to this Maildir tree are disabled.
+    pub read_only: bool,
     /// Redacted server configuration JSON for `server.config`.
     pub redacted_config_json: String,
 }
@@ -133,6 +142,8 @@ pub fn resolve_maildir_server(
             server_name: server_name.to_owned(),
             root_path,
             layout: srv.effective_layout(),
+            delete_mode: srv.effective_delete_mode(),
+            read_only: srv.effective_read_only(),
             redacted_config_json,
         });
     }
@@ -159,10 +170,21 @@ pub fn resolve_maildir_server(
         Some("maildirpp") => MaildirLayout::Maildirpp,
         _ => MaildirLayout::Auto,
     };
+    let delete_mode =
+        match val.get("delete_mode").and_then(|v| v.as_str()) {
+            Some("unlink") => MaildirDeleteMode::Unlink,
+            _ => MaildirDeleteMode::TrashFlag,
+        };
+    let read_only = val
+        .get("read_only")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     Ok(ResolvedMaildirServer {
         server_name: server_name.to_owned(),
         root_path,
         layout,
+        delete_mode,
+        read_only,
         redacted_config_json: raw_json.to_owned(),
     })
 }
@@ -235,7 +257,7 @@ impl ServerBackend for MaildirBackend {
                     has_starttls: false,
                     has_compress_deflate: false,
                     elapsed_secs: start.elapsed().as_secs_f64(),
-                    strictly_readonly: true,
+                    strictly_readonly: resolved.read_only,
                     audit: VerbAudit::default(),
                 })
             })
@@ -537,7 +559,13 @@ fn diff_scanned_folder(
     let mut unmatched_scanned: Vec<ScannedName> = Vec::new();
 
     // Pass 1: exact (subdir, filename) matches require zero disk I/O.
+    // Ignore Maildir files carrying the `T` (trashed) flag so
+    // locally deleted messages awaiting `group.expunge` never
+    // resurrect on rescan.
     for item in scanned {
+        if item.disk_flags.contains('T') {
+            continue;
+        }
         if let Some(&idx) = exact_map
             .get(&(item.subdir.as_str(), item.filename.as_str()))
             && matched.insert(idx)
@@ -723,6 +751,8 @@ mod tests {
             server_name: "local-mail".to_owned(),
             root_path: root.clone(),
             layout: MaildirLayout::Auto,
+            delete_mode: MaildirDeleteMode::TrashFlag,
+            read_only: false,
             redacted_config_json: serde_json::json!({
                 "path": root.display().to_string()
             })

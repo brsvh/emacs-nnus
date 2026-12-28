@@ -145,6 +145,7 @@ fn plain_resolved(
         idle: true,
         idle_mailboxes: vec!["INBOX".to_owned()],
         idle_renew_secs: 600,
+        read_only: false,
     }
 }
 

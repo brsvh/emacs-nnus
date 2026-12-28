@@ -18,8 +18,9 @@
 
 mod compact;
 mod expire;
+mod mail_expiry;
 mod persist;
-mod target;
+pub(crate) mod target;
 
 #[cfg(test)]
 mod tests;
@@ -39,6 +40,7 @@ use crate::SyncError;
 
 pub use compact::compact_pool;
 pub use expire::run_local_expiry;
+pub use mail_expiry::{MailExpiryReport, run_writable_mail_expiry};
 pub use persist::{
     migrate_articles_pool, store_downloaded_persistent_articles,
 };

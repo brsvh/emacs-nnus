@@ -54,6 +54,8 @@ mod imap;
 mod lifecycle;
 mod maildir;
 mod nntp;
+mod oplog;
+mod transfer;
 
 pub use auth::{AuthCheckReport, CredentialCache, load_config_file};
 pub use backend::{
@@ -81,13 +83,15 @@ pub use imap::{
 };
 pub use lifecycle::{
     CompactConfig, CompactReport, ExpireConfig, ExpireReport,
-    PersistMigrationReport, compact_pool, migrate_articles_pool,
-    run_local_expiry, store_downloaded_persistent_articles,
+    MailExpiryReport, PersistMigrationReport, compact_pool,
+    migrate_articles_pool, run_local_expiry,
+    run_writable_mail_expiry, store_downloaded_persistent_articles,
 };
 pub use maildir::{
     MaildirBackend, MaildirExportReport, MaildirImportOptions,
     MaildirImportReport, MaildirSyncReport, ResolvedMaildirServer,
-    export_group_to_maildir, import_maildir_to_pack,
+    deliver_to_managed_maildir, export_group_to_maildir,
+    import_maildir_to_pack, managed_maildir_folder_path,
     resolve_maildir_server, sync_maildir_folder, sync_maildir_server,
 };
 pub use nntp::{
@@ -111,3 +115,15 @@ pub use nntp::{
     sync_nntp_overviews, test_nntp_server, write_config_atomic,
 };
 pub use nnus_feed::FeedHttpClient;
+pub use oplog::{
+    OplogDrainReport, OplogExpungeArg, OplogTransferArg,
+    drain_group_oplog, drain_pending_oplog,
+};
+pub use transfer::{
+    ArticleDeleteReport, ArticleTransferReport, GroupCreateOutcome,
+    GroupDeleteOutcome, GroupExpungeOutcome, GroupRenameOutcome,
+    TransferContext, create_writable_group, delete_writable_group,
+    execute_article_copy, execute_article_delete,
+    execute_article_import, execute_article_move,
+    expunge_writable_group, rename_writable_group,
+};

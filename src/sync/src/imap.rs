@@ -32,7 +32,7 @@ use nnus_core::{
 };
 use nnus_imap::{
     DEFAULT_IO_TIMEOUT, ExamineOptions, ImapConnectConfig, ImapPool,
-    MailboxEntry,
+    ImapRwPool, MailboxEntry,
 };
 use nnus_nntp::VerbAudit as NntpVerbAudit;
 use nnus_store::{ActiveGroupEntry, StoreWriter};
@@ -74,6 +74,8 @@ pub struct ResolvedImapServer {
     pub idle_mailboxes: Vec<String>,
     /// RFC 2177 `IDLE` renewal interval in seconds.
     pub idle_renew_secs: u64,
+    /// True when writes to this IMAP server are disabled.
+    pub read_only: bool,
 }
 
 impl fmt::Debug for ResolvedImapServer {
@@ -139,6 +141,7 @@ impl ResolvedImapServer {
             idle: srv.effective_idle(),
             idle_mailboxes: srv.effective_idle_mailboxes(),
             idle_renew_secs: srv.effective_idle_renew_secs(),
+            read_only: srv.effective_read_only(),
         })
     }
 
@@ -202,6 +205,7 @@ impl ResolvedImapServer {
             idle_renew_secs: red
                 .idle_renew_secs
                 .unwrap_or(DEFAULT_IMAP_IDLE_RENEW_SECS),
+            read_only: red.read_only,
         })
     }
 
@@ -209,6 +213,19 @@ impl ResolvedImapServer {
     #[must_use]
     pub fn pool_in(&self, runtime: &NntpRuntime) -> ImapPool {
         runtime.imap_pool_for(
+            &self.server_name,
+            &self.connect,
+            self.auth.clone(),
+            self.max_conns,
+            self.idle_timeout,
+        )
+    }
+
+    /// Acquire or create a bounded writable [`ImapRwPool`] via
+    /// `runtime`.
+    #[must_use]
+    pub fn rw_pool_in(&self, runtime: &NntpRuntime) -> ImapRwPool {
+        runtime.imap_rw_pool_for(
             &self.server_name,
             &self.connect,
             self.auth.clone(),

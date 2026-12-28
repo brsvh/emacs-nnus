@@ -341,10 +341,12 @@ EXTRA_DIST = \
 	src/sync/src/lifecycle.rs \
 	src/sync/src/lifecycle/compact.rs \
 	src/sync/src/lifecycle/expire.rs \
+	src/sync/src/lifecycle/mail_expiry.rs \
 	src/sync/src/lifecycle/persist.rs \
 	src/sync/src/lifecycle/target.rs \
 	src/sync/src/lifecycle/tests.rs \
 	src/sync/src/maildir.rs \
+	src/sync/src/maildir/managed.rs \
 	src/sync/src/maildir/transfer.rs \
 	src/sync/src/nntp.rs \
 	src/sync/src/nntp/active.rs \
@@ -356,6 +358,11 @@ EXTRA_DIST = \
 	src/sync/src/nntp/refer.rs \
 	src/sync/src/nntp/roller.rs \
 	src/sync/src/nntp/runtime.rs \
+	src/sync/src/oplog.rs \
+	src/sync/src/oplog/imap.rs \
+	src/sync/src/oplog/maildir.rs \
+	src/sync/src/transfer.rs \
+	src/sync/src/transfer/groups.rs \
 	src/thread/Cargo.toml \
 	src/thread/src/error.rs \
 	src/thread/src/flags.rs \

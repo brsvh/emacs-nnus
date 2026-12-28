@@ -103,13 +103,21 @@ impl BodyResolver {
 
     /// Resolve a Maildir folder directory from redacted
     /// `server.config` JSON and `maildir_folder_state.rel_path`.
+    ///
+    /// When `rel_path` is already absolute (used by managed Maildir
+    /// archive folders under `$XDG_DATA_HOME/nnus/maildir/`), returns
+    /// it directly without consulting `server.config.path`.
     #[must_use]
     pub fn resolve_maildir_folder_path(
         server_config_json: &str,
         rel_path: &str,
     ) -> Option<PathBuf> {
-        let root = Self::resolve_maildir_root(server_config_json)?;
         let rel = rel_path.trim();
+        let rel_p = std::path::Path::new(rel);
+        if rel_p.is_absolute() {
+            return Some(rel_p.to_path_buf());
+        }
+        let root = Self::resolve_maildir_root(server_config_json)?;
         if rel.is_empty() || rel == "." {
             Some(root)
         } else {
