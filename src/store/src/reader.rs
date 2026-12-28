@@ -144,9 +144,23 @@ impl StoreReaderPool {
     ///
     /// # Errors
     ///
+    /// Returns [`StoreError`] when opening a reader fails or `f`
+    /// returns an error.
+    pub fn with_reader<F, T>(&self, f: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(&StoreReader) -> Result<T, StoreError>,
+    {
+        self.try_with_reader(f)
+    }
+
+    /// Execute `f` with a checked-out [`StoreReader`] using a custom
+    /// error type `E: From<StoreError>`.
+    ///
+    /// # Errors
+    ///
     /// Returns `E` when opening a reader fails or `f` returns an
     /// error.
-    pub fn with_reader<F, T, E>(&self, f: F) -> Result<T, E>
+    pub fn try_with_reader<F, T, E>(&self, f: F) -> Result<T, E>
     where
         F: FnOnce(&StoreReader) -> Result<T, E>,
         E: From<StoreError>,

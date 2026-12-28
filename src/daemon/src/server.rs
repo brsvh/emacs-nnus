@@ -50,7 +50,7 @@ use nnus_proto::{
 };
 use nnus_store::{
     MarkAction, SERVER_STATE_DISABLED, SERVER_STATE_ERROR,
-    SERVER_STATE_OFFLINE, StoreReader, StoreWriter,
+    SERVER_STATE_OFFLINE, StoreReader, StoreReaderPool, StoreWriter,
 };
 use nnus_sync::NntpRuntime;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -800,6 +800,7 @@ pub(crate) struct ServerState {
     pub(crate) events: Arc<EventHub>,
     pub(crate) writer: Arc<StdMutex<Option<Arc<StoreWriter>>>>,
     pub(crate) readers: Arc<StdMutex<Vec<StoreReader>>>,
+    pub(crate) reader_pool: StoreReaderPool,
     pub(crate) search_index: Arc<StdMutex<Option<Arc<SearchIndex>>>>,
     pub(crate) index_wakeup:
         Arc<(StdMutex<bool>, std::sync::Condvar)>,
@@ -836,6 +837,8 @@ impl ServerState {
             meta_db_file.parent().unwrap_or_else(|| Path::new("."));
         let persistent_dir = base.join("persistent");
         let index_dir = base.join("index");
+        let reader_pool =
+            StoreReaderPool::new(meta_db_file.clone(), 16);
         Self {
             meta_db_file,
             cache_pack_dir,
@@ -852,6 +855,7 @@ impl ServerState {
             events,
             writer: Arc::new(StdMutex::new(None)),
             readers: Arc::new(StdMutex::new(Vec::new())),
+            reader_pool,
             search_index: Arc::new(StdMutex::new(None)),
             index_wakeup: Arc::new((
                 StdMutex::new(false),
@@ -870,6 +874,20 @@ impl ServerState {
             registry: MethodRegistry::default_registry(),
         }
     }
+    pub(crate) async fn shared_writer(
+        &self,
+    ) -> Result<StoreWriter, String> {
+        let slot = Arc::clone(&self.writer);
+        let db = self.meta_db_file.clone();
+        let arc_w = tokio::task::spawn_blocking(move || {
+            crate::groups::get_or_open_writer(&slot, &db)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|(_, msg)| msg)?;
+        Ok((*arc_w).clone())
+    }
+
     pub(crate) fn notify_index_dirty(&self) {
         let (lock, cvar) = &*self.index_wakeup;
         if let Ok(mut dirty) = lock.lock() {
@@ -1172,6 +1190,10 @@ pub(crate) async fn serve(
         events: Arc::new(EventHub::new()),
         writer: Arc::new(StdMutex::new(initial_writer)),
         readers: Arc::new(StdMutex::new(Vec::new())),
+        reader_pool: StoreReaderPool::new(
+            paths.meta_db_file.clone(),
+            16,
+        ),
         search_index: Arc::new(StdMutex::new(None)),
         index_wakeup: Arc::new((
             StdMutex::new(false),
@@ -3037,7 +3059,7 @@ async fn load_or_fetch_article(
     let pool = state.nntp.pool_for(&resolved);
 
     let download = nnus_sync::download_nntp_article_configured(
-        db_path,
+        &state.reader_pool,
         aid,
         &resolved,
         Some(&pool),
@@ -3421,6 +3443,10 @@ mod tests {
             events: Arc::new(EventHub::new()),
             writer: Arc::new(StdMutex::new(None)),
             readers: Arc::new(StdMutex::new(Vec::new())),
+            reader_pool: StoreReaderPool::new(
+                dir.join("meta.sqlite"),
+                16,
+            ),
             search_index: Arc::new(StdMutex::new(None)),
             index_wakeup: Arc::new((
                 StdMutex::new(false),
@@ -3688,6 +3714,10 @@ mod tests {
             events: Arc::new(EventHub::new()),
             writer: Arc::new(StdMutex::new(None)),
             readers: Arc::new(StdMutex::new(Vec::new())),
+            reader_pool: StoreReaderPool::new(
+                dir.join("meta.sqlite"),
+                16,
+            ),
             search_index: Arc::new(StdMutex::new(None)),
             index_wakeup: Arc::new((
                 StdMutex::new(false),

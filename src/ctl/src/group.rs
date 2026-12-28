@@ -623,14 +623,23 @@ fn run_group_describe(
                 return ExitCode::FAILURE;
             }
         };
-        let report = match rt.block_on(
+        let writer = match StoreWriter::open(&db) {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = writeln!(err, "group describe: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let res = rt.block_on(
             nnus_sync::fetch_nntp_descriptions_configured(
-                &db,
+                &writer,
                 &resolved,
                 None,
                 group_name.as_deref(),
             ),
-        ) {
+        );
+        let _ = writer.shutdown();
+        let report = match res {
             Ok(rep) => rep,
             Err(e) => {
                 let _ = writeln!(err, "group describe: {e}");

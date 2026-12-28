@@ -33,7 +33,7 @@ use nnus_store::{
 use xxhash_rust::xxh3::xxh3_128;
 
 use crate::SyncError;
-use crate::body::classify_extra;
+use crate::nntp::classify_extra;
 
 use super::target::{
     TargetPackOpenSpec, load_pack_dict, open_cached_reader,

@@ -31,6 +31,7 @@ use nnus_proto::{
     FrameHeader, FrameKind, HEADER_LEN, PROTOCOL_VERSION, RawFrame,
     RequestEnvelope, ResponseEnvelope,
 };
+use nnus_store::{StoreReaderPool, StoreWriter};
 use serde_json::{Value, json};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -469,4 +470,36 @@ pub fn rpc_roundtrip(
     let resp: ResponseEnvelope = serde_json::from_slice(&reply.json)
         .map_err(|e| e.to_string())?;
     Ok((resp.r, reply.blob))
+}
+
+/// Async helper that opens a shared `(StoreWriter, StoreReaderPool)`
+/// for `db`, executes `f`, and cleanly shuts down the writer.
+///
+/// # Errors
+///
+/// Propagates store open, callback, or shutdown errors.
+pub async fn with_test_store<F, Fut, T>(
+    db: &Path,
+    f: F,
+) -> Result<T, nnus_sync::SyncError>
+where
+    F: FnOnce(StoreWriter, StoreReaderPool) -> Fut,
+    Fut:
+        std::future::Future<Output = Result<T, nnus_sync::SyncError>>,
+{
+    let db_owned = db.to_path_buf();
+    let writer = tokio::task::spawn_blocking(move || {
+        StoreWriter::open(&db_owned)
+    })
+    .await
+    .map_err(|e| nnus_sync::SyncError::Task(e.to_string()))??;
+    let readers = StoreReaderPool::new(db.to_path_buf(), 4);
+    let res = f(writer.clone(), readers).await;
+    let shutdown_res =
+        tokio::task::spawn_blocking(move || writer.shutdown())
+            .await
+            .map_err(|e| nnus_sync::SyncError::Task(e.to_string()))?;
+    let val = res?;
+    shutdown_res?;
+    Ok(val)
 }

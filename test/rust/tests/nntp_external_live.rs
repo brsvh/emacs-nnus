@@ -269,8 +269,15 @@ async fn live_external_three_servers_readonly_acceptance()
 
         // 2. Active-list discovery (all level 8 zombies, 0 auto-sub).
         let act_rep =
-            sync_nntp_active_list(&db, &resolved, Some(&pool))
-                .await?;
+            nnus_testkit::harness::with_test_store(&db, |w, _r| {
+                let res_c = resolved.clone();
+                let pool_c = pool.clone();
+                async move {
+                    sync_nntp_active_list(&w, &res_c, Some(&pool_c))
+                        .await
+                }
+            })
+            .await?;
         assert!(act_rep.strictly_readonly);
         assert!(
             act_rep.groups_discovered > 0,
@@ -327,7 +334,13 @@ async fn live_external_three_servers_readonly_acceptance()
             SyncConfig::from_resolved(&resolved, Some(pool.clone()));
         sync_cfg.group = Some(sample_group.clone());
         sync_cfg.overview_depth = 200;
-        let sync_rep = sync_nntp_overviews(&db, &sync_cfg).await?;
+        let sync_rep = nnus_testkit::harness::with_test_store(
+            &db,
+            |w, r| async move {
+                sync_nntp_overviews(&w, &r, &sync_cfg).await
+            },
+        )
+        .await?;
         assert!(sync_rep.invariants_ok);
         assert!(sync_rep.audit.is_strictly_readonly());
         assert_eq!(sync_rep.groups_synced, 1);
@@ -367,7 +380,14 @@ async fn live_external_three_servers_readonly_acceptance()
             auth: resolved.auth.clone(),
             pool: Some(pool.clone()),
         };
-        let fetch_rep = fetch_nntp_bodies(&db, &fcfg).await?;
+        let fetch_rep =
+            nnus_testkit::harness::with_test_store(
+                &db,
+                |w, r| async move {
+                    fetch_nntp_bodies(&w, &r, &fcfg).await
+                },
+            )
+            .await?;
         assert!(fetch_rep.audit.is_strictly_readonly());
         assert!(
             fetch_rep.fetched >= 3,

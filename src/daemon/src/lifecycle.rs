@@ -443,7 +443,7 @@ pub(crate) async fn handle_article_persist(
                             ..
                         },
                     ) = download_nntp_article_configured(
-                        &st_bg.meta_db_file,
+                        &st_bg.reader_pool,
                         row.aid,
                         &resolved_srv,
                         Some(&pool),
@@ -569,7 +569,7 @@ pub(crate) async fn handle_article_persist(
 
             let pool = state.nntp.pool_for(&resolved_srv);
             match download_nntp_article_configured(
-                &state.meta_db_file,
+                &state.reader_pool,
                 row.aid,
                 &resolved_srv,
                 Some(&pool),
@@ -1348,11 +1348,16 @@ async fn execute_agent_fetch_plan(
             pool: Some(pool),
         };
 
-        let db_path = state.meta_db_file.clone();
-        let rep =
-            fetch_nntp_bodies(&db_path, &fetch_cfg).await.map_err(
-                |e| format!("agent fetch {}: {e}", item.group_name),
-            )?;
+        let writer = state.shared_writer().await?;
+        let rep = fetch_nntp_bodies(
+            &writer,
+            &state.reader_pool,
+            &fetch_cfg,
+        )
+        .await
+        .map_err(|e| {
+            format!("agent fetch {}: {e}", item.group_name)
+        })?;
 
         total_fetched += rep.fetched;
         touched_groups.push(item.group_id);

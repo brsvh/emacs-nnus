@@ -31,11 +31,11 @@ use nnus_core::ServerKind;
 use nnus_store::ActiveGroupEntry;
 
 use crate::SyncError;
-use crate::body::fetch_nntp_mids_pipelined;
 use crate::nntp::{
-    ServerTestReport, fetch_nntp_active_entries, probe_nntp_server,
+    NntpRuntime, ResolvedNntpServer, ServerTestReport,
+    fetch_nntp_active_entries, fetch_nntp_mids_pipelined,
+    probe_nntp_server,
 };
-use crate::runtime::{NntpRuntime, ResolvedNntpServer};
 
 /// Boxed `Send` future alias used by object-safe [`ServerBackend`]
 /// methods.

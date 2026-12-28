@@ -1161,19 +1161,22 @@ fn forgotten_batch_fetch_skips_and_explicit_show_restores()
 
     // 1. Batch fetch must skip all Forgotten rows (planned == 0).
     let fetch_rep = rt
-        .block_on(fetch_nntp_bodies(
+        .block_on(nnus_testkit::harness::with_test_store(
             &db,
-            &FetchConfig {
-                endpoint: ep.clone(),
-                group: "g.fg".to_owned(),
-                selector: FetchSelector::All,
-                cache_dir: cache_dir.clone(),
-                dict_path: None,
-                max_conns: 1,
-                batch_size: 10,
-                connect: None,
-                auth: None,
-                pool: None,
+            |w, r| {
+                let cfg = FetchConfig {
+                    endpoint: ep.clone(),
+                    group: "g.fg".to_owned(),
+                    selector: FetchSelector::All,
+                    cache_dir: cache_dir.clone(),
+                    dict_path: None,
+                    max_conns: 1,
+                    batch_size: 10,
+                    connect: None,
+                    auth: None,
+                    pool: None,
+                };
+                async move { fetch_nntp_bodies(&w, &r, &cfg).await }
             },
         ))
         .map_err(|e| e.to_string())?;

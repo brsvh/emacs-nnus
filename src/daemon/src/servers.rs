@@ -431,8 +431,9 @@ pub(crate) fn submit_server_active_job(
                 },
                 true,
             );
+            let writer = state.shared_writer().await?;
             match sync_nntp_active_list(
-                &state.meta_db_file,
+                &writer,
                 &resolved,
                 Some(&pool),
             )

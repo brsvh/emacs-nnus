@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use nnus_core::{Aid, XdgPaths};
-use nnus_store::FetchSelector;
+use nnus_store::{FetchSelector, StoreReaderPool, StoreWriter};
 use nnus_sync::{
     BackfillConfig, DEFAULT_REFER_THREAD_LIMIT, FetchConfig,
     ReferArticleConfig, ReferConfig, ReferDepth, ReferThreadConfig,
@@ -247,7 +247,18 @@ pub(crate) fn run_sync(
         }
     };
 
-    let report = match rt.block_on(sync_nntp_overviews(&db, &cfg)) {
+    let writer = match StoreWriter::open(&db) {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = writeln!(err, "sync: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let readers = StoreReaderPool::new(db.clone(), 4);
+    let res =
+        rt.block_on(sync_nntp_overviews(&writer, &readers, &cfg));
+    let _ = writer.shutdown();
+    let report = match res {
         Ok(r) => r,
         Err(e) => {
             let _ = writeln!(err, "sync: {e}");
@@ -486,7 +497,18 @@ pub(crate) fn run_backfill(
             return ExitCode::FAILURE;
         }
     };
-    let report = match rt.block_on(backfill_nntp_group(&db, &cfg)) {
+    let writer = match StoreWriter::open(&db) {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = writeln!(err, "backfill: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let readers = StoreReaderPool::new(db.clone(), 4);
+    let res =
+        rt.block_on(backfill_nntp_group(&writer, &readers, &cfg));
+    let _ = writer.shutdown();
+    let report = match res {
         Ok(r) => r,
         Err(e) => {
             let _ = writeln!(err, "backfill: {e}");
@@ -800,7 +822,17 @@ pub(crate) fn run_fetch(
             return ExitCode::FAILURE;
         }
     };
-    let report = match rt.block_on(fetch_nntp_bodies(&db, &cfg)) {
+    let writer = match StoreWriter::open(&db) {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = writeln!(err, "fetch: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let readers = StoreReaderPool::new(db.clone(), 4);
+    let res = rt.block_on(fetch_nntp_bodies(&writer, &readers, &cfg));
+    let _ = writer.shutdown();
+    let report = match res {
         Ok(r) => r,
         Err(e) => {
             let _ = writeln!(err, "fetch: {e}");
@@ -1122,7 +1154,17 @@ pub(crate) fn run_refer(
             auth: resolved.auth,
             pool: None,
         };
-        let report = match rt.block_on(refer_article(&db, &cfg)) {
+        let writer = match StoreWriter::open(&db) {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = writeln!(err, "refer: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let readers = StoreReaderPool::new(db.clone(), 4);
+        let res = rt.block_on(refer_article(&writer, &readers, &cfg));
+        let _ = writer.shutdown();
+        let report = match res {
             Ok(r) => r,
             Err(e) => {
                 let _ = writeln!(err, "refer: {e}");
@@ -1181,7 +1223,17 @@ pub(crate) fn run_refer(
             auth: resolved.auth,
             pool: None,
         };
-        let report = match rt.block_on(refer_thread(&db, &cfg)) {
+        let writer = match StoreWriter::open(&db) {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = writeln!(err, "refer: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let readers = StoreReaderPool::new(db.clone(), 4);
+        let res = rt.block_on(refer_thread(&writer, &readers, &cfg));
+        let _ = writer.shutdown();
+        let report = match res {
             Ok(r) => r,
             Err(e) => {
                 let _ = writeln!(err, "refer: {e}");
@@ -1234,7 +1286,17 @@ pub(crate) fn run_refer(
         pool: None,
     };
 
-    let report = match rt.block_on(refer_ancestors(&db, &cfg)) {
+    let writer = match StoreWriter::open(&db) {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = writeln!(err, "refer: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let readers = StoreReaderPool::new(db.clone(), 4);
+    let res = rt.block_on(refer_ancestors(&writer, &readers, &cfg));
+    let _ = writer.shutdown();
+    let report = match res {
         Ok(r) => r,
         Err(e) => {
             let _ = writeln!(err, "refer: {e}");
@@ -1528,14 +1590,26 @@ fn run_bench_nntp(
                 std::process::id()
             ));
             let _ = fs::create_dir_all(&work);
+            let db_path = work.join("meta.sqlite");
+            let cache_dir = work.join("cache");
+            let writer = match StoreWriter::open(&db_path) {
+                Ok(w) => w,
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&work);
+                    let _ = writeln!(err, "bench nntp: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
             let res = rt.block_on(bench_nntp_bodies_readonly(
+                &writer,
                 &ep,
                 group.as_deref(),
                 limit,
-                &work,
+                &cache_dir,
                 dict_path.as_deref(),
                 conns,
             ));
+            let _ = writer.shutdown();
             let _ = fs::remove_dir_all(&work);
             let report = match res {
                 Ok(r) => r,

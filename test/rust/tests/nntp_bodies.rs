@@ -20,19 +20,20 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use nnus_core::Aid;
 use nnus_pack::{FsckOptions, PackReader, fsck_pack};
 use nnus_store::{FetchSelector, StoreReader, StoreWriter};
 use nnus_sync::{
-    FetchConfig, REMOTE_ABSENT_COOLDOWN_SECS, ReferConfig,
-    ReferDepth, SyncConfig, bench_nntp_bodies_readonly,
-    bench_nntp_refer_readonly, fetch_nntp_bodies, refer_ancestors,
-    sync_nntp_overviews,
+    BodyBenchReport, BodyFetchReport, FetchConfig,
+    OverviewSyncReport, REMOTE_ABSENT_COOLDOWN_SECS,
+    ReferArticleConfig, ReferArticleReport, ReferConfig, ReferDepth,
+    ReferReport, ReferThreadConfig, ReferThreadReport, SyncConfig,
+    SyncError, bench_nntp_refer_readonly,
 };
-use nnus_testkit::harness::find_nnusctl;
+use nnus_testkit::harness::{find_nnusctl, with_test_store};
 use nnus_testkit::mock_nntp::{
     MockArticle, MockGroup, MockNntpServer, MockNntpState,
 };
@@ -41,6 +42,75 @@ use nnus_thread::{
     verify_thread_invariants,
 };
 use sha2::{Digest, Sha256};
+
+async fn sync_nntp_overviews(
+    db: &Path,
+    cfg: &SyncConfig,
+) -> Result<OverviewSyncReport, SyncError> {
+    with_test_store(db, |w, r| async move {
+        nnus_sync::sync_nntp_overviews(&w, &r, cfg).await
+    })
+    .await
+}
+
+async fn fetch_nntp_bodies(
+    db: &Path,
+    cfg: &FetchConfig,
+) -> Result<BodyFetchReport, SyncError> {
+    with_test_store(db, |w, r| async move {
+        nnus_sync::fetch_nntp_bodies(&w, &r, cfg).await
+    })
+    .await
+}
+
+async fn refer_ancestors(
+    db: &Path,
+    cfg: &ReferConfig,
+) -> Result<ReferReport, SyncError> {
+    with_test_store(db, |w, r| async move {
+        nnus_sync::refer_ancestors(&w, &r, cfg).await
+    })
+    .await
+}
+
+async fn refer_thread(
+    db: &Path,
+    cfg: &ReferThreadConfig,
+) -> Result<ReferThreadReport, SyncError> {
+    with_test_store(db, |w, r| async move {
+        nnus_sync::refer_thread(&w, &r, cfg).await
+    })
+    .await
+}
+
+async fn refer_article(
+    db: &Path,
+    cfg: &ReferArticleConfig,
+) -> Result<ReferArticleReport, SyncError> {
+    with_test_store(db, |w, r| async move {
+        nnus_sync::refer_article(&w, &r, cfg).await
+    })
+    .await
+}
+
+async fn bench_nntp_bodies_readonly(
+    endpoint: &str,
+    group: Option<&str>,
+    limit: Option<usize>,
+    work_dir: &Path,
+    dict_path: Option<&Path>,
+    max_conns: usize,
+) -> Result<BodyBenchReport, SyncError> {
+    let db = work_dir.join("meta.sqlite");
+    let cache = work_dir.join("cache");
+    with_test_store(&db, |w, _r| async move {
+        nnus_sync::bench_nntp_bodies_readonly(
+            &w, endpoint, group, limit, &cache, dict_path, max_conns,
+        )
+        .await
+    })
+    .await
+}
 
 fn temp_dir(label: &str) -> Result<PathBuf, String> {
     nnus_testkit::harness::temp_dir("nntp-body", label)
@@ -815,10 +885,7 @@ async fn live_1119_bodies_and_refer_bench() -> Result<(), String> {
 #[tokio::test]
 async fn refer_thread_and_article_handle_truncated_refs_and_430()
 -> Result<(), String> {
-    use nnus_sync::{
-        DEFAULT_REFER_THREAD_LIMIT, ReferArticleConfig,
-        ReferThreadConfig, refer_article, refer_thread,
-    };
+    use nnus_sync::DEFAULT_REFER_THREAD_LIMIT;
 
     let dir = temp_dir("refer-thread-mid")?;
     let db = dir.join("meta.sqlite");

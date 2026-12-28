@@ -24,7 +24,7 @@ use std::process::ExitCode;
 use nnus_core::{
     GeneralConfig, RedactedServerConfig, ServerId, XdgPaths,
 };
-use nnus_store::{BrowseGroupPage, StoreReader};
+use nnus_store::{BrowseGroupPage, StoreReader, StoreWriter};
 use nnus_sync::{
     ActiveListSyncReport, AuthCheckReport, NntpRuntime,
     ResolvedNntpServer, sync_nntp_active_list, test_nntp_server,
@@ -1124,8 +1124,18 @@ fn run_server_browse(
                 return ExitCode::FAILURE;
             }
         };
-        match rt.block_on(sync_nntp_active_list(&db, &resolved, None))
-        {
+        let writer = match StoreWriter::open(&db) {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = writeln!(err, "server browse: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let res = rt.block_on(sync_nntp_active_list(
+            &writer, &resolved, None,
+        ));
+        let _ = writer.shutdown();
+        match res {
             Ok(rep) => Some(rep),
             Err(e) => {
                 let _ = writeln!(err, "server browse: {e}");

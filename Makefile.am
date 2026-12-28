@@ -220,7 +220,6 @@ EXTRA_DIST = \
 	src/sync/src/auth/providers.rs \
 	src/sync/src/auth/tests.rs \
 	src/sync/src/backend.rs \
-	src/sync/src/body.rs \
 	src/sync/src/error.rs \
 	src/sync/src/lib.rs \
 	src/sync/src/lifecycle.rs \
@@ -230,7 +229,16 @@ EXTRA_DIST = \
 	src/sync/src/lifecycle/target.rs \
 	src/sync/src/lifecycle/tests.rs \
 	src/sync/src/nntp.rs \
-	src/sync/src/runtime.rs \
+	src/sync/src/nntp/active.rs \
+	src/sync/src/nntp/backfill.rs \
+	src/sync/src/nntp/bench.rs \
+	src/sync/src/nntp/body.rs \
+	src/sync/src/nntp/describe.rs \
+	src/sync/src/nntp/headers.rs \
+	src/sync/src/nntp/overview.rs \
+	src/sync/src/nntp/refer.rs \
+	src/sync/src/nntp/roller.rs \
+	src/sync/src/nntp/runtime.rs \
 	src/thread/Cargo.toml \
 	src/thread/src/error.rs \
 	src/thread/src/flags.rs \

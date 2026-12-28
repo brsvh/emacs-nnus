@@ -21,16 +21,48 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use nnus_nntp::ServerPool;
 use nnus_store::{MarkOp, StoreReader, StoreWriter};
 use nnus_sync::{
-    BackfillConfig, ResolvedNntpServer, SyncConfig,
-    backfill_nntp_group, bench_nntp_overview_readonly,
-    sync_nntp_active_list, sync_nntp_overviews,
+    ActiveListSyncReport, BackfillConfig, BackfillReport,
+    OverviewSyncReport, ResolvedNntpServer, SyncConfig, SyncError,
+    bench_nntp_overview_readonly,
 };
-use nnus_testkit::harness::find_nnusctl;
+use nnus_testkit::harness::{find_nnusctl, with_test_store};
 use nnus_testkit::mock_nntp::{
     MockArticle, MockGroup, MockNntpServer, MockNntpState,
 };
+
+async fn sync_nntp_overviews(
+    db: &Path,
+    cfg: &SyncConfig,
+) -> Result<OverviewSyncReport, SyncError> {
+    with_test_store(db, |w, r| async move {
+        nnus_sync::sync_nntp_overviews(&w, &r, cfg).await
+    })
+    .await
+}
+
+async fn backfill_nntp_group(
+    db: &Path,
+    cfg: &BackfillConfig,
+) -> Result<BackfillReport, SyncError> {
+    with_test_store(db, |w, r| async move {
+        nnus_sync::backfill_nntp_group(&w, &r, cfg).await
+    })
+    .await
+}
+
+async fn sync_nntp_active_list(
+    db: &Path,
+    resolved: &ResolvedNntpServer,
+    pool: Option<&ServerPool>,
+) -> Result<ActiveListSyncReport, SyncError> {
+    with_test_store(db, |w, _r| async move {
+        nnus_sync::sync_nntp_active_list(&w, resolved, pool).await
+    })
+    .await
+}
 
 fn temp_dir(label: &str) -> Result<PathBuf, String> {
     nnus_testkit::harness::temp_dir("nntp-ov", label)

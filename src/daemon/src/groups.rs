@@ -510,8 +510,9 @@ pub(crate) async fn handle_group_describe(
                     },
                     true,
                 );
+                let writer = st.shared_writer().await?;
                 let rep = fetch_nntp_descriptions_configured(
-                    &st.meta_db_file,
+                    &writer,
                     &resolved,
                     Some(&pool),
                     wildmat.as_deref(),
@@ -895,7 +896,20 @@ async fn run_server_sync_targets(
         cfg.group = Some(t.group_name.clone());
         cfg.max_conns = cfg.max_conns.min(2);
 
-        match sync_nntp_overviews(&state.meta_db_file, &cfg).await {
+        let writer = match state.shared_writer().await {
+            Ok(w) => w,
+            Err(err) => {
+                state.set_server_runtime_state(
+                    sid_i64,
+                    "error",
+                    Some(err),
+                );
+                continue;
+            }
+        };
+        match sync_nntp_overviews(&writer, &state.reader_pool, &cfg)
+            .await
+        {
             Ok(_rep) => {
                 state.set_server_runtime_state(
                     sid_i64, "opened", None,
@@ -1071,9 +1085,11 @@ pub(crate) async fn handle_group_backfill(
         move |_job| async move {
             let lock = st.jobs.server_sync_lock(target_sid);
             let _guard = lock.lock().await;
-            let rep = backfill_nntp_group(&st.meta_db_file, &cfg)
-                .await
-                .map_err(|e| e.to_string())?;
+            let writer = st.shared_writer().await?;
+            let rep =
+                backfill_nntp_group(&writer, &st.reader_pool, &cfg)
+                    .await
+                    .map_err(|e| e.to_string())?;
             st.events.emit_sync_progress(
                 SyncProgressEvent {
                     server: cfg.server_name,

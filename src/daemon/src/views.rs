@@ -1468,7 +1468,20 @@ fn submit_single_group_sync(
         move |job_id| async move {
             let lock = st.jobs.server_sync_lock(sid);
             let _guard = lock.lock().await;
-            match sync_nntp_overviews(&st.meta_db_file, &cfg).await {
+            let writer = match st.shared_writer().await {
+                Ok(w) => w,
+                Err(err) => {
+                    st.set_server_runtime_state(
+                        sid,
+                        "error",
+                        Some(err.clone()),
+                    );
+                    return Err(err);
+                }
+            };
+            match sync_nntp_overviews(&writer, &st.reader_pool, &cfg)
+                .await
+            {
                 Ok(rep) => {
                     st.set_server_runtime_state(sid, "opened", None);
                     st.events.emit_sync_progress(

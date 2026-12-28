@@ -31,7 +31,9 @@ use nnus_proto::{
     ArticleRawParams, ArticleRawResult, ArticleThreadWire,
     HelloParams, HelloResult, PROTOCOL_VERSION, StageStatsResult,
 };
-use nnus_store::{ArticleState, StoreReader, XFLAG_FORGOTTEN};
+use nnus_store::{
+    ArticleState, StoreReader, StoreWriter, XFLAG_FORGOTTEN,
+};
 use serde::Serialize;
 
 use crate::ping::{
@@ -771,15 +773,21 @@ fn show_standalone(
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
-        let outcome = rt
-            .block_on(nnus_sync::restore_forgotten_nntp_article(
-                &db_path,
+        let writer =
+            StoreWriter::open(&db_path).map_err(|e| e.to_string())?;
+        let readers =
+            nnus_store::StoreReaderPool::new(db_path.clone(), 2);
+        let res =
+            rt.block_on(nnus_sync::restore_forgotten_nntp_article(
+                &writer,
+                &readers,
                 Aid::new(aid),
                 &endpoint,
                 &cache_dir,
                 None,
-            ))
-            .map_err(|e| e.to_string())?;
+            ));
+        let _ = writer.shutdown();
+        let outcome = res.map_err(|e| e.to_string())?;
         if matches!(
             outcome,
             nnus_sync::ForgottenRestoreOutcome::RemoteAbsent
