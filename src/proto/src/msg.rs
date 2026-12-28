@@ -2185,6 +2185,18 @@ pub struct ViewOpenResult {
     /// zero cached overviews locally.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job: Option<u64>,
+    /// Query string when opened from a saved or ephemeral search.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_query: Option<String>,
+    /// Scope specification when opened from a saved/ephemeral search.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_scope: Option<SearchScopeWire>,
+    /// True when search results had unindexed candidates.
+    #[serde(default)]
+    pub partial: bool,
+    /// Count of candidate articles lacking the required index tier.
+    #[serde(default)]
+    pub unindexed: usize,
 }
 
 /// Parameters for `view.window`.
@@ -2600,6 +2612,10 @@ pub enum ViewLimitOpWire {
     /// Widen base snapshot to include all persistent articles in the
     /// group (`Y c`).
     IncludePersistent,
+    /// Limit to articles whose indexed body matches pattern (`/ b`).
+    Body,
+    /// Limit to articles whose indexed headers match pattern (`/ h`).
+    Headers,
 }
 
 /// Parameters for `view.limit.push`.
@@ -2730,6 +2746,12 @@ pub struct ViewLimitResult {
     /// Optional non-blocking sync job ID spawned by `insert-new`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job: Option<u64>,
+    /// True when `/ b` or `/ h` encountered unindexed articles.
+    #[serde(default)]
+    pub partial: bool,
+    /// Number of candidate articles lacking the required index tier.
+    #[serde(default)]
+    pub unindexed: usize,
 }
 
 /// Threading operation selector for `view.thread`.
@@ -3236,6 +3258,138 @@ pub struct ExpireRunResult {
     /// Total compressed bytes copied during compaction.
     #[serde(default)]
     pub bytes_copied: u64,
+}
+
+/// Search scope on the wire (`"all"`, `{groups:[...]}`, or
+/// `{server:sid}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SearchScopeWire {
+    /// Keyword `"all"` targeting all indexed groups.
+    Keyword(String),
+    /// Explicit group list or server target.
+    Target {
+        /// Restrict search to these group IDs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        groups: Option<Vec<i64>>,
+        /// Restrict search to all groups on this server ID.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server: Option<i64>,
+    },
+}
+
+impl Default for SearchScopeWire {
+    fn default() -> Self {
+        Self::Keyword("all".to_owned())
+    }
+}
+
+const fn default_search_limit() -> usize {
+    10_000
+}
+
+/// Parameters for the `search.query` RPC.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct SearchQueryParams {
+    /// Structured search query string.
+    pub q: String,
+    /// Search scope (`"all"`, `{groups:[...]}`, or `{server:sid}`).
+    #[serde(default)]
+    pub scope: SearchScopeWire,
+    /// Maximum returned articles (default `10_000`).
+    #[serde(default = "default_search_limit")]
+    pub limit: usize,
+    /// Summary layout mode (`"threaded"` or `"flat"`).
+    #[serde(default)]
+    pub mode: ViewModeWire,
+    /// Summary sort order (`"activity"`, `"date"`, `"artnum"`).
+    #[serde(default)]
+    pub sort: ViewSortWire,
+    /// Optional view handle to filter within instead of opening a
+    /// new search view (`/ b`, `/ h`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub within_view: Option<u64>,
+    /// Optional field mode (`"general"`, `"body"`, `"headers"`)
+    /// when evaluating `within_view`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_mode: Option<String>,
+    /// Optional display label for the ephemeral search view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+/// Result returned by the `search.query` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchQueryResult {
+    /// Session-scoped Summary view handle (`0` when `within_view`
+    /// returned matched `aids` without opening a new view).
+    pub view: u64,
+    /// Initial snapshot version (`0` when `within_view` was used).
+    pub snap: u64,
+    /// Group ID (`0` for ephemeral search views).
+    pub gid: i64,
+    /// Display name for the search view.
+    pub group: String,
+    /// Server label (`"search"` or `"local"`).
+    pub server: String,
+    /// Visible rows in the opened search view (or matched count).
+    pub total: usize,
+    /// Unread articles in the opened search view.
+    pub unread: usize,
+    /// Unseen articles in the opened search view.
+    pub unseen: usize,
+    /// Whether this view is ephemeral (`G G` / Server `G`).
+    pub ephemeral: bool,
+    /// Positional column names matching `view.window` rows.
+    pub cols: Vec<String>,
+    /// Original query string.
+    pub query: String,
+    /// Effective search scope.
+    pub scope: SearchScopeWire,
+    /// Total matching articles before `limit` truncation.
+    pub total_matches: usize,
+    /// True when results were capped by `limit`.
+    #[serde(default)]
+    pub truncated: bool,
+    /// True when some candidate articles lacked indexed content.
+    #[serde(default)]
+    pub partial: bool,
+    /// Count of candidate articles lacking the required index tier.
+    #[serde(default)]
+    pub unindexed: usize,
+    /// Matched `aid`s (populated when `within_view` is set).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aids: Vec<i64>,
+}
+
+/// Parameters for the `search.save` RPC (`G g`, `C-c C-p`).
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct SearchSaveParams {
+    /// Unique group name under the built-in `local` server.
+    pub name: String,
+    /// Structured search query string.
+    pub q: String,
+    /// Persisted search scope.
+    #[serde(default)]
+    pub scope: SearchScopeWire,
+    /// Persisted result cap (default `10_000`).
+    #[serde(default = "default_search_limit")]
+    pub limit: usize,
+}
+
+/// Result returned by the `search.save` RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchSaveResult {
+    /// Persistent `group_info.id` (`kind = 3` search group).
+    pub gid: i64,
+    /// Saved search group name.
+    pub name: String,
+    /// Owning server name (`"local"`).
+    pub server: String,
 }
 
 /// Validate a client-supplied session identifier so it cannot escape

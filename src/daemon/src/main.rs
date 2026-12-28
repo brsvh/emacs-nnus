@@ -21,6 +21,7 @@ mod jobs;
 mod lifecycle;
 mod refer;
 mod runtime;
+mod search;
 mod server;
 mod servers;
 mod stage;
@@ -46,6 +47,7 @@ enum Command {
         socket: Option<PathBuf>,
         db: Option<PathBuf>,
         config: Option<PathBuf>,
+        index_dir: Option<PathBuf>,
         stage_session_quota: Option<u64>,
     },
 }
@@ -59,6 +61,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     let mut socket: Option<PathBuf> = None;
     let mut db: Option<PathBuf> = None;
     let mut config: Option<PathBuf> = None;
+    let mut index_dir: Option<PathBuf> = None;
     let mut stage_session_quota: Option<u64> = None;
     let mut idx = 0usize;
 
@@ -131,6 +134,32 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 }
                 config = Some(PathBuf::from(val));
             }
+            "--index-dir" => {
+                idx += 1;
+                let Some(val) = args.get(idx) else {
+                    return Err(
+                        "option '--index-dir' requires a path"
+                            .to_owned(),
+                    );
+                };
+                if val.is_empty() {
+                    return Err(
+                        "option '--index-dir' requires a path"
+                            .to_owned(),
+                    );
+                }
+                index_dir = Some(PathBuf::from(val));
+            }
+            _ if arg.starts_with("--index-dir=") => {
+                let val = &arg["--index-dir=".len()..];
+                if val.is_empty() {
+                    return Err(
+                        "option '--index-dir' requires a path"
+                            .to_owned(),
+                    );
+                }
+                index_dir = Some(PathBuf::from(val));
+            }
             "--stage-session-quota" => {
                 idx += 1;
                 let Some(val) = args.get(idx) else {
@@ -174,6 +203,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         socket,
         db,
         config,
+        index_dir,
         stage_session_quota,
     })
 }
@@ -201,6 +231,10 @@ fn print_help(out: &mut impl Write) {
     let _ = writeln!(
         out,
         "      --config=FILE      TOML configuration file path"
+    );
+    let _ = writeln!(
+        out,
+        "      --index-dir=DIR    Tantivy full-text index directory"
     );
     let _ = writeln!(
         out,
@@ -236,6 +270,7 @@ fn run_server(
     socket: Option<PathBuf>,
     db: Option<PathBuf>,
     config: Option<PathBuf>,
+    index_dir: Option<PathBuf>,
     stage_session_quota: Option<u64>,
     err: &mut impl Write,
 ) -> ExitCode {
@@ -245,6 +280,7 @@ fn run_server(
         socket.as_deref(),
         db.as_deref(),
         config.as_deref(),
+        index_dir.as_deref(),
         stage_session_quota,
     ) {
         Ok(p) => p,
@@ -322,10 +358,16 @@ fn run(
             socket,
             db,
             config,
+            index_dir,
             stage_session_quota,
-        }) => {
-            run_server(socket, db, config, stage_session_quota, err)
-        }
+        }) => run_server(
+            socket,
+            db,
+            config,
+            index_dir,
+            stage_session_quota,
+            err,
+        ),
         Err(msg) => {
             let _ = writeln!(err, "nnusd: {msg}");
             let _ = writeln!(
@@ -390,6 +432,7 @@ mod tests {
                 )),
                 db: None,
                 config: None,
+                index_dir: None,
                 stage_session_quota: None,
             })
         );
@@ -402,6 +445,10 @@ mod tests {
         );
         assert!(
             parse_args(&["--config".to_owned(), String::new()])
+                .is_err()
+        );
+        assert!(
+            parse_args(&["--index-dir".to_owned(), String::new()])
                 .is_err()
         );
     }

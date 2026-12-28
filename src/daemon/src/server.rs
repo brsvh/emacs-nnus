@@ -28,6 +28,7 @@ use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
 use nnus_core::{Aid, GroupId};
+use nnus_index::SearchIndex;
 use nnus_mime::{
     DateFormatMode, DecodeOptions, HeaderDisplayMode, HeaderFoldMode,
     PartKind, QuoteHideMode, WashOptions, classify_raw,
@@ -56,7 +57,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{
-    Mutex as AsyncMutex, Semaphore, broadcast, mpsc, watch,
+    Mutex as AsyncMutex, Notify, Semaphore, broadcast, mpsc, watch,
 };
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
@@ -77,6 +78,10 @@ use crate::lifecycle::{
 };
 use crate::refer::handle_article_refer;
 use crate::runtime::{DaemonPaths, InstanceLock};
+use crate::search::{
+    handle_search_query, handle_search_save,
+    select_article_in_search_view, spawn_index_worker,
+};
 use crate::servers::{
     handle_group_bogus, handle_server_browse, handle_server_close,
     handle_server_compact, handle_server_copy, handle_server_list,
@@ -209,8 +214,31 @@ impl MethodRegistry {
         reg.register("agent.policy", dispatch_agent_policy);
         reg.register("agent.fetch", dispatch_agent_fetch);
         reg.register("expire.run", dispatch_expire_run);
+        reg.register("search.query", dispatch_search_query);
+        reg.register("search.save", dispatch_search_save);
         reg
     }
+}
+
+fn dispatch_search_query<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_search_query(
+        ctx.id,
+        params,
+        ctx.state,
+        ctx.session_id,
+    ))
+}
+
+fn dispatch_search_save<'a>(
+    ctx: RequestContext<'a>,
+    params: serde_json::Value,
+    _blob: Vec<u8>,
+) -> HandlerFuture<'a> {
+    Box::pin(handle_search_save(ctx.id, params, ctx.state))
 }
 
 fn dispatch_article_persist<'a>(
@@ -753,6 +781,7 @@ pub(crate) struct ServerState {
     pub(crate) meta_db_file: PathBuf,
     pub(crate) cache_pack_dir: PathBuf,
     pub(crate) persistent_dir: PathBuf,
+    pub(crate) index_dir: PathBuf,
     pub(crate) config_file: PathBuf,
     pub(crate) stage: Arc<StageManager>,
     pub(crate) restore_lock: Arc<AsyncMutex<()>>,
@@ -763,6 +792,8 @@ pub(crate) struct ServerState {
     pub(crate) events: Arc<EventHub>,
     pub(crate) writer: Arc<StdMutex<Option<StoreWriter>>>,
     pub(crate) readers: Arc<StdMutex<Vec<StoreReader>>>,
+    pub(crate) search_index: Arc<StdMutex<Option<Arc<SearchIndex>>>>,
+    pub(crate) index_notify: Arc<Notify>,
     pub(crate) kill_ring: KillRing,
     pub(crate) show_empty_topics: Arc<AtomicBool>,
     pub(crate) plugged: Arc<AtomicBool>,
@@ -789,14 +820,15 @@ impl ServerState {
         config_reload_tx: watch::Sender<u64>,
         events: Arc<EventHub>,
     ) -> Self {
-        let persistent_dir = meta_db_file
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("persistent");
+        let base =
+            meta_db_file.parent().unwrap_or_else(|| Path::new("."));
+        let persistent_dir = base.join("persistent");
+        let index_dir = base.join("index");
         Self {
             meta_db_file,
             cache_pack_dir,
             persistent_dir,
+            index_dir,
             config_file,
             stage,
             restore_lock,
@@ -808,6 +840,8 @@ impl ServerState {
             events,
             writer: Arc::new(StdMutex::new(None)),
             readers: Arc::new(StdMutex::new(Vec::new())),
+            search_index: Arc::new(StdMutex::new(None)),
+            index_notify: Arc::new(Notify::new()),
             kill_ring: Arc::new(StdMutex::new(Vec::new())),
             show_empty_topics: Arc::new(AtomicBool::new(true)),
             plugged: Arc::new(AtomicBool::new(true)),
@@ -818,6 +852,9 @@ impl ServerState {
             views: Arc::new(ViewManager::new()),
             registry: MethodRegistry::default_registry(),
         }
+    }
+    pub(crate) fn notify_index_dirty(&self) {
+        self.index_notify.notify_one();
     }
     pub(crate) fn notify_config_reload(&self) {
         self.config_reload_tx.send_modify(|v| {
@@ -1053,6 +1090,7 @@ pub(crate) async fn serve(
         meta_db_file: paths.meta_db_file.clone(),
         cache_pack_dir: paths.cache_pack_dir.clone(),
         persistent_dir: paths.persistent_dir.clone(),
+        index_dir: paths.index_dir.clone(),
         config_file: paths.config_file.clone(),
         stage,
         restore_lock: Arc::new(AsyncMutex::new(())),
@@ -1062,6 +1100,8 @@ pub(crate) async fn serve(
         events: Arc::new(EventHub::new()),
         writer: Arc::new(StdMutex::new(initial_writer)),
         readers: Arc::new(StdMutex::new(Vec::new())),
+        search_index: Arc::new(StdMutex::new(None)),
+        index_notify: Arc::new(Notify::new()),
         kill_ring: Arc::new(StdMutex::new(Vec::new())),
         show_empty_topics: Arc::new(AtomicBool::new(true)),
         plugged: Arc::new(AtomicBool::new(initial_plugged)),
@@ -1075,6 +1115,8 @@ pub(crate) async fn serve(
         config_reload_rx,
         shutdown_rx.clone(),
     );
+    let index_worker_task =
+        spawn_index_worker(Arc::clone(&state), shutdown_rx.clone());
     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_SESSIONS));
     let mut tasks = JoinSet::new();
 
@@ -1115,6 +1157,11 @@ pub(crate) async fn serve(
     let _ =
         tokio::time::timeout(Duration::from_secs(1), scheduler_task)
             .await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        index_worker_task,
+    )
+    .await;
     let drain = async { while tasks.join_next().await.is_some() {} };
     if tokio::time::timeout(Duration::from_secs(2), drain)
         .await
@@ -2382,6 +2429,7 @@ async fn handle_article_get(
     let aid_u32 = u32::try_from(aid).ok();
     if fetched_remote && let Some(a32) = aid_u32 {
         state.views.set_fetched_bit_for_aid(a32);
+        state.notify_index_dirty();
     }
 
     let mut sel_unread: Option<i64> = None;
@@ -2389,13 +2437,34 @@ async fn handle_article_get(
     let mut sel_xref: Vec<[i64; 2]> = Vec::new();
 
     if select && let Some(a32) = aid_u32 {
+        let search_meta = view_opt.and_then(|vid| {
+            state
+                .views
+                .search_meta_for_view(vid, session_id)
+                .map(|m| (vid, m))
+        });
         let view_info = view_opt.and_then(|vid| {
             state
                 .views
                 .view_group_and_ephemeral(vid, session_id)
                 .map(|(gid, eph)| (vid, gid, eph))
         });
-        if let Some((vid, _, true)) = view_info {
+        if let Some((vid, meta)) = search_meta {
+            match select_article_in_search_view(
+                state, vid, &meta, a32,
+            )
+            .await
+            {
+                Ok((_marked, xref)) => {
+                    sel_unread =
+                        state.views.unread_count_for_view(vid);
+                    sel_xref = xref;
+                }
+                Err((code, msg)) => {
+                    return error_frame(Some(id), code, msg);
+                }
+            }
+        } else if let Some((vid, _, true)) = view_info {
             if let Some((mf, unr)) =
                 state.views.apply_article_selected_ephemeral(
                     vid, session_id, a32,
@@ -3276,6 +3345,7 @@ mod tests {
             meta_db_file: dir.join("meta.sqlite"),
             cache_pack_dir: dir.join("cache"),
             persistent_dir: dir.join("persistent"),
+            index_dir: dir.join("index"),
             config_file: dir.join("config.toml"),
             stage,
             restore_lock: Arc::new(AsyncMutex::new(())),
@@ -3287,6 +3357,8 @@ mod tests {
             events: Arc::new(EventHub::new()),
             writer: Arc::new(StdMutex::new(None)),
             readers: Arc::new(StdMutex::new(Vec::new())),
+            search_index: Arc::new(StdMutex::new(None)),
+            index_notify: Arc::new(Notify::new()),
             kill_ring: Arc::new(StdMutex::new(Vec::new())),
             show_empty_topics: Arc::new(AtomicBool::new(true)),
             plugged: Arc::new(AtomicBool::new(true)),
@@ -3535,6 +3607,7 @@ mod tests {
             meta_db_file: dir.join("meta.sqlite"),
             cache_pack_dir: dir.join("cache"),
             persistent_dir: dir.join("persistent"),
+            index_dir: dir.join("index"),
             config_file: dir.join("config.toml"),
             stage,
             restore_lock: Arc::new(AsyncMutex::new(())),
@@ -3546,6 +3619,8 @@ mod tests {
             events: Arc::new(EventHub::new()),
             writer: Arc::new(StdMutex::new(None)),
             readers: Arc::new(StdMutex::new(Vec::new())),
+            search_index: Arc::new(StdMutex::new(None)),
+            index_notify: Arc::new(Notify::new()),
             kill_ring: Arc::new(StdMutex::new(Vec::new())),
             show_empty_topics: Arc::new(AtomicBool::new(true)),
             plugged: Arc::new(AtomicBool::new(true)),

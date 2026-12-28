@@ -261,7 +261,10 @@ pub(crate) async fn handle_group_list(
         {
             continue;
         }
-        if params.unread_only && g.unread <= 0 {
+        if params.unread_only
+            && g.unread <= 0
+            && g.kind != nnus_store::GroupKind::Search.as_i64()
+        {
             continue;
         }
         if params.ticked_only && g.ticked == 0 {
@@ -920,6 +923,7 @@ async fn run_server_sync_targets(
                 .await;
                 crate::views::notify_group_updated(state, t.group_id)
                     .await;
+                state.notify_index_dirty();
             }
             Err(err) => {
                 warn!(
@@ -1090,6 +1094,7 @@ pub(crate) async fn handle_group_backfill(
                 GroupId::new(target_gid),
             )
             .await;
+            st.notify_index_dirty();
             Ok(Some(rep.rows_fetched as u64))
         },
     );

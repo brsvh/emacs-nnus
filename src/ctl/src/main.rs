@@ -22,6 +22,7 @@ mod lifecycle;
 mod pack;
 mod ping;
 mod platform;
+mod search;
 mod server;
 mod show;
 mod sync;
@@ -131,6 +132,14 @@ fn print_help(out: &mut impl Write) {
     let _ = writeln!(
         out,
         "  show AID         decode and display article parts or raw"
+    );
+    let _ = writeln!(
+        out,
+        "  search QUERY     search full-text index across articles"
+    );
+    let _ = writeln!(
+        out,
+        "  index COMMAND    inspect, sync, or rebuild search index"
     );
     let _ = writeln!(
         out,
@@ -477,6 +486,8 @@ fn run(
         }
         Some("refer") => sync::run_refer(&args[1..], out, err),
         Some("show") => show::run_show(&args[1..], out, err),
+        Some("search") => search::run_search(&args[1..], out, err),
+        Some("index") => search::run_index(&args[1..], out, err),
         Some("stage") => show::run_stage(&args[1..], out, err),
         Some("bench") => sync::run_bench(&args[1..], out, err),
         Some(other) => {
@@ -635,6 +646,17 @@ mod tests {
             &["pack", "cat", "0", "--dict", ""],
             &["pack", "fsck", "--dir", ""],
             &["pack", "fsck", "--dict", ""],
+            &["search"],
+            &["search", ""],
+            &["search", "emacs", "--db", ""],
+            &["search", "emacs", "--index-dir", ""],
+            &["search", "emacs", "--group", ""],
+            &["search", "emacs", "--server", ""],
+            &["search", "emacs", "--limit", "0"],
+            &["index", "status", "--db", ""],
+            &["index", "status", "--index-dir", ""],
+            &["index", "sync", "--db", ""],
+            &["index", "rebuild", "--index-dir", ""],
         ];
         for argv in cases {
             let args: Vec<String> =

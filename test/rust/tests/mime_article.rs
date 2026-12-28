@@ -1207,6 +1207,26 @@ fn forgotten_batch_fetch_skips_and_explicit_show_restores()
             .unwrap_or("")
             .contains("Standalone body text restored")
     );
+    // Standalone restore (no daemon index worker running yet) must
+    // enqueue an `op = 2` (body upsert) entry in `index_queue`.
+    {
+        let pre_reader =
+            StoreReader::open(&db).map_err(|e| e.to_string())?;
+        let pre_iq: i64 = pre_reader
+            .with_conn(|c| {
+                let n: i64 = c.query_row(
+                    concat!(
+                        "SELECT COUNT(*) FROM index_queue ",
+                        "WHERE aid = ?1 AND op = 2"
+                    ),
+                    [aid_sa],
+                    |r| r.get(0),
+                )?;
+                Ok(n)
+            })
+            .map_err(|e| e.to_string())?;
+        assert_eq!(pre_iq, 1);
+    }
 
     // 3. Explicit daemon `article.get` restores second Forgotten row.
     let sock = work.join("nnusd.sock");
@@ -1250,6 +1270,26 @@ fn forgotten_batch_fetch_skips_and_explicit_show_restores()
             .unwrap_or("")
             .contains("Daemon IPC body text restored")
     );
+    // Confirm daemon restore also updated the search index via
+    // `index_queue(op = 2)`.
+    let sr_out = Command::new(&nnusctl)
+        .args([
+            "rpc",
+            "search.query",
+            r#"{"q":"body:restored","scope":"all"}"#,
+            "--socket",
+            &sock.display().to_string(),
+        ])
+        .output()
+        .map_err(|e| e.to_string())?;
+    assert!(
+        sr_out.status.success(),
+        "search after restore failed: {}",
+        String::from_utf8_lossy(&sr_out.stderr)
+    );
+    let sr_json: Value = serde_json::from_slice(&sr_out.stdout)
+        .map_err(|e| e.to_string())?;
+    assert_eq!(sr_json["total"].as_u64(), Some(2));
 
     // 4. Remote 430 sets remote_absent and keeps Forgotten intact.
     let gone_out = Command::new(&nnusctl)
@@ -1310,15 +1350,6 @@ fn forgotten_batch_fetch_skips_and_explicit_show_restores()
                 assert_eq!(auth.as_deref(), Some(exp_auth));
                 assert!(has_refs);
                 assert!(loc.is_some());
-                let iq: i64 = c.query_row(
-                    concat!(
-                        "SELECT COUNT(*) FROM index_queue ",
-                        "WHERE aid = ?1 AND op = 2"
-                    ),
-                    [aid],
-                    |r| r.get(0),
-                )?;
-                assert_eq!(iq, 1);
             }
 
             let (gst, gxf, gsubj, gloc): (

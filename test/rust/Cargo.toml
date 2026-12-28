@@ -11,6 +11,7 @@ publish = false
 flate2.workspace = true
 libc.workspace = true
 nnus-core.workspace = true
+nnus-index.workspace = true
 nnus-mime.workspace = true
 nnus-nntp.workspace = true
 nnus-pack.workspace = true

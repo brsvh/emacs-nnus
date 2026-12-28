@@ -42,6 +42,8 @@ pub(crate) struct DaemonPaths {
     pub(crate) cache_pack_dir: PathBuf,
     /// Persistent pack directory (`$XDG_DATA_HOME/nnus/persistent`).
     pub(crate) persistent_dir: PathBuf,
+    /// Full-text search index dir (`$XDG_CACHE_HOME/nnus/index`).
+    pub(crate) index_dir: PathBuf,
     /// `tmpfs`-backed `stage/` root, or `None` when staging is
     /// disabled (never falls back to `/tmp`).
     pub(crate) stage_root: Option<PathBuf>,
@@ -58,6 +60,7 @@ impl DaemonPaths {
         explicit_socket: Option<&Path>,
         explicit_db: Option<&Path>,
         explicit_config: Option<&Path>,
+        explicit_index: Option<&Path>,
         stage_session_quota_override: Option<u64>,
     ) -> io::Result<Self> {
         if explicit_socket.is_some_and(|p| p.as_os_str().is_empty()) {
@@ -76,6 +79,12 @@ impl DaemonPaths {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "config path cannot be empty",
+            ));
+        }
+        if explicit_index.is_some_and(|p| p.as_os_str().is_empty()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "index directory path cannot be empty",
             ));
         }
         let xdg = XdgPaths::from_env()
@@ -121,16 +130,27 @@ impl DaemonPaths {
         let config_file = explicit_config
             .map(Path::to_path_buf)
             .unwrap_or(xdg.config_file);
-        let (cache_pack_dir, persistent_dir) =
+        let (cache_pack_dir, persistent_dir, derived_index_dir) =
             if let Some(db) = explicit_db {
                 let base = db
                     .parent()
                     .filter(|p| !p.as_os_str().is_empty())
                     .unwrap_or_else(|| Path::new("."));
-                (base.join("cache"), base.join("persistent"))
+                (
+                    base.join("cache"),
+                    base.join("persistent"),
+                    base.join("index"),
+                )
             } else {
-                (xdg.cache_pack_dir, xdg.persistent_dir)
+                (
+                    xdg.cache_pack_dir,
+                    xdg.persistent_dir,
+                    xdg.index_dir,
+                )
             };
+        let index_dir = explicit_index
+            .map(Path::to_path_buf)
+            .unwrap_or(derived_index_dir);
 
         // Staging bypass is ONLY allowed under a real tmpfs
         // directory guarded by this daemon's own `InstanceLock`.
@@ -162,6 +182,7 @@ impl DaemonPaths {
             config_file,
             cache_pack_dir,
             persistent_dir,
+            index_dir,
             stage_root,
             stage_global_quota_bytes,
             stage_session_quota_override,
@@ -331,7 +352,7 @@ mod tests {
     fn explicit_socket_isolates_stage_dir_beside_socket() {
         let sock = PathBuf::from("/tmp/nnus-rt-iso-test/nnusd.sock");
         let Ok(paths) =
-            DaemonPaths::resolve(Some(&sock), None, None, None)
+            DaemonPaths::resolve(Some(&sock), None, None, None, None)
         else {
             return;
         };
@@ -353,7 +374,7 @@ mod tests {
         // `socket_file`, and `stage_root` (when on tmpfs).
         let rel = Path::new("nnus-rel-sub/nnusd.sock");
         let Ok(rel_paths) =
-            DaemonPaths::resolve(Some(rel), None, None, None)
+            DaemonPaths::resolve(Some(rel), None, None, None, None)
         else {
             return;
         };
@@ -371,11 +392,13 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert!(e1.is_err());
         let e2 = DaemonPaths::resolve(
             None,
             Some(Path::new("")),
+            None,
             None,
             None,
         );
@@ -385,9 +408,18 @@ mod tests {
             None,
             Some(Path::new("")),
             None,
+            None,
         );
         assert!(e3.is_err());
-        let e4 = ensure_private_dir(Path::new(""));
+        let e4 = DaemonPaths::resolve(
+            None,
+            None,
+            None,
+            Some(Path::new("")),
+            None,
+        );
         assert!(e4.is_err());
+        let e5 = ensure_private_dir(Path::new(""));
+        assert!(e5.is_err());
     }
 }

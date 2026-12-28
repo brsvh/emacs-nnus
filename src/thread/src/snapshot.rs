@@ -24,7 +24,8 @@ use std::sync::atomic::{AtomicU16, Ordering};
 
 use nnus_core::{Aid, GroupId};
 use nnus_store::{
-    ArticleMark, MarkAction, StoreReader, deserialize_bitmap,
+    ArticleMark, ArticleOrigin, GlobalMarkKind, MarkAction,
+    StoreReader, deserialize_bitmap,
 };
 use regex::RegexBuilder;
 use roaring::RoaringBitmap;
@@ -334,6 +335,10 @@ pub struct WindowSliceJson<'a> {
     pub rows: Vec<WireSummaryRow<'a>>,
     /// Tree-drawing guide prefixes aligned 1-to-1 with `rows`.
     pub guides: Vec<&'a str>,
+    /// Optional per-row origin `[gid, group_name, artnum]` for search
+    /// views (`A W` warp).  Omitted on ordinary group views.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origins: Option<Vec<Option<(i64, String, u32)>>>,
 }
 
 impl WindowSlice {
@@ -366,6 +371,7 @@ impl WindowSlice {
             cols: SUMMARY_COLS,
             rows,
             guides,
+            origins: None,
         }
     }
 }
@@ -984,6 +990,51 @@ impl ThreadSnapshot {
                     true,
                 )?;
                 Ok((s, slab.unwrap_or_default()))
+            })
+            .map_err(ThreadError::from)
+    }
+
+    /// Build a versioned snapshot and [`HeaderSlab`] over an explicit
+    /// list of search-matched `aids`, stitching parent/child threads
+    /// among the matched set and computing accurate global or
+    /// group-scoped `mflags`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ThreadError`] on SQLite query failure.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "search snapshot builder takes mode, sort, and scope"
+    )]
+    pub fn build_search_with_headers(
+        reader: &StoreReader,
+        group_id: GroupId,
+        snap: u64,
+        mode: ViewMode,
+        sort: SortOrder,
+        collapsed_roots: &HashSet<u32>,
+        aids: &[u32],
+        origins_by_aid: &HashMap<u32, Vec<ArticleOrigin>>,
+        scoped_groups: bool,
+    ) -> Result<(Self, HeaderSlab), ThreadError> {
+        let global_marks = if scoped_groups {
+            None
+        } else {
+            Some(reader.load_global_marks()?)
+        };
+        reader
+            .with_conn(|conn| {
+                build_search_snapshot_in_conn(
+                    conn,
+                    group_id,
+                    snap,
+                    mode,
+                    sort,
+                    collapsed_roots,
+                    aids,
+                    origins_by_aid,
+                    global_marks.as_ref(),
+                )
             })
             .map_err(ThreadError::from)
     }
@@ -2678,6 +2729,332 @@ fn build_snapshot_in_conn(
         }
     }
 
+    let (ts, _) = assemble_threaded_snapshot(
+        group_id,
+        epoch,
+        snap,
+        mode,
+        sort,
+        collapsed_roots,
+        raw,
+        &aid_to_raw,
+    );
+    Ok((ts, slab))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "search snapshot builder aggregates marks and headers"
+)]
+fn build_search_snapshot_in_conn(
+    conn: &Connection,
+    group_id: GroupId,
+    snap: u64,
+    mode: ViewMode,
+    sort: SortOrder,
+    collapsed_roots: &HashSet<u32>,
+    aids: &[u32],
+    origins_by_aid: &HashMap<u32, Vec<ArticleOrigin>>,
+    global_marks: Option<&nnus_store::GlobalMarks>,
+) -> Result<(ThreadSnapshot, HeaderSlab), nnus_store::StoreError> {
+    let mut slab = HeaderSlab::new();
+    if aids.is_empty() {
+        return Ok((
+            ThreadSnapshot::from_entries(
+                snap,
+                group_id,
+                1,
+                mode,
+                sort,
+                Vec::new(),
+                HashMap::new(),
+            ),
+            slab,
+        ));
+    }
+
+    // Cache per-group mark bitmaps lazily for all origin groups
+    // referenced by matched articles.
+    let mut group_marks_cache: HashMap<i64, [RoaringBitmap; 10]> =
+        HashMap::new();
+    let mut epoch_stmt = conn.prepare_cached(
+        "SELECT epoch FROM group_info WHERE id = ?1",
+    )?;
+    for origins in origins_by_aid.values() {
+        for orig in origins {
+            let gid_i64 = orig.group_id.get();
+            if group_marks_cache.contains_key(&gid_i64) {
+                continue;
+            }
+            if let Some(ep) = epoch_stmt
+                .query_row([gid_i64], |r| r.get::<_, i64>(0))
+                .optional()?
+            {
+                let bms = load_all_group_marks(conn, gid_i64, ep)?;
+                group_marks_cache.insert(gid_i64, bms);
+            }
+        }
+    }
+
+    let mut raw: Vec<RawRow> = Vec::with_capacity(aids.len());
+    let mut aid_to_raw: HashMap<u32, usize> =
+        HashMap::with_capacity(aids.len());
+    let mut art_stmt = conn.prepare_cached(concat!(
+        "SELECT id, COALESCE(parent, 0), COALESCE(root, id), ",
+        "COALESCE(date, 0), thread_flags, state, ",
+        "COALESCE(author, ''), COALESCE(subject, ''), ",
+        "COALESCE(lines, 0), COALESCE(bytes, 0), extra ",
+        "FROM article WHERE id = ?1"
+    ))?;
+
+    for &aid32 in aids {
+        if aid_to_raw.contains_key(&aid32) {
+            continue;
+        }
+        let fetched = art_stmt
+            .query_row([i64::from(aid32)], |r| {
+                Ok((
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, i64>(9)?,
+                    r.get::<_, Option<String>>(10)?,
+                ))
+            })
+            .optional()?;
+        let Some((
+            parent,
+            root,
+            date,
+            tflags,
+            state,
+            auth,
+            subj,
+            lines,
+            bytes,
+            extra,
+        )) = fetched
+        else {
+            continue;
+        };
+
+        let origins = origins_by_aid
+            .get(&aid32)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        // Use the primary origin artnum (or non-zero `aid32`) so
+        // Summary operations treat matched search rows as real.
+        let num32 =
+            origins.first().map_or(aid32.max(1), |o| o.artnum.max(1));
+
+        let mut mflags = 0u16;
+        if state == 0 {
+            mflags |= MFLAG_SPARSE;
+        } else if state == 2 {
+            mflags |= MFLAG_FETCHED;
+        } else if state == 3 {
+            mflags |= MFLAG_PERSISTENT | MFLAG_FETCHED;
+        }
+
+        if let Some(gm) = global_marks {
+            if !gm.bitmap(GlobalMarkKind::ReadAll).contains(aid32) {
+                mflags |= MFLAG_UNREAD;
+            }
+            if gm.bitmap(GlobalMarkKind::TickedAny).contains(aid32) {
+                mflags |= MFLAG_TICKED;
+            }
+            if gm.bitmap(GlobalMarkKind::DormantAny).contains(aid32) {
+                mflags |= MFLAG_DORMANT;
+            }
+            if gm.bitmap(GlobalMarkKind::Persistent).contains(aid32) {
+                mflags |= MFLAG_PERSISTENT | MFLAG_FETCHED;
+            }
+            for orig in origins {
+                if let Some(bms) =
+                    group_marks_cache.get(&orig.group_id.get())
+                {
+                    let n = orig.artnum;
+                    if bms[ArticleMark::Expirable as usize]
+                        .contains(n)
+                    {
+                        mflags |= MFLAG_EXPIRABLE;
+                    }
+                    if bms[ArticleMark::Replied as usize].contains(n)
+                    {
+                        mflags |= MFLAG_REPLIED;
+                    }
+                    if bms[ArticleMark::Forwarded as usize]
+                        .contains(n)
+                    {
+                        mflags |= MFLAG_FORWARDED;
+                    }
+                    if bms[ArticleMark::Saved as usize].contains(n) {
+                        mflags |= MFLAG_SAVED;
+                    }
+                    if !bms[ArticleMark::Seen as usize].contains(n) {
+                        mflags |= MFLAG_UNSEEN;
+                    }
+                    if bms[ArticleMark::Killed as usize].contains(n) {
+                        mflags |= MFLAG_KILLED;
+                    }
+                    if bms[ArticleMark::Downloadable as usize]
+                        .contains(n)
+                    {
+                        mflags |= MFLAG_DOWNLOADABLE;
+                    }
+                }
+            }
+        } else {
+            for orig in origins {
+                if let Some(bms) =
+                    group_marks_cache.get(&orig.group_id.get())
+                {
+                    let n = orig.artnum;
+                    if !bms[ArticleMark::Read as usize].contains(n) {
+                        mflags |= MFLAG_UNREAD;
+                    }
+                    if bms[ArticleMark::Ticked as usize].contains(n) {
+                        mflags |= MFLAG_TICKED;
+                    }
+                    if bms[ArticleMark::Dormant as usize].contains(n)
+                    {
+                        mflags |= MFLAG_DORMANT;
+                    }
+                    if bms[ArticleMark::Expirable as usize]
+                        .contains(n)
+                    {
+                        mflags |= MFLAG_EXPIRABLE;
+                    }
+                    if bms[ArticleMark::Replied as usize].contains(n)
+                    {
+                        mflags |= MFLAG_REPLIED;
+                    }
+                    if bms[ArticleMark::Forwarded as usize]
+                        .contains(n)
+                    {
+                        mflags |= MFLAG_FORWARDED;
+                    }
+                    if bms[ArticleMark::Saved as usize].contains(n) {
+                        mflags |= MFLAG_SAVED;
+                    }
+                    if !bms[ArticleMark::Seen as usize].contains(n) {
+                        mflags |= MFLAG_UNSEEN;
+                    }
+                    if bms[ArticleMark::Killed as usize].contains(n) {
+                        mflags |= MFLAG_KILLED;
+                    }
+                    if bms[ArticleMark::Downloadable as usize]
+                        .contains(n)
+                    {
+                        mflags |= MFLAG_DOWNLOADABLE;
+                    }
+                }
+            }
+        }
+
+        slab.push_raw(
+            aid32,
+            &auth,
+            &subj,
+            u32::try_from(lines).unwrap_or(0),
+            u32::try_from(bytes).unwrap_or(0),
+            extra.as_deref(),
+        );
+        let idx = raw.len();
+        aid_to_raw.insert(aid32, idx);
+        raw.push(RawRow {
+            aid: aid32,
+            num: num32,
+            parent: u32::try_from(parent).unwrap_or(0),
+            root: u32::try_from(root).unwrap_or(aid32),
+            date,
+            tflags: (tflags & 0x00ff) as u16,
+            mflags,
+        });
+    }
+    slab.finalize_index();
+
+    if mode == ViewMode::Flat {
+        return Ok((
+            build_flat_snapshot(group_id, 1, snap, sort, raw),
+            slab,
+        ));
+    }
+
+    // Reparent through non-matched ancestors to the nearest matched
+    // ancestor so search-hit replies thread neatly together.
+    let mut par_stmt = conn.prepare_cached(
+        "SELECT COALESCE(parent, 0) FROM article WHERE id = ?1",
+    )?;
+    let mut resolved: HashMap<u32, u32> = HashMap::new();
+    for r in &mut raw {
+        if r.parent == 0 || aid_to_raw.contains_key(&r.parent) {
+            continue;
+        }
+        let mut chain: Vec<u32> = Vec::new();
+        let mut cur = r.parent;
+        let mut target = 0u32;
+        for _ in 0..1024 {
+            if cur == 0 || cur == r.aid {
+                target = 0;
+                break;
+            }
+            if aid_to_raw.contains_key(&cur) {
+                target = cur;
+                break;
+            }
+            if let Some(&cached) = resolved.get(&cur) {
+                target = if cached == r.aid { 0 } else { cached };
+                break;
+            }
+            if chain.contains(&cur) {
+                break;
+            }
+            chain.push(cur);
+            let next: Option<i64> = par_stmt
+                .query_row([i64::from(cur)], |row| row.get(0))
+                .optional()?;
+            cur =
+                next.and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
+        }
+        for node in chain {
+            resolved.insert(node, target);
+        }
+        r.parent = target;
+    }
+
+    let (ts, _) = assemble_threaded_snapshot(
+        group_id,
+        1,
+        snap,
+        mode,
+        sort,
+        collapsed_roots,
+        raw,
+        &aid_to_raw,
+    );
+    Ok((ts, slab))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared CSR DFS threaded snapshot assembly"
+)]
+fn assemble_threaded_snapshot(
+    group_id: GroupId,
+    epoch: i64,
+    snap: u64,
+    mode: ViewMode,
+    sort: SortOrder,
+    collapsed_roots: &HashSet<u32>,
+    raw: Vec<RawRow>,
+    aid_to_raw: &HashMap<u32, usize>,
+) -> (ThreadSnapshot, ()) {
     let n = raw.len();
     let mut parent_idx: Vec<u32> = vec![u32::MAX; n];
     let mut child_counts: Vec<u32> = vec![0; n];
@@ -2695,7 +3072,6 @@ fn build_snapshot_in_conn(
         }
     }
 
-    // Build CSR adjacency array (zero per-node Vec heap allocations).
     let mut offsets: Vec<u32> = Vec::with_capacity(n + 1);
     let mut total_edges = 0u32;
     for &c in &child_counts {
@@ -2716,7 +3092,6 @@ fn build_snapshot_in_conn(
     drop(write_pos);
     drop(child_counts);
 
-    // Sort sibling lists deterministically by (date, num, aid).
     for i in 0..n {
         let start = offsets[i] as usize;
         let end = offsets[i + 1] as usize;
@@ -2730,9 +3105,6 @@ fn build_snapshot_in_conn(
         }
     }
 
-    // Compute thread sort key per snapshot root (walking each root's
-    // subtree in CSR so filtered snapshots whose original DB root
-    // was excluded still sort accurately by subtree activity/artnum).
     let mut root_max_date: HashMap<u32, i64> =
         HashMap::with_capacity(roots.len());
     let mut root_max_num: HashMap<u32, u32> =
@@ -2805,13 +3177,10 @@ fn build_snapshot_in_conn(
     drop(root_max_date);
     drop(root_max_num);
 
-    // Iterative DFS emitting compact 32-byte SnapshotEntry rows.
     let mut entries: Vec<SnapshotEntry> = Vec::with_capacity(n);
     let mut aid_to_index: HashMap<u32, u32> =
         HashMap::with_capacity(n);
     let mut hidden_parents: HashMap<u32, u32> = HashMap::new();
-
-    // Stack elements: (raw_idx, depth, is_last_child, is_hidden)
     let mut stack: Vec<(u32, u16, bool, bool)> =
         Vec::with_capacity(128);
 
@@ -2874,7 +3243,7 @@ fn build_snapshot_in_conn(
 
     let live_mflags =
         entries.iter().map(|e| AtomicU16::new(e.mflags)).collect();
-    Ok((
+    (
         ThreadSnapshot {
             snap,
             group_id,
@@ -2886,8 +3255,8 @@ fn build_snapshot_in_conn(
             aid_to_index,
             hidden_parents,
         },
-        slab,
-    ))
+        (),
+    )
 }
 
 fn mflags_masks_for_action(action: MarkAction) -> (u16, u16) {

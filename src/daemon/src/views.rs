@@ -23,20 +23,23 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nnus_core::{Aid, GroupId, ServerId};
+use nnus_index::SearchMode;
 use nnus_proto::{
     MarkOpWire, MarkScopeWire, MarksApplyParams, MarksApplyResult,
-    RawFrame, RpcErrorCode, TargetsWire, ViewAnchorAtWire,
-    ViewCloseParams, ViewCloseResult, ViewGrewEvent, ViewLimitOpWire,
-    ViewLimitPopParams, ViewLimitPushParams, ViewLimitResult,
-    ViewModeWire, ViewNextParams, ViewNextPredWire, ViewNextResult,
-    ViewOpenParams, ViewOpenResult, ViewProcessFieldWire,
-    ViewProcessOpWire, ViewProcessParams, ViewProcessResult,
-    ViewSortByWire, ViewSortParams, ViewSortResult, ViewSortWire,
+    RawFrame, RpcErrorCode, SearchScopeWire, TargetsWire,
+    ViewAnchorAtWire, ViewCloseParams, ViewCloseResult,
+    ViewGrewEvent, ViewLimitOpWire, ViewLimitPopParams,
+    ViewLimitPushParams, ViewLimitResult, ViewModeWire,
+    ViewNextParams, ViewNextPredWire, ViewNextResult, ViewOpenParams,
+    ViewOpenResult, ViewProcessFieldWire, ViewProcessOpWire,
+    ViewProcessParams, ViewProcessResult, ViewSortByWire,
+    ViewSortParams, ViewSortResult, ViewSortWire,
     ViewThreadKillMarkWire, ViewThreadOpWire, ViewThreadParams,
     ViewThreadResult, ViewWindowParams,
 };
 use nnus_store::{
-    GroupViewMeta, LEVEL_ZOMBIE, MarkAction, StoreReader,
+    ArticleOrigin, GroupKind, GroupViewMeta, LEVEL_ZOMBIE,
+    MarkAction, StoreReader,
 };
 use nnus_sync::{SyncConfig, sync_nntp_overviews};
 use nnus_thread::{
@@ -54,6 +57,7 @@ use nnus_thread::{
     thread_step_down, thread_step_sibling, thread_step_up,
     thread_top_index, view_step, view_step_snapshot,
 };
+use roaring::RoaringBitmap;
 use serde_json::json;
 use tracing::warn;
 
@@ -62,6 +66,12 @@ use crate::groups::{
     with_reader_sync, with_writer_sync,
 };
 use crate::jobs::ServerJobKind;
+use crate::search::{
+    BuiltSearchView, apply_marks_in_search_view,
+    evaluate_within_view_blocking,
+    execute_and_build_search_view_blocking,
+    parse_saved_search_params,
+};
 use crate::server::{
     ServerState, error_frame, error_frame_with_data, response_frame,
 };
@@ -82,6 +92,17 @@ struct LimitFrame {
     label: String,
 }
 
+/// Search metadata retained on ephemeral and saved search views for
+/// `A W` origin warping, mark propagation, and threading toggles.
+#[derive(Debug, Clone)]
+pub(crate) struct SearchViewMeta {
+    pub(crate) query: String,
+    pub(crate) scope: SearchScopeWire,
+    pub(crate) scope_groups: Option<Vec<GroupId>>,
+    pub(crate) origins: HashMap<u32, ArticleOrigin>,
+    pub(crate) all_aids: Vec<u32>,
+}
+
 #[derive(Debug)]
 struct ViewEntry {
     id: u64,
@@ -94,6 +115,7 @@ struct ViewEntry {
     base_sort_gen: u64,
     filter: SnapshotFilter,
     ephemeral: bool,
+    search: Option<SearchViewMeta>,
     collapsed_aids: HashSet<u32>,
     referred_aids: HashSet<u32>,
     process: ProcessMarkState,
@@ -227,6 +249,63 @@ impl ViewManager {
         initial: ThreadSnapshot,
         header_slab: Option<Arc<HeaderSlab>>,
     ) -> u64 {
+        self.insert_internal(
+            session,
+            group_id,
+            mode,
+            sort,
+            filter,
+            ephemeral,
+            None,
+            initial,
+            header_slab,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "search view registration captures query metadata"
+    )]
+    pub(crate) fn insert_search(
+        &self,
+        session: String,
+        group_id: GroupId,
+        mode: ViewMode,
+        sort: SortOrder,
+        ephemeral: bool,
+        initial: ThreadSnapshot,
+        header_slab: Option<Arc<HeaderSlab>>,
+        meta: SearchViewMeta,
+    ) -> u64 {
+        self.insert_internal(
+            session,
+            group_id,
+            mode,
+            sort,
+            SnapshotFilter::all(),
+            ephemeral,
+            Some(meta),
+            initial,
+            header_slab,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "view registration captures immutable snapshot spec"
+    )]
+    fn insert_internal(
+        &self,
+        session: String,
+        group_id: GroupId,
+        mode: ViewMode,
+        sort: SortOrder,
+        filter: SnapshotFilter,
+        ephemeral: bool,
+        search: Option<SearchViewMeta>,
+        initial: ThreadSnapshot,
+        header_slab: Option<Arc<HeaderSlab>>,
+    ) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let access = self.touch_seq();
         let initial_arc = Arc::new(initial);
@@ -243,6 +322,7 @@ impl ViewManager {
             base_sort_gen: 0,
             filter,
             ephemeral,
+            search,
             collapsed_aids: HashSet::new(),
             referred_aids: HashSet::new(),
             process: ProcessMarkState::new(),
@@ -394,7 +474,7 @@ impl ViewManager {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
-            if g.group_id == gid {
+            if g.group_id == gid && g.search.is_none() {
                 out.push(RebuildSpec {
                     view_id: g.id,
                     group_id: g.group_id,
@@ -554,6 +634,117 @@ impl ViewManager {
             Err(p) => p.into_inner(),
         };
         Some((g.group_id, g.ephemeral))
+    }
+
+    /// Return search metadata if `view_id` is a search view owned by
+    /// `session`.
+    pub(crate) fn search_meta_for_view(
+        &self,
+        view_id: u64,
+        session: &str,
+    ) -> Option<SearchViewMeta> {
+        let arc = self.get_owned(view_id, session)?;
+        let g = match arc.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        g.search.clone()
+    }
+
+    /// Return the current unread count of `view_id`, if live.
+    pub(crate) fn unread_count_for_view(
+        &self,
+        view_id: u64,
+    ) -> Option<i64> {
+        let arc = {
+            let map = match self.views.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            map.get(&view_id).map(Arc::clone)?
+        };
+        let g = match arc.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        g.ring.current_snapshot().map(|s| s.unread_count() as i64)
+    }
+
+    /// Collect all real `aid`s in `view_id`'s active snapshot into a
+    /// [`RoaringBitmap`] for `within_view` search evaluation.
+    pub(crate) fn real_aids_bitmap(
+        &self,
+        view_id: u64,
+        session: &str,
+    ) -> Option<RoaringBitmap> {
+        let arc = self.get_owned(view_id, session)?;
+        let g = match arc.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let snap = g.ring.current_snapshot()?;
+        let mut bm = RoaringBitmap::new();
+        for e in snap.entries() {
+            if e.artnum > 0 {
+                bm.insert(e.aid);
+            }
+        }
+        Some(bm)
+    }
+
+    /// Update live `mflags` in place on a specific view by ID.
+    pub(crate) fn apply_live_mflags_for_view_by_id(
+        &self,
+        view_id: u64,
+        aids: &[u32],
+        action: MarkAction,
+    ) {
+        if aids.is_empty() {
+            return;
+        }
+        let arc_opt = {
+            let map = match self.views.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            map.get(&view_id).map(Arc::clone)
+        };
+        if let Some(arc) = arc_opt {
+            let g = match arc.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            g.apply_mflags_action_all(aids, action);
+        }
+    }
+
+    /// Clear `MFLAG_UNSEEN` (and `MFLAG_UNREAD` when `marked_read`)
+    /// on a specific view by ID.
+    pub(crate) fn apply_article_selected_for_view_by_id(
+        &self,
+        view_id: u64,
+        aid: u32,
+        marked_read: bool,
+    ) {
+        let clear = if marked_read {
+            MFLAG_UNREAD | MFLAG_UNSEEN
+        } else {
+            MFLAG_UNSEEN
+        };
+        let arc_opt = {
+            let map = match self.views.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            map.get(&view_id).map(Arc::clone)
+        };
+        if let Some(arc) = arc_opt {
+            let g = match arc.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            g.apply_mflags_bits_all(&[aid], 0, clear);
+        }
     }
 
     /// Mark `MFLAG_FETCHED` across all live views containing `aid`.
@@ -1069,10 +1260,49 @@ pub(crate) async fn handle_view_open(
         include_all_dormant: params.include_dormant,
     };
 
+    enum BuiltViewKind {
+        Group {
+            target: GroupViewMeta,
+            snap: Box<ThreadSnapshot>,
+            slab: Box<HeaderSlab>,
+        },
+        SavedSearch {
+            target: GroupViewMeta,
+            built: Box<BuiltSearchView>,
+        },
+    }
+
     let st = Arc::clone(state);
     let p_clone = params.clone();
     let built = tokio::task::spawn_blocking(move || {
         let target = resolve_view_target_group(&st, &p_clone)?;
+        if target.group_kind == GroupKind::Search.as_i64() {
+            let Some(spec) = parse_saved_search_params(
+                target.group_params.as_deref(),
+            ) else {
+                return Err((
+                    RpcErrorCode::InvalidParams,
+                    format!(
+                        "search group '{}' has no query parameters",
+                        target.group_name
+                    ),
+                ));
+            };
+            let built_search =
+                execute_and_build_search_view_blocking(
+                    &st,
+                    target.group_id,
+                    &spec.q,
+                    &spec.scope,
+                    spec.limit,
+                    mode,
+                    sort,
+                )?;
+            return Ok(BuiltViewKind::SavedSearch {
+                target,
+                built: Box::new(built_search),
+            });
+        }
         let reader = open_or_init_reader(&st.meta_db_file)?;
         let (snap, slab) =
             ThreadSnapshot::build_filtered_with_headers(
@@ -1091,68 +1321,119 @@ pub(crate) async fn handle_view_open(
                     format!("failed building snapshot: {e}"),
                 )
             })?;
-        Ok::<_, (RpcErrorCode, String)>((target, snap, slab))
+        Ok::<_, (RpcErrorCode, String)>(BuiltViewKind::Group {
+            target,
+            snap: Box::new(snap),
+            slab: Box::new(slab),
+        })
     })
     .await;
 
-    let (target, snap, slab) = match built {
-        Ok(Ok(triple)) => triple,
-        Ok(Err((code, msg))) => {
-            return error_frame(Some(id), code, msg);
-        }
-        Err(err) => {
-            return error_frame(
-                Some(id),
-                RpcErrorCode::InternalError,
-                format!("view.open task failed: {err}"),
+    match built {
+        Ok(Ok(BuiltViewKind::SavedSearch { target, built })) => {
+            let BuiltSearchView {
+                snap,
+                slab,
+                meta,
+                outcome,
+            } = *built;
+            let total = snap.len();
+            let unread = snap.unread_count();
+            let unseen = snap.unseen_count();
+            let q = meta.query.clone();
+            let sc = meta.scope.clone();
+            let view_id = state.views.insert_search(
+                session.to_owned(),
+                target.group_id,
+                mode,
+                sort,
+                params.ephemeral,
+                snap,
+                Some(Arc::new(slab)),
+                meta,
             );
+            let res = ViewOpenResult {
+                view: view_id,
+                snap: 1,
+                gid: target.group_id.get(),
+                group: target.group_name,
+                server: target.server_name,
+                total,
+                unread,
+                unseen,
+                ephemeral: params.ephemeral,
+                cols: SUMMARY_COLS
+                    .iter()
+                    .map(|&s| s.to_owned())
+                    .collect(),
+                job: None,
+                search_query: Some(q),
+                search_scope: Some(sc),
+                partial: outcome.partial,
+                unindexed: outcome.unindexed,
+            };
+            response_frame(id, &res, Vec::new())
         }
-    };
+        Ok(Ok(BuiltViewKind::Group { target, snap, slab })) => {
+            let total = snap.len();
+            let unread = snap.unread_count();
+            let unseen = snap.unseen_count();
+            let view_id = state.views.insert(
+                session.to_owned(),
+                target.group_id,
+                mode,
+                sort,
+                filter,
+                params.ephemeral,
+                *snap,
+                Some(Arc::new(*slab)),
+            );
 
-    let total = snap.len();
-    let unread = snap.unread_count();
-    let unseen = snap.unseen_count();
-    let view_id = state.views.insert(
-        session.to_owned(),
-        target.group_id,
-        mode,
-        sort,
-        filter,
-        params.ephemeral,
-        snap,
-        Some(Arc::new(slab)),
-    );
+            // Zero-cache remote NNTP group (e.g. Browse RET or G M):
+            // dispatch a non-blocking singleflight sync so
+            // `view.grew` populates the view as headers arrive.
+            let job = if params.auto_sync
+                && target.ov_high == 0
+                && total == 0
+                && target.server_kind == "nntp"
+                && !state.is_server_network_blocked(
+                    target.server_id.get(),
+                    target.server_state,
+                ) {
+                submit_single_group_sync(state, &target)
+            } else {
+                None
+            };
 
-    // Zero-cache remote NNTP group (e.g. Browse RET or G M):
-    // dispatch a non-blocking singleflight sync so `view.grew`
-    // populates the view as soon as headers arrive.
-    let job = if params.auto_sync
-        && target.ov_high == 0
-        && total == 0
-        && target.server_kind == "nntp"
-        && !state.is_server_network_blocked(
-            target.server_id.get(),
-            target.server_state,
-        ) {
-        submit_single_group_sync(state, &target)
-    } else {
-        None
-    };
-
-    let res = ViewOpenResult {
-        view: view_id,
-        snap: 1,
-        gid: target.group_id.get(),
-        group: target.group_name,
-        server: target.server_name,
-        total,
-        unread,
-        unseen,
-        ephemeral: params.ephemeral,
-        cols: SUMMARY_COLS.iter().map(|&s| s.to_owned()).collect(),
-        job,
-    };
-    response_frame(id, &res, Vec::new())
+            let res = ViewOpenResult {
+                view: view_id,
+                snap: 1,
+                gid: target.group_id.get(),
+                group: target.group_name,
+                server: target.server_name,
+                total,
+                unread,
+                unseen,
+                ephemeral: params.ephemeral,
+                cols: SUMMARY_COLS
+                    .iter()
+                    .map(|&s| s.to_owned())
+                    .collect(),
+                job,
+                search_query: None,
+                search_scope: None,
+                partial: false,
+                unindexed: 0,
+            };
+            response_frame(id, &res, Vec::new())
+        }
+        Ok(Err((code, msg))) => error_frame(Some(id), code, msg),
+        Err(err) => error_frame(
+            Some(id),
+            RpcErrorCode::InternalError,
+            format!("view.open task failed: {err}"),
+        ),
+    }
 }
 
 fn submit_single_group_sync(
@@ -1201,6 +1482,7 @@ fn submit_single_group_sync(
                     emit_counts_for_groups(&st, &[gid.get()], true)
                         .await;
                     notify_group_updated(&st, gid).await;
+                    st.notify_index_dirty();
                     Ok(Some(rep.rows_downloaded as u64))
                 }
                 Err(err) => {
@@ -1251,12 +1533,16 @@ pub(crate) async fn handle_view_window(
         );
     };
 
-    let (snap_res, proc_bm) = {
+    let (snap_res, proc_bm, origins_map) = {
         let g = match entry_arc.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        (g.ring.get_arc(params.snap), g.process.bitmap().clone())
+        (
+            g.ring.get_arc(params.snap),
+            g.process.bitmap().clone(),
+            g.search.as_ref().map(|m| m.origins.clone()),
+        )
     };
     let snap = match snap_res {
         Ok(s) => s,
@@ -1335,7 +1621,24 @@ pub(crate) async fn handle_view_window(
                     std::mem::take(&mut row.author),
                 );
             }
-            let wire = slice.to_wire_json();
+            let mut wire = slice.to_wire_json();
+            if let Some(ref omap) = origins_map {
+                wire.origins = Some(
+                    slice
+                        .rows
+                        .iter()
+                        .map(|r| {
+                            omap.get(&r.entry.aid).map(|o| {
+                                (
+                                    o.group_id.get(),
+                                    o.group_name.clone(),
+                                    o.artnum,
+                                )
+                            })
+                        })
+                        .collect(),
+                );
+            }
             response_frame(id, &wire, Vec::new())
         }
         Ok(Err((code, msg))) => error_frame(Some(id), code, msg),
@@ -1557,7 +1860,7 @@ pub(crate) async fn handle_view_close(
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        if params.merge_seen && !g.ephemeral {
+        if params.merge_seen && !g.ephemeral && g.search.is_none() {
             Some((
                 g.group_id,
                 g.uncollapsed_snap.seen_artnums_bitmap(),
@@ -2260,6 +2563,55 @@ pub(crate) async fn handle_marks_apply(
             );
         };
 
+    let search_meta = entry_opt.as_ref().and_then(|arc| {
+        let g = match arc.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        g.search.clone().map(|m| (g.id, m))
+    });
+
+    if let Some((vid, meta)) = search_meta {
+        let (affected_aids, xref) = match apply_marks_in_search_view(
+            state,
+            vid,
+            &meta,
+            resolved_aids,
+            action,
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err((code, msg)) => {
+                return error_frame(Some(id), code, msg);
+            }
+        };
+        let (unread, process_count) =
+            if let Some(ref entry_arc) = entry_opt {
+                let mut g = match entry_arc.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                if consumed_process {
+                    g.process.consume();
+                }
+                let unr = g
+                    .ring
+                    .current_snapshot()
+                    .map_or(0, |s| s.unread_count() as i64);
+                (unr, g.process.len())
+            } else {
+                (0, 0)
+            };
+        let out = MarksApplyResult {
+            unread,
+            resolved: to_i64_vec(&affected_aids),
+            xref,
+            process_count,
+        };
+        return response_frame(id, &out, Vec::new());
+    }
+
     let st = Arc::clone(state);
     let batch_res = tokio::task::spawn_blocking(move || {
         with_writer_sync(&st.writer, &st.meta_db_file, |w| {
@@ -2476,6 +2828,18 @@ fn format_limit_label(params: &ViewLimitPushParams) -> String {
         ViewLimitOpWire::InsertNew => "/N".to_owned(),
         ViewLimitOpWire::Persistent => "/*".to_owned(),
         ViewLimitOpWire::IncludePersistent => "Yc".to_owned(),
+        ViewLimitOpWire::Body => {
+            format!(
+                "{neg}/b {}",
+                params.pattern.as_deref().unwrap_or("")
+            )
+        }
+        ViewLimitOpWire::Headers => {
+            format!(
+                "{neg}/h {}",
+                params.pattern.as_deref().unwrap_or("")
+            )
+        }
     }
 }
 
@@ -2509,6 +2873,8 @@ fn unchanged_limit_result(
         available: 0,
         changed: false,
         job: None,
+        partial: false,
+        unindexed: 0,
     }
 }
 
@@ -2563,6 +2929,12 @@ pub(crate) async fn handle_view_limit_push(
         ViewLimitOpWire::IncludePersistent => {
             return handle_limit_persistent(
                 id, &params, &entry_arc, state, true,
+            )
+            .await;
+        }
+        ViewLimitOpWire::Body | ViewLimitOpWire::Headers => {
+            return handle_limit_index_search(
+                id, &params, &entry_arc, state,
             )
             .await;
         }
@@ -3005,7 +3377,9 @@ pub(crate) async fn handle_view_limit_push(
         ViewLimitOpWire::InsertOld
         | ViewLimitOpWire::InsertNew
         | ViewLimitOpWire::Persistent
-        | ViewLimitOpWire::IncludePersistent => EvalResult::NoChange,
+        | ViewLimitOpWire::IncludePersistent
+        | ViewLimitOpWire::Body
+        | ViewLimitOpWire::Headers => EvalResult::NoChange,
     })
     .await;
 
@@ -3067,6 +3441,8 @@ pub(crate) async fn handle_view_limit_push(
                 available: 0,
                 changed: true,
                 job: None,
+                partial: false,
+                unindexed: 0,
             };
             response_frame(id, &res, Vec::new())
         }
@@ -3374,6 +3750,8 @@ async fn handle_limit_insert_old(
                 available: added,
                 changed: true,
                 job: None,
+                partial: false,
+                unindexed: 0,
             };
             response_frame(id, &res, Vec::new())
         }
@@ -3585,6 +3963,8 @@ async fn handle_limit_insert_new(
             available: added,
             changed: true,
             job: None,
+            partial: false,
+            unindexed: 0,
         };
         return response_frame(id, &res, Vec::new());
     }
@@ -3862,6 +4242,175 @@ async fn handle_limit_persistent(
         changed: true,
         removed: 0,
         job: None,
+        partial: false,
+        unindexed: 0,
+    };
+    response_frame(id, &res, Vec::new())
+}
+
+/// Handle `view.limit.push` with `op = "body"` (`/ b`) or
+/// `op = "headers"` (`/ h`) using the Tantivy index, returning
+/// `partial` and `unindexed` counts when articles lack the required
+/// index tier.
+async fn handle_limit_index_search(
+    id: u64,
+    params: &ViewLimitPushParams,
+    entry_arc: &Arc<StdMutex<ViewEntry>>,
+    state: &Arc<ServerState>,
+) -> RawFrame {
+    let (
+        cur_snap,
+        cur_ver,
+        vis_prev_total,
+        depth,
+        top_label,
+        proc_count,
+    ) = {
+        let g = match entry_arc.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let Some(vis) = g.ring.current_snapshot() else {
+            return error_frame(
+                Some(id),
+                RpcErrorCode::StaleView,
+                format!(
+                    "view {} has no active snapshot",
+                    params.view
+                ),
+            );
+        };
+        (
+            Arc::clone(&g.uncollapsed_snap),
+            g.ring.current_version(),
+            vis.len(),
+            g.limit_stack.len(),
+            g.limit_stack
+                .last()
+                .map(|f| f.label.clone())
+                .unwrap_or_default(),
+            g.process.len(),
+        )
+    };
+
+    let pat = params.pattern.as_deref().unwrap_or("").trim();
+    if pat.is_empty() {
+        let res = unchanged_limit_result(
+            &cur_snap, cur_ver, depth, top_label, proc_count,
+        );
+        return response_frame(id, &res, Vec::new());
+    }
+
+    let mut within = RoaringBitmap::new();
+    for e in cur_snap.entries() {
+        if e.artnum > 0 {
+            within.insert(e.aid);
+        }
+    }
+    let search_mode = match params.op {
+        ViewLimitOpWire::Body => SearchMode::BodyOnly,
+        _ => SearchMode::HeadersOnly,
+    };
+    let st = Arc::clone(state);
+    let q_str = pat.to_owned();
+    let eval = tokio::task::spawn_blocking(move || {
+        evaluate_within_view_blocking(
+            &st,
+            &q_str,
+            search_mode,
+            within,
+        )
+    })
+    .await;
+
+    let outcome = match eval {
+        Ok(Ok(o)) => o,
+        Ok(Err((code, msg))) => {
+            return error_frame(Some(id), code, msg);
+        }
+        Err(err) => {
+            return error_frame(
+                Some(id),
+                RpcErrorCode::InternalError,
+                format!("index limit evaluation failed: {err}"),
+            );
+        }
+    };
+
+    let matched_set: HashSet<u32> =
+        outcome.aids.into_iter().collect();
+    if !params.exclude && matched_set.is_empty() {
+        return error_frame_with_data(
+            Some(id),
+            RpcErrorCode::NotFound,
+            format!("Found no matches for \"{pat}\""),
+            Some(json!({
+                "partial": outcome.partial,
+                "unindexed": outcome.unindexed,
+            })),
+        );
+    }
+
+    let mask: Vec<bool> = cur_snap
+        .entries()
+        .iter()
+        .map(|e| {
+            let hit = matched_set.contains(&e.aid);
+            if params.exclude { !hit } else { hit }
+        })
+        .collect();
+    let label = format_limit_label(params);
+    let empty_c: HashSet<u32> = HashSet::new();
+
+    let mut g = match entry_arc.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    if g.ring.current_arc().is_none() {
+        return error_frame(
+            Some(id),
+            RpcErrorCode::StaleView,
+            format!("view {} has no active snapshot", params.view),
+        );
+    }
+    let ver = g.ring.current_version().saturating_add(1);
+    let next = cur_snap.derive_subset(ver, &mask, &empty_c);
+    let prev_uncollapsed = Arc::clone(&g.uncollapsed_snap);
+    let next_un = Arc::new(next);
+    let visible = visible_from_uncollapsed(
+        &next_un,
+        ver,
+        g.mode,
+        &g.collapsed_aids,
+    );
+    let new_total = visible.len();
+    let unread = visible.unread_count();
+    let unseen = visible.unseen_count();
+    let sgen = g.sort_gen;
+    g.limit_stack.push(LimitFrame {
+        prev_uncollapsed,
+        sort_gen: sgen,
+        label: label.clone(),
+    });
+    g.uncollapsed_snap = next_un;
+    g.ring.push_with_version(ver, visible);
+
+    let res = ViewLimitResult {
+        snap: ver,
+        total: new_total,
+        unread,
+        unseen,
+        removed: vis_prev_total as i64 - new_total as i64,
+        depth: g.limit_stack.len(),
+        label,
+        unknown: 0,
+        process_count: g.process.len(),
+        prompt_needed: false,
+        available: 0,
+        changed: true,
+        job: None,
+        partial: outcome.partial,
+        unindexed: outcome.unindexed,
     };
     response_frame(id, &res, Vec::new())
 }
@@ -4012,6 +4561,8 @@ pub(crate) async fn handle_view_limit_pop(
                         available: 0,
                         changed: true,
                         job: None,
+                        partial: false,
+                        unindexed: 0,
                     })
                 }
             }
@@ -4099,6 +4650,8 @@ pub(crate) async fn handle_view_limit_pop(
                 available: 0,
                 changed: true,
                 job: None,
+                partial: false,
+                unindexed: 0,
             };
             response_frame(id, &res, Vec::new())
         }
@@ -4597,6 +5150,7 @@ async fn handle_view_thread_toggle(
             g.ring.current_version().saturating_add(1),
             active_aids,
             frame_aid_sets,
+            g.search.clone(),
         )
     };
 
@@ -4612,6 +5166,7 @@ async fn handle_view_thread_toggle(
         next_ver,
         active_aids,
         frame_aid_sets,
+        search_opt,
     ) = setup;
     let db_path = state.meta_db_file.clone();
     let readers = Arc::clone(&state.readers);
@@ -4619,7 +5174,37 @@ async fn handle_view_thread_toggle(
     let rebuilt = tokio::task::spawn_blocking(move || {
         with_reader_sync(&readers, &db_path, |reader| {
             let empty_c: HashSet<u32> = HashSet::new();
-            let (mut new_base, new_slab) = if slab_opt.is_some() {
+            let (mut new_base, new_slab) = if let Some(ref smeta) =
+                search_opt
+            {
+                let aid_objs: Vec<Aid> = smeta
+                    .all_aids
+                    .iter()
+                    .map(|&a| Aid::new(i64::from(a)))
+                    .collect();
+                let mems = reader
+                    .article_active_memberships(
+                        &aid_objs,
+                        smeta.scope_groups.as_deref(),
+                    )
+                    .map_err(map_store_err)?;
+                let (s, sb) =
+                    ThreadSnapshot::build_search_with_headers(
+                        reader,
+                        gid,
+                        next_ver,
+                        next_mode,
+                        default_sort,
+                        &empty_c,
+                        &smeta.all_aids,
+                        &mems,
+                        smeta.scope_groups.is_some(),
+                    )
+                    .map_err(|e| {
+                        (RpcErrorCode::StoreError, e.to_string())
+                    })?;
+                (s, Some(Arc::new(sb)))
+            } else if slab_opt.is_some() {
                 let s = ThreadSnapshot::build_filtered_with_extras(
                     reader,
                     gid,
@@ -4773,7 +5358,14 @@ async fn handle_view_thread_kill(
         );
     };
 
-    let (gid, ephemeral, mode, subthread_aids, has_children) = {
+    let (
+        gid,
+        ephemeral,
+        mode,
+        subthread_aids,
+        has_children,
+        search_meta,
+    ) = {
         let g = match entry_arc.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
@@ -4784,7 +5376,14 @@ async fn handle_view_thread_kill(
             .index_of(Aid::new(anchor_i64))
             .and_then(|i| g.uncollapsed_snap.entry_at(i))
             .is_some_and(nnus_thread::SnapshotEntry::has_children);
-        (g.group_id, g.ephemeral, g.mode, aids, has_ch)
+        (
+            g.group_id,
+            g.ephemeral,
+            g.mode,
+            aids,
+            has_ch,
+            g.search.clone(),
+        )
     };
 
     let (action, advance_unread, can_hide) = match params.mark {
@@ -4805,6 +5404,25 @@ async fn handle_view_thread_kill(
     let (affected, group_unread, xref) = if subthread_aids.is_empty()
     {
         (Vec::new(), None, Vec::new())
+    } else if let Some(ref smeta) = search_meta {
+        match apply_marks_in_search_view(
+            state,
+            params.view,
+            smeta,
+            subthread_aids,
+            action,
+        )
+        .await
+        {
+            Ok((aff, xr)) => (
+                to_i64_vec(&aff),
+                state.views.unread_count_for_view(params.view),
+                xr,
+            ),
+            Err((code, msg)) => {
+                return error_frame(Some(id), code, msg);
+            }
+        }
     } else if ephemeral {
         state.views.apply_live_mflags_for_view_ephemeral(
             params.view,
