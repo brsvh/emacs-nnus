@@ -121,6 +121,9 @@ fn submit_server_open_job(
                         Some(caps_val),
                         active_fetched,
                     );
+                    if row.kind == "imap" {
+                        state.notify_config_reload();
+                    }
                     Ok(Some(groups as u64))
                 }
                 Err(err) => {
@@ -193,6 +196,25 @@ pub(crate) fn submit_server_active_job(
                     .await
                     .map(|rep| rep.groups_discovered)
                     .map_err(|e| e.to_string())
+                } else if row.kind == "imap" {
+                    match nnus_sync::resolve_imap_server(
+                        state.nntp(),
+                        &srv_name,
+                        Some(&srv_cfg),
+                    ) {
+                        Ok(resolved) => {
+                            let pool = resolved.pool_in(state.nntp());
+                            nnus_sync::sync_imap_active_list(
+                                &writer,
+                                ServerId::new(sid_i64),
+                                &resolved,
+                                Some(&pool),
+                            )
+                            .await
+                            .map_err(|e| e.to_string())
+                        }
+                        Err(e) => Err(e.to_string()),
+                    }
                 } else if let Some(be) = backend {
                     let sref = BackendServerRef {
                         server_name: &srv_name,
@@ -544,6 +566,7 @@ pub(crate) async fn handle_server_close(
             state.set_server_runtime_state(s.id, "closed", None);
             out_rows.push((s.id, "closed".to_owned()));
         }
+        state.notify_config_reload();
         return response_frame(
             id,
             &ServerCloseResult {
@@ -616,6 +639,7 @@ pub(crate) async fn handle_server_close(
         state.set_server_runtime_state(row.id, next_state, None);
         out_rows.push((row.id, next_state.to_owned()));
     }
+    state.notify_config_reload();
 
     response_frame(
         id,
@@ -810,7 +834,7 @@ pub(crate) async fn handle_server_browse(
     let mut job: Option<u64> = None;
     let mut refresh_skipped: Option<String> = None;
 
-    if matches!(row.kind.as_str(), "nntp" | "maildir") {
+    if matches!(row.kind.as_str(), "nntp" | "imap" | "maildir") {
         if state
             .is_server_blocked_for_kind(row.id, &row.kind, row.state)
         {

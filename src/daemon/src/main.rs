@@ -32,6 +32,7 @@ mod errors;
 mod events;
 mod feeds;
 mod groups;
+mod imap_idle;
 mod jobs;
 mod lifecycle;
 mod refer;

@@ -431,19 +431,6 @@ fn run_server_test(
             return ExitCode::FAILURE;
         }
     };
-    let resolved = match resolve_nntp_for_cli(
-        config_opt.as_deref(),
-        &db,
-        &server_name,
-        endpoint_opt.as_deref(),
-    ) {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = writeln!(err, "server test: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
     let rt = match build_runtime() {
         Ok(r) => r,
         Err(e) => {
@@ -451,11 +438,65 @@ fn run_server_test(
             return ExitCode::FAILURE;
         }
     };
-    let report = match rt.block_on(test_nntp_server(&resolved)) {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = writeln!(err, "server test: {e}");
-            return ExitCode::FAILURE;
+
+    let is_imap = endpoint_opt.is_none()
+        && load_runtime(config_opt.as_deref()).ok().is_some_and(
+            |(_, _, r)| {
+                r.config().servers.get(&server_name).is_some_and(
+                    |s| s.kind == nnus_core::ServerKind::Imap,
+                )
+            },
+        );
+
+    let report = if is_imap {
+        let (_, _, runtime) =
+            match load_runtime(config_opt.as_deref()) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = writeln!(err, "server test: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+        let resolved_imap = match nnus_sync::resolve_imap_server(
+            &runtime,
+            &server_name,
+            None,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = writeln!(err, "server test: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        match rt.block_on(nnus_sync::probe_imap_server(
+            &resolved_imap,
+            None,
+        )) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = writeln!(err, "server test: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        let resolved = match resolve_nntp_for_cli(
+            config_opt.as_deref(),
+            &db,
+            &server_name,
+            endpoint_opt.as_deref(),
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = writeln!(err, "server test: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        match rt.block_on(test_nntp_server(&resolved)) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = writeln!(err, "server test: {e}");
+                return ExitCode::FAILURE;
+            }
         }
     };
 

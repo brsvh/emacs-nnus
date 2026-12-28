@@ -1404,6 +1404,7 @@ version = "0.2.0"
 dependencies = [
  "libc",
  "nnus-core",
+ "nnus-imap",
  "nnus-index",
  "nnus-mime",
  "nnus-pack",

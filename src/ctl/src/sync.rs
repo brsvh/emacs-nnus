@@ -26,7 +26,8 @@ use nnus_store::{
 use nnus_sync::{
     BackfillConfig, DEFAULT_FEED_POLL_CONCURRENCY, FeedHttpClient,
     SyncConfig, backfill_nntp_group, poll_feeds_concurrent,
-    resolve_maildir_server, sync_maildir_server, sync_nntp_overviews,
+    resolve_imap_server, resolve_maildir_server, sync_imap_server,
+    sync_maildir_server, sync_nntp_overviews,
 };
 
 use crate::args::{ArgCursor, next_opt, take_opt, usage_error};
@@ -177,6 +178,22 @@ pub(crate) fn run_sync(
             cache_dir_opt.as_deref(),
             &server_name,
             group.as_deref(),
+            json,
+            out,
+            err,
+        )
+    {
+        return code;
+    }
+
+    if endpoint_opt.is_none()
+        && let Some(code) = try_run_imap_sync(
+            config_opt.as_deref(),
+            db_path.as_deref(),
+            &db,
+            &server_name,
+            group.as_deref(),
+            depth_opt,
             json,
             out,
             err,
@@ -527,6 +544,108 @@ fn try_run_feed_sync(
     } else {
         Some(ExitCode::FAILURE)
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CLI dispatch context for IMAP sync"
+)]
+fn try_run_imap_sync(
+    config_opt: Option<&Path>,
+    explicit_db: Option<&Path>,
+    db: &Path,
+    server_name: &str,
+    group: Option<&str>,
+    depth_opt: Option<u64>,
+    json: bool,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Option<ExitCode> {
+    let runtime = match load_runtime(config_opt) {
+        Ok((_, _, rt)) => rt,
+        Err(_) => return None,
+    };
+    let in_cfg = runtime
+        .config()
+        .servers
+        .get(server_name)
+        .is_some_and(|s| s.kind == ServerKind::Imap);
+    let db_cfg = if !in_cfg && db.exists() {
+        StoreReader::open(db)
+            .ok()
+            .and_then(|r| {
+                r.server_by_name(server_name).ok().flatten()
+            })
+            .filter(|s| s.kind == "imap")
+            .map(|s| s.config)
+    } else {
+        None
+    };
+    if !in_cfg && db_cfg.is_none() {
+        return None;
+    }
+
+    let resolved = match resolve_imap_server(
+        &runtime,
+        server_name,
+        db_cfg.as_deref(),
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = writeln!(err, "sync: {e}");
+            return Some(ExitCode::FAILURE);
+        }
+    };
+    let rt = match build_runtime() {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = writeln!(err, "sync: {e}");
+            return Some(ExitCode::FAILURE);
+        }
+    };
+    let writer = match crate::lock::open_writer(explicit_db, db) {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = writeln!(err, "sync: {e}");
+            return Some(ExitCode::FAILURE);
+        }
+    };
+    let readers = StoreReaderPool::new(db.to_path_buf(), 4);
+    let res = rt.block_on(sync_imap_server(
+        &writer, &readers, &resolved, None, group, depth_opt,
+    ));
+    let _ = writer.shutdown();
+    let report = match res {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = writeln!(err, "sync: {e}");
+            return Some(ExitCode::FAILURE);
+        }
+    };
+    if json {
+        if let Err(e) =
+            serde_json::to_writer_pretty(&mut *out, &report)
+        {
+            let _ = writeln!(err, "sync: {e}");
+            return Some(ExitCode::FAILURE);
+        }
+        let _ = writeln!(out);
+    } else {
+        let _ = writeln!(
+            out,
+            concat!(
+                "synced imap server={} mailboxes={} added={} ",
+                "reused={} flags_updated={} vanished={}"
+            ),
+            report.server,
+            report.mailboxes_synced,
+            report.added,
+            report.bodies_reused,
+            report.flags_updated,
+            report.vanished,
+        );
+    }
+    Some(ExitCode::SUCCESS)
 }
 
 /// Dispatch `nnusctl backfill --group GROUP --count N [OPTIONS]`.

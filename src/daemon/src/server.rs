@@ -218,6 +218,11 @@ pub(crate) async fn serve(
     });
     let scheduler_task = spawn_periodic_scheduler(
         Arc::clone(&state),
+        config_reload_rx.clone(),
+        shutdown_rx.clone(),
+    );
+    let imap_idle_task = crate::imap_idle::spawn_imap_idle_supervisor(
+        Arc::clone(&state),
         config_reload_rx,
         shutdown_rx.clone(),
     );
@@ -270,6 +275,9 @@ pub(crate) async fn serve(
     }
     let _ =
         tokio::time::timeout(Duration::from_secs(1), scheduler_task)
+            .await;
+    let _ =
+        tokio::time::timeout(Duration::from_secs(2), imap_idle_task)
             .await;
     let drain = async { while tasks.join_next().await.is_some() {} };
     if tokio::time::timeout(Duration::from_secs(2), drain)

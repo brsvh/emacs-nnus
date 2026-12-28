@@ -23,7 +23,8 @@ use nnus_proto::{
     RpcErrorCode, TargetsWire,
 };
 use nnus_sync::{
-    download_nntp_article_configured, migrate_articles_pool,
+    download_imap_article, download_nntp_article_configured,
+    migrate_articles_pool, resolve_imap_server,
     store_downloaded_persistent_articles,
 };
 use serde_json::Value;
@@ -31,6 +32,117 @@ use serde_json::Value;
 use crate::errors::{error_frame, map_sync_err_code, response_frame};
 use crate::jobs::ServerJobKind;
 use crate::state::DaemonState;
+
+enum PersistDownload {
+    Downloaded(Vec<u8>),
+    OfflineBlocked,
+    Skipped,
+}
+
+async fn download_for_persist(
+    state: &DaemonState,
+    aid: Aid,
+) -> PersistDownload {
+    let store = state.store.clone();
+    let srv_info = tokio::task::spawn_blocking(move || {
+        store.with_reader(|r| {
+            let Some((sid, sname, _, _)) =
+                r.article_primary_group(aid).map_err(|e| {
+                    (
+                        RpcErrorCode::StoreError,
+                        format!("group lookup: {e}"),
+                    )
+                })?
+            else {
+                return Ok(None);
+            };
+            let srv = r.server_by_id(sid).map_err(|e| {
+                (
+                    RpcErrorCode::StoreError,
+                    format!("server lookup: {e}"),
+                )
+            })?;
+            let imap_loc =
+                if srv.as_ref().is_some_and(|s| s.kind == "imap") {
+                    r.article_imap_location(aid).ok().flatten()
+                } else {
+                    None
+                };
+            Ok(srv.map(|s| {
+                (
+                    sid.get(),
+                    s.kind,
+                    sname,
+                    s.config,
+                    s.state,
+                    imap_loc,
+                )
+            }))
+        })
+    })
+    .await;
+
+    let Some((sid, skind, sname, sconfig, sstate, imap_loc)) =
+        (match srv_info {
+            Ok(Ok(v)) => v,
+            _ => None,
+        })
+    else {
+        return PersistDownload::Skipped;
+    };
+
+    if state.is_server_network_blocked(sid, sstate) {
+        return PersistDownload::OfflineBlocked;
+    }
+
+    if skind == "imap" {
+        let Some(loc) = imap_loc else {
+            return PersistDownload::Skipped;
+        };
+        let Ok(resolved) =
+            resolve_imap_server(state.nntp(), &sname, Some(&sconfig))
+        else {
+            return PersistDownload::Skipped;
+        };
+        let pool = resolved.pool_in(state.nntp());
+        return match download_imap_article(
+            state.store.reader_pool(),
+            aid,
+            &resolved,
+            Some(&pool),
+            &loc.group_name,
+            loc.uid,
+        )
+        .await
+        {
+            Ok(nnus_sync::ArticleDownload::Downloaded {
+                raw,
+                ..
+            }) => PersistDownload::Downloaded(raw),
+            _ => PersistDownload::Skipped,
+        };
+    }
+
+    let Ok(resolved_srv) =
+        state.nntp().resolve_nntp_server(&sname, Some(&sconfig))
+    else {
+        return PersistDownload::Skipped;
+    };
+    let pool = state.nntp().pool_for(&resolved_srv);
+    match download_nntp_article_configured(
+        state.store.reader_pool(),
+        aid,
+        &resolved_srv,
+        Some(&pool),
+    )
+    .await
+    {
+        Ok(nnus_sync::ArticleDownload::Downloaded {
+            raw, ..
+        }) => PersistDownload::Downloaded(raw),
+        _ => PersistDownload::Skipped,
+    }
+}
 
 /// Handle `article.persist` (`*`) and `article.unpersist` (`M-*`).
 pub(crate) async fn handle_article_persist(
@@ -169,76 +281,8 @@ pub(crate) async fn handle_article_persist(
                     if row.mid.is_empty() {
                         continue;
                     }
-                    let store = st_bg.store.clone();
-                    let aid = row.aid;
-                    let srv_info =
-                        tokio::task::spawn_blocking(move || {
-                            store.with_reader(|r| {
-                                let Some((sid, sname, _, _)) = r
-                                    .article_primary_group(aid)
-                                    .map_err(|e| {
-                                        (
-                                            RpcErrorCode::StoreError,
-                                            format!(
-                                                "group lookup: {e}"
-                                            ),
-                                        )
-                                    })?
-                                else {
-                                    return Ok(None);
-                                };
-                                let srv = r
-                                    .server_by_id(sid)
-                                    .map_err(|e| {
-                                        (
-                                            RpcErrorCode::StoreError,
-                                            format!(
-                                                "server lookup: {e}"
-                                            ),
-                                        )
-                                    })?;
-                                Ok(srv.map(|s| {
-                                    (
-                                        sid.get(),
-                                        sname,
-                                        s.config,
-                                        s.state,
-                                    )
-                                }))
-                            })
-                        })
-                        .await;
-
-                    let Some((sid, sname, sconfig, sstate)) =
-                        (match srv_info {
-                            Ok(Ok(v)) => v,
-                            _ => None,
-                        })
-                    else {
-                        continue;
-                    };
-                    if st_bg.is_server_network_blocked(sid, sstate) {
-                        continue;
-                    }
-                    let Ok(resolved_srv) = st_bg
-                        .nntp()
-                        .resolve_nntp_server(&sname, Some(&sconfig))
-                    else {
-                        continue;
-                    };
-                    let pool = st_bg.nntp().pool_for(&resolved_srv);
-                    if let Ok(
-                        nnus_sync::ArticleDownload::Downloaded {
-                            raw,
-                            ..
-                        },
-                    ) = download_nntp_article_configured(
-                        st_bg.store.reader_pool(),
-                        row.aid,
-                        &resolved_srv,
-                        Some(&pool),
-                    )
-                    .await
+                    if let PersistDownload::Downloaded(raw) =
+                        download_for_persist(&st_bg, row.aid).await
                     {
                         downloaded.push((row.aid, raw));
                     }
@@ -295,76 +339,15 @@ pub(crate) async fn handle_article_persist(
                 mig.skipped += 1;
                 continue;
             }
-            let store = state.store.clone();
-            let aid = row.aid;
-            let srv_info = tokio::task::spawn_blocking(move || {
-                store.with_reader(|r| {
-                    let Some((sid, sname, _, _)) = r
-                        .article_primary_group(aid)
-                        .map_err(|e| {
-                            (
-                                RpcErrorCode::StoreError,
-                                format!("group lookup: {e}"),
-                            )
-                        })?
-                    else {
-                        return Ok(None);
-                    };
-                    let srv = r.server_by_id(sid).map_err(|e| {
-                        (
-                            RpcErrorCode::StoreError,
-                            format!("server lookup: {e}"),
-                        )
-                    })?;
-                    Ok(srv.map(|s| {
-                        (sid.get(), sname, s.config, s.state)
-                    }))
-                })
-            })
-            .await;
-
-            let Some((sid, sname, sconfig, sstate)) = (match srv_info
-            {
-                Ok(Ok(v)) => v,
-                _ => None,
-            }) else {
-                mig.skipped += 1;
-                continue;
-            };
-
-            if state.is_server_network_blocked(sid, sstate) {
-                offline_blocked += 1;
-                mig.skipped += 1;
-                continue;
-            }
-
-            let resolved_srv = match state
-                .nntp()
-                .resolve_nntp_server(&sname, Some(&sconfig))
-            {
-                Ok(s) => s,
-                Err(_) => {
-                    mig.skipped += 1;
-                    continue;
-                }
-            };
-
-            let pool = state.nntp().pool_for(&resolved_srv);
-            match download_nntp_article_configured(
-                state.store.reader_pool(),
-                row.aid,
-                &resolved_srv,
-                Some(&pool),
-            )
-            .await
-            {
-                Ok(nnus_sync::ArticleDownload::Downloaded {
-                    raw,
-                    ..
-                }) => {
+            match download_for_persist(state, row.aid).await {
+                PersistDownload::Downloaded(raw) => {
                     downloaded.push((row.aid, raw));
                 }
-                _ => {
+                PersistDownload::OfflineBlocked => {
+                    offline_blocked += 1;
+                    mig.skipped += 1;
+                }
+                PersistDownload::Skipped => {
                     mig.skipped += 1;
                 }
             }

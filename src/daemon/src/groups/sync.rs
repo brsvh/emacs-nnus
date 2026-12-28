@@ -30,7 +30,8 @@ use nnus_store::{
 };
 use nnus_sync::{
     BackfillConfig, SyncConfig, backfill_nntp_group,
-    resolve_maildir_server, sync_maildir_folder, sync_nntp_overviews,
+    resolve_imap_server, resolve_maildir_server, sync_imap_mailbox,
+    sync_maildir_folder, sync_nntp_overviews,
 };
 use tokio::task::JoinSet;
 use tracing::warn;
@@ -183,7 +184,7 @@ pub(crate) async fn handle_sync_now(
             };
             matches!(
                 t.server_kind.as_str(),
-                "nntp" | "maildir" | "rss"
+                "nntp" | "imap" | "maildir" | "rss"
             ) && !blocked
                 && (!is_all || !srv.ephemeral)
         })
@@ -331,6 +332,10 @@ async fn run_server_sync_targets(
                 sync_single_maildir_target(job, sid_i64, &t, state)
                     .await
                     .map(|()| "maildir")
+            } else if t.server_kind == "imap" {
+                sync_single_imap_target(job, sid_i64, &t, state)
+                    .await
+                    .map(|()| "imap")
             } else {
                 sync_single_nntp_target(job, sid_i64, &t, state)
                     .await
@@ -408,6 +413,48 @@ async fn sync_single_maildir_target(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+async fn sync_single_imap_target(
+    job: u64,
+    sid_i64: i64,
+    t: &GroupSyncTarget,
+    state: &Arc<DaemonState>,
+) -> Result<(), String> {
+    let resolved = resolve_imap_server(
+        state.nntp(),
+        &t.server_name,
+        Some(&t.server_config),
+    )
+    .map_err(|err| {
+        warn!(
+            job,
+            server = %t.server_name,
+            group = %t.group_name,
+            error = %err,
+            "sync.now IMAP server resolution failed"
+        );
+        state.set_server_runtime_state(
+            sid_i64,
+            "error",
+            Some(err.to_string()),
+        );
+        err.to_string()
+    })?;
+    let pool = resolved.pool_in(state.nntp());
+    let writer = state.shared_writer().await?;
+    sync_imap_mailbox(
+        &writer,
+        state.store.reader_pool(),
+        &resolved,
+        Some(&pool),
+        t.group_id,
+        &t.group_name,
+        None,
+    )
+    .await
+    .map(|_| ())
+    .map_err(|e| e.to_string())
 }
 
 async fn sync_single_nntp_target(

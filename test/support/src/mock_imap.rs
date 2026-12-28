@@ -1270,11 +1270,16 @@ fn format_envelope(m: &MockImapMessage) -> String {
     };
     format!(
         concat!(
-            " ENVELOPE ({} {} {from} {from} {from} ",
+            " ENVELOPE ({date} {subj} {from} {from} {from} ",
             "{to} {cc} NIL {irt} {mid})"
         ),
-        quote_imap(&m.date),
-        quote_imap(&m.subject),
+        date = quote_imap(&m.date),
+        subj = quote_imap(&m.subject),
+        from = from,
+        to = to,
+        cc = cc,
+        irt = irt,
+        mid = mid,
     )
 }
 

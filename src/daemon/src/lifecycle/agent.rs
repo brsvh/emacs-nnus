@@ -26,7 +26,10 @@ use nnus_proto::{
 use nnus_store::{
     FetchSelector, LEVEL_KILLED, LEVEL_SUBSCRIBED_MAX, MarkOp,
 };
-use nnus_sync::{FetchConfig, fetch_nntp_bodies};
+use nnus_sync::{
+    FetchConfig, fetch_imap_bodies, fetch_nntp_bodies,
+    resolve_imap_server,
+};
 use serde_json::Value;
 
 use crate::errors::{error_frame, response_frame};
@@ -36,6 +39,7 @@ use crate::state::DaemonState;
 #[derive(Debug, Clone)]
 struct PlannedGroupFetch {
     server_id: i64,
+    server_kind: String,
     server_name: String,
     server_config: String,
     group_id: GroupId,
@@ -97,14 +101,6 @@ async fn execute_agent_fetch_plan(
         if item.aids.is_empty() {
             continue;
         }
-        let resolved = state
-            .nntp()
-            .resolve_nntp_server(
-                &item.server_name,
-                Some(&item.server_config),
-            )
-            .map_err(|e| e.to_string())?;
-        let pool = state.nntp().pool_for(&resolved);
         let store = state.store.clone();
         let default_cache = state.cache_pack_dir.clone();
         let eff_cache = tokio::task::spawn_blocking(move || {
@@ -120,29 +116,60 @@ async fn execute_agent_fetch_plan(
         .and_then(Result::ok)
         .unwrap_or_else(|| state.cache_pack_dir.clone());
 
-        let fetch_cfg = FetchConfig {
-            endpoint: resolved.endpoint(),
-            group: item.group_name.clone(),
-            selector: FetchSelector::Aids(item.aids.clone()),
-            cache_dir: eff_cache,
-            dict_path: None,
-            max_conns: resolved.max_conns,
-            batch_size: 400,
-            connect: Some(resolved.connect),
-            auth: resolved.auth,
-            pool: Some(pool),
-        };
-
         let writer = state.shared_writer().await?;
-        let rep = fetch_nntp_bodies(
-            &writer,
-            state.store.reader_pool(),
-            &fetch_cfg,
-        )
-        .await
-        .map_err(|e| {
-            format!("agent fetch {}: {e}", item.group_name)
-        })?;
+        let rep = if item.server_kind == "imap" {
+            let resolved = resolve_imap_server(
+                state.nntp(),
+                &item.server_name,
+                Some(&item.server_config),
+            )
+            .map_err(|e| e.to_string())?;
+            let pool = resolved.pool_in(state.nntp());
+            fetch_imap_bodies(
+                &writer,
+                state.store.reader_pool(),
+                &resolved,
+                Some(&pool),
+                item.group_id,
+                &item.group_name,
+                &item.aids,
+                &eff_cache,
+            )
+            .await
+            .map_err(|e| {
+                format!("agent fetch {}: {e}", item.group_name)
+            })?
+        } else {
+            let resolved = state
+                .nntp()
+                .resolve_nntp_server(
+                    &item.server_name,
+                    Some(&item.server_config),
+                )
+                .map_err(|e| e.to_string())?;
+            let pool = state.nntp().pool_for(&resolved);
+            let fetch_cfg = FetchConfig {
+                endpoint: resolved.endpoint(),
+                group: item.group_name.clone(),
+                selector: FetchSelector::Aids(item.aids.clone()),
+                cache_dir: eff_cache,
+                dict_path: None,
+                max_conns: resolved.max_conns,
+                batch_size: 400,
+                connect: Some(resolved.connect),
+                auth: resolved.auth,
+                pool: Some(pool),
+            };
+            fetch_nntp_bodies(
+                &writer,
+                state.store.reader_pool(),
+                &fetch_cfg,
+            )
+            .await
+            .map_err(|e| {
+                format!("agent fetch {}: {e}", item.group_name)
+            })?
+        };
 
         total_fetched += rep.fetched;
         touched_groups.push(item.group_id);
@@ -366,11 +393,17 @@ pub(crate) async fn handle_agent_fetch(
 
         match resolved {
             Ok(Ok((meta, srv, aids))) => {
-                if srv.kind != "nntp" {
+                if !matches!(srv.kind.as_str(), "nntp" | "imap") {
                     return error_frame(
                         Some(id),
                         RpcErrorCode::Unsupported,
-                        format!("server '{}' is not NNTP", srv.name),
+                        format!(
+                            concat!(
+                                "server '{}' does not support ",
+                                "agent fetch"
+                            ),
+                            srv.name
+                        ),
                     );
                 }
                 if state.is_server_network_blocked(srv.id, srv.state)
@@ -387,6 +420,7 @@ pub(crate) async fn handle_agent_fetch(
                 if !aids.is_empty() {
                     plan.push(PlannedGroupFetch {
                         server_id: srv.id,
+                        server_kind: srv.kind,
                         server_name: srv.name,
                         server_config: srv.config,
                         group_id: meta.group_id,
@@ -450,7 +484,7 @@ pub(crate) async fn handle_agent_fetch(
                     let Some(srv) = servers.get(&g.server_id) else {
                         continue;
                     };
-                    if srv.kind != "nntp" {
+                    if !matches!(srv.kind.as_str(), "nntp" | "imap") {
                         continue;
                     }
                     if session_mode
@@ -478,6 +512,7 @@ pub(crate) async fn handle_agent_fetch(
                     if !aids.is_empty() {
                         items.push(PlannedGroupFetch {
                             server_id: srv.id,
+                            server_kind: srv.kind.clone(),
                             server_name: srv.name.clone(),
                             server_config: srv.config.clone(),
                             group_id: GroupId::new(g.id),

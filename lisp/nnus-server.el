@@ -1806,16 +1806,16 @@ With prefix argument REFRESH, re-fetch `LIST ACTIVE' from the server."
 
 ;;;###autoload
 (defun nnus-group-find-new-groups ()
-  "Scan non-denied permanent NNTP servers for newly available groups.
-Starts non-blocking background `LIST ACTIVE' jobs per server and
-refreshes open views as completion events arrive."
+  "Scan non-denied permanent NNTP and IMAP servers for new groups.
+Starts non-blocking background active-list refresh jobs per server
+and refreshes open views as completion events arrive."
   (interactive)
   (nnus-ipc-ensure-connection)
   (let* ((rows (nnus-server--query-rows))
          (checked 0)
          (jobs nil))
     (dolist (row rows)
-      (when (and (equal (nnus-server--row-kind row) "nntp")
+      (when (and (member (nnus-server--row-kind row) '("nntp" "imap"))
                  (not (nnus-server--row-ephemeral-p row))
                  (not (equal (nnus-server--row-state row) "denied")))
         (let* ((res (car (nnus-ipc-call

@@ -260,7 +260,9 @@ async fn rebuild_schedule(
     let now = Instant::now();
     let mut next = HashMap::new();
     for srv in servers {
-        if srv.kind != "nntp" || srv.ephemeral {
+        if !matches!(srv.kind.as_str(), "nntp" | "imap")
+            || srv.ephemeral
+        {
             continue;
         }
         let pol = state.nntp().effective_policies(&srv.name);
@@ -420,7 +422,7 @@ async fn fire_due_timers(
         let Some(srv) = servers.get(&sid) else {
             continue;
         };
-        if !matches!(srv.kind.as_str(), "nntp" | "maildir")
+        if !matches!(srv.kind.as_str(), "nntp" | "imap" | "maildir")
             || srv.ephemeral
             || state.is_server_blocked_for_kind(
                 srv.id, &srv.kind, srv.state,
@@ -428,7 +430,7 @@ async fn fire_due_timers(
         {
             continue;
         }
-        if srv.kind == "nntp"
+        if matches!(srv.kind.as_str(), "nntp" | "imap")
             && !state
                 .nntp()
                 .allows_background_auth(&srv.name, Some(&srv.config))

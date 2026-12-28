@@ -116,7 +116,7 @@ pub(crate) async fn handle_group_bogus(
             let Some(srv) = srv_by_id.get(&sid_i64) else {
                 continue;
             };
-            if srv.kind != "nntp"
+            if !matches!(srv.kind.as_str(), "nntp" | "imap")
                 || srv.ephemeral
                 || state.is_server_network_blocked(srv.id, srv.state)
             {

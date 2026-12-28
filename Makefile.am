@@ -144,6 +144,7 @@ EXTRA_DIST = \
 	src/daemon/src/groups.rs \
 	src/daemon/src/groups/manage.rs \
 	src/daemon/src/groups/sync.rs \
+	src/daemon/src/imap_idle.rs \
 	src/daemon/src/jobs.rs \
 	src/daemon/src/lifecycle.rs \
 	src/daemon/src/lifecycle/agent.rs \
@@ -186,6 +187,22 @@ EXTRA_DIST = \
 	src/feed/src/parse.rs \
 	src/feed/src/ssrf.rs \
 	src/feed/src/synth.rs \
+	src/imap/Cargo.toml \
+	src/imap/src/codec.rs \
+	src/imap/src/codec/base64.rs \
+	src/imap/src/codec/parse.rs \
+	src/imap/src/codec/sexp.rs \
+	src/imap/src/codec/utf7.rs \
+	src/imap/src/lib.rs \
+	src/imap/src/pool.rs \
+	src/imap/src/tls.rs \
+	src/imap/src/transport.rs \
+	src/imap/src/transport/commands.rs \
+	src/imap/src/transport/handshake.rs \
+	src/imap/src/transport/idle.rs \
+	src/imap/src/transport/stream.rs \
+	src/imap/src/transport/wire.rs \
+	src/imap/src/types.rs \
 	src/index/Cargo.toml \
 	src/index/src/error.rs \
 	src/index/src/lib.rs \
@@ -267,6 +284,7 @@ EXTRA_DIST = \
 	src/store/src/reader/article.rs \
 	src/store/src/reader/feed.rs \
 	src/store/src/reader/group.rs \
+	src/store/src/reader/imap.rs \
 	src/store/src/reader/index.rs \
 	src/store/src/reader/maildir.rs \
 	src/store/src/reader/marks.rs \
@@ -288,6 +306,7 @@ EXTRA_DIST = \
 	src/store/src/writer/group.rs \
 	src/store/src/writer/group_data.rs \
 	src/store/src/writer/group_order.rs \
+	src/store/src/writer/imap.rs \
 	src/store/src/writer/lifecycle.rs \
 	src/store/src/writer/maildir.rs \
 	src/store/src/writer/marks.rs \
@@ -309,6 +328,9 @@ EXTRA_DIST = \
 	src/sync/src/error.rs \
 	src/sync/src/feed.rs \
 	src/sync/src/feed/poll.rs \
+	src/sync/src/imap.rs \
+	src/sync/src/imap/bodies.rs \
+	src/sync/src/imap/sync.rs \
 	src/sync/src/lib.rs \
 	src/sync/src/lifecycle.rs \
 	src/sync/src/lifecycle/compact.rs \
@@ -395,6 +417,7 @@ EXTRA_DIST = \
 	test/support/src/daemon_guard.rs \
 	test/support/src/harness.rs \
 	test/support/src/lib.rs \
+	test/support/src/mock_imap.rs \
 	test/support/src/mock_nntp.rs \
 	test/support/src/mock_tls_nntp.rs
 

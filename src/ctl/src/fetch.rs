@@ -19,12 +19,17 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use nnus_core::Aid;
-use nnus_store::{FetchSelector, StoreReaderPool};
-use nnus_sync::{FetchConfig, fetch_nntp_bodies};
+use nnus_core::{Aid, GroupId, ServerKind};
+use nnus_store::{FetchSelector, StoreReader, StoreReaderPool};
+use nnus_sync::{
+    FetchConfig, fetch_imap_bodies, fetch_nntp_bodies,
+    resolve_imap_server,
+};
 
 use crate::args::{ArgCursor, next_opt, take_opt, usage_error};
-use crate::server::{resolve_db_path, resolve_nntp_for_cli};
+use crate::server::{
+    load_runtime, resolve_db_path, resolve_nntp_for_cli,
+};
 use crate::sync::{build_runtime, resolve_cache_dir};
 
 /// Dispatch `nnusctl fetch --group GROUP [OPTIONS]`.
@@ -161,6 +166,24 @@ pub(crate) fn run_fetch(
         (None, Some(_)) => "",
         (None, None) => "local-nntp",
     };
+
+    if endpoint_opt.is_none()
+        && let Some(code) = try_run_imap_fetch(
+            config_opt.as_deref(),
+            db_path.as_deref(),
+            &db,
+            &cdir,
+            server_name,
+            &group_name,
+            selector.as_ref(),
+            json,
+            out,
+            err,
+        )
+    {
+        return code;
+    }
+
     let resolved = match resolve_nntp_for_cli(
         config_opt.as_deref(),
         &db,
@@ -244,4 +267,153 @@ pub(crate) fn run_fetch(
     } else {
         ExitCode::FAILURE
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CLI dispatch context for IMAP body fetch"
+)]
+fn try_run_imap_fetch(
+    config_opt: Option<&std::path::Path>,
+    explicit_db: Option<&std::path::Path>,
+    db: &std::path::Path,
+    cache_dir: &std::path::Path,
+    server_name: &str,
+    group_name: &str,
+    selector: Option<&FetchSelector>,
+    json: bool,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Option<ExitCode> {
+    let runtime = match load_runtime(config_opt) {
+        Ok((_, _, rt)) => rt,
+        Err(_) => return None,
+    };
+    let in_cfg = runtime
+        .config()
+        .servers
+        .get(server_name)
+        .is_some_and(|s| s.kind == ServerKind::Imap);
+    let db_cfg = if !in_cfg && db.exists() {
+        StoreReader::open(db)
+            .ok()
+            .and_then(|r| {
+                r.server_by_name(server_name).ok().flatten()
+            })
+            .filter(|s| s.kind == "imap")
+            .map(|s| s.config)
+    } else {
+        None
+    };
+    if !in_cfg && db_cfg.is_none() {
+        return None;
+    }
+
+    let resolved = match resolve_imap_server(
+        &runtime,
+        server_name,
+        db_cfg.as_deref(),
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = writeln!(err, "fetch: {e}");
+            return Some(ExitCode::FAILURE);
+        }
+    };
+    let rt = match build_runtime() {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = writeln!(err, "fetch: {e}");
+            return Some(ExitCode::FAILURE);
+        }
+    };
+    let writer = match crate::lock::open_writer(explicit_db, db) {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = writeln!(err, "fetch: {e}");
+            return Some(ExitCode::FAILURE);
+        }
+    };
+    let readers = StoreReaderPool::new(db.to_path_buf(), 4);
+    let lookup = readers.with_reader(|r| {
+        let srv = r.server_by_name(server_name)?;
+        let Some(srv) = srv else {
+            return Ok(None);
+        };
+        let grp = r
+            .group_list(nnus_store::LEVEL_KILLED, false)?
+            .into_iter()
+            .find(|g| g.server_id == srv.id && g.name == group_name);
+        let Some(g) = grp else {
+            return Ok(None);
+        };
+        let gid = GroupId::new(g.id);
+        let aids: Vec<Aid> = match selector {
+            Some(FetchSelector::Aids(ids)) => ids.clone(),
+            Some(FetchSelector::Recent(n)) => r
+                .group_agent_fetch_candidates(gid)?
+                .into_iter()
+                .take(*n)
+                .map(|c| c.aid)
+                .collect(),
+            _ => r
+                .group_agent_fetch_candidates(gid)?
+                .into_iter()
+                .map(|c| c.aid)
+                .collect(),
+        };
+        Ok(Some((gid, aids)))
+    });
+    let (gid, aids) = match lookup {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            let _ = writer.shutdown();
+            let _ = writeln!(
+                err,
+                "fetch: IMAP group '{group_name}' not found"
+            );
+            return Some(ExitCode::FAILURE);
+        }
+        Err(e) => {
+            let _ = writer.shutdown();
+            let _ = writeln!(err, "fetch: {e}");
+            return Some(ExitCode::FAILURE);
+        }
+    };
+    let res = rt.block_on(fetch_imap_bodies(
+        &writer, &readers, &resolved, None, gid, group_name, &aids,
+        cache_dir,
+    ));
+    let _ = writer.shutdown();
+    let report = match res {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = writeln!(err, "fetch: {e}");
+            return Some(ExitCode::FAILURE);
+        }
+    };
+    if json {
+        if let Err(e) =
+            serde_json::to_writer_pretty(&mut *out, &report)
+        {
+            let _ = writeln!(err, "fetch: {e}");
+            return Some(ExitCode::FAILURE);
+        }
+        let _ = writeln!(out);
+    } else {
+        let _ = writeln!(
+            out,
+            concat!(
+                "fetched imap group={} planned={} fetched={} ",
+                "missing={} raw_bytes={} comp_bytes={}"
+            ),
+            report.group,
+            report.planned,
+            report.fetched,
+            report.missing,
+            report.raw_bytes,
+            report.comp_bytes,
+        );
+    }
+    Some(ExitCode::SUCCESS)
 }

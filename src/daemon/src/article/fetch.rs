@@ -38,9 +38,16 @@ pub(super) struct LoadedArticle {
 
 enum ArticleLoadOutcome {
     Cached(LoadedArticle),
-    RemoteFetch {
+    NntpRemoteFetch {
         server_name: String,
         server_config: String,
+        cache_dir: PathBuf,
+    },
+    ImapRemoteFetch {
+        server_name: String,
+        server_config: String,
+        group_name: String,
+        uid: u32,
         cache_dir: PathBuf,
     },
 }
@@ -65,39 +72,85 @@ pub(super) async fn load_or_fetch_article(
     let aid_lock = state.article_fetch_lock(aid);
     let _aid_guard = aid_lock.lock().await;
 
-    let (srv_name, srv_cfg, eff_cache_dir) =
+    let (download, eff_cache_dir) =
         match probe_local_article(state, aid, allow_fetch).await? {
             ArticleLoadOutcome::Cached(art) => {
                 return Ok((art, false));
             }
-            ArticleLoadOutcome::RemoteFetch {
+            ArticleLoadOutcome::NntpRemoteFetch {
                 server_name,
                 server_config,
                 cache_dir,
-            } => (server_name, server_config, cache_dir),
+            } => {
+                let resolved = state
+                    .nntp()
+                    .resolve_nntp_server(
+                        &server_name,
+                        Some(&server_config),
+                    )
+                    .map_err(|e| {
+                        (
+                            map_sync_err_code(&e),
+                            format!(
+                                "article fetch config failed: {e}"
+                            ),
+                        )
+                    })?;
+                let pool = state.nntp().pool_for(&resolved);
+                let dl = nnus_sync::download_nntp_article_configured(
+                    state.store.reader_pool(),
+                    aid,
+                    &resolved,
+                    Some(&pool),
+                )
+                .await
+                .map_err(|e| {
+                    (
+                        map_sync_err_code(&e),
+                        format!("article fetch failed: {e}"),
+                    )
+                })?;
+                (dl, cache_dir)
+            }
+            ArticleLoadOutcome::ImapRemoteFetch {
+                server_name,
+                server_config,
+                group_name,
+                uid,
+                cache_dir,
+            } => {
+                let resolved = nnus_sync::resolve_imap_server(
+                    state.nntp(),
+                    &server_name,
+                    Some(&server_config),
+                )
+                .map_err(|e| {
+                    (
+                        map_sync_err_code(&e),
+                        format!(
+                            "IMAP article fetch config failed: {e}"
+                        ),
+                    )
+                })?;
+                let pool = resolved.pool_in(state.nntp());
+                let dl = nnus_sync::download_imap_article(
+                    state.store.reader_pool(),
+                    aid,
+                    &resolved,
+                    Some(&pool),
+                    &group_name,
+                    uid,
+                )
+                .await
+                .map_err(|e| {
+                    (
+                        map_sync_err_code(&e),
+                        format!("IMAP article fetch failed: {e}"),
+                    )
+                })?;
+                (dl, cache_dir)
+            }
         };
-
-    let resolved = state
-        .nntp()
-        .resolve_nntp_server(&srv_name, Some(&srv_cfg))
-        .map_err(|e| {
-            (
-                map_sync_err_code(&e),
-                format!("article fetch config failed: {e}"),
-            )
-        })?;
-    let pool = state.nntp().pool_for(&resolved);
-
-    let download = nnus_sync::download_nntp_article_configured(
-        state.store.reader_pool(),
-        aid,
-        &resolved,
-        Some(&pool),
-    )
-    .await
-    .map_err(|e| {
-        (map_sync_err_code(&e), format!("article fetch failed: {e}"))
-    })?;
 
     let outcome =
         persist_downloaded(state, aid, download, eff_cache_dir)
@@ -276,9 +329,49 @@ fn load_raw_article_or_fetch_hint_with_reader(
             .ok()
             .flatten()
             .unwrap_or_else(|| default_cache_dir.to_path_buf());
-        return Ok(ArticleLoadOutcome::RemoteFetch {
+        return Ok(ArticleLoadOutcome::NntpRemoteFetch {
             server_name,
             server_config,
+            cache_dir,
+        });
+    }
+
+    if allow_fetch
+        && let Some(loc) =
+            reader.article_imap_location(aid).map_err(|e| {
+                (
+                    RpcErrorCode::StoreError,
+                    format!("IMAP location lookup: {e}"),
+                )
+            })?
+    {
+        if !plugged {
+            return Err((
+                RpcErrorCode::BodyUnavailable,
+                "nnus is unplugged (offline)".to_owned(),
+            ));
+        }
+        if loc.server_state == SERVER_STATE_DISABLED
+            || loc.server_state == SERVER_STATE_OFFLINE
+        {
+            return Err((
+                RpcErrorCode::BodyUnavailable,
+                format!(
+                    "server '{}' is denied or offline",
+                    loc.server_name
+                ),
+            ));
+        }
+        let cache_dir = reader
+            .cache_pack_dir_hint()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| default_cache_dir.to_path_buf());
+        return Ok(ArticleLoadOutcome::ImapRemoteFetch {
+            server_name: loc.server_name,
+            server_config: loc.server_config,
+            group_name: loc.group_name,
+            uid: loc.uid,
             cache_dir,
         });
     }

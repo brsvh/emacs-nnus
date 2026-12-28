@@ -102,6 +102,14 @@ impl ImapPool {
         self.inner.max_conns
     }
 
+    /// Return the current number of checked-out connections.
+    #[must_use]
+    pub fn in_use_count(&self) -> usize {
+        self.inner
+            .max_conns
+            .saturating_sub(self.inner.semaphore.available_permits())
+    }
+
     /// Return the current number of cached idle connections.
     #[must_use]
     pub fn idle_count(&self) -> usize {

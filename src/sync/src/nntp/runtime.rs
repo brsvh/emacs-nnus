@@ -609,9 +609,17 @@ impl NntpRuntime {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        guard
+        let nntp = guard
             .get(server_name)
-            .map_or(0, |p| p.in_use_count() + p.idle_count())
+            .map_or(0, |p| p.in_use_count() + p.idle_count());
+        let iguard = match self.imap_pools.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let imap = iguard
+            .get(server_name)
+            .map_or(0, |p| p.in_use_count() + p.idle_count());
+        nntp + imap
     }
 
     /// Evict all cached idle connections across every server pool.

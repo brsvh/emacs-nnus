@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 nnus-core.workspace = true
+nnus-imap.workspace = true
 nnus-index.workspace = true
 nnus-mime.workspace = true
 nnus-pack.workspace = true
