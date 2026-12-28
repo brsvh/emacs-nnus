@@ -4,14 +4,14 @@ Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>.
 See the end of the file for license conditions.
 
 This file describes user-visible changes in nnus, organized by
-component.  See the manual `(nnus)' for configuration and Lisp
+component.  See the manual '(nnus)' for configuration and Lisp
 interfaces.
 
-* Changes in nnus 0.1.0 (unreleased)
+* Changes in nnus 0.1.0
 
 ** Emacs frontend (nnus.el)
 
-*** Full-text Tantivy search, persistent search groups, and `/ b' / `/ h'.
+*** Full-text Tantivy search, persistent search groups, and '/ b' / '/ h'.
 Added 'nnus-search.el' and bound seven Gnus-aligned search keys across
 '*nnus-group*' ('G G', 'G g' scoping by '#', topic subtree, group at
 point, or 'C-u' all groups), '*nnus-server*' ('G'), and
@@ -32,7 +32,7 @@ non-blocking local cache expiry ('B e', 'B C-M-e', 'T E', 'C-c C-x',
 'C-c C-M-x') backed by '[agent]' tables in 'config.toml'.  Added user
 option 'nnus-expert-user' and variable 'nnus-plugged'.
 
-*** Summary thread folding, navigation, kill, and sorting (`T *`, `C-c C-s *`).
+*** Summary thread folding, navigation, kill, and sorting ('T *', 'C-c C-s *').
 Extended 'nnus-summary.el' with 34 Gnus-aligned threading and sorting
 bindings: arbitrary-depth subthread collapse and expand ('T h',
 'C-M-h', 'T s', 'C-M-s', 'T H', 'T S' with '[+]' indicator and fast
@@ -47,7 +47,7 @@ most-recent-date, author, recipient, subject, lines, chars,
 newsgroups, extra, marks, random, and original) preserving active
 limits and keeping articles without 'article.extra' sorted last.
 
-*** Summary limiting stack (`/ *', `x', `/ w').
+*** Summary limiting stack ('/ *', 'x', '/ w').
 Extended 'nnus-summary.el' with 24 Gnus-aligned Summary limiting
 bindings under '/' plus 'x' (all delegating cleanly from
 '*nnus-article*'): header regexp limits ('/ /', '/ s', '/ a', '/ A',
@@ -75,7 +75,7 @@ chains, 'A T' thread gathering with numeric limit override and
 user options 'nnus-refer-thread-limit' (default 500) and
 'nnus-refer-thread-use-search' (default nil).
 
-*** MIME parts, clickable buttons, article saving, and `X m' extract.
+*** MIME parts, clickable buttons, article saving, and 'X m' extract.
 Added 'nnus-mime.el' and extended 'nnus-article.el', 'nnus-summary.el',
 and 'nnus-faces.el' with 40 MIME part, button, and saving bindings
 ('K *', 'b', 'W M b', 'o', 'C-o', 'O *', '|', 'X m', and the 14-key
@@ -92,7 +92,7 @@ async tmpfs-staged external viewing ('K e') and HTML+cid browsing
 'nnus-summary-pipe-output-default-command',
 'nnus-article-save-directory', and 'nnus-mime-external-viewer'.
 
-*** Declarative article washing (`W *`, `C-c C-r`) and display toggles.
+*** Declarative article washing ('W *', 'C-c C-r') and display toggles.
 Extended 'nnus-article.el', 'nnus-summary.el', and 'nnus-faces.el' with
 68 Gnus-aligned washing bindings under 'W *' (all delegating cleanly
 from '*nnus-article*') plus 'C-c C-r'.  Daemon-side washing handles
@@ -129,7 +129,7 @@ non-blocking async cold-cache loading and user options
 'nnus-paging-select-next', 'nnus-summary-stop-at-end-of-message', and
 'nnus-article-*'.
 
-*** Summary article marking, Process/Prefix (`#`), and catch-up.
+*** Summary article marking, Process/Prefix ('#'), and catch-up.
 Extended 'nnus-summary.el' with 82 marking, workset, and catch-up
 bindings aligned with Gnus defaults: forward/backward/region/subject
 marks ('d', 'D', '!', 'u', 'U', '?', 'E', 'M-u', 'M-U', 'C-w', 'C-k',
@@ -194,7 +194,7 @@ subscription/level/kill/yank/transpose/sort management ('u', 'U',
 'S *', 'C-k', 'C-y', 'C-x C-t', 'G S *', 'G P *'), and catch-up /
 clear-data commands ('c', 'C', 'M-c').
 
-*** Topic minor mode for `*nnus-group*'.
+*** Topic minor mode for '*nnus-group*'.
 Added 'nnus-topic.el' implementing 'nnus-topic-mode' (toggled with 't')
 for nested, foldable topics backed by 'nnusd'.  Supports creating,
 renaming, deleting (migrating member groups to parent), indenting and
@@ -228,7 +228,7 @@ dual-pool '.nnpk' migration and generational compaction (raw pass-through
 for cache packs below 25% live ratio and Zstd L19 for persistent packs
 below 50%), and bitmap-preserving local cache expiry.
 
-*** Summary threading and in-memory sorting RPCs (`view.thread`, `view.sort`).
+*** Summary threading and in-memory sorting RPCs ('view.thread', 'view.sort').
 Added 'view.thread' (arbitrary-depth collapse/expand, O(1) expand-all,
 threaded/flat toggle preserving active limits, 4-way subthread mark
 kill with Xref propagation, targeted single-thread component rethread,
@@ -237,7 +237,7 @@ recursive threaded and flat sort criteria backed by extended per-view
 header arenas and crosspost group lookups, returning 'unsupported' for
 unimplemented score sorting).
 
-*** Non-blocking article referral RPC (`article.refer`) and events.
+*** Non-blocking article referral RPC ('article.refer') and events.
 Added the 'article.refer' RPC ('parent', 'references', 'thread', and
 'mid' modes) and 'article.referred' unsolicited event.  Local articles
 and 30-day '430' remote-absent cooldowns return in under a millisecond
@@ -247,7 +247,7 @@ through the single-writer store with authoritative parent stitching
 ('provisional_parent' override), and inject group or cross-group
 articles into live Summary snapshots without altering unread counts.
 
-*** On-demand MIME part materialization and direct saving (`article.part`).
+*** On-demand MIME part materialization and direct saving ('article.part').
 Added the 'article.part' RPC supporting direct atomic/append saving to
 disk ('part', 'raw', 'body', and Unix 'mbox' with '>From ' escaping and
 'mark[saved]' updates), broken-multipart header repair in memory,
@@ -255,7 +255,7 @@ self-contained 'text/html' + 'cid:' staging on tmpfs (returning
 'stage_unavailable' without falling back to '/tmp'), deterministic
 session-quota notice degradation, and in-band transfer up to 64 MiB.
 
-*** Declarative article washing options on `article.get`.
+*** Declarative article washing options on 'article.get'.
 Extended 'article.get' with optional 'wash' toggles, 'headers: "none"',
 and 'date_epoch' backed by safe Rust MIME washing transforms in
 'nnus-mime' (bypassed with zero extra allocations when default).

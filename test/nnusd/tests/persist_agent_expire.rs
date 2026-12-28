@@ -228,8 +228,11 @@ fn persist_agent_offline_fetch_expire_and_cli_end_to_end()
     let (gid, aids) = seed_demo_db(&dir, &db, &endpoint)?;
     let _daemon =
         TestDaemon::start(&dir, &db, Some(&cfg), &sock, true)?;
-    let mut cli =
-        RpcClient::connect(&sock, "nnus-testkit/0.1", "persist-e2e")?;
+    let mut cli = RpcClient::connect(
+        &sock,
+        "nnus-persist-test",
+        "persist-e2e",
+    )?;
 
     // Open Summary view showing all 6 rows.
     let vopen = cli.call(

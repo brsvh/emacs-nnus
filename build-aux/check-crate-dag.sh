@@ -24,7 +24,7 @@ function layer_of(name) {
 }
 
 function is_test_crate(name) {
-  return (name == "nnus-testkit" || name == "nnus-test-support" ||
+  return (name == "nnus-test-support" ||
           name == "nnus-bench" || name ~ /^nnus-.*-tests$/)
 }
 
