@@ -43,11 +43,8 @@ use nnus_thread::{
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
-use crate::groups::{
-    emit_counts_for_groups, map_store_err, with_reader_sync,
-    with_writer_sync,
-};
-use crate::server::{ServerState, error_frame, response_frame};
+use crate::errors::{error_frame, map_store_err, response_frame};
+use crate::state::DaemonState;
 use crate::views::SearchViewMeta;
 
 const INLINE_REBUILD_LIMIT: usize = 256;
@@ -160,10 +157,10 @@ pub(crate) fn map_index_err(
 
 /// Lazily open and cache the daemon's [`SearchIndex`] handle.
 pub(crate) fn get_or_open_search_index(
-    state: &ServerState,
+    state: &DaemonState,
 ) -> Result<Arc<SearchIndex>, (RpcErrorCode, String)> {
     {
-        let guard = match state.search_index.lock() {
+        let guard = match state.workers.search_index.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
@@ -176,7 +173,7 @@ pub(crate) fn get_or_open_search_index(
         SearchIndex::open_or_create(&state.index_dir)
             .map_err(map_index_err)?,
     );
-    let mut guard = match state.search_index.lock() {
+    let mut guard = match state.workers.search_index.lock() {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
     };
@@ -191,55 +188,43 @@ pub(crate) fn get_or_open_search_index(
 /// (without blocking on massive rebuilds, which run asynchronously in
 /// the background index worker).
 pub(crate) fn sync_index_if_small_blocking(
-    state: &ServerState,
+    state: &DaemonState,
     idx: &SearchIndex,
 ) -> Result<(), (RpcErrorCode, String)> {
     if idx.is_rebuilding() {
         return Ok(());
     }
     if idx.needs_rebuild() {
-        let count_check = with_reader_sync(
-            &state.readers,
-            &state.meta_db_file,
-            |r| {
-                let sample = r
-                    .index_articles_batch(0, INLINE_REBUILD_LIMIT + 1)
-                    .map_err(map_store_err)?;
-                Ok(sample.len())
-            },
-        )?;
+        let count_check = state.store.with_reader(|r| {
+            let sample = r
+                .index_articles_batch(0, INLINE_REBUILD_LIMIT + 1)
+                .map_err(map_store_err)?;
+            Ok(sample.len())
+        })?;
         if count_check == 0 {
-            let applied = with_reader_sync(
-                &state.readers,
-                &state.meta_db_file,
-                |r| {
+            let applied = state
+                .store
+                .with_reader(|r| {
                     Ok(idx
                         .recover_or_sync(r)
                         .map_or(0, |s| s.applied_seq))
-                },
-            )
-            .unwrap_or(0);
+                })
+                .unwrap_or(0);
             if applied > 0 {
-                let _ = with_writer_sync(
-                    &state.writer,
-                    &state.meta_db_file,
-                    |w| w.prune_index_queue(applied),
-                );
+                let _ = state
+                    .store
+                    .with_writer(|w| w.prune_index_queue(applied));
             }
             return Ok(());
         }
         if count_check <= INLINE_REBUILD_LIMIT {
-            let rep = with_reader_sync(
-                &state.readers,
-                &state.meta_db_file,
-                |r| idx.recover_or_sync(r).map_err(map_index_err),
-            )?;
+            let rep = state.store.with_reader(|r| {
+                idx.recover_or_sync(r).map_err(map_index_err)
+            })?;
             if rep.applied_seq > 0 {
-                let _ = with_writer_sync(
-                    &state.writer,
-                    &state.meta_db_file,
-                    |w| w.prune_index_queue(rep.applied_seq),
-                );
+                let _ = state.store.with_writer(|w| {
+                    w.prune_index_queue(rep.applied_seq)
+                });
             }
         } else {
             state.notify_index_dirty();
@@ -247,27 +232,22 @@ pub(crate) fn sync_index_if_small_blocking(
         return Ok(());
     }
 
-    let pending =
-        with_reader_sync(&state.readers, &state.meta_db_file, |r| {
-            r.index_queue_stats()
-                .map(|s| s.pending)
-                .map_err(map_store_err)
-        })?;
+    let pending = state.store.with_reader(|r| {
+        r.index_queue_stats()
+            .map(|s| s.pending)
+            .map_err(map_store_err)
+    })?;
     if pending == 0 {
         return Ok(());
     }
     if pending <= INLINE_QUEUE_SYNC_LIMIT {
-        let rep = with_reader_sync(
-            &state.readers,
-            &state.meta_db_file,
-            |r| idx.sync_from_queue(r, false).map_err(map_index_err),
-        )?;
+        let rep = state.store.with_reader(|r| {
+            idx.sync_from_queue(r, false).map_err(map_index_err)
+        })?;
         if rep.applied_seq > 0 {
-            let _ = with_writer_sync(
-                &state.writer,
-                &state.meta_db_file,
-                |w| w.prune_index_queue(rep.applied_seq),
-            );
+            let _ = state.store.with_writer(|w| {
+                w.prune_index_queue(rep.applied_seq)
+            });
         }
     } else {
         state.notify_index_dirty();
@@ -279,13 +259,16 @@ pub(crate) fn sync_index_if_small_blocking(
 /// so background rebuilds and queue commits never contend with
 /// Tokio's foreground `spawn_blocking` pool.
 pub(crate) fn spawn_index_worker(
-    state: Arc<ServerState>,
+    state: Arc<DaemonState>,
 ) -> Option<thread::JoinHandle<()>> {
     thread::Builder::new()
         .name("nnus-index-worker".to_owned())
         .spawn(move || {
-            if state.meta_db_file.exists()
-                && !state.shutdown_flag.load(Ordering::Acquire)
+            if state.db_path().exists()
+                && !state
+                    .workers
+                    .shutdown_flag
+                    .load(Ordering::Acquire)
             {
                 run_worker_cycle(&state);
             }
@@ -294,11 +277,12 @@ pub(crate) fn spawn_index_worker(
             let debounce =
                 Duration::from_millis(INDEX_WORKER_DEBOUNCE_MS);
             loop {
-                if state.shutdown_flag.load(Ordering::Acquire) {
+                if state.workers.shutdown_flag.load(Ordering::Acquire)
+                {
                     break;
                 }
                 let woke_dirty = {
-                    let (lock, cvar) = &*state.index_wakeup;
+                    let (lock, cvar) = &*state.workers.index_wakeup;
                     let Ok(mut dirty) = lock.lock() else {
                         break;
                     };
@@ -314,16 +298,21 @@ pub(crate) fn spawn_index_worker(
                     *dirty = false;
                     was_dirty
                 };
-                if state.shutdown_flag.load(Ordering::Acquire) {
+                if state.workers.shutdown_flag.load(Ordering::Acquire)
+                {
                     break;
                 }
                 if woke_dirty {
                     thread::sleep(debounce);
-                    if state.shutdown_flag.load(Ordering::Acquire) {
+                    if state
+                        .workers
+                        .shutdown_flag
+                        .load(Ordering::Acquire)
+                    {
                         break;
                     }
                 }
-                if state.meta_db_file.exists() {
+                if state.db_path().exists() {
                     run_worker_cycle(&state);
                 }
             }
@@ -331,9 +320,9 @@ pub(crate) fn spawn_index_worker(
         .ok()
 }
 
-fn run_worker_cycle(state: &ServerState) {
-    if !state.meta_db_file.exists()
-        || state.shutdown_flag.load(Ordering::Acquire)
+fn run_worker_cycle(state: &DaemonState) {
+    if !state.db_path().exists()
+        || state.workers.shutdown_flag.load(Ordering::Acquire)
     {
         return;
     }
@@ -344,36 +333,31 @@ fn run_worker_cycle(state: &ServerState) {
             return;
         }
     };
-    let reader = match nnus_store::StoreReader::open(
-        &state.meta_db_file,
-    ) {
-        Ok(r) => r,
-        Err(err) => {
-            warn!(error = %err, "index worker failed opening reader");
-            return;
+    let res = state.store.with_reader(|reader| {
+        let should_work = if idx.needs_rebuild() {
+            true
+        } else {
+            reader
+                .index_queue_stats()
+                .map(|s| s.pending > 0)
+                .unwrap_or(false)
+        };
+        if !should_work {
+            return Ok(None);
         }
-    };
-    let should_work = if idx.needs_rebuild() {
-        true
-    } else {
-        reader
-            .index_queue_stats()
-            .map(|s| s.pending > 0)
-            .unwrap_or(false)
-    };
-    if !should_work {
-        return;
-    }
-    match idx
-        .recover_or_sync_cancellable(&reader, &state.shutdown_flag)
-    {
-        Ok(rep) => {
+        idx.recover_or_sync_cancellable(
+            reader,
+            &state.workers.shutdown_flag,
+        )
+        .map(Some)
+        .map_err(map_index_err)
+    });
+    match res {
+        Ok(Some(rep)) => {
             if rep.applied_seq > 0 {
-                let _ = with_writer_sync(
-                    &state.writer,
-                    &state.meta_db_file,
-                    |w| w.prune_index_queue(rep.applied_seq),
-                );
+                let _ = state.store.with_writer(|w| {
+                    w.prune_index_queue(rep.applied_seq)
+                });
             }
             if rep.entries_processed > 0 {
                 debug!(
@@ -386,9 +370,10 @@ fn run_worker_cycle(state: &ServerState) {
                 );
             }
         }
-        Err(err) => {
+        Ok(None) => {}
+        Err((_, msg)) => {
             warn!(
-                error = %err,
+                error = %msg,
                 "background search index sync failed"
             );
         }
@@ -407,7 +392,7 @@ pub(crate) struct BuiltSearchView {
 /// Execute a Tantivy search and build a threaded/flat snapshot with
 /// origin metadata for `A W` warping and cross-group mark routing.
 pub(crate) fn execute_and_build_search_view_blocking(
-    state: &ServerState,
+    state: &DaemonState,
     group_id: GroupId,
     query: &str,
     scope_wire: &SearchScopeWire,
@@ -420,7 +405,7 @@ pub(crate) fn execute_and_build_search_view_blocking(
     let idx = get_or_open_search_index(state)?;
     sync_index_if_small_blocking(state, &idx)?;
 
-    with_reader_sync(&state.readers, &state.meta_db_file, |reader| {
+    state.store.with_reader(|reader| {
         let req = SearchRequest {
             query: query.to_owned(),
             scope: scope.clone(),
@@ -502,7 +487,7 @@ pub(crate) fn execute_and_build_search_view_blocking(
 /// `within_aids` (used by `view.limit.push` `/ b` & `/ h` and
 /// `search.query { within_view }`).
 pub(crate) fn evaluate_within_view_blocking(
-    state: &ServerState,
+    state: &DaemonState,
     query: &str,
     mode: SearchMode,
     within_aids: AidFilter,
@@ -512,7 +497,7 @@ pub(crate) fn evaluate_within_view_blocking(
     sync_index_if_small_blocking(state, &idx)?;
     let cap =
         usize::try_from(within_aids.len()).unwrap_or(10_000).max(1);
-    with_reader_sync(&state.readers, &state.meta_db_file, |reader| {
+    state.store.with_reader(|reader| {
         let req = SearchRequest {
             query: query.to_owned(),
             scope: SearchScope::All,
@@ -528,7 +513,7 @@ pub(crate) fn evaluate_within_view_blocking(
 /// search view's scope, updating live `mflags` across all open views
 /// and broadcasting `group.counts`.
 pub(crate) async fn apply_marks_in_search_view(
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
     view_id: u64,
     meta: &SearchViewMeta,
     aids: Vec<u32>,
@@ -547,18 +532,14 @@ pub(crate) async fn apply_marks_in_search_view(
                 .iter()
                 .map(|&a| Aid::new(i64::from(a)))
                 .collect();
-            let memberships = with_reader_sync(
-                &st.readers,
-                &st.meta_db_file,
-                |reader| {
-                    reader
-                        .article_active_memberships(
-                            &aid_objs,
-                            scope_groups.as_deref(),
-                        )
-                        .map_err(map_store_err)
-                },
-            )?;
+            let memberships = st.store.with_reader(|reader| {
+                reader
+                    .article_active_memberships(
+                        &aid_objs,
+                        scope_groups.as_deref(),
+                    )
+                    .map_err(map_store_err)
+            })?;
 
             let mut by_group: BTreeMap<i64, Vec<u32>> =
                 BTreeMap::new();
@@ -578,11 +559,9 @@ pub(crate) async fn apply_marks_in_search_view(
 
             for (gid_i64, gaids) in by_group {
                 let gid = GroupId::new(gid_i64);
-                let batch = with_writer_sync(
-                    &st.writer,
-                    &st.meta_db_file,
-                    |w| w.apply_mark_batch(gid, gaids, action),
-                )?;
+                let batch = st.store.with_writer(|w| {
+                    w.apply_mark_batch(gid, gaids, action)
+                })?;
                 for &a in &batch.affected_aids {
                     affected_set.insert(a);
                 }
@@ -639,7 +618,7 @@ pub(crate) async fn apply_marks_in_search_view(
 
     let changed_gids: Vec<i64> = xref_map.keys().copied().collect();
     if !changed_gids.is_empty() {
-        emit_counts_for_groups(state, &changed_gids, true).await;
+        state.emit_counts_for_groups(&changed_gids, true).await;
     }
     let xref: Vec<(i64, i64)> = xref_map.into_iter().collect();
     Ok((affected_all, xref))
@@ -649,7 +628,7 @@ pub(crate) async fn apply_marks_in_search_view(
 /// view, marking the article selected in its active origin group(s)
 /// within the search scope and updating live `mflags` & group counts.
 pub(crate) async fn select_article_in_search_view(
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
     view_id: u64,
     meta: &SearchViewMeta,
     aid_u32: u32,
@@ -659,18 +638,14 @@ pub(crate) async fn select_article_in_search_view(
 
     let (any_marked_read, xref_map, live_groups) =
         tokio::task::spawn_blocking(move || {
-            let memberships = with_reader_sync(
-                &st.readers,
-                &st.meta_db_file,
-                |reader| {
-                    reader
-                        .article_active_memberships(
-                            &[Aid::new(i64::from(aid_u32))],
-                            scope_groups.as_deref(),
-                        )
-                        .map_err(map_store_err)
-                },
-            )?;
+            let memberships = st.store.with_reader(|reader| {
+                reader
+                    .article_active_memberships(
+                        &[Aid::new(i64::from(aid_u32))],
+                        scope_groups.as_deref(),
+                    )
+                    .map_err(map_store_err)
+            })?;
             let origins = memberships
                 .get(&aid_u32)
                 .cloned()
@@ -684,16 +659,9 @@ pub(crate) async fn select_article_in_search_view(
             }
             let mut live: Vec<SelectLiveUpdate> = Vec::new();
             for orig in origins {
-                let sel = with_writer_sync(
-                    &st.writer,
-                    &st.meta_db_file,
-                    |w| {
-                        w.mark_article_selected(
-                            orig.group_id,
-                            aid_u32,
-                        )
-                    },
-                )?;
+                let sel = st.store.with_writer(|w| {
+                    w.mark_article_selected(orig.group_id, aid_u32)
+                })?;
                 if sel.marked_read {
                     any_read = true;
                 }
@@ -747,7 +715,7 @@ pub(crate) async fn select_article_in_search_view(
     }
     let changed_gids: Vec<i64> = xref_map.keys().copied().collect();
     if !changed_gids.is_empty() {
-        emit_counts_for_groups(state, &changed_gids, true).await;
+        state.emit_counts_for_groups(&changed_gids, true).await;
     }
     let xref: Vec<[i64; 2]> =
         xref_map.into_iter().map(|(g, u)| [g, u]).collect();
@@ -773,7 +741,7 @@ const fn map_sort(sort: ViewSortWire) -> SortOrder {
 pub(crate) async fn handle_search_query(
     id: u64,
     params_val: serde_json::Value,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
     session: &str,
 ) -> RawFrame {
     let params: SearchQueryParams =
@@ -946,7 +914,7 @@ pub(crate) async fn handle_search_query(
 pub(crate) async fn handle_search_save(
     id: u64,
     params_val: serde_json::Value,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
 ) -> RawFrame {
     let params: SearchSaveParams =
         match serde_json::from_value(params_val) {
@@ -989,7 +957,7 @@ pub(crate) async fn handle_search_save(
     let st = Arc::clone(state);
     let name_w = name.clone();
     let saved = tokio::task::spawn_blocking(move || {
-        with_writer_sync(&st.writer, &st.meta_db_file, |w| {
+        st.store.with_writer(|w| {
             w.save_search_group(
                 &name_w,
                 &params_json,

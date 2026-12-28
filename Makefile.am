@@ -100,17 +100,20 @@ EXTRA_DIST = \
 	src/ctl/src/thread.rs \
 	src/ctl/src/topic.rs \
 	src/daemon/Cargo.toml \
+	src/daemon/src/errors.rs \
 	src/daemon/src/events.rs \
 	src/daemon/src/groups.rs \
 	src/daemon/src/jobs.rs \
 	src/daemon/src/lifecycle.rs \
 	src/daemon/src/main.rs \
 	src/daemon/src/refer.rs \
+	src/daemon/src/rpc.rs \
 	src/daemon/src/runtime.rs \
 	src/daemon/src/search.rs \
 	src/daemon/src/server.rs \
 	src/daemon/src/servers.rs \
 	src/daemon/src/stage.rs \
+	src/daemon/src/state.rs \
 	src/daemon/src/topics.rs \
 	src/daemon/src/views.rs \
 	src/index/Cargo.toml \

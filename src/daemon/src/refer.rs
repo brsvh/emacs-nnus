@@ -38,13 +38,10 @@ use nnus_sync::{
 use nnus_thread::{SnapshotSpec, ThreadSnapshot, decode_refs_hashes};
 use tracing::warn;
 
-use crate::groups::{
-    get_or_open_writer, map_sync_err_code, with_reader_sync,
-};
+use crate::errors::{error_frame, map_sync_err_code, response_frame};
 use crate::jobs::ServerJobKind;
-use crate::server::{
-    ServerState, error_frame, load_cached_raw_bytes, response_frame,
-};
+use crate::server::load_cached_raw_bytes;
+use crate::state::DaemonState;
 
 const MAX_THREAD_REFER_LIMIT: usize = 50_000;
 
@@ -703,7 +700,7 @@ fn plan_single_mid(
 }
 
 async fn apply_referred_to_view(
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
     view_id: Option<u64>,
     session: &str,
     aids: &[i64],
@@ -734,11 +731,10 @@ async fn apply_referred_to_view(
         return Some(spec.prev_ver);
     }
 
-    let db_path = state.meta_db_file.clone();
-    let readers = Arc::clone(&state.readers);
+    let store = state.store.clone();
     let next_ver = spec.prev_ver.saturating_add(1);
     let rebuilt = tokio::task::spawn_blocking(move || {
-        with_reader_sync(&readers, &db_path, |reader| {
+        store.with_reader(|reader| {
             ThreadSnapshot::build_with_headers(
                 reader,
                 &SnapshotSpec {
@@ -782,18 +778,16 @@ async fn apply_referred_to_view(
 }
 
 async fn ensure_sparse_aids_for_mids(
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
     mids: Vec<String>,
 ) -> Result<Vec<(Aid, String)>, String> {
     if mids.is_empty() {
         return Ok(Vec::new());
     }
     let _restore_guard = state.restore_lock.lock().await;
-    let writer_slot = Arc::clone(&state.writer);
-    let db_path = state.meta_db_file.clone();
+    let store = state.store.clone();
     tokio::task::spawn_blocking(move || -> Result<_, String> {
-        let writer = get_or_open_writer(&writer_slot, &db_path)
-            .map_err(|(_, msg)| msg)?;
+        let writer = store.writer().map_err(|(_, msg)| msg)?;
         let mut out = Vec::with_capacity(mids.len());
         for mid in mids {
             let norm = normalize_mid(&mid).to_owned();
@@ -820,7 +814,7 @@ async fn ensure_sparse_aids_for_mids(
 }
 
 async fn persist_wave(
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
     found: Vec<(Aid, String, Vec<u8>)>,
     absent: Vec<Aid>,
     cache_dir: PathBuf,
@@ -830,11 +824,9 @@ async fn persist_wave(
         return Ok((0, 0, 0));
     }
     let _restore_guard = state.restore_lock.lock().await;
-    let writer_slot = Arc::clone(&state.writer);
-    let db_path = state.meta_db_file.clone();
+    let store = state.store.clone();
     tokio::task::spawn_blocking(move || -> Result<_, String> {
-        let writer = get_or_open_writer(&writer_slot, &db_path)
-            .map_err(|(_, msg)| msg)?;
+        let writer = store.writer().map_err(|(_, msg)| msg)?;
         persist_referred_articles_batch(
             &writer, found, absent, &cache_dir, None, now,
         )
@@ -845,7 +837,7 @@ async fn persist_wave(
 }
 
 async fn fetch_and_persist_mids(
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
     resolved: &ResolvedNntpServer,
     targets: Vec<(Option<Aid>, String)>,
     cache_dir: &Path,
@@ -859,7 +851,7 @@ async fn fetch_and_persist_mids(
     // Network I/O runs lock-free without holding StoreWriter or
     // `restore_lock`.
     let (results, _audit) =
-        fetch_nntp_mids_pipelined(&state.nntp, resolved, &mids)
+        fetch_nntp_mids_pipelined(state.nntp(), resolved, &mids)
             .await
             .map_err(|e| format!("NNTP refer failed: {e}"))?;
 
@@ -924,14 +916,14 @@ struct JobReferOutcome {
 }
 
 async fn run_remote_refer_job(
-    state: Arc<ServerState>,
+    state: Arc<DaemonState>,
     params: ArticleReferParams,
     group_id: Option<GroupId>,
     server: ReferServerRow,
     cache_dir: PathBuf,
 ) -> Result<JobReferOutcome, String> {
     let resolved = state
-        .nntp
+        .nntp()
         .resolve_nntp_server(&server.name, Some(&server.config))
         .map_err(|e| format!("server config failed: {e}"))?;
     let now = now_unix_secs();
@@ -1025,7 +1017,7 @@ async fn run_remote_refer_job(
 }
 
 async fn run_parent_positive_job(
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
     resolved: &ResolvedNntpServer,
     start_aid: i64,
     hops: usize,
@@ -1108,7 +1100,7 @@ async fn run_parent_positive_job(
 }
 
 async fn run_parent_negative_job(
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
     resolved: &ResolvedNntpServer,
     start_aid: i64,
     skip: usize,
@@ -1236,7 +1228,7 @@ async fn run_parent_negative_job(
 }
 
 async fn run_references_job(
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
     resolved: &ResolvedNntpServer,
     start_aid: i64,
     cache_dir: &Path,
@@ -1246,10 +1238,9 @@ async fn run_references_job(
     let mut attempted_mids: HashSet<String> = HashSet::new();
 
     let (known, missing_mids, root_opt) = {
-        let db = state.meta_db_file.clone();
-        let readers = Arc::clone(&state.readers);
+        let store = state.store.clone();
         tokio::task::spawn_blocking(move || {
-            with_reader_sync(&readers, &db, |reader| {
+            store.with_reader(|reader| {
                 let start = reader
                     .refer_article_info(Aid::new(start_aid))
                     .map_err(|e| {
@@ -1299,10 +1290,9 @@ async fn run_references_job(
     }
 
     let (final_known, final_root) = {
-        let db = state.meta_db_file.clone();
-        let readers = Arc::clone(&state.readers);
+        let store = state.store.clone();
         tokio::task::spawn_blocking(move || {
-            with_reader_sync(&readers, &db, |reader| {
+            store.with_reader(|reader| {
                 let start = reader
                     .refer_article_info(Aid::new(start_aid))
                     .map_err(|e| {
@@ -1340,7 +1330,7 @@ async fn run_references_job(
     reason = "thread refer worker accepts runtime, scope, and limit"
 )]
 async fn run_thread_job(
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
     resolved: &ResolvedNntpServer,
     start_aid: i64,
     group_id: Option<GroupId>,
@@ -1360,10 +1350,9 @@ async fn run_thread_job(
             break;
         }
         let chain = {
-            let db = state.meta_db_file.clone();
-            let readers = Arc::clone(&state.readers);
+            let store = state.store.clone();
             tokio::task::spawn_blocking(move || {
-                with_reader_sync(&readers, &db, |reader| {
+                store.with_reader(|reader| {
                     reader
                         .sparse_ancestor_chain(
                             Aid::new(start_aid),
@@ -1409,10 +1398,9 @@ async fn run_thread_job(
     for _round in 0..MAX_REFER_DEPTH {
         let remaining = limit.saturating_sub(out.referred);
         let (r_id, candidates) = {
-            let db = state.meta_db_file.clone();
-            let readers = Arc::clone(&state.readers);
+            let store = state.store.clone();
             tokio::task::spawn_blocking(move || {
-                with_reader_sync(&readers, &db, |reader| {
+                store.with_reader(|reader| {
                     let r_id = reader
                         .refer_article_root(Aid::new(start_aid))
                         .map_err(|e| {
@@ -1467,10 +1455,9 @@ async fn run_thread_job(
     }
 
     let (aids, trunc_read) = {
-        let db = state.meta_db_file.clone();
-        let readers = Arc::clone(&state.readers);
+        let store = state.store.clone();
         tokio::task::spawn_blocking(move || {
-            with_reader_sync(&readers, &db, |reader| {
+            store.with_reader(|reader| {
                 collect_thread_readable_aids(
                     reader,
                     start_aid,
@@ -1494,13 +1481,12 @@ async fn run_thread_job(
 }
 
 async fn read_art_info_async(
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
     aid: i64,
 ) -> Result<Option<ReferArticleInfo>, String> {
-    let db = state.meta_db_file.clone();
-    let readers = Arc::clone(&state.readers);
+    let store = state.store.clone();
     tokio::task::spawn_blocking(move || {
-        with_reader_sync(&readers, &db, |r| {
+        store.with_reader(|r| {
             r.refer_article_info(Aid::new(aid)).map_err(|e| {
                 map_store_rpc("article lookup failed", e)
             })
@@ -1512,14 +1498,13 @@ async fn read_art_info_async(
 }
 
 async fn read_art_by_mid_async(
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
     norm_mid: &str,
 ) -> Result<Option<ReferArticleInfo>, String> {
-    let db = state.meta_db_file.clone();
-    let readers = Arc::clone(&state.readers);
+    let store = state.store.clone();
     let m = norm_mid.to_owned();
     tokio::task::spawn_blocking(move || {
-        with_reader_sync(&readers, &db, |r| {
+        store.with_reader(|r| {
             r.refer_article_by_mid(&m)
                 .map_err(|e| map_store_rpc("mid lookup failed", e))
         })
@@ -1530,14 +1515,13 @@ async fn read_art_by_mid_async(
 }
 
 async fn read_ancestor_chain_async(
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
     start_aid: i64,
     max_hops: usize,
 ) -> Result<Vec<ReferArticleInfo>, String> {
-    let db = state.meta_db_file.clone();
-    let readers = Arc::clone(&state.readers);
+    let store = state.store.clone();
     tokio::task::spawn_blocking(move || {
-        with_reader_sync(&readers, &db, |r| {
+        store.with_reader(|r| {
             collect_ancestor_chain(r, start_aid, max_hops)
         })
     })
@@ -1547,15 +1531,14 @@ async fn read_ancestor_chain_async(
 }
 
 async fn read_last_raw_ref_async(
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
     aid: i64,
     self_mid: &str,
 ) -> Result<Option<String>, String> {
-    let db = state.meta_db_file.clone();
-    let readers = Arc::clone(&state.readers);
+    let store = state.store.clone();
     let sm = self_mid.to_owned();
     tokio::task::spawn_blocking(move || {
-        with_reader_sync(&readers, &db, |reader| {
+        store.with_reader(|reader| {
             let Some(raw) =
                 load_cached_raw_bytes(reader, Aid::new(aid))
             else {
@@ -1571,14 +1554,13 @@ async fn read_last_raw_ref_async(
 }
 
 async fn read_nth_raw_ref_async(
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
     aid: i64,
     skip: usize,
 ) -> Result<Option<String>, String> {
-    let db = state.meta_db_file.clone();
-    let readers = Arc::clone(&state.readers);
+    let store = state.store.clone();
     tokio::task::spawn_blocking(move || {
-        with_reader_sync(&readers, &db, |reader| {
+        store.with_reader(|reader| {
             let Some(raw) =
                 load_cached_raw_bytes(reader, Aid::new(aid))
             else {
@@ -1603,7 +1585,7 @@ async fn read_nth_raw_ref_async(
 pub(crate) async fn handle_article_refer(
     id: u64,
     params_val: serde_json::Value,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
     session: &str,
 ) -> RawFrame {
     let params: ArticleReferParams =
@@ -1644,13 +1626,12 @@ pub(crate) async fn handle_article_refer(
     };
 
     let now = now_unix_secs();
-    let db_path = state.meta_db_file.clone();
+    let store = state.store.clone();
     let default_cache = state.cache_pack_dir.clone();
-    let readers = Arc::clone(&state.readers);
     let plan_params = params.clone();
 
     let plan_res = tokio::task::spawn_blocking(move || {
-        with_reader_sync(&readers, &db_path, |reader| {
+        store.with_reader(|reader| {
             plan_refer_local(
                 reader,
                 &default_cache,
@@ -1722,7 +1703,7 @@ pub(crate) async fn handle_article_refer(
     }
 
     if let Err(err) = state
-        .nntp
+        .nntp()
         .resolve_nntp_server(&server.name, Some(&server.config))
     {
         return error_frame(

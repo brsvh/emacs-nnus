@@ -47,17 +47,16 @@ use nnus_sync::{
 use serde_json::{Value, json};
 use tracing::warn;
 
-use crate::groups::{
-    map_sync_err_code, open_or_init_reader, with_reader_sync,
-    with_writer_sync,
+use crate::errors::{
+    error_frame, map_store_err, map_sync_err_code, response_frame,
 };
 use crate::jobs::ServerJobKind;
-use crate::server::{ServerState, error_frame, response_frame};
+use crate::state::{DaemonState, StoreHandles};
 
 const MAX_BROWSE_LIMIT: usize = 2_000;
 
 fn run_writer<F, T>(
-    state: &ServerState,
+    state: &DaemonState,
     f: F,
 ) -> Result<T, (RpcErrorCode, String)>
 where
@@ -65,7 +64,7 @@ where
         &nnus_store::StoreWriter,
     ) -> Result<T, nnus_store::StoreError>,
 {
-    with_writer_sync(&state.writer, &state.meta_db_file, f)
+    state.store.with_writer(f)
 }
 
 fn parse_caps_value(raw: Option<&str>) -> Option<Value> {
@@ -78,38 +77,39 @@ fn parse_config_value(raw: &str) -> Value {
 }
 
 fn resolve_server_row(
-    db: &std::path::Path,
+    store: &StoreHandles,
     sid: Option<i64>,
     name: Option<&str>,
 ) -> Result<ServerRow, (RpcErrorCode, String)> {
-    let reader = open_or_init_reader(db)?;
-    let row = if let Some(id) = sid {
-        if id <= 0 {
+    store.with_reader(|reader| {
+        let row = if let Some(id) = sid {
+            if id <= 0 {
+                return Err((
+                    RpcErrorCode::InvalidParams,
+                    "sid must be a positive integer".to_owned(),
+                ));
+            }
+            reader.server_by_id(ServerId::new(id))
+        } else if let Some(n) =
+            name.map(str::trim).filter(|s| !s.is_empty())
+        {
+            reader.server_by_name(n)
+        } else {
             return Err((
                 RpcErrorCode::InvalidParams,
-                "sid must be a positive integer".to_owned(),
+                "either sid or name is required".to_owned(),
             ));
         }
-        reader.server_by_id(ServerId::new(id))
-    } else if let Some(n) =
-        name.map(str::trim).filter(|s| !s.is_empty())
-    {
-        reader.server_by_name(n)
-    } else {
-        return Err((
-            RpcErrorCode::InvalidParams,
-            "either sid or name is required".to_owned(),
-        ));
-    }
-    .map_err(|e| {
-        (
-            RpcErrorCode::StoreError,
-            format!("server lookup failed: {e}"),
-        )
-    })?;
+        .map_err(|e| {
+            (
+                RpcErrorCode::StoreError,
+                format!("server lookup failed: {e}"),
+            )
+        })?;
 
-    row.ok_or_else(|| {
-        (RpcErrorCode::NotFound, "server not found".to_owned())
+        row.ok_or_else(|| {
+            (RpcErrorCode::NotFound, "server not found".to_owned())
+        })
     })
 }
 
@@ -191,12 +191,11 @@ fn sanitize_foreign_name(host: &str, port: u16) -> String {
 pub(crate) async fn handle_server_list(
     id: u64,
     _params_val: Value,
-    state: &ServerState,
+    state: &DaemonState,
 ) -> RawFrame {
-    let db = state.meta_db_file.clone();
-    let readers = Arc::clone(&state.readers);
+    let store = state.store.clone();
     let res = tokio::task::spawn_blocking(move || {
-        with_reader_sync(&readers, &db, |reader| {
+        store.with_reader(|reader| {
             reader.server_list().map_err(|e| {
                 (
                     RpcErrorCode::StoreError,
@@ -248,7 +247,7 @@ pub(crate) async fn handle_server_list(
 pub(crate) async fn handle_server_status(
     id: u64,
     params_val: Value,
-    state: &ServerState,
+    state: &DaemonState,
 ) -> RawFrame {
     let params: ServerStatusParams =
         match serde_json::from_value(params_val) {
@@ -262,11 +261,11 @@ pub(crate) async fn handle_server_status(
             }
         };
 
-    let db = state.meta_db_file.clone();
+    let store = state.store.clone();
     let sid = params.sid;
     let name = params.name;
     let res = tokio::task::spawn_blocking(move || {
-        resolve_server_row(&db, sid, name.as_deref())
+        resolve_server_row(&store, sid, name.as_deref())
     })
     .await;
 
@@ -274,7 +273,7 @@ pub(crate) async fn handle_server_status(
         Ok(Ok(row)) => {
             let (st, last_error) = state
                 .effective_server_state(row.id, &row.kind, row.state);
-            let conns = state.nntp.active_conns(&row.name);
+            let conns = state.nntp().active_conns(&row.name);
             let payload = ServerStatusResult {
                 sid: row.id,
                 kind: row.kind,
@@ -304,7 +303,7 @@ pub(crate) async fn handle_server_status(
 }
 
 fn submit_server_open_job(
-    state: Arc<ServerState>,
+    state: Arc<DaemonState>,
     row: ServerRow,
     resolved: ResolvedNntpServer,
 ) -> u64 {
@@ -318,7 +317,7 @@ fn submit_server_open_job(
         events,
         move |_job| async move {
             let sid = ServerId::new(sid_i64);
-            let pool = state.nntp.pool_for(&resolved);
+            let pool = state.nntp().pool_for(&resolved);
             match probe_nntp_server(&resolved, Some(&pool)).await {
                 Ok(rep) => {
                     let caps_val = json!({
@@ -336,7 +335,6 @@ fn submit_server_open_job(
                     });
                     let caps_json = caps_val.to_string();
                     let state_c = Arc::clone(&state);
-                    let db = state.meta_db_file.clone();
                     let fresh =
                         tokio::task::spawn_blocking(move || {
                             let _ = run_writer(&state_c, |w| {
@@ -346,11 +344,14 @@ fn submit_server_open_job(
                                 )?;
                                 w.update_server_caps(sid, &caps_json)
                             });
-                            open_or_init_reader(&db).ok().and_then(
-                                |r| {
-                                    r.server_by_id(sid).ok().flatten()
-                                },
-                            )
+                            state_c
+                                .store
+                                .with_reader(|r| {
+                                    r.server_by_id(sid)
+                                        .map_err(map_store_err)
+                                })
+                                .ok()
+                                .flatten()
                         })
                         .await
                         .ok()
@@ -399,14 +400,14 @@ fn submit_server_open_job(
 
 /// Submit a singleflight `LIST ACTIVE` refresh job for `row`.
 pub(crate) fn submit_server_active_job(
-    state: Arc<ServerState>,
+    state: Arc<DaemonState>,
     row: ServerRow,
     resolved_override: Option<ResolvedNntpServer>,
 ) -> Result<u64, (RpcErrorCode, String)> {
     let resolved = match resolved_override {
         Some(r) => r,
         None => state
-            .nntp
+            .nntp()
             .resolve_nntp_server(&row.name, Some(&row.config))
             .map_err(|e| (map_sync_err_code(&e), e.to_string()))?,
     };
@@ -420,7 +421,7 @@ pub(crate) fn submit_server_active_job(
         None,
         events,
         move |_job| async move {
-            let pool = state.nntp.pool_for(&resolved);
+            let pool = state.nntp().pool_for(&resolved);
             state.events.emit_sync_progress(
                 SyncProgressEvent {
                     server: srv_name.clone(),
@@ -441,18 +442,18 @@ pub(crate) fn submit_server_active_job(
             {
                 Ok(rep) => {
                     let discovered = rep.groups_discovered;
-                    let db = state.meta_db_file.clone();
+                    let store = state.store.clone();
                     let fresh =
                         tokio::task::spawn_blocking(move || {
-                            open_or_init_reader(&db).ok().and_then(
-                                |r| {
+                            store
+                                .with_reader(|r| {
                                     r.server_by_id(ServerId::new(
                                         sid_i64,
                                     ))
-                                    .ok()
-                                    .flatten()
-                                },
-                            )
+                                    .map_err(map_store_err)
+                                })
+                                .ok()
+                                .flatten()
                         })
                         .await
                         .ok()
@@ -504,7 +505,7 @@ pub(crate) fn submit_server_active_job(
 pub(crate) async fn handle_server_open(
     id: u64,
     params_val: Value,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
 ) -> RawFrame {
     let params: ServerOpenParams =
         match serde_json::from_value(params_val) {
@@ -518,28 +519,32 @@ pub(crate) async fn handle_server_open(
             }
         };
 
-    let db = state.meta_db_file.clone();
+    let store = state.store.clone();
     let targets_res = if params.all {
         tokio::task::spawn_blocking(move || {
-            let reader = open_or_init_reader(&db)?;
-            let all = reader.server_list().map_err(|e| {
-                (
-                    RpcErrorCode::StoreError,
-                    format!("server.list failed: {e}"),
-                )
-            })?;
-            Ok::<_, (RpcErrorCode, String)>(
-                all.into_iter()
+            store.with_reader(|reader| {
+                let all = reader.server_list().map_err(|e| {
+                    (
+                        RpcErrorCode::StoreError,
+                        format!("server.list failed: {e}"),
+                    )
+                })?;
+                Ok(all
+                    .into_iter()
                     .filter(|s| s.kind != "local" && !s.ephemeral)
-                    .collect::<Vec<_>>(),
-            )
+                    .collect::<Vec<_>>())
+            })
         })
         .await
     } else {
         let sid = params.sid;
         let name = params.name;
         tokio::task::spawn_blocking(move || {
-            Ok(vec![resolve_server_row(&db, sid, name.as_deref())?])
+            Ok(vec![resolve_server_row(
+                &store,
+                sid,
+                name.as_deref(),
+            )?])
         })
         .await
     };
@@ -600,7 +605,7 @@ pub(crate) async fn handle_server_open(
             continue;
         }
         let resolved = match state
-            .nntp
+            .nntp()
             .resolve_nntp_server(&row.name, Some(&row.config))
         {
             Ok(r) => r,
@@ -650,7 +655,7 @@ pub(crate) async fn handle_server_open(
 pub(crate) async fn handle_server_close(
     id: u64,
     params_val: Value,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
 ) -> RawFrame {
     let params: ServerCloseParams =
         match serde_json::from_value(params_val) {
@@ -664,28 +669,32 @@ pub(crate) async fn handle_server_close(
             }
         };
 
-    let db = state.meta_db_file.clone();
+    let store = state.store.clone();
     let targets_res = if params.remove_denials || params.all {
         tokio::task::spawn_blocking(move || {
-            let reader = open_or_init_reader(&db)?;
-            let all = reader.server_list().map_err(|e| {
-                (
-                    RpcErrorCode::StoreError,
-                    format!("server.list failed: {e}"),
-                )
-            })?;
-            Ok::<_, (RpcErrorCode, String)>(
-                all.into_iter()
+            store.with_reader(|reader| {
+                let all = reader.server_list().map_err(|e| {
+                    (
+                        RpcErrorCode::StoreError,
+                        format!("server.list failed: {e}"),
+                    )
+                })?;
+                Ok(all
+                    .into_iter()
                     .filter(|s| s.kind != "local")
-                    .collect::<Vec<_>>(),
-            )
+                    .collect::<Vec<_>>())
+            })
         })
         .await
     } else {
         let sid = params.sid;
         let name = params.name;
         tokio::task::spawn_blocking(move || {
-            Ok(vec![resolve_server_row(&db, sid, name.as_deref())?])
+            Ok(vec![resolve_server_row(
+                &store,
+                sid,
+                name.as_deref(),
+            )?])
         })
         .await
     };
@@ -770,7 +779,7 @@ pub(crate) async fn handle_server_close(
     };
 
     for row in &targets {
-        state.nntp.evict_server(&row.name);
+        state.nntp().evict_server(&row.name);
     }
 
     let ids: Vec<ServerId> =
@@ -827,7 +836,7 @@ pub(crate) async fn handle_server_close(
 pub(crate) async fn handle_server_browse(
     id: u64,
     params_val: Value,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
 ) -> RawFrame {
     let params: ServerBrowseParams =
         match serde_json::from_value(params_val) {
@@ -879,7 +888,7 @@ pub(crate) async fn handle_server_browse(
             auto_active_interval_secs: None,
             auth: None,
         };
-        let general = state.nntp.config().general;
+        let general = state.nntp().config().general;
         let fname =
             sanitize_foreign_name(host_raw, srv_cfg.effective_port());
         if let Err(err) = srv_cfg.validate(&fname, &general) {
@@ -906,7 +915,6 @@ pub(crate) async fn handle_server_browse(
         let redacted = resolved.redacted_config_json.clone();
         let ephemeral_flag = params.ephemeral.unwrap_or(true);
         let state_w = Arc::clone(state);
-        let db_read = state.meta_db_file.clone();
         let fname_c = fname.clone();
         let created = tokio::task::spawn_blocking(move || {
             let sid = run_writer(&state_w, |w| {
@@ -917,21 +925,24 @@ pub(crate) async fn handle_server_browse(
                     ephemeral_flag,
                 )
             })?;
-            let reader = open_or_init_reader(&db_read)?;
-            reader
-                .server_by_id(sid)
-                .map_err(|e| {
-                    (
-                        RpcErrorCode::StoreError,
-                        format!("foreign server load failed: {e}"),
-                    )
-                })?
-                .ok_or_else(|| {
-                    (
-                        RpcErrorCode::StoreError,
-                        "foreign server disappeared".to_owned(),
-                    )
-                })
+            state_w.store.with_reader(|reader| {
+                reader
+                    .server_by_id(sid)
+                    .map_err(|e| {
+                        (
+                            RpcErrorCode::StoreError,
+                            format!(
+                                "foreign server load failed: {e}"
+                            ),
+                        )
+                    })?
+                    .ok_or_else(|| {
+                        (
+                            RpcErrorCode::StoreError,
+                            "foreign server disappeared".to_owned(),
+                        )
+                    })
+            })
         })
         .await;
         resolved_override = Some(resolved);
@@ -954,11 +965,11 @@ pub(crate) async fn handle_server_browse(
             }
         }
     } else {
-        let db = state.meta_db_file.clone();
+        let store = state.store.clone();
         let sid = params.sid;
         let name = params.name.clone();
         match tokio::task::spawn_blocking(move || {
-            resolve_server_row(&db, sid, name.as_deref())
+            resolve_server_row(&store, sid, name.as_deref())
         })
         .await
         {
@@ -1020,7 +1031,7 @@ pub(crate) async fn handle_server_browse(
                 }
             }
         } else if !params.no_revalidate {
-            let pol = state.nntp.effective_policies(&row.name);
+            let pol = state.nntp().effective_policies(&row.name);
             let now_secs = now_unix_secs();
             let should_revalidate = match pol.active_refresh {
                 RefreshPolicy::Manual => false,
@@ -1036,7 +1047,7 @@ pub(crate) async fn handle_server_browse(
                 _ => false,
             };
             if should_revalidate {
-                if state.nntp.allows_background_auth(
+                if state.nntp().allows_background_auth(
                     &row.name,
                     Some(&row.config),
                 ) {
@@ -1054,13 +1065,12 @@ pub(crate) async fn handle_server_browse(
         }
     }
 
-    let db = state.meta_db_file.clone();
-    let readers = Arc::clone(&state.readers);
+    let store = state.store.clone();
     let sid = ServerId::new(row.id);
     let pat = params.pattern;
     let offset = params.offset;
     let page_res = tokio::task::spawn_blocking(move || {
-        with_reader_sync(&readers, &db, |reader| {
+        store.with_reader(|reader| {
             reader
                 .group_browse_page(sid, pat.as_deref(), offset, limit)
                 .map_err(|e| {
@@ -1120,12 +1130,12 @@ pub(crate) async fn handle_server_browse(
 pub(crate) async fn handle_server_reload(
     id: u64,
     _params_val: Value,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
 ) -> RawFrame {
     let cfg_path = state.config_file.clone();
     let state_c = Arc::clone(state);
     let res = tokio::task::spawn_blocking(move || {
-        let _ = state_c.nntp.reload_from_path(&cfg_path).map_err(
+        let _ = state_c.nntp().reload_from_path(&cfg_path).map_err(
             |e| {
                 (
                     RpcErrorCode::InvalidParams,
@@ -1133,9 +1143,9 @@ pub(crate) async fn handle_server_reload(
                 )
             },
         )?;
-        state_c.set_plugged(state_c.nntp.config().agent.plugged);
+        state_c.set_plugged(state_c.nntp().config().agent.plugged);
         let synced = run_writer(&state_c, |w| {
-            state_c.nntp.sync_servers_to_store(w).map_err(|e| {
+            state_c.nntp().sync_servers_to_store(w).map_err(|e| {
                 nnus_store::StoreError::InvalidInput(e.to_string())
             })
         })?;
@@ -1161,7 +1171,7 @@ pub(crate) async fn handle_server_reload(
 pub(crate) async fn handle_server_upsert(
     id: u64,
     params_val: Value,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
 ) -> RawFrame {
     let params: ServerUpsertParams =
         match serde_json::from_value(params_val) {
@@ -1284,7 +1294,7 @@ pub(crate) async fn handle_server_upsert(
 
     let state_c = Arc::clone(state);
     let res = tokio::task::spawn_blocking(move || {
-        let mut cfg = state_c.nntp.config();
+        let mut cfg = state_c.nntp().config();
         srv_cfg.validate(&name, &cfg.general).map_err(|e| {
             (RpcErrorCode::InvalidParams, e.to_string())
         })?;
@@ -1301,7 +1311,7 @@ pub(crate) async fn handle_server_upsert(
                 )
             },
         )?;
-        state_c.nntp.replace_config(cfg);
+        state_c.nntp().replace_config(cfg);
         let sid = run_writer(&state_c, |w| {
             let sid = w.upsert_server_config(
                 kind.as_str(),
@@ -1335,7 +1345,7 @@ pub(crate) async fn handle_server_upsert(
 pub(crate) async fn handle_server_copy(
     id: u64,
     params_val: Value,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
 ) -> RawFrame {
     let params: ServerCopyParams =
         match serde_json::from_value(params_val) {
@@ -1363,7 +1373,7 @@ pub(crate) async fn handle_server_copy(
     let from_opt = params.from;
     let res = tokio::task::spawn_blocking(move || {
         let src_row = resolve_server_row(
-            &state_c.meta_db_file,
+            &state_c.store,
             sid_opt,
             from_opt.as_deref(),
         )?;
@@ -1373,7 +1383,7 @@ pub(crate) async fn handle_server_copy(
                 "cannot copy built-in local server".to_owned(),
             ));
         }
-        let mut cfg = state_c.nntp.config();
+        let mut cfg = state_c.nntp().config();
         if cfg.servers.contains_key(&dest) {
             return Err((
                 RpcErrorCode::Conflict,
@@ -1425,7 +1435,7 @@ pub(crate) async fn handle_server_copy(
                 )
             },
         )?;
-        state_c.nntp.replace_config(cfg);
+        state_c.nntp().replace_config(cfg);
         let sid = run_writer(&state_c, |w| {
             let sid =
                 w.upsert_server_config(&kind_str, &dest, &redacted)?;
@@ -1456,7 +1466,7 @@ pub(crate) async fn handle_server_copy(
 pub(crate) async fn handle_server_remove(
     id: u64,
     params_val: Value,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
 ) -> RawFrame {
     let params: ServerRemoveParams =
         match serde_json::from_value(params_val) {
@@ -1476,7 +1486,7 @@ pub(crate) async fn handle_server_remove(
     let if_ephemeral = params.if_ephemeral;
     let res = tokio::task::spawn_blocking(move || {
         let row = resolve_server_row(
-            &state_c.meta_db_file,
+            &state_c.store,
             sid_opt,
             name_opt.as_deref(),
         )?;
@@ -1501,7 +1511,7 @@ pub(crate) async fn handle_server_remove(
                 w.delete_ephemeral_server_if_unsubscribed(sid)
             })?;
             if deleted_row {
-                state_c.nntp.evict_server(&row.name);
+                state_c.nntp().evict_server(&row.name);
                 state_c.clear_server_runtime_state(row.id);
                 state_c.notify_config_reload();
             }
@@ -1513,7 +1523,7 @@ pub(crate) async fn handle_server_remove(
             });
         }
 
-        let mut cfg = state_c.nntp.config();
+        let mut cfg = state_c.nntp().config();
         let removed_toml = if let Some(removed) =
             cfg.servers.remove(&row.name)
         {
@@ -1525,12 +1535,12 @@ pub(crate) async fn handle_server_remove(
                     )
                 },
             )?;
-            state_c.nntp.replace_config(cfg);
+            state_c.nntp().replace_config(cfg);
             Some(removed.to_toml_snippet().map_err(|e| {
                 (RpcErrorCode::InternalError, e.to_string())
             })?)
         } else {
-            state_c.nntp.evict_server(&row.name);
+            state_c.nntp().evict_server(&row.name);
             None
         };
 
@@ -1566,7 +1576,7 @@ pub(crate) async fn handle_server_remove(
 pub(crate) async fn handle_server_yank(
     id: u64,
     params_val: Value,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
 ) -> RawFrame {
     let params: ServerYankParams =
         match serde_json::from_value(params_val) {
@@ -1584,7 +1594,7 @@ pub(crate) async fn handle_server_yank(
     let toml_raw = params.toml;
     let state_c = Arc::clone(state);
     let res = tokio::task::spawn_blocking(move || {
-        let mut cfg = state_c.nntp.config();
+        let mut cfg = state_c.nntp().config();
         let restored = ServerConfig::parse_toml_snippet(
             &name,
             &toml_raw,
@@ -1611,7 +1621,7 @@ pub(crate) async fn handle_server_yank(
                 )
             },
         )?;
-        state_c.nntp.replace_config(cfg);
+        state_c.nntp().replace_config(cfg);
         let sid = run_writer(&state_c, |w| {
             let sid =
                 w.upsert_server_config(&kind_str, &name, &redacted)?;
@@ -1642,7 +1652,7 @@ pub(crate) async fn handle_server_yank(
 pub(crate) async fn handle_server_compact(
     id: u64,
     params_val: Value,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
 ) -> RawFrame {
     let params: ServerCompactParams =
         match serde_json::from_value(params_val) {
@@ -1661,7 +1671,7 @@ pub(crate) async fn handle_server_compact(
     let name_opt = params.name;
     let res = tokio::task::spawn_blocking(move || {
         let row = resolve_server_row(
-            &state_c.meta_db_file,
+            &state_c.store,
             sid_opt,
             name_opt.as_deref(),
         )?;
@@ -1688,7 +1698,7 @@ pub(crate) async fn handle_server_compact(
 pub(crate) async fn handle_group_bogus(
     id: u64,
     params_val: Value,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
 ) -> RawFrame {
     let params: GroupBogusParams =
         match serde_json::from_value(params_val) {
@@ -1702,40 +1712,41 @@ pub(crate) async fn handle_group_bogus(
             }
         };
 
-    let db = state.meta_db_file.clone();
+    let store = state.store.clone();
     let sid_filter = params.sid;
     let loaded = tokio::task::spawn_blocking(move || {
-        let reader = open_or_init_reader(&db)?;
-        let servers = reader.server_list().map_err(|e| {
-            (
-                RpcErrorCode::StoreError,
-                format!("server.list failed: {e}"),
-            )
-        })?;
-        let groups: Vec<_> = reader
-            .group_list_wire(1, LEVEL_SUBSCRIBED_MAX)
-            .map_err(|e| {
+        store.with_reader(|reader| {
+            let servers = reader.server_list().map_err(|e| {
                 (
                     RpcErrorCode::StoreError,
-                    format!("group list failed: {e}"),
-                )
-            })?
-            .into_iter()
-            .filter(|g| sid_filter.is_none_or(|s| g.server_id == s))
-            .collect();
-        let local_bogus = reader
-            .bogus_subscribed_groups(sid_filter.map(ServerId::new))
-            .map_err(|e| {
-                (
-                    RpcErrorCode::StoreError,
-                    format!("bogus group query failed: {e}"),
+                    format!("server.list failed: {e}"),
                 )
             })?;
-        Ok::<_, (RpcErrorCode, String)>((
-            servers,
-            groups,
-            local_bogus,
-        ))
+            let groups: Vec<_> = reader
+                .group_list_wire(1, LEVEL_SUBSCRIBED_MAX)
+                .map_err(|e| {
+                    (
+                        RpcErrorCode::StoreError,
+                        format!("group list failed: {e}"),
+                    )
+                })?
+                .into_iter()
+                .filter(|g| {
+                    sid_filter.is_none_or(|s| g.server_id == s)
+                })
+                .collect();
+            let local_bogus = reader
+                .bogus_subscribed_groups(
+                    sid_filter.map(ServerId::new),
+                )
+                .map_err(|e| {
+                    (
+                        RpcErrorCode::StoreError,
+                        format!("bogus group query failed: {e}"),
+                    )
+                })?;
+            Ok((servers, groups, local_bogus))
+        })
     })
     .await;
 

@@ -29,10 +29,11 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::debug;
 
+use crate::errors::map_store_err;
 use crate::events::EventHub;
-use crate::groups::{open_or_init_reader, submit_server_sync_job};
-use crate::server::ServerState;
+use crate::groups::submit_server_sync_job;
 use crate::servers::submit_server_active_job;
+use crate::state::DaemonState;
 
 /// Distinct categories of background server jobs coordinated by
 /// [`JobCoordinator`].
@@ -231,16 +232,15 @@ impl JobCoordinator {
 }
 
 async fn load_servers_snapshot(
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
 ) -> Vec<ServerRow> {
-    let db = state.meta_db_file.clone();
-    if !db.exists() {
+    if !state.db_path().exists() {
         return Vec::new();
     }
+    let store = state.store.clone();
     tokio::task::spawn_blocking(move || {
-        open_or_init_reader(&db)
-            .ok()
-            .and_then(|r| r.server_list().ok())
+        store
+            .with_reader(|r| r.server_list().map_err(map_store_err))
             .unwrap_or_default()
     })
     .await
@@ -248,7 +248,7 @@ async fn load_servers_snapshot(
 }
 
 async fn rebuild_schedule(
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
     prev: &HashMap<(i64, ServerJobKind), (u64, Instant)>,
 ) -> HashMap<(i64, ServerJobKind), (u64, Instant)> {
     let servers = load_servers_snapshot(state).await;
@@ -258,7 +258,7 @@ async fn rebuild_schedule(
         if srv.kind != "nntp" || srv.ephemeral {
             continue;
         }
-        let pol = state.nntp.effective_policies(&srv.name);
+        let pol = state.nntp().effective_policies(&srv.name);
         for (kind, interval) in [
             (
                 ServerJobKind::SyncOverview,
@@ -290,7 +290,7 @@ async fn rebuild_schedule(
 /// `auto_sync_interval_secs` and `auto_active_interval_secs` values
 /// are `0`.  Re-evaluates immediately whenever `reload_rx` ticks.
 pub(crate) fn spawn_periodic_scheduler(
-    state: Arc<ServerState>,
+    state: Arc<DaemonState>,
     mut reload_rx: watch::Receiver<u64>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
@@ -354,7 +354,7 @@ pub(crate) fn spawn_periodic_scheduler(
 }
 
 async fn fire_due_timers(
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
     schedule: &mut HashMap<(i64, ServerJobKind), (u64, Instant)>,
 ) {
     let now = Instant::now();
@@ -387,7 +387,7 @@ async fn fire_due_timers(
             continue;
         }
         if !state
-            .nntp
+            .nntp()
             .allows_background_auth(&srv.name, Some(&srv.config))
         {
             debug!(

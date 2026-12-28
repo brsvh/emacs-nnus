@@ -44,12 +44,9 @@ use nnus_sync::{
 use serde_json::Value;
 use tracing::warn;
 
-use crate::groups::{
-    emit_counts_for_groups, map_sync_err_code, open_or_init_reader,
-    with_reader_sync, with_writer_sync,
-};
+use crate::errors::{error_frame, map_sync_err_code, response_frame};
 use crate::jobs::ServerJobKind;
-use crate::server::{ServerState, error_frame, response_frame};
+use crate::state::DaemonState;
 
 fn category_to_wire(
     name: String,
@@ -71,7 +68,7 @@ fn category_to_wire(
 }
 
 fn build_policy_result(
-    state: &ServerState,
+    state: &DaemonState,
     cfg: &nnus_core::NnusConfig,
 ) -> AgentPolicyResult {
     let cats: Vec<AgentCategoryWire> = cfg
@@ -190,43 +187,47 @@ fn resolve_server_for_policy(
 }
 
 fn sync_group_agent_params(
-    state: &ServerState,
+    state: &DaemonState,
     cfg: &nnus_core::NnusConfig,
     group_ids: &[GroupId],
 ) {
     if group_ids.is_empty() {
         return;
     }
-    let db = state.meta_db_file.clone();
-    let Ok(reader) = open_or_init_reader(&db) else {
+    let Ok(updates) = state.store.with_reader(|reader| {
+        let mut updates: Vec<(GroupId, String)> = Vec::new();
+        for &gid in group_ids {
+            let Ok(Some(meta)) = reader.group_view_meta(gid) else {
+                continue;
+            };
+            let (cat_name, _) = cfg
+                .agent
+                .effective_category_for_group(&meta.group_name);
+            let existing = reader.group_params(gid).ok().flatten();
+            let mut obj = existing
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            if cat_name == DEFAULT_AGENT_CATEGORY {
+                obj.remove("agent_category");
+            } else {
+                obj.insert(
+                    "agent_category".to_owned(),
+                    Value::String(cat_name),
+                );
+            }
+            if let Ok(raw) =
+                serde_json::to_string(&Value::Object(obj))
+            {
+                updates.push((gid, raw));
+            }
+        }
+        Ok(updates)
+    }) else {
         return;
     };
-    let mut updates: Vec<(GroupId, String)> = Vec::new();
-    for &gid in group_ids {
-        let Ok(Some(meta)) = reader.group_view_meta(gid) else {
-            continue;
-        };
-        let (cat_name, _) =
-            cfg.agent.effective_category_for_group(&meta.group_name);
-        let existing = reader.group_params(gid).ok().flatten();
-        let mut obj = existing
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<Value>(s).ok())
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default();
-        if cat_name == DEFAULT_AGENT_CATEGORY {
-            obj.remove("agent_category");
-        } else {
-            obj.insert(
-                "agent_category".to_owned(),
-                Value::String(cat_name),
-            );
-        }
-        if let Ok(raw) = serde_json::to_string(&Value::Object(obj)) {
-            updates.push((gid, raw));
-        }
-    }
-    let _ = with_writer_sync(&state.writer, &db, |w| {
+    let _ = state.store.with_writer(|w| {
         for (gid, raw) in updates {
             w.set_group_params(gid, Some(&raw))?;
         }
@@ -238,7 +239,7 @@ fn sync_group_agent_params(
 pub(crate) async fn handle_article_persist(
     id: u64,
     params_val: Value,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
     session: &str,
     to_persistent: bool,
 ) -> RawFrame {
@@ -301,38 +302,31 @@ pub(crate) async fn handle_article_persist(
         .iter()
         .map(|&a| Aid::new(i64::from(a)))
         .collect();
-    let db = state.meta_db_file.clone();
+    let store = state.store.clone();
     let pers_dir = state.persistent_dir.clone();
     let cache_dir = state.cache_pack_dir.clone();
-    let writer_cell = Arc::clone(&state.writer);
-    let readers = Arc::clone(&state.readers);
     let aids_for_local = resolved_aids.clone();
 
     let local_res = tokio::task::spawn_blocking(move || {
-        with_writer_sync(&writer_cell, &db, |w| {
-            with_reader_sync(&readers, &db, |r| {
-                let eff_cache = r
-                    .cache_pack_dir_hint()
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| cache_dir.clone());
-                migrate_articles_pool(
-                    w,
-                    r,
-                    &aids_for_local,
-                    to_persistent,
-                    &pers_dir,
-                    &eff_cache,
+        store.with_writer_and_reader(|w, r| {
+            let eff_cache = r
+                .cache_pack_dir_hint()
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| cache_dir.clone());
+            migrate_articles_pool(
+                w,
+                r,
+                &aids_for_local,
+                to_persistent,
+                &pers_dir,
+                &eff_cache,
+            )
+            .map_err(|e| {
+                (
+                    map_sync_err_code(&e),
+                    format!("pool migration failed: {e}"),
                 )
-                .map_err(|e| {
-                    (
-                        map_sync_err_code(&e),
-                        format!("pool migration failed: {e}"),
-                    )
-                })
-            })
-            .map_err(|(_, msg)| {
-                nnus_store::StoreError::InvalidInput(msg)
             })
         })
     })
@@ -378,12 +372,11 @@ pub(crate) async fn handle_article_persist(
                     if row.mid.is_empty() {
                         continue;
                     }
-                    let db_l = st_bg.meta_db_file.clone();
-                    let readers_l = Arc::clone(&st_bg.readers);
+                    let store = st_bg.store.clone();
                     let aid = row.aid;
                     let srv_info =
                         tokio::task::spawn_blocking(move || {
-                            with_reader_sync(&readers_l, &db_l, |r| {
+                            store.with_reader(|r| {
                                 let Some((sid, sname, _, _)) = r
                                     .article_primary_group(aid)
                                     .map_err(|e| {
@@ -431,19 +424,19 @@ pub(crate) async fn handle_article_persist(
                         continue;
                     }
                     let Ok(resolved_srv) = st_bg
-                        .nntp
+                        .nntp()
                         .resolve_nntp_server(&sname, Some(&sconfig))
                     else {
                         continue;
                     };
-                    let pool = st_bg.nntp.pool_for(&resolved_srv);
+                    let pool = st_bg.nntp().pool_for(&resolved_srv);
                     if let Ok(
                         nnus_sync::ArticleDownload::Downloaded {
                             raw,
                             ..
                         },
                     ) = download_nntp_article_configured(
-                        &st_bg.reader_pool,
+                        st_bg.store.reader_pool(),
                         row.aid,
                         &resolved_srv,
                         Some(&pool),
@@ -460,14 +453,11 @@ pub(crate) async fn handle_article_persist(
                     .iter()
                     .filter_map(|(a, _)| u32::try_from(a.get()).ok())
                     .collect();
-                let db_s = st_bg.meta_db_file.clone();
+                let store_s = st_bg.store.clone();
                 let pers_dir_s = st_bg.persistent_dir.clone();
-                let writer_s = Arc::clone(&st_bg.writer);
-                let readers_s = Arc::clone(&st_bg.readers);
                 let (cnt, _) =
                     tokio::task::spawn_blocking(move || {
-                        with_writer_sync(&writer_s, &db_s, |w| {
-                            with_reader_sync(&readers_s, &db_s, |r| {
+                        store_s.with_writer_and_reader(|w, r| {
                             store_downloaded_persistent_articles(
                                 w,
                                 r,
@@ -482,10 +472,6 @@ pub(crate) async fn handle_article_persist(
                                     ),
                                 )
                             })
-                        })
-                        .map_err(|(_, msg)| {
-                            nnus_store::StoreError::InvalidInput(msg)
-                        })
                         })
                     })
                     .await
@@ -512,11 +498,10 @@ pub(crate) async fn handle_article_persist(
                 mig.skipped += 1;
                 continue;
             }
-            let db_l = state.meta_db_file.clone();
-            let readers_l = Arc::clone(&state.readers);
+            let store = state.store.clone();
             let aid = row.aid;
             let srv_info = tokio::task::spawn_blocking(move || {
-                with_reader_sync(&readers_l, &db_l, |r| {
+                store.with_reader(|r| {
                     let Some((sid, sname, _, _)) = r
                         .article_primary_group(aid)
                         .map_err(|e| {
@@ -557,7 +542,7 @@ pub(crate) async fn handle_article_persist(
             }
 
             let resolved_srv = match state
-                .nntp
+                .nntp()
                 .resolve_nntp_server(&sname, Some(&sconfig))
             {
                 Ok(s) => s,
@@ -567,9 +552,9 @@ pub(crate) async fn handle_article_persist(
                 }
             };
 
-            let pool = state.nntp.pool_for(&resolved_srv);
+            let pool = state.nntp().pool_for(&resolved_srv);
             match download_nntp_article_configured(
-                &state.reader_pool,
+                state.store.reader_pool(),
                 row.aid,
                 &resolved_srv,
                 Some(&pool),
@@ -593,30 +578,21 @@ pub(crate) async fn handle_article_persist(
                 .iter()
                 .filter_map(|(a, _)| u32::try_from(a.get()).ok())
                 .collect();
-            let db_s = state.meta_db_file.clone();
+            let store_s = state.store.clone();
             let pers_dir_s = state.persistent_dir.clone();
-            let writer_s = Arc::clone(&state.writer);
-            let readers_s = Arc::clone(&state.readers);
             let stored = tokio::task::spawn_blocking(move || {
-                with_writer_sync(&writer_s, &db_s, |w| {
-                    with_reader_sync(&readers_s, &db_s, |r| {
-                        store_downloaded_persistent_articles(
-                            w,
-                            r,
-                            &downloaded,
-                            &pers_dir_s,
+                store_s.with_writer_and_reader(|w, r| {
+                    store_downloaded_persistent_articles(
+                        w,
+                        r,
+                        &downloaded,
+                        &pers_dir_s,
+                    )
+                    .map_err(|e| {
+                        (
+                            map_sync_err_code(&e),
+                            format!("store persistent failed: {e}"),
                         )
-                        .map_err(|e| {
-                            (
-                                map_sync_err_code(&e),
-                                format!(
-                                    "store persistent failed: {e}"
-                                ),
-                            )
-                        })
-                    })
-                    .map_err(|(_, msg)| {
-                        nnus_store::StoreError::InvalidInput(msg)
                     })
                 })
             })
@@ -684,7 +660,7 @@ pub(crate) async fn handle_article_persist(
 pub(crate) async fn handle_agent_policy(
     id: u64,
     params_val: Value,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
 ) -> RawFrame {
     let params: AgentPolicyParams =
         match serde_json::from_value(params_val) {
@@ -700,20 +676,20 @@ pub(crate) async fn handle_agent_policy(
 
     match params.op {
         AgentPolicyOpWire::List => {
-            let cfg = state.nntp.config();
+            let cfg = state.nntp().config();
             let res = build_policy_result(state, &cfg);
             response_frame(id, &res, Vec::new())
         }
         AgentPolicyOpWire::SetPlugged => {
             let next = params.plugged.unwrap_or(!state.is_plugged());
             state.set_plugged(next);
-            let mut cfg = state.nntp.config();
+            let mut cfg = state.nntp().config();
             cfg.agent.plugged = next;
             if !next {
                 for name in cfg.servers.keys() {
-                    state.nntp.evict_server(name);
+                    state.nntp().evict_server(name);
                 }
-                state.nntp.evict_all_idle();
+                state.nntp().evict_all_idle();
             }
             let cfg_file = state.config_file.clone();
             let cfg_w = cfg.clone();
@@ -730,19 +706,18 @@ pub(crate) async fn handle_agent_policy(
                     format!("failed saving config.toml: {err}"),
                 );
             }
-            state.nntp.replace_config(cfg.clone());
+            state.nntp().replace_config(cfg.clone());
             state.notify_config_reload();
             let res = build_policy_result(state, &cfg);
             response_frame(id, &res, Vec::new())
         }
         AgentPolicyOpWire::SetServerOffline => {
-            let db = state.meta_db_file.clone();
-            let readers = Arc::clone(&state.readers);
+            let store = state.store.clone();
             let sid_p = params.sid;
             let srv_p = params.server.clone();
             let grps_p = params.groups.clone();
             let srv_res = tokio::task::spawn_blocking(move || {
-                with_reader_sync(&readers, &db, |r| {
+                store.with_reader(|r| {
                     resolve_server_for_policy(
                         r,
                         sid_p,
@@ -785,13 +760,12 @@ pub(crate) async fn handle_agent_policy(
             let next_rt_state =
                 if next_offline { "offline" } else { "closed" };
             if next_offline {
-                state.nntp.evict_server(&srv.name);
+                state.nntp().evict_server(&srv.name);
             }
-            let db_w = state.meta_db_file.clone();
-            let writer_c = Arc::clone(&state.writer);
+            let store = state.store.clone();
             let sid = ServerId::new(srv.id);
             let upd = tokio::task::spawn_blocking(move || {
-                with_writer_sync(&writer_c, &db_w, |w| {
+                store.with_writer(|w| {
                     w.update_server_state(sid, next_db_state)
                 })
             })
@@ -816,7 +790,7 @@ pub(crate) async fn handle_agent_policy(
                 next_rt_state,
                 None,
             );
-            let cfg = state.nntp.config();
+            let cfg = state.nntp().config();
             let mut res = build_policy_result(state, &cfg);
             res.sid = Some(srv.id);
             res.server_state = Some(next_rt_state.to_owned());
@@ -825,12 +799,11 @@ pub(crate) async fn handle_agent_policy(
         AgentPolicyOpWire::ServerEnroll
         | AgentPolicyOpWire::ServerRemove => {
             let enroll = params.op == AgentPolicyOpWire::ServerEnroll;
-            let db = state.meta_db_file.clone();
-            let readers = Arc::clone(&state.readers);
+            let store = state.store.clone();
             let sid_p = params.sid;
             let srv_p = params.server.clone();
             let srv_res = tokio::task::spawn_blocking(move || {
-                with_reader_sync(&readers, &db, |r| {
+                store.with_reader(|r| {
                     resolve_server_for_policy(
                         r,
                         sid_p,
@@ -861,7 +834,7 @@ pub(crate) async fn handle_agent_policy(
                         .to_owned(),
                 );
             }
-            let mut cfg = state.nntp.config();
+            let mut cfg = state.nntp().config();
             if enroll {
                 cfg.agent.enroll_server(&srv.name);
             } else {
@@ -889,7 +862,7 @@ pub(crate) async fn handle_agent_policy(
                     format!("failed saving config.toml: {err}"),
                 );
             }
-            state.nntp.replace_config(cfg.clone());
+            state.nntp().replace_config(cfg.clone());
             state.notify_config_reload();
             let mut res = build_policy_result(state, &cfg);
             res.sid = Some(srv.id);
@@ -915,7 +888,7 @@ pub(crate) async fn handle_agent_policy(
                     err.to_string(),
                 );
             }
-            let mut cfg = state.nntp.config();
+            let mut cfg = state.nntp().config();
             let mut entry = cfg
                 .agent
                 .categories
@@ -996,7 +969,7 @@ pub(crate) async fn handle_agent_policy(
                     format!("failed saving config.toml: {err}"),
                 );
             }
-            state.nntp.replace_config(cfg.clone());
+            state.nntp().replace_config(cfg.clone());
             state.notify_config_reload();
             let res = build_policy_result(state, &cfg);
             response_frame(id, &res, Vec::new())
@@ -1034,7 +1007,7 @@ pub(crate) async fn handle_agent_policy(
                     err.to_string(),
                 );
             }
-            let mut cfg = state.nntp.config();
+            let mut cfg = state.nntp().config();
             let all = cfg.agent.all_categories_with_default();
             let Some(mut copied) = all.get(src_name).cloned() else {
                 return error_frame(
@@ -1060,7 +1033,7 @@ pub(crate) async fn handle_agent_policy(
                     format!("failed saving config.toml: {err}"),
                 );
             }
-            state.nntp.replace_config(cfg.clone());
+            state.nntp().replace_config(cfg.clone());
             state.notify_config_reload();
             let res = build_policy_result(state, &cfg);
             response_frame(id, &res, Vec::new())
@@ -1086,7 +1059,7 @@ pub(crate) async fn handle_agent_policy(
                         .to_owned(),
                 );
             }
-            let mut cfg = state.nntp.config();
+            let mut cfg = state.nntp().config();
             if cfg.agent.categories.remove(cat_name).is_none() {
                 return error_frame(
                     Some(id),
@@ -1109,7 +1082,7 @@ pub(crate) async fn handle_agent_policy(
                     format!("failed saving config.toml: {err}"),
                 );
             }
-            state.nntp.replace_config(cfg.clone());
+            state.nntp().replace_config(cfg.clone());
             state.notify_config_reload();
             let res = build_policy_result(state, &cfg);
             response_frame(id, &res, Vec::new())
@@ -1149,8 +1122,7 @@ pub(crate) async fn handle_agent_policy(
                     "groups must not be empty".to_owned(),
                 );
             }
-            let db = state.meta_db_file.clone();
-            let readers = Arc::clone(&state.readers);
+            let store = state.store.clone();
             let gids: Vec<GroupId> = params
                 .groups
                 .iter()
@@ -1158,7 +1130,7 @@ pub(crate) async fn handle_agent_policy(
                 .collect();
             let gids_q = gids.clone();
             let names_res = tokio::task::spawn_blocking(move || {
-                with_reader_sync(&readers, &db, |r| {
+                store.with_reader(|r| {
                     let mut out = Vec::with_capacity(gids_q.len());
                     for gid in gids_q {
                         if let Some(meta) =
@@ -1189,7 +1161,7 @@ pub(crate) async fn handle_agent_policy(
                     );
                 }
             };
-            let mut cfg = state.nntp.config();
+            let mut cfg = state.nntp().config();
             for (_, gname) in &resolved_groups {
                 if assign {
                     cfg.agent.assign_group(&cat_name, gname);
@@ -1212,7 +1184,7 @@ pub(crate) async fn handle_agent_policy(
                     format!("failed saving config.toml: {err}"),
                 );
             }
-            state.nntp.replace_config(cfg.clone());
+            state.nntp().replace_config(cfg.clone());
             state.notify_config_reload();
             let state_p = Arc::clone(state);
             let cfg_p = cfg.clone();
@@ -1239,7 +1211,7 @@ pub(crate) async fn handle_agent_policy(
                         .to_owned(),
                 );
             }
-            let cfg = state.nntp.config();
+            let cfg = state.nntp().config();
             let mut res = build_policy_result(state, &cfg);
             res.synced_flags = 0;
             response_frame(id, &res, Vec::new())
@@ -1301,7 +1273,7 @@ fn select_policy_aids(
 }
 
 async fn execute_agent_fetch_plan(
-    state: Arc<ServerState>,
+    state: Arc<DaemonState>,
     plan: Vec<PlannedGroupFetch>,
 ) -> Result<usize, String> {
     let mut total_fetched = 0usize;
@@ -1312,18 +1284,17 @@ async fn execute_agent_fetch_plan(
             continue;
         }
         let resolved = state
-            .nntp
+            .nntp()
             .resolve_nntp_server(
                 &item.server_name,
                 Some(&item.server_config),
             )
             .map_err(|e| e.to_string())?;
-        let pool = state.nntp.pool_for(&resolved);
-        let db = state.meta_db_file.clone();
+        let pool = state.nntp().pool_for(&resolved);
+        let store = state.store.clone();
         let default_cache = state.cache_pack_dir.clone();
-        let readers = Arc::clone(&state.readers);
         let eff_cache = tokio::task::spawn_blocking(move || {
-            with_reader_sync(&readers, &db, |r| {
+            store.with_reader(|r| {
                 Ok(r.cache_pack_dir_hint()
                     .ok()
                     .flatten()
@@ -1351,7 +1322,7 @@ async fn execute_agent_fetch_plan(
         let writer = state.shared_writer().await?;
         let rep = fetch_nntp_bodies(
             &writer,
-            &state.reader_pool,
+            state.store.reader_pool(),
             &fetch_cfg,
         )
         .await
@@ -1369,15 +1340,13 @@ async fn execute_agent_fetch_plan(
             .iter()
             .filter_map(|a| u32::try_from(a.get()).ok())
             .collect();
-        let db_c = state.meta_db_file.clone();
-        let writer_c = Arc::clone(&state.writer);
-        let readers_c = Arc::clone(&state.readers);
+        let store = state.store.clone();
         let gid = item.group_id;
         let check_aids = item.aids.clone();
         let actually_fetched: Vec<u32> =
             tokio::task::spawn_blocking(move || {
-                let fetched_set: Vec<Aid> =
-                    with_reader_sync(&readers_c, &db_c, |r| {
+                let fetched_set: Vec<Aid> = store
+                    .with_reader(|r| {
                         let locs = r
                             .article_locs(&check_aids)
                             .unwrap_or_default();
@@ -1390,25 +1359,24 @@ async fn execute_agent_fetch_plan(
                     .unwrap_or_default();
                 let mut artnums = Vec::new();
                 if !fetched_set.is_empty() {
-                    let _ =
-                        with_reader_sync(&readers_c, &db_c, |r| {
-                            let cands = r
-                                .group_expiry_candidates(gid)
-                                .unwrap_or_default();
-                            let fset: HashSet<i64> = fetched_set
-                                .iter()
-                                .map(|a| a.get())
-                                .collect();
-                            for c in cands {
-                                if fset.contains(&c.aid.get()) {
-                                    artnums.push(c.artnum);
-                                }
+                    let _ = store.with_reader(|r| {
+                        let cands = r
+                            .group_expiry_candidates(gid)
+                            .unwrap_or_default();
+                        let fset: HashSet<i64> = fetched_set
+                            .iter()
+                            .map(|a| a.get())
+                            .collect();
+                        for c in cands {
+                            if fset.contains(&c.aid.get()) {
+                                artnums.push(c.artnum);
                             }
-                            Ok(())
-                        });
+                        }
+                        Ok(())
+                    });
                 }
                 if !artnums.is_empty() {
-                    let _ = with_writer_sync(&writer_c, &db_c, |w| {
+                    let _ = store.with_writer(|w| {
                         let _ = w.apply_marks(
                             gid,
                             artnums,
@@ -1452,7 +1420,7 @@ async fn execute_agent_fetch_plan(
     if !touched_groups.is_empty() {
         let gids: Vec<i64> =
             touched_groups.iter().map(|g| g.get()).collect();
-        emit_counts_for_groups(&state, &gids, true).await;
+        state.emit_counts_for_groups(&gids, true).await;
     }
     Ok(total_fetched)
 }
@@ -1461,7 +1429,7 @@ async fn execute_agent_fetch_plan(
 pub(crate) async fn handle_agent_fetch(
     id: u64,
     params_val: Value,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
     session: &str,
 ) -> RawFrame {
     let params: AgentFetchParams =
@@ -1488,7 +1456,7 @@ pub(crate) async fn handle_agent_fetch(
         );
     }
 
-    let cfg = state.nntp.config();
+    let cfg = state.nntp().config();
     let mut plan: Vec<PlannedGroupFetch> = Vec::new();
     let mut skipped_offline = 0usize;
 
@@ -1531,14 +1499,13 @@ pub(crate) async fn handle_agent_fetch(
             (g.get(), Vec::new(), None)
         };
 
-        let db = state.meta_db_file.clone();
-        let readers = Arc::clone(&state.readers);
+        let store = state.store.clone();
         let use_policy = params.targets.is_none()
             && !params.downloadable_only
             && !params.all;
         let agent_cfg = cfg.agent.clone();
         let resolved = tokio::task::spawn_blocking(move || {
-            with_reader_sync(&readers, &db, |r| {
+            store.with_reader(|r| {
                 let Some(meta) =
                     r.group_view_meta(GroupId::new(gid)).map_err(
                         |e| (RpcErrorCode::StoreError, e.to_string()),
@@ -1627,15 +1594,14 @@ pub(crate) async fn handle_agent_fetch(
             }
         }
     } else {
-        let db = state.meta_db_file.clone();
-        let readers = Arc::clone(&state.readers);
+        let store = state.store.clone();
         let explicit_gids = params.groups.clone();
         let session_mode = params.session;
         let agent_cfg = cfg.agent.clone();
         let state_check = Arc::clone(state);
 
         let planned = tokio::task::spawn_blocking(move || {
-            with_reader_sync(&readers, &db, |r| {
+            store.with_reader(|r| {
                 let servers: HashMap<i64, nnus_store::ServerRow> = r
                     .server_list()
                     .map_err(|e| {
@@ -1817,7 +1783,7 @@ pub(crate) async fn handle_agent_fetch(
 pub(crate) async fn handle_expire_run(
     id: u64,
     params_val: Value,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
 ) -> RawFrame {
     let params: ExpireRunParams =
         match serde_json::from_value(params_val) {
@@ -1844,41 +1810,35 @@ pub(crate) async fn handle_expire_run(
             nnus_sync::ExpireReport,
             (RpcErrorCode, String),
         > {
-            let db = st.meta_db_file.clone();
-            let agent = st.nntp.config().agent;
+            let agent = st.nntp().config().agent;
             let default_cache = st.cache_pack_dir.clone();
-            with_writer_sync(&st.writer, &db, |w| {
-                with_reader_sync(&st.readers, &db, |r| {
-                    let eff_cache = r
-                        .cache_pack_dir_hint()
-                        .ok()
-                        .flatten()
-                        .unwrap_or_else(|| default_cache.clone());
-                    run_local_expiry(
-                        w,
-                        r,
-                        &ExpireConfig {
-                            groups: target_groups.clone(),
-                            now: params.now,
-                            compact: params.compact,
-                            forget_headers: params.forget_headers,
-                            cache_dir: eff_cache,
-                            agent: agent.clone(),
-                            now_secs: None,
-                            cancel: Some(Arc::clone(
-                                &st.shutdown_flag,
-                            )),
-                        },
+            st.store.with_writer_and_reader(|w, r| {
+                let eff_cache = r
+                    .cache_pack_dir_hint()
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| default_cache.clone());
+                run_local_expiry(
+                    w,
+                    r,
+                    &ExpireConfig {
+                        groups: target_groups.clone(),
+                        now: params.now,
+                        compact: params.compact,
+                        forget_headers: params.forget_headers,
+                        cache_dir: eff_cache,
+                        agent: agent.clone(),
+                        now_secs: None,
+                        cancel: Some(Arc::clone(
+                            &st.workers.shutdown_flag,
+                        )),
+                    },
+                )
+                .map_err(|e| {
+                    (
+                        map_sync_err_code(&e),
+                        format!("expire failed: {e}"),
                     )
-                    .map_err(|e| {
-                        (
-                            map_sync_err_code(&e),
-                            format!("expire failed: {e}"),
-                        )
-                    })
-                })
-                .map_err(|(_, msg)| {
-                    nnus_store::StoreError::InvalidInput(msg)
                 })
             })
         }

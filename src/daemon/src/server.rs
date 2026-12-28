@@ -16,19 +16,15 @@
 //! Async Unix domain socket IPC server for `nnusd`.
 
 use std::collections::HashMap;
-use std::fmt;
 use std::fs;
-use std::future::Future;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use nnus_core::{Aid, GroupId};
-use nnus_index::SearchIndex;
 use nnus_mime::{
     DateFormatMode, DecodeOptions, HeaderDisplayMode, HeaderFoldMode,
     PartKind, QuoteHideMode, WashOptions, classify_raw,
@@ -41,18 +37,17 @@ use nnus_proto::{
     ArticlePartOpWire, ArticlePartParams, ArticlePartResult,
     ArticlePartWire, ArticleRawParams, ArticleRawResult,
     ArticleSaveFormatWire, ArticleThreadWire, ArticleWashWire,
-    ErrorBody, ErrorEnvelope, FrameHeader, FrameKind, HEADER_LEN,
-    HelloParams, HelloResult, MAX_BLOB_BYTES, PROTOCOL_VERSION,
-    PingMode, PingParams, PingResult, ProtoError, RawFrame,
-    RequestEnvelope, ResponseEnvelope, RpcErrorCode,
-    STAGE_THRESHOLD_BYTES, ServerStateEvent, WashDateModeWire,
-    WashHeaderFoldWire, WashQuoteHideWire, is_valid_session_id,
+    FrameHeader, FrameKind, HEADER_LEN, HelloParams, HelloResult,
+    MAX_BLOB_BYTES, PROTOCOL_VERSION, PingMode, PingParams,
+    PingResult, ProtoError, RawFrame, RequestEnvelope, RpcErrorCode,
+    STAGE_THRESHOLD_BYTES, WashDateModeWire, WashHeaderFoldWire,
+    WashQuoteHideWire, is_valid_session_id,
 };
 use nnus_store::{
-    MarkAction, SERVER_STATE_DISABLED, SERVER_STATE_ERROR,
-    SERVER_STATE_OFFLINE, StoreReader, StoreReaderPool, StoreWriter,
+    MarkAction, SERVER_STATE_DISABLED, SERVER_STATE_OFFLINE,
+    StoreReader,
 };
-use nnus_sync::NntpRuntime;
+use nnus_sync::{BackendHub, NntpRuntime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
@@ -62,1025 +57,23 @@ use tokio::sync::{
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
+use crate::errors::{error_frame, map_sync_err_code, response_frame};
 use crate::events::EventHub;
-use crate::groups::{
-    emit_counts_for_groups, handle_group_backfill,
-    handle_group_catchup, handle_group_describe, handle_group_kill,
-    handle_group_level, handle_group_list, handle_group_move,
-    handle_group_sort, handle_group_subscribe, handle_group_yank,
-    handle_sync_now, map_sync_err_code, with_reader_sync,
-    with_writer_sync,
-};
 use crate::jobs::{JobCoordinator, spawn_periodic_scheduler};
-use crate::lifecycle::{
-    handle_agent_fetch, handle_agent_policy, handle_article_persist,
-    handle_expire_run,
-};
-use crate::refer::handle_article_refer;
+use crate::rpc::{MethodRegistry, RequestContext};
 use crate::runtime::{DaemonPaths, InstanceLock};
 use crate::search::{
-    handle_search_query, handle_search_save,
     select_article_in_search_view, spawn_index_worker,
 };
-use crate::servers::{
-    handle_group_bogus, handle_server_browse, handle_server_close,
-    handle_server_compact, handle_server_copy, handle_server_list,
-    handle_server_open, handle_server_reload, handle_server_remove,
-    handle_server_status, handle_server_upsert, handle_server_yank,
-};
 use crate::stage::{StageManager, StagePinGuard};
-use crate::topics::{
-    handle_topic_create, handle_topic_delete, handle_topic_hide,
-    handle_topic_indent, handle_topic_list, handle_topic_move,
-    handle_topic_rename,
+use crate::state::{
+    DaemonState, MaintTask, RuntimePolicyState, StoreHandles,
+    WorkerHub,
 };
-use crate::views::{
-    ViewManager, handle_marks_apply, handle_view_close,
-    handle_view_limit_pop, handle_view_limit_push, handle_view_next,
-    handle_view_open, handle_view_process, handle_view_sort,
-    handle_view_thread, handle_view_window,
-};
+use crate::views::ViewManager;
 
 const MAX_CONCURRENT_SESSIONS: usize = 64;
 const MAX_IN_FLIGHT_PER_CONN: usize = 16;
-
-type HandlerFuture<'a> =
-    Pin<Box<dyn Future<Output = RawFrame> + Send + 'a>>;
-
-type MethodHandler = for<'a> fn(
-    RequestContext<'a>,
-    serde_json::Value,
-    Vec<u8>,
-) -> HandlerFuture<'a>;
-
-struct RequestContext<'a> {
-    id: u64,
-    state: &'a Arc<ServerState>,
-    session_id: &'a str,
-    stage_session: Option<&'a str>,
-}
-
-impl RequestContext<'_> {
-    const fn stage_session(&self) -> Option<&str> {
-        self.stage_session
-    }
-}
-
-struct MethodRegistry {
-    handlers: HashMap<&'static str, MethodHandler>,
-}
-
-impl fmt::Debug for MethodRegistry {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut names: Vec<&'static str> =
-            self.handlers.keys().copied().collect();
-        names.sort_unstable();
-        f.debug_struct("MethodRegistry")
-            .field("methods", &names)
-            .finish()
-    }
-}
-
-impl MethodRegistry {
-    fn new() -> Self {
-        Self {
-            handlers: HashMap::new(),
-        }
-    }
-
-    fn register(
-        &mut self,
-        method: &'static str,
-        handler: MethodHandler,
-    ) {
-        self.handlers.insert(method, handler);
-    }
-
-    fn get(&self, method: &str) -> Option<MethodHandler> {
-        self.handlers.get(method).copied()
-    }
-
-    fn default_registry() -> Self {
-        let mut reg = Self::new();
-        reg.register("hello", dispatch_hello);
-        reg.register("ping", dispatch_ping);
-        reg.register("stage.stats", dispatch_stage_stats);
-        reg.register("article.get", dispatch_article_get);
-        reg.register("article.raw", dispatch_article_raw);
-        reg.register("article.part", dispatch_article_part);
-        reg.register("article.refer", dispatch_article_refer);
-        reg.register("group.list", dispatch_group_list);
-        reg.register("group.describe", dispatch_group_describe);
-        reg.register("sync.now", dispatch_sync_now);
-        reg.register("group.backfill", dispatch_group_backfill);
-        reg.register("group.level", dispatch_group_level);
-        reg.register("group.subscribe", dispatch_group_subscribe);
-        reg.register("group.kill", dispatch_group_kill);
-        reg.register("group.yank", dispatch_group_yank);
-        reg.register("group.move", dispatch_group_move);
-        reg.register("group.sort", dispatch_group_sort);
-        reg.register("group.catchup", dispatch_group_catchup);
-        reg.register("topic.list", dispatch_topic_list);
-        reg.register("topic.create", dispatch_topic_create);
-        reg.register("topic.rename", dispatch_topic_rename);
-        reg.register("topic.delete", dispatch_topic_delete);
-        reg.register("topic.move", dispatch_topic_move);
-        reg.register("topic.indent", dispatch_topic_indent);
-        reg.register("topic.hide", dispatch_topic_hide);
-        reg.register("server.list", dispatch_server_list);
-        reg.register("server.status", dispatch_server_status);
-        reg.register("server.open", dispatch_server_open);
-        reg.register("server.close", dispatch_server_close);
-        reg.register("server.browse", dispatch_server_browse);
-        reg.register("server.reload", dispatch_server_reload);
-        reg.register("server.upsert", dispatch_server_upsert);
-        reg.register("server.copy", dispatch_server_copy);
-        reg.register("server.remove", dispatch_server_remove);
-        reg.register("server.yank", dispatch_server_yank);
-        reg.register("server.compact", dispatch_server_compact);
-        reg.register("group.bogus", dispatch_group_bogus);
-        reg.register("view.open", dispatch_view_open);
-        reg.register("view.window", dispatch_view_window);
-        reg.register("view.next", dispatch_view_next);
-        reg.register("view.close", dispatch_view_close);
-        reg.register("view.process", dispatch_view_process);
-        reg.register("view.limit.push", dispatch_view_limit_push);
-        reg.register("view.limit.pop", dispatch_view_limit_pop);
-        reg.register("view.thread", dispatch_view_thread);
-        reg.register("view.sort", dispatch_view_sort);
-        reg.register("marks.apply", dispatch_marks_apply);
-        reg.register("article.persist", dispatch_article_persist);
-        reg.register("article.unpersist", dispatch_article_unpersist);
-        reg.register("agent.policy", dispatch_agent_policy);
-        reg.register("agent.fetch", dispatch_agent_fetch);
-        reg.register("expire.run", dispatch_expire_run);
-        reg.register("search.query", dispatch_search_query);
-        reg.register("search.save", dispatch_search_save);
-        reg
-    }
-}
-
-fn dispatch_search_query<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_search_query(
-        ctx.id,
-        params,
-        ctx.state,
-        ctx.session_id,
-    ))
-}
-
-fn dispatch_search_save<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_search_save(ctx.id, params, ctx.state))
-}
-
-fn dispatch_article_persist<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_article_persist(
-        ctx.id,
-        params,
-        ctx.state,
-        ctx.session_id,
-        true,
-    ))
-}
-
-fn dispatch_article_unpersist<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_article_persist(
-        ctx.id,
-        params,
-        ctx.state,
-        ctx.session_id,
-        false,
-    ))
-}
-
-fn dispatch_agent_policy<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_agent_policy(ctx.id, params, ctx.state))
-}
-
-fn dispatch_agent_fetch<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_agent_fetch(
-        ctx.id,
-        params,
-        ctx.state,
-        ctx.session_id,
-    ))
-}
-
-fn dispatch_expire_run<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_expire_run(ctx.id, params, ctx.state))
-}
-
-fn dispatch_view_open<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_view_open(
-        ctx.id,
-        params,
-        ctx.state,
-        ctx.session_id,
-    ))
-}
-
-fn dispatch_view_window<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_view_window(
-        ctx.id,
-        params,
-        ctx.state,
-        ctx.session_id,
-    ))
-}
-
-fn dispatch_view_next<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_view_next(
-        ctx.id,
-        params,
-        ctx.state,
-        ctx.session_id,
-    ))
-}
-
-fn dispatch_view_close<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_view_close(
-        ctx.id,
-        params,
-        ctx.state,
-        ctx.session_id,
-    ))
-}
-
-fn dispatch_view_limit_push<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_view_limit_push(
-        ctx.id,
-        params,
-        ctx.state,
-        ctx.session_id,
-    ))
-}
-
-fn dispatch_view_limit_pop<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_view_limit_pop(
-        ctx.id,
-        params,
-        ctx.state,
-        ctx.session_id,
-    ))
-}
-
-fn dispatch_view_thread<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_view_thread(
-        ctx.id,
-        params,
-        ctx.state,
-        ctx.session_id,
-    ))
-}
-
-fn dispatch_view_sort<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_view_sort(
-        ctx.id,
-        params,
-        ctx.state,
-        ctx.session_id,
-    ))
-}
-
-fn dispatch_view_process<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_view_process(
-        ctx.id,
-        params,
-        ctx.state,
-        ctx.session_id,
-    ))
-}
-
-fn dispatch_marks_apply<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_marks_apply(
-        ctx.id,
-        params,
-        ctx.state,
-        ctx.session_id,
-    ))
-}
-
-fn dispatch_server_list<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_server_list(ctx.id, params, ctx.state))
-}
-
-fn dispatch_server_status<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_server_status(ctx.id, params, ctx.state))
-}
-
-fn dispatch_server_open<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_server_open(ctx.id, params, ctx.state))
-}
-
-fn dispatch_server_close<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_server_close(ctx.id, params, ctx.state))
-}
-
-fn dispatch_server_browse<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_server_browse(ctx.id, params, ctx.state))
-}
-
-fn dispatch_server_reload<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_server_reload(ctx.id, params, ctx.state))
-}
-
-fn dispatch_server_upsert<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_server_upsert(ctx.id, params, ctx.state))
-}
-
-fn dispatch_server_copy<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_server_copy(ctx.id, params, ctx.state))
-}
-
-fn dispatch_server_remove<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_server_remove(ctx.id, params, ctx.state))
-}
-
-fn dispatch_server_yank<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_server_yank(ctx.id, params, ctx.state))
-}
-
-fn dispatch_server_compact<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_server_compact(ctx.id, params, ctx.state))
-}
-
-fn dispatch_group_bogus<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_group_bogus(ctx.id, params, ctx.state))
-}
-
-fn dispatch_topic_list<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_topic_list(ctx.id, params, ctx.state))
-}
-
-fn dispatch_topic_create<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_topic_create(ctx.id, params, ctx.state))
-}
-
-fn dispatch_topic_rename<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_topic_rename(ctx.id, params, ctx.state))
-}
-
-fn dispatch_topic_delete<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_topic_delete(ctx.id, params, ctx.state))
-}
-
-fn dispatch_topic_move<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_topic_move(ctx.id, params, ctx.state))
-}
-
-fn dispatch_topic_indent<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_topic_indent(ctx.id, params, ctx.state))
-}
-
-fn dispatch_topic_hide<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_topic_hide(ctx.id, params, ctx.state))
-}
-
-fn dispatch_group_level<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_group_level(ctx.id, params, ctx.state))
-}
-
-fn dispatch_group_subscribe<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_group_subscribe(ctx.id, params, ctx.state))
-}
-
-fn dispatch_group_kill<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_group_kill(ctx.id, params, ctx.state))
-}
-
-fn dispatch_group_yank<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_group_yank(ctx.id, params, ctx.state))
-}
-
-fn dispatch_group_move<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_group_move(ctx.id, params, ctx.state))
-}
-
-fn dispatch_group_sort<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_group_sort(ctx.id, params, ctx.state))
-}
-
-fn dispatch_group_catchup<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_group_catchup(ctx.id, params, ctx.state))
-}
-
-fn dispatch_group_list<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_group_list(ctx.id, params, ctx.state))
-}
-
-fn dispatch_group_describe<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_group_describe(ctx.id, params, ctx.state))
-}
-
-fn dispatch_sync_now<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_sync_now(ctx.id, params, ctx.state))
-}
-
-fn dispatch_group_backfill<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(handle_group_backfill(ctx.id, params, ctx.state))
-}
-
-fn dispatch_hello<'a>(
-    ctx: RequestContext<'a>,
-    _params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(async move {
-        error_frame(
-            Some(ctx.id),
-            RpcErrorCode::InternalError,
-            "hello must be handled on the connection control loop"
-                .to_owned(),
-        )
-    })
-}
-
-fn dispatch_ping<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(async move {
-        let sess = ctx.stage_session().map(str::to_owned);
-        handle_ping(ctx.id, params, blob, ctx.state, sess.as_deref())
-            .await
-    })
-}
-
-fn dispatch_stage_stats<'a>(
-    ctx: RequestContext<'a>,
-    _params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(async move {
-        let stats = ctx.state.stage.stats();
-        response_frame(ctx.id, &stats, Vec::new())
-    })
-}
-
-fn dispatch_article_get<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(async move {
-        let sess_id = ctx.session_id.to_owned();
-        let stage_sess = ctx.stage_session().map(str::to_owned);
-        handle_article_get(
-            ctx.id,
-            params,
-            ctx.state,
-            &sess_id,
-            stage_sess.as_deref(),
-        )
-        .await
-    })
-}
-
-fn dispatch_article_raw<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(async move {
-        let sess = ctx.stage_session().map(str::to_owned);
-        handle_article_raw(ctx.id, params, ctx.state, sess.as_deref())
-            .await
-    })
-}
-
-fn dispatch_article_part<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(async move {
-        let sess_id = ctx.session_id.to_owned();
-        let stage_sess = ctx.stage_session().map(str::to_owned);
-        handle_article_part(
-            ctx.id,
-            params,
-            ctx.state,
-            &sess_id,
-            stage_sess.as_deref(),
-        )
-        .await
-    })
-}
-
-fn dispatch_article_refer<'a>(
-    ctx: RequestContext<'a>,
-    params: serde_json::Value,
-    _blob: Vec<u8>,
-) -> HandlerFuture<'a> {
-    Box::pin(async move {
-        let sess_id = ctx.session_id.to_owned();
-        handle_article_refer(ctx.id, params, ctx.state, &sess_id)
-            .await
-    })
-}
-
-pub(crate) type KillRing = Arc<StdMutex<Vec<Vec<(i64, i64)>>>>;
-
-pub(crate) struct MaintTask(Box<dyn FnOnce() + Send>);
-
-impl fmt::Debug for MaintTask {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("MaintTask")
-    }
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct ServerRuntimeInfo {
-    pub(crate) state: String,
-    pub(crate) last_error: Option<String>,
-}
-
-#[derive(Debug)]
-pub(crate) struct ServerState {
-    pub(crate) meta_db_file: PathBuf,
-    pub(crate) cache_pack_dir: PathBuf,
-    pub(crate) persistent_dir: PathBuf,
-    pub(crate) index_dir: PathBuf,
-    pub(crate) config_file: PathBuf,
-    pub(crate) stage: Arc<StageManager>,
-    pub(crate) restore_lock: Arc<AsyncMutex<()>>,
-    pub(crate) article_fetch_locks:
-        Arc<StdMutex<HashMap<i64, Weak<AsyncMutex<()>>>>>,
-    pub(crate) jobs: Arc<JobCoordinator>,
-    pub(crate) config_reload_tx: watch::Sender<u64>,
-    pub(crate) events: Arc<EventHub>,
-    pub(crate) writer: Arc<StdMutex<Option<Arc<StoreWriter>>>>,
-    pub(crate) readers: Arc<StdMutex<Vec<StoreReader>>>,
-    pub(crate) reader_pool: StoreReaderPool,
-    pub(crate) search_index: Arc<StdMutex<Option<Arc<SearchIndex>>>>,
-    pub(crate) index_wakeup:
-        Arc<(StdMutex<bool>, std::sync::Condvar)>,
-    pub(crate) shutdown_flag: Arc<AtomicBool>,
-    pub(crate) maint_tx:
-        StdMutex<Option<std::sync::mpsc::SyncSender<MaintTask>>>,
-    pub(crate) kill_ring: KillRing,
-    pub(crate) show_empty_topics: Arc<AtomicBool>,
-    pub(crate) plugged: Arc<AtomicBool>,
-    pub(crate) nntp: Arc<NntpRuntime>,
-    pub(crate) server_rt:
-        Arc<StdMutex<HashMap<i64, ServerRuntimeInfo>>>,
-    pub(crate) views: Arc<ViewManager>,
-    registry: MethodRegistry,
-}
-
-impl ServerState {
-    #[cfg(test)]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "test fixture constructs full ServerState"
-    )]
-    pub(crate) fn new_for_tests(
-        meta_db_file: PathBuf,
-        cache_pack_dir: PathBuf,
-        config_file: PathBuf,
-        stage: Arc<StageManager>,
-        restore_lock: Arc<AsyncMutex<()>>,
-        jobs: Arc<JobCoordinator>,
-        config_reload_tx: watch::Sender<u64>,
-        events: Arc<EventHub>,
-    ) -> Self {
-        let base =
-            meta_db_file.parent().unwrap_or_else(|| Path::new("."));
-        let persistent_dir = base.join("persistent");
-        let index_dir = base.join("index");
-        let reader_pool =
-            StoreReaderPool::new(meta_db_file.clone(), 16);
-        Self {
-            meta_db_file,
-            cache_pack_dir,
-            persistent_dir,
-            index_dir,
-            config_file,
-            stage,
-            restore_lock,
-            article_fetch_locks: Arc::new(StdMutex::new(
-                HashMap::new(),
-            )),
-            jobs,
-            config_reload_tx,
-            events,
-            writer: Arc::new(StdMutex::new(None)),
-            readers: Arc::new(StdMutex::new(Vec::new())),
-            reader_pool,
-            search_index: Arc::new(StdMutex::new(None)),
-            index_wakeup: Arc::new((
-                StdMutex::new(false),
-                std::sync::Condvar::new(),
-            )),
-            shutdown_flag: Arc::new(AtomicBool::new(false)),
-            maint_tx: StdMutex::new(None),
-            kill_ring: Arc::new(StdMutex::new(Vec::new())),
-            show_empty_topics: Arc::new(AtomicBool::new(true)),
-            plugged: Arc::new(AtomicBool::new(true)),
-            nntp: Arc::new(NntpRuntime::new(
-                nnus_core::NnusConfig::default(),
-            )),
-            server_rt: Arc::new(StdMutex::new(HashMap::new())),
-            views: Arc::new(ViewManager::new()),
-            registry: MethodRegistry::default_registry(),
-        }
-    }
-    pub(crate) async fn shared_writer(
-        &self,
-    ) -> Result<StoreWriter, String> {
-        let slot = Arc::clone(&self.writer);
-        let db = self.meta_db_file.clone();
-        let arc_w = tokio::task::spawn_blocking(move || {
-            crate::groups::get_or_open_writer(&slot, &db)
-        })
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|(_, msg)| msg)?;
-        Ok((*arc_w).clone())
-    }
-
-    pub(crate) fn notify_index_dirty(&self) {
-        let (lock, cvar) = &*self.index_wakeup;
-        if let Ok(mut dirty) = lock.lock() {
-            *dirty = true;
-            cvar.notify_one();
-        }
-    }
-
-    /// Run a heavy maintenance closure (expiry/compaction) on the
-    /// dedicated `nnus-maint-worker` OS thread instead of Tokio's
-    /// foreground `spawn_blocking` pool.
-    pub(crate) async fn run_on_maint_worker<F, T>(
-        &self,
-        f: F,
-    ) -> Result<T, String>
-    where
-        F: FnOnce() -> T + Send + 'static,
-        T: Send + 'static,
-    {
-        let tx_opt = match self.maint_tx.lock() {
-            Ok(g) => g.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        };
-        if let Some(tx) = tx_opt {
-            let (rtx, rrx) = tokio::sync::oneshot::channel();
-            let job = MaintTask(Box::new(move || {
-                let _ = rtx.send(f());
-            }));
-            let sent = tokio::task::spawn_blocking(move || {
-                tx.send(job).is_ok()
-            })
-            .await
-            .unwrap_or(false);
-            if !sent {
-                return Err("maintenance worker closed".to_owned());
-            }
-            rrx.await
-                .map_err(|_| "maintenance worker stopped".to_owned())
-        } else {
-            tokio::task::spawn_blocking(f)
-                .await
-                .map_err(|e| format!("maintenance task failed: {e}"))
-        }
-    }
-    pub(crate) fn notify_config_reload(&self) {
-        self.config_reload_tx.send_modify(|v| {
-            *v = v.wrapping_add(1);
-        });
-    }
-    pub(crate) fn is_plugged(&self) -> bool {
-        self.plugged.load(std::sync::atomic::Ordering::Acquire)
-    }
-    pub(crate) fn set_plugged(&self, plugged: bool) {
-        self.plugged
-            .store(plugged, std::sync::atomic::Ordering::Release);
-    }
-    pub(crate) fn effective_server_state(
-        &self,
-        sid: i64,
-        kind: &str,
-        db_state: i64,
-    ) -> (String, Option<String>) {
-        if kind == "local" {
-            return ("opened".to_owned(), None);
-        }
-        let guard = match self.server_rt.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if let Some(info) = guard.get(&sid) {
-            return (info.state.clone(), info.last_error.clone());
-        }
-        let st = match db_state {
-            SERVER_STATE_DISABLED => "denied",
-            SERVER_STATE_OFFLINE => "offline",
-            SERVER_STATE_ERROR => "error",
-            _ => "closed",
-        };
-        (st.to_owned(), None)
-    }
-
-    pub(crate) fn is_server_denied(
-        &self,
-        sid: i64,
-        db_state: i64,
-    ) -> bool {
-        let guard = match self.server_rt.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if let Some(info) = guard.get(&sid) {
-            return info.state == "denied";
-        }
-        db_state == SERVER_STATE_DISABLED
-    }
-
-    pub(crate) fn is_server_explicitly_offline(
-        &self,
-        sid: i64,
-        db_state: i64,
-    ) -> bool {
-        let guard = match self.server_rt.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if let Some(info) = guard.get(&sid) {
-            return info.state == "offline";
-        }
-        db_state == SERVER_STATE_OFFLINE
-    }
-
-    pub(crate) fn is_server_network_blocked(
-        &self,
-        sid: i64,
-        db_state: i64,
-    ) -> bool {
-        !self.is_plugged()
-            || self.is_server_denied(sid, db_state)
-            || self.is_server_explicitly_offline(sid, db_state)
-    }
-
-    pub(crate) fn set_server_runtime_state(
-        &self,
-        sid: i64,
-        state: &str,
-        last_error: Option<String>,
-    ) {
-        self.set_server_runtime_state_with_meta(
-            sid, state, last_error, None, None, None,
-        );
-    }
-
-    pub(crate) fn set_server_runtime_state_with_meta(
-        &self,
-        sid: i64,
-        state: &str,
-        last_error: Option<String>,
-        groups: Option<i64>,
-        caps: Option<serde_json::Value>,
-        active_fetched: Option<i64>,
-    ) {
-        {
-            let mut guard = match self.server_rt.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            guard.insert(
-                sid,
-                ServerRuntimeInfo {
-                    state: state.to_owned(),
-                    last_error: last_error.clone(),
-                },
-            );
-        }
-        self.events.emit_server_state(ServerStateEvent {
-            sid,
-            state: state.to_owned(),
-            error: last_error,
-            groups,
-            caps,
-            active_fetched,
-        });
-    }
-
-    pub(crate) fn clear_server_runtime_state(&self, sid: i64) {
-        let mut guard = match self.server_rt.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        guard.remove(&sid);
-    }
-
-    pub(crate) fn article_fetch_lock(
-        &self,
-        aid: Aid,
-    ) -> Arc<AsyncMutex<()>> {
-        let mut guard = match self.article_fetch_locks.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if let Some(weak) = guard.get(&aid.get())
-            && let Some(lock) = weak.upgrade()
-        {
-            return lock;
-        }
-        if guard.len() > 256 {
-            guard.retain(|_, w| w.strong_count() > 0);
-        }
-        let lock = Arc::new(AsyncMutex::new(()));
-        guard.insert(aid.get(), Arc::downgrade(&lock));
-        lock
-    }
-}
 
 /// Bind the Unix domain socket, accept sessions, and shut down
 /// gracefully when `shutdown_rx` signals `true`.
@@ -1104,43 +97,40 @@ pub(crate) async fn serve(
 
     let _lock = InstanceLock::acquire(&paths)?;
 
+    let store = StoreHandles::new(paths.meta_db_file.clone(), None);
     let has_cfg_servers = !nntp.config().servers.is_empty();
-    let initial_writer =
-        if has_cfg_servers || paths.meta_db_file.exists() {
-            let db_for_sync = paths.meta_db_file.clone();
-            let rt_for_sync = Arc::clone(&nntp);
-            let (writer, synced, swept) =
-            tokio::task::spawn_blocking(move || -> Result<
-                (StoreWriter, usize, usize),
-                nnus_sync::SyncError,
-            > {
-                let w = StoreWriter::open_with_pack_repair(
-                    &db_for_sync,
-                    Some(Arc::new(nnus_pack::PackFsckRepairer)),
-                )?;
+    if has_cfg_servers || paths.meta_db_file.exists() {
+        let store_init = store.clone();
+        let rt_for_sync = Arc::clone(&nntp);
+        let (synced, swept) = tokio::task::spawn_blocking(
+            move || -> Result<(usize, usize), io::Error> {
+                let w = store_init
+                    .writer()
+                    .map_err(|(_, m)| io::Error::other(m))?;
                 let n = if has_cfg_servers {
-                    rt_for_sync.sync_servers_to_store(&w)?
+                    rt_for_sync.sync_servers_to_store(&w).map_err(
+                        |e| io::Error::other(e.to_string()),
+                    )?
                 } else {
                     0
                 };
-                let swept = w.sweep_ephemeral_servers()?;
-                Ok((w, n, swept))
-            })
-            .await
-            .map_err(|e| io::Error::other(e.to_string()))?
-            .map_err(|e| io::Error::other(e.to_string()))?;
-            if synced > 0 || swept > 0 {
-                info!(
-                    servers = synced,
-                    swept_ephemeral = swept,
-                    config = %paths.config_file.display(),
-                    "synced server definitions to store"
-                );
-            }
-            Some(Arc::new(writer))
-        } else {
-            None
-        };
+                let swept = w
+                    .sweep_ephemeral_servers()
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                Ok((n, swept))
+            },
+        )
+        .await
+        .map_err(|e| io::Error::other(e.to_string()))??;
+        if synced > 0 || swept > 0 {
+            info!(
+                servers = synced,
+                swept_ephemeral = swept,
+                config = %paths.config_file.display(),
+                "synced server definitions to store"
+            );
+        }
+    }
 
     let listener = UnixListener::bind(&paths.socket_file)?;
     fs::set_permissions(
@@ -1176,8 +166,14 @@ pub(crate) async fn serve(
 
     let initial_plugged = nntp.config().agent.plugged;
     let (config_reload_tx, config_reload_rx) = watch::channel(0u64);
-    let state = Arc::new(ServerState {
-        meta_db_file: paths.meta_db_file.clone(),
+    let state = Arc::new(DaemonState {
+        store,
+        backends: BackendHub::with_nntp(nntp),
+        workers: WorkerHub::new(Some(maint_tx)),
+        policy: RuntimePolicyState::new(
+            config_reload_tx,
+            initial_plugged,
+        ),
         cache_pack_dir: paths.cache_pack_dir.clone(),
         persistent_dir: paths.persistent_dir.clone(),
         index_dir: paths.index_dir.clone(),
@@ -1186,26 +182,7 @@ pub(crate) async fn serve(
         restore_lock: Arc::new(AsyncMutex::new(())),
         article_fetch_locks: Arc::new(StdMutex::new(HashMap::new())),
         jobs: Arc::new(JobCoordinator::new()),
-        config_reload_tx,
         events: Arc::new(EventHub::new()),
-        writer: Arc::new(StdMutex::new(initial_writer)),
-        readers: Arc::new(StdMutex::new(Vec::new())),
-        reader_pool: StoreReaderPool::new(
-            paths.meta_db_file.clone(),
-            16,
-        ),
-        search_index: Arc::new(StdMutex::new(None)),
-        index_wakeup: Arc::new((
-            StdMutex::new(false),
-            std::sync::Condvar::new(),
-        )),
-        shutdown_flag: Arc::new(AtomicBool::new(false)),
-        maint_tx: StdMutex::new(Some(maint_tx)),
-        kill_ring: Arc::new(StdMutex::new(Vec::new())),
-        show_empty_topics: Arc::new(AtomicBool::new(true)),
-        plugged: Arc::new(AtomicBool::new(initial_plugged)),
-        nntp,
-        server_rt: Arc::new(StdMutex::new(HashMap::new())),
         views: Arc::new(ViewManager::new()),
         registry: MethodRegistry::default_registry(),
     });
@@ -1252,9 +229,9 @@ pub(crate) async fn serve(
     }
 
     info!("nnusd shutting down");
-    state.shutdown_flag.store(true, Ordering::Release);
+    state.workers.shutdown_flag.store(true, Ordering::Release);
     state.notify_index_dirty();
-    if let Ok(mut guard) = state.maint_tx.lock() {
+    if let Ok(mut guard) = state.workers.maint_tx.lock() {
         let _ = guard.take();
     }
     let _ =
@@ -1268,10 +245,9 @@ pub(crate) async fn serve(
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
     }
-    state.nntp.evict_all_idle();
+    state.nntp().evict_all_idle();
     let stage_cleanup = Arc::clone(&state.stage);
-    let writer_cleanup = Arc::clone(&state.writer);
-    let readers_cleanup = Arc::clone(&state.readers);
+    let store_cleanup = state.store.clone();
     let _ = tokio::task::spawn_blocking(move || {
         if let Some(h) = index_worker_join {
             let _ = h.join();
@@ -1279,15 +255,7 @@ pub(crate) async fn serve(
         if let Some(h) = maint_join {
             let _ = h.join();
         }
-        if let Ok(mut guard) = readers_cleanup.lock() {
-            guard.clear();
-        }
-        if let Ok(mut guard) = writer_cleanup.lock()
-            && let Some(w) = guard.take()
-            && let Ok(owned) = Arc::try_unwrap(w)
-        {
-            let _ = owned.shutdown();
-        }
+        store_cleanup.shutdown();
         stage_cleanup.drop_all_sessions();
     })
     .await;
@@ -1308,7 +276,7 @@ impl ActiveSession {
 
 async fn handle_connection(
     stream: UnixStream,
-    state: Arc<ServerState>,
+    state: Arc<DaemonState>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let (mut rd, mut wr) = stream.into_split();
@@ -1520,7 +488,7 @@ async fn handle_connection(
 async fn handle_hello(
     id: u64,
     params_val: serde_json::Value,
-    state: &ServerState,
+    state: &DaemonState,
     active_session: &mut Option<ActiveSession>,
 ) -> RawFrame {
     let params: HelloParams = match serde_json::from_value(params_val)
@@ -1639,11 +607,11 @@ async fn handle_hello(
     response_frame(id, &result, Vec::new())
 }
 
-async fn handle_ping(
+pub(crate) async fn handle_ping(
     id: u64,
     params_val: serde_json::Value,
     blob: Vec<u8>,
-    state: &ServerState,
+    state: &DaemonState,
     session: Option<&str>,
 ) -> RawFrame {
     let params: PingParams = match serde_json::from_value(params_val)
@@ -1778,10 +746,10 @@ async fn handle_ping(
     }
 }
 
-async fn handle_article_raw(
+pub(crate) async fn handle_article_raw(
     id: u64,
     params_val: serde_json::Value,
-    state: &ServerState,
+    state: &DaemonState,
     session: Option<&str>,
 ) -> RawFrame {
     let params: ArticleRawParams =
@@ -1869,10 +837,10 @@ async fn handle_article_raw(
     clippy::too_many_lines,
     reason = "single cohesive RPC handler dispatching part ops"
 )]
-async fn handle_article_part(
+pub(crate) async fn handle_article_part(
     id: u64,
     params_val: serde_json::Value,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
     session_id: &str,
     stage_session: Option<&str>,
 ) -> RawFrame {
@@ -2415,7 +1383,7 @@ async fn handle_article_part(
         {
             let st = Arc::clone(state);
             let mres = tokio::task::spawn_blocking(move || {
-                with_writer_sync(&st.writer, &st.meta_db_file, |w| {
+                st.store.with_writer(|w| {
                     w.apply_mark_batch(
                         gid,
                         vec![a32],
@@ -2473,10 +1441,10 @@ fn part_file_extension(name: Option<&str>, mime: &str) -> String {
     .to_owned()
 }
 
-async fn handle_article_get(
+pub(crate) async fn handle_article_get(
     id: u64,
     params_val: serde_json::Value,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
     session_id: &str,
     stage_session: Option<&str>,
 ) -> RawFrame {
@@ -2584,7 +1552,7 @@ async fn handle_article_get(
         {
             let st = Arc::clone(state);
             let mark_res = tokio::task::spawn_blocking(move || {
-                with_writer_sync(&st.writer, &st.meta_db_file, |w| {
+                st.store.with_writer(|w| {
                     w.mark_article_selected(gid, a32)
                 })
             })
@@ -2612,7 +1580,8 @@ async fn handle_article_get(
                         for &(sg, _) in &sel.xref {
                             changed.push(sg);
                         }
-                        emit_counts_for_groups(state, &changed, true)
+                        state
+                            .emit_counts_for_groups(&changed, true)
                             .await;
                     }
                     sel_unread = Some(sel.unread);
@@ -2975,19 +1944,17 @@ enum ArticleLoadOutcome {
 }
 
 async fn load_or_fetch_article(
-    state: &ServerState,
+    state: &DaemonState,
     aid: Aid,
     allow_fetch: bool,
 ) -> Result<(LoadedArticle, bool), (RpcErrorCode, String)> {
-    let db_path = &state.meta_db_file;
     let default_cache_dir = &state.cache_pack_dir;
 
-    let p1 = db_path.to_path_buf();
     let c1 = default_cache_dir.to_path_buf();
-    let r1 = Arc::clone(&state.readers);
+    let s1 = state.store.clone();
     let plugged1 = state.is_plugged();
     let first = tokio::task::spawn_blocking(move || {
-        with_reader_sync(&r1, &p1, |reader| {
+        s1.with_reader(|reader| {
             load_raw_article_or_fetch_hint_with_reader(
                 reader,
                 &c1,
@@ -3015,12 +1982,11 @@ async fn load_or_fetch_article(
     let aid_lock = state.article_fetch_lock(aid);
     let _aid_guard = aid_lock.lock().await;
 
-    let p_recheck = db_path.to_path_buf();
     let c_recheck = default_cache_dir.to_path_buf();
-    let r2 = Arc::clone(&state.readers);
+    let s2 = state.store.clone();
     let plugged2 = state.is_plugged();
     let recheck = tokio::task::spawn_blocking(move || {
-        with_reader_sync(&r2, &p_recheck, |reader| {
+        s2.with_reader(|reader| {
             load_raw_article_or_fetch_hint_with_reader(
                 reader,
                 &c_recheck,
@@ -3048,7 +2014,7 @@ async fn load_or_fetch_article(
     };
 
     let resolved = state
-        .nntp
+        .nntp()
         .resolve_nntp_server(&srv_name, Some(&srv_cfg))
         .map_err(|e| {
             (
@@ -3056,10 +2022,10 @@ async fn load_or_fetch_article(
                 format!("article fetch config failed: {e}"),
             )
         })?;
-    let pool = state.nntp.pool_for(&resolved);
+    let pool = state.nntp().pool_for(&resolved);
 
     let download = nnus_sync::download_nntp_article_configured(
-        &state.reader_pool,
+        state.store.reader_pool(),
         aid,
         &resolved,
         Some(&pool),
@@ -3073,14 +2039,10 @@ async fn load_or_fetch_article(
     // using the daemon's warm `StoreWriter`.
     let outcome = {
         let _restore_guard = state.restore_lock.lock().await;
-        let writer_slot = Arc::clone(&state.writer);
-        let db_for_persist = db_path.to_path_buf();
+        let store_persist = state.store.clone();
         let cache_for_persist = eff_cache_dir;
         tokio::task::spawn_blocking(move || {
-            let writer = crate::groups::get_or_open_writer(
-                &writer_slot,
-                &db_for_persist,
-            )?;
+            let writer = store_persist.writer()?;
             nnus_sync::persist_downloaded_article(
                 &writer,
                 aid,
@@ -3125,10 +2087,9 @@ async fn load_or_fetch_article(
 
     let fetched_remote =
         matches!(outcome, nnus_sync::ArticleFetchOutcome::Fetched(_));
-    let p2 = db_path.to_path_buf();
-    let r3 = Arc::clone(&state.readers);
+    let s3 = state.store.clone();
     let art = tokio::task::spawn_blocking(move || {
-        with_reader_sync(&r3, &p2, |reader| {
+        s3.with_reader(|reader| {
             load_raw_article_with_reader(reader, aid)
         })
     })
@@ -3359,117 +2320,24 @@ async fn write_frame(
     Ok(())
 }
 
-pub(crate) fn response_frame<T: serde::Serialize>(
-    id: u64,
-    result: &T,
-    blob: Vec<u8>,
-) -> RawFrame {
-    let r = match serde_json::to_value(result) {
-        Ok(v) => v,
-        Err(err) => {
-            return error_frame(
-                Some(id),
-                RpcErrorCode::InternalError,
-                format!("serialization failed: {err}"),
-            );
-        }
-    };
-    let env = ResponseEnvelope { i: id, r };
-    RawFrame::from_json(FrameKind::Response, &env, blob)
-        .unwrap_or_else(|err| {
-            error_frame(
-                Some(id),
-                RpcErrorCode::InternalError,
-                format!("frame encoding failed: {err}"),
-            )
-        })
-}
-
-pub(crate) fn error_frame(
-    id: Option<u64>,
-    code: RpcErrorCode,
-    msg: String,
-) -> RawFrame {
-    error_frame_with_data(id, code, msg, None)
-}
-
-pub(crate) fn error_frame_with_data(
-    id: Option<u64>,
-    code: RpcErrorCode,
-    msg: String,
-    data: Option<serde_json::Value>,
-) -> RawFrame {
-    let env = ErrorEnvelope {
-        i: id,
-        e: ErrorBody {
-            code: code.as_str().to_owned(),
-            msg,
-            data,
-        },
-    };
-    let json = serde_json::to_vec(&env).unwrap_or_else(|_| {
-        br#"{"e":{"code":"internal_error","msg":"encode failed"}}"#
-            .to_vec()
-    });
-    RawFrame {
-        kind: FrameKind::Error,
-        json,
-        blob: Vec::new(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use nnus_proto::ErrorEnvelope;
+
     use super::*;
+    use crate::rpc::HandlerFuture;
 
     fn test_state(
         dir: &Path,
         stage: Arc<StageManager>,
-    ) -> Arc<ServerState> {
-        let (config_reload_tx, _) = watch::channel(0u64);
-        Arc::new(ServerState {
-            meta_db_file: dir.join("meta.sqlite"),
-            cache_pack_dir: dir.join("cache"),
-            persistent_dir: dir.join("persistent"),
-            index_dir: dir.join("index"),
-            config_file: dir.join("config.toml"),
-            stage,
-            restore_lock: Arc::new(AsyncMutex::new(())),
-            article_fetch_locks: Arc::new(StdMutex::new(
-                HashMap::new(),
-            )),
-            jobs: Arc::new(JobCoordinator::new()),
-            config_reload_tx,
-            events: Arc::new(EventHub::new()),
-            writer: Arc::new(StdMutex::new(None)),
-            readers: Arc::new(StdMutex::new(Vec::new())),
-            reader_pool: StoreReaderPool::new(
-                dir.join("meta.sqlite"),
-                16,
-            ),
-            search_index: Arc::new(StdMutex::new(None)),
-            index_wakeup: Arc::new((
-                StdMutex::new(false),
-                std::sync::Condvar::new(),
-            )),
-            shutdown_flag: Arc::new(AtomicBool::new(false)),
-            maint_tx: StdMutex::new(None),
-            kill_ring: Arc::new(StdMutex::new(Vec::new())),
-            show_empty_topics: Arc::new(AtomicBool::new(true)),
-            plugged: Arc::new(AtomicBool::new(true)),
-            nntp: Arc::new(NntpRuntime::new(
-                nnus_core::NnusConfig::default(),
-            )),
-            server_rt: Arc::new(StdMutex::new(HashMap::new())),
-            views: Arc::new(ViewManager::new()),
-            registry: MethodRegistry::default_registry(),
-        })
+    ) -> Arc<DaemonState> {
+        Arc::new(DaemonState::new_for_tests(dir, stage))
     }
 
     async fn dispatch(
         req: RequestEnvelope,
         blob: Vec<u8>,
-        state: &Arc<ServerState>,
+        state: &Arc<DaemonState>,
         active_session: &mut Option<ActiveSession>,
     ) -> RawFrame {
         if req.m == "hello" {
@@ -3696,46 +2564,11 @@ mod tests {
 
         let stage = Arc::new(StageManager::new(None, None, None));
         let mut reg = MethodRegistry::default_registry();
-        reg.handlers.insert("test.slow", dispatch_test_slow);
-        let (config_reload_tx, _) = watch::channel(0u64);
-        let state = Arc::new(ServerState {
-            meta_db_file: dir.join("meta.sqlite"),
-            cache_pack_dir: dir.join("cache"),
-            persistent_dir: dir.join("persistent"),
-            index_dir: dir.join("index"),
-            config_file: dir.join("config.toml"),
-            stage,
-            restore_lock: Arc::new(AsyncMutex::new(())),
-            article_fetch_locks: Arc::new(StdMutex::new(
-                HashMap::new(),
-            )),
-            jobs: Arc::new(JobCoordinator::new()),
-            config_reload_tx,
-            events: Arc::new(EventHub::new()),
-            writer: Arc::new(StdMutex::new(None)),
-            readers: Arc::new(StdMutex::new(Vec::new())),
-            reader_pool: StoreReaderPool::new(
-                dir.join("meta.sqlite"),
-                16,
-            ),
-            search_index: Arc::new(StdMutex::new(None)),
-            index_wakeup: Arc::new((
-                StdMutex::new(false),
-                std::sync::Condvar::new(),
-            )),
-            shutdown_flag: Arc::new(AtomicBool::new(false)),
-            maint_tx: StdMutex::new(None),
-            kill_ring: Arc::new(StdMutex::new(Vec::new())),
-            show_empty_topics: Arc::new(AtomicBool::new(true)),
-            plugged: Arc::new(AtomicBool::new(true)),
-            nntp: Arc::new(NntpRuntime::new(
-                nnus_core::NnusConfig::default(),
-            )),
-            server_rt: Arc::new(StdMutex::new(HashMap::new())),
-            views: Arc::new(ViewManager::new()),
-            registry: reg,
-        });
-
+        reg.register("test.slow", dispatch_test_slow);
+        let state =
+            Arc::new(DaemonState::new_for_tests_with_registry(
+                &dir, stage, reg,
+            ));
         let (server_sock, client_sock) =
             UnixStream::pair().map_err(|e| e.to_string())?;
         let (tx_shut, rx_shut) = watch::channel(false);

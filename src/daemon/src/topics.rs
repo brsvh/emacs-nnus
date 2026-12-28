@@ -15,7 +15,6 @@
 
 //! Topic tree management RPC handlers for `nnusd`.
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use nnus_core::GroupId;
@@ -28,22 +27,19 @@ use nnus_proto::{
 };
 use serde_json::json;
 
-use crate::groups::{
-    open_or_init_reader, pattern_matches, with_reader_sync,
-    with_writer_sync,
-};
-use crate::server::{ServerState, error_frame, response_frame};
+use crate::errors::{error_frame, pattern_matches, response_frame};
+use crate::state::DaemonState;
 
 pub(crate) async fn handle_topic_list(
     id: u64,
     _params_val: serde_json::Value,
-    state: &ServerState,
+    state: &DaemonState,
 ) -> RawFrame {
-    let db = state.meta_db_file.clone();
-    let readers = Arc::clone(&state.readers);
-    let show_empty = state.show_empty_topics.load(Ordering::Relaxed);
+    let store = state.store.clone();
+    let show_empty =
+        state.policy.show_empty_topics.load(Ordering::Relaxed);
     let res = tokio::task::spawn_blocking(move || {
-        with_reader_sync(&readers, &db, |reader| {
+        store.with_reader(|reader| {
             reader.topic_list_wire().map_err(|e| {
                 (
                     RpcErrorCode::StoreError,
@@ -87,7 +83,7 @@ pub(crate) async fn handle_topic_list(
 pub(crate) async fn handle_topic_create(
     id: u64,
     params_val: serde_json::Value,
-    state: &ServerState,
+    state: &DaemonState,
 ) -> RawFrame {
     let params: TopicCreateParams =
         match serde_json::from_value(params_val) {
@@ -101,10 +97,9 @@ pub(crate) async fn handle_topic_create(
             }
         };
     let pos = params.pos.unwrap_or(0);
-    let slot = Arc::clone(&state.writer);
-    let db = state.meta_db_file.clone();
+    let store = state.store.clone();
     let res = tokio::task::spawn_blocking(move || {
-        with_writer_sync(&slot, &db, |w| {
+        store.with_writer(|w| {
             w.topic_create(&params.name, params.parent, pos)
         })
     })
@@ -126,7 +121,7 @@ pub(crate) async fn handle_topic_create(
 pub(crate) async fn handle_topic_rename(
     id: u64,
     params_val: serde_json::Value,
-    state: &ServerState,
+    state: &DaemonState,
 ) -> RawFrame {
     let params: TopicRenameParams =
         match serde_json::from_value(params_val) {
@@ -139,12 +134,10 @@ pub(crate) async fn handle_topic_rename(
                 );
             }
         };
-    let slot = Arc::clone(&state.writer);
-    let db = state.meta_db_file.clone();
+    let store = state.store.clone();
     let res = tokio::task::spawn_blocking(move || {
-        with_writer_sync(&slot, &db, |w| {
-            w.topic_rename(params.tid, &params.name)
-        })
+        store
+            .with_writer(|w| w.topic_rename(params.tid, &params.name))
     })
     .await;
 
@@ -162,7 +155,7 @@ pub(crate) async fn handle_topic_rename(
 pub(crate) async fn handle_topic_delete(
     id: u64,
     params_val: serde_json::Value,
-    state: &ServerState,
+    state: &DaemonState,
 ) -> RawFrame {
     let params: TopicDeleteParams =
         match serde_json::from_value(params_val) {
@@ -175,10 +168,9 @@ pub(crate) async fn handle_topic_delete(
                 );
             }
         };
-    let slot = Arc::clone(&state.writer);
-    let db = state.meta_db_file.clone();
+    let store = state.store.clone();
     let res = tokio::task::spawn_blocking(move || {
-        with_writer_sync(&slot, &db, |w| w.topic_delete(params.tid))
+        store.with_writer(|w| w.topic_delete(params.tid))
     })
     .await;
 
@@ -196,7 +188,7 @@ pub(crate) async fn handle_topic_delete(
 pub(crate) async fn handle_topic_move(
     id: u64,
     params_val: serde_json::Value,
-    state: &ServerState,
+    state: &DaemonState,
 ) -> RawFrame {
     let params: TopicMoveParams =
         match serde_json::from_value(params_val) {
@@ -224,29 +216,33 @@ pub(crate) async fn handle_topic_move(
         );
     }
 
-    let slot = Arc::clone(&state.writer);
-    let db = state.meta_db_file.clone();
+    let store = state.store.clone();
     let res = tokio::task::spawn_blocking(move || {
         let gids: Vec<GroupId> = if let Some(ids) = params.targets {
             ids.into_iter().map(GroupId::new).collect()
         } else {
             let pat = params.pattern.unwrap_or_default();
-            let reader = open_or_init_reader(&db)?;
-            let all = reader.group_list_wire(1, 9).map_err(|e| {
-                (
-                    RpcErrorCode::StoreError,
-                    format!("topic.move group lookup failed: {e}"),
-                )
-            })?;
-            all.into_iter()
-                .filter(|g| pattern_matches(&pat, &g.name))
-                .map(|g| GroupId::new(g.gid))
-                .collect()
+            store.with_reader(|reader| {
+                let all =
+                    reader.group_list_wire(1, 9).map_err(|e| {
+                        (
+                            RpcErrorCode::StoreError,
+                            format!(
+                                "topic.move group lookup failed: {e}"
+                            ),
+                        )
+                    })?;
+                Ok(all
+                    .into_iter()
+                    .filter(|g| pattern_matches(&pat, &g.name))
+                    .map(|g| GroupId::new(g.gid))
+                    .collect())
+            })?
         };
         if gids.is_empty() {
             return Ok(Vec::new());
         }
-        with_writer_sync(&slot, &db, |w| {
+        store.with_writer(|w| {
             w.topic_move_groups(
                 &gids,
                 params.from,
@@ -275,7 +271,7 @@ pub(crate) async fn handle_topic_move(
 pub(crate) async fn handle_topic_indent(
     id: u64,
     params_val: serde_json::Value,
-    state: &ServerState,
+    state: &DaemonState,
 ) -> RawFrame {
     let params: TopicIndentParams =
         match serde_json::from_value(params_val) {
@@ -297,10 +293,9 @@ pub(crate) async fn handle_topic_indent(
     }
 
     let tid = params.tid;
-    let slot = Arc::clone(&state.writer);
-    let db = state.meta_db_file.clone();
+    let store = state.store.clone();
     let res = tokio::task::spawn_blocking(move || {
-        with_writer_sync(&slot, &db, |w| {
+        store.with_writer(|w| {
             if let Some(dir) = params.dir {
                 w.topic_indent_dir(tid, dir)
             } else if let Some(new_parent) = params.parent {
@@ -347,7 +342,7 @@ fn parse_hide_mode(
 pub(crate) async fn handle_topic_hide(
     id: u64,
     params_val: serde_json::Value,
-    state: &ServerState,
+    state: &DaemonState,
 ) -> RawFrame {
     let params: TopicHideParams =
         match serde_json::from_value(params_val) {
@@ -389,10 +384,9 @@ pub(crate) async fn handle_topic_hide(
 
     let mut hidden_result = None;
     if let Some(tid) = params.tid {
-        let slot = Arc::clone(&state.writer);
-        let db = state.meta_db_file.clone();
+        let store = state.store.clone();
         let res = tokio::task::spawn_blocking(move || {
-            with_writer_sync(&slot, &db, |w| {
+            store.with_writer(|w| {
                 w.topic_toggle_hidden(tid, hidden_mode)
             })
         })
@@ -414,16 +408,22 @@ pub(crate) async fn handle_topic_hide(
 
     let show_empty = match show_empty_mode {
         Some(Some(val)) => {
-            state.show_empty_topics.store(val, Ordering::Relaxed);
+            state
+                .policy
+                .show_empty_topics
+                .store(val, Ordering::Relaxed);
             val
         }
         Some(None) => {
             let prev = state
+                .policy
                 .show_empty_topics
                 .fetch_xor(true, Ordering::Relaxed);
             !prev
         }
-        None => state.show_empty_topics.load(Ordering::Relaxed),
+        None => {
+            state.policy.show_empty_topics.load(Ordering::Relaxed)
+        }
     };
 
     response_frame(

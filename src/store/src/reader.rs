@@ -179,4 +179,11 @@ impl StoreReaderPool {
         }
         out
     }
+
+    /// Drop all idle cached reader connections.
+    pub fn clear_idle(&self) {
+        if let Ok(mut g) = self.idle.lock() {
+            g.clear();
+        }
+    }
 }

@@ -17,8 +17,7 @@
 //! handlers for `nnusd`.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
 
 use nnus_core::{GroupId, RefreshPolicy, now_unix_secs};
 use nnus_proto::{
@@ -35,83 +34,23 @@ use nnus_proto::{
 };
 use nnus_store::{
     GroupSortKey, GroupSyncTarget, LEVEL_SUBSCRIBED_MAX, ServerRow,
-    StoreError, StoreReader, StoreWriter, validate_group_level,
+    validate_group_level,
 };
 use nnus_sync::{
-    BackfillConfig, SyncConfig, SyncError, backfill_nntp_group,
+    BackfillConfig, SyncConfig, backfill_nntp_group,
     fetch_nntp_descriptions_configured, sync_nntp_overviews,
 };
 use tokio::task::JoinSet;
 use tracing::warn;
 
+use crate::errors::{
+    error_frame, map_store_err, map_sync_err_code, pattern_matches,
+    response_frame,
+};
 use crate::jobs::ServerJobKind;
-use crate::server::{ServerState, error_frame, response_frame};
+use crate::state::DaemonState;
 
 const MAX_DESC_EVENT_ROWS: usize = 500;
-
-pub(crate) fn map_sync_err_code(err: &SyncError) -> RpcErrorCode {
-    if err.is_auth_error() {
-        RpcErrorCode::AuthFailed
-    } else if err.is_timeout() {
-        RpcErrorCode::Timeout
-    } else {
-        match err {
-            SyncError::Store(_) => RpcErrorCode::StoreError,
-            SyncError::Pack(_) => RpcErrorCode::PackError,
-            SyncError::InvalidArg(_) => RpcErrorCode::InvalidParams,
-            _ => RpcErrorCode::SyncError,
-        }
-    }
-}
-
-const MAX_POOLED_READERS: usize = 4;
-
-pub(crate) fn with_reader_sync<F, T>(
-    pool: &StdMutex<Vec<StoreReader>>,
-    db_path: &Path,
-    f: F,
-) -> Result<T, (RpcErrorCode, String)>
-where
-    F: FnOnce(&StoreReader) -> Result<T, (RpcErrorCode, String)>,
-{
-    let pooled = pool.lock().ok().and_then(|mut guard| guard.pop());
-    let reader = match pooled {
-        Some(r) => r,
-        None => open_or_init_reader(db_path)?,
-    };
-    let out = f(&reader);
-    if out.is_ok()
-        && let Ok(mut guard) = pool.lock()
-        && guard.len() < MAX_POOLED_READERS
-    {
-        guard.push(reader);
-    }
-    out
-}
-
-pub(crate) fn open_or_init_reader(
-    db_path: &Path,
-) -> Result<StoreReader, (RpcErrorCode, String)> {
-    if !db_path.exists() {
-        let writer = StoreWriter::open_with_pack_repair(
-            db_path,
-            Some(Arc::new(nnus_pack::PackFsckRepairer)),
-        )
-        .map_err(|e| {
-            (
-                RpcErrorCode::StoreError,
-                format!("failed initializing store: {e}"),
-            )
-        })?;
-        drop(writer);
-    }
-    StoreReader::open(db_path).map_err(|e| {
-        (
-            RpcErrorCode::StoreError,
-            format!("failed opening store: {e}"),
-        )
-    })
-}
 
 fn selector_ids(
     sel: &GroupSelector,
@@ -128,46 +67,10 @@ fn selector_ids(
     }
 }
 
-/// Case-insensitive wildcard (`*`, `?`) or substring matcher.
-pub(crate) fn pattern_matches(pattern: &str, text: &str) -> bool {
-    let pat = pattern.to_ascii_lowercase();
-    let txt = text.to_ascii_lowercase();
-    if !pat.contains('*') && !pat.contains('?') {
-        return txt.contains(&pat);
-    }
-    wildcard_match(pat.as_bytes(), txt.as_bytes())
-}
-
-fn wildcard_match(p: &[u8], s: &[u8]) -> bool {
-    let (mut pi, mut si) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
-    let mut star_si = 0usize;
-    while si < s.len() {
-        if pi < p.len() && (p[pi] == b'?' || p[pi] == s[si]) {
-            pi += 1;
-            si += 1;
-        } else if pi < p.len() && p[pi] == b'*' {
-            star_pi = Some(pi);
-            pi += 1;
-            star_si = si;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_si += 1;
-            si = star_si;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == b'*' {
-        pi += 1;
-    }
-    pi == p.len()
-}
-
 pub(crate) async fn handle_group_list(
     id: u64,
     params_val: serde_json::Value,
-    state: &ServerState,
+    state: &DaemonState,
 ) -> RawFrame {
     let params: GroupListParams =
         match serde_json::from_value(params_val) {
@@ -191,11 +94,10 @@ pub(crate) async fn handle_group_list(
         );
     }
 
-    let db_path = state.meta_db_file.clone();
-    let readers = Arc::clone(&state.readers);
+    let store = state.store.clone();
     let persistent_only = params.persistent_only;
     let res = tokio::task::spawn_blocking(move || {
-        with_reader_sync(&readers, &db_path, |reader| {
+        store.with_reader(|reader| {
             let raw_rows = reader
                 .group_list_wire(params.min_level, params.max_level)
                 .map_err(|e| {
@@ -301,7 +203,7 @@ pub(crate) async fn handle_group_list(
 pub(crate) async fn handle_group_describe(
     id: u64,
     params_val: serde_json::Value,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
 ) -> RawFrame {
     let params: GroupDescribeParams =
         match serde_json::from_value(params_val) {
@@ -320,32 +222,34 @@ pub(crate) async fn handle_group_describe(
         Err((code, msg)) => return error_frame(Some(id), code, msg),
     };
 
-    let db_path = state.meta_db_file.clone();
+    let store = state.store.clone();
     let ids_for_load = target_ids.clone();
     let initial = tokio::task::spawn_blocking(move || {
-        let reader = open_or_init_reader(&db_path)?;
-        let targets = reader
-            .group_sync_targets(ids_for_load.as_deref(), Some(9))
-            .map_err(|e| {
+        store.with_reader(|reader| {
+            let targets = reader
+                .group_sync_targets(ids_for_load.as_deref(), Some(9))
+                .map_err(|e| {
+                    (
+                        RpcErrorCode::StoreError,
+                        format!("target query failed: {e}"),
+                    )
+                })?;
+            let descs = reader
+                .group_descriptions(None, None)
+                .map_err(|e| {
+                    (
+                        RpcErrorCode::StoreError,
+                        format!("description query failed: {e}"),
+                    )
+                })?;
+            let servers = reader.server_list().map_err(|e| {
                 (
                     RpcErrorCode::StoreError,
-                    format!("target query failed: {e}"),
+                    format!("server.list failed: {e}"),
                 )
             })?;
-        let descs =
-            reader.group_descriptions(None, None).map_err(|e| {
-                (
-                    RpcErrorCode::StoreError,
-                    format!("description query failed: {e}"),
-                )
-            })?;
-        let servers = reader.server_list().map_err(|e| {
-            (
-                RpcErrorCode::StoreError,
-                format!("server.list failed: {e}"),
-            )
-        })?;
-        Ok::<_, (RpcErrorCode, String)>((targets, descs, servers))
+            Ok((targets, descs, servers))
+        })
     })
     .await;
 
@@ -426,7 +330,7 @@ pub(crate) async fn handle_group_describe(
         let should_fetch = if explicit_or_cold {
             true
         } else {
-            let pol = state.nntp.effective_policies(&srv_name);
+            let pol = state.nntp().effective_policies(&srv_name);
             let revalidate = match pol.description_refresh {
                 RefreshPolicy::Manual => false,
                 RefreshPolicy::Always => true,
@@ -445,7 +349,7 @@ pub(crate) async fn handle_group_describe(
             };
             if revalidate {
                 if state
-                    .nntp
+                    .nntp()
                     .allows_background_auth(&srv_name, Some(&srv_cfg))
                 {
                     true
@@ -463,7 +367,7 @@ pub(crate) async fn handle_group_describe(
         }
 
         let resolved = match state
-            .nntp
+            .nntp()
             .resolve_nntp_server(&srv_name, Some(&srv_cfg))
         {
             Ok(r) => r,
@@ -497,7 +401,7 @@ pub(crate) async fn handle_group_describe(
             scope,
             events,
             move |_job| async move {
-                let pool = st.nntp.pool_for(&resolved);
+                let pool = st.nntp().pool_for(&resolved);
                 let grp_label =
                     wildmat.as_deref().unwrap_or("*").to_owned();
                 st.events.emit_sync_progress(
@@ -531,38 +435,45 @@ pub(crate) async fn handle_group_describe(
                     true,
                 );
 
-                let db_reload = st.meta_db_file.clone();
+                let store_reload = st.store.clone();
                 let filter_gids = target_gids;
                 let single_scope = wildmat.is_some();
                 let loaded = tokio::task::spawn_blocking(move || {
-                    let reader =
-                        StoreReader::open(&db_reload).ok()?;
-                    let all = reader
-                        .group_descriptions(Some(&srv_name), None)
-                        .ok()?;
-                    let mut rows: Vec<(
-                        i64,
-                        Option<String>,
-                        Option<i64>,
-                    )> = all
-                        .into_iter()
-                        .filter(|d| {
-                            !single_scope
-                                || filter_gids.contains(&d.group_id)
+                    store_reload
+                        .with_reader(|reader| {
+                            let all = reader
+                                .group_descriptions(
+                                    Some(&srv_name),
+                                    None,
+                                )
+                                .map_err(map_store_err)?;
+                            let mut rows: Vec<(
+                                i64,
+                                Option<String>,
+                                Option<i64>,
+                            )> = all
+                                .into_iter()
+                                .filter(|d| {
+                                    !single_scope
+                                        || filter_gids
+                                            .contains(&d.group_id)
+                                })
+                                .map(|d| {
+                                    (
+                                        d.group_id,
+                                        d.description,
+                                        d.desc_fetched,
+                                    )
+                                })
+                                .collect();
+                            let truncated =
+                                rows.len() > MAX_DESC_EVENT_ROWS;
+                            if truncated {
+                                rows.truncate(MAX_DESC_EVENT_ROWS);
+                            }
+                            Ok((rows, truncated))
                         })
-                        .map(|d| {
-                            (
-                                d.group_id,
-                                d.description,
-                                d.desc_fetched,
-                            )
-                        })
-                        .collect();
-                    let truncated = rows.len() > MAX_DESC_EVENT_ROWS;
-                    if truncated {
-                        rows.truncate(MAX_DESC_EVENT_ROWS);
-                    }
-                    Some((rows, truncated))
+                        .ok()
                 })
                 .await
                 .ok()
@@ -609,7 +520,7 @@ pub(crate) async fn handle_group_describe(
 /// Submit a singleflight overview sync job for subscribed groups on
 /// a single server (used by the optional periodic scheduler).
 pub(crate) fn submit_server_sync_job(
-    state: Arc<ServerState>,
+    state: Arc<DaemonState>,
     srv: ServerRow,
 ) -> u64 {
     let sid_i64 = srv.id;
@@ -621,16 +532,15 @@ pub(crate) fn submit_server_sync_job(
         None,
         events,
         move |job| async move {
-            let db = state.meta_db_file.clone();
+            let store = state.store.clone();
             let targets = tokio::task::spawn_blocking(move || {
-                open_or_init_reader(&db)
-                    .ok()
-                    .and_then(|r| {
+                store
+                    .with_reader(|r| {
                         r.group_sync_targets(
                             None,
                             Some(LEVEL_SUBSCRIBED_MAX),
                         )
-                        .ok()
+                        .map_err(map_store_err)
                     })
                     .unwrap_or_default()
                     .into_iter()
@@ -657,7 +567,7 @@ pub(crate) fn submit_server_sync_job(
 pub(crate) async fn handle_sync_now(
     id: u64,
     params_val: serde_json::Value,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
 ) -> RawFrame {
     let params: SyncNowParams =
         match serde_json::from_value(params_val) {
@@ -686,25 +596,26 @@ pub(crate) async fn handle_sync_now(
     }
 
     let is_all = target_ids.is_none();
-    let db_path = state.meta_db_file.clone();
+    let store = state.store.clone();
     let lv_max = params.level_max.or(Some(LEVEL_SUBSCRIBED_MAX));
     let targets_res = tokio::task::spawn_blocking(move || {
-        let reader = open_or_init_reader(&db_path)?;
-        let targets = reader
-            .group_sync_targets(target_ids.as_deref(), lv_max)
-            .map_err(|e| {
+        store.with_reader(|reader| {
+            let targets = reader
+                .group_sync_targets(target_ids.as_deref(), lv_max)
+                .map_err(|e| {
+                    (
+                        RpcErrorCode::StoreError,
+                        format!("target query failed: {e}"),
+                    )
+                })?;
+            let servers = reader.server_list().map_err(|e| {
                 (
                     RpcErrorCode::StoreError,
-                    format!("target query failed: {e}"),
+                    format!("server.list failed: {e}"),
                 )
             })?;
-        let servers = reader.server_list().map_err(|e| {
-            (
-                RpcErrorCode::StoreError,
-                format!("server.list failed: {e}"),
-            )
-        })?;
-        Ok::<_, (RpcErrorCode, String)>((targets, servers))
+            Ok((targets, servers))
+        })
     })
     .await;
 
@@ -815,7 +726,7 @@ pub(crate) async fn handle_sync_now(
 async fn run_parallel_sync_targets(
     job: u64,
     targets: Vec<GroupSyncTarget>,
-    state: Arc<ServerState>,
+    state: Arc<DaemonState>,
 ) -> Result<Option<u64>, String> {
     let mut by_server: BTreeMap<i64, Vec<GroupSyncTarget>> =
         BTreeMap::new();
@@ -858,7 +769,7 @@ async fn run_server_sync_targets(
     job: u64,
     sid_i64: i64,
     targets: Vec<GroupSyncTarget>,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
 ) -> (u64, Option<String>) {
     let lock = state.jobs.server_sync_lock(sid_i64);
     let _guard = lock.lock().await;
@@ -868,7 +779,7 @@ async fn run_server_sync_targets(
     let mut last_err: Option<String> = None;
 
     for t in targets {
-        let resolved = match state.nntp.resolve_nntp_server(
+        let resolved = match state.nntp().resolve_nntp_server(
             &t.server_name,
             Some(&t.server_config),
         ) {
@@ -890,7 +801,7 @@ async fn run_server_sync_targets(
                 continue;
             }
         };
-        let pool = state.nntp.pool_for(&resolved);
+        let pool = state.nntp().pool_for(&resolved);
         let mut cfg =
             SyncConfig::from_resolved(&resolved, Some(pool));
         cfg.group = Some(t.group_name.clone());
@@ -907,8 +818,12 @@ async fn run_server_sync_targets(
                 continue;
             }
         };
-        match sync_nntp_overviews(&writer, &state.reader_pool, &cfg)
-            .await
+        match sync_nntp_overviews(
+            &writer,
+            state.store.reader_pool(),
+            &cfg,
+        )
+        .await
         {
             Ok(_rep) => {
                 state.set_server_runtime_state(
@@ -925,12 +840,9 @@ async fn run_server_sync_targets(
                     },
                     done == total,
                 );
-                emit_counts_for_groups(
-                    state,
-                    &[t.group_id.get()],
-                    true,
-                )
-                .await;
+                state
+                    .emit_counts_for_groups(&[t.group_id.get()], true)
+                    .await;
                 crate::views::notify_group_updated(state, t.group_id)
                     .await;
                 state.notify_index_dirty();
@@ -958,7 +870,7 @@ async fn run_server_sync_targets(
 pub(crate) async fn handle_group_backfill(
     id: u64,
     params_val: serde_json::Value,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
 ) -> RawFrame {
     let params: GroupBackfillParams =
         match serde_json::from_value(params_val) {
@@ -973,29 +885,25 @@ pub(crate) async fn handle_group_backfill(
         };
 
     let gid = GroupId::new(params.group);
-    let db_path = state.meta_db_file.clone();
+    let store = state.store.clone();
     let target_res = tokio::task::spawn_blocking(move || {
-        let reader = StoreReader::open(&db_path).map_err(|e| {
-            (
-                RpcErrorCode::StoreError,
-                format!("failed opening store: {e}"),
-            )
-        })?;
-        let mut list = reader
-            .group_sync_targets(Some(&[gid.get()]), Some(9))
-            .map_err(|e| {
-                (
-                    RpcErrorCode::StoreError,
-                    format!("group lookup failed: {e}"),
-                )
-            })?;
-        let Some(target) = list.pop() else {
-            return Err((
-                RpcErrorCode::NotFound,
-                format!("group {} not found", gid.get()),
-            ));
-        };
-        Ok(target)
+        store.with_reader(|reader| {
+            let mut list = reader
+                .group_sync_targets(Some(&[gid.get()]), Some(9))
+                .map_err(|e| {
+                    (
+                        RpcErrorCode::StoreError,
+                        format!("group lookup failed: {e}"),
+                    )
+                })?;
+            let Some(target) = list.pop() else {
+                return Err((
+                    RpcErrorCode::NotFound,
+                    format!("group {} not found", gid.get()),
+                ));
+            };
+            Ok(target)
+        })
     })
     .await;
 
@@ -1030,7 +938,7 @@ pub(crate) async fn handle_group_backfill(
             "nnus is unplugged (offline)".to_owned(),
         );
     }
-    let resolved = match state.nntp.resolve_nntp_server(
+    let resolved = match state.nntp().resolve_nntp_server(
         &target.server_name,
         Some(&target.server_config),
     ) {
@@ -1046,7 +954,7 @@ pub(crate) async fn handle_group_backfill(
             );
         }
     };
-    let pool = state.nntp.pool_for(&resolved);
+    let pool = state.nntp().pool_for(&resolved);
 
     let (from, to) = if params.refetch_forgotten {
         (None, None)
@@ -1086,10 +994,13 @@ pub(crate) async fn handle_group_backfill(
             let lock = st.jobs.server_sync_lock(target_sid);
             let _guard = lock.lock().await;
             let writer = st.shared_writer().await?;
-            let rep =
-                backfill_nntp_group(&writer, &st.reader_pool, &cfg)
-                    .await
-                    .map_err(|e| e.to_string())?;
+            let rep = backfill_nntp_group(
+                &writer,
+                st.store.reader_pool(),
+                &cfg,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
             st.events.emit_sync_progress(
                 SyncProgressEvent {
                     server: cfg.server_name,
@@ -1100,7 +1011,7 @@ pub(crate) async fn handle_group_backfill(
                 },
                 true,
             );
-            emit_counts_for_groups(&st, &[target_gid], true).await;
+            st.emit_counts_for_groups(&[target_gid], true).await;
             crate::views::notify_group_updated(
                 &st,
                 GroupId::new(target_gid),
@@ -1120,58 +1031,10 @@ pub(crate) async fn handle_group_backfill(
 
 const MAX_KILL_RING_ENTRIES: usize = 64;
 
-pub(crate) fn map_store_err(
-    err: StoreError,
-) -> (RpcErrorCode, String) {
-    match err {
-        StoreError::NotFound(msg) => (RpcErrorCode::NotFound, msg),
-        StoreError::InvalidInput(msg) => {
-            (RpcErrorCode::InvalidParams, msg)
-        }
-        other => (RpcErrorCode::StoreError, other.to_string()),
-    }
-}
-
-pub(crate) fn get_or_open_writer(
-    writer_slot: &StdMutex<Option<Arc<StoreWriter>>>,
-    db_path: &Path,
-) -> Result<Arc<StoreWriter>, (RpcErrorCode, String)> {
-    let mut guard = writer_slot.lock().map_err(|_| {
-        (
-            RpcErrorCode::InternalError,
-            "store writer lock poisoned".to_owned(),
-        )
-    })?;
-    if let Some(ref writer) = *guard {
-        return Ok(Arc::clone(writer));
-    }
-    let w = Arc::new(
-        StoreWriter::open_with_pack_repair(
-            db_path,
-            Some(Arc::new(nnus_pack::PackFsckRepairer)),
-        )
-        .map_err(map_store_err)?,
-    );
-    *guard = Some(Arc::clone(&w));
-    Ok(w)
-}
-
-pub(crate) fn with_writer_sync<F, T>(
-    writer_slot: &StdMutex<Option<Arc<StoreWriter>>>,
-    db_path: &Path,
-    f: F,
-) -> Result<T, (RpcErrorCode, String)>
-where
-    F: FnOnce(&StoreWriter) -> Result<T, StoreError>,
-{
-    let writer = get_or_open_writer(writer_slot, db_path)?;
-    f(&writer).map_err(map_store_err)
-}
-
 pub(crate) async fn handle_group_level(
     id: u64,
     params_val: serde_json::Value,
-    state: &ServerState,
+    state: &DaemonState,
 ) -> RawFrame {
     let params: GroupLevelParams =
         match serde_json::from_value(params_val) {
@@ -1211,10 +1074,9 @@ pub(crate) async fn handle_group_level(
 
     let gids: Vec<GroupId> =
         params.targets.into_iter().map(GroupId::new).collect();
-    let slot = Arc::clone(&state.writer);
-    let db = state.meta_db_file.clone();
+    let store = state.store.clone();
     let res = tokio::task::spawn_blocking(move || {
-        with_writer_sync(&slot, &db, |w| {
+        store.with_writer(|w| {
             w.set_groups_level(&gids, params.level, params.toggle)
         })
     })
@@ -1240,7 +1102,7 @@ pub(crate) async fn handle_group_level(
 pub(crate) async fn handle_group_subscribe(
     id: u64,
     params_val: serde_json::Value,
-    state: &ServerState,
+    state: &DaemonState,
 ) -> RawFrame {
     let params: GroupSubscribeParams =
         match serde_json::from_value(params_val) {
@@ -1267,10 +1129,9 @@ pub(crate) async fn handle_group_subscribe(
             "level must be within 1..=9".to_owned(),
         );
     }
-    let slot = Arc::clone(&state.writer);
-    let db = state.meta_db_file.clone();
+    let store = state.store.clone();
     let res = tokio::task::spawn_blocking(move || {
-        with_writer_sync(&slot, &db, |w| {
+        store.with_writer(|w| {
             w.subscribe_groups(
                 params.server.trim(),
                 &params.names,
@@ -1304,7 +1165,7 @@ pub(crate) async fn handle_group_subscribe(
 pub(crate) async fn handle_group_kill(
     id: u64,
     params_val: serde_json::Value,
-    state: &ServerState,
+    state: &DaemonState,
 ) -> RawFrame {
     let params: GroupKillParams =
         match serde_json::from_value(params_val) {
@@ -1332,10 +1193,9 @@ pub(crate) async fn handle_group_kill(
     let targets = params.targets.map(|ids| {
         ids.into_iter().map(GroupId::new).collect::<Vec<_>>()
     });
-    let slot = Arc::clone(&state.writer);
-    let db = state.meta_db_file.clone();
+    let store = state.store.clone();
     let res = tokio::task::spawn_blocking(move || {
-        with_writer_sync(&slot, &db, |w| {
+        store.with_writer(|w| {
             w.kill_groups(
                 targets.as_deref(),
                 params.level,
@@ -1350,7 +1210,7 @@ pub(crate) async fn handle_group_kill(
             let killed: Vec<i64> =
                 pairs.iter().map(|(g, _)| g.get()).collect();
             if !pairs.is_empty()
-                && let Ok(mut ring) = state.kill_ring.lock()
+                && let Ok(mut ring) = state.policy.kill_ring.lock()
             {
                 let batch: Vec<(i64, i64)> = pairs
                     .into_iter()
@@ -1380,7 +1240,7 @@ pub(crate) async fn handle_group_kill(
 pub(crate) async fn handle_group_yank(
     id: u64,
     params_val: serde_json::Value,
-    state: &ServerState,
+    state: &DaemonState,
 ) -> RawFrame {
     let params: GroupYankParams =
         match serde_json::from_value(params_val) {
@@ -1395,7 +1255,7 @@ pub(crate) async fn handle_group_yank(
         };
     let count = params.count.max(1);
     let popped: Vec<(GroupId, i64)> = {
-        let Ok(mut ring) = state.kill_ring.lock() else {
+        let Ok(mut ring) = state.policy.kill_ring.lock() else {
             return error_frame(
                 Some(id),
                 RpcErrorCode::InternalError,
@@ -1422,12 +1282,9 @@ pub(crate) async fn handle_group_yank(
     }
 
     let before = params.before.map(GroupId::new);
-    let slot = Arc::clone(&state.writer);
-    let db = state.meta_db_file.clone();
+    let store = state.store.clone();
     let res = tokio::task::spawn_blocking(move || {
-        with_writer_sync(&slot, &db, |w| {
-            w.yank_groups_before(&popped, before)
-        })
+        store.with_writer(|w| w.yank_groups_before(&popped, before))
     })
     .await;
 
@@ -1451,7 +1308,7 @@ pub(crate) async fn handle_group_yank(
 pub(crate) async fn handle_group_move(
     id: u64,
     params_val: serde_json::Value,
-    state: &ServerState,
+    state: &DaemonState,
 ) -> RawFrame {
     let params: GroupMoveParams =
         match serde_json::from_value(params_val) {
@@ -1474,12 +1331,9 @@ pub(crate) async fn handle_group_move(
 
     let gid = GroupId::new(params.gid);
     let before = params.before.map(GroupId::new);
-    let slot = Arc::clone(&state.writer);
-    let db = state.meta_db_file.clone();
+    let store = state.store.clone();
     let res = tokio::task::spawn_blocking(move || {
-        with_writer_sync(&slot, &db, |w| {
-            w.move_group(gid, params.delta, before)
-        })
+        store.with_writer(|w| w.move_group(gid, params.delta, before))
     })
     .await;
 
@@ -1503,7 +1357,7 @@ pub(crate) async fn handle_group_move(
 pub(crate) async fn handle_group_sort(
     id: u64,
     params_val: serde_json::Value,
-    state: &ServerState,
+    state: &DaemonState,
 ) -> RawFrame {
     let params: GroupSortParams =
         match serde_json::from_value(params_val) {
@@ -1535,10 +1389,9 @@ pub(crate) async fn handle_group_sort(
     let targets = params.targets.map(|ids| {
         ids.into_iter().map(GroupId::new).collect::<Vec<_>>()
     });
-    let slot = Arc::clone(&state.writer);
-    let db = state.meta_db_file.clone();
+    let store = state.store.clone();
     let res = tokio::task::spawn_blocking(move || {
-        with_writer_sync(&slot, &db, |w| {
+        store.with_writer(|w| {
             w.sort_groups(key, params.reverse, targets.as_deref())
         })
     })
@@ -1564,7 +1417,7 @@ pub(crate) async fn handle_group_sort(
 pub(crate) async fn handle_group_catchup(
     id: u64,
     params_val: serde_json::Value,
-    state: &ServerState,
+    state: &DaemonState,
 ) -> RawFrame {
     let params: GroupCatchupParams =
         match serde_json::from_value(params_val) {
@@ -1586,10 +1439,9 @@ pub(crate) async fn handle_group_catchup(
     }
 
     let gids: Vec<i64> = params.targets.clone();
-    let slot = Arc::clone(&state.writer);
-    let db = state.meta_db_file.clone();
+    let store = state.store.clone();
     let res = tokio::task::spawn_blocking(move || {
-        with_writer_sync(&slot, &db, |w| {
+        store.with_writer(|w| {
             let mut out = Vec::with_capacity(gids.len());
             for gid in gids {
                 let r = if params.clear {
@@ -1608,18 +1460,30 @@ pub(crate) async fn handle_group_catchup(
         Ok(Ok(rows)) => {
             let updated_gids: Vec<i64> =
                 rows.iter().map(|&(g, _)| g).collect();
-            let db_path = state.meta_db_file.clone();
+            let store = state.store.clone();
             let events = Arc::clone(&state.events);
             tokio::spawn(async move {
                 let loaded = tokio::task::spawn_blocking(move || {
-                    let reader = StoreReader::open(&db_path).ok()?;
-                    let all = reader.group_list_wire(1, 9).ok()?;
-                    let out: Vec<(i64, i64, u64, u64)> = all
-                        .into_iter()
-                        .filter(|g| updated_gids.contains(&g.gid))
-                        .map(|g| (g.gid, g.unread, g.ticked, g.total))
-                        .collect();
-                    Some(out)
+                    store
+                        .with_reader(|reader| {
+                            let all = reader
+                                .group_list_wire(1, 9)
+                                .map_err(map_store_err)?;
+                            let out: Vec<(i64, i64, u64, u64)> = all
+                                .into_iter()
+                                .filter(|g| {
+                                    updated_gids.contains(&g.gid)
+                                })
+                                .map(|g| {
+                                    (
+                                        g.gid, g.unread, g.ticked,
+                                        g.total,
+                                    )
+                                })
+                                .collect();
+                            Ok(out)
+                        })
+                        .ok()
                 })
                 .await;
                 if let Ok(Some(ev_rows)) = loaded {
@@ -1638,46 +1502,5 @@ pub(crate) async fn handle_group_catchup(
             RpcErrorCode::InternalError,
             format!("group.catchup worker failed: {err}"),
         ),
-    }
-}
-
-pub(crate) async fn emit_counts_for_groups(
-    state: &ServerState,
-    gids: &[i64],
-    force: bool,
-) {
-    let db_path: PathBuf = state.meta_db_file.clone();
-    let want: Vec<i64> = gids.to_vec();
-    let loaded = tokio::task::spawn_blocking(move || {
-        let reader = StoreReader::open(&db_path).ok()?;
-        let all = reader.group_list_wire(1, 9).ok()?;
-        let rows: Vec<(i64, i64, u64, u64)> = all
-            .into_iter()
-            .filter(|g| want.contains(&g.gid))
-            .map(|g| (g.gid, g.unread, g.ticked, g.total))
-            .collect();
-        Some(rows)
-    })
-    .await;
-
-    if let Ok(Some(rows)) = loaded {
-        state.events.emit_group_counts(rows, force);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn wildcard_and_substring_matching_is_case_insensitive() {
-        assert!(pattern_matches("emacs", "gmane.Emacs.Devel"));
-        assert!(pattern_matches(
-            "gmane.*.devel",
-            "gmane.emacs.devel"
-        ));
-        assert!(pattern_matches("comp.?.c", "comp.x.c"));
-        assert!(!pattern_matches("comp.?.c", "comp.lang.c"));
-        assert!(!pattern_matches("rust", "gmane.emacs.devel"));
     }
 }

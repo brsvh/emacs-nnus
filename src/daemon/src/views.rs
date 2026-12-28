@@ -17,7 +17,6 @@
 //! virtual windows, `view.*` RPC handlers, and `view.grew` updates).
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -38,8 +37,7 @@ use nnus_proto::{
     ViewThreadResult, ViewWindowParams,
 };
 use nnus_store::{
-    ArticleOrigin, GroupKind, GroupViewMeta, LEVEL_ZOMBIE,
-    MarkAction, StoreReader,
+    ArticleOrigin, GroupKind, GroupViewMeta, LEVEL_ZOMBIE, MarkAction,
 };
 use nnus_sync::{SyncConfig, sync_nntp_overviews};
 use nnus_thread::{
@@ -61,9 +59,8 @@ use nnus_thread::{
 use serde_json::json;
 use tracing::warn;
 
-use crate::groups::{
-    emit_counts_for_groups, map_store_err, open_or_init_reader,
-    with_reader_sync, with_writer_sync,
+use crate::errors::{
+    error_frame, error_frame_with_data, map_store_err, response_frame,
 };
 use crate::jobs::ServerJobKind;
 use crate::search::{
@@ -72,9 +69,7 @@ use crate::search::{
     execute_and_build_search_view_blocking,
     parse_saved_search_params,
 };
-use crate::server::{
-    ServerState, error_frame, error_frame_with_data, response_frame,
-};
+use crate::state::{DaemonState, StoreHandles};
 
 const MAX_VIEWS_PER_SESSION: usize = 8;
 const MAX_WINDOW_SPAN: usize = 1_000;
@@ -1167,76 +1162,76 @@ const fn map_anchor_at(at: ViewAnchorAtWire) -> WindowAnchorPos {
 }
 
 fn resolve_view_target_group(
-    state: &ServerState,
+    state: &DaemonState,
     params: &ViewOpenParams,
 ) -> Result<GroupViewMeta, (RpcErrorCode, String)> {
-    let reader = open_or_init_reader(&state.meta_db_file)?;
-    let gid = if let Some(raw_gid) = params.group {
-        GroupId::new(raw_gid)
-    } else if let Some(ref gname) = params.group_name {
-        let gname = gname.trim();
-        if gname.is_empty() {
-            return Err((
-                RpcErrorCode::InvalidParams,
-                "group_name must not be empty".to_owned(),
-            ));
-        }
-        let srv = if let Some(sid) = params.server_id {
-            reader.server_by_id(ServerId::new(sid))
-        } else if let Some(ref sname) = params.server {
-            reader.server_by_name(sname.trim())
-        } else {
-            return Err((
-                RpcErrorCode::InvalidParams,
-                "server or server_id is required with group_name"
-                    .to_owned(),
-            ));
-        }
-        .map_err(map_store_err)?
-        .ok_or_else(|| {
-            (RpcErrorCode::NotFound, "server not found".to_owned())
-        })?;
-        let sid = ServerId::new(srv.id);
-        if let Some(existing) = reader
-            .resolve_group_on_server(gname, Some(&srv.name))
+    state.store.with_reader(|reader| {
+        let gid = if let Some(raw_gid) = params.group {
+            GroupId::new(raw_gid)
+        } else if let Some(ref gname) = params.group_name {
+            let gname = gname.trim();
+            if gname.is_empty() {
+                return Err((
+                    RpcErrorCode::InvalidParams,
+                    "group_name must not be empty".to_owned(),
+                ));
+            }
+            let srv = if let Some(sid) = params.server_id {
+                reader.server_by_id(ServerId::new(sid))
+            } else if let Some(ref sname) = params.server {
+                reader.server_by_name(sname.trim())
+            } else {
+                return Err((
+                    RpcErrorCode::InvalidParams,
+                    "server or server_id is required with group_name"
+                        .to_owned(),
+                ));
+            }
             .map_err(map_store_err)?
-        {
-            existing
-        } else {
-            with_writer_sync(
-                &state.writer,
-                &state.meta_db_file,
-                |w| {
+            .ok_or_else(|| {
+                (
+                    RpcErrorCode::NotFound,
+                    "server not found".to_owned(),
+                )
+            })?;
+            let sid = ServerId::new(srv.id);
+            if let Some(existing) = reader
+                .resolve_group_on_server(gname, Some(&srv.name))
+                .map_err(map_store_err)?
+            {
+                existing
+            } else {
+                state.store.with_writer(|w| {
                     let g = w.ensure_group(sid, gname, 0)?;
                     let _ = w.set_group_level(g, LEVEL_ZOMBIE)?;
                     Ok(g)
-                },
-            )?
-        }
-    } else {
-        return Err((
-            RpcErrorCode::InvalidParams,
-            "view.open requires group or (server, group_name)"
-                .to_owned(),
-        ));
-    };
+                })?
+            }
+        } else {
+            return Err((
+                RpcErrorCode::InvalidParams,
+                "view.open requires group or (server, group_name)"
+                    .to_owned(),
+            ));
+        };
 
-    reader
-        .group_view_meta(gid)
-        .map_err(map_store_err)?
-        .ok_or_else(|| {
-            (
-                RpcErrorCode::NotFound,
-                format!("group {} not found", gid.get()),
-            )
-        })
+        reader
+            .group_view_meta(gid)
+            .map_err(map_store_err)?
+            .ok_or_else(|| {
+                (
+                    RpcErrorCode::NotFound,
+                    format!("group {} not found", gid.get()),
+                )
+            })
+    })
 }
 
 /// Handle `view.open`.
 pub(crate) async fn handle_view_open(
     id: u64,
     params_val: serde_json::Value,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
     session: &str,
 ) -> RawFrame {
     let params: ViewOpenParams =
@@ -1303,30 +1298,31 @@ pub(crate) async fn handle_view_open(
                 built: Box::new(built_search),
             });
         }
-        let reader = open_or_init_reader(&st.meta_db_file)?;
-        let empty = HashSet::new();
-        let (snap, slab) = ThreadSnapshot::build_with_headers(
-            &reader,
-            &SnapshotSpec {
-                group_id: target.group_id,
-                snap: 1,
-                mode,
-                sort,
-                collapsed_roots: &empty,
-                filter,
-                extra_aids: &empty,
-            },
-        )
-        .map_err(|e| {
-            (
-                RpcErrorCode::StoreError,
-                format!("failed building snapshot: {e}"),
+        st.store.with_reader(|reader| {
+            let empty = HashSet::new();
+            let (snap, slab) = ThreadSnapshot::build_with_headers(
+                reader,
+                &SnapshotSpec {
+                    group_id: target.group_id,
+                    snap: 1,
+                    mode,
+                    sort,
+                    collapsed_roots: &empty,
+                    filter,
+                    extra_aids: &empty,
+                },
             )
-        })?;
-        Ok::<_, (RpcErrorCode, String)>(BuiltViewKind::Group {
-            target,
-            snap: Box::new(snap),
-            slab: Box::new(slab),
+            .map_err(|e| {
+                (
+                    RpcErrorCode::StoreError,
+                    format!("failed building snapshot: {e}"),
+                )
+            })?;
+            Ok(BuiltViewKind::Group {
+                target,
+                snap: Box::new(snap),
+                slab: Box::new(slab),
+            })
         })
     })
     .await;
@@ -1439,17 +1435,17 @@ pub(crate) async fn handle_view_open(
 }
 
 fn submit_single_group_sync(
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
     target: &GroupViewMeta,
 ) -> Option<u64> {
     let resolved = state
-        .nntp
+        .nntp()
         .resolve_nntp_server(
             &target.server_name,
             Some(&target.server_config),
         )
         .ok()?;
-    let pool = state.nntp.pool_for(&resolved);
+    let pool = state.nntp().pool_for(&resolved);
     let mut cfg = SyncConfig::from_resolved(&resolved, Some(pool));
     cfg.group = Some(target.group_name.clone());
     cfg.max_conns = cfg.max_conns.min(2);
@@ -1479,8 +1475,12 @@ fn submit_single_group_sync(
                     return Err(err);
                 }
             };
-            match sync_nntp_overviews(&writer, &st.reader_pool, &cfg)
-                .await
+            match sync_nntp_overviews(
+                &writer,
+                st.store.reader_pool(),
+                &cfg,
+            )
+            .await
             {
                 Ok(rep) => {
                     st.set_server_runtime_state(sid, "opened", None);
@@ -1494,7 +1494,7 @@ fn submit_single_group_sync(
                         },
                         true,
                     );
-                    emit_counts_for_groups(&st, &[gid.get()], true)
+                    st.emit_counts_for_groups(&[gid.get()], true)
                         .await;
                     notify_group_updated(&st, gid).await;
                     st.notify_index_dirty();
@@ -1524,7 +1524,7 @@ fn submit_single_group_sync(
 pub(crate) async fn handle_view_window(
     id: u64,
     params_val: serde_json::Value,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
     session: &str,
 ) -> RawFrame {
     let params: ViewWindowParams =
@@ -1600,12 +1600,11 @@ pub(crate) async fn handle_view_window(
     let prev_index = params.prev_index;
     let before = params.before.min(MAX_WINDOW_SPAN);
     let after = params.after.min(MAX_WINDOW_SPAN);
-    let db_path = state.meta_db_file.clone();
-    let readers = Arc::clone(&state.readers);
+    let store = state.store.clone();
 
     let req_snap = params.snap;
     let sliced = tokio::task::spawn_blocking(move || {
-        with_reader_sync(&readers, &db_path, |reader| {
+        store.with_reader(|reader| {
             snap.slice_window_with_spec(
                 reader,
                 &WindowSliceSpec {
@@ -1671,7 +1670,7 @@ pub(crate) async fn handle_view_window(
 pub(crate) async fn handle_view_next(
     id: u64,
     params_val: serde_json::Value,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
     session: &str,
 ) -> RawFrame {
     let params: ViewNextParams =
@@ -1758,11 +1757,11 @@ pub(crate) async fn handle_view_next(
                 Vec::new(),
             );
         };
-        let db_path = state.meta_db_file.clone();
+        let store = state.store.clone();
         let snap_for_q = Arc::clone(&snap);
         let q = tokio::task::spawn_blocking(move || {
             find_same_subject_step(
-                &db_path,
+                &store,
                 &snap_for_q,
                 anchor_aid,
                 from_idx,
@@ -1810,17 +1809,18 @@ pub(crate) async fn handle_view_next(
 }
 
 fn find_same_subject_step(
-    db_path: &Path,
+    store: &StoreHandles,
     snap: &ThreadSnapshot,
     anchor_aid: i64,
     from_idx: Option<usize>,
     dir: NavDir,
     count: usize,
 ) -> Result<Option<usize>, (RpcErrorCode, String)> {
-    let reader = open_or_init_reader(db_path)?;
-    let (target_hash, aids) = reader
-        .same_subject_aids(snap.group_id, snap.epoch, anchor_aid)
-        .map_err(map_store_err)?;
+    let (target_hash, aids) = store.with_reader(|reader| {
+        reader
+            .same_subject_aids(snap.group_id, snap.epoch, anchor_aid)
+            .map_err(map_store_err)
+    })?;
     let Some(sh) = target_hash else {
         return Ok(None);
     };
@@ -1844,7 +1844,7 @@ fn find_same_subject_step(
 pub(crate) async fn handle_view_close(
     id: u64,
     params_val: serde_json::Value,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
     session: &str,
 ) -> RawFrame {
     let params: ViewCloseParams =
@@ -1893,7 +1893,7 @@ pub(crate) async fn handle_view_close(
         } else {
             let st = Arc::clone(state);
             let res = tokio::task::spawn_blocking(move || {
-                with_writer_sync(&st.writer, &st.meta_db_file, |w| {
+                st.store.with_writer(|w| {
                     w.merge_seen_bitmap(gid, seen_bm)
                 })
             })
@@ -2056,7 +2056,7 @@ fn to_i64_vec(aids: &[u32]) -> Vec<i64> {
 pub(crate) async fn handle_view_process(
     id: u64,
     params_val: serde_json::Value,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
     session: &str,
 ) -> RawFrame {
     let params: ViewProcessParams =
@@ -2109,28 +2109,29 @@ pub(crate) async fn handle_view_process(
                 );
             };
             let field = map_match_field(params.field);
-            let db_path = state.meta_db_file.clone();
+            let store = state.store.clone();
             let snap_q = Arc::clone(&snap);
             let slab_q = slab_opt.clone();
             let res = tokio::task::spawn_blocking(move || {
-                let reader = open_or_init_reader(&db_path)?;
-                snap_q
-                    .match_field_regex_with_slab(
-                        &reader,
-                        slab_q.as_deref(),
-                        field,
-                        &pattern,
-                        true,
-                    )
-                    .map_err(|e| match e {
-                        ThreadError::InvalidArg(m) => {
-                            (RpcErrorCode::InvalidParams, m)
-                        }
-                        other => (
-                            RpcErrorCode::StoreError,
-                            other.to_string(),
-                        ),
-                    })
+                store.with_reader(|reader| {
+                    snap_q
+                        .match_field_regex_with_slab(
+                            reader,
+                            slab_q.as_deref(),
+                            field,
+                            &pattern,
+                            true,
+                        )
+                        .map_err(|e| match e {
+                            ThreadError::InvalidArg(m) => {
+                                (RpcErrorCode::InvalidParams, m)
+                            }
+                            other => (
+                                RpcErrorCode::StoreError,
+                                other.to_string(),
+                            ),
+                        })
+                })
             })
             .await;
 
@@ -2208,17 +2209,18 @@ pub(crate) async fn handle_view_process(
                 );
             }
             let op = params.op;
-            let db_path = state.meta_db_file.clone();
+            let store = state.store.clone();
             let snap_q = Arc::clone(&snap);
             let res = tokio::task::spawn_blocking(move || {
-                let reader = open_or_init_reader(&db_path)?;
-                let hits = if op == ViewProcessOpWire::SeriesAll {
-                    snap_q.all_series_ordered_aids(&reader)
-                } else {
-                    snap_q.series_aids(&reader, &seeds)
-                };
-                hits.map_err(|e| {
-                    (RpcErrorCode::StoreError, e.to_string())
+                store.with_reader(|reader| {
+                    let hits = if op == ViewProcessOpWire::SeriesAll {
+                        snap_q.all_series_ordered_aids(reader)
+                    } else {
+                        snap_q.series_aids(reader, &seeds)
+                    };
+                    hits.map_err(|e| {
+                        (RpcErrorCode::StoreError, e.to_string())
+                    })
                 })
             })
             .await;
@@ -2371,7 +2373,7 @@ pub(crate) async fn handle_view_process(
 pub(crate) async fn handle_marks_apply(
     id: u64,
     params_val: serde_json::Value,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
     session: &str,
 ) -> RawFrame {
     let params: MarksApplyParams =
@@ -2530,17 +2532,16 @@ pub(crate) async fn handle_marks_apply(
                             .to_owned(),
                     );
                 };
-                let db_path = state.meta_db_file.clone();
+                let store = state.store.clone();
                 let epoch = snap.epoch;
                 let snap_s = Arc::clone(&snap);
                 let q = tokio::task::spawn_blocking(move || {
-                    let reader = open_or_init_reader(&db_path)?;
-                    let (_, list) = reader
-                        .same_subject_aids(gid, epoch, anchor)
-                        .map_err(map_store_err)?;
-                    Ok::<Vec<u32>, (RpcErrorCode, String)>(
-                        filter_real_aids(&snap_s, list),
-                    )
+                    store.with_reader(|reader| {
+                        let (_, list) = reader
+                            .same_subject_aids(gid, epoch, anchor)
+                            .map_err(map_store_err)?;
+                        Ok(filter_real_aids(&snap_s, list))
+                    })
                 })
                 .await;
                 match q {
@@ -2631,7 +2632,7 @@ pub(crate) async fn handle_marks_apply(
 
     let st = Arc::clone(state);
     let batch_res = tokio::task::spawn_blocking(move || {
-        with_writer_sync(&st.writer, &st.meta_db_file, |w| {
+        st.store.with_writer(|w| {
             w.apply_mark_batch(gid, resolved_aids, action)
         })
     })
@@ -2687,7 +2688,7 @@ pub(crate) async fn handle_marks_apply(
     for &(sg, _) in &res.xref {
         changed_gids.push(sg);
     }
-    emit_counts_for_groups(state, &changed_gids, true).await;
+    state.emit_counts_for_groups(&changed_gids, true).await;
 
     let out = MarksApplyResult {
         unread: res.unread,
@@ -2701,7 +2702,7 @@ pub(crate) async fn handle_marks_apply(
 /// Rebuild next snapshots for any open views pointing at `gid` and
 /// broadcast `view.grew` events without mutating the old snapshots.
 pub(crate) async fn notify_group_updated(
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
     gid: GroupId,
 ) {
     let specs = state.views.specs_for_group(gid);
@@ -2710,51 +2711,61 @@ pub(crate) async fn notify_group_updated(
     }
 
     for spec in specs {
-        let db_path = state.meta_db_file.clone();
+        let store = state.store.clone();
         let prev_ver = spec.prev_ver;
         let next_ver = prev_ver.saturating_add(1);
         let prev_snap = Arc::clone(&spec.prev_snap);
         let active_sort = spec.active_sort.clone();
         let extras = spec.referred_aids.clone();
         let rebuilt = tokio::task::spawn_blocking(move || {
-            let reader = StoreReader::open(&db_path).ok()?;
-            let empty_c = HashSet::new();
-            let (mut next, slab) =
-                ThreadSnapshot::build_with_headers(
-                    &reader,
-                    &SnapshotSpec {
-                        group_id: spec.group_id,
-                        snap: next_ver,
-                        mode: spec.mode,
-                        sort: spec.sort,
-                        collapsed_roots: &empty_c,
-                        filter: spec.filter,
-                        extra_aids: &extras,
-                    },
-                )
-                .ok()?;
-            if let Some(ref sspec) = active_sort {
-                let res = next
-                    .resort(
-                        next_ver,
-                        sspec,
-                        Some(&slab),
-                        &reader,
-                        None,
-                    )
-                    .ok()?;
-                next = res.snapshot;
-            }
-            let pending = next
-                .entries()
-                .iter()
-                .filter(|e| {
-                    prev_snap
-                        .index_of(Aid::new(i64::from(e.aid)))
-                        .is_none()
+            store
+                .with_reader(|reader| {
+                    let empty_c = HashSet::new();
+                    let (mut next, slab) =
+                        ThreadSnapshot::build_with_headers(
+                            reader,
+                            &SnapshotSpec {
+                                group_id: spec.group_id,
+                                snap: next_ver,
+                                mode: spec.mode,
+                                sort: spec.sort,
+                                collapsed_roots: &empty_c,
+                                filter: spec.filter,
+                                extra_aids: &extras,
+                            },
+                        )
+                        .map_err(|e| {
+                            (RpcErrorCode::StoreError, e.to_string())
+                        })?;
+                    if let Some(ref sspec) = active_sort {
+                        let res = next
+                            .resort(
+                                next_ver,
+                                sspec,
+                                Some(&slab),
+                                reader,
+                                None,
+                            )
+                            .map_err(|e| {
+                                (
+                                    RpcErrorCode::StoreError,
+                                    e.to_string(),
+                                )
+                            })?;
+                        next = res.snapshot;
+                    }
+                    let pending = next
+                        .entries()
+                        .iter()
+                        .filter(|e| {
+                            prev_snap
+                                .index_of(Aid::new(i64::from(e.aid)))
+                                .is_none()
+                        })
+                        .count();
+                    Ok((next, slab, pending))
                 })
-                .count();
-            Some((next, slab, pending))
+                .ok()
         })
         .await;
 
@@ -2903,7 +2914,7 @@ fn unchanged_limit_result(
 pub(crate) async fn handle_view_limit_push(
     id: u64,
     params_val: serde_json::Value,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
     session: &str,
 ) -> RawFrame {
     let params: ViewLimitPushParams =
@@ -3043,8 +3054,7 @@ pub(crate) async fn handle_view_limit_push(
     let targets = params.targets.clone();
     let thread_only = params.thread_only;
     let pred_override = params.predicate.clone();
-    let db_path = state.meta_db_file.clone();
-    let readers = Arc::clone(&state.readers);
+    let store = state.store.clone();
 
     enum EvalResult {
         Push {
@@ -3088,7 +3098,7 @@ pub(crate) async fn handle_view_limit_push(
                 }
                 _ => HeaderLimitField::Subject,
             };
-            let outcome = with_reader_sync(&readers, &db_path, |r| {
+            let outcome = store.with_reader(|r| {
                 eval_header_regex_limit(
                     &cur_snap,
                     r,
@@ -3307,7 +3317,7 @@ pub(crate) async fn handle_view_limit_push(
                     data: None,
                 };
             };
-            let res = with_reader_sync(&readers, &db_path, |r| {
+            let res = store.with_reader(|r| {
                 eval_include_thread(
                     &base_snap,
                     &cur_snap,
@@ -3346,10 +3356,9 @@ pub(crate) async fn handle_view_limit_push(
             let pred_val = if let Some(p) = pred_override {
                 p
             } else {
-                let raw_res =
-                    with_reader_sync(&readers, &db_path, |r| {
-                        r.group_params(gid).map_err(map_store_err)
-                    });
+                let raw_res = store.with_reader(|r| {
+                    r.group_params(gid).map_err(map_store_err)
+                });
                 let raw_opt = match raw_res {
                     Ok(v) => v,
                     Err((code, msg)) => {
@@ -3508,7 +3517,7 @@ async fn handle_limit_insert_old(
     id: u64,
     params: &ViewLimitPushParams,
     entry_arc: &Arc<StdMutex<ViewEntry>>,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
 ) -> RawFrame {
     let (
         gid,
@@ -3566,8 +3575,7 @@ async fn handle_limit_insert_old(
     let max_auto = params.max_auto;
     let prev_total = vis_snap.len();
     let cur_snap_bg = Arc::clone(&cur_uncollapsed);
-    let db_path = state.meta_db_file.clone();
-    let readers = Arc::clone(&state.readers);
+    let store = state.store.clone();
 
     struct OldBuilt {
         added: usize,
@@ -3584,7 +3592,7 @@ async fn handle_limit_insert_old(
     }
 
     let task = tokio::task::spawn_blocking(move || {
-        with_reader_sync(&readers, &db_path, |reader| {
+        store.with_reader(|reader| {
             let present: HashSet<u32> = base_snap
                 .entries()
                 .iter()
@@ -3790,7 +3798,7 @@ async fn handle_limit_insert_new(
     id: u64,
     params: &ViewLimitPushParams,
     entry_arc: &Arc<StdMutex<ViewEntry>>,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
 ) -> RawFrame {
     let (
         gid,
@@ -3837,8 +3845,7 @@ async fn handle_limit_insert_new(
     };
 
     let prev_total = vis_prev_total;
-    let db_path = state.meta_db_file.clone();
-    let readers = Arc::clone(&state.readers);
+    let store = state.store.clone();
     let next_ver = cur_ver.saturating_add(1);
 
     // Check already-built `pending_base` or fresh local SQLite state.
@@ -3846,7 +3853,7 @@ async fn handle_limit_insert_new(
         Ok(Ok((pb, ps, None)))
     } else {
         tokio::task::spawn_blocking(move || {
-            with_reader_sync(&readers, &db_path, |reader| {
+            store.with_reader(|reader| {
                 let target = reader
                     .group_view_meta(gid)
                     .map_err(map_store_err)?;
@@ -4039,7 +4046,7 @@ async fn handle_limit_persistent(
     id: u64,
     params: &ViewLimitPushParams,
     entry_arc: &Arc<StdMutex<ViewEntry>>,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
     widen_only: bool,
 ) -> RawFrame {
     let (
@@ -4081,8 +4088,7 @@ async fn handle_limit_persistent(
         )
     };
 
-    let db_path = state.meta_db_file.clone();
-    let readers = Arc::clone(&state.readers);
+    let store = state.store.clone();
 
     struct PersistBuilt {
         added_aids: Vec<u32>,
@@ -4092,7 +4098,7 @@ async fn handle_limit_persistent(
     }
 
     let task = tokio::task::spawn_blocking(move || {
-        with_reader_sync(&readers, &db_path, |reader| {
+        store.with_reader(|reader| {
             let pers_aids = reader
                 .group_persistent_aids(gid)
                 .map_err(map_store_err)?;
@@ -4283,7 +4289,7 @@ async fn handle_limit_index_search(
     id: u64,
     params: &ViewLimitPushParams,
     entry_arc: &Arc<StdMutex<ViewEntry>>,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
 ) -> RawFrame {
     let (
         cur_snap,
@@ -4447,7 +4453,7 @@ async fn handle_limit_index_search(
 pub(crate) async fn handle_view_limit_pop(
     id: u64,
     params_val: serde_json::Value,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
     session: &str,
 ) -> RawFrame {
     let params: ViewLimitPopParams =
@@ -4609,10 +4615,9 @@ pub(crate) async fn handle_view_limit_pop(
             label,
             pop_all,
         } => {
-            let db_path = state.meta_db_file.clone();
-            let readers = Arc::clone(&state.readers);
+            let store = state.store.clone();
             let sorted = tokio::task::spawn_blocking(move || {
-                with_reader_sync(&readers, &db_path, |reader| {
+                store.with_reader(|reader| {
                     target_uncollapsed
                         .resort(
                             0,
@@ -4739,7 +4744,7 @@ fn thread_result_from_snap(
 pub(crate) async fn handle_view_thread(
     id: u64,
     params_val: serde_json::Value,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
     session: &str,
 ) -> RawFrame {
     let params: ViewThreadParams =
@@ -5108,7 +5113,7 @@ async fn handle_view_thread_toggle(
     id: u64,
     params: &ViewThreadParams,
     entry_arc: &Arc<StdMutex<ViewEntry>>,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
 ) -> RawFrame {
     let setup = {
         let g = match entry_arc.lock() {
@@ -5195,11 +5200,10 @@ async fn handle_view_thread_toggle(
         frame_aid_sets,
         search_opt,
     ) = setup;
-    let db_path = state.meta_db_file.clone();
-    let readers = Arc::clone(&state.readers);
+    let store = state.store.clone();
 
     let rebuilt = tokio::task::spawn_blocking(move || {
-        with_reader_sync(&readers, &db_path, |reader| {
+        store.with_reader(|reader| {
             let empty_c: HashSet<u32> = HashSet::new();
             let (mut new_base, new_slab) =
                 if let Some(ref smeta) = search_opt {
@@ -5373,7 +5377,7 @@ async fn handle_view_thread_kill(
     id: u64,
     params: &ViewThreadParams,
     entry_arc: &Arc<StdMutex<ViewEntry>>,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
     session: &str,
 ) -> RawFrame {
     let Some(anchor_i64) = params.aid else {
@@ -5468,7 +5472,7 @@ async fn handle_view_thread_kill(
         let st = Arc::clone(state);
         let aids_w = subthread_aids.clone();
         let batch_res = tokio::task::spawn_blocking(move || {
-            with_writer_sync(&st.writer, &st.meta_db_file, |w| {
+            st.store.with_writer(|w| {
                 w.apply_mark_batch(gid, aids_w, action)
             })
         })
@@ -5505,7 +5509,7 @@ async fn handle_view_thread_kill(
         for &(sg, _) in &res.xref {
             changed_gids.push(sg);
         }
-        emit_counts_for_groups(state, &changed_gids, true).await;
+        state.emit_counts_for_groups(&changed_gids, true).await;
         (to_i64_vec(&res.affected_aids), Some(res.unread), res.xref)
     };
 
@@ -5630,7 +5634,7 @@ async fn handle_view_thread_rethread(
     id: u64,
     params: &ViewThreadParams,
     entry_arc: &Arc<StdMutex<ViewEntry>>,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
 ) -> RawFrame {
     let Some(anchor_i64) = params.aid else {
         return error_frame(
@@ -5697,17 +5701,16 @@ async fn handle_view_thread_rethread(
     let st = Arc::clone(state);
 
     let rebuilt = tokio::task::spawn_blocking(move || {
-        let _updated =
-            with_writer_sync(&st.writer, &st.meta_db_file, |w| {
-                rethread_thread(w, gid, Aid::new(anchor_i64)).map_err(
-                    |e| {
-                        nnus_store::StoreError::InvalidInput(
-                            e.to_string(),
-                        )
-                    },
-                )
-            })?;
-        with_reader_sync(&st.readers, &st.meta_db_file, |reader| {
+        let _updated = st.store.with_writer(|w| {
+            rethread_thread(w, gid, Aid::new(anchor_i64)).map_err(
+                |e| {
+                    nnus_store::StoreError::InvalidInput(
+                        e.to_string(),
+                    )
+                },
+            )
+        })?;
+        st.store.with_reader(|reader| {
             let empty_c: HashSet<u32> = HashSet::new();
             let (mut new_base, new_slab) = if slab_opt.is_some() {
                 let s = ThreadSnapshot::build_with_spec(
@@ -5899,7 +5902,7 @@ fn format_sort_label(
 pub(crate) async fn handle_view_sort(
     id: u64,
     params_val: serde_json::Value,
-    state: &Arc<ServerState>,
+    state: &Arc<DaemonState>,
     session: &str,
 ) -> RawFrame {
     let params: ViewSortParams =
@@ -6019,12 +6022,11 @@ pub(crate) async fn handle_view_sort(
                 h.eq_ignore_ascii_case("newsgroups")
             }));
 
-    let db_path = state.meta_db_file.clone();
-    let readers = Arc::clone(&state.readers);
+    let store = state.store.clone();
     let spec_bg = spec.clone();
 
     let sorted = tokio::task::spawn_blocking(move || {
-        with_reader_sync(&readers, &db_path, |reader| {
+        store.with_reader(|reader| {
             let cp_arc = if need_cp {
                 match cached_cp {
                     Some(c) => Some(c),
@@ -6128,11 +6130,8 @@ mod tests {
         MarkOp, StoreReader, StoreWriter, parse_overview_tsv_line,
     };
     use nnus_thread::import_and_stitch_overviews;
-    use tokio::sync::{Mutex as AsyncMutex, watch};
 
     use super::*;
-    use crate::events::EventHub;
-    use crate::jobs::JobCoordinator;
     use crate::stage::StageManager;
 
     fn test_dir(label: &str) -> PathBuf {
@@ -6145,17 +6144,10 @@ mod tests {
         dir
     }
 
-    fn make_state(dir: &std::path::Path) -> Arc<ServerState> {
-        let (tx, _) = watch::channel(0u64);
-        Arc::new(ServerState::new_for_tests(
-            dir.join("meta.sqlite"),
-            dir.join("cache"),
-            dir.join("config.toml"),
+    fn make_state(dir: &std::path::Path) -> Arc<DaemonState> {
+        Arc::new(DaemonState::new_for_tests(
+            dir,
             Arc::new(StageManager::new(None, None, None)),
-            Arc::new(AsyncMutex::new(())),
-            Arc::new(JobCoordinator::new()),
-            tx,
-            Arc::new(EventHub::new()),
         ))
     }
 
@@ -6221,7 +6213,7 @@ mod tests {
     -> Result<(), String> {
         let dir = test_dir("lifecycle");
         let state = make_state(&dir);
-        let (sid, gid) = seed_group(&state.meta_db_file, 15)?;
+        let (sid, gid) = seed_group(state.db_path(), 15)?;
         let mut ev_rx = state.events.subscribe();
 
         // Open view (all unread = 15, unseen = 15).
@@ -6262,7 +6254,7 @@ mod tests {
         // Insert 3 new articles -> notify_group_updated pushes snap 2
         // and broadcasts view.grew without mutating snap 1.
         {
-            let w = StoreWriter::open(&state.meta_db_file)
+            let w = StoreWriter::open(state.db_path())
                 .map_err(|e| e.to_string())?;
             let new_rows: Vec<_> = (16..=18)
                 .map(|i| {
@@ -6320,7 +6312,7 @@ mod tests {
         // Push snap 3 so snap 1 is evicted -> snap_expired with
         // current_snap == 3.
         {
-            let w = StoreWriter::open(&state.meta_db_file)
+            let w = StoreWriter::open(state.db_path())
                 .map_err(|e| e.to_string())?;
             let line = concat!(
                 "comp.views\t19\tNew 19\tBob <b@v.test>\t",
@@ -6384,7 +6376,7 @@ mod tests {
         assert_eq!(open2.unseen, 0);
 
         // Ephemeral view must not merge seen on close.
-        let w = StoreWriter::open(&state.meta_db_file)
+        let w = StoreWriter::open(state.db_path())
             .map_err(|e| e.to_string())?;
         let line20 = concat!(
             "comp.views\t20\tNew 20\tBob <b@v.test>\t",
@@ -6463,11 +6455,11 @@ mod tests {
     -> Result<(), String> {
         let dir = test_dir("random-scroll-100k");
         let state = make_state(&dir);
-        let (_, gid) = seed_group(&state.meta_db_file, 200)?;
+        let (_, gid) = seed_group(state.db_path(), 200)?;
 
         // Mark even articles read so unread navigation skips them.
         {
-            let w = StoreWriter::open(&state.meta_db_file)
+            let w = StoreWriter::open(state.db_path())
                 .map_err(|e| e.to_string())?;
             let evens: Vec<u32> =
                 (2..=200).step_by(2).map(|n| n as u32).collect();
@@ -6531,7 +6523,7 @@ mod tests {
         // verify zero anchor drift (effective anchor == requested
         // anchor, index == snapshot.index_of(anchor), start_index
         // aligns rows[index - start_index] == anchor).
-        let reader = StoreReader::open(&state.meta_db_file)
+        let reader = StoreReader::open(state.db_path())
             .map_err(|e| e.to_string())?;
         let entry_arc = state
             .views
