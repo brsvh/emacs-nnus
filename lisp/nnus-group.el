@@ -58,8 +58,10 @@
 (autoload 'nnus-summary-resolve-selection "nnus-summary"
   "Resolve Gnus-compatible article count selection for group entry."
   nil)
-(declare-function nnus-topic--tid-at-point "nnus-topic" ())
-(declare-function nnus-topic--subtree-gids "nnus-topic"
+(declare-function nnus-summary-current-gid "nnus-summary"
+                  (&optional buffer))
+(declare-function nnus-topic-tid-at-point "nnus-topic" ())
+(declare-function nnus-topic-subtree-gids "nnus-topic"
                   (tid &optional displayed-only))
 
 (defconst nnus-group-buffer-name "*nnus-group*"
@@ -111,12 +113,28 @@
 (defvar-local nnus-group--spacer-cache nil
   "Cached aligned spacer strings keyed by `(WIDTH . SHOW-DESC)'.")
 
-(defvar-local nnus-group--rows-formatter nil
+(defvar-local nnus-group-rows-formatter nil
   "Optional formatter `(ROWS METRICS PROCESS-MARKS)' for group rows.
 When non-nil, `nnus-group--rows-layout' delegates formatting to this
 function (used by `nnus-topic-mode').  It returns `(TEXT . SPANS)'
 where TEXT is a plain string and SPANS is a list of descriptors
 applied in-place by `nnus-group--rows-attach'.")
+
+(defun nnus-group-rows ()
+  "Return the list of positional group row vectors in `*nnus-group*'."
+  nnus-group--rows)
+
+(defun nnus-group-row-by-gid (gid)
+  "Return the displayed group row vector for GID, or nil."
+  (and nnus-group--index (gethash gid nnus-group--index)))
+
+(defun nnus-group-set-status (status &optional expected)
+  "Set `*nnus-group*' header banner to STATUS and request refresh.
+When EXPECTED is non-nil, replace `nnus-group--status' only if it
+currently equals EXPECTED."
+  (when (or (null expected) (equal nnus-group--status expected))
+    (setq nnus-group--status status)
+    (nnus-window-request-refresh (current-buffer) 0.01)))
 
 (defvar-local nnus-group--pending-spans nil
   "Span descriptors produced by layout for `nnus-group--rows-attach'.")
@@ -127,35 +145,35 @@ applied in-place by `nnus-group--rows-attach'.")
 (defvar nnus-group--symbolic-arg nil
   "Symbolic prefix argument set by `nnus-symbolic-argument'.")
 
-(defsubst nnus-group--row-gid (row)
+(defsubst nnus-group-row-gid (row)
   "Return the integer group ID from positional ROW."
   (aref row 0))
 
-(defsubst nnus-group--row-level (row)
+(defsubst nnus-group-row-level (row)
   "Return the subscription level (1..9) from positional ROW."
   (aref row 1))
 
-(defsubst nnus-group--row-unread (row)
+(defsubst nnus-group-row-unread (row)
   "Return the unread article count from positional ROW."
   (aref row 2))
 
-(defsubst nnus-group--row-ticked (row)
+(defsubst nnus-group-row-ticked (row)
   "Return the ticked article count from positional ROW."
   (aref row 3))
 
-(defsubst nnus-group--row-total (row)
+(defsubst nnus-group-row-total (row)
   "Return the total article count from positional ROW."
   (aref row 4))
 
-(defsubst nnus-group--row-name (row)
+(defsubst nnus-group-row-name (row)
   "Return the newsgroup name string from positional ROW."
   (aref row 5))
 
-(defsubst nnus-group--row-status (row)
+(defsubst nnus-group-row-status (row)
   "Return the posting status string from positional ROW, or nil."
   (aref row 6))
 
-(defsubst nnus-group--row-desc (row)
+(defsubst nnus-group-row-desc (row)
   "Return the cached description string from positional ROW, or nil."
   (aref row 10))
 
@@ -190,10 +208,10 @@ applied in-place by `nnus-group--rows-attach'.")
 
 (defun nnus-group--name-face (row)
   "Return the semantic face for group ROW."
-  (let ((level (nnus-group--row-level row))
-        (unread (nnus-group--row-unread row))
-        (ticked (nnus-group--row-ticked row))
-        (total (nnus-group--row-total row)))
+  (let ((level (nnus-group-row-level row))
+        (unread (nnus-group-row-unread row))
+        (ticked (nnus-group-row-ticked row))
+        (total (nnus-group-row-total row)))
     (cond
      ((>= level 9) 'nnus-group-killed)
      ((= level 8) 'nnus-group-zombie)
@@ -213,20 +231,20 @@ applied in-place by `nnus-group--rows-attach'.")
   ["0" "1" "2" "3" "4" "5" "6" "7" "8" "9"]
   "Pre-allocated digit strings for group levels 0..9.")
 
-(defun nnus-group--build-row-entry
+(defun nnus-group-build-row-entry
     (row metrics process-marks offset &optional pad topic-owner)
   "Build plain text and span descriptor for ROW at byte OFFSET.
 METRICS holds column widths, PROCESS-MARKS is the session hash table,
 PAD is an optional indentation string before the group name, and
 TOPIC-OWNER is the owning topic ID.  Returns `(LINE . SPAN)'."
-  (let* ((gid (nnus-group--row-gid row))
-         (level (nnus-group--row-level row))
-         (unread (nnus-group--row-unread row))
-         (ticked (nnus-group--row-ticked row))
-         (name (nnus-group--row-name row))
+  (let* ((gid (nnus-group-row-gid row))
+         (level (nnus-group-row-level row))
+         (unread (nnus-group-row-unread row))
+         (ticked (nnus-group-row-ticked row))
+         (name (nnus-group-row-name row))
          (status (nnus-group--status-char
-                  (nnus-group--row-status row)))
-         (desc (nnus-group--row-desc row))
+                  (nnus-group-row-status row)))
+         (desc (nnus-group-row-desc row))
          (proc-p (and process-marks (gethash gid process-marks)))
          (pad-str (or pad ""))
          (pad-len (length pad-str))
@@ -355,7 +373,7 @@ TOPIC-OWNER is the owning topic ID.  Returns `(LINE . SPAN)'."
             (spans nil)
             (offset 0))
         (dolist (row rows)
-          (let ((entry (nnus-group--build-row-entry
+          (let ((entry (nnus-group-build-row-entry
                         row metrics process-marks offset)))
             (push (car entry) lines)
             (push (cdr entry) spans)
@@ -372,7 +390,7 @@ TOPIC-OWNER is the owning topic ID.  Returns `(LINE . SPAN)'."
   "Build the single-line header string for `*nnus-group*'."
   (let* ((count (length nnus-group--rows))
          (unread (cl-loop for row in nnus-group--rows
-                          sum (nnus-group--row-unread row)))
+                          sum (nnus-group-row-unread row)))
          (marked (if nnus-group--process-marks
                      (hash-table-count nnus-group--process-marks)
                    0))
@@ -406,25 +424,25 @@ TOPIC-OWNER is the owning topic ID.  Returns `(LINE . SPAN)'."
          :rows nnus-group--rows
          :show-desc nnus-group-show-descriptions
          :process-marks nnus-group--process-marks
-         :formatter nnus-group--rows-formatter)))
+         :formatter nnus-group-rows-formatter)))
 
 (defun nnus-group--rebuild-index (rows)
   "Build a `gid' hash table index over ROWS."
   (let ((tbl (make-hash-table :test 'eql :size (max 16 (length rows)))))
     (dolist (row rows)
-      (puthash (nnus-group--row-gid row) row tbl))
+      (puthash (nnus-group-row-gid row) row tbl))
     tbl))
 
-(defun nnus-group--gid-at-point ()
+(defun nnus-group-gid-at-point ()
   "Return the group ID at point, or nil if not on a group row."
   (get-text-property (line-beginning-position) 'nnus-gid))
 
 (defun nnus-group--row-at-point ()
   "Return the group row vector at point, or nil."
-  (when-let* ((gid (nnus-group--gid-at-point)))
+  (when-let* ((gid (nnus-group-gid-at-point)))
     (and nnus-group--index (gethash gid nnus-group--index))))
 
-(defun nnus-group--goto-gid (gid)
+(defun nnus-group-goto-gid (gid)
   "Move point to the line carrying `nnus-gid' GID.
 Returns non-nil when found."
   (when gid
@@ -435,7 +453,7 @@ Returns non-nil when found."
         (beginning-of-line)
         t))))
 
-(defun nnus-group--goto-first-row ()
+(defun nnus-group-goto-first-row ()
   "Move point to the first group row if any exists."
   (let ((pos (next-single-property-change (point-min) 'nnus-gid)))
     (cond
@@ -445,7 +463,7 @@ Returns non-nil when found."
       (goto-char pos)
       (beginning-of-line)))))
 
-(defun nnus-group--goto-tid (tid)
+(defun nnus-group-goto-tid (tid)
   "Move point to the topic header line carrying `nnus-tid' TID.
 Returns non-nil when found."
   (when tid
@@ -469,15 +487,15 @@ Returns non-nil when found."
 (defun nnus-group--restore-anchor (anchor)
   "Restore point in `*nnus-group*' to semantic row ANCHOR."
   (pcase anchor
-    (`(tid . ,tid) (nnus-group--goto-tid tid))
-    (`(gid . ,gid) (nnus-group--goto-gid gid))
+    (`(tid . ,tid) (nnus-group-goto-tid tid))
+    (`(gid . ,gid) (nnus-group-goto-gid gid))
     (_ nil)))
 
-(defun nnus-group--set-rows (rows &optional label query keep-gid)
+(defun nnus-group-set-rows (rows &optional label query keep-gid)
   "Replace displayed ROWS in `*nnus-group*' and refresh synchronously.
 LABEL updates the header filter label, QUERY records the reload
 spec, and KEEP-GID restores point to that group when present."
-  (let ((target-gid (or keep-gid (nnus-group--gid-at-point)))
+  (let ((target-gid (or keep-gid (nnus-group-gid-at-point)))
         (target-tid (and (null keep-gid)
                          (get-text-property
                           (line-beginning-position) 'nnus-tid))))
@@ -490,19 +508,19 @@ spec, and KEEP-GID restores point to that group when present."
     (when (derived-mode-p 'textui-mode)
       (textui-refresh (current-buffer)))
     (cond
-     ((and target-tid (nnus-group--goto-tid target-tid)) t)
-     ((nnus-group--goto-gid target-gid) t)
-     (t (nnus-group--goto-first-row)))))
+     ((and target-tid (nnus-group-goto-tid target-tid)) t)
+     ((nnus-group-goto-gid target-gid) t)
+     (t (nnus-group-goto-first-row)))))
 
-(defun nnus-group--query-rows (params &optional name-rx desc-rx)
+(defun nnus-group-query-rows (params &optional name-rx desc-rx)
   "Call `group.list' with PARAMS and optional NAME-RX / DESC-RX.
 Returns a list of mutable positional group row vectors."
   (let* ((res (car (nnus-ipc-call "group.list" params)))
          (raw (plist-get res :rows))
          (rows (if (vectorp raw) (append raw nil) raw)))
     (cl-loop for row in rows
-             for name = (nnus-group--row-name row)
-             for desc = (or (nnus-group--row-desc row) "")
+             for name = (nnus-group-row-name row)
+             for desc = (or (nnus-group-row-desc row) "")
              when (and (or (null name-rx)
                            (string-match-p name-rx name))
                        (or (null desc-rx)
@@ -516,24 +534,24 @@ OP is one of `plus' (union), `flush' (difference), or `limit'
 \(intersection)."
   (let ((other-ids (make-hash-table :test 'eql)))
     (dolist (row other)
-      (puthash (nnus-group--row-gid row) t other-ids))
+      (puthash (nnus-group-row-gid row) t other-ids))
     (pcase op
       ('plus
        (let ((have (make-hash-table :test 'eql))
              (added nil))
          (dolist (row nnus-group--rows)
-           (puthash (nnus-group--row-gid row) t have))
+           (puthash (nnus-group-row-gid row) t have))
          (dolist (row other)
-           (unless (gethash (nnus-group--row-gid row) have)
+           (unless (gethash (nnus-group-row-gid row) have)
              (push row added)))
          (append nnus-group--rows (nreverse added))))
       ('flush
        (seq-remove (lambda (row)
-                     (gethash (nnus-group--row-gid row) other-ids))
+                     (gethash (nnus-group-row-gid row) other-ids))
                    nnus-group--rows))
       ('limit
        (seq-filter (lambda (row)
-                     (gethash (nnus-group--row-gid row) other-ids))
+                     (gethash (nnus-group-row-gid row) other-ids))
                    nnus-group--rows))
       (_ other))))
 
@@ -544,44 +562,44 @@ OP is one of `plus' (union), `flush' (difference), or `limit'
                nnus-group-default-level)))
     (pcase key
       (?!
-       (nnus-group--query-rows
+       (nnus-group-query-rows
         '(:min_level 1 :max_level 9 :ticked_only t :with_desc t)))
       (??
-       (nnus-group--query-rows
+       (nnus-group-query-rows
         '(:min_level 1 :max_level 9 :dormant_only t :with_desc t)))
       (?c
-       (nnus-group--query-rows
+       (nnus-group-query-rows
         '(:min_level 1 :max_level 9 :persistent_only t :with_desc t)))
       (?l
        (let ((target (if arg
                          (prefix-numeric-value arg)
                        (read-number "List level (1-9): " 3))))
-         (nnus-group--query-rows
+         (nnus-group-query-rows
           (list :min_level target :max_level target :with_desc t))))
       (?M
        (let ((rx (read-regexp "Match all groups (regexp): ")))
-         (nnus-group--query-rows
+         (nnus-group-query-rows
           '(:min_level 1 :max_level 9 :with_desc t) rx)))
       (?m
        (let ((rx (read-regexp "Match unread groups (regexp): ")))
-         (nnus-group--query-rows
+         (nnus-group-query-rows
           '(:min_level 1 :max_level 9 :unread_only t :with_desc t)
           rx)))
       (?A
-       (nnus-group--query-rows
+       (nnus-group-query-rows
         '(:min_level 1 :max_level 8 :with_desc t)))
       (?u
-       (nnus-group--query-rows
+       (nnus-group-query-rows
         (list :min_level 1 :max_level lvl :with_desc t)))
       (?s
-       (nnus-group--query-rows
+       (nnus-group-query-rows
         (list :min_level 1 :max_level lvl
               :unread_only t :with_desc t)))
       (?z
-       (nnus-group--query-rows
+       (nnus-group-query-rows
         '(:min_level 8 :max_level 8 :with_desc t)))
       (?k
-       (nnus-group--query-rows
+       (nnus-group-query-rows
         '(:min_level 9 :max_level 9 :with_desc t)))
       (_ (user-error "Unknown group listing selector: %c" key)))))
 
@@ -591,7 +609,7 @@ OP is one of `plus' (union), `flush' (difference), or `limit'
          (subkey (aref keys (1- (length keys))))
          (other (nnus-group--subkey-query subkey arg))
          (next (nnus-group--combine-rows op other)))
-    (nnus-group--set-rows
+    (nnus-group-set-rows
      next (format "%s:%c" op subkey))))
 
 ;;;; Pure-cursor navigation commands
@@ -599,7 +617,7 @@ OP is one of `plus' (union), `flush' (difference), or `limit'
 (defun nnus-group--row-index (gid)
   "Return the zero-based index of GID in `nnus-group--rows', or nil."
   (cl-position gid nnus-group--rows
-               :key #'nnus-group--row-gid
+               :key #'nnus-group-row-gid
                :test #'eql))
 
 (defun nnus-group--move-matching-buffer (n pred)
@@ -610,7 +628,7 @@ OP is one of `plus' (union), `flush' (difference), or `limit'
     (save-excursion
       (beginning-of-line)
       (while (and (> steps 0) (= (forward-line dir) 0))
-        (when-let* ((gid (nnus-group--gid-at-point))
+        (when-let* ((gid (nnus-group-gid-at-point))
                     (row (and nnus-group--index
                               (gethash gid nnus-group--index))))
           (when (funcall pred row)
@@ -626,14 +644,14 @@ OP is one of `plus' (union), `flush' (difference), or `limit'
 (defun nnus-group--move-matching (n pred)
   "Move cursor by N rows satisfying PRED without entering any group.
 Returns non-nil when point moved."
-  (if nnus-group--rows-formatter
+  (if nnus-group-rows-formatter
       (nnus-group--move-matching-buffer n pred)
     (let* ((rows nnus-group--rows)
            (len (length rows)))
       (when (> len 0)
         (let* ((dir (if (< n 0) -1 1))
                (steps (abs n))
-               (cur (nnus-group--row-index (nnus-group--gid-at-point)))
+               (cur (nnus-group--row-index (nnus-group-gid-at-point)))
                (idx (cond
                      (cur cur)
                      ((> dir 0) -1)
@@ -647,8 +665,8 @@ Returns non-nil when point moved."
               (setq found idx
                     steps (1- steps))))
           (if found
-              (nnus-group--goto-gid
-               (nnus-group--row-gid (nth found rows)))
+              (nnus-group-goto-gid
+               (nnus-group-row-gid (nth found rows)))
             (message "No more matching groups")
             nil))))))
 
@@ -666,49 +684,49 @@ Returns non-nil when point moved."
   "Move cursor to the Nth next unread group without entering it."
   (interactive "p")
   (nnus-group--move-matching
-   (or n 1) (lambda (r) (> (nnus-group--row-unread r) 0))))
+   (or n 1) (lambda (r) (> (nnus-group-row-unread r) 0))))
 
 (defun nnus-group-prev-unread-group (&optional n)
   "Move cursor to the Nth previous unread group without entering it."
   (interactive "p")
   (nnus-group--move-matching
-   (- (or n 1)) (lambda (r) (> (nnus-group--row-unread r) 0))))
+   (- (or n 1)) (lambda (r) (> (nnus-group-row-unread r) 0))))
 
 (defun nnus-group-next-unread-group-same-level (&optional n)
   "Move cursor to the Nth next unread group at the current level."
   (interactive "p")
   (let* ((cur (nnus-group--row-at-point))
-         (lvl (and cur (nnus-group--row-level cur))))
+         (lvl (and cur (nnus-group-row-level cur))))
     (unless lvl
       (user-error "No group on current line"))
     (nnus-group--move-matching
      (or n 1)
      (lambda (r)
-       (and (> (nnus-group--row-unread r) 0)
-            (= (nnus-group--row-level r) lvl))))))
+       (and (> (nnus-group-row-unread r) 0)
+            (= (nnus-group-row-level r) lvl))))))
 
 (defun nnus-group-prev-unread-group-same-level (&optional n)
   "Move cursor to the Nth previous unread group at the current level."
   (interactive "p")
   (let* ((cur (nnus-group--row-at-point))
-         (lvl (and cur (nnus-group--row-level cur))))
+         (lvl (and cur (nnus-group-row-level cur))))
     (unless lvl
       (user-error "No group on current line"))
     (nnus-group--move-matching
      (- (or n 1))
      (lambda (r)
-       (and (> (nnus-group--row-unread r) 0)
-            (= (nnus-group--row-level r) lvl))))))
+       (and (> (nnus-group-row-unread r) 0)
+            (= (nnus-group-row-level r) lvl))))))
 
 (defun nnus-group--visible-rows ()
   "Return displayed group row vectors visible in the current buffer."
-  (if (not nnus-group--rows-formatter)
+  (if (not nnus-group-rows-formatter)
       nnus-group--rows
     (let ((out nil))
       (save-excursion
         (goto-char (point-min))
         (while (not (eobp))
-          (when-let* ((gid (nnus-group--gid-at-point))
+          (when-let* ((gid (nnus-group-gid-at-point))
                       (row (and nnus-group--index
                                 (gethash gid nnus-group--index))))
             (push row out))
@@ -718,10 +736,10 @@ Returns non-nil when point moved."
 (defun nnus-group-first-unread-group ()
   "Move cursor to the first displayed group with unread articles."
   (interactive)
-  (let ((row (seq-find (lambda (r) (> (nnus-group--row-unread r) 0))
+  (let ((row (seq-find (lambda (r) (> (nnus-group-row-unread r) 0))
                        (nnus-group--visible-rows))))
     (if row
-        (nnus-group--goto-gid (nnus-group--row-gid row))
+        (nnus-group-goto-gid (nnus-group-row-gid row))
       (message "No unread groups"))))
 
 (defun nnus-group-best-unread-group ()
@@ -729,38 +747,38 @@ Returns non-nil when point moved."
   (interactive)
   (let ((best nil))
     (dolist (row (nnus-group--visible-rows))
-      (when (> (nnus-group--row-unread row) 0)
+      (when (> (nnus-group-row-unread row) 0)
         (when (or (null best)
-                  (< (nnus-group--row-level row)
-                     (nnus-group--row-level best)))
+                  (< (nnus-group-row-level row)
+                     (nnus-group-row-level best)))
           (setq best row))))
     (if best
-        (nnus-group--goto-gid (nnus-group--row-gid best))
+        (nnus-group-goto-gid (nnus-group-row-gid best))
       (message "No unread groups"))))
 
 (defun nnus-group-jump-to-group (group)
   "Move cursor to newsgroup GROUP, adding it to the list if needed."
   (interactive
-   (let* ((all (nnus-group--query-rows
+   (let* ((all (nnus-group-query-rows
                 '(:min_level 1 :max_level 9 :with_desc t)))
-          (names (mapcar #'nnus-group--row-name all)))
+          (names (mapcar #'nnus-group-row-name all)))
      (list (completing-read "Jump to group: " names nil t))))
   (let ((found (seq-find (lambda (r)
-                           (equal (nnus-group--row-name r) group))
+                           (equal (nnus-group-row-name r) group))
                          nnus-group--rows)))
     (unless found
-      (let* ((all (nnus-group--query-rows
+      (let* ((all (nnus-group-query-rows
                    '(:min_level 1 :max_level 9 :with_desc t)))
              (row (seq-find (lambda (r)
-                              (equal (nnus-group--row-name r) group))
+                              (equal (nnus-group-row-name r) group))
                             all)))
         (unless row
           (user-error "No such group: %s" group))
         (setq found row)
-        (nnus-group--set-rows
+        (nnus-group-set-rows
          (append nnus-group--rows (list row))
-         nil nil (nnus-group--row-gid row))))
-    (nnus-group--goto-gid (nnus-group--row-gid found))))
+         nil nil (nnus-group-row-gid row))))
+    (nnus-group-goto-gid (nnus-group-row-gid found))))
 
 ;;;; Read-only listing commands
 
@@ -774,8 +792,8 @@ Returns non-nil when point moved."
                        :max_level max-lvl
                        :unread_only t
                        :with_desc t))
-         (rows (nnus-group--query-rows params)))
-    (nnus-group--set-rows
+         (rows (nnus-group-query-rows params)))
+    (nnus-group-set-rows
      rows (format "unread <=%d" max-lvl) (list :params params))))
 
 (defun nnus-group-list-all-groups (&optional level)
@@ -787,8 +805,8 @@ Returns non-nil when point moved."
          (params (list :min_level 1
                        :max_level max-lvl
                        :with_desc t))
-         (rows (nnus-group--query-rows params)))
-    (nnus-group--set-rows
+         (rows (nnus-group-query-rows params)))
+    (nnus-group-set-rows
      rows (format "all <=%d" max-lvl) (list :params params))))
 
 (defun nnus-group-list-level (level &optional all)
@@ -802,8 +820,8 @@ With prefix argument ALL, include groups with zero unread articles."
                            :with_desc t)
                    (list :min_level level :max_level level
                          :unread_only t :with_desc t)))
-         (rows (nnus-group--query-rows params)))
-    (nnus-group--set-rows
+         (rows (nnus-group-query-rows params)))
+    (nnus-group-set-rows
      rows (format "level %d" level) (list :params params))))
 
 (defun nnus-group-list-matching (regexp)
@@ -811,8 +829,8 @@ With prefix argument ALL, include groups with zero unread articles."
   (interactive "sList unread groups matching regexp: ")
   (let* ((params '(:min_level 1 :max_level 9
                               :unread_only t :with_desc t))
-         (rows (nnus-group--query-rows params regexp)))
-    (nnus-group--set-rows
+         (rows (nnus-group-query-rows params regexp)))
+    (nnus-group-set-rows
      rows (format "match /%s/" regexp)
      (list :params params :name-rx regexp))))
 
@@ -820,8 +838,8 @@ With prefix argument ALL, include groups with zero unread articles."
   "List all groups whose names match REGEXP."
   (interactive "sList all groups matching regexp: ")
   (let* ((params '(:min_level 1 :max_level 9 :with_desc t))
-         (rows (nnus-group--query-rows params regexp)))
-    (nnus-group--set-rows
+         (rows (nnus-group-query-rows params regexp)))
+    (nnus-group-set-rows
      rows (format "all /%s/" regexp)
      (list :params params :name-rx regexp))))
 
@@ -834,8 +852,8 @@ With prefix argument ALL, include groups with zero unread articles."
   "List groups whose names or descriptions match REGEXP."
   (interactive "sGroup description apropos (regexp): ")
   (let* ((params '(:min_level 1 :max_level 9 :with_desc t))
-         (rows (nnus-group--query-rows params nil regexp)))
-    (nnus-group--set-rows
+         (rows (nnus-group-query-rows params nil regexp)))
+    (nnus-group-set-rows
      rows (format "desc /%s/" regexp)
      (list :params params :desc-rx regexp))))
 
@@ -843,31 +861,31 @@ With prefix argument ALL, include groups with zero unread articles."
   "List all zombie newsgroups (level 8)."
   (interactive)
   (let* ((params '(:min_level 8 :max_level 8 :with_desc t))
-         (rows (nnus-group--query-rows params)))
-    (nnus-group--set-rows rows "zombies" (list :params params))))
+         (rows (nnus-group-query-rows params)))
+    (nnus-group-set-rows rows "zombies" (list :params params))))
 
 (defun nnus-group-list-killed ()
   "List all killed newsgroups (level 9)."
   (interactive)
   (let* ((params '(:min_level 9 :max_level 9 :with_desc t))
-         (rows (nnus-group--query-rows params)))
-    (nnus-group--set-rows rows "killed" (list :params params))))
+         (rows (nnus-group-query-rows params)))
+    (nnus-group-set-rows rows "killed" (list :params params))))
 
 (defun nnus-group-list-ticked ()
   "List all groups containing ticked articles."
   (interactive)
   (let* ((params '(:min_level 1 :max_level 9
                               :ticked_only t :with_desc t))
-         (rows (nnus-group--query-rows params)))
-    (nnus-group--set-rows rows "ticked" (list :params params))))
+         (rows (nnus-group-query-rows params)))
+    (nnus-group-set-rows rows "ticked" (list :params params))))
 
 (defun nnus-group-list-dormant ()
   "List all groups containing dormant articles."
   (interactive)
   (let* ((params '(:min_level 1 :max_level 9
                               :dormant_only t :with_desc t))
-         (rows (nnus-group--query-rows params)))
-    (nnus-group--set-rows rows "dormant" (list :params params))))
+         (rows (nnus-group-query-rows params)))
+    (nnus-group-set-rows rows "dormant" (list :params params))))
 
 ;;;###autoload
 (defun nnus-group-list-persistent ()
@@ -875,8 +893,8 @@ With prefix argument ALL, include groups with zero unread articles."
   (interactive)
   (let* ((params '(:min_level 1 :max_level 9
                               :persistent_only t :with_desc t))
-         (rows (nnus-group--query-rows params)))
-    (nnus-group--set-rows rows "persistent" (list :params params))
+         (rows (nnus-group-query-rows params)))
+    (nnus-group-set-rows rows "persistent" (list :params params))
     (message "Listed %d group%s with persistent articles"
              (length rows) (if (= (length rows) 1) "" "s"))))
 
@@ -907,8 +925,8 @@ With prefix argument REFRESH, re-fetch descriptions from the server."
   (let ((row (nnus-group--row-at-point)))
     (unless row
       (user-error "No group on current line"))
-    (let* ((gid (nnus-group--row-gid row))
-           (name (nnus-group--row-name row))
+    (let* ((gid (nnus-group-row-gid row))
+           (name (nnus-group-row-name row))
            (res (car (nnus-ipc-call
                       "group.describe"
                       (list :groups (vector gid)
@@ -1036,18 +1054,17 @@ With prefix argument REFRESH, force a server `LIST NEWSGROUPS' query."
 When NO-SWITCH is nil and `*nnus-summary*' is already open for ROW
 without an explicit ALL prefix, simply switch to the existing buffer.
 When SELECT-FIRST is non-nil, auto-display the landing article."
-  (let* ((gid (nnus-group--row-gid row))
-         (name (nnus-group--row-name row))
-         (unread (nnus-group--row-unread row))
-         (ticked (nnus-group--row-ticked row))
-         (total (nnus-group--row-total row))
+  (let* ((gid (nnus-group-row-gid row))
+         (name (nnus-group-row-name row))
+         (unread (nnus-group-row-unread row))
+         (ticked (nnus-group-row-ticked row))
+         (total (nnus-group-row-total row))
          (existing (get-buffer "*nnus-summary*")))
     (if (and (not no-switch)
              (not all)
              (not ephemeral)
              (buffer-live-p existing)
-             (eql (buffer-local-value 'nnus-summary--gid existing)
-                  gid))
+             (eql (nnus-summary-current-gid existing) gid))
         (let ((win (nnus-window-display-in-role existing nil)))
           (select-window win)
           existing)
@@ -1149,22 +1166,22 @@ at point, or all groups if none applies."
          (and (hash-table-p nnus-group--process-marks)
               (> (hash-table-count nnus-group--process-marks) 0)
               (cl-loop for row in nnus-group--rows
-                       for gid = (nnus-group--row-gid row)
+                       for gid = (nnus-group-row-gid row)
                        when (gethash gid nnus-group--process-marks)
                        collect gid))))
     (cond
      (arg (cons "all" nil))
      (marked (cons (list :groups (vconcat marked)) marked))
      ((and (bound-and-true-p nnus-topic-mode)
-           (fboundp 'nnus-topic--tid-at-point)
-           (nnus-topic--tid-at-point))
-      (let ((sub (nnus-topic--subtree-gids
-                  (nnus-topic--tid-at-point))))
+           (fboundp 'nnus-topic-tid-at-point)
+           (nnus-topic-tid-at-point))
+      (let ((sub (nnus-topic-subtree-gids
+                  (nnus-topic-tid-at-point))))
         (if sub
             (cons (list :groups (vconcat sub)) nil)
           (cons "all" nil))))
-     ((nnus-group--gid-at-point)
-      (cons (list :groups (vector (nnus-group--gid-at-point))) nil))
+     ((nnus-group-gid-at-point)
+      (cons (list :groups (vector (nnus-group-gid-at-point))) nil))
      (t (cons "all" nil)))))
 
 ;;;###autoload
@@ -1183,7 +1200,7 @@ search across all groups."
          (scope (car resolved))
          (marked (cdr resolved)))
     (when marked
-      (nnus-group--clear-process-marks marked)
+      (nnus-group-clear-process-marks marked)
       (when (derived-mode-p 'textui-mode)
         (textui-refresh (current-buffer))))
     (nnus-summary-open-search query
@@ -1218,8 +1235,8 @@ groups when prefix argument ARG (`C-u') is non-nil."
                             :scope scope))))
            (gid (plist-get res :gid)))
       (when marked
-        (nnus-group--clear-process-marks marked))
-      (nnus-group--reload-from-daemon gid)
+        (nnus-group-clear-process-marks marked))
+      (nnus-group-reload gid)
       (message "Created search group %s (gid %d)" trimmed-name gid)
       res)))
 
@@ -1249,14 +1266,14 @@ groups when prefix argument ARG (`C-u') is non-nil."
   "Request background overview sync for N groups starting at point."
   (interactive "p")
   (let* ((count (max 1 (or n 1)))
-         (idx (nnus-group--row-index (nnus-group--gid-at-point))))
+         (idx (nnus-group--row-index (nnus-group-gid-at-point))))
     (unless idx
       (user-error "No group on current line"))
     (let* ((slice (cl-subseq nnus-group--rows
                              idx
                              (min (length nnus-group--rows)
                                   (+ idx count))))
-           (gids (vconcat (mapcar #'nnus-group--row-gid slice)))
+           (gids (vconcat (mapcar #'nnus-group-row-gid slice)))
            (res (car (nnus-ipc-call "sync.now" (list :groups gids))))
            (job (plist-get res :job)))
       (setq nnus-group--status (format "sync job #%d" job))
@@ -1295,7 +1312,7 @@ groups when prefix argument ARG (`C-u') is non-nil."
   (interactive)
   (nnus-window-quit))
 
-(defun nnus-group--reload-from-daemon (&optional keep-gid)
+(defun nnus-group-reload (&optional keep-gid)
   "Reload `*nnus-group*' rows from `nnusd' using the active query.
 Optional KEEP-GID moves point to that group after refreshing."
   (let* ((query (or nnus-group--last-query
@@ -1303,31 +1320,31 @@ Optional KEEP-GID moves point to that group after refreshing."
                                         :max_level
                                         nnus-group-default-level
                                         :with_desc t))))
-         (rows (nnus-group--query-rows
+         (rows (nnus-group-query-rows
                 (plist-get query :params)
                 (plist-get query :name-rx)
                 (plist-get query :desc-rx))))
-    (nnus-group--set-rows rows nil query keep-gid)
+    (nnus-group-set-rows rows nil query keep-gid)
     rows))
 
 (defun nnus-group-restart ()
   "Reconnect to `nnusd' and reload the current group listing."
   (interactive)
   (nnus-ipc-reconnect)
-  (let ((rows (nnus-group--reload-from-daemon)))
+  (let ((rows (nnus-group-reload)))
     (run-hooks 'nnus-group-after-reload-hook)
     (message "Reconnected to nnusd and reloaded %d groups"
              (length rows))))
 
 ;;;; Process marks, group management, sorting, and catch-up
 
-(defun nnus-group--ensure-process-marks ()
+(defun nnus-group-ensure-process-marks ()
   "Ensure `nnus-group--process-marks' is initialized as a hash table."
   (unless (hash-table-p nnus-group--process-marks)
     (setq nnus-group--process-marks (make-hash-table :test 'eql)))
   nnus-group--process-marks)
 
-(defun nnus-group--clear-process-marks (&optional gids)
+(defun nnus-group-clear-process-marks (&optional gids)
   "Clear GIDS from session process marks, or clear all when GIDS nil."
   (when (hash-table-p nnus-group--process-marks)
     (if gids
@@ -1338,7 +1355,7 @@ Optional KEEP-GID moves point to that group after refreshing."
 (defun nnus-group--rows-in-region (beg end &optional exclude-point)
   "Return displayed group IDs between BEG and END in buffer order.
 When EXCLUDE-POINT is non-nil, omit the group on the current line."
-  (let ((cur-gid (and exclude-point (nnus-group--gid-at-point)))
+  (let ((cur-gid (and exclude-point (nnus-group-gid-at-point)))
         (lo (min beg end))
         (hi (max beg end))
         (gids nil)
@@ -1347,14 +1364,14 @@ When EXCLUDE-POINT is non-nil, omit the group on the current line."
       (goto-char lo)
       (beginning-of-line)
       (while (and (< (point) hi) (not (eobp)))
-        (when-let* ((gid (nnus-group--gid-at-point)))
+        (when-let* ((gid (nnus-group-gid-at-point)))
           (unless (or (eql gid cur-gid) (gethash gid seen))
             (puthash gid t seen)
             (push gid gids)))
         (forward-line 1)))
     (nreverse gids)))
 
-(defun nnus-group--work-groups (&optional arg)
+(defun nnus-group-work-groups (&optional arg)
   "Resolve target group IDs by process/prefix convention with ARG.
 Numeric prefix ARG selects ARG groups from point; otherwise active
 session process marks are used in buffer order; otherwise the group
@@ -1364,24 +1381,24 @@ at point."
      ((and arg (not (eq arg '-)) (integerp (prefix-numeric-value arg))
            (not (null arg)))
       (let* ((n (prefix-numeric-value arg))
-             (idx (nnus-group--row-index (nnus-group--gid-at-point))))
+             (idx (nnus-group--row-index (nnus-group-gid-at-point))))
         (unless idx
           (user-error "No group on current line"))
         (if (>= n 0)
-            (mapcar #'nnus-group--row-gid
+            (mapcar #'nnus-group-row-gid
                     (cl-subseq nnus-group--rows
                                idx (min len (+ idx (max 1 n)))))
           (let ((start (max 0 (+ idx n 1))))
-            (mapcar #'nnus-group--row-gid
+            (mapcar #'nnus-group-row-gid
                     (cl-subseq nnus-group--rows start (1+ idx)))))))
      ((and (hash-table-p nnus-group--process-marks)
            (> (hash-table-count nnus-group--process-marks) 0))
       (cl-loop for row in nnus-group--rows
-               for gid = (nnus-group--row-gid row)
+               for gid = (nnus-group-row-gid row)
                when (gethash gid nnus-group--process-marks)
                collect gid))
      (t
-      (let ((gid (nnus-group--gid-at-point)))
+      (let ((gid (nnus-group-gid-at-point)))
         (unless gid
           (user-error "No group on current line"))
         (list gid))))))
@@ -1389,11 +1406,11 @@ at point."
 (defun nnus-group-mark-group (&optional n)
   "Add session process mark to N groups starting at point."
   (interactive "p")
-  (let* ((tbl (nnus-group--ensure-process-marks))
+  (let* ((tbl (nnus-group-ensure-process-marks))
          (count (or n 1))
          (step (if (< count 0) -1 1)))
     (dotimes (_ (abs count))
-      (when-let* ((gid (nnus-group--gid-at-point)))
+      (when-let* ((gid (nnus-group-gid-at-point)))
         (puthash gid t tbl)
         (nnus-group--move-matching step #'identity)))
     (when (derived-mode-p 'textui-mode)
@@ -1402,11 +1419,11 @@ at point."
 (defun nnus-group-unmark-group (&optional n)
   "Remove session process mark from N groups starting at point."
   (interactive "p")
-  (let* ((tbl (nnus-group--ensure-process-marks))
+  (let* ((tbl (nnus-group-ensure-process-marks))
          (count (or n 1))
          (step (if (< count 0) -1 1)))
     (dotimes (_ (abs count))
-      (when-let* ((gid (nnus-group--gid-at-point)))
+      (when-let* ((gid (nnus-group-gid-at-point)))
         (remhash gid tbl)
         (nnus-group--move-matching step #'identity)))
     (when (derived-mode-p 'textui-mode)
@@ -1415,7 +1432,7 @@ at point."
 (defun nnus-group-unmark-all-groups ()
   "Clear all session process marks in `*nnus-group*'."
   (interactive)
-  (nnus-group--clear-process-marks)
+  (nnus-group-clear-process-marks)
   (when (derived-mode-p 'textui-mode)
     (textui-refresh (current-buffer)))
   (message "Cleared all group process marks"))
@@ -1423,9 +1440,9 @@ at point."
 (defun nnus-group-mark-buffer ()
   "Process-mark all currently displayed groups in `*nnus-group*'."
   (interactive)
-  (let ((tbl (nnus-group--ensure-process-marks)))
+  (let ((tbl (nnus-group-ensure-process-marks)))
     (dolist (row nnus-group--rows)
-      (puthash (nnus-group--row-gid row) t tbl))
+      (puthash (nnus-group-row-gid row) t tbl))
     (when (derived-mode-p 'textui-mode)
       (textui-refresh (current-buffer)))
     (message "Marked %d group%s"
@@ -1435,11 +1452,11 @@ at point."
 (defun nnus-group-mark-regexp (regexp)
   "Process-mark all displayed groups whose names match REGEXP."
   (interactive "sMark groups matching regexp: ")
-  (let ((tbl (nnus-group--ensure-process-marks))
+  (let ((tbl (nnus-group-ensure-process-marks))
         (count 0))
     (dolist (row nnus-group--rows)
-      (when (string-match-p regexp (nnus-group--row-name row))
-        (puthash (nnus-group--row-gid row) t tbl)
+      (when (string-match-p regexp (nnus-group-row-name row))
+        (puthash (nnus-group-row-gid row) t tbl)
         (setq count (1+ count))))
     (when (derived-mode-p 'textui-mode)
       (textui-refresh (current-buffer)))
@@ -1449,7 +1466,7 @@ at point."
 (defun nnus-group-mark-region (beg end)
   "Process-mark all displayed groups in the region BEG..END."
   (interactive "r")
-  (let ((tbl (nnus-group--ensure-process-marks))
+  (let ((tbl (nnus-group-ensure-process-marks))
         (gids (nnus-group--rows-in-region beg end nil)))
     (dolist (gid gids)
       (puthash gid t tbl))
@@ -1462,14 +1479,14 @@ at point."
   "Execute the next key command on all process/prefix target groups.
 Optional prefix ARG selects target groups via process/prefix rules."
   (interactive "P")
-  (let* ((gids (nnus-group--work-groups arg))
+  (let* ((gids (nnus-group-work-groups arg))
          (keys (read-key-sequence-vector "Execute on marked groups: "))
          (cmd (keymap-lookup nil (key-description keys) t)))
     (unless (commandp cmd)
       (user-error "%s is undefined" (key-description keys)))
-    (nnus-group--clear-process-marks gids)
+    (nnus-group-clear-process-marks gids)
     (dolist (gid gids)
-      (when (nnus-group--goto-gid gid)
+      (when (nnus-group-goto-gid gid)
         (let ((current-prefix-arg nil))
           (call-interactively cmd))))))
 
@@ -1491,12 +1508,12 @@ Optional prefix ARG selects target groups via process/prefix rules."
   "Toggle subscription (levels 3 and 6) on process/prefix groups.
 Optional prefix ARG selects groups via process/prefix rules."
   (interactive "P")
-  (let* ((gids (nnus-group--work-groups arg))
+  (let* ((gids (nnus-group-work-groups arg))
          (res (car (nnus-ipc-call
                     "group.level"
                     (list :targets (vconcat gids) :toggle t))))
          (rows (plist-get res :rows)))
-    (nnus-group--clear-process-marks gids)
+    (nnus-group-clear-process-marks gids)
     (nnus-group--apply-level-updates rows)
     (message "Toggled subscription for %d group%s"
              (length gids) (if (= (length gids) 1) "" "s"))))
@@ -1504,19 +1521,19 @@ Optional prefix ARG selects groups via process/prefix rules."
 (defun nnus-group-toggle-subscription (group)
   "Prompt for GROUP and toggle its subscription level."
   (interactive
-   (let* ((all (nnus-group--query-rows
+   (let* ((all (nnus-group-query-rows
                 '(:min_level 1 :max_level 9 :with_desc t)))
-          (names (mapcar #'nnus-group--row-name all)))
+          (names (mapcar #'nnus-group-row-name all)))
      (list (completing-read "Toggle subscription for group: "
                             names nil t))))
-  (let* ((all (nnus-group--query-rows
+  (let* ((all (nnus-group-query-rows
                '(:min_level 1 :max_level 9 :with_desc t)))
          (row (seq-find (lambda (r)
-                          (equal (nnus-group--row-name r) group))
+                          (equal (nnus-group-row-name r) group))
                         all)))
     (unless row
       (user-error "No such group: %s" group))
-    (let* ((gid (nnus-group--row-gid row))
+    (let* ((gid (nnus-group-row-gid row))
            (res (car (nnus-ipc-call
                       "group.level"
                       (list :targets (vector gid) :toggle t))))
@@ -1527,7 +1544,7 @@ Optional prefix ARG selects groups via process/prefix rules."
         (aset row 1 new-lv))
       (if (and nnus-group--index (gethash gid nnus-group--index))
           (nnus-group--apply-level-updates pairs)
-        (nnus-group--set-rows
+        (nnus-group-set-rows
          (append nnus-group--rows (list row)) nil nil gid))
       (message "%s is now at level %s" group (or new-lv "?")))))
 
@@ -1537,21 +1554,21 @@ Optional prefix ARG selects target groups via process/prefix rules."
   (interactive
    (list (read-number "New group level (1-9): " 3)
          current-prefix-arg))
-  (let* ((gids (nnus-group--work-groups arg))
+  (let* ((gids (nnus-group-work-groups arg))
          (res (car (nnus-ipc-call
                     "group.level"
                     (list :targets (vconcat gids) :level level))))
          (rows (plist-get res :rows)))
-    (nnus-group--clear-process-marks gids)
+    (nnus-group-clear-process-marks gids)
     (nnus-group--apply-level-updates rows)
     (message "Set level %d on %d group%s"
              level (length gids) (if (= (length gids) 1) "" "s"))))
 
-(defun nnus-group--remove-killed-rows (killed-vec)
+(defun nnus-group-remove-killed-rows (killed-vec)
   "Remove KILLED-VEC group IDs from `*nnus-group*' and refresh."
   (let ((killed (make-hash-table :test 'eql))
         (cur-idx (or (nnus-group--row-index
-                      (nnus-group--gid-at-point))
+                      (nnus-group-gid-at-point))
                      0)))
     (when (vectorp killed-vec)
       (dotimes (i (length killed-vec))
@@ -1561,24 +1578,24 @@ Optional prefix ARG selects target groups via process/prefix rules."
             (remhash gid nnus-group--process-marks)))))
     (let* ((kept (seq-remove
                   (lambda (r)
-                    (gethash (nnus-group--row-gid r) killed))
+                    (gethash (nnus-group-row-gid r) killed))
                   nnus-group--rows))
            (next-gid (and kept
-                          (nnus-group--row-gid
+                          (nnus-group-row-gid
                            (nth (min cur-idx (1- (length kept)))
                                 kept)))))
-      (nnus-group--set-rows kept nil nil next-gid))))
+      (nnus-group-set-rows kept nil nil next-gid))))
 
 (defun nnus-group-kill-group (&optional arg)
   "Kill process/prefix target groups (level 9) onto daemon kill ring.
 Optional prefix ARG selects target groups via process/prefix rules."
   (interactive "P")
-  (let* ((gids (nnus-group--work-groups arg))
+  (let* ((gids (nnus-group-work-groups arg))
          (res (car (nnus-ipc-call
                     "group.kill"
                     (list :targets (vconcat gids)))))
          (killed (plist-get res :killed)))
-    (nnus-group--remove-killed-rows killed)
+    (nnus-group-remove-killed-rows killed)
     (message "Killed %d group%s"
              (length killed) (if (= (length killed) 1) "" "s"))))
 
@@ -1592,7 +1609,7 @@ Optional prefix ARG selects target groups via process/prefix rules."
                       "group.kill"
                       (list :targets (vconcat gids)))))
            (killed (plist-get res :killed)))
-      (nnus-group--remove-killed-rows killed)
+      (nnus-group-remove-killed-rows killed)
       (message "Killed %d group%s in region"
                (length killed) (if (= (length killed) 1) "" "s")))))
 
@@ -1601,7 +1618,7 @@ Optional prefix ARG selects target groups via process/prefix rules."
   (interactive)
   (let* ((res (car (nnus-ipc-call "group.kill" '(:level 8))))
          (killed (plist-get res :killed)))
-    (nnus-group--remove-killed-rows killed)
+    (nnus-group-remove-killed-rows killed)
     (message "Killed %d zombie group%s"
              (length killed) (if (= (length killed) 1) "" "s"))))
 
@@ -1611,7 +1628,7 @@ Optional prefix ARG selects target groups via process/prefix rules."
   (let* ((res (car (nnus-ipc-call
                     "group.kill" (list :level level))))
          (killed (plist-get res :killed)))
-    (nnus-group--remove-killed-rows killed)
+    (nnus-group-remove-killed-rows killed)
     (message "Killed %d group%s on level %d"
              (length killed) (if (= (length killed) 1) "" "s")
              level)))
@@ -1620,7 +1637,7 @@ Optional prefix ARG selects target groups via process/prefix rules."
   "Yank COUNT most recently killed groups before the current group."
   (interactive "p")
   (let* ((n (max 1 (or count 1)))
-         (before (nnus-group--gid-at-point))
+         (before (nnus-group-gid-at-point))
          (params (if before
                      (list :before before :count n)
                    (list :count n)))
@@ -1628,7 +1645,7 @@ Optional prefix ARG selects target groups via process/prefix rules."
          (yanked (plist-get res :rows)))
     (if (or (null yanked) (= (length yanked) 0))
         (message "Group kill ring is empty")
-      (let* ((all (nnus-group--query-rows
+      (let* ((all (nnus-group-query-rows
                    '(:min_level 1 :max_level 9 :with_desc t)))
              (by-id (nnus-group--rebuild-index all))
              (yank-ids (make-hash-table :test 'eql))
@@ -1641,11 +1658,11 @@ Optional prefix ARG selects target groups via process/prefix rules."
         (setq restored (nreverse restored))
         (let* ((base (seq-remove
                       (lambda (r)
-                        (gethash (nnus-group--row-gid r) yank-ids))
+                        (gethash (nnus-group-row-gid r) yank-ids))
                       nnus-group--rows))
                (pos (if before
                         (or (cl-position before base
-                                         :key #'nnus-group--row-gid
+                                         :key #'nnus-group-row-gid
                                          :test #'eql)
                             (length base))
                       (length base)))
@@ -1653,13 +1670,13 @@ Optional prefix ARG selects target groups via process/prefix rules."
                                restored
                                (cl-subseq base pos)))
                (focus (and restored
-                           (nnus-group--row-gid (car restored)))))
-          (nnus-group--set-rows merged nil nil focus)
+                           (nnus-group-row-gid (car restored)))))
+          (nnus-group-set-rows merged nil nil focus)
           (message "Yanked %d group%s"
                    (length restored)
                    (if (= (length restored) 1) "" "s")))))))
 
-(defun nnus-group--apply-order (order-vec &optional keep-gid)
+(defun nnus-group-apply-order (order-vec &optional keep-gid)
   "Reorder displayed groups according to `(GID POS)' ORDER-VEC.
 Optional KEEP-GID preserves cursor position on that group."
   (when (vectorp order-vec)
@@ -1668,17 +1685,17 @@ Optional KEEP-GID preserves cursor position on that group."
         (let ((pair (aref order-vec i)))
           (puthash (aref pair 0) (aref pair 1) pos-map)))
       (dolist (row nnus-group--rows)
-        (when-let* ((p (gethash (nnus-group--row-gid row) pos-map)))
+        (when-let* ((p (gethash (nnus-group-row-gid row) pos-map)))
           (aset row 9 p)))
       (let ((sorted (sort (copy-sequence nnus-group--rows)
                           (lambda (a b)
                             (< (aref a 9) (aref b 9))))))
-        (nnus-group--set-rows sorted nil nil keep-gid)))))
+        (nnus-group-set-rows sorted nil nil keep-gid)))))
 
 (defun nnus-group-transpose-groups (&optional n)
   "Move the current group up N places (down if N is negative)."
   (interactive "p")
-  (let ((gid (nnus-group--gid-at-point))
+  (let ((gid (nnus-group-gid-at-point))
         (delta (- (or n 1))))
     (unless gid
       (user-error "No group on current line"))
@@ -1686,14 +1703,14 @@ Optional KEEP-GID preserves cursor position on that group."
                       "group.move"
                       (list :gid gid :delta delta))))
            (order (plist-get res :rows)))
-      (nnus-group--apply-order order gid))))
+      (nnus-group-apply-order order gid))))
 
 (defun nnus-group--sort-by (by reverse &optional selected-only arg)
   "Sort groups by key string BY, reversing when REVERSE is non-nil.
 When SELECTED-ONLY is non-nil, restrict sorting to process/prefix
 target groups resolved with ARG."
   (let* ((targets (when selected-only
-                    (nnus-group--work-groups arg)))
+                    (nnus-group-work-groups arg)))
          (params (if targets
                      (list :by by
                            :reverse (if reverse t :false)
@@ -1703,8 +1720,8 @@ target groups resolved with ARG."
          (res (car (nnus-ipc-call "group.sort" params)))
          (order (plist-get res :rows)))
     (when targets
-      (nnus-group--clear-process-marks targets))
-    (nnus-group--apply-order order)
+      (nnus-group-clear-process-marks targets))
+    (nnus-group-apply-order order)
     (message "Sorted %s by %s%s"
              (if targets
                  (format "%d selected groups" (length targets))
@@ -1783,7 +1800,7 @@ Optional prefix ARG selects target groups or reverses when raw."
   (interactive "P")
   (nnus-group--sort-by "rank" nil t arg))
 
-(defun nnus-group--run-catchup (gids all clear)
+(defun nnus-group-run-catchup (gids all clear)
   "Invoke `group.catchup' for GIDS with flags ALL and CLEAR."
   (let* ((res (car (nnus-ipc-call
                     "group.catchup"
@@ -1791,7 +1808,7 @@ Optional prefix ARG selects target groups or reverses when raw."
                           :all (if all t :false)
                           :clear (if clear t :false)))))
          (pairs (plist-get res :rows)))
-    (nnus-group--clear-process-marks gids)
+    (nnus-group-clear-process-marks gids)
     (when (vectorp pairs)
       (dotimes (i (length pairs))
         (let* ((item (aref pairs i))
@@ -1811,16 +1828,16 @@ Optional prefix ARG selects target groups or reverses when raw."
   "Mark all unread articles in target groups read, preserving ticks.
 Optional prefix ARG selects groups via process/prefix rules."
   (interactive "P")
-  (let* ((gids (nnus-group--work-groups arg))
-         (n (nnus-group--run-catchup gids nil nil)))
+  (let* ((gids (nnus-group-work-groups arg))
+         (n (nnus-group-run-catchup gids nil nil)))
     (message "Caught up %d group%s" n (if (= n 1) "" "s"))))
 
 (defun nnus-group-catchup-current-all (&optional arg)
   "Mark all articles including ticked and dormant read in targets.
 Optional prefix ARG selects groups via process/prefix rules."
   (interactive "P")
-  (let* ((gids (nnus-group--work-groups arg))
-         (n (nnus-group--run-catchup gids t nil)))
+  (let* ((gids (nnus-group-work-groups arg))
+         (n (nnus-group-run-catchup gids t nil)))
     (message "Caught up all articles in %d group%s"
              n (if (= n 1) "" "s"))))
 
@@ -1828,14 +1845,14 @@ Optional prefix ARG selects groups via process/prefix rules."
   "Clear all user marks and read ranges in process/prefix groups.
 Optional prefix ARG selects target groups via process/prefix rules."
   (interactive "P")
-  (let ((gids (nnus-group--work-groups arg)))
+  (let ((gids (nnus-group-work-groups arg)))
     (when (or (not nnus-group-confirm-clear-data)
               (not (called-interactively-p 'interactive))
               (y-or-n-p
                (format "Clear all marks and read data for %d group%s? "
                        (length gids)
                        (if (= (length gids) 1) "" "s"))))
-      (let ((n (nnus-group--run-catchup gids nil t)))
+      (let ((n (nnus-group-run-catchup gids nil t)))
         (message "Cleared marks in %d group%s"
                  n (if (= n 1) "" "s"))))))
 
@@ -1846,7 +1863,7 @@ Optional prefix ARG selects target groups via process/prefix rules."
   "Run local cache expiry and compaction on process/prefix groups.
 Optional prefix ARG selects target groups via process/prefix rules."
   (interactive "P")
-  (let* ((gids (nnus-group--work-groups arg))
+  (let* ((gids (nnus-group-work-groups arg))
          (res (car (nnus-ipc-call
                     "expire.run"
                     (list :groups (vconcat gids)
@@ -1854,7 +1871,7 @@ Optional prefix ARG selects target groups via process/prefix rules."
                           :compact t
                           :sync :false))))
          (job (plist-get res :job)))
-    (nnus-group--clear-process-marks gids)
+    (nnus-group-clear-process-marks gids)
     (when job
       (setq nnus-group--status (format "expire job #%d" job))
       (nnus-window-request-refresh (current-buffer) 0.01))
@@ -1884,7 +1901,7 @@ Optional prefix ARG selects target groups via process/prefix rules."
 (defun nnus-agent-toggle-group-plugged ()
   "Toggle offline status of the server owning the group at point."
   (interactive)
-  (let ((gid (nnus-group--gid-at-point)))
+  (let ((gid (nnus-group-gid-at-point)))
     (unless gid
       (user-error "No group on current line"))
     (let* ((res (nnus-agent--apply-policy-result
@@ -1913,7 +1930,7 @@ Optional prefix ARG selects target groups via process/prefix rules."
      (list (completing-read "Agent category: " names nil nil)
            current-prefix-arg)))
   (let* ((cat (string-trim category))
-         (gids (nnus-group--work-groups arg)))
+         (gids (nnus-group-work-groups arg)))
     (when (string-empty-p cat)
       (user-error "Category name cannot be empty"))
     (let ((res (nnus-agent--apply-policy-result
@@ -1922,7 +1939,7 @@ Optional prefix ARG selects target groups via process/prefix rules."
                       (list :op "group-assign"
                             :category cat
                             :groups (vconcat gids)))))))
-      (nnus-group--clear-process-marks gids)
+      (nnus-group-clear-process-marks gids)
       (when (derived-mode-p 'textui-mode)
         (textui-refresh (current-buffer)))
       (message "Assigned %d group%s to category %s"
@@ -1936,13 +1953,13 @@ Optional prefix ARG selects target groups via process/prefix rules."
   "Remove process/prefix target groups from their Agent category (`J r').
 Optional prefix ARG selects target groups via process/prefix rules."
   (interactive "P")
-  (let* ((gids (nnus-group--work-groups arg))
+  (let* ((gids (nnus-group-work-groups arg))
          (res (nnus-agent--apply-policy-result
                (car (nnus-ipc-call
                      "agent.policy"
                      (list :op "group-unassign"
                            :groups (vconcat gids)))))))
-    (nnus-group--clear-process-marks gids)
+    (nnus-group-clear-process-marks gids)
     (when (derived-mode-p 'textui-mode)
       (textui-refresh (current-buffer)))
     (message "Returned %d group%s to default Agent category"
@@ -1974,13 +1991,13 @@ Optional prefix ARG selects target groups via process/prefix rules."
   "Fetch policy-eligible bodies for process/prefix target groups (`J u').
 Optional prefix ARG selects target groups via process/prefix rules."
   (interactive "P")
-  (let* ((gids (nnus-group--work-groups arg))
+  (let* ((gids (nnus-group-work-groups arg))
          (res (car (nnus-ipc-call
                     "agent.fetch"
                     (list :groups (vconcat gids) :sync :false))))
          (job (plist-get res :job))
          (planned (or (plist-get res :planned) 0)))
-    (nnus-group--clear-process-marks gids)
+    (nnus-group-clear-process-marks gids)
     (if (= planned 0)
         (message "Agent fetch: no eligible unfetched articles")
       (when job
@@ -2261,16 +2278,16 @@ With prefix argument ALL-GROUPS, list all groups up to
          (label (if all-groups
                     (format "all <=%d" max-lvl)
                   (format "unread <=%d" max-lvl)))
-         (rows (nnus-group--query-rows params)))
+         (rows (nnus-group-query-rows params)))
     (when (and (null rows) (not all-groups))
       (setq params all-params
             label (format "all <=%d" max-lvl)
-            rows (nnus-group--query-rows params)))
+            rows (nnus-group-query-rows params)))
     (let ((buf (nnus-window-open-role
                 'group nnus-group-buffer-name
                 #'nnus-group-mode #'nnus-group--render nil)))
       (with-current-buffer buf
-        (nnus-group--set-rows rows label (list :params params)))
+        (nnus-group-set-rows rows label (list :params params)))
       buf)))
 
 (provide 'nnus-group)

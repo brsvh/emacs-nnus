@@ -128,31 +128,31 @@
       (unwind-protect
           (let ((buf (nnus-group-open t)))
             (with-current-buffer buf
-              (should (eql (nnus-group--gid-at-point) 1))
+              (should (eql (nnus-group-gid-at-point) 1))
               (nnus-group-next-group 1)
-              (should (eql (nnus-group--gid-at-point) 2))
+              (should (eql (nnus-group-gid-at-point) 2))
               (nnus-group-prev-group 1)
-              (should (eql (nnus-group--gid-at-point) 1))
+              (should (eql (nnus-group-gid-at-point) 1))
               ;; `n' skips read group 2 and lands on unread group 3.
               (nnus-group-next-unread-group 1)
-              (should (eql (nnus-group--gid-at-point) 3))
+              (should (eql (nnus-group-gid-at-point) 3))
               ;; `p' goes back to unread group 1.
               (nnus-group-prev-unread-group 1)
-              (should (eql (nnus-group--gid-at-point) 1))
+              (should (eql (nnus-group-gid-at-point) 1))
               ;; `M-n' jumps to next unread at same level (3 -> gid 4).
               (nnus-group-next-unread-group-same-level 1)
-              (should (eql (nnus-group--gid-at-point) 4))
+              (should (eql (nnus-group-gid-at-point) 4))
               (nnus-group-prev-unread-group-same-level 1)
-              (should (eql (nnus-group--gid-at-point) 1))
+              (should (eql (nnus-group-gid-at-point) 1))
               ;; `,' goes to lowest level unread (level 1 -> gid 3).
               (nnus-group-best-unread-group)
-              (should (eql (nnus-group--gid-at-point) 3))
+              (should (eql (nnus-group-gid-at-point) 3))
               ;; `.' goes to first unread (gid 1).
               (nnus-group-first-unread-group)
-              (should (eql (nnus-group--gid-at-point) 1))
+              (should (eql (nnus-group-gid-at-point) 1))
               ;; `j' jumps to zombie group and adds it to buffer.
               (nnus-group-jump-to-group "alt.zombie.test")
-              (should (eql (nnus-group--gid-at-point) 5))
+              (should (eql (nnus-group-gid-at-point) 5))
               ;; No summary buffer was opened.
               (should-not (get-buffer "*nnus-summary*")))
             (nnus-window-quit t))
@@ -172,44 +172,44 @@
           (let ((buf (nnus-group-open)))
             (with-current-buffer buf
               ;; Default unread listing has gids 1, 3, 4.
-              (should (equal (mapcar #'nnus-group--row-gid
+              (should (equal (mapcar #'nnus-group-row-gid
                                      nnus-group--rows)
                              '(1 3 4)))
               ;; `L' lists all <=5 (gids 1, 2, 3, 4).
               (nnus-group-list-all-groups)
-              (should (equal (mapcar #'nnus-group--row-gid
+              (should (equal (mapcar #'nnus-group-row-gid
                                      nnus-group--rows)
                              '(1 2 3 4)))
               ;; `A z' lists zombies (gid 5), `A k' lists killed (6).
               (nnus-group-list-zombies)
-              (should (equal (mapcar #'nnus-group--row-gid
+              (should (equal (mapcar #'nnus-group-row-gid
                                      nnus-group--rows)
                              '(5)))
               (nnus-group-list-killed)
-              (should (equal (mapcar #'nnus-group--row-gid
+              (should (equal (mapcar #'nnus-group-row-gid
                                      nnus-group--rows)
                              '(6)))
               ;; `A !' lists ticked (gid 2), `A ?' lists dormant (2).
               (nnus-group-list-ticked)
-              (should (equal (mapcar #'nnus-group--row-gid
+              (should (equal (mapcar #'nnus-group-row-gid
                                      nnus-group--rows)
                              '(2)))
               (nnus-group-list-dormant)
-              (should (equal (mapcar #'nnus-group--row-gid
+              (should (equal (mapcar #'nnus-group-row-gid
                                      nnus-group--rows)
                              '(2)))
               ;; Composable plus (`A p z'), limit (`A / !'), flush.
               (nnus-group-list-groups)
               (let ((next (nnus-group--combine-rows
                            'plus (nnus-group--subkey-query ?z))))
-                (nnus-group--set-rows next "plus:z"))
-              (should (equal (mapcar #'nnus-group--row-gid
+                (nnus-group-set-rows next "plus:z"))
+              (should (equal (mapcar #'nnus-group-row-gid
                                      nnus-group--rows)
                              '(1 3 4 5)))
               (let ((next (nnus-group--combine-rows
                            'flush (nnus-group--subkey-query ?z))))
-                (nnus-group--set-rows next "flush:z"))
-              (should (equal (mapcar #'nnus-group--row-gid
+                (nnus-group-set-rows next "flush:z"))
+              (should (equal (mapcar #'nnus-group-row-gid
                                      nnus-group--rows)
                              '(1 3 4)))
               ;; `group.counts' event updates row vector in O(1).
@@ -217,13 +217,13 @@
                "group.counts"
                (list :rows (vector (vector 1 99 2 150))))
               (let ((r1 (gethash 1 nnus-group--index)))
-                (should (= (nnus-group--row-unread r1) 99))
-                (should (= (nnus-group--row-ticked r1) 2))
-                (should (= (nnus-group--row-total r1) 150)))
+                (should (= (nnus-group-row-unread r1) 99))
+                (should (= (nnus-group-row-ticked r1) 2))
+                (should (= (nnus-group-row-total r1) 150)))
               ;; `C-c C-d' updates description.
-              (nnus-group--goto-gid 1)
+              (nnus-group-goto-gid 1)
               (nnus-group-describe-group)
-              (should (equal (nnus-group--row-desc
+              (should (equal (nnus-group-row-desc
                               (gethash 1 nnus-group--index))
                              "Fresh Rust desc")))
             (nnus-window-quit t))
@@ -383,38 +383,38 @@
               (nnus-group-toggle-subscription-at-point)
               (should (= (hash-table-count nnus-group--process-marks)
                          0))
-              (should (= (nnus-group--row-level
+              (should (= (nnus-group-row-level
                           (gethash 1 nnus-group--index))
                          6))
               ;; Kill gid 3 (`C-k') and yank before gid 1 (`C-y').
-              (nnus-group--goto-gid 3)
+              (nnus-group-goto-gid 3)
               (nnus-group-kill-group)
               (should-not (gethash 3 nnus-group--index))
-              (nnus-group--goto-gid 1)
+              (nnus-group-goto-gid 1)
               (nnus-group-yank-group 1)
-              (should (= (nnus-group--row-gid (car nnus-group--rows))
+              (should (= (nnus-group-row-gid (car nnus-group--rows))
                          3))
               ;; Transpose (`C-x C-t') and sort (`G S a').
-              (nnus-group--goto-gid 2)
+              (nnus-group-goto-gid 2)
               (nnus-group-transpose-groups 1)
-              (should (= (nnus-group--row-gid (car nnus-group--rows))
+              (should (= (nnus-group-row-gid (car nnus-group--rows))
                          2))
               (nnus-group-sort-groups-by-alphabet)
-              (should (equal (mapcar #'nnus-group--row-gid
+              (should (equal (mapcar #'nnus-group-row-gid
                                      nnus-group--rows)
                              '(1 4 2 3)))
               ;; Catch-up `c', `C', and clear `M-c'.
-              (nnus-group--goto-gid 1)
+              (nnus-group-goto-gid 1)
               (nnus-group-catchup-current)
-              (should (= (nnus-group--row-unread
+              (should (= (nnus-group-row-unread
                           (gethash 1 nnus-group--index))
                          1))
               (nnus-group-catchup-current-all)
-              (should (= (nnus-group--row-unread
+              (should (= (nnus-group-row-unread
                           (gethash 1 nnus-group--index))
                          0))
               (nnus-group-clear-data)
-              (should (= (nnus-group--row-unread
+              (should (= (nnus-group-row-unread
                           (gethash 1 nnus-group--index))
                          10)))
             (nnus-window-quit t))
@@ -440,14 +440,14 @@
       (unwind-protect
           (let ((buf (nnus-group-open t)))
             (with-current-buffer buf
-              (should (nnus-group--goto-gid 2))
+              (should (nnus-group-goto-gid 2))
               (nnus-group--handle-event
                "group.descriptions"
                '(:sid 1 :rows [[1 "C language" 1700000001]
                                [2 "Rust systems" 1700000001]]))
               (nnus-window-refresh-preserving-anchor buf)
-              (should (= (nnus-group--gid-at-point) 2))
-              (should (equal (nnus-group--row-desc
+              (should (= (nnus-group-gid-at-point) 2))
+              (should (equal (nnus-group-row-desc
                               (gethash 2 nnus-group--index))
                              "Rust systems")))
             (nnus-window-quit t))

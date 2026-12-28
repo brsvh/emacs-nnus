@@ -54,7 +54,7 @@
                   (&optional all))
 (declare-function nnus-group-read-group "nnus-group"
                   (&optional all no-article))
-(declare-function nnus-group--reload-from-daemon "nnus-group" ())
+(declare-function nnus-group-reload "nnus-group" (&optional keep-gid))
 
 (defcustom nnus-large-newsgroup 200
   "Article count threshold above which entering a group prompts.
@@ -2517,11 +2517,11 @@ With prefix argument ALL, reopen with read articles included."
       (kill-buffer buf))
     (when (and merge-seen
                (eq ret 'group)
-               (fboundp 'nnus-group--reload-from-daemon))
+               (fboundp 'nnus-group-reload))
       (when-let* ((gbuf (get-buffer "*nnus-group*")))
         (when (buffer-live-p gbuf)
           (with-current-buffer gbuf
-            (ignore-errors (nnus-group--reload-from-daemon))))))))
+            (ignore-errors (nnus-group-reload))))))))
 
 (defun nnus-summary-exit ()
   "Exit `*nnus-summary*', merging seen marks and returning to group list."
@@ -2622,6 +2622,12 @@ When NO-HISTORY is non-nil, update current article without pushing."
                    (select-window sw))
                  w))))
      (t nil))))
+
+(defun nnus-summary-current-gid (&optional buffer)
+  "Return active group ID of Summary BUFFER (default `*nnus-summary*')."
+  (let ((buf (or buffer (get-buffer nnus-summary-buffer-name))))
+    (and (buffer-live-p buf)
+         (buffer-local-value 'nnus-summary--gid buf))))
 
 (defun nnus-summary--article-showing-current-p ()
   "Return non-nil if `*nnus-article*' has loaded the row at point."
@@ -5170,11 +5176,11 @@ view."
                             :scope (or nnus-summary--search-scope
                                        "all")))))
            (gid (plist-get res :gid)))
-      (when (fboundp 'nnus-group--reload-from-daemon)
+      (when (fboundp 'nnus-group-reload)
         (when-let* ((gbuf (get-buffer "*nnus-group*")))
           (when (buffer-live-p gbuf)
             (with-current-buffer gbuf
-              (ignore-errors (nnus-group--reload-from-daemon))))))
+              (ignore-errors (nnus-group-reload))))))
       (message "Saved search group %s (gid %d)" trimmed gid)
       res)))
 

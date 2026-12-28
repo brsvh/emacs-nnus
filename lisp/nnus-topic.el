@@ -78,7 +78,7 @@
   (let ((v (aref row 4)))
     (and v (not (eq v :false)))))
 
-(defun nnus-topic--tid-at-point ()
+(defun nnus-topic-tid-at-point ()
   "Return topic ID if point is on a topic header line, else nil."
   (get-text-property (line-beginning-position) 'nnus-tid))
 
@@ -88,7 +88,7 @@
 
 (defun nnus-topic--current-topic ()
   "Return topic ID at point or owning the group at point, or nil."
-  (or (nnus-topic--tid-at-point)
+  (or (nnus-topic-tid-at-point)
       (nnus-topic--owner-at-point)))
 
 (defun nnus-topic--require-topic ()
@@ -140,8 +140,8 @@
 (defun nnus-topic--reload (&optional keep-tid keep-gid)
   "Fetch topic tree from `nnusd', rebuild indexes, and refresh view.
 KEEP-TID or KEEP-GID restores point after redrawing."
-  (let* ((prev-tid (or keep-tid (nnus-topic--tid-at-point)))
-         (prev-gid (or keep-gid (nnus-group--gid-at-point)))
+  (let* ((prev-tid (or keep-tid (nnus-topic-tid-at-point)))
+         (prev-gid (or keep-gid (nnus-group-gid-at-point)))
          (res (car (nnus-ipc-call "topic.list" '())))
          (raw-rows (plist-get res :rows))
          (raw-members (plist-get res :members))
@@ -155,9 +155,9 @@ KEEP-TID or KEEP-GID restores point after redrawing."
     (nnus-topic--rebuild-indexes)
     (nnus-topic--refresh)
     (cond
-     ((and prev-tid (nnus-group--goto-tid prev-tid)) t)
-     ((and prev-gid (nnus-group--goto-gid prev-gid)) t)
-     (t (nnus-group--goto-first-row)))))
+     ((and prev-tid (nnus-group-goto-tid prev-tid)) t)
+     ((and prev-gid (nnus-group-goto-gid prev-gid)) t)
+     (t (nnus-group-goto-first-row)))))
 
 (defun nnus-topic--ordered-member-rows (tid)
   "Return displayed group row vectors for topic TID in persisted order."
@@ -166,9 +166,9 @@ KEEP-TID or KEEP-GID restores point after redrawing."
         (out nil)
         (prev-pos most-negative-fixnum)
         (sorted-p t))
-    (when (and gids nnus-group--index)
+    (when gids
       (dolist (gid gids)
-        (when-let* ((row (gethash gid nnus-group--index)))
+        (when-let* ((row (nnus-group-row-by-gid gid)))
           (let ((p (aref row 9)))
             (when (< p prev-pos)
               (setq sorted-p nil))
@@ -180,10 +180,10 @@ KEEP-TID or KEEP-GID restores point after redrawing."
                               (< (aref a 9) (aref b 9)))))))
     out))
 
-(defun nnus-topic--subtree-gids (tid &optional displayed-only)
+(defun nnus-topic-subtree-gids (tid &optional displayed-only)
   "Return deduplicated group IDs under topic TID and its descendants.
-When DISPLAYED-ONLY is non-nil, include only groups currently in
-`nnus-group--index'."
+When DISPLAYED-ONLY is non-nil, include only groups currently displayed
+in `*nnus-group*'."
   (let ((seen-tids (make-hash-table :test 'eql))
         (seen-gids (make-hash-table :test 'eql))
         (acc nil))
@@ -195,8 +195,7 @@ When DISPLAYED-ONLY is non-nil, include only groups currently in
                                (gethash node nnus-topic--member-gids)))
                (when (and (not (gethash gid seen-gids))
                           (or (not displayed-only)
-                              (and nnus-group--index
-                                   (gethash gid nnus-group--index))))
+                              (nnus-group-row-by-gid gid)))
                  (puthash gid t seen-gids)
                  (push gid acc)))
              (dolist (child (and nnus-topic--children
@@ -221,12 +220,10 @@ When DISPLAYED-ONLY is non-nil, include only groups currently in
                    (dolist (gid (and nnus-topic--member-gids
                                      (gethash tid
                                               nnus-topic--member-gids)))
-                     (when-let* ((row (and nnus-group--index
-                                           (gethash gid
-                                                    nnus-group--index))))
+                     (when-let* ((row (nnus-group-row-by-gid gid)))
                        (setq gcount (1+ gcount)
                              ucount (+ ucount
-                                       (nnus-group--row-unread row)))))
+                                       (nnus-group-row-unread row)))))
                    (dolist (child (and nnus-topic--children
                                        (gethash tid
                                                 nnus-topic--children)))
@@ -299,7 +296,7 @@ METRICS holds column widths and PROCESS-MARKS is the session table."
                          (dolist (grow (nnus-topic--ordered-member-rows
                                         tid))
                            (let ((entry
-                                  (nnus-group--build-row-entry
+                                  (nnus-group-build-row-entry
                                    grow metrics process-marks
                                    offset g-pad tid)))
                              (push (car entry) lines)
@@ -318,7 +315,7 @@ METRICS holds column widths and PROCESS-MARKS is the session table."
              (seq-remove
               (lambda (row)
                 (and nnus-topic--assigned-gids
-                     (gethash (nnus-group--row-gid row)
+                     (gethash (nnus-group-row-gid row)
                               nnus-topic--assigned-gids)))
               rows)))
         (when ungrouped
@@ -332,7 +329,7 @@ METRICS holds column widths and PROCESS-MARKS is the session table."
                     spans)
               (setq offset (+ offset (length banner)))))
           (dolist (row ungrouped)
-            (let ((entry (nnus-group--build-row-entry
+            (let ((entry (nnus-group-build-row-entry
                           row metrics process-marks offset)))
               (push (car entry) lines)
               (push (cdr entry) spans)
@@ -445,7 +442,7 @@ With prefix argument TOGGLE, toggle its folded state instead."
 Optional prefix argument ALL is forwarded to
 `nnus-group-select-group'."
   (interactive "P")
-  (if-let* ((tid (nnus-topic--tid-at-point)))
+  (if-let* ((tid (nnus-topic-tid-at-point)))
       (progn
         (nnus-ipc-call "topic.hide" (list :tid tid :hidden "toggle"))
         (nnus-topic--reload tid nil))
@@ -455,7 +452,7 @@ Optional prefix argument ALL is forwarded to
   "Toggle fold when on a topic header, or read the group at point.
 Optional prefix argument ALL is forwarded to `nnus-group-read-group'."
   (interactive "P")
-  (if-let* ((tid (nnus-topic--tid-at-point)))
+  (if-let* ((tid (nnus-topic-tid-at-point)))
       (progn
         (nnus-ipc-call "topic.hide" (list :tid tid :hidden "toggle"))
         (nnus-topic--reload tid nil))
@@ -471,7 +468,7 @@ Optional prefix argument ALL is forwarded to `nnus-group-read-group'."
   "Move process/prefix target groups to a prompted topic.
 Optional prefix ARG selects groups via process/prefix rules."
   (interactive "P")
-  (let* ((gids (nnus-group--work-groups arg))
+  (let* ((gids (nnus-group-work-groups arg))
          (from (nnus-topic--owner-at-point))
          (to (nnus-topic--read-topic-id
               "Move group(s) to topic (empty = ungrouped): " t))
@@ -481,7 +478,7 @@ Optional prefix ARG selects groups via process/prefix rules."
     (when from
       (setq params (plist-put params :from from)))
     (nnus-ipc-call "topic.move" params)
-    (nnus-group--clear-process-marks gids)
+    (nnus-group-clear-process-marks gids)
     (nnus-topic--reload nil (car gids))
     (message "Moved %d group%s"
              (length gids) (if (= (length gids) 1) "" "s"))))
@@ -490,11 +487,11 @@ Optional prefix ARG selects groups via process/prefix rules."
   "Copy process/prefix target groups into another topic.
 Optional prefix ARG selects groups via process/prefix rules."
   (interactive "P")
-  (let* ((gids (nnus-group--work-groups arg))
+  (let* ((gids (nnus-group-work-groups arg))
          (to (nnus-topic--read-topic-id "Copy group(s) to topic: ")))
     (nnus-ipc-call "topic.move"
                    (list :targets (vconcat gids) :to to :copy t))
-    (nnus-group--clear-process-marks gids)
+    (nnus-group-clear-process-marks gids)
     (nnus-topic--reload nil (car gids))
     (message "Copied %d group%s"
              (length gids) (if (= (length gids) 1) "" "s"))))
@@ -503,7 +500,7 @@ Optional prefix ARG selects groups via process/prefix rules."
   "Remove process/prefix target groups from the topic at point.
 Optional prefix ARG selects groups via process/prefix rules."
   (interactive "P")
-  (let* ((gids (nnus-group--work-groups arg))
+  (let* ((gids (nnus-group-work-groups arg))
          (from (nnus-topic--owner-at-point))
          (params (if from
                      (list :targets (vconcat gids)
@@ -511,18 +508,18 @@ Optional prefix ARG selects groups via process/prefix rules."
                    (list :targets (vconcat gids)
                          :to nil :copy :false))))
     (nnus-ipc-call "topic.move" params)
-    (nnus-group--clear-process-marks gids)
+    (nnus-group-clear-process-marks gids)
     (nnus-topic--reload nil (car gids))
     (message "Removed %d group%s from topic"
              (length gids) (if (= (length gids) 1) "" "s"))))
 
 (defun nnus-topic--move-or-copy-matching (regexp to copy)
   "Move or copy groups matching REGEXP into topic TO when COPY."
-  (let* ((all (nnus-group--query-rows '(:min_level 1 :max_level 9)))
+  (let* ((all (nnus-group-query-rows '(:min_level 1 :max_level 9)))
          (gids (cl-loop for row in all
                         when (string-match-p
-                              regexp (nnus-group--row-name row))
-                        collect (nnus-group--row-gid row))))
+                              regexp (nnus-group-row-name row))
+                        collect (nnus-group-row-gid row))))
     (unless gids
       (user-error "No groups match `%s'" regexp))
     (nnus-ipc-call "topic.move"
@@ -565,10 +562,10 @@ Optional prefix ARG selects groups via process/prefix rules."
       (dolist (aid ancestors)
         (nnus-ipc-call "topic.hide" (list :tid aid :hidden :false)))
       (nnus-topic--reload tid nil))
-    (unless (nnus-group--goto-tid tid)
+    (unless (nnus-group-goto-tid tid)
       (setq nnus-topic--show-empty t)
       (nnus-topic--refresh)
-      (nnus-group--goto-tid tid))))
+      (nnus-group-goto-tid tid))))
 
 (defun nnus-topic--move-topic (n)
   "Move point by N visible topic header lines."
@@ -578,7 +575,7 @@ Optional prefix ARG selects groups via process/prefix rules."
     (save-excursion
       (beginning-of-line)
       (while (and (> steps 0) (= (forward-line dir) 0))
-        (when (nnus-topic--tid-at-point)
+        (when (nnus-topic-tid-at-point)
           (setq found (line-beginning-position)
                 steps (1- steps)))))
     (if found
@@ -603,14 +600,14 @@ Optional prefix ARG selects groups via process/prefix rules."
 When point is on a topic header line (or invoked with `T #'), mark
 every displayed group in that topic subtree."
   (interactive "p")
-  (let ((tid (nnus-topic--tid-at-point))
+  (let ((tid (nnus-topic-tid-at-point))
         (via-topic-prefix
          (and (> (length (this-command-keys-vector)) 1)
               (eq (aref (this-command-keys-vector) 0) ?T))))
     (if (or tid via-topic-prefix)
         (let* ((target-tid (or tid (nnus-topic--require-topic)))
-               (gids (nnus-topic--subtree-gids target-tid t))
-               (tbl (nnus-group--ensure-process-marks)))
+               (gids (nnus-topic-subtree-gids target-tid t))
+               (tbl (nnus-group-ensure-process-marks)))
           (dolist (gid gids)
             (puthash gid t tbl))
           (nnus-topic--refresh)
@@ -623,14 +620,14 @@ every displayed group in that topic subtree."
 When point is on a topic header line (or invoked with `T M-#'),
 unmark every group in that topic subtree."
   (interactive "p")
-  (let ((tid (nnus-topic--tid-at-point))
+  (let ((tid (nnus-topic-tid-at-point))
         (via-topic-prefix
          (and (> (length (this-command-keys-vector)) 1)
               (eq (aref (this-command-keys-vector) 0) ?T))))
     (if (or tid via-topic-prefix)
         (let* ((target-tid (or tid (nnus-topic--require-topic)))
-               (gids (nnus-topic--subtree-gids target-tid nil)))
-          (nnus-group--clear-process-marks gids)
+               (gids (nnus-topic-subtree-gids target-tid nil)))
+          (nnus-group-clear-process-marks gids)
           (nnus-topic--refresh)
           (message "Unmarked %d group%s in topic"
                    (length gids) (if (= (length gids) 1) "" "s")))
@@ -640,15 +637,15 @@ unmark every group in that topic subtree."
   "Kill group(s) at point, or kill/delete the topic at point.
 Optional prefix ARG selects groups via process/prefix rules."
   (interactive "P")
-  (if-let* ((tid (nnus-topic--tid-at-point)))
-      (let ((gids (nnus-topic--subtree-gids tid nil)))
+  (if-let* ((tid (nnus-topic-tid-at-point)))
+      (let ((gids (nnus-topic-subtree-gids tid nil)))
         (if (null gids)
             (nnus-topic-delete)
           (let* ((res (car (nnus-ipc-call
                             "group.kill"
                             (list :targets (vconcat gids)))))
                  (killed (plist-get res :killed)))
-            (nnus-group--remove-killed-rows killed)
+            (nnus-group-remove-killed-rows killed)
             (message "Killed %d group%s in topic"
                      (length killed)
                      (if (= (length killed) 1) "" "s")))))
@@ -658,15 +655,15 @@ Optional prefix ARG selects groups via process/prefix rules."
   "Yank COUNT recently killed groups into the current topic."
   (interactive "p")
   (let* ((tid (nnus-topic--current-topic))
-         (before-gids (mapcar #'nnus-group--row-gid nnus-group--rows)))
+         (before-gids (mapcar #'nnus-group-row-gid (nnus-group-rows))))
     (nnus-group-yank-group count)
     (when tid
       (let* ((had (make-hash-table :test 'eql))
              (added nil))
         (dolist (g before-gids)
           (puthash g t had))
-        (dolist (row nnus-group--rows)
-          (let ((g (nnus-group--row-gid row)))
+        (dolist (row (nnus-group-rows))
+          (let ((g (nnus-group-row-gid row)))
             (unless (gethash g had)
               (push g added))))
         (when added
@@ -680,11 +677,11 @@ Optional prefix ARG selects groups via process/prefix rules."
   "Catch up the topic subtree at point, or the group(s) at point.
 Optional prefix ARG selects groups via process/prefix rules."
   (interactive "P")
-  (if-let* ((tid (nnus-topic--tid-at-point)))
-      (let ((gids (nnus-topic--subtree-gids tid t)))
+  (if-let* ((tid (nnus-topic-tid-at-point)))
+      (let ((gids (nnus-topic-subtree-gids tid t)))
         (unless gids
           (user-error "Topic has no displayed groups to catch up"))
-        (let ((n (nnus-group--run-catchup gids nil nil)))
+        (let ((n (nnus-group-run-catchup gids nil nil)))
           (message "Caught up %d group%s in topic"
                    n (if (= n 1) "" "s"))))
     (nnus-group-catchup-current arg)))
@@ -692,16 +689,15 @@ Optional prefix ARG selects groups via process/prefix rules."
 (defun nnus-topic-get-new-news-this-topic (&optional n)
   "Sync the topic subtree at point, or N groups starting at point."
   (interactive "p")
-  (if-let* ((tid (nnus-topic--tid-at-point)))
-      (let ((gids (nnus-topic--subtree-gids tid nil)))
+  (if-let* ((tid (nnus-topic-tid-at-point)))
+      (let ((gids (nnus-topic-subtree-gids tid nil)))
         (unless gids
           (user-error "Topic has no groups to synchronize"))
         (let* ((res (car (nnus-ipc-call
                           "sync.now"
                           (list :groups (vconcat gids)))))
                (job (plist-get res :job)))
-          (setq nnus-group--status (format "sync job #%d" job))
-          (nnus-window-request-refresh (current-buffer) 0.01)
+          (nnus-group-set-status (format "sync job #%d" job))
           (message "Started sync job #%d for %d group%s in topic"
                    job (length gids)
                    (if (= (length gids) 1) "" "s"))))
@@ -711,8 +707,8 @@ Optional prefix ARG selects groups via process/prefix rules."
 (defun nnus-topic-expire-articles (&optional n)
   "Expire local articles in the topic at point, or N groups."
   (interactive "P")
-  (if-let* ((tid (nnus-topic--tid-at-point)))
-      (let ((gids (nnus-topic--subtree-gids tid nil)))
+  (if-let* ((tid (nnus-topic-tid-at-point)))
+      (let ((gids (nnus-topic-subtree-gids tid nil)))
         (unless gids
           (user-error "Topic has no groups to expire"))
         (let* ((res (car (nnus-ipc-call
@@ -723,8 +719,7 @@ Optional prefix ARG selects groups via process/prefix rules."
                                 :sync :false))))
                (job (plist-get res :job)))
           (when job
-            (setq nnus-group--status (format "expire job #%d" job))
-            (nnus-window-request-refresh (current-buffer) 0.01))
+            (nnus-group-set-status (format "expire job #%d" job)))
           (message
            "Started local expiry for %d group%s in topic%s"
            (length gids)
@@ -745,7 +740,7 @@ Optional prefix ARG selects groups via process/prefix rules."
                             :reverse (if reverse t :false)
                             :targets (vconcat gids)))))
            (order (plist-get res :rows)))
-      (nnus-group--apply-order order)
+      (nnus-group-apply-order order)
       (message "Sorted %d topic group%s by %s%s"
                (length gids)
                (if (= (length gids) 1) "" "s")
@@ -803,8 +798,8 @@ With prefix argument ARG, refresh server active lists first."
            (params (list :min_level 1
                          :max_level max-lv
                          :with_desc t))
-           (rows (nnus-group--query-rows params)))
-      (nnus-group--set-rows
+           (rows (nnus-group-query-rows params)))
+      (nnus-group-set-rows
        rows
        (if (= max-lv 8) "active (topics)" "active <=7 (topics)")
        (list :params params))
@@ -876,14 +871,14 @@ With prefix argument ARG, refresh server active lists first."
     (user-error "`nnus-topic-mode' can only be used in `*nnus-group*'"))
   (if nnus-topic-mode
       (progn
-        (setq nnus-group--rows-formatter #'nnus-topic--format-tree)
+        (setq nnus-group-rows-formatter #'nnus-topic--format-tree)
         (add-hook 'nnus-group-after-reload-hook
                   #'nnus-topic--reload nil t)
         (if (nnus-ipc-connected-p)
             (nnus-topic--reload)
           (nnus-topic--rebuild-indexes)
           (nnus-topic--refresh)))
-    (setq nnus-group--rows-formatter nil)
+    (setq nnus-group-rows-formatter nil)
     (remove-hook 'nnus-group-after-reload-hook
                  #'nnus-topic--reload t)
     (nnus-topic--refresh)))

@@ -134,24 +134,24 @@
               ;; `n'/`p' skip topic headers and land ONLY on group rows.
               (goto-char (point-min))
               (nnus-group-next-unread-group)
-              (should (= (nnus-group--gid-at-point) 1))
-              (should-not (nnus-topic--tid-at-point))
+              (should (= (nnus-group-gid-at-point) 1))
+              (should-not (nnus-topic-tid-at-point))
               (nnus-group-next-unread-group)
-              (should (= (nnus-group--gid-at-point) 2))
+              (should (= (nnus-group-gid-at-point) 2))
               (nnus-group-next-unread-group)
-              (should (= (nnus-group--gid-at-point) 3))
+              (should (= (nnus-group-gid-at-point) 3))
               (nnus-group-next-unread-group)
-              (should (= (nnus-group--gid-at-point) 4))
+              (should (= (nnus-group-gid-at-point) 4))
               (nnus-group-prev-unread-group)
-              (should (= (nnus-group--gid-at-point) 3))
+              (should (= (nnus-group-gid-at-point) 3))
               ;; Navigate between topic headers via `T M-n'/`T M-p'.
               (goto-char (point-min))
               (nnus-topic-goto-next-topic)
-              (should (= (nnus-topic--tid-at-point) 10))
+              (should (= (nnus-topic-tid-at-point) 10))
               (nnus-topic-goto-next-topic)
-              (should (= (nnus-topic--tid-at-point) 11))
+              (should (= (nnus-topic-tid-at-point) 11))
               (nnus-topic-goto-previous-topic)
-              (should (= (nnus-topic--tid-at-point) 10))
+              (should (= (nnus-topic-tid-at-point) 10))
               ;; Fold Emacs (`T h'): hides gid 1, subtopic Org, gid 2.
               (nnus-topic-hide-topic)
               (should (string-match-p "▶ Emacs.*\\+2 hidden"
@@ -160,26 +160,26 @@
                                           (buffer-string)))
               ;; `n' from collapsed Emacs lands directly on Rust gid 3.
               (nnus-group-next-unread-group)
-              (should (= (nnus-group--gid-at-point) 3))
+              (should (= (nnus-group-gid-at-point) 3))
               ;; `T H' hides empty topic `Empty'.
               (nnus-topic-toggle-display-empty-topics)
               (should-not (string-match-p "Empty" (buffer-string)))
               ;; Unfold Emacs (`T s') and catch up subtree (`c').
-              (nnus-group--goto-tid 10)
+              (nnus-group-goto-tid 10)
               (nnus-topic-show-topic)
               (should (string-match-p "gmane\\.emacs\\.org"
                                       (buffer-string)))
-              (nnus-group--goto-tid 10)
+              (nnus-group-goto-tid 10)
               (nnus-topic-catchup-articles)
-              (should (= (nnus-group--row-unread
+              (should (= (nnus-group-row-unread
                           (gethash 1 nnus-group--index))
                          0))
-              (should (= (nnus-group--row-unread
+              (should (= (nnus-group-row-unread
                           (gethash 2 nnus-group--index))
                          0))
               ;; Turning off `nnus-topic-mode' restores flat layout.
               (nnus-topic-mode -1)
-              (should-not nnus-group--rows-formatter)
+              (should-not nnus-group-rows-formatter)
               (should-not (string-match-p "▼ Emacs" (buffer-string))))
             (nnus-window-quit t))
         (setq display-buffer-alist orig-alist)
@@ -253,7 +253,7 @@
               ;; `T j' to Child unfolds collapsed Parent automatically.
               (should-not (string-match-p "Child" (buffer-string)))
               (nnus-topic-jump-to-topic 11)
-              (should (= (nnus-topic--tid-at-point) 11))
+              (should (= (nnus-topic-tid-at-point) 11))
               (should (string-match-p "z\\.group" (buffer-string)))
               ;; Subtree `#' marks both groups in Child, `M-#' unmarks.
               (nnus-topic-mark-topic)
@@ -268,7 +268,7 @@
                          (string-match "z\\.group" (buffer-string))))
               ;; Copy z.group into Other (`T c'), then remove only from
               ;; Child (`T D') while keeping Other's copy.
-              (nnus-group--goto-gid 1)
+              (nnus-group-goto-gid 1)
               (cl-letf (((symbol-function 'nnus-topic--read-topic-id)
                          (lambda (&rest _) 12)))
                 (nnus-topic-copy-group))
@@ -276,7 +276,7 @@
                                   (lambda (m) (= (aref m 1) 1))
                                   members))
                          2))
-              (nnus-group--goto-gid 1)
+              (nnus-group-goto-gid 1)
               (nnus-topic-remove-group)
               (should (equal (mapcar (lambda (m) (aref m 0))
                                      (seq-filter
@@ -370,7 +370,7 @@
                                     (equal (nnus-topic--row-name r)
                                            "Work"))
                                   nnus-topic--topics))))
-                  (should (nnus-group--goto-tid work-tid))
+                  (should (nnus-group-goto-tid work-tid))
                   (nnus-topic-hide-topic)
                   (should (string-match-p "▶ Work" (buffer-string)))))
               (nnus-group-exit))

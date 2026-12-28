@@ -203,7 +203,7 @@
                   (should (equal (plist-get r2 :server_state)
                                  "closed")))
                 ;; 2. Open Summary for `comp.agent.lab'.
-                (let* ((gid (nnus-group--gid-at-point)))
+                (let* ((gid (nnus-group-gid-at-point)))
                   (setq sbuf (nnus-summary-open
                               :group gid :all t :sort 'artnum :sync t))))
               ;; 3. Summary Agent marks (`@', `J #', `J M-#', `J c'),

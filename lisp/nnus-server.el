@@ -1863,7 +1863,7 @@ With prefix argument REFRESH, re-fetch `LIST ACTIVE' from the server."
     (when-let* ((gbuf (get-buffer nnus-group-buffer-name)))
       (when (buffer-live-p gbuf)
         (with-current-buffer gbuf
-          (nnus-group--remove-killed-rows killed))))
+          (nnus-group-remove-killed-rows killed))))
     (message "Killed %d bogus group%s" n (if (= n 1) "" "s"))))
 
 (defun nnus-server--prompt-kill-bogus
@@ -1896,9 +1896,7 @@ defer briefly via an idle timer before falling back to a message."
   (when-let* ((gbuf (get-buffer nnus-group-buffer-name)))
     (when (buffer-live-p gbuf)
       (with-current-buffer gbuf
-        (when (equal nnus-group--status "checking bogus groups...")
-          (setq nnus-group--status nil)
-          (nnus-window-request-refresh gbuf 0.01)))))
+        (nnus-group-set-status nil "checking bogus groups..."))))
   (let ((count (if (vectorp bogus) (length bogus) 0)))
     (if (zerop count)
         (message "No bogus subscribed groups found")
@@ -1956,8 +1954,7 @@ FORCE-REFRESH is non-nil.  Confirmation behavior is controlled by
           (when-let* ((gbuf (get-buffer nnus-group-buffer-name)))
             (when (buffer-live-p gbuf)
               (with-current-buffer gbuf
-                (setq nnus-group--status "checking bogus groups...")
-                (nnus-window-request-refresh gbuf 0.01))))
+                (nnus-group-set-status "checking bogus groups..."))))
           (nnus-ipc-on-jobs-done
            jobs
            (lambda (_results)

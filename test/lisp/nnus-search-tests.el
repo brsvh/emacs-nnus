@@ -154,7 +154,7 @@
                             "rust-patches" "json_parse_buffer" '(4)))
                        (sgid (plist-get mk :gid)))
                   (should (integerp sgid))
-                  (should (nnus-group--goto-gid sgid))
+                  (should (nnus-group-goto-gid sgid))
                   (let ((sbuf (nnus-summary-open
                                :group sgid :all t :sync t)))
                     (with-current-buffer sbuf
