@@ -325,28 +325,41 @@ pub(crate) async fn handle_server_reload(
 ) -> RawFrame {
     let cfg_path = state.config_file.clone();
     let state_c = Arc::clone(state);
-    let res = tokio::task::spawn_blocking(move || {
-        let _ = state_c.nntp().reload_from_path(&cfg_path).map_err(
-            |e| {
-                (
-                    RpcErrorCode::InvalidParams,
-                    format!("reload failed: {e}"),
+    let res =
+        tokio::task::spawn_blocking(move || {
+            let _ = state_c
+                .nntp()
+                .reload_from_path(&cfg_path)
+                .map_err(|e| {
+                    (
+                        RpcErrorCode::InvalidParams,
+                        format!("reload failed: {e}"),
+                    )
+                })?;
+            state_c
+                .set_plugged(state_c.nntp().config().agent.plugged);
+            let synced = state_c.store.with_writer_and_reader(|w, r| {
+            let n = state_c.nntp().sync_servers_to_store(w).map_err(
+                |e| (RpcErrorCode::InternalError, e.to_string()),
+            )?;
+            let feeds_cfg = state_c.nntp().config().feeds;
+            if !feeds_cfg.is_empty() {
+                let _ = nnus_sync::sync_declarative_feeds_to_store(
+                    w, r, &feeds_cfg,
                 )
-            },
-        )?;
-        state_c.set_plugged(state_c.nntp().config().agent.plugged);
-        let synced = run_writer(&state_c, |w| {
-            state_c.nntp().sync_servers_to_store(w).map_err(|e| {
-                nnus_store::StoreError::InvalidInput(e.to_string())
-            })
+                .map_err(|e| {
+                    (RpcErrorCode::InternalError, e.to_string())
+                })?;
+            }
+            Ok(n)
         })?;
-        state_c.notify_config_reload();
-        Ok::<_, (RpcErrorCode, String)>(ServerReloadResult {
-            config_file: cfg_path.display().to_string(),
-            servers: synced,
+            state_c.notify_config_reload();
+            Ok::<_, (RpcErrorCode, String)>(ServerReloadResult {
+                config_file: cfg_path.display().to_string(),
+                servers: synced,
+            })
         })
-    })
-    .await;
+        .await;
 
     match res {
         Ok(Ok(payload)) => response_frame(id, &payload, Vec::new()),

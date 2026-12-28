@@ -278,13 +278,14 @@ pub(crate) async fn handle_view_open(
                 && total == 0
                 && matches!(
                     target.server_kind.as_str(),
-                    "nntp" | "maildir"
+                    "nntp" | "maildir" | "rss"
                 )
-                && !state.is_server_blocked_for_kind(
-                    target.server_id.get(),
-                    &target.server_kind,
-                    target.server_state,
-                ) {
+                && (target.server_kind == "rss"
+                    || !state.is_server_blocked_for_kind(
+                        target.server_id.get(),
+                        &target.server_kind,
+                        target.server_state,
+                    )) {
                 submit_single_group_sync(state, &target)
             } else {
                 None
@@ -329,6 +330,9 @@ pub(super) fn submit_single_group_sync(
 ) -> Option<u64> {
     if target.server_kind == "maildir" {
         return submit_single_maildir_sync(state, target);
+    }
+    if target.server_kind == "rss" {
+        return crate::feeds::submit_single_feed_sync(state, target);
     }
     let resolved = state
         .nntp()

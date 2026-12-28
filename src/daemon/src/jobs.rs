@@ -58,6 +58,9 @@ pub(crate) enum ServerJobKind {
     Expire,
     /// On-demand download for uncached `article.persist` (`*`).
     PersistFetch,
+    /// Syndication feed discovery and conditional-GET poll
+    /// (`feed.add` / periodic feed refresh).
+    FeedPoll,
 }
 
 impl ServerJobKind {
@@ -73,6 +76,7 @@ impl ServerJobKind {
             Self::AgentFetch => "agent-fetch",
             Self::Expire => "expire",
             Self::PersistFetch => "persist-fetch",
+            Self::FeedPoll => "feed-poll",
         }
     }
 }
@@ -298,9 +302,17 @@ pub(crate) fn spawn_periodic_scheduler(
     tokio::spawn(async move {
         let mut schedule =
             rebuild_schedule(&state, &HashMap::new()).await;
+        let mut next_feed_due =
+            compute_next_feed_instant(&state).await;
         loop {
-            let earliest =
+            let earliest_srv =
                 schedule.values().map(|(_, due)| *due).min();
+            let earliest = match (earliest_srv, next_feed_due) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
             match earliest {
                 Some(deadline) => {
                     tokio::select! {
@@ -318,6 +330,9 @@ pub(crate) fn spawn_periodic_scheduler(
                                     &schedule,
                                 )
                                 .await;
+                                next_feed_due =
+                                    compute_next_feed_instant(&state)
+                                        .await;
                             }
                         }
                         () = tokio::time::sleep_until(deadline) => {
@@ -326,6 +341,15 @@ pub(crate) fn spawn_periodic_scheduler(
                                 &mut schedule,
                             )
                             .await;
+                            if next_feed_due
+                                .is_some_and(|d| d <= Instant::now())
+                            {
+                                crate::feeds::poll_due_feeds(&state)
+                                    .await;
+                                next_feed_due =
+                                    compute_next_feed_instant(&state)
+                                        .await;
+                            }
                         }
                     }
                 }
@@ -345,6 +369,9 @@ pub(crate) fn spawn_periodic_scheduler(
                                     &schedule,
                                 )
                                 .await;
+                                next_feed_due =
+                                    compute_next_feed_instant(&state)
+                                        .await;
                             }
                         }
                     }
@@ -352,6 +379,18 @@ pub(crate) fn spawn_periodic_scheduler(
             }
         }
     })
+}
+
+async fn compute_next_feed_instant(
+    state: &Arc<DaemonState>,
+) -> Option<Instant> {
+    let due_unix =
+        crate::feeds::next_feed_poll_unix_secs(state).await?;
+    let now_unix = nnus_core::now_unix_secs();
+    let wait_secs = u64::try_from(due_unix.saturating_sub(now_unix))
+        .unwrap_or(0)
+        .max(1);
+    Some(Instant::now() + Duration::from_secs(wait_secs))
 }
 
 async fn fire_due_timers(

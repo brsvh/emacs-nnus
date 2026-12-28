@@ -522,12 +522,16 @@ pub(super) async fn handle_limit_insert_new(
     // remote sync job so Emacs never blocks on slow NNTP servers.
     let job = if params.sync_remote
         && let Some(ref meta) = target_meta
-        && matches!(meta.server_kind.as_str(), "nntp" | "maildir")
-        && !state.is_server_blocked_for_kind(
-            meta.server_id.get(),
-            &meta.server_kind,
-            meta.server_state,
-        ) {
+        && matches!(
+            meta.server_kind.as_str(),
+            "nntp" | "maildir" | "rss"
+        )
+        && (meta.server_kind == "rss"
+            || !state.is_server_blocked_for_kind(
+                meta.server_id.get(),
+                &meta.server_kind,
+                meta.server_state,
+            )) {
         submit_single_group_sync(state, meta)
     } else {
         None

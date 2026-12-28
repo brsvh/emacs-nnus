@@ -139,6 +139,7 @@ EXTRA_DIST = \
 	src/daemon/src/article/raw.rs \
 	src/daemon/src/errors.rs \
 	src/daemon/src/events.rs \
+	src/daemon/src/feeds.rs \
 	src/daemon/src/groups.rs \
 	src/daemon/src/groups/manage.rs \
 	src/daemon/src/groups/sync.rs \
@@ -305,6 +306,8 @@ EXTRA_DIST = \
 	src/sync/src/backend.rs \
 	src/sync/src/body.rs \
 	src/sync/src/error.rs \
+	src/sync/src/feed.rs \
+	src/sync/src/feed/poll.rs \
 	src/sync/src/lib.rs \
 	src/sync/src/lifecycle.rs \
 	src/sync/src/lifecycle/compact.rs \
@@ -342,6 +345,7 @@ EXTRA_DIST = \
 	test/bench/src/lib.rs \
 	test/engine/Cargo.toml \
 	test/engine/src/lib.rs \
+	test/engine/tests/feed_sync.rs \
 	test/engine/tests/mime_decode.rs \
 	test/engine/tests/nntp_bodies.rs \
 	test/engine/tests/nntp_external_live.rs \
@@ -376,6 +380,7 @@ EXTRA_DIST = \
 	test/nnusd/tests/article_fetch_stage.rs \
 	test/nnusd/tests/article_refer.rs \
 	test/nnusd/tests/article_wash_mime.rs \
+	test/nnusd/tests/feed_e2e.rs \
 	test/nnusd/tests/groups_topics_servers.rs \
 	test/nnusd/tests/ipc_runtime.rs \
 	test/nnusd/tests/maildir_e2e.rs \

@@ -9,6 +9,7 @@ publish = false
 
 [dev-dependencies]
 nnus-core.workspace = true
+nnus-feed.workspace = true
 nnus-mime.workspace = true
 nnus-nntp.workspace = true
 nnus-pack.workspace = true

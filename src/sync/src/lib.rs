@@ -49,6 +49,7 @@ mod auth;
 mod backend;
 mod body;
 mod error;
+mod feed;
 mod lifecycle;
 mod maildir;
 mod nntp;
@@ -61,6 +62,16 @@ pub use backend::{
 };
 pub use body::BodyResolver;
 pub use error::SyncError;
+pub use feed::{
+    AddFeedOptions, DEFAULT_FEED_POLL_CONCURRENCY, FeedBackend,
+    FeedGroupParams, FeedPollReport, OpmlImportOptions,
+    OpmlImportReport, RegisteredFeedGroup,
+    effective_feed_interval_secs, encode_feed_group_params,
+    export_opml_from_store, import_opml_to_store, is_local_feed_url,
+    parse_feed_group_params, parse_topic_path, poll_feed_group,
+    poll_feeds_concurrent, register_feed_group,
+    sync_declarative_feeds_to_store,
+};
 pub use lifecycle::{
     CompactConfig, CompactReport, ExpireConfig, ExpireReport,
     PersistMigrationReport, compact_pool, migrate_articles_pool,
@@ -92,3 +103,4 @@ pub use nntp::{
     restore_forgotten_nntp_article_configured, sync_nntp_active_list,
     sync_nntp_overviews, test_nntp_server, write_config_atomic,
 };
+pub use nnus_feed::FeedHttpClient;

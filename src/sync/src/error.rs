@@ -16,6 +16,7 @@
 //! Non-exhaustive error types for `nnus-sync`.
 
 use nnus_core::{AuthError, CoreError};
+use nnus_feed::FeedError;
 use nnus_maildir::MaildirError;
 use nnus_nntp::NntpError;
 use nnus_pack::PackError;
@@ -42,6 +43,10 @@ pub enum SyncError {
     /// Local Maildir filesystem or filename error.
     #[error("maildir error: {0}")]
     Maildir(#[from] MaildirError),
+
+    /// RSS / Atom / JSON Feed fetch, discovery, or parse error.
+    #[error("feed error: {0}")]
+    Feed(#[from] FeedError),
 
     /// Packfile storage error.
     #[error("pack error: {0}")]
@@ -94,6 +99,7 @@ impl SyncError {
             self,
             Self::Auth(AuthError::Timeout(_))
                 | Self::Nntp(NntpError::Timeout)
+                | Self::Feed(FeedError::Timeout(_))
         )
     }
 }

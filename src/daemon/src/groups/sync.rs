@@ -169,12 +169,22 @@ pub(crate) async fn handle_sync_now(
             let Some(srv) = srv_by_id.get(&sid_i64) else {
                 return false;
             };
-            matches!(t.server_kind.as_str(), "nntp" | "maildir")
-                && !state.is_server_blocked_for_kind(
+            let blocked = if t.server_kind == "rss" {
+                state.is_server_denied(sid_i64, srv.state)
+                    || state.is_server_explicitly_offline(
+                        sid_i64, srv.state,
+                    )
+            } else {
+                state.is_server_blocked_for_kind(
                     sid_i64,
                     &t.server_kind,
                     srv.state,
                 )
+            };
+            matches!(
+                t.server_kind.as_str(),
+                "nntp" | "maildir" | "rss"
+            ) && !blocked
                 && (!is_all || !srv.ephemeral)
         })
         .collect();
@@ -303,6 +313,13 @@ async fn run_server_sync_targets(
 ) -> (u64, Option<String>) {
     let lock = state.jobs.server_sync_lock(sid_i64);
     let _guard = lock.lock().await;
+
+    if targets.first().is_some_and(|t| t.server_kind == "rss") {
+        return crate::feeds::poll_rss_server_targets(
+            job, sid_i64, targets, state,
+        )
+        .await;
+    }
 
     let total = targets.len() as u64;
     let mut done = 0u64;

@@ -390,6 +390,54 @@ impl RpcClient {
         }
     }
 
+    /// Invoke `method` with `params` and return both the JSON
+    /// result object and any trailing binary blob bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if the daemon replies with an error
+    /// frame or an I/O failure occurs.
+    pub fn call_with_blob(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> Result<(Value, Vec<u8>), String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let payload = json!({ "i": id, "m": method, "p": params });
+        let frame = RawFrame::from_json(
+            FrameKind::Request,
+            &payload,
+            Vec::new(),
+        )
+        .map_err(|e| e.to_string())?;
+        let mut wire = Vec::new();
+        frame.encode_into(&mut wire).map_err(|e| e.to_string())?;
+        self.stream.write_all(&wire).map_err(|e| e.to_string())?;
+        self.stream.flush().map_err(|e| e.to_string())?;
+
+        loop {
+            let f = self.read_frame()?;
+            let val: Value = serde_json::from_slice(&f.json)
+                .map_err(|e| e.to_string())?;
+            if f.kind == FrameKind::Event {
+                let topic =
+                    val["m"].as_str().unwrap_or_default().to_owned();
+                self.pending_events.push((topic, val["p"].clone()));
+                continue;
+            }
+            if val.get("i").and_then(Value::as_u64) == Some(id) {
+                if f.kind != FrameKind::Response {
+                    return Err(format!("RPC {method} error: {val}"));
+                }
+                return Ok((
+                    val.get("r").cloned().unwrap_or(Value::Null),
+                    f.blob,
+                ));
+            }
+        }
+    }
+
     /// Wait up to `timeout` for a buffered or incoming event with
     /// matching `topic` satisfying `pred`.
     ///

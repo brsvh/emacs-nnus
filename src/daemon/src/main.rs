@@ -30,6 +30,7 @@
 mod article;
 mod errors;
 mod events;
+mod feeds;
 mod groups;
 mod jobs;
 mod lifecycle;

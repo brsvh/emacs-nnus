@@ -10,13 +10,13 @@
 @code{nnus} frontend and @command{nnusctl}) uses a compact, framed
 @acronym{JSON}-@acronym{RPC} plus binary-blob protocol over a local
 Unix domain socket (mode @code{0600}).  This chapter documents the
-wire framing, @code{tmpfs} staging bypass, all 54 implemented
+wire framing, @code{tmpfs} staging bypass, all 55 implemented
 @acronym{RPC} methods, all 7 server-pushed events, and all 34 wire
 error codes.
 
 @menu
 * IPC Wire Framing::            18-byte header, envelopes, staging.
-* IPC RPC Methods::             Complete catalog of 54 RPC methods.
+* IPC RPC Methods::             Complete catalog of 55 RPC methods.
 * IPC Server Events::           Unsolicited daemon event payloads.
 * IPC Error Codes::             Machine-readable RpcErrorCode table.
 @end menu
@@ -248,7 +248,7 @@ Params: @code{aid} (required except in @code{"mid"} mode), @code{mode}
 @code{remote_absent}.  Async completions emit @code{article.referred}.
 @end table
 
-@subheading Groups and Synchronization (12 Methods)
+@subheading Groups and Synchronization (13 Methods)
 
 @table @code
 @item group.list
@@ -276,6 +276,18 @@ Dispatch non-blocking singleflight overview synchronization.  Params:
 @code{groups} (@code{"all"} or @code{[gid, ...]}), @code{level_max}.
 Result: @code{job} (monotonic job ID).  Emits @code{job.state},
 @code{sync.progress}, @code{group.counts}, and @code{view.grew}.
+
+@item feed.add
+@cindex feed.add (RPC)
+Subscribe to an RSS, Atom, or JSON Feed URL, website URL (with HTML
+@code{<link rel="alternate">} auto-discovery), or user-explicit local
+@code{file://} path under the built-in @code{feeds} server.  Params:
+@code{url}, optional @code{name}, @code{interval_secs} (900-second
+floor for remote HTTP(S)), @code{level} (@code{1}--@code{9}),
+@code{topic}, @code{refresh_unread_on_update}, @code{no_fetch},
+@code{sync} (default @code{false}: dispatches a non-blocking
+singleflight @code{feed-poll} job).  Result: @code{gid}, @code{name},
+@code{url}, optional @code{job}, @code{added}, @code{unread}.
 
 @item group.backfill
 @cindex group.backfill (RPC)

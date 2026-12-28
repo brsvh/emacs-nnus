@@ -31,6 +31,7 @@ use nnus_core::ServerKind;
 use nnus_store::ActiveGroupEntry;
 
 use crate::SyncError;
+use crate::feed::FeedBackend;
 use crate::maildir::MaildirBackend;
 use crate::nntp::{
     NntpRuntime, ResolvedNntpServer, ServerTestReport,
@@ -240,6 +241,8 @@ impl BackendHub {
             ServerKind::Maildir.as_str(),
             Arc::new(MaildirBackend::new(Arc::clone(&nntp))),
         );
+        backends
+            .insert(ServerKind::Rss.as_str(), Arc::new(FeedBackend));
         Self { nntp, backends }
     }
 

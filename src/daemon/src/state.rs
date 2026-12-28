@@ -30,7 +30,7 @@ use nnus_store::{
     SERVER_STATE_DISABLED, SERVER_STATE_ERROR, SERVER_STATE_OFFLINE,
     StoreError, StoreReader, StoreReaderPool, StoreWriter,
 };
-use nnus_sync::{BackendHub, NntpRuntime};
+use nnus_sync::{BackendHub, FeedHttpClient, NntpRuntime};
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
 use crate::errors::map_store_err;
@@ -260,6 +260,7 @@ impl RuntimePolicyState {
 pub(crate) struct DaemonState {
     pub(crate) store: StoreHandles,
     pub(crate) backends: BackendHub,
+    pub(crate) feed_client: FeedHttpClient,
     pub(crate) workers: WorkerHub,
     pub(crate) policy: RuntimePolicyState,
     pub(crate) cache_pack_dir: PathBuf,
@@ -302,6 +303,7 @@ impl DaemonState {
         Self {
             store: StoreHandles::new(dir.join("meta.sqlite"), None),
             backends: BackendHub::with_nntp(nntp),
+            feed_client: FeedHttpClient::new(),
             workers: WorkerHub::new(None),
             policy: RuntimePolicyState::new(config_reload_tx, true),
             cache_pack_dir: dir.join("cache"),
@@ -476,6 +478,26 @@ impl DaemonState {
         db_state: i64,
     ) -> bool {
         if matches!(kind, "maildir" | "local") {
+            self.is_server_denied(sid, db_state)
+                || self.is_server_explicitly_offline(sid, db_state)
+        } else {
+            self.is_server_network_blocked(sid, db_state)
+        }
+    }
+
+    /// Return whether a feed group under server `sid` is blocked by
+    /// server state or global unplugged mode.
+    ///
+    /// User-explicit local `file://` feeds remain pollable while
+    /// unplugged (`J j`), respecting only explicit server `denied`
+    /// or `offline` status.
+    pub(crate) fn is_feed_group_blocked(
+        &self,
+        sid: i64,
+        db_state: i64,
+        is_local: bool,
+    ) -> bool {
+        if is_local {
             self.is_server_denied(sid, db_state)
                 || self.is_server_explicitly_offline(sid, db_state)
         } else {

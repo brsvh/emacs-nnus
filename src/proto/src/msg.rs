@@ -47,15 +47,15 @@ pub use events::{
     ViewGrewEvent,
 };
 pub use group::{
-    GROUP_COLS, GroupBackfillParams, GroupBackfillResult,
-    GroupBogusParams, GroupBogusResult, GroupCatchupParams,
-    GroupCatchupResult, GroupDescribeParams, GroupDescribeResult,
-    GroupKillParams, GroupKillResult, GroupLevelParams,
-    GroupLevelResult, GroupListParams, GroupListResult,
-    GroupMoveParams, GroupMoveResult, GroupRowWire, GroupSelector,
-    GroupSortKeyWire, GroupSortParams, GroupSortResult,
-    GroupSubscribeParams, GroupSubscribeResult, GroupYankParams,
-    GroupYankResult, SyncNowParams, SyncNowResult,
+    FeedAddParams, FeedAddResult, GROUP_COLS, GroupBackfillParams,
+    GroupBackfillResult, GroupBogusParams, GroupBogusResult,
+    GroupCatchupParams, GroupCatchupResult, GroupDescribeParams,
+    GroupDescribeResult, GroupKillParams, GroupKillResult,
+    GroupLevelParams, GroupLevelResult, GroupListParams,
+    GroupListResult, GroupMoveParams, GroupMoveResult, GroupRowWire,
+    GroupSelector, GroupSortKeyWire, GroupSortParams,
+    GroupSortResult, GroupSubscribeParams, GroupSubscribeResult,
+    GroupYankParams, GroupYankResult, SyncNowParams, SyncNowResult,
 };
 pub use lifecycle::{
     AgentCategoryWire, AgentFetchParams, AgentFetchResult,

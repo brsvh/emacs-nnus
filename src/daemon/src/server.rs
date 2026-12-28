@@ -47,7 +47,10 @@ use nnus_proto::{
     PingResult, ProtoError, RawFrame, RequestEnvelope, RpcErrorCode,
     STAGE_THRESHOLD_BYTES, is_valid_session_id,
 };
-use nnus_sync::{BackendHub, NntpRuntime};
+use nnus_sync::{
+    BackendHub, FeedHttpClient, NntpRuntime,
+    sync_declarative_feeds_to_store,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
@@ -100,11 +103,14 @@ pub(crate) async fn serve(
     // binding the UDS listener so clients observe a clean state.
     let store = StoreHandles::new(paths.meta_db_file.clone(), None);
     let has_cfg_servers = !nntp.config().servers.is_empty();
-    if has_cfg_servers || paths.meta_db_file.exists() {
+    let has_cfg_feeds = !nntp.config().feeds.is_empty();
+    if has_cfg_servers || has_cfg_feeds || paths.meta_db_file.exists()
+    {
         let store_init = store.clone();
         let rt_for_sync = Arc::clone(&nntp);
-        let (synced, swept) = tokio::task::spawn_blocking(
-            move || -> Result<(usize, usize), io::Error> {
+        let (synced, synced_feeds, swept) =
+            tokio::task::spawn_blocking(
+                move || -> Result<(usize, usize, usize), io::Error> {
                 let w = store_init
                     .writer()
                     .map_err(|(_, m)| io::Error::other(m))?;
@@ -115,20 +121,39 @@ pub(crate) async fn serve(
                 } else {
                     0
                 };
+                let f = if has_cfg_feeds {
+                    let feeds_cfg = rt_for_sync.config().feeds;
+                    store_init
+                        .with_reader(|r| {
+                            sync_declarative_feeds_to_store(
+                                &w, r, &feeds_cfg,
+                            )
+                            .map_err(|e| {
+                                (
+                                    RpcErrorCode::InternalError,
+                                    e.to_string(),
+                                )
+                            })
+                        })
+                        .map_err(|(_, m)| io::Error::other(m))?
+                } else {
+                    0
+                };
                 let swept = w
                     .sweep_ephemeral_servers()
                     .map_err(|e| io::Error::other(e.to_string()))?;
-                Ok((n, swept))
+                Ok((n, f, swept))
             },
         )
         .await
         .map_err(|e| io::Error::other(e.to_string()))??;
-        if synced > 0 || swept > 0 {
+        if synced > 0 || synced_feeds > 0 || swept > 0 {
             info!(
                 servers = synced,
+                feeds = synced_feeds,
                 swept_ephemeral = swept,
                 config = %paths.config_file.display(),
-                "synced server definitions to store"
+                "synced server and feed definitions to store"
             );
         }
     }
@@ -173,6 +198,7 @@ pub(crate) async fn serve(
     let state = Arc::new(DaemonState {
         store,
         backends: BackendHub::with_nntp(nntp),
+        feed_client: FeedHttpClient::new(),
         workers: WorkerHub::new(Some(maint_tx)),
         policy: RuntimePolicyState::new(
             config_reload_tx,

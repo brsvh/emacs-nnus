@@ -28,6 +28,7 @@ use crate::article::{
     handle_article_get, handle_article_part, handle_article_raw,
 };
 use crate::errors::{error_frame, response_frame};
+use crate::feeds::handle_feed_add;
 use crate::groups::{
     handle_group_backfill, handle_group_catchup,
     handle_group_describe, handle_group_kill, handle_group_level,
@@ -250,6 +251,7 @@ impl MethodRegistry {
             "group.describe" => state handle_group_describe
         );
         register_rpc!(reg, "sync.now" => state handle_sync_now);
+        register_rpc!(reg, "feed.add" => state handle_feed_add);
         register_rpc!(
             reg,
             "group.backfill" => state handle_group_backfill

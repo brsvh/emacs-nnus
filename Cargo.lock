@@ -1172,6 +1172,7 @@ name = "nnus-engine-tests"
 version = "0.2.0"
 dependencies = [
  "nnus-core",
+ "nnus-feed",
  "nnus-mime",
  "nnus-nntp",
  "nnus-pack",
@@ -1309,6 +1310,7 @@ name = "nnus-sync"
 version = "0.2.0"
 dependencies = [
  "nnus-core",
+ "nnus-feed",
  "nnus-index",
  "nnus-maildir",
  "nnus-mime",
@@ -1322,6 +1324,7 @@ dependencies = [
  "sha2",
  "thiserror",
  "tokio",
+ "url",
  "xxhash-rust",
  "zeroize",
 ]

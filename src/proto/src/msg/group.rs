@@ -400,6 +400,61 @@ pub struct GroupBogusResult {
     pub refresh_skipped: Option<String>,
 }
 
+/// Parameters for the `feed.add` RPC (`G R`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedAddParams {
+    /// Feed URL (`https://...`, `http://...`, `file://...`),
+    /// website URL for HTML `<link rel="alternate">` discovery, or
+    /// user-explicit local filesystem path.
+    pub url: String,
+    /// Optional explicit logical group name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional poll interval in seconds (remote HTTP(S) feeds
+    /// enforce a 900-second minimum floor).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_secs: Option<u64>,
+    /// Optional subscription level (`1..=9`, default `3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<i64>,
+    /// Optional topic name or `/`-separated topic path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    /// Whether updated entries clear their `Read` mark (default
+    /// `false`).
+    #[serde(default)]
+    pub refresh_unread_on_update: bool,
+    /// Skip the initial discovery/poll fetch (register group only).
+    #[serde(default)]
+    pub no_fetch: bool,
+    /// Wait synchronously for the initial poll before replying
+    /// (default `false`: dispatches a non-blocking `{job}`).
+    #[serde(default)]
+    pub sync: bool,
+}
+
+/// Result returned by the `feed.add` RPC (`G R`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedAddResult {
+    /// Created or updated feed group identifier.
+    pub gid: i64,
+    /// Group name displayed in `*nnus-group*`.
+    pub name: String,
+    /// Effective feed URL or local source path.
+    pub url: String,
+    /// Background singleflight job ID when the initial poll runs
+    /// asynchronously (`sync: false`, `no_fetch: false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<u64>,
+    /// Entries added during a synchronous initial poll
+    /// (`sync: true`).
+    #[serde(default)]
+    pub added: usize,
+    /// Current unread count for the feed group.
+    #[serde(default)]
+    pub unread: i64,
+}
+
 const fn default_group_max_level() -> i64 {
     5
 }
