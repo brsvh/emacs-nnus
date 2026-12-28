@@ -1,0 +1,1063 @@
+@c Copyright (C) 2026 Bingshan Chang <chang@@bingshan.org>.
+@c Included by doc/nnus.texi: Summary and Article buffers.
+
+@node Summary Buffer
+@chapter Reading Summaries
+
+@cindex summary buffer
+@cindex anchored virtual scroll
+  The @file{*nnus-summary*} buffer (@code{nnus-summary-mode}) displays
+threaded or flat article summaries using daemon-managed versioned
+snapshots and anchored virtual scrolling.  Only the visible window of
+rows is rendered into Emacs at any moment, backed by a three-window
+local prefetch cache and fixed-column @code{(space :align-to @var{col})}
+alignment, so newsgroups with hundreds of thousands of articles scroll
+with constant memory and zero anchor drift.
+
+  From @file{*nnus-group*}, you can enter a group with @kbd{@key{RET}}
+or @kbd{=} (@code{nnus-group-select-group}), @kbd{@key{SPC}}
+(@code{nnus-group-read-group}), @kbd{M-@key{SPC}}
+(@code{nnus-group-visible-select-group}, including already-read
+articles), @kbd{M-@key{RET}} (@code{nnus-group-quick-select-group}),
+@kbd{C-M-@key{RET}} (@code{nnus-group-select-group-ephemerally}), or
+@kbd{G M} (@code{nnus-group-read-ephemeral-group}) to inspect any group
+on a configured server without subscribing.  When @code{nnus-topic-mode}
+is active, @kbd{@key{RET}}, @kbd{=}, and @kbd{@key{SPC}} toggle folding
+on topic headers and forward prefix arguments when point is on a group
+line.
+
+  Passing a positive numeric prefix @var{n} fetches the @var{n} most
+recent articles in the group, a negative prefix @minus{}@var{n} fetches
+the @var{n} oldest articles, and a non-numeric @kbd{C-u} includes
+already-read articles.  When a group has zero unread or ticked articles,
+all cached articles become candidates automatically.
+
+@defopt nnus-large-newsgroup
+Article count threshold above which entering a group prompts for how
+many articles to open.  The default value is @code{200}; set to
+@code{nil} to open directly without prompting.
+@end defopt
+
+@defopt nnus-large-ephemeral-newsgroup
+Article count threshold for prompting when opening an ephemeral group.
+The default value is @code{200}.
+@end defopt
+
+@defopt nnus-summary-default-mode
+Default layout mode for @file{*nnus-summary*}: @code{threaded} (the
+default) or @code{flat}.
+@end defopt
+
+@defopt nnus-summary-default-sort
+Default thread ordering for @file{*nnus-summary*}: @code{activity} (the
+default), @code{date}, or @code{artnum}.
+@end defopt
+
+@defopt nnus-summary-date-format
+Format string passed to @code{format-time-string} for the fixed-width
+Summary date column.  The default value is @code{"%Y-%m-%d"}.
+@end defopt
+
+@defopt nnus-summary-goto-unread
+Controls cursor movement after marking articles read or expirable.  When
+@code{t} (the default), advance to the next unread article; when
+@code{never} or @code{nil}, move to the immediately adjacent row.
+@end defopt
+
+@defopt nnus-interactive-catchup
+When non-@code{nil} (the default), prompt with @code{y-or-n-p} before
+catching up a whole group with @kbd{c}, @kbd{Z c}, @kbd{Z C}, @kbd{M C},
+or @kbd{M C-c}.
+@end defopt
+
+@defopt nnus-process-mark-toggle
+When non-@code{nil}, pressing @kbd{#} on an already process-marked
+article removes the process mark instead of leaving it set.  The default
+value is @code{nil}.
+@end defopt
+
+@defopt nnus-auto-select-first
+When non-@code{nil} (the default), entering a group with @kbd{@key{SPC}}
+(@code{nnus-group-read-group}) automatically opens the first unread
+article in @file{*nnus-article*}.  Entering with @kbd{@key{RET}}
+(@code{nnus-group-select-group}) never auto-selects an article.
+@end defopt
+
+@defopt nnus-auto-select-next
+When non-@code{nil} (the default), paging past the end of an article
+with @kbd{@key{SPC}} automatically selects the next unread article.
+@end defopt
+
+@defopt nnus-paging-select-next
+When non-@code{nil} (the default), allow @kbd{@key{SPC}} paging in
+@file{*nnus-summary*} to advance to the next article at end of message.
+@end defopt
+
+@defopt nnus-summary-stop-at-end-of-message
+When non-@code{nil}, stop at the end of the current article on
+@kbd{@key{SPC}} instead of advancing.  The default value is @code{nil}.
+@end defopt
+
+  When background synchronization inserts new articles while
+@file{*nnus-summary*} is open, @command{nnusd} retains the previous
+snapshot read-only and pushes a @code{view.grew} event so the header
+shows a @samp{+@var{N} new (M-g)} badge without moving the viewport.
+Press @kbd{M-g} to adopt the new snapshot with the current anchor line
+pinned in place.  If older snapshots are evicted from the two-version
+ring, @file{nnus-summary.el} automatically retries with the latest
+snapshot version.
+
+@table @kbd
+@item C-n
+@itemx C-p
+@itemx C-v
+@itemx M-v
+@itemx M-<
+@itemx M->
+Move line by line, page by page, or jump to the start or end of the
+virtual snapshot, serving local prefetch cache hits without extra
+@acronym{RPC} round trips.
+
+@item M-n
+@itemx G M-n
+@itemx M-p
+@itemx G M-p
+@itemx G g
+Move point without selecting an article to the next or previous unread
+subject (@code{nnus-summary-next-unread-subject},
+@code{nnus-summary-prev-unread-subject}) or directly to a specified
+article number (@code{nnus-summary-goto-subject}).
+
+@item n
+@itemx p
+@itemx N
+@itemx P
+@itemx .
+@itemx ,
+@itemx [
+@itemx ]
+@itemx C-M-n
+@itemx C-M-p
+@itemx j
+@itemx l
+@itemx G o
+@itemx k
+@itemx M k
+Move and immediately select the landing article in
+@file{*nnus-article*}: next or previous unread (@kbd{n}/@kbd{p},
+@kbd{G n}/@kbd{G p}), adjacent article (@kbd{N}/@kbd{P},
+@kbd{G N}/@kbd{G P}), first unread (@kbd{.}, @kbd{G f}), highest-scoring
+unread (@kbd{,}, @kbd{G b}), previous or next unseen (@kbd{[}/@kbd{]},
+@kbd{G U}/@kbd{G u}), previous or next article sharing the same subject
+(@kbd{C-M-p}/@kbd{C-M-n}, @kbd{G C-p}/@kbd{G C-n}), jump by article
+number or @code{Message-ID} (@kbd{j}, @kbd{G j}), jump to the
+previously selected article (@kbd{l}, @kbd{G l}), pop reading history
+(@kbd{G o}), or mark same subject read and select the next unread
+(@kbd{k}, @kbd{M k}).
+
+@item @key{SPC}
+@itemx @key{DEL}
+@itemx S-@key{SPC}
+@itemx @key{RET}
+@itemx M-@key{RET}
+@itemx <
+@itemx >
+@itemx g
+@itemx t
+@itemx W t
+@itemx h
+@itemx s
+@itemx M-s M-s
+@itemx M-s M-r
+@itemx M-S
+@itemx M-R
+@itemx w
+@itemx M-t
+@itemx @key{TAB}
+@itemx <backtab>
+Page forward (@kbd{@key{SPC}}, @kbd{A n}, @kbd{A @key{SPC}},
+auto-selecting the next unread at end of message) or backward
+(@kbd{@key{DEL}}, @kbd{S-@key{SPC}}, @kbd{A p}), scroll by one line or
+select if unselected (@kbd{@key{RET}}, @kbd{M-@key{RET}}), jump to the
+start or end of the article (@kbd{<}, @kbd{>}), force redisplay
+(@kbd{g}, @kbd{A g}; numeric prefix selects charset override;
+@kbd{C-u g} shows all headers unfolded; @kbd{C-u C-u g} shows raw
+@acronym{RFC} 5322 source), toggle standard versus full headers
+(@kbd{t}, @kbd{W t}), switch focus to @file{*nnus-article*} (@kbd{h}),
+run incremental search inside the article (@kbd{s}, @kbd{A s}), search
+forward or backward across Summary articles by regular expression
+(@kbd{M-s M-s}, @kbd{M-s M-r}, @kbd{M-r}, @kbd{M-S}, @kbd{M-R}), browse
+collected links (@kbd{w}, @kbd{A w}), toggle buttonization
+(@kbd{M-t}), or step across buttons in @file{*nnus-article*}
+(@kbd{@key{TAB}}, @kbd{<backtab>}).  Clicking with @kbd{<mouse-2>}
+selects the clicked Summary line.
+
+@item C-l
+@itemx C-t
+@itemx =
+Recenter the anchor row (@kbd{C-l}), toggle line truncation
+(@kbd{C-t}), or toggle expanding @file{*nnus-summary*} across the full
+frame (@kbd{=}, @code{nnus-summary-expand-window}).
+
+@item M-g
+@itemx Z G
+@itemx C-x C-s
+@itemx Z R
+@itemx Y g
+@itemx Y t
+@itemx Y d
+@itemx Z s
+Adopt pending new articles and rescan the group from the server
+(@kbd{M-g}, @kbd{Z G}), close and reselect the current group
+(@kbd{C-x C-s}, @kbd{Z R}), regenerate the current snapshot in place
+(@kbd{Y g}), insert all ticked (@kbd{Y t}) or dormant (@kbd{Y d})
+articles for the group into the current view, or confirm durable
+database persistence (@kbd{Z s}).
+
+@item d
+@itemx D
+@itemx !
+@itemx u
+@itemx U
+@itemx ?
+@itemx E
+@itemx M-u
+@itemx M-U
+@itemx C-w
+@itemx C-k
+@itemx M K
+Mark @var{n} articles forward or backward as read (@kbd{d}, @kbd{D},
+@kbd{M d}, @kbd{M r}), ticked (@kbd{!}, @kbd{u}, @kbd{U}, @kbd{M !},
+@kbd{M t}), dormant (@kbd{?}, @kbd{M ?}), expirable (@kbd{E}, @kbd{M e},
+@kbd{M x}), or clear primary marks (@kbd{M-u}, @kbd{M-U}, @kbd{M c},
+@kbd{M @key{SPC}}).  @kbd{C-w} marks unread articles in the active
+region as read (with @kbd{C-u}, includes ticked and dormant articles).
+@kbd{C-k} and @kbd{M K} mark all articles sharing the current normalized
+subject as read (positive prefix clears marks; negative prefix ticks).
+Primary marks are mutually exclusive and propagate @code{Read} and
+@code{Unread} across crossposted @acronym{NNTP} groups via @code{Xref}.
+
+@item M M @var{mark} @var{move}
+Precision mark-and-move matrix combining five primary marks (@kbd{d}
+read, @kbd{u} unread, @kbd{!} ticked, @kbd{?} dormant, @kbd{e}
+expirable) with five post-mark movements (repeating the mark stays in
+place; @kbd{n}/@kbd{p} move to the adjacent row; @kbd{N}/@kbd{P} jump
+to the next or previous unread row).
+
+@item #
+@itemx M-#
+@itemx M P @var{op}
+@itemx T #
+@itemx T M-#
+@itemx M-&
+@itemx &
+Manage session-local @samp{#} process marks without touching
+@file{meta.sqlite}.  @kbd{#} (@kbd{M #}, @kbd{M P p}) and @kbd{M-#}
+(@kbd{M M-#}, @kbd{M P u}) mark or unmark @var{n} articles or the active
+region; @kbd{T #} (@kbd{M P t}) and @kbd{T M-#} (@kbd{M P T}) mark or
+unmark the current subthread downwards; @kbd{M P b}, @kbd{M P U}, and
+@kbd{M P i} mark all, clear all, or invert process marks; @kbd{M P r}
+and @kbd{M P g} mark or unmark the active region; @kbd{M P R} and
+@kbd{M P G} mark or unmark by subject regexp; @kbd{M P s}, @kbd{M P S},
+and @kbd{M P a} operate on normalized subject series; @kbd{M P w},
+@kbd{M P k}, and @kbd{M P y} push, kill, and pop saved process-mark
+sets.  @kbd{M-&} (@code{nnus-summary-universal-argument}) applies any
+Summary command over targets selected with @code{n} > active region >
+@samp{#} process marks > current article (batching mark commands into a
+single @code{marks.apply} @acronym{RPC} and saving the consumed process
+set onto the undo stack).  @kbd{&} (@code{nnus-summary-execute-command})
+matches snapshot headers on @command{nnusd} by regexp and runs a Summary
+command on every match.
+
+@item c
+@itemx Z c
+@itemx Z C
+@itemx Z n
+@itemx Z p
+@itemx M C
+@itemx M C-c
+@itemx M h
+@itemx M H
+Catch up unread articles in the current view as read while preserving
+ticked and dormant articles (@kbd{M C}), or mark every article read
+including ticked and dormant (@kbd{M C-c}, or with @kbd{C-u}).
+@kbd{M h} catches up from point (inclusive) to the end of the view and
+@kbd{M H} catches up strictly before point, both without prompting.
+@kbd{c} (@kbd{Z c}) and @kbd{Z C} catch up and exit; @kbd{Z n} and
+@kbd{Z p} catch up and immediately enter the next or previous unread
+group.
+
+@item C-c C-d
+@itemx H d
+@itemx H h
+@itemx H i
+@itemx H v
+Display the current group's description (@kbd{C-c C-d}, @kbd{H d}),
+show a brief key summary (@kbd{H h}), open the Info manual (@kbd{H i},
+@kbd{C-c @key{TAB}}), or show the @code{nnus} version (@kbd{H v}).
+
+@item q
+@itemx Z Z
+@itemx Z Q
+@itemx Q
+@itemx Z E
+@itemx Z N
+@itemx Z P
+Exit @file{*nnus-summary*} merging displayed articles into
+@code{mark[seen]} (@kbd{q}, @kbd{Z Z}, @kbd{Z Q}), exit without
+updating @code{seen} (@kbd{Q}, @kbd{Z E}), or exit and immediately
+enter the next (@kbd{Z N}) or previous (@kbd{Z P}) unread group.
+@end table
+
+@menu
+* Limiting::                    Narrowing, widening, and popping limits.
+* Threading and Sorting::       Folding, navigating, and sorting rows.
+@end menu
+
+@node Limiting
+@section Limiting Summaries
+
+@cindex limiting summaries
+@cindex limit stack
+  You can narrow or widen @file{*nnus-summary*} without leaving the
+group or mutating stored marks by pushing limit frames onto a daemon
+limit stack.  Each @kbd{/} command pushes a new versioned snapshot onto
+the stack while keeping the underlying group snapshot intact; marks set
+while limited propagate immediately across stacked snapshots so popping
+a limit preserves all reading progress.  All 24 limiting keys below are
+bound in @file{*nnus-summary*} and delegate seamlessly from
+@file{*nnus-article*}.
+
+@defopt nnus-summary-extra-headers
+List of extra header names offered by completion when invoking
+@kbd{/ x} (@code{nnus-summary-limit-to-extra}).  Defaults to
+@code{("To" "Cc" "Keywords")}.
+@end defopt
+
+@defvar nnus-summary-display-predicate
+Optional buffer-local declarative predicate overriding a group's stored
+@code{display} parameter for @kbd{/ p}
+(@code{nnus-summary-limit-to-display-predicate}).  Accepts strings such
+as @code{"all"}, @code{"default"}, @code{"unread"}, @code{"ticked"},
+integers, or combinator vectors such as
+@code{["or" "ticked" "replied"]}.
+@end defvar
+
+@table @kbd
+@item / /
+@itemx / s
+@itemx / a
+@itemx / A
+@itemx / R
+@itemx / x
+Limit by regular expression (honoring @code{case-fold-search};
+@kbd{C-u} excludes matching articles) on @code{Subject} (@kbd{/ /},
+@kbd{/ s}), @code{From} (@kbd{/ a}, defaulting to the current article's
+email address), @code{From}/@code{To}/@code{Cc} (@kbd{/ A}),
+@code{To}/@code{Cc} only (@kbd{/ R}), or a chosen extra header from
+@code{article.extra} (@kbd{/ x}).  On @acronym{NNTP} overviews where
+@code{To}/@code{Cc} are unavailable (@code{article.extra} is
+@code{NULL}), @kbd{/ A}, @kbd{/ R}, and @kbd{/ x} treat missing extra
+headers as non-matching and report the @code{unknown} row count.
+
+@item / u
+@itemx x
+@itemx / m
+@itemx / M
+@itemx / .
+@itemx / r
+Limit by marks: hide read, killed, expirable, and sparse articles while
+retaining unread, ticked, and dormant articles (@kbd{/ u}, @kbd{x};
+with @kbd{C-u}, keep strictly unread articles only), limit to
+(@kbd{/ m}; @kbd{C-u} excludes) or exclude (@kbd{/ M}) given mark
+characters (such as @samp{!?} or @samp{ROK}), limit to unseen articles
+(@kbd{/ .}), or limit to replied articles (@kbd{/ r}; @kbd{C-u} keeps
+unreplied).
+
+@item / t
+@itemx / n
+@itemx / S
+@itemx / p
+Limit by age, workset, thread shape, or group display predicate:
+@kbd{/ t} keeps articles at least @var{age} local-midnight days old
+(@kbd{C-u / t} keeps articles strictly younger than @var{age} days);
+@kbd{/ n} limits to Process/Prefix target articles (consuming @samp{#}
+marks); @kbd{/ S} keeps single-article threads (@kbd{C-u / S} keeps
+multi-article threads); @kbd{/ p} evaluates the group's @code{display}
+parameter or @code{nnus-summary-display-predicate}.
+
+@item / d
+@itemx / D
+@itemx / c
+@itemx / T
+Control dormant articles and threads: hide all dormant articles
+(@kbd{/ d}), widen to include hidden dormant articles from the view's
+base set (@kbd{/ D}), hide dormant articles with no visible children
+(@kbd{/ c}), or widen to include the current article's full thread and
+matching simplified subjects in a single stack frame (@kbd{/ T};
+@kbd{C-u / T} restricts strictly to that thread).
+
+@item / o
+@itemx / N
+Widen with older or newer group articles: @kbd{/ o} inserts older
+already-read articles from @acronym{SQLite} (numeric prefix inserts
+@var{n} newest older articles, @kbd{C-u} inserts all, and large counts
+above @code{nnus-large-newsgroup} prompt); @kbd{/ N} adopts newly
+arrived articles immediately or starts a non-blocking background
+@acronym{NNTP} sync.
+
+@item / C
+Mark all unread articles currently hidden by active limits as read
+(propagating @code{Xref} read state), skipping excluded ticked and
+dormant articles unless @kbd{C-u} is given.  Does not push a limit
+frame.
+
+@item / w
+Pop one limit frame in constant time and restore the previous snapshot
+(preserving any marks applied while limited).  With @kbd{C-u / w}, pop
+all active limits and restore the base snapshot.
+@end table
+
+@node Threading and Sorting
+@section Threading and Sorting Summaries
+
+@cindex threading summaries
+@cindex folding threads
+@cindex sorting summaries
+  @file{*nnus-summary*} supports arbitrary-depth subthread folding,
+structural thread navigation, four-way subthread killing, threaded
+versus flat toggling, targeted single-thread rethreading, and
+in-memory re-sorting via the daemon @code{view.thread} and
+@code{view.sort} @acronym{RPC}s.  Folding and re-sorting preserve any
+active limit stack and live mark flags.
+
+@defopt nnus-thread-hide-killed
+When non-@code{nil} (the default), killing or expiring a subthread
+with @kbd{T k} or @kbd{C-M-k} collapses the subthread before stepping
+to the next unread article.
+@end defopt
+
+  All @kbd{T}, @kbd{C-M-*}, and @kbd{M-<up>}/@kbd{M-<down>} thread
+keys work from both @file{*nnus-summary*} and @file{*nnus-article*}:
+
+@table @kbd
+@item T h
+@itemx C-M-h
+@itemx T s
+@itemx C-M-s
+@itemx T H
+@itemx T S
+Collapse (@kbd{T h}, @kbd{C-M-h}) or expand (@kbd{T s}, @kbd{C-M-s})
+the subthread rooted at the current article at any nesting depth
+(displaying a @samp{[+]} indicator on collapsed nodes).  @kbd{T H}
+collapses every top-level thread with children; @kbd{T S} expands all
+collapsed threads in constant time.
+
+@item T T
+@itemx C-M-t
+Toggle between threaded and flat display
+(@code{nnus-summary-toggle-threads}), preserving the active limit and
+sort order.  A positive numeric prefix turns threading on; zero or a
+negative prefix switches to flat display.
+
+@item T k
+@itemx C-M-k
+Mark every article in the current subthread (including hidden children
+when collapsed) according to the prefix argument: no prefix marks the
+subthread killed (@samp{K}) and steps to the next unread article; a
+positive prefix (@kbd{C-u}) clears marks to unread; prefix @code{0}
+marks the subthread expirable (@samp{E}) and steps to the next unread;
+a negative prefix (@kbd{M--}) ticks (@samp{!}) the subthread.  Honors
+@code{nnus-thread-hide-killed} and propagates @code{Xref} read state.
+
+@item T t
+Force threaded mode on and deterministically re-stitch the thread
+component containing the current article
+(@code{nnus-summary-rethread-current}).
+
+@item T n
+@itemx C-M-f
+@itemx M-<down>
+@itemx T p
+@itemx C-M-b
+@itemx M-<up>
+@itemx T u
+@itemx T d
+@itemx T o
+Navigate thread structure: move forward (@kbd{T n}, @kbd{C-M-f},
+@kbd{M-<down>}) or backward (@kbd{T p}, @kbd{C-M-b}, @kbd{M-<up>})
+@var{n} steps to rows at the same or shallower depth, step up @var{n}
+parent levels (@kbd{T u}), step down @var{n} first-child levels
+(@kbd{T d}, auto-expanding a collapsed node), or jump directly to the
+root of the current thread (@kbd{T o}).
+@end table
+
+  Sorting commands live under @kbd{C-c C-s} in @file{*nnus-summary*}
+and re-sort threads recursively (both top-level threads and sibling
+subthreads) or flat rows in memory.  Supplying @kbd{C-u} reverses the
+sort order:
+
+@table @kbd
+@item C-c C-s C-n
+@itemx C-c C-s @key{RET} C-n
+@itemx C-c C-s C-d
+@itemx C-c C-s @key{RET} C-d
+Sort by article number (@kbd{C-c C-s C-n}) or date (@kbd{C-c C-s C-d})
+ascending, or by each thread's highest article number
+(@kbd{C-c C-s @key{RET} C-n}) or most recent date
+(@kbd{C-c C-s @key{RET} C-d}) descending in threaded mode (ascending
+in flat mode).
+
+@item C-c C-s C-a
+@itemx C-c C-s C-s
+@itemx C-c C-s C-l
+@itemx C-c C-s C-c
+@itemx C-c C-s C-u
+@itemx C-c C-s @key{RET} @key{RET}
+@itemx C-c C-s C-r
+@itemx C-c C-s C-o
+Sort alphabetically by extracted author (@kbd{C-c C-s C-a}) or
+@samp{Re:}-stripped subject (@kbd{C-c C-s C-s}) honoring
+@code{case-fold-search}, numerically by line count
+(@kbd{C-c C-s C-l}) or byte size (@kbd{C-c C-s C-c}), alphabetically
+by active newsgroups derived from group memberships
+(@kbd{C-c C-s C-u}), by primary mark character
+(@kbd{C-c C-s @key{RET} @key{RET}}), into a pseudorandom order
+(@kbd{C-c C-s C-r}), or restore the initial default sort
+(@kbd{C-c C-s C-o}).
+
+@item C-c C-s C-t
+@itemx C-c C-s C-x
+Sort alphabetically by recipient @code{To} (@kbd{C-c C-s C-t}) or a
+chosen extra header from @code{nnus-summary-extra-headers}
+(@kbd{C-c C-s C-x}).  Articles lacking stored @code{article.extra}
+metadata are always sorted last, even when reversed.
+@end table
+
+@node Article Buffer
+@chapter Reading Articles
+
+@cindex article buffer
+@cindex block-widget rendering
+@cindex key delegation, article to summary
+  The @file{*nnus-article*} buffer (@code{nnus-article-mode}) displays
+the selected article in the dedicated bottom role window below
+@file{*nnus-summary*}.  Articles already present in the local
+@file{.nnpk} cache render synchronously in milliseconds; uncached
+@acronym{NNTP} articles are fetched on demand by @command{nnusd}
+(respecting @code{nnus-remote-wait-policy}, defaulting to non-blocking
+asynchronous loading that discards stale responses if you move on
+before delivery completes).
+
+  Selecting a plain unread article atomically records @code{Read} and
+@code{Seen} in @command{nnusd}, updates live Summary flags in place,
+and propagates @code{Read} across crossposted @acronym{NNTP} groups via
+@code{Xref}.  Selecting an article carrying a protected mark (ticked
+@samp{!}, dormant @samp{?}, expirable @samp{E}, or killed @samp{K})
+preserves that mark and records only @code{Seen}.  Ephemeral views
+update only in-memory view flags without mutating @file{meta.sqlite}.
+
+  Each decoded part renders as a flat top-level @code{textui} custom
+block widget: prose, quotes, signatures, and sanitized @acronym{HTML}
+soft-wrap to the current window width inside @code{:textui-layout} via
+@code{nnus-wrap-text} (preserving per-line citation prefixes), unified
+diffs and code remain verbatim with @code{truncate-lines} enabled and
+syntax highlighting up to @code{nnus-article-max-diff-fontify-lines},
+long quotes and oversized parts start folded behind clickable toggle
+buttons, and inline images load via @file{stage/} bypass files when
+available.
+
+@defopt nnus-article-display-buttonized
+When non-@code{nil} (the default), render @acronym{URL}s and fold
+controls as clickable buttons in @file{*nnus-article*}.  Toggle with
+@kbd{M-t} in @file{*nnus-summary*}.
+@end defopt
+
+@defopt nnus-article-fold-quotes
+When non-@code{nil} (the default), initially fold contiguous quoted
+passages of four or more lines behind a toggle button.
+@end defopt
+
+@defopt nnus-article-max-inline-bytes
+Byte size threshold above which large text or diff parts start folded.
+The default value is @code{1048576} (1 MiB).
+@end defopt
+
+@defopt nnus-article-max-diff-fontify-lines
+Maximum number of diff lines highlighted synchronously per part.  The
+default value is @code{2000}.
+@end defopt
+
+@defopt nnus-article-image-max-rows
+Maximum text rows allocated to an inline @code{textui} image element.
+The default value is @code{20}.
+@end defopt
+
+@defopt nnus-article-truncate-lines
+When non-@code{nil} (the default), keep @code{truncate-lines} enabled
+in @file{*nnus-article*} so diffs and code remain unwrapped.
+@end defopt
+
+@defopt nnus-article-date-user-format
+Time format string passed to @code{format-time-string} when washing the
+@code{Date} header with @kbd{W T s} (@code{nnus-article-date-user}).
+The default value is @code{"%a, %b %d %Y %T %Z"}.
+@end defopt
+
+@defopt nnus-article-verbose-headers
+When non-@code{nil}, permanently display all @acronym{RFC} 5322 headers
+on every article.  Toggle interactively with @kbd{W v}
+(@code{nnus-summary-verbose-headers}).  The default value is @code{nil}.
+@end defopt
+
+@defopt nnus-article-emphasize
+When non-@code{nil}, highlight @samp{*bold*}, @samp{/italic/}, and
+@samp{_underline_} tokens in prose blocks by default.  Toggle per
+article with @kbd{W e} (@code{nnus-article-emphasize}).  The default
+value is @code{nil}.
+@end defopt
+
+@defopt nnus-article-proportional-fonts
+When non-@code{nil}, render sanitized @acronym{HTML} text using the
+@code{nnus-article-html-proportional} face (@code{variable-pitch}).
+Toggle interactively with @kbd{W D F}
+(@code{nnus-article-toggle-fonts}).  The default value is @code{nil}.
+@end defopt
+
+  Keys not bound directly by @code{nnus-article-mode} delegate
+automatically to @file{*nnus-summary*}
+(@code{nnus-article-read-summary-keys}), preserving numeric and
+@kbd{C-u} prefix arguments and returning focus to
+@file{*nnus-article*} unless the command closes the article.  Global
+@kbd{M-x}, @kbd{C-x}, and @kbd{C-c} prefixes remain reachable.
+
+@table @kbd
+@item @key{SPC}
+@itemx @key{DEL}
+@itemx S-@key{SPC}
+@itemx <
+@itemx >
+Page forward (@kbd{@key{SPC}}, advancing to the next unread article at
+end of message), page backward (@kbd{@key{DEL}}, @kbd{S-@key{SPC}}), or
+jump to the beginning (@kbd{<}) or end (@kbd{>}) of the article.
+
+@item @key{TAB}
+@itemx <backtab>
+@itemx @key{RET}
+@itemx <mouse-2>
+@itemx u
+Move to the next or previous button (@kbd{@key{TAB}},
+@kbd{<backtab>}), activate the button at point to open a @acronym{URL}
+or toggle a folded block (@kbd{@key{RET}}, @kbd{<mouse-2>}), or copy a
+@acronym{URL} button's address to the kill ring (@kbd{u} when point is
+on a @acronym{URL} button; outside a button, @kbd{u} delegates to
+Summary ticking).
+
+@item C-c ^
+Fetch and display the article whose @code{Message-ID}
+(@samp{<id@@host>} or @samp{news:id@@host}) appears around point on the
+current line (@code{nnus-article-refer-article}).
+
+@item h
+@itemx s
+Switch focus back to the paired @file{*nnus-summary*} window
+(@code{nnus-article-show-summary}).
+
+@item ?
+@itemx C-h k
+@itemx C-h c
+@itemx C-h b
+@itemx C-c @key{TAB}
+@itemx C-c C-b
+Show a one-line key summary (@kbd{?}), describe a key including
+delegated Summary single and multi-key sequences (@kbd{C-h k},
+@kbd{C-h c}), list active bindings (@kbd{C-h b}), open the manual
+(@kbd{C-c @key{TAB}}), or report an issue (@kbd{C-c C-b}).
+@end table
+
+@menu
+* Article Washing::             Declarative washing and display toggles.
+* MIME Parts and Saving::       MIME buttons, saving, and repair.
+* Referring Articles::          Ancestors, threads, and Message-IDs.
+@end menu
+
+@node Article Washing
+@section Washing Articles
+
+@cindex article washing
+@cindex washing toggles
+  Washing transforms clean up or reformat the currently displayed
+article without ever modifying raw bytes stored in @file{.nnpk}
+packfiles.  Text and @acronym{MIME} transforms execute inside
+@command{nnusd} via declarative @code{article.get} options (protecting
+inline OpenPGP signed blocks and unified diffs verbatim during prose
+washes), while display toggles re-render @file{*nnus-article*} locally
+without issuing an @acronym{RPC}.
+
+  Transient washing switches reset automatically when you press
+@kbd{g} (@code{nnus-summary-show-article}) or select a different
+article.  Persistent preferences (@kbd{W v} verbose headers and
+@kbd{W D F} proportional @acronym{HTML} fonts) remain active across
+articles.  All @kbd{W} bindings work identically from
+@file{*nnus-summary*} and @file{*nnus-article*}.
+
+@table @kbd
+@item W E w
+@itemx W E e
+@itemx W E s
+@itemx W E A
+@itemx W E a
+@itemx W E m
+@itemx W E l
+@itemx W E t
+Clean up whitespace and blank lines: collapse excessive header
+whitespace (@kbd{W E w}), strip trailing (@kbd{W E e}) or leading
+(@kbd{W E s}) spaces on body lines, strip all blank lines
+(@kbd{W E A}), strip leading, trailing, and duplicate blank lines
+(@kbd{W E a}), collapse consecutive blank lines (@kbd{W E m}), or strip
+leading (@kbd{W E l}) or trailing (@kbd{W E t}) blank lines.
+
+@item W T u
+@itemx W T z
+@itemx W T l
+@itemx W T i
+@itemx W T p
+@itemx W T e
+@itemx W T o
+@itemx W T s
+Reformat the @code{Date} header as Universal Time (@kbd{W T u},
+@kbd{W T z}), local time (@kbd{W T l}), compact @acronym{ISO}-8601
+(@kbd{W T i}), readable English (@kbd{W T p}), relative elapsed time
+(@kbd{W T e}), original raw @code{Date} value (@kbd{W T o}), or custom
+user format via @code{nnus-article-date-user-format} (@kbd{W T s}).
+
+@item W M b
+@itemx W M v
+@itemx W M h
+@itemx W M c
+@itemx W M w
+Inspect @acronym{MIME} structure: view or toggle @acronym{MIME} part
+@var{n} (@kbd{W M b}, @kbd{b}, @kbd{K v}), show every branch of
+@code{multipart/alternative} (@kbd{W M v}), show clickable attachment
+jump buttons beneath headers (@kbd{W M h}), override charset decoding
+(@kbd{W M c}), or toggle @acronym{RFC} 2047 encoded-word decoding
+(@kbd{W M w}).
+
+@item W D F
+@itemx W D W
+@itemx W D D
+@itemx W D e
+Control display presentation: toggle proportional fonts for rendered
+@acronym{HTML} (@kbd{W D F}), show (@kbd{W D W}) or hide
+(@kbd{W D D}) inline images, or toggle emoji presentation on supported
+Unicode symbols (@kbd{W D e}).
+
+@item W G f
+@itemx W G u
+@itemx W G n
+Fold long headers (@kbd{W G f}), unfold multi-line headers
+(@kbd{W G u}), or fold @code{Newsgroups} and @code{Followup-To}
+headers (@kbd{W G n}).
+
+@item W H h
+@itemx W H c
+@itemx W H s
+@itemx W H a
+Toggle local syntax highlighting with zero @acronym{RPC} overhead for
+headers (@kbd{W H h}), cited passages (@kbd{W H c}), signatures
+(@kbd{W H s}), or all three together (@kbd{W H a}).
+
+@item W W c
+@itemx W W C-c
+@itemx W W C
+@itemx W W s
+@itemx W W P
+@itemx W W B
+@itemx W W l
+@itemx W W b
+@itemx W W h
+@itemx W W a
+Hide or fold article clutter: toggle collapsing all citations
+(@kbd{W W c}, reusing foldable quote buttons), attributed citations
+(@kbd{W W C-c}), or citations in followups (@kbd{W W C}); hide
+signatures (@kbd{W W s}), inline @acronym{PEM}/OpenPGP armor
+(@kbd{W W P}), mailing-list footer banners (@kbd{W W B}), or subject
+@samp{[list]} tags (@kbd{W W l}); hide boring headers (@kbd{W W b}),
+hide unwanted or all headers (@kbd{W W h}), or hide all clutter together
+(@kbd{W W a}).
+
+@item W Y f
+@itemx W Y u
+@itemx W Y a
+@itemx W Y c
+Deuglify broken Outlook articles: apply all fixes (@kbd{W Y f}), unwrap
+wrapped citation lines (@kbd{W Y u}), repair split attribution headers
+(@kbd{W Y a}), or rearrange top-posted citations (@kbd{W Y c}).
+
+@item W r
+@itemx C-c C-r
+@itemx W m
+@itemx W q
+@itemx W 6
+@itemx W Z
+@itemx W i
+Decode obfuscated or raw encodings: Caesar/ROT13 rotation with optional
+numeric shift prefix (@kbd{W r}, @kbd{C-c C-r}), Morse code
+(@kbd{W m}), raw Quoted-Printable (@kbd{W q}), raw Base64 (@kbd{W 6}),
+@acronym{HZ}-@acronym{GB}-2312 (@kbd{W Z}), or @acronym{IDNA}
+@samp{xn--} domains (@kbd{W i}).
+
+@item W h
+@itemx W v
+@itemx W c
+@itemx W l
+@itemx W A
+@itemx W o
+@itemx W d
+@itemx W U
+@itemx W a
+@itemx W C
+@itemx W w
+@itemx W Q
+@itemx W e
+@itemx W b
+@itemx W B
+@itemx W L
+Additional washing toggles: switch between rendered @acronym{HTML} and
+raw @acronym{HTML} source (@kbd{W h}), toggle permanent verbose headers
+(@kbd{W v}), strip carriage returns (@kbd{W c}), suppress form-feed
+page breaks (@kbd{W l}), strip @acronym{ANSI} escape sequences
+(@kbd{W A}), resolve backspace overstrikes (@kbd{W o}), replace
+smartquotes (@kbd{W d}), transliterate non-@acronym{ASCII} characters
+(@kbd{W U}), strip embedded body headers (@kbd{W a}), capitalize
+sentences (@kbd{W C}), refill cited prose (@kbd{W w}) or long lines
+(@kbd{W Q}), toggle @samp{*bold*}/@samp{/italic/}/@samp{_underline_}
+emphasis (@kbd{W e}), toggle body (@kbd{W b}) or header (@kbd{W B})
+buttons, or toggle @code{truncate-lines} in @file{*nnus-article*}
+(@kbd{W L}).
+@end table
+
+@node MIME Parts and Saving
+@section MIME Parts, Buttons, and Saving
+
+@cindex MIME parts
+@cindex MIME buttons
+@cindex saving articles
+@cindex piping articles
+  @code{nnus} handles @acronym{MIME} part extraction, article saving,
+piping, external viewing, and broken-multipart repair through the
+daemon @code{article.part} @acronym{RPC}.  Direct file saves
+(@kbd{K o}, @kbd{o}, @kbd{O *}, @kbd{X m}) stream bytes straight from
+@command{nnusd} to disk without copying multi-megabyte attachments
+through Emacs memory, and atomically record the persistent
+@code{saved} mark (@samp{S} in the Summary secondary mark column).
+
+  Temporary files needed for external viewers (@kbd{K e}) and
+@acronym{HTML} browsing with rewritten @code{cid:} inline images
+(@kbd{K H}) are staged strictly under
+@file{$XDG_RUNTIME_DIR/nnus/stage/@var{session}/} on @code{tmpfs},
+never falling back to @file{/tmp}.  When @env{XDG_RUNTIME_DIR} is
+unavailable, in-band transfers remain available up to 64 MiB while
+@kbd{K H} and @kbd{K e} refuse writing plaintext outside @code{tmpfs}.
+Parts exceeding the session staging quota degrade deterministically to
+a diagnostic notice block instead of exhausting memory.
+
+@defopt nnus-default-article-saver
+Default article saver function invoked by @kbd{o} and @kbd{O o}
+(@code{nnus-summary-save-article}).  The default value is
+@code{nnus-summary-save-article-mail}, which appends articles in
+standard Unix @file{mbox} format with @samp{From } envelope headers
+and @samp{>From } body escaping.
+@end defopt
+
+@defopt nnus-summary-pipe-output-default-command
+Default shell command used by @kbd{|} and @kbd{O p}
+(@code{nnus-summary-pipe-output}).  When @code{nil} (the default),
+prompt interactively for the command.
+@end defopt
+
+@defopt nnus-article-save-directory
+Default directory offered when prompting to save articles or
+@acronym{MIME} parts.  When @code{nil} (the default), use
+@code{default-directory}.
+@end defopt
+
+@defopt nnus-mime-external-viewer
+Optional external viewer program used by @kbd{K e} and MIME button
+@kbd{e}.  When @code{nil} (the default), consult
+@code{mailcap-mime-info} and fall back to @command{xdg-open}.
+@end defopt
+
+  All @kbd{K}, @kbd{O}, @kbd{X}, @kbd{b}, @kbd{o}, @kbd{C-o}, and
+@kbd{|} bindings work from both @file{*nnus-summary*} and
+@file{*nnus-article*} (via Article-to-Summary delegation):
+
+@table @kbd
+@item o
+@itemx O o
+@itemx O m
+@itemx C-o
+@itemx O f
+@itemx O F
+@itemx O b
+@itemx O B
+@itemx O p
+@itemx |
+Save or pipe Process/Prefix target articles (precedence: numeric
+prefix > active region > @samp{#} process marks > current article).
+@kbd{o} and @kbd{O o} invoke @code{nnus-default-article-saver};
+@kbd{O m} and @kbd{C-o} append in Unix @file{mbox} format; @kbd{O f}
+and @kbd{O F} append or overwrite raw @acronym{RFC} 5322 bytes;
+@kbd{O b} and @kbd{O B} append or overwrite article body bytes;
+@kbd{O p} and @kbd{|} pipe articles into a shell subprocess (honoring
+symbolic prefix @kbd{M-i r} for raw full headers).
+
+@item X m
+Batch-extract all @acronym{MIME} parts matching a media-type regular
+expression across Process/Prefix target articles into a chosen
+directory (@code{nnus-summary-save-parts}), generating unique
+non-colliding filenames.
+
+@item K b
+@itemx K m
+@itemx b
+@itemx K v
+@itemx K j
+Display clickable @acronym{MIME} buttons above every part in
+@file{*nnus-article*} (@kbd{K b}; with @kbd{C-u}, also expand all
+@code{multipart/alternative} branches), repair a broken boundary-split
+multipart article missing its @code{Content-Type} header in memory
+(@kbd{K m}), toggle viewing @acronym{MIME} part @var{n} (@kbd{b},
+@kbd{K v}, @kbd{W M b}), or jump directly to part @var{n} (@kbd{K j}).
+
+@item K o
+@itemx K O
+@itemx K c
+@itemx K i
+@itemx K e
+@itemx K t
+@itemx K C
+@itemx K |
+@itemx K H
+Operate on numbered @acronym{MIME} part @var{n} (prefix argument,
+default 1): save directly to disk (@kbd{K o}), save and strip
+(@kbd{K O}, refused cleanly on read-only @acronym{NNTP} groups), copy
+into a dedicated buffer (@kbd{K c}), toggle inlining in
+@file{*nnus-article*} (@kbd{K i}), view externally asynchronously via
+@code{tmpfs} staging (@kbd{K e}), reinterpret as another media type
+(@kbd{K t}) or charset (@kbd{K C}), pipe part bytes into a shell
+command (@kbd{K |}), or stage @code{text/html} parts and @code{cid:}
+images for external @acronym{WWW} browsing (@kbd{K H}; prefix omits
+headers).
+@end table
+
+  When point in @file{*nnus-article*} rests directly on a clickable
+@acronym{MIME} part button (attachments or buttons enabled by
+@kbd{K b}), @code{nnus-article-mime-button-map} activates local
+single-key part commands:
+
+@table @kbd
+@item @key{RET}
+@itemx <mouse-2>
+@itemx <down-mouse-3>
+@itemx .
+Toggle viewing or inlining the part (@kbd{@key{RET}},
+@kbd{<mouse-2>}), open a graphical context menu
+(@kbd{<down-mouse-3>}), or choose an action by completion (@kbd{.}).
+
+@item o
+@itemx C-o
+@itemx i
+@itemx c
+@itemx |
+@itemx E
+@itemx e
+@itemx v
+@itemx t
+@itemx C
+Save part (@kbd{o}), save and strip (@kbd{C-o}, refused on read-only
+@acronym{NNTP} groups), toggle inline display (@kbd{i}), copy into a
+new buffer (@kbd{c}), pipe to a shell command (@kbd{|}), view
+internally (@kbd{E}), launch external viewer (@kbd{e}), choose a
+custom viewer command (@kbd{v}), view as another @acronym{MIME} type
+(@kbd{t}), or decode with an explicit charset (@kbd{C}).
+@end table
+
+@node Referring Articles
+@section Referring Ancestors, Threads, and Message-IDs
+
+@cindex article referral
+@cindex parent article
+@cindex thread referral
+@cindex Message-ID lookup
+  When reading an unread-only Summary buffer or a reply whose earlier
+ancestors have expired from overview sync, @code{nnus} can bring
+missing parent, reference, thread, or arbitrary @code{Message-ID}
+articles directly into the active Summary snapshot without mutating
+group unread counts or mark bitmaps.
+
+  Articles already present in the local @acronym{SQLite} store (even
+previously read articles hidden by an unread-only view) and missing
+@code{Message-ID}s within the 30-day @code{430} remote-absent cooldown
+return immediately without network traffic.  Articles that require
+read-only @acronym{NNTP} retrieval run asynchronously in a singleflight
+background job on @command{nnusd} (honoring
+@code{nnus-remote-wait-policy}), update the thread tree (overriding
+provisional parent edges when authoritative @code{References} headers
+arrive), and push a refreshed snapshot to @file{*nnus-summary*}.
+
+  Two user options customize thread referral in @code{nnus-summary}:
+
+@vtable @code
+@item nnus-refer-thread-limit
+Maximum number of articles fetched by @code{nnus-summary-refer-thread}
+(@kbd{A T}).  The default is @code{500}; set to @code{t} for no
+practical limit.
+
+@item nnus-refer-thread-use-search
+When non-@code{nil}, @kbd{A T} includes cross-group replies across the
+same server by default.  The default is @code{nil} (current group plus
+the ancestor chain to the thread root).
+@end vtable
+
+  The following referral keys are bound in @file{*nnus-summary*} (and
+delegate seamlessly from @file{*nnus-article*}, except @kbd{C-c ^},
+which is local to @file{*nnus-article*}):
+
+@table @kbd
+@item ^
+@itemx A ^
+@itemx A r
+Refer and select the parent of the current article
+(@code{nnus-summary-refer-parent-article}).  A positive numeric prefix
+@var{n} follows parent links @var{n} times (for example @kbd{2 ^}); a
+negative numeric prefix @minus{}@var{n} jumps directly to the
+@var{n}-th ancestor without fetching intermediate articles (for example
+@kbd{-2 ^}).
+
+@item A R
+Fetch all articles listed in the current article's @code{References}
+chain and inject them into the Summary view while keeping point on the
+current article (@code{nnus-summary-refer-references}).
+
+@item A T
+Fetch all articles belonging to the current thread and inject them into
+the Summary view while keeping point on the current article
+(@code{nnus-summary-refer-thread}).  A numeric prefix overrides
+@code{nnus-refer-thread-limit}; a non-numeric prefix (@kbd{C-u A T})
+toggles server-wide cross-group thread inclusion relative to
+@code{nnus-refer-thread-use-search}.
+
+@item M-^
+Prompt for a @code{Message-ID} (normalizing whitespace, optional
+@samp{news:} prefixes, @samp{%40} escapes, and missing angle brackets)
+and fetch or select that article (@code{nnus-summary-refer-article}).
+Entering a @code{Message-ID} at @kbd{j} or @kbd{G j}
+(@code{nnus-summary-goto-article}) invokes the same command.
+
+@item C-c ^
+In @file{*nnus-article*}, extract a @samp{<id@@host>} or
+@samp{news:id@@host} reference around point on the current line and
+fetch or select it via @code{nnus-summary-refer-article}
+(@code{nnus-article-refer-article}).
+@end table

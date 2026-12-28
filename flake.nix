@@ -181,8 +181,13 @@
           src = fileset.toSource {
             fileset = fileset.unions [
               (projectRoot + /NEWS)
+              (projectRoot + /doc/agent-search.texi)
               (projectRoot + /doc/fdl.texi)
+              (projectRoot + /doc/frontend-ref.texi)
+              (projectRoot + /doc/group-topic.texi)
               (projectRoot + /doc/nnus.texi)
+              (projectRoot + /doc/overview.texi)
+              (projectRoot + /doc/summary-article.texi)
               (projectRoot + /lisp)
             ];
 

@@ -49,7 +49,13 @@ ELISP_CHECK_FILES = \
 
 # GNU Texinfo & man documentation
 info_TEXINFOS = doc/nnus.texi
-doc_nnus_TEXINFOS = doc/fdl.texi
+doc_nnus_TEXINFOS = \
+	doc/agent-search.texi \
+	doc/fdl.texi \
+	doc/frontend-ref.texi \
+	doc/group-topic.texi \
+	doc/overview.texi \
+	doc/summary-article.texi
 dist_man1_MANS = doc/nnusd.1 doc/nnusctl.1
 
 EXTRA_DIST = \

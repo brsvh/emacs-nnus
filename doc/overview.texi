@@ -1,0 +1,102 @@
+@c Copyright (C) 2026 Bingshan Chang <chang@@bingshan.org>.
+@c Included by doc/nnus.texi: Overview and environment checks.
+
+@node Overview
+@chapter Overview
+
+  @dfn{nnus} splits mail and news handling into three cooperating
+components:
+
+@itemize @bullet
+@item
+@code{nnus} (@file{lisp/nnus.el}, started with @kbd{M-x nnus}), the
+lightweight GNU Emacs Lisp user interface with a hierarchical
+@kbd{M-x customize-group @key{RET} nnus @key{RET}} option tree.
+
+@item
+@command{nnusd}, the external Rust background daemon responsible for
+synchronization, storage, indexing, @acronym{MIME} decoding, and
+queuing.
+
+@item
+@command{nnusctl}, the command-line control and diagnostics utility for
+@command{nnusd} and the local data store.
+@end itemize
+
+  At the distribution and Nix packaging layer, @code{nnus} bundles the
+native binary suite (@command{nnusd}, @command{nnusctl}, and manual
+pages), while Nix exposes the GNU Emacs Lisp package separately as
+@code{emacs-nnus} (whose Emacs package name remains @code{nnus}).
+
+@node Checking Your Environment
+@chapter Checking Your Environment
+
+@findex nnus-check-env
+  Before connecting to a daemon, you can verify local prerequisites
+from Emacs with @kbd{M-x nnus-check-env}.  This command checks that
+GNU Emacs is version 30.1 or newer, that native JSON parsing
+(@code{json-parse-buffer}) is built in, that @code{textui} is
+available with its required functions, and that @command{nnusctl} can
+report XDG directory status.
+
+@findex nnus-ping
+  Once @command{nnusd} is running, you can test the Unix domain socket
+connection from Emacs with @kbd{M-x nnus-ping}.  It completes the
+protocol version 1 @code{hello} handshake, echoes an optional byte
+count supplied via prefix argument, and reports the daemon version and
+staging mode in the echo area.
+
+@defopt nnus-socket-file
+Explicit file name of the @command{nnusd} Unix domain socket.  When
+@code{nil} (the default), @code{nnus} resolves
+@file{$XDG_RUNTIME_DIR/nnus/nnusd.sock} if @env{XDG_RUNTIME_DIR} is
+set and absolute, falling back to
+@file{$XDG_STATE_HOME/nnus/run/nnusd.sock} without ever using
+@file{/tmp}.
+@end defopt
+
+@defopt nnus-ctl-program
+Name or file path of the @command{nnusctl} executable invoked by
+@code{nnus-check-env} and administrative helpers.  The default value
+is @code{"nnusctl"}.
+@end defopt
+
+@defopt nnus-daemon-program
+Name or file path of the @command{nnusd} daemon executable.  The
+default value is @code{"nnusd"}.
+@end defopt
+
+@defopt nnus-ipc-auto-start
+When non-@code{nil}, automatically spawn @command{nnusd} in the
+background if the configured Unix domain socket does not exist.  The
+default value is @code{nil}.
+@end defopt
+
+@defopt nnus-ipc-timeout
+Default timeout in seconds for synchronous @command{nnusd} @acronym{RPC}
+calls.  The default value is @code{60.0}.
+@end defopt
+
+@defopt nnus-remote-wait-policy
+Controls how the Emacs frontend waits for background remote
+@command{nnusd} jobs started by server open, active-list refresh,
+description lookup, or bogus-group checks.  The default value is
+@code{non-blocking}.
+
+@table @code
+@item non-blocking
+Return local cached data immediately, keep point responsive, and redraw
+buffers in place (preserving your current row anchor) as daemon push
+events arrive.
+
+@item wait-empty
+Return immediately whenever local cached rows already exist; wait
+(interruptibly with @kbd{C-g}) only when opening an uncached empty view.
+
+@item wait-explicit
+Wait (interruptibly with @kbd{C-g}) for explicit open and refresh
+commands to finish before returning.  Typing @kbd{C-g} detaches the
+frontend wait while leaving the daemon job running safely in the
+background.
+@end table
+@end defopt
