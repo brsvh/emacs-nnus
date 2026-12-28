@@ -9,12 +9,13 @@
 
   Version @value{VERSION} of @code{nnus} implements an asynchronous,
 pipelined, strictly read-only @acronym{NNTP} client (@code{nnus-nntp}),
-a read-only external Maildir scanner (@code{nnus-maildir}), an
+a read-only incremental @acronym{IMAP} client (@code{nnus-imap}), a
+read-only external Maildir scanner (@code{nnus-maildir}), an
 SSRF-hardened @acronym{RSS}/Atom/@acronym{JSON} Feed client
 (@code{nnus-feed}), and tolerant @acronym{RFC} 5322 / @acronym{MIME}
-decoding (@code{nnus-mime}).  Other transport backends (@code{imap},
-@code{smtp}) are recognized in the configuration schema but are not yet
-active at runtime.
+decoding (@code{nnus-mime}).  Outbound @code{smtp} transport is
+recognized in the configuration schema but is not yet active at
+runtime.
 
 @menu
 * Protocol RFC Compliance Matrix::  Implemented RFCs and boundaries.
@@ -88,6 +89,21 @@ while keeping code blocks, unified diffs, and signatures intact.
 Decodes @code{~@{...~@}} escapes cleanly to UTF-8 via
 @code{encoding_rs::GB18030} when @kbd{W Z} is enabled, without the
 multibyte buffer error affecting built-in Emacs @code{rfc1843-decode}.
+
+@item RFC 3501 / 4978 / 5819 / 6154 / 7162 / 2177 (IMAP4rev1)
+Strictly read-only @acronym{IMAP} client (@code{nnus-imap}, zero
+@code{unsafe}) supporting implicit @acronym{TLS} (port 993) and
+fail-closed @code{STARTTLS} (port 143, with post-upgrade trailing-byte
+injection rejection), @code{AUTHENTICATE PLAIN}/@code{LOGIN} with
+single-shot credential cache invalidation, post-auth
+@code{COMPRESS=DEFLATE}, @code{LIST-STATUS}/@code{SPECIAL-USE}
+discovery, three-path incremental synchronization
+(@code{QRESYNC} @arrow{} @code{CONDSTORE} @arrow{} full scan, plus
+zero-fetch @code{HIGHESTMODSEQ} fast-skip), @code{UIDVALIDITY} epoch
+rotation reusing cached @file{.nnpk} bodies without re-download,
+@code{BODY.PEEK[]} downloads that never mutate server @code{\Seen},
+Gmail @code{X-GM-EXT-1} deduplication and labels, and background
+@code{IDLE} push watching gated by @code{background_auth}.
 
 @item RFC 4287 (Atom) / RSS 0.9--2.0 / JSON Feed 1.1 / OPML 2.0
 Parsed via @code{nnus-feed} over pure-Rust @code{hyper} + @code{rustls}
@@ -287,12 +303,23 @@ immunity, native Tantivy body indexing, and lossless
 the Maildir file.
 
 @item
+@strong{Read-only IMAP engine:} Configured @code{kind = "imap"}
+servers use @code{EXAMINE} and @code{BODY.PEEK[]} exclusively (zero
+mutating verbs on the wire), preserving local read marks via external
+@code{sflags} delta synchronization, mapping custom keywords and Gmail
+@code{X-GM-LABELS} into @code{keyword}/@code{group_article_kw},
+reusing cached @file{.nnpk} bodies across @code{UIDVALIDITY} resets,
+and running optional background @code{IDLE} push supervision gated by
+@code{background_auth} and @kbd{J j} plugged status.
+
+@item
 @strong{Implemented buffers and transports:} Interactive
 @file{*nnus-group*} (including Topic mode), @file{*nnus-server*},
 @file{*nnus-browse*}, @file{*nnus-category*}, @file{*nnus-summary*},
 and @file{*nnus-article*} buffers are implemented over local storage,
-read-only local Maildir, and read-only NNTP.  RSS/Atom/JSON feeds,
-IMAP, bidirectional Maildir flag write-back, Compose, OpenPGP/S-MIME
+read-only local Maildir, read-only @acronym{NNTP}, read-only
+@acronym{IMAP}, and @acronym{RSS}/Atom/@acronym{JSON} feeds.
+Bidirectional IMAP/Maildir flag write-back, Compose, OpenPGP/S-MIME
 verification, and outbound sending are not yet active in
 @value{VERSION}.
 @end itemize

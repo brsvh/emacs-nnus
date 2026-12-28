@@ -56,8 +56,8 @@ with redacted transport settings and group counts.
 [\fB\-\-server\fR] \fINAME\fR
 [\fB\-\-config\fR \fIFILE\fR] [\fB\-\-db\fR \fIFILE\fR]
 [\fB\-\-endpoint\fR \fIHOST:PORT\fR] [\fB\-\-json\fR]
-Test read-only NNTP connectivity, TLS/STARTTLS, AUTHINFO, COMPRESS
-DEFLATE, and OVERVIEW.FMT negotiation.
+Test read-only NNTP or IMAP connectivity, TLS/STARTTLS,
+authentication, COMPRESS DEFLATE, and protocol capability negotiation.
 .TP
 .B server browse
 [\fB\-\-server\fR] \fINAME\fR
@@ -65,8 +65,9 @@ DEFLATE, and OVERVIEW.FMT negotiation.
 [\fB\-\-limit\fR \fIN\fR] [\fB\-\-refresh\fR]
 [\fB\-\-config\fR \fIFILE\fR] [\fB\-\-db\fR \fIFILE\fR]
 [\fB\-\-endpoint\fR \fIHOST:PORT\fR] [\fB\-\-json\fR]
-Discover remote active groups at zombie level 8 via LIST ACTIVE and
-display paginated results matching
+Discover remote NNTP groups (via LIST ACTIVE) or IMAP mailboxes (via
+LIST-STATUS/LIST) at zombie level 8 and display paginated results
+matching
 .IR PAT .
 .TP
 .B ping
@@ -342,21 +343,19 @@ and SQLite commit succeed.
 [\fB\-\-group\fR \fIGROUP\fR]
 [\fB\-\-endpoint\fR \fIHOST:PORT\fR]
 [\fB\-\-config\fR \fIFILE\fR]
+[\fB\-\-cache\-dir\fR \fIDIR\fR]
 [\fB\-\-overview\-depth\fR \fIN\fR]
 [\fB\-\-conns\fR \fIN\fR]
 [\fB\-\-batch\fR \fIN\fR]
 [\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
 Synchronize NNTP overviews (requiring
-.BR \-\-overview )
+.BR \-\-overview ),
+run read-only incremental IMAP sync (QRESYNC, CONDSTORE, full scan, or
+HIGHESTMODSEQ fast-skip), poll feeds
+.RB ( \-\-server
+.BR feeds ),
 or scan a configured local Maildir server into
 .IR meta.sqlite .
-NNTP sync uses config.toml transport/credentials, OVERVIEW.FMT
-preflight, pipelined OVER (or HDR fallback), overview_depth windowing,
-epoch remap, and thread stitching; Maildir sync scans subscribed
-folders in place (auto-discovering folders at level 3 when empty)
-without moving unread
-.I new/
-messages.
 .TP
 .B backfill
 .B \-\-group
@@ -381,7 +380,8 @@ forgotten headers.
 [\fB\-\-conns\fR \fIN\fR]
 [\fB\-\-batch\fR \fIN\fR]
 [\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
-Checkout raw RFC 5322 article bodies into rolling cache
+Checkout raw RFC 5322 article bodies via NNTP ARTICLE or read-only
+IMAP BODY.PEEK[] into rolling cache
 .I .nnpk
 packfiles and update
 .I meta.sqlite

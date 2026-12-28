@@ -187,21 +187,24 @@ with redacted transport settings and total/subscribed group counts
 and @option{--json}).
 
 @item server test @var{name} [@var{options}]
-Open a read-only @acronym{NNTP} connection to @var{name} (or
-@option{--server @var{name}}), negotiate @acronym{TLS}/@code{STARTTLS},
-@code{AUTHINFO}, @code{COMPRESS DEFLATE}, and @code{LIST OVERVIEW.FMT},
-and report negotiated capabilities and verb-audit compliance
-(supporting @option{--config @var{file}}, @option{--db @var{file}},
-@option{--endpoint @var{host:port}}, and @option{--json}).
+Open a read-only @acronym{NNTP} or @acronym{IMAP} connection to
+@var{name} (or @option{--server @var{name}}), negotiate
+@acronym{TLS}/@code{STARTTLS}, authentication, @code{COMPRESS
+DEFLATE}, and protocol capabilities, and report negotiated features
+and verb-audit compliance (supporting @option{--config @var{file}},
+@option{--db @var{file}}, @option{--endpoint @var{host:port}}, and
+@option{--json}).
 
 @item server browse @var{name} [@var{options}]
-Discover remote newsgroups via read-only @code{LIST ACTIVE} (writing
-new groups at zombie level @code{8} in a single linear transaction when
-@option{--refresh} is given or no cached groups exist) and return
-paginated results filtered by @option{--pattern @var{pat}},
-@option{--offset @var{n}}, and @option{--limit @var{n}} (default
-@code{50}, supporting @option{--config @var{file}}, @option{--db
-@var{file}}, @option{--endpoint @var{host:port}}, and @option{--json}).
+Discover remote @acronym{NNTP} newsgroups via read-only @code{LIST
+ACTIVE} or @acronym{IMAP} mailboxes via @code{LIST-STATUS}/@code{LIST}
+(writing new groups at zombie level @code{8} in a single linear
+transaction when @option{--refresh} is given or no cached groups
+exist) and return paginated results filtered by @option{--pattern
+@var{pat}}, @option{--offset @var{n}}, and @option{--limit @var{n}}
+(default @code{50}, supporting @option{--config @var{file}},
+@option{--db @var{file}}, @option{--endpoint @var{host:port}}, and
+@option{--json}).
 
 @item ping [@var{options}]
 Connect to @command{nnusd}, perform the protocol version 1
@@ -366,21 +369,26 @@ are unlinked strictly after pack @code{fdatasync} and SQLite
 @code{COMMIT} both succeed.
 
 @item sync [--overview] [@var{options}]
-Synchronize NNTP overview headers (requiring @option{--overview}) or
-scan a configured local Maildir server into @file{meta.sqlite}.  For
-NNTP servers, performs @code{LIST OVERVIEW.FMT} preflight, pipelined
-@code{OVER} (falling back to @code{HDR} over declared fields when
-@code{OVER} is unsupported), Linux @code{TCP_QUICKACK},
-numbering-reset epoch remapping, and thread stitching.  For Maildir
-servers, scans subscribed folders in place (auto-discovering folders
-at level @code{3} when the server has no groups yet) without moving
-unread @file{new/} messages.  Without @option{--group}, only
-subscribed groups (levels @code{1}--@code{5}) are synchronized.
-Supports @option{--server @var{name}}, @option{--group @var{group}},
+Synchronize @acronym{NNTP} overview headers (requiring
+@option{--overview}), run read-only incremental @acronym{IMAP} sync,
+poll syndication feeds (@option{--server feeds}), or scan a configured
+local Maildir server into @file{meta.sqlite}.  For NNTP servers,
+performs @code{LIST OVERVIEW.FMT} preflight, pipelined @code{OVER}
+(falling back to @code{HDR} over declared fields when @code{OVER} is
+unsupported), Linux @code{TCP_QUICKACK}, numbering-reset epoch
+remapping, and thread stitching.  For IMAP servers, selects the
+highest supported incremental path (@code{QRESYNC}, @code{CONDSTORE},
+full scan, or @code{HIGHESTMODSEQ} fast-skip) and preserves local
+marks via external @code{sflags} deltas.  For Maildir servers, scans
+subscribed folders in place (auto-discovering folders at level
+@code{3} when the server has no groups yet) without moving unread
+@file{new/} messages.  Without @option{--group}, only subscribed
+groups (levels @code{1}--@code{5}) are synchronized.  Supports
+@option{--server @var{name}}, @option{--group @var{group}},
 @option{--endpoint @var{host:port}}, @option{--config @var{file}},
-@option{--overview-depth @var{n}}, @option{--conns @var{n}},
-@option{--batch @var{n}}, @option{--db @var{file}}, and
-@option{--json}.
+@option{--cache-dir @var{dir}}, @option{--overview-depth @var{n}},
+@option{--conns @var{n}}, @option{--batch @var{n}}, @option{--db
+@var{file}}, and @option{--json}.
 
 @item backfill --group @var{group} [@var{options}]
 Pull historical NNTP overviews downward from @code{ov_low - 1}
@@ -394,7 +402,8 @@ and @option{--json}).
 @item fetch --group @var{group} [@var{options}]
 Batch-checkout raw RFC 5322 article bodies for @var{group}
 (@option{--recent @var{n}}, @option{--all}, or @option{--aids
-@var{ids}}) via pipelined @code{ARTICLE} waves (400 per wave), writing
+@var{ids}}) via pipelined @acronym{NNTP} @code{ARTICLE} waves or
+read-only @acronym{IMAP} @code{UID FETCH ... BODY.PEEK[]}, writing
 unmodified payloads into rolling cache @file{.nnpk} packfiles before
 committing @code{Fetched} state and @code{loc} in @file{meta.sqlite}.
 Supports @option{--server @var{name}}, @option{--endpoint

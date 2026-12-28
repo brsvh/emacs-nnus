@@ -1146,6 +1146,7 @@ dependencies = [
  "nnus-test-support",
  "serde_json",
  "sha2",
+ "tokio",
 ]
 
 [[package]]
@@ -1173,6 +1174,7 @@ version = "0.2.0"
 dependencies = [
  "nnus-core",
  "nnus-feed",
+ "nnus-imap",
  "nnus-mime",
  "nnus-nntp",
  "nnus-pack",

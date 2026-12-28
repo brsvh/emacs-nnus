@@ -11,6 +11,11 @@ interfaces.
 
 ** Emacs frontend (nnus.el)
 
+*** Discover new IMAP mailboxes alongside NNTP groups ('F').
+Extended 'nnus-group-find-new-groups' ('F') in '*nnus-group*' to scan
+both configured 'nntp' and 'imap' servers for newly discovered
+mailboxes and newsgroups.
+
 *** Non-blocking RSS / Atom / JSON Feed subscriptions ('G R').
 Added 'nnus-group-make-rss-group' bound to 'G R' in '*nnus-group*',
 prompting for a feed URL, website URL (with HTML
@@ -21,6 +26,23 @@ daemon discovers and polls the feed, refreshing '*nnus-group*'
 automatically when the background 'feed-poll' job completes.
 
 ** Daemon (nnusd) and storage engine
+
+*** Read-only native IMAP incremental sync, IDLE push, and Gmail support.
+Added the zero-unsafe 'nnus-imap' crate implementing read-only
+IMAP4rev1 ('EXAMINE' and 'BODY.PEEK[]' exclusively, implicit TLS on
+port 993, fail-closed 'STARTTLS' on port 143 with post-upgrade
+injection rejection, 'AUTHENTICATE PLAIN'/'LOGIN' with single-shot
+credential cache invalidation, post-auth RFC 4978 'COMPRESS=DEFLATE',
+'LIST-STATUS'/'SPECIAL-USE', RFC 2177 'IDLE', and cancel-safe bounded
+connection pooling).  Activated 'keyword' and 'group_article_kw' in
+'meta.sqlite' (21 of 25 tables active), implemented three-path
+incremental synchronization ('QRESYNC' -> 'CONDSTORE' -> full scan,
+plus zero-fetch 'HIGHESTMODSEQ' fast-skip), external 'sflags' delta
+merging so local read marks never revert, 'UIDVALIDITY' epoch rotation
+reusing cached '.nnpk' bodies without re-download, Gmail 'X-GM-EXT-1'
+deduplication and label mapping, JWZ 'References' stitching, and a
+daemon RFC 2177 'IDLE' push supervisor gated by 'background_auth' and
+'J j' plugged state.
 
 *** RSS / Atom / JSON Feed backend, 'feed.add' RPC, and revision tracking.
 Added the zero-unsafe 'nnus-feed' crate (pure-Rust 'hyper' + 'rustls'
@@ -54,6 +76,14 @@ local '.nnpk' 'Pool::Persistent' without modifying the Maildir file,
 and 'M-*' releases the persistent copy back to Maildir.
 
 ** Control utility (nnusctl) and configuration
+
+*** IMAP server configuration and 'nnusctl' IMAP operations.
+Added IMAP-specific 'idle', 'idle_mailboxes', and 'idle_renew_secs'
+options under '[servers.<name>]' in 'config.toml' (defaulting port 143
+to 'starttls' and port 993 to 'implicit').  Extended 'nnusctl server
+test', 'nnusctl server browse', 'nnusctl sync', and 'nnusctl fetch' to
+probe, browse, incrementally sync, and fetch 'BODY.PEEK[]' bodies from
+configured IMAP servers.
 
 *** Declarative '[[feeds]]' config, 'nnusctl feed', and OPML support.
 Added '[[feeds]]' entries in 'config.toml' ('url', 'name',

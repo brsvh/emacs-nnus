@@ -653,7 +653,81 @@ fn run_server_browse(
     let need_refresh = refresh
         || cached_sid_and_count.is_none_or(|(_, cnt)| cnt == 0);
 
-    let discover = if need_refresh {
+    let is_imap_browse = endpoint_opt.is_none()
+        && load_runtime(config_opt.as_deref()).ok().is_some_and(
+            |(_, _, r)| {
+                r.config().servers.get(&server_name).is_some_and(
+                    |s| s.kind == nnus_core::ServerKind::Imap,
+                )
+            },
+        );
+
+    let mut refreshed_imap = false;
+    let discover = if need_refresh && is_imap_browse {
+        let (_, _, runtime) =
+            match load_runtime(config_opt.as_deref()) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = writeln!(err, "server browse: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+        let resolved_imap = match nnus_sync::resolve_imap_server(
+            &runtime,
+            &server_name,
+            None,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = writeln!(err, "server browse: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let rt = match build_runtime() {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = writeln!(err, "server browse: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let writer =
+            match crate::lock::open_writer(db_opt.as_deref(), &db) {
+                Ok(w) => w,
+                Err(e) => {
+                    let _ = writeln!(err, "server browse: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+        let sid = match writer.upsert_server_config(
+            "imap",
+            &server_name,
+            &resolved_imap.redacted_config_json,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = writer.shutdown();
+                let _ = writeln!(err, "server browse: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let res = rt.block_on(nnus_sync::sync_imap_active_list(
+            &writer,
+            sid,
+            &resolved_imap,
+            None,
+        ));
+        let _ = writer.shutdown();
+        match res {
+            Ok(_) => {
+                refreshed_imap = true;
+                None
+            }
+            Err(e) => {
+                let _ = writeln!(err, "server browse: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else if need_refresh {
         let resolved = match resolve_nntp_for_cli(
             config_opt.as_deref(),
             &db,
@@ -732,7 +806,7 @@ fn run_server_browse(
 
     let output = ServerBrowseOutput {
         server: server_name,
-        refreshed: discover.is_some(),
+        refreshed: discover.is_some() || refreshed_imap,
         discover,
         page,
     };

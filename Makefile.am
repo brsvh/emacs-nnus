@@ -369,6 +369,8 @@ EXTRA_DIST = \
 	test/engine/Cargo.toml \
 	test/engine/src/lib.rs \
 	test/engine/tests/feed_sync.rs \
+	test/engine/tests/imap_dovecot_live.rs \
+	test/engine/tests/imap_sync.rs \
 	test/engine/tests/mime_decode.rs \
 	test/engine/tests/nntp_bodies.rs \
 	test/engine/tests/nntp_external_live.rs \
@@ -397,6 +399,7 @@ EXTRA_DIST = \
 	test/nnusctl/src/lib.rs \
 	test/nnusctl/tests/cli_env.rs \
 	test/nnusctl/tests/cli_feed.rs \
+	test/nnusctl/tests/cli_imap.rs \
 	test/nnusctl/tests/cli_maildir.rs \
 	test/nnusctl/tests/cli_rpc.rs \
 	test/nnusd/Cargo.toml \
@@ -406,6 +409,7 @@ EXTRA_DIST = \
 	test/nnusd/tests/article_wash_mime.rs \
 	test/nnusd/tests/feed_e2e.rs \
 	test/nnusd/tests/groups_topics_servers.rs \
+	test/nnusd/tests/imap_e2e.rs \
 	test/nnusd/tests/ipc_runtime.rs \
 	test/nnusd/tests/maildir_e2e.rs \
 	test/nnusd/tests/persist_agent_expire.rs \
@@ -526,6 +530,14 @@ check-live:
 	$(CARGO) test $(CARGO_COMMON_FLAGS) $(CARGO_PROFILE_FLAG) \
 		-p nnus-engine-tests --test nntp_overview --test nntp_bodies \
 		-- --ignored
+	@if [ -n "$${NNUS_DOVECOT_IMAP:-}" ] || \
+		command -v doveadm >/dev/null 2>&1; then \
+		$(CARGO) test $(CARGO_COMMON_FLAGS) $(CARGO_PROFILE_FLAG) \
+		-p nnus-engine-tests --test imap_dovecot_live \
+		-- --ignored --nocapture; \
+	else \
+		echo "check-live: skipping imap_dovecot_live (no doveadm)"; \
+	fi
 
 check-live-external: rust-build
 	NNUS_LIVE_EXTERNAL=1 \
