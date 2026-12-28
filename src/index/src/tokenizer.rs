@@ -27,11 +27,11 @@ use tantivy::tokenizer::{
 };
 
 /// Registered tokenizer name for subject and body text.
-pub const TOKENIZER_TEXT: &str = "nnus_text";
+pub(crate) const TOKENIZER_TEXT: &str = "nnus_text";
 /// Registered tokenizer name for `From`/`To`/`Cc` address headers.
-pub const TOKENIZER_ADDR: &str = "nnus_addr";
+pub(crate) const TOKENIZER_ADDR: &str = "nnus_addr";
 /// Registered tokenizer name for extracted source-code identifiers.
-pub const TOKENIZER_IDENT: &str = "nnus_ident";
+pub(crate) const TOKENIZER_IDENT: &str = "nnus_ident";
 
 const MAX_TEXT_TOKEN_BYTES: usize = 40;
 const MAX_IDENT_TOKEN_BYTES: usize = 64;
@@ -121,7 +121,7 @@ impl Tokenizer for NnusTextTokenizer {
 }
 
 /// Register `nnus_text`, `nnus_addr`, and `nnus_ident` on `index`.
-pub fn register_tokenizers(index: &Index) {
+pub(crate) fn register_tokenizers(index: &Index) {
     index.tokenizers().register(
         TOKENIZER_TEXT,
         TextAnalyzer::from(NnusTextTokenizer),

@@ -423,7 +423,7 @@ impl MarkAction {
     /// Return whether this action can change `global_marks`
     /// (`ReadAll`, `TickedAny`, or `DormantAny`).
     #[must_use]
-    pub const fn affects_global_marks(self) -> bool {
+    pub(crate) const fn affects_global_marks(self) -> bool {
         matches!(
             self,
             Self::Read
@@ -496,7 +496,7 @@ impl GlobalMarks {
     }
 
     /// Mutably borrow the bitmap for `kind`.
-    pub fn bitmap_mut(
+    pub(crate) fn bitmap_mut(
         &mut self,
         kind: GlobalMarkKind,
     ) -> &mut RoaringBitmap {

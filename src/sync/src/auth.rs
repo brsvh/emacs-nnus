@@ -51,7 +51,7 @@ const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
 
 /// Masked placeholder used in diagnostic output when a username is
 /// resolved (never reveals personal account names).
-pub const MASKED_USERNAME: &str = "<redacted>";
+const MASKED_USERNAME: &str = "<redacted>";
 
 /// Load and validate `config.toml` from `path`.
 ///

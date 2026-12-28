@@ -32,9 +32,7 @@ pub use schema::{
     IndexSchema, MCLASS_UNKNOWN, TIER_BODY, TIER_HEADER,
 };
 pub use tokenizer::{
-    NnusTextTokenizer, TOKENIZER_ADDR, TOKENIZER_IDENT,
-    TOKENIZER_TEXT, extract_identifiers, extract_searchable_body,
-    register_tokenizers,
+    NnusTextTokenizer, extract_identifiers, extract_searchable_body,
 };
 pub use worker::{
     IndexStatus, RebuildIndexReport, SearchIndex, SyncIndexReport,

@@ -48,7 +48,7 @@ pub use reader::{
     SummaryRow, TableStat, TopicMemberRecord, TopicRecord,
     TopicWireList, VerifyReport,
 };
-pub use recovery::{RecoveryReport, recover_connection};
+pub use recovery::RecoveryReport;
 pub use schema::{
     BUILTIN_LOCAL_SERVER, BUILTIN_LOCAL_SERVER_KIND, EXPECTED_TABLES,
     SCHEMA_VERSION, apply_pragmas, init_schema,

@@ -23,10 +23,7 @@ mod lifecycle;
 mod nntp;
 mod runtime;
 
-pub use auth::{
-    AuthCheckReport, CredentialCache, MASKED_USERNAME,
-    load_config_file,
-};
+pub use auth::{AuthCheckReport, CredentialCache, load_config_file};
 pub use body::{
     ArticleDownload, ArticleFetchOutcome, BodyBenchReport,
     BodyFetchReport, DEFAULT_REFER_THREAD_LIMIT, FetchConfig,
@@ -47,7 +44,6 @@ pub use lifecycle::{
     CompactConfig, CompactReport, ExpireConfig, ExpireReport,
     PersistMigrationReport, compact_pool, migrate_articles_pool,
     run_local_expiry, store_downloaded_persistent_articles,
-    utc_year_from_unix,
 };
 pub use nntp::{
     ActiveListSyncReport, BackfillConfig, BackfillReport,

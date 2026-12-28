@@ -51,9 +51,6 @@ pub const FOOTER_TRAILER_LEN: usize = 32;
 /// Target persistent packfile size before sealing (256 MiB).
 pub const PERSISTENT_TARGET_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Alias for [`PERSISTENT_TARGET_BYTES`].
-pub const ARCHIVE_TARGET_BYTES: u64 = PERSISTENT_TARGET_BYTES;
-
 /// Target generational cache packfile size before rotation (64 MiB).
 pub const CACHE_TARGET_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -328,7 +325,7 @@ impl RecordHeader {
 
     /// Compute the 8-byte-aligned total byte span of this record.
     #[must_use]
-    pub const fn aligned_span(&self) -> u64 {
+    pub(crate) const fn aligned_span(&self) -> u64 {
         let unaligned =
             (RECORD_HEADER_LEN as u64) + (self.comp_len as u64);
         align_up_8(unaligned)

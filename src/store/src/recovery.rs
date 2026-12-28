@@ -441,7 +441,7 @@ pub(crate) fn compute_group_unread(
 /// # Errors
 ///
 /// Returns [`StoreError`] on SQLite failure.
-pub fn recover_connection(
+pub(crate) fn recover_connection(
     conn: &mut Connection,
 ) -> Result<(GlobalMarks, RecoveryReport), StoreError> {
     let mut report = RecoveryReport::default();

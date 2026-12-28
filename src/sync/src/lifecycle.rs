@@ -171,7 +171,7 @@ pub struct ExpireReport {
 /// Compute UTC calendar year from Unix seconds (Howard Hinnant's
 /// civil-from-days algorithm, zero external dependencies).
 #[must_use]
-pub fn utc_year_from_unix(secs: i64) -> i64 {
+fn utc_year_from_unix(secs: i64) -> i64 {
     let days = secs.div_euclid(86_400);
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;

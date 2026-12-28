@@ -33,9 +33,9 @@ pub use compact::{
 pub use dict::{DICT_SIZE_BYTES, PackDict, sha256_prefix};
 pub use error::PackError;
 pub use format::{
-    ARCHIVE_TARGET_BYTES, CACHE_TARGET_BYTES, Codec, FILE_HEADER_LEN,
-    FLAG_SEALED, FOOTER_ENTRY_LEN, FOOTER_MAGIC, FOOTER_TRAILER_LEN,
-    FileHeader, FooterEntry, FooterTrailer, PACK_MAGIC, PACK_VERSION,
+    CACHE_TARGET_BYTES, Codec, FILE_HEADER_LEN, FLAG_SEALED,
+    FOOTER_ENTRY_LEN, FOOTER_MAGIC, FOOTER_TRAILER_LEN, FileHeader,
+    FooterEntry, FooterTrailer, PACK_MAGIC, PACK_VERSION,
     PERSISTENT_TARGET_BYTES, Pool, RECORD_HEADER_LEN, RECORD_MAGIC,
     RecordHeader, RecordKind, align_up_8, speculative_window,
 };
