@@ -19,9 +19,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use nnus_core::{Aid, GroupId};
+use nnus_core::{Aid, GroupId, now_unix_secs};
 use nnus_proto::{
     ArticleReferModeWire, ArticleReferParams, ArticleReferResult,
     ArticleReferredEvent, RawFrame, RpcErrorCode,
@@ -48,13 +47,6 @@ use crate::server::{
 };
 
 const MAX_THREAD_REFER_LIMIT: usize = 50_000;
-
-fn now_unix_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
-}
 
 const fn is_in_cooldown(
     xflags: i64,

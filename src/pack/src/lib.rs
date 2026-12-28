@@ -40,7 +40,11 @@ pub use format::{
     RecordHeader, RecordKind, align_up_8, speculative_window,
 };
 pub use fsck::{FsckOptions, FsckReport, fsck_pack};
-pub use platform::{init_pack_dir, try_enable_dir_nocomp};
+pub use platform::{
+    FsProbe, NocompProbe, STAGE_SESSION_MAX_BYTES, init_pack_dir,
+    is_owner_only_dir, nearest_existing_ancestor, probe_fs,
+    probe_nocomp, probe_tmpfs_global_quota, try_enable_dir_nocomp,
+};
 pub use reader::{PackReader, RawFrame, ReadRecord};
 pub use writer::{
     AppendReceipt, DEFAULT_ZSTD_LEVEL, PackWriter, SealReport,

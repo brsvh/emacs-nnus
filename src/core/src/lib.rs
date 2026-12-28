@@ -20,6 +20,7 @@ pub mod config;
 pub mod error;
 pub mod ids;
 pub mod secret;
+pub mod time;
 pub mod xdg;
 
 pub use auth::{
@@ -43,6 +44,7 @@ pub use config::{
 pub use error::CoreError;
 pub use ids::{Aid, Epoch, GroupId, PackId, PackLoc, ServerId};
 pub use secret::{Credentials, REDACTED_VALUE, SecretString};
+pub use time::now_unix_secs;
 pub use xdg::{RuntimePaths, XdgPaths};
 
 /// Package name.

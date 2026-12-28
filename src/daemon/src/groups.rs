@@ -19,9 +19,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use nnus_core::{GroupId, RefreshPolicy};
+use nnus_core::{GroupId, RefreshPolicy, now_unix_secs};
 use nnus_proto::{
     GROUP_COLS, GroupBackfillParams, GroupBackfillResult,
     GroupCatchupParams, GroupCatchupResult, GroupDescribeParams,
@@ -49,13 +48,6 @@ use crate::jobs::ServerJobKind;
 use crate::server::{ServerState, error_frame, response_frame};
 
 const MAX_DESC_EVENT_ROWS: usize = 500;
-
-fn now_unix_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
-        .unwrap_or(0)
-}
 
 pub(crate) fn map_sync_err_code(err: &SyncError) -> RpcErrorCode {
     if err.is_auth_error() {

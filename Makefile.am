@@ -75,6 +75,7 @@ EXTRA_DIST = \
 	src/core/src/ids.rs \
 	src/core/src/lib.rs \
 	src/core/src/secret.rs \
+	src/core/src/time.rs \
 	src/core/src/xdg.rs \
 	src/ctl/Cargo.toml \
 	src/ctl/src/db.rs \
@@ -84,7 +85,6 @@ EXTRA_DIST = \
 	src/ctl/src/main.rs \
 	src/ctl/src/pack.rs \
 	src/ctl/src/ping.rs \
-	src/ctl/src/platform.rs \
 	src/ctl/src/search.rs \
 	src/ctl/src/server.rs \
 	src/ctl/src/show.rs \

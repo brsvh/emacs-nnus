@@ -23,11 +23,10 @@ use nnus_core::{
     PACKAGE_NAME, PACKAGE_VERSION, STAGE_BYPASS_THRESHOLD,
     WIRE_MAX_BLOB_BYTES, XdgPaths,
 };
-use serde::Serialize;
-
-use crate::platform::{
+use nnus_pack::{
     NocompProbe, is_owner_only_dir, probe_fs, probe_nocomp,
 };
+use serde::Serialize;
 
 /// Status of an external command-line tool probed by `doctor`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

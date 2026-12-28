@@ -22,6 +22,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use nnus_core::XdgPaths;
+use nnus_pack::probe_tmpfs_global_quota;
 
 /// Resolved runtime paths for a running `nnusd` instance.
 #[derive(Debug, Clone)]
@@ -271,76 +272,12 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
-    let mut cur = Some(path);
-    while let Some(candidate) = cur {
-        if candidate.exists() {
-            return Some(candidate.to_path_buf());
-        }
-        cur = candidate.parent();
-    }
-    None
-}
-
 fn probe_tmpfs_stage(
     stage_dir: &Path,
 ) -> (Option<PathBuf>, Option<u64>) {
-    let Some(probed) = nearest_existing_ancestor(stage_dir) else {
-        return (None, None);
-    };
-    #[cfg(target_os = "linux")]
-    {
-        match linux::statfs_tmpfs_quota(&probed) {
-            Some(quota) => {
-                (Some(stage_dir.to_path_buf()), Some(quota))
-            }
-            None => (None, None),
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = probed;
-        (None, None)
-    }
-}
-
-#[cfg(target_os = "linux")]
-mod linux {
-    use std::ffi::CString;
-    use std::mem::MaybeUninit;
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::Path;
-
-    pub(super) fn statfs_tmpfs_quota(path: &Path) -> Option<u64> {
-        let c_path =
-            CString::new(path.as_os_str().as_bytes()).ok()?;
-        let mut buf = MaybeUninit::<libc::statfs>::uninit();
-        #[expect(
-            unsafe_code,
-            reason = "Linux statfs syscall for tmpfs and quota probe"
-        )]
-        let rc = unsafe {
-            // SAFETY: `c_path` is a valid NUL-terminated path and
-            // `buf` points to writable `statfs` storage.
-            libc::statfs(c_path.as_ptr(), buf.as_mut_ptr())
-        };
-        if rc != 0 {
-            return None;
-        }
-        #[expect(
-            unsafe_code,
-            reason = "statfs succeeded so buffer is initialized"
-        )]
-        let stat = unsafe {
-            // SAFETY: `libc::statfs` returned 0; `buf` is init.
-            buf.assume_init()
-        };
-        if stat.f_type != libc::TMPFS_MAGIC {
-            return None;
-        }
-        let bsize = u64::try_from(stat.f_bsize).ok()?;
-        let total = stat.f_blocks.checked_mul(bsize)?;
-        Some(total / 10)
+    match probe_tmpfs_global_quota(stage_dir) {
+        Some(quota) => (Some(stage_dir.to_path_buf()), Some(quota)),
+        None => (None, None),
     }
 }
 

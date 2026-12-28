@@ -22,9 +22,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
-use nnus_core::{Aid, CredentialSource, PackId};
+use nnus_core::{Aid, CredentialSource, PackId, now_unix_secs};
 use nnus_nntp::{
     ArticleResult, DEFAULT_IO_TIMEOUT, MAX_IN_FLIGHT_DEFAULT,
     NntpConn, NntpConnectConfig, ServerPool, VerbAudit,
@@ -2905,13 +2905,6 @@ fn find_header_end(raw: &[u8]) -> Option<usize> {
 fn pop_chunk<T>(queue: &Mutex<VecDeque<T>>) -> Option<T> {
     let mut guard = queue.lock().ok()?;
     guard.pop_front()
-}
-
-fn now_unix_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

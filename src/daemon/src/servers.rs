@@ -19,11 +19,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use nnus_core::{
     AuthConfig, AuthMode, CompressMode, GroupId, RefreshPolicy,
-    ServerConfig, ServerId, ServerKind, TlsMode,
+    ServerConfig, ServerId, ServerKind, TlsMode, now_unix_secs,
     validate_server_name,
 };
 use nnus_proto::{
@@ -56,13 +55,6 @@ use crate::jobs::ServerJobKind;
 use crate::server::{ServerState, error_frame, response_frame};
 
 const MAX_BROWSE_LIMIT: usize = 2_000;
-
-fn now_unix_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
-        .unwrap_or(0)
-}
 
 fn run_writer<F, T>(
     state: &ServerState,

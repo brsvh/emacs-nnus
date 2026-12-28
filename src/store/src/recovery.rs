@@ -581,10 +581,7 @@ pub(crate) fn recover_connection(
             }
         }
         if !repaired_rows.is_empty() {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
-                .unwrap_or(0);
+            let now = nnus_core::now_unix_secs();
             let tx = conn.transaction()?;
             {
                 let mut upd = tx.prepare_cached(concat!(

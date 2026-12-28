@@ -21,7 +21,6 @@ mod group;
 mod lifecycle;
 mod pack;
 mod ping;
-mod platform;
 mod search;
 mod server;
 mod show;

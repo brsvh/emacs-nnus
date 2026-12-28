@@ -23,9 +23,10 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::sync::mpsc::{self, SyncSender};
 use std::thread::{self, JoinHandle};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use nnus_core::{Aid, Epoch, GroupId, PackId, PackLoc, ServerId};
+use nnus_core::{
+    Aid, Epoch, GroupId, PackId, PackLoc, ServerId, now_unix_secs,
+};
 use roaring::RoaringBitmap;
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde::Serialize;
@@ -8822,13 +8823,6 @@ fn upsert_pack_in_tx(
         ),
     )?;
     Ok(())
-}
-
-fn now_unix_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

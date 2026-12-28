@@ -21,9 +21,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use nnus_core::{AgentConfig, Aid, GroupId, PackId};
+use nnus_core::{AgentConfig, Aid, GroupId, PackId, now_unix_secs};
 use nnus_pack::{
     CACHE_COMPACT_SURVIVAL_RATIO, CACHE_TARGET_BYTES,
     CompactInputRecord, DEFAULT_ZSTD_LEVEL,
@@ -182,13 +181,6 @@ fn utc_year_from_unix(secs: i64) -> i64 {
     let mp = (5 * doy + 2) / 153;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     y + i64::from(m <= 2)
-}
-
-fn now_unix_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
-        .unwrap_or(0)
 }
 
 fn persistent_pack_path(
