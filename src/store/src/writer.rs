@@ -18,6 +18,7 @@
 
 mod cmd;
 mod engine;
+mod feed;
 mod group;
 mod group_data;
 mod group_order;
@@ -55,10 +56,12 @@ use crate::schema::init_schema;
 
 pub use types::{
     ActiveGroupEntry, ArticleLocMigration, EpochRemapResult,
-    ExpireBodyItem, FetchedBodyUpdate, ImportBatchResult,
-    MaildirEntryRefresh, MaildirNewEntry, MaildirRemovedEntry,
-    MaildirScanCommit, MaildirScanResult, MaildirUpdatedEntry,
-    MarkBatchResult, MarkUpdateResult, OverviewRow, PackMetaUpdate,
+    ExpireBodyItem, FeedGroupUpsert, FeedNewEntry, FeedPollCommit,
+    FeedPollCommitResult, FeedStateUpdate, FeedUpdatedEntry,
+    FetchedBodyUpdate, ImportBatchResult, MaildirEntryRefresh,
+    MaildirNewEntry, MaildirRemovedEntry, MaildirScanCommit,
+    MaildirScanResult, MaildirUpdatedEntry, MarkBatchResult,
+    MarkUpdateResult, OverviewRow, PackMetaUpdate,
     ReferredArticleUpdate, SelectArticleResult, TargetPackUpdate,
     parse_overview_tsv_line, persist_group_descriptions,
 };

@@ -16,6 +16,7 @@
 //! Read-only WAL SQLite reader pool handle and query submodule index.
 
 mod article;
+mod feed;
 mod group;
 mod index;
 mod maildir;
@@ -37,8 +38,9 @@ use crate::schema::apply_pragmas;
 
 pub use types::{
     AgentFetchCandidate, ArticleLocHint, ArticleLocRow,
-    ArticleOrigin, ArticleRecord, BodyLocator, BrowseGroupPage,
-    BrowseGroupRow, DbStats, ExpiryCandidateRow, FetchSelector,
+    ArticleOrigin, ArticleRecord, ArticleRevRow, BodyLocator,
+    BrowseGroupPage, BrowseGroupRow, DbStats, ExpiryCandidateRow,
+    FeedGroupRow, FeedItemRow, FeedStateRow, FetchSelector,
     GlobalMarkCounts, GroupDescription, GroupEpochInfo,
     GroupExportEntry, GroupSummary, GroupSyncState, GroupSyncTarget,
     GroupViewMeta, GroupWireRow, IndexArticleRow, IndexQueueEntry,

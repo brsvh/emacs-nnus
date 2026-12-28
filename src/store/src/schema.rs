@@ -34,6 +34,13 @@ pub const BUILTIN_LOCAL_SERVER: &str = "local";
 /// Kind of the built-in local server row seeded during schema init.
 pub const BUILTIN_LOCAL_SERVER_KIND: &str = "local";
 
+/// Name of the built-in RSS / Atom / JSON Feed server row lazily
+/// ensured when the first feed group is added.
+pub const BUILTIN_FEEDS_SERVER: &str = "feeds";
+
+/// Kind of the built-in RSS / Atom / JSON Feed server row.
+pub const BUILTIN_FEEDS_SERVER_KIND: &str = "rss";
+
 /// All 25 `STRICT` tables in `meta.sqlite`.
 pub const EXPECTED_TABLES: [&str; 25] = [
     "article",

@@ -263,6 +263,7 @@ EXTRA_DIST = \
 	src/store/src/marks.rs \
 	src/store/src/reader.rs \
 	src/store/src/reader/article.rs \
+	src/store/src/reader/feed.rs \
 	src/store/src/reader/group.rs \
 	src/store/src/reader/index.rs \
 	src/store/src/reader/maildir.rs \
@@ -281,6 +282,7 @@ EXTRA_DIST = \
 	src/store/src/writer.rs \
 	src/store/src/writer/cmd.rs \
 	src/store/src/writer/engine.rs \
+	src/store/src/writer/feed.rs \
 	src/store/src/writer/group.rs \
 	src/store/src/writer/group_data.rs \
 	src/store/src/writer/group_order.rs \

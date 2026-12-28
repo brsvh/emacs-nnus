@@ -69,8 +69,9 @@ pub use marks::{
 };
 pub use reader::{
     AgentFetchCandidate, ArticleLocHint, ArticleLocRow,
-    ArticleOrigin, ArticleRecord, BodyLocator, BrowseGroupPage,
-    BrowseGroupRow, DbStats, ExpiryCandidateRow, FetchSelector,
+    ArticleOrigin, ArticleRecord, ArticleRevRow, BodyLocator,
+    BrowseGroupPage, BrowseGroupRow, DbStats, ExpiryCandidateRow,
+    FeedGroupRow, FeedItemRow, FeedStateRow, FetchSelector,
     GlobalMarkCounts, GroupDescription, GroupEpochInfo,
     GroupExportEntry, GroupSummary, GroupSyncState, GroupSyncTarget,
     GroupViewMeta, GroupWireRow, IndexArticleRow, IndexQueueEntry,
@@ -83,6 +84,7 @@ pub use reader::{
 };
 pub use recovery::RecoveryReport;
 pub use schema::{
+    BUILTIN_FEEDS_SERVER, BUILTIN_FEEDS_SERVER_KIND,
     BUILTIN_LOCAL_SERVER, BUILTIN_LOCAL_SERVER_KIND, EXPECTED_TABLES,
     SCHEMA_VERSION, apply_pragmas, init_schema, sqlite_version,
 };
@@ -106,10 +108,12 @@ pub use thread_ops::{
 };
 pub use writer::{
     ActiveGroupEntry, ArticleLocMigration, EpochRemapResult,
-    ExpireBodyItem, FetchedBodyUpdate, ImportBatchResult,
-    MaildirEntryRefresh, MaildirNewEntry, MaildirRemovedEntry,
-    MaildirScanCommit, MaildirScanResult, MaildirUpdatedEntry,
-    MarkBatchResult, MarkUpdateResult, OverviewRow, PackMetaUpdate,
+    ExpireBodyItem, FeedGroupUpsert, FeedNewEntry, FeedPollCommit,
+    FeedPollCommitResult, FeedStateUpdate, FeedUpdatedEntry,
+    FetchedBodyUpdate, ImportBatchResult, MaildirEntryRefresh,
+    MaildirNewEntry, MaildirRemovedEntry, MaildirScanCommit,
+    MaildirScanResult, MaildirUpdatedEntry, MarkBatchResult,
+    MarkUpdateResult, OverviewRow, PackMetaUpdate,
     ReferredArticleUpdate, SelectArticleResult, StoreWriter,
     TargetPackUpdate, parse_overview_tsv_line,
     persist_group_descriptions,

@@ -23,10 +23,12 @@ use rusqlite::Transaction;
 
 use super::types::{
     ActiveGroupEntry, ArticleLocMigration, EpochRemapResult,
-    ExpireBodyItem, FetchedBodyUpdate, ImportBatchResult,
-    MaildirEntryRefresh, MaildirScanCommit, MaildirScanResult,
-    MarkBatchResult, MarkUpdateResult, OverviewRow, PackMetaUpdate,
-    ReferredArticleUpdate, SelectArticleResult, TargetPackUpdate,
+    ExpireBodyItem, FeedGroupUpsert, FeedPollCommit,
+    FeedPollCommitResult, FeedStateUpdate, FetchedBodyUpdate,
+    ImportBatchResult, MaildirEntryRefresh, MaildirScanCommit,
+    MaildirScanResult, MarkBatchResult, MarkUpdateResult,
+    OverviewRow, PackMetaUpdate, ReferredArticleUpdate,
+    SelectArticleResult, TargetPackUpdate,
 };
 use crate::StoreError;
 use crate::marks::{GlobalMarks, MarkAction, MarkOp, SyncRange};
@@ -397,6 +399,18 @@ pub(super) enum WriteCmd {
     CommitMaildirScan {
         commit: MaildirScanCommit,
         reply: Reply<MaildirScanResult>,
+    },
+    UpsertFeedGroup {
+        req: FeedGroupUpsert,
+        reply: Reply<GroupId>,
+    },
+    UpsertFeedState {
+        state: FeedStateUpdate,
+        reply: Reply<()>,
+    },
+    CommitFeedPoll {
+        commit: Box<FeedPollCommit>,
+        reply: Reply<FeedPollCommitResult>,
     },
     ForgetArticleHeaders {
         aids: Vec<Aid>,

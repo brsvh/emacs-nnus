@@ -806,3 +806,81 @@ pub struct GroupExportEntry {
     /// Whether `ArticleMark::Forwarded` (`P`) is set.
     pub forwarded: bool,
 }
+
+/// Persisted HTTP conditional-GET and backoff state from
+/// `feed_state`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FeedStateRow {
+    /// Owning feed group identifier (`feed_state.grp`).
+    pub group_id: GroupId,
+    /// Last received HTTP `ETag` validator, if any.
+    pub etag: Option<String>,
+    /// Last received HTTP `Last-Modified` validator, if any.
+    pub last_modified: Option<String>,
+    /// Unix timestamp of the most recent poll attempt.
+    pub last_fetch: Option<i64>,
+    /// Earliest Unix timestamp for the next scheduled poll.
+    pub next_fetch: Option<i64>,
+    /// Most recent HTTP status code (`200`, `304`, etc.).
+    pub http_status: Option<i64>,
+    /// Last poll error summary, if the previous poll failed.
+    pub error: Option<String>,
+}
+
+/// One known entry row from `feed_item`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedItemRow {
+    /// Owning feed group identifier.
+    pub group_id: GroupId,
+    /// `xxh3_64` hash of `guid`.
+    pub guid_h: i64,
+    /// Entry GUID string.
+    pub guid: String,
+    /// Linked global `article.id`.
+    pub aid: Aid,
+    /// Stored 8-byte content digest for revision detection.
+    pub content_h: Option<Vec<u8>>,
+    /// Entry last-updated Unix timestamp.
+    pub updated: Option<i64>,
+}
+
+/// Historical article body snapshot row from `article_rev`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArticleRevRow {
+    /// Article identifier.
+    pub aid: Aid,
+    /// Monotonic revision number (`1`, `2`, ...).
+    pub rev: i64,
+    /// `.nnpk` pack location for this revision snapshot.
+    pub loc: PackLoc,
+    /// 16-byte `XXH3-128` hash of raw RFC 5322 bytes.
+    pub body_h: Vec<u8>,
+    /// Unix timestamp when this revision was stored.
+    pub seen: i64,
+}
+
+/// Summary of one subscribed or unsubscribed syndication feed group
+/// (`group_info.kind = 2`) joined with `feed_state` and its primary
+/// topic hierarchy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FeedGroupRow {
+    /// Feed group identifier.
+    pub group_id: GroupId,
+    /// Owning `rss` server identifier.
+    pub server_id: ServerId,
+    /// Group name displayed in `*nnus-group*`.
+    pub name: String,
+    /// Subscription level (`1..=9`).
+    pub level: i64,
+    /// Current unread count.
+    pub unread: i64,
+    /// Raw JSON `group_info.params` string.
+    pub params: String,
+    /// Optional feed subtitle/description.
+    pub description: Option<String>,
+    /// Enclosing topic path from outermost to innermost (empty if
+    /// unassigned).
+    pub topic_path: Vec<String>,
+    /// Optional `feed_state` snapshot.
+    pub state: Option<FeedStateRow>,
+}

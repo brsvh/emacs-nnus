@@ -717,6 +717,15 @@ impl WriterEngine {
             WriteCmd::CommitMaildirScan { commit, reply } => {
                 let _ = reply.send(self.commit_maildir_scan(&commit));
             }
+            WriteCmd::UpsertFeedGroup { req, reply } => {
+                let _ = reply.send(self.upsert_feed_group(&req));
+            }
+            WriteCmd::UpsertFeedState { state, reply } => {
+                let _ = reply.send(self.upsert_feed_state(&state));
+            }
+            WriteCmd::CommitFeedPoll { commit, reply } => {
+                let _ = reply.send(self.commit_feed_poll(&commit));
+            }
             WriteCmd::ForgetArticleHeaders { aids, reply } => {
                 let _ =
                     reply.send(self.forget_article_headers(&aids));

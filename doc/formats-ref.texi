@@ -167,7 +167,7 @@ initialization seeds three keys in @code{meta}
 (@code{schema_version = 1}, @code{marks_seq = 0},
 @code{index_seq_tail = 0}) and the built-in @code{local} server row.
 
-@subheading Active Runtime Tables (16 Tables)
+@subheading Active Runtime Tables (19 Tables)
 
 @table @code
 @item meta
@@ -292,11 +292,30 @@ CASCADE, rel_path TEXT, cur_mtime_ns INTEGER DEFAULT 0, new_mtime_ns
 INTEGER DEFAULT 0, last_scan INTEGER DEFAULT 0)}.  Stores the relative
 folder path and nanosecond @file{cur}/@file{new} modification
 timestamps used for fast-skip directory checks.
+
+@item article_rev
+@code{(aid INTEGER, rev INTEGER, loc INTEGER, body_h BLOB, seen
+INTEGER, PRIMARY KEY (aid, rev)) WITHOUT ROWID, STRICT}.  Stores
+append-only @file{.nnpk} revision snapshots when an existing feed
+entry's content digest changes across polls.
+
+@item feed_item
+@code{(grp INTEGER, guid_h INTEGER, guid TEXT, aid INTEGER, content_h
+BLOB, updated INTEGER, PRIMARY KEY (grp, guid_h, guid)) WITHOUT ROWID,
+STRICT}.  Maps syndication entry GUIDs to local @code{article.id} rows
+and 8-byte content hashes; vanished remote entries are retained
+locally.
+
+@item feed_state
+@code{(grp INTEGER PRIMARY KEY, etag TEXT, last_modified TEXT,
+last_fetch INTEGER, next_fetch INTEGER, http_status INTEGER, error
+TEXT)}.  Stores HTTP conditional-@code{GET} validators, poll schedule,
+and exponential-backoff error state per feed group.
 @end table
 
-@subheading Schema-Reserved Tables (9 Tables, Inactive)
+@subheading Schema-Reserved Tables (6 Tables, Inactive)
 
-  The following 9 @code{STRICT} tables are created in @file{schema.sql}
+  The following 6 @code{STRICT} tables are created in @file{schema.sql}
 and checked by @command{nnusctl db verify}, but have no active runtime
 write paths in version @value{VERSION}:
 
@@ -310,21 +329,6 @@ inactive at runtime.
 @code{(grp, epoch, artnum, kw, PRIMARY KEY (grp, epoch, artnum, kw))
 WITHOUT ROWID, STRICT}.  Schema-reserved in version @value{VERSION};
 inactive at runtime.
-
-@item article_rev
-@code{(aid, rev, loc, body_h BLOB, seen, PRIMARY KEY (aid, rev))
-WITHOUT ROWID, STRICT}.  Schema-reserved in version @value{VERSION};
-inactive at runtime.
-
-@item feed_item
-@code{(grp, guid_h, guid, aid, content_h BLOB, updated, PRIMARY KEY
-(grp, guid_h, guid)) WITHOUT ROWID, STRICT}.  Schema-reserved in
-version @value{VERSION}; inactive at runtime.
-
-@item feed_state
-@code{(grp INTEGER PRIMARY KEY, etag, last_modified, last_fetch,
-next_fetch, http_status, error)}.  Schema-reserved in version
-@value{VERSION}; inactive at runtime.
 
 @item sync_oplog
 @code{(seq INTEGER PRIMARY KEY, grp, epoch, artnum, op, arg,

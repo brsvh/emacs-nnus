@@ -439,6 +439,166 @@ pub struct MaildirScanResult {
     pub added_aids: Vec<Aid>,
 }
 
+/// Request to create or update a syndication feed group under the
+/// built-in `"feeds"` (`kind = 'rss'`) server.
+#[derive(Debug, Clone)]
+pub struct FeedGroupUpsert {
+    /// Desired logical group name.
+    pub name: String,
+    /// Serialized JSON `group_info.params` (`{"feed":{...}}`).
+    pub params_json: String,
+    /// Subscription level (`1..=9`).
+    pub level: i64,
+    /// Optional feed subtitle/description.
+    pub description: Option<String>,
+    /// Optional nested topic hierarchy to create and attach this
+    /// feed group into.
+    pub topic_path: Vec<String>,
+    /// Existing feed group identifier when updating an already-known
+    /// feed URL.
+    pub existing_group: Option<GroupId>,
+    /// Whether `name` may rename `existing_group` if no collision
+    /// occurs.
+    pub rename_if_existing: bool,
+}
+
+/// Update payload for the `feed_state` table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedStateUpdate {
+    /// Target feed group identifier.
+    pub group_id: GroupId,
+    /// Latest `ETag` validator, if any.
+    pub etag: Option<String>,
+    /// Latest `Last-Modified` validator, if any.
+    pub last_modified: Option<String>,
+    /// Poll attempt Unix timestamp.
+    pub last_fetch: i64,
+    /// Earliest scheduled Unix timestamp for the next poll.
+    pub next_fetch: i64,
+    /// HTTP status code (`200`, `304`, error status), if any.
+    pub http_status: Option<i64>,
+    /// Error summary string, or `None` after a clean poll.
+    pub error: Option<String>,
+}
+
+/// Newly synthesized feed entry ready for atomic SQLite commit after
+/// its `.nnpk` frame has been flushed with `fdatasync`.
+#[derive(Debug, Clone)]
+pub struct FeedNewEntry {
+    /// Feed entry GUID string.
+    pub guid: String,
+    /// `xxh3_64` hash of `guid`.
+    pub guid_h: i64,
+    /// 8-byte little-endian `content_hash` digest.
+    pub content_h: [u8; 8],
+    /// Entry updated Unix timestamp.
+    pub updated: i64,
+    /// Normalized pseudo-`Message-ID` (without angle brackets).
+    pub mid: String,
+    /// `xxh3_64` hash of `mid`.
+    pub mid_h: i64,
+    /// Sanitized UTF-8 subject.
+    pub subject: String,
+    /// Sanitized UTF-8 author.
+    pub author: String,
+    /// Effective Unix timestamp.
+    pub date: i64,
+    /// Raw RFC 5322 byte length.
+    pub bytes: i64,
+    /// Raw RFC 5322 line count.
+    pub lines: i64,
+    /// Optional 8-bit `article.mime_class` bitmask.
+    pub mime_class: Option<i64>,
+    /// Optional JSON extra headers.
+    pub extra: Option<String>,
+    /// Flushed `.nnpk` `Pool::Cache` location.
+    pub loc: PackLoc,
+    /// `XXH3-128` hash of raw RFC 5322 bytes.
+    pub body_h: [u8; 16],
+}
+
+/// Updated feed entry whose `content_h` changed since the previous
+/// poll, ready to append an `article_rev` snapshot and advance
+/// `article.loc`.
+#[derive(Debug, Clone)]
+pub struct FeedUpdatedEntry {
+    /// Feed entry GUID string.
+    pub guid: String,
+    /// `xxh3_64` hash of `guid`.
+    pub guid_h: i64,
+    /// Existing global `article.id`.
+    pub aid: Aid,
+    /// New 8-byte little-endian `content_hash` digest.
+    pub content_h: [u8; 8],
+    /// Entry updated Unix timestamp.
+    pub updated: i64,
+    /// Updated UTF-8 subject.
+    pub subject: String,
+    /// Updated UTF-8 author.
+    pub author: String,
+    /// Updated Unix timestamp.
+    pub date: i64,
+    /// New raw RFC 5322 byte length.
+    pub bytes: i64,
+    /// New raw RFC 5322 line count.
+    pub lines: i64,
+    /// Optional 8-bit `article.mime_class` bitmask.
+    pub mime_class: Option<i64>,
+    /// Optional JSON extra headers.
+    pub extra: Option<String>,
+    /// Newly flushed `.nnpk` `Pool::Cache` location.
+    pub new_loc: PackLoc,
+    /// `XXH3-128` hash of the updated raw RFC 5322 bytes.
+    pub new_body_h: [u8; 16],
+}
+
+/// Atomic feed poll commit bundle (applied after all `.nnpk` frames
+/// are written and `fdatasync`'d).
+#[derive(Debug, Clone)]
+pub struct FeedPollCommit {
+    /// Target feed group identifier.
+    pub group_id: GroupId,
+    /// Poll completion Unix timestamp.
+    pub fetched_at: i64,
+    /// When `true`, updated entries clear `ArticleMark::Read`; when
+    /// `false` (default), existing read marks are preserved.
+    pub refresh_unread_on_update: bool,
+    /// Optional discovered feed title to replace a placeholder name.
+    pub new_name: Option<String>,
+    /// Optional updated `group_info.params` JSON (e.g. after `301`/
+    /// `308` permanent redirect or HTML discovery).
+    pub new_params_json: Option<String>,
+    /// Optional feed subtitle/description.
+    pub description: Option<String>,
+    /// Newly added entries.
+    pub new_entries: Vec<FeedNewEntry>,
+    /// Revised entries that produce `article_rev` snapshots.
+    pub updated_entries: Vec<FeedUpdatedEntry>,
+    /// Updated `feed_state` row.
+    pub state: FeedStateUpdate,
+    /// Optional `.nnpk` cache pack metadata update.
+    pub pack_meta: Option<PackMetaUpdate>,
+}
+
+/// Summary returned after [`crate::StoreWriter::commit_feed_poll`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct FeedPollCommitResult {
+    /// Target feed group identifier.
+    pub group_id: i64,
+    /// Number of newly inserted entries.
+    pub added: usize,
+    /// Number of updated entries that appended revisions.
+    pub updated: usize,
+    /// Resulting unread count for the group.
+    pub unread: i64,
+    /// Resulting total active-epoch article count.
+    pub total: i64,
+    /// Updated `meta.marks_seq` sequence number.
+    pub marks_seq: i64,
+    /// Newly added or updated `Aid` values.
+    pub affected_aids: Vec<Aid>,
+}
+
 impl OverviewRow {
     /// Build an [`OverviewRow`] directly from decoded header fields.
     #[must_use]
