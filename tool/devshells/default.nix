@@ -643,6 +643,7 @@ in
             "configure~"
             "doc/fdl.texi"
             "doc/nnus.info"
+            "doc/nnus.info-*"
             "doc/stamp-vti"
             "doc/version.texi"
             "prek.toml"
