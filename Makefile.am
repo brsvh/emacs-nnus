@@ -108,15 +108,26 @@ EXTRA_DIST = \
 	src/daemon/src/errors.rs \
 	src/daemon/src/events.rs \
 	src/daemon/src/groups.rs \
+	src/daemon/src/groups/manage.rs \
+	src/daemon/src/groups/sync.rs \
 	src/daemon/src/jobs.rs \
 	src/daemon/src/lifecycle.rs \
+	src/daemon/src/lifecycle/agent.rs \
+	src/daemon/src/lifecycle/expire.rs \
+	src/daemon/src/lifecycle/persist.rs \
+	src/daemon/src/lifecycle/policy.rs \
 	src/daemon/src/main.rs \
 	src/daemon/src/refer.rs \
+	src/daemon/src/refer/plan.rs \
+	src/daemon/src/refer/remote.rs \
 	src/daemon/src/rpc.rs \
 	src/daemon/src/runtime.rs \
 	src/daemon/src/search.rs \
 	src/daemon/src/server.rs \
 	src/daemon/src/servers.rs \
+	src/daemon/src/servers/bogus.rs \
+	src/daemon/src/servers/browse.rs \
+	src/daemon/src/servers/manage.rs \
 	src/daemon/src/stage.rs \
 	src/daemon/src/state.rs \
 	src/daemon/src/topics.rs \
