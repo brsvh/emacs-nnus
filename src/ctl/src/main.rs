@@ -28,6 +28,7 @@ mod args;
 mod bench;
 mod db;
 mod doctor;
+mod feed;
 mod fetch;
 mod group;
 mod lifecycle;
@@ -96,6 +97,10 @@ fn print_help(out: &mut impl Write) {
     let _ = writeln!(
         out,
         "  maildir COMMAND  export or import standard Maildir folders"
+    );
+    let _ = writeln!(
+        out,
+        "  feed COMMAND     manage RSS/Atom/JSON feeds and OPML"
     );
     let _ = writeln!(
         out,
@@ -402,6 +407,7 @@ fn run(
         Some("rpc") => run_rpc(&args[1..], out, err),
         Some("pack") => pack::run(&args[1..], out, err),
         Some("maildir") => maildir::run_maildir(&args[1..], out, err),
+        Some("feed") => feed::run_feed(&args[1..], out, err),
         Some("db") => db::run_db(&args[1..], out, err),
         Some("group") => group::run_group(&args[1..], out, err),
         Some("topic") => topic::run_topic(&args[1..], out, err),
@@ -596,6 +602,21 @@ mod tests {
                 "maildir", "import", "--src", "d", "--group", "g",
                 "--pool", "bad",
             ],
+            &["feed", "add"],
+            &["feed", "add", "https://example.org", "--db", ""],
+            &[
+                "feed",
+                "add",
+                "https://example.org",
+                "--interval",
+                "0",
+            ],
+            &["feed", "add", "https://example.org", "--level", "10"],
+            &["feed", "list", "--db", ""],
+            &["feed", "opml-import"],
+            &["feed", "opml-import", "f.opml", "--db", ""],
+            &["feed", "opml-export", "--out", ""],
+            &["feed", "opml-export", "--db", ""],
         ];
         for argv in cases {
             let args: Vec<String> =

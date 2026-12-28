@@ -113,6 +113,7 @@ EXTRA_DIST = \
 	src/ctl/src/bench.rs \
 	src/ctl/src/db.rs \
 	src/ctl/src/doctor.rs \
+	src/ctl/src/feed.rs \
 	src/ctl/src/fetch.rs \
 	src/ctl/src/group.rs \
 	src/ctl/src/lifecycle.rs \
@@ -373,6 +374,7 @@ EXTRA_DIST = \
 	test/nnusctl/Cargo.toml \
 	test/nnusctl/src/lib.rs \
 	test/nnusctl/tests/cli_env.rs \
+	test/nnusctl/tests/cli_feed.rs \
 	test/nnusctl/tests/cli_maildir.rs \
 	test/nnusctl/tests/cli_rpc.rs \
 	test/nnusd/Cargo.toml \

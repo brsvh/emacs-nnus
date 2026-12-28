@@ -249,6 +249,26 @@ footers across @file{.nnpk} files (options: @option{--dir @var{path}},
 truncate torn trailing writes on unsealed packfiles to the last valid
 record boundary.
 
+@item feed add @var{url} [@var{options}]
+@itemx feed list [@option{--db} @var{file}] [@option{--json}]
+@itemx feed opml-import @var{file} [@var{options}]
+@itemx feed opml-export [@var{options}]
+Manage RSS, Atom, and JSON Feed subscriptions under the built-in
+@code{feeds} server.  @code{feed add} subscribes to @var{url} (or an
+explicit local @file{file://} path) with optional @option{--name
+@var{name}}, @option{--interval @var{secs}}, @option{--level @var{n}}
+(1--9), @option{--topic @var{topic}}, @option{--refresh-unread},
+@option{--no-fetch}, @option{--socket @var{path}} (via @command{nnusd}
+@code{feed.add}), @option{--db @var{file}}, @option{--cache-dir
+@var{dir}}, and @option{--json}.  @code{feed opml-import} imports
+OPML 1.0/2.0 subscriptions and maps nested @code{<outline>} folders to
+topics by default (pass @option{--no-topics} to disable topic
+creation; supports @option{--level @var{n}}, @option{--interval
+@var{secs}}, @option{--db @var{file}}, and @option{--json}).
+@code{feed opml-export} writes OPML 2.0 XML grouped by topic hierarchy
+(supporting @option{--out @var{file}}, @option{--title @var{title}},
+and @option{--db @var{file}}).
+
 @item db import-tsv @var{file} --server @var{name} [@var{options}]
 Batch-import tab-separated overview lines into @file{meta.sqlite}
 through the single-writer @code{STRICT} store engine and incrementally

@@ -155,6 +155,39 @@ Verify
 record magic, XXH3 checksums, and sealed NNUSIDX1 footers, optionally
 truncating torn trailing bytes on open packfiles.
 .TP
+.B feed add
+.I URL
+[\fB\-\-name\fR \fINAME\fR] [\fB\-\-interval\fR \fISECS\fR]
+[\fB\-\-level\fR \fIN\fR] [\fB\-\-topic\fR \fITOPIC\fR]
+[\fB\-\-refresh\-unread\fR] [\fB\-\-no\-fetch\fR]
+[\fB\-\-socket\fR \fIPATH\fR | \fB\-\-db\fR \fIFILE\fR]
+[\fB\-\-cache\-dir\fR \fIDIR\fR] [\fB\-\-json\fR]
+Subscribe to an RSS, Atom, or JSON Feed URL, website URL (with HTML
+auto-discovery), or user-explicit local
+.I file://
+path under the built-in
+.B feeds
+server.
+.TP
+.B feed list
+[\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
+List configured syndication feed groups along with poll schedules,
+HTTP status, and error state.
+.TP
+.B feed opml-import
+.I FILE
+[\fB\-\-level\fR \fIN\fR] [\fB\-\-interval\fR \fISECS\fR]
+[\fB\-\-no\-topics\fR] [\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
+Import an OPML 1.0/2.0 subscription file, mapping nested folder
+outlines to topic hierarchies by default unless
+.B \-\-no\-topics
+is given.
+.TP
+.B feed opml-export
+[\fB\-\-out\fR \fIFILE\fR] [\fB\-\-title\fR \fITITLE\fR]
+[\fB\-\-db\fR \fIFILE\fR]
+Export configured feed groups and topic hierarchies as OPML 2.0 XML.
+.TP
 .B db import-tsv
 .I FILE
 .B \-\-server

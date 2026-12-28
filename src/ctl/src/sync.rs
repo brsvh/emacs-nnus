@@ -19,10 +19,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use nnus_core::{ServerKind, XdgPaths};
-use nnus_store::{StoreReader, StoreReaderPool};
+use nnus_core::{GroupId, ServerKind, XdgPaths};
+use nnus_store::{
+    BUILTIN_FEEDS_SERVER, StoreReader, StoreReaderPool,
+};
 use nnus_sync::{
-    BackfillConfig, SyncConfig, backfill_nntp_group,
+    BackfillConfig, DEFAULT_FEED_POLL_CONCURRENCY, FeedHttpClient,
+    SyncConfig, backfill_nntp_group, poll_feeds_concurrent,
     resolve_maildir_server, sync_maildir_server, sync_nntp_overviews,
 };
 
@@ -65,6 +68,7 @@ pub(crate) fn run_sync(
     let mut endpoint_opt: Option<String> = None;
     let mut config_opt: Option<PathBuf> = None;
     let mut db_path: Option<PathBuf> = None;
+    let mut cache_dir_opt: Option<PathBuf> = None;
     let mut conns_opt: Option<usize> = None;
     let mut depth_opt: Option<u64> = None;
     let mut batch = 1_000u32;
@@ -118,6 +122,10 @@ pub(crate) fn run_sync(
             "--db" => {
                 db_path = Some(take_opt!(cur.path("--db"), err));
             }
+            "--cache-dir" => {
+                cache_dir_opt =
+                    Some(take_opt!(cur.path("--cache-dir"), err));
+            }
             "--conns" => {
                 conns_opt = Some(take_opt!(
                     cur.parse_positive_usize("--conns"),
@@ -152,6 +160,21 @@ pub(crate) fn run_sync(
             config_opt.as_deref(),
             db_path.as_deref(),
             &db,
+            &server_name,
+            group.as_deref(),
+            json,
+            out,
+            err,
+        )
+    {
+        return code;
+    }
+
+    if endpoint_opt.is_none()
+        && let Some(code) = try_run_feed_sync(
+            db_path.as_deref(),
+            &db,
+            cache_dir_opt.as_deref(),
             &server_name,
             group.as_deref(),
             json,
@@ -352,6 +375,158 @@ fn try_run_maildir_sync(
         );
     }
     Some(ExitCode::SUCCESS)
+}
+
+#[derive(Debug, serde::Serialize)]
+struct FeedSyncCliReport {
+    server: String,
+    polled: usize,
+    not_modified: usize,
+    added: usize,
+    updated: usize,
+    failed: usize,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CLI dispatch context for RSS/Atom/JSON Feed sync"
+)]
+fn try_run_feed_sync(
+    explicit_db: Option<&Path>,
+    db: &Path,
+    cache_dir_opt: Option<&Path>,
+    server_name: &str,
+    group: Option<&str>,
+    json: bool,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Option<ExitCode> {
+    let is_feeds = server_name == BUILTIN_FEEDS_SERVER
+        || (db.exists()
+            && StoreReader::open(db)
+                .ok()
+                .and_then(|r| {
+                    r.server_by_name(server_name).ok().flatten()
+                })
+                .is_some_and(|s| s.kind == "rss"));
+    if !is_feeds {
+        return None;
+    }
+
+    let cache_dir = match resolve_cache_dir(cache_dir_opt) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = writeln!(err, "sync: {e}");
+            return Some(ExitCode::FAILURE);
+        }
+    };
+    let rt = match build_runtime() {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = writeln!(err, "sync: {e}");
+            return Some(ExitCode::FAILURE);
+        }
+    };
+    let writer = match crate::lock::open_writer(explicit_db, db) {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = writeln!(err, "sync: {e}");
+            return Some(ExitCode::FAILURE);
+        }
+    };
+    let reader = match StoreReader::open(db) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = writer.shutdown();
+            let _ = writeln!(err, "sync: {e}");
+            return Some(ExitCode::FAILURE);
+        }
+    };
+    let rows = match reader.list_feed_groups() {
+        Ok(r) => r,
+        Err(e) => {
+            drop(reader);
+            let _ = writer.shutdown();
+            let _ = writeln!(err, "sync: {e}");
+            return Some(ExitCode::FAILURE);
+        }
+    };
+    drop(reader);
+
+    let gids: Vec<GroupId> = rows
+        .into_iter()
+        .filter(|r| group.is_none_or(|want| r.name == want))
+        .map(|r| r.group_id)
+        .collect();
+    let pool = StoreReaderPool::new(db.to_path_buf(), 4);
+    let client = FeedHttpClient::new();
+    let outcomes = rt.block_on(poll_feeds_concurrent(
+        &writer,
+        &pool,
+        &client,
+        &cache_dir,
+        &gids,
+        true,
+        DEFAULT_FEED_POLL_CONCURRENCY,
+    ));
+    let _ = writer.shutdown();
+
+    let mut report = FeedSyncCliReport {
+        server: server_name.to_owned(),
+        polled: outcomes.len(),
+        not_modified: 0,
+        added: 0,
+        updated: 0,
+        failed: 0,
+    };
+    for res in outcomes {
+        match res {
+            Ok(rep) => {
+                if rep.not_modified {
+                    report.not_modified += 1;
+                }
+                report.added += rep.added;
+                report.updated += rep.updated;
+            }
+            Err((gid, e)) => {
+                report.failed += 1;
+                let _ = writeln!(
+                    err,
+                    "sync: feed {} failed: {e}",
+                    gid.get()
+                );
+            }
+        }
+    }
+
+    if json {
+        if let Err(e) =
+            serde_json::to_writer_pretty(&mut *out, &report)
+        {
+            let _ = writeln!(err, "sync: {e}");
+            return Some(ExitCode::FAILURE);
+        }
+        let _ = writeln!(out);
+    } else {
+        let _ = writeln!(
+            out,
+            concat!(
+                "synced feeds server={} polled={} ",
+                "not_modified={} added={} updated={} failed={}"
+            ),
+            report.server,
+            report.polled,
+            report.not_modified,
+            report.added,
+            report.updated,
+            report.failed
+        );
+    }
+    if report.failed == 0 {
+        Some(ExitCode::SUCCESS)
+    } else {
+        Some(ExitCode::FAILURE)
+    }
 }
 
 /// Dispatch `nnusctl backfill --group GROUP --count N [OPTIONS]`.
