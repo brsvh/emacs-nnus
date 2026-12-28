@@ -438,7 +438,8 @@ fn resolve_describe_target(
         );
     }
 
-    let servers = reader.nntp_servers().map_err(|e| e.to_string())?;
+    let servers =
+        reader.servers_by_kind("nntp").map_err(|e| e.to_string())?;
     if let Some((_, name, _)) = servers.into_iter().next() {
         return crate::server::resolve_nntp_for_cli(
             config_opt,

@@ -20,6 +20,40 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Cross-group read-mark propagation rule for a server backend.
+///
+/// NNTP servers share articles across crossposted newsgroups via
+/// `Xref`, so marking an article read/unread propagates across
+/// sibling groups on the same server.  IMAP, Feed, and local servers
+/// keep read marks strictly group-local.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MarksPropagation {
+    /// Propagate read/unread transitions to sibling groups sharing an
+    /// `aid` on the same server.
+    CrosspostByMid,
+    /// Keep read/unread marks strictly scoped to the target group.
+    GroupLocal,
+}
+
+impl MarksPropagation {
+    /// Resolve the propagation policy for a `server.kind` string.
+    #[must_use]
+    pub fn for_server_kind(kind: &str) -> Self {
+        if kind.eq_ignore_ascii_case("nntp") {
+            Self::CrosspostByMid
+        } else {
+            Self::GroupLocal
+        }
+    }
+
+    /// Return `true` when read/unread marks propagate across sibling
+    /// groups on the same server.
+    #[must_use]
+    pub const fn propagates_read_across_groups(self) -> bool {
+        matches!(self, Self::CrosspostByMid)
+    }
+}
+
 /// Category of a group stored in `group_info.kind`.
 #[derive(
     Debug,

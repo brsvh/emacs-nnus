@@ -757,7 +757,7 @@ fn show_standalone(
         && rec.state == ArticleState::Overview.as_i64()
         && (rec.xflags & XFLAG_FORGOTTEN) != 0
         && let Some(endpoint) = reader
-            .article_nntp_endpoint(Aid::new(aid))
+            .article_endpoint_by_kind(Aid::new(aid), "nntp")
             .map_err(|e| e.to_string())?
     {
         let cache_dir = reader

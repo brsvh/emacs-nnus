@@ -241,7 +241,8 @@ fn plan_refer_local(
         .flatten()
         .unwrap_or_else(|| default_cache_dir.to_path_buf());
     let server = reader
-        .refer_resolve_nntp_server(
+        .resolve_server_for_kind(
+            "nntp",
             group_id,
             params.aid.map(Aid::new),
             params.mode == ArticleReferModeWire::Mid,

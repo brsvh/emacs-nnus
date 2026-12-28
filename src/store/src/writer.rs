@@ -53,8 +53,8 @@ use crate::schema::{
 use crate::state::{
     ArticleState, GroupKind, GroupSortKey, LEVEL_DEFAULT_SUBSCRIBED,
     LEVEL_DEFAULT_UNSUBSCRIBED, LEVEL_KILLED, LEVEL_SUBSCRIBED_MAX,
-    LEVEL_ZOMBIE, XFLAG_FORGOTTEN, XFLAG_REMOTE_ABSENT,
-    is_group_subscribed, validate_group_level,
+    LEVEL_ZOMBIE, MarksPropagation, XFLAG_FORGOTTEN,
+    XFLAG_REMOTE_ABSENT, is_group_subscribed, validate_group_level,
 };
 
 const WRITER_QUEUE_CAP: usize = 64;
@@ -884,17 +884,60 @@ pub fn persist_group_descriptions(
     Ok(updated)
 }
 
-/// Handle to the dedicated single-writer OS thread for `meta.sqlite`.
-pub struct StoreWriter {
+struct StoreWriterInner {
     tx: SyncSender<WriteCmd>,
     join: Mutex<Option<JoinHandle<()>>>,
     recovery: RecoveryReport,
 }
 
+impl StoreWriterInner {
+    fn call<T>(
+        &self,
+        build: impl FnOnce(Reply<T>) -> WriteCmd,
+    ) -> Result<T, StoreError> {
+        let (rtx, rrx) = mpsc::channel();
+        self.tx
+            .send(build(rtx))
+            .map_err(|_| StoreError::WriterClosed)?;
+        rrx.recv().map_err(|_| StoreError::WriterClosed)?
+    }
+
+    fn shutdown_once(&self) -> Result<(), StoreError> {
+        let handle = match self.join.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(_) => return Err(StoreError::WriterClosed),
+        };
+        let Some(handle) = handle else {
+            return Ok(());
+        };
+        let res = self.call(|reply| WriteCmd::Shutdown { reply });
+        let _ = handle.join();
+        res
+    }
+}
+
+impl Drop for StoreWriterInner {
+    fn drop(&mut self) {
+        let _ = self.shutdown_once();
+    }
+}
+
+/// Cloneable handle to the dedicated single-writer OS thread for
+/// `meta.sqlite`.
+///
+/// Cloning a `StoreWriter` is a cheap `Arc` clone that shares the
+/// same OS writer thread, write channel, and in-memory
+/// `GlobalMarks`.  The writer thread shuts down cleanly when
+/// [`Self::shutdown`] is invoked or the last handle is dropped.
+#[derive(Clone)]
+pub struct StoreWriter {
+    inner: Arc<StoreWriterInner>,
+}
+
 impl fmt::Debug for StoreWriter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StoreWriter")
-            .field("recovery", &self.recovery)
+            .field("recovery", &self.inner.recovery)
             .finish()
     }
 }
@@ -980,16 +1023,18 @@ impl StoreWriter {
             .recv()
             .map_err(|_| StoreError::WriterClosed)??;
         Ok(Self {
-            tx,
-            join: Mutex::new(Some(handle)),
-            recovery,
+            inner: Arc::new(StoreWriterInner {
+                tx,
+                join: Mutex::new(Some(handle)),
+                recovery,
+            }),
         })
     }
 
     /// Return the startup recovery report from opening this store.
     #[must_use]
-    pub const fn recovery_report(&self) -> &RecoveryReport {
-        &self.recovery
+    pub fn recovery_report(&self) -> &RecoveryReport {
+        &self.inner.recovery
     }
 
     /// Ensure a `server` row exists and return its [`ServerId`].
@@ -2401,37 +2446,14 @@ impl StoreWriter {
     ///
     /// Returns [`StoreError`] if flushing fails.
     pub fn shutdown(self) -> Result<(), StoreError> {
-        let res = self.call(|reply| WriteCmd::Shutdown { reply });
-        if let Ok(mut guard) = self.join.lock()
-            && let Some(handle) = guard.take()
-        {
-            let _ = handle.join();
-        }
-        res
+        self.inner.shutdown_once()
     }
 
     fn call<T>(
         &self,
         build: impl FnOnce(Reply<T>) -> WriteCmd,
     ) -> Result<T, StoreError> {
-        let (rtx, rrx) = mpsc::channel();
-        self.tx
-            .send(build(rtx))
-            .map_err(|_| StoreError::WriterClosed)?;
-        rrx.recv().map_err(|_| StoreError::WriterClosed)?
-    }
-}
-
-impl Drop for StoreWriter {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.join.lock()
-            && let Some(handle) = guard.take()
-        {
-            let (rtx, rrx) = mpsc::channel();
-            let _ = self.tx.send(WriteCmd::Shutdown { reply: rtx });
-            let _ = rrx.recv();
-            let _ = handle.join();
-        }
+        self.inner.call(build)
     }
 }
 
@@ -4815,8 +4837,11 @@ impl WriterEngine {
 
         let (set_kinds, clear_kinds) = action.transitions();
         let read_effect = action.read_effect();
+        let propagates_read =
+            MarksPropagation::for_server_kind(&server_kind)
+                .propagates_read_across_groups();
         let needs_all_memberships = action.affects_global_marks()
-            || (server_kind == "nntp" && read_effect.is_some());
+            || (propagates_read && read_effect.is_some());
 
         let mut primary_aid_to_num: HashMap<u32, u32> =
             HashMap::with_capacity(unique_sorted.len());
@@ -4885,7 +4910,7 @@ impl WriterEngine {
                         .push((grp_i, num_u32));
                     if grp_i == group.get() && ep_i == epoch {
                         primary_aid_to_num.insert(aid_u32, num_u32);
-                    } else if server_kind == "nntp"
+                    } else if propagates_read
                         && read_effect.is_some()
                         && srv_i == server_id
                     {
@@ -5063,7 +5088,7 @@ impl WriterEngine {
         let mut xref: Vec<(i64, i64)> = Vec::new();
         let mut xref_aids: Vec<(i64, Vec<u32>)> = Vec::new();
         if let Some(set_read) = read_effect
-            && server_kind == "nntp"
+            && propagates_read
             && !sib_groups.is_empty()
         {
             let mut sib_ids: Vec<i64> =
@@ -5376,7 +5401,8 @@ impl WriterEngine {
                 };
                 memberships.push((grp_i, sn));
                 if grp_i != group.get()
-                    && server_kind == "nntp"
+                    && MarksPropagation::for_server_kind(&server_kind)
+                        .propagates_read_across_groups()
                     && srv_i == server_id
                 {
                     sibs.push((grp_i, ep_i, unr_i, sn));
@@ -5691,7 +5717,10 @@ impl WriterEngine {
                     for row in rows {
                         let (aid, sgrp, sepoch, ssrv, snum) = row?;
                         crossposted.insert(aid);
-                        if server_kind == "nntp"
+                        if MarksPropagation::for_server_kind(
+                            &server_kind,
+                        )
+                        .propagates_read_across_groups()
                             && ssrv == server_id
                             && let (Ok(aid_u32), Ok(sn)) = (
                                 u32::try_from(aid),
@@ -8680,7 +8709,8 @@ fn apply_marks_in_tx(
     // an `aid` (crossposted via Xref), while keeping
     // IMAP and other servers strictly group-local.
     let mut xref: Vec<(i64, i64)> = Vec::new();
-    if server_kind == "nntp"
+    if MarksPropagation::for_server_kind(&server_kind)
+        .propagates_read_across_groups()
         && kind == ArticleMark::Read
         && !affected_aids.is_empty()
     {
@@ -8855,6 +8885,38 @@ mod tests {
 
     use super::*;
     use crate::StoreReader;
+
+    #[test]
+    fn cloned_store_writer_handles_share_single_writer_thread()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "nnus-writer-clone-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let db = dir.join("meta.sqlite");
+
+        let w1 = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let w2 = w1.clone();
+        let sid = w1
+            .ensure_server("nntp", "srv", "{}")
+            .map_err(|e| e.to_string())?;
+        drop(w1);
+        let gid = w2
+            .ensure_group(sid, "comp.test", 0)
+            .map_err(|e| e.to_string())?;
+        assert!(gid.get() > 0);
+        w2.shutdown().map_err(|e| e.to_string())?;
+
+        let rdr =
+            StoreReader::open(&db).map_err(|e| e.to_string())?;
+        let v = rdr.verify().map_err(|e| e.to_string())?;
+        assert!(v.ok);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 
     #[test]
     fn nntp_xref_read_propagates_while_imap_stays_group_local()

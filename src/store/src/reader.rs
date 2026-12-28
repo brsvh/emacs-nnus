@@ -1965,19 +1965,21 @@ impl StoreReader {
         Ok(row.map(|(id, cfg)| (ServerId::new(id), cfg)))
     }
 
-    /// List configured NNTP servers as `(ServerId, name, config)`.
+    /// List configured servers matching `kind` as
+    /// `(ServerId, name, config)`.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::Sqlite`] on query failure.
-    pub fn nntp_servers(
+    pub fn servers_by_kind(
         &self,
+        kind: &str,
     ) -> Result<Vec<(ServerId, String, String)>, StoreError> {
         let mut stmt = self.conn.prepare(concat!(
             "SELECT id, name, config FROM server ",
-            "WHERE kind = 'nntp' ORDER BY id"
+            "WHERE kind = ?1 ORDER BY id"
         ))?;
-        let rows = stmt.query_map([], |r| {
+        let rows = stmt.query_map([kind], |r| {
             let id: i64 = r.get(0)?;
             let name: String = r.get(1)?;
             let config: String = r.get(2)?;
@@ -2406,15 +2408,16 @@ impl StoreReader {
         Ok(out)
     }
 
-    /// Resolve the owning NNTP server for a referral request from
-    /// `group_id`, `aid`, or optionally the first configured NNTP
-    /// server.
+    /// Resolve the owning server matching protocol `kind` for a
+    /// referral request from `group_id`, `aid`, or optionally the
+    /// first configured server of that kind.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::Sqlite`] on query failure.
-    pub fn refer_resolve_nntp_server(
+    pub fn resolve_server_for_kind(
         &self,
+        kind: &str,
         group_id: Option<GroupId>,
         aid: Option<Aid>,
         allow_fallback_any: bool,
@@ -2427,9 +2430,9 @@ impl StoreReader {
                         "SELECT s.id, s.name, s.config, s.state ",
                         "FROM group_info g ",
                         "JOIN server s ON s.id = g.server ",
-                        "WHERE g.id = ?1 AND s.kind = 'nntp'"
+                        "WHERE g.id = ?1 AND s.kind = ?2"
                     ),
-                    [gid.get()],
+                    (gid.get(), kind),
                     |r| {
                         Ok(ReferServerRow {
                             sid: r.get(0)?,
@@ -2452,10 +2455,10 @@ impl StoreReader {
                         "FROM group_article ga ",
                         "JOIN group_info g ON g.id = ga.grp ",
                         "JOIN server s ON s.id = g.server ",
-                        "WHERE ga.aid = ?1 AND s.kind = 'nntp' ",
+                        "WHERE ga.aid = ?1 AND s.kind = ?2 ",
                         "ORDER BY ga.grp ASC LIMIT 1"
                     ),
-                    [a.get()],
+                    (a.get(), kind),
                     |r| {
                         Ok(ReferServerRow {
                             sid: r.get(0)?,
@@ -2475,10 +2478,10 @@ impl StoreReader {
                 .query_row(
                     concat!(
                         "SELECT id, name, config, state ",
-                        "FROM server WHERE kind = 'nntp' ",
+                        "FROM server WHERE kind = ?1 ",
                         "ORDER BY id ASC LIMIT 1"
                     ),
-                    [],
+                    [kind],
                     |r| {
                         Ok(ReferServerRow {
                             sid: r.get(0)?,
@@ -2773,26 +2776,27 @@ impl StoreReader {
         }))
     }
 
-    /// Resolve the owning NNTP server `(name, config_json, state)`
-    /// for an article via `group_article -> group_info -> server`.
+    /// Resolve the owning server `(name, config_json, state)` for an
+    /// article filtered by protocol `kind`.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::Sqlite`] on query failure.
-    pub fn article_nntp_server_status(
+    pub fn article_server_status_by_kind(
         &self,
         aid: Aid,
+        kind: &str,
     ) -> Result<Option<(String, String, i64)>, StoreError> {
         let mut stmt = self.conn.prepare_cached(concat!(
             "SELECT a.name, a.config, a.state ",
             "FROM group_article mb ",
             "JOIN group_info f ON f.id = mb.grp ",
             "JOIN server a ON a.id = f.server ",
-            "WHERE mb.aid = ?1 AND a.kind = 'nntp' ",
+            "WHERE mb.aid = ?1 AND a.kind = ?2 ",
             "ORDER BY mb.grp ASC LIMIT 1"
         ))?;
         let row = stmt
-            .query_row([aid.get()], |r| {
+            .query_row((aid.get(), kind), |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -2803,50 +2807,27 @@ impl StoreReader {
         Ok(row)
     }
 
-    /// Resolve the owning NNTP server `(name, config_json)` for an
-    /// article via `group_article -> group_info -> server`.
+    /// Resolve the configured endpoint (`"host:port"`) for an article
+    /// whose owning server matches `kind`.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::Sqlite`] on query failure.
-    pub fn article_nntp_server(
+    pub fn article_endpoint_by_kind(
         &self,
         aid: Aid,
-    ) -> Result<Option<(String, String)>, StoreError> {
-        let mut stmt = self.conn.prepare_cached(concat!(
-            "SELECT a.name, a.config FROM group_article mb ",
-            "JOIN group_info f ON f.id = mb.grp ",
-            "JOIN server a ON a.id = f.server ",
-            "WHERE mb.aid = ?1 AND a.kind = 'nntp' ",
-            "ORDER BY mb.grp ASC LIMIT 1"
-        ))?;
-        let row = stmt
-            .query_row([aid.get()], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
-            .optional()?;
-        Ok(row)
-    }
-
-    /// Resolve the configured NNTP endpoint (`"host:port"`) for an
-    /// article via `group_article -> group -> server.config`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError::Sqlite`] on query failure.
-    pub fn article_nntp_endpoint(
-        &self,
-        aid: Aid,
+        kind: &str,
     ) -> Result<Option<String>, StoreError> {
         let mut stmt = self.conn.prepare_cached(concat!(
             "SELECT a.config FROM group_article mb ",
             "JOIN group_info f ON f.id = mb.grp ",
             "JOIN server a ON a.id = f.server ",
-            "WHERE mb.aid = ?1 AND a.kind = 'nntp' ",
+            "WHERE mb.aid = ?1 AND a.kind = ?2 ",
             "ORDER BY mb.grp ASC"
         ))?;
-        let rows =
-            stmt.query_map([aid.get()], |r| r.get::<_, String>(0))?;
+        let rows = stmt.query_map((aid.get(), kind), |r| {
+            r.get::<_, String>(0)
+        })?;
         for row in rows {
             let cfg_str = row?;
             if let Ok(val) =

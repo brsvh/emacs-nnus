@@ -3143,14 +3143,14 @@ fn load_raw_article_or_fetch_hint_with_reader(
         if allow_fetch
             && !rec.mid.is_empty()
             && let Some((server_name, server_config, srv_state)) =
-                reader.article_nntp_server_status(aid).map_err(
-                    |e| {
+                reader
+                    .article_server_status_by_kind(aid, "nntp")
+                    .map_err(|e| {
                         (
                             RpcErrorCode::StoreError,
                             format!("server lookup: {e}"),
                         )
-                    },
-                )?
+                    })?
         {
             if !plugged {
                 return Err((
