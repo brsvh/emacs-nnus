@@ -1,0 +1,475 @@
+// Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>
+
+// nnus is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+
+// nnus is distributed in the hope that it will be useful, but
+// WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+// General Public License for more details.
+
+// You should have received a copy of the GNU General Public License
+// along with nnus.  If not, see <https://www.gnu.org/licenses/>.
+
+//! Write-side input/output DTOs and TSV overview parser.
+
+use std::fs;
+use std::path::Path;
+
+use nnus_core::{Aid, PackId, PackLoc};
+use rusqlite::{Connection, OptionalExtension};
+use serde::Serialize;
+
+use crate::StoreError;
+use crate::hash::{
+    mid_hash, normalize_mid, parse_refs_tokens,
+    parse_rfc2822_timestamp, subj_hash,
+};
+use crate::schema::init_schema;
+use crate::state::ArticleState;
+
+/// Parsed NNTP/overview metadata row ready for batched import.
+#[derive(Debug, Clone)]
+pub struct OverviewRow {
+    /// Target group/newsgroup name.
+    pub group_name: String,
+    /// Article number inside the group's active epoch.
+    pub artnum: u32,
+    /// Decoded UTF-8 subject line.
+    pub subject: String,
+    /// Decoded UTF-8 author line.
+    pub author: String,
+    /// Message Date UTC Unix timestamp (seconds), when parseable.
+    pub date: Option<i64>,
+    /// Normalized `Message-ID`.
+    pub mid: String,
+    /// `XXH3-64` hash of normalized `Message-ID`.
+    pub mid_h: i64,
+    /// Packed little-endian `u64` `mid_h` references BLOB.
+    pub refs: Option<Vec<u8>>,
+    /// Ordered, deduplicated normalized `References` `Message-ID`s.
+    pub ref_mids: Vec<String>,
+    /// True if raw `References` contained any malformed token.
+    pub refs_malformed: bool,
+    /// Subject hash populated only when `refs` is `None`.
+    pub subj_h: Option<i64>,
+    /// Article byte size hint.
+    pub bytes: Option<i64>,
+    /// Article line count hint.
+    pub lines: Option<i64>,
+    /// Optional IMAP server flags (`bit0 \Seen`, `bit2 \Flagged`).
+    pub sflags: i64,
+}
+
+/// Summary returned after importing one overview batch.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ImportBatchResult {
+    /// Total rows processed in this batch.
+    pub rows_processed: usize,
+    /// Newly created `article` rows.
+    pub messages_inserted: usize,
+    /// Newly created `group_article` rows.
+    pub group_articles_inserted: usize,
+}
+
+/// Entry from NNTP `LIST ACTIVE` to upsert into `group_info`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveGroupEntry {
+    /// Newsgroup name.
+    pub name: String,
+    /// Remote low watermark.
+    pub low: i64,
+    /// Remote high watermark.
+    pub high: i64,
+    /// INN posting status flag (`y`, `m`, `n`, `x`, `j`, `=target`).
+    pub status: String,
+}
+
+/// Summary returned after mutating group marks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MarkUpdateResult {
+    /// Group identifier updated.
+    pub group_id: i64,
+    /// New cached `group_info.unread` count.
+    pub unread: i64,
+    /// New `marks.version` counter.
+    pub version: i64,
+    /// Number of article numbers affected.
+    pub affected_nums: usize,
+    /// Sibling NNTP groups updated via Xref propagation as
+    /// `(group_id, unread)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub xref: Vec<(i64, i64)>,
+}
+
+/// Summary returned after a batch `marks.apply` mutation by `aid`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkBatchResult {
+    /// Primary group identifier updated.
+    pub group_id: i64,
+    /// New cached `group_info.unread` count for the primary group.
+    pub unread: i64,
+    /// Updated mark version counter for the primary group.
+    pub version: i64,
+    /// Resolved `aid`s present in the primary group's active epoch.
+    pub affected_aids: Vec<u32>,
+    /// Sibling NNTP groups updated via Xref propagation as
+    /// `(group_id, unread)`.
+    pub xref: Vec<(i64, i64)>,
+    /// Affected `aid`s per Xref-propagated sibling group for live
+    /// view synchronization.
+    pub xref_aids: Vec<(i64, Vec<u32>)>,
+}
+
+/// Summary returned after selecting an article for reading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectArticleResult {
+    /// Primary group identifier updated.
+    pub group_id: i64,
+    /// Updated `group_info.unread` count for the primary group.
+    pub unread: i64,
+    /// True when the article was marked `Read` (false when a
+    /// protected mark such as `Ticked`, `Dormant`, `Expirable`, or
+    /// `Killed` was preserved).
+    pub marked_read: bool,
+    /// True when any group's `unread` count changed.
+    pub unread_changed: bool,
+    /// Sibling NNTP groups updated via Xref propagation as
+    /// `(group_id, unread)`.
+    pub xref: Vec<(i64, i64)>,
+    /// Affected `aid`s per Xref-propagated sibling group.
+    pub xref_aids: Vec<(i64, Vec<u32>)>,
+}
+
+/// Metadata row upsert for a `.nnpk` packfile (`pack` table).
+#[derive(Debug, Clone)]
+pub struct PackMetaUpdate {
+    /// Pack identifier (`1 ..= 2^31 - 1`).
+    pub pack_id: PackId,
+    /// Pool tag (`0` archive, `1` cache).
+    pub pool: i64,
+    /// Cache generation number (`0` for archive).
+    pub generation: i64,
+    /// Packfile path on disk.
+    pub path: String,
+    /// Foreign key into `zdict(id)` (`0` for no dictionary).
+    pub dict_id: i64,
+    /// Zstd compression level.
+    pub level: i64,
+    /// Pack state (`0` open, `1` sealed).
+    pub state: i64,
+    /// Total frame count in this packfile.
+    pub frames: i64,
+    /// Total byte size of this packfile.
+    pub bytes: i64,
+    /// Live frame count.
+    pub live_frames: i64,
+    /// Live byte size.
+    pub live_bytes: i64,
+    /// Optional seal UTC timestamp.
+    pub sealed: Option<i64>,
+}
+
+/// Body-fetch SQLite update applied after packfile `fdatasync`.
+#[derive(Debug, Clone)]
+pub struct FetchedBodyUpdate {
+    /// Target article identifier.
+    pub aid: Aid,
+    /// Packed `.nnpk` location (`pack_id << 32 | offset >> 3`).
+    pub loc: PackLoc,
+    /// `XXH3-128` hash of raw RFC 5322 bytes.
+    pub body_h: [u8; 16],
+    /// Raw RFC 5322 byte length.
+    pub bytes: i64,
+    /// Optional 8-bit `article.mime_class` bitmask.
+    pub mime_class: Option<i64>,
+    /// Optional JSON extra headers (`to`, `cc`, `keywords`).
+    pub extra: Option<String>,
+}
+
+/// Referred sparse/header update applied after packfile `fdatasync`.
+#[derive(Debug, Clone)]
+pub struct ReferredArticleUpdate {
+    /// Target article identifier upgraded in place.
+    pub aid: Aid,
+    /// Packed `.nnpk` location.
+    pub loc: PackLoc,
+    /// `XXH3-128` hash of raw RFC 5322 bytes.
+    pub body_h: [u8; 16],
+    /// Raw RFC 5322 byte length.
+    pub bytes: i64,
+    /// Line count of the article.
+    pub lines: i64,
+    /// Optional 8-bit `article.mime_class` bitmask.
+    pub mime_class: Option<i64>,
+    /// Optional JSON extra headers (`to`, `cc`, `keywords`).
+    pub extra: Option<String>,
+    /// Parsed `Date` UTC timestamp, if valid.
+    pub date: Option<i64>,
+    /// Decoded `Subject`.
+    pub subject: String,
+    /// Decoded `From`.
+    pub author: String,
+    /// Packed little-endian `mid_h` `refs` BLOB.
+    pub refs: Option<Vec<u8>>,
+    /// Subject hash when `refs` is `None`.
+    pub subj_h: Option<i64>,
+}
+
+/// Target pack update for [`StoreWriter::migrate_article_locs`].
+#[derive(Debug, Clone)]
+pub enum TargetPackUpdate {
+    /// Insert or replace full metadata for a new or freshly sealed
+    /// packfile.
+    Upsert(PackMetaUpdate),
+    /// Increment frame and live-byte counters on an already-open
+    /// packfile without clobbering earlier live-count decrements.
+    AppendDelta {
+        /// Open destination pack identifier.
+        pack_id: PackId,
+        /// Number of frames newly appended.
+        added_frames: i64,
+        /// Compressed bytes newly appended.
+        added_live_bytes: i64,
+        /// New file byte offset after appending.
+        total_bytes: i64,
+        /// Lifecycle state (`0` open or `1` sealed).
+        state: i64,
+        /// Optional seal timestamp when transitioning to sealed.
+        sealed: Option<i64>,
+    },
+    /// Do not modify `pack` metadata (used for follow-up chunks in a
+    /// micro-batched location migration after the initial update).
+    None,
+}
+
+/// Atomic cross-pool or compaction relocation for a single article.
+#[derive(Debug, Clone)]
+pub struct ArticleLocMigration {
+    /// Target article identifier.
+    pub aid: Aid,
+    /// Previous pack location to decrement if it still matches
+    /// `article.loc`.
+    pub old_loc: Option<PackLoc>,
+    /// Compressed byte length occupied in the previous pack.
+    pub old_comp_bytes: i64,
+    /// New `.nnpk` record location written and `fdatasync`'d.
+    pub new_loc: PackLoc,
+    /// Target residency state (`Fetched` or `Persistent`).
+    pub new_state: ArticleState,
+    /// Optional raw body hash when newly fetched from server.
+    pub new_body_h: Option<[u8; 16]>,
+    /// Optional raw byte count when newly fetched from server.
+    pub new_bytes: Option<i64>,
+    /// Optional 8-bit `article.mime_class` update.
+    pub new_mime_class: Option<i64>,
+    /// Optional JSON extra headers (`to`, `cc`, `keywords`).
+    pub new_extra: Option<String>,
+    /// Clear `XFLAG_FORGOTTEN` when migrating a restored body.
+    pub clear_forgotten: bool,
+    /// Optional `index_queue.op` to enqueue (`2` body, `1` header).
+    pub index_op: Option<i64>,
+}
+
+/// Single `Fetched -> Overview` body expiry item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpireBodyItem {
+    /// Target article identifier.
+    pub aid: Aid,
+    /// Expected current cache `.nnpk` location (optimistic CAS).
+    pub old_loc: PackLoc,
+    /// Compressed byte count to subtract from `pack.live_bytes`.
+    pub comp_bytes: i64,
+}
+
+/// Summary returned after an NNTP numbering-reset epoch remap.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct EpochRemapResult {
+    /// Previous group epoch preserved for 30-day orphan audit.
+    pub old_epoch: i64,
+    /// Newly active group epoch.
+    pub new_epoch: i64,
+    /// New-epoch group_articles matched to existing `article` rows.
+    pub remapped_articles: usize,
+    /// Total mark bits migrated across read/ticked/dormant/expirable.
+    pub marks_migrated: usize,
+    /// Total mark bits that could not be matched in the new epoch.
+    pub marks_dropped: usize,
+}
+
+impl OverviewRow {
+    /// Build an [`OverviewRow`] directly from decoded header fields.
+    #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the 9-column RFC 3977 overview row"
+    )]
+    pub fn from_fields(
+        group_name: &str,
+        num: u32,
+        subject: String,
+        author: String,
+        date_raw: &str,
+        mid_raw: &str,
+        refs_raw: &str,
+        bytes: Option<i64>,
+        lines: Option<i64>,
+    ) -> Option<Self> {
+        let group = group_name.trim();
+        let norm_mid = normalize_mid(mid_raw);
+        if group.is_empty() || norm_mid.is_empty() {
+            return None;
+        }
+        let m_hash = mid_hash(norm_mid);
+        let parsed_refs = parse_refs_tokens(refs_raw, m_hash);
+        let s_hash = if parsed_refs.blob.is_none() {
+            subj_hash(&subject)
+        } else {
+            None
+        };
+
+        Some(Self {
+            group_name: group.to_owned(),
+            artnum: num,
+            subject,
+            author,
+            date: parse_rfc2822_timestamp(date_raw),
+            mid: norm_mid.to_owned(),
+            mid_h: m_hash,
+            refs: parsed_refs.blob,
+            ref_mids: parsed_refs.mids,
+            refs_malformed: parsed_refs.malformed,
+            subj_h: s_hash,
+            bytes,
+            lines,
+            sflags: 0,
+        })
+    }
+}
+
+/// Parse one tab-separated overview line of the form
+/// `group\tnum\tsubj\tauthor\tdate\tmid\trefs\tbytes\tlines[\txref]`.
+#[must_use]
+pub fn parse_overview_tsv_line(line: &str) -> Option<OverviewRow> {
+    let mut fields = line.split('\t');
+    let group = fields.next()?.trim();
+    let num: u32 = fields.next()?.trim().parse().ok()?;
+    let subject = fields.next()?.to_owned();
+    let author = fields.next()?.to_owned();
+    let date_raw = fields.next()?;
+    let mid_raw = fields.next()?;
+    let refs_raw = fields.next().unwrap_or("");
+    let bytes =
+        fields.next().and_then(|s| s.trim().parse::<i64>().ok());
+    let lines =
+        fields.next().and_then(|s| s.trim().parse::<i64>().ok());
+
+    OverviewRow::from_fields(
+        group, num, subject, author, date_raw, mid_raw, refs_raw,
+        bytes, lines,
+    )
+}
+
+/// Persist `group_info.description` and `desc_fetched` in a single
+/// WAL `IMMEDIATE` transaction without running full startup recovery
+/// over `group_article` or `global_marks`.
+///
+/// Intended for short-lived metadata-only CLI commands such as
+/// `nnusctl group describe --refresh`.
+///
+/// # Errors
+///
+/// Returns [`StoreError`] on empty path, server kind mismatch, or
+/// SQLite failure.
+pub fn persist_group_descriptions(
+    db_path: &Path,
+    server_kind: &str,
+    server_name: &str,
+    server_config: &str,
+    descriptions: &[(String, String)],
+    fetched_at: i64,
+) -> Result<usize, StoreError> {
+    if db_path.as_os_str().is_empty() {
+        return Err(StoreError::InvalidInput(
+            "database path cannot be empty".to_owned(),
+        ));
+    }
+    if let Some(parent) = db_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut conn = Connection::open(db_path)?;
+    init_schema(&mut conn)?;
+
+    let tx = conn.transaction_with_behavior(
+        rusqlite::TransactionBehavior::Immediate,
+    )?;
+    let existing: Option<(i64, String, String)> = tx
+        .query_row(
+            concat!(
+                "SELECT id, kind, config FROM server ",
+                "WHERE name = ?1"
+            ),
+            [server_name],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let sid = match existing {
+        Some((id, existing_kind, existing_config)) => {
+            if existing_kind != server_kind {
+                return Err(StoreError::InvalidInput(format!(
+                    concat!(
+                        "server '{}' already exists with ",
+                        "kind '{}', not '{}'"
+                    ),
+                    server_name, existing_kind, server_kind
+                )));
+            }
+            let trimmed = server_config.trim();
+            if !trimmed.is_empty()
+                && trimmed != "{}"
+                && server_config != existing_config
+            {
+                tx.execute(
+                    "UPDATE server SET config = ?1 WHERE id = ?2",
+                    (server_config, id),
+                )?;
+            }
+            id
+        }
+        None => {
+            tx.execute(
+                concat!(
+                    "INSERT INTO server(kind, name, config) ",
+                    "VALUES (?1, ?2, ?3)"
+                ),
+                (server_kind, server_name, server_config),
+            )?;
+            tx.last_insert_rowid()
+        }
+    };
+
+    let mut updated = 0usize;
+    if !descriptions.is_empty() {
+        let mut stmt = tx.prepare_cached(concat!(
+            "UPDATE group_info ",
+            "SET description = ?1, desc_fetched = ?2 ",
+            "WHERE server = ?3 AND name = ?4"
+        ))?;
+        for (name, desc) in descriptions {
+            let changed = stmt.execute((
+                desc.as_str(),
+                fetched_at,
+                sid,
+                name.as_str(),
+            ))?;
+            updated += changed;
+        }
+    }
+    tx.commit()?;
+    Ok(updated)
+}

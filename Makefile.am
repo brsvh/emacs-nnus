@@ -184,6 +184,21 @@ EXTRA_DIST = \
 	src/store/src/thread_ops.rs \
 	src/store/src/thread_ops/write.rs \
 	src/store/src/writer.rs \
+	src/store/src/writer/cmd.rs \
+	src/store/src/writer/engine.rs \
+	src/store/src/writer/group.rs \
+	src/store/src/writer/group_data.rs \
+	src/store/src/writer/group_order.rs \
+	src/store/src/writer/lifecycle.rs \
+	src/store/src/writer/marks.rs \
+	src/store/src/writer/marks_bulk.rs \
+	src/store/src/writer/marks_global.rs \
+	src/store/src/writer/overview.rs \
+	src/store/src/writer/pack.rs \
+	src/store/src/writer/server.rs \
+	src/store/src/writer/tests.rs \
+	src/store/src/writer/topic.rs \
+	src/store/src/writer/types.rs \
 	src/sync/Cargo.toml \
 	src/sync/src/auth.rs \
 	src/sync/src/body.rs \
