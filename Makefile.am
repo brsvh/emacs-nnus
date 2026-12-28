@@ -394,7 +394,7 @@ elisp-check: rust-build
 	done
 	$(EMACS) --batch -Q \
 		-l "$(srcdir)/build-aux/check-elisp-privacy.el" \
-		-- --max-cross-pairs 62 --max-cycles 1 "$(srcdir)/lisp"
+		-- --max-cross-pairs 0 --max-cycles 0 "$(srcdir)/lisp"
 	NNUSCTL_BIN="$(CARGO_BIN_DIR)/nnusctl" \
 	NNUSD_BIN="$(CARGO_BIN_DIR)/nnusd" \
 	$(EMACS) --batch -Q -L "$(srcdir)/lisp" $(EMACS_TEXTUI_FLAG) \
