@@ -45,7 +45,7 @@ use tracing::{debug, warn};
 
 use crate::errors::{error_frame, map_store_err, response_frame};
 use crate::state::DaemonState;
-use crate::views::SearchViewMeta;
+use crate::views::{SearchViewMeta, ViewInsertSpec};
 
 const INLINE_REBUILD_LIMIT: usize = 256;
 const INLINE_QUEUE_SYNC_LIMIT: u64 = 256;
@@ -872,16 +872,17 @@ pub(crate) async fn handle_search_query(
     let total = snap.len();
     let unread = snap.unread_count();
     let unseen = snap.unseen_count();
-    let view_id = state.views.insert_search(
-        session.to_owned(),
-        GroupId::new(0),
+    let view_id = state.views.insert(ViewInsertSpec {
+        session: session.to_owned(),
+        group_id: GroupId::new(0),
         mode,
         sort,
-        true,
-        snap,
-        Some(Arc::new(slab)),
-        meta,
-    );
+        filter: nnus_thread::SnapshotFilter::all(),
+        ephemeral: true,
+        search: Some(meta),
+        initial: snap,
+        header_slab: Some(Arc::new(slab)),
+    });
 
     let title = params
         .title

@@ -121,6 +121,17 @@ EXTRA_DIST = \
 	src/daemon/src/state.rs \
 	src/daemon/src/topics.rs \
 	src/daemon/src/views.rs \
+	src/daemon/src/views/events.rs \
+	src/daemon/src/views/limit.rs \
+	src/daemon/src/views/limit_insert.rs \
+	src/daemon/src/views/marks.rs \
+	src/daemon/src/views/open.rs \
+	src/daemon/src/views/process.rs \
+	src/daemon/src/views/sort.rs \
+	src/daemon/src/views/tests.rs \
+	src/daemon/src/views/thread.rs \
+	src/daemon/src/views/thread_edit.rs \
+	src/daemon/src/views/window.rs \
 	src/index/Cargo.toml \
 	src/index/src/error.rs \
 	src/index/src/lib.rs \
