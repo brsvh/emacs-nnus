@@ -397,6 +397,7 @@ EXTRA_DIST = \
 	test/engine/tests/smoke.rs \
 	test/engine/tests/store_sqlite.rs \
 	test/engine/tests/thread_engine.rs \
+	test/engine/tests/writeback_oplog.rs \
 	test/nnus/nnus-agent-tests.el \
 	test/nnus/nnus-article-tests.el \
 	test/nnus/nnus-env-tests.el \
@@ -419,6 +420,7 @@ EXTRA_DIST = \
 	test/nnusctl/tests/cli_imap.rs \
 	test/nnusctl/tests/cli_maildir.rs \
 	test/nnusctl/tests/cli_rpc.rs \
+	test/nnusctl/tests/cli_writeback.rs \
 	test/nnusd/Cargo.toml \
 	test/nnusd/src/lib.rs \
 	test/nnusd/tests/article_fetch_stage.rs \
@@ -433,6 +435,7 @@ EXTRA_DIST = \
 	test/nnusd/tests/search_tantivy.rs \
 	test/nnusd/tests/view_limit.rs \
 	test/nnusd/tests/view_thread_sort.rs \
+	test/nnusd/tests/writeback_e2e.rs \
 	test/support/Cargo.toml \
 	test/support/src/bin/mock-nntp-fixture.rs \
 	test/support/src/daemon_guard.rs \

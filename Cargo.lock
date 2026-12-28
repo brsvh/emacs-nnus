@@ -1175,6 +1175,8 @@ dependencies = [
  "nnus-core",
  "nnus-feed",
  "nnus-imap",
+ "nnus-index",
+ "nnus-maildir",
  "nnus-mime",
  "nnus-nntp",
  "nnus-pack",

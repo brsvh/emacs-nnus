@@ -433,13 +433,43 @@ without ever altering user @code{RoaringBitmap} read/ticked/dormant
 marks or contacting remote NNTP servers.  Persistent articles
 (@kbd{*}, @code{ArticleState::Persistent} in @code{Pool::Persistent})
 are unconditionally exempt from cache expiry.
+
+@item Unified async @code{sync_oplog} write-back for IMAP and Maildir
+Mark mutations (@code{marks.apply}, @code{group.catchup}, article
+selection) and writable backend operations (@kbd{B m}, @kbd{B c},
+@kbd{B B}, @kbd{B DEL}, @kbd{B i}, @kbd{B I}) commit locally in
+SQLite within a single atomic transaction alongside durable
+@code{sync_oplog} entries, keeping foreground actions non-blocking
+even on 10,000-message catch-ups.  A background worker coalesces
+consecutive @acronym{IMAP} UIDs into range @code{UID STORE} commands
+with @code{CONDSTORE} @code{UNCHANGEDSINCE} conflict resolution
+(@code{\Seen} union; @code{\Flagged} and keywords server-wins), uses
+@code{UID MOVE} (falling back to @code{UID COPY} + @code{UID STORE} +
+@code{UID EXPUNGE}), and executes Maildir flag renames in bounded
+micro-batches that preserve all tokens before @samp{:2,} and unknown
+lowercase flags.  When globally unplugged (@kbd{J j}), @acronym{IMAP}
+entries defer until plugged in or flushed with @kbd{J Y}
+(@command{nnusctl oplog flush}), while local Maildir renames continue
+unimpeded.
+
+@item Managed Maildir storage and cold/hot archival
+Setting @code{body_storage = "maildir"} on a local or archive server
+writes new archive bodies into standard Maildir directories under
+@file{$XDG_DATA_HOME/nnus/maildir/<server>/<group>/} indexed natively
+by Tantivy.  Moving or copying messages from external Maildir or
+@acronym{IMAP} folders into a local @file{.nnpk} archive group
+persists raw frames into @code{Pool::Persistent} and commits SQLite
+before enqueuing any source removal.  Writable mail @samp{E}-expiry
+defaults to @code{mail_expiry_target = "none"} (zero accidental
+deletions) and only deletes or archives @samp{E}-marked mail when
+explicitly configured.
 @end table
 
 @node Differences from GNU Emacs Gnus
 @section Intentional Differences from GNU Emacs Gnus
 @cindex Gnus differences, intentional
 
-  While @code{nnus} implements 683 active Gnus-aligned key bindings
+  While @code{nnus} implements 698 active Gnus-aligned key bindings
 across Group, Topic, Server, Browse, Category, Summary, and Article
 buffers without loading any legacy Gnus Lisp libraries, eight
 behaviors diverge intentionally from upstream GNU Emacs Gnus:

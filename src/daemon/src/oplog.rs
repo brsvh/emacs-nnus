@@ -105,6 +105,7 @@ pub(crate) async fn drain_oplog_for_daemon(
     state: &Arc<DaemonState>,
     group_filter: Option<GroupId>,
 ) -> Result<OplogDrainReport, String> {
+    let _drain_guard = state.workers.oplog_drain_lock.lock().await;
     let writer = state.shared_writer().await?;
     let reader_pool = state.store.reader_pool().clone();
 

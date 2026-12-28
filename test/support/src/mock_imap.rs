@@ -96,6 +96,10 @@ pub struct MockImapConfig {
     pub list_status: bool,
     /// Advertise Gmail `X-GM-EXT-1`.
     pub gmail_ext: bool,
+    /// Advertise RFC 6851 `MOVE` extension.
+    pub move_ext: bool,
+    /// Advertise RFC 7888 `LITERAL+` extension.
+    pub literal_plus: bool,
     /// Require `AUTHENTICATE PLAIN` or `LOGIN` with `(user, pass)`.
     pub require_auth: Option<(String, String)>,
     /// Reject the very first valid auth attempt (tests credential
@@ -114,6 +118,8 @@ impl Default for MockImapConfig {
             implicit_tls: false,
             list_status: true,
             gmail_ext: false,
+            move_ext: true,
+            literal_plus: true,
             require_auth: None,
             fail_first_auth: false,
         }
@@ -372,6 +378,39 @@ impl MockImapServer {
         self.lock_state().auth_attempts
     }
 
+    /// Return sorted list of mailbox names currently on the server.
+    #[must_use]
+    pub fn mailbox_names(&self) -> Vec<String> {
+        let mut names: Vec<String> =
+            self.lock_state().mailboxes.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// Return all UIDs currently present in `mailbox`.
+    #[must_use]
+    pub fn mailbox_uids(&self, mailbox: &str) -> Vec<u32> {
+        self.lock_state()
+            .mailboxes
+            .get(mailbox)
+            .map(|mb| mb.messages.keys().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Return current IMAP flags for `(mailbox, uid)`, if present.
+    #[must_use]
+    pub fn message_flags(
+        &self,
+        mailbox: &str,
+        uid: u32,
+    ) -> Option<Vec<String>> {
+        self.lock_state()
+            .mailboxes
+            .get(mailbox)
+            .and_then(|mb| mb.messages.get(&uid))
+            .map(|m| m.flags.clone())
+    }
+
     fn lock_state(&self) -> std::sync::MutexGuard<'_, InnerState> {
         match self.state.lock() {
             Ok(g) => g,
@@ -502,6 +541,48 @@ impl MockConn {
                 self.buf.extend_from_slice(&chunk[..n]);
             }
         }
+    }
+
+    async fn read_exact_bytes(
+        &mut self,
+        len: usize,
+    ) -> io::Result<Option<Vec<u8>>> {
+        while self.buf.len() < len {
+            let mut chunk = [0u8; 8192];
+            let n = self.stream.read(&mut chunk).await?;
+            if n == 0 {
+                return Ok(None);
+            }
+            if let Some((_, decomp, raw_in)) = self.deflate.as_mut() {
+                raw_in.extend_from_slice(&chunk[..n]);
+                let mut scratch = [0u8; 16_384];
+                loop {
+                    if raw_in.is_empty() {
+                        break;
+                    }
+                    let bi = decomp.total_in();
+                    let bo = decomp.total_out();
+                    decomp
+                        .decompress(
+                            raw_in,
+                            &mut scratch,
+                            FlushDecompress::Sync,
+                        )
+                        .map_err(io::Error::other)?;
+                    let consumed = (decomp.total_in() - bi) as usize;
+                    let produced = (decomp.total_out() - bo) as usize;
+                    raw_in.drain(..consumed);
+                    self.buf.extend_from_slice(&scratch[..produced]);
+                    if produced == 0 {
+                        break;
+                    }
+                }
+            } else {
+                self.buf.extend_from_slice(&chunk[..n]);
+            }
+        }
+        let out: Vec<u8> = self.buf.drain(..len).collect();
+        Ok(Some(out))
     }
 
     fn enable_deflate(&mut self) {
@@ -731,6 +812,88 @@ async fn handle_client(
                 )
                 .await?;
             }
+            "SELECT" => {
+                let (mb_name, qresync) = parse_examine_args(rest);
+                let exists = {
+                    let st = match state.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    st.mailboxes.contains_key(&mb_name)
+                };
+                if !exists {
+                    conn.send(
+                        format!(
+                            "{tag} NO [TRYCREATE] no mailbox\r\n"
+                        )
+                        .as_bytes(),
+                    )
+                    .await?;
+                    continue;
+                }
+                selected = Some(mb_name.clone());
+                let resp =
+                    build_examine_response(&state, &mb_name, qresync);
+                conn.send(
+                    format!(
+                        "{resp}{tag} OK [READ-WRITE] SELECT done\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await?;
+            }
+            "CREATE" => {
+                let mb_name = parse_first_quoted_or_atom(rest);
+                let reply = handle_create(&state, &mb_name, tag);
+                conn.send(reply.as_bytes()).await?;
+            }
+            "RENAME" => {
+                let (old_mb, new_mb) = parse_two_quoted_or_atom(rest);
+                let reply =
+                    handle_rename(&state, &old_mb, &new_mb, tag);
+                conn.send(reply.as_bytes()).await?;
+            }
+            "DELETE" => {
+                let mb_name = parse_first_quoted_or_atom(rest);
+                let reply = handle_delete(&state, &mb_name, tag);
+                conn.send(reply.as_bytes()).await?;
+            }
+            "EXPUNGE" => {
+                let Some(ref mb) = selected else {
+                    conn.send(
+                        format!("{tag} BAD no mailbox selected\r\n")
+                            .as_bytes(),
+                    )
+                    .await?;
+                    continue;
+                };
+                let reply = handle_expunge(&state, mb, None, tag);
+                conn.send(reply.as_bytes()).await?;
+            }
+            "APPEND" => {
+                let Some((mb_name, flags, lit_len, non_sync)) =
+                    parse_append_header(rest)
+                else {
+                    conn.send(
+                        format!("{tag} BAD invalid APPEND\r\n")
+                            .as_bytes(),
+                    )
+                    .await?;
+                    continue;
+                };
+                if !non_sync {
+                    conn.send(b"+ Ready for literal\r\n").await?;
+                }
+                let Some(body) =
+                    conn.read_exact_bytes(lit_len).await?
+                else {
+                    return Ok(());
+                };
+                let _ = conn.read_line().await?;
+                let reply =
+                    handle_append(&state, &mb_name, flags, body, tag);
+                conn.send(reply.as_bytes()).await?;
+            }
             "UID" => {
                 let Some(ref mb) = selected else {
                     conn.send(
@@ -740,12 +903,12 @@ async fn handle_client(
                     .await?;
                     continue;
                 };
-                let resp = handle_uid_cmd(&state, mb, rest);
-                conn.send(&resp).await?;
-                conn.send(
-                    format!("{tag} OK UID completed\r\n").as_bytes(),
-                )
-                .await?;
+                let (resp, tagged_status) =
+                    handle_uid_cmd(&state, mb, rest, tag);
+                if !resp.is_empty() {
+                    conn.send(&resp).await?;
+                }
+                conn.send(tagged_status.as_bytes()).await?;
             }
             "IDLE" => {
                 let Some(ref mb) = selected else {
@@ -838,6 +1001,12 @@ fn build_caps(
     }
     if cfg.gmail_ext {
         caps.push("X-GM-EXT-1");
+    }
+    if cfg.move_ext {
+        caps.push("MOVE");
+    }
+    if cfg.literal_plus {
+        caps.push("LITERAL+");
     }
     caps.join(" ")
 }
@@ -1072,21 +1241,407 @@ fn build_examine_response(
     out
 }
 
+fn handle_create(
+    state: &Arc<Mutex<InnerState>>,
+    mb_name: &str,
+    tag: &str,
+) -> String {
+    let mut st = match state.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    if st.mailboxes.contains_key(mb_name) {
+        return format!("{tag} NO [ALREADYEXISTS] exists\r\n");
+    }
+    let uidv = (st.mailboxes.len() as u32 + 1) * 100;
+    st.mailboxes
+        .insert(mb_name.to_owned(), MailboxState::new(uidv));
+    format!("{tag} OK CREATE completed\r\n")
+}
+
+fn handle_rename(
+    state: &Arc<Mutex<InnerState>>,
+    old_mb: &str,
+    new_mb: &str,
+    tag: &str,
+) -> String {
+    let mut st = match state.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    let Some(mb) = st.mailboxes.remove(old_mb) else {
+        return format!("{tag} NO [NONEXISTENT] missing\r\n");
+    };
+    st.mailboxes.insert(new_mb.to_owned(), mb);
+    format!("{tag} OK RENAME completed\r\n")
+}
+
+fn handle_delete(
+    state: &Arc<Mutex<InnerState>>,
+    mb_name: &str,
+    tag: &str,
+) -> String {
+    let mut st = match state.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    if st.mailboxes.remove(mb_name).is_some() {
+        format!("{tag} OK DELETE completed\r\n")
+    } else {
+        format!("{tag} NO [NONEXISTENT] missing\r\n")
+    }
+}
+
+fn handle_expunge(
+    state: &Arc<Mutex<InnerState>>,
+    mb_name: &str,
+    uid_filter: Option<&[u32]>,
+    tag: &str,
+) -> String {
+    let mut st = match state.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    let Some(mb) = st.mailboxes.get_mut(mb_name) else {
+        return format!("{tag} NO mailbox missing\r\n");
+    };
+    let victims: Vec<u32> = mb
+        .messages
+        .iter()
+        .filter(|(uid, m)| {
+            let deleted = m
+                .flags
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case("\\Deleted"));
+            let in_set =
+                uid_filter.is_none_or(|set| set.contains(uid));
+            deleted && in_set
+        })
+        .map(|(uid, _)| *uid)
+        .collect();
+    let mut out = String::new();
+    for uid in victims {
+        if mb.messages.remove(&uid).is_some() {
+            mb.highest_modseq += 1;
+            let ms = mb.highest_modseq;
+            mb.vanished_log.push((uid, ms));
+            out.push_str("* 1 EXPUNGE\r\n");
+        }
+    }
+    out.push_str(&format!("{tag} OK EXPUNGE completed\r\n"));
+    out
+}
+
+fn handle_append(
+    state: &Arc<Mutex<InnerState>>,
+    mb_name: &str,
+    flags: Vec<String>,
+    body: Vec<u8>,
+    tag: &str,
+) -> String {
+    let mut st = match state.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    let Some(mb) = st.mailboxes.get_mut(mb_name) else {
+        return format!("{tag} NO [TRYCREATE] missing\r\n");
+    };
+    let uid = mb.next_uid;
+    mb.next_uid += 1;
+    mb.highest_modseq += 1;
+    let ms = mb.highest_modseq;
+    let text = String::from_utf8_lossy(&body);
+    let subject = extract_hdr(&text, "Subject:")
+        .unwrap_or_else(|| format!("Appended {uid}"));
+    let mid = extract_hdr(&text, "Message-ID:")
+        .unwrap_or_else(|| format!("<append-{uid}@mock.imap>"));
+    let msg = MockImapMessage {
+        uid,
+        date: "Mon, 01 Jan 2026 00:00:00 +0000".to_owned(),
+        internaldate: "01-Jan-2026 00:00:00 +0000".to_owned(),
+        subject,
+        from_name: "Appender".to_owned(),
+        from_mailbox: "append".to_owned(),
+        from_host: "mock.imap".to_owned(),
+        to: Vec::new(),
+        cc: Vec::new(),
+        message_id: mid,
+        in_reply_to: None,
+        references: None,
+        raw_body: body,
+        flags,
+        modseq: ms,
+        gm_msgid: None,
+        gm_labels: Vec::new(),
+    };
+    mb.messages.insert(uid, msg);
+    format!(
+        "{tag} OK [APPENDUID {} {}] APPEND completed\r\n",
+        mb.uidvalidity, uid
+    )
+}
+
+fn extract_hdr(raw: &str, prefix: &str) -> Option<String> {
+    for line in raw.lines() {
+        let t = line.trim_end_matches('\r');
+        if t.is_empty() {
+            break;
+        }
+        if t.len() > prefix.len()
+            && t[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            return Some(t[prefix.len()..].trim().to_owned());
+        }
+    }
+    None
+}
+
+fn handle_uid_store(
+    state: &Arc<Mutex<InnerState>>,
+    mb_name: &str,
+    args: &str,
+    tag: &str,
+) -> (Vec<u8>, String) {
+    let mut st = match state.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    let Some(mb) = st.mailboxes.get_mut(mb_name) else {
+        return (Vec::new(), format!("{tag} NO missing\r\n"));
+    };
+    let mut parts = args.splitn(2, ' ');
+    let set_str = parts.next().unwrap_or("");
+    let mut tail = parts.next().unwrap_or("").trim_start();
+    let max_uid =
+        mb.messages.keys().next_back().copied().unwrap_or(0);
+    let uids = expand_uid_set_with_star(set_str, max_uid);
+
+    let mut unchanged_since: Option<u64> = None;
+    if tail.to_ascii_uppercase().starts_with("(UNCHANGEDSINCE ")
+        && let Some(close) = tail.find(')')
+    {
+        let num = tail[16..close].trim();
+        unchanged_since = num.parse().ok();
+        tail = tail[close + 1..].trim_start();
+    }
+
+    let mut op_parts = tail.splitn(2, ' ');
+    let op = op_parts.next().unwrap_or("").to_ascii_uppercase();
+    let flag_part = op_parts.next().unwrap_or("").trim();
+    let inner =
+        flag_part.trim_start_matches('(').trim_end_matches(')');
+    let req_flags: Vec<String> =
+        inner.split_ascii_whitespace().map(str::to_owned).collect();
+    let silent = op.ends_with(".SILENT");
+    let is_add = op.starts_with("+FLAGS");
+    let is_rem = op.starts_with("-FLAGS");
+
+    let mut modified: Vec<u32> = Vec::new();
+    let mut out = Vec::new();
+    for uid in uids {
+        let Some(msg) = mb.messages.get_mut(&uid) else {
+            continue;
+        };
+        if let Some(limit) = unchanged_since
+            && msg.modseq > limit
+        {
+            modified.push(uid);
+            continue;
+        }
+        if is_add {
+            for f in &req_flags {
+                if !msg
+                    .flags
+                    .iter()
+                    .any(|e| e.eq_ignore_ascii_case(f))
+                {
+                    msg.flags.push(f.clone());
+                }
+            }
+        } else if is_rem {
+            msg.flags.retain(|e| {
+                !req_flags.iter().any(|f| f.eq_ignore_ascii_case(e))
+            });
+        } else {
+            msg.flags.clone_from(&req_flags);
+        }
+        mb.highest_modseq += 1;
+        msg.modseq = mb.highest_modseq;
+        if !silent {
+            out.extend_from_slice(
+                format!(
+                    "* 1 FETCH (UID {} FLAGS ({}) MODSEQ ({}))\r\n",
+                    uid,
+                    msg.flags.join(" "),
+                    msg.modseq
+                )
+                .as_bytes(),
+            );
+        }
+    }
+
+    let status = if modified.is_empty() {
+        format!("{tag} OK UID STORE completed\r\n")
+    } else {
+        let mset = nnus_imap::format_uid_set(&modified);
+        format!("{tag} OK [MODIFIED {mset}] UID STORE partial\r\n")
+    };
+    (out, status)
+}
+
+fn handle_uid_transfer(
+    state: &Arc<Mutex<InnerState>>,
+    src_mb_name: &str,
+    args: &str,
+    is_move: bool,
+    tag: &str,
+) -> (Vec<u8>, String) {
+    let mut st = match state.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    if is_move && !st.cfg.move_ext {
+        return (
+            Vec::new(),
+            format!("{tag} BAD MOVE not supported\r\n"),
+        );
+    }
+    let mut parts = args.splitn(2, ' ');
+    let set_str = parts.next().unwrap_or("");
+    let dst_name =
+        parse_first_quoted_or_atom(parts.next().unwrap_or(""));
+    if !st.mailboxes.contains_key(&dst_name) {
+        return (
+            Vec::new(),
+            format!("{tag} NO [TRYCREATE] dest missing\r\n"),
+        );
+    }
+    let Some(src_mb) = st.mailboxes.get(src_mb_name) else {
+        return (Vec::new(), format!("{tag} NO src missing\r\n"));
+    };
+    let max_uid =
+        src_mb.messages.keys().next_back().copied().unwrap_or(0);
+    let uids = expand_uid_set_with_star(set_str, max_uid);
+
+    let mut cloned: Vec<(u32, MockImapMessage)> = Vec::new();
+    for uid in uids {
+        if let Some(m) = src_mb.messages.get(&uid) {
+            cloned.push((uid, m.clone()));
+        }
+    }
+
+    let mut src_done = Vec::new();
+    let mut dst_done = Vec::new();
+    let dst_uidv = {
+        let Some(dst_mb) = st.mailboxes.get_mut(&dst_name) else {
+            return (
+                Vec::new(),
+                format!("{tag} NO dest missing\r\n"),
+            );
+        };
+        for (old_uid, mut m) in cloned {
+            let new_uid = dst_mb.next_uid;
+            dst_mb.next_uid += 1;
+            dst_mb.highest_modseq += 1;
+            m.uid = new_uid;
+            m.modseq = dst_mb.highest_modseq;
+            dst_mb.messages.insert(new_uid, m);
+            src_done.push(old_uid);
+            dst_done.push(new_uid);
+        }
+        dst_mb.uidvalidity
+    };
+
+    if is_move && let Some(src_mb) = st.mailboxes.get_mut(src_mb_name)
+    {
+        for &old_uid in &src_done {
+            if src_mb.messages.remove(&old_uid).is_some() {
+                src_mb.highest_modseq += 1;
+                let ms = src_mb.highest_modseq;
+                src_mb.vanished_log.push((old_uid, ms));
+            }
+        }
+    }
+
+    let sset = nnus_imap::format_uid_set(&src_done);
+    let dset = nnus_imap::format_uid_set(&dst_done);
+    if is_move {
+        let untagged = if src_done.is_empty() {
+            Vec::new()
+        } else {
+            format!(
+                "* OK [COPYUID {dst_uidv} {sset} {dset}] Moved\r\n"
+            )
+            .into_bytes()
+        };
+        (untagged, format!("{tag} OK UID MOVE completed\r\n"))
+    } else if src_done.is_empty() {
+        (Vec::new(), format!("{tag} OK UID COPY completed\r\n"))
+    } else {
+        (
+            Vec::new(),
+            format!(
+                concat!(
+                    "{} OK [COPYUID {} {} {}] ",
+                    "UID COPY completed\r\n"
+                ),
+                tag, dst_uidv, sset, dset
+            ),
+        )
+    }
+}
+
 fn handle_uid_cmd(
     state: &Arc<Mutex<InnerState>>,
     mb_name: &str,
     rest: &str,
-) -> Vec<u8> {
+    tag: &str,
+) -> (Vec<u8>, String) {
+    let mut parts = rest.splitn(2, ' ');
+    let sub = parts.next().unwrap_or("").to_ascii_uppercase();
+    let args = parts.next().unwrap_or("");
+
+    match sub.as_str() {
+        "STORE" => {
+            return handle_uid_store(state, mb_name, args, tag);
+        }
+        "COPY" => {
+            return handle_uid_transfer(
+                state, mb_name, args, false, tag,
+            );
+        }
+        "MOVE" => {
+            return handle_uid_transfer(
+                state, mb_name, args, true, tag,
+            );
+        }
+        "EXPUNGE" => {
+            let max_uid = {
+                let st = match state.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                st.mailboxes
+                    .get(mb_name)
+                    .and_then(|mb| mb.messages.keys().next_back())
+                    .copied()
+                    .unwrap_or(0)
+            };
+            let set = expand_uid_set_with_star(args.trim(), max_uid);
+            let reply =
+                handle_expunge(state, mb_name, Some(&set), tag);
+            return (Vec::new(), reply);
+        }
+        _ => {}
+    }
+
     let st = match state.lock() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
     let Some(mb) = st.mailboxes.get(mb_name) else {
-        return Vec::new();
+        return (Vec::new(), format!("{tag} OK UID completed\r\n"));
     };
-    let mut parts = rest.splitn(2, ' ');
-    let sub = parts.next().unwrap_or("").to_ascii_uppercase();
-    let args = parts.next().unwrap_or("");
 
     if sub == "SEARCH" {
         let up = args.to_ascii_uppercase();
@@ -1109,11 +1664,17 @@ fn handle_uid_cmd(
         } else {
             format!("* SEARCH {}\r\n", uids.join(" "))
         };
-        return line.into_bytes();
+        return (
+            line.into_bytes(),
+            format!("{tag} OK UID completed\r\n"),
+        );
     }
 
     if sub != "FETCH" {
-        return Vec::new();
+        return (
+            Vec::new(),
+            format!("{tag} BAD unsupported UID {sub}\r\n"),
+        );
     }
     let mut fparts = args.splitn(2, ' ');
     let set_str = fparts.next().unwrap_or("");
@@ -1213,7 +1774,7 @@ fn handle_uid_cmd(
         }
         out.extend_from_slice(b")\r\n");
     }
-    out
+    (out, format!("{tag} OK UID completed\r\n"))
 }
 
 fn format_gm_labels(labels: &[String]) -> String {
@@ -1308,6 +1869,57 @@ fn parse_first_quoted_or_atom(s: &str) -> String {
     }
     let tok = trimmed.split_ascii_whitespace().next().unwrap_or("");
     nnus_imap::decode_modified_utf7(tok)
+}
+
+fn parse_two_quoted_or_atom(s: &str) -> (String, String) {
+    let trimmed = s.trim_start();
+    if let Some(after) = trimmed.strip_prefix('"') {
+        let mut first = String::new();
+        let mut chars = after.char_indices();
+        let mut rest_idx = after.len();
+        while let Some((idx, c)) = chars.next() {
+            if c == '\\' {
+                if let Some((_, next)) = chars.next() {
+                    first.push(next);
+                }
+            } else if c == '"' {
+                rest_idx = idx + 1;
+                break;
+            } else {
+                first.push(c);
+            }
+        }
+        let second = parse_first_quoted_or_atom(&after[rest_idx..]);
+        return (nnus_imap::decode_modified_utf7(&first), second);
+    }
+    let mut parts = trimmed.splitn(2, ' ');
+    let first = parts.next().unwrap_or("");
+    let second =
+        parse_first_quoted_or_atom(parts.next().unwrap_or(""));
+    (nnus_imap::decode_modified_utf7(first), second)
+}
+
+fn parse_append_header(
+    s: &str,
+) -> Option<(String, Vec<String>, usize, bool)> {
+    let mb_name = parse_first_quoted_or_atom(s);
+    let mut flags = Vec::new();
+    if let Some(lp) = s.find('(')
+        && let Some(rp) = s[lp + 1..].find(')')
+    {
+        for tok in s[lp + 1..lp + 1 + rp].split_ascii_whitespace() {
+            flags.push(tok.to_owned());
+        }
+    }
+    let lb = s.rfind('{')?;
+    let rb = s[lb + 1..].find('}')?;
+    let lit = &s[lb + 1..lb + 1 + rb];
+    let (digits, non_sync) = match lit.strip_suffix('+') {
+        Some(d) => (d, true),
+        None => (lit, false),
+    };
+    let len = digits.parse::<usize>().ok()?;
+    Some((mb_name, flags, len, non_sync))
 }
 
 fn parse_examine_args(s: &str) -> (String, Option<(u32, u64)>) {

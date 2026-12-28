@@ -27,17 +27,22 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use nnus_core::{Aid, AuthMode, CompressMode, GroupId, TlsMode};
+use nnus_core::{
+    Aid, AuthMode, CompressMode, GroupId, NnusConfig, TlsMode,
+};
 use nnus_imap::{
     ExamineOptions, IdleOutcome, ImapConn, ImapConnectConfig,
 };
 use nnus_store::{
-    ArticleMark, GroupKind, LEVEL_DEFAULT_SUBSCRIBED, MarkOp,
-    StoreError, StoreReader, StoreReaderPool, StoreWriter,
+    ArticleMark, GroupKind, LEVEL_DEFAULT_SUBSCRIBED, MarkAction,
+    MarkOp, StoreError, StoreReader, StoreReaderPool, StoreWriter,
 };
 use nnus_sync::{
-    ImapSyncPath, ResolvedImapServer, fetch_imap_bodies,
-    sync_imap_active_list, sync_imap_mailbox,
+    ImapSyncPath, NntpRuntime, ResolvedImapServer, TransferContext,
+    create_writable_group, delete_writable_group,
+    drain_pending_oplog, execute_article_move,
+    expunge_writable_group, fetch_imap_bodies, rename_writable_group,
+    resolve_imap_server, sync_imap_active_list, sync_imap_mailbox,
 };
 use nnus_test_support::harness::secure_temp_dir;
 use tokio::net::TcpListener;
@@ -581,6 +586,170 @@ async fn dovecot_live_100k_mailbox_initial_sync_bench()
         "DOVECOT_100K_FASTSKIP_MS: {:.2}",
         skip_t0.elapsed().as_secs_f64() * 1000.0
     );
+
+    writer.shutdown().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires local Dovecot 2.4+ (`make check-live`)"]
+async fn dovecot_live_writable_ops_and_1000_oplog_replay_bench()
+-> Result<(), String> {
+    const COUNT: usize = 1_000;
+    let dir = secure_temp_dir("dovecot-wb", "oplog1k")?;
+    let bridge = RootlessDovecotBridge::start(&dir).await?;
+    for sub in ["cur", "new", "tmp"] {
+        fs::create_dir_all(
+            bridge.mail_dir.join(".Archive").join(sub),
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    for i in 1..=COUNT {
+        let fname = format!("1700{i:06}.M{i}P1.dovwb:2,");
+        write_maildir_msg(&bridge.mail_dir, "cur", &fname, i, None)?;
+    }
+
+    let db = dir.join("meta.sqlite");
+    let writer = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+    let readers = StoreReaderPool::new(&db, 4);
+    let toml = format!(
+        concat!(
+            "[servers.dov-wb]\n",
+            "kind = \"imap\"\n",
+            "host = \"127.0.0.1\"\n",
+            "port = {}\n",
+            "tls = \"none\"\n",
+            "read_only = false\n"
+        ),
+        bridge.addr.port()
+    );
+    let cfg =
+        NnusConfig::parse_toml(&toml).map_err(|e| e.to_string())?;
+    let runtime = std::sync::Arc::new(NntpRuntime::new(cfg));
+    let resolved = resolve_imap_server(&runtime, "dov-wb", None)
+        .map_err(|e| e.to_string())?;
+    let sid = writer
+        .upsert_server_config(
+            "imap",
+            "dov-wb",
+            &resolved.redacted_config_json,
+        )
+        .map_err(|e| e.to_string())?;
+    sync_imap_active_list(&writer, sid, &resolved, None)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let inbox_gid = readers
+        .with_reader(|r| {
+            r.resolve_group_on_server("INBOX", Some("dov-wb"))
+        })
+        .map_err(|e| e.to_string())?
+        .ok_or("INBOX missing")?;
+    let rep = sync_imap_mailbox(
+        &writer, &readers, &resolved, None, inbox_gid, "INBOX", None,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    assert_eq!(rep.added, COUNT);
+
+    // Enqueue 1,000 `sync_oplog` mark entries (500 read + 500
+    // ticked) via single-writer catch-up + tick batch!
+    let all_rows = readers
+        .with_reader(|r| {
+            r.summary_window(inbox_gid, 0, (COUNT + 10) as i64)
+        })
+        .map_err(|e| e.to_string())?;
+    assert_eq!(all_rows.len(), COUNT);
+    let first_500: Vec<u32> =
+        all_rows[..500].iter().map(|r| r.aid as u32).collect();
+    let second_500: Vec<u32> =
+        all_rows[500..].iter().map(|r| r.aid as u32).collect();
+    writer
+        .apply_mark_batch(
+            inbox_gid,
+            first_500.clone(),
+            MarkAction::Read,
+        )
+        .map_err(|e| e.to_string())?;
+    writer
+        .apply_mark_batch(inbox_gid, second_500, MarkAction::Tick)
+        .map_err(|e| e.to_string())?;
+    let stats_before = readers
+        .with_reader(|r| r.oplog_stats())
+        .map_err(|e| e.to_string())?;
+    assert_eq!(stats_before.pending, COUNT);
+
+    // Hard gate: replay 1,000 IMAP `sync_oplog` entries against real
+    // rootless Dovecot 2.4.5 in `<= 5.0 s`!
+    let t0 = Instant::now();
+    let drain = drain_pending_oplog(
+        &runtime,
+        &writer,
+        &readers,
+        Some(inbox_gid),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let replay_secs = t0.elapsed().as_secs_f64();
+    assert_eq!(drain.rows_completed, COUNT);
+    assert_eq!(drain.rows_failed, 0);
+    eprintln!(
+        concat!(
+            "DOVECOT_1K_OPLOG_BENCH_JSON: ",
+            "{{\"entries\":{},\"replay_secs\":{:.4},",
+            "\"entries_per_sec\":{:.1}}}"
+        ),
+        drain.rows_completed,
+        replay_secs,
+        (drain.rows_completed as f64) / replay_secs.max(1e-6)
+    );
+    assert!(
+        replay_secs <= 5.0,
+        "1,000 IMAP oplog replay exceeded 5s gate: {replay_secs:.4}s"
+    );
+
+    // Verify real Dovecot writable MOVE, CREATE, RENAME, DELETE,
+    // EXPUNGE work cleanly end-to-end.
+    let ctx = TransferContext {
+        runtime: std::sync::Arc::clone(&runtime),
+        writer: writer.clone(),
+        reader_pool: readers.clone(),
+        data_dir: dir.join("data"),
+        persistent_dir: dir.join("data/persistent"),
+        cache_dir: dir.join("cache"),
+    };
+    let mv = execute_article_move(
+        &ctx,
+        inbox_gid,
+        &[Aid::new(i64::from(first_500[0]))],
+        "dov-wb:Archive",
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    assert_eq!(mv.count, 1);
+    let drain_mv = drain_pending_oplog(
+        &runtime,
+        &writer,
+        &readers,
+        Some(inbox_gid),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    assert_eq!(drain_mv.rows_completed, 1);
+
+    let cr = create_writable_group(&ctx, "dov-wb", "LabBox", None)
+        .await
+        .map_err(|e| e.to_string())?;
+    let rn = rename_writable_group(&ctx, cr.group_id, "LabBox2")
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(rn.name, "LabBox2");
+    let _ = expunge_writable_group(&ctx, inbox_gid)
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = delete_writable_group(&ctx, cr.group_id, false)
+        .await
+        .map_err(|e| e.to_string())?;
 
     writer.shutdown().map_err(|e| e.to_string())?;
     Ok(())

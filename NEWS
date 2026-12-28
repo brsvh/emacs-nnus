@@ -11,6 +11,19 @@ interfaces.
 
 ** Emacs frontend (nnus.el)
 
+*** Writable folder lifecycle ('G m/r/DEL/x', Browse '<delete>') and 'B *'.
+Added 14 non-blocking Gnus-aligned commands for writable IMAP, Maildir,
+and local archive groups: 'G m' ('nnus-group-make-group'), 'G r'
+('nnus-group-rename-group'), 'G DEL' / 'G <delete>'
+('nnus-group-delete-group', requiring double confirmation and 'C-u'
+for non-empty folders), 'G x' ('nnus-group-expunge-group'), Browse
+'<delete>' ('nnus-browse-delete-group'), and Summary 'B m' (move),
+'B c' (copy), 'B B' (crosspost), 'B DEL' / 'B <delete>' /
+'B <backspace>' (delete), 'B i' (import RFC 5322 file), and 'B I'
+(lightweight 'nnus-summary-create-mode' compose buffer with 'C-c C-c'
+submit and 'C-c C-k' cancel), all delegated seamlessly from
+'*nnus-article*'.
+
 *** Discover new IMAP mailboxes alongside NNTP groups ('F').
 Extended 'nnus-group-find-new-groups' ('F') in '*nnus-group*' to scan
 both configured 'nntp' and 'imap' servers for newly discovered
@@ -26,6 +39,21 @@ daemon discovers and polls the feed, refreshing '*nnus-group*'
 automatically when the background 'feed-poll' job completes.
 
 ** Daemon (nnusd) and storage engine
+
+*** Unified async IMAP & Maildir 'sync_oplog' write-back and mail expiry.
+Activated the 'sync_oplog' STRICT table (22 of 25 tables active) and
+added a background write-back drainer, seven new RPCs ('article.move',
+'article.copy', 'article.delete', 'group.create', 'group.rename',
+'group.delete', 'group.expunge'; 62 RPCs total), IMAP 'ReadWrite'
+typestate ('SELECT', 'UID STORE' with 'CONDSTORE' 'UNCHANGEDSINCE'
+conflict merging, 'UID MOVE' with 'UID COPY'+'UID EXPUNGE' fallback,
+'APPEND', 'CREATE', 'RENAME', 'DELETE', 'EXPUNGE'), and zero-unsafe
+Maildir write/rename/expunge operations preserving ':2,' prefix tokens
+and unknown lowercase flags.  Added 'J Y' ('sync-flags') oplog
+flushing, 'body_storage = "maildir"' managed Maildir archive storage
+with native Tantivy indexing, crash-safe cold/hot archiving into
+'.nnpk' 'Pool::Persistent', and opt-in writable mail 'E'-expiry
+('mail_expiry_target = "none"' by default).
 
 *** Read-only native IMAP incremental sync, IDLE push, and Gmail support.
 Added the zero-unsafe 'nnus-imap' crate implementing read-only
@@ -76,6 +104,14 @@ local '.nnpk' 'Pool::Persistent' without modifying the Maildir file,
 and 'M-*' releases the persistent copy back to Maildir.
 
 ** Control utility (nnusctl) and configuration
+
+*** 'nnusctl oplog' subcommands and writable server options.
+Added 'nnusctl oplog status' and 'nnusctl oplog flush' (supporting
+both live '--socket' IPC and offline '--db'/'--config' draining with
+'nnusd.lock' safety).  Added 'mail_expiry_target' (global, per-server,
+and per-Agent-category, defaulting to '"none"') and updated default
+'read_only' semantics so 'imap' and 'maildir' servers default to
+writable while 'nntp', 'rss', and 'smtp' remain read-only by default.
 
 *** IMAP server configuration and 'nnusctl' IMAP operations.
 Added IMAP-specific 'idle', 'idle_mailboxes', and 'idle_renew_secs'

@@ -206,6 +206,7 @@ pub(crate) struct WorkerHub {
     pub(crate) search_index: Arc<StdMutex<Option<Arc<SearchIndex>>>>,
     pub(crate) index_wakeup: Arc<(StdMutex<bool>, Condvar)>,
     pub(crate) oplog_wakeup: Arc<Notify>,
+    pub(crate) oplog_drain_lock: Arc<AsyncMutex<()>>,
     pub(crate) shutdown_flag: Arc<AtomicBool>,
     pub(crate) maint_tx:
         StdMutex<Option<std::sync::mpsc::SyncSender<MaintTask>>>,
@@ -225,6 +226,7 @@ impl WorkerHub {
                 Condvar::new(),
             )),
             oplog_wakeup: Arc::new(Notify::new()),
+            oplog_drain_lock: Arc::new(AsyncMutex::new(())),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
             maint_tx: StdMutex::new(maint_tx),
         }

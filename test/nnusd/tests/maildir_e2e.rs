@@ -94,7 +94,8 @@ fn maildir_server_browse_sync_relocate_persist_expire_and_search()
             "[servers.local-mail]\n",
             "kind = \"maildir\"\n",
             "path = \"{}\"\n",
-            "layout = \"auto\"\n"
+            "layout = \"auto\"\n",
+            "read_only = true\n"
         ),
         md_root.display()
     );
