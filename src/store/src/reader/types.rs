@@ -720,6 +720,36 @@ pub struct MaildirEntryRow {
     pub mtime_ns: i64,
 }
 
+/// Lightweight primary-key snapshot of `article.loc` and
+/// `article.bytes` for fast [`crate::StoreReader::article_loc_hint`]
+/// lookups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArticleLocHint {
+    /// Current `.nnpk` location when stored in a packfile.
+    pub loc: Option<PackLoc>,
+    /// Recorded raw byte size hint, if known.
+    pub bytes: Option<u64>,
+}
+
+/// Lightweight `maildir_entry` lookup row returned by
+/// [`crate::StoreReader::maildir_entry_hit_for_aid`] without joining
+/// server or folder-state tables.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaildirEntryHit {
+    /// Group identifier (`group_info.id`).
+    pub group_id: GroupId,
+    /// Active group epoch.
+    pub epoch: Epoch,
+    /// Article number inside `(group_id, epoch)`.
+    pub artnum: u32,
+    /// Subdirectory (`"cur"` or `"new"`).
+    pub subdir: String,
+    /// Cached Maildir filename.
+    pub filename: String,
+    /// Prefix before `:2,` for `ENOENT` relocation.
+    pub base_prefix: String,
+}
+
 /// Resolved Maildir message location joined with server config and
 /// folder relative path for `BodyResolver`.
 #[derive(Debug, Clone, PartialEq, Eq)]

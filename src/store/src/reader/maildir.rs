@@ -21,8 +21,9 @@ use rusqlite::OptionalExtension;
 
 use super::StoreReader;
 use super::types::{
-    BodyLocator, GroupExportEntry, MaildirBodyLocation,
-    MaildirEntryRow, MaildirFolderStateRow,
+    ArticleLocHint, BodyLocator, GroupExportEntry,
+    MaildirBodyLocation, MaildirEntryHit, MaildirEntryRow,
+    MaildirFolderStateRow,
 };
 use crate::StoreError;
 use crate::marks::ArticleMark;
@@ -98,6 +99,97 @@ impl StoreReader {
             });
         }
         Ok(out)
+    }
+
+    /// Fast primary-key lookup of `(article.loc, article.bytes)`
+    /// without loading full header metadata or parent chains.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn article_loc_hint(
+        &self,
+        aid: Aid,
+    ) -> Result<Option<ArticleLocHint>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT loc, bytes FROM article WHERE id = ?1",
+        )?;
+        let row: Option<(Option<i64>, Option<i64>)> = stmt
+            .query_row([aid.get()], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        Ok(row.map(|(raw_loc, raw_bytes)| ArticleLocHint {
+            loc: raw_loc.and_then(|v| PackLoc::from_raw(v).ok()),
+            bytes: raw_bytes.and_then(|b| u64::try_from(b).ok()),
+        }))
+    }
+
+    /// Fast index-only lookup of the first `maildir_entry` row for
+    /// `aid` via `maildir_entry_aid` without joining server or folder
+    /// metadata tables.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn maildir_entry_hit_for_aid(
+        &self,
+        aid: Aid,
+    ) -> Result<Option<MaildirEntryHit>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(concat!(
+            "SELECT grp, epoch, artnum, subdir, filename, ",
+            "base_prefix ",
+            "FROM maildir_entry WHERE aid = ?1 LIMIT 1"
+        ))?;
+        let row = stmt
+            .query_row([aid.get()], |r| {
+                let artnum_i64: i64 = r.get(2)?;
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    artnum_i64,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })
+            .optional()?;
+        Ok(row.and_then(
+            |(grp, ep, artnum_i64, subdir, filename, base_prefix)| {
+                let artnum = u32::try_from(artnum_i64).ok()?;
+                Some(MaildirEntryHit {
+                    group_id: GroupId::new(grp),
+                    epoch: Epoch::new(ep),
+                    artnum,
+                    subdir,
+                    filename,
+                    base_prefix,
+                })
+            },
+        ))
+    }
+
+    /// Return `(server.config, maildir_folder_state.rel_path)` for
+    /// `group_id` so callers can cache resolved Maildir folder paths
+    /// per group.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn maildir_folder_root_info(
+        &self,
+        group_id: GroupId,
+    ) -> Result<Option<(String, String)>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(concat!(
+            "SELECT s.config, mfs.rel_path ",
+            "FROM maildir_folder_state mfs ",
+            "JOIN group_info g ON g.id = mfs.grp ",
+            "JOIN server s ON s.id = g.server ",
+            "WHERE mfs.grp = ?1"
+        ))?;
+        Ok(stmt
+            .query_row([group_id.get()], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?)
     }
 
     /// Return `true` if `aid` is currently backed by at least one

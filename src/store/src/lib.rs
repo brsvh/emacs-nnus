@@ -68,18 +68,18 @@ pub use marks::{
     serialize_bitmap,
 };
 pub use reader::{
-    AgentFetchCandidate, ArticleLocRow, ArticleOrigin, ArticleRecord,
-    BodyLocator, BrowseGroupPage, BrowseGroupRow, DbStats,
-    ExpiryCandidateRow, FetchSelector, GlobalMarkCounts,
-    GroupDescription, GroupEpochInfo, GroupExportEntry, GroupSummary,
-    GroupSyncState, GroupSyncTarget, GroupViewMeta, GroupWireRow,
-    IndexArticleRow, IndexQueueEntry, IndexQueueStats,
-    MaildirBodyLocation, MaildirEntryRow, MaildirFolderStateRow,
-    MessageLookup, PackFileLocation, PackRow, PendingBodyTarget,
-    PrimaryGroupInfo, ReferArticleInfo, ReferServerRow, ServerRow,
-    SparseCandidate, StoreReader, StoreReaderPool, SummaryRow,
-    TableStat, TopicMemberRecord, TopicRecord, TopicWireList,
-    VerifyReport,
+    AgentFetchCandidate, ArticleLocHint, ArticleLocRow,
+    ArticleOrigin, ArticleRecord, BodyLocator, BrowseGroupPage,
+    BrowseGroupRow, DbStats, ExpiryCandidateRow, FetchSelector,
+    GlobalMarkCounts, GroupDescription, GroupEpochInfo,
+    GroupExportEntry, GroupSummary, GroupSyncState, GroupSyncTarget,
+    GroupViewMeta, GroupWireRow, IndexArticleRow, IndexQueueEntry,
+    IndexQueueStats, MaildirBodyLocation, MaildirEntryHit,
+    MaildirEntryRow, MaildirFolderStateRow, MessageLookup,
+    PackFileLocation, PackRow, PendingBodyTarget, PrimaryGroupInfo,
+    ReferArticleInfo, ReferServerRow, ServerRow, SparseCandidate,
+    StoreReader, StoreReaderPool, SummaryRow, TableStat,
+    TopicMemberRecord, TopicRecord, TopicWireList, VerifyReport,
 };
 pub use recovery::RecoveryReport;
 pub use schema::{

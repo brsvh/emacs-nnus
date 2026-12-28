@@ -36,17 +36,18 @@ use crate::StoreError;
 use crate::schema::apply_pragmas;
 
 pub use types::{
-    AgentFetchCandidate, ArticleLocRow, ArticleOrigin, ArticleRecord,
-    BodyLocator, BrowseGroupPage, BrowseGroupRow, DbStats,
-    ExpiryCandidateRow, FetchSelector, GlobalMarkCounts,
-    GroupDescription, GroupEpochInfo, GroupExportEntry, GroupSummary,
-    GroupSyncState, GroupSyncTarget, GroupViewMeta, GroupWireRow,
-    IndexArticleRow, IndexQueueEntry, IndexQueueStats,
-    MaildirBodyLocation, MaildirEntryRow, MaildirFolderStateRow,
-    MessageLookup, PackFileLocation, PackRow, PendingBodyTarget,
-    PrimaryGroupInfo, ReferArticleInfo, ReferServerRow, ServerRow,
-    SparseCandidate, SummaryRow, TableStat, TopicMemberRecord,
-    TopicRecord, TopicWireList, VerifyReport,
+    AgentFetchCandidate, ArticleLocHint, ArticleLocRow,
+    ArticleOrigin, ArticleRecord, BodyLocator, BrowseGroupPage,
+    BrowseGroupRow, DbStats, ExpiryCandidateRow, FetchSelector,
+    GlobalMarkCounts, GroupDescription, GroupEpochInfo,
+    GroupExportEntry, GroupSummary, GroupSyncState, GroupSyncTarget,
+    GroupViewMeta, GroupWireRow, IndexArticleRow, IndexQueueEntry,
+    IndexQueueStats, MaildirBodyLocation, MaildirEntryHit,
+    MaildirEntryRow, MaildirFolderStateRow, MessageLookup,
+    PackFileLocation, PackRow, PendingBodyTarget, PrimaryGroupInfo,
+    ReferArticleInfo, ReferServerRow, ServerRow, SparseCandidate,
+    SummaryRow, TableStat, TopicMemberRecord, TopicRecord,
+    TopicWireList, VerifyReport,
 };
 
 /// Read-only WAL handle to `meta.sqlite`.

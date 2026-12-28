@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 
-use nnus_core::{Aid, PackId, PackLoc, expand_tilde_path};
+use nnus_core::{Aid, GroupId, PackId, PackLoc, expand_tilde_path};
 use nnus_index::RawBodyReader;
 use nnus_maildir::{
     MaildirError, MaildirSubdir, ReadMessageOutcome,
@@ -29,8 +29,8 @@ use nnus_maildir::{
 };
 use nnus_pack::{PackDict, PackReader};
 use nnus_store::{
-    IndexArticleRow, MaildirBodyLocation, MaildirEntryRefresh,
-    StoreReader, StoreWriter,
+    IndexArticleRow, MaildirBodyLocation, MaildirEntryHit,
+    MaildirEntryRefresh, StoreReader, StoreWriter,
 };
 
 use crate::SyncError;
@@ -42,6 +42,7 @@ const MAX_CACHED_PACK_READERS: usize = 16;
 /// (`maildir_entry`) with lock-free `ENOENT` prefix relocation.
 pub struct BodyResolver {
     pack_readers: HashMap<u32, PackReader>,
+    folder_paths: HashMap<i64, PathBuf>,
     writer: Option<StoreWriter>,
 }
 
@@ -49,6 +50,7 @@ impl fmt::Debug for BodyResolver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BodyResolver")
             .field("cached_packs", &self.pack_readers.len())
+            .field("cached_folders", &self.folder_paths.len())
             .field("has_writer", &self.writer.is_some())
             .finish()
     }
@@ -67,6 +69,7 @@ impl BodyResolver {
     pub fn new() -> Self {
         Self {
             pack_readers: HashMap::new(),
+            folder_paths: HashMap::new(),
             writer: None,
         }
     }
@@ -78,6 +81,7 @@ impl BodyResolver {
     pub fn with_writer(writer: StoreWriter) -> Self {
         Self {
             pack_readers: HashMap::new(),
+            folder_paths: HashMap::new(),
             writer: Some(writer),
         }
     }
@@ -128,12 +132,11 @@ impl BodyResolver {
         aid: Aid,
         size_hint: Option<u64>,
     ) -> Result<Option<Vec<u8>>, SyncError> {
-        let rec = store.article_record(aid)?;
-        let Some(rec) = rec else {
+        let Some(hint_row) = store.article_loc_hint(aid)? else {
             return Ok(None);
         };
-        let hint = size_hint.or(rec.bytes);
-        self.read_raw_with_loc(store, aid, rec.loc, hint)
+        let hint = size_hint.or(hint_row.bytes);
+        self.read_raw_with_loc(store, aid, hint_row.loc, hint)
     }
 
     /// Read raw RFC 5322 bytes for `aid` when `article.loc` is
@@ -155,13 +158,100 @@ impl BodyResolver {
                 self.read_from_pack(store, pack_loc, size_hint)?;
             return Ok(Some(raw));
         }
-        let md_locs = store.maildir_body_locations_for_aid(aid)?;
-        for md in md_locs {
-            if let Some(raw) = self.read_from_maildir(&md)? {
+        // Fast path: index-only `maildir_entry` lookup + cached
+        // per-group folder path (avoids 4-table JOIN and JSON/tilde
+        // parsing on hot random reads and Tantivy bulk indexing).
+        if let Some(hit) = store.maildir_entry_hit_for_aid(aid)? {
+            if let Some(raw) =
+                self.read_from_maildir_hit(store, &hit)?
+            {
                 return Ok(Some(raw));
+            }
+            // Fallback across any remaining Maildir folders holding
+            // the same Message-ID.
+            let md_locs =
+                store.maildir_body_locations_for_aid(aid)?;
+            for md in md_locs {
+                if md.group_id == hit.group_id
+                    && md.artnum == hit.artnum
+                {
+                    continue;
+                }
+                if let Some(raw) = self.read_from_maildir(&md)? {
+                    return Ok(Some(raw));
+                }
             }
         }
         Ok(None)
+    }
+
+    fn cached_folder_path(
+        &mut self,
+        store: &StoreReader,
+        group_id: GroupId,
+    ) -> Result<Option<PathBuf>, SyncError> {
+        if let Some(p) = self.folder_paths.get(&group_id.get()) {
+            return Ok(Some(p.clone()));
+        }
+        let Some((cfg_json, rel_path)) =
+            store.maildir_folder_root_info(group_id)?
+        else {
+            return Ok(None);
+        };
+        let Some(resolved) =
+            Self::resolve_maildir_folder_path(&cfg_json, &rel_path)
+        else {
+            return Ok(None);
+        };
+        self.folder_paths.insert(group_id.get(), resolved.clone());
+        Ok(Some(resolved))
+    }
+
+    fn read_from_maildir_hit(
+        &mut self,
+        store: &StoreReader,
+        hit: &MaildirEntryHit,
+    ) -> Result<Option<Vec<u8>>, SyncError> {
+        let Some(folder_path) =
+            self.cached_folder_path(store, hit.group_id)?
+        else {
+            return Ok(None);
+        };
+        let Some(subdir) =
+            MaildirSubdir::from_str_subdir(&hit.subdir)
+        else {
+            return Ok(None);
+        };
+        match read_message_with_relocate(
+            &folder_path,
+            subdir,
+            &hit.filename,
+            &hit.base_prefix,
+        ) {
+            Ok(ReadMessageOutcome::Direct(raw)) => Ok(Some(raw)),
+            Ok(ReadMessageOutcome::Relocated(rel)) => {
+                if let Some(ref writer) = self.writer {
+                    let uid_i64 =
+                        rel.uid.and_then(|u| i64::try_from(u).ok());
+                    let _ = writer.refresh_maildir_entry_location(
+                        MaildirEntryRefresh {
+                            group_id: hit.group_id,
+                            epoch: hit.epoch,
+                            artnum: hit.artnum,
+                            subdir: rel.subdir.as_str().to_owned(),
+                            filename: rel.filename,
+                            uid: uid_i64,
+                            disk_flags: rel.disk_flags,
+                            size: rel.size,
+                            mtime_ns: rel.mtime_ns,
+                        },
+                    );
+                }
+                Ok(Some(rel.bytes))
+            }
+            Err(MaildirError::EntryNotFound { .. }) => Ok(None),
+            Err(err) => Err(SyncError::Maildir(err)),
+        }
     }
 
     fn read_from_pack(
