@@ -355,14 +355,14 @@
        (should (equal got-blob (unibyte-string)))))))
 
 (ert-deftest nnus-ipc-wait-policy-and-job-tracker-p ()
-  "Verify `nnus-remote-wait-policy' and job tracker callbacks and quit."
-  (let ((nnus-remote-wait-policy 'non-blocking))
+  "Verify `nnus-ipc-remote-wait-policy' and job tracker callbacks."
+  (let ((nnus-ipc-remote-wait-policy 'non-blocking))
     (should-not (nnus-ipc-should-wait-p t t))
     (should-not (nnus-ipc-should-wait-p nil t)))
-  (let ((nnus-remote-wait-policy 'wait-empty))
+  (let ((nnus-ipc-remote-wait-policy 'wait-empty))
     (should (nnus-ipc-should-wait-p nil t))
     (should-not (nnus-ipc-should-wait-p t nil)))
-  (let ((nnus-remote-wait-policy 'wait-explicit))
+  (let ((nnus-ipc-remote-wait-policy 'wait-explicit))
     (should (nnus-ipc-should-wait-p t nil))
     (should-not (nnus-ipc-should-wait-p nil t)))
   ;; Job completion fires off-filter callback and satisfies waiter.

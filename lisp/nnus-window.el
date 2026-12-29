@@ -39,6 +39,8 @@
 Used by `nnus-window-open-role' when arranging the group and
 summary/article panes side by side."
   :type 'integer
+  :set (lambda (sym val)
+         (nnus-util-set-integer-range sym val 10))
   :group 'nnus-window)
 
 (defcustom nnus-window-refresh-delay 0.1
@@ -46,6 +48,8 @@ summary/article panes side by side."
 Multiple daemon push events arriving within this window collapse into
 a single anchor-preserving `textui-refresh' to keep typing responsive."
   :type 'number
+  :set (lambda (sym val)
+         (nnus-util-set-number-min sym val 0))
   :group 'nnus-window)
 
 (defvar nnus-window--saved-config nil

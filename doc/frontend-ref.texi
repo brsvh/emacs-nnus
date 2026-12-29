@@ -725,7 +725,7 @@ group at point.
 @item C-c C-s
 @kindex C-c C-s @r{(Group)}
 @code{nnus-group-sort-groups} --- Sort all groups using
-@code{nnus-group-sort-default}.
+@code{nnus-group-default-sort}.
 
 @item C-c C-x
 @kindex C-c C-x @r{(Group)}
@@ -819,7 +819,7 @@ target groups by rank with ARG.
 @item G P s
 @kindex G P s @r{(Group)}
 @code{nnus-group-sort-selected-groups} --- Sort process/prefix target
-groups using @code{nnus-group-sort-default}.
+groups using @code{nnus-group-default-sort}.
 
 @item G P u
 @kindex G P u @r{(Group)}
@@ -859,7 +859,7 @@ unprefixed real name (REVERSE with prefix).
 @item G S s
 @kindex G S s @r{(Group)}
 @code{nnus-group-sort-groups} --- Sort all groups using
-@code{nnus-group-sort-default}.
+@code{nnus-group-default-sort}.
 
 @item G S u
 @kindex G S u @r{(Group)}
@@ -1323,7 +1323,7 @@ topic by rank (REVERSE prefix).
 @item T S s
 @kindex T S s @r{(Topic)}
 @code{nnus-topic-sort-groups} --- Sort groups in the current topic using
-@code{nnus-group-sort-default}.
+@code{nnus-group-default-sort}.
 
 @item T S u
 @kindex T S u @r{(Topic)}
@@ -3036,7 +3036,7 @@ for ARG in Unix mbox format to FILENAME.
 @item O o
 @kindex O o @r{(Summary)}
 @code{nnus-summary-save-article} --- Save Process/Prefix articles for
-ARG using @code{nnus-default-article-saver}.
+ARG using @code{nnus-summary-default-saver}.
 
 @item O p
 @kindex O p @r{(Summary)}
@@ -3645,7 +3645,7 @@ article in @code{*nnus-summary*}.
 @item o
 @kindex o @r{(Summary)}
 @code{nnus-summary-save-article} --- Save Process/Prefix articles for
-ARG using @code{nnus-default-article-saver}.
+ARG using @code{nnus-summary-default-saver}.
 
 @item p
 @kindex p @r{(Summary)}
@@ -4936,7 +4936,7 @@ Select the current group ephemerally without updating marks.
 Set subscription LEVEL (1-9) on process/prefix target groups.
 
 @item nnus-group-sort-groups
-Sort all groups using @code{nnus-group-sort-default}.
+Sort all groups using @code{nnus-group-default-sort}.
 
 @item nnus-group-sort-groups-by-alphabet
 Sort all groups alphabetically by name (REVERSE with prefix).
@@ -4957,7 +4957,7 @@ Sort all groups by unprefixed real name (REVERSE with prefix).
 Sort all groups by unread count (REVERSE with prefix).
 
 @item nnus-group-sort-selected-groups
-Sort process/prefix target groups using @code{nnus-group-sort-default}.
+Sort process/prefix target groups using @code{nnus-group-default-sort}.
 
 @item nnus-group-sort-selected-groups-by-alphabet
 Sort process/prefix target groups alphabetically with ARG.
@@ -5741,7 +5741,7 @@ Force threading on and rethread the current article's thread
 
 @item nnus-summary-save-article
 Save Process/Prefix articles for ARG using
-@code{nnus-default-article-saver}.
+@code{nnus-summary-default-saver}.
 
 @item nnus-summary-save-article-body-file
 Append Process/Prefix article bodies for ARG to FILENAME.
@@ -5968,7 +5968,7 @@ Toggle fold when on a topic header, or select the group at point.
 Expand (show) the current topic.
 
 @item nnus-topic-sort-groups
-Sort groups in the current topic using @code{nnus-group-sort-default}.
+Sort groups in the current topic using @code{nnus-group-default-sort}.
 
 @item nnus-topic-sort-groups-by-alphabet
 Sort groups in the current topic alphabetically (REVERSE prefix).
@@ -6061,14 +6061,14 @@ Display the nnus version string in the echo area.
   The three options below complement the per-chapter @code{@@defopt}
 definitions elsewhere in this manual:
 
-@defopt nnus-refer-thread-limit
+@defopt nnus-summary-refer-thread-limit
 Maximum number of articles fetched by @code{nnus-summary-refer-thread}.
 Set to t for no practical limit.
 Default: @code{500}. Group: @code{nnus-summary}
 (@file{nnus-summary.el}).
 @end defopt
 
-@defopt nnus-refer-thread-use-search
+@defopt nnus-summary-refer-thread-use-search
 When non-nil, @code{A T} includes thread replies across the server. A
 non-numeric prefix argument (@code{C-u A T}) toggles this choice for the
 current invocation.
@@ -6083,7 +6083,7 @@ anchor-preserving @code{textui-refresh} to keep typing responsive.
 Default: @code{0.1}. Group: @code{nnus-window} (@file{nnus-window.el}).
 @end defopt
 
-  Complete index of all 47 user options with their default values
+  Complete index of all 45 user options with their default values
 and owning customization groups:
 
 @table @code
@@ -6122,7 +6122,7 @@ start folded.
 Default @code{nil} (group @code{nnus-article}, @file{nnus-article.el}).
 When non-nil, use proportional fonts for rendered HTML prose.
 
-@item nnus-article-save-directory
+@item nnus-mime-save-directory
 Default @code{nil} (group @code{nnus-mime}, @file{nnus-mime.el}).
 Default directory when saving articles or MIME parts.
 
@@ -6135,14 +6135,15 @@ diffs.
 Default @code{nil} (group @code{nnus-article}, @file{nnus-article.el}).
 When non-nil, permanently display all RFC 5322 headers (@code{W v}).
 
-@item nnus-auto-select-first
+@item nnus-summary-auto-select-first
 Default @code{t} (group @code{nnus-summary}, @file{nnus-summary.el}).
 When non-nil, entering a group with @code{SPC} opens the first unread.
 
-@item nnus-auto-select-next
-Default @code{t} (group @code{nnus-summary}, @file{nnus-summary.el}).
-When non-nil, @code{SPC} at the end of an article selects the next
-unread.
+@item nnus-summary-end-of-article-action
+Default @code{'next-unread} (group @code{nnus-summary},
+@file{nnus-summary.el}). Action when paging past the end of an article
+with @code{SPC}: @code{next-unread}, @code{next-article}, or
+@code{stop}.
 
 @item nnus-browse-foreign-retention
 Default @code{'on-exit} (group @code{nnus-server},
@@ -6161,7 +6162,7 @@ file path of the @code{nnusctl} control executable.
 Default @code{"nnusd"} (group @code{nnus}, @file{nnus.el}). Name or file
 path of the @code{nnusd} daemon executable.
 
-@item nnus-default-article-saver
+@item nnus-summary-default-saver
 Default @code{#'nnus-summary-save-article-mail} (group
 @code{nnus-summary}, @file{nnus-summary.el}). Default article saver
 function called by @code{o} and @code{O o}.
@@ -6170,12 +6171,12 @@ function called by @code{o} and @code{O o}.
 Default @code{nil} (group @code{nnus}, @file{nnus-util.el}). When
 non-nil, skip confirmation prompts for destructive actions.
 
-@item nnus-group-bogus-cache-seconds
+@item nnus-server-bogus-cache-seconds
 Default @code{300} (group @code{nnus-server}, @file{nnus-server.el}).
 Maximum cache age in seconds reused by
 @code{nnus-group-check-bogus-groups}.
 
-@item nnus-group-bogus-confirm-policy
+@item nnus-server-bogus-confirm-policy
 Default @code{'focused} (group @code{nnus-server},
 @file{nnus-server.el}). Confirmation policy when
 @code{nnus-group-check-bogus-groups} finds hits.
@@ -6192,12 +6193,12 @@ Default maximum subscription level listed in @code{*nnus-group*}.
 Default @code{t} (group @code{nnus-group}, @file{nnus-group.el}). When
 non-nil, display group descriptions when window width allows.
 
-@item nnus-group-sort-default
-Default @code{"alphabet"} (group @code{nnus-group},
+@item nnus-group-default-sort
+Default @code{'alphabet} (group @code{nnus-group},
 @file{nnus-group.el}). Default sort key used by
 @code{nnus-group-sort-groups}.
 
-@item nnus-interactive-catchup
+@item nnus-summary-confirm-catchup
 Default @code{t} (group @code{nnus-summary}, @file{nnus-summary.el}).
 When non-nil, ask confirmation before catching up a whole group.
 
@@ -6209,11 +6210,11 @@ non-nil, start @code{nnusd} automatically if the socket is absent.
 Default @code{60.0} (group @code{nnus-ipc}, @file{nnus-ipc.el}). Default
 timeout in seconds for synchronous @code{nnusd} RPC calls.
 
-@item nnus-large-ephemeral-newsgroup
+@item nnus-summary-large-ephemeral-threshold
 Default @code{200} (group @code{nnus-summary}, @file{nnus-summary.el}).
 Article count threshold for prompting on ephemeral group entry.
 
-@item nnus-large-newsgroup
+@item nnus-summary-large-group-threshold
 Default @code{200} (group @code{nnus-summary}, @file{nnus-summary.el}).
 Article count threshold above which entering a group prompts.
 
@@ -6221,28 +6222,24 @@ Article count threshold above which entering a group prompts.
 Default @code{nil} (group @code{nnus-mime}, @file{nnus-mime.el}).
 Optional external viewer command for MIME parts (@code{K e}).
 
-@item nnus-paging-select-next
-Default @code{t} (group @code{nnus-summary}, @file{nnus-summary.el}).
-When non-nil, paging past the end of an article moves to the next.
-
-@item nnus-process-mark-toggle
+@item nnus-summary-process-mark-toggle
 Default @code{nil} (group @code{nnus-summary}, @file{nnus-summary.el}).
 When non-nil, @code{#} toggles an existing process mark off.
 
-@item nnus-refer-thread-limit
+@item nnus-summary-refer-thread-limit
 Default @code{500} (group @code{nnus-summary}, @file{nnus-summary.el}).
 Maximum number of articles fetched by @code{nnus-summary-refer-thread}.
 
-@item nnus-refer-thread-use-search
+@item nnus-summary-refer-thread-use-search
 Default @code{nil} (group @code{nnus-summary}, @file{nnus-summary.el}).
 When non-nil, @code{A T} includes thread replies across the server.
 
-@item nnus-remote-wait-policy
+@item nnus-ipc-remote-wait-policy
 Default @code{'non-blocking} (group @code{nnus-ipc},
 @file{nnus-ipc.el}). Frontend wait behavior for background remote
 @code{nnusd} jobs.
 
-@item nnus-socket-file
+@item nnus-ipc-socket-file
 Default @code{nil} (group @code{nnus-ipc}, @file{nnus-ipc.el}). Explicit
 file name of the @code{nnusd} Unix domain socket.
 
@@ -6275,11 +6272,7 @@ Default @code{nil} (group @code{nnus-summary}, @file{nnus-summary.el}).
 Default shell command used by @code{nnus-summary-pipe-output}
 (@code{|}).
 
-@item nnus-summary-stop-at-end-of-message
-Default @code{nil} (group @code{nnus-summary}, @file{nnus-summary.el}).
-When non-nil, @code{SPC} stops at end of message instead of advancing.
-
-@item nnus-thread-hide-killed
+@item nnus-summary-hide-killed-threads
 Default @code{t} (group @code{nnus-summary}, @file{nnus-summary.el}).
 When non-nil, @code{T k} hides killed or expirable subthreads.
 

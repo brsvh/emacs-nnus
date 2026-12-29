@@ -368,8 +368,8 @@ never stall the Emacs user interface:
 @itemize @bullet
 @item
 @strong{Emacs event loop:} Under the default @code{non-blocking}
-@code{nnus-remote-wait-policy}, network-touching commands return to the
-Emacs event loop immediately and update views via asynchronous
+@code{nnus-ipc-remote-wait-policy}, network-touching commands return
+to the Emacs event loop immediately and update views via asynchronous
 @code{nnus-ipc-call-async} callbacks (always detached from the process
 filter via @code{(run-at-time 0 nil ...)} to prevent nested
 re-entrancy deadlocks).  Synchronous @code{nnus-ipc-call} asserts

@@ -87,10 +87,10 @@
            (sock (expand-file-name "nnusd.sock" dir))
            (tsv (expand-file-name "seed.tsv" dir))
            (process-environment (nnus-test-sandbox-env dir))
-           (nnus-socket-file sock)
+           (nnus-ipc-socket-file sock)
            (nnus-ipc-auto-start nil)
-           (nnus-large-newsgroup nil)
-           (nnus-large-ephemeral-newsgroup nil)
+           (nnus-summary-large-group-threshold nil)
+           (nnus-summary-large-ephemeral-threshold nil)
            (daemon nil))
       (unwind-protect
           (progn

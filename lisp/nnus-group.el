@@ -91,6 +91,8 @@
 (defcustom nnus-group-default-level 5
   "Default maximum subscription level listed in `*nnus-group*'."
   :type 'integer
+  :set (lambda (sym val)
+         (nnus-util-set-integer-range sym val 1 9))
   :group 'nnus-group)
 
 (defcustom nnus-group-show-descriptions t
@@ -98,14 +100,19 @@
   :type 'boolean
   :group 'nnus-group)
 
-(defcustom nnus-group-sort-default "alphabet"
+(defcustom nnus-group-default-sort 'alphabet
   "Default sort key used by `nnus-group-sort-groups'."
-  :type '(choice (const "alphabet")
-                 (const "real-name")
-                 (const "unread")
-                 (const "level")
-                 (const "method")
-                 (const "rank"))
+  :type '(choice (const :tag "Alphabetical" alphabet)
+                 (const :tag "Real name" real-name)
+                 (const :tag "Unread count" unread)
+                 (const :tag "Level" level)
+                 (const :tag "Method" method)
+                 (const :tag "Rank" rank)
+                 (const :tag "Score" score))
+  :set (lambda (sym val)
+         (nnus-util-set-choice
+          sym val
+          '(alphabet real-name unread level method rank score)))
   :group 'nnus-group)
 
 (defcustom nnus-group-confirm-clear-data t
@@ -1116,7 +1123,8 @@ fetches the oldest N articles."
   "Read news in the newsgroup at point.
 Prefix argument ALL follows the same rules as
 `nnus-group-select-group'.  Unless NO-ARTICLE is non-nil, auto-select
-the first unread article when `nnus-auto-select-first' is non-nil."
+the first unread article when `nnus-summary-auto-select-first' is
+non-nil."
   (interactive "P")
   (let ((row (nnus-group--row-at-point)))
     (unless row
@@ -1124,8 +1132,8 @@ the first unread article when `nnus-auto-select-first' is non-nil."
     (nnus-group--open-row-summary
      row all nil t
      (and (not no-article)
-          (if (boundp 'nnus-auto-select-first)
-              nnus-auto-select-first
+          (if (boundp 'nnus-summary-auto-select-first)
+              nnus-summary-auto-select-first
             t)))))
 
 (defun nnus-group-visible-select-group (&optional all)
@@ -1655,16 +1663,17 @@ Optional KEEP-GID preserves cursor position on that group."
       (nnus-group-apply-order order gid))))
 
 (defun nnus-group--sort-by (by reverse &optional selected-only arg)
-  "Sort groups by key string BY, reversing when REVERSE is non-nil.
+  "Sort groups by key BY (symbol or string), reversing when REVERSE.
 When SELECTED-ONLY is non-nil, restrict sorting to process/prefix
 target groups resolved with ARG."
-  (let* ((targets (when selected-only
+  (let* ((key (if (symbolp by) (symbol-name by) by))
+         (targets (when selected-only
                     (nnus-group-work-groups arg)))
          (params (if targets
-                     (list :by by
+                     (list :by key
                            :reverse (if reverse t :false)
                            :targets (vconcat targets))
-                   (list :by by
+                   (list :by key
                          :reverse (if reverse t :false))))
          (res (car (nnus-ipc-call "group.sort" params)))
          (order (plist-get res :rows)))
@@ -1675,13 +1684,13 @@ target groups resolved with ARG."
              (if targets
                  (format "%d selected groups" (length targets))
                "groups")
-             by (if reverse " (reversed)" ""))))
+             key (if reverse " (reversed)" ""))))
 
 (defun nnus-group-sort-groups (&optional reverse)
-  "Sort all groups using `nnus-group-sort-default'.
+  "Sort all groups using `nnus-group-default-sort'.
 With prefix argument REVERSE, invert the sort order."
   (interactive "P")
-  (nnus-group--sort-by nnus-group-sort-default reverse nil))
+  (nnus-group--sort-by nnus-group-default-sort reverse nil))
 
 (defun nnus-group-sort-groups-by-alphabet (&optional reverse)
   "Sort all groups alphabetically by name (REVERSE with prefix)."
@@ -1714,10 +1723,10 @@ With prefix argument REVERSE, invert the sort order."
   (nnus-group--sort-by "rank" reverse nil))
 
 (defun nnus-group-sort-selected-groups (&optional arg)
-  "Sort process/prefix target groups using `nnus-group-sort-default'.
+  "Sort process/prefix target groups using `nnus-group-default-sort'.
 Optional prefix ARG selects target groups or reverses when raw."
   (interactive "P")
-  (nnus-group--sort-by nnus-group-sort-default nil t arg))
+  (nnus-group--sort-by nnus-group-default-sort nil t arg))
 
 (defun nnus-group-sort-selected-groups-by-alphabet (&optional arg)
   "Sort process/prefix target groups alphabetically with ARG."

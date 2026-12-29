@@ -319,10 +319,8 @@
   "Verify `SPC' auto-next, history, cold async discard, and search."
   (let* ((orig-alist display-buffer-alist)
          (nnus-window--saved-config nil)
-         (nnus-remote-wait-policy 'non-blocking)
-         (nnus-auto-select-next t)
-         (nnus-paging-select-next t)
-         (nnus-summary-stop-at-end-of-message nil)
+         (nnus-ipc-remote-wait-policy 'non-blocking)
+         (nnus-summary-end-of-article-action 'next-unread)
          (rows (vector
                 (vector 101 0 0
                         (logior nnus-mflag-unread
@@ -419,7 +417,7 @@
                 (should (search-forward "Message-ID:" nil t)))
               ;; `M-s M-s` from row 0 locates MAGIC-TOKEN in aid 102.
               (nnus-summary-beginning-of-buffer)
-              (let ((nnus-remote-wait-policy 'wait-explicit))
+              (let ((nnus-ipc-remote-wait-policy 'wait-explicit))
                 (nnus-summary-search-article-forward "MAGIC-TOKEN"))
               (should (= nnus-summary--current-article 102))
               ;; Cold article 103 uses non-blocking async; switching
@@ -470,9 +468,9 @@
              (sock (expand-file-name "nnusd.sock" dir))
              (db (expand-file-name "meta.sqlite" dir))
              (tsv (expand-file-name "seed.tsv" dir))
-             (nnus-socket-file sock)
-             (nnus-large-newsgroup nil)
-             (nnus-remote-wait-policy 'wait-explicit)
+             (nnus-ipc-socket-file sock)
+             (nnus-summary-large-group-threshold nil)
+             (nnus-ipc-remote-wait-policy 'wait-explicit)
              (orig-alist display-buffer-alist)
              (nnus-window--saved-config nil)
              (process-environment (nnus-test-sandbox-env dir))
@@ -791,9 +789,9 @@
              (sock (expand-file-name "nnusd.sock" dir))
              (db (expand-file-name "meta.sqlite" dir))
              (tsv (expand-file-name "seed.tsv" dir))
-             (nnus-socket-file sock)
-             (nnus-large-newsgroup nil)
-             (nnus-remote-wait-policy 'wait-explicit)
+             (nnus-ipc-socket-file sock)
+             (nnus-summary-large-group-threshold nil)
+             (nnus-ipc-remote-wait-policy 'wait-explicit)
              (nnus-article-verbose-headers nil)
              (orig-alist display-buffer-alist)
              (nnus-window--saved-config nil)
@@ -1055,11 +1053,11 @@
              (tsv (expand-file-name "ov.tsv" dir))
              (out-dir (expand-file-name "saved" dir))
              (orig-alist display-buffer-alist)
-             (nnus-socket-file sock)
-             (nnus-remote-wait-policy 'wait-explicit)
-             (nnus-large-newsgroup nil)
-             (nnus-auto-select-first nil)
-             (nnus-article-save-directory out-dir)
+             (nnus-ipc-socket-file sock)
+             (nnus-ipc-remote-wait-policy 'wait-explicit)
+             (nnus-summary-large-group-threshold nil)
+             (nnus-summary-auto-select-first nil)
+             (nnus-mime-save-directory out-dir)
              (nnus-window--saved-config nil)
              (gbk-b64 (base64-encode-string
                        (unibyte-string #xd6 #xd0 #xce #xc4 #xb8 #xbd
@@ -1433,11 +1431,11 @@
              (sock (expand-file-name "nnusd.sock" dir))
              (db (expand-file-name "meta.sqlite" dir))
              (tsv (expand-file-name "refer.tsv" dir))
-             (nnus-socket-file sock)
+             (nnus-ipc-socket-file sock)
              (nnus-ipc-auto-start nil)
-             (nnus-remote-wait-policy 'non-blocking)
-             (nnus-large-newsgroup nil)
-             (nnus-auto-select-first nil)
+             (nnus-ipc-remote-wait-policy 'non-blocking)
+             (nnus-summary-large-group-threshold nil)
+             (nnus-summary-auto-select-first nil)
              (orig-alist display-buffer-alist)
              (articles
               (list

@@ -48,7 +48,7 @@
 (defconst nnus-ipc-stage-threshold (* 32 1024)
   "Soft threshold (32 KiB) above which `stage/' bypass is preferred.")
 
-(defcustom nnus-socket-file nil
+(defcustom nnus-ipc-socket-file nil
   "Explicit file name of the `nnusd' Unix domain socket.
 When nil, resolve `$XDG_RUNTIME_DIR/nnus/nnusd.sock' if set and
 absolute, falling back to `$XDG_STATE_HOME/nnus/run/nnusd.sock'
@@ -69,9 +69,11 @@ process and waits for the Unix domain socket before handshaking."
 Applies to `nnus-ipc-request' and `nnus-ipc-call' when no explicit
 timeout argument is passed; raise on slow links if using modal wait."
   :type 'number
+  :set (lambda (sym val)
+         (nnus-util-set-number-min sym val 0 t))
   :group 'nnus-ipc)
 
-(defcustom nnus-remote-wait-policy 'non-blocking
+(defcustom nnus-ipc-remote-wait-policy 'non-blocking
   "Frontend wait behavior for background remote `nnusd' jobs.
 `non-blocking' returns local cached data immediately and updates
 views in place as daemon events arrive.  `wait-empty' waits for
@@ -84,6 +86,9 @@ open and refresh commands to finish."
                  wait-empty)
           (const :tag "Wait on explicit open/refresh"
                  wait-explicit))
+  :set (lambda (sym val)
+         (nnus-util-set-choice
+          sym val '(non-blocking wait-empty wait-explicit)))
   :group 'nnus-ipc)
 
 (defvar nnus-ipc-event-functions nil
@@ -133,13 +138,13 @@ unibyte buffer BUF holds the raw binary blob valid until return.")
   #'nnus-ipc--default-protocol-error
   "Function called as `(PROC POS)' on malformed or oversized header.")
 
-(defun nnus-ipc-socket-file (&optional explicit)
+(defun nnus-ipc-resolve-socket-file (&optional explicit)
   "Return the resolved `nnusd' Unix socket file name.
-Uses EXPLICIT when non-nil, then `nnus-socket-file', then
+Uses EXPLICIT when non-nil, then `nnus-ipc-socket-file', then
 `$XDG_RUNTIME_DIR/nnus/nnusd.sock', and finally
 `$XDG_STATE_HOME/nnus/run/nnusd.sock'."
   (or explicit
-      nnus-socket-file
+      nnus-ipc-socket-file
       (let ((rt (getenv "XDG_RUNTIME_DIR")))
         (when (and rt
                    (not (string-empty-p rt))
@@ -366,10 +371,10 @@ CALLBACK receives a hash table mapping each job ID to its terminal
             nnus-ipc--job-waiters))))
 
 (defun nnus-ipc-should-wait-p (explicit empty-p)
-  "Return non-nil if `nnus-remote-wait-policy' requests waiting.
+  "Return non-nil if `nnus-ipc-remote-wait-policy' requests waiting.
 EXPLICIT is non-nil for explicit user open or refresh actions;
 EMPTY-P is non-nil when the local cache has no rows yet."
-  (pcase nnus-remote-wait-policy
+  (pcase nnus-ipc-remote-wait-policy
     ('wait-explicit (and explicit t))
     ('wait-empty (and empty-p t))
     (_ nil)))
@@ -659,7 +664,7 @@ string.  Returns the numeric request ID."
 When SOCKET-FILE differs from the current connection's socket,
 reconnect to the requested socket.  TIMEOUT is passed to
 `nnus-ipc-connect'."
-  (let ((sock (nnus-ipc-socket-file socket-file)))
+  (let ((sock (nnus-ipc-resolve-socket-file socket-file)))
     (when (and (nnus-ipc-connected-p)
                (not (equal sock nnus-ipc--connection-socket)))
       (nnus-ipc-close-connection))
@@ -717,7 +722,7 @@ was closed."
 TIMEOUT specifies the handshake timeout in seconds (default
 `nnus-ipc-timeout').  Returns the live network process with
 `:hello' stored on its plist."
-  (let* ((sock (nnus-ipc-socket-file socket-file))
+  (let* ((sock (nnus-ipc-resolve-socket-file socket-file))
          (buf (nnus-ipc--make-process-buffer))
          (proc nil))
     (condition-case err

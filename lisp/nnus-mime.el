@@ -42,7 +42,7 @@
 
 ;;;; Custom options
 
-(defcustom nnus-article-save-directory nil
+(defcustom nnus-mime-save-directory nil
   "Default directory when saving articles or MIME parts.
 When nil, default to the current `default-directory'."
   :type '(choice (const :tag "Current directory" nil)
@@ -526,7 +526,7 @@ Returns `(RESULT . BLOB)' and notifies `nnus-mime-saved-functions'."
   "Save MIME PART in CTX to DEST (prompting when nil) via `article.part'."
   (let* ((aid (plist-get ctx :aid))
          (pid (plist-get part :id))
-         (def-dir (or nnus-article-save-directory default-directory))
+         (def-dir (or nnus-mime-save-directory default-directory))
          (def-name (nnus-mime-default-part-filename aid part))
          (target
           (or dest

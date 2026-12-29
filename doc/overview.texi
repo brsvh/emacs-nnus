@@ -46,7 +46,7 @@ protocol version 1 @code{hello} handshake, echoes an optional byte
 count supplied via prefix argument, and reports the daemon version and
 staging mode in the echo area.
 
-@defopt nnus-socket-file
+@defopt nnus-ipc-socket-file
 Explicit file name of the @command{nnusd} Unix domain socket.  When
 @code{nil} (the default), @code{nnus} resolves
 @file{$XDG_RUNTIME_DIR/nnus/nnusd.sock} if @env{XDG_RUNTIME_DIR} is
@@ -77,7 +77,7 @@ Default timeout in seconds for synchronous @command{nnusd} @acronym{RPC}
 calls.  The default value is @code{60.0}.
 @end defopt
 
-@defopt nnus-remote-wait-policy
+@defopt nnus-ipc-remote-wait-policy
 Controls how the Emacs frontend waits for background remote
 @command{nnusd} jobs started by server open, active-list refresh,
 description lookup, or bogus-group checks.  The default value is

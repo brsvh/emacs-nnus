@@ -171,7 +171,7 @@
   (when-let* ((nnusd (nnus-test-find-nnusd)))
     (let* ((dir (make-temp-file "nnus-el-reconn-" t))
            (sock (expand-file-name "nnusd.sock" dir))
-           (nnus-socket-file sock)
+           (nnus-ipc-socket-file sock)
            (nnus-ipc-auto-start nil)
            (process-environment (nnus-test-sandbox-env dir))
            (daemon nil))

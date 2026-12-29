@@ -80,26 +80,32 @@
                   (&optional all no-article))
 (declare-function nnus-group-reload "nnus-group" (&optional keep-gid))
 
-(defcustom nnus-large-newsgroup 200
+(defcustom nnus-summary-large-group-threshold 200
   "Article count threshold above which entering a group prompts.
 When an integer and the candidate article count exceeds this value,
 prompt for how many articles to fetch, matching classic newsreader
 defaults.  Set to nil to open without prompting."
   :type '(choice (const :tag "Never prompt" nil)
                  integer)
+  :set (lambda (sym val)
+         (nnus-util-set-optional-integer-min sym val 0))
   :group 'nnus-summary)
 
-(defcustom nnus-large-ephemeral-newsgroup 200
+(defcustom nnus-summary-large-ephemeral-threshold 200
   "Article count threshold for prompting on ephemeral group entry.
 Set to nil to open ephemeral groups without prompting."
   :type '(choice (const :tag "Never prompt" nil)
                  integer)
+  :set (lambda (sym val)
+         (nnus-util-set-optional-integer-min sym val 0))
   :group 'nnus-summary)
 
 (defcustom nnus-summary-default-mode 'threaded
   "Default thread display layout when opening `*nnus-summary*'."
   :type '(choice (const :tag "Threaded" threaded)
                  (const :tag "Flat" flat))
+  :set (lambda (sym val)
+         (nnus-util-set-choice sym val '(threaded flat)))
   :group 'nnus-summary)
 
 (defcustom nnus-summary-default-sort 'activity
@@ -107,6 +113,8 @@ Set to nil to open ephemeral groups without prompting."
   :type '(choice (const :tag "Most recent activity" activity)
                  (const :tag "Date" date)
                  (const :tag "Article number" artnum))
+  :set (lambda (sym val)
+         (nnus-util-set-choice sym val '(activity date artnum)))
   :group 'nnus-summary)
 
 (defcustom nnus-summary-date-format "%Y-%m-%d"
@@ -121,39 +129,40 @@ move to the immediately adjacent row instead."
   :type '(choice (const :tag "Advance to next unread" t)
                  (const :tag "Never skip read articles" never)
                  (const :tag "Adjacent row" nil))
+  :set (lambda (sym val)
+         (nnus-util-set-choice sym val '(t never nil)))
   :group 'nnus-summary)
 
-(defcustom nnus-interactive-catchup t
+(defcustom nnus-summary-confirm-catchup t
   "When non-nil, ask confirmation before catching up a whole group."
   :type 'boolean
   :group 'nnus-summary)
 
-(defcustom nnus-process-mark-toggle nil
+(defcustom nnus-summary-process-mark-toggle nil
   "When non-nil, `#' toggles an existing process mark off."
   :type 'boolean
   :group 'nnus-summary)
 
-(defcustom nnus-auto-select-first t
+(defcustom nnus-summary-auto-select-first t
   "When non-nil, entering a group with `SPC' opens the first unread."
   :type 'boolean
   :group 'nnus-summary)
 
-(defcustom nnus-auto-select-next t
-  "When non-nil, `SPC' at the end of an article selects the next unread."
-  :type 'boolean
+(defcustom nnus-summary-end-of-article-action 'next-unread
+  "Action when paging past the end of an article with `SPC'.
+`next-unread' selects the next unread article (or next adjacent row
+when `nnus-summary-goto-unread' is `never').  `next-article' selects
+the immediately following row regardless of read state.  `stop' stays
+at the end of the current article."
+  :type '(choice (const :tag "Select next unread article" next-unread)
+                 (const :tag "Select next article" next-article)
+                 (const :tag "Stop at end of message" stop))
+  :set (lambda (sym val)
+         (nnus-util-set-choice
+          sym val '(next-unread next-article stop)))
   :group 'nnus-summary)
 
-(defcustom nnus-paging-select-next t
-  "When non-nil, paging past the end of an article moves to the next."
-  :type 'boolean
-  :group 'nnus-summary)
-
-(defcustom nnus-summary-stop-at-end-of-message nil
-  "When non-nil, `SPC' stops at end of message instead of advancing."
-  :type 'boolean
-  :group 'nnus-summary)
-
-(defcustom nnus-default-article-saver #'nnus-summary-save-article-mail
+(defcustom nnus-summary-default-saver #'nnus-summary-save-article-mail
   "Default article saver function called by `o' and `O o'.
 Defaults to `nnus-summary-save-article-mail' (Unix mbox format)."
   :type '(choice (function-item :tag "Unix mbox file"
@@ -176,14 +185,16 @@ When nil, prompt interactively for the command."
                  string)
   :group 'nnus-summary)
 
-(defcustom nnus-refer-thread-limit 500
+(defcustom nnus-summary-refer-thread-limit 500
   "Maximum number of articles fetched by `nnus-summary-refer-thread'.
 Set to t for no practical limit."
   :type '(choice (const :tag "Unlimited" t)
                  integer)
+  :set (lambda (sym val)
+         (nnus-util-set-optional-integer-min sym val 1 t))
   :group 'nnus-summary)
 
-(defcustom nnus-refer-thread-use-search nil
+(defcustom nnus-summary-refer-thread-use-search nil
   "When non-nil, `A T' includes thread replies across the server.
 A non-numeric prefix argument (`C-u A T') toggles this choice for
 the current invocation."
@@ -195,7 +206,7 @@ the current invocation."
   :type '(repeat string)
   :group 'nnus-summary)
 
-(defcustom nnus-thread-hide-killed t
+(defcustom nnus-summary-hide-killed-threads t
   "When non-nil, `T k' hides killed or expirable subthreads."
   :type 'boolean
   :group 'nnus-summary)
@@ -390,7 +401,7 @@ non-nil.  Accepts strings (`\"all\"', `\"default\"', `\"unread\"',
 UNREAD, TICKED, and TOTAL are the local group counts.  ALL-ARG is
 the raw prefix argument (nil, non-numeric `C-u', or integer `N'
 where positive selects the N latest and negative selects the N
-oldest).  EPHEMERAL-P selects `nnus-large-ephemeral-newsgroup'.
+oldest).  EPHEMERAL-P selects `nnus-summary-large-ephemeral-threshold'.
 Returns a plist `(:all BOOL :last INT-OR-NIL)' or nil if aborted."
   (cond
    ((integerp all-arg)
@@ -409,8 +420,8 @@ Returns a plist `(:all BOOL :last INT-OR-NIL)' or nil if aborted."
                  (max 0 (or ticked 0)))))
            (threshold
             (if ephemeral-p
-                nnus-large-ephemeral-newsgroup
-              nnus-large-newsgroup)))
+                nnus-summary-large-ephemeral-threshold
+              nnus-summary-large-group-threshold)))
       (if (and (integerp threshold)
                (> available threshold))
           (let* ((default-val (if only-read-p threshold available))
@@ -2427,7 +2438,7 @@ With prefix argument REFRESH, dispatch a non-blocking background
 (defun nnus-summary-reselect-current-group (&optional all)
   "Exit and reselect the current newsgroup.
 With prefix argument ALL, include read articles or prompt per
-`nnus-large-newsgroup'."
+`nnus-summary-large-group-threshold'."
   (interactive "P")
   (unless nnus-summary--gid
     (user-error "No active summary group"))
@@ -3049,20 +3060,20 @@ negative numeric argument -N, jump directly to the |N|-th ancestor."
 ;;;###autoload
 (defun nnus-summary-refer-thread (&optional limit)
   "Fetch all articles in the current thread (`A T').
-Numeric prefix LIMIT overrides `nnus-refer-thread-limit'.  A
+Numeric prefix LIMIT overrides `nnus-summary-refer-thread-limit'.  A
 non-numeric prefix argument (`C-u A T') toggles server-wide
-cross-group lookup relative to `nnus-refer-thread-use-search'."
+cross-group lookup relative to `nnus-summary-refer-thread-use-search'."
   (interactive "P")
   (let* ((aid (nnus-summary--aid-at-point))
          (toggle-p (and limit (not (numberp limit))))
          (server-wide (if toggle-p
-                          (not nnus-refer-thread-use-search)
-                        nnus-refer-thread-use-search))
+                          (not nnus-summary-refer-thread-use-search)
+                        nnus-summary-refer-thread-use-search))
          (eff-limit
           (cond
            ((numberp limit) (max 1 limit))
-           ((integerp nnus-refer-thread-limit)
-            (max 1 nnus-refer-thread-limit))
+           ((integerp nnus-summary-refer-thread-limit)
+            (max 1 nnus-summary-refer-thread-limit))
            (t 50000))))
     (unless aid
       (user-error "No article at point"))
@@ -3142,14 +3153,15 @@ CIRCULAR wraps to the start of the article; STOP halts at end."
               (end-of-buffer (setq at-end t))))))
       (when at-end
         (cond
-         ((or stop nnus-summary-stop-at-end-of-message)
+         (stop
           (message "End of message"))
          (circular
           (nnus-summary-beginning-of-article))
-         ((or lines (not nnus-paging-select-next)
-              (not nnus-auto-select-next))
+         ((or lines
+              (eq nnus-summary-end-of-article-action 'stop))
           (message "End of message"))
-         ((eq nnus-summary-goto-unread 'never)
+         ((or (eq nnus-summary-end-of-article-action 'next-article)
+              (eq nnus-summary-goto-unread 'never))
           (nnus-summary-next-article 1))
          (t
           (nnus-summary-next-unread-article 1)))))))
@@ -4020,7 +4032,7 @@ process mark instead."
       (when (/= count 0)
         (let* ((op (cond
                     (unmark "clear")
-                    (nnus-process-mark-toggle "toggle")
+                    (nnus-summary-process-mark-toggle "toggle")
                     (t "set")))
                (res (nnus-summary--process-rpc
                      op (list :n count :current aid)))
@@ -4465,12 +4477,12 @@ completion echo-area notice, and ON-DONE runs after the daemon reply."
     (&optional all quietly on-done)
   "Confirm and asynchronously catch up current Summary view.
 With ALL non-nil, include ticked and dormant articles.  With QUIETLY
-non-nil or `nnus-interactive-catchup' nil, skip confirmation.  When
-dispatched, returns non-nil and invokes ON-DONE after completion."
+non-nil or `nnus-summary-confirm-catchup' nil, skip confirmation.
+When dispatched, returns non-nil and invokes ON-DONE after completion."
   (unless nnus-summary--view
     (user-error "No active summary view"))
   (when (or quietly
-            (not nnus-interactive-catchup)
+            (not nnus-summary-confirm-catchup)
             (y-or-n-p
              (if all
                  "Mark absolutely all articles as read? "
@@ -4485,9 +4497,9 @@ dispatched, returns non-nil and invokes ON-DONE after completion."
 (defun nnus-summary-catchup (&optional all quietly)
   "Asynchronously mark unread articles in the Summary view as read.
 With prefix argument ALL, also mark ticked and dormant articles as
-read.  When QUIETLY is non-nil or `nnus-interactive-catchup' is nil,
-skip confirmation.  Submits a non-blocking `marks.apply' request and
-returns non-nil when dispatched, or nil if canceled."
+read.  When QUIETLY is non-nil or `nnus-summary-confirm-catchup' is
+nil, skip confirmation.  Submits a non-blocking `marks.apply' request
+and returns non-nil when dispatched, or nil if canceled."
   (interactive "P")
   (nnus-summary--catchup-with-continuation all quietly nil))
 
@@ -4639,7 +4651,7 @@ marks (pushed and cleared) > current article."
 
 (defun nnus-summary--default-save-file (format)
   "Compute a default filename for saving in FORMAT."
-  (let* ((dir (or nnus-article-save-directory default-directory))
+  (let* ((dir (or nnus-mime-save-directory default-directory))
          (base (if (and (stringp nnus-summary--group-name)
                         (not (string-empty-p nnus-summary--group-name)))
                    nnus-summary--group-name
@@ -4694,12 +4706,12 @@ first article and append subsequent articles in the batch."
 
 ;;;###autoload
 (defun nnus-summary-save-article (&optional arg filename)
-  "Save Process/Prefix articles for ARG using `nnus-default-article-saver'.
+  "Save Process/Prefix articles for ARG using `nnus-summary-default-saver'.
 Optional FILENAME skips the interactive file prompt."
   (interactive "P")
   (if filename
-      (funcall nnus-default-article-saver arg filename)
-    (funcall nnus-default-article-saver arg)))
+      (funcall nnus-summary-default-saver arg filename)
+    (funcall nnus-summary-default-saver arg)))
 
 ;;;###autoload
 (defun nnus-summary-save-article-mail (&optional arg filename)
@@ -4763,7 +4775,7 @@ When REVERSE is non-nil, save parts whose MIME type does not match TYPE."
                       nil nil ".*")
          (read-directory-name
           "Save parts into directory: "
-          (or nnus-article-save-directory default-directory))
+          (or nnus-mime-save-directory default-directory))
          current-prefix-arg))
   (let* ((rx (if (string-empty-p (string-trim (or type "")))
                  ".*"
@@ -5204,7 +5216,7 @@ read as well."
 With numeric prefix ALL, insert that many newest older articles.
 With non-numeric prefix ALL (`C-u'), insert all older articles
 without prompting.  Otherwise prompt when more than
-`nnus-large-newsgroup' older articles are available."
+`nnus-summary-large-group-threshold' older articles are available."
   (interactive "P")
   (let* ((args
           (cond
@@ -5212,8 +5224,9 @@ without prompting.  Otherwise prompt when more than
             (list :count (max 0 all) :all :false))
            (all
             (list :all t))
-           ((integerp nnus-large-newsgroup)
-            (list :all :false :max_auto nnus-large-newsgroup))
+           ((integerp nnus-summary-large-group-threshold)
+            (list :all :false
+                  :max_auto nnus-summary-large-group-threshold))
            (t (list :all t))))
          (res (apply #'nnus-summary--limit-push "insert-old" args)))
     (cond
@@ -5437,7 +5450,7 @@ Without prefix UNMARK, mark the subthread killed (`K') and move to
 the next unread article.  With positive prefix, clear marks to
 unread; with zero prefix, mark expirable (`E') and advance to next
 unread; with negative prefix, tick (`!') the subthread.  Honors
-`nnus-thread-hide-killed'."
+`nnus-summary-hide-killed-threads'."
   (interactive "P")
   (let ((aid (nnus-summary--aid-at-point)))
     (unless aid
@@ -5452,7 +5465,8 @@ unread; with negative prefix, tick (`!') the subthread.  Honors
                  "kill"
                  :article_id aid
                  :mark mark-kind
-                 :hide_killed (if nnus-thread-hide-killed t :false)))
+                 :hide_killed (if nnus-summary-hide-killed-threads
+                                  t :false)))
            (affected (or (plist-get res :affected) []))
            (snap (plist-get res :snap)))
       (if (and (integerp snap) (not (eql snap nnus-summary--snap)))

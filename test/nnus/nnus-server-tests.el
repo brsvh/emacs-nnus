@@ -77,7 +77,7 @@
   "Verify server open/close/deny/show/copy/kill/yank and events."
   (let* ((orig-alist display-buffer-alist)
          (nnus-server--kill-ring nil)
-         (nnus-remote-wait-policy 'non-blocking)
+         (nnus-ipc-remote-wait-policy 'non-blocking)
          (calls nil)
          (srv-rows
           (list (vector 1 "local" "local" "opened" 0 nil nil :false)
@@ -306,7 +306,7 @@
            (sock (expand-file-name "nnusd.sock" dir))
            (db (expand-file-name "meta.sqlite" dir))
            (cfg (expand-file-name "config.toml" dir))
-           (nnus-socket-file sock)
+           (nnus-ipc-socket-file sock)
            (nnus-ipc-auto-start nil)
            (nnus-browse-page-size 50)
            (orig-alist display-buffer-alist)
@@ -445,8 +445,8 @@
       (unwind-protect
           (progn
             ;; 1. `report' never prompts or kills; passes cache window.
-            (let ((nnus-group-bogus-cache-seconds 300)
-                  (nnus-group-bogus-confirm-policy 'report))
+            (let ((nnus-server-bogus-cache-seconds 300)
+                  (nnus-server-bogus-confirm-policy 'report))
               (nnus-group-check-bogus-groups nil)
               (should (= (plist-get last-bogus-params
                                     :max_cache_age_secs)
@@ -455,19 +455,19 @@
               (should (= kill-calls 0))
               (should (= prompt-calls 0)))
             ;; 2. `auto-kill' kills via `group.kill' without 2nd bogus.
-            (let ((nnus-group-bogus-confirm-policy 'auto-kill))
+            (let ((nnus-server-bogus-confirm-policy 'auto-kill))
               (nnus-group-check-bogus-groups nil)
               (should (= bogus-calls 2))
               (should (= kill-calls 1))
               (should (= prompt-calls 0)))
             ;; 3. `focused' does NOT prompt when outside *nnus-group*.
             (with-temp-buffer
-              (let ((nnus-group-bogus-confirm-policy 'focused))
+              (let ((nnus-server-bogus-confirm-policy 'focused))
                 (nnus-group-check-bogus-groups nil)
                 (should (= prompt-calls 0))
                 (should (= kill-calls 1))))
             ;; 4. `always' prompts and kills directly via `group.kill'.
-            (let ((nnus-group-bogus-confirm-policy 'always))
+            (let ((nnus-server-bogus-confirm-policy 'always))
               (nnus-group-check-bogus-groups t)
               (should (eq (plist-get last-bogus-params :refresh) t))
               (should (= prompt-calls 1))
@@ -530,7 +530,7 @@
           (progn
             ;; on-exit: sends ephemeral=t and removes on exit.
             (let ((nnus-browse-foreign-retention 'on-exit)
-                  (nnus-remote-wait-policy 'non-blocking))
+                  (nnus-ipc-remote-wait-policy 'non-blocking))
               (let ((buf (nnus-group-browse-foreign-server
                           "news.example" 119 "none")))
                 (with-current-buffer buf
@@ -540,7 +540,7 @@
                           t)))
             ;; session: sends ephemeral=t and keeps on exit.
             (let ((nnus-browse-foreign-retention 'session)
-                  (nnus-remote-wait-policy 'non-blocking))
+                  (nnus-ipc-remote-wait-policy 'non-blocking))
               (let ((buf (nnus-group-browse-foreign-server
                           "news.example" 119 "none")))
                 (with-current-buffer buf
@@ -548,7 +548,7 @@
               (should (= (length remove-calls) 1)))
             ;; persistent: sends ephemeral=:false and keeps on exit.
             (let ((nnus-browse-foreign-retention 'persistent)
-                  (nnus-remote-wait-policy 'non-blocking))
+                  (nnus-ipc-remote-wait-policy 'non-blocking))
               (let ((buf (nnus-group-browse-foreign-server
                           "news.example" 119 "none")))
                 (with-current-buffer buf
@@ -559,7 +559,7 @@
             ;; Early exit before async reply cleans up orphan server.
             (setq deferred-cb 'hold)
             (let ((nnus-browse-foreign-retention 'on-exit)
-                  (nnus-remote-wait-policy 'non-blocking))
+                  (nnus-ipc-remote-wait-policy 'non-blocking))
               (let ((buf (nnus-group-browse-foreign-server
                           "news.slow" 119 "none")))
                 (should (null (buffer-local-value

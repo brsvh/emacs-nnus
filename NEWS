@@ -9,6 +9,20 @@ interfaces.
 
 * Changes in nnus 0.3.0 (Unreleased)
 
+** Emacs frontend (nnus.el)
+
+*** Canonicalize 18 user options, converge paging, and add `:set` checks.
+Renamed 18 `defcustom` user options to consistent module prefixes
+(`nnus-ipc-socket-file`, `nnus-ipc-remote-wait-policy`,
+`nnus-server-bogus-cache-seconds`, `nnus-server-bogus-confirm-policy`,
+`nnus-mime-save-directory`, `nnus-group-default-sort` using symbols
+such as `'alphabet` instead of strings, and nine `nnus-summary-*`
+options).  Converged `nnus-auto-select-next`,
+`nnus-paging-select-next`, and `nnus-summary-stop-at-end-of-message`
+into the single three-way option `nnus-summary-end-of-article-action`
+(`'next-unread`, `'next-article`, or `'stop`).  Added `:set` range and
+choice validators across numeric and enumerated user options.
+
 ** Configuration and SQLite schema
 
 *** Canonicalize `[general]`, `server.kind`, `background_auth`, expiry.

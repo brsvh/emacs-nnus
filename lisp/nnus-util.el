@@ -37,7 +37,7 @@
 (defgroup nnus-ipc nil
   "Unix socket IPC settings for communicating with `nnusd'."
   :group 'nnus
-  :prefix "nnus-")
+  :prefix "nnus-ipc-")
 
 (defgroup nnus-window nil
   "Role-based window layout and refresh settings for nnus."
@@ -150,6 +150,49 @@ high-impact commands where Gnus honors `gnus-expert-user'."
 (defconst nnus-tflag-collapsed (ash 1 10)
   "Thread flag bit: subthread is folded.")
 
+;;;; Custom Option Validators
+
+(defun nnus-util-set-integer-range (sym val min-val &optional max-val)
+  "Validate integer VAL for option SYM within MIN-VAL..MAX-VAL.
+When MAX-VAL is nil, only the lower bound MIN-VAL is enforced."
+  (unless (and (integerp val)
+               (>= val min-val)
+               (or (null max-val) (<= val max-val)))
+    (user-error
+     (if max-val
+         "%s must be an integer between %d and %d (got %S)"
+       "%s must be an integer >= %d (got %S)")
+     sym min-val (or max-val val) val))
+  (set-default sym val))
+
+(defun nnus-util-set-number-min (sym val min-val &optional exclusive)
+  "Validate number VAL for option SYM against lower bound MIN-VAL.
+When EXCLUSIVE is non-nil, VAL must be strictly greater than MIN-VAL."
+  (unless (and (numberp val)
+               (if exclusive (> val min-val) (>= val min-val)))
+    (user-error "%s must be a number %s %s (got %S)"
+                sym (if exclusive ">" ">=") min-val val))
+  (set-default sym val))
+
+(defun nnus-util-set-choice (sym val choices)
+  "Validate option SYM value VAL against allowed symbol list CHOICES."
+  (unless (memq val choices)
+    (user-error "%s must be one of %S (got %S)" sym choices val))
+  (set-default sym val))
+
+(defun nnus-util-set-optional-integer-min
+    (sym val min-val &optional allow-t)
+  "Validate VAL for SYM as nil, optional t, or integer >= MIN-VAL.
+When ALLOW-T is non-nil, symbol t is also accepted."
+  (unless (or (null val)
+              (and allow-t (eq val t))
+              (and (integerp val) (>= val min-val)))
+    (user-error "%s must be %s or an integer >= %d (got %S)"
+                sym
+                (if allow-t "nil, t," "nil")
+                min-val val))
+  (set-default sym val))
+
 ;;;; Shared Commands
 
 ;;;###autoload
@@ -164,7 +207,7 @@ high-impact commands where Gnus honors `gnus-expert-user'."
   (interactive)
   (message
    "Report nnus %s issues at https://github.com/brsvh/emacs-nnus"
-   (or (bound-and-true-p nnus-version) "0.2.0")))
+   (or (bound-and-true-p nnus-version) "0.3.0")))
 
 (provide 'nnus-util)
 ;;; nnus-util.el ends here

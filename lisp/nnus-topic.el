@@ -735,14 +735,15 @@ asynchronous background `expire.run' job in `nnusd'."
 
 (defun nnus-topic--sort-by (by reverse)
   "Sort groups in the current topic by key BY (REVERSE if non-nil)."
-  (let* ((tid (nnus-topic--require-topic))
+  (let* ((key (if (symbolp by) (symbol-name by) by))
+         (tid (nnus-topic--require-topic))
          (gids (and nnus-topic--member-gids
                     (gethash tid nnus-topic--member-gids))))
     (unless gids
       (user-error "Topic has no direct member groups to sort"))
     (let* ((res (car (nnus-ipc-call
                       "group.sort"
-                      (list :by by
+                      (list :by key
                             :reverse (if reverse t :false)
                             :targets (vconcat gids)))))
            (order (plist-get res :rows)))
@@ -750,13 +751,13 @@ asynchronous background `expire.run' job in `nnusd'."
       (message "Sorted %d topic group%s by %s%s"
                (length gids)
                (if (= (length gids) 1) "" "s")
-               by (if reverse " (reversed)" "")))))
+               key (if reverse " (reversed)" "")))))
 
 (defun nnus-topic-sort-groups (&optional reverse)
-  "Sort groups in the current topic using `nnus-group-sort-default'.
+  "Sort groups in the current topic using `nnus-group-default-sort'.
 With prefix argument REVERSE, invert the sort order."
   (interactive "P")
-  (nnus-topic--sort-by nnus-group-sort-default reverse))
+  (nnus-topic--sort-by nnus-group-default-sort reverse))
 
 (defun nnus-topic-sort-groups-by-alphabet (&optional reverse)
   "Sort groups in the current topic alphabetically (REVERSE prefix)."

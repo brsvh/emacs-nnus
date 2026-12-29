@@ -32,13 +32,13 @@ the @var{n} oldest articles, and a non-numeric @kbd{C-u} includes
 already-read articles.  When a group has zero unread or ticked articles,
 all cached articles become candidates automatically.
 
-@defopt nnus-large-newsgroup
+@defopt nnus-summary-large-group-threshold
 Article count threshold above which entering a group prompts for how
 many articles to open.  The default value is @code{200}; set to
 @code{nil} to open directly without prompting.
 @end defopt
 
-@defopt nnus-large-ephemeral-newsgroup
+@defopt nnus-summary-large-ephemeral-threshold
 Article count threshold for prompting when opening an ephemeral group.
 The default value is @code{200}.
 @end defopt
@@ -64,38 +64,29 @@ Controls cursor movement after marking articles read or expirable.  When
 @code{never} or @code{nil}, move to the immediately adjacent row.
 @end defopt
 
-@defopt nnus-interactive-catchup
+@defopt nnus-summary-confirm-catchup
 When non-@code{nil} (the default), prompt with @code{y-or-n-p} before
 catching up a whole group with @kbd{c}, @kbd{Z c}, @kbd{Z C}, @kbd{M C},
 or @kbd{M C-c}.
 @end defopt
 
-@defopt nnus-process-mark-toggle
+@defopt nnus-summary-process-mark-toggle
 When non-@code{nil}, pressing @kbd{#} on an already process-marked
 article removes the process mark instead of leaving it set.  The default
 value is @code{nil}.
 @end defopt
 
-@defopt nnus-auto-select-first
+@defopt nnus-summary-auto-select-first
 When non-@code{nil} (the default), entering a group with @kbd{@key{SPC}}
 (@code{nnus-group-read-group}) automatically opens the first unread
 article in @file{*nnus-article*}.  Entering with @kbd{@key{RET}}
 (@code{nnus-group-select-group}) never auto-selects an article.
 @end defopt
 
-@defopt nnus-auto-select-next
-When non-@code{nil} (the default), paging past the end of an article
-with @kbd{@key{SPC}} automatically selects the next unread article.
-@end defopt
-
-@defopt nnus-paging-select-next
-When non-@code{nil} (the default), allow @kbd{@key{SPC}} paging in
-@file{*nnus-summary*} to advance to the next article at end of message.
-@end defopt
-
-@defopt nnus-summary-stop-at-end-of-message
-When non-@code{nil}, stop at the end of the current article on
-@kbd{@key{SPC}} instead of advancing.  The default value is @code{nil}.
+@defopt nnus-summary-end-of-article-action
+Action taken when paging past the end of an article with
+@kbd{@key{SPC}}: @code{next-unread} (the default), @code{next-article},
+or @code{stop}.
 @end defopt
 
   When background synchronization inserts new articles while
@@ -402,9 +393,9 @@ matching simplified subjects in a single stack frame (@kbd{/ T};
 Widen with older or newer group articles: @kbd{/ o} inserts older
 already-read articles from @acronym{SQLite} (numeric prefix inserts
 @var{n} newest older articles, @kbd{C-u} inserts all, and large counts
-above @code{nnus-large-newsgroup} prompt); @kbd{/ N} adopts newly
-arrived articles immediately or starts a non-blocking background
-@acronym{NNTP} sync.
+above @code{nnus-summary-large-group-threshold} prompt); @kbd{/ N}
+adopts newly arrived articles immediately or starts a non-blocking
+background @acronym{NNTP} sync.
 
 @item / C
 Mark all unread articles currently hidden by active limits as read
@@ -431,7 +422,7 @@ in-memory re-sorting via the daemon @code{view.thread} and
 @code{view.sort} @acronym{RPC}s.  Folding and re-sorting preserve any
 active limit stack and live mark flags.
 
-@defopt nnus-thread-hide-killed
+@defopt nnus-summary-hide-killed-threads
 When non-@code{nil} (the default), killing or expiring a subthread
 with @kbd{T k} or @kbd{C-M-k} collapses the subthread before stepping
 to the next unread article.
@@ -468,7 +459,8 @@ subthread killed (@samp{K}) and steps to the next unread article; a
 positive prefix (@kbd{C-u}) clears marks to unread; prefix @code{0}
 marks the subthread expirable (@samp{E}) and steps to the next unread;
 a negative prefix (@kbd{M--}) ticks (@samp{!}) the subthread.  Honors
-@code{nnus-thread-hide-killed} and propagates @code{Xref} read state.
+@code{nnus-summary-hide-killed-threads} and propagates @code{Xref}
+read state.
 
 @item T t
 Force threaded mode on and deterministically re-stitch the thread
@@ -545,9 +537,9 @@ the selected article in the dedicated bottom role window below
 @file{*nnus-summary*}.  Articles already present in the local
 @file{.nnpk} cache render synchronously in milliseconds; uncached
 @acronym{NNTP} articles are fetched on demand by @command{nnusd}
-(respecting @code{nnus-remote-wait-policy}, defaulting to non-blocking
-asynchronous loading that discards stale responses if you move on
-before delivery completes).
+(respecting @code{nnus-ipc-remote-wait-policy}, defaulting to
+non-blocking asynchronous loading that discards stale responses if you
+move on before delivery completes).
 
   Selecting a plain unread article atomically records @code{Read} and
 @code{Seen} in @command{nnusd}, updates live Summary flags in place,
@@ -862,7 +854,7 @@ unavailable, in-band transfers remain available up to 64 MiB while
 Parts exceeding the session staging quota degrade deterministically to
 a diagnostic notice block instead of exhausting memory.
 
-@defopt nnus-default-article-saver
+@defopt nnus-summary-default-saver
 Default article saver function invoked by @kbd{o} and @kbd{O o}
 (@code{nnus-summary-save-article}).  The default value is
 @code{nnus-summary-save-article-mail}, which appends articles in
@@ -876,7 +868,7 @@ Default shell command used by @kbd{|} and @kbd{O p}
 prompt interactively for the command.
 @end defopt
 
-@defopt nnus-article-save-directory
+@defopt nnus-mime-save-directory
 Default directory offered when prompting to save articles or
 @acronym{MIME} parts.  When @code{nil} (the default), use
 @code{default-directory}.
@@ -905,7 +897,7 @@ Optional external viewer program used by @kbd{K e} and MIME button
 @itemx |
 Save or pipe Process/Prefix target articles (precedence: numeric
 prefix > active region > @samp{#} process marks > current article).
-@kbd{o} and @kbd{O o} invoke @code{nnus-default-article-saver};
+@kbd{o} and @kbd{O o} invoke @code{nnus-summary-default-saver};
 @kbd{O m} and @kbd{C-o} append in Unix @file{mbox} format; @kbd{O f}
 and @kbd{O F} append or overwrite raw @acronym{RFC} 5322 bytes;
 @kbd{O b} and @kbd{O B} append or overwrite article body bytes;
@@ -1002,19 +994,19 @@ previously read articles hidden by an unread-only view) and missing
 return immediately without network traffic.  Articles that require
 read-only @acronym{NNTP} retrieval run asynchronously in a singleflight
 background job on @command{nnusd} (honoring
-@code{nnus-remote-wait-policy}), update the thread tree (overriding
+@code{nnus-ipc-remote-wait-policy}), update the thread tree (overriding
 provisional parent edges when authoritative @code{References} headers
 arrive), and push a refreshed snapshot to @file{*nnus-summary*}.
 
   Two user options customize thread referral in @code{nnus-summary}:
 
 @vtable @code
-@item nnus-refer-thread-limit
+@item nnus-summary-refer-thread-limit
 Maximum number of articles fetched by @code{nnus-summary-refer-thread}
 (@kbd{A T}).  The default is @code{500}; set to @code{t} for no
 practical limit.
 
-@item nnus-refer-thread-use-search
+@item nnus-summary-refer-thread-use-search
 When non-@code{nil}, @kbd{A T} includes cross-group replies across the
 same server by default.  The default is @code{nil} (current group plus
 the ancestor chain to the thread root).
@@ -1044,9 +1036,9 @@ current article (@code{nnus-summary-refer-references}).
 Fetch all articles belonging to the current thread and inject them into
 the Summary view while keeping point on the current article
 (@code{nnus-summary-refer-thread}).  A numeric prefix overrides
-@code{nnus-refer-thread-limit}; a non-numeric prefix (@kbd{C-u A T})
-toggles server-wide cross-group thread inclusion relative to
-@code{nnus-refer-thread-use-search}.
+@code{nnus-summary-refer-thread-limit}; a non-numeric prefix
+(@kbd{C-u A T}) toggles server-wide cross-group thread inclusion
+relative to @code{nnus-summary-refer-thread-use-search}.
 
 @item M-^
 Prompt for a @code{Message-ID} (normalizing whitespace, optional

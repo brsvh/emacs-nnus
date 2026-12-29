@@ -66,17 +66,21 @@
 (defcustom nnus-browse-page-size 500
   "Number of groups fetched per page in `*nnus-browse*'."
   :type 'integer
+  :set (lambda (sym val)
+         (nnus-util-set-integer-range sym val 1))
   :group 'nnus-server)
 
-(defcustom nnus-group-bogus-cache-seconds 300
+(defcustom nnus-server-bogus-cache-seconds 300
   "Maximum cache age in seconds reused by `nnus-group-check-bogus-groups'.
 When all subscribed NNTP servers have an active list fresher than
 this window and no prefix argument is given, bogus groups are
 checked immediately against SQLite without re-fetching."
   :type 'integer
+  :set (lambda (sym val)
+         (nnus-util-set-integer-range sym val 0))
   :group 'nnus-server)
 
-(defcustom nnus-group-bogus-confirm-policy 'focused
+(defcustom nnus-server-bogus-confirm-policy 'focused
   "Confirmation policy when `nnus-group-check-bogus-groups' finds hits.
 `focused' prompts only if `*nnus-group*' is the active buffer and
 no minibuffer is open (otherwise reports and lets the user re-run
@@ -90,6 +94,9 @@ immediately without prompting."
                  always)
           (const :tag "Report only without killing" report)
           (const :tag "Auto-kill without prompting" auto-kill))
+  :set (lambda (sym val)
+         (nnus-util-set-choice
+          sym val '(focused always report auto-kill)))
   :group 'nnus-server)
 
 (defcustom nnus-browse-foreign-retention 'on-exit
@@ -104,6 +111,8 @@ server to persistent."
                  on-exit)
           (const :tag "Keep for current daemon session" session)
           (const :tag "Persist across restarts" persistent))
+  :set (lambda (sym val)
+         (nnus-util-set-choice sym val '(on-exit session persistent)))
   :group 'nnus-server)
 
 (defvar nnus-server--kill-ring nil
@@ -1369,7 +1378,7 @@ When NO-REVALIDATE is non-nil, skip background TTL revalidation."
 (defun nnus-browse-refresh ()
   "Refresh the server active list and reload the current browse page.
 Dispatches a non-blocking background `LIST ACTIVE' job (honoring
-`nnus-remote-wait-policy') and repaints in place on completion."
+`nnus-ipc-remote-wait-policy') and repaints in place on completion."
   (interactive)
   (let* ((res (nnus-browse--load-page nnus-browse--offset t nil nil))
          (job (plist-get res :job)))
@@ -1743,7 +1752,7 @@ active list, and RETURN-TO chooses `server' or `group' on exit."
   "Browse a foreign read-only NNTP server at HOST, PORT, and TLS.
 Opens `*nnus-browse*' immediately with any cached rows and starts a
 non-blocking background `LIST ACTIVE' job (honoring
-`nnus-remote-wait-policy')."
+`nnus-ipc-remote-wait-policy')."
   (interactive
    (let* ((h (read-string "Foreign NNTP host: "))
           (tl (completing-read
@@ -1941,7 +1950,7 @@ defer briefly via an idle timer before falling back to a message."
                (if (= (length gids) 1) "" "s")))))
 
 (defun nnus-server--finish-bogus-check (bogus)
-  "Apply `nnus-group-bogus-confirm-policy' to BOGUS result vector."
+  "Apply `nnus-server-bogus-confirm-policy' to BOGUS result vector."
   (when-let* ((gbuf (get-buffer nnus-group-buffer-name)))
     (when (buffer-live-p gbuf)
       (with-current-buffer gbuf
@@ -1953,7 +1962,7 @@ defer briefly via an idle timer before falling back to a message."
                            collect (aref (aref bogus i) 0)))
             (names (cl-loop for i below count
                             collect (aref (aref bogus i) 2))))
-        (pcase nnus-group-bogus-confirm-policy
+        (pcase nnus-server-bogus-confirm-policy
           ('auto-kill
            (nnus-server--kill-bogus-gids gids))
           ('report
@@ -1977,17 +1986,17 @@ defer briefly via an idle timer before falling back to a message."
 (defun nnus-group-check-bogus-groups (&optional force-refresh)
   "Check subscribed groups for bogus or removed server entries.
 Reuses cached server active lists fresher than
-`nnus-group-bogus-cache-seconds' unless prefix argument
+`nnus-server-bogus-cache-seconds' unless prefix argument
 FORCE-REFRESH is non-nil (in which case stale servers refresh via
 non-blocking background jobs).  Confirmation behavior is controlled
-by `nnus-group-bogus-confirm-policy'."
+by `nnus-server-bogus-confirm-policy'."
   (interactive "P")
   (nnus-ipc-ensure-connection)
   (let* ((params (if force-refresh
                      (list :refresh t :kill :false)
                    (list :refresh :false
                          :max_cache_age_secs
-                         (max 0 nnus-group-bogus-cache-seconds)
+                         (max 0 nnus-server-bogus-cache-seconds)
                          :kill :false)))
          (res (car (nnus-ipc-call "group.bogus" params)))
          (jobs (plist-get res :jobs)))

@@ -66,16 +66,22 @@
 (defcustom nnus-article-max-inline-bytes (* 1024 1024)
   "Byte threshold above which text or diff parts start folded."
   :type 'integer
+  :set (lambda (sym val)
+         (nnus-util-set-integer-range sym val 1024))
   :group 'nnus-article)
 
 (defcustom nnus-article-max-diff-fontify-lines 2000
   "Maximum lines of a diff part highlighted synchronously."
   :type 'integer
+  :set (lambda (sym val)
+         (nnus-util-set-integer-range sym val 0))
   :group 'nnus-article)
 
 (defcustom nnus-article-image-max-rows 20
   "Maximum text rows allocated to an inline image part."
   :type 'integer
+  :set (lambda (sym val)
+         (nnus-util-set-integer-range sym val 1))
   :group 'nnus-article)
 
 (defcustom nnus-article-truncate-lines t
@@ -1286,7 +1292,7 @@ displays raw RFC 5322 source; CHARSET overrides MIME decoding; WASH
 supplies declarative washing options; PREFER overrides alternative
 MIME order; RESET-WASH clears per-article toggles while KEEP-WASH
 preserves them; PRESERVE-POS retains buffer point.  When FETCHED-P
-or SYNC is non-nil (or `nnus-remote-wait-policy' waits), use the
+or SYNC is non-nil (or `nnus-ipc-remote-wait-policy' waits), use the
 synchronous fast path; otherwise fetch asynchronously without
 blocking Emacs.  Optional ON-READY runs with the article buffer once
 rendering succeeds."

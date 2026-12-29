@@ -348,7 +348,7 @@
     (let* ((dir (make-temp-file "nnus-el-topic-" t))
            (sock (expand-file-name "nnusd.sock" dir))
            (db (expand-file-name "meta.sqlite" dir))
-           (nnus-socket-file sock)
+           (nnus-ipc-socket-file sock)
            (nnus-ipc-auto-start nil)
            (orig-alist display-buffer-alist)
            (nnus-window--saved-config nil)

@@ -23,9 +23,9 @@ When non-@code{nil} (the default), display cached newsgroup
 descriptions alongside group names whenever the window is wide enough.
 @end defopt
 
-@defopt nnus-group-sort-default
+@defopt nnus-group-default-sort
 Default sort criterion used by @kbd{C-c C-s}, @kbd{G S s}, and
-@kbd{G P s}.  The default value is @code{"alphabet"}.
+@kbd{G P s}.  The default value is @code{alphabet}.
 @end defopt
 
 @defopt nnus-group-confirm-clear-data
@@ -358,10 +358,10 @@ them (@code{nnus-group-find-new-groups}).
 Check subscribed groups for bogus or removed entries (groups missing
 from the server's active list or marked with status @samp{x}) and
 optionally mark them killed (@code{nnus-group-check-bogus-groups}).
-Cached active lists fresher than @code{nnus-group-bogus-cache-seconds}
+Cached active lists fresher than @code{nnus-server-bogus-cache-seconds}
 are reused locally without re-downloading; pass @kbd{C-u b} to force a
 fresh @code{LIST ACTIVE}.  Confirmation behavior is controlled by
-@code{nnus-group-bogus-confirm-policy}.
+@code{nnus-server-bogus-confirm-policy}.
 @end table
 
   In @file{*nnus-server*} (@code{nnus-server-mode}), each line displays
@@ -435,7 +435,7 @@ Number of groups fetched per page in @file{*nnus-browse*}.  The default
 value is @code{500}.
 @end defopt
 
-@defopt nnus-group-bogus-cache-seconds
+@defopt nnus-server-bogus-cache-seconds
 Maximum cache age in seconds reused by
 @code{nnus-group-check-bogus-groups} (@kbd{b}) when no prefix argument
 is given.  When all subscribed @acronym{NNTP} servers have active lists
@@ -443,7 +443,7 @@ fresher than this window, bogus groups are computed locally without
 contacting the network.  The default value is @code{300}.
 @end defopt
 
-@defopt nnus-group-bogus-confirm-policy
+@defopt nnus-server-bogus-confirm-policy
 Controls how @code{nnus-group-check-bogus-groups} acts when bogus
 subscribed groups are detected.  The default value is @code{focused}.
 
