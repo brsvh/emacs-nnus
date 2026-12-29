@@ -13,24 +13,28 @@ interfaces.
 
 *** Add Tier-1 and Tier-2 automated end-to-end verification targets.
 Added `make check-e2e` (Tier-1 isolated offline suite covering the
-combinatorial configuration matrix, daemon lifecycle, four-protocol
-mocks, crash recovery, and live-daemon Emacs flows within 60 seconds)
-and `make check-e2e-full` (Tier-2 full release gate adding live local
-INN, rootless Dovecot IMAP, and out-of-tree VPATH `distcheck`), driven
-by `build-aux/run-e2e.sh`.
+combinatorial configuration matrix, live-daemon runtime config matrix,
+four-protocol mocks, `SIGKILL` crash recovery, and live-daemon Emacs
+flows within 60 seconds) and `make check-e2e-full` (Tier-2 full
+release gate adding live local INN, rootless Dovecot IMAP, dual-Emacs
+PGTK GUI and TTY `-nw` frame scroll/command latency checks via
+`build-aux/check-frame-latency.el`, and out-of-tree VPATH `distcheck`),
+driven by `build-aux/run-e2e.sh`.
 
 ** Documentation and manuals
 
 *** Overhaul Texinfo manual and manpages to ASD-STE100 and Texinfo 7.3.
 Added a five-minute Quick Start chapter (`doc/quickstart.texi`), split
 the frontend reference into dedicated keymaps (`doc/keymaps-ref.texi`),
-commands (`doc/commands-ref.texi`), and options/faces/hooks
-(`doc/options-faces-ref.texi`) chapters using semantic `@deffn Command`,
-single-authoritative `@defopt`, `@defvr Face`, `@defvar`, and grouped
-`@table @kbd` definitions, enabled `@xrefautomaticsectiontitle on`,
-aligned all `@direntry`, `@menu`, and `@detailmenu` layouts for
-72/80/120-column Info windows, and added cross-key validation tables to
-`doc/config-ref.texi` and `doc/nnus-config.5`.
+eight domain-grouped commands (`doc/commands-ref.texi`), and
+options/faces/hooks (`doc/options-faces-ref.texi`) chapters using
+semantic `@deffn Command`, single-authoritative `@defopt`, exact
+`@defvr Face` inheritance, `@defvar`, and grouped `@table @kbd`
+definitions, enabled `@xrefautomaticsectiontitle on`, aligned all
+`@direntry`, `@menu`, and `@detailmenu` layouts for 72/80/120-column
+Info windows, upgraded `build-aux/check-doc-sync.sh` to enforce
+bidirectional sync and `Info-mode` layout checks, and added cross-key
+validation tables to `doc/config-ref.texi` and `doc/nnus-config.5`.
 
 ** Emacs frontend (nnus.el)
 
@@ -56,17 +60,25 @@ unified `server.kind = "rss"` to `"feed"` (including the SQLite
 `mail_expiry_target` with explicit `mail_expiry_action` (`"keep"`,
 `"delete"`, `"move"`) plus optional `mail_expiry_group`.  Added
 cross-key conflict validation and advisories to `nnusctl config check`.
+When opening an existing `0.2.0` SQLite database that still uses the
+legacy `"rss"` `server.kind` constraint or rows, `nnusd` atomically
+upgrades the table in place with foreign-key verification while
+`nnusctl doctor` warns ahead of opening.
 
 ** IPC protocol and CLI (nnusd / nnusctl)
 
-*** Canonicalize RPC request parameter names and enforce strict keys.
-Unified entity identifier keys across all 62 IPC RPC request payloads
-to `group_id`, `to_group_id`, `group_ids`, `server_id`, `server`,
-`group`, `groups`, `topic_id`, `article_id`, and `article_ids`, and
-enabled strict unknown-field rejection on every RPC request struct so
-typos fail fast with `invalid_params`.  Made `nnusctl sync` work for
-NNTP servers without requiring `--overview` (which remains accepted as
-an explicit alias).
+*** Canonicalize RPC request, response, and event identifier keys.
+Unified entity identifier keys across all 62 IPC RPC request payloads,
+all 27 RPC response structs, and all 7 server push event payloads to
+`group_id`, `to_group_id`, `target_group_id`, `group_ids`, `server_id`,
+`server`, `group`, `groups`, `topic_id`, `article_id`, `article_ids`,
+`target_article_id`, and `imported_article_id`, while preserving compact
+column labels on high-frequency positional row arrays (`*_COLS`).
+Enabled strict unknown-field rejection on every RPC request struct so
+typos fail fast with `invalid_params`, removed the legacy `unread-first`
+alias from `nnusctl thread --at` and `view.open` (`first-unread` is now
+the sole value), and made `nnusctl sync` work for NNTP servers without
+requiring `--overview` (which remains accepted as an explicit alias).
 
 * Changes in nnus 0.2.0
 
