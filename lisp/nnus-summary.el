@@ -5969,15 +5969,20 @@ asynchronously without blocking Emacs."
                   (if (> queued 0)
                       (format " (%d queued for background sync)" queued)
                     ""))))
-     (lambda (err)
-       (let ((msg (or (and (listp err) (plist-get err :msg))
-                      (format "%s" err))))
-         (when (buffer-live-p buf)
-           (with-current-buffer buf
-             (when (eql nnus-summary--view vid)
-               (setq nnus-summary--status nil)
-               (nnus-summary--repaint-header-in-place))))
-         (message "%s failed: %s" (capitalize label) msg))))))
+     (nnus-summary--rpc-error-cb buf vid (capitalize label)))))
+
+(defun nnus-summary--rpc-error-cb (buf vid label)
+  "Return an async RPC error callback clearing status for BUF and VID.
+LABEL prefixes the echo-area failure notice."
+  (lambda (err)
+    (let ((msg (or (and (listp err) (plist-get err :msg))
+                   (format "%s" err))))
+      (when (buffer-live-p buf)
+        (with-current-buffer buf
+          (when (eql nnus-summary--view vid)
+            (setq nnus-summary--status nil)
+            (nnus-summary--repaint-header-in-place))))
+      (message "%s failed: %s" label msg))))
 
 ;;;###autoload
 (defun nnus-summary-move-article (&optional n to-group)
@@ -6061,15 +6066,7 @@ asynchronously without blocking Emacs."
                         (format " (%d queued for background sync)"
                                 queued)
                       ""))))
-       (lambda (err)
-         (let ((msg (or (and (listp err) (plist-get err :msg))
-                        (format "%s" err))))
-           (when (buffer-live-p buf)
-             (with-current-buffer buf
-               (when (eql nnus-summary--view vid)
-                 (setq nnus-summary--status nil)
-                 (nnus-summary--repaint-header-in-place))))
-           (message "Delete failed: %s" msg)))))))
+       (nnus-summary--rpc-error-cb buf vid "Delete")))))
 
 ;;;###autoload
 (defun nnus-summary-import-article (file)
@@ -6099,15 +6096,7 @@ blocking Emacs and refreshes `*nnus-summary*' when the import lands."
          (nnus-summary--sync-after-mutation buf vid aid)
          (message "Imported `%s' into `%s'"
                   (file-name-nondirectory path) gname)))
-     (lambda (err)
-       (let ((msg (or (and (listp err) (plist-get err :msg))
-                      (format "%s" err))))
-         (when (buffer-live-p buf)
-           (with-current-buffer buf
-             (when (eql nnus-summary--view vid)
-               (setq nnus-summary--status nil)
-               (nnus-summary--repaint-header-in-place))))
-         (message "Import failed: %s" msg))))))
+     (nnus-summary--rpc-error-cb buf vid "Import"))))
 
 (defun nnus-summary--submit-created-blob (buf vid gid gname raw-text)
   "Encode RAW-TEXT as unibyte UTF-8 and submit `B I' to GID in BUF.
@@ -6127,15 +6116,7 @@ VID is the Summary view ID and GNAME is the display group name."
        (let ((aid (plist-get res :imported_aid)))
          (nnus-summary--sync-after-mutation buf vid aid)
          (message "Created article in `%s'" gname)))
-     (lambda (err)
-       (let ((msg (or (and (listp err) (plist-get err :msg))
-                      (format "%s" err))))
-         (when (buffer-live-p buf)
-           (with-current-buffer buf
-             (when (eql nnus-summary--view vid)
-               (setq nnus-summary--status nil)
-               (nnus-summary--repaint-header-in-place))))
-         (message "Create article failed: %s" msg)))
+     (nnus-summary--rpc-error-cb buf vid "Create article")
      blob)))
 
 (defun nnus-summary-create-submit ()

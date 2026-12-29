@@ -1931,15 +1931,22 @@ complete."
                     (if job
                         (format " (polling job #%d)" job)
                       ""))))
-       (lambda (err)
-         (let ((msg (or (and (listp err) (plist-get err :msg))
-                        (format "%s" err))))
-           (when (buffer-live-p buf)
-             (with-current-buffer buf
-               (nnus-group-set-status (format "feed failed: %s" msg))))
-           (message "Feed subscription failed: %s" msg)))))))
+       (nnus-group--rpc-error-cb
+        buf "feed failed" "Feed subscription failed")))))
 
 ;;;; Writable group lifecycle commands (`G m', `G r', `G DEL', `G x')
+
+(defun nnus-group--rpc-error-cb (buf status-prefix msg-prefix)
+  "Return an async RPC error callback updating BUF status and echo area.
+STATUS-PREFIX prefixes the `*nnus-group*' header badge and MSG-PREFIX
+prefixes the echo-area error message."
+  (lambda (err)
+    (let ((msg (or (and (listp err) (plist-get err :msg))
+                   (format "%s" err))))
+      (when (buffer-live-p buf)
+        (with-current-buffer buf
+          (nnus-group-set-status (format "%s: %s" status-prefix msg))))
+      (message "%s: %s" msg-prefix msg))))
 
 (defun nnus-group--writable-server-names ()
   "Return candidate writable server names from `nnusd', or `(\"local\")'."
@@ -1997,14 +2004,8 @@ asynchronously without blocking Emacs and refreshes `*nnus-group*'."
                (nnus-group--reload-async buf gid)))
            (message "Created group `%s' on %s"
                     created-name created-srv)))
-       (lambda (err)
-         (let ((msg (or (and (listp err) (plist-get err :msg))
-                        (format "%s" err))))
-           (when (buffer-live-p buf)
-             (with-current-buffer buf
-               (nnus-group-set-status
-                (format "create failed: %s" msg))))
-           (message "Create group failed: %s" msg)))))))
+       (nnus-group--rpc-error-cb
+        buf "create failed" "Create group failed")))))
 
 ;;;###autoload
 (defun nnus-group-rename-group (new-name &optional gid)
@@ -2042,14 +2043,8 @@ Emacs and refreshes `*nnus-group*' on completion."
                (nnus-group-set-status nil)
                (nnus-group--reload-async buf target-gid)))
            (message "Renamed group `%s' to `%s'" old now)))
-       (lambda (err)
-         (let ((msg (or (and (listp err) (plist-get err :msg))
-                        (format "%s" err))))
-           (when (buffer-live-p buf)
-             (with-current-buffer buf
-               (nnus-group-set-status
-                (format "rename failed: %s" msg))))
-           (message "Rename group failed: %s" msg)))))))
+       (nnus-group--rpc-error-cb
+        buf "rename failed" "Rename group failed")))))
 
 ;;;###autoload
 (defun nnus-group-delete-group (&optional force)
@@ -2086,14 +2081,8 @@ Dispatches `group.delete' asynchronously without blocking Emacs."
                (nnus-group-set-status nil)
                (nnus-group--reload-async buf)))
            (message "Deleted group `%s'" name))
-         (lambda (err)
-           (let ((msg (or (and (listp err) (plist-get err :msg))
-                          (format "%s" err))))
-             (when (buffer-live-p buf)
-               (with-current-buffer buf
-                 (nnus-group-set-status
-                  (format "delete failed: %s" msg))))
-             (message "Delete group failed: %s" msg))))))))
+         (nnus-group--rpc-error-cb
+          buf "delete failed" "Delete group failed"))))))
 
 ;;;###autoload
 (defun nnus-group-expunge-group ()
@@ -2128,14 +2117,8 @@ blocking Emacs."
                         name job)
              (message "Expunged %d article%s in `%s'"
                       expunged (if (= expunged 1) "" "s") name))))
-       (lambda (err)
-         (let ((msg (or (and (listp err) (plist-get err :msg))
-                        (format "%s" err))))
-           (when (buffer-live-p buf)
-             (with-current-buffer buf
-               (nnus-group-set-status
-                (format "expunge failed: %s" msg))))
-           (message "Expunge failed: %s" msg)))))))
+       (nnus-group--rpc-error-cb
+        buf "expunge failed" "Expunge failed")))))
 
 ;;;; Daemon event handling
 
