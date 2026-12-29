@@ -944,3 +944,118 @@ async fn concurrent_sync_now_and_marks_apply_preserve_store_verify()
     let _ = fs::remove_dir_all(&root);
     Ok(())
 }
+
+#[test]
+fn sigkill_crash_sweeps_stale_stage_and_restarts_cleanly()
+-> Result<(), String> {
+    let Some(nnusd) = find_bin("NNUSD_BIN", "nnusd") else {
+        return Ok(());
+    };
+    let Some(nnusctl) = find_bin("NNUSCTL_BIN", "nnusctl") else {
+        return Ok(());
+    };
+
+    let base = env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .filter(|s| !s.is_empty() && Path::new(s).is_dir())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(env::temp_dir);
+    let root = make_temp_dir(&base, "sigkill-rec")?;
+    let sock = root.join("nnus").join("nnusd.sock");
+    let db = root.join("meta.sqlite");
+
+    // 1. Spawn nnusd, plant a staged session directory, then SIGKILL.
+    let mut first = Command::new(&nnusd)
+        .args(["--foreground", "--socket"])
+        .arg(&sock)
+        .arg("--db")
+        .arg(&db)
+        .env("XDG_RUNTIME_DIR", &root)
+        .env("XDG_STATE_HOME", &root)
+        .env("XDG_CONFIG_HOME", &root)
+        .env("XDG_DATA_HOME", &root)
+        .env("XDG_CACHE_HOME", &root)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline
+        && !(sock.exists() && UnixStream::connect(&sock).is_ok())
+    {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(sock.exists(), "first nnusd failed to bind socket");
+
+    // Touch SQLite WAL before SIGKILL to test crash recovery.
+    let pre = Command::new(&nnusctl)
+        .args(["rpc", "--socket"])
+        .arg(&sock)
+        .args(["server.list", "{}"])
+        .env("XDG_RUNTIME_DIR", &root)
+        .output()
+        .map_err(|e| e.to_string())?;
+    assert!(
+        pre.status.success(),
+        "pre-SIGKILL server.list failed: {}",
+        String::from_utf8_lossy(&pre.stderr)
+    );
+    assert!(db.exists(), "meta.sqlite should exist before SIGKILL");
+
+    let stale_session = root.join("nnus/stage/crashed-session-99");
+    fs::create_dir_all(&stale_session).map_err(|e| e.to_string())?;
+    fs::write(stale_session.join("orphan.bin"), b"stale-data")
+        .map_err(|e| e.to_string())?;
+
+    // Hard crash with SIGKILL (`kill -9`).
+    first.kill().map_err(|e| e.to_string())?;
+    let _ = first.wait();
+    assert!(
+        stale_session.exists(),
+        "SIGKILL leaves stale stage dir behind"
+    );
+
+    // 2. Restart nnusd on the same socket + runtime dir; startup must
+    //    sweep stale stage/ dirs, rebind socket, and serve requests.
+    let mut second = DaemonGuard::spawn_with_db(
+        &nnusd,
+        &sock,
+        Some(&db),
+        Some(&root),
+        &root,
+        root.join("guard-noop"),
+    )?;
+    assert!(
+        !stale_session.exists(),
+        "restarted nnusd must sweep crashed stage/ session directory"
+    );
+
+    let out = Command::new(&nnusctl)
+        .args(["ping", "--bytes", "1024", "--json", "--socket"])
+        .arg(&sock)
+        .env("XDG_RUNTIME_DIR", &root)
+        .output()
+        .map_err(|e| e.to_string())?;
+    assert!(
+        out.status.success(),
+        "ping after SIGKILL restart failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| e.to_string())?;
+    assert_eq!(val["ok"], true);
+    assert_eq!(val["bytes"], 1024);
+
+    let code = second.stop_gracefully()?;
+    assert_eq!(code, 0);
+
+    let reader = nnus_store::StoreReader::open(&db)
+        .map_err(|e| e.to_string())?;
+    let report = reader.verify().map_err(|e| e.to_string())?;
+    assert!(
+        report.ok,
+        "store verify after SIGKILL: {:?}",
+        report.errors
+    );
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}

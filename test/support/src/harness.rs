@@ -196,8 +196,7 @@ impl TestDaemon {
         sock: &Path,
         cleanup_on_drop: bool,
     ) -> Result<Self, String> {
-        let nnusd = find_bin("NNUSD", "nnusd")
-            .ok_or_else(|| "missing nnusd binary".to_owned())?;
+        let nnusd = find_bin_or_err("nnusd")?;
         let state_dir = dir.join("state");
         fs::create_dir_all(&state_dir).map_err(|e| e.to_string())?;
         let _ = fs::remove_file(sock);

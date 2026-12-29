@@ -31,6 +31,7 @@ ELISP_CHECK_FILES = \
 	build-aux/check-elisp.el \
 	build-aux/check-elisp-docs.el \
 	build-aux/check-elisp-privacy.el \
+	build-aux/check-frame-latency.el \
 	test/nnus/run-tests.el \
 	test/nnus/nnus-test-helpers.el \
 	test/nnus/nnus-tests.el \
@@ -92,6 +93,7 @@ EXTRA_DIST = \
 	build-aux/check-elisp-docs.el \
 	build-aux/check-elisp-privacy.el \
 	build-aux/check-extra-dist.sh \
+	build-aux/check-frame-latency.el \
 	build-aux/check-no-gnus.sh \
 	build-aux/check-rustdoc.sh \
 	build-aux/run-e2e.sh \
@@ -432,6 +434,7 @@ EXTRA_DIST = \
 	test/nnusd/tests/article_fetch_stage.rs \
 	test/nnusd/tests/article_refer.rs \
 	test/nnusd/tests/article_wash_mime.rs \
+	test/nnusd/tests/config_runtime_matrix.rs \
 	test/nnusd/tests/feed_e2e.rs \
 	test/nnusd/tests/groups_topics_servers.rs \
 	test/nnusd/tests/imap_e2e.rs \
@@ -568,13 +571,25 @@ check-live:
 	$(CARGO) test $(CARGO_COMMON_FLAGS) $(CARGO_PROFILE_FLAG) \
 		-p nnus-engine-tests --test nntp_overview --test nntp_bodies \
 		-- --ignored
-	@if [ -n "$${NNUS_DOVECOT_IMAP:-}" ] || \
-		command -v doveadm >/dev/null 2>&1; then \
+	@dovecot_imap="$${NNUS_DOVECOT_IMAP:-}"; \
+	if [ -z "$$dovecot_imap" ] && command -v doveadm >/dev/null 2>&1; then \
+		da="$$(command -v doveadm)"; \
+		cand="$$(dirname "$$(dirname "$$da")")/libexec/dovecot/imap"; \
+		[ -x "$$cand" ] && dovecot_imap="$$cand"; \
+	fi; \
+	if [ -z "$$dovecot_imap" ]; then \
+		for cand in /nix/store/*-dovecot-*/libexec/dovecot/imap; do \
+			[ -x "$$cand" ] && dovecot_imap="$$cand" && break; \
+		done; \
+	fi; \
+	if [ -n "$$dovecot_imap" ]; then \
+		NNUS_DOVECOT_IMAP="$$dovecot_imap" \
 		$(CARGO) test $(CARGO_COMMON_FLAGS) $(CARGO_PROFILE_FLAG) \
 		-p nnus-engine-tests --test imap_dovecot_live \
 		-- --ignored --nocapture; \
 	else \
-		echo "check-live: skipping imap_dovecot_live (no doveadm)"; \
+		echo "check-live: Dovecot imap not found (set NNUS_DOVECOT_IMAP)" >&2; \
+		exit 1; \
 	fi
 
 check-live-external: rust-build

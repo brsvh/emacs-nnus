@@ -414,5 +414,84 @@
         (nnus-test-stop-daemon daemon)
         (ignore-errors (delete-directory dir t))))))
 
+(ert-deftest nnus-ipc-live-daemon-sigkill-recovery-and-reconnect-p ()
+  "Verify Emacs detects `SIGKILL' crash and reconnects cleanly."
+  (when-let* ((nnusd (nnus-test-find-nnusd)))
+    (let* ((dir (make-temp-file "nnus-el-kill-" t))
+           (sock (expand-file-name "nnusd.sock" dir))
+           (db (expand-file-name "meta.sqlite" dir))
+           (nnus-ipc-socket-file sock)
+           (nnus-ipc-auto-start nil)
+           (process-environment (nnus-test-sandbox-env dir))
+           (daemon1 nil)
+           (daemon2 nil))
+      (unwind-protect
+          (progn
+            (setq daemon1 (nnus-test-start-daemon
+                           "nnusd-kill-1" nnusd sock db))
+            (let ((r1 (car (nnus-ipc-call
+                            "ping" '(:bytes 128 :mode "inband")))))
+              (should (eq (plist-get r1 :ok) t))
+              (should (nnus-ipc-connected-p)))
+            ;; Hard-kill daemon (`SIGKILL`) and wait for sentinel.
+            (signal-process daemon1 'SIGKILL)
+            (let ((deadline (+ (float-time) 3.0)))
+              (while (and (nnus-ipc-connected-p)
+                          (< (float-time) deadline))
+                (accept-process-output nil 0.02)))
+            (should-not (nnus-ipc-connected-p))
+            ;; Start replacement daemon on same socket; client
+            ;; reconnects seamlessly on the next RPC call.
+            (setq daemon2 (nnus-test-start-daemon
+                           "nnusd-kill-2" nnusd sock db))
+            (let ((r2 (car (nnus-ipc-call
+                            "ping" '(:bytes 256 :mode "inband")))))
+              (should (eq (plist-get r2 :ok) t))
+              (should (= (plist-get r2 :bytes) 256))
+              (should (nnus-ipc-connected-p))))
+        (nnus-ipc-close-connection)
+        (nnus-test-stop-daemon daemon1)
+        (nnus-test-stop-daemon daemon2)
+        (ignore-errors (delete-directory dir t))))))
+
+(ert-deftest nnus-ipc-live-remote-wait-policy-runtime-p ()
+  "Verify `nnus-ipc-remote-wait-policy' modes against live `nnusd'."
+  (when-let* ((nnusd (nnus-test-find-nnusd)))
+    (let* ((dir (make-temp-file "nnus-el-pol-" t))
+           (sock (expand-file-name "nnusd.sock" dir))
+           (db (expand-file-name "meta.sqlite" dir))
+           (nnus-ipc-socket-file sock)
+           (nnus-ipc-auto-start nil)
+           (process-environment (nnus-test-sandbox-env dir))
+           (daemon nil))
+      (unwind-protect
+          (progn
+            (setq daemon (nnus-test-start-daemon
+                          "nnusd-pol" nnusd sock db))
+            (dolist (spec '((non-blocking t nil nil)
+                            (wait-empty nil t t)
+                            (wait-empty t nil nil)
+                            (wait-explicit t nil t)
+                            (wait-explicit nil t nil)))
+              (let* ((policy (nth 0 spec))
+                     (explicit-p (nth 1 spec))
+                     (empty-p (nth 2 spec))
+                     (expect-wait (nth 3 spec))
+                     (nnus-ipc-remote-wait-policy policy)
+                     (res (car (nnus-ipc-call
+                                "sync.now" '(:groups "all"))))
+                     (job (plist-get res :job))
+                     (should-wait (nnus-ipc-should-wait-p
+                                   explicit-p empty-p)))
+                (should (integerp job))
+                (should (eq (not (null should-wait)) expect-wait))
+                (when should-wait
+                  (let ((w (nnus-ipc-wait-jobs
+                            (list job) 3.0 "Sync")))
+                    (should (eq (plist-get w :status) 'done)))))))
+        (nnus-ipc-close-connection)
+        (nnus-test-stop-daemon daemon)
+        (ignore-errors (delete-directory dir t))))))
+
 (provide 'nnus-ipc-tests)
 ;;; nnus-ipc-tests.el ends here

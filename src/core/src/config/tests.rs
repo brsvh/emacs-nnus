@@ -635,10 +635,21 @@ fn cross_key_conflict_diagnostics_enforce_errors_and_warnings()
         );
     }
 
-    // Rule 2: non-maildir rejects layout and delete_mode.
-    for extra in
-        ["layout = \"maildirpp\"\n", "delete_mode = \"unlink\"\n"]
-    {
+    // Rule 1 positive: maildir accepts body_storage = "maildir",
+    // layout, and delete_mode with zero warnings.
+    let valid_md = NnusConfig::parse_toml(concat!(
+        "[servers.md]\nkind = \"maildir\"\n",
+        "path = \"/var/mail\"\nbody_storage = \"maildir\"\n",
+        "layout = \"nested\"\ndelete_mode = \"trash-flag\"\n"
+    ))?;
+    assert!(valid_md.warnings().is_empty());
+
+    // Rule 2: non-maildir rejects path, layout, and delete_mode.
+    for extra in [
+        "path = \"/var/mail\"\n",
+        "layout = \"maildirpp\"\n",
+        "delete_mode = \"unlink\"\n",
+    ] {
         let raw = format!(
             concat!(
                 "[servers.im]\nkind = \"imap\"\n",
@@ -652,7 +663,8 @@ fn cross_key_conflict_diagnostics_enforce_errors_and_warnings()
         );
     }
 
-    // Rule 3: maildir rejects body_storage = "nnpk".
+    // Rule 3: maildir rejects body_storage = "nnpk", and non-imap
+    // rejects idle_mailboxes / idle_renew_secs.
     assert!(
         NnusConfig::parse_toml(concat!(
             "[servers.md]\nkind = \"maildir\"\n",
@@ -660,6 +672,21 @@ fn cross_key_conflict_diagnostics_enforce_errors_and_warnings()
         ))
         .is_err()
     );
+    for extra in
+        ["idle_mailboxes = [\"INBOX\"]\n", "idle_renew_secs = 600\n"]
+    {
+        let raw = format!(
+            concat!(
+                "[servers.n]\nkind = \"nntp\"\n",
+                "host = \"127.0.0.1\"\n{0}"
+            ),
+            extra
+        );
+        assert!(
+            NnusConfig::parse_toml(&raw).is_err(),
+            "nntp must reject {extra}"
+        );
+    }
 
     // Rule 4: feed rejects read_only = false.
     assert!(

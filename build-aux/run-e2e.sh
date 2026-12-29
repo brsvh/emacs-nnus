@@ -3,6 +3,8 @@
 #
 # Run isolated Tier-1 (fast offline) or Tier-2 (full release) E2E suites.
 # Never reads or modifies the caller's real $HOME or XDG directories.
+# Tier-2 performs zero silent skips: missing required live services,
+# display environments, or corpora fail immediately.
 set -eu
 
 MODE="tier1"
@@ -108,6 +110,28 @@ find_textui() {
   return 1
 }
 
+find_dovecot_imap() {
+  if [ -n "${NNUS_DOVECOT_IMAP:-}" ] && [ -x "$NNUS_DOVECOT_IMAP" ]; then
+    printf '%s\n' "$NNUS_DOVECOT_IMAP"
+    return 0
+  fi
+  if command -v doveadm >/dev/null 2>&1; then
+    da="$(command -v doveadm)"
+    cand="$(dirname "$(dirname "$da")")/libexec/dovecot/imap"
+    if [ -x "$cand" ]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  fi
+  for cand in /nix/store/*-dovecot-*/libexec/dovecot/imap; do
+    if [ -x "$cand" ]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
 run_emacs_ert() {
   eb="$1"
   tx="$(find_textui || true)"
@@ -129,19 +153,103 @@ run_emacs_ert() {
   fi
 }
 
+run_frame_latency_for_emacs() {
+  eb="$1"
+  tx="$2"
+  fb_dir="$SANDBOX/frame-$(basename "$eb")-$$"
+  mkdir -p "$fb_dir"
+  fb_db="$fb_dir/meta.sqlite"
+  fb_sock="$fb_dir/nnusd.sock"
+  fb_tsv="$fb_dir/seed.tsv"
+
+  # Seed 500 synthetic articles for real frame scroll & command bench.
+  awk 'BEGIN {
+    fmt = "comp.frame.bench\t%d\tFrame Bench Subject %d\t"
+    fmt = fmt "Alice <a@bench.test>\tThu, 01 Jan 2026 00:%02d:%02d +0000\t"
+    fmt = fmt "<fb-%d@bench.test>\t%s\t240\t12\t"
+    fmt = fmt "Xref: local comp.frame.bench:%d\n"
+    for (i = 1; i <= 500; i++) {
+      ref = (i > 1 && i % 5 != 1) ? sprintf("<fb-%d@bench.test>", i - 1) : ""
+      printf fmt, i, i, int((i / 60) % 60), i % 60, i, ref, i
+    }
+  }' >"$fb_tsv"
+  HOME="$ISO_HOME" XDG_CONFIG_HOME="$ISO_CFG" \
+    XDG_DATA_HOME="$ISO_DATA" XDG_CACHE_HOME="$ISO_CACHE" \
+    XDG_STATE_HOME="$ISO_STATE" XDG_RUNTIME_DIR="$ISO_RUN" \
+    "$NNUSCTL_BIN" db import-tsv "$fb_tsv" \
+    --server local-nntp --db "$fb_db" >/dev/null
+
+  HOME="$ISO_HOME" XDG_CONFIG_HOME="$ISO_CFG" \
+    XDG_DATA_HOME="$ISO_DATA" XDG_CACHE_HOME="$ISO_CACHE" \
+    XDG_STATE_HOME="$ISO_STATE" XDG_RUNTIME_DIR="$ISO_RUN" \
+    "$NNUSD_BIN" --foreground --socket "$fb_sock" --db "$fb_db" \
+    >/dev/null 2>&1 &
+  dpid=$!
+  waited=0
+  while [ ! -S "$fb_sock" ] && [ "$waited" -lt 200 ]; do
+    sleep 0.02
+    waited=$((waited + 1))
+  done
+  if [ ! -S "$fb_sock" ]; then
+    kill "$dpid" 2>/dev/null || true
+    echo "run-e2e: frame bench nnusd failed to bind $fb_sock" >&2
+    exit 1
+  fi
+
+  # 1. Real PGTK/GUI frame (requires DISPLAY or WAYLAND_DISPLAY).
+  if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
+    kill "$dpid" 2>/dev/null || true
+    echo "run-e2e: Tier-2 requires DISPLAY or WAYLAND_DISPLAY" >&2
+    exit 1
+  fi
+  echo "run-e2e: GUI frame render latency ($eb)"
+  HOME="$ISO_HOME" XDG_CONFIG_HOME="$ISO_CFG" \
+    XDG_DATA_HOME="$ISO_DATA" XDG_CACHE_HOME="$ISO_CACHE" \
+    XDG_STATE_HOME="$ISO_STATE" XDG_RUNTIME_DIR="$ISO_RUN" \
+    NNUS_FRAME_SOCK="$fb_sock" \
+    NNUS_FRAME_BENCH_OUT="$fb_dir/gui.json" \
+    "$eb" -Q -L "$SRC_ABS/lisp" -L "$tx" \
+    -l "$SRC_ABS/build-aux/check-frame-latency.el"
+  cat "$fb_dir/gui.json"
+
+  # 2. Real TTY (-nw) frame inside a pseudo-terminal.
+  if ! command -v script >/dev/null 2>&1; then
+    kill "$dpid" 2>/dev/null || true
+    echo "run-e2e: Tier-2 requires 'script' for TTY frame check" >&2
+    exit 1
+  fi
+  echo "run-e2e: TTY (-nw) frame render latency ($eb)"
+  tty_cmd="\"$eb\" -nw -Q -L \"$SRC_ABS/lisp\" -L \"$tx\""
+  tty_cmd="$tty_cmd -l \"$SRC_ABS/build-aux/check-frame-latency.el\""
+  HOME="$ISO_HOME" XDG_CONFIG_HOME="$ISO_CFG" \
+    XDG_DATA_HOME="$ISO_DATA" XDG_CACHE_HOME="$ISO_CACHE" \
+    XDG_STATE_HOME="$ISO_STATE" XDG_RUNTIME_DIR="$ISO_RUN" \
+    TERM="xterm-256color" \
+    NNUS_FRAME_SOCK="$fb_sock" \
+    NNUS_FRAME_BENCH_OUT="$fb_dir/tty.json" \
+    script -qec "$tty_cmd" /dev/null >/dev/null
+  cat "$fb_dir/tty.json"
+
+  kill "$dpid" 2>/dev/null || true
+  wait "$dpid" 2>/dev/null || true
+}
+
 run_tier1() {
   t0="$(date +%s)"
   ensure_bins
 
-  echo "run-e2e: [Tier-1] 1/4 Combinatorial config matrix (67+ cases)"
+  echo "run-e2e: [Tier-1] 1/4 Combinatorial config static & runtime matrix"
   "$CARGO_BIN" test --manifest-path "$MANIFEST" \
     --target-dir "$TARGET_DIR" --locked \
     -p nnus-engine-tests --test config_combinatorial
   "$CARGO_BIN" test --manifest-path "$MANIFEST" \
     --target-dir "$TARGET_DIR" --locked \
     -p nnus-ctl-tests --test cli_config_matrix
+  "$CARGO_BIN" test --manifest-path "$MANIFEST" \
+    --target-dir "$TARGET_DIR" --locked \
+    -p nnus-daemon-tests --test config_runtime_matrix
 
-  echo "run-e2e: [Tier-1] 2/4 Daemon lifecycle, 4-protocol & crash E2E"
+  echo "run-e2e: [Tier-1] 2/4 Daemon lifecycle, 4-protocol, search & crash E2E"
   "$CARGO_BIN" test --manifest-path "$MANIFEST" \
     --target-dir "$TARGET_DIR" --locked \
     -p nnus-daemon-tests \
@@ -149,7 +257,8 @@ run_tier1() {
     --test maildir_e2e \
     --test feed_e2e \
     --test imap_e2e \
-    --test writeback_e2e
+    --test writeback_e2e \
+    --test search_tantivy
 
   echo "run-e2e: [Tier-1] 3/4 CLI offline & live-socket E2E"
   "$CARGO_BIN" test --manifest-path "$MANIFEST" \
@@ -167,6 +276,10 @@ run_tier1() {
   if [ -n "${EMACS_ALT:-}" ] && [ -x "$EMACS_ALT" ]; then
     run_emacs_ert "$EMACS_ALT"
   fi
+  if [ -n "${NNUS_E2E_DIFF_CMD:-}" ]; then
+    echo "run-e2e: [Tier-1] Behavioral differential hook"
+    sh -c "$NNUS_E2E_DIFF_CMD"
+  fi
 
   t1="$(date +%s)"
   elapsed=$((t1 - t0))
@@ -180,12 +293,16 @@ run_tier1() {
 run_tier2() {
   run_tier1
 
-  echo "run-e2e: [Tier-2] 1/4 Full static, workspace, doc, and lint gates"
+  echo "run-e2e: [Tier-2] 1/6 Full static, workspace, doc, and lint gates"
   sh "$SRC_ABS/build-aux/check-crate-dag.sh" "$SRC_ABS"
   sh "$SRC_ABS/build-aux/check-extra-dist.sh" "$SRC_ABS"
   sh "$SRC_ABS/build-aux/check-no-gnus.sh" \
     "$SRC_ABS/lisp" "$SRC_ABS/test/nnus" "$SRC_ABS/test/bench"
   tx="$(find_textui || true)"
+  if [ -z "$tx" ]; then
+    echo "run-e2e: Tier-2 requires TEXTUI_DIR (or /tmp/nnus-probe/textui)" >&2
+    exit 1
+  fi
   EMACS="$EMACS_BIN" TEXTUI_DIR="$tx" \
     sh "$SRC_ABS/build-aux/check-doc-sync.sh" "$SRC_ABS"
   "$CARGO_BIN" test --manifest-path "$MANIFEST" \
@@ -197,42 +314,65 @@ run_tier2() {
   CARGO="$CARGO_BIN" \
     sh "$SRC_ABS/build-aux/check-rustdoc.sh" "$SRC_ABS" "$TARGET_DIR"
 
-  echo "run-e2e: [Tier-2] 2/4 Local read-only INN (127.0.0.1:1119) gate"
-  if command -v python3 >/dev/null 2>&1 &&
-    python3 -c '
-import socket
-s = socket.create_connection(("127.0.0.1", 1119), 1)
-s.close()
-' 2>/dev/null; then
+  echo "run-e2e: [Tier-2] 2/6 Local read-only INN (127.0.0.1:1119) gate"
+  probe_el='(delete-process (open-network-stream "p" nil "127.0.0.1" 1119))'
+  if ! "$EMACS_BIN" --batch -Q --eval "$probe_el" >/dev/null 2>&1; then
+    echo "run-e2e: Tier-2 FAILED: 127.0.0.1:1119 unreachable" >&2
+    exit 1
+  fi
+  "$CARGO_BIN" test --manifest-path "$MANIFEST" \
+    --target-dir "$TARGET_DIR" --locked --release \
+    -p nnus-engine-tests --test nntp_overview --test nntp_bodies \
+    -- --ignored --nocapture
+
+  echo "run-e2e: [Tier-2] 3/6 Rootless Dovecot IMAP live gate"
+  dovecot_imap="$(find_dovecot_imap || true)"
+  if [ -z "$dovecot_imap" ]; then
+    echo "run-e2e: Tier-2 FAILED: Dovecot imap binary not found" >&2
+    exit 1
+  fi
+  echo "run-e2e: using Dovecot IMAP at $dovecot_imap"
+  NNUS_DOVECOT_IMAP="$dovecot_imap" \
     "$CARGO_BIN" test --manifest-path "$MANIFEST" \
-      --target-dir "$TARGET_DIR" --locked --release \
-      -p nnus-engine-tests --test nntp_overview --test nntp_bodies \
-      -- --ignored
-  else
-    echo "run-e2e: [Tier-2] skipping 127.0.0.1:1119 (not listening)"
+    --target-dir "$TARGET_DIR" --locked --release \
+    -p nnus-engine-tests --test imap_dovecot_live \
+    -- --ignored --nocapture
+
+  echo "run-e2e: [Tier-2] 4/6 Real Emacs PGTK GUI & TTY frame render gate"
+  run_frame_latency_for_emacs "$EMACS_BIN" "$tx"
+  if [ -n "${EMACS_ALT:-}" ] && [ -x "$EMACS_ALT" ]; then
+    run_frame_latency_for_emacs "$EMACS_ALT" "$tx"
   fi
 
-  echo "run-e2e: [Tier-2] 3/4 Rootless Dovecot IMAP live gate"
-  if [ -n "${NNUS_DOVECOT_IMAP:-}" ] ||
-    command -v doveadm >/dev/null 2>&1; then
-    "$CARGO_BIN" test --manifest-path "$MANIFEST" \
-      --target-dir "$TARGET_DIR" --locked --release \
-      -p nnus-engine-tests --test imap_dovecot_live \
-      -- --ignored --nocapture
+  echo "run-e2e: [Tier-2] 5/6 Large-corpus benchmark ratchet gate"
+  corpus_dir="${NNUS_BENCH_CORPUS:-/tmp/nnus-probe/data}"
+  if [ ! -d "$corpus_dir" ]; then
+    echo "run-e2e: Tier-2 FAILED: corpus '$corpus_dir' missing" >&2
+    exit 1
+  fi
+  if [ -n "${NNUS_E2E_BENCH_CMD:-}" ]; then
+    NNUS_BENCH_CORPUS="$corpus_dir" sh -c "$NNUS_E2E_BENCH_CMD"
   else
-    echo "run-e2e: [Tier-2] skipping imap_dovecot_live (no doveadm)"
+    mkdir -p "$BUILD_ABS/bench-results"
+    NNUS_BENCH_CORPUS="$corpus_dir" \
+      NNUS_BENCH_OUT="$BUILD_ABS/bench-results/rust-tier2.json" \
+      "$CARGO_BIN" bench --manifest-path "$MANIFEST" \
+      --target-dir "$TARGET_DIR" --locked -p nnus-bench --bench thread
+    NNUS_BENCH_OUT="$BUILD_ABS/bench-results/elisp-tier2.json" \
+      HOME="$ISO_HOME" XDG_CONFIG_HOME="$ISO_CFG" \
+      XDG_DATA_HOME="$ISO_DATA" XDG_CACHE_HOME="$ISO_CACHE" \
+      XDG_STATE_HOME="$ISO_STATE" XDG_RUNTIME_DIR="$ISO_RUN" \
+      "$EMACS_BIN" --batch -Q -L "$SRC_ABS/lisp" -L "$tx" \
+      -l "$SRC_ABS/test/bench/nnus-bench.el"
   fi
 
-  echo "run-e2e: [Tier-2] 4/4 Out-of-tree VPATH distcheck"
+  echo "run-e2e: [Tier-2] 6/6 Out-of-tree VPATH distcheck"
   vbuild="$SANDBOX/vpath-build"
   mkdir -p "$vbuild"
   if [ ! -x "$SRC_ABS/configure" ]; then
     (cd "$SRC_ABS" && ./autogen.sh)
   fi
-  cfg_args=""
-  if [ -n "$tx" ]; then
-    cfg_args="--with-textui=$tx"
-  fi
+  cfg_args="--with-textui=$tx"
   # shellcheck disable=SC2086
   (cd "$vbuild" &&
     "$SRC_ABS/configure" $cfg_args &&
