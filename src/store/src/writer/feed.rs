@@ -60,7 +60,7 @@ use crate::state::{
 
 impl StoreWriter {
     /// Create or update a syndication feed group (`kind = 2`) under
-    /// the built-in `"feeds"` (`kind = 'rss'`) server, lazily
+    /// the built-in `"feeds"` (`kind = 'feed'`) server, lazily
     /// creating that server row and any nested topics on demand.
     ///
     /// # Errors

@@ -278,9 +278,9 @@ pub(crate) async fn handle_view_open(
                 && total == 0
                 && matches!(
                     target.server_kind.as_str(),
-                    "nntp" | "imap" | "maildir" | "rss"
+                    "nntp" | "imap" | "maildir" | "feed"
                 )
-                && (target.server_kind == "rss"
+                && (target.server_kind == "feed"
                     || !state.is_server_blocked_for_kind(
                         target.server_id.get(),
                         &target.server_kind,
@@ -341,7 +341,7 @@ pub(super) fn submit_single_group_sync(
             target.group_name.clone(),
         );
     }
-    if target.server_kind == "rss" {
+    if target.server_kind == "feed" {
         return crate::feeds::submit_single_feed_sync(state, target);
     }
     let resolved = state

@@ -226,9 +226,14 @@ else
 fi
 
 # 9. Texinfo zero-warning build, 4 printed indexes, and public doc hygiene
-cat >"$TMP_DIR/version.texi" <<'EOF'
-@set EDITION 0.2.0
-@set VERSION 0.2.0
+pkg_ver="$(
+  sed -n 's/^AC_INIT(\[nnus\],[[:space:]]*\[\([^]]*\)\]).*/\1/p' \
+    "$SRC_ROOT/configure.ac"
+)"
+pkg_ver="${pkg_ver:-0.0.0}"
+cat >"$TMP_DIR/version.texi" <<EOF
+@set EDITION $pkg_ver
+@set VERSION $pkg_ver
 EOF
 "$MAKEINFO_BIN" -I "$DOC_DIR" -I "$TMP_DIR" --no-split --error-limit=0 \
   -o "$TMP_DIR/nnus.info" "$DOC_DIR/nnus.texi" || STATUS=1

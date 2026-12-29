@@ -634,7 +634,8 @@ async fn maildir_tokens_managed_archive_and_writable_expiry()
     arc_agent.categories.insert(
         DEFAULT_AGENT_CATEGORY.to_owned(),
         AgentCategoryConfig {
-            mail_expiry_target: Some("local:AutoExpired".to_owned()),
+            mail_expiry_action: nnus_core::MailExpiryAction::Move,
+            mail_expiry_group: Some("local:AutoExpired".to_owned()),
             ..Default::default()
         },
     );

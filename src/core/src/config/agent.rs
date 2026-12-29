@@ -24,6 +24,7 @@ use super::general::{
     DEFAULT_EXPIRABLE_WAIT_DAYS, DEFAULT_EXPIRE_READ_DAYS,
     DEFAULT_EXPIRE_UNREAD_DAYS,
 };
+use super::server::{ServerConfig, ServerKind};
 use super::{validate_category_name, validate_server_name};
 use crate::CoreError;
 
@@ -74,6 +75,36 @@ impl AgentFetchMode {
     }
 }
 
+/// Disposition applied to `E`-marked articles in writable mail
+/// backends (`imap` / `maildir`).
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MailExpiryAction {
+    /// Keep `E`-marked mail untouched (default; protects external
+    /// Maildir and IMAP folders from accidental deletion).
+    #[default]
+    Keep,
+    /// Mark expired mail deleted/trashed via `sync_oplog`.
+    Delete,
+    /// Crash-safely archive expired mail into `mail_expiry_group`
+    /// before removing from the source folder via `sync_oplog`.
+    Move,
+}
+
+impl MailExpiryAction {
+    /// Return the canonical TOML/JSON value string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Keep => "keep",
+            Self::Delete => "delete",
+            Self::Move => "move",
+        }
+    }
+}
+
 /// Declarative Agent category policy (`[agent.categories.<name>]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -108,13 +139,14 @@ pub struct AgentCategoryConfig {
     /// (`0` disables automatic header forgetting).
     #[serde(default)]
     pub forget_after_days: u32,
-    /// Optional expiry target for `E`-marked articles in writable
-    /// mail backends (`imap` / `maildir`): `None` or `"none"`
-    /// disables mail deletion/archiving (default), `"delete"` marks
-    /// deleted/trashed via `sync_oplog`, and any other value names a
-    /// destination archive group (e.g. `"local:archive.2026"`).
+    /// Action for `E`-marked articles in writable mail backends
+    /// (`"keep"`, `"delete"`, or `"move"`; defaults to `"keep"`).
+    #[serde(default)]
+    pub mail_expiry_action: MailExpiryAction,
+    /// Destination archive group (e.g. `"local:archive.2026"`)
+    /// required when `mail_expiry_action = "move"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mail_expiry_target: Option<String>,
+    pub mail_expiry_group: Option<String>,
     /// Newsgroup names explicitly assigned to this category.
     #[serde(default)]
     pub groups: Vec<String>,
@@ -132,23 +164,23 @@ impl Default for AgentCategoryConfig {
             expire_unread_days: DEFAULT_EXPIRE_UNREAD_DAYS,
             expirable_wait_days: DEFAULT_EXPIRABLE_WAIT_DAYS,
             forget_after_days: 0,
-            mail_expiry_target: None,
+            mail_expiry_action: MailExpiryAction::Keep,
+            mail_expiry_group: None,
             groups: Vec::new(),
         }
     }
 }
 
 impl AgentCategoryConfig {
-    /// Return the normalized writable-mail expiry target, or `None`
-    /// when disabled (`None`, empty, or `"none"`).
+    /// Return the normalized destination archive group when
+    /// `mail_expiry_action == MailExpiryAction::Move`, else `None`.
     #[must_use]
-    pub fn effective_mail_expiry_target(&self) -> Option<&str> {
-        let raw = self.mail_expiry_target.as_deref()?.trim();
-        if raw.is_empty() || raw.eq_ignore_ascii_case("none") {
-            None
-        } else {
-            Some(raw)
+    pub fn effective_mail_expiry_group(&self) -> Option<&str> {
+        if self.mail_expiry_action != MailExpiryAction::Move {
+            return None;
         }
+        let raw = self.mail_expiry_group.as_deref()?.trim();
+        if raw.is_empty() { None } else { Some(raw) }
     }
 
     /// Validate category fields.
@@ -156,18 +188,40 @@ impl AgentCategoryConfig {
     /// # Errors
     ///
     /// Returns [`CoreError::InvalidConfig`] on invalid group entries
-    /// or malformed `mail_expiry_target`.
+    /// or inconsistent `mail_expiry_action` / `mail_expiry_group`.
     pub fn validate(&self, name: &str) -> Result<(), CoreError> {
-        if let Some(ref target) = self.mail_expiry_target
-            && target.bytes().any(|b| b < 0x20 || b == 0x7f)
-        {
-            return Err(CoreError::InvalidConfig(format!(
-                concat!(
-                    "agent.categories.{0}.mail_expiry_target ",
-                    "contains control characters"
-                ),
-                name
-            )));
+        match self.mail_expiry_action {
+            MailExpiryAction::Move => {
+                let raw = self
+                    .mail_expiry_group
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("");
+                if raw.is_empty()
+                    || raw.bytes().any(|b| b < 0x20 || b == 0x7f)
+                {
+                    return Err(CoreError::InvalidConfig(format!(
+                        concat!(
+                            "agent.categories.{0}.mail_expiry_group ",
+                            "must be a non-empty group name when ",
+                            "mail_expiry_action = \"move\""
+                        ),
+                        name
+                    )));
+                }
+            }
+            MailExpiryAction::Keep | MailExpiryAction::Delete => {
+                if self.mail_expiry_group.is_some() {
+                    return Err(CoreError::InvalidConfig(format!(
+                        concat!(
+                            "agent.categories.{0}.mail_expiry_group ",
+                            "is only valid when ",
+                            "mail_expiry_action = \"move\""
+                        ),
+                        name
+                    )));
+                }
+            }
         }
         for grp in &self.groups {
             if grp.trim().is_empty()
@@ -237,6 +291,72 @@ impl AgentConfig {
             cat.validate(name)?;
         }
         Ok(())
+    }
+
+    /// Collect non-blocking advisories for `[agent]` against
+    /// configured servers.
+    #[must_use]
+    pub fn warnings(
+        &self,
+        servers: &BTreeMap<String, ServerConfig>,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        for srv_name in &self.covered_servers {
+            match servers.get(srv_name) {
+                None => out.push(format!(
+                    concat!(
+                        "agent.covered_servers references '{0}', ",
+                        "which is not defined under [servers.*]"
+                    ),
+                    srv_name
+                )),
+                Some(srv)
+                    if matches!(
+                        srv.kind,
+                        ServerKind::Maildir | ServerKind::Feed
+                    ) =>
+                {
+                    out.push(format!(
+                        concat!(
+                            "agent.covered_servers includes ",
+                            "'{0}' (kind = \"{1}\"), where ",
+                            "Agent batch body fetching has no effect"
+                        ),
+                        srv_name,
+                        srv.kind.as_str()
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        let mail_servers: Vec<&ServerConfig> = servers
+            .values()
+            .filter(|s| {
+                matches!(
+                    s.kind,
+                    ServerKind::Imap | ServerKind::Maildir
+                )
+            })
+            .collect();
+        let all_mail_readonly = !mail_servers.is_empty()
+            && mail_servers.iter().all(|s| s.effective_read_only());
+        if all_mail_readonly {
+            for (name, cat) in &self.categories {
+                if cat.mail_expiry_action == MailExpiryAction::Delete
+                {
+                    out.push(format!(
+                        concat!(
+                            "agent.categories.{0}: ",
+                            "mail_expiry_action = \"delete\" ",
+                            "cannot write back because all ",
+                            "configured mail servers are read-only"
+                        ),
+                        name
+                    ));
+                }
+            }
+        }
+        out
     }
 
     /// Return whether `server_name` is enrolled in the Agent.

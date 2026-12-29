@@ -247,7 +247,7 @@ impl BackendHub {
             Arc::new(ImapBackend::new(Arc::clone(&nntp))),
         );
         backends
-            .insert(ServerKind::Rss.as_str(), Arc::new(FeedBackend));
+            .insert(ServerKind::Feed.as_str(), Arc::new(FeedBackend));
         Self { nntp, backends }
     }
 

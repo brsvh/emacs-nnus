@@ -524,9 +524,9 @@ pub(super) async fn handle_limit_insert_new(
         && let Some(ref meta) = target_meta
         && matches!(
             meta.server_kind.as_str(),
-            "nntp" | "imap" | "maildir" | "rss"
+            "nntp" | "imap" | "maildir" | "feed"
         )
-        && (meta.server_kind == "rss"
+        && (meta.server_kind == "feed"
             || !state.is_server_blocked_for_kind(
                 meta.server_id.get(),
                 &meta.server_kind,

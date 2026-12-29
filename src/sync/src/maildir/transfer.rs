@@ -195,7 +195,7 @@ pub fn import_maildir_to_pack(
             |s| match s.kind.as_str() {
                 "nntp" => "nntp",
                 "imap" => "imap",
-                "rss" => "rss",
+                "feed" => "feed",
                 "maildir" => "maildir",
                 _ => "local",
             },

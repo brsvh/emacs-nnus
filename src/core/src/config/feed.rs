@@ -154,4 +154,23 @@ impl FeedConfig {
         }
         Ok(())
     }
+
+    /// Collect non-blocking advisories for this `[[feeds]]` entry.
+    #[must_use]
+    pub fn warnings(&self, index: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.is_local_source()
+            && let Some(iv) = self.interval_secs
+            && iv < MIN_REMOTE_FEED_INTERVAL_SECS
+        {
+            out.push(format!(
+                concat!(
+                    "feeds[{0}].interval_secs ({1}s) is below the ",
+                    "polite remote floor and will be clamped to {2}s"
+                ),
+                index, iv, MIN_REMOTE_FEED_INTERVAL_SECS
+            ));
+        }
+        out
+    }
 }

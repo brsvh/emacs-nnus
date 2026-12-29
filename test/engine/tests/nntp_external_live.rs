@@ -113,7 +113,7 @@ impl ExternalServerReport {
 
 const EXTERNAL_CONFIG: &str = concat!(
     "[general]\n",
-    "default_overview_depth = 200\n",
+    "overview_depth = 200\n",
     "idle_timeout_secs = 120\n",
     "io_timeout_secs = 30\n\n",
     "[servers.gmane]\n",

@@ -11,7 +11,7 @@
 # Default managed body storage ("nnpk" or "maildir").
 body_storage = "nnpk"
 # Initial overview sliding window for remote servers (0 = unlimited).
-default_overview_depth = 5000
+overview_depth = 5000
 # Idle connection eviction timeout in seconds.
 idle_timeout_secs = 120
 # Per-operation network I/O timeout in seconds.
@@ -26,15 +26,14 @@ description_refresh = "ttl"
 description_ttl_secs = 604800
 # Credential gate for silent background refreshes (TTL/always
 # revalidation and periodic timers; explicit user commands bypass):
-# "warm-or-noninteractive" (default), "anonymous-only", "allow-cold".
-background_auth = "warm-or-noninteractive"
+# "no-prompt" (default), "anonymous", "allow-prompt".
+background_auth = "no-prompt"
 # Optional periodic background refresh intervals in seconds
 # (0 = disabled; reloaded dynamically by server.reload).
 auto_sync_interval_secs = 0
 auto_active_interval_secs = 0
 # Any of the eleven keys above can also be overridden inside
-# an individual [servers.<name>] section (using `overview_depth' for
-# `default_overview_depth').
+# an individual [servers.<name>] section.
 
 # -------------------------------------------------------------------
 # Declarative Agent body-prefetch and local cache expiry policies
@@ -63,9 +62,11 @@ expire_unread_days = 30
 expirable_wait_days = 7
 # Optional overview header forgetting (0 = keep headers forever):
 forget_after_days = 0
-# Optional writable mail E-mark expiry target ("none" disables,
-# "delete" deletes, or e.g. "local:archive.2026" archives to .nnpk):
-mail_expiry_target = "none"
+# Optional writable mail E-mark expiry action ("keep" disables,
+# "delete" deletes, "move" archives into mail_expiry_group):
+mail_expiry_action = "keep"
+# Required only when mail_expiry_action = "move":
+# mail_expiry_group = "local:archive.2026"
 
 # Example custom category (managed interactively via `J c' / `J a'):
 # [agent.categories.high-priority]

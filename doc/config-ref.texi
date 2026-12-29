@@ -47,7 +47,7 @@ format: @code{"nnpk"} (dual-pool Zstd packfiles) or @code{"maildir"}
 (one-file-per-message Maildir under
 @file{$XDG_DATA_HOME/nnus/maildir/}).
 
-@item default_overview_depth
+@item overview_depth
 Integer (default @code{5000}).  Initial overview sliding window depth
 for remote servers on first group synchronization.  Set to @code{0}
 for unlimited history; loopback servers default to @code{0} when
@@ -85,24 +85,24 @@ cached newsgroup descriptions under @code{description_refresh =
 "ttl"}.
 
 @item background_auth
-String enum (default @code{"warm-or-noninteractive"}).  Credential
-gate for silent background refreshes (TTL/always revalidation and
-periodic timers; explicit user commands bypass this gate):
+String enum (default @code{"no-prompt"}).  Credential gate for silent
+background refreshes (TTL/always revalidation and periodic timers;
+explicit user commands bypass this gate):
 
 @table @code
-@item warm-or-noninteractive
+@item no-prompt
 Allow anonymous servers, non-interactive secret files, and servers
 whose credentials are already warm in memory; skip cold interactive
 providers (such as @code{pass}/@code{gpg}) so @command{pinentry}
 never steals desktop focus unprompted.
 
-@item anonymous-only
+@item anonymous
 Allow silent background refreshes only on servers requiring no
 authentication.
 
-@item allow-cold
+@item allow-prompt
 Permit silent background tasks to invoke external decryptors even when
-the credential cache is cold.
+the credential cache is cold and may prompt interactively.
 @end table
 
 @item auto_sync_interval_secs
@@ -187,13 +187,18 @@ Integer days (default @code{0}, keep headers forever).  Opt-in age
 threshold after which overview headers may be forgotten
 (@code{XFLAG_FORGOTTEN}) when explicitly requested.
 
-@item mail_expiry_target
-Optional string (default @code{"none"}, disabled).  Explicit expiry
-target for @samp{E}-marked articles in writable @code{imap} and
-@code{maildir} groups: @code{"none"} disables mail deletion/archiving,
+@item mail_expiry_action
+String enum (default @code{"keep"}).  Explicit expiry action for
+@samp{E}-marked articles in writable @code{imap} and @code{maildir}
+groups: @code{"keep"} disables mail deletion/archiving,
 @code{"delete"} queues remote delete or Maildir trash-flag/unlink via
-@code{sync_oplog}, and any other string names a destination archive
-group (such as @code{"local:archive.2026"}).
+@code{sync_oplog}, and @code{"move"} archives into
+@code{mail_expiry_group}.
+
+@item mail_expiry_group
+Optional string (required only when @code{mail_expiry_action =
+"move"}).  Destination archive group such as
+@code{"local:archive.2026"}.
 
 @item groups
 Array of group name strings (default @code{[]}).  Groups explicitly
@@ -217,7 +222,7 @@ String enum (default @code{"nntp"}).  Server protocol kind:
 @acronym{IMAP} client with incremental sync and asynchronous
 @code{sync_oplog} write-back), @code{"maildir"} (local external
 Maildir tree with token-preserving asynchronous write-back),
-@code{"rss"} (syndication feed container for @acronym{RSS}, Atom, and
+@code{"feed"} (syndication feed container for @acronym{RSS}, Atom, and
 @acronym{JSON} Feed groups), or @code{"smtp"} (reserved schema value).
 
 @item host

@@ -14,10 +14,11 @@
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Writable-mail explicit `Expirable` (`E`) expiry (`delete` or
-//! crash-safe archive move via `mail_expiry_target`).
+//! crash-safe archive move via `mail_expiry_action` and
+//! `mail_expiry_group`).
 //!
 //! Strictly orthogonal to local `.nnpk` cache eviction:
-//! - Disabled by default (`mail_expiry_target = None` / `"none"`),
+//! - Disabled by default (`mail_expiry_action = "keep"`),
 //!   protecting external Maildir and IMAP folders from accidental
 //!   deletion.
 //! - Evaluates wait days against `COALESCE(article.arrived,
@@ -31,7 +32,9 @@
 
 use std::collections::HashSet;
 
-use nnus_core::{AgentConfig, Aid, GroupId, now_unix_secs};
+use nnus_core::{
+    AgentConfig, Aid, GroupId, MailExpiryAction, now_unix_secs,
+};
 use nnus_store::{LEVEL_KILLED, server_is_oplog_writable};
 use serde::Serialize;
 
@@ -44,7 +47,7 @@ use crate::transfer::{
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct MailExpiryReport {
     /// Writable-mail `E`-marked articles deleted via
-    /// `mail_expiry_target = "delete"`.
+    /// `mail_expiry_action = "delete"`.
     pub mail_expired: usize,
     /// Writable-mail `E`-marked articles moved to an archive group.
     pub mail_archived: usize,
@@ -54,7 +57,7 @@ pub struct MailExpiryReport {
 
 /// Evaluate explicit `Expirable` (`E`) expiry for writable `imap`
 /// and `maildir` groups whose effective Agent category configures
-/// `mail_expiry_target`.
+/// `mail_expiry_action` (`"delete"` or `"move"`).
 ///
 /// # Cancellation
 ///
@@ -111,8 +114,17 @@ pub async fn run_writable_mail_expiry(
     let mut report = MailExpiryReport::default();
     for (gid, gname) in writable_groups {
         let (_, cat) = agent.effective_category_for_group(&gname);
-        let Some(target) = cat.effective_mail_expiry_target() else {
+        let action = cat.mail_expiry_action;
+        if action == MailExpiryAction::Keep {
             continue;
+        }
+        let move_target = if action == MailExpiryAction::Move {
+            let Some(t) = cat.effective_mail_expiry_group() else {
+                continue;
+            };
+            Some(t)
+        } else {
+            None
         };
         let cutoff = if now_flag {
             None
@@ -136,15 +148,23 @@ pub async fn run_writable_mail_expiry(
         let aids: Vec<Aid> =
             cands.into_iter().map(|c| c.aid).collect();
 
-        if target.eq_ignore_ascii_case("delete") {
-            let del = execute_article_delete(ctx, gid, &aids).await?;
-            report.mail_expired += del.deleted;
-            report.oplog_enqueued += del.oplog_enqueued;
-        } else {
-            let moved =
-                execute_article_move(ctx, gid, &aids, target).await?;
-            report.mail_archived += moved.count;
-            report.oplog_enqueued += moved.oplog_enqueued;
+        match action {
+            MailExpiryAction::Delete => {
+                let del =
+                    execute_article_delete(ctx, gid, &aids).await?;
+                report.mail_expired += del.deleted;
+                report.oplog_enqueued += del.oplog_enqueued;
+            }
+            MailExpiryAction::Move => {
+                if let Some(target) = move_target {
+                    let moved =
+                        execute_article_move(ctx, gid, &aids, target)
+                            .await?;
+                    report.mail_archived += moved.count;
+                    report.oplog_enqueued += moved.oplog_enqueued;
+                }
+            }
+            MailExpiryAction::Keep | _ => {}
         }
     }
 

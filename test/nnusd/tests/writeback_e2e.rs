@@ -107,7 +107,8 @@ fn daemon_writeback_seven_rpcs_unplugged_sync_flags_and_expiry()
     let cfg_text = format!(
         concat!(
             "[agent.categories.default]\n",
-            "mail_expiry_target = \"local:ExpiredMail\"\n\n",
+            "mail_expiry_action = \"move\"\n",
+            "mail_expiry_group = \"local:ExpiredMail\"\n\n",
             "[servers.im]\n",
             "kind = \"imap\"\n",
             "host = \"127.0.0.1\"\n",
@@ -344,7 +345,7 @@ fn daemon_writeback_seven_rpcs_unplugged_sync_flags_and_expiry()
     assert!(!mock.mailbox_names().contains(&"TempBox2".to_owned()));
 
     // 5. `expire.run` archives `E`-marked non-persistent IMAP mail
-    //    (`aid3`) to `local:ExpiredMail` (`mail_expiry_target`).
+    //    (`aid3`) to `local:ExpiredMail` (`mail_expiry_action`).
     cli.call(
         "marks.apply",
         json!({

@@ -143,13 +143,13 @@ pub fn parse_topic_path(topic: Option<&str>) -> Vec<String> {
 }
 
 /// Virtual [`ServerBackend`] for the built-in `"feeds"`
-/// (`kind = 'rss'`) server.
+/// (`kind = 'feed'`) server.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct FeedBackend;
 
 impl ServerBackend for FeedBackend {
     fn kind(&self) -> ServerKind {
-        ServerKind::Rss
+        ServerKind::Feed
     }
 
     fn capabilities(&self) -> BackendCapabilities {

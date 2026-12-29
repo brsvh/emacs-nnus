@@ -39,7 +39,7 @@ pub const BUILTIN_LOCAL_SERVER_KIND: &str = "local";
 pub const BUILTIN_FEEDS_SERVER: &str = "feeds";
 
 /// Kind of the built-in RSS / Atom / JSON Feed server row.
-pub const BUILTIN_FEEDS_SERVER_KIND: &str = "rss";
+pub const BUILTIN_FEEDS_SERVER_KIND: &str = "feed";
 
 /// All 25 `STRICT` tables in `meta.sqlite`.
 pub const EXPECTED_TABLES: [&str; 25] = [

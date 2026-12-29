@@ -20,7 +20,7 @@ fn parses_multi_server_config_and_redacts_secrets()
 -> Result<(), CoreError> {
     let raw = r#"
 [general]
-default_overview_depth = 5000
+overview_depth = 5000
 idle_timeout_secs = 120
 io_timeout_secs = 30
 
@@ -148,7 +148,7 @@ fn serializes_and_roundtrips_config_and_server_snippet()
 -> Result<(), CoreError> {
     let raw = r#"
 [general]
-default_overview_depth = 200
+overview_depth = 200
 idle_timeout_secs = 90
 io_timeout_secs = 25
 
@@ -189,7 +189,7 @@ active_refresh = "manual"
 active_ttl_secs = 3600
 description_refresh = "always"
 description_ttl_secs = 7200
-background_auth = "anonymous-only"
+background_auth = "anonymous"
 auto_sync_interval_secs = 600
 auto_active_interval_secs = 1800
 
@@ -198,7 +198,7 @@ kind = "nntp"
 host = "news.example.org"
 active_refresh = "ttl"
 active_ttl_secs = 120
-background_auth = "allow-cold"
+background_auth = "allow-prompt"
 auto_active_interval_secs = 0
 
 [servers.s2]
@@ -219,7 +219,7 @@ username = "alice"
     assert_eq!(cfg.general.description_ttl_secs, 7200);
     assert_eq!(
         cfg.general.background_auth,
-        BackgroundAuthPolicy::AnonymousOnly
+        BackgroundAuthPolicy::Anonymous
     );
     assert_eq!(cfg.general.auto_sync_interval_secs, 600);
     assert_eq!(cfg.general.auto_active_interval_secs, 1800);
@@ -234,7 +234,7 @@ username = "alice"
     assert_eq!(s1.effective_active_ttl_secs(&cfg.general), 120);
     assert_eq!(
         s1.effective_background_auth(&cfg.general),
-        BackgroundAuthPolicy::AllowCold
+        BackgroundAuthPolicy::AllowPrompt
     );
     assert_eq!(
         s1.effective_auto_active_interval_secs(&cfg.general),
@@ -553,13 +553,14 @@ fn imap_server_config_defaults_and_validation()
     assert!(NnusConfig::parse_toml(bad_renew).is_err());
 
     // Effective read_only defaults: true for NNTP, false for IMAP
-    // and Maildir unless explicitly overridden; mail_expiry_target
-    // defaults to disabled (None).
+    // and Maildir unless explicitly overridden; mail_expiry_action
+    // defaults to keep.
     let ro_cfg = NnusConfig::parse_toml(concat!(
         "[agent.categories.default]\n",
-        "mail_expiry_target = \"none\"\n",
+        "mail_expiry_action = \"keep\"\n",
         "[agent.categories.arch]\n",
-        "mail_expiry_target = \"local:archive.2026\"\n",
+        "mail_expiry_action = \"move\"\n",
+        "mail_expiry_group = \"local:archive.2026\"\n",
         "groups = [\"INBOX\"]\n",
         "[servers.nntp-def]\n",
         "kind = \"nntp\"\n",
@@ -597,12 +598,132 @@ fn imap_server_config_defaults_and_validation()
     );
     let (_, def_cat) =
         ro_cfg.agent.effective_category_for_group("other");
-    assert_eq!(def_cat.effective_mail_expiry_target(), None);
+    assert_eq!(def_cat.mail_expiry_action, MailExpiryAction::Keep);
+    assert_eq!(def_cat.effective_mail_expiry_group(), None);
     let (_, arch_cat) =
         ro_cfg.agent.effective_category_for_group("INBOX");
+    assert_eq!(arch_cat.mail_expiry_action, MailExpiryAction::Move);
     assert_eq!(
-        arch_cat.effective_mail_expiry_target(),
+        arch_cat.effective_mail_expiry_group(),
         Some("local:archive.2026")
     );
+    Ok(())
+}
+
+#[test]
+fn cross_key_conflict_diagnostics_enforce_errors_and_warnings()
+-> Result<(), CoreError> {
+    // Rule 1: maildir rejects network transport fields.
+    for extra in [
+        "host = \"mail.example.org\"\n",
+        "port = 993\n",
+        "tls = \"implicit\"\n",
+        "compress = \"auto\"\n",
+        "max_conns = 2\n",
+        "allow_insecure_auth = true\n",
+    ] {
+        let raw = format!(
+            concat!(
+                "[servers.md]\nkind = \"maildir\"\n",
+                "path = \"/var/mail\"\n{0}"
+            ),
+            extra
+        );
+        assert!(
+            NnusConfig::parse_toml(&raw).is_err(),
+            "maildir must reject {extra}"
+        );
+    }
+
+    // Rule 2: non-maildir rejects layout and delete_mode.
+    for extra in
+        ["layout = \"maildirpp\"\n", "delete_mode = \"unlink\"\n"]
+    {
+        let raw = format!(
+            concat!(
+                "[servers.im]\nkind = \"imap\"\n",
+                "host = \"127.0.0.1\"\n{0}"
+            ),
+            extra
+        );
+        assert!(
+            NnusConfig::parse_toml(&raw).is_err(),
+            "imap must reject {extra}"
+        );
+    }
+
+    // Rule 3: maildir rejects body_storage = "nnpk".
+    assert!(
+        NnusConfig::parse_toml(concat!(
+            "[servers.md]\nkind = \"maildir\"\n",
+            "path = \"/var/mail\"\nbody_storage = \"nnpk\"\n"
+        ))
+        .is_err()
+    );
+
+    // Rule 4: feed rejects read_only = false.
+    assert!(
+        NnusConfig::parse_toml(concat!(
+            "[servers.f]\nkind = \"feed\"\n",
+            "host = \"example.org\"\nread_only = false\n"
+        ))
+        .is_err()
+    );
+
+    // Rule 7 errors: move requires group, keep/delete forbid group,
+    // unknown server prefix rejected.
+    assert!(
+        NnusConfig::parse_toml(
+            "[agent.categories.c]\nmail_expiry_action = \"move\"\n"
+        )
+        .is_err()
+    );
+    assert!(
+        NnusConfig::parse_toml(concat!(
+            "[agent.categories.c]\n",
+            "mail_expiry_action = \"keep\"\n",
+            "mail_expiry_group = \"local:archive\"\n"
+        ))
+        .is_err()
+    );
+    assert!(
+        NnusConfig::parse_toml(concat!(
+            "[agent.categories.c]\n",
+            "mail_expiry_action = \"move\"\n",
+            "mail_expiry_group = \"typo:archive\"\n"
+        ))
+        .is_err()
+    );
+
+    // Rules 5, 6, 7(warn), 8, 9: non-blocking advisories.
+    let warn_cfg = NnusConfig::parse_toml(concat!(
+        "[agent]\n",
+        "covered_servers = [\"ghost-srv\", \"md\"]\n",
+        "[agent.categories.del]\n",
+        "mail_expiry_action = \"delete\"\n",
+        "[servers.news]\n",
+        "kind = \"nntp\"\n",
+        "host = \"news.example.org\"\n",
+        "read_only = false\n",
+        "background_auth = \"anonymous\"\n",
+        "auto_sync_interval_secs = 60\n",
+        "[servers.news.auth]\n",
+        "provider = \"pass\"\n",
+        "entry = \"nntp/news\"\n",
+        "[servers.md]\n",
+        "kind = \"maildir\"\n",
+        "path = \"/var/mail\"\n",
+        "read_only = true\n",
+        "[[feeds]]\n",
+        "url = \"https://example.org/feed.xml\"\n",
+        "interval_secs = 60\n",
+    ))?;
+    let warns = warn_cfg.warnings();
+    assert!(warns.iter().any(|w| w.contains("read_only = false")));
+    assert!(warns.iter().any(|w| w.contains("ghost-srv")));
+    assert!(warns.iter().any(|w| w.contains("has no effect")));
+    assert!(warns.iter().any(|w| w.contains("all configured mail")));
+    assert!(warns.iter().any(|w| w.contains("always skips silent")));
+    assert!(warns.iter().any(|w| w.contains("clamped to 900s")));
     Ok(())
 }

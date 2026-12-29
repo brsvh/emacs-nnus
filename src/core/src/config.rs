@@ -32,7 +32,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::CoreError;
 
-pub use agent::{AgentCategoryConfig, AgentConfig, AgentFetchMode};
+pub use agent::{
+    AgentCategoryConfig, AgentConfig, AgentFetchMode,
+    MailExpiryAction,
+};
 pub use auth::{AuthConfig, AuthMode, CommandOutputFormat};
 pub use feed::{
     DEFAULT_FEED_INTERVAL_SECS, FeedConfig, MAX_FEED_BACKOFF_SECS,
@@ -138,6 +141,30 @@ impl NnusConfig {
             }
         }
         self.agent.validate()?;
+        for (cat_name, cat) in &self.agent.categories {
+            if let Some(target) = cat.effective_mail_expiry_group()
+                && let Some((srv, grp)) = target.split_once(':')
+            {
+                if grp.trim().is_empty() {
+                    return Err(CoreError::InvalidConfig(format!(
+                        concat!(
+                            "agent.categories.{0}.mail_expiry_group ",
+                            "'{1}' has an empty group name"
+                        ),
+                        cat_name, target
+                    )));
+                }
+                if srv != "local" && !self.servers.contains_key(srv) {
+                    return Err(CoreError::InvalidConfig(format!(
+                        concat!(
+                            "agent.categories.{0}.mail_expiry_group ",
+                            "references unknown server '{1}'"
+                        ),
+                        cat_name, srv
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -147,14 +174,18 @@ impl NnusConfig {
         self.servers.get(name)
     }
 
-    /// Collect non-blocking configuration advisories across all
-    /// configured servers.
+    /// Collect non-blocking configuration advisories across servers,
+    /// feeds, and Agent categories.
     #[must_use]
     pub fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
         for (name, srv) in &self.servers {
             out.extend(srv.warnings(name, &self.general));
         }
+        for (idx, feed) in self.feeds.iter().enumerate() {
+            out.extend(feed.warnings(idx));
+        }
+        out.extend(self.agent.warnings(&self.servers));
         out
     }
 

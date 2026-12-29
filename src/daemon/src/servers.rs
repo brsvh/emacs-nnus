@@ -121,7 +121,7 @@ pub(super) fn parse_server_kind(
         "" | "nntp" => Ok(ServerKind::Nntp),
         "imap" => Ok(ServerKind::Imap),
         "maildir" => Ok(ServerKind::Maildir),
-        "rss" => Ok(ServerKind::Rss),
+        "feed" => Ok(ServerKind::Feed),
         "smtp" => Ok(ServerKind::Smtp),
         other => Err((
             RpcErrorCode::InvalidParams,

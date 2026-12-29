@@ -298,7 +298,7 @@ fn submit_feed_group_poll_job(
     )
 }
 
-/// Poll a batch of `kind = 'rss'` sync targets concurrently inside
+/// Poll a batch of `kind = 'feed'` sync targets concurrently inside
 /// `sync.now`, honoring `unplugged` for remote `http(s)://` feeds
 /// while still polling user-explicit `file://` feeds offline.
 pub(crate) async fn poll_rss_server_targets(

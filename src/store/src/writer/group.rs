@@ -454,7 +454,7 @@ impl WriterEngine {
                 .unwrap_or_default();
             let grp_kind: i64 = match srv_kind.as_str() {
                 "imap" | "maildir" => 1,
-                "rss" => 2,
+                "feed" => 2,
                 _ => 0,
             };
             let mut next_pos: i64 = tx.query_row(

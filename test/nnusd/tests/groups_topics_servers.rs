@@ -958,7 +958,7 @@ async fn daemon_server_lifecycle_browse_pagination_and_config_edit()
         format!(
             concat!(
                 "[general]\n",
-                "default_overview_depth = 200\n\n",
+                "overview_depth = 200\n\n",
                 "[servers.mock-nntp]\n",
                 "kind = \"nntp\"\n",
                 "host = \"127.0.0.1\"\n",

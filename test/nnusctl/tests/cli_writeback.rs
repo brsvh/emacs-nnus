@@ -60,7 +60,7 @@ fn cli_oplog_status_and_flush_offline_and_live_socket()
         format!(
             concat!(
                 "[agent.categories.default]\n",
-                "mail_expiry_target = \"none\"\n\n",
+                "mail_expiry_action = \"keep\"\n\n",
                 "[servers.imcli]\n",
                 "kind = \"imap\"\n",
                 "host = \"127.0.0.1\"\n",

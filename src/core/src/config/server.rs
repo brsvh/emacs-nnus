@@ -50,7 +50,7 @@ pub enum ServerKind {
     /// IMAP mailbox server.
     Imap,
     /// RSS / Atom / JSON Feed endpoint.
-    Rss,
+    Feed,
     /// Outbound SMTP submission server.
     Smtp,
     /// Local external Maildir tree (`offlineimap` / `mbsync`).
@@ -64,7 +64,7 @@ impl ServerKind {
         match self {
             Self::Nntp => "nntp",
             Self::Imap => "imap",
-            Self::Rss => "rss",
+            Self::Feed => "feed",
             Self::Smtp => "smtp",
             Self::Maildir => "maildir",
         }
@@ -212,7 +212,7 @@ pub struct ServerConfig {
     pub compress: Option<CompressMode>,
     /// Optional read-only safeguard override.
     ///
-    /// Defaults to `true` for NNTP/RSS/SMTP servers and `false` for
+    /// Defaults to `true` for NNTP/Feed/SMTP servers and `false` for
     /// writable `imap` and `maildir` servers when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_only: Option<bool>,
@@ -273,7 +273,7 @@ pub struct ServerConfig {
 
 impl ServerConfig {
     /// Return whether write-back operations are prohibited on this
-    /// server (`true` by default for `nntp`/`rss`/`smtp`, `false` by
+    /// server (`true` by default for `nntp`/`feed`/`smtp`, `false` by
     /// default for `imap`/`maildir` unless explicitly locked).
     #[must_use]
     pub const fn effective_read_only(&self) -> bool {
@@ -327,9 +327,9 @@ impl ServerConfig {
             (ServerKind::Smtp, TlsMode::Starttls | TlsMode::None) => {
                 587
             }
-            (ServerKind::Rss, TlsMode::None) => 80,
+            (ServerKind::Feed, TlsMode::None) => 80,
             (
-                ServerKind::Rss,
+                ServerKind::Feed,
                 TlsMode::Implicit | TlsMode::Starttls,
             ) => 443,
             (ServerKind::Maildir, _) => 0,
@@ -417,6 +417,40 @@ impl ServerConfig {
                 name = name
             ));
         }
+        if self.kind == ServerKind::Nntp
+            && self.read_only == Some(false)
+        {
+            out.push(format!(
+                concat!(
+                    "servers.{name}: read_only = false has no ",
+                    "effect on NNTP yet; outbound posting is ",
+                    "disabled and the server remains read-only"
+                ),
+                name = name
+            ));
+        }
+        let has_bg_work = self
+            .effective_auto_sync_interval_secs(general)
+            > 0
+            || self.effective_auto_active_interval_secs(general) > 0
+            || self.effective_active_refresh(general)
+                == RefreshPolicy::Always
+            || self.effective_description_refresh(general)
+                == RefreshPolicy::Always;
+        if self.auth.is_some()
+            && has_bg_work
+            && self.effective_background_auth(general)
+                == BackgroundAuthPolicy::Anonymous
+        {
+            out.push(format!(
+                concat!(
+                    "servers.{name}: background_auth = ",
+                    "\"anonymous\" always skips silent background ",
+                    "refresh on this authenticated server"
+                ),
+                name = name
+            ));
+        }
         out
     }
 
@@ -456,7 +490,7 @@ impl ServerConfig {
             if self.is_loopback() {
                 0
             } else {
-                general.default_overview_depth
+                general.overview_depth
             }
         })
     }
@@ -618,12 +652,58 @@ impl ServerConfig {
                     name = name
                 )));
             }
+            if !self.host.trim().is_empty()
+                || self.port.is_some()
+                || self.tls.is_some()
+                || self.compress.is_some()
+                || self.max_conns.is_some()
+                || self.allow_insecure_auth
+            {
+                return Err(CoreError::InvalidConfig(format!(
+                    concat!(
+                        "servers.{name}: maildir servers do not ",
+                        "accept host, port, tls, compress, ",
+                        "max_conns, or allow_insecure_auth"
+                    ),
+                    name = name
+                )));
+            }
+            if self.body_storage == Some(BodyStorage::Nnpk) {
+                return Err(CoreError::InvalidConfig(format!(
+                    concat!(
+                        "servers.{name}: body_storage = \"nnpk\" ",
+                        "is incompatible with kind = \"maildir\""
+                    ),
+                    name = name
+                )));
+            }
         } else {
             if self.path.is_some() {
                 return Err(CoreError::InvalidConfig(format!(
                     concat!(
                         "servers.{name}.path is only valid when ",
                         "kind = \"maildir\""
+                    ),
+                    name = name
+                )));
+            }
+            if self.layout.is_some() || self.delete_mode.is_some() {
+                return Err(CoreError::InvalidConfig(format!(
+                    concat!(
+                        "servers.{name}: layout and delete_mode ",
+                        "are only valid when kind = \"maildir\""
+                    ),
+                    name = name
+                )));
+            }
+            if self.kind == ServerKind::Feed
+                && self.read_only == Some(false)
+            {
+                return Err(CoreError::InvalidConfig(format!(
+                    concat!(
+                        "servers.{name}: feed servers are ",
+                        "strictly read-only and reject ",
+                        "read_only = false"
                     ),
                     name = name
                 )));

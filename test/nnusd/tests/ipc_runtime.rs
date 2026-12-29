@@ -542,7 +542,7 @@ async fn daemon_singleflight_policies_timers_and_ephemeral_gc()
             helper = helper_bin.display(),
         )
     };
-    fs::write(&cfg_file, write_cfg(0, "warm-or-noninteractive"))
+    fs::write(&cfg_file, write_cfg(0, "no-prompt"))
         .map_err(|e| e.to_string())?;
 
     let mut daemon = DaemonGuard::spawn_with_config(
@@ -626,14 +626,14 @@ async fn daemon_singleflight_policies_timers_and_ephemeral_gc()
     let manual = rpc_ok("server.browse", r#"{"name":"anon-srv"}"#)?;
     assert!(manual["job"].is_null());
 
-    // 2. Cold interactive auth under warm-or-noninteractive MUST skip
+    // 2. Cold interactive auth under no-prompt MUST skip
     //    silent revalidation without invoking the helper script.
     let skipped = rpc_ok("server.browse", r#"{"name":"auth-srv"}"#)?;
     assert!(skipped["job"].is_null());
     assert_eq!(skipped["refresh_skipped"], "cold_auth");
     assert!(
         !helper_log.exists(),
-        "cold helper must not run under warm-or-noninteractive"
+        "cold helper must not run under no-prompt"
     );
 
     // Explicit refresh bypasses background_auth, warms cache, and
@@ -661,8 +661,8 @@ async fn daemon_singleflight_policies_timers_and_ephemeral_gc()
     );
     assert!(warm_silent["refresh_skipped"].is_null());
 
-    // Switching to anonymous-only blocks even warm auth-srv!
-    fs::write(&cfg_file, write_cfg(0, "anonymous-only"))
+    // Switching to anonymous blocks even warm auth-srv!
+    fs::write(&cfg_file, write_cfg(0, "anonymous"))
         .map_err(|e| e.to_string())?;
     let _ = rpc_ok("server.reload", "{}")?;
     let anon_only =
@@ -673,7 +673,7 @@ async fn daemon_singleflight_policies_timers_and_ephemeral_gc()
     // 3. Periodic auto_active_interval_secs = 1 fires automatically
     //    after hot reload, and stops once reloaded back to 0.
     let before_timer = active_hits.load(Ordering::Relaxed);
-    fs::write(&cfg_file, write_cfg(1, "warm-or-noninteractive"))
+    fs::write(&cfg_file, write_cfg(1, "no-prompt"))
         .map_err(|e| e.to_string())?;
     let _ = rpc_ok("server.reload", "{}")?;
     for _ in 0..50 {
@@ -686,7 +686,7 @@ async fn daemon_singleflight_policies_timers_and_ephemeral_gc()
         active_hits.load(Ordering::Relaxed) > before_timer,
         "periodic auto_active timer did not trigger"
     );
-    fs::write(&cfg_file, write_cfg(0, "warm-or-noninteractive"))
+    fs::write(&cfg_file, write_cfg(0, "no-prompt"))
         .map_err(|e| e.to_string())?;
     let _ = rpc_ok("server.reload", "{}")?;
     tokio::time::sleep(Duration::from_millis(120)).await;

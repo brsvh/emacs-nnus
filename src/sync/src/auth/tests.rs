@@ -71,7 +71,7 @@ fn load_missing_config_returns_default() -> TestResult {
     let dir = non_tmp_test_dir("missing-cfg")?;
     let cfg = load_config_file(&dir.join("does-not-exist.toml"))?;
     assert!(cfg.servers.is_empty());
-    assert_eq!(cfg.general.default_overview_depth, 5_000);
+    assert_eq!(cfg.general.overview_depth, 5_000);
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }

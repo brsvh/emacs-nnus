@@ -318,7 +318,7 @@
             (with-temp-file cfg
               (insert
                "[general]\n"
-               "default_overview_depth = 200\n\n"
+               "overview_depth = 200\n\n"
                "[servers.local-test]\n"
                "kind = \"nntp\"\n"
                "host = \"127.0.0.1\"\n"

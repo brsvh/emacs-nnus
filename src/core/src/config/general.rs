@@ -105,14 +105,14 @@ impl RefreshPolicy {
 pub enum BackgroundAuthPolicy {
     /// Allow silent refreshes for anonymous servers, non-interactive
     /// secret files, and servers whose credentials are already warm
-    /// in memory; skip cold interactive credential helpers.
+    /// in memory; skip cold interactive prompts (`pinentry`).
     #[default]
-    WarmOrNoninteractive,
+    NoPrompt,
     /// Allow silent refreshes for anonymous servers only.
-    AnonymousOnly,
+    Anonymous,
     /// Allow silent refreshes to invoke external credential helpers
-    /// even when credentials are cold.
-    AllowCold,
+    /// even when credentials are cold and may prompt interactively.
+    AllowPrompt,
 }
 
 impl BackgroundAuthPolicy {
@@ -120,9 +120,9 @@ impl BackgroundAuthPolicy {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::WarmOrNoninteractive => "warm-or-noninteractive",
-            Self::AnonymousOnly => "anonymous-only",
-            Self::AllowCold => "allow-cold",
+            Self::NoPrompt => "no-prompt",
+            Self::Anonymous => "anonymous",
+            Self::AllowPrompt => "allow-prompt",
         }
     }
 }
@@ -160,7 +160,7 @@ pub struct GeneralConfig {
     pub body_storage: BodyStorage,
     /// Default remote initial overview depth (`0` = unlimited).
     #[serde(default = "default_overview_depth")]
-    pub default_overview_depth: u64,
+    pub overview_depth: u64,
     /// Default idle connection timeout in seconds.
     #[serde(default = "default_idle_timeout_secs")]
     pub idle_timeout_secs: u64,
@@ -196,7 +196,7 @@ impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
             body_storage: BodyStorage::default(),
-            default_overview_depth: DEFAULT_OVERVIEW_DEPTH,
+            overview_depth: DEFAULT_OVERVIEW_DEPTH,
             idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
             io_timeout_secs: DEFAULT_IO_TIMEOUT_SECS,
             active_refresh: RefreshPolicy::default(),

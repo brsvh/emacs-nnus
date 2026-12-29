@@ -1,4 +1,4 @@
-.TH NNUS-CONFIG 5 "December 2026" "nnus 0.2.0" "File Formats"
+.TH NNUS-CONFIG 5 "December 2026" "nnus 0.3.0" "File Formats"
 .SH NAME
 nnus-config \- declarative TOML configuration file for nnusd and nnusctl
 .SH SYNOPSIS
@@ -37,7 +37,7 @@ Global defaults (all eleven keys may be overridden per server):
 .BI body_storage " = \"nnpk\" | \"maildir\""
 Default managed body storage backend (default \fBnnpk\fR).
 .TP
-.BI default_overview_depth " = 5000"
+.BI overview_depth " = 5000"
 Initial overview sliding window depth for remote servers
 (\fB0\fR = unlimited).
 .TP
@@ -71,16 +71,16 @@ or
 .BI description_ttl_secs " = 604800"
 Freshness TTL in seconds for cached newsgroup descriptions (7 days).
 .TP
-.BI background_auth " = \"warm-or-noninteractive\""
+.BI background_auth " = \"no-prompt\""
 Credential gate for silent background refreshes (explicit user actions
 bypass):
-.B warm-or-noninteractive
+.B no-prompt
 (skip cold interactive decryptors to avoid unexpected
 .BR pinentry
 focus steals),
-.BR anonymous-only ,
+.BR anonymous ,
 or
-.BR allow-cold .
+.BR allow-prompt .
 .TP
 .BI auto_sync_interval_secs " = 0"
 Periodic background overview sync interval in seconds
@@ -128,10 +128,12 @@ Each category table supports:
 (default \fB7\fR; \fB0\fR = immediate),
 .B forget_after_days
 (default \fB0\fR = keep headers),
-.B mail_expiry_target
-(default \fBnone\fR = disabled; \fBdelete\fR or an archive group name
-such as \fBlocal:archive.2026\fR for writable \fBimap\fR/\fBmaildir\fR
-groups), and
+.B mail_expiry_action
+(default \fBkeep\fR = disabled; \fBdelete\fR or \fBmove\fR for
+writable \fBimap\fR/\fBmaildir\fR groups),
+.B mail_expiry_group
+(destination archive group such as \fBlocal:archive.2026\fR, required
+only when \fBmail_expiry_action = "move"\fR), and
 .B groups
 (array of group names).
 .SH [servers.<name>] SECTION
@@ -140,8 +142,8 @@ Server names match
 and cannot be
 .BR local .
 .TP
-.BI kind " = \"nntp\" | \"imap\" | \"maildir\" | \"rss\""
-Protocol kind (\fBnntp\fR, \fBimap\fR, \fBmaildir\fR, or \fBrss\fR;
+.BI kind " = \"nntp\" | \"imap\" | \"maildir\" | \"feed\""
+Protocol kind (\fBnntp\fR, \fBimap\fR, \fBmaildir\fR, or \fBfeed\fR;
 \fBsmtp\fR is reserved in the schema).
 .TP
 .BI host " = \"hostname\""

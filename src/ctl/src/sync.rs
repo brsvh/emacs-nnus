@@ -425,7 +425,7 @@ fn try_run_feed_sync(
                 .and_then(|r| {
                     r.server_by_name(server_name).ok().flatten()
                 })
-                .is_some_and(|s| s.kind == "rss"));
+                .is_some_and(|s| s.kind == "feed"));
     if !is_feeds {
         return None;
     }

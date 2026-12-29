@@ -27,9 +27,11 @@
 (require 'nnus)
 
 (ert-deftest nnus-version-defined-p ()
-  "Ensure variable `nnus-version' is a non-empty string."
+  "Ensure variable `nnus-version' and prerelease SemVer parse."
   (should (stringp nnus-version))
-  (should (> (length nnus-version) 0)))
+  (should (listp (version-to-list nnus-version)))
+  (should (equal (version-to-list "1.0.0-rc1") '(1 0 0 -1 1)))
+  (should (version< "1.0.0-rc1" "1.0.0")))
 
 (ert-deftest nnus-user-agent-registered-p ()
   "Ensure `nnus-user-agent' is registered."

@@ -1604,7 +1604,8 @@ mod tests {
         agent.categories.insert(
             "default".to_owned(),
             AgentCategoryConfig {
-                mail_expiry_target: Some(
+                mail_expiry_action: nnus_core::MailExpiryAction::Move,
+                mail_expiry_group: Some(
                     "local:managed-archive".to_owned(),
                 ),
                 expirable_wait_days: 0,

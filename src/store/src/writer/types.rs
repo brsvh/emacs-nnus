@@ -440,7 +440,7 @@ pub struct MaildirScanResult {
 }
 
 /// Request to create or update a syndication feed group under the
-/// built-in `"feeds"` (`kind = 'rss'`) server.
+/// built-in `"feeds"` (`kind = 'feed'`) server.
 #[derive(Debug, Clone)]
 pub struct FeedGroupUpsert {
     /// Desired logical group name.

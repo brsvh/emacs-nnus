@@ -7,6 +7,19 @@ This file describes user-visible changes in nnus, organized by
 component.  See the manual '(nnus)' for configuration and Lisp
 interfaces.
 
+* Changes in nnus 0.3.0 (Unreleased)
+
+** Configuration and SQLite schema
+
+*** Canonicalize `[general]`, `server.kind`, `background_auth`, expiry.
+Renamed `[general].default_overview_depth` to `overview_depth`,
+unified `server.kind = "rss"` to `"feed"` (including the SQLite
+`CHECK` constraint), replaced `background_auth` values with
+`"no-prompt"`, `"anonymous"`, and `"allow-prompt"`, and replaced
+`mail_expiry_target` with explicit `mail_expiry_action` (`"keep"`,
+`"delete"`, `"move"`) plus optional `mail_expiry_group`.  Added
+cross-key conflict validation and advisories to `nnusctl config check`.
+
 * Changes in nnus 0.2.0
 
 ** Emacs frontend (nnus.el)

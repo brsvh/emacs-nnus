@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use nnus_core::{
     AgentCategoryConfig, AgentFetchMode, DEFAULT_AGENT_CATEGORY,
-    GroupId, ServerId, validate_category_name,
+    GroupId, MailExpiryAction, ServerId, validate_category_name,
 };
 use nnus_proto::{
     AgentCategoryWire, AgentPolicyOpWire, AgentPolicyParams,
@@ -50,7 +50,11 @@ fn category_to_wire(
         expire_unread_days: cat.expire_unread_days,
         expirable_wait_days: cat.expirable_wait_days,
         forget_after_days: cat.forget_after_days,
-        mail_expiry_target: cat.mail_expiry_target,
+        mail_expiry_action: cat
+            .mail_expiry_action
+            .as_str()
+            .to_owned(),
+        mail_expiry_group: cat.mail_expiry_group,
         groups: cat.groups,
     }
 }
@@ -505,14 +509,38 @@ pub(crate) async fn handle_agent_policy(
             if let Some(v) = params.forget_after_days {
                 entry.forget_after_days = v;
             }
-            if let Some(ref target) = params.mail_expiry_target {
-                let t = target.trim();
-                entry.mail_expiry_target = if t.is_empty()
-                    || t.eq_ignore_ascii_case("none")
+            if let Some(ref action) = params.mail_expiry_action {
+                entry.mail_expiry_action = match action.trim() {
+                    "keep" => MailExpiryAction::Keep,
+                    "delete" => MailExpiryAction::Delete,
+                    "move" => MailExpiryAction::Move,
+                    other => {
+                        return error_frame(
+                            Some(id),
+                            RpcErrorCode::InvalidParams,
+                            format!(
+                                concat!(
+                                    "invalid mail_expiry_action ",
+                                    "'{0}'; expected keep, delete, ",
+                                    "or move"
+                                ),
+                                other
+                            ),
+                        );
+                    }
+                };
+                if entry.mail_expiry_action != MailExpiryAction::Move
+                    && params.mail_expiry_group.is_none()
                 {
+                    entry.mail_expiry_group = None;
+                }
+            }
+            if let Some(ref grp) = params.mail_expiry_group {
+                let g = grp.trim();
+                entry.mail_expiry_group = if g.is_empty() {
                     None
                 } else {
-                    Some(t.to_owned())
+                    Some(g.to_owned())
                 };
             }
             if let Some(mut gnames) = params.group_names {

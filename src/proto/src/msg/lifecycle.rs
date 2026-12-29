@@ -130,10 +130,14 @@ pub struct AgentCategoryWire {
     /// Days before `Overview` headers transition to `Forgotten`
     /// (`0` = disabled).
     pub forget_after_days: u32,
-    /// Optional writable-mail expiry target (`None` or `"none"` =
-    /// disabled, `"delete"`, or archive group name).
+    /// Writable-mail expiry action (`"keep"`, `"delete"`, or
+    /// `"move"`).
+    #[serde(default)]
+    pub mail_expiry_action: String,
+    /// Optional destination archive group when
+    /// `mail_expiry_action = "move"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mail_expiry_target: Option<String>,
+    pub mail_expiry_group: Option<String>,
     /// Group names explicitly assigned to this category.
     #[serde(default)]
     pub groups: Vec<String>,
@@ -197,9 +201,14 @@ pub struct AgentPolicyParams {
     /// Optional `forget_after_days` update.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forget_after_days: Option<u32>,
-    /// Optional `mail_expiry_target` update.
+    /// Optional `mail_expiry_action` update (`"keep"`, `"delete"`,
+    /// or `"move"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mail_expiry_target: Option<String>,
+    pub mail_expiry_action: Option<String>,
+    /// Optional `mail_expiry_group` update (archive group when
+    /// `mail_expiry_action = "move"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail_expiry_group: Option<String>,
 }
 
 /// Result returned by `agent.policy`.
@@ -338,7 +347,7 @@ pub struct ExpireRunResult {
     #[serde(default)]
     pub bytes_copied: u64,
     /// Writable-mail `E`-marked articles explicitly expired via
-    /// `mail_expiry_target`.
+    /// `mail_expiry_action`.
     #[serde(default)]
     pub mail_expired: usize,
     /// Writable-mail `E`-marked articles archived to a local target

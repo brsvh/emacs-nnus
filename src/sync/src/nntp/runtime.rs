@@ -432,12 +432,12 @@ impl NntpRuntime {
                 return true;
             };
             match srv.effective_background_auth(&cfg.general) {
-                BackgroundAuthPolicy::AllowCold => true,
-                BackgroundAuthPolicy::WarmOrNoninteractive => {
+                BackgroundAuthPolicy::AllowPrompt => true,
+                BackgroundAuthPolicy::NoPrompt => {
                     auth_cfg.is_noninteractive()
                         || creds.is_warm(server_name)
                 }
-                BackgroundAuthPolicy::AnonymousOnly | _ => false,
+                BackgroundAuthPolicy::Anonymous | _ => false,
             }
         } else if let Some(raw) = fallback_db_config
             && let Ok(redacted) =

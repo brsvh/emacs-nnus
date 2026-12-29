@@ -170,7 +170,7 @@ pub(crate) async fn handle_sync_now(
             let Some(srv) = srv_by_id.get(&sid_i64) else {
                 return false;
             };
-            let blocked = if t.server_kind == "rss" {
+            let blocked = if t.server_kind == "feed" {
                 state.is_server_denied(sid_i64, srv.state)
                     || state.is_server_explicitly_offline(
                         sid_i64, srv.state,
@@ -184,7 +184,7 @@ pub(crate) async fn handle_sync_now(
             };
             matches!(
                 t.server_kind.as_str(),
-                "nntp" | "imap" | "maildir" | "rss"
+                "nntp" | "imap" | "maildir" | "feed"
             ) && !blocked
                 && (!is_all || !srv.ephemeral)
         })
@@ -315,7 +315,7 @@ async fn run_server_sync_targets(
     let lock = state.jobs.server_sync_lock(sid_i64);
     let _guard = lock.lock().await;
 
-    if targets.first().is_some_and(|t| t.server_kind == "rss") {
+    if targets.first().is_some_and(|t| t.server_kind == "feed") {
         return crate::feeds::poll_rss_server_targets(
             job, sid_i64, targets, state,
         )

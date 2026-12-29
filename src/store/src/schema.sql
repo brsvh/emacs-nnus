@@ -9,7 +9,7 @@ CREATE TABLE IF NOT EXISTS meta(
 CREATE TABLE IF NOT EXISTS server(
   id             INTEGER PRIMARY KEY,
   kind           TEXT NOT NULL CHECK (
-    kind IN ('nntp','imap','rss','smtp','local','maildir')
+    kind IN ('nntp','imap','feed','smtp','local','maildir')
   ),
   name           TEXT NOT NULL UNIQUE,
   config         TEXT NOT NULL,

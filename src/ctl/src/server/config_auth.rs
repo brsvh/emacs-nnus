@@ -28,7 +28,7 @@ use crate::args::{ArgCursor, next_opt, take_opt, usage_error};
 
 #[derive(Debug, Serialize)]
 struct GeneralReport {
-    default_overview_depth: u64,
+    overview_depth: u64,
     idle_timeout_secs: u64,
     io_timeout_secs: u64,
 }
@@ -36,7 +36,7 @@ struct GeneralReport {
 impl From<&GeneralConfig> for GeneralReport {
     fn from(g: &GeneralConfig) -> Self {
         Self {
-            default_overview_depth: g.default_overview_depth,
+            overview_depth: g.overview_depth,
             idle_timeout_secs: g.idle_timeout_secs,
             io_timeout_secs: g.io_timeout_secs,
         }

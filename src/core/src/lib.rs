@@ -70,11 +70,11 @@ pub use config::{
     DEFAULT_REMOTE_MAX_CONNS, FeedConfig, GeneralConfig,
     MAX_AUTH_TIMEOUT_SECS, MAX_FEED_BACKOFF_SECS,
     MAX_IMAP_IDLE_RENEW_SECS, MAX_SERVER_CONNS,
-    MIN_REMOTE_FEED_INTERVAL_SECS, MaildirDeleteMode, MaildirLayout,
-    NnusConfig, RedactedAuthConfig, RedactedServerConfig,
-    RefreshPolicy, ServerConfig, ServerKind, TlsMode,
-    is_disallowed_tmp_path, is_loopback_host, validate_category_name,
-    validate_server_name,
+    MIN_REMOTE_FEED_INTERVAL_SECS, MailExpiryAction,
+    MaildirDeleteMode, MaildirLayout, NnusConfig, RedactedAuthConfig,
+    RedactedServerConfig, RefreshPolicy, ServerConfig, ServerKind,
+    TlsMode, is_disallowed_tmp_path, is_loopback_host,
+    validate_category_name, validate_server_name,
 };
 pub use error::CoreError;
 pub use ids::{Aid, Epoch, GroupId, PackId, PackLoc, ServerId};
