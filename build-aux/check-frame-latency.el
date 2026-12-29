@@ -47,6 +47,21 @@
     (redisplay t)
     (* 1000.0 (- (float-time) t0))))
 
+(defun nnus-frame-bench--median-ms (fn &optional setup teardown)
+  "Return 3-run median elapsed milliseconds for FN.
+When SETUP is non-nil, call SETUP before each timed run.  When
+TEARDOWN is non-nil, call TEARDOWN after each timed run."
+  (let (samples)
+    (dotimes (_ 3)
+      (when setup
+        (funcall setup)
+        (redisplay t))
+      (push (nnus-frame-bench--ms fn) samples)
+      (when teardown
+        (funcall teardown)
+        (redisplay t)))
+    (nth 1 (sort samples #'<))))
+
 (defun nnus-frame-bench--wait-summary (buf timeout)
   "Wait up to TIMEOUT seconds for `nnus-summary--view' in BUF."
   (let ((deadline (+ (float-time) timeout)))
@@ -98,32 +113,39 @@
               (nnus-summary-beginning-of-buffer)
               (redisplay t)
               ;; Measure 70 consecutive scrolled rows.
+              (garbage-collect)
               (dotimes (_ 70)
                 (push (nnus-frame-bench--ms
                        (lambda () (nnus-summary-next-line 1)))
                       scroll-samples))
-              ;; Measure high-load Summary commands.
+              ;; Measure 3-run median of high-load Summary commands.
+              (garbage-collect)
               (push (cons "limit-subject"
-                          (nnus-frame-bench--ms
+                          (nnus-frame-bench--median-ms
                            (lambda ()
-                             (nnus-summary-limit-to-subject "Bench"))))
-                    cmd-samples)
-              (push (cons "pop-limit"
-                          (nnus-frame-bench--ms
+                             (nnus-summary-limit-to-subject "Bench"))
+                           nil
                            #'nnus-summary-pop-limit))
                     cmd-samples)
+              (push (cons "pop-limit"
+                          (nnus-frame-bench--median-ms
+                           #'nnus-summary-pop-limit
+                           (lambda ()
+                             (nnus-summary-limit-to-subject
+                              "Bench"))))
+                    cmd-samples)
               (push (cons "sort-author"
-                          (nnus-frame-bench--ms
+                          (nnus-frame-bench--median-ms
                            (lambda ()
                              (nnus-summary-sort-by-author nil))))
                     cmd-samples)
               (push (cons "sort-number"
-                          (nnus-frame-bench--ms
+                          (nnus-frame-bench--median-ms
                            (lambda ()
                              (nnus-summary-sort-by-number nil))))
                     cmd-samples)
               (push (cons "mark-read"
-                          (nnus-frame-bench--ms
+                          (nnus-frame-bench--median-ms
                            (lambda ()
                              (nnus-summary-mark-as-read-forward 1))))
                     cmd-samples)
