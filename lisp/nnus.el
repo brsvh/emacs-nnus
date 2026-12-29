@@ -32,8 +32,8 @@
 ;; This library loads the subsystem modules (`nnus-group',
 ;; `nnus-summary', `nnus-article', `nnus-mime', `nnus-server',
 ;; `nnus-topic', `nnus-agent', `nnus-search', `nnus-ipc',
-;; `nnus-window', `nnus-faces', `nnus-util'), registers the global
-;; `nnus-user-agent' mail user agent, and provides `nnus',
+;; `nnus-window', `nnus-render', `nnus-faces', `nnus-util'), registers
+;; the global `nnus-user-agent' mail user agent, and provides `nnus',
 ;; `nnus-check-env', `nnus-ping', and `nnus-version'.
 
 ;;; Code:
@@ -45,6 +45,7 @@
 (require 'nnus-group)
 (require 'nnus-ipc)
 (require 'nnus-mime)
+(require 'nnus-render)
 (require 'nnus-search)
 (require 'nnus-server)
 (require 'nnus-summary)

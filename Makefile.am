@@ -17,6 +17,7 @@ dist_lisp_LISP = \
 	lisp/nnus-group.el \
 	lisp/nnus-ipc.el \
 	lisp/nnus-mime.el \
+	lisp/nnus-render.el \
 	lisp/nnus-search.el \
 	lisp/nnus-server.el \
 	lisp/nnus-summary.el \
@@ -41,6 +42,7 @@ ELISP_CHECK_FILES = \
 	test/nnus/nnus-group-tests.el \
 	test/nnus/nnus-ipc-tests.el \
 	test/nnus/nnus-mime-tests.el \
+	test/nnus/nnus-render-tests.el \
 	test/nnus/nnus-search-tests.el \
 	test/nnus/nnus-server-tests.el \
 	test/nnus/nnus-summary-tests.el \
@@ -426,6 +428,7 @@ EXTRA_DIST = \
 	test/nnus/nnus-group-tests.el \
 	test/nnus/nnus-ipc-tests.el \
 	test/nnus/nnus-mime-tests.el \
+	test/nnus/nnus-render-tests.el \
 	test/nnus/nnus-search-tests.el \
 	test/nnus/nnus-server-tests.el \
 	test/nnus/nnus-summary-tests.el \

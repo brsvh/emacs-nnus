@@ -30,6 +30,115 @@
 
 (require 'nnus-util)
 
+;;;; 8-Tier Theme-Neutral Semantic Primitives
+
+(defface nnus-ui-accent
+  '((t :inherit font-lock-keyword-face))
+  "Semantic accent foreground face derived from the active theme."
+  :group 'nnus-faces)
+
+(defface nnus-ui-attention
+  '((t :inherit warning))
+  "Semantic attention face for highlighted marks and alerts."
+  :group 'nnus-faces)
+
+(defface nnus-ui-info
+  '((t :inherit font-lock-type-face))
+  "Semantic informational face for protocol and metadata badges."
+  :group 'nnus-faces)
+
+(defface nnus-ui-muted
+  '((t :inherit shadow))
+  "Semantic muted face for secondary counts, dates, and guides."
+  :group 'nnus-faces)
+
+(defface nnus-ui-negative
+  '((t :inherit error))
+  "Semantic negative face for errors and denied server states."
+  :group 'nnus-faces)
+
+(defface nnus-ui-neutral
+  '((t :inherit default))
+  "Semantic neutral foreground face for regular list entries."
+  :group 'nnus-faces)
+
+(defface nnus-ui-positive
+  '((t :inherit success))
+  "Semantic positive face for open, signed, and persistent states."
+  :group 'nnus-faces)
+
+(defface nnus-ui-warning
+  '((t :inherit (bold warning)))
+  "Semantic strong warning face for encrypted or urgent notices."
+  :group 'nnus-faces)
+
+;;;; Header-Line, Surface, and Badge Faces
+
+(defface nnus-header-line-action
+  '((t :inherit (bold nnus-ui-accent)))
+  "Face for the leading view badge in sticky nnus header-lines."
+  :group 'nnus-faces)
+
+(defface nnus-header-line-info
+  '((t :inherit bold))
+  "Face for primary group or view context in sticky header-lines."
+  :group 'nnus-faces)
+
+(defface nnus-header-line-extra
+  '((t :inherit nnus-ui-info))
+  "Face for filter, limit, or sync status in sticky header-lines."
+  :group 'nnus-faces)
+
+(defface nnus-header-line-stats
+  '((t :inherit nnus-ui-muted))
+  "Face for right-aligned counts and progress in sticky header-lines."
+  :group 'nnus-faces)
+
+(defface nnus-surface-card
+  '((t :inherit default))
+  "Subtle card surface face optionally tinted on graphic frames."
+  :group 'nnus-faces)
+
+(defface nnus-surface-separator
+  '((t :inherit nnus-ui-muted))
+  "Face for horizontal card rules and section separators."
+  :group 'nnus-faces)
+
+(defface nnus-group-protocol
+  '((t :inherit nnus-ui-info))
+  "Face for protocol source badges in `*nnus-group*'."
+  :group 'nnus-faces)
+
+(defface nnus-summary-badge-attachment
+  '((t :inherit nnus-ui-info))
+  "Face for attachment badges in `*nnus-summary*'."
+  :group 'nnus-faces)
+
+(defface nnus-summary-badge-patch
+  '((t :inherit font-lock-constant-face))
+  "Face for diff and patch badges in `*nnus-summary*'."
+  :group 'nnus-faces)
+
+(defface nnus-summary-badge-signed
+  '((t :inherit nnus-ui-positive))
+  "Face for cryptographically signed badges in `*nnus-summary*'."
+  :group 'nnus-faces)
+
+(defface nnus-summary-badge-encrypted
+  '((t :inherit nnus-ui-attention))
+  "Face for encrypted article badges in `*nnus-summary*'."
+  :group 'nnus-faces)
+
+(defface nnus-article-header-card
+  '((t :inherit nnus-surface-card))
+  "Face for the RFC 5322 header card in `*nnus-article*'."
+  :group 'nnus-faces)
+
+(defface nnus-article-attachment-pill
+  '((t :inherit (nnus-surface-card nnus-ui-info)))
+  "Face for clickable attachment pills in `*nnus-article*'."
+  :group 'nnus-faces)
+
 (defface nnus-header
   '((t :inherit bold))
   "Face for nnus view header titles."
@@ -251,12 +360,12 @@
   :group 'nnus-faces)
 
 (defface nnus-article-quote-1
-  '((t :inherit shadow))
+  '((t :inherit font-lock-comment-face))
   "Face for first-level quoted passages in `*nnus-article*'."
   :group 'nnus-faces)
 
 (defface nnus-article-quote-2
-  '((t :inherit (italic shadow)))
+  '((t :inherit font-lock-doc-face))
   "Face for second-level quoted passages in `*nnus-article*'."
   :group 'nnus-faces)
 

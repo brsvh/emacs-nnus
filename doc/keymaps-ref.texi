@@ -48,6 +48,13 @@ validators, wire mark and thread flag bitmasks,
 Theme-neutral semantic faces inheriting strictly from core Emacs
 @file{faces.el} base faces.
 
+@item nnus-render.el
+@cindex nnus-render.el
+Shared modern @acronym{UI} rendering primitives: sticky four-zone
+@code{header-line-format}, pre-cached tri-mode glyph tables,
+@code{article.mime_class} badge caches, smart dates, declarative
+column width resolution, and optional theme-derived surface tinting.
+
 @item nnus-ipc.el
 @cindex nnus-ipc.el
 18-byte hexadecimal UDS frame codec, hardened process filter with

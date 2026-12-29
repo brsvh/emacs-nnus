@@ -122,6 +122,38 @@ Default: @code{0.1} seconds.  Type: number (@code{>= 0}).  Group:
 @code{nnus-window}.
 @end defopt
 
+@subheading Appearance and Header-Line Options
+
+@defopt nnus-ui-glyph-style
+Glyph preset for status marks, badges, and tree indicators.  Valid
+symbols: @code{auto} (select @code{unicode} on graphic frames and
+@code{ascii} on text terminals), @code{unicode} (built-in),
+@code{ascii} (built-in), and @code{nerd-icons} (optional soft
+integration when the external @code{nerd-icons} package is installed;
+falls back to @code{unicode} on graphic frames when absent).  All
+glyph strings are pre-cached once per style.  Invalid values signal
+@code{user-error} via @code{:set}.
+
+Default: @code{auto}.  Type: symbol.  Group: @code{nnus-ui}.
+@end defopt
+
+@defopt nnus-ui-surface-tint
+When non-@code{nil}, derive a subtle graphic-frame surface background
+for @code{nnus-surface-card} by blending @code{default} background and
+foreground via built-in @code{color-blend}.  Resets automatically to
+@code{unspecified} on text terminals or when @code{nil}.
+
+Default: @code{t}.  Type: boolean.  Group: @code{nnus-ui}.
+@end defopt
+
+@defopt nnus-ui-use-header-line
+When non-@code{nil}, display a sticky four-zone
+@code{header-line-format} across all seven @code{nnus} views and omit
+the duplicated in-buffer first-line title.
+
+Default: @code{t}.  Type: boolean.  Group: @code{nnus-ui}.
+@end defopt
+
 @subheading Group Buffer Options
 
 @defopt nnus-group-confirm-clear-data
@@ -459,6 +491,11 @@ Inherits @code{(italic shadow)}.  Attachment summary lines in
 @samp{*nnus-article*}.
 @end defvr
 
+@defvr Face nnus-article-attachment-pill
+Inherits @code{(nnus-surface-card nnus-ui-info)}.  Clickable
+attachment pills in @samp{*nnus-article*}.
+@end defvr
+
 @defvr Face nnus-article-code
 Inherits @code{fixed-pitch}.  Verbatim code blocks in
 @samp{*nnus-article*}.
@@ -482,6 +519,11 @@ Inherits @code{underline}.  Emphasized @code{_underline_} text in
 @defvr Face nnus-article-fold
 Inherits @code{(bold shadow)}.  Collapsible quote and large-part
 toggle buttons.
+@end defvr
+
+@defvr Face nnus-article-header-card
+Inherits @code{nnus-surface-card}.  @acronym{RFC} 5322 header card
+surface in @samp{*nnus-article*}.
 @end defvr
 
 @defvr Face nnus-article-header-from
@@ -520,12 +562,12 @@ Inherits @code{warning}.  Diagnostic and status notices in
 @end defvr
 
 @defvr Face nnus-article-quote-1
-Inherits @code{shadow}.  First-level quoted passages in
-@samp{*nnus-article*}.
+Inherits @code{font-lock-comment-face}.  First-level quoted passages
+in @samp{*nnus-article*}.
 @end defvr
 
 @defvr Face nnus-article-quote-2
-Inherits @code{(italic shadow)}.  Second-level quoted passages in
+Inherits @code{font-lock-doc-face}.  Second-level quoted passages in
 @samp{*nnus-article*}.
 @end defvr
 
@@ -590,6 +632,11 @@ Inherits @code{(bold warning)}.  Session process mark indicators in
 @samp{*nnus-group*}.
 @end defvr
 
+@defvr Face nnus-group-protocol
+Inherits @code{nnus-ui-info}.  Protocol source badges in
+@samp{*nnus-group*}.
+@end defvr
+
 @defvr Face nnus-group-read
 Inherits @code{default}.  Subscribed groups with zero unread articles.
 @end defvr
@@ -618,6 +665,26 @@ Inherits @code{shadow}.  Zombie groups (level 8) in
 
 @defvr Face nnus-header
 Inherits @code{bold}.  View header titles across @code{nnus} buffers.
+@end defvr
+
+@defvr Face nnus-header-line-action
+Inherits @code{(bold nnus-ui-accent)}.  Leading view badge in sticky
+@code{nnus} header-lines.
+@end defvr
+
+@defvr Face nnus-header-line-extra
+Inherits @code{nnus-ui-info}.  Secondary filter, limit, or sync status
+in sticky header-lines.
+@end defvr
+
+@defvr Face nnus-header-line-info
+Inherits @code{bold}.  Primary group or view context in sticky
+header-lines.
+@end defvr
+
+@defvr Face nnus-header-line-stats
+Inherits @code{nnus-ui-muted}.  Right-aligned counts and progress in
+sticky header-lines.
 @end defvr
 
 @defvr Face nnus-header-status
@@ -652,6 +719,26 @@ Inherits @code{success}.  Opened servers in @samp{*nnus-server*}.
 
 @defvr Face nnus-summary-author
 Inherits @code{default}.  Article authors in @samp{*nnus-summary*}.
+@end defvr
+
+@defvr Face nnus-summary-badge-attachment
+Inherits @code{nnus-ui-info}.  Attachment badges in
+@samp{*nnus-summary*}.
+@end defvr
+
+@defvr Face nnus-summary-badge-encrypted
+Inherits @code{nnus-ui-attention}.  Encrypted article badges in
+@samp{*nnus-summary*}.
+@end defvr
+
+@defvr Face nnus-summary-badge-patch
+Inherits @code{font-lock-constant-face}.  Diff and patch badges in
+@samp{*nnus-summary*}.
+@end defvr
+
+@defvr Face nnus-summary-badge-signed
+Inherits @code{nnus-ui-positive}.  Cryptographically signed badges in
+@samp{*nnus-summary*}.
 @end defvr
 
 @defvr Face nnus-summary-date
@@ -712,6 +799,16 @@ Inherits @code{bold}.  Unread article subjects in
 @samp{*nnus-summary*}.
 @end defvr
 
+@defvr Face nnus-surface-card
+Inherits @code{default}.  Subtle card surface face optionally tinted
+on graphic frames via @code{nnus-ui-surface-tint}.
+@end defvr
+
+@defvr Face nnus-surface-separator
+Inherits @code{nnus-ui-muted}.  Horizontal card rules and section
+separators.
+@end defvr
+
 @defvr Face nnus-topic
 Inherits @code{bold}.  Non-empty topic headers in
 @samp{*nnus-group*}.
@@ -726,12 +823,60 @@ Inherits @code{shadow}.  Topic unread and collapsed counts in
 Inherits @code{shadow}.  Empty topic headers in @samp{*nnus-group*}.
 @end defvr
 
+@defvr Face nnus-ui-accent
+Inherits @code{font-lock-keyword-face}.  Semantic accent foreground
+face derived from the active theme.
+@end defvr
+
+@defvr Face nnus-ui-attention
+Inherits @code{warning}.  Semantic attention face for highlighted
+marks and alerts.
+@end defvr
+
+@defvr Face nnus-ui-info
+Inherits @code{font-lock-type-face}.  Semantic informational face for
+protocol and metadata badges.
+@end defvr
+
+@defvr Face nnus-ui-muted
+Inherits @code{shadow}.  Semantic muted face for secondary counts,
+dates, and guides.
+@end defvr
+
+@defvr Face nnus-ui-negative
+Inherits @code{error}.  Semantic negative face for errors and denied
+server states.
+@end defvr
+
+@defvr Face nnus-ui-neutral
+Inherits @code{default}.  Semantic neutral foreground face for regular
+list entries.
+@end defvr
+
+@defvr Face nnus-ui-positive
+Inherits @code{success}.  Semantic positive face for open, signed, and
+persistent states.
+@end defvr
+
+@defvr Face nnus-ui-warning
+Inherits @code{(bold warning)}.  Semantic strong warning face for
+encrypted or urgent notices.
+@end defvr
+
 @node Hooks
 @section Hooks and Extension Points
 @cindex extension points
 
   These public hooks and callback variables provide stable extension
 points across views and user configurations.
+
+@defvar nnus-after-sync-functions
+Abnormal hook run after a daemon background sync job finishes.  Calls
+each function with @code{(@var{server} @var{payload})}, where
+@var{server} is the server name string (or @code{nil} for multi-server
+syncs) and @var{payload} is the decoded daemon event plist.  Global
+variable.
+@end defvar
 
 @defvar nnus-agent-state-changed-hook
 Normal hook run after global plugged state or per-server offline state
@@ -754,6 +899,11 @@ Callback function resolving active Summary context for article
 commands.  Receives @code{(@var{summary-hint} @var{aid-hint})} and
 returns a plist with keys @code{:summary}, @code{:aid}, @code{:view},
 @code{:group}, and @code{:fetched-p}.  Global variable.
+@end defvar
+
+@defvar nnus-before-exit-hook
+Normal hook run immediately before exiting an @code{nnus} session.
+Global variable.
 @end defvar
 
 @defvar nnus-browse-mode-hook

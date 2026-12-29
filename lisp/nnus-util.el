@@ -50,6 +50,11 @@
   :group 'faces
   :prefix "nnus-")
 
+(defgroup nnus-ui nil
+  "Modern layout, glyphs, and header-line settings for nnus."
+  :group 'nnus
+  :prefix "nnus-ui-")
+
 (defgroup nnus-group nil
   "Group and Topic buffer settings for nnus."
   :group 'nnus
@@ -96,6 +101,15 @@ high-impact commands where Gnus honors `gnus-expert-user'."
 
 (defvar nnus-plugged t
   "Non-nil when nnus is plugged (online) and allowed to use network.")
+
+(defvar nnus-after-sync-functions nil
+  "Abnormal hook run after a daemon background sync job finishes.
+Each function is called with `(SERVER PAYLOAD)' where SERVER is the
+server name string (or nil for multi-server syncs) and PAYLOAD is
+the decoded daemon event plist.")
+
+(defvar nnus-before-exit-hook nil
+  "Normal hook run immediately before exiting an nnus session.")
 
 ;;;; Wire Mark & Thread Flag Constants
 
@@ -149,6 +163,32 @@ high-impact commands where Gnus honors `gnus-expert-user'."
 
 (defconst nnus-tflag-collapsed (ash 1 10)
   "Thread flag bit: subthread is folded.")
+
+;;;; Wire `article.mime_class' Bitmask Constants
+
+(defconst nnus-mime-class-multipart (ash 1 0)
+  "MIME classification bit: `multipart/*' container present.")
+
+(defconst nnus-mime-class-html (ash 1 1)
+  "MIME classification bit: `text/html' part present.")
+
+(defconst nnus-mime-class-attachment (ash 1 2)
+  "MIME classification bit: non-inline attachment present.")
+
+(defconst nnus-mime-class-signed (ash 1 3)
+  "MIME classification bit: signed message or inline PGP signature.")
+
+(defconst nnus-mime-class-encrypted (ash 1 4)
+  "MIME classification bit: encrypted message or inline PGP block.")
+
+(defconst nnus-mime-class-patch (ash 1 5)
+  "MIME classification bit: unified or git diff patch detected.")
+
+(defconst nnus-mime-class-non-utf8 (ash 1 6)
+  "MIME classification bit: non-UTF-8 charset or raw 8-bit bytes.")
+
+(defconst nnus-mime-class-binary (ash 1 7)
+  "MIME classification bit: inline binary encoding (yEnc/uuencode).")
 
 ;;;; Custom Option Validators
 
@@ -207,7 +247,7 @@ When ALLOW-T is non-nil, symbol t is also accepted."
   (interactive)
   (message
    "Report nnus %s issues at https://github.com/brsvh/emacs-nnus"
-   (or (bound-and-true-p nnus-version) "0.3.0")))
+   (or (bound-and-true-p nnus-version) "0.4.0")))
 
 (provide 'nnus-util)
 ;;; nnus-util.el ends here
