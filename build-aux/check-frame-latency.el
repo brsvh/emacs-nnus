@@ -149,17 +149,19 @@
                       :scroll_p95_ms p95
                       :scroll_max_ms smax
                       :cmd_max_ms cmax
-                      :cmds (mapcar
-                             (lambda (kv)
-                               (list :name (car kv) :ms (cdr kv)))
-                             (nreverse cmd-samples))
+                      :cmds (vconcat
+                             (mapcar
+                              (lambda (kv)
+                                (list :name (car kv) :ms (cdr kv)))
+                              (nreverse cmd-samples)))
                       :pass (if (and (<= p95 scroll-budget)
                                      (<= cmax cmd-budget))
                                 t
                               :false))))
           (when out
-            (with-temp-file out
-              (insert (json-serialize report) "\n")))
+            (let ((coding-system-for-write 'utf-8-unix))
+              (with-temp-file out
+                (insert (json-serialize report) "\n"))))
           (princ
            (format
             "frame-bench[%s/%s]: scroll p50=%.2fms p95=%.2fms (<=%.1f) cmd_max=%.2fms (<=%.1f)\n"
