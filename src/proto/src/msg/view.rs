@@ -55,7 +55,6 @@ pub enum ViewSortWire {
 pub enum ViewAnchorAtWire {
     /// First unread row (falling back to row 0).
     #[default]
-    #[serde(alias = "unread-first")]
     FirstUnread,
     /// First row in the snapshot.
     First,
@@ -137,7 +136,7 @@ pub struct ViewOpenResult {
     /// Initial snapshot version number.
     pub snap: u64,
     /// Numeric `group_info.id`.
-    pub gid: i64,
+    pub group_id: i64,
     /// Newsgroup name.
     pub group: String,
     /// Owning server name.
@@ -226,9 +225,9 @@ pub struct ViewNextParams {
 /// Result returned by `view.next`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewNextResult {
-    /// Matched `aid`, or `None` when no matching row exists.
-    pub aid: Option<i64>,
-    /// Zero-based snapshot index of `aid`, if found.
+    /// Matched article ID, or `None` when no matching row exists.
+    pub article_id: Option<i64>,
+    /// Zero-based snapshot index of `article_id`, if found.
     pub index: Option<usize>,
     /// Whether navigation wrapped around the snapshot boundary.
     pub wrapped: bool,
@@ -804,7 +803,7 @@ pub struct ViewThreadParams {
     #[serde(default)]
     pub mark: ViewThreadKillMarkWire,
     /// Whether `op = "kill"` hides killed/expirable subthreads
-    /// (`nnus-thread-hide-killed`, default `true`).
+    /// (`nnus-summary-hide-killed-threads`, default `true`).
     #[serde(default = "default_true")]
     pub hide_killed: bool,
 }
@@ -822,11 +821,12 @@ pub struct ViewThreadResult {
     pub unseen: usize,
     /// Effective view layout mode (`"threaded"` or `"flat"`).
     pub mode: ViewModeWire,
-    /// Target or resulting anchor `aid` (moved-to row for nav, next
-    /// unread for `kill` with killed/expirable, or current anchor).
+    /// Target or resulting anchor article ID (moved-to row for nav,
+    /// next unread for `kill` with killed/expirable, or current
+    /// anchor).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub aid: Option<i64>,
-    /// Zero-based snapshot index of `aid`, if present.
+    pub article_id: Option<i64>,
+    /// Zero-based snapshot index of `article_id`, if present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<usize>,
     /// Unfulfilled step count for `next`/`prev`/`up`/`down` (`0`

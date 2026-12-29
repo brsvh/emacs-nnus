@@ -232,7 +232,7 @@ pub struct AgentPolicyResult {
     pub server_state: Option<String>,
     /// Optional server ID affected by `set-server-offline` or enroll.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sid: Option<i64>,
+    pub server_id: Option<i64>,
     /// Pending offline flag operations synchronized (`sync-flags`).
     #[serde(default)]
     pub synced_flags: usize,

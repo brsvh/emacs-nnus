@@ -807,7 +807,7 @@ pub(crate) async fn handle_search_query(
                 let res = SearchQueryResult {
                     view: 0,
                     snap: 0,
-                    gid: 0,
+                    group_id: 0,
                     group: String::new(),
                     server: "search".to_owned(),
                     total: aids.len(),
@@ -824,7 +824,7 @@ pub(crate) async fn handle_search_query(
                     truncated: outcome.truncated,
                     partial: outcome.partial,
                     unindexed: outcome.unindexed,
-                    aids,
+                    article_ids: aids,
                 };
                 response_frame(id, &res, Vec::new())
             }
@@ -899,7 +899,7 @@ pub(crate) async fn handle_search_query(
     let res = SearchQueryResult {
         view: view_id,
         snap: 1,
-        gid: 0,
+        group_id: 0,
         group: title,
         server: "search".to_owned(),
         total,
@@ -913,7 +913,7 @@ pub(crate) async fn handle_search_query(
         truncated: outcome.truncated,
         partial: outcome.partial,
         unindexed: outcome.unindexed,
-        aids: Vec::new(),
+        article_ids: Vec::new(),
     };
     response_frame(id, &res, Vec::new())
 }
@@ -979,7 +979,7 @@ pub(crate) async fn handle_search_save(
     match saved {
         Ok(Ok(gid)) => {
             let res = SearchSaveResult {
-                gid: gid.get(),
+                group_id: gid.get(),
                 name,
                 server: BUILTIN_LOCAL_SERVER.to_owned(),
             };

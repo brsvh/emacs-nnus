@@ -26,8 +26,8 @@
 //!
 //! - **Single writer**: [`StoreWriter`] is cheaply `Clone` around
 //!   one dedicated OS thread (`nnus-db-writer`), enforcing ordered
-//!   pack `fdatasync` -> SQLite `COMMIT` -> in-memory [`GlobalMarks`]
-//!   update (`W1`–`W4`).
+//!   pack `fdatasync`, SQLite `COMMIT`, and in-memory [`GlobalMarks`]
+//!   update.
 //! - **Isolated mark spaces**: user marks ([`ArticleMark`]) live in
 //!   `mark` and never collide with protocol watermarks
 //!   ([`SyncRange`]) in `sync_range`; every `mark` commit updates
@@ -93,7 +93,8 @@ pub use recovery::RecoveryReport;
 pub use schema::{
     BUILTIN_FEEDS_SERVER, BUILTIN_FEEDS_SERVER_KIND,
     BUILTIN_LOCAL_SERVER, BUILTIN_LOCAL_SERVER_KIND, EXPECTED_TABLES,
-    SCHEMA_VERSION, apply_pragmas, init_schema, sqlite_version,
+    SCHEMA_VERSION, apply_pragmas, init_schema,
+    probe_legacy_rss_server_kind, sqlite_version,
 };
 pub use state::{
     ArticleState, DRAFT_FLAG_UNSENDABLE, GroupKind, GroupSortKey,

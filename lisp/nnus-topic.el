@@ -370,7 +370,7 @@ With prefix argument TOP-LEVEL, create a top-level topic."
                      (list :name name :parent parent)
                    (list :name name)))
          (res (car (nnus-ipc-call "topic.create" params)))
-         (tid (plist-get res :tid)))
+         (tid (plist-get res :topic_id)))
     (nnus-topic--reload tid nil)
     (message "Created topic `%s'" name)))
 

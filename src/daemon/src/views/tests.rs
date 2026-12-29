@@ -412,7 +412,7 @@ async fn view_next_goto_artnum_and_100k_scrolls_zero_drift()
     )
     .await;
     let next_r: ViewNextResult = decode_resp(&next_f)?;
-    assert!(next_r.aid.is_some());
+    assert!(next_r.article_id.is_some());
     assert!(
         next_r.index > goto_v["index"].as_u64().map(|u| u as usize)
     );

@@ -450,7 +450,7 @@ pub struct FeedAddParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeedAddResult {
     /// Created or updated feed group identifier.
-    pub gid: i64,
+    pub group_id: i64,
     /// Group name displayed in `*nnus-group*`.
     pub name: String,
     /// Effective feed URL or local source path.
@@ -490,7 +490,7 @@ pub struct GroupCreateParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupCreateResult {
     /// Created group identifier.
-    pub gid: i64,
+    pub group_id: i64,
     /// Owning server name.
     pub server: String,
     /// Created group name.
@@ -515,7 +515,7 @@ pub struct GroupRenameParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupRenameResult {
     /// Renamed group identifier.
-    pub gid: i64,
+    pub group_id: i64,
     /// Previous group name.
     pub old_name: String,
     /// Updated group name.
@@ -543,7 +543,7 @@ pub struct GroupDeleteParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupDeleteResult {
     /// Deleted group identifier.
-    pub gid: i64,
+    pub group_id: i64,
     /// True when deletion completed immediately.
     pub deleted: bool,
     /// Number of pending `sync_oplog` entries cleared for the group.
@@ -569,7 +569,7 @@ pub struct GroupExpungeParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupExpungeResult {
     /// Target group identifier.
-    pub gid: i64,
+    pub group_id: i64,
     /// Number of messages expunged (when synchronous).
     #[serde(default)]
     pub expunged: usize,

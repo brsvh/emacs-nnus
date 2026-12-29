@@ -591,7 +591,7 @@ Starts non-blocking background probe jobs per server and refreshes
         (erase-buffer)
         (insert (format "Server:      %s (sid=%d, kind=%s)\n"
                         (plist-get res :name)
-                        (plist-get res :sid)
+                        (plist-get res :server_id)
                         (plist-get res :kind)))
         (insert (format "State:       %s (active conns=%d)\n"
                         (plist-get res :state)
@@ -757,7 +757,7 @@ without passing any passwords over IPC."
                    params))
          (res (car (nnus-ipc-call "server.upsert" params))))
     (nnus-server-list-servers)
-    (nnus-server--goto-sid (plist-get res :sid))
+    (nnus-server--goto-sid (plist-get res :server_id))
     (message "Saved server %s to %s"
              (plist-get res :name)
              (plist-get res :config_file))))
@@ -811,7 +811,7 @@ Saving the file automatically invokes `server.reload' in `nnusd'."
                     "server.copy"
                     (list :server_id sid :to new-name)))))
     (nnus-server-list-servers)
-    (nnus-server--goto-sid (plist-get res :sid))
+    (nnus-server--goto-sid (plist-get res :server_id))
     (message "Copied server to %s" (plist-get res :name))))
 
 (defun nnus-server-kill-server ()
@@ -844,7 +844,7 @@ Saving the file automatically invokes `server.reload' in `nnusd'."
                     (list :name name :toml toml)))))
     (pop nnus-server--kill-ring)
     (nnus-server-list-servers)
-    (nnus-server--goto-sid (plist-get res :sid))
+    (nnus-server--goto-sid (plist-get res :server_id))
     (message "Yanked server %s" (plist-get res :name))))
 
 (defun nnus-server-read-server ()
@@ -882,7 +882,7 @@ Saving the file automatically invokes `server.reload' in `nnusd'."
       (with-current-buffer buf
         (pcase topic
           ("server.state"
-           (let* ((sid (plist-get payload :sid))
+           (let* ((sid (plist-get payload :server_id))
                   (st (plist-get payload :state))
                   (groups (plist-get payload :groups))
                   (caps (plist-get payload :caps))
@@ -1166,7 +1166,7 @@ PRESERVE-ANCHOR is non-nil, keep the current semantic group anchor."
          (rows (if (vectorp raw) (append raw nil) nil))
          (job (plist-get res :job))
          (skipped (plist-get res :refresh_skipped)))
-    (setq nnus-browse--sid (plist-get res :sid)
+    (setq nnus-browse--sid (plist-get res :server_id)
           nnus-browse--server-name (plist-get res :server)
           nnus-browse--rows rows
           nnus-browse--offset (or (plist-get res :offset) 0)
@@ -1241,7 +1241,7 @@ PRESERVE-ANCHOR is non-nil, keep the current semantic group anchor."
       (with-current-buffer buf
         (pcase topic
           ("job.state"
-           (let ((sid (plist-get payload :sid))
+           (let ((sid (plist-get payload :server_id))
                  (kind (plist-get payload :kind))
                  (st (plist-get payload :state))
                  (err (plist-get payload :error)))
@@ -1832,11 +1832,11 @@ non-blocking background `LIST ACTIVE' job (honoring
                  (nnus-browse--apply-page res nil nil))
              (when (and (eq retention 'on-exit)
                         (eq (plist-get res :ephemeral) t)
-                        (integerp (plist-get res :sid))
+                        (integerp (plist-get res :server_id))
                         (nnus-ipc-connected-p))
                (nnus-ipc-call-async
                 "server.remove"
-                (list :server_id (plist-get res :sid)
+                (list :server_id (plist-get res :server_id)
                       :if_ephemeral t)
                 #'ignore #'ignore))))
          (lambda (err)

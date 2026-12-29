@@ -15,7 +15,9 @@
 
 //! Complete 25-table SQLite `STRICT` DDL and WAL PRAGMA setup.
 
-use rusqlite::{Connection, OptionalExtension};
+use std::path::Path;
+
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use crate::StoreError;
 
@@ -144,9 +146,121 @@ pub fn init_schema(conn: &mut Connection) -> Result<(), StoreError> {
         }
     }
 
+    upgrade_legacy_rss_server_kind(conn)?;
     conn.execute_batch(SCHEMA_DDL)?;
     ensure_meta_defaults(conn)?;
     ensure_builtin_local_server(conn)?;
+    Ok(())
+}
+
+/// Inspect an existing `meta.sqlite` file read-only and report
+/// whether its `server` table still carries the legacy `'rss'` kind
+/// constraint or any `'rss'` server rows.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Sqlite`] if the file cannot be opened or
+/// queried.
+pub fn probe_legacy_rss_server_kind(
+    path: &Path,
+) -> Result<bool, StoreError> {
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    apply_pragmas(&conn, true)?;
+    server_table_uses_legacy_rss(&conn)
+}
+
+fn server_table_uses_legacy_rss(
+    conn: &Connection,
+) -> Result<bool, StoreError> {
+    let ddl: Option<String> = conn
+        .query_row(
+            concat!(
+                "SELECT sql FROM sqlite_master ",
+                "WHERE type = 'table' AND name = 'server'",
+            ),
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(sql) = ddl else {
+        return Ok(false);
+    };
+    if sql.contains("'rss'") {
+        return Ok(true);
+    }
+    let has_rss_row: bool = conn
+        .query_row(
+            "SELECT 1 FROM server WHERE kind = 'rss' LIMIT 1",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    Ok(has_rss_row)
+}
+
+/// Atomically rebuild a pre-0.3.0 `server` table whose `CHECK`
+/// constraint still permits `'rss'` instead of `'feed'`, preserving
+/// every `server.id` and foreign-key reference intact.
+fn upgrade_legacy_rss_server_kind(
+    conn: &mut Connection,
+) -> Result<(), StoreError> {
+    if !server_table_uses_legacy_rss(conn)? {
+        return Ok(());
+    }
+    // PRAGMA foreign_keys cannot be toggled inside a transaction.
+    conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+    let rebuild = (|| -> Result<(), StoreError> {
+        let tx = conn.transaction()?;
+        tx.execute_batch(concat!(
+            "CREATE TABLE server_upgrade(",
+            "  id             INTEGER PRIMARY KEY,",
+            "  kind           TEXT NOT NULL CHECK (",
+            "    kind IN (",
+            "      'nntp','imap','feed','smtp','local','maildir'",
+            "    )",
+            "  ),",
+            "  name           TEXT NOT NULL UNIQUE,",
+            "  config         TEXT NOT NULL,",
+            "  caps           TEXT,",
+            "  state          INTEGER NOT NULL DEFAULT 0,",
+            "  active_fetched INTEGER,",
+            "  ephemeral      INTEGER NOT NULL DEFAULT 0 ",
+            "    CHECK (ephemeral IN (0, 1))",
+            ") STRICT;",
+            "INSERT INTO server_upgrade(",
+            "  id, kind, name, config, caps, state, ",
+            "  active_fetched, ephemeral",
+            ") SELECT id, CASE kind WHEN 'rss' THEN 'feed' ",
+            "  ELSE kind END, name, config, caps, state, ",
+            "  active_fetched, ephemeral FROM server;",
+            "DROP TABLE server;",
+            "ALTER TABLE server_upgrade RENAME TO server;",
+        ))?;
+        tx.commit()?;
+        Ok(())
+    })();
+    let fk_on = conn.execute_batch("PRAGMA foreign_keys = ON;");
+    rebuild?;
+    fk_on?;
+    let mut fk_stmt = conn.prepare("PRAGMA foreign_key_check")?;
+    let violation = fk_stmt.query_row([], |_| Ok(true)).optional()?;
+    if violation.is_some() {
+        return Err(StoreError::VerificationFailed(
+            concat!(
+                "foreign key violation after upgrading ",
+                "server kind 'rss' -> 'feed'"
+            )
+            .to_owned(),
+        ));
+    }
     Ok(())
 }
 
@@ -399,6 +513,71 @@ mod tests {
             err,
             Err(StoreError::VerificationFailed(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn init_schema_upgrades_legacy_rss_server_constraint_in_place()
+    -> Result<(), StoreError> {
+        let mut conn = Connection::open_in_memory()?;
+        let legacy_ddl = SCHEMA_DDL.replace(
+            "'nntp','imap','feed','smtp','local','maildir'",
+            "'nntp','imap','rss','smtp','local','maildir'",
+        );
+        apply_pragmas(&conn, false)?;
+        conn.execute_batch(&legacy_ddl)?;
+        ensure_meta_defaults(&conn)?;
+        ensure_builtin_local_server(&conn)?;
+        conn.execute(
+            concat!(
+                "INSERT INTO server(kind, name, config) ",
+                "VALUES ('rss', 'feeds', '{}')",
+            ),
+            [],
+        )?;
+        let feed_sid: i64 = conn.query_row(
+            "SELECT id FROM server WHERE name = 'feeds'",
+            [],
+            |r| r.get(0),
+        )?;
+        conn.execute(
+            concat!(
+                "INSERT INTO group_info(server, name, kind, level) ",
+                "VALUES (?1, 'planet-emacs', 2, 3)",
+            ),
+            [feed_sid],
+        )?;
+        assert!(server_table_uses_legacy_rss(&conn)?);
+
+        init_schema(&mut conn)?;
+        assert!(!server_table_uses_legacy_rss(&conn)?);
+
+        let (id_after, kind_after): (i64, String) = conn.query_row(
+            "SELECT id, kind FROM server WHERE name = 'feeds'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(id_after, feed_sid);
+        assert_eq!(kind_after, "feed");
+
+        // Reject legacy 'rss' now and accept new 'feed' rows.
+        assert!(
+            conn.execute(
+                concat!(
+                    "INSERT INTO server(kind, name, config) ",
+                    "VALUES ('rss', 'bad', '{}')",
+                ),
+                [],
+            )
+            .is_err()
+        );
+        conn.execute(
+            concat!(
+                "INSERT INTO server(kind, name, config) ",
+                "VALUES ('feed', 'extra-feed', '{}')",
+            ),
+            [],
+        )?;
         Ok(())
     }
 }

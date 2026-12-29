@@ -211,7 +211,7 @@ async fn refer_local_read_parent_and_fast_path() -> Result<(), String>
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
     assert_eq!(res["done"], json!(true));
     assert!(res["job"].is_null());
-    assert_eq!(res["target_aid"], json!(root_aid));
+    assert_eq!(res["target_article_id"], json!(root_aid));
     let snap2 = res["snap"].as_u64().ok_or("missing snap2")?;
     assert!(snap2 > snap1);
     assert!(
@@ -439,8 +439,9 @@ async fn refer_parent_depths_refs_override_thread_mid_and_cooldown()
     let ev_neg = wait_referred_event(&mut cli, job_neg)?;
     assert!(ev_neg["error"].is_null());
     assert_eq!(ev_neg["referred"], json!(1));
-    let grand_aid =
-        ev_neg["target_aid"].as_i64().ok_or("missing grand_aid")?;
+    let grand_aid = ev_neg["target_article_id"]
+        .as_i64()
+        .ok_or("missing grand_aid")?;
     {
         let cmds = mock.commands();
         assert!(cmds.iter().any(|c| c.contains("<grand@lab.test>")));
@@ -466,8 +467,11 @@ async fn refer_parent_depths_refs_override_thread_mid_and_cooldown()
     let job_pos = r_pos["job"].as_u64().ok_or("missing job_pos")?;
     let ev_pos = wait_referred_event(&mut cli, job_pos)?;
     assert_eq!(ev_pos["referred"], json!(1));
-    assert_eq!(ev_pos["target_aid"], json!(grand_aid));
-    assert_eq!(ev_pos["aids"].as_array().map(Vec::len), Some(2));
+    assert_eq!(ev_pos["target_article_id"], json!(grand_aid));
+    assert_eq!(
+        ev_pos["article_ids"].as_array().map(Vec::len),
+        Some(2)
+    );
 
     // 3. `A R` (`references`) upgrades `mid-prov`, overrides its
     //    `provisional_parent` from `wrong-root` to `true-root`, and
@@ -529,7 +533,7 @@ async fn refer_parent_depths_refs_override_thread_mid_and_cooldown()
         }),
     )?;
     assert_eq!(r_t_grp["done"], json!(true));
-    let grp_aids: Vec<i64> = r_t_grp["aids"]
+    let grp_aids: Vec<i64> = r_t_grp["article_ids"]
         .as_array()
         .ok_or("missing aids")?
         .iter()
@@ -551,7 +555,7 @@ async fn refer_parent_depths_refs_override_thread_mid_and_cooldown()
         }),
     )?;
     assert_eq!(r_t_srv["done"], json!(true));
-    let srv_aids: Vec<i64> = r_t_srv["aids"]
+    let srv_aids: Vec<i64> = r_t_srv["article_ids"]
         .as_array()
         .ok_or("missing srv aids")?
         .iter()
@@ -581,7 +585,10 @@ async fn refer_parent_depths_refs_override_thread_mid_and_cooldown()
         }),
     )?;
     assert_eq!(r_t_lim["truncated"], json!(true));
-    assert_eq!(r_t_lim["aids"].as_array().map(Vec::len), Some(2));
+    assert_eq!(
+        r_t_lim["article_ids"].as_array().map(Vec::len),
+        Some(2)
+    );
 
     // 5. `M-^` (`mid`) fetches unknown article and enforces 30-day
     //    `430` cooldown on missing articles.
@@ -597,8 +604,9 @@ async fn refer_parent_depths_refs_override_thread_mid_and_cooldown()
     let job_mid = r_mid["job"].as_u64().ok_or("missing job_mid")?;
     let ev_mid = wait_referred_event(&mut cli, job_mid)?;
     assert_eq!(ev_mid["referred"], json!(1));
-    let ext_aid =
-        ev_mid["target_aid"].as_i64().ok_or("missing ext_aid")?;
+    let ext_aid = ev_mid["target_article_id"]
+        .as_i64()
+        .ok_or("missing ext_aid")?;
     let snap_mid =
         ev_mid["snap"].as_u64().ok_or("missing snap_mid")?;
     let rows_mid = window_aids_and_depths(&mut cli, view, snap_mid)?;
@@ -619,7 +627,7 @@ async fn refer_parent_depths_refs_override_thread_mid_and_cooldown()
     let ev_430 = wait_referred_event(&mut cli, job_430)?;
     assert_eq!(ev_430["marked_absent"], json!(1));
     assert_eq!(ev_430["remote_absent"], json!(true));
-    assert!(ev_430["target_aid"].is_null());
+    assert!(ev_430["target_article_id"].is_null());
 
     let cmds_before = mock.commands().len();
     let r_430_b = cli.call(

@@ -288,7 +288,7 @@ pub(crate) async fn handle_server_status(
                 .effective_server_state(row.id, &row.kind, row.state);
             let conns = state.nntp().active_conns(&row.name);
             let payload = ServerStatusResult {
-                sid: row.id,
+                server_id: row.id,
                 kind: row.kind,
                 name: row.name,
                 state: st,
@@ -402,7 +402,7 @@ pub(crate) async fn handle_server_compact(
         )?;
         let pages = run_writer(&state_c, |w| w.compact_store())?;
         Ok::<_, (RpcErrorCode, String)>(ServerCompactResult {
-            sid: row.id,
+            server_id: row.id,
             pages_checkpointed: pages,
             ok: true,
         })

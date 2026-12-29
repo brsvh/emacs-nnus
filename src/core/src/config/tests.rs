@@ -722,7 +722,7 @@ fn cross_key_conflict_diagnostics_enforce_errors_and_warnings()
     assert!(warns.iter().any(|w| w.contains("read_only = false")));
     assert!(warns.iter().any(|w| w.contains("ghost-srv")));
     assert!(warns.iter().any(|w| w.contains("has no effect")));
-    assert!(warns.iter().any(|w| w.contains("all configured mail")));
+    assert!(warns.iter().any(|w| w.contains("no writable mail")));
     assert!(warns.iter().any(|w| w.contains("always skips silent")));
     assert!(warns.iter().any(|w| w.contains("clamped to 900s")));
     Ok(())

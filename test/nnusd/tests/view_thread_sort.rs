@@ -268,7 +268,7 @@ fn view_thread_collapse_nav_kill_toggle_and_rethread()
     )?;
     assert_eq!(d_exp["changed"], true);
     assert_eq!(d_exp["total"], 6);
-    assert_eq!(d_exp["aid"], aids[2]);
+    assert_eq!(d_exp["article_id"], aids[2]);
     assert_eq!(d_exp["remaining"], 0);
 
     // 3. Structural navigation: `T u` (#3 -> #2), `T n` (#2 -> #4),
@@ -278,39 +278,39 @@ fn view_thread_collapse_nav_kill_toggle_and_rethread()
         "view.thread",
         json!({"view": view, "op": "up", "article_id": aids[2]}),
     )?;
-    assert_eq!(up["aid"], aids[1]);
+    assert_eq!(up["article_id"], aids[1]);
     assert_eq!(up["remaining"], 0);
 
     let sib_n = cli.call(
         "view.thread",
         json!({"view": view, "op": "next", "article_id": aids[1]}),
     )?;
-    assert_eq!(sib_n["aid"], aids[3]);
+    assert_eq!(sib_n["article_id"], aids[3]);
     assert_eq!(sib_n["remaining"], 0);
 
     let sib_p = cli.call(
         "view.thread",
         json!({"view": view, "op": "prev", "article_id": aids[3]}),
     )?;
-    assert_eq!(sib_p["aid"], aids[1]);
+    assert_eq!(sib_p["article_id"], aids[1]);
 
     let top = cli.call(
         "view.thread",
         json!({"view": view, "op": "top", "article_id": aids[2]}),
     )?;
-    assert_eq!(top["aid"], aids[0]);
+    assert_eq!(top["article_id"], aids[0]);
 
     let next_root = cli.call(
         "view.thread",
         json!({"view": view, "op": "next", "article_id": aids[0]}),
     )?;
-    assert_eq!(next_root["aid"], aids[4]);
+    assert_eq!(next_root["article_id"], aids[4]);
 
     let end_n = cli.call(
         "view.thread",
         json!({"view": view, "op": "next", "article_id": aids[5]}),
     )?;
-    assert_eq!(end_n["aid"], aids[5]);
+    assert_eq!(end_n["article_id"], aids[5]);
     assert_eq!(end_n["remaining"], 1);
 
     // 4. `T H` collapses all top-level threads (total 6 -> 3);
@@ -324,7 +324,7 @@ fn view_thread_collapse_nav_kill_toggle_and_rethread()
         }),
     )?;
     assert_eq!(ha["total"], 3);
-    assert_eq!(ha["aid"], aids[0]);
+    assert_eq!(ha["article_id"], aids[0]);
     let sa = cli.call(
         "view.thread",
         json!({
@@ -350,7 +350,7 @@ fn view_thread_collapse_nav_kill_toggle_and_rethread()
         }),
     )?;
     assert_eq!(k_def["total"], 3);
-    assert_eq!(k_def["aid"], aids[4]);
+    assert_eq!(k_def["article_id"], aids[4]);
     let aff: Vec<i64> = k_def["affected"]
         .as_array()
         .ok_or_else(|| "missing affected".to_owned())?
@@ -385,7 +385,7 @@ fn view_thread_collapse_nav_kill_toggle_and_rethread()
         }),
     )?;
     assert_eq!(k_un["total"], 6);
-    assert_eq!(k_un["aid"], aids[0]);
+    assert_eq!(k_un["article_id"], aids[0]);
     let usnap = k_un["snap"].as_u64().unwrap_or(0);
     let w_u = cli.call(
         "view.window",
@@ -410,7 +410,7 @@ fn view_thread_collapse_nav_kill_toggle_and_rethread()
             "hide_killed": false
         }),
     )?;
-    assert_eq!(k_exp["aid"], aids[3]);
+    assert_eq!(k_exp["article_id"], aids[3]);
     let esnap = k_exp["snap"].as_u64().unwrap_or(0);
     let w_e = cli.call(
         "view.window",
@@ -432,7 +432,7 @@ fn view_thread_collapse_nav_kill_toggle_and_rethread()
             "mark": "ticked"
         }),
     )?;
-    assert_eq!(k_t["aid"], aids[1]);
+    assert_eq!(k_t["article_id"], aids[1]);
     let tsnap = k_t["snap"].as_u64().unwrap_or(0);
     let w_t = cli.call(
         "view.window",

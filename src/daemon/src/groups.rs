@@ -510,7 +510,7 @@ pub(crate) async fn handle_group_describe(
                 if let Some((ev_rows, truncated)) = loaded {
                     st.events.emit_group_descriptions(
                         GroupDescriptionsEvent {
-                            sid: sid_i64,
+                            server_id: sid_i64,
                             rows: ev_rows,
                             truncated,
                         },

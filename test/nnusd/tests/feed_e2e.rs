@@ -140,8 +140,9 @@ fn daemon_feed_add_poll_revisions_ssrf_sanitize_and_search()
         "feed.add took {:?}",
         t0.elapsed()
     );
-    let atom_gid =
-        add_res["gid"].as_i64().ok_or("feed.add missing gid")?;
+    let atom_gid = add_res["group_id"]
+        .as_i64()
+        .ok_or("feed.add missing group_id")?;
     let job = add_res["job"]
         .as_u64()
         .ok_or("feed.add missing async job")?;

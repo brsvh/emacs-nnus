@@ -16,7 +16,7 @@
 //! Dedicated OS-thread [`WriterEngine`] loop and `global_marks`
 //! journal/snapshot commit coordinator.
 //!
-//! # Crash-Consistency Ordering (`W1`–`W4`)
+//! # Crash-Consistency Ordering
 //!
 //! Every durable body write commits in strict order:
 //! 1. Callers append frames to `.nnpk` and `fdatasync` the packfile

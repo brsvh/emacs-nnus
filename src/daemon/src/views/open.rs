@@ -234,7 +234,7 @@ pub(crate) async fn handle_view_open(
             let res = ViewOpenResult {
                 view: view_id,
                 snap: 1,
-                gid: target.group_id.get(),
+                group_id: target.group_id.get(),
                 group: target.group_name,
                 server: target.server_name,
                 total,
@@ -294,7 +294,7 @@ pub(crate) async fn handle_view_open(
             let res = ViewOpenResult {
                 view: view_id,
                 snap: 1,
-                gid: target.group_id.get(),
+                group_id: target.group_id.get(),
                 group: target.group_name,
                 server: target.server_name,
                 total,

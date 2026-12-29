@@ -147,10 +147,16 @@ fn group_rpc_payloads_deserialize_defaults() -> Result<(), String> {
     assert!(vo.auto_sync);
 
     let vw: ViewWindowParams = serde_json::from_str(
-        r#"{"view":7,"snap":1,"at":"unread-first"}"#,
+        r#"{"view":7,"snap":1,"at":"first-unread"}"#,
     )
     .map_err(|e| e.to_string())?;
     assert_eq!(vw.at, ViewAnchorAtWire::FirstUnread);
+    assert!(
+        serde_json::from_str::<ViewWindowParams>(
+            r#"{"view":7,"snap":1,"at":"unread-first"}"#,
+        )
+        .is_err()
+    );
     assert_eq!(vw.before, 10);
     assert_eq!(vw.after, 60);
 

@@ -296,7 +296,7 @@ fn build_raw_article_result(
     }
 
     let result = ArticleGetResult {
-        aid: req.aid,
+        article_id: req.aid,
         state: req.loaded.state,
         mime_class,
         headers: Vec::new(),
@@ -483,7 +483,7 @@ fn build_decoded_article_result(
     let headers =
         decoded.headers.into_iter().map(|(k, v)| [k, v]).collect();
     let result = ArticleGetResult {
-        aid: req.aid,
+        article_id: req.aid,
         state: req.loaded.state,
         mime_class: decoded.mime_class.bits(),
         headers,

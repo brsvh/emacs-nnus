@@ -465,12 +465,13 @@ fn run_verify(
         let _ = writeln!(
             out,
             concat!(
-                "{} integrity={} strict={}/20 ",
+                "{} integrity={} strict={}/{} ",
                 "unread_mismatches={} global_marks_exact={}"
             ),
             status,
             report.integrity_check,
             report.strict_tables,
+            nnus_store::EXPECTED_TABLES.len(),
             report.unread_mismatches,
             report.global_marks_exact
         );

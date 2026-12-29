@@ -653,16 +653,17 @@ fn daemon_topic_rpcs_persist_and_enforce_invariants()
     };
 
     // 1. Create topics and verify indent / cycle rejection.
-    let t_root = rpc("topic.create", r#"{"name":"Root"}"#)?["tid"]
-        .as_i64()
-        .ok_or("t_root")?;
-    let t_dev = rpc("topic.create", r#"{"name":"Dev"}"#)?["tid"]
+    let t_root =
+        rpc("topic.create", r#"{"name":"Root"}"#)?["topic_id"]
+            .as_i64()
+            .ok_or("t_root")?;
+    let t_dev = rpc("topic.create", r#"{"name":"Dev"}"#)?["topic_id"]
         .as_i64()
         .ok_or("t_dev")?;
     let t_sub = rpc(
         "topic.create",
         &format!(r#"{{"name":"Sub","parent":{t_dev}}}"#),
-    )?["tid"]
+    )?["topic_id"]
         .as_i64()
         .ok_or("t_sub")?;
 
@@ -1113,7 +1114,7 @@ async fn daemon_server_lifecycle_browse_pagination_and_config_edit()
         let v: serde_json::Value = serde_json::from_slice(&f.json)
             .map_err(|e| e.to_string())?;
         if v["m"] == "server.state"
-            && v["p"]["sid"] == sid
+            && v["p"]["server_id"] == sid
             && v["p"]["state"] == "opened"
         {
             saw_opened_ev = true;
@@ -1264,7 +1265,7 @@ async fn daemon_server_lifecycle_browse_pagination_and_config_edit()
     )?;
     assert_eq!(foreign_init["ephemeral"], true);
     let foreign_sid =
-        foreign_init["sid"].as_i64().ok_or("foreign sid")?;
+        foreign_init["server_id"].as_i64().ok_or("foreign sid")?;
     let foreign_job = foreign_init["job"]
         .as_u64()
         .ok_or("missing foreign browse job")?;
@@ -1288,12 +1289,12 @@ async fn daemon_server_lifecycle_browse_pagination_and_config_edit()
         })
         .to_string(),
     )?;
-    let extra_sid = added["sid"].as_i64().ok_or("extra sid")?;
+    let extra_sid = added["server_id"].as_i64().ok_or("extra sid")?;
     let copied = rpc_ok(
         "server.copy",
         &format!(r#"{{"server_id":{extra_sid},"to":"extra-copy"}}"#),
     )?;
-    let copy_sid = copied["sid"].as_i64().ok_or("copy sid")?;
+    let copy_sid = copied["server_id"].as_i64().ok_or("copy sid")?;
     let removed = rpc_ok(
         "server.remove",
         &format!(r#"{{"server_id":{copy_sid}}}"#),

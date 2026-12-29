@@ -129,7 +129,7 @@
                     ;; 2. `C-c C-p' persists the active search view.
                     (let ((saved (nnus-summary-make-group-from-search
                                   "cjk-saved")))
-                      (should (integerp (plist-get saved :gid)))
+                      (should (integerp (plist-get saved :group_id)))
                       (should (equal (plist-get saved :server)
                                      "local")))
 
@@ -153,7 +153,7 @@
               (with-current-buffer gbuf
                 (let* ((mk (nnus-group-make-search-group
                             "rust-patches" "json_parse_buffer" '(4)))
-                       (sgid (plist-get mk :gid)))
+                       (sgid (plist-get mk :group_id)))
                   (should (integerp sgid))
                   (should (nnus-group-goto-gid sgid))
                   (let ((sbuf (nnus-summary-open

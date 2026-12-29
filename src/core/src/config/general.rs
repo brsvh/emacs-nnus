@@ -159,7 +159,7 @@ pub struct GeneralConfig {
     #[serde(default)]
     pub body_storage: BodyStorage,
     /// Default remote initial overview depth (`0` = unlimited).
-    #[serde(default = "default_overview_depth")]
+    #[serde(default = "default_initial_overview_depth")]
     pub overview_depth: u64,
     /// Default idle connection timeout in seconds.
     #[serde(default = "default_idle_timeout_secs")]
@@ -210,7 +210,7 @@ impl Default for GeneralConfig {
     }
 }
 
-const fn default_overview_depth() -> u64 {
+const fn default_initial_overview_depth() -> u64 {
     DEFAULT_OVERVIEW_DEPTH
 }
 

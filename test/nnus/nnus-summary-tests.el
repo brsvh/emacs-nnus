@@ -182,7 +182,7 @@
                    ("view.open"
                     (cons (list :view 42
                                 :snap cur-snap
-                                :gid 7
+                                :group_id 7
                                 :group "comp.virtual"
                                 :server "local-nntp"
                                 :total (length all-rows)
@@ -243,8 +243,8 @@
                                      0))
                            (nidx (max 0 (min (1- (length all-rows))
                                              (+ fidx (* 2 dir))))))
-                      (cons (list :aid (nnus-summary--row-aid
-                                        (aref all-rows nidx))
+                      (cons (list :article_id (nnus-summary--row-aid
+                                               (aref all-rows nidx))
                                   :index nidx
                                   :wrapped :false)
                             "")))
@@ -408,7 +408,7 @@
                  (pcase method
                    ("view.open"
                     (push params open-rpcs)
-                    (cons (list :view 77 :snap 1 :gid 9
+                    (cons (list :view 77 :snap 1 :group_id 9
                                 :group "comp.mark"
                                 :server "local-nntp"
                                 :total (length all-rows)
@@ -755,7 +755,7 @@
                            (txt "Matched body\n")
                            (b (encode-coding-string txt 'utf-8-unix)))
                       (cons
-                       (list :aid aid :state 2 :mime_class 0
+                       (list :article_id aid :state 2 :mime_class 0
                              :headers [["From" "Bob"]]
                              :parts (vector
                                      (list :id 1 :kind "text"
@@ -792,7 +792,7 @@
               (setq async-reqs nil)
               ;; Deliver stale first open reply -> orphan close(11).
               (funcall (nth 2 first)
-                       (list :view 11 :snap 1 :gid 1 :group "g.old"
+                       (list :view 11 :snap 1 :group_id 1 :group "g.old"
                              :server "s" :total 3 :unread 3 :unseen 3
                              :ephemeral :false)
                        "")
@@ -801,7 +801,7 @@
                              'nnus-summary--view buf)))
               ;; Deliver current second open reply -> adopts view 22.
               (funcall (nth 2 second)
-                       (list :view 22 :snap 1 :gid 2 :group "g.new"
+                       (list :view 22 :snap 1 :group_id 2 :group "g.new"
                              :server "s" :total 3 :unread 3 :unseen 3
                              :ephemeral :false)
                        "")
@@ -815,7 +815,7 @@
                 (let ((cb1 (nth 2 (pop async-reqs)))
                       (b1 (encode-coding-string "No hit\n" 'utf-8-unix)))
                   (funcall cb1
-                           (list :aid 1002 :state 2 :mime_class 0
+                           (list :article_id 1002 :state 2 :mime_class 0
                                  :headers [["From" "A"]]
                                  :parts (vector
                                          (list :id 1 :kind "text"
@@ -831,7 +831,7 @@
                       (b2 (encode-coding-string
                            "Found NEEDLE here\n" 'utf-8-unix)))
                   (funcall cb2
-                           (list :aid 1003 :state 2 :mime_class 0
+                           (list :article_id 1003 :state 2 :mime_class 0
                                  :headers [["From" "B"]]
                                  :parts (vector
                                          (list :id 1 :kind "text"
@@ -854,7 +854,7 @@
                            "Visit https://example.org/async now\n"
                            'utf-8-unix)))
                   (funcall wcb
-                           (list :aid 1001 :state 2 :mime_class 0
+                           (list :article_id 1001 :state 2 :mime_class 0
                                  :headers [["From" "A"]]
                                  :parts (vector
                                          (list :id 1 :kind "text"
@@ -959,7 +959,7 @@
                  (push (cons method params) calls)
                  (pcase method
                    ("view.open"
-                    (cons (list :view 77 :snap 1 :gid 9
+                    (cons (list :view 77 :snap 1 :group_id 9
                                 :group "comp.lim" :server "local"
                                 :total 6 :unread 3 :unseen 6
                                 :ephemeral :false
@@ -1388,7 +1388,7 @@
                                    ""))
                          ("article.copy"
                           (funcall cb '(:copied 1 :target_group "Arc"
-                                                :imported_aid 205
+                                                :imported_article_id 205
                                                 :queued_oplog 1)
                                    ""))
                          ("article.delete"

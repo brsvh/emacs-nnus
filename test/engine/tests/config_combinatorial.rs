@@ -400,7 +400,7 @@ fn high_risk_t3_t4_safety_and_security_boundaries()
                             );
                             let has_ro_warn =
                                 cfg.warnings().iter().any(|w| {
-                                    w.contains("all configured mail")
+                                    w.contains("no writable mail")
                                 });
                             assert_eq!(has_ro_warn, read_only);
                         }
@@ -413,6 +413,11 @@ fn high_risk_t3_t4_safety_and_security_boundaries()
                                 cat.effective_mail_expiry_group(),
                                 Some("local:arch")
                             );
+                            let has_ro_warn =
+                                cfg.warnings().iter().any(|w| {
+                                    w.contains("no writable mail")
+                                });
+                            assert_eq!(has_ro_warn, read_only);
                         }
                         _ => {}
                     }

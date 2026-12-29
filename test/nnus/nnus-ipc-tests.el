@@ -396,7 +396,7 @@
 (ert-deftest nnus-ipc-live-daemon-ping-p ()
   "Verify live `nnusd' handshake and 40 KiB echo when NNUSD_BIN is set."
   (when-let* ((nnusd (nnus-test-find-nnusd)))
-    (let* ((dir (make-temp-file "nnus-el-m1-" t))
+    (let* ((dir (make-temp-file "nnus-el-ipc-" t))
            (sock (expand-file-name "nnusd.sock" dir))
            (process-environment (nnus-test-sandbox-env dir))
            (daemon nil))

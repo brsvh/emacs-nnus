@@ -380,7 +380,7 @@ pub struct ArticleThreadWire {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArticleGetResult {
     /// Article identifier.
-    pub aid: i64,
+    pub article_id: i64,
     /// Storage residency state (`2` fetched, `3` persistent).
     pub state: i64,
     /// 8-bit `article.mime_class` bitmask.
@@ -424,7 +424,7 @@ pub struct ArticleRawParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArticleRawResult {
     /// Article identifier.
-    pub aid: i64,
+    pub article_id: i64,
     /// Raw RFC 5322 byte length.
     pub bytes: usize,
     /// Effective transport mode (`"stage"` or `"inband"`).
@@ -529,7 +529,7 @@ pub struct ArticlePartParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArticlePartResult {
     /// Article identifier.
-    pub aid: i64,
+    pub article_id: i64,
     /// Resolved 1-indexed part ID, or `None` for whole-article ops.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part: Option<u32>,
@@ -627,12 +627,12 @@ pub struct ArticleReferResult {
     /// snapshot was pushed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snap: Option<u64>,
-    /// Resolved or newly referred `aid`s.
+    /// Resolved or newly referred article IDs.
     #[serde(default)]
-    pub aids: Vec<i64>,
-    /// Primary landing `aid` (for `parent` and `mid` modes).
+    pub article_ids: Vec<i64>,
+    /// Primary landing article ID (for `parent` and `mid` modes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_aid: Option<i64>,
+    pub target_article_id: Option<i64>,
     /// Resolved thread root `aid`, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<i64>,
@@ -704,7 +704,7 @@ pub struct ArticleMoveResult {
     /// Number of articles moved to the destination group.
     pub moved: usize,
     /// Destination group ID.
-    pub target_gid: i64,
+    pub target_group_id: i64,
     /// Destination group name.
     pub target_group: String,
     /// True when the destination group was auto-created.
@@ -778,7 +778,7 @@ pub struct ArticleCopyResult {
     /// Number of articles copied or imported.
     pub copied: usize,
     /// Destination group ID.
-    pub target_gid: i64,
+    pub target_group_id: i64,
     /// Destination group name.
     pub target_group: String,
     /// True when the destination group was auto-created.
@@ -792,7 +792,7 @@ pub struct ArticleCopyResult {
     pub job: Option<u64>,
     /// Newly imported/created article ID (`B i` / `B I`), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub imported_aid: Option<i64>,
+    pub imported_article_id: Option<i64>,
 }
 
 /// Parameters for the `article.delete` RPC (`B DEL` / `B <delete>` /

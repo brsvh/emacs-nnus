@@ -1865,7 +1865,7 @@ ANCHOR-AID / SCREEN-ROW or first-unread, optionally runs SELECT-FIRST,
 and invokes ON-READY."
   (let ((vh (plist-get res :view))
         (snap (plist-get res :snap))
-        (gid (plist-get res :gid))
+        (gid (plist-get res :group_id))
         (gname (or (plist-get res :group) ""))
         (sname (or (plist-get res :server) ""))
         (total (or (plist-get res :total) 0))
@@ -2261,7 +2261,7 @@ QUIET is non-nil, suppress the no-more-articles message."
     (when nnus-summary--anchor-aid
       (setq params (plist-put params :from nnus-summary--anchor-aid)))
     (let* ((res (nnus-summary--rpc-with-snap-retry "view.next" params))
-           (aid (plist-get res :aid))
+           (aid (plist-get res :article_id))
            (idx (plist-get res :index)))
       (if (and aid idx)
           (progn
@@ -2928,12 +2928,12 @@ With prefix argument ALL-HEADERS, show all RFC 5322 headers."
 
 (defun nnus-summary--apply-refer-outcome (mode payload select-p)
   "Apply `article.refer' PAYLOAD for MODE in the active Summary buffer.
-When SELECT-P is non-nil, jump to `:target_aid' and display it."
+When SELECT-P is non-nil, jump to `:target_article_id' and display it."
   (nnus-summary--clear-refer-status)
   (let ((err (plist-get payload :error))
         (snap (plist-get payload :snap))
-        (aids (or (plist-get payload :aids) []))
-        (target (plist-get payload :target_aid))
+        (aids (or (plist-get payload :article_ids) []))
+        (target (plist-get payload :target_article_id))
         (referred (or (plist-get payload :referred) 0))
         (absent (or (plist-get payload :marked_absent) 0))
         (skipped (or (plist-get payload :skipped_cooldown) 0))
@@ -2993,8 +2993,8 @@ When SELECT-P is non-nil, jump to `:target_aid' and display it."
 
 (defun nnus-summary--run-refer (mode params select-p label)
   "Invoke `article.refer' for MODE with PARAMS without blocking Emacs.
-SELECT-P requests jumping to and displaying `:target_aid'.  LABEL
-describes the operation in status messages."
+SELECT-P requests jumping to and displaying `:target_article_id'.
+LABEL describes the operation in status messages."
   (unless nnus-summary--view
     (user-error "No active summary view"))
   (let ((res (car (nnus-ipc-call "article.refer" params))))
@@ -5337,7 +5337,7 @@ When KEEP-SCREEN-ROW is non-nil, keep the landing row's screen line."
         (unread (plist-get res :unread))
         (unseen (plist-get res :unseen))
         (mode-str (plist-get res :mode))
-        (target-aid (plist-get res :aid))
+        (target-aid (plist-get res :article_id))
         (target-idx (plist-get res :index))
         (changed (eq (plist-get res :changed) t)))
     (when (integerp unread)
@@ -5555,7 +5555,7 @@ unfulfilled step count."
          (args (when aid (list :article_id aid)))
          (res (apply #'nnus-summary--thread-rpc "top" args)))
     (nnus-summary--apply-thread-result res nil)
-    (plist-get res :aid)))
+    (plist-get res :article_id)))
 
 ;;;; Summary sorting commands (`C-c C-s *')
 
@@ -6106,7 +6106,7 @@ blocking Emacs and refreshes `*nnus-summary*' when the import lands."
            :import_file path
            :sync :false)
      (lambda (res _blob)
-       (let ((aid (plist-get res :imported_aid)))
+       (let ((aid (plist-get res :imported_article_id)))
          (nnus-summary--sync-after-mutation buf vid aid)
          (message "Imported `%s' into `%s'"
                   (file-name-nondirectory path) gname)))
@@ -6127,7 +6127,7 @@ VID is the Summary view ID and GNAME is the display group name."
      "article.copy"
      (list :view vid :group_id gid :sync :false)
      (lambda (res _blob)
-       (let ((aid (plist-get res :imported_aid)))
+       (let ((aid (plist-get res :imported_article_id)))
          (nnus-summary--sync-after-mutation buf vid aid)
          (message "Created article in `%s'" gname)))
      (nnus-summary--rpc-error-cb buf vid "Create article")

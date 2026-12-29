@@ -238,7 +238,7 @@ fn run_add(
             let _ = writeln!(
                 out,
                 "feed gid={} name={} added={} unread={} url={}",
-                res["gid"].as_i64().unwrap_or(0),
+                res["group_id"].as_i64().unwrap_or(0),
                 res["name"].as_str().unwrap_or(""),
                 res["added"].as_u64().unwrap_or(0),
                 res["unread"].as_i64().unwrap_or(0),

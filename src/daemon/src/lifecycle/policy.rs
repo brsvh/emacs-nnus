@@ -74,7 +74,7 @@ fn build_policy_result(
         covered_servers: cfg.agent.covered_servers.clone(),
         categories: cats,
         server_state: None,
-        sid: None,
+        server_id: None,
         synced_flags: 0,
         updated_groups: 0,
     }
@@ -374,7 +374,7 @@ pub(crate) async fn handle_agent_policy(
             }
             let cfg = state.nntp().config();
             let mut res = build_policy_result(state, &cfg);
-            res.sid = Some(srv.id);
+            res.server_id = Some(srv.id);
             res.server_state = Some(next_rt_state.to_owned());
             response_frame(id, &res, Vec::new())
         }
@@ -447,7 +447,7 @@ pub(crate) async fn handle_agent_policy(
             state.nntp().replace_config(cfg.clone());
             state.notify_config_reload();
             let mut res = build_policy_result(state, &cfg);
-            res.sid = Some(srv.id);
+            res.server_id = Some(srv.id);
             response_frame(id, &res, Vec::new())
         }
         AgentPolicyOpWire::CategoryUpsert => {

@@ -265,7 +265,7 @@ fn daemon_writeback_seven_rpcs_unplugged_sync_flags_and_expiry()
         }),
     )?;
     assert_eq!(bi["copied"].as_u64(), Some(1));
-    assert!(bi["imported_aid"].as_i64().is_some());
+    assert!(bi["imported_article_id"].as_i64().is_some());
 
     let raw_blob = concat!(
         "From: Me <me@t>\r\n",
@@ -281,7 +281,7 @@ fn daemon_writeback_seven_rpcs_unplugged_sync_flags_and_expiry()
         raw_blob,
     )?;
     assert_eq!(bi_blob["copied"].as_u64(), Some(1));
-    assert!(bi_blob["imported_aid"].as_i64().is_some());
+    assert!(bi_blob["imported_article_id"].as_i64().is_some());
 
     // 3. `article.move` (B m).
     let mv = cli.call(
@@ -302,7 +302,7 @@ fn daemon_writeback_seven_rpcs_unplugged_sync_flags_and_expiry()
         "group.create",
         json!({ "server": "im", "name": "TempBox", "level": 3 }),
     )?;
-    let tmp_gid = cr["gid"].as_i64().ok_or("tmp_gid")?;
+    let tmp_gid = cr["group_id"].as_i64().ok_or("tmp_gid")?;
     assert!(mock.mailbox_names().contains(&"TempBox".to_owned()));
 
     let rn = cli.call(
@@ -320,7 +320,8 @@ fn daemon_writeback_seven_rpcs_unplugged_sync_flags_and_expiry()
         cli.wait_job_done(j, Duration::from_secs(10))?;
     }
 
-    let arc_gid = cp["target_gid"].as_i64().ok_or("target_gid")?;
+    let arc_gid =
+        cp["target_group_id"].as_i64().ok_or("target_gid")?;
     let (deny_kind, deny_val) = cli.call_raw(
         "group.delete",
         json!({ "group_id": arc_gid, "force": false }),

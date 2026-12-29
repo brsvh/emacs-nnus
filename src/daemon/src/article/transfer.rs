@@ -286,7 +286,7 @@ pub(crate) async fn handle_article_move(
         &ArticleMoveResult {
             resolved,
             moved: rep.count,
-            target_gid: rep.dst_gid,
+            target_group_id: rep.dst_gid,
             target_group,
             created_target: !existed,
             queued_oplog: rep.oplog_enqueued,
@@ -444,12 +444,12 @@ pub(crate) async fn handle_article_copy(
             &ArticleCopyResult {
                 resolved: rep.aids,
                 copied: rep.count,
-                target_gid: rep.dst_gid,
+                target_group_id: rep.dst_gid,
                 target_group,
                 created_target: false,
                 queued_oplog: rep.oplog_enqueued,
                 job: None,
-                imported_aid,
+                imported_article_id: imported_aid,
             },
             Vec::new(),
         );
@@ -525,12 +525,12 @@ pub(crate) async fn handle_article_copy(
         &ArticleCopyResult {
             resolved,
             copied: rep.count,
-            target_gid: rep.dst_gid,
+            target_group_id: rep.dst_gid,
             target_group,
             created_target: !existed,
             queued_oplog: rep.oplog_enqueued,
             job: None,
-            imported_aid: None,
+            imported_article_id: None,
         },
         Vec::new(),
     )

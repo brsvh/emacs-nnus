@@ -261,7 +261,7 @@ pub(crate) async fn handle_view_next(
             return response_frame(
                 id,
                 &ViewNextResult {
-                    aid: None,
+                    article_id: None,
                     index: None,
                     wrapped: false,
                 },
@@ -312,7 +312,7 @@ pub(crate) async fn handle_view_next(
         .and_then(|i| snap.entry_at(i))
         .map(|e| i64::from(e.aid));
     let res = ViewNextResult {
-        aid,
+        article_id: aid,
         index: hit_idx,
         wrapped: false,
     };

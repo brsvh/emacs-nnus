@@ -217,7 +217,7 @@ pub(crate) async fn handle_sync_now(
             kind: "sync".to_owned(),
             state: "queued".to_owned(),
             error: None,
-            sid: single_sid,
+            server_id: single_sid,
             count: None,
         });
         tokio::spawn(async move {
@@ -226,7 +226,7 @@ pub(crate) async fn handle_sync_now(
                 kind: "sync".to_owned(),
                 state: "running".to_owned(),
                 error: None,
-                sid: single_sid,
+                server_id: single_sid,
                 count: None,
             });
             match run_parallel_sync_targets(
@@ -242,7 +242,7 @@ pub(crate) async fn handle_sync_now(
                         kind: "sync".to_owned(),
                         state: "done".to_owned(),
                         error: None,
-                        sid: single_sid,
+                        server_id: single_sid,
                         count,
                     });
                 }
@@ -252,7 +252,7 @@ pub(crate) async fn handle_sync_now(
                         kind: "sync".to_owned(),
                         state: "failed".to_owned(),
                         error: Some(err),
-                        sid: single_sid,
+                        server_id: single_sid,
                         count: None,
                     });
                 }

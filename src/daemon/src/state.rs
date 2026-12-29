@@ -576,7 +576,7 @@ impl DaemonState {
             );
         }
         self.events.emit_server_state(ServerStateEvent {
-            sid,
+            server_id: sid,
             state: state.to_owned(),
             error: last_error,
             groups,

@@ -89,7 +89,7 @@ pub struct SearchQueryResult {
     /// Initial snapshot version (`0` when `within_view` was used).
     pub snap: u64,
     /// Group ID (`0` for ephemeral search views).
-    pub gid: i64,
+    pub group_id: i64,
     /// Display name for the search view.
     pub group: String,
     /// Server label (`"search"` or `"local"`).
@@ -119,9 +119,9 @@ pub struct SearchQueryResult {
     /// Count of candidate articles lacking the required index tier.
     #[serde(default)]
     pub unindexed: usize,
-    /// Matched `aid`s (populated when `within_view` is set).
+    /// Matched article IDs (populated when `within_view` is set).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub aids: Vec<i64>,
+    pub article_ids: Vec<i64>,
 }
 
 /// Parameters for the `search.save` RPC (`G g`, `C-c C-p`).
@@ -146,7 +146,7 @@ pub struct SearchSaveParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchSaveResult {
     /// Persistent `group_info.id` (`kind = 3` search group).
-    pub gid: i64,
+    pub group_id: i64,
     /// Saved search group name.
     pub name: String,
     /// Owning server name (`"local"`).

@@ -112,7 +112,7 @@
                                    (t :false))))))
                       (when (equal se "toggle")
                         (setq show-empty (not show-empty)))
-                      (cons (list :tid tid
+                      (cons (list :topic_id tid
                                   :show_empty (if show-empty t :false))
                             "")))
                    ("group.catchup"
@@ -220,7 +220,7 @@
                                       topics)))
                       (aset row 4 (if (eq (plist-get params :hidden) t)
                                       t :false)))
-                    (cons (list :tid (plist-get params :topic_id)
+                    (cons (list :topic_id (plist-get params :topic_id)
                                 :show_empty t)
                           ""))
                    ("topic.move"

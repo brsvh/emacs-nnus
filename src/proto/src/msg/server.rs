@@ -72,7 +72,7 @@ pub struct ServerStatusParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerStatusResult {
     /// Numeric `server.id`.
-    pub sid: i64,
+    pub server_id: i64,
     /// Protocol kind (`nntp`, `imap`, `feed`, `smtp`, `local`,
     /// `maildir`).
     pub kind: String,
@@ -244,7 +244,7 @@ pub struct ServerBrowseParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerBrowseResult {
     /// Numeric `server.id` of the browsed server.
-    pub sid: i64,
+    pub server_id: i64,
     /// Server name of the browsed server.
     pub server: String,
     /// Column labels matching [`BROWSE_COLS`].
@@ -338,7 +338,7 @@ pub struct ServerUpsertParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerUpsertResult {
     /// Numeric `server.id` in SQLite.
-    pub sid: i64,
+    pub server_id: i64,
     /// Server name.
     pub name: String,
     /// Updated `config.toml` file path.
@@ -383,7 +383,7 @@ pub struct ServerRemoveParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerRemoveResult {
     /// Numeric `server.id` of the removed/disabled server.
-    pub sid: i64,
+    pub server_id: i64,
     /// Removed server name.
     pub name: String,
     /// Non-secret TOML snippet of the removed server for `y` yank.
@@ -422,7 +422,7 @@ pub struct ServerCompactParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerCompactResult {
     /// Numeric `server.id`.
-    pub sid: i64,
+    pub server_id: i64,
     /// Checkpointed WAL frames reported by SQLite.
     pub pages_checkpointed: i64,
     /// Whether maintenance completed without error.

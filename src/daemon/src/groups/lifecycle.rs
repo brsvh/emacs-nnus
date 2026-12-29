@@ -87,7 +87,7 @@ pub(crate) async fn handle_group_create(
     response_frame(
         id,
         &GroupCreateResult {
-            gid: out.group_id.get(),
+            group_id: out.group_id.get(),
             server: out.server,
             name: out.name,
             kind,
@@ -137,7 +137,7 @@ pub(crate) async fn handle_group_rename(
     response_frame(
         id,
         &GroupRenameResult {
-            gid: out.group_id.get(),
+            group_id: out.group_id.get(),
             old_name: out.old_name,
             name: out.name,
         },
@@ -183,7 +183,7 @@ pub(crate) async fn handle_group_delete(
     response_frame(
         id,
         &GroupDeleteResult {
-            gid: out.group_id.get(),
+            group_id: out.group_id.get(),
             deleted: true,
             cleared_oplog: out.cleared_oplog,
             job: None,
@@ -284,7 +284,7 @@ pub(crate) async fn handle_group_expunge(
         return response_frame(
             id,
             &GroupExpungeResult {
-                gid: gid.get(),
+                group_id: gid.get(),
                 expunged: 0,
                 job: Some(jid),
             },
@@ -306,7 +306,7 @@ pub(crate) async fn handle_group_expunge(
     response_frame(
         id,
         &GroupExpungeResult {
-            gid: out.group_id.get(),
+            group_id: out.group_id.get(),
             expunged: out.expunged,
             job: None,
         },

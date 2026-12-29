@@ -191,7 +191,7 @@ impl JobCoordinator {
             kind: kind.as_str().to_owned(),
             state: "queued".to_owned(),
             error: None,
-            sid: sid_opt,
+            server_id: sid_opt,
             count: None,
         });
 
@@ -203,7 +203,7 @@ impl JobCoordinator {
                 kind: kind.as_str().to_owned(),
                 state: "running".to_owned(),
                 error: None,
-                sid: sid_opt,
+                server_id: sid_opt,
                 count: None,
             });
             let outcome = task_fn(job).await;
@@ -218,7 +218,7 @@ impl JobCoordinator {
                         kind: kind.as_str().to_owned(),
                         state: "done".to_owned(),
                         error: None,
-                        sid: sid_opt,
+                        server_id: sid_opt,
                         count,
                     });
                 }
@@ -228,7 +228,7 @@ impl JobCoordinator {
                         kind: kind.as_str().to_owned(),
                         state: "failed".to_owned(),
                         error: Some(err),
-                        sid: sid_opt,
+                        server_id: sid_opt,
                         count: None,
                     });
                 }

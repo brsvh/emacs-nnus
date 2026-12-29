@@ -82,7 +82,7 @@ fn run_thread_dump(
                     concat!(
                         "Usage: nnusctl thread dump GROUP ",
                         "[--db FILE] [--anchor AID] ",
-                        "[--at first|last|unread-first] ",
+                        "[--at first|last|first-unread] ",
                         "[--before N] [--after M] ",
                         "[--sort activity|date|num] ",
                         "[--mode threaded|flat] [--json]"
@@ -109,9 +109,7 @@ fn run_thread_dump(
                 at = match v {
                     "first" => WindowAnchorPos::First,
                     "last" => WindowAnchorPos::Last,
-                    "unread-first" | "first-unread" => {
-                        WindowAnchorPos::UnreadFirst
-                    }
+                    "first-unread" => WindowAnchorPos::UnreadFirst,
                     other => {
                         return usage_error(
                             err,

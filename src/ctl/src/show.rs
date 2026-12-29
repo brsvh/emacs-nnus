@@ -336,7 +336,7 @@ fn show_via_daemon(
         };
         if json {
             let obj = RawShowJson {
-                aid: res.aid,
+                aid: res.article_id,
                 bytes: res.bytes,
                 mode: res.mode,
                 text: String::from_utf8_lossy(&raw_bytes)
@@ -416,7 +416,7 @@ fn show_via_daemon(
             });
         }
         let obj = StandaloneShowJson {
-            aid: res.aid,
+            aid: res.article_id,
             state: res.state,
             mime_class: res.mime_class,
             headers: res.headers,
@@ -658,7 +658,7 @@ fn show_standalone(
         });
     }
     let res = ArticleGetResult {
-        aid,
+        article_id: aid,
         state: rec.state,
         mime_class: decoded.mime_class.bits(),
         headers: decoded
@@ -693,7 +693,7 @@ fn render_article_wire(
     writeln!(
         out,
         "--- aid={} state={} mime_class=0x{:02x} parts={} ---",
-        res.aid,
+        res.article_id,
         res.state,
         res.mime_class,
         res.parts.len()
@@ -769,7 +769,7 @@ mod tests {
     #[test]
     fn render_article_wire_rejects_out_of_range_blob_without_panic() {
         let res = ArticleGetResult {
-            aid: 1,
+            article_id: 1,
             state: 2,
             mime_class: 0,
             headers: Vec::new(),

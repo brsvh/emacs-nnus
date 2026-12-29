@@ -444,8 +444,8 @@
               (should (nnus-group-goto-gid 2))
               (nnus-group--handle-event
                "group.descriptions"
-               '(:sid 1 :rows [[1 "C language" 1700000001]
-                               [2 "Rust systems" 1700000001]]))
+               '(:server_id 1 :rows [[1 "C language" 1700000001]
+                                     [2 "Rust systems" 1700000001]]))
               (nnus-window-refresh-preserving-anchor buf)
               (should (= (nnus-group-gid-at-point) 2))
               (should (equal (nnus-group-row-desc
@@ -474,7 +474,7 @@
                    ("feed.add"
                     (funcall
                      callback
-                     (list :gid 99
+                     (list :group_id 99
                            :name (or (plist-get params :name)
                                      "Example Feed")
                            :url (plist-get params :url)
@@ -610,25 +610,25 @@
                  (pcase method
                    ("group.create"
                     (funcall callback
-                             (list :gid 88
+                             (list :group_id 88
                                    :server (plist-get params :server)
                                    :name (plist-get params :name)
                                    :kind 1 :level 3)
                              ""))
                    ("group.rename"
                     (funcall callback
-                             (list :gid (plist-get params :group_id)
+                             (list :group_id (plist-get params :group_id)
                                    :old_name "comp.lang.rust"
                                    :name (plist-get params :new_name))
                              ""))
                    ("group.delete"
                     (funcall callback
-                             (list :gid (plist-get params :group_id)
+                             (list :group_id (plist-get params :group_id)
                                    :deleted t :cleared_oplog 0)
                              ""))
                    ("group.expunge"
                     (funcall callback
-                             (list :gid (plist-get params :group_id)
+                             (list :group_id (plist-get params :group_id)
                                    :expunged 0 :job 51)
                              ""))
                    ("group.list"

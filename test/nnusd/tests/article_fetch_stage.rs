@@ -357,7 +357,7 @@ fn daemon_show_stage_lru_quota_and_no_tmpfs_degrade()
         )?;
         let gr: ArticleGetResult = serde_json::from_value(gr_val)
             .map_err(|e| e.to_string())?;
-        assert_eq!(gr.aid, a1.get());
+        assert_eq!(gr.article_id, a1.get());
         assert_eq!(gr.parts.len(), 1);
         assert_eq!(gr.parts[0].mime, "message/rfc822");
 

@@ -35,12 +35,12 @@ pub struct ArticleReferredEvent {
     pub snap: Option<u64>,
     /// Referral mode that produced this event.
     pub mode: ArticleReferModeWire,
-    /// Resolved or newly referred `aid`s.
+    /// Resolved or newly referred article IDs.
     #[serde(default)]
-    pub aids: Vec<i64>,
-    /// Primary landing `aid` (for `parent` and `mid` modes).
+    pub article_ids: Vec<i64>,
+    /// Primary landing article ID (for `parent` and `mid` modes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_aid: Option<i64>,
+    pub target_article_id: Option<i64>,
     /// Resolved thread root `aid`, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<i64>,
@@ -68,7 +68,7 @@ pub struct ArticleReferredEvent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerStateEvent {
     /// Numeric `server.id`.
-    pub sid: i64,
+    pub server_id: i64,
     /// New server state (`opening`, `opened`, `closed`, `denied`,
     /// `offline`, `error`).
     pub state: String,
@@ -90,7 +90,7 @@ pub struct ServerStateEvent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupDescriptionsEvent {
     /// Owning numeric `server.id`.
-    pub sid: i64,
+    pub server_id: i64,
     /// Updated `[gid, description, desc_fetched]` tuples.
     pub rows: Vec<(i64, Option<String>, Option<i64>)>,
     /// True when more descriptions were updated than included inline.
@@ -134,7 +134,7 @@ pub struct JobStateEvent {
     pub state: String,
     /// Optional owning numeric `server.id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sid: Option<i64>,
+    pub server_id: Option<i64>,
     /// Optional completion item count (groups, rows, etc.).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count: Option<u64>,

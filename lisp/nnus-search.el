@@ -115,7 +115,7 @@ groups when prefix argument ARG (`C-u') is non-nil."
                       (list :name trimmed-name
                             :q trimmed-query
                             :scope scope))))
-           (gid (plist-get res :gid)))
+           (gid (plist-get res :group_id)))
       (when marked
         (nnus-group-clear-process-marks marked))
       (nnus-group-reload gid)
@@ -207,7 +207,7 @@ view."
                         (list :name trimmed
                               :q query
                               :scope scope))))
-             (gid (plist-get res :gid)))
+             (gid (plist-get res :group_id)))
         (when-let* ((gbuf (get-buffer "*nnus-group*")))
           (when (buffer-live-p gbuf)
             (with-current-buffer gbuf

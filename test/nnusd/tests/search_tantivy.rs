@@ -282,7 +282,7 @@ fn search_query_save_restart_marks_warp_limits_and_cli()
         "article.get",
         json!({ "article_id": aid1, "view": view1, "select": true }),
     )?;
-    assert_eq!(got["aid"].as_i64(), Some(aid1));
+    assert_eq!(got["article_id"].as_i64(), Some(aid1));
     let _ = cli.call("view.close", json!({ "view": view1 }))?;
 
     // Verify origin group unread dropped from 3 -> 2!
@@ -336,7 +336,7 @@ fn search_query_save_restart_marks_warp_limits_and_cli()
             "scope": { "groups": [g1] }
         }),
     )?;
-    let saved_gid = saved["gid"].as_i64().unwrap_or(0);
+    let saved_gid = saved["group_id"].as_i64().unwrap_or(0);
     assert!(saved_gid > 0);
     assert_eq!(saved["server"].as_str(), Some("local"));
 
@@ -455,7 +455,7 @@ fn search_query_save_restart_marks_warp_limits_and_cli()
             "field_mode": "body"
         }),
     )?;
-    assert_eq!(wv["aids"], json!([aid1]));
+    assert_eq!(wv["article_ids"], json!([aid1]));
     assert_eq!(wv["partial"].as_bool(), Some(true));
     assert_eq!(wv["unindexed"].as_u64(), Some(2));
     let _ = cli2.call("view.close", json!({ "view": gvid }))?;

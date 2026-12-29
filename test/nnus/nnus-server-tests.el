@@ -115,7 +115,7 @@
                    ("sync.now"
                     (cons (list :job 88) ""))
                    ("server.status"
-                    (cons (list :sid 2
+                    (cons (list :server_id 2
                                 :kind "nntp"
                                 :name "gmane"
                                 :state "opened"
@@ -132,7 +132,7 @@
                     (let ((cp (vector 3 "nntp" (plist-get params :to)
                                       "closed" 0 nil nil :false)))
                       (setq srv-rows (append srv-rows (list cp)))
-                      (cons (list :sid 3
+                      (cons (list :server_id 3
                                   :name (plist-get params :to)
                                   :config_file "/tmp/test-config.toml")
                             "")))
@@ -142,7 +142,7 @@
                                       (= (aref r 0)
                                          (plist-get params :server_id)))
                                     srv-rows))
-                    (cons (list :sid 3
+                    (cons (list :server_id 3
                                 :name "gmane-copy"
                                 :removed_toml "host = \"news.gmane.io\"\n"
                                 :deleted_row t)
@@ -152,12 +152,12 @@
                                             (plist-get params :name)
                                             "closed" 0 nil nil :false)))
                       (setq srv-rows (append srv-rows (list restored)))
-                      (cons (list :sid 3
+                      (cons (list :server_id 3
                                   :name (plist-get params :name)
                                   :config_file "/tmp/test-config.toml")
                             "")))
                    ("server.compact"
-                    (cons (list :sid 2 :pages_checkpointed 12 :ok t)
+                    (cons (list :server_id 2 :pages_checkpointed 12 :ok t)
                           ""))
                    (_ (cons nil ""))))))
       (unwind-protect
@@ -173,7 +173,7 @@
               ;; Push event transitions to opened with updated count.
               (nnus-server--handle-event
                "server.state"
-               '(:sid 2 :state "opened" :groups 38230))
+               '(:server_id 2 :state "opened" :groups 38230))
               (nnus-window-refresh-preserving-anchor buf)
               (should (string-match-p "(opened)" (buffer-string)))
               (should (string-match-p "38230 groups" (buffer-string)))
@@ -232,7 +232,7 @@
                     (let* ((off (or (plist-get params :offset) 0))
                            (lim (or (plist-get params :limit) 500))
                            (slice (seq-take (nthcdr off all-rows) lim)))
-                      (cons (list :sid 2
+                      (cons (list :server_id 2
                                   :server "gmane"
                                   :total (length all-rows)
                                   :offset off
@@ -374,7 +374,7 @@
               ((symbol-function 'nnus-ipc-call)
                (lambda (method &optional _params _blob _timeout)
                  (if (equal method "server.browse")
-                     (cons (list :sid 2
+                     (cons (list :server_id 2
                                  :server "gmane"
                                  :total 3
                                  :offset 0
@@ -386,7 +386,7 @@
                (lambda (_method params cb &optional _ecb _blob)
                  (setq reload-params params)
                  (funcall cb
-                          (list :sid 2
+                          (list :server_id 2
                                 :server "gmane"
                                 :total 4
                                 :offset 0
@@ -401,7 +401,8 @@
                              "comp.b"))
               (nnus-browse--handle-event
                "job.state"
-               '(:job 41 :sid 2 :kind "server-active" :state "done"))
+               '(:job 41 :server_id 2 :kind "server-active"
+                      :state "done"))
               (sleep-for 0.02)
               (should (eq (plist-get reload-params :no_revalidate) t))
               (should (equal (plist-get reload-params :pattern)
@@ -415,7 +416,7 @@
         (when (get-buffer nnus-browse-buffer-name)
           (kill-buffer nnus-browse-buffer-name))))))
 
-(ert-deftest nnus-group-bogus-cache-and-confirm-policies-p ()
+(ert-deftest nnus-server-bogus-cache-and-confirm-policies-p ()
   "Verify bogus cache reuse, direct `group.kill', and 4 policies."
   (let ((orig-alist display-buffer-alist)
         (bogus-calls 0)
@@ -494,7 +495,7 @@
                               (lambda ()
                                 (funcall
                                  ok
-                                 (list :sid 56
+                                 (list :server_id 56
                                        :server "foreign-stale-119"
                                        :total 0
                                        :offset 0
@@ -503,7 +504,7 @@
                                  "")))
                       (funcall
                        ok
-                       (list :sid 55
+                       (list :server_id 55
                              :server "foreign-test-119"
                              :total 1
                              :offset 0
@@ -513,16 +514,18 @@
                    ("server.remove"
                     (push params remove-calls)
                     (when (functionp ok)
-                      (funcall ok (list :sid (plist-get params :server_id)
-                                        :deleted_row t)
-                               ""))))
+                      (funcall
+                       ok
+                       (list :server_id (plist-get params :server_id)
+                             :deleted_row t)
+                       ""))))
                  1))
               ((symbol-function 'nnus-ipc-call)
                (lambda (method &optional params _blob _timeout)
                  (pcase method
                    ("server.remove"
                     (push params remove-calls)
-                    (cons (list :sid 55 :name "foreign-test-119"
+                    (cons (list :server_id 55 :name "foreign-test-119"
                                 :deleted_row t)
                           ""))
                    (_ (cons nil ""))))))
@@ -586,7 +589,7 @@
                (lambda (method &optional _params _blob _timeout)
                  (pcase method
                    ("server.browse"
-                    (cons (list :sid 2
+                    (cons (list :server_id 2
                                 :server "mail"
                                 :total (length browse-rows)
                                 :offset 0
@@ -605,7 +608,7 @@
                  (when (equal method "group.delete")
                    (setq browse-rows nil)
                    (funcall callback
-                            '(:gid 12 :deleted t :cleared_oplog 0)
+                            '(:group_id 12 :deleted t :cleared_oplog 0)
                             "")))))
       (unwind-protect
           (let ((buf (nnus-browse-open 2 nil nil 'server)))

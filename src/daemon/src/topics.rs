@@ -110,9 +110,11 @@ pub(crate) async fn handle_topic_create(
     .await;
 
     match res {
-        Ok(Ok(tid)) => {
-            response_frame(id, &TopicCreateResult { tid }, Vec::new())
-        }
+        Ok(Ok(tid)) => response_frame(
+            id,
+            &TopicCreateResult { topic_id: tid },
+            Vec::new(),
+        ),
         Ok(Err((code, msg))) => error_frame(Some(id), code, msg),
         Err(err) => error_frame(
             Some(id),
@@ -323,7 +325,10 @@ pub(crate) async fn handle_topic_indent(
     match res {
         Ok(Ok(parent)) => response_frame(
             id,
-            &TopicIndentResult { tid, parent },
+            &TopicIndentResult {
+                topic_id: tid,
+                parent,
+            },
             Vec::new(),
         ),
         Ok(Err((code, msg))) => error_frame(Some(id), code, msg),
@@ -443,7 +448,7 @@ pub(crate) async fn handle_topic_hide(
     response_frame(
         id,
         &TopicHideResult {
-            tid: params.topic_id,
+            topic_id: params.topic_id,
             hidden: hidden_result,
             show_empty,
         },

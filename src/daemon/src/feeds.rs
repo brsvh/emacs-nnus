@@ -121,7 +121,7 @@ pub(crate) async fn handle_feed_add(
         return response_frame(
             id,
             &FeedAddResult {
-                gid: gid.get(),
+                group_id: gid.get(),
                 name: reg.name,
                 url: reg.params.url,
                 job: None,
@@ -172,7 +172,7 @@ pub(crate) async fn handle_feed_add(
                 return response_frame(
                     id,
                     &FeedAddResult {
-                        gid: rep.group_id,
+                        group_id: rep.group_id,
                         name: rep.name,
                         url: rep.url,
                         job: None,
@@ -202,7 +202,7 @@ pub(crate) async fn handle_feed_add(
     response_frame(
         id,
         &FeedAddResult {
-            gid: gid.get(),
+            group_id: gid.get(),
             name: reg.name,
             url: reg.params.url,
             job: Some(job),

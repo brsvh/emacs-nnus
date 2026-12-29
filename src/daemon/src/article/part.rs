@@ -248,7 +248,7 @@ fn handle_browse_html(
     ) {
         Ok(path) => Ok((
             ArticlePartResult {
-                aid: params.article_id,
+                article_id: params.article_id,
                 part: params.part,
                 mime: "text/html".to_owned(),
                 name: Some(hname),
@@ -447,7 +447,7 @@ fn save_part_to_disk(
     }
     Ok((
         ArticlePartResult {
-            aid: meta.aid,
+            article_id: meta.aid,
             part: meta.part,
             mime: meta.mime,
             name: meta.name,
@@ -497,7 +497,7 @@ fn deliver_part_payload(
                 Ok(path) => {
                     return (
                         ArticlePartResult {
-                            aid: meta.aid,
+                            article_id: meta.aid,
                             part: meta.part,
                             mime: meta.mime,
                             name: meta.name,
@@ -534,7 +534,7 @@ fn deliver_part_payload(
     if byte_len <= MAX_BLOB_BYTES {
         (
             ArticlePartResult {
-                aid: meta.aid,
+                article_id: meta.aid,
                 part: meta.part,
                 mime: meta.mime,
                 name: meta.name,
@@ -568,7 +568,7 @@ fn notice_part_result(
     let nlen = nb.len();
     (
         ArticlePartResult {
-            aid: meta.aid,
+            article_id: meta.aid,
             part: meta.part,
             mime: meta.mime,
             name: meta.name,

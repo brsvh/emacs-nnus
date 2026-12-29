@@ -81,7 +81,7 @@ pub(super) fn thread_result_from_snap(
         unread: snap.unread_count(),
         unseen: snap.unseen_count(),
         mode: map_mode_wire(mode),
-        aid,
+        article_id: aid,
         index,
         remaining,
         changed,

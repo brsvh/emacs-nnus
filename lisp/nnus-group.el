@@ -1926,7 +1926,7 @@ complete."
        "feed.add"
        params
        (lambda (res _blob)
-         (let ((gid (plist-get res :gid))
+         (let ((gid (plist-get res :group_id))
                (gname (or (plist-get res :name) trimmed-url))
                (job (plist-get res :job)))
            (when (buffer-live-p buf)
@@ -2004,7 +2004,7 @@ asynchronously without blocking Emacs and refreshes `*nnus-group*'."
        "group.create"
        params
        (lambda (res _blob)
-         (let ((gid (plist-get res :gid))
+         (let ((gid (plist-get res :group_id))
                (created-name (or (plist-get res :name) gname))
                (created-srv (or (plist-get res :server) sname)))
            (when (buffer-live-p buf)

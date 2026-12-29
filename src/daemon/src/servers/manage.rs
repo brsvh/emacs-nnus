@@ -204,7 +204,7 @@ pub(crate) async fn handle_server_upsert(
         state_c.set_server_runtime_state(sid.get(), "closed", None);
         state_c.notify_config_reload();
         Ok::<_, (RpcErrorCode, String)>(ServerUpsertResult {
-            sid: sid.get(),
+            server_id: sid.get(),
             name,
             config_file: state_c.config_file.display().to_string(),
         })
@@ -335,7 +335,7 @@ pub(crate) async fn handle_server_copy(
         state_c.set_server_runtime_state(sid.get(), "closed", None);
         state_c.notify_config_reload();
         Ok::<_, (RpcErrorCode, String)>(ServerUpsertResult {
-            sid: sid.get(),
+            server_id: sid.get(),
             name: dest,
             config_file: state_c.config_file.display().to_string(),
         })
@@ -394,7 +394,7 @@ pub(crate) async fn handle_server_remove(
         if if_ephemeral {
             if !row.ephemeral {
                 return Ok(ServerRemoveResult {
-                    sid: row.id,
+                    server_id: row.id,
                     name: row.name,
                     removed_toml: None,
                     deleted_row: false,
@@ -409,7 +409,7 @@ pub(crate) async fn handle_server_remove(
                 state_c.notify_config_reload();
             }
             return Ok(ServerRemoveResult {
-                sid: row.id,
+                server_id: row.id,
                 name: row.name,
                 removed_toml: None,
                 deleted_row,
@@ -447,7 +447,7 @@ pub(crate) async fn handle_server_remove(
         state_c.notify_config_reload();
 
         Ok::<_, (RpcErrorCode, String)>(ServerRemoveResult {
-            sid: row.id,
+            server_id: row.id,
             name: row.name,
             removed_toml,
             deleted_row,
@@ -527,7 +527,7 @@ pub(crate) async fn handle_server_yank(
         state_c.set_server_runtime_state(sid.get(), "closed", None);
         state_c.notify_config_reload();
         Ok::<_, (RpcErrorCode, String)>(ServerUpsertResult {
-            sid: sid.get(),
+            server_id: sid.get(),
             name,
             config_file: state_c.config_file.display().to_string(),
         })

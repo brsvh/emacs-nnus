@@ -61,7 +61,7 @@ pub struct TopicCreateParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TopicCreateResult {
     /// Identifier of the newly created topic.
-    pub tid: i64,
+    pub topic_id: i64,
 }
 
 /// Parameters for the `topic.rename` RPC.
@@ -139,7 +139,7 @@ pub struct TopicIndentParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TopicIndentResult {
     /// Target topic identifier.
-    pub tid: i64,
+    pub topic_id: i64,
     /// Resulting parent topic identifier (`None` for top-level).
     pub parent: Option<i64>,
 }
@@ -175,10 +175,10 @@ pub struct TopicHideParams {
 /// Result returned by the `topic.hide` RPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TopicHideResult {
-    /// Updated topic identifier, when `tid` was provided.
+    /// Updated topic identifier, when `topic_id` was provided.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tid: Option<i64>,
-    /// Resulting `hidden` state of `tid`, when updated.
+    pub topic_id: Option<i64>,
+    /// Resulting `hidden` state of `topic_id`, when updated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden: Option<bool>,
     /// Resulting session setting for displaying empty topics.

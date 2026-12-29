@@ -75,7 +75,7 @@ pub(crate) async fn handle_article_raw(
             if let Ok(path) = mgr.write_file(s, &fname, &raw) {
                 return Ok((
                     ArticleRawResult {
-                        aid,
+                        article_id: aid,
                         bytes: len,
                         mode: "stage".to_owned(),
                         file: Some(
@@ -96,7 +96,7 @@ pub(crate) async fn handle_article_raw(
 
         Ok((
             ArticleRawResult {
-                aid,
+                article_id: aid,
                 bytes: len,
                 mode: "inband".to_owned(),
                 file: None,

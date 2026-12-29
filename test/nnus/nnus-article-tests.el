@@ -261,7 +261,7 @@
                    (lambda (method _params &rest _)
                      (should (equal method "article.get"))
                      (cons
-                      (list :aid 77
+                      (list :article_id 77
                             :state 2
                             :mime_class 4
                             :headers [["From" "Alice <a@ex>"]
@@ -350,7 +350,7 @@
                (lambda (method &optional params &rest _)
                  (pcase method
                    ("view.open"
-                    (cons (list :view 9 :snap 1 :gid 1 :group "g.art"
+                    (cons (list :view 9 :snap 1 :group_id 1 :group "g.art"
                                 :server "s" :total 3 :unread 3
                                 :unseen 3 :ephemeral :false)
                           ""))
@@ -381,7 +381,7 @@
                            (b (encode-coding-string txt 'utf-8-unix))
                            (blen (string-bytes b)))
                       (cons
-                       (list :aid aid :state 2 :mime_class 0
+                       (list :article_id aid :state 2 :mime_class 0
                              :headers hdrs
                              :parts (vector
                                      (list :id 1 :kind "text"
@@ -436,7 +436,7 @@
               (let ((cb (cdr (car async-cbs)))
                     (b (encode-coding-string "Late 103\n" 'utf-8-unix)))
                 (funcall cb
-                         (list :aid 103 :state 2 :mime_class 0
+                         (list :article_id 103 :state 2 :mime_class 0
                                :headers [["From" "Carol"]]
                                :parts (vector
                                        (list :id 1 :kind "text"
@@ -669,7 +669,7 @@
                      (should (equal method "article.get"))
                      (setq rpc-count (1+ rpc-count))
                      (cons
-                      (list :aid 88
+                      (list :article_id 88
                             :state 2
                             :mime_class 1
                             :date_epoch 1764583200

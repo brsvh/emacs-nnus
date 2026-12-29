@@ -148,8 +148,22 @@ pub(crate) fn collect(paths: XdgPaths) -> DoctorReport {
         gpg: probe_tool("gpg", &["--version"]),
         gpg_agent: probe_tool("gpg-agent", &["--version"]),
     };
-    let warnings = nnus_sync::load_config_file(&paths.config_file)
-        .map_or_else(|_| Vec::new(), |c| c.warnings());
+    let mut warnings =
+        nnus_sync::load_config_file(&paths.config_file)
+            .map_or_else(|_| Vec::new(), |c| c.warnings());
+    if nnus_store::probe_legacy_rss_server_kind(&paths.meta_db)
+        .unwrap_or(false)
+    {
+        warnings.push(
+            concat!(
+                "meta.sqlite uses legacy server kind 'rss'; start ",
+                "nnusd or run any database write command (such as ",
+                "nnusctl sync or nnusctl feed add) to upgrade the ",
+                "server table constraint to 'feed' in place"
+            )
+            .to_owned(),
+        );
+    }
 
     DoctorReport {
         package: PACKAGE_NAME.to_owned(),

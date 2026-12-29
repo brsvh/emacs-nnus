@@ -329,29 +329,22 @@ impl AgentConfig {
                 Some(_) => {}
             }
         }
-        let mail_servers: Vec<&ServerConfig> = servers
-            .values()
-            .filter(|s| {
-                matches!(
-                    s.kind,
-                    ServerKind::Imap | ServerKind::Maildir
-                )
-            })
-            .collect();
-        let all_mail_readonly = !mail_servers.is_empty()
-            && mail_servers.iter().all(|s| s.effective_read_only());
-        if all_mail_readonly {
+        let has_writable_mail = servers.values().any(|s| {
+            matches!(s.kind, ServerKind::Imap | ServerKind::Maildir)
+                && !s.effective_read_only()
+        });
+        if !servers.is_empty() && !has_writable_mail {
             for (name, cat) in &self.categories {
-                if cat.mail_expiry_action == MailExpiryAction::Delete
-                {
+                if cat.mail_expiry_action != MailExpiryAction::Keep {
                     out.push(format!(
                         concat!(
                             "agent.categories.{0}: ",
-                            "mail_expiry_action = \"delete\" ",
-                            "cannot write back because all ",
-                            "configured mail servers are read-only"
+                            "mail_expiry_action = \"{1}\" ",
+                            "cannot write back because no writable ",
+                            "mail server is configured"
                         ),
-                        name
+                        name,
+                        cat.mail_expiry_action.as_str()
                     ));
                 }
             }

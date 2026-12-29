@@ -933,7 +933,7 @@ pub(crate) async fn handle_server_browse(
                 })
                 .collect();
             let payload = ServerBrowseResult {
-                sid: row.id,
+                server_id: row.id,
                 server: row.name,
                 cols: BROWSE_COLS
                     .iter()

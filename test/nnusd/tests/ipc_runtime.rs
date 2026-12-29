@@ -711,7 +711,7 @@ async fn daemon_singleflight_policies_timers_and_ephemeral_gc()
         })
         .to_string(),
     )?;
-    let eph_sid = eph["sid"].as_i64().ok_or("eph sid")?;
+    let eph_sid = eph["server_id"].as_i64().ok_or("eph sid")?;
     assert_eq!(eph["ephemeral"], true);
     tokio::time::sleep(Duration::from_millis(100)).await;
     let rm1 = rpc_ok(
@@ -732,7 +732,7 @@ async fn daemon_singleflight_policies_timers_and_ephemeral_gc()
         })
         .to_string(),
     )?;
-    let eph2_sid = eph2["sid"].as_i64().ok_or("eph2 sid")?;
+    let eph2_sid = eph2["server_id"].as_i64().ok_or("eph2 sid")?;
     let eph2_name =
         eph2["server"].as_str().ok_or("eph2 server")?.to_owned();
     let _ = rpc_ok(
