@@ -9,13 +9,13 @@
 
   Version @value{VERSION} of @code{nnus} implements an asynchronous,
 pipelined, strictly read-only @acronym{NNTP} client (@code{nnus-nntp}),
-a read-only incremental @acronym{IMAP} client (@code{nnus-imap}), a
-read-only external Maildir scanner (@code{nnus-maildir}), an
-SSRF-hardened @acronym{RSS}/Atom/@acronym{JSON} Feed client
-(@code{nnus-feed}), and tolerant @acronym{RFC} 5322 / @acronym{MIME}
-decoding (@code{nnus-mime}).  Outbound @code{smtp} transport is
-recognized in the configuration schema but is not yet active at
-runtime.
+a native incremental and writable @acronym{IMAP} client
+(@code{nnus-imap}), a token-preserving external and managed Maildir
+engine (@code{nnus-maildir}), an SSRF-hardened
+@acronym{RSS}/Atom/@acronym{JSON} Feed client (@code{nnus-feed}), and
+tolerant @acronym{RFC} 5322 / @acronym{MIME} decoding
+(@code{nnus-mime}).  Outbound @code{smtp} transport is recognized in
+the configuration schema but is not yet active at runtime.
 
 @menu
 * Protocol RFC Compliance Matrix::  Implemented RFCs and boundaries.
@@ -90,29 +90,34 @@ Decodes @code{~@{...~@}} escapes cleanly to UTF-8 via
 @code{encoding_rs::GB18030} when @kbd{W Z} is enabled, without the
 multibyte buffer error affecting built-in Emacs @code{rfc1843-decode}.
 
-@item RFC 3501 / 4978 / 5819 / 6154 / 7162 / 2177 (IMAP4rev1)
-Strictly read-only @acronym{IMAP} client (@code{nnus-imap}, zero
-@code{unsafe}) supporting implicit @acronym{TLS} (port 993) and
-fail-closed @code{STARTTLS} (port 143, with post-upgrade trailing-byte
-injection rejection), @code{AUTHENTICATE PLAIN}/@code{LOGIN} with
-single-shot credential cache invalidation, post-auth
-@code{COMPRESS=DEFLATE}, @code{LIST-STATUS}/@code{SPECIAL-USE}
-discovery, three-path incremental synchronization
-(@code{QRESYNC} @arrow{} @code{CONDSTORE} @arrow{} full scan, plus
-zero-fetch @code{HIGHESTMODSEQ} fast-skip), @code{UIDVALIDITY} epoch
-rotation reusing cached @file{.nnpk} bodies without re-download,
-@code{BODY.PEEK[]} downloads that never mutate server @code{\Seen},
-Gmail @code{X-GM-EXT-1} deduplication and labels, and background
-@code{IDLE} push watching gated by @code{background_auth}.
+@item RFC 3501 / 4315 / 4978 / 5819 / 6154 / 6851 / 7162 / 7888 / 2177
+Native @acronym{IMAP} client (@code{nnus-imap}, zero @code{unsafe})
+supporting implicit @acronym{TLS} (port 993) and fail-closed
+@code{STARTTLS} (port 143, with post-upgrade trailing-byte injection
+rejection), @code{AUTHENTICATE PLAIN}/@code{LOGIN} with single-shot
+credential cache invalidation, post-auth @code{COMPRESS=DEFLATE},
+@code{LIST-STATUS}/@code{SPECIAL-USE} discovery, three-path
+incremental synchronization (@code{QRESYNC} @arrow{} @code{CONDSTORE}
+@arrow{} full scan, plus zero-fetch @code{HIGHESTMODSEQ} fast-skip),
+@code{UIDVALIDITY} epoch rotation reusing cached @file{.nnpk} bodies
+without re-download, @code{BODY.PEEK[]} downloads that never mutate
+server @code{\Seen}, Gmail @code{X-GM-EXT-1} deduplication and labels,
+background @code{IDLE} push watching gated by @code{background_auth},
+and asynchronous @code{sync_oplog} write-back (@code{UID STORE} with
+@code{UNCHANGEDSINCE}, @code{UID MOVE} with @code{UID COPY} +
+@code{UID EXPUNGE} fallback, @code{APPEND}, and mailbox
+@code{CREATE}/@code{RENAME}/@code{DELETE}).
 
 @item RFC 4287 (Atom) / RSS 0.9--2.0 / JSON Feed 1.1 / OPML 2.0
 Parsed via @code{nnus-feed} over pure-Rust @code{hyper} + @code{rustls}
 (@code{ring}) with pre-connect DNS/IP SSRF blocking (rejecting
-loopback, RFC 1918, link-local, CGNAT, ULA, and IPv4-mapped private
-targets), explicit-only local @file{file://} sources (forbidden in
-redirects and HTML @code{<link rel="alternate">} auto-discovery),
-conditional @code{GET} (@code{ETag}/@code{Last-Modified}, @code{304}),
-bounded gzip/deflate decompression, deterministic
+loopback, RFC 1918, link-local, CGNAT, ULA, IPv4-mapped private, and
+special-purpose IPv6 ranges such as 6to4, Teredo, site-local, and
+IPv4-translated addresses), explicit-only local @file{file://} sources
+(forbidden in redirects and HTML @code{<link rel="alternate">}
+auto-discovery), conditional @code{GET} (@code{ETag} and
+@code{Last-Modified}, @code{304}), bounded gzip/deflate decompression,
+@code{ammonia} HTML sanitization before storage, deterministic
 @code{<sha256_20(guid)@@feed-@var{gid}.nnus.invalid>} pseudo
 @code{Message-ID}s, and append-only @code{article_rev} revision
 tracking preserving read marks by default.
@@ -363,7 +368,7 @@ never stall the Emacs user interface:
 @itemize @bullet
 @item
 @strong{Emacs event loop:} Under the default @code{non-blocking}
-@code{nnus-ipc-wait-policy}, network-touching commands return to the
+@code{nnus-remote-wait-policy}, network-touching commands return to the
 Emacs event loop immediately and update views via asynchronous
 @code{nnus-ipc-call-async} callbacks (always detached from the process
 filter via @code{(run-at-time 0 nil ...)} to prevent nested
