@@ -955,6 +955,9 @@ fn sigkill_crash_sweeps_stale_stage_and_restarts_cleanly()
         return Ok(());
     };
 
+    let has_host_runtime_dir = env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .is_some_and(|s| !s.is_empty() && Path::new(&s).is_dir());
     let base = env::var("XDG_RUNTIME_DIR")
         .ok()
         .filter(|s| !s.is_empty() && Path::new(s).is_dir())
@@ -1015,7 +1018,7 @@ fn sigkill_crash_sweeps_stale_stage_and_restarts_cleanly()
     );
 
     // 2. Restart nnusd on the same socket + runtime dir; startup must
-    //    sweep stale stage/ dirs, rebind socket, and serve requests.
+    //    rebind the socket, sweep stale tmpfs stage/ dirs, and reply.
     let mut second = DaemonGuard::spawn_with_db(
         &nnusd,
         &sock,
@@ -1024,10 +1027,6 @@ fn sigkill_crash_sweeps_stale_stage_and_restarts_cleanly()
         &root,
         root.join("guard-noop"),
     )?;
-    assert!(
-        !stale_session.exists(),
-        "restarted nnusd must sweep crashed stage/ session directory"
-    );
 
     let out = Command::new(&nnusctl)
         .args(["ping", "--bytes", "1024", "--json", "--socket"])
@@ -1044,6 +1043,18 @@ fn sigkill_crash_sweeps_stale_stage_and_restarts_cleanly()
         .map_err(|e| e.to_string())?;
     assert_eq!(val["ok"], true);
     assert_eq!(val["bytes"], 1024);
+    if has_host_runtime_dir {
+        assert_eq!(
+            val["stage_enabled"], true,
+            "tmpfs XDG_RUNTIME_DIR must enable staging"
+        );
+    }
+    if val["stage_enabled"] == true {
+        assert!(
+            !stale_session.exists(),
+            "restarted nnusd must sweep crashed stage/ session dir"
+        );
+    }
 
     let code = second.stop_gracefully()?;
     assert_eq!(code, 0);
