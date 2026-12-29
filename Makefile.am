@@ -372,16 +372,31 @@ EXTRA_DIST = \
 	src/sync/src/oplog/imap.rs \
 	src/sync/src/oplog/maildir.rs \
 	src/sync/src/transfer.rs \
+	src/sync/src/transfer/delivery.rs \
 	src/sync/src/transfer/groups.rs \
+	src/sync/src/transfer/helpers.rs \
+	src/sync/src/transfer/import.rs \
+	src/sync/src/transfer/tests.rs \
 	src/thread/Cargo.toml \
 	src/thread/src/error.rs \
 	src/thread/src/flags.rs \
 	src/thread/src/lib.rs \
 	src/thread/src/rethread.rs \
 	src/thread/src/snapshot.rs \
+	src/thread/src/snapshot/assemble.rs \
+	src/thread/src/snapshot/build.rs \
+	src/thread/src/snapshot/query.rs \
+	src/thread/src/snapshot/ring.rs \
+	src/thread/src/snapshot/slab.rs \
+	src/thread/src/snapshot/tests.rs \
 	src/thread/src/sort.rs \
 	src/thread/src/stitch.rs \
 	src/thread/src/view.rs \
+	src/thread/src/view/limit.rs \
+	src/thread/src/view/limit_eval.rs \
+	src/thread/src/view/nav.rs \
+	src/thread/src/view/targets.rs \
+	src/thread/src/view/tests.rs \
 	test/bench/Cargo.toml \
 	test/bench/benches/pack.rs \
 	test/bench/benches/smoke.rs \
