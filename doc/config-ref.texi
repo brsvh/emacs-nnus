@@ -213,9 +213,12 @@ Server names must match @code{[A-Za-z0-9._-]+} (non-empty, not
 @vtable @code
 @item kind
 String enum (default @code{"nntp"}).  Server protocol kind:
-@code{"nntp"} (read-only NNTP client), @code{"imap"} (read-only IMAP
-incremental sync client), @code{"maildir"} (local external Maildir
-tree), or @code{"rss"} and @code{"smtp"} (reserved schema values).
+@code{"nntp"} (read-only NNTP client), @code{"imap"} (native
+@acronym{IMAP} client with incremental sync and asynchronous
+@code{sync_oplog} write-back), @code{"maildir"} (local external
+Maildir tree with token-preserving asynchronous write-back),
+@code{"rss"} (syndication feed container for @acronym{RSS}, Atom, and
+@acronym{JSON} Feed groups), or @code{"smtp"} (reserved schema value).
 
 @item host
 DNS hostname or IP address of the upstream server.  Required for

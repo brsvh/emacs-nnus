@@ -331,7 +331,9 @@ partial index @code{sync_oplog_pending(grp, state) WHERE state IN (0,
 @code{4} copy, @code{5} expunge, @code{6} add keyword, @code{7} remove
 keyword; @code{state = 0} pending, @code{1} in-flight (reset to
 pending on startup crash recovery), @code{2} done, @code{3} conflict,
-@code{4} failed.
+@code{4} failed.  Cross-backend moves and archival expiry always
+commit and @code{fdatasync} destination @file{.nnpk} or Maildir
+payloads and SQLite metadata before enqueuing source deletion.
 @end table
 
 @subheading Schema-Reserved Tables (3 Tables, Inactive)
@@ -365,8 +367,9 @@ version @value{VERSION}; inactive at runtime.
 @item article.state
 @code{0} = @code{Sparse} (placeholder synthesized from
 @code{References}), @code{1} = @code{Overview} (header metadata only),
-@code{2} = @code{Fetched} (body in @code{Pool::Cache}), @code{3} =
-@code{Persistent} (body in @code{Pool::Persistent}, immune to expiry).
+@code{2} = @code{Fetched} (body readable from @code{Pool::Cache} or a
+mounted/managed Maildir entry), @code{3} = @code{Persistent} (body in
+@code{Pool::Persistent}, immune to cache expiry).
 
 @item article.xflags
 Bit 0 (@code{1}): @code{XFLAG_REMOTE_ABSENT} (NNTP @code{430}, 30-day

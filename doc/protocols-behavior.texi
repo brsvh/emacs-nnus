@@ -290,38 +290,48 @@ nnusctl refer --mid '<example@@host.invalid>' --server local-inn
 compile time and transport level.
 
 @item
-@strong{Read-only local Maildir engine:} External Maildir trees
-maintained by tools such as @command{offlineimap} or @command{mbsync}
-are mounted in place (@code{kind = "maildir"}) with zero body copies
-into @file{.nnpk}, nanosecond @file{cur}/@file{new} @code{mtime}
+@strong{Local Maildir engine:} External Maildir trees maintained by
+tools such as @command{offlineimap} or @command{mbsync} are mounted
+in place (@code{kind = "maildir"}) with zero body copies into
+@file{.nnpk}, nanosecond @file{cur}/@file{new} @code{mtime}
 fast-skip, @code{ENOENT} prefix relocation, @code{GroupLocal} marks
-with external @code{disk_flags} delta sync, strict @code{Expiry}
+with external @code{disk_flags} delta sync, strict cache-@code{Expiry}
 immunity, native Tantivy body indexing, and lossless
-@command{nnusctl maildir export}/@command{import}.  Unread files in
-@file{new/} are never forcibly moved to @file{cur/}, and pressing
-@kbd{*} copies raw bytes into @code{Pool::Persistent} without deleting
-the Maildir file.
+@command{nnusctl maildir export}/@command{import}.  When writable
+(@code{read_only = false}), mark mutations, @kbd{B m}/@kbd{B c}/@kbd{B
+B}/@kbd{B DEL}/@kbd{B i}/@kbd{B I}, and @kbd{G m}/@kbd{G r}/@kbd{G
+DEL}/@kbd{G x} drain asynchronously via @code{sync_oplog} while
+preserving all tokens before @samp{:2,} and unknown lowercase flags.
+Unread files in @file{new/} are never forcibly moved to @file{cur/},
+and pressing @kbd{*} copies raw bytes into @code{Pool::Persistent}
+without deleting the Maildir file.
 
 @item
-@strong{Read-only IMAP engine:} Configured @code{kind = "imap"}
-servers use @code{EXAMINE} and @code{BODY.PEEK[]} exclusively (zero
-mutating verbs on the wire), preserving local read marks via external
-@code{sflags} delta synchronization, mapping custom keywords and Gmail
-@code{X-GM-LABELS} into @code{keyword}/@code{group_article_kw},
-reusing cached @file{.nnpk} bodies across @code{UIDVALIDITY} resets,
-and running optional background @code{IDLE} push supervision gated by
-@code{background_auth} and @kbd{J j} plugged status.
+@strong{Native IMAP engine:} Configured @code{kind = "imap"} servers
+run read-only @code{EXAMINE} and @code{BODY.PEEK[]} for incremental
+sync (@code{QRESYNC}, @code{CONDSTORE}, or full-scan fallback),
+preserve local read marks via external @code{sflags} delta
+synchronization, map custom keywords and Gmail @code{X-GM-LABELS} into
+@code{keyword}/@code{group_article_kw}, reuse cached @file{.nnpk}
+bodies across @code{UIDVALIDITY} resets, and run optional background
+@code{IDLE} push supervision gated by @code{background_auth} and
+@kbd{J j} plugged status.  When writable (@code{read_only = false}),
+flag mutations, article moves/copies/deletions, and mailbox lifecycle
+commands replay asynchronously through @code{sync_oplog} with
+@code{CONDSTORE} @code{UNCHANGEDSINCE} conflict resolution and
+automatic @code{UID COPY} + @code{UID EXPUNGE} fallback when
+@code{MOVE} is absent.
 
 @item
 @strong{Implemented buffers and transports:} Interactive
 @file{*nnus-group*} (including Topic mode), @file{*nnus-server*},
 @file{*nnus-browse*}, @file{*nnus-category*}, @file{*nnus-summary*},
-and @file{*nnus-article*} buffers are implemented over local storage,
-read-only local Maildir, read-only @acronym{NNTP}, read-only
-@acronym{IMAP}, and @acronym{RSS}/Atom/@acronym{JSON} feeds.
-Bidirectional IMAP/Maildir flag write-back, Compose, OpenPGP/S-MIME
-verification, and outbound sending are not yet active in
-@value{VERSION}.
+and @file{*nnus-article*} buffers are implemented over local
+@file{.nnpk} and managed Maildir storage, bidirectional local
+Maildir, read-only @acronym{NNTP}, bidirectional @acronym{IMAP}, and
+@acronym{RSS}/Atom/@acronym{JSON} feeds.  Compose buffers,
+OpenPGP/S-MIME verification, declarative scoring, and outbound sending
+are not yet active in @value{VERSION}.
 @end itemize
 
 @node Special Behaviors and Gnus Differences
@@ -337,7 +347,7 @@ intentional design differences.
 @menu
 * Non-Blocking Architecture and Policies::  Singleflight jobs, SWR.
 * Snapshots Threading and Marks::           ViewSnapRing, JWZ, expiry.
-* Differences from GNU Emacs Gnus::         Eight divergences.
+* Differences from GNU Emacs Gnus::         Thirteen divergences.
 @end menu
 
 @node Non-Blocking Architecture and Policies
@@ -471,7 +481,7 @@ explicitly configured.
 
   While @code{nnus} implements 698 active Gnus-aligned key bindings
 across Group, Topic, Server, Browse, Category, Summary, and Article
-buffers without loading any legacy Gnus Lisp libraries, eight
+buffers without loading any legacy Gnus Lisp libraries, thirteen
 behaviors diverge intentionally from upstream GNU Emacs Gnus:
 
 @enumerate
@@ -540,4 +550,57 @@ all search and body/header limit queries locally against the Tantivy
 index in @file{$XDG_CACHE_HOME/nnus/index/}, never downloading
 unfetched bodies during @kbd{/ b} and transparently reporting
 @code{partial}/@code{unindexed} counts when cached bodies are absent.
+
+@item
+@strong{Standard Maildir flags and zero-deletion immunity:} Where
+@code{nnmaildir} stores marks under private @file{.nnmaildir/marks/}
+directories, moves unread files from @file{new/} into @file{cur/} on
+scan, and deletes expired files when expiry is active, @code{nnus}
+reads and writes standard @samp{:2,@var{flags}} directly (preserving
+@samp{,U=}/@samp{,FMD5=} sync tokens and unknown lowercase flags),
+leaves untouched unread files in @file{new/}, and unconditionally
+exempts mounted Maildir servers from local cache expiry.
+
+@item
+@strong{Asynchronous @code{sync_oplog} write-back:} Where
+@code{nnmaildir} and @code{nnimap} perform mark renames, article
+moves/copies/deletions, and folder mutations synchronously on the
+Emacs main thread, @code{nnusd} commits local SQLite state immediately
+for sub-10 ms UI responsiveness and drains Maildir @code{rename(2)}
+and @acronym{IMAP} @code{UID STORE}, @code{MOVE}, @code{COPY}, and
+@code{EXPUNGE} operations asynchronously through the crash-safe
+@code{sync_oplog} queue.
+
+@item
+@strong{Hybrid @file{.nnpk} cold archives and managed Maildir:}
+Where Gnus isolates each backend into a separate storage format
+without a compressed cold-archive tier, @code{nnus} supports
+per-server @code{body_storage} (@code{"nnpk"} default or
+@code{"maildir"} managed layout) and lets @kbd{*}
+(@code{article.persist}) and @kbd{B m}/@kbd{B c} copy external
+Maildir messages into local L19 @file{.nnpk} @code{Pool::Persistent}
+archives without deleting external Maildir files on @kbd{*}.
+
+@item
+@strong{Native Rust feed engine with SSRF and HTML hardening:}
+Where @code{nnrss}, @code{nnatom}, and @code{nnfeed} fetch and parse
+feeds inside Emacs Lisp without built-in redirect SSRF guards or HTML
+sanitization, @code{nnus-feed} fetches @acronym{RSS}, Atom, and
+@acronym{JSON} Feed in Rust with strict SSRF IP/redirect/discovery
+blocking (including special-purpose IPv6 ranges and @code{file://}
+escalation), explicit user @code{file://} support, @acronym{OPML}
+import/export, @code{ammonia} HTML sanitization before storage, and
+non-read-resetting @code{article_rev} updates.
+
+@item
+@strong{Async @code{QRESYNC}, epoch remapping, and @code{CONDSTORE}
+conflict merge:} Where @code{nnimap} runs synchronous network-stream
+commands and discards local article numbering on @code{UIDVALIDITY}
+changes, @code{nnus-imap} runs asynchronous @code{rustls}
+@code{QRESYNC}/@code{CONDSTORE}/full-scan sync, remaps
+@code{UIDVALIDITY} bumps via @code{group_article(epoch)} while reusing
+cached @file{.nnpk} bodies, and resolves @code{UNCHANGEDSINCE}
+@code{[MODIFIED]} write-back conflicts by taking the union of
+@code{\Seen} and server-wins for @code{\Flagged}, @code{\Deleted}, and
+keywords while reconciling local SQLite mark bitmaps.
 @end enumerate

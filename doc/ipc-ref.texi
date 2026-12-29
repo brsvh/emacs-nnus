@@ -696,8 +696,9 @@ Params: @code{group}, @code{view}, @code{targets}, @code{op}
 (@code{"same-subject"}, @code{"thread"}, @code{"from-here"},
 @code{"to-here"}, @code{"all"}, @code{"unread-only"},
 @code{"excluded"}, or @code{"unhandled"}), @code{include_protected},
-@code{unread_only}.  Result: @code{unread}, @code{resolved},
-@code{xref}, @code{process_count}.
+@code{unread_only}, @code{omit_resolved} (omit the @code{resolved}
+array for O(1) bulk catch-up replies).  Result: @code{unread},
+@code{applied}, @code{resolved}, @code{xref}, @code{process_count}.
 @end table
 
 @subheading Persistence, Agent, Expiry, and Search (7 Methods)
