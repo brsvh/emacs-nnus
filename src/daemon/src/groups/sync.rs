@@ -316,7 +316,7 @@ async fn run_server_sync_targets(
     let _guard = lock.lock().await;
 
     if targets.first().is_some_and(|t| t.server_kind == "feed") {
-        return crate::feeds::poll_rss_server_targets(
+        return crate::feeds::poll_feed_server_targets(
             job, sid_i64, targets, state,
         )
         .await;

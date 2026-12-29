@@ -208,7 +208,8 @@ pub struct TableStat {
 pub struct ServerRow {
     /// Server primary key (`server.id`).
     pub id: i64,
-    /// Protocol kind (`nntp`, `imap`, `rss`, `smtp`, `local`).
+    /// Protocol kind (`nntp`, `imap`, `feed`, `smtp`, `local`,
+    /// `maildir`).
     pub kind: String,
     /// Unique server name (`server.name`).
     pub name: String,

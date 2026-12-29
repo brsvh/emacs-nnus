@@ -623,100 +623,125 @@ impl ServerConfig {
         general: &GeneralConfig,
     ) -> Result<(), CoreError> {
         if self.kind == ServerKind::Maildir {
-            let raw_path = self.path.as_deref().map(str::trim);
-            match raw_path {
-                Some(p)
-                    if !p.is_empty()
-                        && !p
-                            .bytes()
-                            .any(|b| b < 0x20 || b == 0x7f)
-                        && (p.starts_with('/')
-                            || p == "~"
-                            || p.starts_with("~/")) => {}
-                _ => {
-                    return Err(CoreError::InvalidConfig(format!(
-                        concat!(
-                            "servers.{name}.path must be an ",
-                            "absolute or '~/' Maildir directory"
-                        ),
-                        name = name
-                    )));
-                }
-            }
-            if self.auth.is_some() {
-                return Err(CoreError::InvalidConfig(format!(
-                    concat!(
-                        "servers.{name}: maildir servers do not ",
-                        "accept remote auth credentials"
-                    ),
-                    name = name
-                )));
-            }
-            if !self.host.trim().is_empty()
-                || self.port.is_some()
-                || self.tls.is_some()
-                || self.compress.is_some()
-                || self.max_conns.is_some()
-                || self.allow_insecure_auth
-            {
-                return Err(CoreError::InvalidConfig(format!(
-                    concat!(
-                        "servers.{name}: maildir servers do not ",
-                        "accept host, port, tls, compress, ",
-                        "max_conns, or allow_insecure_auth"
-                    ),
-                    name = name
-                )));
-            }
-            if self.body_storage == Some(BodyStorage::Nnpk) {
-                return Err(CoreError::InvalidConfig(format!(
-                    concat!(
-                        "servers.{name}: body_storage = \"nnpk\" ",
-                        "is incompatible with kind = \"maildir\""
-                    ),
-                    name = name
-                )));
-            }
+            self.validate_maildir_fields(name)?;
         } else {
-            if self.path.is_some() {
+            self.validate_remote_fields(name)?;
+        }
+        self.validate_limits_and_timeouts(name, general)?;
+        self.validate_imap_idle(name)?;
+        self.validate_auth(name)?;
+        Ok(())
+    }
+
+    fn validate_maildir_fields(
+        &self,
+        name: &str,
+    ) -> Result<(), CoreError> {
+        let raw_path = self.path.as_deref().map(str::trim);
+        match raw_path {
+            Some(p)
+                if !p.is_empty()
+                    && !p.bytes().any(|b| b < 0x20 || b == 0x7f)
+                    && (p.starts_with('/')
+                        || p == "~"
+                        || p.starts_with("~/")) => {}
+            _ => {
                 return Err(CoreError::InvalidConfig(format!(
                     concat!(
-                        "servers.{name}.path is only valid when ",
-                        "kind = \"maildir\""
+                        "servers.{name}.path must be an ",
+                        "absolute or '~/' Maildir directory"
                     ),
                     name = name
-                )));
-            }
-            if self.layout.is_some() || self.delete_mode.is_some() {
-                return Err(CoreError::InvalidConfig(format!(
-                    concat!(
-                        "servers.{name}: layout and delete_mode ",
-                        "are only valid when kind = \"maildir\""
-                    ),
-                    name = name
-                )));
-            }
-            if self.kind == ServerKind::Feed
-                && self.read_only == Some(false)
-            {
-                return Err(CoreError::InvalidConfig(format!(
-                    concat!(
-                        "servers.{name}: feed servers are ",
-                        "strictly read-only and reject ",
-                        "read_only = false"
-                    ),
-                    name = name
-                )));
-            }
-            let host = self.host.trim();
-            if host.is_empty()
-                || host.bytes().any(|b| b <= 0x20 || b == 0x7f)
-            {
-                return Err(CoreError::InvalidConfig(format!(
-                    "servers.{name}.host is empty or invalid"
                 )));
             }
         }
+        if self.auth.is_some() {
+            return Err(CoreError::InvalidConfig(format!(
+                concat!(
+                    "servers.{name}: maildir servers do not ",
+                    "accept remote auth credentials"
+                ),
+                name = name
+            )));
+        }
+        if !self.host.trim().is_empty()
+            || self.port.is_some()
+            || self.tls.is_some()
+            || self.compress.is_some()
+            || self.max_conns.is_some()
+            || self.allow_insecure_auth
+        {
+            return Err(CoreError::InvalidConfig(format!(
+                concat!(
+                    "servers.{name}: maildir servers do not ",
+                    "accept host, port, tls, compress, ",
+                    "max_conns, or allow_insecure_auth"
+                ),
+                name = name
+            )));
+        }
+        if self.body_storage == Some(BodyStorage::Nnpk) {
+            return Err(CoreError::InvalidConfig(format!(
+                concat!(
+                    "servers.{name}: body_storage = \"nnpk\" ",
+                    "is incompatible with kind = \"maildir\""
+                ),
+                name = name
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_remote_fields(
+        &self,
+        name: &str,
+    ) -> Result<(), CoreError> {
+        if self.path.is_some() {
+            return Err(CoreError::InvalidConfig(format!(
+                concat!(
+                    "servers.{name}.path is only valid when ",
+                    "kind = \"maildir\""
+                ),
+                name = name
+            )));
+        }
+        if self.layout.is_some() || self.delete_mode.is_some() {
+            return Err(CoreError::InvalidConfig(format!(
+                concat!(
+                    "servers.{name}: layout and delete_mode ",
+                    "are only valid when kind = \"maildir\""
+                ),
+                name = name
+            )));
+        }
+        if self.kind == ServerKind::Feed
+            && self.read_only == Some(false)
+        {
+            return Err(CoreError::InvalidConfig(format!(
+                concat!(
+                    "servers.{name}: feed servers are ",
+                    "strictly read-only and reject ",
+                    "read_only = false"
+                ),
+                name = name
+            )));
+        }
+        let host = self.host.trim();
+        if host.is_empty()
+            || host.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        {
+            return Err(CoreError::InvalidConfig(format!(
+                "servers.{name}.host is empty or invalid"
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_limits_and_timeouts(
+        &self,
+        name: &str,
+        general: &GeneralConfig,
+    ) -> Result<(), CoreError> {
         if self.port == Some(0) {
             return Err(CoreError::InvalidConfig(format!(
                 "servers.{name}.port must be within 1..=65535"
@@ -752,6 +777,13 @@ impl ServerConfig {
                 "servers.{name}.description_ttl_secs must be >= 1"
             )));
         }
+        Ok(())
+    }
+
+    fn validate_imap_idle(
+        &self,
+        name: &str,
+    ) -> Result<(), CoreError> {
         if self.kind != ServerKind::Imap {
             if self.idle.is_some()
                 || self.idle_mailboxes.is_some()
@@ -766,23 +798,27 @@ impl ServerConfig {
                     name = name
                 )));
             }
-        } else {
-            let renew = self.effective_idle_renew_secs();
-            if renew == 0 || renew > MAX_IMAP_IDLE_RENEW_SECS {
-                return Err(CoreError::InvalidConfig(format!(
-                    concat!(
-                        "servers.{0}.idle_renew_secs ",
-                        "must be within 1..={1}"
-                    ),
-                    name, MAX_IMAP_IDLE_RENEW_SECS
-                )));
-            }
-            if let Some(mboxes) = &self.idle_mailboxes {
-                for mb in mboxes {
-                    validate_non_control(name, "idle_mailboxes", mb)?;
-                }
+            return Ok(());
+        }
+        let renew = self.effective_idle_renew_secs();
+        if renew == 0 || renew > MAX_IMAP_IDLE_RENEW_SECS {
+            return Err(CoreError::InvalidConfig(format!(
+                concat!(
+                    "servers.{0}.idle_renew_secs ",
+                    "must be within 1..={1}"
+                ),
+                name, MAX_IMAP_IDLE_RENEW_SECS
+            )));
+        }
+        if let Some(mboxes) = &self.idle_mailboxes {
+            for mb in mboxes {
+                validate_non_control(name, "idle_mailboxes", mb)?;
             }
         }
+        Ok(())
+    }
+
+    fn validate_auth(&self, name: &str) -> Result<(), CoreError> {
         if let Some(auth) = &self.auth {
             auth.validate(name)?;
             if self.effective_tls() == TlsMode::None

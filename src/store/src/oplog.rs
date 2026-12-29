@@ -271,7 +271,7 @@ pub const fn mark_to_oplog_flag(kind: ArticleMark) -> Option<char> {
 ///
 /// Matches the per-protocol default: `imap` and `maildir` default to
 /// writable unless `"read_only": true` is explicitly stored in
-/// `server.config`; `nntp`, `rss`, `smtp`, and `local` never enqueue
+/// `server.config`; `nntp`, `feed`, `smtp`, and `local` never enqueue
 /// `sync_oplog` rows.
 #[must_use]
 pub fn server_is_oplog_writable(
