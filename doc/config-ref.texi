@@ -103,7 +103,7 @@ authentication.
 
 @item allow-prompt
 Permit silent background tasks to invoke external decryptors even when
-the credential cache is cold and may prompt interactively.
+the credential cache is cold and triggers an interactive prompt.
 @end table
 
 @item auto_sync_interval_secs
@@ -185,8 +185,8 @@ evicted during @code{expire.run}.
 
 @item forget_after_days
 Integer days (default @code{0}, keep headers forever).  Opt-in age
-threshold after which overview headers may be forgotten
-(@code{XFLAG_FORGOTTEN}) when explicitly requested.
+threshold after which @code{expire.run} marks overview headers
+forgotten (@code{XFLAG_FORGOTTEN}) when explicitly requested.
 
 @item mail_expiry_action
 String enum (default @code{"keep"}).  Explicit expiry action for
@@ -258,12 +258,12 @@ mode: NNTP uses @code{563} (@code{implicit}) or @code{119}
 or @code{143} (@code{starttls}/@code{none}).
 
 @item tls
-Optional string enum: @code{"implicit"} (immediate TLS on connect,
-e.g.@: port 563, 993, or 443), @code{"starttls"} (plain connect with
-mandatory fail-closed upgrade on ports 119 or 143), or @code{"none"}
-(plaintext TCP).  Defaults to @code{"none"} for loopback hosts,
-@code{"starttls"} for NNTP port 119 / IMAP port 143, and
-@code{"implicit"} otherwise.
+Optional string enum selecting transport security.  @code{"implicit"}
+negotiates immediate TLS on connect (ports 563, 993, or 443);
+@code{"starttls"} enforces a fail-closed upgrade on ports 119 or 143;
+@code{"none"} uses plaintext TCP.  Defaults to @code{"none"} on
+loopback hosts, @code{"starttls"} on NNTP port 119 or IMAP port 143,
+and @code{"implicit"} otherwise.
 
 @item compress
 Optional string enum: @code{"auto"} (negotiate RFC 8054/4978
@@ -353,7 +353,7 @@ entries record a new revision in @code{article_rev} without clearing
 the user's existing @code{Read} mark.
 @end vtable
 
-  Any @code{[servers.@var{name}]} table may also set per-server
+  Any @code{[servers.@var{name}]} table also accepts per-server
 overrides for @code{idle_timeout_secs}, @code{io_timeout_secs},
 @code{active_refresh}, @code{active_ttl_secs},
 @code{description_refresh}, @code{description_ttl_secs},
@@ -366,12 +366,12 @@ overrides for @code{idle_timeout_secs}, @code{io_timeout_secs},
 @cindex pass provider
 @cindex authinfo provider
 
-  Credentials are never passed over IPC, never written to
-@file{meta.sqlite}, never printed in logs, and held in memory using
-@code{SecretString} (@code{Zeroizing<String>}).  A shared
-singleflight @code{CredentialCache} avoids redundant decryptions and
-atomically invalidates cached credentials on NNTP @code{481}/@code{482}
-authentication errors (retrying at most once per request).
+  @command{nnusd} never passes credentials over @acronym{IPC}, never
+writes them to @file{meta.sqlite}, and never logs them.  It holds
+secrets in zeroized @code{SecretString} memory.  A shared singleflight
+@code{CredentialCache} prevents redundant decryptions and invalidates
+cached credentials on NNTP @code{481}/@code{482} errors (retrying at
+most once per request).
 
   Select the provider via @code{provider} inside
 @code{[servers.@var{name}.auth]}:
@@ -382,15 +382,13 @@ Runs @command{pass show -- @var{entry}} directly without a shell,
 forwarding @env{GPG_TTY}, @env{DISPLAY}, @env{WAYLAND_DISPLAY},
 @env{DBUS_SESSION_BUS_ADDRESS}, @env{XDG_RUNTIME_DIR}, and
 @env{PASSWORD_STORE_DIR} for @command{gpg-agent}/@command{pinentry}.
-Fields: optional @code{entry} (when omitted, auto-discovers a unique
-matching @file{.gpg} file under
-@file{$@{PASSWORD_STORE_DIR:-~/.password-store@}/} following Emacs
-@file{auth-source-pass.el} suffix rules), optional @code{username}
-(otherwise parsed from @code{user:}/@code{username:}/@code{login:}
-metadata lines or the final path segment of
-@file{@var{host}/@var{account}}), @code{mode} (@code{"proactive"} or
-@code{"on-demand"}), and optional @code{timeout_secs} (default 30, max
-300).
+Optional @code{entry} selects the store key; omitting it triggers
+unique suffix discovery under
+@file{$@{PASSWORD_STORE_DIR:-~/.password-store@}/}.  Optional
+@code{username} overrides @code{user:}/@code{username:}/@code{login:}
+metadata lines or the final path segment.  Also accepts @code{mode}
+(@code{"proactive"} or @code{"on-demand"}) and @code{timeout_secs}
+(default 30, max 300).
 
 @item provider = "command"
 Executes an explicit non-empty @code{argv} array directly via
@@ -436,7 +434,8 @@ blocking startup.
 @item Error
 @tab @code{kind = "maildir"} sets network keys (@code{host},
 @code{port}, @code{tls}, @code{compress}, @code{auth},
-@code{allow_insecure_auth}, @code{idle*}) or @code{body_storage}.
+@code{allow_insecure_auth}, @code{idle*}) or
+@code{body_storage = "nnpk"}.
 @tab Rejects configuration; Maildir is mounted in place.
 @item Error
 @tab Non-@code{maildir} server sets @code{path}, @code{layout}, or
@@ -460,8 +459,8 @@ or @code{idle_renew_secs}.
 @code{body_storage = "maildir"}.
 @tab Warns that NNTP posting is inactive or Maildir adds inode cost.
 @item Warning
-@tab @code{mail_expiry_action != "keep"} when only read-only servers
-are configured.
+@tab @code{mail_expiry_action} is @code{"delete"} or @code{"move"}
+with no writable mail server configured.
 @tab Warns that mail expiry applies only to writable mail servers.
 @item Warning
 @tab @code{agent.covered_servers} lists an unknown, @code{maildir}, or
@@ -471,7 +470,7 @@ are configured.
 @tab @code{background_auth = "anonymous"} with @code{auth} and
 @code{auto_sync_interval_secs > 0}, or remote feed
 @code{interval_secs < 900}.
-@tab Warns that periodic sync will skip auth or clamp to 900 s.
+@tab Warns that periodic sync skips auth or clamps interval to 900 s.
 @item Error
 @tab Invalid Emacs @code{defcustom} value set via Customize or
 @code{setopt}.

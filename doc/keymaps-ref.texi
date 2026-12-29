@@ -6,12 +6,12 @@
 @cindex Emacs frontend reference
 @cindex keymaps reference
 
-  This chapter lists all 13 Emacs Lisp source modules, the role-based
-window invariants, all eight major and minor modes, all 29 public
-keymap variables, and every active key binding.
+  This chapter documents the Emacs Lisp source modules, the role-based
+window invariants, all major and minor modes, all public keymap
+variables, and every active key binding.
 
 @menu
-* Modules: Modules.              13 Lisp modules and window roles.
+* Modules: Modules.              Lisp modules and window roles.
 * Modes and Keymaps: Modes.      Modes and complete key tables.
 @end menu
 
@@ -21,13 +21,13 @@ keymap variables, and every active key binding.
 @cindex window roles
 @cindex TextUI invariants
 
-  The Emacs Lisp frontend lives under @file{lisp/} as 13 acyclic
-modules with zero legacy Gnus dependencies (@code{gnus-*},
-@code{message}, @code{mml}, @code{mm-*}, @code{nntp}, @code{nnimap},
-@code{nnmail}, @code{mail-source}, @code{pop3}, and @code{smtpmail}
-are never loaded).  Double-hyphen (@code{--}) symbols stay strictly
-file-private; cross-module calls use only public functions, shared
-constants in @file{nnus-util.el}, or public hooks.
+  The Emacs Lisp frontend lives under @file{lisp/} as acyclic modules
+with zero legacy Gnus dependencies (@code{gnus-*}, @code{message},
+@code{mml}, @code{mm-*}, @code{nntp}, @code{nnimap}, @code{nnmail},
+@code{mail-source}, @code{pop3}, and @code{smtpmail} are never loaded).
+Double-hyphen (@code{--}) symbols stay strictly file-private;
+cross-module calls use only public functions, shared constants in
+@file{nnus-util.el}, or public hooks.
 
 @table @file
 @item nnus.el
@@ -45,8 +45,8 @@ validators, wire mark and thread flag bitmasks,
 
 @item nnus-faces.el
 @cindex nnus-faces.el
-All 58 theme-neutral semantic faces inheriting strictly from core
-Emacs @file{faces.el} base faces.
+Theme-neutral semantic faces inheriting strictly from core Emacs
+@file{faces.el} base faces.
 
 @item nnus-ipc.el
 @cindex nnus-ipc.el
@@ -140,36 +140,28 @@ from @code{text-mode}) and one buffer-local minor mode:
 
 @table @code
 @item nnus-article-mode
-Major mode in @file{nnus-article.el}.  Major mode for reading articles
-in @samp{*nnus-article*}.
+Major mode for reading articles in @samp{*nnus-article*}.
 
 @item nnus-browse-mode
-Major mode in @file{nnus-server.el}.  Major mode for browsing available
-newsgroups on a server.
+Major mode for browsing available newsgroups on a server.
 
 @item nnus-category-mode
-Major mode in @file{nnus-agent.el}.  Major mode for viewing and editing
-declarative Agent categories.
+Major mode for viewing and editing declarative Agent categories.
 
 @item nnus-group-mode
-Major mode in @file{nnus-group.el}.  Major mode for browsing newsgroups
-and folders in nnus.
+Major mode for browsing newsgroups and folders in @code{nnus}.
 
 @item nnus-server-mode
-Major mode in @file{nnus-server.el}.  Major mode for managing nnus
-upstream servers.
+Major mode for managing upstream servers in @samp{*nnus-server*}.
 
 @item nnus-summary-create-mode
-Major mode in @file{nnus-summary.el}.  Lightweight major mode for
-creating a raw RFC 5322 article (@code{B I}).
+Lightweight major mode for creating a raw RFC 5322 article (@kbd{B I}).
 
 @item nnus-summary-mode
-Major mode in @file{nnus-summary.el}.  Major mode for viewing anchored
-threaded article summaries.
+Major mode for viewing anchored threaded article summaries.
 
 @item nnus-topic-mode
-Minor mode in @file{nnus-topic.el}.  Minor mode for organizing
-@samp{*nnus-group*} into foldable topics.
+Minor mode for organizing @samp{*nnus-group*} into foldable topics.
 
 @end table
 
@@ -180,149 +172,125 @@ Minor mode in @file{nnus-topic.el}.  Minor mode for organizing
 @code{current-prefix-arg}, digits, @kbd{C-u}, @kbd{M-x}, and
 @kbd{C-c}/@kbd{C-x}/@kbd{C-h} prefixes).
 
-  The following 29 public keymap variables are defined under
-@file{lisp/} (mode maps and prefix submaps):
+  The public keymap variables cover both top-level mode maps and prefix
+submaps:
 
 @table @code
 @item nnus-article-mime-button-map
 @vindex nnus-article-mime-button-map
-Defined in @file{nnus-mime.el}.  Keymap active when point sits on a MIME
-part button.
+Keymap active when point sits on a @acronym{MIME} part button.
 
 @item nnus-article-mode-map
 @vindex nnus-article-mode-map
-Defined in @file{nnus-article.el}.  Keymap for @code{nnus-article-mode}
-with Summary key delegation.
+Keymap for @code{nnus-article-mode} with Summary key delegation.
 
 @item nnus-article-url-button-map
 @vindex nnus-article-url-button-map
-Defined in @file{nnus-article.el}.  Keymap active when point sits on a
-URL button in Article.
+Keymap active when point sits on a @acronym{URL} button in Article.
 
 @item nnus-browse-mode-map
 @vindex nnus-browse-mode-map
-Defined in @file{nnus-server.el}.  Keymap for @code{nnus-browse-mode}.
+Keymap for @code{nnus-browse-mode}.
 
 @item nnus-category-mode-map
 @vindex nnus-category-mode-map
-Defined in @file{nnus-agent.el}.  Keymap for @code{nnus-category-mode}.
+Keymap for @code{nnus-category-mode}.
 
 @item nnus-group-agent-map
 @vindex nnus-group-agent-map
-Defined in @file{nnus-group.el}.  Prefix keymap for declarative Agent
-commands in @samp{*nnus-group*}.
+Prefix keymap for declarative Agent commands in @samp{*nnus-group*}.
 
 @item nnus-group-mode-map
 @vindex nnus-group-mode-map
-Defined in @file{nnus-group.el}.  Keymap for @code{nnus-group-mode}.
+Keymap for @code{nnus-group-mode}.
 
 @item nnus-server-mode-map
 @vindex nnus-server-mode-map
-Defined in @file{nnus-server.el}.  Keymap for @code{nnus-server-mode}.
+Keymap for @code{nnus-server-mode}.
 
 @item nnus-summary-agent-map
 @vindex nnus-summary-agent-map
-Defined in @file{nnus-summary.el}.  Prefix keymap for Summary Agent
-commands (@code{J *}).
+Prefix keymap for Summary Agent commands (@kbd{J *}).
 
 @item nnus-summary-backend-map
 @vindex nnus-summary-backend-map
-Defined in @file{nnus-summary.el}.  Prefix keymap for Summary backend
-commands (@code{B *}).
+Prefix keymap for Summary backend commands (@kbd{B *}).
 
 @item nnus-summary-create-mode-map
 @vindex nnus-summary-create-mode-map
-Defined in @file{nnus-summary.el}.  Keymap for
-@code{nnus-summary-create-mode} (@code{B I} compose buffer).
+Keymap for @code{nnus-summary-create-mode} (@kbd{B I} compose buffer).
 
 @item nnus-summary-extract-map
 @vindex nnus-summary-extract-map
-Defined in @file{nnus-summary.el}.  Prefix keymap for MIME part batch
-extraction (@code{X *}).
+Prefix keymap for @acronym{MIME} part batch extraction (@kbd{X *}).
 
 @item nnus-summary-limit-map
 @vindex nnus-summary-limit-map
-Defined in @file{nnus-summary.el}.  Prefix keymap for Summary limit
-stack (@code{/} family).
+Prefix keymap for Summary limit stack (@kbd{/} family).
 
 @item nnus-summary-mime-map
 @vindex nnus-summary-mime-map
-Defined in @file{nnus-summary.el}.  Prefix keymap for MIME part commands
-(@code{K *}).
+Prefix keymap for @acronym{MIME} part commands (@kbd{K *}).
 
 @item nnus-summary-mode-map
 @vindex nnus-summary-mode-map
-Defined in @file{nnus-summary.el}.  Keymap for @code{nnus-summary-mode}.
+Keymap for @code{nnus-summary-mode}.
 
 @item nnus-summary-save-map
 @vindex nnus-summary-save-map
-Defined in @file{nnus-summary.el}.  Prefix keymap for article saving and
-piping (@code{O *}).
+Prefix keymap for article saving and piping (@kbd{O *}).
 
 @item nnus-summary-sort-map
 @vindex nnus-summary-sort-map
-Defined in @file{nnus-summary.el}.  Prefix keymap for Summary sorting
-commands.
+Prefix keymap for Summary sorting commands.
 
 @item nnus-summary-sort-recent-map
 @vindex nnus-summary-sort-recent-map
-Defined in @file{nnus-summary.el}.  Sub-keymap for most-recent and marks
-sorting.
+Sub-keymap for most-recent and marks sorting.
 
 @item nnus-summary-thread-map
 @vindex nnus-summary-thread-map
-Defined in @file{nnus-summary.el}.  Prefix keymap for Summary thread
-commands (@code{T *}).
+Prefix keymap for Summary thread commands (@kbd{T *}).
 
 @item nnus-summary-wash-deuglify-map
 @vindex nnus-summary-wash-deuglify-map
-Defined in @file{nnus-summary.el}.  Sub-keymap for Outlook
-deuglification washes (@code{W Y *}).
+Sub-keymap for Outlook deuglification washes (@kbd{W Y *}).
 
 @item nnus-summary-wash-display-map
 @vindex nnus-summary-wash-display-map
-Defined in @file{nnus-summary.el}.  Sub-keymap for display, font, image,
-and emoji washes (@code{W D *}).
+Sub-keymap for display, font, image, and emoji washes (@kbd{W D *}).
 
 @item nnus-summary-wash-empty-map
 @vindex nnus-summary-wash-empty-map
-Defined in @file{nnus-summary.el}.  Sub-keymap for whitespace and
-empty-line washing (@code{W E *}).
+Sub-keymap for whitespace and empty-line washing (@kbd{W E *}).
 
 @item nnus-summary-wash-header-fold-map
 @vindex nnus-summary-wash-header-fold-map
-Defined in @file{nnus-summary.el}.  Sub-keymap for header folding washes
-(@code{W G *}).
+Sub-keymap for header folding washes (@kbd{W G *}).
 
 @item nnus-summary-wash-hide-map
 @vindex nnus-summary-wash-hide-map
-Defined in @file{nnus-summary.el}.  Sub-keymap for hiding citations,
-signatures, and gruft (@code{W W *}).
+Sub-keymap for hiding citations, signatures, and gruft (@kbd{W W *}).
 
 @item nnus-summary-wash-highlight-map
 @vindex nnus-summary-wash-highlight-map
-Defined in @file{nnus-summary.el}.  Sub-keymap for article highlight
-toggles (@code{W H *}).
+Sub-keymap for article highlight toggles (@kbd{W H *}).
 
 @item nnus-summary-wash-map
 @vindex nnus-summary-wash-map
-Defined in @file{nnus-summary.el}.  Prefix keymap for declarative
-article washing (@code{W *}).
+Prefix keymap for declarative article washing (@kbd{W *}).
 
 @item nnus-summary-wash-mime-map
 @vindex nnus-summary-wash-mime-map
-Defined in @file{nnus-summary.el}.  Sub-keymap for MIME decoding washes
-(@code{W M *}).
+Sub-keymap for @acronym{MIME} decoding washes (@kbd{W M *}).
 
 @item nnus-summary-wash-time-map
 @vindex nnus-summary-wash-time-map
-Defined in @file{nnus-summary.el}.  Sub-keymap for Date header
-formatting washes (@code{W T *}).
+Sub-keymap for Date header formatting washes (@kbd{W T *}).
 
 @item nnus-topic-mode-map
 @vindex nnus-topic-mode-map
-Defined in @file{nnus-topic.el}.  Keymap for @code{nnus-topic-mode} in
-@samp{*nnus-group*}.
+Keymap for @code{nnus-topic-mode} in @samp{*nnus-group*}.
 
 @end table
 

@@ -16,9 +16,9 @@ error codes.
 
 @menu
 * IPC Framing: IpcFrame.         18-byte framing and stage/ bypass.
-* RPC Methods: IpcRPC.           All 62 daemon RPC methods.
+* RPC Methods: IpcRPC.           Complete daemon RPC method reference.
 * Server Events: IpcEvent.       Asynchronous push notifications.
-* Error Codes: IpcError.         All 34 RPC error codes.
+* Error Codes: IpcError.         Stable wire RPC error codes.
 @end menu
 
 @node IpcFrame
@@ -26,10 +26,9 @@ error codes.
 @cindex frame header, 18-byte IPC
 @cindex stage directory bypass
 
-  Every message on the Unix domain socket begins with a fixed 18-byte
-ASCII header followed immediately by a UTF-8 @acronym{JSON} envelope
-and an optional raw binary blob (which may contain arbitrary non-UTF-8
-bytes):
+  Every message on the Unix domain socket starts with an 18-byte
+ASCII header.  A UTF-8 @acronym{JSON} envelope follows immediately,
+then an optional raw binary blob carrying arbitrary bytes:
 
 @example
 +------------------+------------------+------+------+
@@ -90,48 +89,49 @@ defaults to @code{@{@}}.
   A client must send @code{hello} as its first request on a connection;
 any earlier call fails with @code{hello_required}.  The daemon accepts
 up to 64 concurrent client sessions (@code{MAX_CONCURRENT_SESSIONS}).
-After @code{hello}, each connection dispatches up to 16 concurrent
-in-flight requests (@code{MAX_IN_FLIGHT_PER_CONN}) and streams
-responses plus events through a dedicated writer task, so slow remote
-requests never head-of-line block fast local queries such as
-@code{ping}, @code{group.list}, @code{view.window}, or
+After @code{hello}, each connection runs up to 16 concurrent in-flight
+requests (@code{MAX_IN_FLIGHT_PER_CONN}) through a dedicated writer
+task.  Slow remote requests therefore never block fast local queries
+such as @code{ping}, @code{group.list}, @code{view.window}, or
 @code{marks.apply}.
 
 @subheading @code{tmpfs} Staging Bypass (@file{stage/})
 
-  When @env{XDG_RUNTIME_DIR} is set and verified via @code{statfs} to
-reside on @code{tmpfs}, @command{nnusd} activates per-session staging
-under @file{$XDG_RUNTIME_DIR/nnus/stage/@var{session}/} (directory
-mode @code{0700}, files mode @code{0600} written via temporary file
-plus atomic @code{rename}).  Binary payloads larger than
+  When @env{XDG_RUNTIME_DIR} is set and verified on @code{tmpfs} via
+@code{statfs}, @command{nnusd} enables per-session staging under
+@file{$XDG_RUNTIME_DIR/nnus/stage/@var{session}/}.  Directories use
+mode @code{0700}, and files use mode @code{0600} written atomically
+via temporary file and @code{rename}.  Binary payloads larger than
 @code{32768} bytes (32 KiB, @code{STAGE_THRESHOLD_BYTES}) prefer
 staged files instead of socket blobs.
 
-  Staging enforces both a per-session ceiling (default 256 MiB,
-overridable via @option{--stage-session-quota}) and a global ceiling
-clamped to 10% of the @code{tmpfs} filesystem size.  Oldest unpinned
-files are evicted in LRU order; multi-part responses pin their parts
-while constructing the reply so concurrent sessions cannot evict
-in-flight files.  Client-supplied paths are canonicalized and opened
-with @code{O_NONBLOCK | O_NOFOLLOW} strictly inside the caller's
-session directory, then unlinked after reading.  All files for a
-session are removed immediately on disconnect, and stale directories
-from crashed daemon instances are swept on startup after acquiring
-@file{nnusd.lock}.
+  Staging enforces a per-session ceiling (default 256 MiB, overridable
+via @option{--stage-session-quota}) and a global cap of 10% of
+@code{tmpfs}.  The daemon evicts oldest unpinned files in LRU order
+and pins multi-part replies until construction finishes.  It
+canonicalizes client paths, opens them with
+@code{O_NONBLOCK | O_NOFOLLOW} inside the caller's session directory,
+and unlinks them after reading.  Disconnects remove session files
+immediately, and startup sweeps stale crashed directories after
+acquiring @file{nnusd.lock}.
 
-  If @env{XDG_RUNTIME_DIR} is unset or not on @code{tmpfs}, staging is
-disabled (@code{stage: null} in @code{hello}) and payloads up to
-64 MiB fall back to in-band blobs.  @command{nnusd} never stages
-temporary or decoded data under @file{/tmp}.
+  If @env{XDG_RUNTIME_DIR} is unset or not on @code{tmpfs},
+@command{nnusd} disables staging (@code{stage: null} in @code{hello}).
+Payloads up to 64 MiB then transfer as in-band blobs.  @command{nnusd}
+never stages temporary or decoded data under @file{/tmp}.
 
 @node IpcRPC
 @section Complete RPC Method Reference
 @cindex RPC methods
 
-  Every method below is registered in @command{nnusd} protocol version
-@code{1}.  Unless noted otherwise, optional request fields default to
-@code{false}, @code{0}, @code{null}, or an empty array, and response
-blobs are empty.
+  Every method below runs on @command{nnusd} protocol version
+@code{1}.  Optional request fields default to @code{false}, @code{0},
+@code{null}, or an empty array, and response blobs are empty unless
+noted.  All named JSON object fields use symmetric canonical names
+(@code{article_id}, @code{article_ids}, @code{group_id},
+@code{server_id}, @code{topic_id}); compact positional table headers
+(@code{cols}) intentionally keep short tags (@code{aid}, @code{gid},
+@code{sid}, @code{tid}) to minimize high-frequency row bandwidth.
 
 @subheading Session and Diagnostics (3 Methods)
 
@@ -152,7 +152,7 @@ Rejects duplicate active session IDs with @code{session_in_use}.
 Echo binary bytes to verify framing and staging fidelity.  Params:
 @code{bytes} (integer), @code{mode} (@code{"auto"}, @code{"stage"}, or
 @code{"inband"}), @code{file} (optional staged client input path).
-Client may attach an in-band blob matching @code{bytes}.  Result:
+Clients can attach an in-band blob matching @code{bytes}.  Result:
 @code{ok} (bool), @code{bytes}, @code{mode} (@code{"stage"} or
 @code{"inband"}), @code{file} (staged reply path when
 @code{"stage"}), @code{pid}.
@@ -198,23 +198,24 @@ supporting @code{html_source}, @code{view_all_parts},
 @code{fill_column}, @code{remove_images}, @code{repair_multipart}),
 @code{select} (bool: mark @code{Read} + @code{Seen} while preserving
 protected marks), @code{view}, @code{group_id}, @code{fetch} (default
-@code{true}).  Result: @code{aid}, @code{state} (@code{2} fetched or
-@code{3} persistent), @code{mime_class} (8-bit mask), @code{headers}
-(ordered @code{[[name, value], ...]}), @code{parts} (objects with
-@code{id}, @code{kind}, @code{mime}, @code{charset_orig}, @code{name},
-@code{depth}, @code{fold}, @code{bytes}, @code{lines}, @code{w},
-@code{h}, and either @code{blob: [offset, len]} or @code{file}),
-@code{crypto}, @code{thread} (@code{@{parent, root, depth@}}),
-@code{unread}, @code{mflags}, @code{xref}, @code{fetched_remote},
-@code{date_epoch}.  Part payloads are delivered either in the frame
-blob or via @file{stage/}.
+@code{true}).  Result: @code{article_id}, @code{state} (@code{2}
+fetched or @code{3} persistent), @code{mime_class} (8-bit mask),
+@code{headers} (ordered @code{[[name, value], ...]}), @code{parts}
+(objects with @code{id}, @code{kind}, @code{mime},
+@code{charset_orig}, @code{name}, @code{depth}, @code{fold},
+@code{bytes}, @code{lines}, @code{w}, @code{h}, and either
+@code{blob: [offset, len]} or @code{file}), @code{crypto},
+@code{thread} (@code{@{parent, root, depth@}}), @code{unread},
+@code{mflags}, @code{xref}, @code{fetched_remote}, @code{date_epoch}.
+@command{nnusd} delivers part payloads in the frame blob or via
+@file{stage/}.
 
 @item article.raw
 @cindex article.raw (RPC)
 Return unmodified raw RFC 5322 bytes for @code{article_id}.  Params:
-@code{article_id}.  Result: @code{aid}, @code{bytes}, @code{mode}
-(@code{"stage"} or @code{"inband"}), @code{file} (when staged;
-otherwise raw bytes occupy the frame blob).
+@code{article_id}.  Result: @code{article_id}, @code{bytes},
+@code{mode} (@code{"stage"} or @code{"inband"}), @code{file} (when
+staged; otherwise raw bytes occupy the frame blob).
 
 @item article.part
 @cindex article.part (RPC)
@@ -227,11 +228,11 @@ part ID), @code{op} (@code{"save"}, @code{"view"}, @code{"inline"},
 @code{mime}, @code{charset}, @code{prefer}, @code{view_all_parts},
 @code{repair_multipart}, @code{include_headers} (default @code{true}),
 @code{view}, @code{group_id}, @code{mark_saved} (default @code{true}),
-@code{fetch} (default @code{true}).  Result: @code{aid}, @code{part},
-@code{mime}, @code{name}, @code{bytes}, @code{mode} (@code{"saved"},
-@code{"stage"}, @code{"inband"}, or @code{"notice"}), @code{file},
-@code{blob: [offset, len]}, @code{saved_marked}, @code{mflags},
-@code{degraded}.
+@code{fetch} (default @code{true}).  Result: @code{article_id},
+@code{part}, @code{mime}, @code{name}, @code{bytes}, @code{mode}
+(@code{"saved"}, @code{"stage"}, @code{"inband"}, or @code{"notice"}),
+@code{file}, @code{blob: [offset, len]}, @code{saved_marked},
+@code{mflags}, @code{degraded}.
 
 @item article.refer
 @cindex article.refer (RPC)
@@ -243,39 +244,40 @@ Params: @code{article_id} (required except in @code{"mid"} mode),
 @code{|N|}-th ancestor), @code{limit} (default @code{500}),
 @code{mid}, @code{view}, @code{group_id}, @code{server_wide}.  Result:
 @code{done} (bool), @code{job} (when async), @code{view}, @code{snap},
-@code{aids}, @code{target_aid}, @code{root}, @code{referred},
-@code{marked_absent}, @code{skipped_cooldown}, @code{truncated},
-@code{remote_absent}.  Async completions emit @code{article.referred}.
+@code{article_ids}, @code{target_article_id}, @code{root},
+@code{referred}, @code{marked_absent}, @code{skipped_cooldown},
+@code{truncated}, @code{remote_absent}.  Async completions emit
+@code{article.referred}.
 
 @item article.move
 @cindex article.move (RPC)
 Move one or more articles between writable groups (@code{local},
 @code{maildir}, or @code{imap}), auto-creating the destination group
 when @code{create_target} is @code{true} (default).  Cross-backend
-moves to @code{local} archive groups durably write and commit the
-destination @file{.nnpk} persistent frame or managed Maildir file
-before queuing source @code{sync_oplog} removal.  Params: @code{view},
+moves to @code{local} archive groups commit the destination
+@file{.nnpk} persistent frame or managed Maildir file before queuing
+source @code{sync_oplog} removal.  Params: @code{view},
 @code{group_id}, @code{targets}, @code{article_ids},
 @code{to_group_id}, @code{to_group}, @code{to_server},
 @code{create_target}, @code{clear_process}, @code{sync}.  Result:
-@code{resolved}, @code{moved}, @code{target_gid}, @code{target_group},
-@code{created_target}, @code{queued_oplog}, @code{job}, @code{unread}.
-Rejects NNTP, feed, and @code{read_only = true} servers with
-@code{read_only_server}.
+@code{resolved}, @code{moved}, @code{target_group_id},
+@code{target_group}, @code{created_target}, @code{queued_oplog},
+@code{job}, @code{unread}.  Rejects NNTP, feed, and
+@code{read_only = true} servers with @code{read_only_server}.
 
 @item article.copy
 @cindex article.copy (RPC)
-Copy (@code{B c}), crosspost (@code{crosspost: true}, @code{B B}),
-import from file (@code{import_file}, @code{B i}), or import raw
-@acronym{RFC} 5322 bytes attached as the request frame binary blob
-(@code{B I}) into a writable group.  Params: @code{view},
+Copy (@kbd{B c}), crosspost (@code{crosspost: true}, @kbd{B B}), or
+import articles into a writable group.  Supports local file import
+(@code{import_file}, @kbd{B i}) or raw @acronym{RFC} 5322 bytes
+attached as the request binary blob (@kbd{B I}).  Params: @code{view},
 @code{group_id}, @code{targets}, @code{article_ids},
 @code{to_group_id}, @code{to_group}, @code{to_server},
 @code{crosspost}, @code{import_file}, @code{create_target},
 @code{clear_process}, @code{sync}.  Result: @code{resolved},
-@code{copied}, @code{target_gid}, @code{target_group},
+@code{copied}, @code{target_group_id}, @code{target_group},
 @code{created_target}, @code{queued_oplog}, @code{job},
-@code{imported_aid}.
+@code{imported_article_id}.
 
 @item article.delete
 @cindex article.delete (RPC)
@@ -326,8 +328,9 @@ Subscribe to an RSS, Atom, or JSON Feed URL, website URL (with HTML
 floor for remote HTTP(S)), @code{level} (@code{1}--@code{9}),
 @code{topic}, @code{refresh_unread_on_update}, @code{no_fetch},
 @code{sync} (default @code{false}: dispatches a non-blocking
-singleflight @code{feed-poll} job).  Result: @code{gid}, @code{name},
-@code{url}, optional @code{job}, @code{added}, @code{unread}.
+singleflight @code{feed-poll} job).  Result: @code{group_id},
+@code{name}, @code{url}, optional @code{job}, @code{added},
+@code{unread}.
 
 @item group.backfill
 @cindex group.backfill (RPC)
@@ -392,35 +395,35 @@ optionally triggering a singleflight refresh or killing them.  Params:
 @item group.create
 @cindex group.create (RPC)
 Create a new writable folder, mailbox, or @code{local} archive group
-(@code{G m}).  Params: @code{server}, @code{name}, optional
+(@kbd{G m}).  Params: @code{server}, @code{name}, optional
 @code{kind}, optional @code{level} (default @code{3}).  Result:
-@code{gid}, @code{server}, @code{name}, @code{kind}, @code{level}.
-Rejects @code{nntp}, @code{feed}, @code{read_only = true}, and
-reserved @code{local} system group names (@code{drafts},
-@code{queue}).
+@code{group_id}, @code{server}, @code{name}, @code{kind},
+@code{level}.  Rejects @code{nntp}, @code{feed},
+@code{read_only = true}, and reserved @code{local} system group names
+(@code{drafts}, @code{queue}).
 
 @item group.rename
 @cindex group.rename (RPC)
 Rename an existing writable folder, mailbox, or @code{local} archive
-group (@code{G r}).  Params: @code{group_id}, @code{new_name}.
-Result: @code{gid}, @code{old_name}, @code{name}.
+group (@kbd{G r}).  Params: @code{group_id}, @code{new_name}.
+Result: @code{group_id}, @code{old_name}, @code{name}.
 
 @item group.delete
 @cindex group.delete (RPC)
 Delete a writable folder, mailbox, or @code{local} archive group
-(@code{G DEL} / Browse @kbd{@key{DELETE}}), clearing its pending
+(@kbd{G @key{DEL}} / Browse @kbd{@key{DELETE}}), clearing its pending
 @code{sync_oplog} rows and reconciling @code{global_marks}.  Refuses
 non-empty groups unless @code{force: true}.  Params: @code{group_id},
-@code{force}, @code{sync}.  Result: @code{gid}, @code{deleted},
+@code{force}, @code{sync}.  Result: @code{group_id}, @code{deleted},
 @code{cleared_oplog}, @code{job}.
 
 @item group.expunge
 @cindex group.expunge (RPC)
 Permanently expunge trashed Maildir (@code{:2,...T}) files or
 @acronym{IMAP} @code{\Deleted} messages in a writable group
-(@code{G x}).  Dispatches a non-blocking singleflight job for remote
+(@kbd{G x}).  Dispatches a non-blocking singleflight job for remote
 @acronym{IMAP} unless @code{sync: true}.  Params: @code{group_id},
-@code{sync}.  Result: @code{gid}, @code{expunged}, @code{job}.
+@code{sync}.  Result: @code{group_id}, @code{expunged}, @code{job}.
 @end table
 
 @subheading Topics (7 Methods)
@@ -436,7 +439,7 @@ Params: @code{@{@}}.  Result: @code{cols} (@code{["tid", "parent",
 @item topic.create
 @cindex topic.create (RPC)
 Create a topic with unique @code{name}, optional @code{parent} tid,
-and optional sibling @code{pos}.  Result: @code{tid}.
+and optional sibling @code{pos}.  Result: @code{topic_id}.
 
 @item topic.rename
 @cindex topic.rename (RPC)
@@ -458,14 +461,14 @@ from optional @code{from} tid.  Result: @code{moved} (array of gids).
 @cindex topic.indent (RPC)
 Reparent topic @code{topic_id} by relative @code{dir} (@code{1}
 indent, @code{-1} unindent) or explicit @code{parent} (with cycle
-checking).  Result: @code{tid}, @code{parent}.
+checking).  Result: @code{topic_id}, @code{parent}.
 
 @item topic.hide
 @cindex topic.hide (RPC)
 Toggle or set a topic's @code{hidden} fold state or the session
 @code{show_empty} setting (each accepts a bool or @code{"toggle"}).
 Params: @code{topic_id}, @code{hidden}, @code{show_empty}.  Result:
-@code{tid}, @code{hidden}, @code{show_empty}.
+@code{topic_id}, @code{hidden}, @code{show_empty}.
 @end table
 
 @subheading Servers (11 Methods)
@@ -480,10 +483,9 @@ Result: @code{cols} (@code{["sid", "kind", "name", "state", "groups",
 @item server.status
 @cindex server.status (RPC)
 Inspect one server by @code{server_id} or @code{server}.  Result:
-@code{sid},
-@code{kind}, @code{name}, @code{state}, @code{groups},
-@code{subscribed}, @code{caps}, @code{last_error}, @code{conns},
-@code{config} (redacted JSON), @code{config_file},
+@code{server_id}, @code{kind}, @code{name}, @code{state},
+@code{groups}, @code{subscribed}, @code{caps}, @code{last_error},
+@code{conns}, @code{config} (redacted JSON), @code{config_file},
 @code{active_fetched}, @code{ephemeral}.
 
 @item server.open
@@ -507,9 +509,9 @@ Return a paginated slice of known groups on a configured server
 (@code{foreign_host}, @code{foreign_port}, @code{foreign_tls},
 @code{ephemeral}).  Supports @code{pattern}, @code{offset},
 @code{limit} (default @code{500}), @code{refresh}, and
-@code{no_revalidate}.  Result: @code{sid}, @code{server}, @code{cols}
-(@code{["name", "active_status", "low", "high", "count", "level",
-"desc"]}), @code{rows}, @code{total}, @code{offset},
+@code{no_revalidate}.  Result: @code{server_id}, @code{server},
+@code{cols} (@code{["name", "active_status", "low", "high", "count",
+"level", "desc"]}), @code{rows}, @code{total}, @code{offset},
 @code{discovered}, @code{active_fetched}, @code{ephemeral},
 @code{job}, @code{refresh_skipped}.
 
@@ -527,12 +529,12 @@ and SQLite (passwords are never accepted over IPC).  Params:
 @code{compress}, @code{read_only} (default @code{true}),
 @code{max_conns}, @code{overview_depth}, @code{auth_provider},
 @code{auth_mode}, @code{auth_entry}, @code{auth_username}.  Result:
-@code{sid}, @code{name}, @code{config_file}.
+@code{server_id}, @code{name}, @code{config_file}.
 
 @item server.copy
 @cindex server.copy (RPC)
 Duplicate server @code{server_id} or @code{from} under new name
-@code{to}.  Result: @code{sid}, @code{name}, @code{config_file}.
+@code{to}.  Result: @code{server_id}, @code{name}, @code{config_file}.
 
 @item server.remove
 @cindex server.remove (RPC)
@@ -540,32 +542,33 @@ Remove server @code{server_id} or @code{server} from
 @file{config.toml} (or cascade-delete an unused ephemeral server when
 @code{if_ephemeral} is @code{true}), returning a non-secret
 @code{removed_toml} snippet for @code{server.yank}.  Result:
-@code{sid}, @code{name}, @code{removed_toml}, @code{deleted_row}.
+@code{server_id}, @code{name}, @code{removed_toml},
+@code{deleted_row}.
 
 @item server.yank
 @cindex server.yank (RPC)
 Restore a removed server from @code{name} and @code{toml}.  Result:
-@code{sid}, @code{name}, @code{config_file}.
+@code{server_id}, @code{name}, @code{config_file}.
 
 @item server.compact
 @cindex server.compact (RPC)
 Checkpoint SQLite WAL frames for server @code{server_id} or
-@code{server}.  Result: @code{sid}, @code{pages_checkpointed},
+@code{server}.  Result: @code{server_id}, @code{pages_checkpointed},
 @code{ok}.
 @end table
 
 @subheading Views and Marks (10 Methods)
 
-  Summary windows return 9-column positional rows whose column labels
-are @code{["aid", "depth", "tflags", "mflags", "date", "lines",
-"from", "subject", "score"]}.  The 14-bit @code{mflags} integer
-encodes live mark state: bit 0 @code{UNREAD}, bit 1 @code{TICKED},
-bit 2 @code{DORMANT}, bit 3 @code{SPARSE}, bit 4 @code{PERSISTENT},
-bit 5 @code{EXPIRABLE}, bit 6 @code{REPLIED}, bit 7 @code{FORWARDED},
-bit 8 @code{SAVED}, bit 9 @code{UNSEEN}, bit 10 @code{PROCESSABLE},
-bit 11 @code{KILLED}, bit 12 @code{DOWNLOADABLE}, bit 13
-@code{FETCHED}.  The @code{tflags} high byte encodes tree topology:
-bit 8 @code{LAST_CHILD}, bit 9 @code{HAS_CHILDREN}, bit 10
+  Summary windows return 9-column positional rows with labels
+@code{["aid", "depth", "tflags", "mflags", "date", "lines", "from",
+"subject", "score"]}.  The 14-bit @code{mflags} integer packs live
+mark bits: 0 @code{UNREAD}, 1 @code{TICKED}, 2 @code{DORMANT}, 3
+@code{SPARSE}, 4 @code{PERSISTENT}, 5 @code{EXPIRABLE}, and 6
+@code{REPLIED}.  High @code{mflags} bits encode 7 @code{FORWARDED},
+8 @code{SAVED}, 9 @code{UNSEEN}, 10 @code{PROCESSABLE}, 11
+@code{KILLED}, 12 @code{DOWNLOADABLE}, and 13 @code{FETCHED}.  The
+@code{tflags} high byte encodes tree topology: bit 8
+@code{LAST_CHILD}, bit 9 @code{HAS_CHILDREN}, and bit 10
 @code{COLLAPSED}.
 
   Methods accepting @code{targets} use @code{TargetsWire}
@@ -576,17 +579,17 @@ article_ids@}}) matching Gnus Process/Prefix priority
 @table @code
 @item view.open
 @cindex view.open (RPC)
-Open a session-scoped Summary view for @code{group_id} (gid) or
+Open a session-scoped Summary view for @code{group_id} or
 @code{(server/server_id, group)}.  Params: @code{group_id},
 @code{server}, @code{server_id}, @code{group}, @code{mode}
 (@code{"threaded"} or @code{"flat"}), @code{sort} (@code{"activity"},
 @code{"date"}, or @code{"artnum"}), @code{all}, @code{last},
 @code{include_ticked}, @code{include_dormant}, @code{ephemeral},
 @code{auto_sync} (default @code{true}).  Result: @code{view},
-@code{snap}, @code{gid}, @code{group}, @code{server}, @code{total},
-@code{unread}, @code{unseen}, @code{ephemeral}, @code{cols},
-@code{job}, @code{search_query}, @code{search_scope}, @code{partial},
-@code{unindexed}.
+@code{snap}, @code{group_id}, @code{group}, @code{server},
+@code{total}, @code{unread}, @code{unseen}, @code{ephemeral},
+@code{cols}, @code{job}, @code{search_query}, @code{search_scope},
+@code{partial}, @code{unindexed}.
 
 @item view.window
 @cindex view.window (RPC)
@@ -609,7 +612,7 @@ Find the next/previous row matching @code{pred} (@code{"unread"},
 @code{"first-unread"}) from @code{from} aid in direction @code{dir}
 (@code{1} or @code{-1}) by @code{n} steps.  Params: @code{view},
 @code{snap}, @code{from}, @code{dir}, @code{pred}, @code{n}.  Result:
-@code{aid}, @code{index}, @code{wrapped}.
+@code{article_id}, @code{index}, @code{wrapped}.
 
 @item view.close
 @cindex view.close (RPC)
@@ -669,7 +672,7 @@ Fold, expand, kill, rethread, toggle layout, or navigate threads in
 @code{mark} (@code{"killed"}, @code{"unread"}, @code{"expirable"}, or
 @code{"ticked"}), @code{hide_killed} (default @code{true}).  Result:
 @code{snap}, @code{total}, @code{unread}, @code{unseen}, @code{mode},
-@code{aid}, @code{index}, @code{remaining}, @code{changed},
+@code{article_id}, @code{index}, @code{remaining}, @code{changed},
 @code{affected}, @code{group_unread}, @code{xref}.
 
 @item view.sort
@@ -739,7 +742,7 @@ parameters (@code{plugged}, @code{offline}, @code{server_id},
 @code{expire_unread_days}, @code{expirable_wait_days},
 @code{forget_after_days}).  Result: @code{plugged},
 @code{covered_servers}, @code{categories}, @code{server_state},
-@code{sid}, @code{synced_flags}, @code{updated_groups}.
+@code{server_id}, @code{synced_flags}, @code{updated_groups}.
 
 @item agent.fetch
 @cindex agent.fetch (RPC)
@@ -752,33 +755,34 @@ Fetch uncached bodies according to Agent policies, explicit
 
 @item expire.run
 @cindex expire.run (RPC)
-Run local cache expiry and optional generational cache compaction on
-the maintenance worker thread.  Params: @code{groups} (@code{"all"} or
-@code{[gid, ...]}), @code{now}, @code{compact} (default @code{true}),
+Run local cache expiry, writable-mail @samp{E}-expiry, and optional
+generational cache compaction on the maintenance worker thread.
+Params: @code{groups} (@code{"all"} or @code{[gid, ...]}), @code{now}
+(bool: ignore wait days), @code{compact} (default @code{true}),
 @code{forget_headers}, @code{sync}.  Result: @code{job},
 @code{groups}, @code{bodies_expired}, @code{headers_forgotten},
 @code{packs_compacted}, @code{packs_deleted}, @code{bytes_reclaimed},
-@code{bytes_copied}.
+@code{bytes_copied}, @code{mail_expired}, @code{mail_archived}.
 
 @item search.query
 @cindex search.query (RPC)
 Run a structured Tantivy search (or SQLite @code{LIKE} fallback during
 large rebuilds) and either open an ephemeral search Summary view or
-return matching @code{aids} within @code{within_view}.  Params:
+return matching @code{article_ids} within @code{within_view}.  Params:
 @code{q}, @code{scope} (@code{"all"}, @code{@{groups: [...]@}}, or
 @code{@{server: sid@}}), @code{limit} (default @code{10000}),
 @code{mode}, @code{sort}, @code{within_view}, @code{field_mode},
-@code{title}.  Result: @code{view}, @code{snap}, @code{gid},
+@code{title}.  Result: @code{view}, @code{snap}, @code{group_id},
 @code{group}, @code{server}, @code{total}, @code{unread},
 @code{unseen}, @code{ephemeral}, @code{cols}, @code{query},
 @code{scope}, @code{total_matches}, @code{truncated}, @code{partial},
-@code{unindexed}, @code{aids}.
+@code{unindexed}, @code{article_ids}.
 
 @item search.save
 @cindex search.save (RPC)
 Persist a query as a permanent @code{kind = 3} search group under the
 built-in @code{local} server.  Params: @code{name}, @code{q},
-@code{scope}, @code{limit}.  Result: @code{gid}, @code{name},
+@code{scope}, @code{limit}.  Result: @code{group_id}, @code{name},
 @code{server}.
 @end table
 
@@ -788,17 +792,17 @@ built-in @code{local} server.  Params: @code{name}, @code{q},
 
   After @code{hello}, @command{nnusd} broadcasts asynchronous
 @samp{e}-kind frames whenever background jobs, servers, groups, or
-open views change state.  High-frequency progress events are coalesced
-on the frontend before refreshing buffers.
+open views change state.  The frontend coalesces high-frequency
+progress events before refreshing buffers.
 
 @table @code
 @item article.referred
 @cindex article.referred (event)
 Emitted when a background @code{article.refer} job completes.
 Payload: @code{job}, @code{view}, @code{snap}, @code{mode},
-@code{aids}, @code{target_aid}, @code{root}, @code{referred},
-@code{marked_absent}, @code{skipped_cooldown}, @code{truncated},
-@code{remote_absent}, @code{error}.
+@code{article_ids}, @code{target_article_id}, @code{root},
+@code{referred}, @code{marked_absent}, @code{skipped_cooldown},
+@code{truncated}, @code{remote_absent}, @code{error}.
 
 @item group.counts
 @cindex group.counts (event)
@@ -809,7 +813,7 @@ groups.  Payload: @code{rows} (@code{[[gid, unread, ticked, total],
 @item group.descriptions
 @cindex group.descriptions (event)
 Emitted after a background @code{LIST NEWSGROUPS} refresh updates
-cached group descriptions.  Payload: @code{sid}, @code{rows}
+cached group descriptions.  Payload: @code{server_id}, @code{rows}
 (@code{[[gid, description, desc_fetched], ...]}), @code{truncated}.
 
 @item job.state
@@ -819,14 +823,14 @@ Payload: @code{job}, @code{kind} (such as @code{"sync"},
 @code{"backfill"}, @code{"server-open"}, @code{"server-active"},
 @code{"group-describe"}, @code{"agent-fetch"}, @code{"expire"}),
 @code{state} (@code{"queued"}, @code{"running"}, @code{"done"},
-@code{"failed"}, or @code{"cancelled"}), @code{sid}, @code{count},
-@code{error}.
+@code{"failed"}, or @code{"cancelled"}), @code{server_id},
+@code{count}, @code{error}.
 
 @item server.state
 @cindex server.state (event)
 Emitted whenever a server opens, closes, is denied, goes offline,
 completes a @code{LIST ACTIVE} scan, or encounters an error.  Payload:
-@code{sid}, @code{state} (@code{"opening"}, @code{"opened"},
+@code{server_id}, @code{state} (@code{"opening"}, @code{"opened"},
 @code{"closed"}, @code{"denied"}, @code{"offline"}, or
 @code{"error"}), @code{groups}, @code{caps}, @code{active_fetched},
 @code{error}.
@@ -896,10 +900,10 @@ Requested or produced payload exceeds transfer or staging ceilings.
 @code{tmpfs} staging bypass is disabled for this session.
 
 @item stage_read_error
-Daemon could not safely read a client-supplied staging file.
+@command{nnusd} failed to safely read a client-supplied staging file.
 
 @item stage_write_error
-Daemon could not write or allocate quota for a staging file.
+@command{nnusd} failed to write or allocate quota for a staging file.
 
 @item internal_error
 Unexpected internal daemon failure or background task panic.

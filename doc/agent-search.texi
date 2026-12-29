@@ -122,10 +122,10 @@ Synchronize pending offline flags with servers
 @end table
 
   In @samp{*nnus-server*}, @kbd{L} sets the server at point offline
-(@code{nnus-server-offline-server}), @kbd{J a} enrolls it under Agent
-coverage (@code{nnus-agent-add-server}), @kbd{J r} removes it from
-Agent coverage (@code{nnus-agent-remove-server}), and @kbd{J j}
-toggles global plugged state.
+(@code{nnus-server-offline-server}).  @kbd{J a} enrolls it under Agent
+coverage (@code{nnus-agent-add-server}), @kbd{J r} removes coverage
+(@code{nnus-agent-remove-server}), and @kbd{J j} toggles global
+plugged state.
 
   In @samp{*nnus-summary*} (and delegated from @samp{*nnus-article*}),
 downloadable articles display @samp{%} in the third mark column:
@@ -208,18 +208,17 @@ Report a bug (@code{nnus-bug}) or open the @code{nnus} Info manual
 @section Local Expiry and Compaction
 
   On read-only @acronym{NNTP} groups, expiry operates strictly on
-local @file{.nnpk} cache packs: expired articles drop their cached body
-location (@code{Fetched} to @code{Overview}) while leaving read and
-global mark bitmaps byte-for-byte unchanged and preserving
-@code{mime_class}.  When a sealed cache pack's live survival ratio
-falls below 25%, compaction copies surviving frames into a fresh pack
-(bounded write amplification at most 1.4), commits SQLite, and
-unlinks the dead packfile.  On writable @acronym{IMAP} and Maildir
-groups, explicit @samp{E}-marked mail expiry is disabled by default
-(@code{mail_expiry_action = "keep"}) and runs only when explicitly
-configured to @code{"delete"} or @code{"move"} (with
-@code{mail_expiry_group}); waiting days are measured from
-@code{COALESCE(arrived, date)} (or immediately with @kbd{B C-M-e}).
+local @file{.nnpk} cache packs.  Expired articles drop their cached
+body location (@code{Fetched} to @code{Overview}) while keeping read
+bitmaps and @code{mime_class} unchanged.  When a sealed cache pack's
+live survival ratio falls below 25%, compaction copies surviving
+frames into a fresh pack, commits SQLite, and unlinks the dead
+packfile.  On writable @acronym{IMAP} and Maildir groups,
+@samp{E}-marked mail expiry defaults to @code{mail_expiry_action =
+"keep"} and runs only when configured to @code{"delete"} or
+@code{"move"} (with @code{mail_expiry_group}).  Waiting days count
+from @code{COALESCE(arrived, date)} unless overridden with
+@kbd{B C-M-e}.
 
   Writable @acronym{IMAP}, Maildir, and local archive groups also
 support Gnus @kbd{B} backend article operations asynchronously via
@@ -241,11 +240,12 @@ removal.
 @item B @key{DEL}
 @itemx B <delete>
 @itemx B <backspace>
-Delete Process/Prefix target articles in a writable group
-(@code{nnus-summary-delete-article}), prompting with @code{yes-or-no-p}
-unless @code{nnus-expert-user} is non-@code{nil}.  Maildir deletion
-defaults to adding the @samp{T} trash flag (@code{delete_mode =
-"trash-flag"}) until expunged via @kbd{G x}.
+@strong{Caution:} Removes target articles from writable folders and
+queues backend deletion via @code{sync_oplog}.  Delete Process/Prefix
+target articles (@code{nnus-summary-delete-article}), prompting with
+@code{yes-or-no-p} unless @code{nnus-expert-user} is non-@code{nil}.
+Maildir deletion defaults to adding the @samp{T} trash flag
+(@code{delete_mode = "trash-flag"}) until expunged via @kbd{G x}.
 
 @item B i
 @itemx B I
@@ -261,9 +261,10 @@ Summary group respecting each category's wait days
 (@code{nnus-summary-expire-articles}).
 
 @item B C-M-e
-Immediately expire all @samp{E}-marked local articles in the current
-group, prompting with @code{yes-or-no-p} unless @code{nnus-expert-user}
-is non-@code{nil} (@code{nnus-summary-expire-articles-now}).
+@strong{Caution:} Ignores category wait days and expires @samp{E}
+articles immediately.  Run immediate local expiry on the current group
+(@code{nnus-summary-expire-articles-now}), prompting with
+@code{yes-or-no-p} unless @code{nnus-expert-user} is non-@code{nil}.
 
 @item T E
 Mark all articles in the current subthread as expirable (@samp{E})
@@ -291,11 +292,10 @@ groups (@code{nnus-group-expire-all-groups}).
 @file{$XDG_CACHE_HOME/nnus/index/} driven asynchronously from the
 SQLite @code{index_queue} table.  Every synced overview header enters
 the header tier immediately (subject, author, recipients, date,
-groups, and server); fetched and persistent article bodies upgrade to
-the body tier with quoted blocks and signatures stripped, @acronym{CJK}
-bigram tokenization, and extracted source-code identifiers.  While a
-large index rebuild is in progress, queries transparently degrade to
-non-blocking SQLite header matching.
+groups, and server).  Fetched and persistent bodies upgrade to the
+body tier with quotes and signatures stripped, @acronym{CJK} bigrams,
+and extracted code identifiers.  During a large rebuild, queries fall
+back transparently to non-blocking SQLite header matching.
 
 @menu
 * Query Syntax: Query.           Tantivy search query operators.

@@ -7,14 +7,13 @@
 @cindex external protocols
 @cindex NNTP support
 
-  Version @value{VERSION} provides an asynchronous read-only
-@acronym{NNTP} client (@code{nnus-nntp}), a native incremental and
-writable @acronym{IMAP} client (@code{nnus-imap}), a token-preserving
-Maildir engine (@code{nnus-maildir}), an SSRF-hardened
-@acronym{RSS}/Atom/@acronym{JSON} Feed client (@code{nnus-feed}), and
-tolerant @acronym{RFC} 5322 / @acronym{MIME} decoding
-(@code{nnus-mime}).  Outbound @code{smtp} transport is reserved in the
-configuration schema and is not yet active at runtime.
+  Version @value{VERSION} ships five Rust protocol and parsing crates
+inside @command{nnusd}: read-only @acronym{NNTP} (@code{nnus-nntp}),
+native writable @acronym{IMAP} (@code{nnus-imap}), and Maildir
+(@code{nnus-maildir}).  It also includes SSRF-hardened syndication
+feeds (@code{nnus-feed}) and tolerant @acronym{MIME} decoding
+(@code{nnus-mime}).  Outbound @code{smtp} transport remains reserved
+in the configuration schema and inactive at runtime.
 
 @menu
 * RFC Matrix: RFCs.              Standards compliance matrix.
@@ -75,10 +74,10 @@ with decompression size ceilings.
 
   External @acronym{IMAP} sync reuses cached @file{.nnpk} bodies
 across @code{UIDVALIDITY} resets and merges external flag deltas so
-local read marks never revert.  Feed fetches reject loopback, private
-IPv4, link-local, CGNAT, ULA, and special-purpose IPv6 ranges before
-connecting, and block redirects from @code{http(s)://} to
-@file{file://}.
+local read marks never revert.  Feed fetches block loopback, private
+IPv4, link-local, CGNAT, ULA, and special-purpose IPv6 addresses
+before connecting.  They also reject redirects from @code{http(s)://}
+to @file{file://}.
 
 @node NntpWire
 @section Protocol Features, Whitelist, and Pooling
@@ -88,9 +87,9 @@ connecting, and block redirects from @code{http(s)://} to
 @cindex COMPRESS DEFLATE
   The @acronym{NNTP} client enforces read-only operation through two
 independent layers: a compile-time typestate
-(@code{NntpConn<ReadOnly>}, which exposes no posting methods) and a
-transport-level command whitelist (@code{validate_readonly_command}).
-Only the following 16 verbs are permitted on the wire:
+(@code{NntpConn<ReadOnly>}, exposing no posting methods) and a
+transport whitelist (@code{validate_readonly_command}).  The client
+permits only these 16 verbs on the wire:
 
 @example
 ARTICLE   AUTHINFO  BODY      CAPABILITIES  COMPRESS DEFLATE
@@ -98,29 +97,28 @@ GROUP     HDR       HEAD      LIST          MODE READER
 OVER      QUIT      STARTTLS  STAT          XHDR      XOVER
 @end example
 
-  Any other verb---including @code{POST}, @code{IHAVE},
-@code{TAKETHIS}, @code{CHECK}, @code{XBATCH}, and @code{MODE
-STREAM}---is rejected locally before bytes ever reach the socket.
+  The transport rejects any other verb locally before sending bytes,
+including @code{POST}, @code{IHAVE}, @code{TAKETHIS}, @code{CHECK},
+@code{XBATCH}, and @code{MODE STREAM}.
 
-  Each configured server is backed by a bounded @code{ServerPool}
-(1--8 concurrent connections, default 4, idle eviction after
-@code{idle_timeout_secs}).  Every checked-out @code{PooledConn}
-tracks an in-flight dirty flag: if an async operation is cancelled,
-times out, or hits a protocol error mid-response, dropping the
-@code{PooledConn} immediately closes the socket instead of returning
-a half-consumed stream to the idle pool.  Stale idle disconnects
-trigger at most one transparent reconnect on a fresh socket.
+  Each configured server uses a bounded @code{ServerPool} of 1--8
+concurrent connections (default 4) with idle eviction after
+@code{idle_timeout_secs}.  Every checked-out @code{PooledConn} tracks
+an in-flight dirty flag.  If cancellation, timeout, or a protocol
+error interrupts a response, dropping @code{PooledConn} closes the
+socket immediately instead of poisoning the pool.  Stale idle
+disconnects trigger at most one transparent reconnect on a fresh
+socket.
 
 @cindex LIST OVERVIEW.FMT
 @cindex OVER fallback to HDR
   Before downloading overview rows, @command{nnusd} queries
-@code{CAPABILITIES} and @code{LIST OVERVIEW.FMT} to validate column
-order and detect @code{Xref:full}, tolerating legacy @acronym{INN}
-@code{Bytes:} and @code{Lines:} fields as well as trailing extra
-headers.  Overview metadata is fetched in pipelined @code{OVER} waves
-(up to 64 commands in flight by default), automatically falling back
-to pipelined @code{HDR} requests if @code{OVER} is unadvertised or
-returns @code{500}.
+@code{CAPABILITIES} and @code{LIST OVERVIEW.FMT} to verify column
+order and detect @code{Xref:full}.  The parser tolerates legacy
+@acronym{INN} @code{Bytes:} and @code{Lines:} fields plus trailing
+extra headers.  Overview fetches run pipelined @code{OVER} waves (up
+to 64 commands in flight) and fall back to pipelined @code{HDR} when
+@code{OVER} returns @code{500} or is absent.
 
 @cindex LIST ACTIVE
 @cindex active_status
@@ -130,7 +128,7 @@ discovery timestamps (@code{first_seen}), and the fourth-column
 
 @table @code
 @item y
-Posting is permitted.
+Posting is open.
 
 @item m
 The newsgroup is moderated; submissions route to a moderator.
@@ -138,67 +136,62 @@ The newsgroup is moderated; submissions route to a moderator.
 @item n
 @itemx x
 @itemx j
-Direct posting is prohibited (@samp{n} read-only, @samp{x} removed or
+Direct posting is disallowed (@samp{n} read-only, @samp{x} removed or
 unavailable, @samp{j} junk-only).
 
 @item =@var{group}
-The newsgroup is an alias redirecting to @var{group}; direct posting
-is prohibited.
+Alias redirecting to @var{group}; direct posting is disallowed.
 @end table
 
-  Active-list discovery (@command{nnusctl server browse --refresh}) is
-decoupled from overview synchronization: newly discovered groups enter
-in a single linear transaction at Gnus level @code{8} (zombie), while
-existing group levels and positions are preserved.  Overview
-synchronization without @option{--group} pulls only subscribed groups
-(levels @code{1}--@code{5}).  On initial sync of a remote group,
+  Active-list discovery (@command{nnusctl server browse --refresh})
+runs independently from overview synchronization.  Newly discovered
+groups enter SQLite in one linear transaction at level @code{8}
+(zombie) while keeping existing levels and positions intact.  Overview
+sync without @option{--group} pulls only subscribed groups (levels
+@code{1}--@code{5}).  On initial sync of a remote group,
 @code{overview_depth} caps the first window to the newest @var{N}
 articles and records @code{ov_low} for later @command{backfill}.
 
 @cindex numbering reset
 @cindex epoch remapping
-  If a server resets a newsgroup's article numbering so its reported
-high watermark falls below @code{ov_high}, @code{nnus} advances
-@code{group_info.epoch}, remaps existing articles by
-@code{Message-ID}, migrates active user marks in @code{mark}, and
-resets @code{sync_range} for the new epoch.
+  If a server resets article numbering so its high watermark falls
+below @code{ov_high}, @command{nnusd} advances
+@code{group_info.epoch}.  It remaps existing articles by
+@code{Message-ID}, migrates user marks in @code{mark}, and resets
+@code{sync_range} for the new epoch.
 
 @cindex remote_absent cooldown
   During @code{ARTICLE <Message-ID>} referrals (@kbd{^}, @kbd{A ^},
-@kbd{A R}, @kbd{A T}, @kbd{M-^}, @kbd{C-c ^}), ancestor walks are
-bounded to depth 74 (@code{MAX_REFER_DEPTH}) and full-thread referrals
-default to 500 articles (@code{DEFAULT_REFER_THREAD_LIMIT}).  A
-server @code{430} response sets @code{XFLAG_REMOTE_ABSENT} with a
-30-day cooldown so repeated opens or referrals avoid redundant
-network round-trips.
+@kbd{A R}, @kbd{A T}, @kbd{M-^}, @kbd{C-c ^}), ancestor walks stop at
+depth 74 (@code{MAX_REFER_DEPTH}) and thread referrals default to 500
+articles.  A server @code{430} response sets @code{XFLAG_REMOTE_ABSENT}
+with a 30-day cooldown so repeated lookups skip redundant round-trips.
 
 @cindex TCP_QUICKACK
-  On Linux, @code{nnus} re-enables @code{TCP_QUICKACK} after socket
-reads to eliminate delayed-@acronym{ACK} stalls during pipelined
-overview and body transfers.
+  On Linux, @command{nnusd} re-enables @code{TCP_QUICKACK} after
+socket reads to eliminate delayed-@acronym{ACK} stalls during
+pipelined overview and body transfers.
 
 @node NntpCfg
 @section Configuration and Pluggable Credentials
 
 @cindex config.toml
 @cindex credentials, pluggable providers
-  Servers, refresh policies, Agent categories, and pluggable
+  Configure servers, refresh policies, Agent categories, and pluggable
 credential providers (@code{pass}, @code{command}, @code{authinfo},
-and @code{file}) are configured in
-@file{$XDG_CONFIG_HOME/nnus/config.toml} (template in
-@file{etc/config.toml.example}).  Passwords and personal account names
-are never stored in @file{meta.sqlite}, logged, or transmitted over
-IPC; credentials are cached in zeroized daemon memory with
-single-flight lookup and invalidated atomically on @code{481}/@code{482}
-rejection.  For the complete field-by-field specification,
-@pxref{Config}.
+@code{file}) in @file{$XDG_CONFIG_HOME/nnus/config.toml} (see
+@file{etc/config.toml.example}).  The daemon never stores passwords or
+account names in @file{meta.sqlite}, never logs them, and never passes
+them over @acronym{IPC}.  A singleflight zeroized cache holds resolved
+secrets and invalidates them on @code{481}/@code{482} rejections.
+For every field, see @ref{Config}.
 
 @node NntpCLI
 @section Synchronizing, Fetching, and Referring Articles
 
-  @acronym{NNTP} administration and synchronization can be driven
-through @command{nnusctl} (@pxref{nnusctl}) using either named servers
-from @file{config.toml} or an explicit @option{--endpoint}:
+  Run @acronym{NNTP} administration and sync tasks through
+@command{nnusctl} (@pxref{nnusctl}) with named servers from
+@file{config.toml} or an explicit @option{--endpoint}:
 
 @example
 # Validate config.toml and verify configured credential providers
@@ -241,58 +234,50 @@ nnusctl refer --mid '<example@@host.invalid>' --server local-inn
 @node NntpLim
 @section Current Limitations
 
-  Keep the following boundaries in mind for version @value{VERSION}:
+  Keep these scope boundaries in mind for version @value{VERSION}:
 
 @itemize @bullet
 @item
-@strong{Read-only NNTP engine:} Posting and peer-feeding verbs
+@strong{Read-only NNTP engine:} Both compile-time typestate and the
+transport whitelist reject posting and peer-feeding verbs
 (@code{POST}, @code{IHAVE}, @code{TAKETHIS}, @code{CHECK},
-@code{XBATCH}, @code{MODE STREAM}) are strictly forbidden at both
-compile time and transport level.
+@code{XBATCH}, @code{MODE STREAM}).
 
 @item
-@strong{Local Maildir engine:} External Maildir trees maintained by
-tools such as @command{offlineimap} or @command{mbsync} are mounted
-in place (@code{kind = "maildir"}) with zero body copies into
-@file{.nnpk}, nanosecond @file{cur}/@file{new} @code{mtime}
-fast-skip, @code{ENOENT} prefix relocation, @code{GroupLocal} marks
-with external @code{disk_flags} delta sync, strict cache-@code{Expiry}
-immunity, native Tantivy body indexing, and lossless
-@command{nnusctl maildir export}/@command{import}.  When writable
-(@code{read_only = false}), mark mutations, @kbd{B m}/@kbd{B c}/@kbd{B
-B}/@kbd{B @key{DEL}}/@kbd{B i}/@kbd{B I}, and @kbd{G m}/@kbd{G r}/@kbd{G
-@key{DEL}}/@kbd{G x} drain asynchronously via @code{sync_oplog} while
-preserving all tokens before @samp{:2,} and unknown lowercase flags.
-Unread files in @file{new/} are never forcibly moved to @file{cur/},
-and pressing @kbd{*} copies raw bytes into @code{Pool::Persistent}
-without deleting the Maildir file.
+@strong{Local Maildir engine:} @command{nnusd} mounts external
+Maildir trees (@command{offlineimap} or @command{mbsync}) in place via
+@code{kind = "maildir"} without copying bodies into @file{.nnpk}.
+Rescans use nanosecond @code{mtime} fast-skip, @code{ENOENT} prefix
+relocation, @code{GroupLocal} marks with external @code{disk_flags}
+delta sync, and native Tantivy indexing.  Cache expiry skips mounted
+Maildir servers unconditionally, and scans never move unread files out
+of @file{new/}.  When @code{read_only = false}, mark edits, article
+transfers, and folder lifecycle commands drain asynchronously via
+@code{sync_oplog} while preserving all tokens before @samp{:2,} and
+unknown lowercase flags.  Pressing @kbd{*} copies raw bytes into
+@code{Pool::Persistent} without deleting the external Maildir file.
 
 @item
-@strong{Native IMAP engine:} Configured @code{kind = "imap"} servers
-run read-only @code{EXAMINE} and @code{BODY.PEEK[]} for incremental
-sync (@code{QRESYNC}, @code{CONDSTORE}, or full-scan fallback),
-preserve local read marks via external @code{sflags} delta
-synchronization, map custom keywords and Gmail @code{X-GM-LABELS} into
-@code{keyword}/@code{group_article_kw}, reuse cached @file{.nnpk}
-bodies across @code{UIDVALIDITY} resets, and run optional background
-@code{IDLE} push supervision gated by @code{background_auth} and
-@kbd{J j} plugged status.  When writable (@code{read_only = false}),
-flag mutations, article moves/copies/deletions, and mailbox lifecycle
-commands replay asynchronously through @code{sync_oplog} with
-@code{CONDSTORE} @code{UNCHANGEDSINCE} conflict resolution and
-automatic @code{UID COPY} + @code{UID EXPUNGE} fallback when
-@code{MOVE} is absent.
+@strong{Native IMAP engine:} @code{kind = "imap"} servers run
+read-only @code{EXAMINE} and @code{BODY.PEEK[]} for incremental sync
+(@code{QRESYNC}, @code{CONDSTORE}, or full-scan fallback).  Sync
+preserves local read marks via external @code{sflags} deltas, maps
+custom keywords and Gmail @code{X-GM-LABELS}, reuses cached
+@file{.nnpk} bodies across @code{UIDVALIDITY} resets, and runs
+optional @code{IDLE} push listeners.  When @code{read_only = false},
+mark edits, moves, copies, deletions, and mailbox changes drain via
+@code{sync_oplog} using @code{CONDSTORE} @code{UNCHANGEDSINCE} merge
+and automatic @code{UID COPY} + @code{UID EXPUNGE} fallback.
 
 @item
 @strong{Implemented buffers and transports:} Interactive
-@samp{*nnus-group*} (including Topic mode), @samp{*nnus-server*},
-@samp{*nnus-browse*}, @samp{*nnus-category*}, @samp{*nnus-summary*},
-and @samp{*nnus-article*} buffers are implemented over local
-@file{.nnpk} and managed Maildir storage, bidirectional local
-Maildir, read-only @acronym{NNTP}, bidirectional @acronym{IMAP}, and
-@acronym{RSS}/Atom/@acronym{JSON} feeds.  Compose buffers,
+@samp{*nnus-group*}, @samp{*nnus-server*}, @samp{*nnus-browse*},
+@samp{*nnus-category*}, @samp{*nnus-summary*}, and
+@samp{*nnus-article*} run over local @file{.nnpk}, managed and
+external Maildir, read-only @acronym{NNTP}, writable @acronym{IMAP},
+and @acronym{RSS}/Atom/@acronym{JSON} feeds.  Compose buffers,
 OpenPGP/S-MIME verification, declarative scoring, and outbound sending
-are not yet active in @value{VERSION}.
+remain inactive in @value{VERSION}.
 @end itemize
 
 @node Behavior
@@ -300,10 +285,9 @@ are not yet active in @value{VERSION}.
 @cindex architecture behaviors
 @cindex differences from Gnus
 
-  Although @code{nnus} deliberately aligns its key bindings, buffer
-workflows, and mark semantics with GNU Emacs Gnus, its daemon-backed
-architecture introduces several important runtime guarantees and
-intentional design differences.
+  While @code{nnus} aligns its key bindings, buffer workflows, and
+mark semantics with GNU Emacs Gnus, its daemon-backed design adds
+runtime guarantees and intentional behavioral differences.
 
 @menu
 * Non-Blocking: NonBlock.        Singleflight jobs and refresh TTLs.
@@ -317,47 +301,43 @@ intentional design differences.
 @cindex singleflight jobs
 @cindex cold credential gate
 
-  Every layer of @code{nnus} enforces strict non-blocking guarantees
-so slow networks, external credential helpers, or disk maintenance
-never stall the Emacs user interface:
+  Every layer enforces non-blocking guarantees so slow networks,
+credential helpers, or disk maintenance never freeze Emacs:
 
 @itemize @bullet
 @item
 @strong{Emacs event loop:} Under the default @code{non-blocking}
-@code{nnus-ipc-remote-wait-policy}, network-touching commands return
-to the Emacs event loop immediately and update views via asynchronous
-@code{nnus-ipc-call-async} callbacks (always detached from the process
-filter via @code{(run-at-time 0 nil ...)} to prevent nested
-re-entrancy deadlocks).  Synchronous @code{nnus-ipc-call} asserts
-that it is never invoked inside the IPC process filter.  High-volume
-inbound events are coalesced with @code{nnus-window-refresh-delay}
-(default 100 ms) while preserving semantic cursor anchors across
-refreshes.
+@code{nnus-ipc-remote-wait-policy}, network commands return to the
+event loop immediately.  Asynchronous @code{nnus-ipc-call-async}
+callbacks always detach from the process filter via
+@code{(run-at-time 0 nil ...)} to prevent re-entrancy deadlocks.
+Synchronous @code{nnus-ipc-call} asserts that it never runs inside the
+IPC filter.  @code{nnus-window-refresh-delay} (default 100 ms)
+coalesces rapid push events while preserving semantic cursor anchors.
 
 @item
 @strong{Single-connection UDS multiplexing:} Each daemon connection
-handles up to 16 concurrent in-flight requests so local reads
+handles up to 16 concurrent in-flight requests.  Fast local reads
 (@code{ping}, @code{group.list}, @code{view.window},
-@code{marks.apply}) return immediately even while slow remote jobs
-are active on the same socket.
+@code{marks.apply}) return immediately even while slow remote jobs run
+on the same socket.
 
 @item
 @strong{Worker isolation:} @command{nnusd} isolates SQLite writes on
 @code{nnus-db-writer}, heavy compaction and expiry on
 @code{nnus-maint-worker}, Tantivy indexing on a dedicated index
-thread, and blocking pack/MIME work on Tokio's blocking pool.  Remote
-sync, probe, active-list, and description jobs deduplicate through a
-singleflight coordinator keyed by @code{(server, kind, scope)}.
+thread, and blocking pack or MIME work on Tokio's blocking pool.  A
+singleflight coordinator deduplicates remote jobs by
+@code{(server, kind, scope)}.
 
 @item
-@strong{Desktop focus protection:} Four orthogonal policy dimensions
+@strong{Desktop focus protection:} Four orthogonal policies
 (@code{active_refresh}, @code{description_refresh},
-@code{background_auth}, and optional @code{auto_*_interval_secs})
-keep silent background refreshes quiet by default: under
-@code{background_auth = "warm-or-noninteractive"}, cold interactive
-credential helpers such as @command{pass}/@command{pinentry} are
-skipped during silent TTL or timer sweeps and invoked only when the
-user explicitly triggers a refresh.
+@code{background_auth}, and @code{auto_*_interval_secs}) keep silent
+background refreshes quiet.  Under the default
+@code{background_auth = "no-prompt"}, silent TTL or timer sweeps skip
+cold interactive helpers such as @command{pass}/@command{pinentry}.
+Only explicit user commands invoke cold credential decryptors.
 @end itemize
 
 @node Invar
@@ -368,201 +348,180 @@ user explicitly triggers a refresh.
 
 @table @strong
 @item Two-version @code{ViewSnapRing}
-Each open Summary view maintains a two-slot versioned snapshot ring
-(@code{current} and @code{previous}).  While background sync builds a
-new snapshot and emits @code{view.grew}, the reader continues paging
-smoothly against the pinned snapshot without row jumps.  If an older
-snapshot is evicted, @code{view.window} returns @code{snap_expired}
-with @code{current_snap} and falls back deterministically to the
-nearest surviving neighbor via @code{anchor_fallback}.
+Each open Summary view keeps a two-slot versioned snapshot ring
+(@code{current} and @code{previous}).  When background sync emits
+@code{view.grew}, the reader continues paging against the pinned
+snapshot without row jumps.  If an older snapshot rolls off,
+@code{view.window} returns @code{snap_expired} with
+@code{current_snap} and falls back deterministically via
+@code{anchor_fallback}.
 
 @item JWZ threading invariants (I1--I3)
-Every thread graph stored in @file{meta.sqlite} satisfies three
-verifiable invariants (@command{nnusctl fsck}): (I1) every non-null
-@code{parent} references an existing @code{article.id}; (I2) every
-row's @code{root} equals the true ancestor root of its parent chain;
-and (I3) the parent graph is strictly acyclic.  Absent ancestors from
-@code{References} are materialized as @code{ArticleState::Sparse}
-nodes with @code{THREAD_FLAG_PROVISIONAL_PARENT} so subsequent
-@code{article.refer} calls heal the tree in place and synchronize
-descendant roots.  Messages without @code{References} may link via a
-30-day bounded normalized-subject fallback
+Every thread graph in @file{meta.sqlite} satisfies three verifiable
+invariants checked by @command{nnusctl fsck}.  (I1) Every non-null
+@code{parent} references a live @code{article.id}; (I2) every
+@code{root} equals the true ancestor root; (I3) the parent graph is
+strictly acyclic.  @command{nnusd} materializes missing
+@code{References} ancestors as @code{ArticleState::Sparse} rows
+(@code{THREAD_FLAG_PROVISIONAL_PARENT}) so @code{article.refer} heals
+the tree in place.  Messages lacking @code{References} link through a
+30-day normalized-subject fallback
 (@code{THREAD_FLAG_SUBJECT_FALLBACK}).
 
 @item @code{Xref} vs group-local mark propagation
-Read and unread transitions on NNTP servers follow
+Read and unread changes on NNTP servers follow
 @code{MarksPropagation::CrosspostByMid}, propagating atomically to
-every sibling group on the same server that shares the same
-@code{aid}.  Non-NNTP servers keep marks strictly @code{GroupLocal}.
-All user marks live in @code{mark} (@code{ArticleMark}) and are
-strictly decoupled from protocol watermarks in @code{sync_range}.
+every sibling group on the same server sharing that @code{aid}.
+Non-NNTP servers keep marks strictly @code{GroupLocal}.  All user
+marks live in @code{mark} (@code{ArticleMark}) and stay decoupled from
+protocol watermarks in @code{sync_range}.
 
 @item Cache expiry vs read-mark orthogonality
-Expiring a cached body (@code{Fetched -> Overview}, or optional
+Expiring a cached body (@code{Fetched -> Overview}, or opt-in
 @code{Overview -> Forgotten}) reclaims @file{.nnpk} cache space
-without ever altering user @code{RoaringBitmap} read/ticked/dormant
-marks or contacting remote NNTP servers.  Persistent articles
-(@kbd{*}, @code{ArticleState::Persistent} in @code{Pool::Persistent})
-are unconditionally exempt from cache expiry.
+without altering @code{RoaringBitmap} marks or contacting NNTP
+servers.  Persistent articles (@kbd{*}, @code{ArticleState::Persistent}
+in @code{Pool::Persistent}) are unconditionally exempt from expiry.
 
 @item Unified async @code{sync_oplog} write-back for IMAP and Maildir
-Mark mutations (@code{marks.apply}, @code{group.catchup}, article
-selection) and writable backend operations (@kbd{B m}, @kbd{B c},
-@kbd{B B}, @kbd{B @key{DEL}}, @kbd{B i}, @kbd{B I}) commit locally in
-SQLite within a single atomic transaction alongside durable
-@code{sync_oplog} entries, keeping foreground actions non-blocking
-even on 10,000-message catch-ups.  A background worker coalesces
-consecutive @acronym{IMAP} UIDs into range @code{UID STORE} commands
-with @code{CONDSTORE} @code{UNCHANGEDSINCE} conflict resolution
-(@code{\Seen} union; @code{\Flagged} and keywords server-wins), uses
-@code{UID MOVE} (falling back to @code{UID COPY} + @code{UID STORE} +
-@code{UID EXPUNGE}), and executes Maildir flag renames in bounded
-micro-batches that preserve all tokens before @samp{:2,} and unknown
-lowercase flags.  When globally unplugged (@kbd{J j}), @acronym{IMAP}
-entries defer until plugged in or flushed with @kbd{J Y}
-(@command{nnusctl oplog flush}), while local Maildir renames continue
-unimpeded.
+Mark mutations and writable article operations commit locally in one
+SQLite transaction alongside durable @code{sync_oplog} rows, keeping
+foreground actions non-blocking even on 10,000-message catch-ups.  The
+background worker coalesces consecutive @acronym{IMAP} UIDs into range
+@code{UID STORE} commands with @code{CONDSTORE} @code{UNCHANGEDSINCE}
+conflict resolution (@code{\Seen} union; @code{\Flagged} and keywords
+server-wins).  It prefers @code{UID MOVE} (falling back to
+@code{UID COPY} + @code{UID STORE} + @code{UID EXPUNGE}) and runs
+Maildir renames in bounded batches preserving all tokens before
+@samp{:2,} and unknown lowercase flags.  When globally unplugged
+(@kbd{J j}), @acronym{IMAP} entries defer until plugged or flushed
+with @kbd{J Y} (@command{nnusctl oplog flush}), while local Maildir
+renames proceed normally.
 
 @item Managed Maildir storage and cold/hot archival
 Setting @code{body_storage = "maildir"} on a local or archive server
-writes new archive bodies into standard Maildir directories under
-@file{$XDG_DATA_HOME/nnus/maildir/<server>/<group>/} indexed natively
-by Tantivy.  Moving or copying messages from external Maildir or
-@acronym{IMAP} folders into a local @file{.nnpk} archive group
-persists raw frames into @code{Pool::Persistent} and commits SQLite
-before enqueuing any source removal.  Writable mail @samp{E}-expiry
-defaults to @code{mail_expiry_target = "none"} (zero accidental
-deletions) and only deletes or archives @samp{E}-marked mail when
-explicitly configured.
+writes new archive bodies into standard Maildir folders under
+@file{$XDG_DATA_HOME/nnus/maildir/<server>/<group>/} indexed by
+Tantivy.  Moving or copying messages from external Maildir or
+@acronym{IMAP} into a local @file{.nnpk} archive commits
+@code{Pool::Persistent} and SQLite before enqueuing source removal.
+Writable mail @samp{E}-expiry defaults to
+@code{mail_expiry_action = "keep"} so mail is never deleted or moved
+unless explicitly configured.
 @end table
 
 @node GnusDiff
 @section Intentional Differences from GNU Emacs Gnus
 @cindex Gnus differences, intentional
 
-  While @code{nnus} implements 698 active Gnus-aligned key bindings
-across Group, Topic, Server, Browse, Category, Summary, and Article
-buffers without loading any legacy Gnus Lisp libraries, thirteen
-behaviors diverge intentionally from upstream GNU Emacs Gnus:
+  While @code{nnus} aligns its Group, Topic, Server, Browse, Category,
+Summary, and Article workflows with GNU Emacs Gnus without loading any
+Gnus libraries, thirteen behaviors differ intentionally:
 
 @enumerate
 @item
-@strong{Explicit @code{Sparse} placeholder nodes:} Where Gnus groups
-missing @code{References} ancestors using transient loose/dummy
-display lines without a backing article record, @code{nnus}
-materializes each missing ancestor as an explicit
-@code{ArticleState::Sparse} row in @file{meta.sqlite} while keeping
-real parent-child edges identical, enabling instant in-place healing
-via @kbd{^} / @kbd{A ^} / @kbd{A R} / @kbd{A T}.
+@strong{Explicit @code{Sparse} placeholder nodes:} Where Gnus displays
+transient dummy lines for missing @code{References} ancestors,
+@command{nnusd} stores each missing ancestor as an explicit
+@code{ArticleState::Sparse} row in @file{meta.sqlite}.  Real
+parent-child edges stay identical and heal in place via @kbd{^},
+@kbd{A ^}, @kbd{A R}, or @kbd{A T}.
 
 @item
 @strong{Deterministic cycle breaking:} Where Gnus breaks cyclic
-@code{References} according to header arrival or gathering order,
-@code{nnus} breaks cycles deterministically by earliest
-@code{(date, aid)} so thread topology is reproducible under
-@command{nnusctl fsck --rethread} and zero cycles ever persist in
-SQLite.
+@code{References} by header arrival order, @command{nnusd} breaks
+cycles deterministically by earliest @code{(date, aid)}.  Topology
+therefore stays reproducible under @command{nnusctl fsck --rethread}
+with zero persisted cycles.
 
 @item
 @strong{Declarative XDG storage and @code{textui} rendering:} Instead
-of storing server definitions and marks in @file{~/.newsrc.eld} and
-rendering ad-hoc text buffers, @command{nnusd} stores configuration in
-@file{$XDG_CONFIG_HOME/nnus/config.toml} and state in SQLite
-@code{STRICT} WAL + @file{.nnpk}, while @code{nnus} renders all
-buffers via @code{yibie/textui} top-level block widgets with
+of @file{~/.newsrc.eld} and ad-hoc buffer text, @command{nnusd} stores
+settings in @file{$XDG_CONFIG_HOME/nnus/config.toml} and state in
+SQLite @code{STRICT} WAL plus @file{.nnpk}.  The Emacs frontend
+renders all views with @code{yibie/textui} block widgets and
 fixed-width columns.
 
 @item
-@strong{Strict read-only NNTP double insurance:} Rather than
-permitting posting verbs whenever a compose command runs, @code{nnus}
-enforces compile-time @code{NntpConn<ReadOnly>} typestate and a
+@strong{Strict read-only NNTP double insurance:} Rather than allowing
+posting verbs whenever a compose command runs, @command{nnusd}
+enforces compile-time @code{NntpConn<ReadOnly>} typestate plus a
 transport verb whitelist on read-only servers.
 
 @item
 @strong{Native Rust @acronym{RFC} 1843 HZ-GB-2312 decoding (@kbd{W Z}):}
-Built-in Emacs 31.1 and 32.0.50 @code{rfc1843-decode} signals
-@samp{Attempt to store non-ASCII char into multibyte string} on
-HZ-GB-2312 sequences in multibyte buffers; @code{nnus} decodes
-@code{~@{...~@}} cleanly to UTF-8 inside @code{nnus-mime} using
+Built-in Emacs 31.1 and 32.0.50 @code{rfc1843-decode} errors on
+HZ-GB-2312 sequences in multibyte buffers.  @command{nnusd} decodes
+@code{~@{...~@}} cleanly to UTF-8 inside @code{nnus-mime} via
 @code{encoding_rs::GB18030}.
 
 @item
 @strong{Declarative Agent policies and local NNTP cache expiry:}
-Instead of storing arbitrary Emacs Lisp predicate forms under
-@file{~/News/agent/lib/categories} and restricting @kbd{B e} expiry to
-writable mail backends, @command{nnusd} stores declarative
-@code{[agent.categories.*]} TOML tables in @file{config.toml} and runs
-bitmap-preserving local @file{.nnpk} cache expiry and compaction on
-read-only NNTP groups without touching remote servers.
+Instead of Lisp predicate forms under @file{~/News/agent/lib/},
+@command{nnusd} stores declarative @code{[agent.categories.*]} tables
+in @file{config.toml}.  It also runs bitmap-preserving local
+@file{.nnpk} cache expiry and compaction on read-only NNTP groups
+without touching remote servers.
 
 @item
-@strong{Declarative Rust washing (@kbd{W *}):} Instead of mutating
-the @file{*Article*} buffer in place with imperative
-@code{gnus-article-treat-*} hooks, @command{nnusd} evaluates wash
-toggles declaratively inside @code{nnus-mime} during @code{article.get},
-never mutating stored @file{.nnpk} frames and keeping inline OpenPGP
-armor and unified diffs intact across prose washes.
+@strong{Declarative Rust washing (@kbd{W *}):} Instead of mutating the
+@samp{*Article*} buffer in place with imperative hooks,
+@command{nnusd} evaluates wash toggles declaratively inside
+@code{nnus-mime} during @code{article.get}.  Stored @file{.nnpk}
+frames stay unmodified, and inline OpenPGP armor and unified diffs
+stay intact across prose washes.
 
 @item
-@strong{Local two-tier Tantivy search (@kbd{/ b}, @kbd{/ h},
-@kbd{G G}, @kbd{G g}):} Where Gnus @kbd{/ b} and @kbd{/ h} fetch
-uncached NNTP articles one by one over the network and @kbd{G G}
-relies on external @code{gnus-search} engines, @code{nnus} executes
-all search and body/header limit queries locally against the Tantivy
-index in @file{$XDG_CACHE_HOME/nnus/index/}, never downloading
-unfetched bodies during @kbd{/ b} and transparently reporting
-@code{partial}/@code{unindexed} counts when cached bodies are absent.
+@strong{Local two-tier Tantivy search:} Gnus @kbd{/ b} and @kbd{/ h}
+fetch uncached NNTP articles over the network.  In contrast,
+@command{nnusd} executes @kbd{/ b}, @kbd{/ h}, @kbd{G G}, and
+@kbd{G g} locally against Tantivy in
+@file{$XDG_CACHE_HOME/nnus/index/}.  Body limiting (@kbd{/ b}) never
+downloads unfetched bodies and reports @code{partial}/@code{unindexed}
+counts when cached bodies are absent.
 
 @item
 @strong{Standard Maildir flags and zero-deletion immunity:} Where
-@code{nnmaildir} stores marks under private @file{.nnmaildir/marks/}
-directories, moves unread files from @file{new/} into @file{cur/} on
-scan, and deletes expired files when expiry is active, @code{nnus}
-reads and writes standard @samp{:2,@var{flags}} directly (preserving
-@samp{,U=}/@samp{,FMD5=} sync tokens and unknown lowercase flags),
-leaves untouched unread files in @file{new/}, and unconditionally
-exempts mounted Maildir servers from local cache expiry.
+@code{nnmaildir} stores private @file{.nnmaildir/marks/} files, moves
+unread mail out of @file{new/}, and deletes on expiry, @command{nnusd}
+uses standard @samp{:2,@var{flags}} directly.  It preserves
+@samp{,U=}/@samp{,FMD5=} sync tokens and unknown lowercase flags,
+leaves unread files in @file{new/}, and exempts mounted Maildir
+servers from cache expiry.
 
 @item
 @strong{Asynchronous @code{sync_oplog} write-back:} Where
-@code{nnmaildir} and @code{nnimap} perform mark renames, article
-moves/copies/deletions, and folder mutations synchronously on the
-Emacs main thread, @code{nnusd} commits local SQLite state immediately
-for sub-10 ms UI responsiveness and drains Maildir @code{rename(2)}
-and @acronym{IMAP} @code{UID STORE}, @code{MOVE}, @code{COPY}, and
-@code{EXPUNGE} operations asynchronously through the crash-safe
-@code{sync_oplog} queue.
+@code{nnmaildir} and @code{nnimap} mutate flags and folders
+synchronously on the Emacs main thread, @command{nnusd} commits local
+SQLite state immediately for sub-10 ms UI response.  Background
+workers then drain Maildir @code{rename(2)} and @acronym{IMAP}
+@code{UID STORE}, @code{MOVE}, @code{COPY}, and @code{EXPUNGE} via
+@code{sync_oplog}.
 
 @item
 @strong{Hybrid @file{.nnpk} cold archives and managed Maildir:}
-Where Gnus isolates each backend into a separate storage format
-without a compressed cold-archive tier, @code{nnus} supports
-per-server @code{body_storage} (@code{"nnpk"} default or
-@code{"maildir"} managed layout) and lets @kbd{*}
-(@code{article.persist}) and @kbd{B m}/@kbd{B c} copy external
-Maildir messages into local L19 @file{.nnpk} @code{Pool::Persistent}
-archives without deleting external Maildir files on @kbd{*}.
+@command{nnusd} supports per-server @code{body_storage} (@code{"nnpk"}
+or managed @code{"maildir"}) alongside local compressed cold archives.
+Pressing @kbd{*} (@code{article.persist}) or @kbd{B m}/@kbd{B c}
+copies external Maildir messages into L19 @file{.nnpk}
+@code{Pool::Persistent} without deleting the Maildir source on
+@kbd{*}.
 
 @item
-@strong{Native Rust feed engine with SSRF and HTML hardening:}
-Where @code{nnrss}, @code{nnatom}, and @code{nnfeed} fetch and parse
-feeds inside Emacs Lisp without built-in redirect SSRF guards or HTML
-sanitization, @code{nnus-feed} fetches @acronym{RSS}, Atom, and
-@acronym{JSON} Feed in Rust with strict SSRF IP/redirect/discovery
-blocking (including special-purpose IPv6 ranges and @code{file://}
-escalation), explicit user @code{file://} support, @acronym{OPML}
-import/export, @code{ammonia} HTML sanitization before storage, and
-non-read-resetting @code{article_rev} updates.
+@strong{Native Rust feed engine:} Instead of parsing feeds in Emacs
+Lisp, @code{nnus-feed} fetches @acronym{RSS}, Atom, and @acronym{JSON}
+Feed in Rust with strict IP, redirect, and discovery SSRF blocking.
+It supports explicit @code{file://} paths, @acronym{OPML}
+import/export, @code{ammonia} HTML sanitization, and non-read-resetting
+@code{article_rev} updates.
 
 @item
 @strong{Async @code{QRESYNC}, epoch remapping, and @code{CONDSTORE}
-conflict merge:} Where @code{nnimap} runs synchronous network-stream
-commands and discards local article numbering on @code{UIDVALIDITY}
-changes, @code{nnus-imap} runs asynchronous @code{rustls}
-@code{QRESYNC}/@code{CONDSTORE}/full-scan sync, remaps
+conflict merge:} @code{nnus-imap} runs asynchronous @code{rustls}
+@code{QRESYNC}/@code{CONDSTORE}/full-scan sync and remaps
 @code{UIDVALIDITY} bumps via @code{group_article(epoch)} while reusing
-cached @file{.nnpk} bodies, and resolves @code{UNCHANGEDSINCE}
-@code{[MODIFIED]} write-back conflicts by taking the union of
-@code{\Seen} and server-wins for @code{\Flagged}, @code{\Deleted}, and
-keywords while reconciling local SQLite mark bitmaps.
+cached @file{.nnpk} bodies.  On @code{UNCHANGEDSINCE}
+@code{[MODIFIED]} write-back conflicts, it merges @code{\Seen} by
+union and applies server-wins for @code{\Flagged}, @code{\Deleted},
+and keywords while reconciling local SQLite bitmaps.
 @end enumerate

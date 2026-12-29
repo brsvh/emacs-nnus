@@ -5,2513 +5,3162 @@
 @chapter Interactive Commands Reference
 @cindex interactive commands reference
 
-  This chapter defines all 510 public interactive Emacs commands
-grouped by owning source module.  Every command appears in the
-Command and Function Index (@pxref{CmdIdx}).
-
-@subheading Commands in @file{nnus-agent.el}
-
-@deffn Command nnus-agent-add-group
-Assign process/prefix target groups to Agent CATEGORY (@code{J a}).
-Optional prefix ARG selects target groups via process/prefix rules.
-@end deffn
-
-@deffn Command nnus-agent-add-server
-Enroll the server at point in declarative Agent coverage.
-@end deffn
-
-@deffn Command nnus-agent-catchup
-Mark all unhandled unread articles in this group as read (@code{J c}).
-Spares persistent, fetched, downloadable, ticked, and dormant articles.
-@end deffn
-
-@deffn Command nnus-agent-customize-category
-Edit fetch and local expiry policies for the category at point.
-@end deffn
-
-@deffn Command nnus-agent-fetch-group
-Fetch policy-eligible unfetched articles in this group (@code{J S}).
-With prefix argument ALL, fetch all unfetched articles in the view.
-@end deffn
-
-@deffn Command nnus-agent-fetch-groups
-Fetch policy-eligible bodies for process/prefix target groups
-(@code{J u}).  Optional prefix ARG selects target groups via
-process/prefix rules.  Starts an asynchronous background
-@code{agent.fetch} job in @code{nnusd} and returns immediately without
-blocking Emacs.
-@end deffn
-
-@deffn Command nnus-agent-fetch-session
-Fetch policy-eligible and downloadable bodies across all groups.  Starts
-an asynchronous background @code{agent.fetch} job in @code{nnusd} and
-returns immediately without blocking Emacs.
-@end deffn
-
-@deffn Command nnus-agent-mark-article
-Mark the next N articles as downloadable (@code{%}) (@code{J #}).
-@end deffn
-
-@deffn Command nnus-agent-remove-group
-Remove process/prefix target groups from their Agent category
-(@code{J r}).  Optional prefix ARG selects target groups via
-process/prefix rules.
-@end deffn
-
-@deffn Command nnus-agent-remove-server
-Remove the server at point from declarative Agent coverage.
-@end deffn
-
-@deffn Command nnus-agent-summary-fetch-group
-Fetch all downloadable (@code{%}) articles in this group (@code{J u}).
-@end deffn
-
-@deffn Command nnus-agent-summary-fetch-series
-Fetch process-marked (or prefix ARG) articles into local cache
-(@code{J s}).
-@end deffn
-
-@deffn Command nnus-agent-synchronize-flags
-Synchronize pending offline flags with remote servers (@code{J Y}).
-@end deffn
-
-@deffn Command nnus-agent-toggle-group-plugged
-Toggle offline status of the server owning the group at point.
-@end deffn
-
-@deffn Command nnus-agent-toggle-mark
-Toggle the downloadable (@code{%}) mark on the next N articles
-(@code{@@}).
-@end deffn
-
-@deffn Command nnus-agent-toggle-plugged
-Toggle whether nnus is plugged (online) or unplugged (offline).  With
-numeric prefix ARG, plug when positive and unplug otherwise.
-@end deffn
-
-@deffn Command nnus-agent-unmark-article
-Remove the downloadable (@code{%}) mark from the next N articles
-(@code{J M-#}).
-@end deffn
-
-@deffn Command nnus-category-add
-Create a new declarative Agent category named NAME.
-@end deffn
-
-@deffn Command nnus-category-copy
-Copy the Agent category at point to NEW-NAME.
-@end deffn
-
-@deffn Command nnus-category-edit-groups
-Edit the comma-separated group list for the category at point.
-@end deffn
-
-@deffn Command nnus-category-edit-predicate
-Edit the declarative fetch policy for the category at point.
-@end deffn
-
-@deffn Command nnus-category-exit
-Exit @samp{*nnus-category*} and return to @samp{*nnus-group*}.
-@end deffn
-
-@deffn Command nnus-category-kill
-Delete the Agent category at point.
-@end deffn
-
-@deffn Command nnus-category-list
-Refresh the list of declarative Agent categories.
-@end deffn
-
-@deffn Command nnus-category-mode
-Major mode for viewing and editing declarative Agent categories.  In
-addition to any hooks its parent mode @code{textui-mode} might have run,
-this mode runs the hook @code{nnus-category-mode-hook}, as the final or
-penultimate step during initialization.  \@{nnus-category-mode-map@}
-@end deffn
-
-@deffn Command nnus-enter-category-buffer
-Open the @samp{*nnus-category*} declarative Agent policy buffer.
-@end deffn
-
-@subheading Commands in @file{nnus-article.el}
-
-@deffn Command nnus-article-add-buttons
-Toggle clickable URL and fold buttons in article body (@code{W b}).
-With prefix ARG, positive enables and non-positive disables.
-@end deffn
-
-@deffn Command nnus-article-add-buttons-to-head
-Toggle clickable URL and email buttons in article headers (@code{W B}).
-With prefix ARG, positive enables and non-positive disables.
-@end deffn
-
-@deffn Command nnus-article-buttonize-attachments-in-header
-Toggle clickable attachment buttons below headers (@code{W M h}).  With
-prefix ARG, positive enables and non-positive disables.
-@end deffn
-
-@deffn Command nnus-article-capitalize-sentences
-Toggle capitalizing sentence-initial words (@code{W C}).  With prefix
-ARG, positive enables and non-positive disables.
-@end deffn
-
-@deffn Command nnus-article-copy-string
-Copy the string or URL from the button at point to the kill ring.
-@end deffn
-
-@deffn Command nnus-article-date-english
-Display the Date header in readable English prose (@code{W T p}).
-@end deffn
-
-@deffn Command nnus-article-date-iso8601
-Format the Date header in compact ISO-8601 form (@code{W T i}).
-@end deffn
-
-@deffn Command nnus-article-date-lapsed
-Display the Date header as relative elapsed time (@code{W T e}).
-@end deffn
-
-@deffn Command nnus-article-date-local
-Display the Date header converted to local time (@code{W T l}).
-@end deffn
-
-@deffn Command nnus-article-date-original
-Display the original raw Date header string (@code{W T o}).
-@end deffn
-
-@deffn Command nnus-article-date-user
-Format the Date header using @code{nnus-article-date-user-format}.
-@end deffn
-
-@deffn Command nnus-article-date-ut
-Display the Date header converted to Universal Time (@code{W T u/z}).
-@end deffn
-
-@deffn Command nnus-article-de-base64-unreadable
-Toggle decoding raw Base64 blocks in body text (@code{W 6}).  With
-prefix ARG, positive enables and non-positive disables.
-@end deffn
-
-@deffn Command nnus-article-de-quoted-unreadable
-Toggle decoding raw Quoted-Printable runs in body text (@code{W q}).
-With prefix ARG, positive enables and non-positive disables.
-@end deffn
-
-@deffn Command nnus-article-decode-charset
-Redisplay the current article using explicit CHARSET (@code{W M c}).
-@end deffn
-
-@deffn Command nnus-article-decode-hz
-Toggle HZ-GB-2312 (@code{~@{...~@}}) decoding (@code{W Z}).  With prefix
-ARG, positive enables and non-positive disables.
-@end deffn
-
-@deffn Command nnus-article-decode-mime-words
-Toggle RFC 2047 MIME encoded-word decoding (@code{W M w}).  With prefix
-ARG, positive enables decoding and non-positive shows raw undecoded
-header words.
-@end deffn
-
-@deffn Command nnus-article-describe-bindings
-Show all keybindings active in @samp{*nnus-article*} for PREFIX.
-@end deffn
-
-@deffn Command nnus-article-describe-briefly
-Display a brief overview of @samp{*nnus-article*} commands.
-@end deffn
-
-@deffn Command nnus-article-describe-key
-Display full documentation for a key sequence in @samp{*nnus-article*}.
-Resolves delegated keys to the underlying @samp{*nnus-summary*} command.
-@end deffn
-
-@deffn Command nnus-article-describe-key-briefly
-Describe the command bound to a key sequence in @samp{*nnus-article*}.
-Resolves delegated Summary keys to their actual Summary command.  With
-prefix argument INSERT, insert the message into the buffer.
-@end deffn
-
-@deffn Command nnus-article-emojize-symbols
-Toggle emoji presentation on supported Unicode symbols (@code{W D e}).
-With prefix ARG, positive enables and non-positive disables.
-@end deffn
-
-@deffn Command nnus-article-emphasize
-Toggle @code{*bold*}, @code{/italic/}, and @code{_underline_} emphasis
-(@code{W e}).  With prefix ARG, positive enables and non-positive
-disables.
-@end deffn
-
-@deffn Command nnus-article-fill-cited-article
-Toggle refilling cited and prose paragraphs (@code{W w}).  With prefix
-ARG, positive enables and non-positive disables.
-@end deffn
-
-@deffn Command nnus-article-fill-long-lines
-Toggle wrapping long body lines exceeding @code{fill-column}
-(@code{W Q}).  With prefix ARG, positive enables and non-positive
-disables.
-@end deffn
-
-@deffn Command nnus-article-fold-headers
-Fold long RFC 5322 headers across continuation lines (@code{W G f}).
-@end deffn
-
-@deffn Command nnus-article-fold-newsgroups
-Fold Newsgroups and Followup-To headers (@code{W G n}).
-@end deffn
-
-@deffn Command nnus-article-goto-next-page
-Scroll forward one page (or LINES lines) in @samp{*nnus-article*}.  At
-the end of the article, delegate to @code{nnus-summary-next-page} so
-@kbd{@key{SPC}} advances to the next unread article.
-@end deffn
-
-@deffn Command nnus-article-goto-prev-page
-Scroll backward one page (or LINES lines) in @samp{*nnus-article*}.
-@end deffn
-
-@deffn Command nnus-article-hide
-Toggle hiding gruft (headers, quotes, sig, PEM, banners) (@code{W W a}).
-With positive ARG, hide all gruft; with negative ARG, restore.
-@end deffn
-
-@deffn Command nnus-article-hide-boring-headers
-Hide boring headers by switching to standard header mode (@code{W W b}).
-With negative prefix ARG, show all RFC 5322 headers instead.
-@end deffn
-
-@deffn Command nnus-article-hide-citation
-Toggle collapsing all cited passages (@code{W W c}).  With positive ARG,
-fold all quotes; with negative ARG, expand them.
-@end deffn
-
-@deffn Command nnus-article-hide-citation-in-followups
-Toggle collapsing citations in followup articles (@code{W W C}).  With
-positive ARG, fold followup quotes; negative expands them.
-@end deffn
-
-@deffn Command nnus-article-hide-citation-maybe
-Toggle collapsing attributed cited passages.  With positive ARG, fold
-attributed quotes; negative expands them.
-@end deffn
-
-@deffn Command nnus-article-hide-headers
-Hide unwanted headers (@code{all} -> @code{standard}) or toggle all
-headers.  When currently displaying full headers, switch back to
-standard headers; when already showing standard headers, hide all
-headers; when hidden, restore them.  With negative ARG, restore headers.
-@end deffn
-
-@deffn Command nnus-article-hide-list-identifiers
-Toggle hiding mailing-list @code{[tag]} prefixes in Subject
-(@code{W W l}).  With prefix ARG, positive hides and non-positive
-restores.
-@end deffn
-
-@deffn Command nnus-article-hide-pem
-Toggle hiding inline PEM and OpenPGP armor blocks (@code{W W P}).  With
-prefix ARG, positive hides and non-positive restores.
-@end deffn
-
-@deffn Command nnus-article-hide-signature
-Toggle hiding article signature blocks (@code{W W s}).  With prefix ARG,
-positive hides and non-positive restores.
-@end deffn
-
-@deffn Command nnus-article-highlight
-Toggle header, citation, and signature highlighting (@code{W H a}).
-With prefix ARG, positive enables all and non-positive disables all.
-@end deffn
-
-@deffn Command nnus-article-highlight-citation
-Toggle cited passage highlighting (@code{W H c}).  With prefix ARG,
-positive enables and non-positive disables.
-@end deffn
-
-@deffn Command nnus-article-highlight-headers
-Toggle RFC 5322 header highlighting (@code{W H h}).  With prefix ARG,
-positive enables and non-positive disables.
-@end deffn
-
-@deffn Command nnus-article-highlight-signature
-Toggle signature block highlighting (@code{W H s}).  With prefix ARG,
-positive enables and non-positive disables.
-@end deffn
-
-@deffn Command nnus-article-mode
-Major mode for reading articles in @samp{*nnus-article*}.  In addition
-to any hooks its parent mode @code{textui-mode} might have run, this
-mode runs the hook @code{nnus-article-mode-hook}, as the final or
-penultimate step during initialization.  \@{nnus-article-mode-map@}
-@end deffn
-
-@deffn Command nnus-article-outlook-deuglify
-Toggle full Outlook deuglification (unwrap, attrib, cite)
-(@code{W Y f}).  With prefix ARG, positive enables and non-positive
-disables.
-@end deffn
-
-@deffn Command nnus-article-outlook-rearrange-citation
-Toggle Outlook top-posted citation rearrangement (@code{W Y c}).  With
-prefix ARG, positive enables and non-positive disables.
-@end deffn
-
-@deffn Command nnus-article-outlook-repair-attribution
-Toggle Outlook attribution repair (@code{W Y a}).  With prefix ARG,
-positive enables and non-positive disables.
-@end deffn
-
-@deffn Command nnus-article-outlook-unwrap-lines
-Toggle unwrapping broken Outlook citation lines (@code{W Y u}).  With
-prefix ARG, positive enables and non-positive disables.
-@end deffn
-
-@deffn Command nnus-article-read-summary-keys
-Read a Summary key sequence and run it in @samp{*nnus-summary*}.  Pushes
-@code{last-command-event} back to the front of
-@code{unread-command-events}, reads the complete key sequence vector
-with the Summary buffer active, preserves @code{current-prefix-arg},
-executes the command in the Summary window, and returns focus to the
-Article window when it remains live.
-@end deffn
+  This chapter documents every public interactive Emacs command,
+organized by user functional domain rather than source file layout.
+Every command also appears in the Command and Function Index
+(@pxref{CmdIdx}).
 
-@deffn Command nnus-article-refer-article
-Fetch the article whose Message-ID appears around point (@code{C-c ^}).
-@end deffn
-
-@deffn Command nnus-article-remove-cr
-Toggle removing stray carriage-return characters (@code{W c}).  With
-prefix ARG, positive enables and non-positive disables.
-@end deffn
-
-@deffn Command nnus-article-remove-images
-Remove inline images from @samp{*nnus-article*} (@code{W D D}).
-@end deffn
-
-@deffn Command nnus-article-remove-leading-whitespace
-Collapse excessive whitespace in article headers (@code{W E w}).  With
-prefix ARG, positive enables and non-positive disables.
-@end deffn
-
-@deffn Command nnus-article-remove-trailing-blank-lines
-Strip trailing blank lines from article prose (@code{W E t}).  With
-prefix ARG, positive enables and non-positive disables.
-@end deffn
-
-@deffn Command nnus-article-show-images
-Show inline images in @samp{*nnus-article*} (@code{W D W}).
-@end deffn
+@menu
+* General Commands: CmdGen.      Entry, window, and diagnostic commands.
+* Group Commands: CmdGrp.        Group buffer navigation and management.
+* Topic Commands: CmdTop.        Hierarchical topic minor mode commands.
+* Server Commands: CmdSrv.       Server and Browse buffer commands.
+* Summary Commands: CmdSum.      Summary motion, marks, limits, sort.
+* Article Commands: CmdArt.      Article washes, MIME parts, saving.
+* Agent Commands: CmdAgt.        Agent offline prefetch and categories.
+* Search Commands: CmdSch.       Tantivy search groups and limits.
+@end menu
 
-@deffn Command nnus-article-show-summary
-Select the paired @samp{*nnus-summary*} window from
-@samp{*nnus-article*}.
-@end deffn
-
-@deffn Command nnus-article-strip-all-blank-lines
-Strip all blank lines from article prose (@code{W E A}).  With prefix
-ARG, positive enables and non-positive disables.
-@end deffn
-
-@deffn Command nnus-article-strip-banner
-Toggle stripping mailing-list footer banners (@code{W W B}).  With
-prefix ARG, positive strips and non-positive restores.
-@end deffn
+@node CmdGen
+@section General, Window, and Diagnostic Commands
 
-@deffn Command nnus-article-strip-blank-lines
-Strip leading, trailing, and duplicate blank lines (@code{W E a}).  With
-prefix ARG, positive enables and non-positive disables.
-@end deffn
-
-@deffn Command nnus-article-strip-headers-in-body
-Toggle stripping embedded header blocks from body (@code{W a}).  With
-prefix ARG, positive enables and non-positive disables.
-@end deffn
+  Top-level entry points, environment checks, window layout helpers,
+and global commands.
 
-@deffn Command nnus-article-strip-leading-blank-lines
-Strip leading blank lines from article prose (@code{W E l}).  With
-prefix ARG, positive enables and non-positive disables.
+@deffn Command nnus
+Start the nnus mail and news reader and open @samp{*nnus-group*}.
+With prefix argument @var{arg}, list all subscribed groups including
+those with zero unread articles.  Invoke interactively with
+@kbd{M-x nnus}.
 @end deffn
 
-@deffn Command nnus-article-strip-leading-space
-Strip leading spaces from body lines (@code{W E s}).  With prefix ARG,
-positive enables and non-positive disables.
+@deffn Command nnus-bug
+Display instructions for reporting a bug in nnus.  Default binding:
+@kbd{C-c C-b} (Group); @kbd{C-c C-b} (Server); @kbd{C-c C-b} (Browse);
+@kbd{C-c C-b} (Category); @kbd{C-c C-b} (Summary); @kbd{C-c C-b}
+(Article).
 @end deffn
 
-@deffn Command nnus-article-strip-multiple-blank-lines
-Collapse consecutive blank lines into single blanks (@code{W E m}).
-With prefix ARG, positive enables and non-positive disables.
+@deffn Command nnus-check-env
+Check local prerequisites for nnus and display a summary.  Returns the
+diagnostic plist produced by @code{nnus-env-report}.  Invoke
+interactively with @kbd{M-x nnus-check-env}.
 @end deffn
 
-@deffn Command nnus-article-strip-trailing-space
-Strip trailing spaces from body lines (@code{W E e}).  With prefix ARG,
-positive enables and non-positive disables.
+@deffn Command nnus-compose-mail
+Compose a new message with nnus.  Invoke interactively with
+@kbd{M-x nnus-compose-mail}.  Signals @code{user-error} when required
+buffer context or input is missing.
 @end deffn
 
-@deffn Command nnus-article-toggle-fonts
-Toggle proportional fonts for rendered HTML prose (@code{W D F}).  With
-prefix ARG, positive enables and non-positive disables.
+@deffn Command nnus-info-find-node
+Open the nnus Texinfo manual in Info.  Default binding:
+@kbd{C-c @key{TAB}} (Group); @kbd{C-c @key{TAB}} (Server);
+@kbd{C-c @key{TAB}} (Browse); @kbd{C-c @key{TAB}} (Category);
+@kbd{H i}, @kbd{C-c @key{TAB}} (Summary); @kbd{C-c @key{TAB}}
+(Article).
 @end deffn
 
-@deffn Command nnus-article-toggle-truncate-lines
-Toggle @code{truncate-lines} inside @samp{*nnus-article*} (@code{W L}).
-With prefix ARG, positive enables truncation and non-positive wraps.
+@deffn Command nnus-mouse-pick-article
+Select the Summary article clicked by mouse @var{event}.  Default
+binding: @kbd{<mouse-2>} (Summary).
 @end deffn
 
-@deffn Command nnus-article-toggle-wrap-code
-Toggle line wrapping for the verbatim code or diff block at point.
+@deffn Command nnus-mouse-pick-topic
+Toggle a clicked topic header or select a clicked group on
+@var{event}.  Default binding: @kbd{<mouse-2>} (Topic).
 @end deffn
 
-@deffn Command nnus-article-treat-ansi-sequences
-Toggle stripping ANSI terminal escape sequences (@code{W A}).  With
-prefix ARG, positive enables and non-positive disables.
+@deffn Command nnus-ping
+Connect to @command{nnusd}, complete @code{hello}, and display daemon
+status.  With optional numeric prefix argument @var{bytes}, echo a
+payload of that many bytes.  Invoke interactively with
+@kbd{M-x nnus-ping}.
 @end deffn
 
-@deffn Command nnus-article-treat-non-ascii
-Toggle transliterating non-ASCII Unicode characters (@code{W U}).  With
-prefix ARG, positive enables and non-positive disables.
+@deffn Command nnus-symbolic-argument
+Read symbolic prefix @var{char} and execute the following key command.
+Default binding: @kbd{M-i} (Group).  Signals @code{user-error} when
+required buffer context or input is missing.
 @end deffn
 
-@deffn Command nnus-article-treat-overstrike
-Toggle resolving backspace overstrike sequences (@code{W o}).  With
-prefix ARG, positive enables and non-positive disables.
+@deffn Command nnus-version
+Display the nnus version string in the echo area.  Default binding:
+@kbd{H v} (Summary).
 @end deffn
 
-@deffn Command nnus-article-treat-smartquotes
-Toggle replacing smartquotes and C1 punctuation (@code{W d}).  With
-prefix ARG, positive enables and non-positive disables.
+@deffn Command nnus-window-quit
+Close all @samp{*nnus-*} buffers and restore the prior window layout.
+Unless @var{keep-connection} is non-@code{@code{nil}}, also close the
+shared IPC connection to @command{nnusd}.  Invoke interactively with
+@kbd{M-x nnus-window-quit}.
 @end deffn
 
-@deffn Command nnus-article-unfold-headers
-Unfold multi-line RFC 5322 headers into single lines (@code{W G u}).
+@deffn Command nnus-window-suspend
+Suspend nnus by restoring the prior window layout without quitting.
+Invoke interactively with @kbd{M-x nnus-window-suspend}.
 @end deffn
 
-@deffn Command nnus-article-view-all-parts
-Toggle showing every branch of @code{multipart/alternative}
-(@code{W M v}).  With prefix ARG, positive enables and non-positive
-disables.
-@end deffn
-
-@deffn Command nnus-article-wash-html
-Toggle between rendered HTML text and raw HTML source (@code{W h}).
-With positive ARG, show raw HTML source; with non-positive ARG, show
-rendered HTML.
-@end deffn
+@node CmdGrp
+@section Group Buffer Commands
 
-@subheading Commands in @file{nnus-group.el}
+  Commands for listing, navigating, subscribing, sorting, filtering,
+and managing groups in @samp{*nnus-group*}.
 
 @deffn Command nnus-group-activate-all-groups
-Request background overview sync for all non-killed groups.
+Request background overview sync for all non-killed groups.  Default
+binding: @kbd{C-c M-g} (Group).
 @end deffn
 
 @deffn Command nnus-group-apropos
-List all groups whose names match REGEXP.
+List all groups whose names match @var{regexp}.  Default binding:
+@kbd{A a}, @kbd{C-c C-a} (Group).
 @end deffn
 
 @deffn Command nnus-group-best-unread-group
 Move cursor to the highest-priority (lowest-level) unread group.
+Default binding: @kbd{,} (Group).
+@end deffn
+
+@deffn Command nnus-group-browse-foreign-server
+Browse a foreign read-only NNTP server at @var{host}, @var{port}, and
+@var{tls}.  Opens @samp{*nnus-browse*} immediately with any cached
+rows and starts a non-blocking background @code{LIST ACTIVE} job
+(honoring @code{nnus-ipc-remote-wait-policy}).  Default binding:
+@kbd{B} (Group).
 @end deffn
 
 @deffn Command nnus-group-catchup-current
 Mark all unread articles in target groups read, preserving ticks.
-Optional prefix ARG selects groups via process/prefix rules.
+Optional prefix @var{arg} selects groups via process/prefix rules.
+Default binding: @kbd{c} (Group).
 @end deffn
 
 @deffn Command nnus-group-catchup-current-all
 Mark all articles including ticked and dormant read in targets.
-Optional prefix ARG selects groups via process/prefix rules.
-@end deffn
-
-@deffn Command nnus-group-clear-data
-Clear all user marks and read ranges in process/prefix groups.  Optional
-prefix ARG selects target groups via process/prefix rules.
-@end deffn
-
-@deffn Command nnus-group-delete-group
-Delete the writable group or folder at point (@kbd{G @key{DEL}},
-@code{G <delete>}).  With prefix argument FORCE, also delete non-empty
-folders and all their articles.  Prompts for double confirmation
-interactively; read-only NNTP, Feed, and built-in system groups are
-always rejected.  Dispatches @code{group.delete} asynchronously without
-blocking Emacs.
-@end deffn
-
-@deffn Command nnus-group-describe-all-groups
-Fetch descriptions for all groups and display them.  With prefix
-argument REFRESH, dispatch a non-blocking background
-@code{LIST NEWSGROUPS} job and refresh @samp{*nnus-group*}
-asynchronously.
-@end deffn
-
-@deffn Command nnus-group-describe-briefly
-Display a one-line summary of common group buffer commands.
-@end deffn
-
-@deffn Command nnus-group-describe-group
-Display the description of the group at point.  With prefix argument
-REFRESH, force a non-blocking background @code{LIST NEWSGROUPS} refresh
-job and update when daemon events arrive.
-@end deffn
-
-@deffn Command nnus-group-description-apropos
-List groups whose names or descriptions match REGEXP.
-@end deffn
-
-@deffn Command nnus-group-exit
-Quit nnus, close all nnus buffers, and restore prior windows.
-@end deffn
-
-@deffn Command nnus-group-expire-all-groups
-Run local cache expiry and compaction across all groups.  Submits an
-asynchronous background @code{expire.run} job in @code{nnusd} and
-returns immediately without blocking Emacs.
-@end deffn
-
-@deffn Command nnus-group-expire-articles
-Run local cache expiry and compaction on process/prefix groups.
-Optional prefix ARG selects target groups via process/prefix rules.
-Submits an asynchronous background @code{expire.run} job in @code{nnusd}
-and returns immediately without blocking Emacs.
-@end deffn
-
-@deffn Command nnus-group-expunge-group
-Expunge deleted messages in the writable group at point (@code{G x}).
-On Maildir groups this unlinks trashed (@code{:2,...T}) files; on IMAP
-groups it submits an asynchronous background @code{EXPUNGE} job without
-blocking Emacs.
-@end deffn
-
-@deffn Command nnus-group-first-unread-group
-Move cursor to the first displayed group with unread articles.
-@end deffn
-
-@deffn Command nnus-group-get-new-news
-Request background overview sync for subscribed groups up to LEVEL.
-@end deffn
-
-@deffn Command nnus-group-get-new-news-this-group
-Request background overview sync for N groups starting at point.
-@end deffn
-
-@deffn Command nnus-group-jump-to-group
-Move cursor to newsgroup GROUP, adding it to the list if needed.
-@end deffn
-
-@deffn Command nnus-group-kill-all-zombies
-Kill all zombie groups (level 8) onto the daemon kill ring.
-@end deffn
-
-@deffn Command nnus-group-kill-group
-Kill process/prefix target groups (level 9) onto daemon kill ring.
-Optional prefix ARG selects target groups via process/prefix rules.
-@end deffn
-
-@deffn Command nnus-group-kill-level
-Kill all groups currently at subscription LEVEL.
-@end deffn
-
-@deffn Command nnus-group-kill-region
-Kill groups in region BEG..END, excluding the group at point.
-@end deffn
-
-@deffn Command nnus-group-list-all-groups
-List all groups with level up to LEVEL, including read groups.
-@end deffn
-
-@deffn Command nnus-group-list-all-matching
-List all groups whose names match REGEXP.
-@end deffn
-
-@deffn Command nnus-group-list-dormant
-List all groups containing dormant articles.
-@end deffn
-
-@deffn Command nnus-group-list-flush
-Remove groups matching the final key from the current group list.
-Optional prefix ARG is forwarded to level-based selectors.
-@end deffn
-
-@deffn Command nnus-group-list-groups
-List subscribed groups with unread articles up to LEVEL.
-@end deffn
-
-@deffn Command nnus-group-list-killed
-List all killed newsgroups (level 9).
-@end deffn
-
-@deffn Command nnus-group-list-level
-List groups at subscription LEVEL.  With prefix argument ALL, include
-groups with zero unread articles.
-@end deffn
-
-@deffn Command nnus-group-list-limit
-Limit the current group list to groups matching the final key.  Optional
-prefix ARG is forwarded to level-based selectors.
-@end deffn
-
-@deffn Command nnus-group-list-matching
-List groups with unread articles whose names match REGEXP.
-@end deffn
-
-@deffn Command nnus-group-list-persistent
-List all groups containing persistent (@code{*}) articles (@code{A c}).
-@end deffn
-
-@deffn Command nnus-group-list-plus
-Add groups matching the final key to the current group list.  Optional
-prefix ARG is forwarded to level-based selectors.
-@end deffn
-
-@deffn Command nnus-group-list-ticked
-List all groups containing ticked articles.
-@end deffn
-
-@deffn Command nnus-group-list-zombies
-List all zombie newsgroups (level 8).
-@end deffn
-
-@deffn Command nnus-group-make-group
-Create a writable group or folder NAME on SERVER (@code{G m}).  SERVER
-defaults to @code{"local"} (or any configured writable Maildir or IMAP
-server).  With prefix argument (@code{C-u G m}), also prompt for
-subscription LEVEL (1..9, default 3).  Dispatches @code{group.create}
-asynchronously without blocking Emacs and refreshes @samp{*nnus-group*}.
-@end deffn
-
-@deffn Command nnus-group-make-rss-group
-Subscribe to an RSS, Atom, or JSON Feed group at URL (@code{G R}).  URL
-may be an @code{https://} or @code{http://} feed or website address
-(with HTML @code{<link rel="alternate">} auto-discovery), or an explicit
-local @code{file://} path.  By default, the feed's discovered
-@code{<title>} becomes the group name; with prefix argument
-(@code{C-u G R}), also prompt for an explicit group NAME.  Dispatches
-@code{feed.add} asynchronously without blocking Emacs and refreshes
-@samp{*nnus-group*} as discovery and polling complete.
-@end deffn
-
-@deffn Command nnus-group-mark-buffer
-Process-mark all currently displayed groups in @samp{*nnus-group*}.
-@end deffn
-
-@deffn Command nnus-group-mark-group
-Add session process mark to N groups starting at point.
-@end deffn
-
-@deffn Command nnus-group-mark-regexp
-Process-mark all displayed groups whose names match REGEXP.
-@end deffn
-
-@deffn Command nnus-group-mark-region
-Process-mark all displayed groups in the region BEG..END.
-@end deffn
-
-@deffn Command nnus-group-mode
-Major mode for browsing newsgroups and folders in nnus.  In addition to
-any hooks its parent mode @code{textui-mode} might have run, this mode
-runs the hook @code{nnus-group-mode-hook}, as the final or penultimate
-step during initialization.  \@{nnus-group-mode-map@}
-@end deffn
-
-@deffn Command nnus-group-next-group
-Move cursor to the Nth next group without entering it.
-@end deffn
-
-@deffn Command nnus-group-next-unread-group
-Move cursor to the Nth next unread group without entering it.
-@end deffn
-
-@deffn Command nnus-group-next-unread-group-same-level
-Move cursor to the Nth next unread group at the current level.
-@end deffn
-
-@deffn Command nnus-group-open
-Connect to @code{nnusd} and open the @samp{*nnus-group*} buffer.  With
-prefix argument ALL-GROUPS, list all groups up to
-@code{nnus-group-default-level} including read groups.
-@end deffn
-
-@deffn Command nnus-group-prev-group
-Move cursor to the Nth previous group without entering it.
-@end deffn
-
-@deffn Command nnus-group-prev-unread-group
-Move cursor to the Nth previous unread group without entering it.
-@end deffn
-
-@deffn Command nnus-group-prev-unread-group-same-level
-Move cursor to the Nth previous unread group at the current level.
-@end deffn
-
-@deffn Command nnus-group-quick-select-group
-Select the current group quickly, skipping extra hooks.  Optional prefix
-argument ALL selects read or N articles.
-@end deffn
-
-@deffn Command nnus-group-quit
-Quit nnus immediately and restore prior windows.
-@end deffn
-
-@deffn Command nnus-group-read-ephemeral-group
-Open GROUP on SERVER as an ephemeral Summary view.  With prefix argument
-ALL, include already-read articles or select N articles.
-@end deffn
-
-@deffn Command nnus-group-read-group
-Read news in the newsgroup at point.  Prefix argument ALL follows the
-same rules as @code{nnus-group-select-group}.  Unless NO-ARTICLE is
-non-nil, auto-select the first unread article when
-@code{nnus-summary-auto-select-first} is non-nil.
-@end deffn
-
-@deffn Command nnus-group-rename-group
-Rename the writable group at point (or GID) to NEW-NAME (@code{G r}).
-Read-only NNTP, Feed, and built-in system groups are rejected by
-@code{nnusd}.  Dispatches @code{group.rename} asynchronously without
-blocking Emacs and refreshes @samp{*nnus-group*} on completion.
-@end deffn
-
-@deffn Command nnus-group-restart
-Reconnect to @code{nnusd} and reload the current group listing.
-@end deffn
-
-@deffn Command nnus-group-save-newsrc
-Confirm that group state is persisted continuously in SQLite WAL.
-@end deffn
-
-@deffn Command nnus-group-select-group
-Select the newsgroup at point without auto-selecting an article.  With
-prefix argument ALL, include already-read articles; a positive numeric
-ALL fetches the latest N articles and a negative numeric ALL fetches the
-oldest N articles.
-@end deffn
-
-@deffn Command nnus-group-select-group-ephemerally
-Select the current group ephemerally without updating marks.  Optional
-prefix argument ALL selects read or N articles.
-@end deffn
-
-@deffn Command nnus-group-set-current-level
-Set subscription LEVEL (1-9) on process/prefix target groups.  Optional
-prefix ARG selects target groups via process/prefix rules.
-@end deffn
-
-@deffn Command nnus-group-sort-groups
-Sort all groups using @code{nnus-group-default-sort}.  With prefix
-argument REVERSE, invert the sort order.
-@end deffn
-
-@deffn Command nnus-group-sort-groups-by-alphabet
-Sort all groups alphabetically by name (REVERSE with prefix).
-@end deffn
-
-@deffn Command nnus-group-sort-groups-by-level
-Sort all groups by subscription level (REVERSE with prefix).
-@end deffn
-
-@deffn Command nnus-group-sort-groups-by-method
-Sort all groups by server/method name (REVERSE with prefix).
-@end deffn
-
-@deffn Command nnus-group-sort-groups-by-rank
-Sort all groups by rank (REVERSE with prefix).
-@end deffn
-
-@deffn Command nnus-group-sort-groups-by-real-name
-Sort all groups by unprefixed real name (REVERSE with prefix).
-@end deffn
-
-@deffn Command nnus-group-sort-groups-by-unread
-Sort all groups by unread count (REVERSE with prefix).
-@end deffn
-
-@deffn Command nnus-group-sort-selected-groups
-Sort process/prefix target groups using @code{nnus-group-default-sort}.
-Optional prefix ARG selects target groups or reverses when raw.
-@end deffn
-
-@deffn Command nnus-group-sort-selected-groups-by-alphabet
-Sort process/prefix target groups alphabetically with ARG.
-@end deffn
-
-@deffn Command nnus-group-sort-selected-groups-by-level
-Sort process/prefix target groups by level with ARG.
-@end deffn
-
-@deffn Command nnus-group-sort-selected-groups-by-method
-Sort process/prefix target groups by server/method with ARG.
-@end deffn
-
-@deffn Command nnus-group-sort-selected-groups-by-rank
-Sort process/prefix target groups by rank with ARG.
-@end deffn
-
-@deffn Command nnus-group-sort-selected-groups-by-real-name
-Sort process/prefix target groups by real name with ARG.
-@end deffn
-
-@deffn Command nnus-group-sort-selected-groups-by-unread
-Sort process/prefix target groups by unread count with ARG.
-@end deffn
-
-@deffn Command nnus-group-suspend
-Suspend nnus without closing @samp{*nnus-group*}.
-@end deffn
-
-@deffn Command nnus-group-toggle-subscription
-Prompt for GROUP and toggle its subscription level.
-@end deffn
-
-@deffn Command nnus-group-toggle-subscription-at-point
-Toggle subscription (levels 3 and 6) on process/prefix groups.  Optional
-prefix ARG selects groups via process/prefix rules.
-@end deffn
-
-@deffn Command nnus-group-transpose-groups
-Move the current group up N places (down if N is negative).
-@end deffn
-
-@deffn Command nnus-group-universal-argument
-Execute the next key command on all process/prefix target groups.
-Optional prefix ARG selects target groups via process/prefix rules.
-@end deffn
-
-@deffn Command nnus-group-unmark-all-groups
-Clear all session process marks in @samp{*nnus-group*}.
-@end deffn
-
-@deffn Command nnus-group-unmark-group
-Remove session process mark from N groups starting at point.
-@end deffn
-
-@deffn Command nnus-group-version
-Display the nnus version string in the echo area.
-@end deffn
-
-@deffn Command nnus-group-visible-select-group
-Select the current group without hiding already-read articles.  Optional
-numeric prefix ALL limits to the N latest or oldest articles.
-@end deffn
-
-@deffn Command nnus-group-yank-group
-Yank COUNT most recently killed groups before the current group.
-@end deffn
-
-@deffn Command nnus-mouse-pick-group
-Select the newsgroup clicked by mouse EVENT.
-@end deffn
-
-@deffn Command nnus-symbolic-argument
-Read symbolic prefix CHAR and execute the following key command.
-@end deffn
-
-@subheading Commands in @file{nnus-mime.el}
-
-@deffn Command nnus-article-browse-html-article
-View @code{text/html} parts of this article in a WWW browser
-(@code{K H}).  Stages HTML and @code{cid:} inline images under
-@code{$XDG_RUNTIME_DIR}, never falling back to @code{/tmp}.  Headers are
-prepended unless ARG is non-nil.
-@end deffn
-
-@deffn Command nnus-article-copy-part
-Copy MIME part N into a dedicated buffer (@code{K c}).
-@end deffn
-
-@deffn Command nnus-article-inline-part
-Toggle inlining MIME part N inside @samp{*nnus-article*} (@code{K i}).
-@end deffn
-
-@deffn Command nnus-article-jump-to-part
-Jump point in @samp{*nnus-article*} to MIME part N (@code{K j}).
-@end deffn
-
-@deffn Command nnus-article-pipe-part
-Pipe MIME part N to shell COMMAND (@code{K |}).
-@end deffn
-
-@deffn Command nnus-article-press-button
-Activate the MIME or article button at point (@kbd{@key{RET}}).
-@end deffn
-
-@deffn Command nnus-article-push-button
-Activate the MIME or article button clicked by mouse EVENT.
-@end deffn
-
-@deffn Command nnus-article-save-part
-Save MIME part N to FILENAME (@code{K o}).
-@end deffn
-
-@deffn Command nnus-article-save-part-and-strip
-Save MIME part N and replace it with an external body (@code{K O}).
-Refuses stripping on read-only NNTP groups.
-@end deffn
-
-@deffn Command nnus-article-view-part
-View or toggle MIME part N (@code{b}, @code{K v}, @code{W M b}).  When N
-is non-nil, toggle that numbered part.  When N is nil, toggle the part
-under point if on a MIME button, or toggle all attachment parts in the
-displayed article.
-@end deffn
-
-@deffn Command nnus-article-view-part-as-charset
-View MIME part N decoded using explicit CHARSET (@code{K C}).
-@end deffn
-
-@deffn Command nnus-article-view-part-as-type
-Choose MIME-TYPE and view MIME part N as that type (@code{K t}).
-@end deffn
-
-@deffn Command nnus-article-view-part-externally
-View MIME part N using an external viewer (@code{K e}).
-@end deffn
-
-@deffn Command nnus-mime-action-on-part
-Prompt for ACTION and apply it to the MIME part under point (@code{.}).
-@end deffn
-
-@deffn Command nnus-mime-button-menu
-Pop up a context menu of MIME actions at mouse EVENT.
-@end deffn
-
-@deffn Command nnus-mime-copy-part
-Copy the MIME part under point into a new buffer (@code{c}).
-@end deffn
-
-@deffn Command nnus-mime-inline-part
-Toggle inlining the MIME part under point inside Article (@code{i}).
-@end deffn
-
-@deffn Command nnus-mime-pipe-part
-Pipe the MIME part under point to shell COMMAND (@code{|}).
-@end deffn
-
-@deffn Command nnus-mime-save-part
-Save the MIME part under point to FILENAME (@code{o} on MIME button).
-@end deffn
-
-@deffn Command nnus-mime-save-part-and-strip
-Save the MIME part under point and replace it with an external body.
-Refuses stripping on read-only NNTP groups.
-@end deffn
-
-@deffn Command nnus-mime-view-part
-Interactively choose COMMAND to view the MIME part under point
-(@code{v}).
-@end deffn
-
-@deffn Command nnus-mime-view-part-as-charset
-View the MIME part under point decoded using CHARSET (@code{C}).
-@end deffn
-
-@deffn Command nnus-mime-view-part-as-type
-View the MIME part under point reinterpreted as MIME-TYPE.
-@end deffn
-
-@deffn Command nnus-mime-view-part-externally
-View the MIME part under point using an external viewer (@code{e}).
-@end deffn
-
-@deffn Command nnus-mime-view-part-internally
-View the MIME part under point internally (@code{E}).  Displays text
-parts inline; opens binary parts in a copy buffer.
-@end deffn
-
-@subheading Commands in @file{nnus-search.el}
-
-@deffn Command nnus-group-make-search-group
-Create a persistent search group NAME for QUERY (@code{G g}).  Scope
-follows process marks, topic subtree, group at point, or all groups when
-prefix argument ARG (@code{C-u}) is non-nil.
-@end deffn
-
-@deffn Command nnus-group-read-ephemeral-search-group
-Open an ephemeral search Summary buffer matching QUERY (@code{G G}).  By
-default scopes to @code{#} process-marked groups, the current topic
-subtree, or the group at point.  With prefix argument ARG (@code{C-u}),
-search across all groups.
-@end deffn
-
-@deffn Command nnus-server-read-ephemeral-search-group
-Search all groups on the server at point for QUERY (@code{G}).
-@end deffn
-
-@deffn Command nnus-summary-limit-to-bodies
-Limit @samp{*nnus-summary*} to articles whose indexed bodies match
-QUERY.  Powered by the local Tantivy body-tier index without downloading
-unfetched articles; reports unindexed body counts when partial.  When
-NOT-MATCHING (prefix argument) is non-nil, exclude matches.
-@end deffn
-
-@deffn Command nnus-summary-limit-to-headers
-Limit @samp{*nnus-summary*} to articles whose indexed headers match
-QUERY.  When NOT-MATCHING (prefix argument) is non-nil, exclude matches.
-@end deffn
-
-@deffn Command nnus-summary-make-group-from-search
-Persist the active search view as a permanent search group NAME.
-Signals @code{user-error} when the current Summary buffer is not a
-search view.
-@end deffn
-
-@deffn Command nnus-warp-to-article
-Jump from a search Summary hit to its origin group (@code{A W}).
-@end deffn
-
-@subheading Commands in @file{nnus-server.el}
-
-@deffn Command nnus-browse-delete-group
-Delete the browsed writable group at point (@code{<delete>}).  With
-prefix argument FORCE, also delete non-empty folders and all their
-articles.  Prompts for double confirmation interactively and dispatches
-@code{group.delete} asynchronously without blocking Emacs.
-@end deffn
-
-@deffn Command nnus-browse-describe-briefly
-Display a one-line summary of @samp{*nnus-browse*} keys.
-@end deffn
-
-@deffn Command nnus-browse-describe-group
-Display the description of the group at point in @samp{*nnus-browse*}.
-With prefix argument REFRESH, dispatch a non-blocking background
-@code{LIST NEWSGROUPS} job and update asynchronously on completion.
-@end deffn
-
-@deffn Command nnus-browse-exit
-Exit @samp{*nnus-browse*} and return to @samp{*nnus-server*} or
-@samp{*nnus-group*}.
-@end deffn
-
-@deffn Command nnus-browse-filter
-Filter @samp{*nnus-browse*} groups by substring or wildcard PATTERN.
-@end deffn
-
-@deffn Command nnus-browse-mode
-Major mode for browsing available newsgroups on a server.  In addition
-to any hooks its parent mode @code{textui-mode} might have run, this
-mode runs the hook @code{nnus-browse-mode-hook}, as the final or
-penultimate step during initialization.  \@{nnus-browse-mode-map@}
-@end deffn
-
-@deffn Command nnus-browse-next-group
-Move point down ARG groups in @samp{*nnus-browse*}, stepping pages.
-@end deffn
-
-@deffn Command nnus-browse-next-page
-Advance to the next page in @samp{*nnus-browse*}.
-@end deffn
-
-@deffn Command nnus-browse-prev-group
-Move point up ARG groups in @samp{*nnus-browse*}, stepping pages.
-@end deffn
-
-@deffn Command nnus-browse-prev-page
-Move to the previous page in @samp{*nnus-browse*}.
-@end deffn
-
-@deffn Command nnus-browse-read-group
-Enter the browsed newsgroup at point in @samp{*nnus-summary*}.  Optional
-prefix argument ALL controls article selection.
-@end deffn
-
-@deffn Command nnus-browse-refresh
-Refresh the server active list and reload the current browse page.
-Dispatches a non-blocking background @code{LIST ACTIVE} job (honoring
-@code{nnus-ipc-remote-wait-policy}) and repaints in place on completion.
-@end deffn
-
-@deffn Command nnus-browse-select-group
-Select the browsed newsgroup at point in @samp{*nnus-summary*}.
-Optional prefix argument ALL controls article selection.
-@end deffn
-
-@deffn Command nnus-browse-toggle-subscription-at-point
-Toggle subscription for ARG groups starting at point in browse.
-@end deffn
-
-@deffn Command nnus-group-browse-foreign-server
-Browse a foreign read-only NNTP server at HOST, PORT, and TLS.  Opens
-@samp{*nnus-browse*} immediately with any cached rows and starts a
-non-blocking background @code{LIST ACTIVE} job (honoring
-@code{nnus-ipc-remote-wait-policy}).
+Optional prefix @var{arg} selects groups via process/prefix rules.
+Default binding: @kbd{C} (Group).
 @end deffn
 
 @deffn Command nnus-group-check-bogus-groups
 Check subscribed groups for bogus or removed server entries.  Reuses
 cached server active lists fresher than
 @code{nnus-server-bogus-cache-seconds} unless prefix argument
-FORCE-REFRESH is non-nil (in which case stale servers refresh via
-non-blocking background jobs).  Confirmation behavior is controlled by
-@code{nnus-server-bogus-confirm-policy}.
+@var{force-refresh} is non-@code{@code{nil}} (in which case stale
+servers refresh via non-blocking background jobs).  Confirmation
+behavior is controlled by @code{nnus-server-bogus-confirm-policy}.
+Default binding: @kbd{b} (Group).
+@end deffn
+
+@deffn Command nnus-group-clear-data
+Clear all user marks and read ranges in process/prefix groups.
+Optional prefix @var{arg} selects target groups via process/prefix
+rules.  Default binding: @kbd{M-c} (Group).  Prompts for confirmation
+unless @code{nnus-expert-user} is non-@code{nil}.
+@end deffn
+
+@deffn Command nnus-group-delete-group
+Delete the writable group or folder at point (@kbd{G @key{DEL}},
+@kbd{G <delete>}).  With prefix argument @var{force}, also delete
+non-empty folders and all their articles.  Prompts for double
+confirmation interactively; read-only NNTP, Feed, and built-in system
+groups are always rejected.  Dispatches @code{group.delete}
+asynchronously without blocking Emacs.  Default binding:
+@kbd{G @key{DEL}}, @kbd{G <delete>} (Group).  Signals
+@code{user-error} when required buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-group-describe-all-groups
+Fetch descriptions for all groups and display them.  With prefix
+argument @var{refresh}, dispatch a non-blocking background
+@code{LIST NEWSGROUPS} job and refresh @samp{*nnus-group*}
+asynchronously.  Default binding: @kbd{M-d} (Group).
+@end deffn
+
+@deffn Command nnus-group-describe-briefly
+Display a one-line summary of common group buffer commands.  Default
+binding: @kbd{?} (Group).
+@end deffn
+
+@deffn Command nnus-group-describe-group
+Display the description of the group at point.  With prefix argument
+@var{refresh}, force a non-blocking background @code{LIST NEWSGROUPS}
+refresh job and update when daemon events arrive.  Default binding:
+@kbd{H d}, @kbd{C-c C-d} (Group).  Signals @code{user-error} when
+required buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-group-description-apropos
+List groups whose names or descriptions match @var{regexp}.  Default
+binding: @kbd{A d}, @kbd{C-c C-M-a} (Group).
 @end deffn
 
 @deffn Command nnus-group-enter-server-mode
-Open the @samp{*nnus-server*} server management buffer.
+Open the @samp{*nnus-server*} server management buffer.  Default
+binding: @kbd{^} (Group).
+@end deffn
+
+@deffn Command nnus-group-exit
+Quit nnus, close all nnus buffers, and restore prior windows.  Default
+binding: @kbd{q} (Group).
+@end deffn
+
+@deffn Command nnus-group-expire-all-groups
+Run local cache expiry and compaction across all groups.  Submits an
+asynchronous background @code{expire.run} job in @command{nnusd} and
+returns immediately without blocking Emacs.  Default binding:
+@kbd{C-c C-M-x} (Group).
+@end deffn
+
+@deffn Command nnus-group-expire-articles
+Run local cache expiry and compaction on process/prefix groups.
+Optional prefix @var{arg} selects target groups via process/prefix
+rules.  Submits an asynchronous background @code{expire.run} job in
+@command{nnusd} and returns immediately without blocking Emacs.
+Default binding: @kbd{C-c C-x} (Group).
+@end deffn
+
+@deffn Command nnus-group-expunge-group
+Expunge deleted messages in the writable group at point.  On Maildir
+groups this unlinks trashed (@code{:2,...T}) files; on IMAP groups it
+submits an asynchronous background @code{EXPUNGE} job without blocking
+Emacs.  Default binding: @kbd{G x} (Group).  Signals @code{user-error}
+when required buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-group-find-new-groups
-Scan non-denied permanent NNTP and IMAP servers for new groups.  Starts
-non-blocking background active-list refresh jobs per server and
-refreshes open views as completion events arrive.
+Scan non-denied permanent NNTP and IMAP servers for new groups.
+Starts non-blocking background active-list refresh jobs per server and
+refreshes open views as completion events arrive.  Default binding:
+@kbd{F} (Group).
+@end deffn
+
+@deffn Command nnus-group-first-unread-group
+Move cursor to the first displayed group with unread articles.
+Default binding: @kbd{.} (Group).
+@end deffn
+
+@deffn Command nnus-group-get-new-news
+Request background overview sync for subscribed groups up to
+@var{level}.  Default binding: @kbd{g} (Group).
+@end deffn
+
+@deffn Command nnus-group-get-new-news-this-group
+Request background overview sync for @var{n} groups starting at point.
+Default binding: @kbd{M-g} (Group).  Signals @code{user-error} when
+required buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-group-jump-to-group
+Move cursor to newsgroup @var{group}, adding it to the list if needed.
+Default binding: @kbd{j} (Group).  Signals @code{user-error} when
+required buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-group-kill-all-zombies
+Kill all zombie groups (level 8) onto the daemon kill ring.  Default
+binding: @kbd{S z} (Group).
+@end deffn
+
+@deffn Command nnus-group-kill-group
+Kill process/prefix target groups (level 9) onto daemon kill ring.
+Optional prefix @var{arg} selects target groups via process/prefix
+rules.  Default binding: @kbd{C-k}, @kbd{S k} (Group).
+@end deffn
+
+@deffn Command nnus-group-kill-level
+Kill all groups currently at subscription @var{level}.  Default
+binding: @kbd{S C-k} (Group).
+@end deffn
+
+@deffn Command nnus-group-kill-region
+Kill groups in region @var{beg}..@var{end}, excluding the group at
+point.  Default binding: @kbd{C-w}, @kbd{S w} (Group).  Signals
+@code{user-error} when required buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-group-list-active
 Browse active groups from a configured server in @samp{*nnus-browse*}.
-With prefix argument REFRESH, re-fetch @code{LIST ACTIVE} from the
-server.
+With prefix argument @var{refresh}, re-fetch @code{LIST ACTIVE} from
+the server.  Default binding: @kbd{A A} (Group).  Signals
+@code{user-error} when required buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-group-list-all-groups
+List all groups with level up to @var{level}, including read groups.
+Default binding: @kbd{L}, @kbd{A u} (Group).
+@end deffn
+
+@deffn Command nnus-group-list-all-matching
+List all groups whose names match @var{regexp}.  Default binding:
+@kbd{A M} (Group).
+@end deffn
+
+@deffn Command nnus-group-list-dormant
+List all groups containing dormant articles.  Default binding:
+@kbd{A ?} (Group).
+@end deffn
+
+@deffn Command nnus-group-list-flush
+Remove groups matching the final key from the current group list.
+Optional prefix @var{arg} is forwarded to level-based selectors.
+Default binding: @kbd{A f !}, @kbd{A f ?}, @kbd{A f c} (Group).
+@end deffn
+
+@deffn Command nnus-group-list-groups
+List subscribed groups with unread articles up to @var{level}.
+Default binding: @kbd{l}, @kbd{A s} (Group).
+@end deffn
+
+@deffn Command nnus-group-list-killed
+List all killed newsgroups (level 9).  Default binding: @kbd{A k},
+@kbd{C-c C-l} (Group).
+@end deffn
+
+@deffn Command nnus-group-list-level
+List groups at subscription @var{level}.  With prefix argument
+@var{all}, include groups with zero unread articles.  Default binding:
+@kbd{A l} (Group).
+@end deffn
+
+@deffn Command nnus-group-list-limit
+Limit the current group list to groups matching the final key.
+Optional prefix @var{arg} is forwarded to level-based selectors.
+Default binding: @kbd{A / !}, @kbd{A / ?}, @kbd{A / c} (Group).
+@end deffn
+
+@deffn Command nnus-group-list-matching
+List groups with unread articles whose names match @var{regexp}.
+Default binding: @kbd{A m} (Group).
+@end deffn
+
+@deffn Command nnus-group-list-persistent
+List all groups containing persistent (@kbd{*}) articles.  Default
+binding: @kbd{A c} (Group).
+@end deffn
+
+@deffn Command nnus-group-list-plus
+Add groups matching the final key to the current group list.  Optional
+prefix @var{arg} is forwarded to level-based selectors.  Default
+binding: @kbd{A p !}, @kbd{A p ?}, @kbd{A p c} (Group).
+@end deffn
+
+@deffn Command nnus-group-list-ticked
+List all groups containing ticked articles.  Default binding:
+@kbd{A !} (Group).
+@end deffn
+
+@deffn Command nnus-group-list-zombies
+List all zombie newsgroups (level 8).  Default binding: @kbd{A z}
+(Group).
+@end deffn
+
+@deffn Command nnus-group-make-group
+Create a writable group or folder @var{name} on @var{server}.
+@var{server} defaults to @code{"local"} (or any configured writable
+Maildir or IMAP server).  With prefix argument (@kbd{C-u G m}), also
+prompt for subscription @var{level} (1..9, default 3).  Dispatches
+@code{group.create} asynchronously without blocking Emacs and
+refreshes @samp{*nnus-group*}.  Default binding: @kbd{G m} (Group).
+Signals @code{user-error} when required buffer context or input is
+missing.
+@end deffn
+
+@deffn Command nnus-group-make-rss-group
+Subscribe to an @acronym{RSS}, Atom, or @acronym{JSON} Feed group at
+@var{url}.  Accepts an @code{https://} or @code{http://} feed or
+website address (using @acronym{HTML} @code{<link rel="alternate">}
+discovery) or an explicit local @code{file://} path.  Uses the feed's
+discovered @code{<title>} by default; with prefix argument @kbd{C-u},
+prompts for an explicit group @var{name}.  Dispatches @code{feed.add}
+asynchronously and updates @samp{*nnus-group*} as polling completes.
+Default binding: @kbd{G R} (Group).  Signals @code{user-error} when
+@var{url} is empty.
+@end deffn
+
+@deffn Command nnus-group-mark-buffer
+Process-mark all currently displayed groups in @samp{*nnus-group*}.
+Default binding: @kbd{M b} (Group).
+@end deffn
+
+@deffn Command nnus-group-mark-group
+Add session process mark to @var{n} groups starting at point.  Default
+binding: @kbd{#}, @kbd{M m} (Group).
+@end deffn
+
+@deffn Command nnus-group-mark-regexp
+Process-mark all displayed groups whose names match @var{regexp}.
+Default binding: @kbd{M r} (Group).
+@end deffn
+
+@deffn Command nnus-group-mark-region
+Process-mark all displayed groups in the region @var{beg}..@var{end}.
+Default binding: @kbd{M w} (Group).
+@end deffn
+
+@deffn Command nnus-group-mode
+Enable the major mode for @samp{*nnus-group*}, derived from
+@code{textui-mode}.  Activates @code{nnus-group-mode-map} and runs
+@code{nnus-group-mode-hook}.
+@end deffn
+
+@deffn Command nnus-group-next-group
+Move cursor to the Nth next group without entering it.  Default
+binding: @kbd{N} (Group).  Accepts an optional numeric prefix argument
+@var{n} (default @code{1}).
+@end deffn
+
+@deffn Command nnus-group-next-unread-group
+Move cursor to the Nth next unread group without entering it.  Default
+binding: @kbd{n} (Group).  Accepts an optional numeric prefix argument
+@var{n} (default @code{1}).
+@end deffn
+
+@deffn Command nnus-group-next-unread-group-same-level
+Move cursor to the Nth next unread group at the current level.
+Default binding: @kbd{M-n} (Group).  Accepts an optional numeric
+prefix argument @var{n} (default @code{1}).  Signals @code{user-error}
+when required buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-group-open
+Connect to @command{nnusd} and open the @samp{*nnus-group*} buffer.
+With prefix argument @var{all-groups}, list all groups up to
+@code{nnus-group-default-level} including read groups.  Invoke
+interactively with @kbd{M-x nnus-group-open}.
+@end deffn
+
+@deffn Command nnus-group-prev-group
+Move cursor to the Nth previous group without entering it.  Default
+binding: @kbd{P} (Group).  Accepts an optional numeric prefix argument
+@var{n} (default @code{1}).
+@end deffn
+
+@deffn Command nnus-group-prev-unread-group
+Move cursor to the Nth previous unread group without entering it.
+Default binding: @kbd{p}, @kbd{@key{DEL}}, @kbd{<delete>} (Group).
+Accepts an optional numeric prefix argument @var{n} (default
+@code{1}).
+@end deffn
+
+@deffn Command nnus-group-prev-unread-group-same-level
+Move cursor to the Nth previous unread group at the current level.
+Default binding: @kbd{M-p} (Group).  Accepts an optional numeric
+prefix argument @var{n} (default @code{1}).  Signals @code{user-error}
+when required buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-group-quick-select-group
+Select the current group quickly, skipping extra hooks.  Optional
+prefix argument @var{all} selects read or N articles.  Default
+binding: @kbd{M-@key{RET}} (Group).  Signals @code{user-error} when
+required buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-group-quit
+Quit nnus immediately and restore prior windows.  Default binding:
+@kbd{Q} (Group).
+@end deffn
+
+@deffn Command nnus-group-read-ephemeral-group
+Open @var{group} on @var{server} as an ephemeral Summary view.  With
+prefix argument @var{all}, include already-read articles or select N
+articles.  Default binding: @kbd{G M} (Group).  Signals
+@code{user-error} when required buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-group-read-group
+Read news in the newsgroup at point.  Prefix argument @var{all}
+follows the same rules as @code{nnus-group-select-group}.  Unless
+@var{no-article} is non-@code{@code{nil}}, auto-select the first
+unread article when @code{nnus-summary-auto-select-first} is
+non-@code{@code{nil}}.  Default binding: @kbd{@key{SPC}} (Group).
+Signals @code{user-error} when required buffer context or input is
+missing.
+@end deffn
+
+@deffn Command nnus-group-rename-group
+Rename the writable group at point (or @var{gid}) to @var{new-name}.
+Read-only NNTP, Feed, and built-in system groups fail with an error by
+@command{nnusd}.  Dispatches @code{group.rename} asynchronously
+without blocking Emacs and refreshes @samp{*nnus-group*} on
+completion.  Default binding: @kbd{G r} (Group).  Signals
+@code{user-error} when required buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-group-restart
+Reconnect to @command{nnusd} and reload the current group listing.
+Default binding: @kbd{R} (Group).
+@end deffn
+
+@deffn Command nnus-group-save-newsrc
+Confirm that group state is persisted continuously in SQLite WAL.
+Default binding: @kbd{s} (Group).
+@end deffn
+
+@deffn Command nnus-group-select-group
+Select the newsgroup at point without auto-selecting an article.  With
+prefix argument @var{all}, include already-read articles; a positive
+numeric @var{all} fetches the latest N articles and a negative numeric
+@var{all} fetches the oldest N articles.  Default binding:
+@kbd{@key{RET}}, @kbd{=} (Group).  Signals @code{user-error} when
+required buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-group-select-group-ephemerally
+Select the current group ephemerally without updating marks.  Optional
+prefix argument @var{all} selects read or N articles.  Default
+binding: @kbd{C-M-<return>} (Group).  Signals @code{user-error} when
+required buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-group-set-current-level
+Set subscription @var{level} (1-9) on process/prefix target groups.
+Optional prefix @var{arg} selects target groups via process/prefix
+rules.  Default binding: @kbd{S l} (Group).
+@end deffn
+
+@deffn Command nnus-group-sort-groups
+Sort all groups using @code{nnus-group-default-sort}.  With prefix
+argument @var{reverse}, invert the sort order.  Default binding:
+@kbd{G S s}, @kbd{C-c C-s} (Group).
+@end deffn
+
+@deffn Command nnus-group-sort-groups-by-alphabet
+Sort all groups alphabetically by name (@var{reverse} with prefix).
+Default binding: @kbd{G S a} (Group).
+@end deffn
+
+@deffn Command nnus-group-sort-groups-by-level
+Sort all groups by subscription level (@var{reverse} with prefix).
+Default binding: @kbd{G S l} (Group).
+@end deffn
+
+@deffn Command nnus-group-sort-groups-by-method
+Sort all groups by server/method name (@var{reverse} with prefix).
+Default binding: @kbd{G S m} (Group).
+@end deffn
+
+@deffn Command nnus-group-sort-groups-by-rank
+Sort all groups by rank (@var{reverse} with prefix).  Default binding:
+@kbd{G S r} (Group).
+@end deffn
+
+@deffn Command nnus-group-sort-groups-by-real-name
+Sort all groups by unprefixed real name (@var{reverse} with prefix).
+Default binding: @kbd{G S n} (Group).
+@end deffn
+
+@deffn Command nnus-group-sort-groups-by-unread
+Sort all groups by unread count (@var{reverse} with prefix).  Default
+binding: @kbd{G S u} (Group).
+@end deffn
+
+@deffn Command nnus-group-sort-selected-groups
+Sort process/prefix target groups using
+@code{nnus-group-default-sort}.  Optional prefix @var{arg} selects
+target groups or reverses when raw.  Default binding: @kbd{G P s}
+(Group).
+@end deffn
+
+@deffn Command nnus-group-sort-selected-groups-by-alphabet
+Sort process/prefix target groups alphabetically with @var{arg}.
+Default binding: @kbd{G P a} (Group).
+@end deffn
+
+@deffn Command nnus-group-sort-selected-groups-by-level
+Sort process/prefix target groups by level with @var{arg}.  Default
+binding: @kbd{G P l} (Group).
+@end deffn
+
+@deffn Command nnus-group-sort-selected-groups-by-method
+Sort process/prefix target groups by server/method with @var{arg}.
+Default binding: @kbd{G P m} (Group).
+@end deffn
+
+@deffn Command nnus-group-sort-selected-groups-by-rank
+Sort process/prefix target groups by rank with @var{arg}.  Default
+binding: @kbd{G P r} (Group).
+@end deffn
+
+@deffn Command nnus-group-sort-selected-groups-by-real-name
+Sort process/prefix target groups by real name with @var{arg}.
+Default binding: @kbd{G P n} (Group).
+@end deffn
+
+@deffn Command nnus-group-sort-selected-groups-by-unread
+Sort process/prefix target groups by unread count with @var{arg}.
+Default binding: @kbd{G P u} (Group).
+@end deffn
+
+@deffn Command nnus-group-suspend
+Suspend nnus without closing @samp{*nnus-group*}.  Default binding:
+@kbd{z} (Group).
+@end deffn
+
+@deffn Command nnus-group-toggle-subscription
+Prompt for @var{group} and toggle its subscription level.  Default
+binding: @kbd{U}, @kbd{S s} (Group).  Follows Process/Prefix
+precedence: numeric prefix @var{n}, active region, @kbd{#} process
+marks, or item at point.
+@end deffn
+
+@deffn Command nnus-group-toggle-subscription-at-point
+Toggle subscription (levels 3 and 6) on process/prefix groups.
+Optional prefix @var{arg} selects groups via process/prefix rules.
+Default binding: @kbd{u}, @kbd{S t} (Group).
+@end deffn
+
+@deffn Command nnus-group-transpose-groups
+Move the current group up @var{n} places (down if @var{n} is
+negative).  Default binding: @kbd{C-x C-t} (Group).  Signals
+@code{user-error} when required buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-group-universal-argument
+Execute the next key command on all process/prefix target groups.
+Optional prefix @var{arg} selects target groups via process/prefix
+rules.  Default binding: @kbd{M-&} (Group).  Signals @code{user-error}
+when required buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-group-unmark-all-groups
+Clear all session process marks in @samp{*nnus-group*}.  Default
+binding: @kbd{M U} (Group).
+@end deffn
+
+@deffn Command nnus-group-unmark-group
+Remove session process mark from @var{n} groups starting at point.
+Default binding: @kbd{M u}, @kbd{M-#} (Group).
+@end deffn
+
+@deffn Command nnus-group-version
+Display the nnus version string in the echo area.  Default binding:
+@kbd{V}, @kbd{H v} (Group).
+@end deffn
+
+@deffn Command nnus-group-visible-select-group
+Select the current group without hiding already-read articles.
+Optional numeric prefix @var{all} limits to the N latest or oldest
+articles.  Default binding: @kbd{M-@key{SPC}} (Group).  Signals
+@code{user-error} when required buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-group-yank-group
+Yank @var{count} most recently killed groups before the current group.
+Default binding: @kbd{C-y}, @kbd{S y} (Group).
+@end deffn
+
+@deffn Command nnus-mouse-pick-group
+Select the newsgroup clicked by mouse @var{event}.  Default binding:
+@kbd{<mouse-2>} (Group).
+@end deffn
+
+@node CmdTop
+@section Topic Minor Mode Commands
+
+  Commands for creating, folding, reordering, and managing
+hierarchical group topics under @code{nnus-topic-mode}.
+
+@deffn Command nnus-topic-catchup-articles
+Catch up the topic subtree at point, or the group(s) at point.
+Optional prefix @var{arg} selects groups via process/prefix rules.
+Default binding: @kbd{c} (Topic).  Signals @code{user-error} when
+required buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-topic-copy-group
+Copy process/prefix target groups into another topic.  Optional prefix
+@var{arg} selects groups via process/prefix rules.  Default binding:
+@kbd{T c} (Topic).
+@end deffn
+
+@deffn Command nnus-topic-copy-matching
+Copy all groups whose names match @var{regexp} into a prompted topic.
+Default binding: @kbd{T C} (Topic).
+@end deffn
+
+@deffn Command nnus-topic-create-topic
+Create a new topic named @var{name} under the current topic.  With
+prefix argument @var{top-level}, create a top-level topic.  Default
+binding: @kbd{T n} (Topic).
+@end deffn
+
+@deffn Command nnus-topic-delete
+Delete the current topic, moving its children and groups to parent.
+Default binding: @kbd{T @key{DEL}}, @kbd{T <delete>} (Topic).
+@end deffn
+
+@deffn Command nnus-topic-expire-articles
+Expire local articles in the topic at point, or @var{n} groups.  With
+prefix argument @var{n} on a group row, expire @var{n} groups; starts
+an asynchronous background @code{expire.run} job in @command{nnusd}.
+Default binding: @kbd{C-c C-x} (Topic).  Signals @code{user-error}
+when required buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-topic-get-new-news-this-topic
+Sync the topic subtree at point, or @var{n} groups starting at point.
+Submits a non-blocking background @code{sync.now} job in
+@command{nnusd} and updates @samp{*nnus-group*} asynchronously as
+counts arrive.  Default binding: @kbd{M-g} (Topic).  Signals
+@code{user-error} when required buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-topic-goto-next-topic
+Move cursor to the Nth next visible topic header.  Default binding:
+@kbd{T M-n} (Topic).  Accepts an optional numeric prefix argument
+@var{n} (default @code{1}).
+@end deffn
+
+@deffn Command nnus-topic-goto-previous-topic
+Move cursor to the Nth previous visible topic header.  Default
+binding: @kbd{T M-p} (Topic).  Accepts an optional numeric prefix
+argument @var{n} (default @code{1}).
+@end deffn
+
+@deffn Command nnus-topic-hide-topic
+Fold (hide) the current topic.  With prefix argument @var{toggle},
+toggle its folded state instead.  Default binding: @kbd{T h} (Topic).
+@end deffn
+
+@deffn Command nnus-topic-indent
+Indent the current topic under its preceding sibling.  With prefix
+argument @var{unindent}, unindent to its grandparent instead.  Default
+binding: @kbd{@key{TAB}}, @kbd{<tab>}, @kbd{T @key{TAB}} (Topic).
+@end deffn
+
+@deffn Command nnus-topic-jump-to-topic
+Move point to topic @var{tid}, unfolding any collapsed ancestors.
+Default binding: @kbd{T j} (Topic).
+@end deffn
+
+@deffn Command nnus-topic-kill-group
+Kill group(s) at point, or kill/delete the topic at point.  Optional
+prefix @var{arg} selects groups via process/prefix rules.  Default
+binding: @kbd{C-k} (Topic).
+@end deffn
+
+@deffn Command nnus-topic-list-active
+List known groups organized by topics in @samp{*nnus-group*}.  With
+prefix argument @var{arg}, refresh server active lists first.  Default
+binding: @kbd{A T} (Topic).
+@end deffn
+
+@deffn Command nnus-topic-mark-topic
+Process-mark all displayed groups in the topic, or @var{n} groups.
+When point is on a topic header line (or invoked with @kbd{T #}), mark
+every displayed group in that topic subtree.  Default binding:
+@kbd{#}, @kbd{T #} (Topic).
+@end deffn
+
+@deffn Command nnus-topic-mode
+Toggle hierarchical topic folding in @samp{*nnus-group*}.  With prefix
+argument @var{arg}, enable the minor mode when positive and disable it
+otherwise.  Activates @code{nnus-topic-mode-map} and runs
+@code{nnus-topic-mode-hook}.
+@end deffn
+
+@deffn Command nnus-topic-move-group
+Move process/prefix target groups to a prompted topic.  Optional
+prefix @var{arg} selects groups via process/prefix rules.  Default
+binding: @kbd{T m} (Topic).
+@end deffn
+
+@deffn Command nnus-topic-move-matching
+Move all groups whose names match @var{regexp} into a prompted topic.
+Default binding: @kbd{T M} (Topic).
+@end deffn
+
+@deffn Command nnus-topic-read-group
+Toggle fold when on a topic header, or read the group at point.
+Optional prefix argument @var{all} is forwarded to
+@code{nnus-group-read-group}.  Default binding: @kbd{@key{SPC}}
+(Topic).
+@end deffn
+
+@deffn Command nnus-topic-remove-group
+Remove process/prefix target groups from the topic at point.  Optional
+prefix @var{arg} selects groups via process/prefix rules.  Default
+binding: @kbd{T D} (Topic).
+@end deffn
+
+@deffn Command nnus-topic-rename
+Rename the current topic to @var{new-name}.  Default binding:
+@kbd{T r} (Topic).
+@end deffn
+
+@deffn Command nnus-topic-select-group
+Toggle fold when on a topic header, or select the group at point.
+Optional prefix argument @var{all} is forwarded to
+@code{nnus-group-select-group}.  Default binding: @kbd{@key{RET}},
+@kbd{=} (Topic).
+@end deffn
+
+@deffn Command nnus-topic-show-topic
+Expand (show) the current topic.  Default binding: @kbd{T s} (Topic).
+@end deffn
+
+@deffn Command nnus-topic-sort-groups
+Sort groups in the current topic using @code{nnus-group-default-sort}.
+With prefix argument @var{reverse}, invert the sort order.  Default
+binding: @kbd{T S s} (Topic).
+@end deffn
+
+@deffn Command nnus-topic-sort-groups-by-alphabet
+Sort groups in the current topic alphabetically (@var{reverse}
+prefix).  Default binding: @kbd{T S a} (Topic).
+@end deffn
+
+@deffn Command nnus-topic-sort-groups-by-level
+Sort groups in the current topic by level (@var{reverse} prefix).
+Default binding: @kbd{T S l} (Topic).
+@end deffn
+
+@deffn Command nnus-topic-sort-groups-by-method
+Sort groups in the current topic by method (@var{reverse} prefix).
+Default binding: @kbd{T S m} (Topic).
+@end deffn
+
+@deffn Command nnus-topic-sort-groups-by-rank
+Sort groups in the current topic by rank (@var{reverse} prefix).
+Default binding: @kbd{T S r} (Topic).
+@end deffn
+
+@deffn Command nnus-topic-sort-groups-by-server
+Sort groups in the current topic by server (@var{reverse} prefix).
+Default binding: @kbd{T S e} (Topic).
+@end deffn
+
+@deffn Command nnus-topic-sort-groups-by-unread
+Sort groups in the current topic by unread count (@var{reverse}
+prefix).  Default binding: @kbd{T S u} (Topic).
+@end deffn
+
+@deffn Command nnus-topic-toggle-display-empty-topics
+Toggle display of empty topics in @samp{*nnus-group*}.  Default
+binding: @kbd{T H} (Topic).
+@end deffn
+
+@deffn Command nnus-topic-unindent
+Unindent the current topic by one level toward top level.  Default
+binding: @kbd{M-<tab>}, @kbd{C-M-i} (Topic).
+@end deffn
+
+@deffn Command nnus-topic-unmark-topic
+Remove process marks from all groups in the topic, or @var{n} groups.
+When point is on a topic header line (or invoked with @kbd{T M-#}),
+unmark every group in that topic subtree.  Default binding:
+@kbd{T M-#}, @kbd{M-#} (Topic).
+@end deffn
+
+@deffn Command nnus-topic-yank-group
+Yank @var{count} recently killed groups into the current topic.
+Default binding: @kbd{C-y} (Topic).
+@end deffn
+
+@node CmdSrv
+@section Server and Browse Buffer Commands
+
+  Commands for inspecting, opening, closing, editing, and browsing
+upstream servers in @samp{*nnus-server*} and @samp{*nnus-browse*}.
+
+@deffn Command nnus-browse-delete-group
+Delete the browsed writable group at point.  With prefix argument
+@var{force}, also delete non-empty folders and all their articles.
+Prompts for double confirmation interactively and dispatches
+@code{group.delete} asynchronously without blocking Emacs.  Default
+binding: @kbd{<delete>} (Browse).  Signals @code{user-error} when
+required buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-browse-describe-briefly
+Display a one-line summary of @samp{*nnus-browse*} keys.  Default
+binding: @kbd{?} (Browse).
+@end deffn
+
+@deffn Command nnus-browse-describe-group
+Display the description of the group at point in @samp{*nnus-browse*}.
+With prefix argument @var{refresh}, dispatch a non-blocking background
+@code{LIST NEWSGROUPS} job and update asynchronously on completion.
+Default binding: @kbd{d} (Browse).  Signals @code{user-error} when
+required buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-browse-exit
+Exit @samp{*nnus-browse*} and return to @samp{*nnus-server*} or
+@samp{*nnus-group*}.  Default binding: @kbd{q}, @kbd{Q}, @kbd{l}
+(Browse).
+@end deffn
+
+@deffn Command nnus-browse-filter
+Filter @samp{*nnus-browse*} groups by substring or wildcard
+@var{pattern}.  Default binding: @kbd{/} (Browse).
+@end deffn
+
+@deffn Command nnus-browse-mode
+Enable the major mode for @samp{*nnus-browse*}, derived from
+@code{textui-mode}.  Activates @code{nnus-browse-mode-map} and runs
+@code{nnus-browse-mode-hook}.
+@end deffn
+
+@deffn Command nnus-browse-next-group
+Move point down @var{arg} groups in @samp{*nnus-browse*}, stepping
+pages.  Default binding: @kbd{n}, @kbd{N}, @kbd{M-n} (Browse).
+@end deffn
+
+@deffn Command nnus-browse-next-page
+Advance to the next page in @samp{*nnus-browse*}.  Default binding:
+@kbd{]}, @kbd{>} (Browse).
+@end deffn
+
+@deffn Command nnus-browse-prev-group
+Move point up @var{arg} groups in @samp{*nnus-browse*}, stepping
+pages.  Default binding: @kbd{p}, @kbd{P}, @kbd{@key{DEL}} (Browse).
+@end deffn
+
+@deffn Command nnus-browse-prev-page
+Move to the previous page in @samp{*nnus-browse*}.  Default binding:
+@kbd{[}, @kbd{<} (Browse).
+@end deffn
+
+@deffn Command nnus-browse-read-group
+Enter the browsed newsgroup at point in @samp{*nnus-summary*}.
+Optional prefix argument @var{all} controls article selection.
+Default binding: @kbd{@key{SPC}} (Browse).
+@end deffn
+
+@deffn Command nnus-browse-refresh
+Refresh the server active list and reload the current browse page.
+Dispatches a non-blocking background @code{LIST ACTIVE} job (honoring
+@code{nnus-ipc-remote-wait-policy}) and repaints in place on
+completion.  Default binding: @kbd{g} (Browse).
+@end deffn
+
+@deffn Command nnus-browse-select-group
+Select the browsed newsgroup at point in @samp{*nnus-summary*}.
+Optional prefix argument @var{all} controls article selection.
+Default binding: @kbd{@key{RET}}, @kbd{=} (Browse).
+@end deffn
+
+@deffn Command nnus-browse-toggle-subscription-at-point
+Toggle subscription for @var{arg} groups starting at point in browse.
+Default binding: @kbd{u} (Browse).  Signals @code{user-error} when
+required buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-server-add-server
-Add a non-secret server definition NAME in @code{config.toml}.  HOST,
-PORT, TLS, COMPRESS, and AUTH-PROVIDER define the server without passing
-any passwords over IPC.
+Add a non-secret server definition @var{name} in @code{config.toml}.
+@var{host}, @var{port}, @var{tls}, @var{compress}, and
+@var{auth-provider} define the server without passing any passwords
+over IPC.  Default binding: @kbd{a} (Server).
 @end deffn
 
 @deffn Command nnus-server-close-all-servers
-Close all non-local servers.
+Close all non-local servers.  Default binding: @kbd{M-c} (Server).
 @end deffn
 
 @deffn Command nnus-server-close-server
-Close the server at point and evict its pooled connections.
+Close the server at point and evict its pooled connections.  Default
+binding: @kbd{C} (Server).
 @end deffn
 
 @deffn Command nnus-server-compact-server
-Run store maintenance for the server at point.
+Run store maintenance for the server at point.  Default binding:
+@kbd{z} (Server).
 @end deffn
 
 @deffn Command nnus-server-copy-server
-Copy the server definition at point to NEW-NAME in @code{config.toml}.
+Copy the server definition at point to @var{new-name} in
+@code{config.toml}.  Default binding: @kbd{c} (Server).
 @end deffn
 
 @deffn Command nnus-server-deny-server
-Mark the server at point denied so nnus will not open it.
+Mark the server at point denied so nnus will not open it.  Default
+binding: @kbd{D} (Server).
 @end deffn
 
 @deffn Command nnus-server-edit-server
 Open @code{config.toml} positioned at the server definition at point.
 Saving the file automatically invokes @code{server.reload} in
-@code{nnusd}.
+@command{nnusd}.  Default binding: @kbd{e} (Server).  Signals
+@code{user-error} when required buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-server-exit
-Exit @samp{*nnus-server*} and return to @samp{*nnus-group*}.
+Exit @samp{*nnus-server*} and return to @samp{*nnus-group*}.  Default
+binding: @kbd{q} (Server).
 @end deffn
 
 @deffn Command nnus-server-kill-server
 Remove the server at point from @code{config.toml} and push to kill
-ring.
+ring.  Default binding: @kbd{k} (Server).
 @end deffn
 
 @deffn Command nnus-server-list-servers
-Refresh the server list in @samp{*nnus-server*}.
+Refresh the server list in @samp{*nnus-server*}.  Default binding:
+@kbd{l} (Server).
 @end deffn
 
 @deffn Command nnus-server-mode
-Major mode for managing nnus upstream servers.  In addition to any hooks
-its parent mode @code{textui-mode} might have run, this mode runs the
-hook @code{nnus-server-mode-hook}, as the final or penultimate step
-during initialization.  \@{nnus-server-mode-map@}
+Enable the major mode for @samp{*nnus-server*}, derived from
+@code{textui-mode}.  Activates @code{nnus-server-mode-map} and runs
+@code{nnus-server-mode-hook}.
 @end deffn
 
 @deffn Command nnus-server-next-server
-Move point down ARG server rows in @samp{*nnus-server*}.
+Move point down @var{arg} server rows in @samp{*nnus-server*}.
+Default binding: @kbd{n} (Server).
 @end deffn
 
 @deffn Command nnus-server-offline-server
-Set the server at point offline so nnus skips network I/O.
+Set the server at point offline so nnus skips network I/O.  Default
+binding: @kbd{L} (Server).
 @end deffn
 
 @deffn Command nnus-server-open-all-servers
 Open all non-local permanent servers.  Starts non-blocking background
 probe jobs per server and refreshes @samp{*nnus-server*} in place as
-@code{server.state} events arrive.
+@code{server.state} events arrive.  Default binding: @kbd{M-o}
+(Server).
 @end deffn
 
 @deffn Command nnus-server-open-server
-Open the server at point and probe its capabilities.  Clears offline or
-denied state and starts a non-blocking background probe job, updating
-@samp{*nnus-server*} when @code{server.state} arrives.
+Open the server at point and probe its capabilities.  Clears offline
+or denied state and starts a non-blocking background probe job,
+updating @samp{*nnus-server*} when @code{server.state} arrives.
+Default binding: @kbd{O} (Server).
 @end deffn
 
 @deffn Command nnus-server-pick-server
-Select and browse the server clicked by mouse EVENT.
+Select and browse the server clicked by mouse @var{event}.  Default
+binding: @kbd{<mouse-2>} (Server).
 @end deffn
 
 @deffn Command nnus-server-prev-server
-Move point up ARG server rows in @samp{*nnus-server*}.
+Move point up @var{arg} server rows in @samp{*nnus-server*}.  Default
+binding: @kbd{p} (Server).
 @end deffn
 
 @deffn Command nnus-server-read-server
 Browse newsgroups on the server at point in @samp{*nnus-browse*}.
+Default binding: @kbd{@key{RET}} (Server).
 @end deffn
 
 @deffn Command nnus-server-read-server-in-server-buffer
-Browse newsgroups on the server at point.
+Browse newsgroups on the server at point.  Default binding:
+@kbd{@key{SPC}} (Server).
 @end deffn
 
 @deffn Command nnus-server-regenerate-server
 Refresh the active group list of the server at point.  Submits a
-non-blocking background @code{LIST ACTIVE} job and updates server counts
-asynchronously upon completion.
+non-blocking background @code{LIST ACTIVE} job and updates server
+counts asynchronously upon completion.  Default binding: @kbd{g}
+(Server).
 @end deffn
 
 @deffn Command nnus-server-remove-denials
-Clear denied status from all denied servers.
+Clear denied status from all denied servers.  Default binding: @kbd{R}
+(Server).
 @end deffn
 
 @deffn Command nnus-server-scan-server
 Scan subscribed groups on the server at point via @code{sync.now}.
-Dispatches a non-blocking background overview sync job in @code{nnusd}.
+Dispatches a non-blocking background overview sync job in
+@command{nnusd}.  Default binding: @kbd{s} (Server).
 @end deffn
 
 @deffn Command nnus-server-show-server
 Display the redacted configuration and capabilities of server.
+Default binding: @kbd{S} (Server).
 @end deffn
 
 @deffn Command nnus-server-yank-server
 Restore the most recently killed server into @code{config.toml}.
+Default binding: @kbd{y} (Server).  Signals @code{user-error} when
+required buffer context or input is missing.
 @end deffn
 
-@subheading Commands in @file{nnus-summary.el}
+@node CmdSum
+@section Summary Buffer Commands
+
+  Commands for navigating, marking, limiting, threading, sorting,
+transferring, and referring articles in @samp{*nnus-summary*}.
 
 @deffn Command nnus-cache-enter-article
-Persist the next N (or process-marked) articles (@code{*}).
+Persist the next @var{n} (or process-marked) articles.  Default
+binding: @kbd{*} (Summary).
 @end deffn
 
 @deffn Command nnus-cache-remove-article
-Remove the next N (or process-marked) articles from persistent
-(@code{M-*}).
-@end deffn
-
-@deffn Command nnus-mouse-pick-article
-Select the Summary article clicked by mouse EVENT.
+Remove the next @var{n} (or process-marked) articles from persistent.
+Default binding: @kbd{M-*} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-beginning-of-article
-Scroll the displayed article to its beginning.
+Scroll the displayed article to its beginning.  Default binding:
+@kbd{<}, @kbd{A b}, @kbd{A <} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-beginning-of-buffer
-Jump to the first article in the Summary snapshot.
+Jump to the first article in the Summary snapshot.  Default binding:
+@kbd{<remap> <beginning-of-buffer>} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-best-unread-article
 Select the highest-scoring unread article in @samp{*nnus-summary*}.
+Default binding: @kbd{,}, @kbd{G b} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-browse-url
 Scan the displayed article for URLs and browse the chosen link.  With
-prefix argument SECONDARY, open with
-@code{browse-url-secondary-browser-function}.
+prefix argument @var{secondary}, open with
+@code{browse-url-secondary-browser-function}.  Default binding:
+@kbd{w}, @kbd{A w} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-button-backward
 Move point in @samp{*nnus-article*} to the Nth previous button.
+Default binding: @kbd{<backtab>}, @kbd{A <backtab>} (Summary).
+Accepts an optional numeric prefix argument @var{n} (default
+@code{1}).  Signals @code{user-error} when required buffer context or
+input is missing.
 @end deffn
 
 @deffn Command nnus-summary-button-forward
-Move point in @samp{*nnus-article*} to the Nth next button.
+Move point in @samp{*nnus-article*} to the Nth next button.  Default
+binding: @kbd{@key{TAB}}, @kbd{A @key{TAB}} (Summary).  Accepts an
+optional numeric prefix argument @var{n} (default @code{1}).  Signals
+@code{user-error} when required buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-caesar-message
 Rotate the current article with a Caesar cipher.  Defaults to ROT13;
-optional numeric prefix ARG sets the shift.
+optional numeric prefix @var{arg} sets the shift.  Default binding:
+@kbd{C-c C-r}, @kbd{W r} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-catchup
 Asynchronously mark unread articles in the Summary view as read.  With
-prefix argument ALL, also mark ticked and dormant articles as read.
-When QUIETLY is non-nil or @code{nnus-summary-confirm-catchup} is nil,
-skip confirmation.  Submits a non-blocking @code{marks.apply} request
-and returns non-nil when dispatched, or nil if canceled.
+prefix argument @var{all}, also mark ticked and dormant articles as
+read.  When @var{quietly} is non-@code{@code{nil}} or
+@code{nnus-summary-confirm-catchup} is @code{nil}, skip confirmation.
+Submits a non-blocking @code{marks.apply} request and returns
+non-@code{@code{nil}} when dispatched, or @code{nil} if canceled.
+Default binding: @kbd{M C} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-catchup-all
 Asynchronously mark all articles in the Summary view as read.  When
-QUIETLY is non-nil, skip confirmation.  Returns non-nil when the
-non-blocking @code{marks.apply} request is dispatched.
+@var{quietly} is non-@code{@code{nil}}, skip confirmation.  Returns
+non-@code{@code{nil}} when the non-blocking @code{marks.apply} request
+is dispatched.  Default binding: @kbd{M C-c} (Summary).  Accepts an
+optional prefix argument @var{arg} to modify scope or behavior.
 @end deffn
 
 @deffn Command nnus-summary-catchup-all-and-exit
-Asynchronously mark all articles read, then exit Summary.  When QUIETLY
-is non-nil, skip confirmation.  Exits non-blockingly once the
-@code{marks.apply} request finishes.
+Asynchronously mark all articles read, then exit Summary.  When
+@var{quietly} is non-@code{@code{nil}}, skip confirmation.  Exits
+non-blockingly once the @code{marks.apply} request finishes.  Default
+binding: @kbd{Z C} (Summary).  Accepts an optional prefix argument
+@var{arg} to modify scope or behavior.
 @end deffn
 
 @deffn Command nnus-summary-catchup-and-exit
 Asynchronously mark unread articles read, then exit Summary.  With
-prefix argument ALL, mark ticked and dormant articles too.  When QUIETLY
-is non-nil, skip confirmation.  Exits the Summary buffer non-blockingly
-once the @code{marks.apply} request finishes.
+prefix argument @var{all}, mark ticked and dormant articles too.  When
+@var{quietly} is non-@code{@code{nil}}, skip confirmation.  Exits the
+Summary buffer non-blockingly once the @code{marks.apply} request
+finishes.  Default binding: @kbd{c}, @kbd{Z c} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-catchup-and-goto-next-group
-Asynchronously catch up current group and open next unread group.  With
-prefix argument ALL, mark ticked and dormant articles too.  Navigates
-non-blockingly once the @code{marks.apply} request finishes.
+Asynchronously catch up current group and open next unread group.
+With prefix argument @var{all}, mark ticked and dormant articles too.
+Navigates non-blockingly once the @code{marks.apply} request finishes.
+Default binding: @kbd{Z n} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-catchup-and-goto-prev-group
 Asynchronously catch up current group and open previous unread group.
-With prefix argument ALL, mark ticked and dormant articles too.
+With prefix argument @var{all}, mark ticked and dormant articles too.
 Navigates non-blockingly once the @code{marks.apply} request finishes.
+Default binding: @kbd{Z p} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-catchup-from-here
 Asynchronously mark unread articles from point to end as read.  With
-prefix argument ALL, also mark ticked and dormant articles.  Runs
-non-blocking via @code{marks.apply} and updates visible rows on
-completion.
+prefix argument @var{all}, also mark ticked and dormant articles.
+Runs non-blocking via @code{marks.apply} and updates visible rows on
+completion.  Default binding: @kbd{M h} (Summary).  Signals
+@code{user-error} when required buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-catchup-to-here
 Asynchronously mark unread articles before point as read.  With prefix
-argument ALL, also mark ticked and dormant articles.  Runs non-blocking
-via @code{marks.apply} and updates visible rows on completion.
+argument @var{all}, also mark ticked and dormant articles.  Runs
+non-blocking via @code{marks.apply} and updates visible rows on
+completion.  Default binding: @kbd{M H} (Summary).  Signals
+@code{user-error} when required buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-clear-mark-backward
-Clear primary marks from N articles backward.
+Clear primary marks from @var{n} articles backward.  Default binding:
+@kbd{M-U} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-clear-mark-forward
-Clear primary marks from N articles forward (backward if negative).
+Clear primary marks from @var{n} articles forward (backward if
+negative).  Default binding: @kbd{M c}, @kbd{M @key{SPC}}, @kbd{M-u}
+(Summary).
 @end deffn
 
 @deffn Command nnus-summary-copy-article
-Copy Process/Prefix target articles to TO-GROUP (@code{B c}).  Prefix
-argument N follows Gnus Process/Prefix rules (positive copies N next
-articles, negative copies N previous, nil uses @code{#} process marks or
-current article).  Dispatches @code{article.copy} asynchronously without
-blocking Emacs.
+Copy Process/Prefix target articles to @var{to-group}.  Prefix
+argument @var{n} follows Process/Prefix precedence (positive selects
+next @var{n}, negative selects previous @var{n}, @code{nil} uses
+@kbd{#} process marks or point).  Dispatches @code{article.copy}
+asynchronously without blocking Emacs.  Default binding: @kbd{B c}
+(Summary).
 @end deffn
 
 @deffn Command nnus-summary-create-article
-Create a new RFC 5322 article in the current writable group
-(@code{B I}).  Interactively opens @samp{*nnus-create-article*} in
+Create a new RFC 5322 article in the current writable group.
+Interactively opens @samp{*nnus-create-article*} in
 @code{nnus-summary-create-mode}, where
-\<nnus-summary-create-mode-map>\[nnus-summary-create-submit] submits via
-asynchronous @code{article.copy} without blocking Emacs and
-\[nnus-summary-create-cancel] cancels.  When RAW-TEXT is passed
-programmatically, submits RAW-TEXT directly as an asynchronous unibyte
-blob.
+\<nnus-summary-create-mode-map>\[nnus-summary-create-submit] submits
+via asynchronous @code{article.copy} without blocking Emacs and
+\[nnus-summary-create-cancel] cancels.  When @var{raw-text} is passed
+programmatically, submits @var{raw-text} directly as an asynchronous
+unibyte blob.  Default binding: @kbd{B I} (Summary).  Signals
+@code{user-error} when required buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-create-cancel
-Cancel temporary @code{B I} article creation and kill the buffer.
+Cancel temporary @kbd{B I} article creation and kill the buffer.
+Invoke interactively with @kbd{M-x nnus-summary-create-cancel}.
 @end deffn
 
 @deffn Command nnus-summary-create-mode
-Lightweight major mode for creating a raw RFC 5322 article (@code{B I}).
-Use \<nnus-summary-create-mode-map>\[nnus-summary-create-submit] to
-submit the message asynchronously to the target writable group, or
-\[nnus-summary-create-cancel] to abort.  In addition to any hooks its
-parent mode @code{text-mode} might have run, this mode runs the hook
-@code{nnus-summary-create-mode-hook}, as the final or penultimate step
-during initialization.
+Enable the temporary major mode for composing a local article created
+via @kbd{B I}, derived from @code{text-mode}.  Activates
+@code{nnus-summary-create-mode-map} (@kbd{C-c C-c} submits,
+@kbd{C-c C-k} cancels) and runs @code{nnus-summary-create-mode-hook}.
 @end deffn
 
 @deffn Command nnus-summary-create-submit
-Submit the temporary @code{B I} article buffer asynchronously.
+Submit the temporary @kbd{B I} article buffer asynchronously.  Invoke
+interactively with @kbd{M-x nnus-summary-create-submit}.  Signals
+@code{user-error} when required buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-crosspost-article
-Crosspost Process/Prefix target articles into TO-GROUP (@code{B B}).
-Prefix argument N follows Gnus Process/Prefix rules.  Adds the target
-articles to TO-GROUP sharing the same canonical article record and
-delivers asynchronously via @code{article.copy} without blocking Emacs.
+Crosspost Process/Prefix target articles to @var{to-group}.  Prefix
+argument @var{n} follows Process/Prefix precedence (@kbd{#} process
+marks or current article when omitted).  Dispatches
+@code{article.copy} with @code{crosspost} enabled asynchronously
+without blocking Emacs.  Default binding: @kbd{B B} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-delete-article
-Delete Process/Prefix target articles in a writable group
-(@kbd{B @key{DEL}}).  Prefix argument N follows Gnus Process/Prefix
-rules (positive deletes N next articles, negative deletes N previous,
-nil uses @code{#} process marks or current article).  Prompts for
-confirmation unless @code{nnus-expert-user} is non-nil and dispatches
-@code{article.delete} asynchronously without blocking Emacs.
+Delete Process/Prefix target articles from a writable group.  Prefix
+argument @var{n} follows Process/Prefix precedence (@kbd{#} process
+marks or current article when omitted).  Dispatches
+@code{article.delete} asynchronously and queues backend removal via
+@code{sync_oplog}; rejects read-only servers.  Default binding:
+@kbd{B @key{DEL}} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-describe-briefly
-Display a brief summary of @samp{*nnus-summary*} keybindings.
+Display a brief summary of @samp{*nnus-summary*} keybindings.  Default
+binding: @kbd{H h} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-describe-group
 Describe the current newsgroup in the echo area.  With prefix argument
-REFRESH, dispatch a non-blocking background @code{LIST NEWSGROUPS} job
-and display the result when it completes.
+@var{refresh}, dispatch a non-blocking background
+@code{LIST NEWSGROUPS} job and display the result when it completes.
+Default binding: @kbd{H d}, @kbd{C-c C-d} (Summary).  Signals
+@code{user-error} when required buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-display-buttonized
-Display @samp{*nnus-article*} fully MIME-buttonized (@code{K b}).  With
-prefix argument SHOW-ALL-PARTS, also expand all branches of
-@code{multipart/alternative}.
+Display @samp{*nnus-article*} fully MIME-buttonized.  With prefix
+argument @var{show-all-parts}, also expand all branches of
+@code{multipart/alternative}.  Default binding: @kbd{K b} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-down-thread
-Move down N child levels in the current thread (@code{T d}).  If N is
+Move down @var{n} child levels in the current thread.  If @var{n} is
 negative, move up parent levels instead.  Returns the unfulfilled step
-count.
+count.  Default binding: @kbd{T d} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-end-of-article
-Scroll the displayed article to its end.
+Scroll the displayed article to its end.  Default binding: @kbd{>},
+@kbd{A e}, @kbd{A >} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-end-of-buffer
-Jump to the last article in the Summary snapshot.
+Jump to the last article in the Summary snapshot.  Default binding:
+@kbd{<remap> <end-of-buffer>} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-execute-command
-Find articles whose HEADER matches REGEXP and run command KEYS.  With
-prefix argument BACKWARD, iterate matches in reverse order.
+Find articles whose @var{header} matches @var{regexp} and run command
+@var{keys}.  With prefix argument @var{backward}, iterate matches in
+reverse order.  Default binding: @kbd{&} (Summary).  Signals
+@code{user-error} when required buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-exit
 Exit @samp{*nnus-summary*}, merging seen marks and returning to group
-list.
+list.  Default binding: @kbd{q}, @kbd{Z Z}, @kbd{Z Q} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-exit-no-update
 Exit @samp{*nnus-summary*} without updating @code{mark[seen]}.
+Default binding: @kbd{Q}, @kbd{Z E} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-expand-window
 Toggle @samp{*nnus-summary*} taking up the full Emacs frame.  With
-prefix argument ARG, restore the split role layout.
+prefix argument @var{arg}, restore the split role layout.  Default
+binding: @kbd{=} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-expire-articles
-Run local cache expiry and compaction for the current group
-(@code{B e}).
+Run local cache expiry and compaction for the current group.  Default
+binding: @kbd{B e} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-expire-articles-now
-Immediately expire @code{E}-marked local articles in this group
-(@code{B C-M-e}).
+Immediately expire @kbd{E}-marked local articles in this group.
+Default binding: @kbd{B C-M-e} (Summary).  Prompts for confirmation
+unless @code{nnus-expert-user} is non-@code{nil}.
 @end deffn
 
 @deffn Command nnus-summary-expire-thread
-Mark all articles in the current subthread as expirable (@code{T E}).
+Mark all articles in the current subthread as expirable.  Default
+binding: @kbd{T E} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-first-unread-article
-Select the first unread article in @samp{*nnus-summary*}.
+Select the first unread article in @samp{*nnus-summary*}.  Default
+binding: @kbd{.}, @kbd{G f} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-goto-article
-Jump to ARTICLE (number, negative @code{aid}, or Message-ID) and
-display.  With prefix argument ALL-HEADERS, show all RFC 5322 headers.
+Jump to @var{article} (number, negative @code{aid}, or Message-ID) and
+display.  With prefix argument @var{all-headers}, show all RFC 5322
+headers.  Default binding: @kbd{j}, @kbd{G j} (Summary).  Signals
+@code{user-error} when required buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-goto-last-article
-Jump to and display the previously selected article.
+Jump to and display the previously selected article.  Default binding:
+@kbd{l}, @kbd{G l} (Summary).  Signals @code{user-error} when required
+buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-goto-subject
-Move point to ARTICLE (article number or @code{aid}) in
-@samp{*nnus-summary*}.
+Move point to @var{article} (article number or @code{aid}) in
+@samp{*nnus-summary*}.  Default binding: @kbd{G g} (Summary).  Signals
+@code{user-error} when required buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-hide-all-threads
-Collapse all top-level threads that have children (@code{T H}).
+Collapse all top-level threads that have children.  Default binding:
+@kbd{T H} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-hide-thread
-Collapse the subthread rooted at the current article (@code{T h}).
+Collapse the subthread rooted at the current article.  Default
+binding: @kbd{T h}, @kbd{C-M-h} (Summary).  Signals @code{user-error}
+when required buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-idna-message
-Toggle decoding IDNA (@code{xn--}) domains in current article
-(@code{W i}).  With prefix ARG, positive enables and non-positive
-disables.
+Toggle decoding IDNA (@code{xn--}) domains in current article.  With
+prefix @var{arg}, positive enables and non-positive disables.  Default
+binding: @kbd{W i} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-import-article
-Import an RFC 5322 FILE into the current writable group (@code{B i}).
+Import an RFC 5322 @var{file} into the current writable group.
 Dispatches @code{article.copy} with @code{:import_file} asynchronously
 without blocking Emacs and refreshes @samp{*nnus-summary*} when the
-import lands.
+import lands.  Default binding: @kbd{B i} (Summary).  Signals
+@code{user-error} when required buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-insert-cached-articles
-Insert all persistent (@code{*}) articles for this group (@code{Y c}).
+Insert all persistent (@kbd{*}) articles for this group.  Default
+binding: @kbd{Y c} (Summary).  Signals @code{user-error} when required
+buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-insert-dormant-articles
 Insert all dormant articles for this group into @samp{*nnus-summary*}.
+Default binding: @kbd{Y d} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-insert-new-articles
-Insert newly arrived articles into @samp{*nnus-summary*} (@code{/ N}).
-Adopts locally synced new articles immediately; if none are queued on a
-remote NNTP server, starts a non-blocking background sync.
+Insert newly arrived articles into @samp{*nnus-summary*}.  Adopts
+locally synced new articles immediately; if none are queued on a
+remote NNTP server, starts a non-blocking background sync.  Default
+binding: @kbd{/ N} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-insert-old-articles
-Insert older or already-read articles from this group (@code{/ o}).
-With numeric prefix ALL, insert that many newest older articles.  With
-non-numeric prefix ALL (@code{C-u}), insert all older articles without
-prompting.  Otherwise prompt when more than
-@code{nnus-summary-large-group-threshold} older articles are available.
+Insert older or already-read articles from this group.  With numeric
+prefix @var{all}, insert that many newest older articles.  With
+non-numeric prefix @var{all} (@kbd{C-u}), insert all older articles
+without prompting.  Otherwise prompt when more than
+@code{nnus-summary-large-group-threshold} older articles are
+available.  Default binding: @kbd{/ o} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-insert-ticked-articles
 Insert all ticked articles for this group into @samp{*nnus-summary*}.
+Default binding: @kbd{Y t} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-invert-processable
-Invert @code{#} process marks across all articles in this Summary view.
+Invert @kbd{#} process marks across all articles in this Summary view.
+Default binding: @kbd{M P i} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-isearch-article
 Run incremental forward search inside @samp{*nnus-article*}.  With
-prefix argument REGEXP-P, use @code{isearch-forward-regexp}.
+prefix argument @var{regexp-p}, use @code{isearch-forward-regexp}.
+Default binding: @kbd{s}, @kbd{A s} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-kill-process-mark
-Push the current @code{#} process mark set onto the stack and clear it.
+Push the current @kbd{#} process mark set onto the stack and clear it.
+Default binding: @kbd{M P k} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-kill-same-subject
 Mark articles with the same normalized subject as read.  With positive
-prefix UNMARK, clear their primary marks instead.  With negative prefix
-UNMARK, tick them instead.
+prefix @var{unmark}, clear their primary marks instead.  With negative
+prefix @var{unmark}, tick them instead.  Default binding: @kbd{C-k},
+@kbd{M K} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-kill-same-subject-and-select
 Mark articles with the same subject as read and select next unread.
-With positive UNMARK, clear marks; with negative UNMARK, tick them.
+With positive @var{unmark}, clear marks; with negative @var{unmark},
+tick them.  Default binding: @kbd{k}, @kbd{M k} (Summary).  Accepts an
+optional prefix argument @var{arg} to modify scope or behavior.
 @end deffn
 
 @deffn Command nnus-summary-kill-thread
-Mark all articles in the current subthread.  Without prefix UNMARK, mark
-the subthread killed (@code{K}) and move to the next unread article.
-With positive prefix, clear marks to unread; with zero prefix, mark
-expirable (@code{E}) and advance to next unread; with negative prefix,
-tick (@code{!}) the subthread.  Honors
-@code{nnus-summary-hide-killed-threads}.
+Mark all articles in the current subthread.  Without prefix
+@var{unmark}, mark the subthread killed (@kbd{K}) and move to the next
+unread article.  With positive prefix, clear marks to unread; with
+zero prefix, mark expirable (@kbd{E}) and advance to next unread; with
+negative prefix, tick (@kbd{!}) the subthread.  Honors
+@code{nnus-summary-hide-killed-threads}.  Default binding: @kbd{T k},
+@kbd{C-M-k} (Summary).  Signals @code{user-error} when required buffer
+context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-limit-exclude-childless-dormant
-Hide dormant (@code{?}) articles that have no visible children.
+Hide dormant (@kbd{?}) articles that have no visible children.
+Default binding: @kbd{/ c} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-limit-exclude-dormant
-Hide all dormant (@code{?}) articles in @samp{*nnus-summary*}.
+Hide all dormant (@kbd{?}) articles in @samp{*nnus-summary*}.  Default
+binding: @kbd{/ d} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-limit-exclude-marks
-Exclude articles in @samp{*nnus-summary*} marked with any char in MARKS.
-MARKS is a string of mark characters such as "DK".
+Exclude articles in @samp{*nnus-summary*} marked with any char in
+@var{marks}.  @var{marks} is a string of mark characters such as "DK".
+Default binding: @kbd{/ M} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-limit-include-cached
-Limit @samp{*nnus-summary*} to persistent (@code{*}) articles
-(@code{/ *}).
+Limit @samp{*nnus-summary*} to persistent (@kbd{*}) articles.  Default
+binding: @kbd{/ *} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-limit-include-dormant
-Display hidden dormant (@code{?}) articles from this view's base set.
+Display hidden dormant (@kbd{?}) articles from this view's base set.
+Default binding: @kbd{/ D} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-limit-include-thread
-Include hidden articles belonging to the current article's thread.  Also
-includes hidden articles in the view's base set sharing the same
-simplified subject, pushing a single limit frame.  With prefix argument
-THREAD-ONLY, restrict @samp{*nnus-summary*} strictly to that thread.
+Include hidden articles belonging to the current article's thread.
+Also includes hidden articles in the view's base set sharing the same
+simplified subject, pushing a single limit frame.  With prefix
+argument @var{thread-only}, restrict @samp{*nnus-summary*} strictly to
+that thread.  Default binding: @kbd{/ T} (Summary).  Signals
+@code{user-error} when required buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-limit-mark-excluded-as-read
-Mark all unread articles excluded by active limits as read (@code{/ C}).
-By default, skips excluded ticked (@code{!}) and dormant (@code{?})
-articles.  With prefix argument ALL, mark excluded ticked and dormant
-articles read as well.
+Mark all unread articles excluded by active limits as read.  By
+default, skips excluded ticked (@kbd{!}) and dormant (@kbd{?})
+articles.  With prefix argument @var{all}, mark excluded ticked and
+dormant articles read as well.  Default binding: @kbd{/ C} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-limit-to-address
-Limit @samp{*nnus-summary*} to articles matching ADDRESS in From/To/Cc.
-When NOT-MATCHING (prefix argument) is non-nil, exclude matches.
-Articles without stored @code{To}/@code{Cc} extra headers still match
-@code{From} and are reported as unknown.
+Limit @samp{*nnus-summary*} to articles matching @var{address} in
+From/To/Cc.  When @var{not-matching} (prefix argument) is
+non-@code{@code{nil}}, exclude matches.  Articles without stored
+@code{To}/@code{Cc} extra headers still match @code{From} and are
+reported as unknown.  Default binding: @kbd{/ A} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-limit-to-age
-Limit @samp{*nnus-summary*} to articles older than (or equal) AGE days.
-Days are counted from local midnight to midnight, where today counts as
-day one.  With prefix argument YOUNGER-P, limit to articles strictly
-younger than AGE days.
+Limit @samp{*nnus-summary*} to articles older than (or equal)
+@var{age} days.  Days are counted from local midnight to midnight,
+where today counts as day one.  With prefix argument @var{younger-p},
+limit to articles strictly younger than @var{age} days.  Default
+binding: @kbd{/ t} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-limit-to-articles
-Limit @samp{*nnus-summary*} to Process/Prefix target articles N.  With
-numeric prefix N, limit to the next (or previous) N articles.  Without a
-prefix, limit to the @code{#} process-marked articles (clearing process
-marks), or the current article if none are marked.
+Limit @samp{*nnus-summary*} to Process/Prefix target articles @var{n}.
+With numeric prefix @var{n}, limit to the next (or previous) @var{n}
+articles.  Without a prefix, limit to the @kbd{#} process-marked
+articles (clearing process marks), or the current article if none are
+marked.  Default binding: @kbd{/ n} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-limit-to-author
-Limit @samp{*nnus-summary*} to articles whose From matches FROM.  When
-NOT-MATCHING (prefix argument) is non-nil, exclude matches.
+Limit @samp{*nnus-summary*} to articles whose From matches @var{from}.
+When @var{not-matching} (prefix argument) is non-@code{@code{nil}},
+exclude matches.  Default binding: @kbd{/ a} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-limit-to-display-predicate
-Limit @samp{*nnus-summary*} using the group's @code{display} parameter.
-Honors buffer-local @code{nnus-summary-display-predicate} when non-nil;
-otherwise evaluates @code{group_info.params.display} on @code{nnusd}.
+Limit @samp{*nnus-summary*} using the group's @code{display}
+parameter.  Honors buffer-local @code{nnus-summary-display-predicate}
+when non-@code{@code{nil}}; otherwise evaluates
+@code{group_info.params.display} on @command{nnusd}.  Default binding:
+@kbd{/ p} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-limit-to-extra
-Limit @samp{*nnus-summary*} to articles matching extra HEADER by REGEXP.
-When NOT-MATCHING (prefix argument) is non-nil, exclude matches.
+Limit @samp{*nnus-summary*} to articles matching extra @var{header} by
+@var{regexp}.  When @var{not-matching} (prefix argument) is
+non-@code{@code{nil}}, exclude matches.  Default binding: @kbd{/ x}
+(Summary).
 @end deffn
 
 @deffn Command nnus-summary-limit-to-marks
-Limit @samp{*nnus-summary*} to articles marked with any char in MARKS.
-MARKS is a string of mark characters such as "!?".  When REVERSE (prefix
-argument) is non-nil, exclude articles with those marks.
+Limit @samp{*nnus-summary*} to articles marked with any char in
+@var{marks}.  @var{marks} is a string of mark characters such as "!?".
+When @var{reverse} (prefix argument) is non-@code{@code{nil}}, exclude
+articles with those marks.  Default binding: @kbd{/ m} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-limit-to-recipient
-Limit @samp{*nnus-summary*} to articles matching RECIPIENT in To or Cc.
-Unlike @code{nnus-summary-limit-to-address}, @code{From} is not matched.
-When NOT-MATCHING (prefix argument) is non-nil, exclude matches.
+Limit @samp{*nnus-summary*} to articles matching @var{recipient} in To
+or Cc.  Unlike @code{nnus-summary-limit-to-address}, @code{From} is
+not matched.  When @var{not-matching} (prefix argument) is
+non-@code{@code{nil}}, exclude matches.  Default binding: @kbd{/ R}
+(Summary).
 @end deffn
 
 @deffn Command nnus-summary-limit-to-replied
 Limit @samp{*nnus-summary*} to replied articles.  With prefix argument
-UNREPLIED, limit to unreplied articles instead.
+@var{unreplied}, limit to unreplied articles instead.  Default
+binding: @kbd{/ r} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-limit-to-singletons
 Limit @samp{*nnus-summary*} to single-article threads.  With prefix
-argument THREADSP, limit to multi-article threads.
+argument @var{threadsp}, limit to multi-article threads.  Default
+binding: @kbd{/ S} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-limit-to-subject
-Limit @samp{*nnus-summary*} to articles whose Subject matches SUBJECT.
-When NOT-MATCHING (prefix argument) is non-nil, exclude matches.
+Limit @samp{*nnus-summary*} to articles whose Subject matches
+@var{subject}.  When @var{not-matching} (prefix argument) is
+non-@code{@code{nil}}, exclude matches.  Default binding: @kbd{/ /},
+@kbd{/ s} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-limit-to-unread
-Limit @samp{*nnus-summary*} to articles that are not marked as read.  By
-default, keeps unread, ticked (@code{!}), and dormant (@code{?})
-articles.  With prefix argument ALL, keep strictly pure unread articles
-only.
+Limit @samp{*nnus-summary*} to articles that are not marked as read.
+By default, keeps unread, ticked (@kbd{!}), and dormant (@kbd{?})
+articles.  With prefix argument @var{all}, keep strictly pure unread
+articles only.  Default binding: @kbd{x}, @kbd{/ u} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-limit-to-unseen
-Limit @samp{*nnus-summary*} to unseen articles.
+Limit @samp{*nnus-summary*} to unseen articles.  Default binding:
+@kbd{/ .} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-mark-all-series
-Set the @code{#} process mark on all articles in series order.
+Set the @kbd{#} process mark on all articles in series order.  Default
+binding: @kbd{M P a} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-mark-as-dormant
-Mark N articles forward as dormant (backward if N is negative).
+Mark @var{n} articles forward as dormant (backward if @var{n} is
+negative).  Default binding: @kbd{?}, @kbd{M ?} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-mark-as-expirable
-Mark N articles forward as expirable (backward if N is negative).
+Mark @var{n} articles forward as expirable (backward if @var{n} is
+negative).  Default binding: @kbd{E}, @kbd{M e}, @kbd{M x} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-mark-as-processable
-Set the @code{#} process mark on the next N articles (or active region).
-When N is negative, mark backward.  When UNMARK is non-nil, clear the
-process mark instead.
+Set the @kbd{#} process mark on the next @var{n} articles (or active
+region).  When @var{n} is negative, mark backward.  When @var{unmark}
+is non-@code{@code{nil}}, clear the process mark instead.  Default
+binding: @kbd{#}, @kbd{M #}, @kbd{M P p} (Summary).  Signals
+@code{user-error} when required buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-mark-as-read-backward
-Mark N articles as read backwards.
+Mark @var{n} articles as read backwards.  Default binding: @kbd{D}
+(Summary).
 @end deffn
 
 @deffn Command nnus-summary-mark-as-read-forward
-Mark N articles as read forwards (backwards if N is negative).
+Mark @var{n} articles as read forwards (backwards if @var{n} is
+negative).  Default binding: @kbd{d}, @kbd{M d}, @kbd{M r} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-mark-buffer
-Set the @code{#} process mark on every article in this Summary view.
+Set the @kbd{#} process mark on every article in this Summary view.
+Default binding: @kbd{M P b} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-mark-by-regexp
-Set @code{#} process mark on articles whose subjects match REGEXP.  When
-UNMARK is non-nil, remove the process mark instead.
+Set @kbd{#} process mark on articles whose subjects match
+@var{regexp}.  When @var{unmark} is non-@code{@code{nil}}, remove the
+process mark instead.  Default binding: @kbd{M P R} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-mark-region
-Set the @code{#} process mark on all articles between BEG and END.
+Set the @kbd{#} process mark on all articles between @var{beg} and
+@var{end}.  Default binding: @kbd{M P r} (Summary).  Signals
+@code{user-error} when required buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-mark-region-as-read
-Mark unread articles in region BEG..END as read.  With prefix argument
-ALL, also mark ticked and dormant articles.
+Mark unread articles in region @var{beg}..@var{end} as read.  With
+prefix argument @var{all}, also mark ticked and dormant articles.
+Default binding: @kbd{C-w} (Summary).  Signals @code{user-error} when
+required buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-mark-series
-Set the @code{#} process mark on all articles in the current series.
+Set the @kbd{#} process mark on all articles in the current series.
+Default binding: @kbd{M P s} (Summary).  Signals @code{user-error}
+when required buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-mark-sparse-series
-Complete @code{#} process marks for every series with a marked article.
+Complete @kbd{#} process marks for every series with a marked article.
+Default binding: @kbd{M P S} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-mark-thread
-Set the @code{#} process mark on all articles downwards in this thread.
+Set the @kbd{#} process mark on all articles downwards in this thread.
+Default binding: @kbd{T #}, @kbd{M P t} (Summary).  Signals
+@code{user-error} when required buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-mode
-Major mode for viewing anchored threaded article summaries.  In addition
-to any hooks its parent mode @code{textui-mode} might have run, this
-mode runs the hook @code{nnus-summary-mode-hook}, as the final or
-penultimate step during initialization.  \@{nnus-summary-mode-map@}
+Enable the major mode for @samp{*nnus-summary*}, derived from
+@code{textui-mode}.  Activates @code{nnus-summary-mode-map} and runs
+@code{nnus-summary-mode-hook}.
 @end deffn
 
 @deffn Command nnus-summary-morse-message
-Toggle decoding Morse code in the current article (@code{W m}).  With
-prefix ARG, positive enables and non-positive disables.
+Toggle decoding Morse code in the current article.  With prefix
+@var{arg}, positive enables and non-positive disables.  Default
+binding: @kbd{W m} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-move-article
-Move Process/Prefix target articles to TO-GROUP (@code{B m}).  Prefix
-argument N follows Gnus Process/Prefix rules (positive moves N next
-articles, negative moves N previous, nil uses @code{#} process marks or
-current article).  Dispatches @code{article.move} asynchronously without
-blocking Emacs; read-only NNTP and Feed sources are rejected.
+Move Process/Prefix target articles to @var{to-group}.  Prefix
+argument @var{n} follows Process/Prefix precedence (positive selects
+next @var{n}, negative selects previous @var{n}, @code{nil} uses
+@kbd{#} process marks or point).  Dispatches @code{article.move}
+asynchronously without blocking Emacs; rejects read-only NNTP and Feed
+sources.  Default binding: @kbd{B m} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-next-article
-Select the Nth next article in @samp{*nnus-summary*}.
+Select the Nth next article in @samp{*nnus-summary*}.  Default
+binding: @kbd{N}, @kbd{G N} (Summary).  Accepts an optional numeric
+prefix argument @var{n} (default @code{1}).
 @end deffn
 
 @deffn Command nnus-summary-next-group
-Exit the current group and enter the next unread group.
+Exit the current group and enter the next unread group.  Default
+binding: @kbd{Z N} (Summary).  Signals @code{user-error} when required
+buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-next-line
-Move down N articles in @samp{*nnus-summary*}, fetching slices as
-needed.
+Move down @var{n} articles in @samp{*nnus-summary*}, fetching slices
+as needed.  Default binding: @kbd{<remap> <next-line>} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-next-page
 Show next page of the selected article, or select the next unread.  If
 the current Summary line is not yet displayed, select it first.
-Optional numeric LINES scrolls that many lines instead of a page.
-CIRCULAR wraps to the start of the article; STOP halts at end.
+Optional numeric @var{lines} scrolls that many lines instead of a
+page.  @var{circular} wraps to the start of the article; @var{stop}
+halts at end.  Default binding: @kbd{@key{SPC}}, @kbd{A n},
+@kbd{A @key{SPC}} (Summary).  Accepts an optional prefix argument
+@var{arg} to modify scope or behavior.  Signals @code{user-error} when
+required buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-next-same-subject
-Select the Nth next article sharing the current subject.
+Select the Nth next article sharing the current subject.  Default
+binding: @kbd{G C-n}, @kbd{C-M-n} (Summary).  Accepts an optional
+numeric prefix argument @var{n} (default @code{1}).
 @end deffn
 
 @deffn Command nnus-summary-next-thread
-Move to the Nth next thread at the same or shallower level (@code{T n}).
-If N is negative, move backward instead.  Returns the unfulfilled step
-count (0 when all steps succeeded).
+Move to the Nth next thread at the same or shallower level.  If
+@var{n} is negative, move backward instead.  Returns the unfulfilled
+step count (0 when all steps succeeded).  Default binding:
+@kbd{M-<down>}, @kbd{T n}, @kbd{C-M-f} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-next-unread-article
-Select the Nth next unread article in @samp{*nnus-summary*}.
+Select the Nth next unread article in @samp{*nnus-summary*}.  Default
+binding: @kbd{n}, @kbd{G n} (Summary).  Accepts an optional numeric
+prefix argument @var{n} (default @code{1}).
 @end deffn
 
 @deffn Command nnus-summary-next-unread-subject
 Move point to the Nth next unread subject without selecting it.
+Default binding: @kbd{G M-n}, @kbd{M-n} (Summary).  Accepts an
+optional numeric prefix argument @var{n} (default @code{1}).
 @end deffn
 
 @deffn Command nnus-summary-next-unseen-article
-Select the Nth next unseen article in @samp{*nnus-summary*}.
+Select the Nth next unseen article in @samp{*nnus-summary*}.  Default
+binding: @kbd{]}, @kbd{G u} (Summary).  Accepts an optional numeric
+prefix argument @var{n} (default @code{1}).
 @end deffn
 
 @deffn Command nnus-summary-page-down
-Scroll forward one screen in @samp{*nnus-summary*} (or ARG lines).
+Scroll forward one screen in @samp{*nnus-summary*} (or @var{arg}
+lines).  Default binding: @kbd{<remap> <scroll-up-command>} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-page-up
-Scroll backward one screen in @samp{*nnus-summary*} (or ARG lines).
+Scroll backward one screen in @samp{*nnus-summary*} (or @var{arg}
+lines).  Default binding: @kbd{<remap> <scroll-down-command>}
+(Summary).
 @end deffn
 
 @deffn Command nnus-summary-pipe-output
-Pipe Process/Prefix articles for ARG into shell COMMAND (@code{|},
-@code{O p}).  Honors @code{nnus-summary-pipe-output-default-command} and
-symbolic prefix @code{r} (raw full RFC 5322 headers).
+Pipe Process/Prefix articles for @var{arg} into shell @var{command}
+(@kbd{|}, @kbd{O p}).  Honors
+@code{nnus-summary-pipe-output-default-command} and symbolic prefix
+@kbd{r} (raw full RFC 5322 headers).  Default binding: @kbd{|},
+@kbd{O p} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-pop-article
-Pop N articles off reading history and display the target article.
+Pop @var{n} articles off reading history and display the target
+article.  Default binding: @kbd{G o} (Summary).  Signals
+@code{user-error} when required buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-pop-limit
-Restore the previous Summary limit (@code{/ w}).  With prefix argument
-TOTAL (@code{C-u / w}), pop all active limits and restore the view's
-base snapshot.
+Restore the previous Summary limit.  With prefix argument @var{total}
+(@kbd{C-u / w}), pop all active limits and restore the view's base
+snapshot.  Default binding: @kbd{/ w} (Summary).  Signals
+@code{user-error} when required buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-prepare
 Regenerate the current Summary snapshot without losing position.
+Default binding: @kbd{Y g} (Summary).  Signals @code{user-error} when
+required buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-prev-article
-Select the Nth previous article in @samp{*nnus-summary*}.
+Select the Nth previous article in @samp{*nnus-summary*}.  Default
+binding: @kbd{P}, @kbd{G P} (Summary).  Accepts an optional numeric
+prefix argument @var{n} (default @code{1}).
 @end deffn
 
 @deffn Command nnus-summary-prev-group
-Exit the current group and enter the previous unread group.
+Exit the current group and enter the previous unread group.  Default
+binding: @kbd{Z P} (Summary).  Signals @code{user-error} when required
+buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-prev-page
-Show previous page of the selected article (or scroll LINES down).  When
-MOVE is non-nil and at the start of the article, select previous unread
-article.
+Show previous page of the selected article (or scroll @var{lines}
+down).  When @var{move} is non-@code{@code{nil}} and at the start of
+the article, select previous unread article.  Default binding:
+@kbd{@key{DEL}}, @kbd{<delete>}, @kbd{S-@key{SPC}} (Summary).  Accepts
+an optional prefix argument @var{arg} to modify scope or behavior.
+Signals @code{user-error} when required buffer context or input is
+missing.
 @end deffn
 
 @deffn Command nnus-summary-prev-same-subject
-Select the Nth previous article sharing the current subject.
+Select the Nth previous article sharing the current subject.  Default
+binding: @kbd{G C-p}, @kbd{C-M-p} (Summary).  Accepts an optional
+numeric prefix argument @var{n} (default @code{1}).
 @end deffn
 
 @deffn Command nnus-summary-prev-thread
-Move to the Nth previous thread at the same or shallower level
-(@code{T p}).  Returns the unfulfilled step count.
+Move to the Nth previous thread at the same or shallower level.
+Returns the unfulfilled step count.  Default binding: @kbd{M-<up>},
+@kbd{T p}, @kbd{C-M-b} (Summary).  Accepts an optional numeric prefix
+argument @var{n} (default @code{1}).
 @end deffn
 
 @deffn Command nnus-summary-prev-unread-article
 Select the Nth previous unread article in @samp{*nnus-summary*}.
+Default binding: @kbd{p}, @kbd{G p} (Summary).  Accepts an optional
+numeric prefix argument @var{n} (default @code{1}).
 @end deffn
 
 @deffn Command nnus-summary-prev-unread-subject
 Move point to the Nth previous unread subject without selecting it.
+Default binding: @kbd{G M-p}, @kbd{M-p} (Summary).  Accepts an
+optional numeric prefix argument @var{n} (default @code{1}).
 @end deffn
 
 @deffn Command nnus-summary-prev-unseen-article
 Select the Nth previous unseen article in @samp{*nnus-summary*}.
+Default binding: @kbd{[}, @kbd{G U} (Summary).  Accepts an optional
+numeric prefix argument @var{n} (default @code{1}).
 @end deffn
 
 @deffn Command nnus-summary-previous-line
-Move up N articles in @samp{*nnus-summary*}, fetching slices as needed.
+Move up @var{n} articles in @samp{*nnus-summary*}, fetching slices as
+needed.  Default binding: @kbd{<remap> <previous-line>} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-put-mark-as-dormant
-Mark the current article as dormant without moving.
+Mark the current article as dormant without moving.  Default binding:
+@kbd{M M ? ?} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-put-mark-as-dormant-next
 Mark the current article as dormant and move to the next article.
+Default binding: @kbd{M M ? n} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-put-mark-as-dormant-next-unread
 Mark the current article as dormant and move to the next unread.
+Default binding: @kbd{M M ?  N} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-put-mark-as-dormant-prev
 Mark the current article as dormant and move to the previous row.
+Default binding: @kbd{M M ? p} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-put-mark-as-dormant-prev-unread
 Mark the current article as dormant and move to previous unread.
+Default binding: @kbd{M M ?  P} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-put-mark-as-expirable
-Mark the current article as expirable without moving.
+Mark the current article as expirable without moving.  Default
+binding: @kbd{M M e e} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-put-mark-as-expirable-next
 Mark the current article as expirable and move to the next row.
+Default binding: @kbd{M M e n} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-put-mark-as-expirable-next-unread
 Mark the current article as expirable and move to next unread.
+Default binding: @kbd{M M e N} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-put-mark-as-expirable-prev
 Mark the current article as expirable and move to previous row.
+Default binding: @kbd{M M e p} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-put-mark-as-expirable-prev-unread
 Mark the current article as expirable and move to previous unread.
+Default binding: @kbd{M M e P} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-put-mark-as-read
-Mark the current article as read without moving.
+Mark the current article as read without moving.  Default binding:
+@kbd{M M d d} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-put-mark-as-read-next
 Mark the current article as read and move to the next article.
+Default binding: @kbd{M M d n} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-put-mark-as-read-next-unread
-Mark the current article as read and move to the next unread.
+Mark the current article as read and move to the next unread.  Default
+binding: @kbd{M M d N} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-put-mark-as-read-prev
 Mark the current article as read and move to the previous article.
+Default binding: @kbd{M M d p} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-put-mark-as-read-prev-unread
 Mark the current article as read and move to the previous unread.
+Default binding: @kbd{M M d P} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-put-mark-as-ticked
-Mark the current article as ticked without moving.
+Mark the current article as ticked without moving.  Default binding:
+@kbd{M M ! !} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-put-mark-as-ticked-next
 Mark the current article as ticked and move to the next article.
+Default binding: @kbd{M M ! n} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-put-mark-as-ticked-next-unread
 Mark the current article as ticked and move to the next unread.
+Default binding: @kbd{M M !  N} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-put-mark-as-ticked-prev
 Mark the current article as ticked and move to the previous row.
+Default binding: @kbd{M M ! p} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-put-mark-as-ticked-prev-unread
 Mark the current article as ticked and move to previous unread.
+Default binding: @kbd{M M !  P} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-put-mark-as-unread
-Mark the current article as unread without moving.
+Mark the current article as unread without moving.  Default binding:
+@kbd{M M u u} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-put-mark-as-unread-next
 Mark the current article as unread and move to the next article.
+Default binding: @kbd{M M u n} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-put-mark-as-unread-next-unread
 Mark the current article as unread and move to the next unread.
+Default binding: @kbd{M M u N} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-put-mark-as-unread-prev
 Mark the current article as unread and move to the previous row.
+Default binding: @kbd{M M u p} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-put-mark-as-unread-prev-unread
 Mark the current article as unread and move to previous unread.
+Default binding: @kbd{M M u P} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-recenter
-Center the current article row inside the Summary window.
+Center the current article row inside the Summary window.  Default
+binding: @kbd{C-l} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-refer-article
-Fetch and select the article identified by MESSAGE-ID (@code{M-^}).
+Fetch and select the article identified by @var{message-id}.  Default
+binding: @kbd{M-^} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-refer-parent-article
-Refer and select the parent of the current article (@code{^},
-@code{A ^}).  With positive numeric argument N, refer parent N times.
-With negative numeric argument -N, jump directly to the |N|-th ancestor.
+Refer and select the parent of the current article (@kbd{^},
+@kbd{A ^}).  With positive numeric argument @var{n}, refer parent
+@var{n} times.  With negative numeric argument -@var{n}, jump directly
+to the |@var{n}|-th ancestor.  Default binding: @kbd{^}, @kbd{A ^},
+@kbd{A r} (Summary).  Signals @code{user-error} when required buffer
+context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-refer-references
-Fetch all articles listed in the current article's References
-(@code{A R}).
+Fetch all articles listed in the current article's References.
+Default binding: @kbd{A R} (Summary).  Signals @code{user-error} when
+required buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-refer-thread
-Fetch all articles in the current thread (@code{A T}).  Numeric prefix
-LIMIT overrides @code{nnus-summary-refer-thread-limit}.  A non-numeric
-prefix argument (@code{C-u A T}) toggles server-wide cross-group lookup
-relative to @code{nnus-summary-refer-thread-use-search}.
+Fetch all articles in the current thread.  Numeric prefix @var{limit}
+overrides @code{nnus-summary-refer-thread-limit}.  A non-numeric
+prefix argument (@kbd{C-u A T}) toggles server-wide cross-group lookup
+relative to @code{nnus-summary-refer-thread-use-search}.  Default
+binding: @kbd{A T} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-repair-multipart
-Repair a broken multipart article missing @code{Content-Type}
-(@code{K m}).
+Repair a broken multipart article missing @code{Content-Type}.
+Default binding: @kbd{K m} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-repeat-search-article-backward
-Repeat the previous backward article regexp search.
+Repeat the previous backward article regexp search.  Default binding:
+@kbd{M-R} (Summary).  Signals @code{user-error} when required buffer
+context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-repeat-search-article-forward
-Repeat the previous forward article regexp search.
+Repeat the previous forward article regexp search.  Default binding:
+@kbd{M-S} (Summary).  Signals @code{user-error} when required buffer
+context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-rescan-group
 Adopt any pending @code{+N new} snapshot and rescan group from server.
 Starts a non-blocking background @code{sync.now} job for the current
 group and adopts new rows when @code{view.grew} arrives.  With prefix
-argument ALL, reopen the group with read articles included.
+argument @var{all}, reopen the group with read articles included.
+Default binding: @kbd{Z G}, @kbd{M-g} (Summary).  Signals
+@code{user-error} when required buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-reselect-current-group
-Exit and reselect the current newsgroup.  With prefix argument ALL,
-include read articles or prompt per
-@code{nnus-summary-large-group-threshold}.
+Exit and reselect the current newsgroup.  With prefix argument
+@var{all}, include read articles or prompt per
+@code{nnus-summary-large-group-threshold}.  Default binding:
+@kbd{C-x C-s}, @kbd{Z R} (Summary).  Signals @code{user-error} when
+required buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-rethread-current
-Force threading on and rethread the current article's thread
-(@code{T t}).
+Force threading on and rethread the current article's thread.  Default
+binding: @kbd{T t} (Summary).  Signals @code{user-error} when required
+buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-save-article
-Save Process/Prefix articles for ARG using
-@code{nnus-summary-default-saver}.  Optional FILENAME skips the
-interactive file prompt.
+Save Process/Prefix articles for @var{arg} using
+@code{nnus-summary-default-saver}.  Optional @var{filename} skips the
+interactive file prompt.  Default binding: @kbd{o}, @kbd{O o}
+(Summary).
 @end deffn
 
 @deffn Command nnus-summary-save-article-body-file
-Append Process/Prefix article bodies for ARG to FILENAME.
+Append Process/Prefix article bodies for @var{arg} to @var{filename}.
+Default binding: @kbd{O b} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-save-article-file
-Append Process/Prefix articles for ARG as raw RFC 5322 to FILENAME.
+Append Process/Prefix articles for @var{arg} as raw RFC 5322 to
+@var{filename}.  Default binding: @kbd{O f} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-save-article-mail
-Append Process/Prefix articles for ARG in Unix mbox format to FILENAME.
+Append Process/Prefix articles for @var{arg} in Unix mbox format to
+@var{filename}.  Default binding: @kbd{C-o}, @kbd{O m} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-save-newsrc
-Confirm durable state persistence in @code{nnusd}.
+Confirm durable state persistence in @command{nnusd}.  Default
+binding: @kbd{Z s} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-save-parts
-Save MIME parts matching regexp TYPE to DIR for Process/Prefix ARG.
-When REVERSE is non-nil, save parts whose MIME type does not match TYPE.
+Save MIME parts matching regexp @var{type} to @var{dir} for
+Process/Prefix @var{arg}.  When @var{reverse} is
+non-@code{@code{nil}}, save parts whose MIME type does not match
+@var{type}.  Default binding: @kbd{X m} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-save-process-mark
-Push the current set of @code{#} process-marked articles onto the stack.
+Push the current set of @kbd{#} process-marked articles onto the
+stack.  Default binding: @kbd{M P w} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-scroll-down
-Scroll the current article down LINES lines (default 1).
+Scroll the current article down @var{lines} lines (default 1).
+Default binding: @kbd{A M-@key{RET}}, @kbd{M-@key{RET}} (Summary).
+Accepts an optional numeric prefix argument @var{n} (default
+@code{1}).
 @end deffn
 
 @deffn Command nnus-summary-scroll-up
-Scroll the current article up LINES lines (default 1).  If no article is
-selected, select the current Summary article first.
+Scroll the current article up @var{lines} lines (default 1).  If no
+article is selected, select the current Summary article first.
+Default binding: @kbd{@key{RET}}, @kbd{A @key{RET}} (Summary).
+Accepts an optional numeric prefix argument @var{n} (default
+@code{1}).  Signals @code{user-error} when required buffer context or
+input is missing.
 @end deffn
 
 @deffn Command nnus-summary-search-article-backward
-Search backward across Summary articles for REGEXP.
+Search backward across Summary articles for @var{regexp}.  Default
+binding: @kbd{M-r}, @kbd{M-s M-r} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-search-article-forward
-Search forward across Summary articles for REGEXP and select match.
-When BACKWARD is non-nil, search backward instead.
+Search forward across Summary articles for @var{regexp} and select
+match.  When @var{backward} is non-@code{@code{nil}}, search backward
+instead.  Default binding: @kbd{M-s M-s} (Summary).  Signals
+@code{user-error} when required buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-select-article
-Select and display the article on the current Summary line.  ALL-HEADERS
-selects `'all' or `'standard' headers; FORCE redisplays even when
-already shown; RAW requests raw RFC 5322 source; CHARSET overrides MIME
-charset decoding; NO-HISTORY skips history push; SYNC forces synchronous
-fetch; ON-READY runs when article display finishes.
+Select and display the article on the current Summary line.  Optional
+@var{all-headers} selects @code{all} or @code{standard} headers;
+@var{force} bypasses the local cache check; @var{pseudo} selects
+sparse placeholder rows.  Default binding: @kbd{@key{RET}} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-select-article-buffer
-Display the current article and select the @samp{*nnus-article*} window.
+Display the current article and select the @samp{*nnus-article*}
+window.  Default binding: @kbd{h} (Summary).  Signals
+@code{user-error} when required buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-show-all-threads
-Expand all collapsed threads in @samp{*nnus-summary*} (@code{T S}).
+Expand all collapsed threads in @samp{*nnus-summary*}.  Default
+binding: @kbd{T S} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-show-article
-Force redisplay of the current article in @samp{*nnus-article*}.  Resets
-any transient washing toggles.  With numeric prefix ARG, prompt for a
-charset override.  With a single prefix argument, display all headers
-without folding; with a double prefix argument, display raw RFC 5322
-source.
+Force redisplay of the current article in @samp{*nnus-article*}.
+Resets any transient washing toggles.  With numeric prefix @var{arg},
+prompt for a charset override.  With a single prefix argument, display
+all headers without folding; with a double prefix argument, display
+raw RFC 5322 source.  Default binding: @kbd{g}, @kbd{A g} (Summary).
+Signals @code{user-error} when required buffer context or input is
+missing.
 @end deffn
 
 @deffn Command nnus-summary-show-thread
-Expand the collapsed subthread at the current article (@code{T s}).
+Expand the collapsed subthread at the current article.  Default
+binding: @kbd{T s}, @kbd{C-M-s} (Summary).  Signals @code{user-error}
+when required buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-sort-by-author
 Sort @samp{*nnus-summary*} alphabetically by author.  Honors
-@code{case-fold-search}.  With prefix argument REVERSE, invert.
+@code{case-fold-search}.  With prefix argument @var{reverse}, invert.
+Default binding: @kbd{C-c C-s C-a} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-sort-by-chars
 Sort @samp{*nnus-summary*} by article byte size.  With prefix argument
-REVERSE, sort in reverse order.
+@var{reverse}, sort in reverse order.  Default binding:
+@kbd{C-c C-s C-c} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-sort-by-date
 Sort @samp{*nnus-summary*} by article date.  With prefix argument
-REVERSE, sort in reverse order.
+@var{reverse}, sort in reverse order.  Default binding:
+@kbd{C-c C-s C-d} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-sort-by-extra
-Sort @samp{*nnus-summary*} by an extra header.  Prompts for HEADER from
-@code{nnus-summary-extra-headers} when called interactively.  Articles
-without the header are always placed last.  With prefix argument
-REVERSE, sort present rows in reverse order.
+Sort @samp{*nnus-summary*} by an extra header.  Prompts for
+@var{header} from @code{nnus-summary-extra-headers} when called
+interactively.  Articles without the header are always placed last.
+With prefix argument @var{reverse}, sort present rows in reverse
+order.  Default binding: @kbd{C-c C-s C-x} (Summary).  Signals
+@code{user-error} when required buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-sort-by-lines
-Sort @samp{*nnus-summary*} by article line count.  With prefix argument
-REVERSE, sort in reverse order.
+Sort @samp{*nnus-summary*} by article line count.  With prefix
+argument @var{reverse}, sort in reverse order.  Default binding:
+@kbd{C-c C-s C-l} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-sort-by-marks
 Sort @samp{*nnus-summary*} by primary article mark.  With prefix
-argument REVERSE, sort in reverse order.
+argument @var{reverse}, sort in reverse order.  Default binding:
+@kbd{C-c C-s @key{RET} @key{RET}} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-sort-by-most-recent-date
 Sort @samp{*nnus-summary*} by most recent article date.  In threaded
-mode, sorts descending by each thread's latest date; in flat mode, sorts
-ascending by date.  With prefix argument REVERSE, invert the order.
+mode, sorts descending by each thread's latest date; in flat mode,
+sorts ascending by date.  With prefix argument @var{reverse}, invert
+the order.  Default binding: @kbd{C-c C-s @key{RET} C-d} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-sort-by-most-recent-number
 Sort @samp{*nnus-summary*} by most recent article number.  In threaded
-mode, sorts descending by each thread's highest article number; in flat
-mode, sorts ascending by article number.  With prefix argument REVERSE,
-invert the order.
+mode, sorts descending by each thread's highest article number; in
+flat mode, sorts ascending by article number.  With prefix argument
+@var{reverse}, invert the order.  Default binding:
+@kbd{C-c C-s @key{RET} C-n} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-sort-by-newsgroups
 Sort @samp{*nnus-summary*} alphabetically by newsgroups.  Derived from
-active group memberships for crossposted articles.  With prefix argument
-REVERSE, sort in reverse order.
+active group memberships for crossposted articles.  With prefix
+argument @var{reverse}, sort in reverse order.  Default binding:
+@kbd{C-c C-s C-u} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-sort-by-number
 Sort @samp{*nnus-summary*} by article number.  With prefix argument
-REVERSE, sort in reverse order.
+@var{reverse}, sort in reverse order.  Default binding:
+@kbd{C-c C-s C-n} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-sort-by-original
 Restore the initial default Summary sort order.  Optional prefix
 argument _REVERSE is accepted for key binding consistency with other
-sort commands and is ignored.
+sort commands and is ignored.  Default binding: @kbd{C-c C-s C-o}
+(Summary).
 @end deffn
 
 @deffn Command nnus-summary-sort-by-random
 Sort @samp{*nnus-summary*} into a pseudorandom order.  With prefix
-argument REVERSE, invert the shuffled order.
+argument @var{reverse}, invert the shuffled order.  Default binding:
+@kbd{C-c C-s C-r} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-sort-by-recipient
 Sort @samp{*nnus-summary*} alphabetically by recipient.  Articles
 without a stored @code{To} header are always placed last.  Honors
-@code{case-fold-search}.  With prefix argument REVERSE, invert.
+@code{case-fold-search}.  With prefix argument @var{reverse}, invert.
+Default binding: @kbd{C-c C-s C-t} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-sort-by-subject
 Sort @samp{*nnus-summary*} by subject ignoring @code{Re:} prefixes.
-Honors @code{case-fold-search}.  With prefix argument REVERSE, invert.
+Honors @code{case-fold-search}.  With prefix argument @var{reverse},
+invert.  Default binding: @kbd{C-c C-s C-s} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-stop-page-breaking
-Toggle removing form-feed page breaks (@code{W l}).  With prefix ARG,
-positive enables and non-positive disables.
+Toggle removing form-feed page breaks.  With prefix @var{arg},
+positive enables and non-positive disables.  Default binding:
+@kbd{W l} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-symbolic-argument
-Read symbolic prefix CHAR and execute the following Summary command.
+Read symbolic prefix @var{char} and execute the following Summary
+command.  Default binding: @kbd{M-i} (Summary).  Signals
+@code{user-error} when required buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-tick-article-backward
-Tick N articles backwards.
+Tick @var{n} articles backwards.  Default binding: @kbd{U} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-tick-article-forward
-Tick N articles forwards (backwards if N is negative).
+Tick @var{n} articles forwards (backwards if @var{n} is negative).
+Default binding: @kbd{!}, @kbd{u}, @kbd{M !} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-toggle-display-buttonized
 Toggle clickable URL and fold buttons in @samp{*nnus-article*}.
+Default binding: @kbd{M-t} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-toggle-header
-Toggle between standard and full RFC 5322 headers in Article.  Positive
-ARG forces full headers; negative ARG forces standard.
+Toggle between standard and full RFC 5322 headers in Article.
+Positive @var{arg} forces full headers; negative @var{arg} forces
+standard.  Default binding: @kbd{t}, @kbd{W t} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-toggle-threads
 Toggle threaded display in @samp{*nnus-summary*}.  If prefix argument
-ARG is a positive number, turn threading on; if zero or negative, switch
-to flat display.
+@var{arg} is a positive number, turn threading on; if zero or
+negative, switch to flat display.  Default binding: @kbd{T T},
+@kbd{C-M-t} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-top-thread
-Move to the root (@code{depth 0}) of the current thread (@code{T o}).
+Move to the root (@code{depth 0}) of the current thread.  Default
+binding: @kbd{T o} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-universal-argument
 Execute a Summary command on all Process/Prefix target articles.
-Precedence matches Gnus: numeric ARG > active region > @code{#} process
-marks (pushed and cleared) > current article.
+Precedence matches Gnus: numeric @var{arg} > active region > @kbd{#}
+process marks (pushed and cleared) > current article.  Default
+binding: @kbd{M-&} (Summary).  Signals @code{user-error} when required
+buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-unmark-all-processable
-Remove all @code{#} process marks in the current Summary buffer.
+Remove all @kbd{#} process marks in the current Summary buffer.
+Default binding: @kbd{M P U} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-unmark-as-processable
-Remove the @code{#} process mark from the next N articles (or region).
+Remove the @kbd{#} process mark from the next @var{n} articles (or
+region).  Default binding: @kbd{M P u}, @kbd{M M-#}, @kbd{M-#}
+(Summary).
 @end deffn
 
 @deffn Command nnus-summary-unmark-by-regexp
-Remove @code{#} process mark from articles matching REGEXP.
+Remove @kbd{#} process mark from articles matching @var{regexp}.
+Default binding: @kbd{M P G} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-unmark-region
-Remove the @code{#} process mark from all articles between BEG and END.
+Remove the @kbd{#} process mark from all articles between @var{beg}
+and @var{end}.  Default binding: @kbd{M P g} (Summary).  Signals
+@code{user-error} when required buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-unmark-thread
-Clear the @code{#} process mark on all articles downwards in thread.
+Clear the @kbd{#} process mark on all articles downwards in thread.
+Default binding: @kbd{T M-#}, @kbd{M P T} (Summary).  Signals
+@code{user-error} when required buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-summary-up-thread
-Move up N parent levels in the current thread (@code{T u}).  If N is
-negative, move down child levels instead.  Returns the unfulfilled step
-count.
+Move up @var{n} parent levels in the current thread.  If @var{n} is
+negative, move down child levels instead.  Returns the unfulfilled
+step count.  Default binding: @kbd{T u} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-verbose-headers
-Toggle permanent full RFC 5322 header display (@code{W v}).  With prefix
-ARG, positive enables and non-positive disables.
+Toggle permanent full RFC 5322 header display.  With prefix @var{arg},
+positive enables and non-positive disables.  Default binding:
+@kbd{W v} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-wheel-down
 Scroll down three articles in @samp{*nnus-summary*} on mouse wheel.
+Default binding: @kbd{<wheel-down>} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-wheel-up
 Scroll up three articles in @samp{*nnus-summary*} on mouse wheel.
+Default binding: @kbd{<wheel-up>} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-write-article-body-file
-Write Process/Prefix article bodies for ARG to FILENAME.  Overwrites
-FILENAME when it already exists.
+Write Process/Prefix article bodies for @var{arg} to @var{filename}.
+Overwrites @var{filename} when it already exists.  Default binding:
+@kbd{O B} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-write-article-file
-Write Process/Prefix articles for ARG as raw RFC 5322 to FILENAME.
-Overwrites FILENAME when it already exists.
+Write Process/Prefix articles for @var{arg} as raw RFC 5322 to
+@var{filename}.  Overwrites @var{filename} when it already exists.
+Default binding: @kbd{O F} (Summary).
 @end deffn
 
 @deffn Command nnus-summary-yank-process-mark
-Pop the top saved @code{#} process mark set from the stack.
+Pop the top saved @kbd{#} process mark set from the stack.  Default
+binding: @kbd{M P y} (Summary).
 @end deffn
 
-@subheading Commands in @file{nnus-topic.el}
+@node CmdArt
+@section Article and MIME Commands
 
-@deffn Command nnus-mouse-pick-topic
-Toggle a clicked topic header or select a clicked group on EVENT.
+  Commands for reading, washing, decoding, saving, piping, and acting
+on @acronym{MIME} parts in @samp{*nnus-article*}.
+
+@deffn Command nnus-article-add-buttons
+Toggle clickable URL and fold buttons in article body.  With prefix
+@var{arg}, positive enables and non-positive disables.  Default
+binding: @kbd{W b} (Summary).
 @end deffn
 
-@deffn Command nnus-topic-catchup-articles
-Catch up the topic subtree at point, or the group(s) at point.  Optional
-prefix ARG selects groups via process/prefix rules.
+@deffn Command nnus-article-add-buttons-to-head
+Toggle clickable URL and email buttons in article headers.  With
+prefix @var{arg}, positive enables and non-positive disables.  Default
+binding: @kbd{W B} (Summary).
 @end deffn
 
-@deffn Command nnus-topic-copy-group
-Copy process/prefix target groups into another topic.  Optional prefix
-ARG selects groups via process/prefix rules.
+@deffn Command nnus-article-browse-html-article
+View @code{text/html} parts of this article in a WWW browser.  Stages
+HTML and @code{cid:} inline images under @code{$XDG_RUNTIME_DIR},
+never falling back to @code{/tmp}.  Headers are prepended unless
+@var{arg} is non-@code{@code{nil}}.  Default binding: @kbd{K H}
+(Summary).  Signals @code{user-error} when required buffer context or
+input is missing.
 @end deffn
 
-@deffn Command nnus-topic-copy-matching
-Copy all groups whose names match REGEXP into a prompted topic.
+@deffn Command nnus-article-buttonize-attachments-in-header
+Toggle clickable attachment buttons below headers.  With prefix
+@var{arg}, positive enables and non-positive disables.  Default
+binding: @kbd{W M h} (Summary).
 @end deffn
 
-@deffn Command nnus-topic-create-topic
-Create a new topic named NAME under the current topic.  With prefix
-argument TOP-LEVEL, create a top-level topic.
+@deffn Command nnus-article-capitalize-sentences
+Toggle capitalizing sentence-initial words.  With prefix @var{arg},
+positive enables and non-positive disables.  Default binding:
+@kbd{W C} (Summary).
 @end deffn
 
-@deffn Command nnus-topic-delete
-Delete the current topic, moving its children and groups to parent.
+@deffn Command nnus-article-copy-part
+Copy MIME part @var{n} into a dedicated buffer.  Default binding:
+@kbd{K c} (Summary).
 @end deffn
 
-@deffn Command nnus-topic-expire-articles
-Expire local articles in the topic at point, or N groups.  With prefix
-argument N on a group row, expire N groups; starts an asynchronous
-background @code{expire.run} job in @code{nnusd}.
+@deffn Command nnus-article-copy-string
+Copy the string or URL from the button at point to the kill ring.
+Invoke interactively with @kbd{M-x nnus-article-copy-string}.  Signals
+@code{user-error} when required buffer context or input is missing.
 @end deffn
 
-@deffn Command nnus-topic-get-new-news-this-topic
-Sync the topic subtree at point, or N groups starting at point.  Submits
-a non-blocking background @code{sync.now} job in @code{nnusd} and
-updates @samp{*nnus-group*} asynchronously as counts arrive.
+@deffn Command nnus-article-date-english
+Display the Date header in readable English prose.  Default binding:
+@kbd{W T p} (Summary).
 @end deffn
 
-@deffn Command nnus-topic-goto-next-topic
-Move cursor to the Nth next visible topic header.
+@deffn Command nnus-article-date-iso8601
+Format the Date header in compact ISO-8601 form.  Default binding:
+@kbd{W T i} (Summary).
 @end deffn
 
-@deffn Command nnus-topic-goto-previous-topic
-Move cursor to the Nth previous visible topic header.
+@deffn Command nnus-article-date-lapsed
+Display the Date header as relative elapsed time.  Default binding:
+@kbd{W T e} (Summary).
 @end deffn
 
-@deffn Command nnus-topic-hide-topic
-Fold (hide) the current topic.  With prefix argument TOGGLE, toggle its
-folded state instead.
+@deffn Command nnus-article-date-local
+Display the Date header converted to local time.  Default binding:
+@kbd{W T l} (Summary).
 @end deffn
 
-@deffn Command nnus-topic-indent
-Indent the current topic under its preceding sibling.  With prefix
-argument UNINDENT, unindent to its grandparent instead.
+@deffn Command nnus-article-date-original
+Display the original raw Date header string.  Default binding:
+@kbd{W T o} (Summary).
 @end deffn
 
-@deffn Command nnus-topic-jump-to-topic
-Move point to topic TID, unfolding any collapsed ancestors.
+@deffn Command nnus-article-date-user
+Format the Date header using @code{nnus-article-date-user-format}.
+Default binding: @kbd{W T s} (Summary).
 @end deffn
 
-@deffn Command nnus-topic-kill-group
-Kill group(s) at point, or kill/delete the topic at point.  Optional
-prefix ARG selects groups via process/prefix rules.
+@deffn Command nnus-article-date-ut
+Display the Date header converted to Universal Time.  Default binding:
+@kbd{W T u}, @kbd{W T z} (Summary).
 @end deffn
 
-@deffn Command nnus-topic-list-active
-List known groups organized by topics in @samp{*nnus-group*}.  With
-prefix argument ARG, refresh server active lists first.
+@deffn Command nnus-article-de-base64-unreadable
+Toggle decoding raw Base64 blocks in body text.  With prefix
+@var{arg}, positive enables and non-positive disables.  Default
+binding: @kbd{W 6} (Summary).
 @end deffn
 
-@deffn Command nnus-topic-mark-topic
-Process-mark all displayed groups in the topic, or N groups.  When point
-is on a topic header line (or invoked with @code{T #}), mark every
-displayed group in that topic subtree.
+@deffn Command nnus-article-de-quoted-unreadable
+Toggle decoding raw Quoted-Printable runs in body text.  With prefix
+@var{arg}, positive enables and non-positive disables.  Default
+binding: @kbd{W q} (Summary).
 @end deffn
 
-@deffn Command nnus-topic-mode
-Minor mode for organizing @samp{*nnus-group*} into foldable topics.
-This is a minor mode.  If called interactively, toggle the
-@code{Nnus-Topic mode} mode.  If the prefix argument is positive, enable
-the mode, and if it is zero or negative, disable the mode.  If called
-from Lisp, toggle the mode if ARG is @code{toggle}.  Enable the mode if
-ARG is nil, omitted, or is a positive number.  Disable the mode if ARG
-is a negative number.  To check whether the minor mode is enabled in the
-current buffer, evaluate the variable @code{nnus-topic-mode}.  The
-mode's hook is called both when the mode is enabled and when it is
-disabled.  \@{nnus-topic-mode-map@}
+@deffn Command nnus-article-decode-charset
+Redisplay the current article using explicit @var{charset}.  Default
+binding: @kbd{W M c} (Summary).
 @end deffn
 
-@deffn Command nnus-topic-move-group
-Move process/prefix target groups to a prompted topic.  Optional prefix
-ARG selects groups via process/prefix rules.
+@deffn Command nnus-article-decode-hz
+Toggle HZ-GB-2312 (@code{~@{...~@}}) decoding.  With prefix @var{arg},
+positive enables and non-positive disables.  Default binding:
+@kbd{W Z} (Summary).
 @end deffn
 
-@deffn Command nnus-topic-move-matching
-Move all groups whose names match REGEXP into a prompted topic.
+@deffn Command nnus-article-decode-mime-words
+Toggle RFC 2047 MIME encoded-word decoding.  With prefix @var{arg},
+positive enables decoding and non-positive shows raw undecoded header
+words.  Default binding: @kbd{W M w} (Summary).
 @end deffn
 
-@deffn Command nnus-topic-read-group
-Toggle fold when on a topic header, or read the group at point.
-Optional prefix argument ALL is forwarded to
-@code{nnus-group-read-group}.
+@deffn Command nnus-article-describe-bindings
+Show all keybindings active in @samp{*nnus-article*} for @var{prefix}.
+Default binding: @kbd{C-h b} (Article).
 @end deffn
 
-@deffn Command nnus-topic-remove-group
-Remove process/prefix target groups from the topic at point.  Optional
-prefix ARG selects groups via process/prefix rules.
+@deffn Command nnus-article-describe-briefly
+Display a brief overview of @samp{*nnus-article*} commands.  Default
+binding: @kbd{?} (Article).
 @end deffn
 
-@deffn Command nnus-topic-rename
-Rename the current topic to NEW-NAME.
+@deffn Command nnus-article-describe-key
+Display full documentation for a key sequence in
+@samp{*nnus-article*}.  Resolves delegated keys to the underlying
+@samp{*nnus-summary*} command.  Default binding: @kbd{C-h k}
+(Article).
 @end deffn
 
-@deffn Command nnus-topic-select-group
-Toggle fold when on a topic header, or select the group at point.
-Optional prefix argument ALL is forwarded to
-@code{nnus-group-select-group}.
+@deffn Command nnus-article-describe-key-briefly
+Describe the command bound to a key sequence in @samp{*nnus-article*}.
+Resolves delegated Summary keys to their actual Summary command.  With
+prefix argument @var{insert}, insert the message into the buffer.
+Default binding: @kbd{C-h c} (Article).
 @end deffn
 
-@deffn Command nnus-topic-show-topic
-Expand (show) the current topic.
+@deffn Command nnus-article-emojize-symbols
+Toggle emoji presentation on supported Unicode symbols.  With prefix
+@var{arg}, positive enables and non-positive disables.  Default
+binding: @kbd{W D e} (Summary).
 @end deffn
 
-@deffn Command nnus-topic-sort-groups
-Sort groups in the current topic using @code{nnus-group-default-sort}.
-With prefix argument REVERSE, invert the sort order.
+@deffn Command nnus-article-emphasize
+Toggle @code{*bold*}, @code{/italic/}, and @code{_underline_}
+emphasis.  With prefix @var{arg}, positive enables and non-positive
+disables.  Default binding: @kbd{W e} (Summary).
 @end deffn
 
-@deffn Command nnus-topic-sort-groups-by-alphabet
-Sort groups in the current topic alphabetically (REVERSE prefix).
+@deffn Command nnus-article-fill-cited-article
+Toggle refilling cited and prose paragraphs.  With prefix @var{arg},
+positive enables and non-positive disables.  Default binding:
+@kbd{W w} (Summary).
 @end deffn
 
-@deffn Command nnus-topic-sort-groups-by-level
-Sort groups in the current topic by level (REVERSE prefix).
+@deffn Command nnus-article-fill-long-lines
+Toggle wrapping long body lines exceeding @code{fill-column}.  With
+prefix @var{arg}, positive enables and non-positive disables.  Default
+binding: @kbd{W Q} (Summary).
 @end deffn
 
-@deffn Command nnus-topic-sort-groups-by-method
-Sort groups in the current topic by method (REVERSE prefix).
+@deffn Command nnus-article-fold-headers
+Fold long RFC 5322 headers across continuation lines.  Default
+binding: @kbd{W G f} (Summary).
 @end deffn
 
-@deffn Command nnus-topic-sort-groups-by-rank
-Sort groups in the current topic by rank (REVERSE prefix).
+@deffn Command nnus-article-fold-newsgroups
+Fold Newsgroups and Followup-To headers.  Default binding: @kbd{W G n}
+(Summary).
 @end deffn
 
-@deffn Command nnus-topic-sort-groups-by-server
-Sort groups in the current topic by server (REVERSE prefix).
+@deffn Command nnus-article-goto-next-page
+Scroll forward one page (or @var{lines} lines) in
+@samp{*nnus-article*}.  At the end of the article, delegate to
+@code{nnus-summary-next-page} so @kbd{@key{SPC}} advances to the next
+unread article.  Default binding: @kbd{@key{SPC}} (Article).  Accepts
+an optional prefix argument @var{arg} to modify scope or behavior.
 @end deffn
 
-@deffn Command nnus-topic-sort-groups-by-unread
-Sort groups in the current topic by unread count (REVERSE prefix).
+@deffn Command nnus-article-goto-prev-page
+Scroll backward one page (or @var{lines} lines) in
+@samp{*nnus-article*}.  Default binding: @kbd{S-@key{SPC}},
+@kbd{@key{DEL}}, @kbd{<delete>} (Article).  Accepts an optional prefix
+argument @var{arg} to modify scope or behavior.
 @end deffn
 
-@deffn Command nnus-topic-toggle-display-empty-topics
-Toggle display of empty topics in @samp{*nnus-group*}.
+@deffn Command nnus-article-hide
+Toggle hiding gruft (headers, quotes, sig, PEM, banners).  With
+positive @var{arg}, hide all gruft; with negative @var{arg}, restore.
+Default binding: @kbd{W W a} (Summary).
 @end deffn
 
-@deffn Command nnus-topic-unindent
-Unindent the current topic by one level toward top level.
+@deffn Command nnus-article-hide-boring-headers
+Hide boring headers by switching to standard header mode.  With
+negative prefix @var{arg}, show all RFC 5322 headers instead.  Default
+binding: @kbd{W W b} (Summary).
 @end deffn
 
-@deffn Command nnus-topic-unmark-topic
-Remove process marks from all groups in the topic, or N groups.  When
-point is on a topic header line (or invoked with @code{T M-#}), unmark
-every group in that topic subtree.
+@deffn Command nnus-article-hide-citation
+Toggle collapsing all cited passages.  With positive @var{arg}, fold
+all quotes; with negative @var{arg}, expand them.  Default binding:
+@kbd{W W c} (Summary).
 @end deffn
 
-@deffn Command nnus-topic-yank-group
-Yank COUNT recently killed groups into the current topic.
+@deffn Command nnus-article-hide-citation-in-followups
+Toggle collapsing citations in followup articles.  With positive
+@var{arg}, fold followup quotes; negative expands them.  Default
+binding: @kbd{W W C} (Summary).
 @end deffn
 
-@subheading Commands in @file{nnus-util.el}
-
-@deffn Command nnus-bug
-Display instructions for reporting a bug in nnus.
+@deffn Command nnus-article-hide-citation-maybe
+Toggle collapsing attributed cited passages.  With positive @var{arg},
+fold attributed quotes; negative expands them.  Default binding:
+@kbd{W W C-c} (Summary).
 @end deffn
 
-@deffn Command nnus-info-find-node
-Open the nnus Texinfo manual in Info.
+@deffn Command nnus-article-hide-headers
+Hide unwanted headers (@code{all} -> @code{standard}) or toggle all
+headers.  When currently displaying full headers, switch back to
+standard headers; when already showing standard headers, hide all
+headers; when hidden, restore them.  With negative @var{arg}, restore
+headers.  Default binding: @kbd{W W h} (Summary).
 @end deffn
 
-@subheading Commands in @file{nnus-window.el}
-
-@deffn Command nnus-window-quit
-Close all @samp{*nnus-*} buffers and restore the prior window layout.
-Unless KEEP-CONNECTION is non-nil, also close the shared IPC connection
-to @code{nnusd}.
+@deffn Command nnus-article-hide-list-identifiers
+Toggle hiding mailing-list @code{[tag]} prefixes in Subject.  With
+prefix @var{arg}, positive hides and non-positive restores.  Default
+binding: @kbd{W W l} (Summary).
 @end deffn
 
-@deffn Command nnus-window-suspend
-Suspend nnus by restoring the prior window layout without quitting.
+@deffn Command nnus-article-hide-pem
+Toggle hiding inline PEM and OpenPGP armor blocks.  With prefix
+@var{arg}, positive hides and non-positive restores.  Default binding:
+@kbd{W W P} (Summary).
 @end deffn
 
-@subheading Commands in @file{nnus.el}
-
-@deffn Command nnus
-Start the nnus mail and news reader and open @samp{*nnus-group*}.  With
-prefix argument ARG, list all subscribed groups including those with
-zero unread articles.
+@deffn Command nnus-article-hide-signature
+Toggle hiding article signature blocks.  With prefix @var{arg},
+positive hides and non-positive restores.  Default binding:
+@kbd{W W s} (Summary).
 @end deffn
 
-@deffn Command nnus-check-env
-Check local prerequisites for nnus and display a summary.  Returns the
-diagnostic plist produced by @code{nnus-env-report}.
+@deffn Command nnus-article-highlight
+Toggle header, citation, and signature highlighting.  With prefix
+@var{arg}, positive enables all and non-positive disables all.
+Default binding: @kbd{W H a} (Summary).
 @end deffn
 
-@deffn Command nnus-compose-mail
-Compose a new message with nnus.
+@deffn Command nnus-article-highlight-citation
+Toggle cited passage highlighting.  With prefix @var{arg}, positive
+enables and non-positive disables.  Default binding: @kbd{W H c}
+(Summary).
 @end deffn
 
-@deffn Command nnus-ping
-Connect to @code{nnusd}, complete @code{hello}, and display daemon
-status.  With optional numeric prefix argument BYTES, echo a payload of
-that many bytes.
+@deffn Command nnus-article-highlight-headers
+Toggle RFC 5322 header highlighting.  With prefix @var{arg}, positive
+enables and non-positive disables.  Default binding: @kbd{W H h}
+(Summary).
 @end deffn
 
-@deffn Command nnus-version
-Display the nnus version string in the echo area.
+@deffn Command nnus-article-highlight-signature
+Toggle signature block highlighting.  With prefix @var{arg}, positive
+enables and non-positive disables.  Default binding: @kbd{W H s}
+(Summary).
+@end deffn
+
+@deffn Command nnus-article-inline-part
+Toggle inlining MIME part @var{n} inside @samp{*nnus-article*}.
+Default binding: @kbd{K i} (Summary).
+@end deffn
+
+@deffn Command nnus-article-jump-to-part
+Jump point in @samp{*nnus-article*} to MIME part @var{n}.  Default
+binding: @kbd{K j} (Summary).  Signals @code{user-error} when required
+buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-article-mode
+Enable the major mode for @samp{*nnus-article*}, derived from
+@code{textui-mode}.  Activates @code{nnus-article-mode-map} and runs
+@code{nnus-article-mode-hook}.
+@end deffn
+
+@deffn Command nnus-article-outlook-deuglify
+Toggle full Outlook deuglification (unwrap, attrib, cite).  With
+prefix @var{arg}, positive enables and non-positive disables.  Default
+binding: @kbd{W Y f} (Summary).
+@end deffn
+
+@deffn Command nnus-article-outlook-rearrange-citation
+Toggle Outlook top-posted citation rearrangement.  With prefix
+@var{arg}, positive enables and non-positive disables.  Default
+binding: @kbd{W Y c} (Summary).
+@end deffn
+
+@deffn Command nnus-article-outlook-repair-attribution
+Toggle Outlook attribution repair.  With prefix @var{arg}, positive
+enables and non-positive disables.  Default binding: @kbd{W Y a}
+(Summary).
+@end deffn
+
+@deffn Command nnus-article-outlook-unwrap-lines
+Toggle unwrapping broken Outlook citation lines.  With prefix
+@var{arg}, positive enables and non-positive disables.  Default
+binding: @kbd{W Y u} (Summary).
+@end deffn
+
+@deffn Command nnus-article-pipe-part
+Pipe MIME part @var{n} to shell @var{command}.  Default binding:
+@kbd{K |} (Summary).
+@end deffn
+
+@deffn Command nnus-article-press-button
+Activate the MIME or article button at point.  Default binding:
+@kbd{@key{RET}} (MIME button).  Signals @code{user-error} when
+required buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-article-push-button
+Activate the MIME or article button clicked by mouse @var{event}.
+Default binding: @kbd{<mouse-2>} (MIME button).
+@end deffn
+
+@deffn Command nnus-article-read-summary-keys
+Read a Summary key sequence and run it in @samp{*nnus-summary*}.
+Pushes @code{last-command-event} back to the front of
+@code{unread-command-events}, reads the complete key sequence vector
+with the Summary buffer active, preserves @code{current-prefix-arg},
+executes the command in the Summary window, and returns focus to the
+Article window when it remains live.  Default binding: @kbd{C-d},
+@kbd{e}, @kbd{H} (Article).  Signals @code{user-error} when required
+buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-article-refer-article
+Fetch the article whose Message-ID appears around point.  Default
+binding: @kbd{C-c ^} (Article).  Signals @code{user-error} when
+required buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-article-remove-cr
+Toggle removing stray carriage-return characters.  With prefix
+@var{arg}, positive enables and non-positive disables.  Default
+binding: @kbd{W c} (Summary).
+@end deffn
+
+@deffn Command nnus-article-remove-images
+Remove inline images from @samp{*nnus-article*}.  Default binding:
+@kbd{W D D} (Summary).
+@end deffn
+
+@deffn Command nnus-article-remove-leading-whitespace
+Collapse excessive whitespace in article headers.  With prefix
+@var{arg}, positive enables and non-positive disables.  Default
+binding: @kbd{W E w} (Summary).
+@end deffn
+
+@deffn Command nnus-article-remove-trailing-blank-lines
+Strip trailing blank lines from article prose.  With prefix @var{arg},
+positive enables and non-positive disables.  Default binding:
+@kbd{W E t} (Summary).
+@end deffn
+
+@deffn Command nnus-article-save-part
+Save MIME part @var{n} to @var{filename}.  Default binding: @kbd{K o}
+(Summary).
+@end deffn
+
+@deffn Command nnus-article-save-part-and-strip
+Save MIME part @var{n} and replace it with an external body.  Refuses
+stripping on read-only NNTP groups.  Default binding: @kbd{K O}
+(Summary).  Signals @code{user-error} when required buffer context or
+input is missing.
+@end deffn
+
+@deffn Command nnus-article-show-images
+Show inline images in @samp{*nnus-article*}.  Default binding:
+@kbd{W D W} (Summary).
+@end deffn
+
+@deffn Command nnus-article-show-summary
+Select the paired @samp{*nnus-summary*} window from
+@samp{*nnus-article*}.  Default binding: @kbd{h}, @kbd{s} (Article).
+Signals @code{user-error} when required buffer context or input is
+missing.
+@end deffn
+
+@deffn Command nnus-article-strip-all-blank-lines
+Strip all blank lines from article prose.  With prefix @var{arg},
+positive enables and non-positive disables.  Default binding:
+@kbd{W E A} (Summary).
+@end deffn
+
+@deffn Command nnus-article-strip-banner
+Toggle stripping mailing-list footer banners.  With prefix @var{arg},
+positive strips and non-positive restores.  Default binding:
+@kbd{W W B} (Summary).
+@end deffn
+
+@deffn Command nnus-article-strip-blank-lines
+Strip leading, trailing, and duplicate blank lines.  With prefix
+@var{arg}, positive enables and non-positive disables.  Default
+binding: @kbd{W E a} (Summary).
+@end deffn
+
+@deffn Command nnus-article-strip-headers-in-body
+Toggle stripping embedded header blocks from body.  With prefix
+@var{arg}, positive enables and non-positive disables.  Default
+binding: @kbd{W a} (Summary).
+@end deffn
+
+@deffn Command nnus-article-strip-leading-blank-lines
+Strip leading blank lines from article prose.  With prefix @var{arg},
+positive enables and non-positive disables.  Default binding:
+@kbd{W E l} (Summary).
+@end deffn
+
+@deffn Command nnus-article-strip-leading-space
+Strip leading spaces from body lines.  With prefix @var{arg}, positive
+enables and non-positive disables.  Default binding: @kbd{W E s}
+(Summary).
+@end deffn
+
+@deffn Command nnus-article-strip-multiple-blank-lines
+Collapse consecutive blank lines into single blanks.  With prefix
+@var{arg}, positive enables and non-positive disables.  Default
+binding: @kbd{W E m} (Summary).
+@end deffn
+
+@deffn Command nnus-article-strip-trailing-space
+Strip trailing spaces from body lines.  With prefix @var{arg},
+positive enables and non-positive disables.  Default binding:
+@kbd{W E e} (Summary).
+@end deffn
+
+@deffn Command nnus-article-toggle-fonts
+Toggle proportional fonts for rendered HTML prose.  With prefix
+@var{arg}, positive enables and non-positive disables.  Default
+binding: @kbd{W D F} (Summary).
+@end deffn
+
+@deffn Command nnus-article-toggle-truncate-lines
+Toggle @code{truncate-lines} inside @samp{*nnus-article*}.  With
+prefix @var{arg}, positive enables truncation and non-positive wraps.
+Default binding: @kbd{W L} (Summary).
+@end deffn
+
+@deffn Command nnus-article-toggle-wrap-code
+Toggle line wrapping for the verbatim code or diff block at point.
+Invoke interactively with @kbd{M-x nnus-article-toggle-wrap-code}.
+Signals @code{user-error} when required buffer context or input is
+missing.
+@end deffn
+
+@deffn Command nnus-article-treat-ansi-sequences
+Toggle stripping ANSI terminal escape sequences.  With prefix
+@var{arg}, positive enables and non-positive disables.  Default
+binding: @kbd{W A} (Summary).
+@end deffn
+
+@deffn Command nnus-article-treat-non-ascii
+Toggle transliterating non-ASCII Unicode characters.  With prefix
+@var{arg}, positive enables and non-positive disables.  Default
+binding: @kbd{W U} (Summary).
+@end deffn
+
+@deffn Command nnus-article-treat-overstrike
+Toggle resolving backspace overstrike sequences.  With prefix
+@var{arg}, positive enables and non-positive disables.  Default
+binding: @kbd{W o} (Summary).
+@end deffn
+
+@deffn Command nnus-article-treat-smartquotes
+Toggle replacing smartquotes and C1 punctuation.  With prefix
+@var{arg}, positive enables and non-positive disables.  Default
+binding: @kbd{W d} (Summary).
+@end deffn
+
+@deffn Command nnus-article-unfold-headers
+Unfold multi-line RFC 5322 headers into single lines.  Default
+binding: @kbd{W G u} (Summary).
+@end deffn
+
+@deffn Command nnus-article-view-all-parts
+Toggle showing every branch of @code{multipart/alternative}.  With
+prefix @var{arg}, positive enables and non-positive disables.  Default
+binding: @kbd{W M v} (Summary).
+@end deffn
+
+@deffn Command nnus-article-view-part
+View or toggle MIME part @var{n} (@kbd{b}, @kbd{K v}, @kbd{W M b}).
+When @var{n} is non-@code{@code{nil}}, toggle that numbered part.
+When @var{n} is @code{nil}, toggle the part under point if on a MIME
+button, or toggle all attachment parts in the displayed article.
+Default binding: @kbd{b}, @kbd{K v}, @kbd{W M b} (Summary).
+@end deffn
+
+@deffn Command nnus-article-view-part-as-charset
+View MIME part @var{n} decoded using explicit @var{charset}.  Default
+binding: @kbd{K C} (Summary).  Signals @code{user-error} when required
+buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-article-view-part-as-type
+Choose @var{mime-type} and view MIME part @var{n} as that type.
+Default binding: @kbd{K t} (Summary).  Signals @code{user-error} when
+required buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-article-view-part-externally
+View MIME part @var{n} using an external viewer.  Default binding:
+@kbd{K e} (Summary).
+@end deffn
+
+@deffn Command nnus-article-wash-html
+Toggle between rendered HTML text and raw HTML source.  With positive
+@var{arg}, show raw HTML source; with non-positive @var{arg}, show
+rendered HTML.  Default binding: @kbd{W h} (Summary).
+@end deffn
+
+@deffn Command nnus-mime-action-on-part
+Prompt for @var{action} and apply it to the MIME part under point.
+Default binding: @kbd{.} (MIME button).  Signals @code{user-error}
+when required buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-mime-button-menu
+Pop up a context menu of MIME actions at mouse @var{event}.  Default
+binding: @kbd{<down-mouse-3>} (MIME button).
+@end deffn
+
+@deffn Command nnus-mime-copy-part
+Copy the MIME part under point into a new buffer.  Default binding:
+@kbd{c} (MIME button).
+@end deffn
+
+@deffn Command nnus-mime-inline-part
+Toggle inlining the MIME part under point inside Article.  Default
+binding: @kbd{i} (MIME button).
+@end deffn
+
+@deffn Command nnus-mime-pipe-part
+Pipe the MIME part under point to shell @var{command}.  Default
+binding: @kbd{|} (MIME button).
+@end deffn
+
+@deffn Command nnus-mime-save-part
+Save the MIME part under point to @var{filename} (@kbd{o} on MIME
+button).  Default binding: @kbd{o} (MIME button).
+@end deffn
+
+@deffn Command nnus-mime-save-part-and-strip
+Save the MIME part under point and replace it with an external body.
+Refuses stripping on read-only NNTP groups.  Default binding:
+@kbd{C-o} (MIME button).  Signals @code{user-error} when required
+buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-mime-view-part
+Interactively choose @var{command} to view the MIME part under point.
+Default binding: @kbd{v} (MIME button).
+@end deffn
+
+@deffn Command nnus-mime-view-part-as-charset
+View the MIME part under point decoded using @var{charset}.  Default
+binding: @kbd{C} (MIME button).  Signals @code{user-error} when
+required buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-mime-view-part-as-type
+View the MIME part under point reinterpreted as @var{mime-type}.
+Default binding: @kbd{t} (MIME button).  Signals @code{user-error}
+when required buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-mime-view-part-externally
+View the MIME part under point using an external viewer.  Default
+binding: @kbd{e} (MIME button).
+@end deffn
+
+@deffn Command nnus-mime-view-part-internally
+View the MIME part under point internally.  Displays text parts
+inline; opens binary parts in a copy buffer.  Default binding: @kbd{E}
+(MIME button).
+@end deffn
+
+@node CmdAgt
+@section Agent and Category Commands
+
+  Commands for toggling online/offline plugged state, prefetching
+bodies, expiring local cache, and editing categories in
+@samp{*nnus-category*}.
+
+@deffn Command nnus-agent-add-group
+Assign process/prefix target groups to Agent @var{category}.  Optional
+prefix @var{arg} selects target groups via process/prefix rules.
+Default binding: @kbd{J a} (Group).  Signals @code{user-error} when
+required buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-agent-add-server
+Enroll the server at point in declarative Agent coverage.  Default
+binding: @kbd{J a} (Server).
+@end deffn
+
+@deffn Command nnus-agent-catchup
+Mark all unhandled unread articles in this group as read.  Spares
+persistent, fetched, downloadable, ticked, and dormant articles.
+Default binding: @kbd{J c} (Summary).
+@end deffn
+
+@deffn Command nnus-agent-customize-category
+Edit fetch and local expiry policies for the category at point.
+Default binding: @kbd{e} (Category).  Signals @code{user-error} when
+required buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-agent-fetch-group
+Fetch policy-eligible unfetched articles in this group.  With prefix
+argument @var{all}, fetch all unfetched articles in the view.  Default
+binding: @kbd{J S} (Summary).  Signals @code{user-error} when required
+buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-agent-fetch-groups
+Fetch policy-eligible bodies for process/prefix target groups.
+Optional prefix @var{arg} selects target groups via process/prefix
+rules.  Starts an asynchronous background @code{agent.fetch} job in
+@command{nnusd} and returns immediately without blocking Emacs.
+Default binding: @kbd{J u} (Group).
+@end deffn
+
+@deffn Command nnus-agent-fetch-session
+Fetch policy-eligible and downloadable bodies across all groups.
+Starts an asynchronous background @code{agent.fetch} job in
+@command{nnusd} and returns immediately without blocking Emacs.
+Default binding: @kbd{J s} (Group).
+@end deffn
+
+@deffn Command nnus-agent-mark-article
+Mark the next @var{n} articles as downloadable (@kbd{%}).  Default
+binding: @kbd{J #} (Summary).
+@end deffn
+
+@deffn Command nnus-agent-remove-group
+Remove process/prefix target groups from their Agent category.
+Optional prefix @var{arg} selects target groups via process/prefix
+rules.  Default binding: @kbd{J r} (Group).
+@end deffn
+
+@deffn Command nnus-agent-remove-server
+Remove the server at point from declarative Agent coverage.  Default
+binding: @kbd{J r} (Server).
+@end deffn
+
+@deffn Command nnus-agent-summary-fetch-group
+Fetch all downloadable (@kbd{%}) articles in this group.  Default
+binding: @kbd{J u} (Summary).  Signals @code{user-error} when required
+buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-agent-summary-fetch-series
+Fetch process-marked (or prefix @var{arg}) articles into local cache.
+Default binding: @kbd{J s} (Summary).  Signals @code{user-error} when
+required buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-agent-synchronize-flags
+Synchronize pending offline flags with remote servers.  Default
+binding: @kbd{J Y} (Group).
+@end deffn
+
+@deffn Command nnus-agent-toggle-group-plugged
+Toggle offline status of the server owning the group at point.
+Default binding: @kbd{J o} (Group).  Signals @code{user-error} when
+required buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-agent-toggle-mark
+Toggle the downloadable (@kbd{%}) mark on the next @var{n} articles.
+Default binding: @kbd{@@} (Summary).  Signals @code{user-error} when
+required buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-agent-toggle-plugged
+Toggle whether nnus is plugged (online) or unplugged (offline).  With
+numeric prefix @var{arg}, plug when positive and unplug otherwise.
+Default binding: @kbd{J j} (Group); @kbd{J j} (Server); @kbd{J j}
+(Summary).
+@end deffn
+
+@deffn Command nnus-agent-unmark-article
+Remove the downloadable (@kbd{%}) mark from the next @var{n} articles.
+Default binding: @kbd{J M-#} (Summary).
+@end deffn
+
+@deffn Command nnus-category-add
+Create a new declarative Agent category named @var{name}.  Default
+binding: @kbd{a} (Category).  Signals @code{user-error} when required
+buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-category-copy
+Copy the Agent category at point to @var{new-name}.  Default binding:
+@kbd{c} (Category).  Signals @code{user-error} when required buffer
+context or input is missing.
+@end deffn
+
+@deffn Command nnus-category-edit-groups
+Edit the comma-separated group list for the category at point.
+Default binding: @kbd{g} (Category).  Signals @code{user-error} when
+required buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-category-edit-predicate
+Edit the declarative fetch policy for the category at point.  Default
+binding: @kbd{p} (Category).  Prompts for confirmation unless
+@code{nnus-expert-user} is non-@code{nil}.  Signals @code{user-error}
+when required buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-category-exit
+Exit @samp{*nnus-category*} and return to @samp{*nnus-group*}.
+Default binding: @kbd{q} (Category).
+@end deffn
+
+@deffn Command nnus-category-kill
+Delete the Agent category at point.  Default binding: @kbd{k}
+(Category).  Signals @code{user-error} when required buffer context or
+input is missing.
+@end deffn
+
+@deffn Command nnus-category-list
+Refresh the list of declarative Agent categories.  Default binding:
+@kbd{l} (Category).
+@end deffn
+
+@deffn Command nnus-category-mode
+Enable the major mode for @samp{*nnus-category*}, derived from
+@code{textui-mode}.  Activates @code{nnus-category-mode-map} and runs
+@code{nnus-category-mode-hook}.
+@end deffn
+
+@deffn Command nnus-enter-category-buffer
+Open the @samp{*nnus-category*} declarative Agent policy buffer.
+Default binding: @kbd{J c} (Group).
+@end deffn
+
+@node CmdSch
+@section Search Commands
+
+  Commands for local Tantivy full-text queries, persistent search
+groups, Summary header/body limits, and warping to origin groups.
+
+@deffn Command nnus-group-make-search-group
+Create a persistent search group @var{name} for @var{query}.  Scope
+follows process marks, topic subtree, group at point, or all groups
+when prefix argument @var{arg} (@kbd{C-u}) is non-@code{@code{nil}}.
+Default binding: @kbd{G g} (Group).  Signals @code{user-error} when
+required buffer context or input is missing.
+@end deffn
+
+@deffn Command nnus-group-read-ephemeral-search-group
+Open an ephemeral search Summary buffer matching @var{query}.  By
+default scopes to @kbd{#} process-marked groups, the current topic
+subtree, or the group at point.  With prefix argument @var{arg}
+(@kbd{C-u}), search across all groups.  Default binding: @kbd{G G}
+(Group).
+@end deffn
+
+@deffn Command nnus-server-read-ephemeral-search-group
+Search all groups on the server at point for @var{query}.  Default
+binding: @kbd{G} (Server).
+@end deffn
+
+@deffn Command nnus-summary-limit-to-bodies
+Limit @samp{*nnus-summary*} to articles whose indexed bodies match
+@var{query}.  Powered by the local Tantivy body-tier index without
+downloading unfetched articles; reports unindexed body counts when
+partial.  When @var{not-matching} (prefix argument) is
+non-@code{@code{nil}}, exclude matches.  Default binding: @kbd{/ b}
+(Summary).
+@end deffn
+
+@deffn Command nnus-summary-limit-to-headers
+Limit @samp{*nnus-summary*} to articles whose indexed headers match
+@var{query}.  When @var{not-matching} (prefix argument) is
+non-@code{@code{nil}}, exclude matches.  Default binding: @kbd{/ h}
+(Summary).
+@end deffn
+
+@deffn Command nnus-summary-make-group-from-search
+Persist the active search view as a permanent search group @var{name}.
+Signals @code{user-error} when the current Summary buffer is not a
+search view.  Default binding: @kbd{C-c C-p} (Summary).
+@end deffn
+
+@deffn Command nnus-warp-to-article
+Jump from a search Summary hit to its origin group.  Default binding:
+@kbd{A W} (Summary).  Signals @code{user-error} when required buffer
+context or input is missing.
 @end deffn

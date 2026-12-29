@@ -7,14 +7,14 @@
 @cindex faces reference
 @cindex hooks reference
 
-  This chapter is the single authoritative reference for all 45
-customizable user options, all 58 theme-neutral semantic faces, and
-all 17 public hooks and extension callbacks.  You can browse options
-interactively with @kbd{M-x customize-group @key{RET} nnus @key{RET}}.
+  This chapter is the authoritative reference for every customizable
+user option, theme-neutral semantic face, public hook, and extension
+callback.  Browse options interactively with
+@kbd{M-x customize-group @key{RET} nnus @key{RET}}.
 
 @menu
-* User Options: UserOpts.        All 45 customizable options.
-* Semantic Faces: Faces.         All 58 theme-neutral faces.
+* User Options: UserOpts.        Customizable user options by domain.
+* Semantic Faces: Faces.         Theme-neutral semantic faces.
 * Hooks and Callbacks: Hooks.    Public hooks and extension points.
 @end menu
 
@@ -26,814 +26,805 @@ interactively with @kbd{M-x customize-group @key{RET} nnus @key{RET}}.
 subgroups: @code{nnus-ipc}, @code{nnus-window}, @code{nnus-faces},
 @code{nnus-group}, @code{nnus-server}, @code{nnus-summary},
 @code{nnus-article}, @code{nnus-mime}, @code{nnus-agent}, and
-@code{nnus-search}.  Numeric and enumerated options validate values
-through @code{:set} handlers when changed via Customize or
-@code{setopt}.
+@code{nnus-search}.  Validated options check new values through
+@code{:set} handlers and signal @code{user-error} on invalid input
+when changed via Customize or @code{setopt}, keeping the previous
+value intact.
 
-@defopt nnus-article-date-user-format
-Time format string used by @code{nnus-article-date-user} (@code{W T s}).
-
-Default: @code{"%a, %b %d %Y %T %Z"}.  Type: string.  Group:
-@code{nnus-article} (@file{nnus-article.el}).
-@end defopt
-
-@defopt nnus-article-display-buttonized
-When non-nil, highlight URLs and fold toggles as clickable buttons.
-
-Default: @code{t}.  Type: boolean.  Group: @code{nnus-article}
-(@file{nnus-article.el}).
-@end defopt
-
-@defopt nnus-article-emphasize
-When non-nil, highlight @code{*bold*}, @code{/italic/}, and
-@code{_underline_}.
-
-Default: @code{nil}.  Type: boolean.  Group: @code{nnus-article}
-(@file{nnus-article.el}).
-@end defopt
-
-@defopt nnus-article-fold-quotes
-When non-nil, initially fold long contiguous quoted passages.
-
-Default: @code{t}.  Type: boolean.  Group: @code{nnus-article}
-(@file{nnus-article.el}).
-@end defopt
-
-@defopt nnus-article-image-max-rows
-Maximum text rows allocated to an inline image part.
-
-Default: @code{20}.  Type: integer.  Group: @code{nnus-article}
-(@file{nnus-article.el}).
-@end defopt
-
-@defopt nnus-article-max-diff-fontify-lines
-Maximum lines of a diff part highlighted synchronously.
-
-Default: @code{2000}.  Type: integer.  Group: @code{nnus-article}
-(@file{nnus-article.el}).
-@end defopt
-
-@defopt nnus-article-max-inline-bytes
-Byte threshold above which text or diff parts start folded.
-
-Default: @code{1048576}.  Type: integer.  Group: @code{nnus-article}
-(@file{nnus-article.el}).
-@end defopt
-
-@defopt nnus-article-proportional-fonts
-When non-nil, use proportional fonts for rendered HTML prose.
-
-Default: @code{nil}.  Type: boolean.  Group: @code{nnus-article}
-(@file{nnus-article.el}).
-@end defopt
-
-@defopt nnus-article-truncate-lines
-Keep @code{truncate-lines} enabled in @samp{*nnus-article*} for raw
-diffs.
-
-Default: @code{t}.  Type: boolean.  Group: @code{nnus-article}
-(@file{nnus-article.el}).
-@end defopt
-
-@defopt nnus-article-verbose-headers
-When non-nil, permanently display all RFC 5322 headers (@code{W v}).
-
-Default: @code{nil}.  Type: boolean.  Group: @code{nnus-article}
-(@file{nnus-article.el}).
-@end defopt
-
-@defopt nnus-browse-foreign-retention
-Retention policy for unsubscribed foreign servers browsed via @code{B}.
-@code{on-exit} deletes unsubscribed temporary servers when closing
-@samp{*nnus-browse*}.  @code{session} keeps them until daemon restart.
-@code{persistent} stores them permanently like regular servers.
-Subscribing to any group automatically promotes a temporary server to
-persistent.
-
-Default: @code{'on-exit}.  Type: @code{on-exit}, @code{session},
-@code{persistent}.  Group: @code{nnus-server} (@file{nnus-server.el}).
-@end defopt
-
-@defopt nnus-browse-page-size
-Number of groups fetched per page in @samp{*nnus-browse*}.
-
-Default: @code{500}.  Type: integer.  Group: @code{nnus-server}
-(@file{nnus-server.el}).
-@end defopt
+@subheading General Options
 
 @defopt nnus-ctl-program
-Name or file path of the @code{nnusctl} control executable.  Invoked by
-@code{nnus-check-env} to probe XDG paths, @code{tmpfs} staging
-eligibility, @code{FS_NOCOMP_FL}, SQLite, and GnuPG availability.
+Name or file path of the @command{nnusctl} control executable.
+@code{nnus-check-env} invokes this binary to probe @acronym{XDG}
+paths, @code{tmpfs} staging eligibility, @code{FS_NOCOMP_FL},
+@acronym{SQLite}, and @command{gpg} availability.
 
-Default: @code{"nnusctl"}.  Type: string.  Group: @code{nnus}
-(@file{nnus.el}).
+Default: @code{"nnusctl"}.  Type: string.  Group: @code{nnus}.
 @end defopt
 
 @defopt nnus-daemon-program
-Name or file path of the @code{nnusd} daemon executable.  Started
-automatically when @code{nnus-ipc-auto-start} is non-nil and the Unix
-domain socket is absent.
+Name or file path of the @command{nnusd} background daemon executable.
+Emacs launches this program in @option{--foreground} mode when
+@code{nnus-ipc-auto-start} is non-@code{nil} and the socket is absent.
 
-Default: @code{"nnusd"}.  Type: string.  Group: @code{nnus}
-(@file{nnus.el}).
+Default: @code{"nnusd"}.  Type: string.  Group: @code{nnus}.
 @end defopt
 
 @defopt nnus-expert-user
-When non-nil, skip confirmation prompts for destructive actions.
-Affects group catch-up, Agent category deletion, and similar high-impact
-commands where Gnus honors @code{gnus-expert-user}.
+When non-@code{nil}, skip confirmation prompts for destructive actions.
+Applies to group catch-up, Agent category deletion, and similar
+high-impact commands.
 
-Default: @code{nil}.  Type: boolean.  Group: @code{nnus}
-(@file{nnus-util.el}).
+Default: @code{nil}.  Type: boolean.  Group: @code{nnus}.
 @end defopt
 
-@defopt nnus-group-confirm-clear-data
-When non-nil, prompt interactively before clearing all group marks.
-
-Default: @code{t}.  Type: boolean.  Group: @code{nnus-group}
-(@file{nnus-group.el}).
-@end defopt
-
-@defopt nnus-group-default-level
-Default maximum subscription level listed in @samp{*nnus-group*}.
-
-Default: @code{5}.  Type: integer.  Group: @code{nnus-group}
-(@file{nnus-group.el}).
-@end defopt
-
-@defopt nnus-group-default-sort
-Default sort key used by @code{nnus-group-sort-groups}.
-
-Default: @code{'alphabet}.  Type: @code{alphabet}, @code{real-name},
-@code{unread}, @code{level}, @code{method}, @code{rank}, @code{score}.
-Group: @code{nnus-group} (@file{nnus-group.el}).
-@end defopt
-
-@defopt nnus-group-show-descriptions
-When non-nil, display group descriptions when window width allows.
-
-Default: @code{t}.  Type: boolean.  Group: @code{nnus-group}
-(@file{nnus-group.el}).
-@end defopt
+@subheading IPC and Daemon Options
 
 @defopt nnus-ipc-auto-start
-When non-nil, start @code{nnusd} automatically if the socket is absent.
-Launches @code{nnus-daemon-program} in foreground mode as an external
-process and waits for the Unix domain socket before handshaking.
+When non-@code{nil}, start @command{nnusd} automatically if the Unix
+domain socket is absent.  Launches @code{nnus-daemon-program} in
+foreground mode and waits for the socket before handshaking.
 
-Default: @code{nil}.  Type: boolean.  Group: @code{nnus-ipc}
-(@file{nnus-ipc.el}).
+Default: @code{nil}.  Type: boolean.  Group: @code{nnus-ipc}.
 @end defopt
 
 @defopt nnus-ipc-remote-wait-policy
-Frontend wait behavior for background remote @code{nnusd} jobs.
-@code{non-blocking} returns local cached data immediately and updates
-views in place as daemon events arrive.  @code{wait-empty} waits for
-initial data only when local cache has no rows yet.
-@code{wait-explicit} waits (interruptibly with @code{C-g}) for explicit
-open and refresh commands to finish.
+Controls whether frontend commands wait for remote @command{nnusd}
+background jobs.  Valid symbols: @code{non-blocking} (return cached
+data immediately and refresh in place as events arrive),
+@code{wait-empty} (wait only when local cache has no rows yet), and
+@code{wait-explicit} (wait interruptibly with @kbd{C-g} on explicit
+open and refresh commands).  Invalid symbols signal @code{user-error}
+via @code{:set}.
 
-Default: @code{'non-blocking}.  Type: @code{non-blocking},
-@code{wait-empty}, @code{wait-explicit}.  Group: @code{nnus-ipc}
-(@file{nnus-ipc.el}).
+Default: @code{non-blocking}.  Group: @code{nnus-ipc}.
 @end defopt
 
 @defopt nnus-ipc-socket-file
-Explicit file name of the @code{nnusd} Unix domain socket.  When nil,
-resolve @code{$XDG_RUNTIME_DIR/nnus/nnusd.sock} if set and absolute,
-falling back to @code{$XDG_STATE_HOME/nnus/run/nnusd.sock} without ever
-using @code{/tmp}.
+Explicit file path of the @command{nnusd} Unix domain socket.  When
+@code{nil}, resolves @file{$XDG_RUNTIME_DIR/nnus/nnusd.sock} if set
+and absolute, falling back to
+@file{$XDG_STATE_HOME/nnus/run/nnusd.sock} without ever using
+@file{/tmp}.
 
-Default: @code{nil}.  Type: @code{nil}, file path.  Group:
-@code{nnus-ipc} (@file{nnus-ipc.el}).
+Default: @code{nil}.  Type: @code{nil} or file path.  Group:
+@code{nnus-ipc}.
 @end defopt
 
 @defopt nnus-ipc-timeout
-Default timeout in seconds for synchronous @code{nnusd} RPC calls.
-Applies to @code{nnus-ipc-request} and @code{nnus-ipc-call} when no
-explicit timeout argument is passed; raise on slow links if using modal
-wait.
+Default timeout in seconds for synchronous @command{nnusd}
+@acronym{RPC} calls when callers omit an explicit timeout.  Must be a
+positive number (@code{> 0}); non-positive or non-numeric values
+signal @code{user-error} via @code{:set}.
 
-Default: @code{60.0}.  Type: number.  Group: @code{nnus-ipc}
-(@file{nnus-ipc.el}).
+Default: @code{60.0} seconds.  Type: positive number.  Group:
+@code{nnus-ipc}.
 @end defopt
 
-@defopt nnus-mime-external-viewer
-Optional external viewer command for MIME parts (@code{K e}).  When nil,
-look up @code{mailcap-mime-info} and fall back to @code{xdg-open}.
-
-Default: @code{nil}.  Type: @code{nil}, string.  Group: @code{nnus-mime}
-(@file{nnus-mime.el}).
-@end defopt
-
-@defopt nnus-mime-save-directory
-Default directory when saving articles or MIME parts.  When nil, default
-to the current @code{default-directory}.
-
-Default: @code{nil}.  Type: @code{nil}, directory.  Group:
-@code{nnus-mime} (@file{nnus-mime.el}).
-@end defopt
-
-@defopt nnus-server-bogus-cache-seconds
-Maximum cache age in seconds reused by
-@code{nnus-group-check-bogus-groups}.  When all subscribed NNTP servers
-have an active list fresher than this window and no prefix argument is
-given, bogus groups are checked immediately against SQLite without
-re-fetching.
-
-Default: @code{300}.  Type: integer.  Group: @code{nnus-server}
-(@file{nnus-server.el}).
-@end defopt
-
-@defopt nnus-server-bogus-confirm-policy
-Confirmation policy when @code{nnus-group-check-bogus-groups} finds
-hits.  @code{focused} prompts only if @samp{*nnus-group*} is the active
-buffer and no minibuffer is open (otherwise reports and lets the user
-re-run instantly from cache).  @code{always} prompts when safe.
-@code{report} only prints findings without killing.  @code{auto-kill}
-kills immediately without prompting.
-
-Default: @code{'focused}.  Type: @code{focused}, @code{always},
-@code{report}, @code{auto-kill}.  Group: @code{nnus-server}
-(@file{nnus-server.el}).
-@end defopt
-
-@defopt nnus-summary-auto-select-first
-When non-nil, entering a group with @kbd{@key{SPC}} opens the first
-unread.
-
-Default: @code{t}.  Type: boolean.  Group: @code{nnus-summary}
-(@file{nnus-summary.el}).
-@end defopt
-
-@defopt nnus-summary-confirm-catchup
-When non-nil, ask confirmation before catching up a whole group.
-
-Default: @code{t}.  Type: boolean.  Group: @code{nnus-summary}
-(@file{nnus-summary.el}).
-@end defopt
-
-@defopt nnus-summary-date-format
-Format string passed to @code{format-time-string} for Summary dates.
-
-Default: @code{"%Y-%m-%d"}.  Type: string.  Group: @code{nnus-summary}
-(@file{nnus-summary.el}).
-@end defopt
-
-@defopt nnus-summary-default-mode
-Default thread display layout when opening @samp{*nnus-summary*}.
-
-Default: @code{'threaded}.  Type: @code{threaded}, @code{flat}.  Group:
-@code{nnus-summary} (@file{nnus-summary.el}).
-@end defopt
-
-@defopt nnus-summary-default-saver
-Default article saver function called by @code{o} and @code{O o}.
-Defaults to @code{nnus-summary-save-article-mail} (Unix mbox format).
-
-Default: @code{'nnus-summary-save-article-mail}.  Type:
-@code{nnus-summary-save-article-mail},
-@code{nnus-summary-save-article-file},
-@code{nnus-summary-write-article-file},
-@code{nnus-summary-save-article-body-file},
-@code{nnus-summary-write-article-body-file}, function.  Group:
-@code{nnus-summary} (@file{nnus-summary.el}).
-@end defopt
-
-@defopt nnus-summary-default-sort
-Default sort order when opening @samp{*nnus-summary*}.
-
-Default: @code{'activity}.  Type: @code{activity}, @code{date},
-@code{artnum}.  Group: @code{nnus-summary} (@file{nnus-summary.el}).
-@end defopt
-
-@defopt nnus-summary-end-of-article-action
-Action when paging past the end of an article with @kbd{@key{SPC}}.
-@code{next-unread} selects the next unread article (or next adjacent row
-when @code{nnus-summary-goto-unread} is @code{never}).
-@code{next-article} selects the immediately following row regardless of
-read state.  @code{stop} stays at the end of the current article.
-
-Default: @code{'next-unread}.  Type: @code{next-unread},
-@code{next-article}, @code{stop}.  Group: @code{nnus-summary}
-(@file{nnus-summary.el}).
-@end defopt
-
-@defopt nnus-summary-extra-headers
-List of extra header names offered by completion for @code{/ x} and
-sort.
-
-Default: @code{("To" "Cc" "Keywords")}.  Type: list of strings.  Group:
-@code{nnus-summary} (@file{nnus-summary.el}).
-@end defopt
-
-@defopt nnus-summary-goto-unread
-Controls unread stepping after marking articles read or expirable.  When
-t, advance to the next unread article.  When @code{never} or nil, move
-to the immediately adjacent row instead.
-
-Default: @code{t}.  Type: @code{t}, @code{never}, @code{nil}.  Group:
-@code{nnus-summary} (@file{nnus-summary.el}).
-@end defopt
-
-@defopt nnus-summary-hide-killed-threads
-When non-nil, @code{T k} hides killed or expirable subthreads.
-
-Default: @code{t}.  Type: boolean.  Group: @code{nnus-summary}
-(@file{nnus-summary.el}).
-@end defopt
-
-@defopt nnus-summary-large-ephemeral-threshold
-Article count threshold for prompting on ephemeral group entry.  Set to
-nil to open ephemeral groups without prompting.
-
-Default: @code{200}.  Type: @code{nil}, integer.  Group:
-@code{nnus-summary} (@file{nnus-summary.el}).
-@end defopt
-
-@defopt nnus-summary-large-group-threshold
-Article count threshold above which entering a group prompts.  When an
-integer and the candidate article count exceeds this value, prompt for
-how many articles to fetch, matching classic newsreader defaults.  Set
-to nil to open without prompting.
-
-Default: @code{200}.  Type: @code{nil}, integer.  Group:
-@code{nnus-summary} (@file{nnus-summary.el}).
-@end defopt
-
-@defopt nnus-summary-pipe-output-default-command
-Default shell command used by @code{nnus-summary-pipe-output}
-(@code{|}).  When nil, prompt interactively for the command.
-
-Default: @code{nil}.  Type: @code{nil}, string.  Group:
-@code{nnus-summary} (@file{nnus-summary.el}).
-@end defopt
-
-@defopt nnus-summary-process-mark-toggle
-When non-nil, @code{#} toggles an existing process mark off.
-
-Default: @code{nil}.  Type: boolean.  Group: @code{nnus-summary}
-(@file{nnus-summary.el}).
-@end defopt
-
-@defopt nnus-summary-refer-thread-limit
-Maximum number of articles fetched by @code{nnus-summary-refer-thread}.
-Set to t for no practical limit.
-
-Default: @code{500}.  Type: @code{t}, integer.  Group:
-@code{nnus-summary} (@file{nnus-summary.el}).
-@end defopt
-
-@defopt nnus-summary-refer-thread-use-search
-When non-nil, @code{A T} includes thread replies across the server.  A
-non-numeric prefix argument (@code{C-u A T}) toggles this choice for the
-current invocation.
-
-Default: @code{nil}.  Type: boolean.  Group: @code{nnus-summary}
-(@file{nnus-summary.el}).
-@end defopt
+@subheading Window and Layout Options
 
 @defopt nnus-window-group-width
-Column width of the left @samp{*nnus-group*} pane when split.  Used by
-@code{nnus-window-open-role} when arranging the group and
-summary/article panes side by side.
+Column width of the left @samp{*nnus-group*} pane when arranged side
+by side with Summary or Article windows.  Must be an integer
+@code{>= 10}; smaller values signal @code{user-error} via @code{:set}.
 
-Default: @code{32}.  Type: integer.  Group: @code{nnus-window}
-(@file{nnus-window.el}).
+Default: @code{32} columns.  Type: integer (@code{>= 10}).  Group:
+@code{nnus-window}.
 @end defopt
 
 @defopt nnus-window-refresh-delay
 Coalescing delay in seconds for background view refreshes.  Multiple
-daemon push events arriving within this window collapse into a single
-anchor-preserving @code{textui-refresh} to keep typing responsive.
+daemon push events arriving within this window merge into one
+anchor-preserving @code{textui-refresh}.  Must be a number
+@code{>= 0}; negative values signal @code{user-error} via @code{:set}.
 
-Default: @code{0.1}.  Type: number.  Group: @code{nnus-window}
-(@file{nnus-window.el}).
+Default: @code{0.1} seconds.  Type: number (@code{>= 0}).  Group:
+@code{nnus-window}.
+@end defopt
+
+@subheading Group Buffer Options
+
+@defopt nnus-group-confirm-clear-data
+When non-@code{nil}, prompt interactively before @kbd{M-c} wipes all
+user marks for a group.  Skipped when @code{nnus-expert-user} is
+non-@code{nil}.
+
+Default: @code{t}.  Type: boolean.  Group: @code{nnus-group}.
+@end defopt
+
+@defopt nnus-group-default-level
+Maximum subscription level displayed in @samp{*nnus-group*} by
+default.  Must be an integer in @code{1..9}; out-of-range values
+signal @code{user-error} via @code{:set}.
+
+Default: @code{5}.  Type: integer (@code{1..9}).  Group:
+@code{nnus-group}.
+@end defopt
+
+@defopt nnus-group-default-sort
+Default sort criterion used by @code{nnus-group-sort-groups}.  Valid
+symbols: @code{alphabet}, @code{real-name}, @code{unread},
+@code{level}, @code{method}, @code{rank}, and @code{score}.  Invalid
+symbols signal @code{user-error} via @code{:set}.
+
+Default: @code{alphabet}.  Group: @code{nnus-group}.
+@end defopt
+
+@defopt nnus-group-show-descriptions
+When non-@code{nil}, show cached newsgroup descriptions next to group
+names in @samp{*nnus-group*} when window width permits.
+
+Default: @code{t}.  Type: boolean.  Group: @code{nnus-group}.
+@end defopt
+
+@subheading Server and Browse Options
+
+@defopt nnus-browse-foreign-retention
+Retention policy for unsubscribed foreign servers opened with @kbd{B}.
+@code{on-exit} removes unsubscribed temporary servers when closing
+@samp{*nnus-browse*}; @code{session} keeps them until daemon restart;
+@code{persistent} saves them like regular servers.  Subscribing to any
+group promotes a temporary server to persistent.  Invalid symbols
+signal @code{user-error} via @code{:set}.
+
+Default: @code{on-exit}.  Group: @code{nnus-server}.
+@end defopt
+
+@defopt nnus-browse-page-size
+Number of server groups fetched per page in @samp{*nnus-browse*}.
+Must be an integer @code{>= 1}; smaller values signal
+@code{user-error} via @code{:set}.
+
+Default: @code{500} groups.  Type: integer (@code{>= 1}).  Group:
+@code{nnus-server}.
+@end defopt
+
+@defopt nnus-server-bogus-cache-seconds
+Maximum cache age in seconds reused by
+@code{nnus-group-check-bogus-groups} (@kbd{b}) without triggering a
+fresh @code{LIST ACTIVE} fetch.  Set to @code{0} to always revalidate
+against upstream servers.  Must be an integer @code{>= 0}; negative
+values signal @code{user-error} via @code{:set}.
+
+Default: @code{300} seconds.  Type: integer (@code{>= 0}).  Group:
+@code{nnus-server}.
+@end defopt
+
+@defopt nnus-server-bogus-confirm-policy
+Confirmation policy when @code{nnus-group-check-bogus-groups} finds
+vanished groups.  Policy @code{focused} prompts only when
+@samp{*nnus-group*} is active and no minibuffer is open; @code{always}
+prompts whenever safe.  Policy @code{report} prints findings without
+killing; @code{auto-kill} kills immediately without prompting.
+Invalid symbols signal @code{user-error} via @code{:set}.
+
+Default: @code{focused}.  Group: @code{nnus-server}.
+@end defopt
+
+@subheading Summary Buffer Options
+
+@defopt nnus-summary-auto-select-first
+When non-@code{nil}, entering a group with @kbd{@key{SPC}} opens and
+displays the first unread article automatically.
+
+Default: @code{t}.  Type: boolean.  Group: @code{nnus-summary}.
+@end defopt
+
+@defopt nnus-summary-confirm-catchup
+When non-@code{nil}, ask confirmation before catching up an entire
+group with @kbd{c} or @kbd{C}.  Skipped when @code{nnus-expert-user}
+is non-@code{nil}.
+
+Default: @code{t}.  Type: boolean.  Group: @code{nnus-summary}.
+@end defopt
+
+@defopt nnus-summary-date-format
+Time format string passed to @code{format-time-string} when rendering
+the date column in @samp{*nnus-summary*}.
+
+Default: @code{"%Y-%m-%d"}.  Type: string.  Group:
+@code{nnus-summary}.
+@end defopt
+
+@defopt nnus-summary-default-mode
+Initial thread layout when opening @samp{*nnus-summary*}:
+@code{threaded} (JWZ discussion trees) or @code{flat} (linear list).
+Invalid symbols signal @code{user-error} via @code{:set}.
+
+Default: @code{threaded}.  Group: @code{nnus-summary}.
+@end defopt
+
+@defopt nnus-summary-default-saver
+Default saver command invoked by @kbd{o} and @kbd{O o}.  Accepts
+@code{nnus-summary-save-article-mail} (Unix @code{mbox}),
+@code{nnus-summary-save-article-file},
+@code{nnus-summary-write-article-file},
+@code{nnus-summary-save-article-body-file},
+@code{nnus-summary-write-article-body-file}, or a custom function.
+
+Default: @code{nnus-summary-save-article-mail}.  Group:
+@code{nnus-summary}.
+@end defopt
+
+@defopt nnus-summary-default-sort
+Initial sort order when opening @samp{*nnus-summary*}:
+@code{activity} (most recent thread activity), @code{date} (message
+date), or @code{artnum} (article number).  Invalid symbols signal
+@code{user-error} via @code{:set}.
+
+Default: @code{activity}.  Group: @code{nnus-summary}.
+@end defopt
+
+@defopt nnus-summary-end-of-article-action
+Action when pressing @kbd{@key{SPC}} past the end of an article.
+@code{next-unread} advances to the next unread article (or next
+adjacent row when @code{nnus-summary-goto-unread} is @code{never});
+@code{next-article} selects the next row regardless of read state;
+@code{stop} stays at the end of the current article.  Invalid symbols
+signal @code{user-error} via @code{:set}.
+
+Default: @code{next-unread}.  Group: @code{nnus-summary}.
+@end defopt
+
+@defopt nnus-summary-extra-headers
+List of extra header field names offered during minibuffer completion
+for @kbd{/ x} (@code{nnus-summary-limit-to-extra}) and
+@kbd{C-c C-s C-e} (@code{nnus-summary-sort-by-extra}).
+
+Default: @code{("To" "Cc" "Keywords")}.  Type: list of strings.
+Group: @code{nnus-summary}.
+@end defopt
+
+@defopt nnus-summary-goto-unread
+Controls cursor movement after marking an article read or expirable.
+When @code{t}, advance to the next unread article.  When @code{never}
+or @code{nil}, step to the immediately adjacent row instead.  Invalid
+values signal @code{user-error} via @code{:set}.
+
+Default: @code{t}.  Type: @code{t}, @code{never}, or @code{nil}.
+Group: @code{nnus-summary}.
+@end defopt
+
+@defopt nnus-summary-hide-killed-threads
+When non-@code{nil}, @kbd{T k} (@code{nnus-summary-kill-thread})
+collapses killed or expirable subthreads automatically.
+
+Default: @code{t}.  Type: boolean.  Group: @code{nnus-summary}.
+@end defopt
+
+@defopt nnus-summary-large-ephemeral-threshold
+Candidate article count above which opening an ephemeral search or
+browse group prompts for a fetch count.  Set to @code{nil} to open
+without prompting.  Must be @code{nil} or an integer @code{>= 0};
+invalid values signal @code{user-error} via @code{:set}.
+
+Default: @code{200} articles.  Type: @code{nil} or integer
+(@code{>= 0}).  Group: @code{nnus-summary}.
+@end defopt
+
+@defopt nnus-summary-large-group-threshold
+Candidate article count above which entering a regular group prompts
+for how many articles to load.  Set to @code{nil} to open without
+prompting.  Must be @code{nil} or an integer @code{>= 0}; invalid
+values signal @code{user-error} via @code{:set}.
+
+Default: @code{200} articles.  Type: @code{nil} or integer
+(@code{>= 0}).  Group: @code{nnus-summary}.
+@end defopt
+
+@defopt nnus-summary-pipe-output-default-command
+Default shell command pre-filled by @code{nnus-summary-pipe-output}
+(@kbd{|}).  When @code{nil}, prompts interactively on each invocation.
+
+Default: @code{nil}.  Type: @code{nil} or string.  Group:
+@code{nnus-summary}.
+@end defopt
+
+@defopt nnus-summary-process-mark-toggle
+When non-@code{nil}, pressing @kbd{#} on an already process-marked
+article removes the mark instead of keeping it set.
+
+Default: @code{nil}.  Type: boolean.  Group: @code{nnus-summary}.
+@end defopt
+
+@defopt nnus-summary-refer-thread-limit
+Maximum number of articles fetched by @code{nnus-summary-refer-thread}
+(@kbd{A T}).  Set to @code{t} for unlimited thread retrieval.  Must be
+@code{t} or an integer @code{>= 1}; invalid values signal
+@code{user-error} via @code{:set}.
+
+Default: @code{500} articles.  Type: @code{t} or integer
+(@code{>= 1}).  Group: @code{nnus-summary}.
+@end defopt
+
+@defopt nnus-summary-refer-thread-use-search
+When non-@code{nil}, @kbd{A T} searches across the entire server for
+thread replies instead of limiting to the current group.  Prefix
+argument @kbd{C-u A T} toggles this setting for one invocation.
+
+Default: @code{nil}.  Type: boolean.  Group: @code{nnus-summary}.
+@end defopt
+
+@subheading Article Display Options
+
+@defopt nnus-article-date-user-format
+Time format string passed to @code{format-time-string} by
+@code{nnus-article-date-user} (@kbd{W T s}).
+
+Default: @code{"%a, %b %d %Y %T %Z"}.  Type: string.  Group:
+@code{nnus-article}.
+@end defopt
+
+@defopt nnus-article-display-buttonized
+When non-@code{nil}, render URLs, email addresses, and quote-fold
+toggles in @samp{*nnus-article*} as clickable buttons.
+
+Default: @code{t}.  Type: boolean.  Group: @code{nnus-article}.
+@end defopt
+
+@defopt nnus-article-emphasize
+When non-@code{nil}, apply emphasis faces to inline @code{*bold*},
+@code{/italic/}, and @code{_underline_} spans in article prose.
+
+Default: @code{nil}.  Type: boolean.  Group: @code{nnus-article}.
+@end defopt
+
+@defopt nnus-article-fold-quotes
+When non-@code{nil}, initially fold long contiguous quoted passages
+behind clickable expansion buttons in @samp{*nnus-article*}.
+
+Default: @code{t}.  Type: boolean.  Group: @code{nnus-article}.
+@end defopt
+
+@defopt nnus-article-image-max-rows
+Maximum vertical text rows allocated to an inline image part in
+@samp{*nnus-article*}.  Must be an integer @code{>= 1}; smaller values
+signal @code{user-error} via @code{:set}.
+
+Default: @code{20} rows.  Type: integer (@code{>= 1}).  Group:
+@code{nnus-article}.
+@end defopt
+
+@defopt nnus-article-max-diff-fontify-lines
+Maximum lines of a diff part highlighted synchronously in
+@samp{*nnus-article*}.  Diffs longer than this cap stay unfontified to
+keep article rendering fast.  Must be an integer @code{>= 0}; negative
+values signal @code{user-error} via @code{:set}.
+
+Default: @code{2000} lines.  Type: integer (@code{>= 0}).  Group:
+@code{nnus-article}.
+@end defopt
+
+@defopt nnus-article-max-inline-bytes
+Byte threshold above which large text or diff parts start folded in
+@samp{*nnus-article*}.  Must be an integer @code{>= 1024}; smaller
+values signal @code{user-error} via @code{:set}.
+
+Default: @code{1048576} bytes (1 MiB).  Type: integer
+(@code{>= 1024}).  Group: @code{nnus-article}.
+@end defopt
+
+@defopt nnus-article-proportional-fonts
+When non-@code{nil}, render @acronym{HTML} prose blocks with the
+@code{nnus-article-html-proportional} face (@code{variable-pitch}).
+
+Default: @code{nil}.  Type: boolean.  Group: @code{nnus-article}.
+@end defopt
+
+@defopt nnus-article-truncate-lines
+When non-@code{nil}, keep @code{truncate-lines} enabled in
+@samp{*nnus-article*} so wide diffs and patches stay aligned.
+
+Default: @code{t}.  Type: boolean.  Group: @code{nnus-article}.
+@end defopt
+
+@defopt nnus-article-verbose-headers
+When non-@code{nil}, permanently display all @acronym{RFC} 5322
+headers in @samp{*nnus-article*} (@kbd{W v}).
+
+Default: @code{nil}.  Type: boolean.  Group: @code{nnus-article}.
+@end defopt
+
+@subheading MIME and Saving Options
+
+@defopt nnus-mime-external-viewer
+Optional external viewer program invoked by @kbd{K e}
+(@code{nnus-mime-view-part-externally}).  When @code{nil}, queries
+@code{mailcap-mime-info} and falls back to @command{xdg-open}.
+
+Default: @code{nil}.  Type: @code{nil} or string.  Group:
+@code{nnus-mime}.
+@end defopt
+
+@defopt nnus-mime-save-directory
+Default destination directory offered when saving articles or
+@acronym{MIME} parts (@kbd{o}, @kbd{O *}, @kbd{K o}, @kbd{X m}).  When
+@code{nil}, uses the buffer's current @code{default-directory}.
+
+Default: @code{nil}.  Type: @code{nil} or directory path.  Group:
+@code{nnus-mime}.
 @end defopt
 
 @node Faces
 @section Semantic Faces Reference
 @cindex faces, theme-neutral
 
-  All 58 faces live in @file{nnus-faces.el} and inherit strictly from
-core GNU Emacs @file{faces.el} base faces with zero hard-coded colors
-so every Emacs theme renders cleanly.
+  Every semantic face inherits strictly from core GNU Emacs
+@file{faces.el} base faces with zero hard-coded colors so light and
+dark themes render cleanly.  All faces belong to customization group
+@code{nnus-faces}.
 
 @defvr Face nnus-article-attachment
-Inherits @code{default}.  Face for attachment summary lines in
+Inherits @code{(italic shadow)}.  Attachment summary lines in
 @samp{*nnus-article*}.
 @end defvr
 
 @defvr Face nnus-article-code
-Inherits @code{default}.  Face for verbatim code blocks in
+Inherits @code{fixed-pitch}.  Verbatim code blocks in
 @samp{*nnus-article*}.
 @end defvr
 
 @defvr Face nnus-article-emphasis-bold
-Inherits @code{default}.  Face for emphasized @code{*bold*} text in
+Inherits @code{bold}.  Emphasized @code{*bold*} text in
 @samp{*nnus-article*}.
 @end defvr
 
 @defvr Face nnus-article-emphasis-italic
-Inherits @code{default}.  Face for emphasized @code{/italic/} text in
+Inherits @code{italic}.  Emphasized @code{/italic/} text in
 @samp{*nnus-article*}.
 @end defvr
 
 @defvr Face nnus-article-emphasis-underline
-Inherits @code{default}.  Face for emphasized @code{_underline_} text in
+Inherits @code{underline}.  Emphasized @code{_underline_} text in
 @samp{*nnus-article*}.
 @end defvr
 
 @defvr Face nnus-article-fold
-Inherits @code{default}.  Face for collapsible quote and large-part
+Inherits @code{(bold shadow)}.  Collapsible quote and large-part
 toggle buttons.
 @end defvr
 
 @defvr Face nnus-article-header-from
-Inherits @code{default}.  Face for the From header value in
+Inherits @code{(bold underline)}.  @code{From} header value in
 @samp{*nnus-article*}.
 @end defvr
 
 @defvr Face nnus-article-header-name
-Inherits @code{default}.  Face for RFC 5322 header field names in
+Inherits @code{bold}.  @acronym{RFC} 5322 header field names in
 @samp{*nnus-article*}.
 @end defvr
 
 @defvr Face nnus-article-header-subject
-Inherits @code{default}.  Face for the Subject header value in
+Inherits @code{bold}.  @code{Subject} header value in
 @samp{*nnus-article*}.
 @end defvr
 
 @defvr Face nnus-article-header-value
-Inherits @code{default}.  Face for RFC 5322 header field values in
+Inherits @code{default}.  @acronym{RFC} 5322 header field values in
 @samp{*nnus-article*}.
 @end defvr
 
 @defvr Face nnus-article-html-proportional
-Inherits @code{default}.  Face for HTML prose when proportional fonts
-are enabled.
+Inherits @code{variable-pitch}.  @acronym{HTML} prose when
+@code{nnus-article-proportional-fonts} is non-@code{nil}.
 @end defvr
 
 @defvr Face nnus-article-mime-button
-Inherits @code{default}.  Face for clickable MIME part buttons in
-@samp{*nnus-article*}.
+Inherits @code{(bold underline)}.  Clickable @acronym{MIME} part
+buttons in @samp{*nnus-article*}.
 @end defvr
 
 @defvr Face nnus-article-notice
-Inherits @code{default}.  Face for diagnostic and status notices in
+Inherits @code{warning}.  Diagnostic and status notices in
 @samp{*nnus-article*}.
 @end defvr
 
 @defvr Face nnus-article-quote-1
-Inherits @code{default}.  Face for first-level quoted passages in
+Inherits @code{shadow}.  First-level quoted passages in
 @samp{*nnus-article*}.
 @end defvr
 
 @defvr Face nnus-article-quote-2
-Inherits @code{default}.  Face for second-level quoted passages in
+Inherits @code{(italic shadow)}.  Second-level quoted passages in
 @samp{*nnus-article*}.
 @end defvr
 
 @defvr Face nnus-article-quote-3
-Inherits @code{default}.  Face for deeply nested quoted passages in
+Inherits @code{(italic shadow)}.  Deeply nested quoted passages in
 @samp{*nnus-article*}.
 @end defvr
 
 @defvr Face nnus-article-signature
-Inherits @code{default}.  Face for trailing signature blocks in
+Inherits @code{shadow}.  Trailing signature blocks in
 @samp{*nnus-article*}.
 @end defvr
 
 @defvr Face nnus-article-url
-Inherits @code{default}.  Face for clickable URL buttons in
+Inherits @code{link}.  Clickable @acronym{URL} buttons in
 @samp{*nnus-article*}.
 @end defvr
 
 @defvr Face nnus-browse-status
-Inherits @code{default}.  Face for active status and article counts in
+Inherits @code{shadow}.  Active status flags and article counts in
 @samp{*nnus-browse*}.
 @end defvr
 
 @defvr Face nnus-browse-subscribed
-Inherits @code{default}.  Face for subscribed groups in
-@samp{*nnus-browse*}.
+Inherits @code{bold}.  Subscribed groups in @samp{*nnus-browse*}.
 @end defvr
 
 @defvr Face nnus-browse-unsubscribed
-Inherits @code{default}.  Face for unsubscribed or zombie groups in
+Inherits @code{default}.  Unsubscribed or zombie groups in
 @samp{*nnus-browse*}.
 @end defvr
 
 @defvr Face nnus-group-count
-Inherits @code{default}.  Face for non-zero unread counts in the group
-buffer.
+Inherits @code{bold}.  Non-zero unread counts in @samp{*nnus-group*}.
 @end defvr
 
 @defvr Face nnus-group-count-zero
-Inherits @code{default}.  Face for zero unread counts in the group
-buffer.
+Inherits @code{shadow}.  Zero unread counts in @samp{*nnus-group*}.
 @end defvr
 
 @defvr Face nnus-group-description
-Inherits @code{default}.  Face for newsgroup descriptions.
+Inherits @code{shadow}.  Newsgroup descriptions in
+@samp{*nnus-group*}.
 @end defvr
 
 @defvr Face nnus-group-empty
-Inherits @code{default}.  Face for empty groups.
+Inherits @code{shadow}.  Empty groups in @samp{*nnus-group*}.
 @end defvr
 
 @defvr Face nnus-group-killed
-Inherits @code{default}.  Face for killed groups.
+Inherits @code{(italic shadow)}.  Killed groups (level 9) in
+@samp{*nnus-group*}.
 @end defvr
 
 @defvr Face nnus-group-level
-Inherits @code{default}.  Face for group subscription level indicators.
+Inherits @code{shadow}.  Subscription level indicators in
+@samp{*nnus-group*}.
 @end defvr
 
 @defvr Face nnus-group-process
-Inherits @code{default}.  Face for session process mark indicators in
-the group buffer.
+Inherits @code{(bold warning)}.  Session process mark indicators in
+@samp{*nnus-group*}.
 @end defvr
 
 @defvr Face nnus-group-read
-Inherits @code{default}.  Face for subscribed groups with no unread
-articles.
+Inherits @code{default}.  Subscribed groups with zero unread articles.
 @end defvr
 
 @defvr Face nnus-group-status
-Inherits @code{default}.  Face for group posting status flags.
+Inherits @code{shadow}.  Group posting status flags in
+@samp{*nnus-group*}.
 @end defvr
 
 @defvr Face nnus-group-ticked
-Inherits @code{default}.  Face for groups containing ticked articles.
+Inherits @code{warning}.  Groups containing ticked articles.
 @end defvr
 
 @defvr Face nnus-group-unread
-Inherits @code{default}.  Face for subscribed groups with unread
-articles.
+Inherits @code{bold}.  Subscribed groups with unread articles.
 @end defvr
 
 @defvr Face nnus-group-unsubscribed
-Inherits @code{default}.  Face for unsubscribed groups.
+Inherits @code{(italic shadow)}.  Unsubscribed groups (levels 6--7).
 @end defvr
 
 @defvr Face nnus-group-zombie
-Inherits @code{default}.  Face for zombie groups.
+Inherits @code{shadow}.  Zombie groups (level 8) in
+@samp{*nnus-group*}.
 @end defvr
 
 @defvr Face nnus-header
-Inherits @code{default}.  Face for nnus view header titles.
+Inherits @code{bold}.  View header titles across @code{nnus} buffers.
 @end defvr
 
 @defvr Face nnus-header-status
-Inherits @code{default}.  Face for secondary status text in nnus
-headers.
+Inherits @code{shadow}.  Secondary status badges in view headers.
 @end defvr
 
 @defvr Face nnus-server-closed
-Inherits @code{default}.  Face for closed servers in
-@samp{*nnus-server*}.
+Inherits @code{shadow}.  Closed servers in @samp{*nnus-server*}.
 @end defvr
 
 @defvr Face nnus-server-denied
-Inherits @code{default}.  Face for denied servers in
+Inherits @code{(bold warning)}.  Denied servers in
 @samp{*nnus-server*}.
 @end defvr
 
 @defvr Face nnus-server-error
-Inherits @code{default}.  Face for errored servers in
-@samp{*nnus-server*}.
+Inherits @code{error}.  Errored servers in @samp{*nnus-server*}.
 @end defvr
 
 @defvr Face nnus-server-meta
-Inherits @code{default}.  Face for server protocol kind and group
-counts.
-@end defvr
-
-@defvr Face nnus-server-name
-Inherits @code{default}.  Face for server names in @samp{*nnus-server*}.
-@end defvr
-
-@defvr Face nnus-server-opened
-Inherits @code{default}.  Face for opened servers in
+Inherits @code{shadow}.  Server protocol kind and group counts in
 @samp{*nnus-server*}.
 @end defvr
 
+@defvr Face nnus-server-name
+Inherits @code{bold}.  Server names in @samp{*nnus-server*}.
+@end defvr
+
+@defvr Face nnus-server-opened
+Inherits @code{success}.  Opened servers in @samp{*nnus-server*}.
+@end defvr
+
 @defvr Face nnus-summary-author
-Inherits @code{default}.  Face for article authors in
-@samp{*nnus-summary*}.
+Inherits @code{default}.  Article authors in @samp{*nnus-summary*}.
 @end defvr
 
 @defvr Face nnus-summary-date
-Inherits @code{default}.  Face for article dates in
-@samp{*nnus-summary*}.
+Inherits @code{shadow}.  Article dates in @samp{*nnus-summary*}.
 @end defvr
 
 @defvr Face nnus-summary-dormant
-Inherits @code{default}.  Face for dormant article lines in
+Inherits @code{(italic shadow)}.  Dormant article lines in
 @samp{*nnus-summary*}.
 @end defvr
 
 @defvr Face nnus-summary-killed
-Inherits @code{default}.  Face for killed article lines in
+Inherits @code{(italic shadow)}.  Killed article lines in
 @samp{*nnus-summary*}.
 @end defvr
 
 @defvr Face nnus-summary-lines
-Inherits @code{default}.  Face for article line counts in
-@samp{*nnus-summary*}.
+Inherits @code{shadow}.  Article line counts in @samp{*nnus-summary*}.
 @end defvr
 
 @defvr Face nnus-summary-mark
-Inherits @code{default}.  Face for status mark indicators in
+Inherits @code{warning}.  Status mark indicators in
 @samp{*nnus-summary*}.
 @end defvr
 
 @defvr Face nnus-summary-pending
-Inherits @code{default}.  Face for the pending new-article badge in
+Inherits @code{(bold warning)}.  Pending new-article badge in
 @samp{*nnus-summary*}.
 @end defvr
 
 @defvr Face nnus-summary-persistent
-Inherits @code{default}.  Face for persistent article markers in
+Inherits @code{success}.  Persistent article markers (@kbd{*}) in
 @samp{*nnus-summary*}.
 @end defvr
 
 @defvr Face nnus-summary-read
-Inherits @code{default}.  Face for read article subjects in
+Inherits @code{default}.  Read article subjects in
 @samp{*nnus-summary*}.
 @end defvr
 
 @defvr Face nnus-summary-sparse
-Inherits @code{default}.  Face for sparse placeholder rows in
+Inherits @code{(italic shadow)}.  Sparse placeholder rows in
 @samp{*nnus-summary*}.
 @end defvr
 
 @defvr Face nnus-summary-ticked
-Inherits @code{default}.  Face for ticked article lines in
+Inherits @code{(bold warning)}.  Ticked article lines in
 @samp{*nnus-summary*}.
 @end defvr
 
 @defvr Face nnus-summary-tree
-Inherits @code{default}.  Face for thread tree guide characters in
+Inherits @code{shadow}.  Thread tree guide characters in
 @samp{*nnus-summary*}.
 @end defvr
 
 @defvr Face nnus-summary-unread
-Inherits @code{default}.  Face for unread article subjects in
+Inherits @code{bold}.  Unread article subjects in
 @samp{*nnus-summary*}.
 @end defvr
 
 @defvr Face nnus-topic
-Inherits @code{default}.  Face for non-empty topic headers in
+Inherits @code{bold}.  Non-empty topic headers in
 @samp{*nnus-group*}.
 @end defvr
 
 @defvr Face nnus-topic-count
-Inherits @code{default}.  Face for topic unread and collapsed counts in
+Inherits @code{shadow}.  Topic unread and collapsed counts in
 @samp{*nnus-group*}.
 @end defvr
 
 @defvr Face nnus-topic-empty
-Inherits @code{default}.  Face for empty topic headers in
-@samp{*nnus-group*}.
+Inherits @code{shadow}.  Empty topic headers in @samp{*nnus-group*}.
 @end defvr
 
 @node Hooks
 @section Hooks and Extension Points
 @cindex extension points
 
-  The following 17 public hooks and callback variables provide stable
-extension points across modules and user configurations:
+  These public hooks and callback variables provide stable extension
+points across views and user configurations.
 
 @defvar nnus-agent-state-changed-hook
-Hook run after Agent plugged or server-offline state changes.
-
-Global variable defined in @file{nnus-agent.el}.
+Normal hook run after global plugged state or per-server offline state
+changes.  Global variable.
 @end defvar
 
 @defvar nnus-article-mode-hook
-Hook run after entering @code{nnus-article-mode}.  No problems result if
-this variable is not bound.  @code{add-hook} automatically binds it.
-(This is true for all hook variables.)
-
-Global variable defined in @file{nnus-article.el}.
+Normal hook run after entering @code{nnus-article-mode} in
+@samp{*nnus-article*}.  Global variable.
 @end defvar
 
 @defvar nnus-article-selected-functions
-Abnormal hook run after @code{article.get} returns for a Summary buffer.
-Each function receives @code{(SUMMARY-BUF AID RESULT)}.
-
-Global variable defined in @file{nnus-article.el}.
+Abnormal hook run after @code{article.get} completes for a Summary
+buffer.  Calls each function with
+@code{(@var{summary-buf} @var{aid} @var{result})}.  Global variable.
 @end defvar
 
 @defvar nnus-article-summary-context-function
-Callback resolving active Summary context for article commands.  Called
-with @code{(SUMMARY-HINT AID-HINT)} and returns a plist with keys
-@code{:summary}, @code{:aid}, @code{:view}, @code{:group}, and
-@code{:fetched-p}.
-
-Global variable defined in @file{nnus-article.el}.
+Callback function resolving active Summary context for article
+commands.  Receives @code{(@var{summary-hint} @var{aid-hint})} and
+returns a plist with keys @code{:summary}, @code{:aid}, @code{:view},
+@code{:group}, and @code{:fetched-p}.  Global variable.
 @end defvar
 
 @defvar nnus-browse-mode-hook
-Hook run after entering @code{nnus-browse-mode}.  No problems result if
-this variable is not bound.  @code{add-hook} automatically binds it.
-(This is true for all hook variables.)
-
-Global variable defined in @file{nnus-server.el}.
+Normal hook run after entering @code{nnus-browse-mode} in
+@samp{*nnus-browse*}.  Global variable.
 @end defvar
 
 @defvar nnus-category-mode-hook
-Hook run after entering @code{nnus-category-mode}.  No problems result
-if this variable is not bound.  @code{add-hook} automatically binds it.
-(This is true for all hook variables.)
-
-Global variable defined in @file{nnus-agent.el}.
+Normal hook run after entering @code{nnus-category-mode} in
+@samp{*nnus-category*}.  Global variable.
 @end defvar
 
 @defvar nnus-group-after-reload-hook
-Hook run in @samp{*nnus-group*} after @code{nnus-group-restart} reloads
-rows.
-
-Buffer-local variable defined in @file{nnus-group.el}.
+Normal hook run inside @samp{*nnus-group*} after
+@code{nnus-group-restart} reloads group rows.  Buffer-local variable.
 @end defvar
 
 @defvar nnus-group-mode-hook
-Hook run after entering @code{nnus-group-mode}.  No problems result if
-this variable is not bound.  @code{add-hook} automatically binds it.
-(This is true for all hook variables.)
-
-Global variable defined in @file{nnus-group.el}.
+Normal hook run after entering @code{nnus-group-mode} in
+@samp{*nnus-group*}.  Global variable.
 @end defvar
 
 @defvar nnus-ipc-disconnect-hook
-Normal hook run when the shared @code{nnusd} IPC connection closes.
-
-Global variable defined in @file{nnus-ipc.el}.
+Normal hook run when the shared @command{nnusd} @acronym{IPC}
+connection closes or disconnects.  Global variable.
 @end defvar
 
 @defvar nnus-ipc-event-functions
-Abnormal hook run on unsolicited daemon @code{KIND = e} events.  Each
-function is called with @code{(TOPIC PAYLOAD)} where TOPIC is a string
-such as "group.counts" and PAYLOAD is a decoded plist.
-
-Global variable defined in @file{nnus-ipc.el}.
+Abnormal hook run on unsolicited daemon @samp{e}-kind push events.
+Calls each function off the process filter stack with
+@code{(@var{topic} @var{payload})}, where @var{topic} is a string such
+as @code{"group.counts"} and @var{payload} is a decoded plist.  Global
+variable.
 @end defvar
 
 @defvar nnus-mime-saved-functions
-Abnormal hook run after saving an article or MIME part.  Each function
-is called with @code{(SUMMARY-BUF AID RESULT)} when @code{article.part}
-reports a saved-mark update.
-
-Global variable defined in @file{nnus-mime.el}.
+Abnormal hook run after saving an article or @acronym{MIME} part.
+Calls each function with
+@code{(@var{summary-buf} @var{aid} @var{result})} when
+@code{article.part} reports a saved-mark update.  Global variable.
 @end defvar
 
 @defvar nnus-server-mode-hook
-Hook run after entering @code{nnus-server-mode}.  No problems result if
-this variable is not bound.  @code{add-hook} automatically binds it.
-(This is true for all hook variables.)
-
-Global variable defined in @file{nnus-server.el}.
+Normal hook run after entering @code{nnus-server-mode} in
+@samp{*nnus-server*}.  Global variable.
 @end defvar
 
 @defvar nnus-summary-create-mode-hook
-Hook run after entering @code{nnus-summary-create-mode}.  No problems
-result if this variable is not bound.  @code{add-hook} automatically
-binds it.  (This is true for all hook variables.)
-
-Global variable defined in @file{nnus-summary.el}.
+Normal hook run after entering @code{nnus-summary-create-mode} in a
+temporary article creation buffer.  Global variable.
 @end defvar
 
 @defvar nnus-summary-mode-hook
-Hook run after entering @code{nnus-summary-mode}.  No problems result if
-this variable is not bound.  @code{add-hook} automatically binds it.
-(This is true for all hook variables.)
-
-Global variable defined in @file{nnus-summary.el}.
+Normal hook run after entering @code{nnus-summary-mode} in
+@samp{*nnus-summary*}.  Global variable.
 @end defvar
 
 @defvar nnus-topic-mode-hook
-Hook run after entering or leaving @code{nnus-topic-mode}.  No problems
-result if this variable is not bound.  @code{add-hook} automatically
-binds it.  (This is true for all hook variables.)
-
-Global variable defined in @file{nnus-topic.el}.
+Normal hook run in @samp{*nnus-group*} after enabling or disabling
+@code{nnus-topic-mode}.  Global variable.
 @end defvar
 
 @defvar nnus-window-capture-anchor-function
-Buffer-local function returning a semantic row anchor at point.  Invoked
-before a coalesced @code{textui-refresh} so point and scroll position
-stay anchored after rows update.
-
-Buffer-local variable defined in @file{nnus-window.el}.
+Buffer-local callback returning a semantic row anchor at point.
+Called before a coalesced @code{textui-refresh} so point and scroll
+position stay anchored across updates.  Buffer-local variable.
 @end defvar
 
 @defvar nnus-window-restore-anchor-function
-Buffer-local function restoring point from a captured anchor.  Called
-with @code{(ANCHOR)} after @code{textui-refresh}; should return non-nil
-when the anchor was found.
-
-Buffer-local variable defined in @file{nnus-window.el}.
+Buffer-local callback restoring point from a captured anchor.  Called
+with @code{(@var{anchor})} after @code{textui-refresh}; returns
+non-@code{nil} when the anchor matches a live row.  Buffer-local
+variable.
 @end defvar

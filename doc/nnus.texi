@@ -65,15 +65,15 @@ User Guide
 
 Technical Reference
 
-* Keymaps: Keymaps.              Modules, modes, and 29 keymaps.
-* Commands: Commands.            All 510 interactive Emacs commands.
+* Keymaps: Keymaps.              Modules, modes, and keymaps.
+* Commands: Commands.            Interactive commands by domain.
 * Options and Faces: Options.    User options, faces, and hooks.
 * External Protocols: Protocol.  NNTP, IMAP, Maildir, and Feeds.
 * Special Behaviors: Behavior.   Non-blocking model and Gnus diffs.
 * Invoking nnusd: nnusd.         Daemon flags, signals, and systemd.
 * Invoking nnusctl: nnusctl.     CLI subcommands and exit codes.
 * Configuration: Config.         config.toml, auth, and validation.
-* IPC Protocol: IPC.             18-byte framing, 62 RPCs, events.
+* IPC Protocol: IPC.             18-byte framing, RPCs, and events.
 * On-Disk Formats: Formats.      .nnpk packs, SQLite, and Tantivy.
 
 Indexes and Copying
@@ -117,11 +117,19 @@ Agent and Searching
 
 Emacs Frontend Reference
 
-* Modules: Modules.              13 Lisp modules and window roles.
+* Modules: Modules.              Lisp modules and window roles.
 * Modes and Keymaps: Modes.      Modes and complete key tables.
-* User Options: UserOpts.        All 45 customizable user options.
-* Semantic Faces: Faces.         All 58 theme-neutral faces.
-* Hooks and Callbacks: Hooks.    Public hooks and callbacks.
+* General Commands: CmdGen.      Entry, window, and diagnostic commands.
+* Group Commands: CmdGrp.        Group buffer navigation and management.
+* Topic Commands: CmdTop.        Hierarchical topic minor mode commands.
+* Server Commands: CmdSrv.       Server and Browse buffer commands.
+* Summary Commands: CmdSum.      Summary motion, marks, limits, sort.
+* Article Commands: CmdArt.      Article washes, MIME parts, saving.
+* Agent Commands: CmdAgt.        Agent offline prefetch and categories.
+* Search Commands: CmdSch.       Tantivy search groups and limits.
+* User Options: UserOpts.        Customizable user options by domain.
+* Semantic Faces: Faces.         Theme-neutral semantic faces.
+* Hooks and Callbacks: Hooks.    Public hooks and extension points.
 
 Protocols and Special Behaviors
 
@@ -144,11 +152,11 @@ Daemon, Configuration, IPC, and Formats
 * Credentials: CfgAuth.          Pluggable auth providers.
 * Config Validation: CfgRules.   Cross-key errors and advisories.
 * IPC Framing: IpcFrame.         18-byte framing and stage/ bypass.
-* RPC Methods: IpcRPC.           All 62 daemon RPC methods.
+* RPC Methods: IpcRPC.           Complete daemon RPC method reference.
 * Server Events: IpcEvent.       Asynchronous push notifications.
-* Error Codes: IpcError.         All 34 RPC error codes.
+* Error Codes: IpcError.         Stable wire RPC error codes.
 * Packfile Format: PackFmt.      .nnpk header, records, and footer.
-* SQLite Schema: SqliteDB.       25 STRICT tables and bitmaps.
+* SQLite Schema: SqliteDB.       STRICT tables and RoaringBitmaps.
 * Tantivy Index: IndexFmt.       Two-tier schema and tokenizers.
 @end detailmenu
 @end menu

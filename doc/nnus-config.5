@@ -32,7 +32,7 @@ Validate syntax and inspect redacted settings with
 and
 .BR "nnusctl auth check" .
 .SH [general] SECTION
-Global defaults (all eleven keys may be overridden per server):
+Global defaults (any server table can override these eleven keys):
 .TP
 .BI body_storage " = \"nnpk\" | \"maildir\""
 Default managed body storage backend (default \fBnnpk\fR).
@@ -183,7 +183,7 @@ remote hosts).
 .TP
 .BI read_only " = true | false"
 Optional read-only safeguard override (defaults to \fBtrue\fR for
-\fBnntp\fR/\fBrss\fR/\fBsmtp\fR and \fBfalse\fR for writable
+\fBnntp\fR/\fBfeed\fR/\fBsmtp\fR and \fBfalse\fR for writable
 \fBimap\fR/\fBmaildir\fR servers when omitted).
 .TP
 .BI allow_insecure_auth " = false"
@@ -198,7 +198,7 @@ on loopback, \fB2\fR on remote hosts).
 .TP
 .BI overview_depth " = N"
 Per-server override of
-.BR general.default_overview_depth .
+.BR general.overview_depth .
 .TP
 .BI idle " = true"
 For \fBkind = "imap"\fR, enable background RFC 2177 \fBIDLE\fR push
@@ -213,7 +213,7 @@ For \fBkind = "imap"\fR, seconds before renewing \fBIDLE\fR
 (\fB1..=1740\fR).
 .TP
 .B Per-server policy overrides
-Any server may override
+Any server table can override
 .BR idle_timeout_secs ,
 .BR io_timeout_secs ,
 .BR active_refresh ,
@@ -326,13 +326,12 @@ Active declarative configuration file.
 .TP
 .I etc/config.toml.example
 Annotated example template distributed with nnus.
-.SH COPYRIGHT
 .SH DIAGNOSTICS
 .B nnusctl config check
 and
 .B nnusd
 reject cross-key configuration errors immediately: network keys or
-.B body_storage
+.B body_storage = "nnpk"
 on
 .B maildir
 servers; Maildir keys

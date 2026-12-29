@@ -11,17 +11,16 @@
 GNU Emacs @code{nnus} frontend and @command{nnusctl}.  It listens on a
 local Unix domain socket (mode @code{0600}) guarded by an exclusive
 @code{flock} lock file (@file{nnusd.lock}) so only one daemon instance
-operates on a given runtime directory at a time.
+runs per runtime directory.
 
-  When @env{XDG_RUNTIME_DIR} is mounted on @code{tmpfs}, binary
-payloads larger than 32 KiB bypass the socket through per-session
-files under @file{$XDG_RUNTIME_DIR/nnus/stage/@var{session}/} (mode
-@code{0700}) subject to a per-session ceiling of 256 MiB clamped to
-10% of the @code{tmpfs} filesystem and LRU eviction.  All session
-staging files are unlinked immediately upon disconnect.  When
-@env{XDG_RUNTIME_DIR} is unset or not on @code{tmpfs}, staging is
-disabled and payloads up to 64 MiB transfer in-band without ever
-falling back to @file{/tmp}.
+  When @env{XDG_RUNTIME_DIR} resides on @code{tmpfs}, binary payloads
+over 32 KiB bypass the socket through per-session files under
+@file{$XDG_RUNTIME_DIR/nnus/stage/@var{session}/} (mode @code{0700}).
+Staging enforces a 256 MiB per-session ceiling clamped to 10% of
+@code{tmpfs} with LRU eviction.  Disconnects unlink all session
+staging files immediately.  When @env{XDG_RUNTIME_DIR} is unset or not
+on @code{tmpfs}, @command{nnusd} disables staging and sends payloads
+up to 64 MiB in-band without using @file{/tmp}.
 
 @menu
 * nnusd Options: DaemonOpt.      Command-line flags for nnusd.
@@ -82,35 +81,35 @@ disk jobs never block interactive requests:
 @itemize @bullet
 @item
 @strong{Session and connection limits:} Accepts up to 64 concurrent
-client sessions; after the @code{hello} handshake, each connection
-dispatches up to 16 concurrent in-flight requests so fast local reads
-never wait behind slow remote RPCs.
+client sessions.  After @code{hello}, each connection runs up to 16
+concurrent in-flight requests so fast local reads never wait behind
+slow remote @acronym{RPC}s.
 
 @item
-@strong{Dedicated worker threads:} All SQLite writes execute serially
-on a dedicated OS thread (@code{nnus-db-writer}); heavy compaction and
-expiry run on @code{nnus-maint-worker}; Tantivy indexing runs on a
-dedicated background worker thread; read queries, @code{pread} pack
-reads, and MIME decoding run on Tokio @code{spawn_blocking}.
+@strong{Dedicated worker threads:} @code{nnus-db-writer} serializes
+all SQLite writes on a dedicated OS thread, and
+@code{nnus-maint-worker} runs heavy compaction and expiry.  A
+dedicated background thread drives Tantivy indexing, while Tokio
+@code{spawn_blocking} handles read queries, pack @code{pread}, and
+MIME decoding.
 
 @item
 @strong{Singleflight job coordinator:} Background network probes,
 @code{LIST ACTIVE}, @code{LIST NEWSGROUPS}, overview sync, backfill,
 referral, Agent fetches, and expiry deduplicate by
-@code{(server, job-kind, scope)} while allowing distinct servers to
-run in parallel.
+@code{(server, job-kind, scope)}.  Distinct servers run in parallel.
 
 @item
 @strong{Signals and shutdown:} Receiving @code{SIGINT} or
-@code{SIGTERM} stops accepting new clients, notifies background index
-and maintenance workers, drains active connections (2-second ceiling),
-evicts idle NNTP sockets, flushes @code{StoreWriter}, and removes all
-per-session @file{stage/} directories.
+@code{SIGTERM} stops new accepts and signals background index and
+maintenance workers.  @command{nnusd} drains active connections (up to
+2 seconds), closes idle NNTP sockets, flushes @code{StoreWriter}, and
+removes all @file{stage/} directories.
 
 @item
 @strong{Exit status:} @code{0} on clean shutdown or
-@option{--help}/@option{--version}; @code{1} on startup, lock,
-configuration, or runtime error; @code{2} on invalid command-line
+@option{--help}/@option{--version}.  Returns @code{1} on startup,
+lock, configuration, or runtime errors, and @code{2} on invalid
 arguments.
 @end itemize
 
@@ -137,161 +136,150 @@ WantedBy=default.target
 @cindex database write lock
 
   The @command{nnusctl} utility controls and inspects @command{nnusd}
-and the local data store.  All structured command output (especially
-under @option{--json}) is written strictly to standard output, while
-diagnostics and progress messages go to standard error so pipelines
-such as @samp{nnusctl group list --json | jq} remain safe.
+and the local data store.  Structured output (especially under
+@option{--json}) writes strictly to standard output, while diagnostics
+and progress write to standard error.  Shell pipelines such as
+@samp{nnusctl group list --json | jq} therefore stay clean.
 
-  When @command{nnusd} is running and holds its @file{nnusd.lock}
-instance lock, offline subcommands that write directly to the default
-@acronym{XDG} database refuse concurrent writes.  Use
-@command{nnusctl rpc}, stop @command{nnusd}, or explicitly pass
-@option{--db @var{file}} or @option{--force-offline} for offline
-maintenance.
+  When @command{nnusd} holds @file{nnusd.lock}, offline subcommands
+refuse direct writes to the default @acronym{XDG} database.  Use
+@command{nnusctl rpc}, stop @command{nnusd}, or pass @option{--db
+@var{file}} or @option{--force-offline} for offline maintenance.
 
-  @strong{Exit status:} @code{0} on success; @code{1} on runtime,
-storage, network, or @acronym{RPC} error; @code{2} on invalid
-arguments or unknown subcommand; @code{3} when a subcommand requires
-a running @command{nnusd} daemon that is not listening.
+  @strong{Exit status:} @code{0} indicates success; @code{1} indicates
+a runtime, storage, network, or @acronym{RPC} error.  @code{2} marks
+invalid arguments or unknown subcommands, and @code{3} reports that
+@command{nnusd} is not listening.
 
-  Global options accepted at the top level are @option{-h} /
-@option{--help}, @option{-V} / @option{--version}, and
-@option{--force-offline} (bypass the active-daemon write-lock guard
-when writing to the default @acronym{XDG} database).
+  Global options are @option{-h}/@option{--help},
+@option{-V}/@option{--version}, and @option{--force-offline} (bypass
+the active-daemon write-lock guard on the default @acronym{XDG}
+database).
 
 @table @code
 @item doctor [@option{--json}]
-Inspect resolved XDG directories, verify whether
-@env{XDG_RUNTIME_DIR} is mounted on @code{tmpfs} (disabling
-@file{stage/} bypass rather than falling back to @file{/tmp} when it
-is not), probe @code{FS_NOCOMP_FL} support on pack directories, and
-report the linked SQLite library version (@code{STRICT} table support)
-along with @command{gpg} and @command{gpg-agent} availability.
+Inspect resolved @acronym{XDG} directories, check whether
+@env{XDG_RUNTIME_DIR} resides on @code{tmpfs}, and disable
+@file{stage/} bypass instead of using @file{/tmp}.  Also probe
+@code{FS_NOCOMP_FL} on pack directories, detect legacy SQLite schemas,
+and report SQLite @code{STRICT}, @command{gpg}, and
+@command{gpg-agent} status.
 
 @item config check [@option{--config} @var{file}] [@option{--json}]
-Parse and validate @file{config.toml} and output a strictly redacted
-summary of global defaults and server settings without revealing
+Parse and validate @file{config.toml} against all cross-key rules.
+Print a redacted summary of defaults and servers without exposing
 secrets or account names.
 
 @item auth check [@var{options}]
-Verify configured credential providers (for @option{--server
-@var{name}} or all authenticated servers, with optional
-@option{--config @var{file}} and @option{--json}) and report provider
-status with masked usernames (@samp{<redacted>}), never printing
-passwords or account names.
+Verify configured credential providers for @option{--server
+@var{name}} or all authenticated servers (with optional
+@option{--config @var{file}} and @option{--json}).  Print provider
+status with masked usernames (@samp{<redacted>}), never passwords.
 
 @item server list [@var{options}]
 List servers merged from @file{config.toml} and @file{meta.sqlite}
-with redacted transport settings and total/subscribed group counts
-(supporting @option{--db @var{file}}, @option{--config @var{file}},
-and @option{--json}).
+with redacted transport settings and group counts.  Accepts
+@option{--db @var{file}}, @option{--config @var{file}}, and
+@option{--json}.
 
 @item server test @var{name} [@var{options}]
 Open a read-only @acronym{NNTP} or @acronym{IMAP} connection to
-@var{name} (or @option{--server @var{name}}), negotiate
-@acronym{TLS}/@code{STARTTLS}, authentication, @code{COMPRESS
-DEFLATE}, and protocol capabilities, and report negotiated features
-and verb-audit compliance (supporting @option{--config @var{file}},
-@option{--db @var{file}}, @option{--endpoint @var{host:port}}, and
-@option{--json}).
+@var{name} (or @option{--server @var{name}}) and negotiate
+@acronym{TLS}/@code{STARTTLS}, auth, and @code{COMPRESS DEFLATE}.
+Report negotiated features and verb-audit compliance.  Accepts
+@option{--config @var{file}}, @option{--db @var{file}},
+@option{--endpoint @var{host:port}}, and @option{--json}.
 
 @item server browse @var{name} [@var{options}]
-Discover remote @acronym{NNTP} newsgroups via read-only @code{LIST
-ACTIVE} or @acronym{IMAP} mailboxes via @code{LIST-STATUS}/@code{LIST}
-(writing new groups at zombie level @code{8} in a single linear
-transaction when @option{--refresh} is given or no cached groups
-exist) and return paginated results filtered by @option{--pattern
-@var{pat}}, @option{--offset @var{n}}, and @option{--limit @var{n}}
-(default @code{50}, supporting @option{--config @var{file}},
-@option{--db @var{file}}, @option{--endpoint @var{host:port}}, and
-@option{--json}).
+Discover remote @acronym{NNTP} groups via @code{LIST ACTIVE} or
+@acronym{IMAP} mailboxes via @code{LIST-STATUS}/@code{LIST}.  With
+@option{--refresh} or an empty cache, write new groups at zombie level
+@code{8} in one transaction.  Filter paginated results via
+@option{--pattern @var{pat}}, @option{--offset @var{n}}, and
+@option{--limit @var{n}} (default @code{50}); also accepts
+@option{--config @var{file}}, @option{--db @var{file}},
+@option{--endpoint @var{host:port}}, and @option{--json}.
 
 @item ping [@var{options}]
-Connect to @command{nnusd}, perform the protocol version 1
-@code{hello} handshake, echo @var{n} binary bytes, and verify
-byte-for-byte fidelity.  Supported options are @option{--bytes @var{n}},
-@option{--stage}, @option{--inband}, @option{--socket @var{file}}, and
-@option{--json}.  By default payloads above 32 KiB use @file{stage/}
-when available and fall back to in-band blobs otherwise.
+Connect to @command{nnusd}, run the protocol version 1 @code{hello}
+handshake, and echo @var{n} binary bytes to verify fidelity.  Accepts
+@option{--bytes @var{n}}, @option{--stage}, @option{--inband},
+@option{--socket @var{file}}, and @option{--json}.  Payloads over
+32 KiB use @file{stage/} when available and fall back to in-band blobs
+otherwise.
 
 @item rpc [@option{--socket} @var{file}] @var{method} [@var{json}]
-Connect to @command{nnusd}, perform the @code{hello} handshake (unless
-@var{method} is @code{hello}), invoke @var{method} with the optional
-@acronym{JSON} object @var{json} (default @samp{@{@}}), and write the
-raw @acronym{JSON} response to standard output.
+Connect to @command{nnusd}, complete @code{hello} (unless @var{method}
+is @code{hello}), and invoke @var{method} with @acronym{JSON} object
+@var{json} (default @samp{@{@}}).  Write the raw @acronym{JSON} reply
+to standard output.
 
 @item pack dict-train [@var{options}]
 Train a Zstd dictionary (default 64 KiB, overridable via
-@option{--size @var{bytes}}) from a directory of raw RFC 5322 files
-or an mbox archive (@option{--scope @var{scope}} and
-@option{--input @var{path}}) with optional @option{--dict-id @var{id}}
-and write it to
-@file{$XDG_DATA_HOME/nnus/dict/@var{scope}-@var{id}.zdict} (or
-@option{--out @var{file}}, supporting @option{--json}).
+@option{--size @var{bytes}}) from raw RFC 5322 files or an mbox
+(@option{--scope @var{scope}}, @option{--input @var{path}}).  Write to
+@file{$XDG_DATA_HOME/nnus/dict/@var{scope}-@var{id}.zdict} or
+@option{--out @var{file}}.  Also accepts @option{--dict-id @var{id}}
+and @option{--json}.
 
 @item pack import [@var{options}]
-Compress unmodified RFC 5322 messages (@option{--pool persistent|cache}
-and @option{--input @var{path}}) as independent Zstd frames into a
-@file{.nnpk} packfile, applying @code{FS_NOCOMP_FL} on Linux btrfs
-directories where supported.  Supports @option{--pack-id @var{id}},
-@option{--dict @var{file}}, @option{--dict-id @var{id}},
-@option{--seal}, and @option{--json}.
+Compress raw RFC 5322 messages (@option{--pool persistent|cache},
+@option{--input @var{path}}) as independent Zstd frames in a
+@file{.nnpk} packfile, applying @code{FS_NOCOMP_FL} on Linux btrfs.
+Accepts @option{--pack-id @var{id}}, @option{--dict @var{file}},
+@option{--dict-id @var{id}}, @option{--seal}, and @option{--json}.
 
 @item pack cat @var{loc} [@var{options}]
-Read and verify the single record addressed by @var{loc} (decimal or
-@code{0x}-prefixed 64-bit @code{PackLoc}) using a speculative
-@code{pread} window and write the exact original bytes to standard
-output.  Supports @option{--dir @var{dir}}, @option{--dict @var{file}},
-@option{--dict-id @var{id}}, and @option{--hint-bytes @var{n}}.
+Read and verify the record at @var{loc} (decimal or @code{0x}-prefixed
+64-bit @code{PackLoc}) using a speculative @code{pread} window.  Write
+the exact original bytes to standard output.  Accepts @option{--dir
+@var{dir}}, @option{--dict @var{file}}, @option{--dict-id @var{id}},
+and @option{--hint-bytes @var{n}}.
 
 @item pack fsck [@var{options}]
 Verify record magic, @code{XXH3} checksums, and sealed @code{NNUSIDX1}
-footers across @file{.nnpk} files (options: @option{--dir @var{path}},
-@option{--dict @var{file}}, @option{--dict-id @var{id}},
-@option{--repair-open}, @option{--json}).  With @option{--repair-open},
-truncate torn trailing writes on unsealed packfiles to the last valid
-record boundary.
+footers across @file{.nnpk} files.  With @option{--repair-open},
+truncate torn trailing writes on unsealed packs to the last valid
+record.  Accepts @option{--dir @var{path}}, @option{--dict
+@var{file}}, @option{--dict-id @var{id}}, and @option{--json}.
 
 @item feed add @var{url} [@var{options}]
 @itemx feed list [@option{--db} @var{file}] [@option{--json}]
 @itemx feed opml-import @var{file} [@var{options}]
 @itemx feed opml-export [@var{options}]
 Manage RSS, Atom, and JSON Feed subscriptions under the built-in
-@code{feeds} server.  @code{feed add} subscribes to @var{url} (or an
-explicit local @file{file://} path) with optional @option{--name
-@var{name}}, @option{--interval @var{secs}}, @option{--level @var{n}}
-(1--9), @option{--topic @var{topic}}, @option{--refresh-unread},
-@option{--no-fetch}, @option{--socket @var{path}} (via @command{nnusd}
-@code{feed.add}), @option{--db @var{file}}, @option{--cache-dir
-@var{dir}}, and @option{--json}.  @code{feed opml-import} imports
-OPML 1.0/2.0 subscriptions and maps nested @code{<outline>} folders to
-topics by default (pass @option{--no-topics} to disable topic
-creation; supports @option{--level @var{n}}, @option{--interval
-@var{secs}}, @option{--db @var{file}}, and @option{--json}).
-@code{feed opml-export} writes OPML 2.0 XML grouped by topic hierarchy
-(supporting @option{--out @var{file}}, @option{--title @var{title}},
-and @option{--db @var{file}}).
+@code{feeds} server.  @code{feed add} subscribes to @var{url} or an
+explicit @file{file://} path with optional @option{--name @var{name}},
+@option{--interval @var{secs}}, @option{--level @var{n}},
+@option{--topic @var{topic}}, @option{--refresh-unread},
+@option{--no-fetch}, @option{--socket @var{path}}, @option{--db
+@var{file}}, @option{--cache-dir @var{dir}}, and @option{--json}.
+@code{feed opml-import} imports OPML 1.0/2.0 feeds and maps
+@code{<outline>} folders to topics unless @option{--no-topics} is
+given.  It accepts @option{--level @var{n}}, @option{--interval
+@var{secs}}, @option{--db @var{file}}, and @option{--json}.
+@code{feed opml-export} writes OPML 2.0 XML grouped by topic using
+@option{--out @var{file}}, @option{--title @var{title}}, and
+@option{--db @var{file}}.
 
 @item oplog status [@var{options}]
 @itemx oplog flush [@var{options}]
 Inspect or drain the durable @code{sync_oplog} write-back queue for
 writable @acronym{IMAP} and Maildir servers.  @code{oplog status}
-reports queue counts across @code{pending}, @code{inflight},
-@code{done}, @code{conflict}, and @code{failed} states and lists
-matching rows (supporting @option{--db @var{file}}, @option{--group
-@var{gid}}, @option{--state @var{state}}, @option{--limit @var{n}},
-and @option{--json}).  @code{oplog flush} drains pending entries via a
-running @command{nnusd} socket (@option{--socket @var{file}}) or
-offline when no daemon holds @file{nnusd.lock} (supporting
-@option{--db @var{file}}, @option{--config @var{file}},
+prints counts across @code{pending}, @code{inflight}, @code{done},
+@code{conflict}, and @code{failed} states and lists matching rows.  It
+accepts @option{--db @var{file}}, @option{--group @var{gid}},
+@option{--state @var{state}}, @option{--limit @var{n}}, and
+@option{--json}.  @code{oplog flush} drains pending entries over
+@option{--socket @var{file}} or offline without an active lock.  It
+accepts @option{--db @var{file}}, @option{--config @var{file}},
 @option{--group @var{gid}}, @option{--force-offline}, and
-@option{--json}).
+@option{--json}.
 
 @item db import-tsv @var{file} --server @var{name} [@var{options}]
-Batch-import tab-separated overview lines into @file{meta.sqlite}
-through the single-writer @code{STRICT} store engine and incrementally
-stitch thread trees (supporting @option{--db @var{file}},
-@option{--batch @var{n}}, @option{--no-stitch}, and @option{--json}).
+Batch-import tab-separated overview lines into @file{meta.sqlite} and
+stitch thread trees incrementally.  Accepts @option{--db @var{file}},
+@option{--batch @var{n}}, @option{--no-stitch}, and @option{--json}.
 
 @item db stats [@option{--db} @var{file}] [@option{--json}]
 Display per-table and per-index SQLite @code{dbstat} sizes, bytes per
@@ -299,206 +287,188 @@ row, active group epochs, and @code{global_marks} bitmap counts.
 
 @item db verify [@option{--db} @var{file}] [@option{--json}]
 Verify @code{PRAGMA integrity_check}, confirm all 25 tables are
-@code{STRICT}, check cached group unread counts, and validate
-bit-exact consistency between @code{mark} and @code{global_marks}.
+@code{STRICT}, check cached unread counts, and validate
+@code{mark}/@code{global_marks} parity.
 
 @item group list [@var{options}]
-List groups whose subscription level is at most @option{--max-level
-@var{n}} (default @code{5}, range @code{1}--@code{9}), showing unread
-counts, optional active-epoch ticked counts
+List groups with subscription level at most @option{--max-level
+@var{n}} (default @code{5}, range @code{1}--@code{9}).  Displays
+unread counts, optional ticked counts
 (@option{--with-counts}/@option{--no-counts}), @code{active_status},
-derived posting policy, and @code{first_seen} (supporting
-@option{--db @var{file}} and @option{--json}).
+posting policy, and @code{first_seen}; accepts @option{--db
+@var{file}} and @option{--json}.
 
 @item group level @var{group} @var{level} [@var{options}]
-Set the Gnus-aligned level (@code{1}--@code{5} subscribed,
-@code{6}--@code{7} unsubscribed, @code{8} zombie, @code{9} killed) for
-@var{group} (numeric ID or name, with optional @option{--server
-@var{name}}, @option{--db @var{file}}, and @option{--json}).
+Set the Gnus level (@code{1}--@code{5} subscribed, @code{6}--@code{7}
+unsubscribed, @code{8} zombie, @code{9} killed) for @var{group}
+(numeric ID or name).  Accepts @option{--server @var{name}},
+@option{--db @var{file}}, and @option{--json}.
 
 @item group describe [@var{options}]
-Display cached newsgroup descriptions from @file{meta.sqlite} or fetch
-and persist them via read-only @code{LIST NEWSGROUPS} on first query or
-when @option{--refresh} is given (supporting @option{--server
-@var{name}}, @option{--group @var{group}}, @option{--endpoint
-@var{host:port}}, @option{--refresh}, @option{--db @var{file}}, and
-@option{--json}).
+Show cached newsgroup descriptions from @file{meta.sqlite} or fetch
+them via read-only @code{LIST NEWSGROUPS} on first query or with
+@option{--refresh}.  Accepts @option{--server @var{name}},
+@option{--group @var{group}}, @option{--endpoint @var{host:port}},
+@option{--db @var{file}}, and @option{--json}.
 
 @item topic @var{subcommand} [@var{options}]
 Manage the hierarchical group topic tree (@code{list}, @code{create},
 @code{rename}, @code{indent}, @code{move}, and @code{delete}) with
-cycle rejection and deterministic ordering.  Supports
-@option{--parent @var{topic}} (on @code{create} and @code{indent}),
-@option{--pos @var{n}} (explicit ordering position on @code{create},
-@code{indent}, and @code{move}), @option{--topic @var{topic}} or
-@option{--none} (assigning or ungrouping a group on @code{move}),
+cycle rejection.  Accepts @option{--parent @var{topic}}, @option{--pos
+@var{n}}, @option{--topic @var{topic}} or @option{--none},
 @option{--db @var{file}}, and @option{--json}.
 
 @item mark [@var{options}]
-Update group-local @code{RoaringBitmap} user marks in @code{mark}
-(requiring @option{--group @var{id}}, @option{--nums @var{ranges}},
-and @option{--op @var{op}} such as @code{read}, @code{unread},
-@code{tick}, @code{untick}, @code{dormant}, @code{undormant},
-@code{expirable}, @code{unexpirable}, @code{kill}, @code{unkill},
-@code{replied}, @code{unreplied}, @code{seen}, @code{unseen},
-@code{forwarded}, @code{unforwarded}, @code{saved}, @code{unsaved},
-@code{downloadable}, or @code{undownloadable}) and atomically maintain
-cached @code{group_info.unread} and global @code{aid}-space bitmaps.
+Update group-local @code{RoaringBitmap} user marks in @code{mark} and
+keep @code{group_info.unread} and @code{global_marks} synchronized.
+Requires @option{--group @var{id}}, @option{--nums @var{ranges}}, and
+@option{--op @var{op}} (@code{read}, @code{unread}, @code{tick},
+@code{untick}, @code{dormant}, @code{undormant}, @code{expirable},
+@code{unexpirable}, @code{kill}, @code{unkill}, @code{replied},
+@code{unreplied}, @code{seen}, @code{unseen}, @code{forwarded},
+@code{unforwarded}, @code{saved}, @code{unsaved}, @code{downloadable},
+or @code{undownloadable}).
 
 @item thread dump @var{group} [@var{options}]
 Build a versioned DFS or flat snapshot for @var{group} (numeric ID or
-name) and render an ASCII discussion tree slice around @option{--anchor
-@var{aid}} (or @option{--at first|last|unread-first}, with
+name) and render an ASCII tree slice around @option{--anchor
+@var{aid}} or @option{--at first|last|first-unread}.  Accepts
 @option{--before @var{n}}, @option{--after @var{m}}, @option{--sort
 activity|date|artnum}, @option{--mode threaded|flat}, @option{--db
-@var{file}}, and @option{--json} positional wire output).
+@var{file}}, and @option{--json}.
 
 @item fsck [@option{--rethread}] [@var{options}]
 Verify thread invariants I1--I3 across @file{meta.sqlite}.  With
 @option{--rethread}, recompute thread topology deterministically in
-@code{(COALESCE(date, 0), mid)} order while preserving all article IDs
-and cleaning up orphaned sparse rows (supporting @option{--group
-@var{id-or-name}}, @option{--db @var{file}}, and @option{--json}).
+@code{(COALESCE(date, 0), mid)} order while preserving article IDs.
+Accepts @option{--group @var{id-or-name}}, @option{--db @var{file}},
+and @option{--json}.
 
 @item maildir export --group @var{g} --dest @var{dir} [@var{options}]
-Export all locally readable messages from group @var{g} (whether stored
-in @file{.nnpk} or another Maildir) to standard Maildir directory
-@var{dir} via atomic @file{tmp/} @arrow{} @code{fdatasync} @arrow{}
-@file{cur/@var{base}:2,@var{flags}} delivery, preserving @code{S},
-@code{F}, @code{R}, and @code{P} flags without modifying source data.
-Supports @option{--server @var{name}}, @option{--db @var{file}}, and
-@option{--json}.
+Export locally readable messages from group @var{g} to standard
+Maildir @var{dir} via atomic @file{tmp/} @arrow{} @code{fdatasync}
+@arrow{} @file{cur/@var{base}:2,@var{flags}} delivery.  Preserves
+@code{S}, @code{F}, @code{R}, and @code{P} flags without modifying
+source data; accepts @option{--server @var{name}}, @option{--db
+@var{file}}, and @option{--json}.
 
 @item maildir import --src @var{dir} --group @var{g} [@var{options}]
-Import all messages from standard Maildir directory @var{dir}
-(@file{cur/} and @file{new/}) into local @file{.nnpk} packfiles and
-@file{meta.sqlite} under group @var{g}, preserving @code{:2,@var{flags}}
-and stitching threads.  Defaults to @option{--pool persistent} under the
-built-in @code{local} server (pass @option{--pool cache} to target the
-cache pool, @option{--server @var{name}} to override the server,
-@option{--persistent-dir @var{dir}}, @option{--cache-dir @var{dir}},
-@option{--dict @var{file}}, @option{--db @var{file}}, and
-@option{--json}).  Source files remain untouched unless
-@option{--consume} is explicitly specified, in which case source files
-are unlinked strictly after pack @code{fdatasync} and SQLite
-@code{COMMIT} both succeed.
+Import messages from Maildir @var{dir} (@file{cur/} and @file{new/})
+into local @file{.nnpk} packfiles and @file{meta.sqlite}, preserving
+@code{:2,@var{flags}} and stitching threads.  Defaults to
+@option{--pool persistent} under @code{local}; accepts @option{--pool
+cache}, @option{--server @var{name}}, @option{--persistent-dir
+@var{dir}}, @option{--cache-dir @var{dir}}, @option{--dict
+@var{file}}, @option{--db @var{file}}, and @option{--json}.
+@strong{Caution:} Pass @option{--consume} only to delete source files
+after both pack @code{fdatasync} and SQLite @code{COMMIT} succeed.
 
 @item sync [@var{options}]
-Synchronize @acronym{NNTP} overview headers (also accepting
-@option{--overview} as an explicit alias), run read-only incremental
-@acronym{IMAP} sync, poll syndication feeds (@option{--server feeds}),
-or scan a configured local Maildir server into @file{meta.sqlite}.  For
-NNTP servers, performs @code{LIST OVERVIEW.FMT} preflight, pipelined
-@code{OVER} (falling back to @code{HDR} over declared fields when
-@code{OVER} is unsupported), Linux @code{TCP_QUICKACK},
-numbering-reset epoch remapping, and thread stitching.  For IMAP
-servers, selects the highest supported incremental path
-(@code{QRESYNC}, @code{CONDSTORE}, full scan, or @code{HIGHESTMODSEQ}
-fast-skip) and preserves local marks via external @code{sflags}
-deltas.  For Maildir servers, scans subscribed folders in place
-(auto-discovering folders at level @code{3} when the server has no
-groups yet) without moving unread @file{new/} messages.  Without
-@option{--group}, only subscribed groups (levels @code{1}--@code{5})
-are synchronized.  Supports @option{--overview}, @option{--server
-@var{name}}, @option{--group @var{group}}, @option{--endpoint
-@var{host:port}}, @option{--config @var{file}}, @option{--cache-dir
-@var{dir}}, @option{--overview-depth @var{n}}, @option{--conns
-@var{n}}, @option{--batch @var{n}}, @option{--db @var{file}}, and
-@option{--json}.
+Synchronize @acronym{NNTP} overviews (also accepting
+@option{--overview}), run incremental @acronym{IMAP} sync, poll feeds
+(@option{--server feeds}), or scan a Maildir server into
+@file{meta.sqlite}.  NNTP sync runs @code{LIST OVERVIEW.FMT},
+pipelined @code{OVER} (falling back to @code{HDR}), Linux
+@code{TCP_QUICKACK}, epoch remapping, and thread stitching.  IMAP sync
+picks @code{QRESYNC}, @code{CONDSTORE}, full scan, or
+@code{HIGHESTMODSEQ} fast-skip and merges external @code{sflags}
+deltas.  Maildir sync scans folders in place without moving unread
+@file{new/} messages.  Without @option{--group}, sync targets only
+subscribed groups (levels @code{1}--@code{5}).  Accepts
+@option{--overview}, @option{--server @var{name}}, @option{--group
+@var{group}}, @option{--endpoint @var{host:port}}, @option{--config
+@var{file}}, @option{--cache-dir @var{dir}}, @option{--overview-depth
+@var{n}}, @option{--conns @var{n}}, @option{--batch @var{n}},
+@option{--db @var{file}}, and @option{--json}.
 
 @item backfill --group @var{group} [@var{options}]
-Pull historical NNTP overviews downward from @code{ov_low - 1}
-(@option{--count @var{n}}), marking numbers below @code{active_low} as
-@code{server_gone} without looping, or pass @option{--refetch-forgotten}
-to restore @code{XFLAG_FORGOTTEN} headers and enqueue index updates
-(supporting @option{--server @var{name}}, @option{--endpoint
-@var{host:port}}, @option{--batch @var{n}}, @option{--db @var{file}},
-and @option{--json}).
+Pull older NNTP overviews below @code{ov_low - 1} (@option{--count
+@var{n}}), marking numbers below @code{active_low} as
+@code{server_gone}.  Pass @option{--refetch-forgotten} to restore
+@code{XFLAG_FORGOTTEN} headers and enqueue index updates.  Accepts
+@option{--server @var{name}}, @option{--endpoint @var{host:port}},
+@option{--batch @var{n}}, @option{--db @var{file}}, and
+@option{--json}.
 
 @item fetch --group @var{group} [@var{options}]
-Batch-checkout raw RFC 5322 article bodies for @var{group}
-(@option{--recent @var{n}}, @option{--all}, or @option{--aids
-@var{ids}}) via pipelined @acronym{NNTP} @code{ARTICLE} waves or
-read-only @acronym{IMAP} @code{UID FETCH ... BODY.PEEK[]}, writing
-unmodified payloads into rolling cache @file{.nnpk} packfiles before
+Download raw RFC 5322 bodies for @var{group} (@option{--recent
+@var{n}}, @option{--all}, or @option{--aids @var{ids}}) via pipelined
+@acronym{NNTP} @code{ARTICLE} or @acronym{IMAP} @code{BODY.PEEK[]}.
+Write unmodified bytes into rolling cache @file{.nnpk} packs before
 committing @code{Fetched} state and @code{loc} in @file{meta.sqlite}.
-Supports @option{--server @var{name}}, @option{--endpoint
+Accepts @option{--server @var{name}}, @option{--endpoint
 @var{host:port}}, @option{--config @var{file}}, @option{--cache-dir
 @var{dir}}, @option{--dict @var{file}}, @option{--conns @var{n}},
-@option{--batch @var{n}}, @option{--db @var{file}}, and @option{--json}.
+@option{--batch @var{n}}, @option{--db @var{file}}, and
+@option{--json}.
 
 @item refer @var{aid} [@option{--parent [@var{n}]}|@option{--root}]
 @itemx refer --thread @var{aid} [@var{options}]
 @itemx refer --mid @var{message-id} [@var{options}]
 Pipeline @code{ARTICLE <Message-ID>} to retrieve missing articles in
-place.  With @var{aid}, walk and refer @code{Sparse} ancestors up to
-depth 74, overriding @code{provisional_parent} edges and syncing
-descendant roots.  With @option{--thread @var{aid}}, heal ancestors to
-root and refer remaining @code{Sparse} or @code{Forgotten} members in
-the thread up to @option{--limit @var{n}} (default @code{500}).  With
-@option{--mid @var{message-id}}, retrieve a single article by
-@code{Message-ID}, short-circuiting with zero network traffic if
-already stored locally.  Missing IDs (@code{430}) set
-@code{XFLAG_REMOTE_ABSENT} with a 30-day cooldown.
+place.  With @var{aid}, walk @code{Sparse} ancestors up to depth 74,
+overriding @code{provisional_parent} edges and syncing descendant
+roots.  With @option{--thread @var{aid}}, heal ancestors to root and
+fetch missing thread members up to @option{--limit @var{n}} (default
+@code{500}).  With @option{--mid @var{message-id}}, retrieve one
+article by ID, short-circuiting locally when present.  Missing IDs
+(@code{430}) set @code{XFLAG_REMOTE_ABSENT} with a 30-day cooldown.
 
 @item show @var{aid} [@option{--raw}] [@option{--prefer} @var{types}]
-Decode and display article @var{aid} as structured UTF-8 parts
-(@code{text}, @code{quote}, @code{diff}, @code{code}, @code{html-text},
-@code{signature}, @code{image}, @code{attachment}, @code{notice}) along
-with its 8-bit @code{mime_class} bitmask.  Supports RFC 3676
-@code{format=flowed}, @code{ammonia} HTML sanitization, tolerant
-charset decoding, @option{--no-quote-fold}, @option{--socket
-@var{path}} (via @command{nnusd} with @file{stage/} bypass),
-@option{--db @var{file}} (standalone offline mode), and @option{--json}.
+Decode article @var{aid} into structured UTF-8 parts (@code{text},
+@code{quote}, @code{diff}, @code{code}, @code{html-text},
+@code{signature}, @code{image}, @code{attachment}, @code{notice}) with
+its 8-bit @code{mime_class} mask.  Applies RFC 3676
+@code{format=flowed}, @code{ammonia} HTML sanitization, and tolerant
+charset decoding.  Accepts @option{--no-quote-fold}, @option{--socket
+@var{path}}, @option{--db @var{file}}, and @option{--json}.
 
 @item stage stats [@option{--socket} @var{path}] [@option{--json}]
 Query @command{nnusd} for current @file{stage/} occupancy, active
 sessions, per-session and global quotas, and cumulative LRU evictions.
 
 @item expire [@var{options}]
-Run local cache expiry and generational compaction across explicit
-@option{--group @var{name}} targets or @option{--all} groups using the
-declarative @code{[agent]} policy in @file{config.toml}.  Options:
-@option{--now} (expire @samp{E}-marked articles immediately),
-@option{--no-compact}, @option{--forget-headers} (opt-in overview
-header forgetting), @option{--db @var{file}}, @option{--cache-dir
-@var{dir}}, @option{--config @var{file}}, and @option{--json}.
+Run local cache expiry and generational compaction across
+@option{--group @var{name}} targets or @option{--all} using
+@file{config.toml}.  Accepts @option{--now} (expire @samp{E}-marked
+articles immediately), @option{--no-compact},
+@option{--forget-headers}, @option{--db @var{file}},
+@option{--cache-dir @var{dir}}, @option{--config @var{file}}, and
+@option{--json}.
 
 @item compact [@var{options}]
 Compact fragmented sealed @file{.nnpk} packfiles in @option{--cache}
-(default, raw pass-through when live ratio is below 25%) or
-@option{--persistent} (Zstd level 19 recompression when live ratio is
-below 50%).  Supports @option{--level @var{n}} (1--22),
-@option{--force} (seal and compact fragmented open packs),
-@option{--db @var{file}}, @option{--cache-dir @var{dir}},
-@option{--persistent-dir @var{dir}}, and @option{--json}.
+(live ratio below 25%) or @option{--persistent} (level 19 when live
+ratio is below 50%).  Accepts @option{--level @var{n}} (1--22),
+@option{--force}, @option{--db @var{file}}, @option{--cache-dir
+@var{dir}}, @option{--persistent-dir @var{dir}}, and @option{--json}.
 
 @item search @var{query} [@var{options}]
-Execute a structured full-text query against the local Tantivy index
-and print matching article IDs, origin groups, authors, and subjects.
-Supports @option{--group @var{spec}} (repeatable), @option{--server
+Run a structured full-text query against the local Tantivy index and
+print matching article IDs, origin groups, authors, and subjects.
+Accepts repeatable @option{--group @var{spec}}, @option{--server
 @var{name}}, @option{--limit @var{n}} (default @code{10000}),
 @option{--db @var{file}}, @option{--index-dir @var{dir}}, and
 @option{--json}.
 
 @item index status|sync|rebuild [@var{options}]
-Inspect search index document counts, tier breakdown, on-disk size,
-and pending @code{index_queue} backlog (@code{status}); replay pending
-queue entries idempotently (@code{sync}); or rebuild the full index
-from @file{meta.sqlite} and @file{.nnpk} packfiles (@code{rebuild}).
-Supports @option{--force-merge}, @option{--db @var{file}},
-@option{--index-dir @var{dir}}, and @option{--json}.
+Inspect index document counts, tier breakdown, disk size, and
+@code{index_queue} backlog (@code{status}), or replay pending queue
+entries idempotently (@code{sync}).  Use @code{rebuild} to rebuild the
+full index from @file{meta.sqlite} and @file{.nnpk}.  Accepts
+@option{--force-merge}, @option{--db @var{file}}, @option{--index-dir
+@var{dir}}, and @option{--json}.
 
 @item bench nntp @var{host:port} --read-only --suite @var{suite}
 Run a strict read-only NNTP regression benchmark against
 @var{host:port} for @var{suite} (@code{overview}, @code{bodies}, or
-@code{refer}) and audit every transmitted command against the read-only
-verb whitelist (supporting @option{--group @var{group}},
-@option{--limit @var{n}}, @option{--dict @var{file}}, @option{--conns
-@var{n}}, @option{--batch @var{n}}, and @option{--json}).
+@code{refer}) and audit every command against the read-only whitelist.
+Accepts @option{--group @var{group}}, @option{--limit @var{n}},
+@option{--dict @var{file}}, @option{--conns @var{n}}, @option{--batch
+@var{n}}, and @option{--json}.
 
 @item bench mime @var{dir} [@option{--json}]
-Decode every raw RFC 5322 file in @var{dir} through @code{nnus-mime},
-verify zero panics and UTF-8 + LF output, and report single-threaded
-throughput plus 64 KiB patch latency percentiles.
+Decode every raw RFC 5322 file in @var{dir} through @code{nnus-mime}
+to verify zero panics and UTF-8 + LF output.  Report single-threaded
+throughput and 64 KiB patch latency percentiles.
 @end table

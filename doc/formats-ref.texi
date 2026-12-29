@@ -17,7 +17,7 @@ invariants.
 
 @menu
 * Packfile Format: PackFmt.      .nnpk header, records, and footer.
-* SQLite Schema: SqliteDB.       25 STRICT tables and bitmaps.
+* SQLite Schema: SqliteDB.       STRICT tables and RoaringBitmaps.
 * Tantivy Index: IndexFmt.       Two-tier schema and tokenizers.
 @end menu
 
@@ -27,11 +27,10 @@ invariants.
 @cindex PackLoc encoding
 @cindex FS_NOCOMP_FL
 
-  Every stored raw message is compressed as an independent Zstd frame
-and appended to an 8-byte-aligned @file{.nnpk} packfile so random
-reads require a single @code{pread} system call and unmodified raw
-bytes are always recoverable byte-for-byte.  All multi-byte integers
-are little-endian.
+  @code{nnus-pack} compresses each raw message as an independent Zstd
+frame and appends it to an 8-byte-aligned @file{.nnpk} packfile.
+Random reads therefore finish in one @code{pread} syscall and recover
+raw bytes verbatim.  All multi-byte integers use little-endian order.
 
 @subheading Dual Storage Pools and @code{FS_NOCOMP_FL}
 
@@ -123,23 +122,22 @@ FooterTrailer (final 32 bytes of file):
 PackLoc = ((pack_id as i64) << 32) | ((offset >> 3) as i64)
 @end example
 
-  Because @code{pack_id} is constrained to @code{1 ..= 2^31 - 1} and
-every record offset is 8-byte aligned, @code{PackLoc} is always
-strictly positive and addresses up to @code{32 GiB - 8} bytes per
-packfile.  Single-article reads compute a speculative @code{pread}
-window of @code{clamp(round_up_4K(32 + raw_hint/2 + 512), 4 KiB,
-256 KiB)} (or @code{16 KiB} without a hint) so typical messages finish
-in one syscall; if @code{32 + comp_len} exceeds the window, a single
-exact follow-up read fetches the remainder.
+  Because @code{pack_id} stays in @code{1 ..= 2^31 - 1} and every
+offset aligns to 8 bytes, @code{PackLoc} stays strictly positive.  It
+addresses up to @code{32 GiB - 8} bytes per packfile.  Single-article
+reads compute a speculative @code{pread} window of
+@code{clamp(round_up_4K(32 + raw_hint/2 + 512), 4 KiB, 256 KiB)} (or
+@code{16 KiB} without a hint) so typical reads finish in one syscall.
+When @code{32 + comp_len} exceeds that window, one exact follow-up
+read fetches the remainder.
 
-  Zstd dictionaries are 64 KiB files stored under
-@file{$XDG_DATA_HOME/nnus/dict/} and verified against the
-@code{dict_sha256} prefix in @code{FileHeader}.  Writes always follow
-a crash-safe order: append frames and @code{fdatasync} the packfile
-first, commit updated @code{loc} and @code{state} in SQLite second,
-and unlink dead packfiles only after SQLite @code{COMMIT}.  On startup
-recovery, unsealed open packfiles with torn trailing bytes are
-truncated back to the last valid @code{XXH3}-verified record boundary.
+  Zstd dictionaries live as 64 KiB files under
+@file{$XDG_DATA_HOME/nnus/dict/}, verified against @code{dict_sha256}
+in @code{FileHeader}.  Writes follow strict crash-safe order: append
+and @code{fdatasync} the packfile first, commit SQLite second, and
+unlink dead packs only after @code{COMMIT}.  Startup recovery
+truncates torn trailing writes on unsealed packs back to the last
+@code{XXH3}-verified record.
 
 @node SqliteDB
 @section SQLite Metadata Database (@file{meta.sqlite})
@@ -176,39 +174,37 @@ Stores @code{schema_version}, @code{marks_seq},
 @code{index_seq_tail}, and @code{index_queue_seq}.
 
 @item server
-@code{(id INTEGER PRIMARY KEY, kind TEXT CHECK (kind IN
-('nntp','imap','rss','smtp','local','maildir')), name TEXT UNIQUE,
-config TEXT, caps TEXT, state INTEGER DEFAULT 0, active_fetched
-INTEGER, ephemeral INTEGER DEFAULT 0 CHECK (ephemeral IN (0, 1)))}.
-Stores strictly redacted server definitions (never passwords).
-@code{state}: @code{0} OK, @code{1} auth needed, @code{2}
-disabled/denied, @code{3} error, @code{4} offline.
+Columns: @code{id}, @code{kind} (@code{CHECK} in @code{'nntp'},
+@code{'imap'}, @code{'feed'}, @code{'smtp'}, @code{'local'},
+@code{'maildir'}), @code{name} (@code{UNIQUE}), @code{config},
+@code{caps}, @code{state}, @code{active_fetched}, and
+@code{ephemeral}.  Stores redacted server definitions (never
+passwords).  @code{state}: @code{0} OK, @code{1} auth needed,
+@code{2} denied, @code{3} error, @code{4} offline.
 
 @item group_info
-@code{(id INTEGER PRIMARY KEY, server INTEGER REFERENCES server(id),
-name TEXT, kind INTEGER, epoch INTEGER DEFAULT 0, active_low INTEGER,
-active_high INTEGER, active_count INTEGER, active_status TEXT,
-first_seen INTEGER, active_seen INTEGER, ov_low INTEGER, ov_high
-INTEGER DEFAULT 0, highest_modseq INTEGER, next_num INTEGER DEFAULT 1,
-params TEXT, level INTEGER DEFAULT 3 CHECK (level BETWEEN 1 AND 9),
-unread INTEGER DEFAULT 0, pos INTEGER DEFAULT 0, description TEXT,
-desc_fetched INTEGER, UNIQUE(server, name))}.  Indexed by
-@code{group_info_level_pos(level, pos, id)}.  @code{kind}: @code{0}
-Newsgroup, @code{1} Mailbox, @code{2} Feed, @code{3} Search, @code{4}
-Queue, @code{5} Drafts, @code{6} Archive.  @code{level}: @code{1..5}
+Columns: @code{id}, @code{server}, @code{name}, @code{kind},
+@code{epoch}, @code{active_low}, @code{active_high},
+@code{active_count}, @code{active_status}, @code{first_seen},
+@code{active_seen}, @code{ov_low}, @code{ov_high},
+@code{highest_modseq}, @code{next_num}, @code{params}, @code{level}
+(@code{1..9}), @code{unread}, @code{pos}, @code{description}, and
+@code{desc_fetched}.  Indexed by @code{group_info_level_pos} with
+@code{UNIQUE(server, name)}.  @code{kind}: @code{0} Newsgroup,
+@code{1} Mailbox, @code{2} Feed, @code{3} Search, @code{4} Queue,
+@code{5} Drafts, @code{6} Archive.  @code{level}: @code{1..5}
 subscribed, @code{6..7} unsubscribed, @code{8} zombie, @code{9}
 killed.
 
 @item article
-@code{(id INTEGER PRIMARY KEY, mid_h INTEGER, state INTEGER, xflags
-INTEGER DEFAULT 0, thread_flags INTEGER DEFAULT 0, date INTEGER,
-arrived INTEGER, parent INTEGER, root INTEGER, bytes INTEGER, lines
-INTEGER, mime_class INTEGER, loc INTEGER, body_h BLOB, subj_h INTEGER,
-mid TEXT, subject TEXT, author TEXT, refs BLOB, extra TEXT)}.
-Indexed by @code{article_mid_h(mid_h)}, partial
-@code{article_parent(parent)}, @code{article_root_date(root, date)},
-and partial @code{article_subjfb(subj_h, date)}.  @code{refs} packs
-little-endian @code{u64} @code{mid_h} hashes.
+Columns: @code{id}, @code{mid_h}, @code{state}, @code{xflags},
+@code{thread_flags}, @code{date}, @code{arrived}, @code{parent},
+@code{root}, @code{bytes}, @code{lines}, @code{mime_class},
+@code{loc}, @code{body_h}, @code{subj_h}, @code{mid}, @code{subject},
+@code{author}, @code{refs}, and @code{extra}.  Indexed by
+@code{article_mid_h}, partial @code{article_parent},
+@code{article_root_date}, and partial @code{article_subjfb}.
+@code{refs} packs little-endian @code{u64} @code{mid_h} hashes.
 
 @item group_article
 @code{(grp INTEGER, epoch INTEGER DEFAULT 0, artnum INTEGER, aid
@@ -251,11 +247,10 @@ TEXT, samples INTEGER, created INTEGER)}.  Registry of trained Zstd
 dictionaries.
 
 @item pack
-@code{(id INTEGER PRIMARY KEY, pool INTEGER, generation INTEGER, path
-TEXT UNIQUE, dict INTEGER REFERENCES zdict(id), level INTEGER, state
-INTEGER, frames INTEGER DEFAULT 0, bytes INTEGER DEFAULT 0,
-live_frames INTEGER DEFAULT 0, live_bytes INTEGER DEFAULT 0, created
-INTEGER, sealed INTEGER)}.  Indexed by
+Columns: @code{id}, @code{pool}, @code{generation}, @code{path}
+(@code{UNIQUE}), @code{dict}, @code{level}, @code{state},
+@code{frames}, @code{bytes}, @code{live_frames}, @code{live_bytes},
+@code{created}, and @code{sealed}.  Indexed by
 @code{pack_pool_state(pool, state, generation)}.  @code{state}:
 @code{0} open, @code{1} sealed, @code{2} compacting, @code{3} dead.
 
@@ -387,11 +382,12 @@ Bit 0 (@code{1}): @code{THREAD_FLAG_SUBJECT_FALLBACK} (linked via
 overridable when the authoritative header arrives).
 
 @item article.mime_class
-8-bit classification bitmask: Bit 0 (@code{1}) @code{MULTIPART}, Bit 1
-(@code{2}) @code{HTML}, Bit 2 (@code{4}) @code{ATTACHMENT}, Bit 3
-(@code{8}) @code{SIGNED}, Bit 4 (@code{16}) @code{ENCRYPTED}, Bit 5
-(@code{32}) @code{PATCH}, Bit 6 (@code{64}) @code{NON_UTF8}, Bit 7
-(@code{128}) @code{BINARY} (anchored @code{yEnc} or @code{uuencode}).
+8-bit classification bitmask.  Low bits: 0 (@code{1})
+@code{MULTIPART}, 1 (@code{2}) @code{HTML}, 2 (@code{4})
+@code{ATTACHMENT}, 3 (@code{8}) @code{SIGNED}.  High bits: 4
+(@code{16}) @code{ENCRYPTED}, 5 (@code{32}) @code{PATCH}, 6
+(@code{64}) @code{NON_UTF8}, 7 (@code{128}) @code{BINARY}
+(@code{yEnc} or @code{uuencode}).
 @end table
 
 @node IndexFmt
@@ -459,14 +455,12 @@ sentinel @code{255} (@code{MCLASS_UNKNOWN}) when unclassified.
 
 @subheading Custom Tokenizers and Query Execution
 
-  Three tokenizers are registered on the index:
-@code{nnus_text} (emitting overlapping CJK bigrams for Han, Hiragana,
-Katakana, and Hangul runs with consecutive positions for phrase
-search, plus unstemmed lowercased Latin/alphanumeric tokens up to
-40 bytes while dropping long numeric/hex noise), @code{nnus_addr}
-(@code{SimpleTokenizer} + @code{LowerCaser}, up to 64 bytes), and
-@code{nnus_ident} (@code{WhitespaceTokenizer} + @code{LowerCaser}, up
-to 64 bytes).
+  The index registers three custom tokenizers.  The @code{nnus_text}
+tokenizer emits overlapping CJK bigrams for Han, Hiragana, Katakana,
+and Hangul phrase search, plus lowercased Latin tokens up to 40 bytes.
+The @code{nnus_addr} tokenizer combines @code{SimpleTokenizer} with
+@code{LowerCaser} (up to 64 bytes), and @code{nnus_ident} combines
+@code{WhitespaceTokenizer} with @code{LowerCaser} (up to 64 bytes).
 
   Structured queries support field prefixes @code{from:}
 (@code{author:}), @code{to:} (@code{recipient:}), @code{subject:}

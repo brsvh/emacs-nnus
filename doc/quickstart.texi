@@ -152,6 +152,6 @@ Press @kbd{@key{SPC}} on a group in @samp{*nnus-group*} to enter
 
 @item
 Press @kbd{@key{SPC}} to page through articles, @kbd{d} to mark read,
-@kbd{!} to tick, @kbd{/} to filter the summary, @kbd{G G} in Group to
-search locally, and @kbd{q} to exit.
+and @kbd{!} to tick.  Press @kbd{/} to filter the summary, @kbd{G G} in
+Group to search locally, and @kbd{q} to exit.
 @end enumerate

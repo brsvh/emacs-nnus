@@ -23,26 +23,48 @@ fail() {
   STATUS=1
 }
 
-check_items_in_texi() {
+check_items_bidir() {
   label="$1"
   list_file="$2"
   texi_file="$3"
-  awk -v label="$label" -v texi="$texi_file" '
+  node_name="$4"
+  no_dot="$5"
+  awk -v label="$label" -v texi="$texi_file" \
+    -v target_node="$node_name" -v no_dot="$no_dot" '
     NR == FNR {
-      if ($0 ~ /^@itemx?[[:space:]]+/) {
+      if ($0 ~ /^@node[[:space:]]+/) {
+        in_node = ($2 == target_node)
+        next
+      }
+      if (in_node && $0 ~ /^@itemx?[[:space:]]+/) {
         line = $0
         sub(/^@itemx?[[:space:]]+/, "", line)
         sub(/[[:space:]].*$/, "", line)
-        seen[line] = 1
+        if (no_dot == "1" && index(line, ".") > 0) {
+          next
+        }
+        doc_seen[line] = 1
       }
       next
     }
-    $0 != "" && !seen[$0] {
-      printf "check-doc-sync: missing %s in %s: %s\n",
-        label, texi, $0 > "/dev/stderr"
-      err = 1
+    $0 != "" {
+      src_seen[$0] = 1
+      if (!doc_seen[$0]) {
+        printf "check-doc-sync: missing %s in %s (%s): %s\n",
+          label, texi, target_node, $0 > "/dev/stderr"
+        err = 1
+      }
     }
-    END { exit err }
+    END {
+      for (k in doc_seen) {
+        if (!src_seen[k]) {
+          printf "check-doc-sync: stale %s in %s (%s): %s\n",
+            label, texi, target_node, k > "/dev/stderr"
+          err = 1
+        }
+      }
+      exit err
+    }
   ' "$texi_file" "$list_file" || STATUS=1
 }
 
@@ -70,7 +92,7 @@ check_tokens_in_file() {
   ' "$target_file" "$list_file" || STATUS=1
 }
 
-# 1. All RPC methods registered in src/daemon/src/rpc.rs -> doc/ipc-ref.texi
+# 1. All RPC methods registered in src/daemon/src/rpc.rs <-> doc/ipc-ref.texi
 awk '
   /register_rpc!\(/ { in_reg = 1 }
   in_reg {
@@ -86,9 +108,10 @@ awk '
     }
   }
 ' "$SRC_ROOT/src/daemon/src/rpc.rs" | sort -u >"$TMP_DIR/rpcs.txt"
-check_items_in_texi "RPC method" "$TMP_DIR/rpcs.txt" "$DOC_DIR/ipc-ref.texi"
+check_items_bidir "RPC method" "$TMP_DIR/rpcs.txt" \
+  "$DOC_DIR/ipc-ref.texi" "IpcRPC" 0
 
-# 2. All server events emitted in src/daemon/src/events.rs -> doc/ipc-ref.texi
+# 2. All server events emitted in src/daemon/src/events.rs <-> doc/ipc-ref.texi
 awk '
   /self\.emit\(/ { in_emit = 1 }
   in_emit {
@@ -104,9 +127,10 @@ awk '
     }
   }
 ' "$SRC_ROOT/src/daemon/src/events.rs" | sort -u >"$TMP_DIR/events.txt"
-check_items_in_texi "server event" "$TMP_DIR/events.txt" "$DOC_DIR/ipc-ref.texi"
+check_items_bidir "server event" "$TMP_DIR/events.txt" \
+  "$DOC_DIR/ipc-ref.texi" "IpcEvent" 0
 
-# 3. All RpcErrorCode snake_case strings -> doc/ipc-ref.texi
+# 3. All RpcErrorCode snake_case strings <-> doc/ipc-ref.texi
 awk '
   /Self::[A-Za-z0-9_]+[[:space:]]*=>[[:space:]]*"[a-z0-9_]+"/ {
     line = $0
@@ -114,9 +138,10 @@ awk '
     print substr(line, RSTART + 1, RLENGTH - 2)
   }
 ' "$SRC_ROOT/src/proto/src/msg/common.rs" | sort -u >"$TMP_DIR/errors.txt"
-check_items_in_texi "error code" "$TMP_DIR/errors.txt" "$DOC_DIR/ipc-ref.texi"
+check_items_bidir "error code" "$TMP_DIR/errors.txt" \
+  "$DOC_DIR/ipc-ref.texi" "IpcError" 0
 
-# 4. All SQLite STRICT tables in schema.sql -> doc/formats-ref.texi
+# 4. All SQLite STRICT tables in schema.sql <-> doc/formats-ref.texi
 awk '
   /^CREATE TABLE IF NOT EXISTS / {
     line = $0
@@ -125,8 +150,8 @@ awk '
     print line
   }
 ' "$SRC_ROOT/src/store/src/schema.sql" | sort -u >"$TMP_DIR/tables.txt"
-check_items_in_texi "SQLite table" "$TMP_DIR/tables.txt" \
-  "$DOC_DIR/formats-ref.texi"
+check_items_bidir "SQLite table" "$TMP_DIR/tables.txt" \
+  "$DOC_DIR/formats-ref.texi" "SqliteDB" 1
 
 # 5. All config.toml fields -> doc/config-ref.texi, nnus-config.5, example
 awk '
@@ -214,18 +239,7 @@ check_tokens_in_file "nnusctl flag" "$TMP_DIR/ctl_flags.txt" \
 check_tokens_in_file "nnusctl flag" "$TMP_DIR/ctl_flags.txt" \
   "$DOC_DIR/nnusctl.1" 1
 
-# 8. Emacs frontend live introspection -> doc/*.texi
-if [ -n "$TEXTUI_DIR" ]; then
-  "$EMACS_BIN" --batch -Q -L "$SRC_ROOT/lisp" -L "$TEXTUI_DIR" \
-    -l "$SRC_ROOT/build-aux/check-doc-sync.el" \
-    "$SRC_ROOT/lisp" "$DOC_DIR" || STATUS=1
-else
-  "$EMACS_BIN" --batch -Q -L "$SRC_ROOT/lisp" \
-    -l "$SRC_ROOT/build-aux/check-doc-sync.el" \
-    "$SRC_ROOT/lisp" "$DOC_DIR" || STATUS=1
-fi
-
-# 9. Texinfo zero-warning Info & HTML build, 4 indexes, and typography gates
+# 8. Texinfo zero-warning Info & HTML build
 pkg_ver="$(
   sed -n 's/^AC_INIT(\[nnus\],[[:space:]]*\[\([^]]*\)\]).*/\1/p' \
     "$SRC_ROOT/configure.ac"
@@ -239,6 +253,17 @@ EOF
   -o "$TMP_DIR/nnus.info" "$DOC_DIR/nnus.texi" || STATUS=1
 "$MAKEINFO_BIN" -I "$DOC_DIR" -I "$TMP_DIR" --html --no-split \
   --error-limit=0 -o "$TMP_DIR/nnus.html" "$DOC_DIR/nnus.texi" || STATUS=1
+
+# 9. Bidirectional Emacs frontend introspection + real Info-mode layout check
+if [ -n "$TEXTUI_DIR" ]; then
+  "$EMACS_BIN" --batch -Q -L "$SRC_ROOT/lisp" -L "$TEXTUI_DIR" \
+    -l "$SRC_ROOT/build-aux/check-doc-sync.el" \
+    "$SRC_ROOT/lisp" "$DOC_DIR" "$TMP_DIR/nnus.info" || STATUS=1
+else
+  "$EMACS_BIN" --batch -Q -L "$SRC_ROOT/lisp" \
+    -l "$SRC_ROOT/build-aux/check-doc-sync.el" \
+    "$SRC_ROOT/lisp" "$DOC_DIR" "$TMP_DIR/nnus.info" || STATUS=1
+fi
 
 for idx in ky fn vr cp; do
   if ! grep -q "^@printindex $idx$" "$DOC_DIR/nnus.texi"; then
@@ -281,8 +306,6 @@ if [ -f "$TMP_DIR/nnus.info" ]; then
     }
     in_menu && /^\* / {
       line = $0
-      # Measure visible label width before first colon (must be <= 20 so
-      # Emacs Info-mode aligns descriptions at col 24 cleanly).
       colon = index(line, ":")
       if (colon > 0) {
         label_len = colon - 3
@@ -292,7 +315,6 @@ if [ -f "$TMP_DIR/nnus.info" ]; then
           err = 1
         }
       }
-      # Measure raw description start column after "::" or ": Node."
       rest = substr(line, colon + 1)
       if (substr(rest, 1, 1) == ":") {
         after = colon + 2
@@ -366,6 +388,25 @@ awk '
   }
   END { exit err }
 ' $texi_files || STATUS=1
+
+# 9e. STE100 vague modal gate across manuals and manpages (excludes fdl.texi)
+# shellcheck disable=SC2086
+awk '
+  FNR == 1 { skip = 0 }
+  /^@(example|verbatim|copying|menu|direntry)$/ { skip = 1; next }
+  /^@end (example|verbatim|copying|menu|direntry)$/ { skip = 0; next }
+  skip || /^@c([[:space:]]|$)/ || /^\.\\"/ { next }
+  {
+    low = tolower($0)
+    if (low ~ /(^|[^a-z])(should|may|might|could)([^a-z]|$)/) {
+      printf "check-doc-sync: STE100 vague modal %s:%d: %s\n",
+        FILENAME, FNR, $0 > "/dev/stderr"
+      err = 1
+    }
+  }
+  END { exit err }
+' $texi_files "$DOC_DIR/nnusd.1" "$DOC_DIR/nnusctl.1" \
+  "$DOC_DIR/nnus-config.5" || STATUS=1
 
 doc_files="$(find "$DOC_DIR" -maxdepth 1 \
   \( -name '*.texi' ! -name 'fdl.texi' -o -name '*.1' -o -name '*.5' \) |

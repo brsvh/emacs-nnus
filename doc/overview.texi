@@ -38,11 +38,10 @@ pages).  Nix exposes the GNU Emacs Lisp package separately as
 
 @findex nnus-check-env
   Before connecting to @command{nnusd}, verify your Emacs prerequisites
-with @kbd{M-x nnus-check-env}.  This command checks that GNU Emacs is
-version 30.1 or newer, that native @acronym{JSON} parsing
-(@code{json-parse-buffer}) is built in, that @code{textui} 0.9.0 or
-newer is loaded, and that @command{nnusctl} reports @acronym{XDG}
-directory status.
+with @kbd{M-x nnus-check-env}.  This command checks GNU Emacs version
+30.1 or newer and built-in @code{json-parse-buffer}.  It also verifies
+@code{textui} 0.9.0 or newer and probes @command{nnusctl} for
+@acronym{XDG} directory status.
 
 @findex nnus-ping
   Once @command{nnusd} is running, test the Unix domain socket with
@@ -50,10 +49,10 @@ directory status.
 @code{hello} handshake, echoes an optional prefix-argument byte count,
 and prints the daemon version and staging mode in the echo area.
 
-  Connection and startup behavior are controlled by
+  Six options control daemon startup and connection policy:
 @code{nnus-ipc-socket-file}, @code{nnus-ctl-program},
 @code{nnus-daemon-program}, @code{nnus-ipc-auto-start},
-@code{nnus-ipc-timeout}, and @code{nnus-ipc-remote-wait-policy}
-(default @code{non-blocking}, so network commands return immediately
-and update buffers in place).  For full descriptions and validation
-rules, see @ref{UserOpts}.
+@code{nnus-ipc-timeout}, and @code{nnus-ipc-remote-wait-policy}.
+The default wait policy is @code{non-blocking}, so network commands
+return immediately and refresh buffers in place.  For full descriptions
+and validation rules, see @ref{UserOpts}.
