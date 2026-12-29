@@ -141,8 +141,9 @@ pub(crate) async fn handle_topic_rename(
         };
     let store = state.store.clone();
     let res = tokio::task::spawn_blocking(move || {
-        store
-            .with_writer(|w| w.topic_rename(params.tid, &params.name))
+        store.with_writer(|w| {
+            w.topic_rename(params.topic_id, &params.name)
+        })
     })
     .await;
 
@@ -177,7 +178,7 @@ pub(crate) async fn handle_topic_delete(
         };
     let store = state.store.clone();
     let res = tokio::task::spawn_blocking(move || {
-        store.with_writer(|w| w.topic_delete(params.tid))
+        store.with_writer(|w| w.topic_delete(params.topic_id))
     })
     .await;
 
@@ -303,7 +304,7 @@ pub(crate) async fn handle_topic_indent(
         );
     }
 
-    let tid = params.tid;
+    let tid = params.topic_id;
     let store = state.store.clone();
     let res = tokio::task::spawn_blocking(move || {
         store.with_writer(|w| {
@@ -368,7 +369,7 @@ pub(crate) async fn handle_topic_hide(
                 );
             }
         };
-    if params.tid.is_none() && params.show_empty.is_none() {
+    if params.topic_id.is_none() && params.show_empty.is_none() {
         return error_frame(
             Some(id),
             RpcErrorCode::InvalidParams,
@@ -396,7 +397,7 @@ pub(crate) async fn handle_topic_hide(
     };
 
     let mut hidden_result = None;
-    if let Some(tid) = params.tid {
+    if let Some(tid) = params.topic_id {
         let store = state.store.clone();
         let res = tokio::task::spawn_blocking(move || {
             store.with_writer(|w| {
@@ -442,7 +443,7 @@ pub(crate) async fn handle_topic_hide(
     response_frame(
         id,
         &TopicHideResult {
-            tid: params.tid,
+            tid: params.topic_id,
             hidden: hidden_result,
             show_empty,
         },

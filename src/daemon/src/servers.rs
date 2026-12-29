@@ -275,8 +275,8 @@ pub(crate) async fn handle_server_status(
         };
 
     let store = state.store.clone();
-    let sid = params.sid;
-    let name = params.name;
+    let sid = params.server_id;
+    let name = params.server;
     let res = tokio::task::spawn_blocking(move || {
         resolve_server_row(&store, sid, name.as_deref())
     })
@@ -392,8 +392,8 @@ pub(crate) async fn handle_server_compact(
         };
 
     let state_c = Arc::clone(state);
-    let sid_opt = params.sid;
-    let name_opt = params.name;
+    let sid_opt = params.server_id;
+    let name_opt = params.server;
     let res = tokio::task::spawn_blocking(move || {
         let row = resolve_server_row(
             &state_c.store,

@@ -149,8 +149,10 @@ fn daemon_feed_add_poll_revisions_ssrf_sanitize_and_search()
 
     // 4. Open view and fetch article 1: verify HTML sanitization
     //    stripped <script> and tracking <img>.
-    let view: Value = cli
-        .call("view.open", json!({"group": atom_gid, "all": true}))?;
+    let view: Value = cli.call(
+        "view.open",
+        json!({"group_id": atom_gid, "all": true}),
+    )?;
     let vid =
         view["view"].as_u64().ok_or("view.open missing view")?;
     assert_eq!(view["total"].as_u64(), Some(2));
@@ -161,14 +163,13 @@ fn daemon_feed_add_poll_revisions_ssrf_sanitize_and_search()
         json!({
             "view": vid,
             "snap": view["snap"],
-            "offset": 0,
-            "limit": 10
+            "after": 10
         }),
     )?;
     let aid1 =
         win["rows"][0][0].as_i64().ok_or("window missing aid1")?;
-    let (art, blob) =
-        cli.call_with_blob("article.get", json!({"aid": aid1}))?;
+    let (art, blob) = cli
+        .call_with_blob("article.get", json!({"article_id": aid1}))?;
     assert_eq!(art["parts"][0]["kind"].as_str(), Some("html-text"));
     let rendered = String::from_utf8_lossy(&blob);
     assert!(
@@ -183,7 +184,7 @@ fn daemon_feed_add_poll_revisions_ssrf_sanitize_and_search()
         "marks.apply",
         json!({
             "view": vid,
-            "targets": { "aids": [aid1] },
+            "targets": { "article_ids": [aid1] },
             "op": "read"
         }),
     )?;

@@ -341,7 +341,7 @@ async fn single_connection_concurrent_dispatch_avoids_hol_blocking()
         &mut stream,
         10,
         "server.open",
-        serde_json::json!({"name": "slow-hol"}),
+        serde_json::json!({"server": "slow-hol"}),
     )?;
     send_req(
         &mut stream,
@@ -602,11 +602,11 @@ async fn daemon_singleflight_policies_timers_and_ephemeral_gc()
     //    anon-srv return the same job ID and hit LIST ACTIVE once.
     let j1 = rpc_ok(
         "server.browse",
-        r#"{"name":"anon-srv","refresh":true}"#,
+        r#"{"server":"anon-srv","refresh":true}"#,
     )?;
     let j2 = rpc_ok(
         "server.browse",
-        r#"{"name":"anon-srv","refresh":true}"#,
+        r#"{"server":"anon-srv","refresh":true}"#,
     )?;
     let job_a = j1["job"].as_u64().ok_or("missing j1 job")?;
     let job_b = j2["job"].as_u64().ok_or("missing j2 job")?;
@@ -623,12 +623,13 @@ async fn daemon_singleflight_policies_timers_and_ephemeral_gc()
     assert_eq!(active_hits.load(Ordering::Relaxed), 1);
 
     // Manual policy on anon-srv must NOT trigger silent refresh.
-    let manual = rpc_ok("server.browse", r#"{"name":"anon-srv"}"#)?;
+    let manual = rpc_ok("server.browse", r#"{"server":"anon-srv"}"#)?;
     assert!(manual["job"].is_null());
 
     // 2. Cold interactive auth under no-prompt MUST skip
     //    silent revalidation without invoking the helper script.
-    let skipped = rpc_ok("server.browse", r#"{"name":"auth-srv"}"#)?;
+    let skipped =
+        rpc_ok("server.browse", r#"{"server":"auth-srv"}"#)?;
     assert!(skipped["job"].is_null());
     assert_eq!(skipped["refresh_skipped"], "cold_auth");
     assert!(
@@ -641,7 +642,7 @@ async fn daemon_singleflight_policies_timers_and_ephemeral_gc()
     active_delay_ms.store(10, Ordering::Relaxed);
     let warmed = rpc_ok(
         "server.browse",
-        r#"{"name":"auth-srv","refresh":true}"#,
+        r#"{"server":"auth-srv","refresh":true}"#,
     )?;
     assert!(warmed["job"].as_u64().is_some());
     for _ in 0..40 {
@@ -654,7 +655,7 @@ async fn daemon_singleflight_policies_timers_and_ephemeral_gc()
     tokio::time::sleep(Duration::from_millis(60)).await;
 
     let warm_silent =
-        rpc_ok("server.browse", r#"{"name":"auth-srv"}"#)?;
+        rpc_ok("server.browse", r#"{"server":"auth-srv"}"#)?;
     assert!(
         warm_silent["job"].as_u64().is_some(),
         "warm credentials must allow silent revalidation"
@@ -666,7 +667,7 @@ async fn daemon_singleflight_policies_timers_and_ephemeral_gc()
         .map_err(|e| e.to_string())?;
     let _ = rpc_ok("server.reload", "{}")?;
     let anon_only =
-        rpc_ok("server.browse", r#"{"name":"auth-srv"}"#)?;
+        rpc_ok("server.browse", r#"{"server":"auth-srv"}"#)?;
     assert!(anon_only["job"].is_null());
     assert_eq!(anon_only["refresh_skipped"], "cold_auth");
 
@@ -715,7 +716,7 @@ async fn daemon_singleflight_policies_timers_and_ephemeral_gc()
     tokio::time::sleep(Duration::from_millis(100)).await;
     let rm1 = rpc_ok(
         "server.remove",
-        &format!(r#"{{"sid":{eph_sid},"if_ephemeral":true}}"#),
+        &format!(r#"{{"server_id":{eph_sid},"if_ephemeral":true}}"#),
     )?;
     assert_eq!(rm1["deleted_row"], true);
 
@@ -745,7 +746,7 @@ async fn daemon_singleflight_policies_timers_and_ephemeral_gc()
     )?;
     let rm2 = rpc_ok(
         "server.remove",
-        &format!(r#"{{"sid":{eph2_sid},"if_ephemeral":true}}"#),
+        &format!(r#"{{"server_id":{eph2_sid},"if_ephemeral":true}}"#),
     )?;
     assert_eq!(rm2["deleted_row"], false);
 
@@ -896,7 +897,7 @@ async fn concurrent_sync_now_and_marks_apply_preserve_store_verify()
 
     let open = rpc_call(
         "view.open".to_owned(),
-        format!(r#"{{"group":{gid},"all":true}}"#),
+        format!(r#"{{"group_id":{gid},"all":true}}"#),
     )
     .await
     .map_err(|e| e.to_string())??;
@@ -918,9 +919,9 @@ async fn concurrent_sync_now_and_marks_apply_preserve_store_verify()
         let a2 = a1 + 1;
         let a3 = a1 + 2;
         let payload = serde_json::json!({
-            "group": gid,
+            "group_id": gid,
             "op": op,
-            "targets": {"aids": [a1, a2, a3]}
+            "targets": {"article_ids": [a1, a2, a3]}
         })
         .to_string();
         set.spawn(rpc_call("marks.apply".to_owned(), payload));

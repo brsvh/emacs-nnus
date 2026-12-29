@@ -120,7 +120,7 @@ pub(crate) async fn handle_group_rename(
     };
     let out = match rename_writable_group(
         &ctx,
-        GroupId::new(params.gid),
+        GroupId::new(params.group_id),
         params.new_name.trim(),
     )
     .await
@@ -163,7 +163,7 @@ pub(crate) async fn handle_group_delete(
                 );
             }
         };
-    let gid = GroupId::new(params.gid);
+    let gid = GroupId::new(params.group_id);
     let ctx = match state.transfer_context().await {
         Ok(c) => c,
         Err((code, msg)) => return error_frame(Some(id), code, msg),
@@ -209,7 +209,7 @@ pub(crate) async fn handle_group_expunge(
                 );
             }
         };
-    let gid = GroupId::new(params.gid);
+    let gid = GroupId::new(params.group_id);
 
     // Check server kind to keep remote IMAP non-blocking unless
     // `sync: true` is requested.

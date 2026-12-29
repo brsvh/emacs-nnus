@@ -67,9 +67,9 @@ fn group_rpc_payloads_deserialize_defaults() -> Result<(), String> {
     assert!(!gd_ids.refresh);
 
     let bf: GroupBackfillParams =
-        serde_json::from_str(r#"{"group":7}"#)
+        serde_json::from_str(r#"{"group_id":7}"#)
             .map_err(|e| e.to_string())?;
-    assert_eq!(bf.group, 7);
+    assert_eq!(bf.group_id, 7);
     assert_eq!(bf.count, 5000);
     assert!(!bf.refetch_forgotten);
 
@@ -93,36 +93,37 @@ fn group_rpc_payloads_deserialize_defaults() -> Result<(), String> {
     assert!(!gc.all);
 
     let ti_dir: TopicIndentParams =
-        serde_json::from_str(r#"{"tid":4,"dir":1}"#)
+        serde_json::from_str(r#"{"topic_id":4,"dir":1}"#)
             .map_err(|e| e.to_string())?;
     assert_eq!(ti_dir.dir, Some(1));
     assert_eq!(ti_dir.parent, None);
 
     let ti_root: TopicIndentParams =
-        serde_json::from_str(r#"{"tid":4,"parent":null}"#)
+        serde_json::from_str(r#"{"topic_id":4,"parent":null}"#)
             .map_err(|e| e.to_string())?;
     assert_eq!(ti_root.parent, Some(None));
 
     let th: TopicHideParams = serde_json::from_str(
-        r#"{"tid":2,"hidden":"toggle","show_empty":false}"#,
+        r#"{"topic_id":2,"hidden":"toggle","show_empty":false}"#,
     )
     .map_err(|e| e.to_string())?;
-    assert_eq!(th.tid, Some(2));
+    assert_eq!(th.topic_id, Some(2));
     assert_eq!(
         th.hidden,
         Some(TopicHideMode::Action("toggle".to_owned()))
     );
     assert_eq!(th.show_empty, Some(TopicHideMode::Bool(false)));
 
-    let sb: ServerBrowseParams = serde_json::from_str(r#"{"sid":2}"#)
-        .map_err(|e| e.to_string())?;
-    assert_eq!(sb.sid, Some(2));
+    let sb: ServerBrowseParams =
+        serde_json::from_str(r#"{"server_id":2}"#)
+            .map_err(|e| e.to_string())?;
+    assert_eq!(sb.server_id, Some(2));
     assert_eq!(sb.offset, 0);
     assert_eq!(sb.limit, 500);
     assert!(!sb.refresh);
 
     let sc: ServerCloseParams =
-        serde_json::from_str(r#"{"sid":2,"deny":true}"#)
+        serde_json::from_str(r#"{"server_id":2,"deny":true}"#)
             .map_err(|e| e.to_string())?;
     assert!(sc.deny);
     assert!(!sc.all);
@@ -135,9 +136,10 @@ fn group_rpc_payloads_deserialize_defaults() -> Result<(), String> {
     assert!(su.read_only);
     assert_eq!(su.host, "news.gmane.io");
 
-    let vo: ViewOpenParams = serde_json::from_str(r#"{"group":3}"#)
-        .map_err(|e| e.to_string())?;
-    assert_eq!(vo.group, Some(3));
+    let vo: ViewOpenParams =
+        serde_json::from_str(r#"{"group_id":3}"#)
+            .map_err(|e| e.to_string())?;
+    assert_eq!(vo.group_id, Some(3));
     assert_eq!(vo.mode, ViewModeWire::Threaded);
     assert_eq!(vo.sort, ViewSortWire::Activity);
     assert!(!vo.all);
@@ -165,7 +167,7 @@ fn group_rpc_payloads_deserialize_defaults() -> Result<(), String> {
     assert!(vc.merge_seen);
 
     let ar: ArticleReferParams =
-        serde_json::from_str(r#"{"aid":42,"mode":"thread"}"#)
+        serde_json::from_str(r#"{"article_id":42,"mode":"thread"}"#)
             .map_err(|e| e.to_string())?;
     assert_eq!(ar.mode, ArticleReferModeWire::Thread);
     assert_eq!(ar.depth, 1);
@@ -190,9 +192,10 @@ fn group_rpc_payloads_deserialize_defaults() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     assert_eq!(excl, MarkScopeWire::Excluded);
 
-    let vt: ViewThreadParams =
-        serde_json::from_str(r#"{"view":7,"op":"kill","aid":42}"#)
-            .map_err(|e| e.to_string())?;
+    let vt: ViewThreadParams = serde_json::from_str(
+        r#"{"view":7,"op":"kill","article_id":42}"#,
+    )
+    .map_err(|e| e.to_string())?;
     assert_eq!(vt.op, ViewThreadOpWire::Kill);
     assert_eq!(vt.n, 1);
     assert_eq!(vt.mark, ViewThreadKillMarkWire::Killed);

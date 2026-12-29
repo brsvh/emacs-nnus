@@ -278,9 +278,10 @@ impl Default for ArticleWashWire {
 
 /// Parameters for the `article.get` RPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArticleGetParams {
     /// Target article identifier.
-    pub aid: i64,
+    pub article_id: i64,
     /// Preferred MIME types for `multipart/alternative` selection.
     #[serde(default = "default_article_prefer")]
     pub prefer: Vec<String>,
@@ -312,7 +313,7 @@ pub struct ArticleGetParams {
     /// Optional explicit group ID when `select: true` is used
     /// without a view handle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group: Option<i64>,
+    pub group_id: Option<i64>,
     /// When `true` (default), fetch uncached remote NNTP bodies on
     /// demand; when `false`, read local cache only.
     #[serde(default = "default_true")]
@@ -413,9 +414,10 @@ pub struct ArticleGetResult {
 
 /// Parameters for the `article.raw` RPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArticleRawParams {
     /// Target article identifier.
-    pub aid: i64,
+    pub article_id: i64,
 }
 
 /// Result returned by the `article.raw` RPC.
@@ -471,9 +473,10 @@ pub enum ArticleSaveFormatWire {
 
 /// Parameters for the `article.part` RPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArticlePartParams {
     /// Target article identifier.
-    pub aid: i64,
+    pub article_id: i64,
     /// 1-indexed MIME part identifier (`None` for whole-article ops).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part: Option<u32>,
@@ -513,7 +516,7 @@ pub struct ArticlePartParams {
     pub view: Option<u64>,
     /// Optional explicit group ID for `mark[saved]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group: Option<i64>,
+    pub group_id: Option<i64>,
     /// Record `ArticleMark::Saved` when `op == "save"` succeeds.
     #[serde(default = "default_true")]
     pub mark_saved: bool,
@@ -577,11 +580,12 @@ pub enum ArticleReferModeWire {
 
 /// Parameters for the `article.refer` RPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArticleReferParams {
     /// Starting article ID (required for `parent`, `references`,
     /// and `thread`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub aid: Option<i64>,
+    pub article_id: Option<i64>,
     /// Referral mode (`parent`, `references`, `thread`, or `mid`).
     pub mode: ArticleReferModeWire,
     /// Ancestor hop count for `parent` (default `1`; negative `-N`
@@ -600,7 +604,7 @@ pub struct ArticleReferParams {
     pub view: Option<u64>,
     /// Optional group ID when called without an active view handle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group: Option<i64>,
+    pub group_id: Option<i64>,
     /// When `true` in `thread` mode, include cross-group thread
     /// members across the server (`C-u A T`).
     #[serde(default)]
@@ -654,23 +658,24 @@ pub struct ArticleReferResult {
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct ArticleMoveParams {
     /// Active Summary view handle resolving `targets`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<u64>,
     /// Explicit source group ID when called without `view`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group: Option<i64>,
+    pub group_id: Option<i64>,
     /// Process/Prefix target specification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub targets: Option<TargetsWire>,
     /// Explicit article IDs (CLI/direct calls).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub aids: Vec<i64>,
+    pub article_ids: Vec<i64>,
     /// Destination group numeric ID (takes precedence over
     /// `to_group`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub to_gid: Option<i64>,
+    pub to_group_id: Option<i64>,
     /// Destination group name (optional `server:group` form or
     /// server-relative name).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -721,22 +726,23 @@ pub struct ArticleMoveResult {
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct ArticleCopyParams {
     /// Active Summary view handle resolving `targets`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<u64>,
     /// Explicit source or import destination group ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group: Option<i64>,
+    pub group_id: Option<i64>,
     /// Process/Prefix target specification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub targets: Option<TargetsWire>,
     /// Explicit article IDs (CLI/direct calls).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub aids: Vec<i64>,
+    pub article_ids: Vec<i64>,
     /// Destination group numeric ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub to_gid: Option<i64>,
+    pub to_group_id: Option<i64>,
     /// Destination group name (`server:group` or relative name).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to_group: Option<String>,
@@ -794,19 +800,20 @@ pub struct ArticleCopyResult {
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct ArticleDeleteParams {
     /// Active Summary view handle resolving `targets`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<u64>,
     /// Explicit source group ID when called without `view`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group: Option<i64>,
+    pub group_id: Option<i64>,
     /// Process/Prefix target specification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub targets: Option<TargetsWire>,
     /// Explicit article IDs (CLI/direct calls).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub aids: Vec<i64>,
+    pub article_ids: Vec<i64>,
     /// Clear process marks on deleted articles (default `true`).
     #[serde(default = "default_true")]
     pub clear_process: bool,

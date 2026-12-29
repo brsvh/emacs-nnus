@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 /// Parameters for the `hello` handshake RPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HelloParams {
     /// Wire protocol version requested by the client.
     pub proto: u32,
@@ -79,6 +80,7 @@ impl PingMode {
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct PingParams {
     /// Payload size in bytes to echo back.
     #[serde(default)]

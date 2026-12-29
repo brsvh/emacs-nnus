@@ -58,13 +58,14 @@ pub struct ServerListResult {
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct ServerStatusParams {
     /// Optional numeric `server.id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sid: Option<i64>,
+    pub server_id: Option<i64>,
     /// Optional server name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
+    pub server: Option<String>,
 }
 
 /// Result returned by the `server.status` RPC.
@@ -72,7 +73,8 @@ pub struct ServerStatusParams {
 pub struct ServerStatusResult {
     /// Numeric `server.id`.
     pub sid: i64,
-    /// Protocol kind (`nntp`, `imap`, `rss`, `smtp`, `local`).
+    /// Protocol kind (`nntp`, `imap`, `feed`, `smtp`, `local`,
+    /// `maildir`).
     pub kind: String,
     /// Unique server name.
     pub name: String,
@@ -108,13 +110,14 @@ pub struct ServerStatusResult {
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct ServerOpenParams {
     /// Optional numeric `server.id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sid: Option<i64>,
+    pub server_id: Option<i64>,
     /// Optional server name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
+    pub server: Option<String>,
     /// Open all non-local servers when `true` (`M-o`).
     #[serde(default)]
     pub all: bool,
@@ -138,13 +141,14 @@ pub struct ServerOpenResult {
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct ServerCloseParams {
     /// Optional numeric `server.id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sid: Option<i64>,
+    pub server_id: Option<i64>,
     /// Optional server name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
+    pub server: Option<String>,
     /// Close all non-local servers when `true` (`M-c`).
     #[serde(default)]
     pub all: bool,
@@ -195,13 +199,14 @@ pub type BrowseRowWire = (
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct ServerBrowseParams {
     /// Optional numeric `server.id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sid: Option<i64>,
+    pub server_id: Option<i64>,
     /// Optional server name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
+    pub server: Option<String>,
     /// Optional ad-hoc foreign NNTP host (`B`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foreign_host: Option<String>,
@@ -285,11 +290,12 @@ pub struct ServerReloadResult {
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct ServerUpsertParams {
     /// Unique `[servers.<name>]` key.
     pub name: String,
-    /// Protocol kind (`nntp`, `imap`, `rss`, `smtp`; default
-    /// `nntp`).
+    /// Protocol kind (`nntp`, `imap`, `feed`, `maildir`, `smtp`;
+    /// default `nntp`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     /// Target hostname or IP literal.
@@ -343,10 +349,11 @@ pub struct ServerUpsertResult {
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct ServerCopyParams {
     /// Optional source `server.id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sid: Option<i64>,
+    pub server_id: Option<i64>,
     /// Optional source server name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
@@ -358,13 +365,14 @@ pub struct ServerCopyParams {
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct ServerRemoveParams {
     /// Optional numeric `server.id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sid: Option<i64>,
+    pub server_id: Option<i64>,
     /// Optional server name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
+    pub server: Option<String>,
     /// When `true`, cascade-delete only if the server is still marked
     /// ephemeral with zero kept groups (`level <= 7`).
     #[serde(default)]
@@ -388,6 +396,7 @@ pub struct ServerRemoveResult {
 
 /// Parameters for the `server.yank` RPC (`y`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServerYankParams {
     /// Server name to restore.
     pub name: String,
@@ -399,13 +408,14 @@ pub struct ServerYankParams {
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct ServerCompactParams {
     /// Optional numeric `server.id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sid: Option<i64>,
+    pub server_id: Option<i64>,
     /// Optional server name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
+    pub server: Option<String>,
 }
 
 /// Result returned by the `server.compact` RPC (`z`).

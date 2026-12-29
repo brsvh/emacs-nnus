@@ -258,7 +258,7 @@ fn daemon_show_stage_lru_quota_and_no_tmpfs_degrade()
             2,
             "article.get",
             serde_json::to_value(&ArticleGetParams {
-                aid: a1.get(),
+                article_id: a1.get(),
                 prefer: vec!["text/plain".to_owned()],
                 raw: false,
                 quote_fold: true,
@@ -267,7 +267,7 @@ fn daemon_show_stage_lru_quota_and_no_tmpfs_degrade()
                 wash: None,
                 select: false,
                 view: None,
-                group: None,
+                group_id: None,
                 fetch: true,
             })
             .map_err(|e| e.to_string())?,
@@ -286,7 +286,7 @@ fn daemon_show_stage_lru_quota_and_no_tmpfs_degrade()
             3,
             "article.get",
             serde_json::to_value(&ArticleGetParams {
-                aid: a2.get(),
+                article_id: a2.get(),
                 prefer: vec!["text/plain".to_owned()],
                 raw: false,
                 quote_fold: true,
@@ -295,7 +295,7 @@ fn daemon_show_stage_lru_quota_and_no_tmpfs_degrade()
                 wash: None,
                 select: false,
                 view: None,
-                group: None,
+                group_id: None,
                 fetch: true,
             })
             .map_err(|e| e.to_string())?,
@@ -341,7 +341,7 @@ fn daemon_show_stage_lru_quota_and_no_tmpfs_degrade()
             4,
             "article.get",
             serde_json::to_value(&ArticleGetParams {
-                aid: a1.get(),
+                article_id: a1.get(),
                 prefer: vec!["text/plain".to_owned()],
                 raw: true,
                 quote_fold: true,
@@ -350,7 +350,7 @@ fn daemon_show_stage_lru_quota_and_no_tmpfs_degrade()
                 wash: None,
                 select: false,
                 view: None,
-                group: None,
+                group_id: None,
                 fetch: true,
             })
             .map_err(|e| e.to_string())?,
@@ -583,7 +583,7 @@ fn daemon_show_stage_lru_quota_and_no_tmpfs_degrade()
         2,
         "article.get",
         serde_json::to_value(&ArticleGetParams {
-            aid: a1.get(),
+            article_id: a1.get(),
             prefer: vec!["text/plain".to_owned()],
             raw: false,
             quote_fold: true,
@@ -592,7 +592,7 @@ fn daemon_show_stage_lru_quota_and_no_tmpfs_degrade()
             wash: None,
             select: false,
             view: None,
-            group: None,
+            group_id: None,
             fetch: true,
         })
         .map_err(|e| e.to_string())?,
@@ -1310,7 +1310,7 @@ fn concurrent_daemon_forgotten_restores_do_not_race_or_corrupt()
             bar.wait();
 
             let gp = ArticleGetParams {
-                aid: target_aid,
+                article_id: target_aid,
                 prefer: vec!["text/plain".to_owned()],
                 raw: false,
                 quote_fold: true,
@@ -1319,7 +1319,7 @@ fn concurrent_daemon_forgotten_restores_do_not_race_or_corrupt()
                 wash: None,
                 select: false,
                 view: None,
-                group: None,
+                group_id: None,
                 fetch: true,
             };
             let (gv, blob) = rpc_roundtrip(
@@ -1638,7 +1638,7 @@ fn daemon_article_get_fetch_select_headers_charset_and_ephemeral()
         2,
         "view.open",
         serde_json::json!({
-            "group": gid_main,
+            "group_id": gid_main,
             "all": true,
             "auto_sync": false
         }),
@@ -1651,7 +1651,7 @@ fn daemon_article_get_fetch_select_headers_charset_and_ephemeral()
     let no_fetch_env = RequestEnvelope {
         i: 3,
         m: "article.get".to_owned(),
-        p: serde_json::json!({ "aid": a1, "fetch": false }),
+        p: serde_json::json!({ "article_id": a1, "fetch": false }),
     };
     RawFrame::from_json(
         FrameKind::Request,
@@ -1682,7 +1682,7 @@ fn daemon_article_get_fetch_select_headers_charset_and_ephemeral()
         4,
         "article.get",
         serde_json::json!({
-            "aid": a1,
+            "article_id": a1,
             "view": vid,
             "select": true,
             "headers": "standard",
@@ -1715,7 +1715,7 @@ fn daemon_article_get_fetch_select_headers_charset_and_ephemeral()
         5,
         "article.get",
         serde_json::json!({
-            "aid": a1,
+            "article_id": a1,
             "view": vid,
             "select": false,
             "headers": "all"
@@ -1735,7 +1735,7 @@ fn daemon_article_get_fetch_select_headers_charset_and_ephemeral()
         6,
         "article.get",
         serde_json::json!({
-            "aid": a2,
+            "article_id": a2,
             "view": vid,
             "select": true
         }),
@@ -1755,7 +1755,7 @@ fn daemon_article_get_fetch_select_headers_charset_and_ephemeral()
         7,
         "view.open",
         serde_json::json!({
-            "group": gid_main,
+            "group_id": gid_main,
             "all": true,
             "ephemeral": true,
             "auto_sync": false
@@ -1769,7 +1769,7 @@ fn daemon_article_get_fetch_select_headers_charset_and_ephemeral()
         8,
         "article.get",
         serde_json::json!({
-            "aid": a3,
+            "article_id": a3,
             "view": evid,
             "select": true
         }),
@@ -2070,7 +2070,7 @@ fn daemon_concurrent_cold_article_fetch_and_warm_writer()
                 2,
                 "article.get",
                 serde_json::to_value(&ArticleGetParams {
-                    aid: slow_aid.aid,
+                    article_id: slow_aid.aid,
                     prefer: vec!["text/plain".to_owned()],
                     raw: false,
                     quote_fold: true,
@@ -2079,7 +2079,7 @@ fn daemon_concurrent_cold_article_fetch_and_warm_writer()
                     wash: None,
                     select: false,
                     view: None,
-                    group: None,
+                    group_id: None,
                     fetch: true,
                 })
                 .map_err(|e| e.to_string())?,
@@ -2134,7 +2134,7 @@ fn daemon_concurrent_cold_article_fetch_and_warm_writer()
         3,
         "article.get",
         serde_json::to_value(&ArticleGetParams {
-            aid: fast_aid.aid,
+            article_id: fast_aid.aid,
             prefer: vec!["text/plain".to_owned()],
             raw: false,
             quote_fold: true,
@@ -2143,7 +2143,7 @@ fn daemon_concurrent_cold_article_fetch_and_warm_writer()
             wash: None,
             select: false,
             view: None,
-            group: None,
+            group_id: None,
             fetch: true,
         })
         .map_err(|e| e.to_string())?,

@@ -51,7 +51,7 @@ pub(crate) async fn handle_group_bogus(
         };
 
     let store = state.store.clone();
-    let sid_filter = params.sid;
+    let sid_filter = params.server_id;
     let loaded = tokio::task::spawn_blocking(move || {
         store.with_reader(|reader| {
             let servers = reader.server_list().map_err(|e| {

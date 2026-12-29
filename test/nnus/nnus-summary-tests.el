@@ -476,7 +476,7 @@
                     (push params mark-rpcs)
                     (let* ((tg (plist-get params :targets))
                            (cur (plist-get tg :current))
-                           (aids (or (plist-get tg :aids)
+                           (aids (or (plist-get tg :article_ids)
                                      (and (plist-get tg :process)
                                           proc-set
                                           (prog1 (vconcat proc-set)
@@ -517,13 +517,13 @@
                           t))
               (should (= nnus-summary--process-count 0))
               ;; `&` matches via `view.process' `match' and batches
-              ;; `marks.apply' with `:aids [1001 1002]'.
+              ;; `marks.apply' with `:article_ids [1001 1002]'.
               (nnus-summary-execute-command "Subject" "Subject" [?!])
               (should (equal (plist-get (car proc-rpcs) :op) "match"))
               (should (equal (plist-get (car mark-rpcs) :op) "tick"))
               (should (equal (plist-get (plist-get (car mark-rpcs)
                                                    :targets)
-                                        :aids)
+                                        :article_ids)
                              [1001 1002]))
               ;; `c' respects `nnus-interactive-catchup' decline.
               (cl-letf (((symbol-function 'y-or-n-p)
@@ -751,7 +751,7 @@
                                   :guides ["" "" ""])
                             "")))
                    ("article.get"
-                    (let* ((aid (plist-get params :aid))
+                    (let* ((aid (plist-get params :article_id))
                            (txt "Matched body\n")
                            (b (encode-coding-string txt 'utf-8-unix)))
                       (cons

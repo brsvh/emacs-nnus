@@ -45,6 +45,7 @@ pub struct TopicListResult {
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct TopicCreateParams {
     /// Unique topic name.
     pub name: String,
@@ -65,24 +66,27 @@ pub struct TopicCreateResult {
 
 /// Parameters for the `topic.rename` RPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TopicRenameParams {
     /// Target topic identifier.
-    pub tid: i64,
+    pub topic_id: i64,
     /// New unique topic name.
     pub name: String,
 }
 
 /// Parameters for the `topic.delete` RPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TopicDeleteParams {
     /// Target topic identifier.
-    pub tid: i64,
+    pub topic_id: i64,
 }
 
 /// Parameters for the `topic.move` RPC.
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct TopicMoveParams {
     /// Explicit group IDs to move, copy, or remove.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -113,9 +117,10 @@ pub struct TopicMoveResult {
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct TopicIndentParams {
     /// Target topic identifier.
-    pub tid: i64,
+    pub topic_id: i64,
     /// Relative indent direction (`1` indent under previous sibling,
     /// `-1` unindent to grandparent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -153,10 +158,11 @@ pub enum TopicHideMode {
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct TopicHideParams {
     /// Optional target topic identifier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tid: Option<i64>,
+    pub topic_id: Option<i64>,
     /// Explicit boolean or `"toggle"` for the target topic's fold
     /// state.
     #[serde(default, skip_serializing_if = "Option::is_none")]

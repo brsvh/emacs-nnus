@@ -243,7 +243,7 @@ fn daemon_article_wash_options_roundtrip() -> Result<(), String> {
         2,
         "article.get",
         serde_json::to_value(&ArticleGetParams {
-            aid: a1.get(),
+            article_id: a1.get(),
             prefer: vec!["text/plain".to_owned()],
             raw: false,
             quote_fold: true,
@@ -252,7 +252,7 @@ fn daemon_article_wash_options_roundtrip() -> Result<(), String> {
             wash: Some(wash.clone()),
             select: false,
             view: None,
-            group: None,
+            group_id: None,
             fetch: false,
         })
         .map_err(|e| e.to_string())?,
@@ -316,7 +316,7 @@ fn daemon_article_wash_options_roundtrip() -> Result<(), String> {
         3,
         "article.get",
         serde_json::to_value(&ArticleGetParams {
-            aid: a1.get(),
+            article_id: a1.get(),
             prefer: vec!["text/html".to_owned()],
             raw: false,
             quote_fold: true,
@@ -325,7 +325,7 @@ fn daemon_article_wash_options_roundtrip() -> Result<(), String> {
             wash: Some(wash),
             select: false,
             view: None,
-            group: None,
+            group_id: None,
             fetch: false,
         })
         .map_err(|e| e.to_string())?,
@@ -361,7 +361,7 @@ fn daemon_article_wash_options_roundtrip() -> Result<(), String> {
         4,
         "article.get",
         serde_json::to_value(&ArticleGetParams {
-            aid: a2.get(),
+            article_id: a2.get(),
             prefer: vec!["text/plain".to_owned()],
             raw: false,
             quote_fold: true,
@@ -370,7 +370,7 @@ fn daemon_article_wash_options_roundtrip() -> Result<(), String> {
             wash: Some(aggressive),
             select: false,
             view: None,
-            group: None,
+            group_id: None,
             fetch: false,
         })
         .map_err(|e| e.to_string())?,
@@ -401,7 +401,7 @@ fn daemon_article_wash_options_roundtrip() -> Result<(), String> {
         &mut stream,
         5,
         "article.raw",
-        serde_json::json!({ "aid": a1.get() }),
+        serde_json::json!({ "article_id": a1.get() }),
     )?;
     assert_eq!(b4, raw_html_alt.as_bytes());
 
@@ -673,11 +673,11 @@ fn daemon_article_part_save_10mib_quota_degrade_and_inband()
             2,
             "article.part",
             serde_json::json!({
-                "aid": a1.get(),
+                "article_id": a1.get(),
                 "part": 2,
                 "op": "save",
                 "dest": saved_path.display().to_string(),
-                "group": grp.get()
+                "group_id": grp.get()
             }),
         )?;
         let elapsed_ms = t0.elapsed().as_millis();
@@ -703,7 +703,7 @@ fn daemon_article_part_save_10mib_quota_degrade_and_inband()
             3,
             "article.part",
             serde_json::json!({
-                "aid": a1.get(),
+                "article_id": a1.get(),
                 "part": 2,
                 "op": "view"
             }),
@@ -723,12 +723,12 @@ fn daemon_article_part_save_10mib_quota_degrade_and_inband()
             4,
             "article.part",
             serde_json::json!({
-                "aid": a1.get(),
+                "article_id": a1.get(),
                 "op": "save",
                 "format": "mbox",
                 "append": true,
                 "dest": mbox_path.display().to_string(),
-                "group": grp.get()
+                "group_id": grp.get()
             }),
         )?;
         let res_mb: nnus_proto::ArticlePartResult =
@@ -748,7 +748,7 @@ fn daemon_article_part_save_10mib_quota_degrade_and_inband()
             5,
             "article.part",
             serde_json::json!({
-                "aid": a2.get(),
+                "article_id": a2.get(),
                 "op": "browse-html",
                 "include_headers": true
             }),
@@ -839,7 +839,7 @@ fn daemon_article_part_save_10mib_quota_degrade_and_inband()
         2,
         "article.part",
         serde_json::json!({
-            "aid": a2.get(),
+            "article_id": a2.get(),
             "part": 3,
             "op": "view"
         }),
@@ -854,7 +854,7 @@ fn daemon_article_part_save_10mib_quota_degrade_and_inband()
         i: 3,
         m: "article.part".to_owned(),
         p: serde_json::json!({
-            "aid": a2.get(),
+            "article_id": a2.get(),
             "op": "browse-html"
         }),
     };

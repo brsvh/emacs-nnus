@@ -96,7 +96,7 @@
                                 :show_empty (if show-empty t :false))
                           ""))
                    ("topic.hide"
-                    (let ((tid (plist-get params :tid))
+                    (let ((tid (plist-get params :topic_id))
                           (hid (plist-get params :hidden))
                           (se (plist-get params :show_empty)))
                       (when tid
@@ -214,13 +214,13 @@
                                 :show_empty t)
                           ""))
                    ("topic.hide"
-                    (when-let* ((tid (plist-get params :tid))
+                    (when-let* ((tid (plist-get params :topic_id))
                                 (row (seq-find
                                       (lambda (r) (= (aref r 0) tid))
                                       topics)))
                       (aset row 4 (if (eq (plist-get params :hidden) t)
                                       t :false)))
-                    (cons (list :tid (plist-get params :tid)
+                    (cons (list :tid (plist-get params :topic_id)
                                 :show_empty t)
                           ""))
                    ("topic.move"

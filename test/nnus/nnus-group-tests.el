@@ -617,18 +617,18 @@
                              ""))
                    ("group.rename"
                     (funcall callback
-                             (list :gid (plist-get params :gid)
+                             (list :gid (plist-get params :group_id)
                                    :old_name "comp.lang.rust"
                                    :name (plist-get params :new_name))
                              ""))
                    ("group.delete"
                     (funcall callback
-                             (list :gid (plist-get params :gid)
+                             (list :gid (plist-get params :group_id)
                                    :deleted t :cleared_oplog 0)
                              ""))
                    ("group.expunge"
                     (funcall callback
-                             (list :gid (plist-get params :gid)
+                             (list :gid (plist-get params :group_id)
                                    :expunged 0 :job 51)
                              ""))
                    ("group.list"
@@ -648,7 +648,7 @@
               (nnus-group-goto-gid 1)
               (nnus-group-rename-group "archive.renamed")
               (let ((r (cadr (assoc "group.rename" async-calls))))
-                (should (= (plist-get r :gid) 1))
+                (should (= (plist-get r :group_id) 1))
                 (should (equal (plist-get r :new_name)
                                "archive.renamed")))
               ;; `G DEL' with and without force prefix.
@@ -669,7 +669,7 @@
               (setq async-calls nil)
               (nnus-group-expunge-group)
               (let ((x (cadr (assoc "group.expunge" async-calls))))
-                (should (= (plist-get x :gid) 1))
+                (should (= (plist-get x :group_id) 1))
                 (should (eq (plist-get x :sync) :false)))
               (setq async-calls nil)
               (nnus-group--handle-event

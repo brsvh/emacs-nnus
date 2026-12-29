@@ -26,6 +26,7 @@ use super::view::TargetsWire;
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct ArticlePersistParams {
     /// Optional Summary view handle used to resolve `targets` and
     /// refresh live `mflags`.
@@ -36,7 +37,7 @@ pub struct ArticlePersistParams {
     pub targets: Option<TargetsWire>,
     /// Optional explicit article IDs (CLI / direct calls).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub aids: Vec<i64>,
+    pub article_ids: Vec<i64>,
     /// Clear process marks on resolved articles after execution
     /// (matches Gnus `*` / `M-*` behavior).
     #[serde(default = "default_true")]
@@ -145,6 +146,7 @@ pub struct AgentCategoryWire {
 
 /// Parameters for `agent.policy`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentPolicyParams {
     /// Policy action to perform.
     pub op: AgentPolicyOpWire,
@@ -157,7 +159,7 @@ pub struct AgentPolicyParams {
     pub offline: Option<bool>,
     /// Optional server numeric ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sid: Option<i64>,
+    pub server_id: Option<i64>,
     /// Optional server name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
@@ -170,10 +172,10 @@ pub struct AgentPolicyParams {
     pub to: Option<String>,
     /// Optional group IDs (`group-assign`/`unassign` or `J o`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub groups: Vec<i64>,
+    pub group_ids: Vec<i64>,
     /// Optional explicit group names for `category-upsert`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group_names: Option<Vec<String>>,
+    pub groups: Option<Vec<String>>,
     /// Optional `fetch_mode` update (`none`/`recent`/`all`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fetch_mode: Option<String>,
@@ -243,13 +245,14 @@ pub struct AgentPolicyResult {
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct AgentFetchParams {
     /// Fetch all Agent-covered online servers (`J s` in Group).
     #[serde(default)]
     pub session: bool,
     /// Explicit group IDs (`J u` in Group, `J S` in Summary).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub groups: Vec<i64>,
+    pub group_ids: Vec<i64>,
     /// Optional Summary view handle (`J s` / `J u` in Summary).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<u64>,
@@ -296,6 +299,7 @@ pub struct AgentFetchResult {
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct ExpireRunParams {
     /// Target groups (`"all"` or group IDs; defaults to all).
     #[serde(default, skip_serializing_if = "Option::is_none")]

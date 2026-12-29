@@ -75,7 +75,7 @@ pub(crate) async fn handle_article_part(
             }
         };
 
-    let aid = params.aid;
+    let aid = params.article_id;
     let op = params.op;
     if op == ArticlePartOpWire::Save
         && !params
@@ -106,7 +106,7 @@ pub(crate) async fn handle_article_part(
     let mgr = Arc::clone(&state.stage);
     let sess = stage_session.map(str::to_owned);
     let view_opt = params.view;
-    let group_opt = params.group;
+    let group_opt = params.group_id;
     let mark_saved = params.mark_saved;
 
     let work = tokio::task::spawn_blocking(move || {
@@ -207,7 +207,7 @@ fn handle_browse_html(
             .iter()
             .map(|(_, b)| b.len())
             .sum::<usize>();
-    let hname = format!("a{}-browse.html", params.aid);
+    let hname = format!("a{}-browse.html", params.article_id);
     let quota = mgr.session_quota_bytes();
     if quota > 0 && (total_bytes as u64) > quota {
         let notice = format!(
@@ -220,7 +220,7 @@ fn handle_browse_html(
         );
         return Ok(notice_part_result(
             PartMeta {
-                aid: params.aid,
+                aid: params.article_id,
                 part: params.part,
                 mime: "text/html".to_owned(),
                 name: Some(hname),
@@ -248,7 +248,7 @@ fn handle_browse_html(
     ) {
         Ok(path) => Ok((
             ArticlePartResult {
-                aid: params.aid,
+                aid: params.article_id,
                 part: params.part,
                 mime: "text/html".to_owned(),
                 name: Some(hname),
@@ -272,7 +272,7 @@ fn handle_browse_html(
             );
             Ok(notice_part_result(
                 PartMeta {
-                    aid: params.aid,
+                    aid: params.article_id,
                     part: params.part,
                     mime: "text/html".to_owned(),
                     name: Some(hname),
@@ -292,7 +292,7 @@ fn extract_part_payload(
     raw: &[u8],
     params: &ArticlePartParams,
 ) -> Result<(PartMeta, Vec<u8>), (RpcErrorCode, String)> {
-    let aid = params.aid;
+    let aid = params.article_id;
     let (part_out, mime, name, bytes) =
         if let Some(pid) = params.part {
             let mut opts = DecodeOptions {

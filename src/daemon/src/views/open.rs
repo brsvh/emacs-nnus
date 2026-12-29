@@ -46,14 +46,14 @@ fn resolve_view_target_group(
     params: &ViewOpenParams,
 ) -> Result<GroupViewMeta, (RpcErrorCode, String)> {
     state.store.with_reader(|reader| {
-        let gid = if let Some(raw_gid) = params.group {
+        let gid = if let Some(raw_gid) = params.group_id {
             GroupId::new(raw_gid)
-        } else if let Some(ref gname) = params.group_name {
+        } else if let Some(ref gname) = params.group {
             let gname = gname.trim();
             if gname.is_empty() {
                 return Err((
                     RpcErrorCode::InvalidParams,
-                    "group_name must not be empty".to_owned(),
+                    "group must not be empty".to_owned(),
                 ));
             }
             let srv = if let Some(sid) = params.server_id {
@@ -63,7 +63,7 @@ fn resolve_view_target_group(
             } else {
                 return Err((
                     RpcErrorCode::InvalidParams,
-                    "server or server_id is required with group_name"
+                    "server or server_id is required with group"
                         .to_owned(),
                 ));
             }
@@ -90,7 +90,7 @@ fn resolve_view_target_group(
         } else {
             return Err((
                 RpcErrorCode::InvalidParams,
-                "view.open requires group or (server, group_name)"
+                "view.open requires group_id or (server, group)"
                     .to_owned(),
             ));
         };

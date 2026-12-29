@@ -70,6 +70,7 @@ impl Default for GroupSelector {
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct GroupListParams {
     /// Maximum group level to include (`1..=9`, default `5`).
     #[serde(default = "default_group_max_level")]
@@ -82,7 +83,7 @@ pub struct GroupListParams {
     pub server: Option<String>,
     /// Optional topic ID filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub topic: Option<i64>,
+    pub topic_id: Option<i64>,
     /// Optional case-insensitive wildcard or substring name filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pattern: Option<String>,
@@ -119,6 +120,7 @@ pub struct GroupListResult {
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct GroupDescribeParams {
     /// Target groups (`[gid, ...]` or `"all"`).
     #[serde(default)]
@@ -146,6 +148,7 @@ pub struct GroupDescribeResult {
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct SyncNowParams {
     /// Target groups (`[gid, ...]` or `"all"`).
     #[serde(default)]
@@ -164,9 +167,10 @@ pub struct SyncNowResult {
 
 /// Parameters for the `group.backfill` RPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GroupBackfillParams {
     /// Target `group_info.id`.
-    pub group: i64,
+    pub group_id: i64,
     /// Number of older overviews to pull below `ov_low - 1`.
     #[serde(default = "default_backfill_count")]
     pub count: u32,
@@ -191,6 +195,7 @@ pub struct GroupBackfillResult {
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct GroupLevelParams {
     /// Target `group_info.id` values.
     #[serde(default)]
@@ -214,6 +219,7 @@ pub struct GroupLevelResult {
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct GroupSubscribeParams {
     /// Owning server name.
     pub server: String,
@@ -236,6 +242,7 @@ pub struct GroupSubscribeResult {
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct GroupKillParams {
     /// Explicit `group_info.id` values to kill.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -259,6 +266,7 @@ pub struct GroupKillResult {
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct GroupYankParams {
     /// Optional `group_info.id` before which yanked groups go.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -279,9 +287,10 @@ pub struct GroupYankResult {
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct GroupMoveParams {
     /// Target `group_info.id` to move.
-    pub gid: i64,
+    pub group_id: i64,
     /// Relative signed offset (negative moves up, positive down).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta: Option<i64>,
@@ -321,6 +330,7 @@ pub enum GroupSortKeyWire {
 
 /// Parameters for the `group.sort` RPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GroupSortParams {
     /// Sorting criterion.
     pub by: GroupSortKeyWire,
@@ -343,6 +353,7 @@ pub struct GroupSortResult {
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct GroupCatchupParams {
     /// Target `group_info.id` values.
     #[serde(default)]
@@ -366,10 +377,11 @@ pub struct GroupCatchupResult {
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct GroupBogusParams {
     /// Optional numeric `server.id` to scope the check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sid: Option<i64>,
+    pub server_id: Option<i64>,
     /// Force a fresh `LIST ACTIVE` refresh via singleflight job.
     #[serde(default)]
     pub refresh: bool,
@@ -402,6 +414,7 @@ pub struct GroupBogusResult {
 
 /// Parameters for the `feed.add` RPC (`G R`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FeedAddParams {
     /// Feed URL (`https://...`, `http://...`, `file://...`),
     /// website URL for HTML `<link rel="alternate">` discovery, or
@@ -457,6 +470,7 @@ pub struct FeedAddResult {
 
 /// Parameters for the `group.create` RPC (`G m`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GroupCreateParams {
     /// Target writable server name (`local`, an `imap` server, or a
     /// `maildir` server).
@@ -489,9 +503,10 @@ pub struct GroupCreateResult {
 
 /// Parameters for the `group.rename` RPC (`G r`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GroupRenameParams {
     /// Target group identifier.
-    pub gid: i64,
+    pub group_id: i64,
     /// New folder/group name on the same server.
     pub new_name: String,
 }
@@ -510,9 +525,10 @@ pub struct GroupRenameResult {
 /// Parameters for the `group.delete` RPC (`G DEL` / `G <delete>` /
 /// Browse `<delete>`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GroupDeleteParams {
     /// Target group identifier.
-    pub gid: i64,
+    pub group_id: i64,
     /// Required to delete non-empty folders/groups or delete
     /// folders on the upstream server (`C-u`).
     #[serde(default)]
@@ -540,9 +556,10 @@ pub struct GroupDeleteResult {
 
 /// Parameters for the `group.expunge` RPC (`G x`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GroupExpungeParams {
     /// Target group identifier.
-    pub gid: i64,
+    pub group_id: i64,
     /// Wait synchronously for expunge completion (CLI/tests).
     #[serde(default)]
     pub sync: bool,

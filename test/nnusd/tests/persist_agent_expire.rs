@@ -237,7 +237,7 @@ fn persist_agent_offline_fetch_expire_and_cli_end_to_end()
     // Open Summary view showing all 6 rows.
     let vopen = cli.call(
         "view.open",
-        json!({ "group": gid, "all": true, "auto_sync": false }),
+        json!({ "group_id": gid, "all": true, "auto_sync": false }),
     )?;
     let vid = vopen
         .get("view")
@@ -251,7 +251,7 @@ fn persist_agent_offline_fetch_expire_and_cli_end_to_end()
         json!({
             "view": vid,
             "op": "set",
-            "targets": { "view": vid, "aids": [aids[0]] }
+            "targets": { "view": vid, "article_ids": [aids[0]] }
         }),
     )?;
     let t0 = Instant::now();
@@ -274,7 +274,7 @@ fn persist_agent_offline_fetch_expire_and_cli_end_to_end()
         "article.persist",
         json!({
             "view": vid,
-            "targets": { "view": vid, "aids": [aids[3]] }
+            "targets": { "view": vid, "article_ids": [aids[3]] }
         }),
     )?;
     assert_eq!(
@@ -311,7 +311,7 @@ fn persist_agent_offline_fetch_expire_and_cli_end_to_end()
         "article.unpersist",
         json!({
             "view": vid,
-            "targets": { "view": vid, "aids": [aids[3]] }
+            "targets": { "view": vid, "article_ids": [aids[3]] }
         }),
     )?;
     assert_eq!(unp.get("migrated").and_then(Value::as_u64), Some(1));
@@ -347,7 +347,7 @@ fn persist_agent_offline_fetch_expire_and_cli_end_to_end()
         json!({
             "op": "group-assign",
             "category": "lab",
-            "groups": [gid]
+            "group_ids": [gid]
         }),
     )?;
     let _ = cli.call(
@@ -368,7 +368,7 @@ fn persist_agent_offline_fetch_expire_and_cli_end_to_end()
         json!({
             "view": vid,
             "op": "downloadable",
-            "targets": { "view": vid, "aids": [aids[4]] }
+            "targets": { "view": vid, "article_ids": [aids[4]] }
         }),
     )?;
     let jc = cli.call(
@@ -407,19 +407,19 @@ fn persist_agent_offline_fetch_expire_and_cli_end_to_end()
         json!({ "op": "set-plugged", "plugged": false }),
     )?;
     let (off_open, _) =
-        cli.call_raw("server.open", json!({ "name": "mock-srv" }))?;
+        cli.call_raw("server.open", json!({ "server": "mock-srv" }))?;
     assert_eq!(off_open, FrameKind::Error);
     let (off_fetch, _) =
         cli.call_raw("agent.fetch", json!({ "session": true }))?;
     assert_eq!(off_fetch, FrameKind::Error);
     let (off_art6, _) = cli.call_raw(
         "article.get",
-        json!({ "aid": aids[5], "select": false }),
+        json!({ "article_id": aids[5], "select": false }),
     )?;
     assert_eq!(off_art6, FrameKind::Error);
     let art1 = cli.call(
         "article.get",
-        json!({ "aid": aids[0], "select": false }),
+        json!({ "article_id": aids[0], "select": false }),
     )?;
     assert_eq!(
         art1.get("state").and_then(Value::as_i64),
@@ -515,7 +515,7 @@ fn persist_agent_offline_fetch_expire_and_cli_end_to_end()
     let async_pers = cli.call(
         "article.persist",
         json!({
-            "aids": [aids[5]],
+            "article_ids": [aids[5]],
             "sync": false
         }),
     )?;

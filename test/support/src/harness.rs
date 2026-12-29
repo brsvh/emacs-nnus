@@ -301,7 +301,6 @@ impl RpcClient {
                 "proto": PROTOCOL_VERSION,
                 "client": client_name,
                 "session": session,
-                "stage": false,
             }),
         )?;
         Ok(cli)

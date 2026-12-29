@@ -221,7 +221,7 @@ fn view_thread_collapse_nav_kill_toggle_and_rethread()
 
     let open = cli.call(
         "view.open",
-        json!({"group": gid, "all": true, "sort": "date"}),
+        json!({"group_id": gid, "all": true, "sort": "date"}),
     )?;
     let view = open["view"]
         .as_u64()
@@ -235,7 +235,11 @@ fn view_thread_collapse_nav_kill_toggle_and_rethread()
     // 1. Arbitrary-depth collapse on depth-1 node #2 hides only #3!
     let c2 = cli.call(
         "view.thread",
-        json!({"view": view, "op": "collapse", "aid": aids[1]}),
+        json!({
+            "view": view,
+            "op": "collapse",
+            "article_id": aids[1]
+        }),
     )?;
     assert_eq!(c2["changed"], true);
     assert_eq!(c2["total"], 5);
@@ -260,7 +264,7 @@ fn view_thread_collapse_nav_kill_toggle_and_rethread()
     // 2. `T d` on collapsed node #2 auto-expands and enters #3!
     let d_exp = cli.call(
         "view.thread",
-        json!({"view": view, "op": "down", "aid": aids[1]}),
+        json!({"view": view, "op": "down", "article_id": aids[1]}),
     )?;
     assert_eq!(d_exp["changed"], true);
     assert_eq!(d_exp["total"], 6);
@@ -272,39 +276,39 @@ fn view_thread_collapse_nav_kill_toggle_and_rethread()
     //    boundary `T n` from #6 gives remaining == 1.
     let up = cli.call(
         "view.thread",
-        json!({"view": view, "op": "up", "aid": aids[2]}),
+        json!({"view": view, "op": "up", "article_id": aids[2]}),
     )?;
     assert_eq!(up["aid"], aids[1]);
     assert_eq!(up["remaining"], 0);
 
     let sib_n = cli.call(
         "view.thread",
-        json!({"view": view, "op": "next", "aid": aids[1]}),
+        json!({"view": view, "op": "next", "article_id": aids[1]}),
     )?;
     assert_eq!(sib_n["aid"], aids[3]);
     assert_eq!(sib_n["remaining"], 0);
 
     let sib_p = cli.call(
         "view.thread",
-        json!({"view": view, "op": "prev", "aid": aids[3]}),
+        json!({"view": view, "op": "prev", "article_id": aids[3]}),
     )?;
     assert_eq!(sib_p["aid"], aids[1]);
 
     let top = cli.call(
         "view.thread",
-        json!({"view": view, "op": "top", "aid": aids[2]}),
+        json!({"view": view, "op": "top", "article_id": aids[2]}),
     )?;
     assert_eq!(top["aid"], aids[0]);
 
     let next_root = cli.call(
         "view.thread",
-        json!({"view": view, "op": "next", "aid": aids[0]}),
+        json!({"view": view, "op": "next", "article_id": aids[0]}),
     )?;
     assert_eq!(next_root["aid"], aids[4]);
 
     let end_n = cli.call(
         "view.thread",
-        json!({"view": view, "op": "next", "aid": aids[5]}),
+        json!({"view": view, "op": "next", "article_id": aids[5]}),
     )?;
     assert_eq!(end_n["aid"], aids[5]);
     assert_eq!(end_n["remaining"], 1);
@@ -313,13 +317,21 @@ fn view_thread_collapse_nav_kill_toggle_and_rethread()
     //    `T S` expands all in O(1) (total 3 -> 6).
     let ha = cli.call(
         "view.thread",
-        json!({"view": view, "op": "collapse-all", "aid": aids[2]}),
+        json!({
+            "view": view,
+            "op": "collapse-all",
+            "article_id": aids[2]
+        }),
     )?;
     assert_eq!(ha["total"], 3);
     assert_eq!(ha["aid"], aids[0]);
     let sa = cli.call(
         "view.thread",
-        json!({"view": view, "op": "expand-all", "aid": aids[0]}),
+        json!({
+            "view": view,
+            "op": "expand-all",
+            "article_id": aids[0]
+        }),
     )?;
     assert_eq!(sa["total"], 6);
 
@@ -332,7 +344,7 @@ fn view_thread_collapse_nav_kill_toggle_and_rethread()
         json!({
             "view": view,
             "op": "kill",
-            "aid": aids[0],
+            "article_id": aids[0],
             "mark": "killed",
             "hide_killed": true
         }),
@@ -368,7 +380,7 @@ fn view_thread_collapse_nav_kill_toggle_and_rethread()
         json!({
             "view": view,
             "op": "kill",
-            "aid": aids[0],
+            "article_id": aids[0],
             "mark": "unread"
         }),
     )?;
@@ -393,7 +405,7 @@ fn view_thread_collapse_nav_kill_toggle_and_rethread()
         json!({
             "view": view,
             "op": "kill",
-            "aid": aids[1],
+            "article_id": aids[1],
             "mark": "expirable",
             "hide_killed": false
         }),
@@ -416,7 +428,7 @@ fn view_thread_collapse_nav_kill_toggle_and_rethread()
         json!({
             "view": view,
             "op": "kill",
-            "aid": aids[1],
+            "article_id": aids[1],
             "mark": "ticked"
         }),
     )?;
@@ -444,7 +456,7 @@ fn view_thread_collapse_nav_kill_toggle_and_rethread()
         json!({
             "view": view,
             "op": "toggle-threading",
-            "aid": aids[0]
+            "article_id": aids[0]
         }),
     )?;
     assert_eq!(flat["mode"], "flat");
@@ -453,7 +465,11 @@ fn view_thread_collapse_nav_kill_toggle_and_rethread()
     // `T t` forces threaded mode back on and rethreads the thread.
     let reth = cli.call(
         "view.thread",
-        json!({"view": view, "op": "rethread", "aid": aids[0]}),
+        json!({
+            "view": view,
+            "op": "rethread",
+            "article_id": aids[0]
+        }),
     )?;
     assert_eq!(reth["mode"], "threaded");
     assert_eq!(reth["total"], 4);
@@ -492,7 +508,7 @@ fn view_sort_all_modes_limit_pop_and_score_unsupported()
 
     let open = cli.call(
         "view.open",
-        json!({"group": gid, "all": true, "sort": "date"}),
+        json!({"group_id": gid, "all": true, "sort": "date"}),
     )?;
     let view = open["view"]
         .as_u64()

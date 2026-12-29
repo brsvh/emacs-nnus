@@ -20,6 +20,17 @@ unified `server.kind = "rss"` to `"feed"` (including the SQLite
 `"delete"`, `"move"`) plus optional `mail_expiry_group`.  Added
 cross-key conflict validation and advisories to `nnusctl config check`.
 
+** IPC protocol and CLI (nnusd / nnusctl)
+
+*** Canonicalize RPC request parameter names and enforce strict keys.
+Unified entity identifier keys across all 62 IPC RPC request payloads
+to `group_id`, `to_group_id`, `group_ids`, `server_id`, `server`,
+`group`, `groups`, `topic_id`, `article_id`, and `article_ids`, and
+enabled strict unknown-field rejection on every RPC request struct so
+typos fail fast with `invalid_params`.  Made `nnusctl sync` work for
+NNTP servers without requiring `--overview` (which remains accepted as
+an explicit alias).
+
 * Changes in nnus 0.2.0
 
 ** Emacs frontend (nnus.el)

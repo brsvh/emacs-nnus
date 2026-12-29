@@ -75,7 +75,7 @@ fn resolve_source_targets(
     if aids.is_empty()
         && let Some(t) = targets
     {
-        if let Some(ref list) = t.aids {
+        if let Some(ref list) = t.article_ids {
             for &a in list {
                 if a > 0 {
                     aids.push(Aid::new(a));
@@ -212,9 +212,9 @@ pub(crate) async fn handle_article_move(
         state,
         session,
         params.view,
-        params.group,
+        params.group_id,
         params.targets.as_ref(),
-        &params.aids,
+        &params.article_ids,
         params.clear_process,
     ) {
         Ok(pair) => pair,
@@ -223,7 +223,7 @@ pub(crate) async fn handle_article_move(
 
     let (dst_spec, existed) = match build_destination_spec(
         state,
-        params.to_gid,
+        params.to_group_id,
         params.to_server.as_deref(),
         params.to_group.as_deref(),
     )
@@ -394,7 +394,7 @@ pub(crate) async fn handle_article_copy(
         };
 
         let dst_gid = if let Some(gid) =
-            params.to_gid.or(params.group)
+            params.to_group_id.or(params.group_id)
         {
             GroupId::new(gid)
         } else if let Some(vid) = params.view {
@@ -460,9 +460,9 @@ pub(crate) async fn handle_article_copy(
         state,
         session,
         params.view,
-        params.group,
+        params.group_id,
         params.targets.as_ref(),
-        &params.aids,
+        &params.article_ids,
         params.clear_process,
     ) {
         Ok(pair) => pair,
@@ -471,7 +471,7 @@ pub(crate) async fn handle_article_copy(
 
     let (dst_spec, existed) = match build_destination_spec(
         state,
-        params.to_gid,
+        params.to_group_id,
         params.to_server.as_deref(),
         params.to_group.as_deref(),
     )
@@ -560,9 +560,9 @@ pub(crate) async fn handle_article_delete(
         state,
         session,
         params.view,
-        params.group,
+        params.group_id,
         params.targets.as_ref(),
-        &params.aids,
+        &params.article_ids,
         params.clear_process,
     ) {
         Ok(pair) => pair,

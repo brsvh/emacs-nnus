@@ -342,8 +342,8 @@ pub(crate) async fn handle_server_open(
         })
         .await
     } else {
-        let sid = params.sid;
-        let name = params.name;
+        let sid = params.server_id;
+        let name = params.server;
         tokio::task::spawn_blocking(move || {
             Ok(vec![resolve_server_row(
                 &store,
@@ -503,8 +503,8 @@ pub(crate) async fn handle_server_close(
         })
         .await
     } else {
-        let sid = params.sid;
-        let name = params.name;
+        let sid = params.server_id;
+        let name = params.server;
         tokio::task::spawn_blocking(move || {
             Ok(vec![resolve_server_row(
                 &store,
@@ -794,8 +794,8 @@ pub(crate) async fn handle_server_browse(
         }
     } else {
         let store = state.store.clone();
-        let sid = params.sid;
-        let name = params.name.clone();
+        let sid = params.server_id;
+        let name = params.server.clone();
         match tokio::task::spawn_blocking(move || {
             resolve_server_row(&store, sid, name.as_deref())
         })

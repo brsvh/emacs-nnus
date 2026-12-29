@@ -191,7 +191,7 @@ async fn refer_local_read_parent_and_fast_path() -> Result<(), String>
 
     let opened = cli.call(
         "view.open",
-        json!({ "group": gid, "include_read": false }),
+        json!({ "group_id": gid, "all": false }),
     )?;
     let view = opened["view"].as_u64().ok_or("missing view")?;
     let snap1 = opened["snap"].as_u64().ok_or("missing snap")?;
@@ -203,7 +203,7 @@ async fn refer_local_read_parent_and_fast_path() -> Result<(), String>
         "article.refer",
         json!({
             "mode": "parent",
-            "aid": child_aid,
+            "article_id": child_aid,
             "depth": 1,
             "view": view,
         }),
@@ -227,7 +227,7 @@ async fn refer_local_read_parent_and_fast_path() -> Result<(), String>
         "article.refer",
         json!({
             "mode": "parent",
-            "aid": child_aid,
+            "article_id": child_aid,
             "depth": 1,
             "view": view,
         }),
@@ -411,7 +411,7 @@ async fn refer_parent_depths_refs_override_thread_mid_and_cooldown()
     )?;
     let opened = cli.call(
         "view.open",
-        json!({ "group": gid_lab, "include_read": false }),
+        json!({ "group_id": gid_lab, "all": false }),
     )?;
     let view = opened["view"].as_u64().ok_or("missing view")?;
 
@@ -421,7 +421,7 @@ async fn refer_parent_depths_refs_override_thread_mid_and_cooldown()
         "article.refer",
         json!({
             "mode": "parent",
-            "aid": child_a,
+            "article_id": child_a,
             "depth": -2,
             "view": view,
         }),
@@ -457,7 +457,7 @@ async fn refer_parent_depths_refs_override_thread_mid_and_cooldown()
         "article.refer",
         json!({
             "mode": "parent",
-            "aid": child_a,
+            "article_id": child_a,
             "depth": 2,
             "view": view,
         }),
@@ -476,7 +476,7 @@ async fn refer_parent_depths_refs_override_thread_mid_and_cooldown()
         "article.refer",
         json!({
             "mode": "references",
-            "aid": child_prov,
+            "article_id": child_prov,
             "view": view,
         }),
     )?;
@@ -523,7 +523,7 @@ async fn refer_parent_depths_refs_override_thread_mid_and_cooldown()
         "article.refer",
         json!({
             "mode": "thread",
-            "aid": reply1_aid,
+            "article_id": reply1_aid,
             "server_wide": false,
             "view": view,
         }),
@@ -545,7 +545,7 @@ async fn refer_parent_depths_refs_override_thread_mid_and_cooldown()
         "article.refer",
         json!({
             "mode": "thread",
-            "aid": reply1_aid,
+            "article_id": reply1_aid,
             "server_wide": true,
             "view": view,
         }),
@@ -574,7 +574,7 @@ async fn refer_parent_depths_refs_override_thread_mid_and_cooldown()
         "article.refer",
         json!({
             "mode": "thread",
-            "aid": reply1_aid,
+            "article_id": reply1_aid,
             "server_wide": true,
             "limit": 2,
             "view": view,

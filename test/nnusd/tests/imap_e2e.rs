@@ -97,7 +97,7 @@ fn daemon_imap_browse_sync_fetch_idle_persist_search_and_unplugged()
 
     // 1. server.open probes IMAP server non-blockingly.
     let open_res: Value =
-        cli.call("server.open", json!({"name": "mock-imap"}))?;
+        cli.call("server.open", json!({"server": "mock-imap"}))?;
     let open_job = open_res["jobs"][0]
         .as_u64()
         .ok_or("server.open missing job")?;
@@ -107,14 +107,14 @@ fn daemon_imap_browse_sync_fetch_idle_persist_search_and_unplugged()
     // 2. server.browse discovers INBOX and Work at zombie level 8.
     let br: Value = cli.call(
         "server.browse",
-        json!({"name": "mock-imap", "refresh": true}),
+        json!({"server": "mock-imap", "refresh": true}),
     )?;
     if let Some(j) = br["job"].as_u64() {
         cli.wait_job_done(j, Duration::from_secs(10))
             .map_err(|e| format!("step 2 server.browse: {e}"))?;
     }
     let br2: Value =
-        cli.call("server.browse", json!({"name": "mock-imap"}))?;
+        cli.call("server.browse", json!({"server": "mock-imap"}))?;
     let browsed =
         br2["rows"].as_array().ok_or("browse missing rows")?;
     assert!(
@@ -150,7 +150,7 @@ fn daemon_imap_browse_sync_fetch_idle_persist_search_and_unplugged()
     let t0 = Instant::now();
     let v0: Value = cli.call(
         "view.open",
-        json!({"group": inbox_gid, "all": true}),
+        json!({"group_id": inbox_gid, "all": true}),
     )?;
     assert!(t0.elapsed() < Duration::from_millis(500));
     let j = v0["job"]
@@ -160,7 +160,7 @@ fn daemon_imap_browse_sync_fetch_idle_persist_search_and_unplugged()
         .map_err(|e| format!("step 3 view.open auto-sync: {e}"))?;
     let v1: Value = cli.call(
         "view.open",
-        json!({"group": inbox_gid, "all": true}),
+        json!({"group_id": inbox_gid, "all": true}),
     )?;
     let vid = v1["view"].as_u64().ok_or("view missing id")?;
     assert_eq!(v1["total"].as_u64(), Some(2));
@@ -170,16 +170,15 @@ fn daemon_imap_browse_sync_fetch_idle_persist_search_and_unplugged()
         json!({
             "view": vid,
             "snap": v1["snap"],
-            "offset": 0,
-            "limit": 10
+            "after": 10
         }),
     )?;
     let aid1 = win["rows"][0][0].as_i64().ok_or("missing aid1")?;
     let aid2 = win["rows"][1][0].as_i64().ok_or("missing aid2")?;
 
     // 4. On-demand article.get downloads UID 1 via BODY.PEEK[].
-    let (_art, blob) =
-        cli.call_with_blob("article.get", json!({"aid": aid1}))?;
+    let (_art, blob) = cli
+        .call_with_blob("article.get", json!({"article_id": aid1}))?;
     let text = String::from_utf8_lossy(&blob);
     assert!(
         text.contains("NeedleImap_101"),
@@ -190,7 +189,7 @@ fn daemon_imap_browse_sync_fetch_idle_persist_search_and_unplugged()
     //    Pool::Persistent.
     let pers: Value = cli.call(
         "article.persist",
-        json!({"aids": [aid2], "sync": true}),
+        json!({"article_ids": [aid2], "sync": true}),
     )?;
     assert_eq!(pers["migrated"].as_u64(), Some(1));
     assert_eq!(pers["fetched"].as_u64(), Some(1));
@@ -242,7 +241,7 @@ fn daemon_imap_browse_sync_fetch_idle_persist_search_and_unplugged()
     let ag: Value = cli.call(
         "agent.fetch",
         json!({
-            "groups": [inbox_gid],
+            "group_ids": [inbox_gid],
             "all": true,
             "sync": true
         }),
@@ -294,25 +293,27 @@ fn daemon_imap_browse_sync_fetch_idle_persist_search_and_unplugged()
     )?;
     let v2: Value = cli.call(
         "view.open",
-        json!({"group": inbox_gid, "all": true}),
+        json!({"group_id": inbox_gid, "all": true}),
     )?;
     let win2: Value = cli.call(
         "view.window",
         json!({
             "view": v2["view"],
             "snap": v2["snap"],
-            "offset": 0,
-            "limit": 10
+            "after": 10
         }),
     )?;
     let aid4 = win2["rows"][3][0].as_i64().ok_or("missing aid4")?;
     assert!(
-        cli.call_with_blob("article.get", json!({"aid": aid4}))
-            .is_err(),
+        cli.call_with_blob(
+            "article.get",
+            json!({"article_id": aid4})
+        )
+        .is_err(),
         "uncached IMAP fetch must fail while unplugged"
     );
-    let (_cached, blob1) =
-        cli.call_with_blob("article.get", json!({"aid": aid1}))?;
+    let (_cached, blob1) = cli
+        .call_with_blob("article.get", json!({"article_id": aid1}))?;
     assert!(
         String::from_utf8_lossy(&blob1).contains("NeedleImap_101")
     );

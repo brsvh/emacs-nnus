@@ -196,17 +196,17 @@ pub(super) fn plan_refer_local(
         .resolve_server_for_kind(
             "nntp",
             group_id,
-            params.aid.map(Aid::new),
+            params.article_id.map(Aid::new),
             params.mode == ArticleReferModeWire::Mid,
         )
         .map_err(|e| map_store_rpc("server lookup failed", e))?;
 
     match params.mode {
         ArticleReferModeWire::Parent => {
-            let start_aid = params.aid.ok_or_else(|| {
+            let start_aid = params.article_id.ok_or_else(|| {
                 (
                     RpcErrorCode::InvalidParams,
-                    "parent refer requires aid".to_owned(),
+                    "parent refer requires article_id".to_owned(),
                 )
             })?;
             let start = reader
@@ -426,10 +426,10 @@ pub(super) fn plan_refer_local(
         }
 
         ArticleReferModeWire::References => {
-            let start_aid = params.aid.ok_or_else(|| {
+            let start_aid = params.article_id.ok_or_else(|| {
                 (
                     RpcErrorCode::InvalidParams,
-                    "references refer requires aid".to_owned(),
+                    "references refer requires article_id".to_owned(),
                 )
             })?;
             let start = reader
@@ -477,10 +477,10 @@ pub(super) fn plan_refer_local(
         }
 
         ArticleReferModeWire::Thread => {
-            let start_aid = params.aid.ok_or_else(|| {
+            let start_aid = params.article_id.ok_or_else(|| {
                 (
                     RpcErrorCode::InvalidParams,
-                    "thread refer requires aid".to_owned(),
+                    "thread refer requires article_id".to_owned(),
                 )
             })?;
             let start = reader

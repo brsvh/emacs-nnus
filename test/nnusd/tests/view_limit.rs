@@ -200,8 +200,10 @@ fn limit_stack_narrowing_extra_unknown_pop_and_live_marks()
     let mut rpc =
         RpcClient::connect(&sock, "nnus-limit-test", "sess-limit")?;
 
-    let opened = rpc
-        .call("view.open", json!({ "group": gid_a, "all": true }))?;
+    let opened = rpc.call(
+        "view.open",
+        json!({ "group_id": gid_a, "all": true }),
+    )?;
     let vid = opened["view"].as_u64().ok_or("missing view")?;
     assert_eq!(opened["total"], 9);
 
@@ -293,7 +295,7 @@ fn limit_stack_narrowing_extra_unknown_pop_and_live_marks()
         json!({
             "view": vid,
             "op": "read",
-            "targets": { "aids": [aids[4]] }
+            "targets": { "article_ids": [aids[4]] }
         }),
     )?;
     let pop_all = rpc.call(
@@ -335,8 +337,10 @@ fn limit_marks_age_singletons_dormant_thread_display_and_catchup()
     let mut rpc =
         RpcClient::connect(&sock, "nnus-limit-test", "sess-ops")?;
 
-    let opened = rpc
-        .call("view.open", json!({ "group": gid_a, "all": true }))?;
+    let opened = rpc.call(
+        "view.open",
+        json!({ "group_id": gid_a, "all": true }),
+    )?;
     let vid = opened["view"].as_u64().ok_or("missing view")?;
 
     // `/ u` keeps unread, ticked, dormant (8 of 9; skips #2 read).
@@ -456,7 +460,7 @@ fn limit_marks_age_singletons_dormant_thread_display_and_catchup()
         json!({
             "view": vid,
             "op": "set",
-            "targets": { "aids": [aids[0], aids[4]] }
+            "targets": { "article_ids": [aids[0], aids[4]] }
         }),
     )?;
     let r_n = rpc.call(
@@ -614,7 +618,7 @@ fn limit_insert_old_prompt_and_insert_new_nonblocking()
 
     let opened = rpc.call(
         "view.open",
-        json!({ "group": gid.get(), "all": false }),
+        json!({ "group_id": gid.get(), "all": false }),
     )?;
     let vid = opened["view"].as_u64().ok_or("missing view")?;
     assert_eq!(opened["total"], 3);

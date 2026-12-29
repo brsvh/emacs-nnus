@@ -87,19 +87,20 @@ pub enum ViewNextPredWire {
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct ViewOpenParams {
     /// Target numeric `group_info.id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group: Option<i64>,
+    pub group_id: Option<i64>,
     /// Target server name when opening by name (Browse or `G M`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
     /// Target numeric `server.id` when opening by name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_id: Option<i64>,
-    /// Target newsgroup name when opening by `(server, group_name)`.
+    /// Target group name when opening by `(server, group)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group_name: Option<String>,
+    pub group: Option<String>,
     /// Thread layout mode (`"threaded"` or `"flat"`).
     #[serde(default)]
     pub mode: ViewModeWire,
@@ -171,6 +172,7 @@ pub struct ViewOpenResult {
 
 /// Parameters for `view.window`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ViewWindowParams {
     /// Target view handle.
     pub view: u64,
@@ -199,6 +201,7 @@ pub struct ViewWindowParams {
 
 /// Parameters for `view.next`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ViewNextParams {
     /// Target view handle.
     pub view: u64,
@@ -233,6 +236,7 @@ pub struct ViewNextResult {
 
 /// Parameters for `view.close`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ViewCloseParams {
     /// Target view handle.
     pub view: u64,
@@ -257,6 +261,7 @@ pub struct ViewCloseResult {
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct TargetsWire {
     /// Optional view handle override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -274,9 +279,9 @@ pub struct TargetsWire {
     /// Fallback current anchor `aid`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current: Option<i64>,
-    /// Explicit list of target `aid`s (CLI or pre-resolved batch).
+    /// Explicit list of target article IDs (CLI or batch).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub aids: Option<Vec<i64>>,
+    pub article_ids: Option<Vec<i64>>,
 }
 
 /// Operation selector for `view.process`.
@@ -356,6 +361,7 @@ pub enum ViewProcessFieldWire {
 
 /// Parameters for `view.process`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ViewProcessParams {
     /// Target Summary view handle.
     pub view: u64,
@@ -472,10 +478,11 @@ pub enum MarkScopeWire {
 
 /// Parameters for `marks.apply`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MarksApplyParams {
     /// Target group ID (optional when `view` is provided).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group: Option<i64>,
+    pub group_id: Option<i64>,
     /// Optional Summary view handle for snapshot resolution and
     /// live `mflags` synchronization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -590,6 +597,7 @@ pub enum ViewLimitOpWire {
     clippy::struct_excessive_bools,
     reason = "wire DTO maps directly to independent limit flags"
 )]
+#[serde(deny_unknown_fields)]
 pub struct ViewLimitPushParams {
     /// Target Summary view handle.
     pub view: u64,
@@ -661,6 +669,7 @@ pub struct ViewLimitPushParams {
 
 /// Parameters for `view.limit.pop`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ViewLimitPopParams {
     /// Target Summary view handle.
     pub view: u64,
@@ -774,15 +783,16 @@ pub enum ViewThreadKillMarkWire {
 
 /// Parameters for the `view.thread` RPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ViewThreadParams {
     /// Target Summary view handle.
     pub view: u64,
     /// Threading or structural navigation operation.
     pub op: ViewThreadOpWire,
-    /// Current anchor `aid` (required for subthread and relative
-    /// navigation operations).
+    /// Current anchor article ID (required for subthread and
+    /// relative navigation operations).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub aid: Option<i64>,
+    pub article_id: Option<i64>,
     /// Repeat count for `next`, `prev`, `up`, `down` (default `1`).
     #[serde(default = "default_nav_count")]
     pub n: usize,
@@ -883,6 +893,7 @@ pub enum ViewSortByWire {
 
 /// Parameters for the `view.sort` RPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ViewSortParams {
     /// Target Summary view handle.
     pub view: u64,

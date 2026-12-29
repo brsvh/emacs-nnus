@@ -118,7 +118,7 @@ async fn view_lifecycle_snap_expired_grew_and_seen_merge()
     // Open view (all unread = 15, unseen = 15).
     let open_frame = handle_view_open(
         1,
-        json!({"group": gid.get(), "all": false}),
+        json!({"group_id": gid.get(), "all": false}),
         &state,
         "sess-a",
     )
@@ -266,7 +266,7 @@ async fn view_lifecycle_snap_expired_grew_and_seen_merge()
     // Reopen: unseen count is now 0!
     let open2_f = handle_view_open(
         6,
-        json!({"group": gid.get(), "all": false}),
+        json!({"group_id": gid.get(), "all": false}),
         &state,
         "sess-a",
     )
@@ -292,7 +292,7 @@ async fn view_lifecycle_snap_expired_grew_and_seen_merge()
     let eph_f = handle_view_open(
         7,
         json!({
-            "group": gid.get(),
+            "group_id": gid.get(),
             "all": true,
             "ephemeral": true
         }),
@@ -318,7 +318,7 @@ async fn view_lifecycle_snap_expired_grew_and_seen_merge()
     for _ in 0..9 {
         let f = handle_view_open(
             9,
-            json!({"group": gid.get(), "all": true}),
+            json!({"group_id": gid.get(), "all": true}),
             &state,
             "sess-cap",
         )
@@ -369,7 +369,7 @@ async fn view_next_goto_artnum_and_100k_scrolls_zero_drift()
 
     let open_f = handle_view_open(
         1,
-        json!({"group": gid.get(), "all": true}),
+        json!({"group_id": gid.get(), "all": true}),
         &state,
         "sess-scroll",
     )
@@ -551,7 +551,7 @@ async fn view_process_and_marks_apply_four_branches_and_xref()
     // Open views on both crossposted groups.
     let open_a = handle_view_open(
         1,
-        json!({"group": ga.get(), "all": true, "sort": "artnum"}),
+        json!({"group_id": ga.get(), "all": true, "sort": "artnum"}),
         &state,
         "s1",
     )
@@ -561,7 +561,7 @@ async fn view_process_and_marks_apply_four_branches_and_xref()
 
     let open_b = handle_view_open(
         2,
-        json!({"group": gb.get(), "all": true, "sort": "artnum"}),
+        json!({"group_id": gb.get(), "all": true, "sort": "artnum"}),
         &state,
         "s1",
     )
@@ -707,7 +707,7 @@ async fn marks_apply_10k_within_budget() -> Result<(), String> {
     let open = handle_view_open(
         1,
         json!({
-            "group": gid.get(),
+            "group_id": gid.get(),
             "all": true,
             "sort": "artnum"
         }),

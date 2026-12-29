@@ -134,7 +134,7 @@ fn daemon_writeback_seven_rpcs_unplugged_sync_flags_and_expiry()
         .ok_or("im server missing")?;
     let br = cli.call(
         "server.browse",
-        json!({ "sid": im_sid, "refresh": true }),
+        json!({ "server_id": im_sid, "refresh": true }),
     )?;
     if let Some(j) = br["job"].as_u64() {
         cli.wait_job_done(j, Duration::from_secs(10))?;
@@ -172,7 +172,7 @@ fn daemon_writeback_seven_rpcs_unplugged_sync_flags_and_expiry()
     //    `agent.policy {"op":"sync-flags"}` -> flushed to IMAP!
     let vo = cli.call(
         "view.open",
-        json!({ "group": inbox_gid, "all": true }),
+        json!({ "group_id": inbox_gid, "all": true }),
     )?;
     let vid = vo["view"].as_u64().ok_or("view id missing")?;
     let snap = vo["snap"].as_u64().ok_or("snap missing")?;
@@ -200,7 +200,7 @@ fn daemon_writeback_seven_rpcs_unplugged_sync_flags_and_expiry()
         "marks.apply",
         json!({
             "view": vid,
-            "targets": { "aids": [aid1] },
+            "targets": { "article_ids": [aid1] },
             "op": "read"
         }),
     )?;
@@ -235,7 +235,7 @@ fn daemon_writeback_seven_rpcs_unplugged_sync_flags_and_expiry()
         "article.copy",
         json!({
             "view": vid,
-            "aids": [aid1],
+            "article_ids": [aid1],
             "to_group": "local:SavedArc",
             "create_target": true,
             "sync": true
@@ -288,7 +288,7 @@ fn daemon_writeback_seven_rpcs_unplugged_sync_flags_and_expiry()
         "article.move",
         json!({
             "view": vid,
-            "aids": [aid2],
+            "article_ids": [aid2],
             "to_group": "im:Archive",
             "sync": true
         }),
@@ -307,14 +307,14 @@ fn daemon_writeback_seven_rpcs_unplugged_sync_flags_and_expiry()
 
     let rn = cli.call(
         "group.rename",
-        json!({ "gid": tmp_gid, "new_name": "TempBox2" }),
+        json!({ "group_id": tmp_gid, "new_name": "TempBox2" }),
     )?;
     assert_eq!(rn["name"].as_str(), Some("TempBox2"));
     assert!(mock.mailbox_names().contains(&"TempBox2".to_owned()));
 
     let ex = cli.call(
         "group.expunge",
-        json!({ "gid": inbox_gid, "sync": false }),
+        json!({ "group_id": inbox_gid, "sync": false }),
     )?;
     if let Some(j) = ex["job"].as_u64() {
         cli.wait_job_done(j, Duration::from_secs(10))?;
@@ -323,7 +323,7 @@ fn daemon_writeback_seven_rpcs_unplugged_sync_flags_and_expiry()
     let arc_gid = cp["target_gid"].as_i64().ok_or("target_gid")?;
     let (deny_kind, deny_val) = cli.call_raw(
         "group.delete",
-        json!({ "gid": arc_gid, "force": false }),
+        json!({ "group_id": arc_gid, "force": false }),
     )?;
     assert_eq!(deny_kind, FrameKind::Error);
     assert_eq!(
@@ -333,13 +333,13 @@ fn daemon_writeback_seven_rpcs_unplugged_sync_flags_and_expiry()
 
     let del_ok = cli.call(
         "group.delete",
-        json!({ "gid": arc_gid, "force": true }),
+        json!({ "group_id": arc_gid, "force": true }),
     )?;
     assert_eq!(del_ok["deleted"].as_bool(), Some(true));
 
     let del_imap = cli.call(
         "group.delete",
-        json!({ "gid": tmp_gid, "force": false }),
+        json!({ "group_id": tmp_gid, "force": false }),
     )?;
     assert_eq!(del_imap["deleted"].as_bool(), Some(true));
     assert!(!mock.mailbox_names().contains(&"TempBox2".to_owned()));
@@ -350,7 +350,7 @@ fn daemon_writeback_seven_rpcs_unplugged_sync_flags_and_expiry()
         "marks.apply",
         json!({
             "view": vid,
-            "targets": { "aids": [aid3] },
+            "targets": { "article_ids": [aid3] },
             "op": "expirable"
         }),
     )?;
@@ -424,7 +424,7 @@ fn daemon_maildir_10k_background_drain_keeps_uds_hol_p99_under_10ms()
         .ok_or("mdhol server missing")?;
     let br = cli.call(
         "server.browse",
-        json!({ "sid": sid, "refresh": true }),
+        json!({ "server_id": sid, "refresh": true }),
     )?;
     if let Some(j) = br["job"].as_u64() {
         cli.wait_job_done(j, Duration::from_secs(10))?;

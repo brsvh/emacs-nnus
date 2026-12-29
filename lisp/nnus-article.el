@@ -1210,7 +1210,7 @@ EFF-WASH, and EFF-PREFER."
                      nnus-article-fold-quotes
                    (not (eq quote-fold :false))))
          (wire-wash (nnus-article--wire-wash eff-wash))
-         (params (list :aid aid
+         (params (list :article_id aid
                        :headers (pcase eff-headers
                                   ('all "all")
                                   ('none "none")
@@ -1222,7 +1222,7 @@ EFF-WASH, and EFF-PREFER."
     (when view
       (setq params (plist-put params :view view)))
     (when group
-      (setq params (plist-put params :group group)))
+      (setq params (plist-put params :group_id group)))
     (when (and (stringp charset) (not (string-empty-p charset)))
       (setq params (plist-put params :charset charset)))
     (when wire-wash

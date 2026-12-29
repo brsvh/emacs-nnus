@@ -443,7 +443,7 @@ pub(crate) async fn handle_agent_fetch(
         }
     } else {
         let store = state.store.clone();
-        let explicit_gids = params.groups.clone();
+        let explicit_gids = params.group_ids.clone();
         let session_mode = params.session;
         let agent_cfg = cfg.agent.clone();
         let state_check = Arc::clone(state);

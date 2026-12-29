@@ -105,7 +105,8 @@ fn maildir_server_browse_sync_relocate_persist_expire_and_search()
         .ok_or("local-mail missing from server.list")?;
 
     // 2. server.open & server.browse work while unplugged.
-    let open = cli.call("server.open", json!({ "sid": md_sid }))?;
+    let open =
+        cli.call("server.open", json!({ "server_id": md_sid }))?;
     for j in open["jobs"]
         .as_array()
         .into_iter()
@@ -117,14 +118,14 @@ fn maildir_server_browse_sync_relocate_persist_expire_and_search()
 
     let browse = cli.call(
         "server.browse",
-        json!({ "sid": md_sid, "refresh": true }),
+        json!({ "server_id": md_sid, "refresh": true }),
     )?;
     if let Some(j) = browse["job"].as_u64() {
         cli.wait_job_done(j, Duration::from_secs(10))?;
     }
     let browse2 = cli.call(
         "server.browse",
-        json!({ "sid": md_sid, "no_revalidate": true }),
+        json!({ "server_id": md_sid, "no_revalidate": true }),
     )?;
     let names: Vec<String> = browse2["rows"]
         .as_array()
@@ -168,7 +169,7 @@ fn maildir_server_browse_sync_relocate_persist_expire_and_search()
 
     // 4. Open view, verify GroupLocal Read mark isolation.
     let vopen =
-        cli.call("view.open", json!({ "group": inbox_gid }))?;
+        cli.call("view.open", json!({ "group_id": inbox_gid }))?;
     let vid = vopen["view"].as_u64().ok_or("missing view")?;
     assert_eq!(vopen["total"].as_u64(), Some(1));
     let win = cli.call(
@@ -176,8 +177,7 @@ fn maildir_server_browse_sync_relocate_persist_expire_and_search()
         json!({
             "view": vid,
             "snap": vopen["snap"],
-            "offset": 0,
-            "limit": 10
+            "after": 10
         }),
     )?;
     let aid = win["rows"][0][0].as_i64().ok_or("missing aid")?;
@@ -187,14 +187,14 @@ fn maildir_server_browse_sync_relocate_persist_expire_and_search()
         json!({
             "view": vid,
             "op": "read",
-            "targets": { "aids": [aid] }
+            "targets": { "article_ids": [aid] }
         }),
     )?;
     assert_eq!(mk["unread"].as_i64(), Some(0));
 
     // Work/2026 has the same Message-ID and must remain unread!
     let vwork =
-        cli.call("view.open", json!({ "group": work_gid }))?;
+        cli.call("view.open", json!({ "group_id": work_gid }))?;
     assert_eq!(vwork["unread"].as_u64(), Some(1));
 
     // 5. External rename (new/ -> cur/:2,F) triggers ENOENT
@@ -206,7 +206,8 @@ fn maildir_server_browse_sync_relocate_persist_expire_and_search()
     )
     .map_err(|e| e.to_string())?;
 
-    let art = cli.call("article.get", json!({ "aid": aid }))?;
+    let art =
+        cli.call("article.get", json!({ "article_id": aid }))?;
     assert_eq!(art["state"].as_i64(), Some(2));
     assert_eq!(art["parts"][0]["bytes"].as_u64(), Some(38));
     // Relocation must have refreshed maildir_entry to cur/<renamed>.
@@ -225,14 +226,14 @@ fn maildir_server_browse_sync_relocate_persist_expire_and_search()
     //    deleting Maildir file; unpersist (M-*) releases back.
     let pers = cli.call(
         "article.persist",
-        json!({ "aids": [aid], "sync": true }),
+        json!({ "article_ids": [aid], "sync": true }),
     )?;
     assert_eq!(pers["migrated"].as_u64(), Some(1));
     assert!(inbox.join("cur").join(renamed).exists());
 
     let unpers = cli.call(
         "article.unpersist",
-        json!({ "aids": [aid], "sync": true }),
+        json!({ "article_ids": [aid], "sync": true }),
     )?;
     assert_eq!(unpers["migrated"].as_u64(), Some(1));
     assert!(inbox.join("cur").join(renamed).exists());

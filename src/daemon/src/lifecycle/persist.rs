@@ -174,10 +174,10 @@ pub(crate) async fn handle_article_persist(
             region: None,
             process: true,
             current: None,
-            aids: if params.aids.is_empty() {
+            article_ids: if params.article_ids.is_empty() {
                 None
             } else {
-                Some(params.aids.clone())
+                Some(params.article_ids.clone())
             },
         });
         match state.views.resolve_targets_for_view(
@@ -193,7 +193,7 @@ pub(crate) async fn handle_article_persist(
         }
     } else {
         params
-            .aids
+            .article_ids
             .iter()
             .filter_map(|&a| u32::try_from(a).ok())
             .collect()

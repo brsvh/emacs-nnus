@@ -280,7 +280,7 @@ fn search_query_save_restart_marks_warp_limits_and_cli()
     // Selecting article in search view marks it read in origin group!
     let got = cli.call(
         "article.get",
-        json!({ "aid": aid1, "view": view1, "select": true }),
+        json!({ "article_id": aid1, "view": view1, "select": true }),
     )?;
     assert_eq!(got["aid"].as_i64(), Some(aid1));
     let _ = cli.call("view.close", json!({ "view": view1 }))?;
@@ -364,7 +364,7 @@ fn search_query_save_restart_marks_warp_limits_and_cli()
 
     let opened_saved = cli2.call(
         "view.open",
-        json!({ "group": saved_gid, "all": true }),
+        json!({ "group_id": saved_gid, "all": true }),
     )?;
     let sv_id = opened_saved["view"].as_u64().unwrap_or(0);
     assert!(sv_id > 0);
@@ -379,8 +379,8 @@ fn search_query_save_restart_marks_warp_limits_and_cli()
 
     // 4. Ordinary group view `/ b` and `/ h` limits + `C-u` exclude
     //    + `partial`/`unindexed` + `/ w` pop!
-    let gv =
-        cli2.call("view.open", json!({ "group": g1, "all": true }))?;
+    let gv = cli2
+        .call("view.open", json!({ "group_id": g1, "all": true }))?;
     let gvid = gv["view"].as_u64().unwrap_or(0);
     assert_eq!(gv["total"].as_u64(), Some(3));
     // Ordinary group view omits `origins`.

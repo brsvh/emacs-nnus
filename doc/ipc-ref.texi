@@ -172,7 +172,7 @@ Result: @code{enabled}, @code{root}, @code{session_quota_bytes},
 @cindex article.get (RPC)
 Fetch (if uncached and @code{fetch} is @code{true}), decode, and
 optionally wash an article into structured UTF-8 parts.  Params:
-@code{aid} (required integer), @code{prefer} (default
+@code{article_id} (required integer), @code{prefer} (default
 @code{["text/plain", "text/html"]}), @code{raw} (bool),
 @code{quote_fold} (default @code{true}), @code{headers}
 (@code{"standard"}, @code{"all"}, or @code{"none"}), @code{charset}
@@ -197,7 +197,7 @@ supporting @code{html_source}, @code{view_all_parts},
 @code{outlook_citation}, @code{fill_cited}, @code{fill_long_lines},
 @code{fill_column}, @code{remove_images}, @code{repair_multipart}),
 @code{select} (bool: mark @code{Read} + @code{Seen} while preserving
-protected marks), @code{view}, @code{group}, @code{fetch} (default
+protected marks), @code{view}, @code{group_id}, @code{fetch} (default
 @code{true}).  Result: @code{aid}, @code{state} (@code{2} fetched or
 @code{3} persistent), @code{mime_class} (8-bit mask), @code{headers}
 (ordered @code{[[name, value], ...]}), @code{parts} (objects with
@@ -211,22 +211,22 @@ blob or via @file{stage/}.
 
 @item article.raw
 @cindex article.raw (RPC)
-Return unmodified raw RFC 5322 bytes for @code{aid}.  Params:
-@code{aid}.  Result: @code{aid}, @code{bytes}, @code{mode}
+Return unmodified raw RFC 5322 bytes for @code{article_id}.  Params:
+@code{article_id}.  Result: @code{aid}, @code{bytes}, @code{mode}
 (@code{"stage"} or @code{"inband"}), @code{file} (when staged;
 otherwise raw bytes occupy the frame blob).
 
 @item article.part
 @cindex article.part (RPC)
 Extract, save, re-decode, pipe, or stage a MIME part or whole
-article.  Params: @code{aid}, @code{part} (optional 1-indexed part
-ID), @code{op} (@code{"save"}, @code{"view"}, @code{"inline"},
+article.  Params: @code{article_id}, @code{part} (optional 1-indexed
+part ID), @code{op} (@code{"save"}, @code{"view"}, @code{"inline"},
 @code{"as-type"}, @code{"charset"}, @code{"pipe"}, or
 @code{"browse-html"}), @code{dest}, @code{append}, @code{format}
 (@code{"part"}, @code{"raw"}, @code{"body"}, or @code{"mbox"}),
 @code{mime}, @code{charset}, @code{prefer}, @code{view_all_parts},
 @code{repair_multipart}, @code{include_headers} (default @code{true}),
-@code{view}, @code{group}, @code{mark_saved} (default @code{true}),
+@code{view}, @code{group_id}, @code{mark_saved} (default @code{true}),
 @code{fetch} (default @code{true}).  Result: @code{aid}, @code{part},
 @code{mime}, @code{name}, @code{bytes}, @code{mode} (@code{"saved"},
 @code{"stage"}, @code{"inband"}, or @code{"notice"}), @code{file},
@@ -237,11 +237,11 @@ ID), @code{op} (@code{"save"}, @code{"view"}, @code{"inline"},
 @cindex article.refer (RPC)
 Resolve missing parent(s), @code{References} chains, whole threads, or
 arbitrary @code{Message-ID}s locally or via non-blocking NNTP jobs.
-Params: @code{aid} (required except in @code{"mid"} mode), @code{mode}
-(@code{"parent"}, @code{"references"}, @code{"thread"}, or
+Params: @code{article_id} (required except in @code{"mid"} mode),
+@code{mode} (@code{"parent"}, @code{"references"}, @code{"thread"}, or
 @code{"mid"}), @code{depth} (default @code{1}; negative jumps to the
 @code{|N|}-th ancestor), @code{limit} (default @code{500}),
-@code{mid}, @code{view}, @code{group}, @code{server_wide}.  Result:
+@code{mid}, @code{view}, @code{group_id}, @code{server_wide}.  Result:
 @code{done} (bool), @code{job} (when async), @code{view}, @code{snap},
 @code{aids}, @code{target_aid}, @code{root}, @code{referred},
 @code{marked_absent}, @code{skipped_cooldown}, @code{truncated},
@@ -255,12 +255,12 @@ when @code{create_target} is @code{true} (default).  Cross-backend
 moves to @code{local} archive groups durably write and commit the
 destination @file{.nnpk} persistent frame or managed Maildir file
 before queuing source @code{sync_oplog} removal.  Params: @code{view},
-@code{group}, @code{targets}, @code{aids}, @code{to_gid},
-@code{to_group}, @code{to_server}, @code{create_target},
-@code{clear_process}, @code{sync}.  Result: @code{resolved},
-@code{moved}, @code{target_gid}, @code{target_group},
+@code{group_id}, @code{targets}, @code{article_ids},
+@code{to_group_id}, @code{to_group}, @code{to_server},
+@code{create_target}, @code{clear_process}, @code{sync}.  Result:
+@code{resolved}, @code{moved}, @code{target_gid}, @code{target_group},
 @code{created_target}, @code{queued_oplog}, @code{job}, @code{unread}.
-Rejects NNTP, RSS, and @code{read_only = true} servers with
+Rejects NNTP, feed, and @code{read_only = true} servers with
 @code{read_only_server}.
 
 @item article.copy
@@ -268,13 +268,14 @@ Rejects NNTP, RSS, and @code{read_only = true} servers with
 Copy (@code{B c}), crosspost (@code{crosspost: true}, @code{B B}),
 import from file (@code{import_file}, @code{B i}), or import raw
 @acronym{RFC} 5322 bytes attached as the request frame binary blob
-(@code{B I}) into a writable group.  Params: @code{view}, @code{group},
-@code{targets}, @code{aids}, @code{to_gid}, @code{to_group},
-@code{to_server}, @code{crosspost}, @code{import_file},
-@code{create_target}, @code{clear_process}, @code{sync}.  Result:
-@code{resolved}, @code{copied}, @code{target_gid},
-@code{target_group}, @code{created_target}, @code{queued_oplog},
-@code{job}, @code{imported_aid}.
+(@code{B I}) into a writable group.  Params: @code{view},
+@code{group_id}, @code{targets}, @code{article_ids},
+@code{to_group_id}, @code{to_group}, @code{to_server},
+@code{crosspost}, @code{import_file}, @code{create_target},
+@code{clear_process}, @code{sync}.  Result: @code{resolved},
+@code{copied}, @code{target_gid}, @code{target_group},
+@code{created_target}, @code{queued_oplog}, @code{job},
+@code{imported_aid}.
 
 @item article.delete
 @cindex article.delete (RPC)
@@ -282,7 +283,7 @@ Delete one or more articles from a writable group (@code{B DEL}),
 removing local rows immediately and enqueuing asynchronous
 @code{sync_oplog} removal (Maildir @code{trash-flag}/@code{unlink} or
 @acronym{IMAP} @code{\Deleted} + @code{UID EXPUNGE}).  Params:
-@code{view}, @code{group}, @code{targets}, @code{aids},
+@code{view}, @code{group_id}, @code{targets}, @code{article_ids},
 @code{clear_process}, @code{sync}.  Result: @code{resolved},
 @code{deleted}, @code{queued_oplog}, @code{job}, @code{unread}.
 @end table
@@ -294,7 +295,7 @@ removing local rows immediately and enqueuing asynchronous
 @cindex group.list (RPC)
 Query groups in positional tabular format.  Params: @code{max_level}
 (default @code{5}), @code{min_level} (default @code{1}), @code{server}
-(name), @code{topic} (tid), @code{pattern}, @code{kinds} (integer
+(name), @code{topic_id} (tid), @code{pattern}, @code{kinds} (integer
 array), @code{with_desc}, @code{unread_only}, @code{ticked_only},
 @code{dormant_only}, @code{persistent_only}.  Result: @code{cols}
 (@code{["gid", "level", "unread", "ticked", "total", "name",
@@ -331,7 +332,7 @@ singleflight @code{feed-poll} job).  Result: @code{gid}, @code{name},
 @item group.backfill
 @cindex group.backfill (RPC)
 Dispatch background historical overview backfill below @code{ov_low -
-1} or restore forgotten headers.  Params: @code{group} (gid),
+1} or restore forgotten headers.  Params: @code{group_id} (gid),
 @code{count} (default @code{5000}), @code{refetch_forgotten}.  Result:
 @code{job}, @code{from}, @code{to}.
 
@@ -363,7 +364,7 @@ ring before optional @code{before} gid.  Params: @code{before},
 @item group.move
 @cindex group.move (RPC)
 Reorder a group in flat mode by signed @code{delta} or before gid
-@code{before}.  Params: @code{gid}, @code{delta}, @code{before}.
+@code{before}.  Params: @code{group_id}, @code{delta}, @code{before}.
 Result: @code{rows} (@code{[[gid, pos], ...]}).
 
 @item group.sort
@@ -384,8 +385,8 @@ unless @code{all} is @code{true}) or wipe all user marks when
 @cindex group.bogus (RPC)
 Detect subscribed groups absent from the server's active list,
 optionally triggering a singleflight refresh or killing them.  Params:
-@code{sid}, @code{refresh}, @code{max_cache_age_secs}, @code{kill}.
-Result: @code{bogus} (@code{[[gid, server, name], ...]}),
+@code{server_id}, @code{refresh}, @code{max_cache_age_secs},
+@code{kill}.  Result: @code{bogus} (@code{[[gid, server, name], ...]}),
 @code{killed}, @code{jobs}, @code{refresh_skipped}.
 
 @item group.create
@@ -394,21 +395,22 @@ Create a new writable folder, mailbox, or @code{local} archive group
 (@code{G m}).  Params: @code{server}, @code{name}, optional
 @code{kind}, optional @code{level} (default @code{3}).  Result:
 @code{gid}, @code{server}, @code{name}, @code{kind}, @code{level}.
-Rejects @code{nntp}, @code{rss}, @code{read_only = true}, and reserved
-@code{local} system group names (@code{drafts}, @code{queue}).
+Rejects @code{nntp}, @code{feed}, @code{read_only = true}, and
+reserved @code{local} system group names (@code{drafts},
+@code{queue}).
 
 @item group.rename
 @cindex group.rename (RPC)
 Rename an existing writable folder, mailbox, or @code{local} archive
-group (@code{G r}).  Params: @code{gid}, @code{new_name}.  Result:
-@code{gid}, @code{old_name}, @code{name}.
+group (@code{G r}).  Params: @code{group_id}, @code{new_name}.
+Result: @code{gid}, @code{old_name}, @code{name}.
 
 @item group.delete
 @cindex group.delete (RPC)
 Delete a writable folder, mailbox, or @code{local} archive group
 (@code{G DEL} / Browse @kbd{@key{DELETE}}), clearing its pending
 @code{sync_oplog} rows and reconciling @code{global_marks}.  Refuses
-non-empty groups unless @code{force: true}.  Params: @code{gid},
+non-empty groups unless @code{force: true}.  Params: @code{group_id},
 @code{force}, @code{sync}.  Result: @code{gid}, @code{deleted},
 @code{cleared_oplog}, @code{job}.
 
@@ -417,7 +419,7 @@ non-empty groups unless @code{force: true}.  Params: @code{gid},
 Permanently expunge trashed Maildir (@code{:2,...T}) files or
 @acronym{IMAP} @code{\Deleted} messages in a writable group
 (@code{G x}).  Dispatches a non-blocking singleflight job for remote
-@acronym{IMAP} unless @code{sync: true}.  Params: @code{gid},
+@acronym{IMAP} unless @code{sync: true}.  Params: @code{group_id},
 @code{sync}.  Result: @code{gid}, @code{expunged}, @code{job}.
 @end table
 
@@ -438,12 +440,13 @@ and optional sibling @code{pos}.  Result: @code{tid}.
 
 @item topic.rename
 @cindex topic.rename (RPC)
-Rename topic @code{tid} to unique @code{name}.  Result: @code{@{@}}.
+Rename topic @code{topic_id} to unique @code{name}.  Result:
+@code{@{@}}.
 
 @item topic.delete
 @cindex topic.delete (RPC)
-Delete topic @code{tid} (reparenting children and memberships).
-Params: @code{tid}.  Result: @code{@{@}}.
+Delete topic @code{topic_id} (reparenting children and memberships).
+Params: @code{topic_id}.  Result: @code{@{@}}.
 
 @item topic.move
 @cindex topic.move (RPC)
@@ -453,15 +456,15 @@ from optional @code{from} tid.  Result: @code{moved} (array of gids).
 
 @item topic.indent
 @cindex topic.indent (RPC)
-Reparent topic @code{tid} by relative @code{dir} (@code{1} indent,
-@code{-1} unindent) or explicit @code{parent} (with cycle checking).
-Result: @code{tid}, @code{parent}.
+Reparent topic @code{topic_id} by relative @code{dir} (@code{1}
+indent, @code{-1} unindent) or explicit @code{parent} (with cycle
+checking).  Result: @code{tid}, @code{parent}.
 
 @item topic.hide
 @cindex topic.hide (RPC)
 Toggle or set a topic's @code{hidden} fold state or the session
 @code{show_empty} setting (each accepts a bool or @code{"toggle"}).
-Params: @code{tid}, @code{hidden}, @code{show_empty}.  Result:
+Params: @code{topic_id}, @code{hidden}, @code{show_empty}.  Result:
 @code{tid}, @code{hidden}, @code{show_empty}.
 @end table
 
@@ -476,7 +479,8 @@ Result: @code{cols} (@code{["sid", "kind", "name", "state", "groups",
 
 @item server.status
 @cindex server.status (RPC)
-Inspect one server by @code{sid} or @code{name}.  Result: @code{sid},
+Inspect one server by @code{server_id} or @code{server}.  Result:
+@code{sid},
 @code{kind}, @code{name}, @code{state}, @code{groups},
 @code{subscribed}, @code{caps}, @code{last_error}, @code{conns},
 @code{config} (redacted JSON), @code{config_file},
@@ -485,13 +489,13 @@ Inspect one server by @code{sid} or @code{name}.  Result: @code{sid},
 @item server.open
 @cindex server.open (RPC)
 Dispatch non-blocking singleflight connectivity probe(s) for
-@code{sid}, @code{name}, or @code{all: true}.  Result: @code{state},
-@code{rows} (@code{[[sid, state], ...]}), @code{jobs}.  Emits
-@code{server.state} and @code{job.state}.
+@code{server_id}, @code{server}, or @code{all: true}.  Result:
+@code{state}, @code{rows} (@code{[[sid, state], ...]}), @code{jobs}.
+Emits @code{server.state} and @code{job.state}.
 
 @item server.close
 @cindex server.close (RPC)
-Close idle pool connections for @code{sid}, @code{name}, or
+Close idle pool connections for @code{server_id}, @code{server}, or
 @code{all: true}; set @code{deny: true} to mark denied, or
 @code{remove_denials: true} to clear all denials.  Result:
 @code{state}, @code{rows}.
@@ -499,7 +503,7 @@ Close idle pool connections for @code{sid}, @code{name}, or
 @item server.browse
 @cindex server.browse (RPC)
 Return a paginated slice of known groups on a configured server
-(@code{sid}/@code{name}) or an ad-hoc foreign NNTP host
+(@code{server_id}/@code{server}) or an ad-hoc foreign NNTP host
 (@code{foreign_host}, @code{foreign_port}, @code{foreign_tls},
 @code{ephemeral}).  Supports @code{pattern}, @code{offset},
 @code{limit} (default @code{500}), @code{refresh}, and
@@ -527,16 +531,16 @@ and SQLite (passwords are never accepted over IPC).  Params:
 
 @item server.copy
 @cindex server.copy (RPC)
-Duplicate server @code{sid} or @code{from} under new name @code{to}.
-Result: @code{sid}, @code{name}, @code{config_file}.
+Duplicate server @code{server_id} or @code{from} under new name
+@code{to}.  Result: @code{sid}, @code{name}, @code{config_file}.
 
 @item server.remove
 @cindex server.remove (RPC)
-Remove server @code{sid} or @code{name} from @file{config.toml} (or
-cascade-delete an unused ephemeral server when @code{if_ephemeral} is
-@code{true}), returning a non-secret @code{removed_toml} snippet for
-@code{server.yank}.  Result: @code{sid}, @code{name},
-@code{removed_toml}, @code{deleted_row}.
+Remove server @code{server_id} or @code{server} from
+@file{config.toml} (or cascade-delete an unused ephemeral server when
+@code{if_ephemeral} is @code{true}), returning a non-secret
+@code{removed_toml} snippet for @code{server.yank}.  Result:
+@code{sid}, @code{name}, @code{removed_toml}, @code{deleted_row}.
 
 @item server.yank
 @cindex server.yank (RPC)
@@ -545,8 +549,9 @@ Restore a removed server from @code{name} and @code{toml}.  Result:
 
 @item server.compact
 @cindex server.compact (RPC)
-Checkpoint SQLite WAL frames for server @code{sid} or @code{name}.
-Result: @code{sid}, @code{pages_checkpointed}, @code{ok}.
+Checkpoint SQLite WAL frames for server @code{server_id} or
+@code{server}.  Result: @code{sid}, @code{pages_checkpointed},
+@code{ok}.
 @end table
 
 @subheading Views and Marks (10 Methods)
@@ -565,15 +570,15 @@ bit 8 @code{LAST_CHILD}, bit 9 @code{HAS_CHILDREN}, bit 10
 
   Methods accepting @code{targets} use @code{TargetsWire}
 (@code{@{view, n, region: [start_aid, end_aid], process, current,
-aids@}}) matching Gnus Process/Prefix priority
+article_ids@}}) matching Gnus Process/Prefix priority
 (@code{n} > @code{region} > @code{process} > @code{current}).
 
 @table @code
 @item view.open
 @cindex view.open (RPC)
-Open a session-scoped Summary view for @code{group} (gid) or
-@code{(server/server_id, group_name)}.  Params: @code{group},
-@code{server}, @code{server_id}, @code{group_name}, @code{mode}
+Open a session-scoped Summary view for @code{group_id} (gid) or
+@code{(server/server_id, group)}.  Params: @code{group_id},
+@code{server}, @code{server_id}, @code{group}, @code{mode}
 (@code{"threaded"} or @code{"flat"}), @code{sort} (@code{"activity"},
 @code{"date"}, or @code{"artnum"}), @code{all}, @code{last},
 @code{include_ticked}, @code{include_dormant}, @code{ephemeral},
@@ -660,8 +665,8 @@ Fold, expand, kill, rethread, toggle layout, or navigate threads in
 @code{"expand"}, @code{"collapse-all"}, @code{"expand-all"},
 @code{"toggle-threading"}, @code{"kill"}, @code{"rethread"},
 @code{"next"}, @code{"prev"}, @code{"up"}, @code{"down"}, or
-@code{"top"}), @code{aid}, @code{n}, @code{threaded}, @code{mark}
-(@code{"killed"}, @code{"unread"}, @code{"expirable"}, or
+@code{"top"}), @code{article_id}, @code{n}, @code{threaded},
+@code{mark} (@code{"killed"}, @code{"unread"}, @code{"expirable"}, or
 @code{"ticked"}), @code{hide_killed} (default @code{true}).  Result:
 @code{snap}, @code{total}, @code{unread}, @code{unseen}, @code{mode},
 @code{aid}, @code{index}, @code{remaining}, @code{changed},
@@ -685,7 +690,7 @@ Params: @code{view}, @code{by} (@code{"number"},
 Apply an atomic user mark mutation (strictly mapped to
 @code{ArticleMark}, never @code{SyncRange}) across resolved targets,
 with optional scope expansion and NNTP @code{Xref} propagation.
-Params: @code{group}, @code{view}, @code{targets}, @code{op}
+Params: @code{group_id}, @code{view}, @code{targets}, @code{op}
 (@code{"read"}, @code{"unread"}, @code{"clear"}, @code{"tick"},
 @code{"untick"}, @code{"dormant"}, @code{"undormant"},
 @code{"expirable"}, @code{"unexpirable"}, @code{"killed"},
@@ -711,7 +716,7 @@ array for O(1) bulk catch-up replies).  Result: @code{unread},
 Migrate target articles between @code{Pool::Cache} and
 @code{Pool::Persistent} (fetching uncached articles first on persist;
 when @code{sync: false}, uncached fetches run in a background job).
-Params: @code{view}, @code{targets}, @code{aids},
+Params: @code{view}, @code{targets}, @code{article_ids},
 @code{clear_process} (default @code{true}), @code{sync} (default
 @code{true}).  Result: @code{resolved}, @code{migrated},
 @code{fetched}, @code{already}, @code{skipped}, @code{moved_bytes},
@@ -727,9 +732,9 @@ server flags, and declarative fetch/expiry categories persisted in
 @code{"category-upsert"}, @code{"category-copy"},
 @code{"category-delete"}, @code{"group-assign"},
 @code{"group-unassign"}, or @code{"sync-flags"}), plus op-specific
-parameters (@code{plugged}, @code{offline}, @code{sid}, @code{server},
-@code{category}, @code{to}, @code{groups}, @code{group_names},
-@code{fetch_mode}, @code{recent_count}, @code{max_bytes},
+parameters (@code{plugged}, @code{offline}, @code{server_id},
+@code{server}, @code{category}, @code{to}, @code{group_ids},
+@code{groups}, @code{fetch_mode}, @code{recent_count}, @code{max_bytes},
 @code{max_lines}, @code{unread_only}, @code{expire_read_days},
 @code{expire_unread_days}, @code{expirable_wait_days},
 @code{forget_after_days}).  Result: @code{plugged},
@@ -740,7 +745,7 @@ parameters (@code{plugged}, @code{offline}, @code{sid}, @code{server},
 @cindex agent.fetch (RPC)
 Fetch uncached bodies according to Agent policies, explicit
 @code{targets}, or downloadable marks (@code{@@}).  Params:
-@code{session}, @code{groups}, @code{view}, @code{targets},
+@code{session}, @code{group_ids}, @code{view}, @code{targets},
 @code{downloadable_only}, @code{all}, @code{sync}.  Result:
 @code{job}, @code{jobs}, @code{planned}, @code{fetched},
 @code{skipped_offline}.

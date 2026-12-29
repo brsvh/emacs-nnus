@@ -51,6 +51,7 @@ const fn default_search_limit() -> usize {
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct SearchQueryParams {
     /// Structured search query string.
     pub q: String,
@@ -127,6 +128,7 @@ pub struct SearchQueryResult {
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct SearchSaveParams {
     /// Unique group name under the built-in `local` server.
     pub name: String,

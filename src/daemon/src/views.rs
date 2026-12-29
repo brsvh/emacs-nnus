@@ -1051,7 +1051,7 @@ pub(super) fn resolve_wire_targets(
     process: &ProcessMarkState,
     region_unread_only: bool,
 ) -> (Vec<u32>, bool) {
-    if let Some(ref raw_aids) = targets.aids {
+    if let Some(ref raw_aids) = targets.article_ids {
         let mut out = Vec::with_capacity(raw_aids.len());
         for &a in raw_aids {
             if let Ok(a32) = u32::try_from(a) {

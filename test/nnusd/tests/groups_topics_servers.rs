@@ -363,7 +363,7 @@ async fn daemon_group_rpcs_and_duplex_events_work_end_to_end()
                 .arg(&sk)
                 .args([
                     "group.backfill",
-                    &format!(r#"{{"group":{gid1},"count":10}}"#),
+                    &format!(r#"{{"group_id":{gid1},"count":10}}"#),
                 ])
                 .output()
         }
@@ -531,8 +531,10 @@ fn daemon_group_management_rpcs_persist_and_verify()
     assert_eq!(y["rows"][0][2], 1);
 
     // 5. Move z.news up by 1 via group.move.
-    let _ =
-        rpc("group.move", &format!(r#"{{"gid":{g_z},"delta":-1}}"#))?;
+    let _ = rpc(
+        "group.move",
+        &format!(r#"{{"group_id":{g_z},"delta":-1}}"#),
+    )?;
 
     // 6. Catchup c (keeps tick), C (clears tick), M-c (clears all).
     let c1 = rpc(
@@ -667,12 +669,12 @@ fn daemon_topic_rpcs_persist_and_enforce_invariants()
     // Indent Dev under Root (dir: 1), then reject cycle Root -> Sub.
     let ind = rpc(
         "topic.indent",
-        &format!(r#"{{"tid":{t_dev},"dir":1}}"#),
+        &format!(r#"{{"topic_id":{t_dev},"dir":1}}"#),
     )?;
     assert_eq!(ind["parent"], serde_json::json!(t_root));
     let cyc = rpc(
         "topic.indent",
-        &format!(r#"{{"tid":{t_root},"parent":{t_sub}}}"#),
+        &format!(r#"{{"topic_id":{t_root},"parent":{t_sub}}}"#),
     );
     assert!(
         cyc.as_ref().is_err_and(|e| e.contains("invalid_params")),
@@ -682,7 +684,7 @@ fn daemon_topic_rpcs_persist_and_enforce_invariants()
     // Rename Sub -> Emacs.
     let _ = rpc(
         "topic.rename",
-        &format!(r#"{{"tid":{t_sub},"name":"Emacs"}}"#),
+        &format!(r#"{{"topic_id":{t_sub},"name":"Emacs"}}"#),
     )?;
 
     // 2. Pattern move emacs groups to Emacs, copy g1 to Root,
@@ -706,11 +708,12 @@ fn daemon_topic_rpcs_persist_and_enforce_invariants()
     )?;
 
     // 3. Delete Dev -> Emacs reparents to Root, g3 migrates to Root.
-    let _ = rpc("topic.delete", &format!(r#"{{"tid":{t_dev}}}"#))?;
+    let _ =
+        rpc("topic.delete", &format!(r#"{{"topic_id":{t_dev}}}"#))?;
 
     // 4. Toggle hidden on Root and toggle show_empty.
     let hide_req = serde_json::json!({
-        "tid": t_root,
+        "topic_id": t_root,
         "hidden": "toggle",
         "show_empty": "toggle",
     })
@@ -1095,7 +1098,7 @@ async fn daemon_server_lifecycle_browse_pagination_and_config_edit()
     // 2. server.open returns immediately with state=opening + jobs,
     //    then background job emits server.state=opened & job done.
     let opened =
-        rpc_ok("server.open", &format!(r#"{{"sid":{sid}}}"#))?;
+        rpc_ok("server.open", &format!(r#"{{"server_id":{sid}}}"#))?;
     assert_eq!(opened["state"], "opening");
     let open_job = opened["jobs"][0]
         .as_u64()
@@ -1122,7 +1125,10 @@ async fn daemon_server_lifecycle_browse_pagination_and_config_edit()
         }
     }
 
-    let st = rpc_ok("server.status", &format!(r#"{{"sid":{sid}}}"#))?;
+    let st = rpc_ok(
+        "server.status",
+        &format!(r#"{{"server_id":{sid}}}"#),
+    )?;
     assert_eq!(st["state"], "opened");
     assert_eq!(st["name"], "mock-nntp");
     assert!(st["caps"].is_object());
@@ -1133,7 +1139,11 @@ async fn daemon_server_lifecycle_browse_pagination_and_config_edit()
     let br_init = rpc_ok(
         "server.browse",
         &format!(
-            r#"{{"sid":{sid},"refresh":true,"offset":0,"limit":2}}"#
+            concat!(
+                "{{\"server_id\":{0},\"refresh\":true,",
+                "\"offset\":0,\"limit\":2}}"
+            ),
+            sid
         ),
     )?;
     let browse_job =
@@ -1142,7 +1152,7 @@ async fn daemon_server_lifecycle_browse_pagination_and_config_edit()
 
     let br = rpc_ok(
         "server.browse",
-        &format!(r#"{{"sid":{sid},"offset":0,"limit":2}}"#),
+        &format!(r#"{{"server_id":{sid},"offset":0,"limit":2}}"#),
     )?;
     assert_eq!(br["total"], 4);
     assert!(br["active_fetched"].as_i64().is_some());
@@ -1157,7 +1167,7 @@ async fn daemon_server_lifecycle_browse_pagination_and_config_edit()
     let br_p2 = rpc_ok(
         "server.browse",
         &serde_json::json!({
-            "sid": sid,
+            "server_id": sid,
             "offset": 2,
             "limit": 2,
             "pattern": "comp.*"
@@ -1184,7 +1194,7 @@ async fn daemon_server_lifecycle_browse_pagination_and_config_edit()
     )?;
     let bogus_refresh = rpc_ok(
         "group.bogus",
-        &format!(r#"{{"sid":{sid},"refresh":true}}"#),
+        &format!(r#"{{"server_id":{sid},"refresh":true}}"#),
     )?;
     let bogus_job = bogus_refresh["jobs"][0]
         .as_u64()
@@ -1195,7 +1205,7 @@ async fn daemon_server_lifecycle_browse_pagination_and_config_edit()
         "group.bogus",
         &format!(
             concat!(
-                r#"{{"sid":{sid},"max_cache_age_secs":300,"#,
+                r#"{{"server_id":{sid},"max_cache_age_secs":300,"#,
                 r#""kill":true}}"#
             ),
             sid = sid,
@@ -1221,13 +1231,13 @@ async fn daemon_server_lifecycle_browse_pagination_and_config_edit()
     //    restores closed state.
     let denied = rpc_ok(
         "server.close",
-        &format!(r#"{{"sid":{sid},"deny":true}}"#),
+        &format!(r#"{{"server_id":{sid},"deny":true}}"#),
     )?;
     assert_eq!(denied["state"], "denied");
     let br_denied = Command::new(&nnusctl)
         .args(["rpc", "--socket"])
         .arg(&sock)
-        .args(["server.browse", &format!(r#"{{"sid":{sid}}}"#)])
+        .args(["server.browse", &format!(r#"{{"server_id":{sid}}}"#)])
         .output()
         .map_err(|e| e.to_string())?;
     assert!(!br_denied.status.success());
@@ -1235,8 +1245,10 @@ async fn daemon_server_lifecycle_browse_pagination_and_config_edit()
     let cleared =
         rpc_ok("server.close", r#"{"remove_denials":true}"#)?;
     assert_eq!(cleared["state"], "closed");
-    let br_ok =
-        rpc_ok("server.browse", &format!(r#"{{"sid":{sid}}}"#))?;
+    let br_ok = rpc_ok(
+        "server.browse",
+        &format!(r#"{{"server_id":{sid}}}"#),
+    )?;
     assert_eq!(br_ok["total"], 5);
 
     // 6. Foreign ad-hoc browse (`B`) returns ephemeral=true + job.
@@ -1259,7 +1271,7 @@ async fn daemon_server_lifecycle_browse_pagination_and_config_edit()
     wait_job_done(&mut sub, foreign_job)?;
     let foreign = rpc_ok(
         "server.browse",
-        &format!(r#"{{"sid":{foreign_sid},"limit":10}}"#),
+        &format!(r#"{{"server_id":{foreign_sid},"limit":10}}"#),
     )?;
     assert_eq!(foreign["total"], 4);
 
@@ -1279,11 +1291,13 @@ async fn daemon_server_lifecycle_browse_pagination_and_config_edit()
     let extra_sid = added["sid"].as_i64().ok_or("extra sid")?;
     let copied = rpc_ok(
         "server.copy",
-        &format!(r#"{{"sid":{extra_sid},"to":"extra-copy"}}"#),
+        &format!(r#"{{"server_id":{extra_sid},"to":"extra-copy"}}"#),
     )?;
     let copy_sid = copied["sid"].as_i64().ok_or("copy sid")?;
-    let removed =
-        rpc_ok("server.remove", &format!(r#"{{"sid":{copy_sid}}}"#))?;
+    let removed = rpc_ok(
+        "server.remove",
+        &format!(r#"{{"server_id":{copy_sid}}}"#),
+    )?;
     assert_eq!(removed["deleted_row"], true);
     let removed_toml = removed["removed_toml"]
         .as_str()
@@ -1301,8 +1315,10 @@ async fn daemon_server_lifecycle_browse_pagination_and_config_edit()
     let reloaded = rpc_ok("server.reload", "{}")?;
     assert_eq!(reloaded["servers"], 3);
 
-    let compacted =
-        rpc_ok("server.compact", &format!(r#"{{"sid":{sid}}}"#))?;
+    let compacted = rpc_ok(
+        "server.compact",
+        &format!(r#"{{"server_id":{sid}}}"#),
+    )?;
     assert_eq!(compacted["ok"], true);
 
     // Confirm config.toml has zero secret/password keys.
@@ -1333,7 +1349,7 @@ async fn daemon_server_lifecycle_browse_pagination_and_config_edit()
         let big_page = rpc_ok(
             "server.browse",
             &format!(
-                r#"{{"sid":{},"offset":0,"limit":500}}"#,
+                r#"{{"server_id":{},"offset":0,"limit":500}}"#,
                 big_sid.get()
             ),
         )?;

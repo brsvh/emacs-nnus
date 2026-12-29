@@ -104,7 +104,7 @@ fn cli_oplog_status_and_flush_offline_and_live_socket()
             .ok_or("imcli missing")?;
         let br = cli.call(
             "server.browse",
-            json!({ "sid": sid, "refresh": true }),
+            json!({ "server_id": sid, "refresh": true }),
         )?;
         if let Some(j) = br["job"].as_u64() {
             cli.wait_job_done(j, Duration::from_secs(10))?;

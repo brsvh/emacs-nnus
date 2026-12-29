@@ -174,7 +174,7 @@ async fn handle_view_thread_nav(
             );
         };
         if params.op == ViewThreadOpWire::Down
-            && let Some(aid_i64) = params.aid
+            && let Some(aid_i64) = params.article_id
             && let Some(idx) = cur.index_of(Aid::new(aid_i64))
             && cur.entries()[idx].is_collapsed()
             && let Ok(a32) = u32::try_from(aid_i64)
@@ -247,7 +247,7 @@ async fn handle_view_thread_nav(
     }
 
     let from_idx = params
-        .aid
+        .article_id
         .and_then(|a| cur.index_of(Aid::new(a)))
         .unwrap_or(0);
     let step = match params.op {
@@ -303,23 +303,29 @@ async fn handle_view_thread_fold(
         let mode = g.mode;
         if mode == ViewMode::Flat {
             let res = thread_result_from_snap(
-                &cur, ver, mode, params.aid, 0, false,
+                &cur,
+                ver,
+                mode,
+                params.article_id,
+                0,
+                false,
             );
             return response_frame(id, &res, Vec::new());
         }
 
         let mut next_collapsed = g.collapsed_aids.clone();
-        let mut anchor_out = params.aid;
+        let mut anchor_out = params.article_id;
 
         let changed = match params.op {
             ViewThreadOpWire::Collapse => {
-                let Some(a32) =
-                    params.aid.and_then(|a| u32::try_from(a).ok())
+                let Some(a32) = params
+                    .article_id
+                    .and_then(|a| u32::try_from(a).ok())
                 else {
                     return error_frame(
                         Some(id),
                         RpcErrorCode::InvalidParams,
-                        "collapse requires aid".to_owned(),
+                        "collapse requires article_id".to_owned(),
                     );
                 };
                 let has_ch = g
@@ -346,13 +352,14 @@ async fn handle_view_thread_fold(
                 }
             }
             ViewThreadOpWire::Expand => {
-                let Some(a32) =
-                    params.aid.and_then(|a| u32::try_from(a).ok())
+                let Some(a32) = params
+                    .article_id
+                    .and_then(|a| u32::try_from(a).ok())
                 else {
                     return error_frame(
                         Some(id),
                         RpcErrorCode::InvalidParams,
-                        "expand requires aid".to_owned(),
+                        "expand requires article_id".to_owned(),
                     );
                 };
                 let mut any = false;
@@ -375,7 +382,7 @@ async fn handle_view_thread_fold(
                 {
                     false
                 } else {
-                    if let Some(a_i64) = params.aid
+                    if let Some(a_i64) = params.article_id
                         && let Some(idx) = g
                             .uncollapsed_snap
                             .index_of(Aid::new(a_i64))
@@ -401,7 +408,12 @@ async fn handle_view_thread_fold(
 
         if !changed {
             let res = thread_result_from_snap(
-                &cur, ver, mode, params.aid, 0, false,
+                &cur,
+                ver,
+                mode,
+                params.article_id,
+                0,
+                false,
             );
             return response_frame(id, &res, Vec::new());
         }
@@ -478,7 +490,7 @@ async fn handle_view_thread_toggle(
                 &cur,
                 g.ring.current_version(),
                 g.mode,
-                params.aid,
+                params.article_id,
                 0,
                 false,
             );
@@ -695,7 +707,7 @@ async fn handle_view_thread_toggle(
             &uncollapsed_arc,
             ver,
             next_mode,
-            params.aid,
+            params.article_id,
             0,
             true,
         );

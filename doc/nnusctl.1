@@ -369,10 +369,10 @@ and SQLite commit succeed.
 [\fB\-\-conns\fR \fIN\fR]
 [\fB\-\-batch\fR \fIN\fR]
 [\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
-Synchronize NNTP overviews (requiring
-.BR \-\-overview ),
-run read-only incremental IMAP sync (QRESYNC, CONDSTORE, full scan, or
-HIGHESTMODSEQ fast-skip), poll feeds
+Synchronize NNTP overviews (also accepting
+.B \-\-overview
+as an explicit alias), run read-only incremental IMAP sync (QRESYNC,
+CONDSTORE, full scan, or HIGHESTMODSEQ fast-skip), poll feeds
 .RB ( \-\-server
 .BR feeds ),
 or scan a configured local Maildir server into

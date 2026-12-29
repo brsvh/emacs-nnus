@@ -50,7 +50,7 @@ pub(crate) async fn handle_article_raw(
 
     let mgr = Arc::clone(&state.stage);
     let sess = session.map(str::to_owned);
-    let aid = params.aid;
+    let aid = params.article_id;
 
     let (loaded, _) =
         match load_or_fetch_article(state, Aid::new(aid), true).await

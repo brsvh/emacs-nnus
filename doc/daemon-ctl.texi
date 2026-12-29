@@ -383,27 +383,28 @@ cache pool, @option{--server @var{name}} to override the server,
 are unlinked strictly after pack @code{fdatasync} and SQLite
 @code{COMMIT} both succeed.
 
-@item sync [--overview] [@var{options}]
-Synchronize @acronym{NNTP} overview headers (requiring
-@option{--overview}), run read-only incremental @acronym{IMAP} sync,
-poll syndication feeds (@option{--server feeds}), or scan a configured
-local Maildir server into @file{meta.sqlite}.  For NNTP servers,
-performs @code{LIST OVERVIEW.FMT} preflight, pipelined @code{OVER}
-(falling back to @code{HDR} over declared fields when @code{OVER} is
-unsupported), Linux @code{TCP_QUICKACK}, numbering-reset epoch
-remapping, and thread stitching.  For IMAP servers, selects the
-highest supported incremental path (@code{QRESYNC}, @code{CONDSTORE},
-full scan, or @code{HIGHESTMODSEQ} fast-skip) and preserves local
-marks via external @code{sflags} deltas.  For Maildir servers, scans
-subscribed folders in place (auto-discovering folders at level
-@code{3} when the server has no groups yet) without moving unread
-@file{new/} messages.  Without @option{--group}, only subscribed
-groups (levels @code{1}--@code{5}) are synchronized.  Supports
-@option{--server @var{name}}, @option{--group @var{group}},
-@option{--endpoint @var{host:port}}, @option{--config @var{file}},
-@option{--cache-dir @var{dir}}, @option{--overview-depth @var{n}},
-@option{--conns @var{n}}, @option{--batch @var{n}}, @option{--db
-@var{file}}, and @option{--json}.
+@item sync [@var{options}]
+Synchronize @acronym{NNTP} overview headers (also accepting
+@option{--overview} as an explicit alias), run read-only incremental
+@acronym{IMAP} sync, poll syndication feeds (@option{--server feeds}),
+or scan a configured local Maildir server into @file{meta.sqlite}.  For
+NNTP servers, performs @code{LIST OVERVIEW.FMT} preflight, pipelined
+@code{OVER} (falling back to @code{HDR} over declared fields when
+@code{OVER} is unsupported), Linux @code{TCP_QUICKACK},
+numbering-reset epoch remapping, and thread stitching.  For IMAP
+servers, selects the highest supported incremental path
+(@code{QRESYNC}, @code{CONDSTORE}, full scan, or @code{HIGHESTMODSEQ}
+fast-skip) and preserves local marks via external @code{sflags}
+deltas.  For Maildir servers, scans subscribed folders in place
+(auto-discovering folders at level @code{3} when the server has no
+groups yet) without moving unread @file{new/} messages.  Without
+@option{--group}, only subscribed groups (levels @code{1}--@code{5})
+are synchronized.  Supports @option{--overview}, @option{--server
+@var{name}}, @option{--group @var{group}}, @option{--endpoint
+@var{host:port}}, @option{--config @var{file}}, @option{--cache-dir
+@var{dir}}, @option{--overview-depth @var{n}}, @option{--conns
+@var{n}}, @option{--batch @var{n}}, @option{--db @var{file}}, and
+@option{--json}.
 
 @item backfill --group @var{group} [@var{options}]
 Pull historical NNTP overviews downward from @code{ov_low - 1}

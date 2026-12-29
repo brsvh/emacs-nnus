@@ -252,7 +252,7 @@ pub(crate) async fn handle_server_copy(
     }
 
     let state_c = Arc::clone(state);
-    let sid_opt = params.sid;
+    let sid_opt = params.server_id;
     let from_opt = params.from;
     let res = tokio::task::spawn_blocking(move || {
         let src_row = resolve_server_row(
@@ -374,8 +374,8 @@ pub(crate) async fn handle_server_remove(
         };
 
     let state_c = Arc::clone(state);
-    let sid_opt = params.sid;
-    let name_opt = params.name;
+    let sid_opt = params.server_id;
+    let name_opt = params.server;
     let if_ephemeral = params.if_ephemeral;
     let res = tokio::task::spawn_blocking(move || {
         let row = resolve_server_row(

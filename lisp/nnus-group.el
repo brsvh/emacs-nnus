@@ -1650,7 +1650,7 @@ Optional KEEP-GID preserves cursor position on that group."
       (user-error "No group on current line"))
     (let* ((res (car (nnus-ipc-call
                       "group.move"
-                      (list :gid gid :delta delta))))
+                      (list :group_id gid :delta delta))))
            (order (plist-get res :rows)))
       (nnus-group-apply-order order gid))))
 
@@ -2034,7 +2034,7 @@ Emacs and refreshes `*nnus-group*' on completion."
       (nnus-group-set-status (format "renaming to %s..." trimmed))
       (nnus-ipc-call-async
        "group.rename"
-       (list :gid target-gid :new_name trimmed)
+       (list :group_id target-gid :new_name trimmed)
        (lambda (res _blob)
          (let ((old (or (plist-get res :old_name) ""))
                (now (or (plist-get res :name) trimmed)))
@@ -2074,7 +2074,7 @@ Dispatches `group.delete' asynchronously without blocking Emacs."
         (nnus-group-set-status (format "deleting %s..." name))
         (nnus-ipc-call-async
          "group.delete"
-         (list :gid gid :force (if force-p t :false))
+         (list :group_id gid :force (if force-p t :false))
          (lambda (_res _blob)
            (when (buffer-live-p buf)
              (with-current-buffer buf
@@ -2101,7 +2101,7 @@ blocking Emacs."
       (nnus-group-set-status (format "expunging %s..." name))
       (nnus-ipc-call-async
        "group.expunge"
-       (list :gid gid :sync :false)
+       (list :group_id gid :sync :false)
        (lambda (res _blob)
          (let ((job (plist-get res :job))
                (expunged (or (plist-get res :expunged) 0)))

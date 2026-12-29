@@ -229,11 +229,11 @@ pub(crate) async fn handle_marks_apply(
                 resolved
             };
             (gid, Some(entry_arc), aids, used_proc)
-        } else if let Some(raw_gid) = params.group {
+        } else if let Some(raw_gid) = params.group_id {
             let gid = GroupId::new(raw_gid);
             let aids: Vec<u32> = params
                 .targets
-                .aids
+                .article_ids
                 .unwrap_or_default()
                 .into_iter()
                 .filter_map(|a| u32::try_from(a).ok())

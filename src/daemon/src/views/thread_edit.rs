@@ -47,11 +47,11 @@ pub(super) async fn handle_view_thread_kill(
     state: &Arc<DaemonState>,
     session: &str,
 ) -> RawFrame {
-    let Some(anchor_i64) = params.aid else {
+    let Some(anchor_i64) = params.article_id else {
         return error_frame(
             Some(id),
             RpcErrorCode::InvalidParams,
-            "view.thread kill requires aid".to_owned(),
+            "view.thread kill requires article_id".to_owned(),
         );
     };
     let Ok(anchor_u32) = u32::try_from(anchor_i64) else {
@@ -294,11 +294,11 @@ pub(super) async fn handle_view_thread_rethread(
     entry_arc: &Arc<StdMutex<ViewEntry>>,
     state: &Arc<DaemonState>,
 ) -> RawFrame {
-    let Some(anchor_i64) = params.aid else {
+    let Some(anchor_i64) = params.article_id else {
         return error_frame(
             Some(id),
             RpcErrorCode::InvalidParams,
-            "view.thread rethread requires aid".to_owned(),
+            "view.thread rethread requires article_id".to_owned(),
         );
     };
 

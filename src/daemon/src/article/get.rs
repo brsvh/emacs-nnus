@@ -74,7 +74,7 @@ pub(crate) async fn handle_article_get(
             }
         };
 
-    let aid = params.aid;
+    let aid = params.article_id;
     let headers_mode = match params.headers {
         ArticleHeadersWire::Standard => HeaderDisplayMode::Standard,
         ArticleHeadersWire::All => HeaderDisplayMode::All,
@@ -116,7 +116,7 @@ pub(crate) async fn handle_article_get(
             state,
             session_id,
             params.view,
-            params.group,
+            params.group_id,
             a32,
         )
         .await

@@ -215,7 +215,7 @@ pub(crate) async fn handle_article_refer(
             }
         }
     } else {
-        params.group.map(GroupId::new)
+        params.group_id.map(GroupId::new)
     };
 
     let now = now_unix_secs();
@@ -309,7 +309,7 @@ pub(crate) async fn handle_article_refer(
     let scope = format!(
         "{:?}:{}:{}:{}:{}:{}:{}",
         params.mode,
-        params.aid.unwrap_or(0),
+        params.article_id.unwrap_or(0),
         params.mid.as_deref().map(normalize_mid).unwrap_or(""),
         params.depth,
         params.limit,

@@ -2077,13 +2077,13 @@ the view opens; SYNC forces a synchronous `view.open' RPC."
             include-ticked include-dormant
             select-first anchor-aid screen-row on-ready))))
     (when group
-      (setq params (plist-put params :group group)))
+      (setq params (plist-put params :group_id group)))
     (when server
       (setq params (plist-put params :server server)))
     (when server-id
       (setq params (plist-put params :server_id server-id)))
     (when group-name
-      (setq params (plist-put params :group_name group-name)))
+      (setq params (plist-put params :group group-name)))
     (when last
       (setq params (plist-put params :last last)))
     (if do-sync
@@ -3027,7 +3027,7 @@ negative numeric argument -N, jump directly to the |N|-th ancestor."
     (nnus-summary--run-refer
      "parent"
      (list :mode "parent"
-           :aid aid
+           :article_id aid
            :depth depth
            :view nnus-summary--view)
      t "Referring parent article")))
@@ -3042,7 +3042,7 @@ negative numeric argument -N, jump directly to the |N|-th ancestor."
     (nnus-summary--run-refer
      "references"
      (list :mode "references"
-           :aid aid
+           :article_id aid
            :view nnus-summary--view)
      nil "Referring referenced articles")))
 
@@ -3069,7 +3069,7 @@ cross-group lookup relative to `nnus-refer-thread-use-search'."
     (nnus-summary--run-refer
      "thread"
      (list :mode "thread"
-           :aid aid
+           :article_id aid
            :limit eff-limit
            :server_wide (if server-wide t :false)
            :view nnus-summary--view)
@@ -3388,7 +3388,7 @@ With prefix argument REGEXP-P, use `isearch-forward-regexp'."
   (condition-case nil
       (let ((reply (nnus-ipc-call
                     "article.get"
-                    (list :aid aid
+                    (list :article_id aid
                           :headers "all"
                           :select :false
                           :fetch t))))
@@ -3467,7 +3467,7 @@ the buffer's active search sequence counter."
             (nnus-window-request-refresh buf 0.05)
             (nnus-ipc-call-async
              "article.get"
-             (list :aid aid
+             (list :article_id aid
                    :headers "all"
                    :select :false
                    :fetch t)
@@ -4371,7 +4371,7 @@ With prefix argument BACKWARD, iterate matches in reverse order."
         (if-let* ((mark-op (cdr (assq cmd
                                       nnus-summary--batch-mark-commands))))
             (let* ((mres (nnus-summary--apply-marks-rpc
-                          mark-op (list :aids aids)))
+                          mark-op (list :article_ids aids)))
                    (cnt (length (or (plist-get mres :resolved) []))))
               (message "Applied %s to %d matching article%s"
                        mark-op cnt (if (= cnt 1) "" "s")))
@@ -5356,7 +5356,7 @@ When KEEP-SCREEN-ROW is non-nil, keep the landing row's screen line."
   (let ((aid (nnus-summary--aid-at-point)))
     (unless aid
       (user-error "No article on current line"))
-    (let ((res (nnus-summary--thread-rpc "collapse" :aid aid)))
+    (let ((res (nnus-summary--thread-rpc "collapse" :article_id aid)))
       (when (eq (plist-get res :changed) t)
         (nnus-summary--apply-thread-result res t)
         t))))
@@ -5368,7 +5368,7 @@ When KEEP-SCREEN-ROW is non-nil, keep the landing row's screen line."
   (let ((aid (nnus-summary--aid-at-point)))
     (unless aid
       (user-error "No article on current line"))
-    (let ((res (nnus-summary--thread-rpc "expand" :aid aid)))
+    (let ((res (nnus-summary--thread-rpc "expand" :article_id aid)))
       (when (eq (plist-get res :changed) t)
         (nnus-summary--apply-thread-result res t)
         t))))
@@ -5378,7 +5378,7 @@ When KEEP-SCREEN-ROW is non-nil, keep the landing row's screen line."
   "Collapse all top-level threads that have children (`T H')."
   (interactive)
   (let* ((aid (nnus-summary--aid-at-point))
-         (args (when aid (list :aid aid))))
+         (args (when aid (list :article_id aid))))
     (if (nnus-summary--async-view-op-p)
         (nnus-summary--thread-rpc-async "collapse-all" args nil)
       (let ((res (apply #'nnus-summary--thread-rpc "collapse-all" args)))
@@ -5391,7 +5391,7 @@ When KEEP-SCREEN-ROW is non-nil, keep the landing row's screen line."
   "Expand all collapsed threads in `*nnus-summary*' (`T S')."
   (interactive)
   (let* ((aid (nnus-summary--aid-at-point))
-         (args (when aid (list :aid aid))))
+         (args (when aid (list :article_id aid))))
     (if (nnus-summary--async-view-op-p)
         (nnus-summary--thread-rpc-async "expand-all" args t)
       (let ((res (apply #'nnus-summary--thread-rpc "expand-all" args)))
@@ -5406,7 +5406,7 @@ If prefix argument ARG is a positive number, turn threading on; if
 zero or negative, switch to flat display."
   (interactive "P")
   (let* ((aid (nnus-summary--aid-at-point))
-         (params (when aid (list :aid aid))))
+         (params (when aid (list :article_id aid))))
     (when arg
       (setq params
             (append params
@@ -5450,7 +5450,7 @@ unread; with negative prefix, tick (`!') the subthread.  Honors
                        (t "ticked")))
            (res (nnus-summary--thread-rpc
                  "kill"
-                 :aid aid
+                 :article_id aid
                  :mark mark-kind
                  :hide_killed (if nnus-thread-hide-killed t :false)))
            (affected (or (plist-get res :affected) []))
@@ -5476,7 +5476,7 @@ unread; with negative prefix, tick (`!') the subthread.  Honors
   (let ((aid (nnus-summary--aid-at-point)))
     (unless aid
       (user-error "No article on current line"))
-    (let ((res (nnus-summary--thread-rpc "rethread" :aid aid)))
+    (let ((res (nnus-summary--thread-rpc "rethread" :article_id aid)))
       (nnus-summary--apply-thread-result res nil)
       aid)))
 
@@ -5491,7 +5491,7 @@ step count (0 when all steps succeeded)."
          (aid (nnus-summary--aid-at-point))
          (args (list :n (abs count))))
     (when aid
-      (setq args (append args (list :aid aid))))
+      (setq args (append args (list :article_id aid))))
     (let* ((res (apply #'nnus-summary--thread-rpc op args))
            (rem (or (plist-get res :remaining) 0)))
       (nnus-summary--apply-thread-result res nil)
@@ -5517,7 +5517,7 @@ unfulfilled step count."
          (aid (nnus-summary--aid-at-point))
          (args (list :n (abs count))))
     (when aid
-      (setq args (append args (list :aid aid))))
+      (setq args (append args (list :article_id aid))))
     (let* ((res (apply #'nnus-summary--thread-rpc op args))
            (rem (or (plist-get res :remaining) 0)))
       (nnus-summary--apply-thread-result res nil)
@@ -5538,7 +5538,7 @@ unfulfilled step count."
   "Move to the root (`depth 0') of the current thread (`T o')."
   (interactive)
   (let* ((aid (nnus-summary--aid-at-point))
-         (args (when aid (list :aid aid)))
+         (args (when aid (list :article_id aid)))
          (res (apply #'nnus-summary--thread-rpc "top" args)))
     (nnus-summary--apply-thread-result res nil)
     (plist-get res :aid)))
@@ -6088,7 +6088,7 @@ blocking Emacs and refreshes `*nnus-summary*' when the import lands."
     (nnus-ipc-call-async
      "article.copy"
      (list :view vid
-           :group gid
+           :group_id gid
            :import_file path
            :sync :false)
      (lambda (res _blob)
@@ -6111,7 +6111,7 @@ VID is the Summary view ID and GNAME is the display group name."
           (nnus-summary--repaint-header-in-place))))
     (nnus-ipc-call-async
      "article.copy"
-     (list :view vid :group gid :sync :false)
+     (list :view vid :group_id gid :sync :false)
      (lambda (res _blob)
        (let ((aid (plist-get res :imported_aid)))
          (nnus-summary--sync-after-mutation buf vid aid)

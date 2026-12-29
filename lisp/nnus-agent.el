@@ -113,7 +113,7 @@ With numeric prefix ARG, plug when positive and unplug otherwise."
                  (car (nnus-ipc-call
                        "agent.policy"
                        (list :op "set-server-offline"
-                             :groups (vector gid))))))
+                             :group_ids (vector gid))))))
            (st (or (plist-get res :server_state) "closed")))
       (run-hooks 'nnus-agent-state-changed-hook)
       (message "Server for group is now %s" st)
@@ -143,7 +143,7 @@ Optional prefix ARG selects target groups via process/prefix rules."
                       "agent.policy"
                       (list :op "group-assign"
                             :category cat
-                            :groups (vconcat gids)))))))
+                            :group_ids (vconcat gids)))))))
       (nnus-group-clear-process-marks gids)
       (when (derived-mode-p 'textui-mode)
         (textui-refresh (current-buffer)))
@@ -163,7 +163,7 @@ Optional prefix ARG selects target groups via process/prefix rules."
                (car (nnus-ipc-call
                      "agent.policy"
                      (list :op "group-unassign"
-                           :groups (vconcat gids)))))))
+                           :group_ids (vconcat gids)))))))
     (nnus-group-clear-process-marks gids)
     (when (derived-mode-p 'textui-mode)
       (textui-refresh (current-buffer)))
@@ -202,7 +202,7 @@ returns immediately without blocking Emacs."
   (let* ((gids (nnus-group-work-groups arg))
          (res (car (nnus-ipc-call
                     "agent.fetch"
-                    (list :groups (vconcat gids) :sync :false))))
+                    (list :group_ids (vconcat gids) :sync :false))))
          (job (plist-get res :job))
          (planned (or (plist-get res :planned) 0)))
     (nnus-group-clear-process-marks gids)
@@ -241,7 +241,7 @@ returns immediately without blocking Emacs."
          (name (cdr info))
          (res (car (nnus-ipc-call
                     "agent.policy"
-                    (list :op "server-enroll" :sid sid)))))
+                    (list :op "server-enroll" :server_id sid)))))
     (nnus-agent-apply-policy-result res)
     (nnus-window-refresh-preserving-anchor (current-buffer))
     (message "Enrolled server %s in Agent" name)))
@@ -255,7 +255,7 @@ returns immediately without blocking Emacs."
          (name (cdr info))
          (res (car (nnus-ipc-call
                     "agent.policy"
-                    (list :op "server-remove" :sid sid)))))
+                    (list :op "server-remove" :server_id sid)))))
     (nnus-agent-apply-policy-result res)
     (nnus-window-refresh-preserving-anchor (current-buffer))
     (message "Removed server %s from Agent" name)))
@@ -646,7 +646,7 @@ With prefix argument ALL, fetch all unfetched articles in the view."
              "agent.policy"
              (list :op "category-upsert"
                    :category name
-                   :group_names (vconcat parsed)))))
+                   :groups (vconcat parsed)))))
       (nnus-category--reload)
       (message "Updated %d groups for category %s"
                (length parsed) name))))

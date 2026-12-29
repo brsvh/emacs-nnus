@@ -16,11 +16,16 @@
 //! CLI end-to-end checks for `nnusctl config check` across valid,
 //! advisory-producing, and conflicting configuration matrices.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use nnus_test_support::mock_nntp::{
+    MockArticle, MockGroup, MockNntpServer, MockNntpState,
+};
 
 fn unique_temp_dir(prefix: &str) -> Result<PathBuf, std::io::Error> {
     let nanos = SystemTime::now()
@@ -187,6 +192,98 @@ fn cli_config_check_enforces_errors_warnings_and_redaction()
             "bad config #{idx} unexpectedly succeeded"
         );
     }
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cli_sync_nntp_works_without_overview_flag()
+-> Result<(), String> {
+    let ctl = find_nnusctl_bin().ok_or("missing nnusctl binary")?;
+    let dir = unique_temp_dir("nnus-sync-cli")
+        .map_err(|e| e.to_string())?;
+    let db_path = dir.join("meta.sqlite");
+
+    let mut state = MockNntpState::default();
+    let mut articles = BTreeMap::new();
+    articles.insert(
+        1,
+        MockArticle {
+            num: 1,
+            subject: "No overview flag required".to_owned(),
+            from: "Alice <alice@example.org>".to_owned(),
+            date: "Mon, 01 Dec 2025 10:00:00 +0000".to_owned(),
+            message_id: "<no-ov-flag-1@example.org>".to_owned(),
+            references: String::new(),
+            bytes: 120,
+            lines: 3,
+            xref: None,
+        },
+    );
+    state.groups.insert(
+        "comp.test.sync".to_owned(),
+        MockGroup {
+            low: 1,
+            high: 1,
+            status: Some("y".to_owned()),
+            description: None,
+            articles,
+        },
+    );
+    let mock = MockNntpServer::start(state)
+        .await
+        .map_err(|e| e.to_string())?;
+    let endpoint = mock.endpoint();
+
+    let out = tokio::process::Command::new(&ctl)
+        .args([
+            "sync",
+            "--server",
+            "local-mock",
+            "--group",
+            "comp.test.sync",
+            "--endpoint",
+            &endpoint,
+            "--db",
+        ])
+        .arg(&db_path)
+        .arg("--json")
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    assert!(
+        out.status.success(),
+        "nnusctl sync without --overview failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| e.to_string())?;
+    assert_eq!(v["messages_inserted"], 1);
+
+    // Explicit --overview alias remains accepted.
+    let alias_out = tokio::process::Command::new(&ctl)
+        .args([
+            "sync",
+            "--overview",
+            "--server",
+            "local-mock",
+            "--group",
+            "comp.test.sync",
+            "--endpoint",
+            &endpoint,
+            "--db",
+        ])
+        .arg(&db_path)
+        .arg("--json")
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    assert!(
+        alias_out.status.success(),
+        "nnusctl sync --overview alias failed: {}",
+        String::from_utf8_lossy(&alias_out.stderr)
+    );
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())

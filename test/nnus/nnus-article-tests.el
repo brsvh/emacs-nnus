@@ -346,7 +346,7 @@
               ((symbol-function 'nnus-ipc-connected-p) (lambda () t))
               ((symbol-function 'nnus-ipc-call-async)
                (lambda (_method params cb _err-cb &rest _)
-                 (push (cons (plist-get params :aid) cb) async-cbs)
+                 (push (cons (plist-get params :article_id) cb) async-cbs)
                  1))
               ((symbol-function 'nnus-ipc-call)
                (lambda (method &optional params &rest _)
@@ -366,7 +366,7 @@
                     (cons (list :closed t :seen_merged 3) ""))
                    ("article.get"
                     (push params get-calls)
-                    (let* ((aid (plist-get params :aid))
+                    (let* ((aid (plist-get params :article_id))
                            (hdrs (if (equal (plist-get params :headers)
                                             "all")
                                      (vector

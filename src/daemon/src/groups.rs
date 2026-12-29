@@ -149,7 +149,7 @@ pub(crate) async fn handle_group_list(
         {
             continue;
         }
-        if let Some(tid) = params.topic
+        if let Some(tid) = params.topic_id
             && g.topic != Some(tid)
         {
             continue;

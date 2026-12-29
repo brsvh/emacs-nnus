@@ -382,7 +382,8 @@ With prefix argument TOP-LEVEL, create a top-level topic."
           (old (if cur (nnus-topic--row-name cur) "")))
      (list (read-string (format "Rename topic `%s' to: " old) old))))
   (let ((tid (nnus-topic--require-topic)))
-    (nnus-ipc-call "topic.rename" (list :tid tid :name new-name))
+    (nnus-ipc-call "topic.rename"
+                   (list :topic_id tid :name new-name))
     (nnus-topic--reload tid nil)
     (message "Renamed topic to `%s'" new-name)))
 
@@ -393,7 +394,7 @@ With prefix argument TOP-LEVEL, create a top-level topic."
          (row (and nnus-topic--by-id (gethash tid nnus-topic--by-id)))
          (parent (and row (nnus-topic--row-parent row)))
          (name (if row (nnus-topic--row-name row) "")))
-    (nnus-ipc-call "topic.delete" (list :tid tid))
+    (nnus-ipc-call "topic.delete" (list :topic_id tid))
     (nnus-topic--reload parent nil)
     (message "Deleted topic `%s'" name)))
 
@@ -403,7 +404,7 @@ With prefix argument UNINDENT, unindent to its grandparent instead."
   (interactive "P")
   (let* ((tid (nnus-topic--require-topic))
          (dir (if unindent -1 1)))
-    (nnus-ipc-call "topic.indent" (list :tid tid :dir dir))
+    (nnus-ipc-call "topic.indent" (list :topic_id tid :dir dir))
     (nnus-topic--reload tid nil)))
 
 (defun nnus-topic-unindent ()
@@ -417,14 +418,14 @@ With prefix argument TOGGLE, toggle its folded state instead."
   (interactive "P")
   (let* ((tid (nnus-topic--require-topic))
          (mode (if toggle "toggle" t)))
-    (nnus-ipc-call "topic.hide" (list :tid tid :hidden mode))
+    (nnus-ipc-call "topic.hide" (list :topic_id tid :hidden mode))
     (nnus-topic--reload tid nil)))
 
 (defun nnus-topic-show-topic ()
   "Expand (show) the current topic."
   (interactive)
   (let ((tid (nnus-topic--require-topic)))
-    (nnus-ipc-call "topic.hide" (list :tid tid :hidden :false))
+    (nnus-ipc-call "topic.hide" (list :topic_id tid :hidden :false))
     (nnus-topic--reload tid nil)))
 
 (defun nnus-topic-toggle-display-empty-topics ()
@@ -444,7 +445,7 @@ Optional prefix argument ALL is forwarded to
   (interactive "P")
   (if-let* ((tid (nnus-topic-tid-at-point)))
       (progn
-        (nnus-ipc-call "topic.hide" (list :tid tid :hidden "toggle"))
+        (nnus-ipc-call "topic.hide" (list :topic_id tid :hidden "toggle"))
         (nnus-topic--reload tid nil))
     (nnus-group-select-group all)))
 
@@ -454,7 +455,7 @@ Optional prefix argument ALL is forwarded to `nnus-group-read-group'."
   (interactive "P")
   (if-let* ((tid (nnus-topic-tid-at-point)))
       (progn
-        (nnus-ipc-call "topic.hide" (list :tid tid :hidden "toggle"))
+        (nnus-ipc-call "topic.hide" (list :topic_id tid :hidden "toggle"))
         (nnus-topic--reload tid nil))
     (nnus-group-read-group all)))
 
@@ -560,7 +561,8 @@ Optional prefix ARG selects groups via process/prefix rules."
         (setq cur (nnus-topic--row-parent arow))))
     (when ancestors
       (dolist (aid ancestors)
-        (nnus-ipc-call "topic.hide" (list :tid aid :hidden :false)))
+        (nnus-ipc-call "topic.hide"
+                       (list :topic_id aid :hidden :false)))
       (nnus-topic--reload tid nil))
     (unless (nnus-group-goto-tid tid)
       (setq nnus-topic--show-empty t)

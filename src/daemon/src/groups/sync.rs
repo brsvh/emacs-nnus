@@ -511,7 +511,7 @@ pub(crate) async fn handle_group_backfill(
             }
         };
 
-    let gid = GroupId::new(params.group);
+    let gid = GroupId::new(params.group_id);
     let store = state.store.clone();
     let target_res = tokio::task::spawn_blocking(move || {
         store.with_reader(|reader| {

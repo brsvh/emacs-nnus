@@ -57,13 +57,12 @@ pub(crate) fn resolve_cache_dir(
     Ok(xdg.cache_pack_dir)
 }
 
-/// Dispatch `nnusctl sync --overview [OPTIONS]`.
+/// Dispatch `nnusctl sync [--overview] [OPTIONS]`.
 pub(crate) fn run_sync(
     args: &[String],
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> ExitCode {
-    let mut overview = false;
     let mut server_name = "local-nntp".to_owned();
     let mut group: Option<String> = None;
     let mut endpoint_opt: Option<String> = None;
@@ -82,7 +81,7 @@ pub(crate) fn run_sync(
                 let _ = writeln!(
                     out,
                     concat!(
-                        "Usage: nnusctl sync --overview ",
+                        "Usage: nnusctl sync [--overview] ",
                         "[--server NAME] [--group GROUP] ",
                         "[--endpoint HOST:PORT] [--config FILE] ",
                         "[--overview-depth N] [--conns N] ",
@@ -91,7 +90,7 @@ pub(crate) fn run_sync(
                 );
                 return ExitCode::SUCCESS;
             }
-            "--overview" => overview = true,
+            "--overview" => {}
             "--json" => json = true,
             "--server" => {
                 server_name =
@@ -200,11 +199,6 @@ pub(crate) fn run_sync(
         )
     {
         return code;
-    }
-
-    if !overview {
-        let _ = writeln!(err, "sync: --overview is required");
-        return ExitCode::from(2);
     }
 
     let resolved = match resolve_nntp_for_cli(

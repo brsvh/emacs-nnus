@@ -229,7 +229,7 @@ FIRST track batch append behavior and cumulative byte counts."
                final total-bytes)
     (let* ((aid (aref aids idx))
            (eff-append (or append (not first)))
-           (params (list :aid aid
+           (params (list :article_id aid
                          :op "save"
                          :format format
                          :dest final
@@ -239,7 +239,7 @@ FIRST track batch append behavior and cumulative byte counts."
       (when view
         (setq params (plist-put params :view view)))
       (when gid
-        (setq params (plist-put params :group gid)))
+        (setq params (plist-put params :group_id gid)))
       (nnus-ipc-call-async
        "article.part" params
        (lambda (res _blob)
@@ -276,7 +276,7 @@ saving when ALL-FETCHED-P is nil and remote policy does not wait."
             (first t))
         (seq-doseq (aid aids)
           (let* ((eff-append (or append (not first)))
-                 (params (list :aid aid
+                 (params (list :article_id aid
                                :op "save"
                                :format format
                                :dest final
@@ -286,7 +286,7 @@ saving when ALL-FETCHED-P is nil and remote policy does not wait."
             (when view
               (setq params (plist-put params :view view)))
             (when gid
-              (setq params (plist-put params :group gid)))
+              (setq params (plist-put params :group_id gid)))
             (let* ((reply (nnus-ipc-call "article.part" params))
                    (res (car reply)))
               (setq total-bytes (+ total-bytes
@@ -306,7 +306,7 @@ saving when ALL-FETCHED-P is nil and remote policy does not wait."
     (let ((aid (aref aids idx)))
       (nnus-ipc-call-async
        "article.part"
-       (list :aid aid :op "pipe" :format fmt :fetch t)
+       (list :article_id aid :op "pipe" :format fmt :fetch t)
        (lambda (res blob)
          (let ((got (nnus-mime-reply-bytes (cons res blob))))
            (if (eq (car got) 'notice)
@@ -337,7 +337,7 @@ does not block."
         (seq-doseq (aid aids)
           (let* ((reply (nnus-ipc-call
                          "article.part"
-                         (list :aid aid
+                         (list :article_id aid
                                :op "pipe"
                                :format fmt
                                :fetch t)))
@@ -359,7 +359,7 @@ Invokes ON-DONE with accumulated saved COUNT when finished."
              (pid (plist-get part :id))
              (fname (nnus-mime-default-part-filename aid part))
              (dest (nnus-mime-unique-path target-dir fname))
-             (params (list :aid aid
+             (params (list :article_id aid
                            :part pid
                            :op "save"
                            :format "part"
@@ -370,7 +370,7 @@ Invokes ON-DONE with accumulated saved COUNT when finished."
         (when view
           (setq params (plist-put params :view view)))
         (when gid
-          (setq params (plist-put params :group gid)))
+          (setq params (plist-put params :group_id gid)))
         (nnus-ipc-call-async
          "article.part" params
          (lambda (sres _blob)
@@ -392,7 +392,7 @@ and SAVED track matching criteria and totals."
     (let ((aid (aref aids idx)))
       (nnus-ipc-call-async
        "article.get"
-       (list :aid aid :headers "standard" :select :false :fetch t)
+       (list :article_id aid :headers "standard" :select :false :fetch t)
        (lambda (res _blob)
          (let ((parts (or (plist-get res :parts) []))
                (matches nil))
@@ -440,7 +440,7 @@ is nil and remote wait policy does not block."
         (seq-doseq (aid aids)
           (let* ((reply (nnus-ipc-call
                          "article.get"
-                         (list :aid aid
+                         (list :article_id aid
                                :headers "standard"
                                :select :false
                                :fetch t)))
@@ -456,7 +456,7 @@ is nil and remote wait policy does not block."
                                  aid part))
                          (dest (nnus-mime-unique-path
                                 target-dir fname))
-                         (params (list :aid aid
+                         (params (list :article_id aid
                                        :part pid
                                        :op "save"
                                        :format "part"
@@ -467,7 +467,7 @@ is nil and remote wait policy does not block."
                     (when view
                       (setq params (plist-put params :view view)))
                     (when gid
-                      (setq params (plist-put params :group gid)))
+                      (setq params (plist-put params :group_id gid)))
                     (let ((sreply (nnus-ipc-call
                                    "article.part" params)))
                       (nnus-mime-notify-saved buf aid (car sreply))
@@ -502,11 +502,11 @@ Returns `(RESULT . BLOB)' and notifies `nnus-mime-saved-functions'."
          (gid (plist-get ctx :group))
          (wash (plist-get ctx :wash))
          (pref (plist-get ctx :prefer))
-         (params (list :aid aid :op op :fetch t)))
+         (params (list :article_id aid :op op :fetch t)))
     (when view
       (setq params (plist-put params :view view)))
     (when gid
-      (setq params (plist-put params :group gid)))
+      (setq params (plist-put params :group_id gid)))
     (when pref
       (setq params (plist-put params :prefer pref)))
     (when (eq (plist-get wash :view_all_parts) t)

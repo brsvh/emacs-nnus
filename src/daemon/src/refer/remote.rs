@@ -240,8 +240,9 @@ pub(super) async fn run_remote_refer_job(
         }
 
         ArticleReferModeWire::Parent => {
-            let start_aid =
-                params.aid.ok_or_else(|| "missing aid".to_owned())?;
+            let start_aid = params
+                .article_id
+                .ok_or_else(|| "missing aid".to_owned())?;
             if params.depth < 0 {
                 let skip = (params.depth.unsigned_abs() as usize)
                     .clamp(1, MAX_REFER_DEPTH);
@@ -262,8 +263,9 @@ pub(super) async fn run_remote_refer_job(
         }
 
         ArticleReferModeWire::References => {
-            let start_aid =
-                params.aid.ok_or_else(|| "missing aid".to_owned())?;
+            let start_aid = params
+                .article_id
+                .ok_or_else(|| "missing aid".to_owned())?;
             run_references_job(
                 &state, &server, start_aid, &cache_dir, now, &mut out,
             )
@@ -271,8 +273,9 @@ pub(super) async fn run_remote_refer_job(
         }
 
         ArticleReferModeWire::Thread => {
-            let start_aid =
-                params.aid.ok_or_else(|| "missing aid".to_owned())?;
+            let start_aid = params
+                .article_id
+                .ok_or_else(|| "missing aid".to_owned())?;
             let limit = params.limit.clamp(1, MAX_THREAD_REFER_LIMIT);
             run_thread_job(
                 &state,

@@ -176,7 +176,7 @@ pub(super) fn resolve_server_for_policy(
     }
     Err((
         RpcErrorCode::InvalidParams,
-        "sid, server, or groups is required".to_owned(),
+        "server_id, server, or group_ids is required".to_owned(),
     ))
 }
 
@@ -292,9 +292,9 @@ pub(crate) async fn handle_agent_policy(
         }
         AgentPolicyOpWire::SetServerOffline => {
             let store = state.store.clone();
-            let sid_p = params.sid;
+            let sid_p = params.server_id;
             let srv_p = params.server.clone();
-            let grps_p = params.groups.clone();
+            let grps_p = params.group_ids.clone();
             let srv_res = tokio::task::spawn_blocking(move || {
                 store.with_reader(|r| {
                     resolve_server_for_policy(
@@ -382,7 +382,7 @@ pub(crate) async fn handle_agent_policy(
         | AgentPolicyOpWire::ServerRemove => {
             let enroll = params.op == AgentPolicyOpWire::ServerEnroll;
             let store = state.store.clone();
-            let sid_p = params.sid;
+            let sid_p = params.server_id;
             let srv_p = params.server.clone();
             let srv_res = tokio::task::spawn_blocking(move || {
                 store.with_reader(|r| {
@@ -543,7 +543,7 @@ pub(crate) async fn handle_agent_policy(
                     Some(g.to_owned())
                 };
             }
-            if let Some(mut gnames) = params.group_names {
+            if let Some(mut gnames) = params.groups {
                 gnames.retain(|g| !g.trim().is_empty());
                 gnames.sort();
                 gnames.dedup();
@@ -731,16 +731,16 @@ pub(crate) async fn handle_agent_policy(
             } else {
                 DEFAULT_AGENT_CATEGORY.to_owned()
             };
-            if params.groups.is_empty() {
+            if params.group_ids.is_empty() {
                 return error_frame(
                     Some(id),
                     RpcErrorCode::InvalidParams,
-                    "groups must not be empty".to_owned(),
+                    "group_ids must not be empty".to_owned(),
                 );
             }
             let store = state.store.clone();
             let gids: Vec<GroupId> = params
-                .groups
+                .group_ids
                 .iter()
                 .map(|&g| GroupId::new(g))
                 .collect();

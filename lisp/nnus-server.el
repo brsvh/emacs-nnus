@@ -474,7 +474,8 @@ probe job, updating `*nnus-server*' when `server.state' arrives."
   (let* ((sid (nnus-server--require-sid))
          (row (and nnus-server--index (gethash sid nnus-server--index)))
          (name (if row (nnus-server--row-name row) (format "%d" sid)))
-         (res (car (nnus-ipc-call "server.open" (list :sid sid))))
+         (res (car (nnus-ipc-call
+                    "server.open" (list :server_id sid))))
          (st (plist-get res :state))
          (jobs (plist-get res :jobs)))
     (nnus-server--apply-state-pairs (plist-get res :rows))
@@ -530,7 +531,8 @@ Starts non-blocking background probe jobs per server and refreshes
   "Close the server at point and evict its pooled connections."
   (interactive)
   (let* ((sid (nnus-server--require-sid))
-         (res (car (nnus-ipc-call "server.close" (list :sid sid))))
+         (res (car (nnus-ipc-call
+                    "server.close" (list :server_id sid))))
          (st (plist-get res :state)))
     (nnus-server-list-servers)
     (message "Server %d state: %s" sid st)))
@@ -551,7 +553,7 @@ Starts non-blocking background probe jobs per server and refreshes
   (let* ((sid (nnus-server--require-sid))
          (res (car (nnus-ipc-call
                     "server.close"
-                    (list :sid sid :deny t))))
+                    (list :server_id sid :deny t))))
          (st (plist-get res :state)))
     (nnus-server-list-servers)
     (message "Server %d state: %s" sid st)))
@@ -572,7 +574,8 @@ Starts non-blocking background probe jobs per server and refreshes
   "Display the redacted configuration and capabilities of server."
   (interactive)
   (let* ((sid (nnus-server--require-sid))
-         (res (car (nnus-ipc-call "server.status" (list :sid sid))))
+         (res (car (nnus-ipc-call
+                    "server.status" (list :server_id sid))))
          (buf (get-buffer-create nnus-server-info-buffer-name)))
     (with-current-buffer buf
       (let ((inhibit-read-only t))
@@ -638,7 +641,7 @@ server counts asynchronously upon completion."
   (let* ((sid (nnus-server--require-sid))
          (res (car (nnus-ipc-call
                     "server.browse"
-                    (list :sid sid :limit 1 :refresh t))))
+                    (list :server_id sid :limit 1 :refresh t))))
          (srv (plist-get res :server))
          (job (plist-get res :job)))
     (if job
@@ -670,7 +673,7 @@ server counts asynchronously upon completion."
   (let* ((sid (nnus-server--require-sid))
          (res (car (nnus-ipc-call
                     "server.compact"
-                    (list :sid sid))))
+                    (list :server_id sid))))
          (pages (or (plist-get res :pages_checkpointed) 0)))
     (message "Compacted store for server %d (%d WAL frames)"
              sid pages)))
@@ -696,7 +699,7 @@ server counts asynchronously upon completion."
          (res (car (nnus-ipc-call
                     "agent.policy"
                     (list :op "set-server-offline"
-                          :sid sid
+                          :server_id sid
                           :offline t)))))
     (nnus-agent-apply-policy-result res)
     (when row (aset row 3 "offline"))
@@ -772,7 +775,8 @@ without passing any passwords over IPC."
 Saving the file automatically invokes `server.reload' in `nnusd'."
   (interactive)
   (let* ((sid (nnus-server--require-sid))
-         (st (car (nnus-ipc-call "server.status" (list :sid sid))))
+         (st (car (nnus-ipc-call
+                   "server.status" (list :server_id sid))))
          (name (plist-get st :name))
          (cfg-file (plist-get st :config_file)))
     (unless (and (stringp cfg-file) (not (string-empty-p cfg-file)))
@@ -796,7 +800,7 @@ Saving the file automatically invokes `server.reload' in `nnusd'."
   (let* ((sid (nnus-server--require-sid))
          (res (car (nnus-ipc-call
                     "server.copy"
-                    (list :sid sid :to new-name)))))
+                    (list :server_id sid :to new-name)))))
     (nnus-server-list-servers)
     (nnus-server--goto-sid (plist-get res :sid))
     (message "Copied server to %s" (plist-get res :name))))
@@ -805,7 +809,8 @@ Saving the file automatically invokes `server.reload' in `nnusd'."
   "Remove the server at point from `config.toml' and push to kill ring."
   (interactive)
   (let* ((sid (nnus-server--require-sid))
-         (res (car (nnus-ipc-call "server.remove" (list :sid sid))))
+         (res (car (nnus-ipc-call
+                    "server.remove" (list :server_id sid))))
          (name (plist-get res :name))
          (toml (plist-get res :removed_toml)))
     (when (and (stringp toml) (not (string-empty-p toml)))
@@ -1187,7 +1192,7 @@ PRESERVE-ANCHOR is non-nil, keep the current semantic group anchor."
       (when nnus-browse--sid
         (setq nnus-browse--reload-seq (1+ nnus-browse--reload-seq))
         (let* ((seq nnus-browse--reload-seq)
-               (params (list :sid nnus-browse--sid
+               (params (list :server_id nnus-browse--sid
                              :offset (max 0 nnus-browse--offset)
                              :limit nnus-browse-page-size
                              :refresh :false
@@ -1282,7 +1287,7 @@ PRESERVE-ANCHOR is non-nil, keep the current semantic group anchor."
 When GOTO-LAST is non-nil, place point on the last row of the page.
 When NO-REVALIDATE is non-nil, skip background TTL revalidation."
   (setq nnus-browse--reload-seq (1+ nnus-browse--reload-seq))
-  (let* ((params (list :sid nnus-browse--sid
+  (let* ((params (list :server_id nnus-browse--sid
                        :offset (max 0 offset)
                        :limit nnus-browse-page-size
                        :refresh (if refresh t :false)
@@ -1577,7 +1582,7 @@ dispatches `group.delete' asynchronously without blocking Emacs."
       (nnus-window-request-refresh buf 0.01)
       (nnus-ipc-call-async
        "group.delete"
-       (list :gid gid :force (if force-p t :false))
+       (list :group_id gid :force (if force-p t :false))
        (lambda (_res _blob)
          (when (buffer-live-p buf)
            (with-current-buffer buf
@@ -1614,7 +1619,7 @@ dispatches `group.delete' asynchronously without blocking Emacs."
                eph sid (nnus-ipc-connected-p))
       (ignore-errors
         (nnus-ipc-call "server.remove"
-                       (list :sid sid :if_ephemeral t))))
+                       (list :server_id sid :if_ephemeral t))))
     (when (and dirty (get-buffer nnus-group-buffer-name))
       (with-current-buffer (get-buffer nnus-group-buffer-name)
         (ignore-errors (nnus-group-restart))))
@@ -1687,7 +1692,7 @@ dispatches `group.delete' asynchronously without blocking Emacs."
 Optional PATTERN filters group names, REFRESH fetches a fresh
 active list, and RETURN-TO chooses `server' or `group' on exit."
   (nnus-ipc-ensure-connection)
-  (let* ((params (list :sid sid
+  (let* ((params (list :server_id sid
                        :offset 0
                        :limit nnus-browse-page-size
                        :refresh (if refresh t :false)))
@@ -1822,7 +1827,8 @@ non-blocking background `LIST ACTIVE' job (honoring
                         (nnus-ipc-connected-p))
                (nnus-ipc-call-async
                 "server.remove"
-                (list :sid (plist-get res :sid) :if_ephemeral t)
+                (list :server_id (plist-get res :sid)
+                      :if_ephemeral t)
                 #'ignore #'ignore))))
          (lambda (err)
            (when (and (buffer-live-p buf)
@@ -1878,7 +1884,7 @@ and refreshes open views as completion events arrive."
                  (not (equal (nnus-server--row-state row) "denied")))
         (let* ((res (car (nnus-ipc-call
                           "server.browse"
-                          (list :sid (nnus-server--row-sid row)
+                          (list :server_id (nnus-server--row-sid row)
                                 :limit 1
                                 :refresh t))))
                (job (plist-get res :job)))

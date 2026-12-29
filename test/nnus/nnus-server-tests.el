@@ -140,7 +140,7 @@
                     (setq srv-rows (seq-remove
                                     (lambda (r)
                                       (= (aref r 0)
-                                         (plist-get params :sid)))
+                                         (plist-get params :server_id)))
                                     srv-rows))
                     (cons (list :sid 3
                                 :name "gmane-copy"
@@ -513,7 +513,7 @@
                    ("server.remove"
                     (push params remove-calls)
                     (when (functionp ok)
-                      (funcall ok (list :sid (plist-get params :sid)
+                      (funcall ok (list :sid (plist-get params :server_id)
                                         :deleted_row t)
                                ""))))
                  1))
@@ -569,7 +569,7 @@
               (should (= (length remove-calls) 1))
               (funcall deferred-cb)
               (should (= (length remove-calls) 2))
-              (should (= (plist-get (car remove-calls) :sid) 56))))
+              (should (= (plist-get (car remove-calls) :server_id) 56))))
         (setq display-buffer-alist orig-alist)
         (when (get-buffer nnus-browse-buffer-name)
           (kill-buffer nnus-browse-buffer-name))))))
@@ -612,7 +612,7 @@
             (with-current-buffer buf
               (nnus-browse-delete-group '(4))
               (let ((del (cadr (assoc "group.delete" async-calls))))
-                (should (= (plist-get del :gid) 12))
+                (should (= (plist-get del :group_id) 12))
                 (should (eq (plist-get del :force) t)))
               (should nnus-browse--dirty-groups)))
         (setq display-buffer-alist orig-alist)

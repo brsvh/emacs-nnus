@@ -318,7 +318,7 @@ fn show_via_daemon(
     let (mut stream, _hello) = connect_and_hello(socket)?;
 
     if raw {
-        let params = ArticleRawParams { aid };
+        let params = ArticleRawParams { article_id: aid };
         let (val, blob) = rpc_call(
             &mut stream,
             2,
@@ -352,7 +352,7 @@ fn show_via_daemon(
     }
 
     let params = ArticleGetParams {
-        aid,
+        article_id: aid,
         prefer,
         raw: false,
         quote_fold,
@@ -361,7 +361,7 @@ fn show_via_daemon(
         wash: None,
         select: false,
         view: None,
-        group: None,
+        group_id: None,
         fetch: true,
     };
     let (val, blob) =

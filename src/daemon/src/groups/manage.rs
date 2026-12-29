@@ -342,7 +342,7 @@ pub(crate) async fn handle_group_move(
         );
     }
 
-    let gid = GroupId::new(params.gid);
+    let gid = GroupId::new(params.group_id);
     let before = params.before.map(GroupId::new);
     let store = state.store.clone();
     let res = tokio::task::spawn_blocking(move || {
