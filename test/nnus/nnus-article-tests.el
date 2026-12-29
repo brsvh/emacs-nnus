@@ -245,7 +245,8 @@
                             "+" (make-string 120 ?b) "\n"))
          (body-txt (concat "Visit https://example.org/docs. and "
                            "mailto:dev@example.org for details.\n"))
-         (quote-txt "> q1\n> q2\n> q3\n> q4\n> q5\n")
+         (quote-txt (concat "> q1\n> q2\n> q3\n> q4\n> q5\n"
+                            "> q6\n> q7\n> q8\n> q9\n"))
          (b1 (encode-coding-string body-txt 'utf-8-unix))
          (b2 (encode-coding-string quote-txt 'utf-8-unix))
          (b3 (encode-coding-string long-diff 'utf-8-unix))
@@ -272,7 +273,7 @@
                                    :fold :false :bytes l1 :lines 1
                                    :blob (vector o1 l1))
                              (list :id 2 :kind "quote" :mime "text/plain"
-                                   :depth 1 :fold t :bytes l2 :lines 5
+                                   :depth 1 :fold t :bytes l2 :lines 9
                                    :blob (vector o2 l2))
                              (list :id 3 :kind "diff"
                                    :mime "text/x-diff"
@@ -294,12 +295,12 @@
               (should (eq (get-text-property (line-beginning-position)
                                              'face)
                           'diff-added))
-              ;; Quote starts folded; pressing its button expands it.
+              ;; Quote >= 8 lines starts folded; button expands it.
               (goto-char (point-min))
-              (should (search-forward "[+5 quoted lines" nil t))
+              (should (search-forward "[+9 quoted lines" nil t))
               (push-button (match-beginning 0))
               (goto-char (point-min))
-              (should (search-forward "> q5" nil t))
+              (should (search-forward "> q9" nil t))
               ;; URLs collected and `u' copies URL to kill-ring.
               (let ((urls (nnus-article-collect-urls)))
                 (should (member "https://example.org/docs" urls))

@@ -156,6 +156,18 @@ Default: @code{t}.  Type: boolean.  Group: @code{nnus-ui}.
 
 @subheading Group Buffer Options
 
+@defopt nnus-group-columns
+Declarative column layout for @samp{*nnus-group*}.  Preset
+@code{modern} renders mark, protocol micro-badge, level, unread count,
+group name, and optional description.  Preset @code{classic} renders
+the classic compact group line.  Custom lists accept column keys
+(@code{mark}, @code{kind}, @code{level}, @code{status}, @code{unread},
+@code{ticked}, @code{name}, @code{desc}).  Invalid values signal
+@code{user-error} via @code{:set}.
+
+Default: @code{modern}.  Group: @code{nnus-group}.
+@end defopt
+
 @defopt nnus-group-confirm-clear-data
 When non-@code{nil}, prompt interactively before @kbd{M-c} wipes all
 user marks for a group.  Skipped when @code{nnus-expert-user} is
@@ -445,6 +457,21 @@ Default: @code{"%a, %b %d %Y %T %Z"}.  Type: string.  Group:
 @code{nnus-article}.
 @end defopt
 
+@defopt nnus-article-default-wash
+List of washing symbols applied automatically when opening a fresh
+article in @samp{*nnus-article*}.  Supported symbols include
+@code{hide-signature}, @code{hide-citation}, @code{strip-cr},
+@code{strip-blank-lines}, @code{collapse-blank-lines},
+@code{strip-ansi}, @code{stop-page-breaking},
+@code{hide-list-identifiers}, @code{deuglify-smartquotes},
+@code{unfold-headers}, @code{emphasize}, and
+@code{header-attachments}.  Non-symbol entries signal
+@code{user-error} via @code{:set}.
+
+Default: @code{nil}.  Type: list of symbols.  Group:
+@code{nnus-article}.
+@end defopt
+
 @defopt nnus-article-display-buttonized
 When non-@code{nil}, render URLs, email addresses, and quote-fold
 toggles in @samp{*nnus-article*} as clickable buttons.
@@ -464,6 +491,17 @@ When non-@code{nil}, initially fold long contiguous quoted passages
 behind clickable expansion buttons in @samp{*nnus-article*}.
 
 Default: @code{t}.  Type: boolean.  Group: @code{nnus-article}.
+@end defopt
+
+@defopt nnus-article-header-style
+Visual layout style for @acronym{RFC} 5322 headers in
+@samp{*nnus-article*}.  Value @code{card} styles headers with
+@code{nnus-article-header-card} and a subtle horizontal rule;
+@code{compact} draws the rule without card shading; @code{classic}
+separates headers with a blank line.  Invalid symbols signal
+@code{user-error} via @code{:set}.
+
+Default: @code{card}.  Group: @code{nnus-article}.
 @end defopt
 
 @defopt nnus-article-image-max-rows
@@ -501,6 +539,17 @@ When non-@code{nil}, render @acronym{HTML} prose blocks with the
 Default: @code{nil}.  Type: boolean.  Group: @code{nnus-article}.
 @end defopt
 
+@defopt nnus-article-quote-fold-lines
+Minimum line count before quoted blocks fold automatically when
+@code{nnus-article-fold-quotes} is non-@code{nil}.  Explicit citation
+hiding (@kbd{W W c}) still folds shorter quoted blocks.  Must be an
+integer @code{>= 1}; smaller values signal @code{user-error} via
+@code{:set}.
+
+Default: @code{8} lines.  Type: integer (@code{>= 1}).  Group:
+@code{nnus-article}.
+@end defopt
+
 @defopt nnus-article-truncate-lines
 When non-@code{nil}, keep @code{truncate-lines} enabled in
 @samp{*nnus-article*} so wide diffs and patches stay aligned.
@@ -513,6 +562,16 @@ When non-@code{nil}, permanently display all @acronym{RFC} 5322
 headers in @samp{*nnus-article*} (@kbd{W v}).
 
 Default: @code{nil}.  Type: boolean.  Group: @code{nnus-article}.
+@end defopt
+
+@defopt nnus-article-visible-headers
+Ordered list of @acronym{RFC} 5322 header fields displayed in standard
+mode in @samp{*nnus-article*}.  Pressing @kbd{t} or @kbd{W v} shows
+all headers returned by @command{nnusd}.  Invalid entries signal
+@code{user-error} via @code{:set}.
+
+Default: @code{("Subject" "From" "To" "Cc" "Newsgroups" "Date")}.
+Type: list of strings.  Group: @code{nnus-article}.
 @end defopt
 
 @subheading MIME and Saving Options
@@ -944,6 +1003,11 @@ changes.  Global variable.
 @defvar nnus-article-mode-hook
 Normal hook run after entering @code{nnus-article-mode} in
 @samp{*nnus-article*}.  Global variable.
+@end defvar
+
+@defvar nnus-article-prepare-hook
+Normal hook run inside @samp{*nnus-article*} immediately after
+rendering an article.  Global variable.
 @end defvar
 
 @defvar nnus-article-selected-functions

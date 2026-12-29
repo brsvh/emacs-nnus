@@ -145,8 +145,8 @@
               (nnus-group-prev-unread-group)
               (should (= (nnus-group-gid-at-point) 3))
               ;; Navigate between topic headers via `T M-n'/`T M-p'.
+              ;; With sticky header-line, `point-min' is already topic 10.
               (goto-char (point-min))
-              (nnus-topic-goto-next-topic)
               (should (= (nnus-topic-tid-at-point) 10))
               (nnus-topic-goto-next-topic)
               (should (= (nnus-topic-tid-at-point) 11))

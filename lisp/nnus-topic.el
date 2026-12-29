@@ -888,7 +888,8 @@ With prefix argument ARG, refresh server active lists first."
     (setq nnus-group-rows-formatter nil)
     (remove-hook 'nnus-group-after-reload-hook
                  #'nnus-topic--reload t)
-    (nnus-topic--refresh)))
+    (nnus-topic--refresh))
+  (force-mode-line-update))
 
 (provide 'nnus-topic)
 ;;; nnus-topic.el ends here

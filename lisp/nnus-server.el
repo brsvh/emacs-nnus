@@ -31,6 +31,7 @@
 (require 'nnus-faces)
 (require 'nnus-group)
 (require 'nnus-ipc)
+(require 'nnus-render)
 (require 'nnus-util)
 (require 'nnus-window)
 (require 'seq)
@@ -261,10 +262,23 @@ server to persistent."
 
 ;;;; `*nnus-server*' two-phase block widget
 
+(defun nnus-server--state-glyph (state gtbl)
+  "Return pre-cached status glyph string for server STATE from GTBL."
+  (nnus-render-glyph
+   (pcase state
+     ("opened" 'server-open)
+     ("opening" 'server-offline)
+     ("offline" 'server-offline)
+     ("denied" 'server-denied)
+     ("error" 'server-denied)
+     (_ 'server-closed))
+   gtbl))
+
 (defun nnus-server--rows-layout (_widget width)
   "Lay out server rows as plain text and span descriptors for WIDTH."
   (let* ((rows nnus-server--rows)
          (w (max 40 width))
+         (gtbl (nnus-render-glyph-table))
          (parts nil)
          (spans nil)
          (offset 0))
@@ -272,8 +286,8 @@ server to persistent."
         (progn
           (setq nnus-server--pending-spans nil)
           "  (No servers configured; press `a' to add one)\n")
-      (let* ((name-col 24)
-             (meta-col (min 50 (max 36 (/ (* w 55) 100))))
+      (let* ((name-col 26)
+             (meta-col (min 52 (max 38 (/ (* w 55) 100))))
              (name-max (max 8 (- meta-col name-col 1)))
              (caps-max (max 8 (- w meta-col 1))))
         (dolist (row rows)
@@ -284,11 +298,12 @@ server to persistent."
                  (groups (nnus-server--row-groups row))
                  (caps (nnus-server--caps-summary
                         (nnus-server--row-caps row)))
-                 (prefix (format "  %-7s (%-6s) "
-                                 (format "{%s}" kind)
-                                 state))
+                 (glyph (nnus-server--state-glyph state gtbl))
+                 (lead (format " %s " glyph))
+                 (kind-s (format "{%s}" kind))
+                 (prefix (format "%s%-7s (%-6s) " lead kind-s state))
                  (pad1 (make-string
-                        (max 1 (- name-col (length prefix)))
+                        (max 1 (- name-col (string-width prefix)))
                         ?\s))
                  (fit-name (nnus-window-fit-width name name-max))
                  (meta-str (if (string-empty-p caps)
@@ -297,13 +312,13 @@ server to persistent."
                  (fit-meta (nnus-window-fit-width meta-str caps-max))
                  (pad2 (make-string
                         (max 1 (- meta-col
-                                  (+ (length prefix)
+                                  (+ (string-width prefix)
                                      (length pad1)
                                      (nnus-window-str-width
                                       fit-name))))
                         ?\s))
                  (line (concat prefix pad1 fit-name pad2 fit-meta "\n"))
-                 (state-beg (+ offset 10))
+                 (state-beg (+ offset (length lead) 8))
                  (state-end (+ state-beg (length state) 2))
                  (name-beg (+ offset (length prefix) (length pad1)))
                  (name-end (+ name-beg (length fit-name)))
@@ -358,16 +373,42 @@ server to persistent."
       (format "%s  (RET browse, O open, C close, L offline, D deny, q back)"
               base))))
 
+(defun nnus-server--render-header-line ()
+  "Return the sticky four-zone `header-line-format' string for Servers."
+  (let* ((total (length nnus-server--rows))
+         (opened (cl-count-if
+                  (lambda (r) (equal (nnus-server--row-state r) "opened"))
+                  nnus-server--rows))
+         (action (if nnus-plugged
+                     (propertize "[Servers]"
+                                 'face 'nnus-header-line-action)
+                   (propertize "[Offline]" 'face 'nnus-ui-warning)))
+         (extra (when (and nnus-server--status
+                           (not (string-empty-p nnus-server--status)))
+                  (propertize nnus-server--status 'face 'nnus-ui-info)))
+         (stats (format "%d open · %d servers" opened total)))
+    (nnus-render-header-line
+     action "Configured Servers" extra stats (window-body-width))))
+
+(defun nnus-server--sync-header-line ()
+  "Sync `*nnus-server*' `header-line-format' with `nnus-ui-use-header-line'."
+  (setq-local header-line-format
+              (when nnus-ui-use-header-line
+                '(:eval (nnus-server--render-header-line)))))
+
 (defun nnus-server--render (_state)
   "Render `*nnus-server*' into TextUI widgets."
-  (list
-   (list :type :text
-         :value (propertize (nnus-server--header-text)
-                            'face 'nnus-header)
-         :wrap 'greedy
-         :align 'left)
-   (list :type 'nnus-window-newline)
-   (list :type 'nnus-server-rows)))
+  (nnus-server--sync-header-line)
+  (if nnus-ui-use-header-line
+      (list (list :type 'nnus-server-rows))
+    (list
+     (list :type :text
+           :value (propertize (nnus-server--header-text)
+                              'face 'nnus-header)
+           :wrap 'greedy
+           :align 'left)
+     (list :type 'nnus-window-newline)
+     (list :type 'nnus-server-rows))))
 
 ;;;; `*nnus-server*' state, navigation, and actions
 
@@ -988,6 +1029,8 @@ Saving the file automatically invokes `server.reload' in `nnusd'."
   "Major mode for managing nnus upstream servers."
   (setq-local truncate-lines t)
   (setq-local cursor-type 'bar)
+  (nnus-render-activate-theme-sync)
+  (nnus-server--sync-header-line)
   (setq-local nnus-window-capture-anchor-function
               #'nnus-server--capture-anchor)
   (setq-local nnus-window-restore-anchor-function
@@ -1112,16 +1155,48 @@ Saving the file automatically invokes `server.reload' in `nnusd'."
      (or nnus-browse--server-name "?")
      start end nnus-browse--total pat st)))
 
+(defun nnus-browse--render-header-line ()
+  "Return the sticky four-zone `header-line-format' string for Browse."
+  (let* ((shown (length nnus-browse--rows))
+         (start (if (> shown 0) (1+ nnus-browse--offset) 0))
+         (end (+ nnus-browse--offset shown))
+         (action (propertize "[Browse]" 'face 'nnus-header-line-action))
+         (info (or nnus-browse--server-name "?"))
+         (extras nil))
+    (when (and nnus-browse--pattern
+               (not (string-empty-p nnus-browse--pattern)))
+      (push (format "filter=%s" nnus-browse--pattern) extras))
+    (when nnus-browse--ephemeral
+      (push "ephemeral" extras))
+    (when (and nnus-browse--status
+               (not (string-empty-p nnus-browse--status)))
+      (push (propertize nnus-browse--status 'face 'nnus-ui-info)
+            extras))
+    (nnus-render-header-line
+     action info
+     (when extras (mapconcat #'identity (nreverse extras) " · "))
+     (format "%d-%d / %d" start end nnus-browse--total)
+     (window-body-width))))
+
+(defun nnus-browse--sync-header-line ()
+  "Sync `*nnus-browse*' `header-line-format' with `nnus-ui-use-header-line'."
+  (setq-local header-line-format
+              (when nnus-ui-use-header-line
+                '(:eval (nnus-browse--render-header-line)))))
+
 (defun nnus-browse--render (_state)
   "Render `*nnus-browse*' into TextUI widgets."
-  (list
-   (list :type :text
-         :value (propertize (nnus-browse--header-text)
-                            'face 'nnus-header)
-         :wrap 'greedy
-         :align 'left)
-   (list :type 'nnus-window-newline)
-   (list :type 'nnus-browse-rows)))
+  (nnus-browse--sync-header-line)
+  (if nnus-ui-use-header-line
+      (list (list :type 'nnus-browse-rows))
+    (list
+     (list :type :text
+           :value (propertize (nnus-browse--header-text)
+                              'face 'nnus-header)
+           :wrap 'greedy
+           :align 'left)
+     (list :type 'nnus-window-newline)
+     (list :type 'nnus-browse-rows))))
 
 ;;;; `*nnus-browse*' pagination, navigation, and actions
 
@@ -1688,6 +1763,8 @@ dispatches `group.delete' asynchronously without blocking Emacs."
   "Major mode for browsing available newsgroups on a server."
   (setq-local truncate-lines t)
   (setq-local cursor-type 'bar)
+  (nnus-render-activate-theme-sync)
+  (nnus-browse--sync-header-line)
   (setq-local nnus-window-capture-anchor-function
               #'nnus-browse--capture-anchor)
   (setq-local nnus-window-restore-anchor-function

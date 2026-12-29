@@ -37,6 +37,7 @@
 (require 'nnus-faces)
 (require 'nnus-ipc)
 (require 'nnus-mime)
+(require 'nnus-render)
 (require 'nnus-util)
 (require 'nnus-window)
 (require 'seq)
@@ -108,6 +109,64 @@
   "When non-nil, use proportional fonts for rendered HTML prose."
   :type 'boolean
   :group 'nnus-article)
+
+(defun nnus-article--set-visible-headers (sym val)
+  "Validate and set `nnus-article-visible-headers' SYM to VAL."
+  (unless (and (listp val)
+               (cl-every (lambda (s)
+                           (and (stringp s) (not (string-empty-p s))))
+                         val))
+    (user-error "%s must be a list of non-empty header names" sym))
+  (set-default sym val))
+
+(defcustom nnus-article-visible-headers
+  '("Subject" "From" "To" "Cc" "Newsgroups" "Date")
+  "Ordered list of RFC 5322 header fields shown in standard mode.
+Headers appear in this order when `nnus-article-verbose-headers' is
+nil.  Using `nnus-summary-toggle-header' shows all headers."
+  :type '(repeat string)
+  :set #'nnus-article--set-visible-headers
+  :group 'nnus-article)
+
+(defcustom nnus-article-header-style 'card
+  "Visual layout style for RFC 5322 headers in `*nnus-article*'.
+`card' renders headers over `nnus-article-header-card' with a subtle
+horizontal rule.  `compact' renders a rule without card background.
+`classic' renders plain headers separated by a blank line."
+  :type '(choice (const :tag "Header card" card)
+                 (const :tag "Compact rule" compact)
+                 (const :tag "Classic plain" classic))
+  :set (lambda (sym val)
+         (nnus-util-set-choice sym val '(card compact classic)))
+  :group 'nnus-article)
+
+(defcustom nnus-article-quote-fold-lines 8
+  "Minimum line count before quoted blocks fold automatically.
+Honored when `nnus-article-fold-quotes' is non-nil; explicit citation
+hiding (`W W c') still folds shorter quoted blocks."
+  :type 'integer
+  :set (lambda (sym val)
+         (nnus-util-set-integer-range sym val 1))
+  :group 'nnus-article)
+
+(defun nnus-article--set-default-wash (sym val)
+  "Validate and set `nnus-article-default-wash' SYM to VAL."
+  (unless (and (listp val) (cl-every #'symbolp val))
+    (user-error "%s must be a list of wash symbols" sym))
+  (set-default sym val))
+
+(defcustom nnus-article-default-wash nil
+  "List of washing symbols applied automatically when opening articles.
+Supported symbols include `hide-signature', `hide-citation',
+`strip-cr', `strip-blank-lines', `collapse-blank-lines', `strip-ansi',
+`stop-page-breaking', `hide-list-identifiers', `deuglify-smartquotes',
+`unfold-headers', `emphasize', and `header-attachments'."
+  :type '(repeat symbol)
+  :set #'nnus-article--set-default-wash
+  :group 'nnus-article)
+
+(defvar nnus-article-prepare-hook nil
+  "Normal hook run in `*nnus-article*' after rendering an article.")
 
 (defvar nnus-article-selected-functions nil
   "Abnormal hook run after `article.get' returns for a Summary buffer.
@@ -396,7 +455,7 @@ When MAKE-BUTTONS is non-nil, wrap matches in `nnus-article-url'."
       (message "Part #%s is not currently displayed" pid))))
 
 (define-button-type 'nnus-article-part-jump
-  'face 'nnus-article-fold
+  'face 'nnus-article-attachment-pill
   'follow-link t
   'action #'nnus-article--jump-part-action
   'help-echo "RET or mouse-2: jump to MIME part")
@@ -417,11 +476,33 @@ When MAKE-BUTTONS is non-nil, wrap matches in `nnus-article-url'."
     ("from" 'nnus-article-header-from)
     (_ 'nnus-article-header-value)))
 
+(defun nnus-article--order-headers (headers)
+  "Order and filter HEADERS according to `nnus-article-visible-headers'.
+When `headers-mode' is `all' or `nnus-article-visible-headers' is nil,
+return HEADERS unchanged."
+  (let ((doc (nnus-article--doc)))
+    (if (or (eq (nnus-article--s-headers-mode doc) 'all)
+            (nnus-article--s-raw-mode doc)
+            (null nnus-article-visible-headers))
+        headers
+      (let ((by-key (make-hash-table :test 'equal))
+            (ordered nil))
+        (dolist (pair headers)
+          (let* ((name (if (vectorp pair) (aref pair 0) (car pair)))
+                 (k (downcase (or name ""))))
+            (puthash k (append (gethash k by-key) (list pair)) by-key)))
+        (dolist (want nnus-article-visible-headers)
+          (dolist (pair (gethash (downcase want) by-key))
+            (push pair ordered)))
+        (if ordered (nreverse ordered) headers)))))
+
 (defun nnus-article--headers-layout (widget width)
   "Format RFC 5322 headers for WIDGET wrapped to WIDTH columns."
-  (let* ((headers (widget-get widget :headers))
+  (let* ((raw-headers (widget-get widget :headers))
+         (headers (nnus-article--order-headers raw-headers))
          (status (widget-get widget :status))
          (col (max 24 (or width 72)))
+         (style nnus-article-header-style)
          (chunks nil)
          (spans nil)
          (off 0))
@@ -454,9 +535,18 @@ When MAKE-BUTTONS is non-nil, wrap matches in `nnus-article-url'."
         (push sline chunks)
         (setq off (+ off (length sline)))))
     (when (> off 0)
-      (let ((sep "\n"))
-        (push sep chunks)
-        (setq off (+ off (length sep)))))
+      (if (memq style '(card compact))
+          (let* ((rule-ch (if (eq (nnus-render-effective-glyph-style)
+                                  'ascii)
+                              ?- ?─))
+                 (rule (concat (make-string (min col 72) rule-ch) "\n")))
+            (push (list off off (+ off (length rule))
+                        'nnus-surface-separator)
+                  spans)
+            (push rule chunks)
+            (setq off (+ off (length rule))))
+        (push "\n" chunks)
+        (setq off (1+ off))))
     (setf (nnus-article--s-pending-header-spans (nnus-article--doc)) (nreverse spans))
     (apply #'concat (nreverse chunks))))
 
@@ -464,7 +554,8 @@ When MAKE-BUTTONS is non-nil, wrap matches in `nnus-article-url'."
   "Attach header block WIDGET to FROM..TO and apply semantic faces."
   (nnus-window-block-attach widget from to)
   (let ((inhibit-read-only t)
-        (buffer-undo-list t))
+        (buffer-undo-list t)
+        (card-p (eq nnus-article-header-style 'card)))
     (add-text-properties from to '(read-only t front-sticky t))
     (dolist (sp (nnus-article--s-pending-header-spans (nnus-article--doc)))
       (let ((p0 (+ from (nth 0 sp)))
@@ -472,13 +563,16 @@ When MAKE-BUTTONS is non-nil, wrap matches in `nnus-article-url'."
             (p1 (+ from (nth 2 sp)))
             (vface (nth 3 sp)))
         (cond
-         ((eq vface 'nnus-article-notice)
+         ((memq vface '(nnus-article-notice nnus-surface-separator))
           (put-text-property p0 p1 'face vface))
          (nnus-article--highlight-headers
           (when (< p0 pn)
             (put-text-property p0 pn 'face 'nnus-article-header-name))
           (when (< pn p1)
-            (put-text-property pn p1 'face vface)))
+            (put-text-property pn p1 'face vface))
+          (when card-p
+            (add-face-text-property
+             p0 p1 'nnus-article-header-card t)))
          (t
           (put-text-property p0 p1 'face 'default)))))
     (when (nnus-article--s-buttonize-headers (nnus-article--doc))
@@ -492,7 +586,7 @@ When MAKE-BUTTONS is non-nil, wrap matches in `nnus-article-url'."
   :textui-attach #'nnus-article--headers-attach)
 
 (defun nnus-article--header-attachments-layout (widget _width)
-  "Format clickable attachment summary buttons for WIDGET."
+  "Format clickable attachment summary pill buttons for WIDGET."
   (let ((atts (widget-get widget :attachments))
         (chunks (list "Attachments:"))
         (spans nil)
@@ -504,7 +598,8 @@ When MAKE-BUTTONS is non-nil, wrap matches in `nnus-article-url'."
                        (plist-get part :mime)
                        "part"))
              (bytes (or (plist-get part :bytes) 0))
-             (btn (format "[#%d %s (%d B)]" pid name bytes)))
+             (btn (format "[#%d %s (%s)]"
+                          pid name (nnus-article--format-size bytes))))
         (push " " chunks)
         (setq off (1+ off))
         (push (list off (+ off (length btn)) pid) spans)
@@ -819,8 +914,65 @@ Unwrapped diffs and code stay verbatim; wrapped blocks wrap at WIDTH."
      (t
       (list :type 'nnus-article-prose :part part)))))
 
+(defun nnus-article--header-lookup (headers target)
+  "Return the value of RFC 5322 header TARGET in HEADERS, or nil."
+  (let ((want (downcase target))
+        (found nil))
+    (dolist (pair headers)
+      (unless found
+        (let ((name (if (vectorp pair) (aref pair 0) (car pair)))
+              (val (if (vectorp pair) (aref pair 1) (cdr pair))))
+          (when (and (stringp name) (equal (downcase name) want))
+            (setq found val)))))
+    found))
+
+(defun nnus-article--render-header-line ()
+  "Return the sticky four-zone `header-line-format' string for Article."
+  (let* ((doc (nnus-article--doc))
+         (headers (nnus-article--s-headers doc))
+         (raw-p (nnus-article--s-raw-mode doc))
+         (action (propertize (if raw-p "[Raw]" "[Article]")
+                             'face 'nnus-header-line-action))
+         (subj (nnus-article--header-lookup headers "subject"))
+         (from (nnus-article--header-lookup headers "from"))
+         (info (cond
+                ((and (stringp subj) (not (string-empty-p subj))) subj)
+                (nnus-article--aid (format "Article #%d" nnus-article--aid))
+                (t "No article")))
+         (extras nil)
+         (mclass (nnus-article--s-mime-class doc))
+         (bentry (and (> mclass 0) (nnus-render-mime-badge-entry mclass)))
+         (epoch (nnus-article--s-date-epoch doc))
+         (att-cnt (cl-count-if
+                   (lambda (p) (equal (plist-get p :kind) "attachment"))
+                   (nnus-article--s-parts doc)))
+         (stats-parts nil))
+    (when (and (stringp from) (not (string-empty-p from)))
+      (push (nnus-render-format-author from 'name-or-address) extras))
+    (when (and bentry (not (string-empty-p (car bentry))))
+      (push (car bentry) extras))
+    (when (nnus-article--s-charset doc)
+      (push (nnus-article--s-charset doc) extras))
+    (when (> att-cnt 0)
+      (push (format "%d att" att-cnt) stats-parts))
+    (when (and (integerp epoch) (> epoch 0))
+      (push (nnus-render-format-date epoch 'smart) stats-parts))
+    (nnus-render-header-line
+     action info
+     (when extras (mapconcat #'identity (nreverse extras) " · "))
+     (when stats-parts
+       (mapconcat #'identity (nreverse stats-parts) " · "))
+     (window-body-width))))
+
+(defun nnus-article--sync-header-line ()
+  "Sync buffer-local `header-line-format' with `nnus-ui-use-header-line'."
+  (setq-local header-line-format
+              (when nnus-ui-use-header-line
+                '(:eval (nnus-article--render-header-line)))))
+
 (defun nnus-article--render (_state)
   "Render `*nnus-article*' as a flat top-level sequence of blocks."
+  (nnus-article--sync-header-line)
   (setf (nnus-article--s-urls (nnus-article--doc)) nil)
   (let ((items nil))
     (when (or (nnus-article--s-headers (nnus-article--doc)) nnus-article--status)
@@ -1051,12 +1203,18 @@ HIDE-CITATION controls whether quote parts honor explicit folding."
                (t "")))
              (oversized (and (stringp text)
                              (> bytes nnus-article-max-inline-bytes)))
-             (collapsible (or (and (equal kind "quote") fold)
+             (long-quote (and (equal kind "quote")
+                              (or (null lines)
+                                  (>= lines
+                                      nnus-article-quote-fold-lines))))
+             (collapsible (or (and (equal kind "quote")
+                                   (or fold long-quote))
                               oversized))
              (collapsed (or (and (equal kind "quote")
-                                 fold
-                                 (or force-hide
-                                     nnus-article-fold-quotes))
+                                 (or (and fold force-hide)
+                                     (and fold
+                                          nnus-article-fold-quotes
+                                          long-quote)))
                             oversized)))
         (push (list :id pid
                     :kind kind
@@ -1088,25 +1246,52 @@ HIDE-CITATION controls whether quote parts honor explicit folding."
       (setq tail (cddr tail)))
     (nreverse out)))
 
+(defun nnus-article--default-wash-plist ()
+  "Translate `nnus-article-default-wash' symbols into a wire wash plist."
+  (let ((w nil))
+    (dolist (sym nnus-article-default-wash)
+      (pcase sym
+        ('hide-signature (setq w (plist-put w :hide_signature t)))
+        ('hide-citation (setq w (plist-put w :hide_citation "all")))
+        ('strip-cr (setq w (plist-put w :strip_cr t)))
+        ('strip-blank-lines
+         (setq w (plist-put w :strip_blank_lines t)))
+        ('collapse-blank-lines
+         (setq w (plist-put w :collapse_blank_lines t)))
+        ('strip-ansi (setq w (plist-put w :strip_ansi t)))
+        ('stop-page-breaking
+         (setq w (plist-put w :stop_page_breaking t)))
+        ('hide-list-identifiers
+         (setq w (plist-put w :hide_list_identifiers t)))
+        ('deuglify-smartquotes
+         (setq w (plist-put w :deuglify_smartquotes t)))
+        ('unfold-headers (setq w (plist-put w :unfold_headers t)))))
+    w))
+
 (defun nnus-article--reset-transient-state ()
   "Reset per-article washing and display toggles in current buffer."
-  (setf (nnus-article--s-wash (nnus-article--doc)) nil
-        (nnus-article--s-prefer (nnus-article--doc)) nil
-        (nnus-article--s-date-user-p (nnus-article--doc)) nil
-        (nnus-article--s-headers-mode (nnus-article--doc))
-        (if nnus-article-verbose-headers 'all 'standard)
-        (nnus-article--s-raw-mode (nnus-article--doc)) nil
-        (nnus-article--s-charset (nnus-article--doc)) nil
-        nnus-article--highlight-headers t
-        nnus-article--highlight-citation t
-        nnus-article--highlight-signature t
-        (nnus-article--s-emphasis-p (nnus-article--doc)) nnus-article-emphasize
-        (nnus-article--s-buttonize-body (nnus-article--doc)) nnus-article-display-buttonized
-        (nnus-article--s-buttonize-headers (nnus-article--doc)) nil
-        (nnus-article--s-header-attachments (nnus-article--doc)) nil
-        (nnus-article--s-show-images (nnus-article--doc)) t
-        (nnus-article--s-mime-buttons-all (nnus-article--doc)) nil
-        (nnus-article--s-inlined-parts (nnus-article--doc)) nil))
+  (let ((doc (nnus-article--doc)))
+    (setf (nnus-article--s-wash doc) (nnus-article--default-wash-plist)
+          (nnus-article--s-prefer doc) nil
+          (nnus-article--s-date-user-p doc) nil
+          (nnus-article--s-headers-mode doc)
+          (if nnus-article-verbose-headers 'all 'standard)
+          (nnus-article--s-raw-mode doc) nil
+          (nnus-article--s-charset doc) nil
+          nnus-article--highlight-headers t
+          nnus-article--highlight-citation t
+          nnus-article--highlight-signature t
+          (nnus-article--s-emphasis-p doc)
+          (or nnus-article-emphasize
+              (memq 'emphasize nnus-article-default-wash))
+          (nnus-article--s-buttonize-body doc)
+          nnus-article-display-buttonized
+          (nnus-article--s-buttonize-headers doc) nil
+          (nnus-article--s-header-attachments doc)
+          (and (memq 'header-attachments nnus-article-default-wash) t)
+          (nnus-article--s-show-images doc) t
+          (nnus-article--s-mime-buttons-all doc) nil
+          (nnus-article--s-inlined-parts doc) nil)))
 
 (defun nnus-article--wire-wash (wash)
   "Build wire-ready `:wash' plist from buffer WASH plist, or nil."
@@ -1173,7 +1358,10 @@ Unless SKIP-SELECT-HOOK is non-nil, notifies
               (nnus-article--decode-parts
                (or (plist-get res :parts) []) blob raw-mode hide-cit)
               nnus-article--status nil)
-        (nnus-article-refresh buf preserve-pos)))))
+        (nnus-article-refresh buf preserve-pos)
+        (run-hooks 'nnus-article-prepare-hook)
+        (when nnus-ui-use-header-line
+          (force-mode-line-update))))))
 
 (defun nnus-article--apply-error (buf summary-buf aid err-msg)
   "Display ERR-MSG for AID in BUF linked to SUMMARY-BUF."
@@ -2665,6 +2853,8 @@ remain reachable while overriding inherited `special-mode-map' keys."
   (buffer-disable-undo)
   (setq-local truncate-lines nnus-article-truncate-lines)
   (setq-local cursor-type 'bar)
+  (nnus-render-activate-theme-sync)
+  (nnus-article--sync-header-line)
   (setq-local nnus-article--doc
               (nnus-article--make-state
                :headers-mode (if nnus-article-verbose-headers

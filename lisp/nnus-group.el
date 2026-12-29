@@ -31,6 +31,7 @@
 (require 'info)
 (require 'nnus-faces)
 (require 'nnus-ipc)
+(require 'nnus-render)
 (require 'nnus-util)
 (require 'nnus-window)
 (require 'seq)
@@ -120,6 +121,40 @@
   :type 'boolean
   :group 'nnus-group)
 
+(defconst nnus-group--valid-columns
+  '(mark kind level status unread ticked name desc)
+  "Valid column keys accepted by `nnus-group-columns'.")
+
+(defun nnus-group--set-columns (sym val)
+  "Validate and set `nnus-group-columns' SYM to VAL."
+  (cond
+   ((memq val '(modern classic))
+    (set-default sym val))
+   ((and (listp val) (> (length val) 0)
+         (cl-every
+          (lambda (item)
+            (memq (if (consp item) (car item) item)
+                  nnus-group--valid-columns))
+          val))
+    (set-default sym val))
+   (t
+    (user-error
+     "Invalid `%s': expected `modern', `classic', or column list"
+     sym))))
+
+(defcustom nnus-group-columns 'modern
+  "Declarative column layout for `*nnus-group*'.
+Preset `modern' displays process/tick mark, protocol micro-badge,
+level, unread count, group name, and optional description.  Preset
+`classic' displays the classic compact Gnus group line.  Custom lists
+accept column keys (`mark', `kind', `level', `status', `unread',
+`ticked', `name', `desc')."
+  :type '(choice (const :tag "Modern layout" modern)
+                 (const :tag "Classic layout" classic)
+                 (repeat symbol))
+  :set #'nnus-group--set-columns
+  :group 'nnus-group)
+
 (defvar-local nnus-group--rows nil
   "List of positional group row vectors currently displayed.")
 
@@ -201,6 +236,12 @@ currently equals EXPECTED."
   "Return the posting status string from positional ROW, or nil."
   (aref row 6))
 
+(defsubst nnus-group-row-kind (row)
+  "Return the integer `group_info.kind' from positional ROW."
+  (if (> (length row) 7)
+      (or (aref row 7) 0)
+    0))
+
 (defsubst nnus-group-row-desc (row)
   "Return the cached description string from positional ROW, or nil."
   (aref row 10))
@@ -259,6 +300,17 @@ currently equals EXPECTED."
   ["0" "1" "2" "3" "4" "5" "6" "7" "8" "9"]
   "Pre-allocated digit strings for group levels 0..9.")
 
+(defun nnus-group--protocol-glyph (kind gtbl)
+  "Return pre-cached protocol badge string for group KIND from GTBL."
+  (nnus-render-glyph
+   (pcase kind
+     (0 'proto-nntp)
+     (1 'proto-maildir)
+     (2 'proto-feed)
+     (3 'proto-search)
+     (_ 'proto-local))
+   gtbl))
+
 (defun nnus-group-build-row-entry
     (row metrics process-marks offset &optional pad topic-owner)
   "Build plain text and span descriptor for ROW at byte OFFSET.
@@ -272,20 +324,36 @@ TOPIC-OWNER is the owning topic ID.  Returns `(LINE . SPAN)'."
          (name (nnus-group-row-name row))
          (status (nnus-group--status-char
                   (nnus-group-row-status row)))
+         (kind (nnus-group-row-kind row))
          (desc (nnus-group-row-desc row))
          (proc-p (and process-marks (gethash gid process-marks)))
          (pad-str (or pad ""))
          (pad-len (length pad-str))
+         (classic-p (eq nnus-group-columns 'classic))
+         (show-kind (or (eq nnus-group-columns 'modern)
+                        (and (listp nnus-group-columns)
+                             (memq 'kind nnus-group-columns))))
+         (gtbl (and show-kind (nnus-render-glyph-table)))
+         (kind-str (if show-kind
+                       (concat (nnus-group--protocol-glyph kind gtbl)
+                               " ")
+                     ""))
          (col-span (plist-get metrics :name-max))
          (name-max (max 6 (- col-span pad-len)))
          (lvl-str (if (and (<= 0 level) (<= level 9))
                       (aref nnus-group--level-strings level)
                     (number-to-string level)))
-         (mark-ch (cond (proc-p "#") ((> ticked 0) "*") (t " ")))
+         (mark-ch (cond (proc-p "#")
+                        ((> ticked 0)
+                         (if classic-p "*"
+                           (nnus-render-glyph 'mark-ticked)))
+                        (t " ")))
          (mark-face (cond (proc-p 'nnus-group-process)
                           ((> ticked 0) 'nnus-group-ticked)
                           (t nil)))
-         (cnt-str (format " %6d:  " unread))
+         (cnt-str (if classic-p
+                      (format " %6d:  " unread)
+                    (format " %6d  " unread)))
          (cnt-face (if (> unread 0) 'nnus-group-count 'nnus-group-level))
          (fit-name (nnus-window-fit-width name name-max))
          (has-desc (and (plist-get metrics :desc-on)
@@ -304,17 +372,20 @@ TOPIC-OWNER is the owning topic ID.  Returns `(LINE . SPAN)'."
                     ""))
          (line (if has-desc
                    (concat mark-ch lvl-str status cnt-str
-                           pad-str fit-name gap-str fit-desc "\n")
+                           kind-str pad-str fit-name gap-str
+                           fit-desc "\n")
                  (concat mark-ch lvl-str status cnt-str
-                         pad-str fit-name "\n")))
-         (prefix-end (+ offset 3))
+                         kind-str pad-str fit-name "\n")))
+         (prefix-end (+ offset (length mark-ch) (length lvl-str)
+                        (length status)))
          (cnt-end (+ prefix-end (length cnt-str)))
-         (name-end (+ cnt-end pad-len (length fit-name)
+         (kind-end (+ cnt-end (length kind-str)))
+         (name-end (+ kind-end pad-len (length fit-name)
                       (length gap-str)))
          (line-end (+ offset (length line))))
     (cons line
-          (vector 'group offset prefix-end cnt-end name-end line-end
-                  gid topic-owner mark-face cnt-face
+          (vector 'group offset prefix-end cnt-end kind-end name-end
+                  line-end gid topic-owner mark-face cnt-face
                   (nnus-group--name-face row) has-desc))))
 
 (defun nnus-group--apply-spans (from spans)
@@ -324,14 +395,15 @@ TOPIC-OWNER is the owning topic ID.  Returns `(LINE . SPAN)'."
         (let ((beg (+ from (aref sp 1)))
               (pref-end (+ from (aref sp 2)))
               (cnt-end (+ from (aref sp 3)))
-              (name-end (+ from (aref sp 4)))
-              (line-end (+ from (aref sp 5)))
-              (gid (aref sp 6))
-              (owner (aref sp 7))
-              (mark-face (aref sp 8))
-              (cnt-face (aref sp 9))
-              (name-face (aref sp 10))
-              (has-desc (aref sp 11)))
+              (kind-end (+ from (aref sp 4)))
+              (name-end (+ from (aref sp 5)))
+              (line-end (+ from (aref sp 6)))
+              (gid (aref sp 7))
+              (owner (aref sp 8))
+              (mark-face (aref sp 9))
+              (cnt-face (aref sp 10))
+              (name-face (aref sp 11))
+              (has-desc (aref sp 12)))
           (put-text-property beg (1+ beg) 'nnus-gid gid)
           (when owner
             (put-text-property beg (1+ beg) 'nnus-topic-owner owner))
@@ -342,9 +414,12 @@ TOPIC-OWNER is the owning topic ID.  Returns `(LINE . SPAN)'."
                                    'face 'nnus-group-level))
             (put-text-property beg pref-end 'face 'nnus-group-level))
           (put-text-property pref-end cnt-end 'face cnt-face)
-          (put-text-property cnt-end name-end 'face name-face)
-          (put-text-property cnt-end name-end 'mouse-face 'highlight)
-          (put-text-property cnt-end name-end 'follow-link t)
+          (when (< cnt-end kind-end)
+            (put-text-property cnt-end kind-end
+                               'face 'nnus-group-protocol))
+          (put-text-property kind-end name-end 'face name-face)
+          (put-text-property kind-end name-end 'mouse-face 'highlight)
+          (put-text-property kind-end name-end 'follow-link t)
           (when has-desc
             (put-text-property name-end line-end
                                'face 'nnus-group-description)))
@@ -440,19 +515,60 @@ TOPIC-OWNER is the owning topic ID.  Returns `(LINE . SPAN)'."
                 'face 'nnus-header-status)))
     (concat title meta)))
 
+(defun nnus-group--render-header-line ()
+  "Return the sticky four-zone `header-line-format' string for Groups."
+  (let* ((count (length nnus-group--rows))
+         (unread (cl-loop for row in nnus-group--rows
+                          sum (nnus-group-row-unread row)))
+         (marked (if nnus-group--process-marks
+                     (hash-table-count nnus-group--process-marks)
+                   0))
+         (action (if nnus-plugged
+                     (propertize "[Groups]"
+                                 'face 'nnus-header-line-action)
+                   (propertize "[Offline]" 'face 'nnus-ui-warning)))
+         (info (or nnus-group--filter-label "subscribed"))
+         (extras nil))
+    (when (bound-and-true-p nnus-topic-mode)
+      (push "topics" extras))
+    (when (> marked 0)
+      (push (propertize (format "#%d marked" marked)
+                        'face 'nnus-ui-warning)
+            extras))
+    (when (and nnus-group--status
+               (not (string-empty-p nnus-group--status)))
+      (push (propertize nnus-group--status 'face 'nnus-ui-info)
+            extras))
+    (nnus-render-header-line
+     action info
+     (when extras (mapconcat #'identity (nreverse extras) " · "))
+     (format "%d unread · %d groups" unread count)
+     (window-body-width))))
+
+(defun nnus-group--sync-header-line ()
+  "Sync buffer-local `header-line-format' with `nnus-ui-use-header-line'."
+  (setq-local header-line-format
+              (when nnus-ui-use-header-line
+                '(:eval (nnus-group--render-header-line)))))
+
 (defun nnus-group--render (_width)
   "Render `*nnus-group*' as a TextUI top-level frame list."
-  (list
-   (list :type :text
-         :value (nnus-group--header-text)
-         :wrap 'greedy
-         :align 'left)
-   (list :type 'nnus-window-newline)
-   (list :type 'nnus-group-rows
-         :rows nnus-group--rows
-         :show-desc nnus-group-show-descriptions
-         :process-marks nnus-group--process-marks
-         :formatter nnus-group-rows-formatter)))
+  (nnus-group--sync-header-line)
+  (let ((rows-block
+         (list :type 'nnus-group-rows
+               :rows nnus-group--rows
+               :show-desc nnus-group-show-descriptions
+               :process-marks nnus-group--process-marks
+               :formatter nnus-group-rows-formatter)))
+    (if nnus-ui-use-header-line
+        (list rows-block)
+      (list
+       (list :type :text
+             :value (nnus-group--header-text)
+             :wrap 'greedy
+             :align 'left)
+       (list :type 'nnus-window-newline)
+       rows-block))))
 
 (defun nnus-group--rebuild-index (rows)
   "Build a `gid' hash table index over ROWS."
@@ -1257,16 +1373,19 @@ articles."
 (defun nnus-group-suspend ()
   "Suspend nnus without closing `*nnus-group*'."
   (interactive)
+  (run-hooks 'nnus-before-exit-hook)
   (nnus-window-suspend))
 
 (defun nnus-group-exit ()
   "Quit nnus, close all nnus buffers, and restore prior windows."
   (interactive)
+  (run-hooks 'nnus-before-exit-hook)
   (nnus-window-quit))
 
 (defun nnus-group-quit ()
   "Quit nnus immediately and restore prior windows."
   (interactive)
+  (run-hooks 'nnus-before-exit-hook)
   (nnus-window-quit))
 
 (defun nnus-group-reload (&optional keep-gid)
@@ -2174,6 +2293,9 @@ blocking Emacs."
               ((equal state "done")
                (setq nnus-group--status nil)
                (nnus-window-request-refresh buf)
+               (run-hook-with-args 'nnus-after-sync-functions
+                                   (plist-get payload :server)
+                                   payload)
                (when (member kind '("feed-poll" "expunge"))
                  (run-at-time
                   0 nil #'nnus-group--reload-async buf)))
@@ -2367,6 +2489,8 @@ blocking Emacs."
   "Major mode for browsing newsgroups and folders in nnus."
   (setq-local truncate-lines t)
   (setq-local cursor-type 'bar)
+  (nnus-render-activate-theme-sync)
+  (nnus-group--sync-header-line)
   (setq-local nnus-window-capture-anchor-function
               #'nnus-group--capture-anchor)
   (setq-local nnus-window-restore-anchor-function

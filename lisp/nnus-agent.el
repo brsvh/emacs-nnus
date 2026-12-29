@@ -30,6 +30,7 @@
 (require 'nnus-faces)
 (require 'nnus-group)
 (require 'nnus-ipc)
+(require 'nnus-render)
 (require 'nnus-server)
 (require 'nnus-summary)
 (require 'nnus-util)
@@ -417,8 +418,8 @@ With prefix argument ALL, fetch all unfetched articles in the view."
         (format "r:%dd u:%dd E:%dd f:%dd" rd ud ew fg)
       (format "r:%dd u:%dd E:%dd" rd ud ew))))
 
-(defun nnus-category--format-row (cat)
-  "Format category plist CAT into a single propertized line."
+(defun nnus-category--format-row (cat width)
+  "Format category plist CAT into a single aligned line for WIDTH."
   (let* ((name (or (plist-get cat :name) "default"))
          (fetch-s (nnus-category--format-fetch cat))
          (exp-s (nnus-category--format-expire cat))
@@ -434,28 +435,45 @@ With prefix argument ALL, fetch all unfetched articles in the view."
                                       (string-join
                                        (seq-take glist 3) ", "))
                             ""))))
-         (line (format "  %-14s  %-22s  %-22s  %s"
-                       (truncate-string-to-width name 14 nil nil t)
-                       (truncate-string-to-width fetch-s 22 nil nil t)
-                       (truncate-string-to-width exp-s 22 nil nil t)
-                       gtext)))
+         (w (max 56 (or width 80)))
+         (fetch-col 18)
+         (exp-col 40)
+         (grp-col 62)
+         (gmax (max 10 (- w grp-col 1)))
+         (line (concat
+                "  "
+                (nnus-render-fit-width name 14)
+                (nnus-render-align-spacer fetch-col)
+                (nnus-render-fit-width fetch-s 20)
+                (nnus-render-align-spacer exp-col)
+                (nnus-render-fit-width exp-s 20)
+                (nnus-render-align-spacer grp-col)
+                (nnus-render-fit-width gtext gmax))))
     (propertize line
                 'nnus-category name
                 'face (if (equal name "default")
                           'nnus-group-empty
                         'nnus-group-unread))))
 
-(defun nnus-category--rows-layout (widget _width)
-  "Return rendered lines for the `*nnus-category*' block WIDGET."
-  (let ((rows (widget-get widget :rows)))
+(defun nnus-category--rows-layout (widget width)
+  "Return rendered lines for the `*nnus-category*' block WIDGET at WIDTH."
+  (let ((rows (widget-get widget :rows))
+        (w (max 56 (or width 80))))
     (if (or (null rows) (= (length rows) 0))
         (propertize "  (no Agent categories)\n"
                     'face 'nnus-group-empty)
-      (concat
-       (mapconcat #'nnus-category--format-row
-                  (if (vectorp rows) (append rows nil) rows)
-                  "\n")
-       "\n"))))
+      (let* ((hdr (propertize
+                   (concat
+                    "  Category"
+                    (nnus-render-align-spacer 18) "Fetch"
+                    (nnus-render-align-spacer 40) "Expiry"
+                    (nnus-render-align-spacer 62) "Groups\n")
+                   'face 'nnus-ui-muted))
+             (body (mapconcat
+                    (lambda (cat) (nnus-category--format-row cat w))
+                    (if (vectorp rows) (append rows nil) rows)
+                    "\n")))
+        (concat hdr body "\n")))))
 
 (define-widget 'nnus-category-rows 'default
   "Top-level block widget rendering `*nnus-category*' rows."
@@ -463,7 +481,7 @@ With prefix argument ALL, fetch all unfetched articles in the view."
   :textui-attach #'nnus-window-block-attach)
 
 (defun nnus-category--header ()
-  "Build the header string for `*nnus-category*'."
+  "Build the classic header string for `*nnus-category*'."
   (let* ((status (if nnus-plugged "plugged" "UNPLUGGED"))
          (cov (if nnus-agent--covered-servers
                   (string-join nnus-agent--covered-servers ", ")
@@ -474,16 +492,42 @@ With prefix argument ALL, fetch all unfetched articles in the view."
       status cov)
      'face 'nnus-header)))
 
+(defun nnus-category--render-header-line ()
+  "Return the sticky four-zone `header-line-format' for Agent categories."
+  (let* ((action (if nnus-plugged
+                     (propertize "[Agent]"
+                                 'face 'nnus-header-line-action)
+                   (propertize "[Offline]" 'face 'nnus-ui-warning)))
+         (cov (if nnus-agent--covered-servers
+                  (format "covered: %s"
+                          (string-join nnus-agent--covered-servers ", "))
+                "covered: all online"))
+         (cnt (length (or nnus-category--rows []))))
+    (nnus-render-header-line
+     action "Categories" cov
+     (format "%d categories" cnt)
+     (window-body-width))))
+
+(defun nnus-category--sync-header-line ()
+  "Sync `*nnus-category*' `header-line-format' with `nnus-ui-use-header-line'."
+  (setq-local header-line-format
+              (when nnus-ui-use-header-line
+                '(:eval (nnus-category--render-header-line)))))
+
 (defun nnus-category--render (_width)
   "Render `*nnus-category*' as a TextUI top-level frame list."
-  (list
-   (list :type :text
-         :value (nnus-category--header)
-         :wrap 'greedy
-         :align 'left)
-   (list :type 'nnus-window-newline)
-   (list :type 'nnus-category-rows
-         :rows (or nnus-category--rows []))))
+  (nnus-category--sync-header-line)
+  (let ((rows-block (list :type 'nnus-category-rows
+                          :rows (or nnus-category--rows []))))
+    (if nnus-ui-use-header-line
+        (list rows-block)
+      (list
+       (list :type :text
+             :value (nnus-category--header)
+             :wrap 'greedy
+             :align 'left)
+       (list :type 'nnus-window-newline)
+       rows-block))))
 
 (defun nnus-category--goto-first ()
   "Move point to the first category row if any exists."
@@ -737,6 +781,8 @@ With prefix argument ALL, fetch all unfetched articles in the view."
   "Major mode for viewing and editing declarative Agent categories."
   (setq-local truncate-lines t)
   (setq-local cursor-type 'bar)
+  (nnus-render-activate-theme-sync)
+  (nnus-category--sync-header-line)
   (setq-local nnus-window-capture-anchor-function
               #'nnus-category--name-at-point)
   (setq-local nnus-window-restore-anchor-function
