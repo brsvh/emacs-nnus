@@ -270,5 +270,47 @@
           (ignore-errors (delete-directory dir t))
           (setq display-buffer-alist orig-alist))))))
 
+(ert-deftest nnus-category-sticky-header-line-and-tabular-layout-p ()
+  "Verify `*nnus-category*' sticky header-line and aligned columns."
+  (let ((orig-alist display-buffer-alist)
+        (nnus-window--saved-config nil))
+    (cl-letf (((symbol-function 'nnus-ipc-ensure-connection)
+               (lambda () 'fake))
+              ((symbol-function 'nnus-ipc-connected-p) (lambda () t))
+              ((symbol-function 'nnus-ipc-call)
+               (lambda (_method &optional _params _blob _timeout)
+                 (cons
+                  (list :plugged t
+                        :covered_servers ["gmane"]
+                        :categories
+                        (vector
+                         (list :name "default" :fetch_mode "recent"
+                               :recent_count 200 :expire_read_days 7
+                               :expire_unread_days 30
+                               :expirable_wait_days 7
+                               :forget_after_days 0 :groups [])
+                         (list :name "vip" :fetch_mode "all"
+                               :expire_read_days 30
+                               :expire_unread_days 90
+                               :expirable_wait_days 14
+                               :forget_after_days 0
+                               :groups ["gmane.emacs.devel"])))
+                  ""))))
+      (unwind-protect
+          (let ((cbuf (nnus-enter-category-buffer)))
+            (with-current-buffer cbuf
+              (should (consp header-line-format))
+              (let ((hl (nnus-category--render-header-line)))
+                (should (string-match-p "\\[Agent\\]" hl))
+                (should (string-match-p "2 categories" hl)))
+              (let ((txt (buffer-substring-no-properties
+                          (point-min) (point-max))))
+                (should (string-match-p "Category" txt))
+                (should (string-match-p "vip" txt))
+                (should-not (string-match-p "(a/c/k/p/g/e/l/q)" txt)))))
+        (setq display-buffer-alist orig-alist)
+        (when (get-buffer nnus-category-buffer-name)
+          (kill-buffer nnus-category-buffer-name))))))
+
 (provide 'nnus-agent-tests)
 ;;; nnus-agent-tests.el ends here

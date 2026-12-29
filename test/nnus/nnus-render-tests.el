@@ -198,5 +198,15 @@
             'nnus-ui-glyph-style 'invalid-style)
    :type 'user-error))
 
+(ert-deftest nnus-render-header-line-latency-budget-p ()
+  "Verify 4-zone `nnus-render-header-line' stays well under 0.5 ms/call."
+  (let ((t0 (float-time)))
+    (dotimes (_ 100)
+      (nnus-render-header-line
+       "[Summary]" "gmane.emacs.devel" "local-inn · +3 new"
+       "42/1200 unread · 15/1200" 80))
+    (let ((avg-ms (/ (* 1000.0 (- (float-time) t0)) 100.0)))
+      (should (< avg-ms 0.5)))))
+
 (provide 'nnus-render-tests)
 ;;; nnus-render-tests.el ends here

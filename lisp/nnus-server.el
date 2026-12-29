@@ -267,10 +267,10 @@ server to persistent."
   (nnus-render-glyph
    (pcase state
      ("opened" 'server-open)
-     ("opening" 'server-offline)
+     ("opening" 'server-opening)
      ("offline" 'server-offline)
      ("denied" 'server-denied)
-     ("error" 'server-denied)
+     ("error" 'server-error)
      (_ 'server-closed))
    gtbl))
 

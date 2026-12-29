@@ -305,7 +305,7 @@ currently equals EXPECTED."
   (nnus-render-glyph
    (pcase kind
      (0 'proto-nntp)
-     (1 'proto-maildir)
+     (1 'proto-mail)
      (2 'proto-feed)
      (3 'proto-search)
      (_ 'proto-local))
@@ -346,7 +346,7 @@ TOPIC-OWNER is the owning topic ID.  Returns `(LINE . SPAN)'."
          (mark-ch (cond (proc-p "#")
                         ((> ticked 0)
                          (if classic-p "*"
-                           (nnus-render-glyph 'mark-ticked)))
+                           (nnus-render-glyph 'ticked)))
                         (t " ")))
          (mark-face (cond (proc-p 'nnus-group-process)
                           ((> ticked 0) 'nnus-group-ticked)

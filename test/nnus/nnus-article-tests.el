@@ -1708,5 +1708,86 @@
       (when (get-buffer out-name)
         (kill-buffer out-name)))))
 
+(ert-deftest nnus-article-card-pills-quote-threshold-and-hooks-p ()
+  "Verify header cards, ordered headers, pills, quote threshold, hooks."
+  (let* ((orig-alist display-buffer-alist)
+         (nnus-window--saved-config nil)
+         (nnus-article-visible-headers '("Date" "Subject" "From"))
+         (nnus-article-header-style 'card)
+         (nnus-article-quote-fold-lines 8)
+         (nnus-article-default-wash '(header-attachments emphasize))
+         (prepared 0)
+         (nnus-article-prepare-hook
+          (list (lambda () (setq prepared (1+ prepared)))))
+         (sum (generate-new-buffer "*nnus-art-card-sum*"))
+         (short-q "> a\n> b\n> c\n")
+         (long-q "> 1\n> 2\n> 3\n> 4\n> 5\n> 6\n> 7\n> 8\n> 9\n")
+         (b1 (encode-coding-string "Hello *world*\n" 'utf-8-unix))
+         (b2 (encode-coding-string short-q 'utf-8-unix))
+         (b3 (encode-coding-string long-q 'utf-8-unix))
+         (blob (concat b1 b2 b3)))
+    (unwind-protect
+        (cl-letf (((symbol-function 'nnus-ipc-call)
+                   (lambda (method _params &rest _)
+                     (should (equal method "article.get"))
+                     (cons
+                      (list :article_id 99
+                            :state 2
+                            :mime_class nnus-mime-class-attachment
+                            :date_epoch 1767000000
+                            :headers [["From" "Alice <a@ex>"]
+                                      ["X-Noise" "hidden"]
+                                      ["Subject" "Card Test"]
+                                      ["Date" "Mon, 29 Dec 2025"]]
+                            :parts
+                            (vector
+                             (list :id 1 :kind "text" :mime "text/plain"
+                                   :fold :false :bytes (string-bytes b1)
+                                   :lines 1
+                                   :blob (vector 0 (string-bytes b1)))
+                             (list :id 2 :kind "quote" :mime "text/plain"
+                                   :depth 1 :fold t
+                                   :bytes (string-bytes b2) :lines 3
+                                   :blob (vector (string-bytes b1)
+                                                 (string-bytes b2)))
+                             (list :id 3 :kind "quote" :mime "text/plain"
+                                   :depth 2 :fold t
+                                   :bytes (string-bytes b3) :lines 9
+                                   :blob (vector (+ (string-bytes b1)
+                                                    (string-bytes b2))
+                                                 (string-bytes b3)))
+                             (list :id 4 :kind "attachment"
+                                   :mime "application/pdf"
+                                   :name "report.pdf"
+                                   :bytes 2097152)))
+                      blob))))
+          (nnus-article-display sum 99 :sync t :select nil)
+          (should (= prepared 1))
+          (let ((abuf (get-buffer nnus-article-buffer-name)))
+            (should (buffer-live-p abuf))
+            (with-current-buffer abuf
+              (should (consp header-line-format))
+              (let ((hl (nnus-article--render-header-line)))
+                (should (string-match-p "\\[Article\\]" hl))
+                (should (string-match-p "Card Test" hl))
+                (should (string-match-p "1 att" hl)))
+              (let ((txt (buffer-substring-no-properties
+                          (point-min) (point-max))))
+                ;; Ordered visible headers exclude X-Noise and keep order.
+                (should-not (string-match-p "X-Noise" txt))
+                (should (< (string-match "Date:" txt)
+                           (string-match "Subject:" txt)))
+                (should (< (string-match "Subject:" txt)
+                           (string-match "From:" txt)))
+                ;; Attachment header pill shows human-readable MiB.
+                (should (string-match-p
+                         "\\[#4 report\\.pdf (2\\.0 MiB)\\]" txt))
+                ;; Short quote (< 8 lines) stays expanded; 9-line folds.
+                (should (string-match-p "> c" txt))
+                (should (string-match-p "\\[\\+9 quoted lines" txt))))))
+      (nnus-article-close)
+      (when (buffer-live-p sum) (kill-buffer sum))
+      (setq display-buffer-alist orig-alist))))
+
 (provide 'nnus-article-tests)
 ;;; nnus-article-tests.el ends here

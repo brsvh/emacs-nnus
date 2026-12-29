@@ -7,7 +7,45 @@ This file describes user-visible changes in nnus, organized by
 component.  See the manual '(nnus)' for configuration and Lisp
 interfaces.
 
-* Changes in nnus 0.4.0 (Unreleased)
+* Changes in nnus 0.4.0
+
+** Emacs frontend (nnus.el)
+
+*** Modern native TextUI interface and sticky four-zone header-line.
+Enabled a sticky four-zone `header-line-format` across all seven views
+(`*nnus-group*`, `*nnus-server*`, `*nnus-browse*`, `*nnus-summary*`,
+`*nnus-article*`, `*nnus-category*`, and search views) controlled by
+`nnus-ui-use-header-line` (default `t`), removing duplicated in-buffer
+titles and key-hint clutter while preserving a classic fallback.
+
+*** Zero-hard-dependency pre-cached tri-mode glyphs and MIME badges.
+Added `lisp/nnus-render.el` with pre-cached `'unicode` (GUI default),
+`'ascii` (TTY default), and optional soft `'nerd-icons` glyph tables
+(`nnus-ui-glyph-style`) while keeping `Package-Requires` strictly
+`((emacs "30.1") (textui "0.9.0"))`.  Summary rows now render
+O(1) pre-cached `article.mime_class` visual badges (attachment, patch,
+signed, encrypted), and Group rows render protocol micro-badges.
+
+*** Declarative layouts, Article header cards, and public hooks.
+Added `nnus-summary-columns` (`'modern` default, `'classic`, or custom
+column list), `nnus-summary-date-style` (`'smart`, `'relative`,
+`'iso`, `'custom`), `nnus-summary-author-style`,
+`nnus-summary-thread-guide-style`, `nnus-summary-scroll-margin`
+(default `2`), `nnus-group-columns`, `nnus-article-visible-headers`,
+`nnus-article-header-style` (`'card` default with theme-derived
+`nnus-ui-surface-tint` via `color-blend`),
+`nnus-article-quote-fold-lines` (default `8`),
+`nnus-article-default-wash`, human-readable attachment pills, eight
+theme-neutral semantic UI faces, differentiated `nnus-article-quote-1`
+through `-3` faces, and public hooks `nnus-article-prepare-hook`,
+`nnus-after-sync-functions`, and `nnus-before-exit-hook`.
+
+*** Modularize Summary frontend and large Rust engine modules.
+Split `lisp/nnus-summary.el` into an acyclic four-module DAG
+(`nnus-summary-core.el`, `nnus-summary-marks.el`,
+`nnus-summary-ops.el`, `nnus-summary.el`) with zero cross-file
+private references, and split large Rust snapshot, view, and sync
+transfer modules into modern `foo.rs + foo/*.rs` submodule trees.
 
 ** IPC protocol and CLI (nnusd / nnusctl)
 

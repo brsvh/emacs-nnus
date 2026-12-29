@@ -1510,6 +1510,14 @@
                           (point-min) (point-max))))
                 (should (string-match-p "Article #1  @" txt))
                 (should (string-match-p "Article #2  \\+ S" txt)))
+              ;; Explicit Unicode style renders pre-cached glyphs.
+              (let ((nnus-ui-glyph-style 'unicode))
+                (nnus-summary-refresh-buffer buf)
+                (let ((txt (buffer-substring-no-properties
+                            (point-min) (point-max))))
+                  (should (string-match-p "^●" txt))
+                  (should (string-match-p "Article #1  📎" txt))
+                  (should (string-match-p "Article #2  ± ✓" txt))))
               ;; Moving into bottom scroll margin triggers lookahead scroll.
               (let ((init-start nnus-summary-start-index)
                     (page-h (nnus-summary-page-height)))

@@ -29,15 +29,24 @@ a negative prefix @minus{}@var{n} loads the @var{n} oldest; @kbd{C-u}
 includes already-read articles.  When a group has zero unread or
 ticked articles, all cached articles become candidates automatically.
 
-  Ten user options customize Summary entry, layout, and paging:
+  Summary display, columns, dates, authors, thread guides, scrolling,
+and paging are controlled by @code{nnus-summary-columns} (default
+@code{modern} with inline @code{mime_class} badges, @code{classic}, or
+a custom list), @code{nnus-summary-date-style} (default @code{smart}),
+@code{nnus-summary-date-format}, @code{nnus-summary-author-style},
+@code{nnus-summary-thread-guide-style},
+@code{nnus-summary-scroll-margin} (default @code{2} rows),
 @code{nnus-summary-large-group-threshold},
 @code{nnus-summary-large-ephemeral-threshold},
 @code{nnus-summary-default-mode}, @code{nnus-summary-default-sort},
-@code{nnus-summary-date-format}, @code{nnus-summary-goto-unread},
-@code{nnus-summary-confirm-catchup},
+@code{nnus-summary-goto-unread}, @code{nnus-summary-confirm-catchup},
 @code{nnus-summary-process-mark-toggle},
 @code{nnus-summary-auto-select-first}, and
-@code{nnus-summary-end-of-article-action} (@pxref{UserOpts}).
+@code{nnus-summary-end-of-article-action} (@pxref{UserOpts}).  Visual
+theme adaptation and tri-mode glyphs (@code{unicode}, @code{ascii}, or
+optional soft @code{nerd-icons}) are governed by
+@code{nnus-ui-glyph-style}, @code{nnus-ui-use-header-line}, and
+@code{nnus-ui-surface-tint}.
 
   When background sync inserts new articles while
 @samp{*nnus-summary*} is open, @command{nnusd} keeps the previous
@@ -457,10 +466,18 @@ soft-wrap to window width inside @code{:textui-layout} via
 parts start folded behind clickable buttons, and inline images load
 via @file{stage/} files when available.
 
-  The @code{nnus-article-*} options control buttonization, quote
-folding, inline size limits, image height, @code{truncate-lines}, date
-formats, verbose headers, emphasis, and proportional @acronym{HTML}
-fonts (@pxref{UserOpts}).
+  The @code{nnus-article-*} options control header cards
+(@code{nnus-article-header-style}, default @code{card}), ordered
+visible headers (@code{nnus-article-visible-headers}), quote-fold line
+thresholds (@code{nnus-article-quote-fold-lines}, default @code{8}),
+default wash transforms (@code{nnus-article-default-wash}),
+buttonization, inline size limits, image height,
+@code{truncate-lines}, date formats, verbose headers, emphasis, and
+proportional @acronym{HTML} fonts (@pxref{UserOpts}).  Attachment
+summary pills display human-readable sizes styled with
+@code{nnus-article-attachment-pill}, and
+@code{nnus-article-prepare-hook} runs in @samp{*nnus-article*} after
+each render.
 
   Keys unbound in @code{nnus-article-mode} delegate automatically to
 @samp{*nnus-summary*} (@code{nnus-article-read-summary-keys}),

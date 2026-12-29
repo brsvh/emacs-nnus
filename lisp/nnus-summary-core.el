@@ -734,13 +734,13 @@ GTBL."
                      (t 'nnus-summary-mark))))
           (list (concat c1 c2 c3) face face face))
       (let ((c1 (cond
-                 (sparse "?")
-                 (ticked (nnus-render-glyph 'mark-ticked gtbl))
-                 (dormant (nnus-render-glyph 'mark-dormant gtbl))
-                 (exp (nnus-render-glyph 'mark-expirable gtbl))
-                 (killed (nnus-render-glyph 'mark-killed gtbl))
-                 (unread (nnus-render-glyph 'mark-unread gtbl))
-                 (t (nnus-render-glyph 'mark-read gtbl))))
+                 (sparse (nnus-render-glyph 'sparse gtbl))
+                 (ticked (nnus-render-glyph 'ticked gtbl))
+                 (dormant (nnus-render-glyph 'dormant gtbl))
+                 (exp (nnus-render-glyph 'expirable gtbl))
+                 (killed (nnus-render-glyph 'killed gtbl))
+                 (unread (nnus-render-glyph 'unread gtbl))
+                 (t (nnus-render-glyph 'read gtbl))))
             (f1 (cond
                  (sparse 'nnus-summary-sparse)
                  (ticked 'nnus-summary-ticked)
@@ -750,10 +750,10 @@ GTBL."
                  (unread 'nnus-ui-accent)
                  (t 'nnus-summary-read)))
             (c2 (cond
-                 (replied (nnus-render-glyph 'mark-replied gtbl))
-                 (forwarded (nnus-render-glyph 'mark-forwarded gtbl))
-                 (saved "S")
-                 (unseen "·")
+                 (replied (nnus-render-glyph 'replied gtbl))
+                 (forwarded (nnus-render-glyph 'forwarded gtbl))
+                 (saved (nnus-render-glyph 'saved gtbl))
+                 (unseen (nnus-render-glyph 'unseen gtbl))
                  (t " ")))
             (f2 (cond
                  (replied 'nnus-ui-positive)
@@ -762,9 +762,9 @@ GTBL."
                  (unseen 'nnus-ui-info)
                  (t 'nnus-summary-mark)))
             (c3 (cond
-                 (proc (nnus-render-glyph 'mark-process gtbl))
-                 (persist (nnus-render-glyph 'mark-persistent gtbl))
-                 (download (nnus-render-glyph 'mark-download gtbl))
+                 (proc (nnus-render-glyph 'process gtbl))
+                 (persist (nnus-render-glyph 'persistent gtbl))
+                 (download (nnus-render-glyph 'downloadable gtbl))
                  (t " ")))
             (f3 (cond
                  (proc 'nnus-ui-warning)
@@ -916,7 +916,7 @@ OFFSET is the buffer-relative start offset of the row.  Returns
                                    "[+] "
                                  (concat
                                   (nnus-render-glyph
-                                   'thread-collapsed gtbl)
+                                   'thread-folded gtbl)
                                   " "))
                              ""))
                   (prefix (if (string-empty-p col-pfx)

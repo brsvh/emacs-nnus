@@ -1525,9 +1525,12 @@ rendering succeeds."
   "Close `*nnus-article*' and remove its dedicated role window."
   (let ((awin (nnus-window-find-role 'article))
         (abuf (get-buffer nnus-article-buffer-name)))
-    (when (and (window-live-p awin)
-               (> (length (window-list nil 'no-minibuf)) 1))
+    (cond
+     ((and (window-live-p awin)
+           (> (length (window-list nil 'no-minibuf)) 1))
       (delete-window awin))
+     ((window-live-p awin)
+      (set-window-parameter awin 'nnus-role nil)))
     (when (buffer-live-p abuf)
       (kill-buffer abuf))))
 

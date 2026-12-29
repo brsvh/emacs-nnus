@@ -622,5 +622,47 @@
         (when (get-buffer nnus-browse-buffer-name)
           (kill-buffer nnus-browse-buffer-name))))))
 
+(ert-deftest nnus-server-and-browse-sticky-header-lines-p ()
+  "Verify sticky four-zone header-lines on `*nnus-server*' and browse."
+  (let ((orig-alist display-buffer-alist)
+        (nnus-window--saved-config nil)
+        (nnus-ui-glyph-style 'ascii))
+    (cl-letf (((symbol-function 'nnus-ipc-ensure-connection)
+               (lambda () 'fake))
+              ((symbol-function 'nnus-ipc-connected-p) (lambda () t))
+              ((symbol-function 'nnus-ipc-call)
+               (lambda (method &optional _params _blob _timeout)
+                 (pcase method
+                   ("server.list"
+                    (cons (list :rows
+                                [[1 "local" "local" "opened" 2 nil nil nil]
+                                 [2 "nntp" "gmane" "closed" 10 nil nil nil]])
+                          ""))
+                   ("server.browse"
+                    (cons (list :server_id 2 :server "gmane"
+                                :total 2 :offset 0
+                                :rows [["gmane.a" "y" 1 5 5 3 "Desc A"]])
+                          ""))
+                   (_ (cons nil ""))))))
+      (unwind-protect
+          (let ((sbuf (nnus-group-enter-server-mode)))
+            (with-current-buffer sbuf
+              (should (consp header-line-format))
+              (let ((hl (nnus-server--render-header-line)))
+                (should (string-match-p "\\[Servers\\]" hl))
+                (should (string-match-p "1 open" hl)))
+              (should-not (string-match-p "RET browse" (buffer-string))))
+            (let ((bbuf (nnus-browse-open 2 nil nil 'server)))
+              (with-current-buffer bbuf
+                (should (consp header-line-format))
+                (let ((hl (nnus-browse--render-header-line)))
+                  (should (string-match-p "\\[Browse\\]" hl))
+                  (should (string-match-p "gmane" hl)))
+                (should-not (string-match-p "u sub" (buffer-string))))))
+        (setq display-buffer-alist orig-alist)
+        (dolist (name (list nnus-server-buffer-name
+                            nnus-browse-buffer-name))
+          (when (get-buffer name) (kill-buffer name)))))))
+
 (provide 'nnus-server-tests)
 ;;; nnus-server-tests.el ends here

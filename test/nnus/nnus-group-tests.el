@@ -682,5 +682,57 @@
         (when (get-buffer nnus-group-buffer-name)
           (kill-buffer nnus-group-buffer-name))))))
 
+(ert-deftest nnus-group-modern-ui-header-line-and-hooks-p ()
+  "Verify Group columns, protocol badges, sticky header-line, and hooks."
+  (let* ((orig-alist display-buffer-alist)
+         (nnus-window--saved-config nil)
+         (nnus-ui-glyph-style 'ascii)
+         (rows (list (vector 1 3 5 0 20 "comp.lang.lisp" "y" 0 nil 0 "Lisp")
+                     (vector 2 3 2 1 10 "INBOX" nil 1 nil 1 "Mail")
+                     (vector 3 3 1 0 3 "planet-emacs" nil 2 nil 2 "Feed")))
+         (sync-events nil)
+         (exit-count 0)
+         (nnus-after-sync-functions
+          (list (lambda (srv payload)
+                  (push (cons srv payload) sync-events))))
+         (nnus-before-exit-hook
+          (list (lambda () (setq exit-count (1+ exit-count))))))
+    (cl-letf (((symbol-function 'nnus-ipc-ensure-connection)
+               (lambda () 'fake))
+              ((symbol-function 'nnus-ipc-connected-p) (lambda () t))
+              ((symbol-function 'nnus-ipc-call)
+               (nnus-group-test--fake-call rows))
+              ((symbol-function 'nnus-agent-sync-state) #'ignore))
+      (unwind-protect
+          (let ((buf (nnus-group-open t)))
+            (with-current-buffer buf
+              (should (consp header-line-format))
+              (let ((hl (nnus-group--render-header-line)))
+                (should (string-match-p "\\[Groups\\]" hl))
+                (should (string-match-p "8 unread" hl)))
+              (let ((txt (buffer-substring-no-properties
+                          (point-min) (point-max))))
+                (should (string-match-p "N comp\\.lang\\.lisp" txt))
+                (should (string-match-p "M INBOX" txt))
+                (should (string-match-p "F planet-emacs" txt)))
+              ;; Classic preset omits protocol badges and adds header.
+              (let ((nnus-ui-use-header-line nil)
+                    (nnus-group-columns 'classic))
+                (textui-refresh buf)
+                (should (null header-line-format))
+                (should (string-match-p "Groups" (buffer-string))))
+              ;; Sync completion fires `nnus-after-sync-functions'.
+              (nnus-group--handle-event
+               "job.state"
+               '(:job 7 :kind "sync" :server "local" :state "done"))
+              (should (= (length sync-events) 1))
+              (should (equal (caar sync-events) "local"))
+              ;; Exiting fires `nnus-before-exit-hook'.
+              (nnus-group-exit)
+              (should (= exit-count 1))))
+        (setq display-buffer-alist orig-alist)
+        (when (get-buffer nnus-group-buffer-name)
+          (kill-buffer nnus-group-buffer-name))))))
+
 (provide 'nnus-group-tests)
 ;;; nnus-group-tests.el ends here

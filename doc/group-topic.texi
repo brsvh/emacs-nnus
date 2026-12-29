@@ -13,11 +13,16 @@ configuration, and opens @samp{*nnus-group*} in
 subscribed groups up to @code{nnus-group-default-level} (default
 @code{5}) appear, including read groups.
 
-  Five user options configure group display, sorting, and layout:
-@code{nnus-group-default-level}, @code{nnus-group-show-descriptions},
-@code{nnus-group-default-sort} (default @code{alphabet}),
-@code{nnus-group-confirm-clear-data}, and
-@code{nnus-window-group-width} (@pxref{UserOpts}).
+  Six user options configure group display, sorting, and layout:
+@code{nnus-group-columns} (default @code{modern}, with protocol
+micro-badges, or @code{classic}), @code{nnus-group-default-level},
+@code{nnus-group-show-descriptions}, @code{nnus-group-default-sort}
+(default @code{alphabet}), @code{nnus-group-confirm-clear-data}, and
+@code{nnus-window-group-width} (@pxref{UserOpts}).  When
+@code{nnus-ui-use-header-line} is non-@code{nil} (the default),
+@samp{*nnus-group*}, @samp{*nnus-server*}, @samp{*nnus-browse*}, and
+@samp{*nnus-category*} display a sticky four-zone
+@code{header-line-format}.
 
 @cindex group navigation
   Cursor movement commands in @samp{*nnus-group*} move point without
