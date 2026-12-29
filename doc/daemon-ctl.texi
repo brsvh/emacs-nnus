@@ -1,7 +1,7 @@
 @c Copyright (C) 2026 Bingshan Chang <chang@@bingshan.org>.
 @c Included by doc/nnus.texi: Invoking nnusd and nnusctl.
 
-@node Invoking nnusd
+@node nnusd
 @chapter Invoking @command{nnusd}
 @cindex nnusd, invoking
 @cindex daemon lifecycle
@@ -24,11 +24,11 @@ disabled and payloads up to 64 MiB transfer in-band without ever
 falling back to @file{/tmp}.
 
 @menu
-* nnusd Command-Line Options::  Options accepted by @command{nnusd}.
-* nnusd Runtime and Signals::   Concurrency, signals, systemd.
+* nnusd Options: DaemonOpt.      Command-line flags for nnusd.
+* nnusd Runtime: DaemonRun.      Concurrency, signals, and systemd.
 @end menu
 
-@node nnusd Command-Line Options
+@node DaemonOpt
 @section @command{nnusd} Command-Line Options
 @cindex command-line options, nnusd
 
@@ -70,7 +70,7 @@ Display usage information and exit.
 Output version information and exit.
 @end table
 
-@node nnusd Runtime and Signals
+@node DaemonRun
 @section Concurrency, Signals, Exit Status, and @command{systemd}
 @cindex exit status, nnusd
 @cindex signals, nnusd
@@ -130,7 +130,7 @@ RestartSec=2
 WantedBy=default.target
 @end example
 
-@node Invoking nnusctl
+@node nnusctl
 @chapter Invoking @command{nnusctl}
 @cindex nnusctl, invoking
 @cindex exit status, nnusctl

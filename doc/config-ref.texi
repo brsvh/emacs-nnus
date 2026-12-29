@@ -1,7 +1,7 @@
 @c Copyright (C) 2026 Bingshan Chang <chang@@bingshan.org>.
 @c Included by doc/nnus.texi: config.toml and credential reference.
 
-@node Configuration and Credentials Reference
+@node Config
 @chapter Configuration and Credentials Reference
 @cindex config.toml reference
 @cindex credentials reference
@@ -22,13 +22,14 @@ resets optional periodic refresh timers.  See also
 @command{man 5 nnus-config}.
 
 @menu
-* General Configuration Section::     Global defaults and policies.
-* Agent Configuration Section::       Offline fetch and expiry.
-* Server Configuration Section::      Per-server transport settings.
-* Credential Provider Reference::     Pluggable auth and safety.
+* General Config: CfgGen.        Global defaults and policies.
+* Agent Config: CfgAgent.        Offline fetch and expiry categories.
+* Server Config: CfgSrv.         Per-server and feed definitions.
+* Credentials: CfgAuth.          Pluggable auth providers.
+* Config Validation: CfgRules.   Cross-key errors and advisories.
 @end menu
 
-@node General Configuration Section
+@node CfgGen
 @section The @code{[general]} Section
 @cindex general configuration
 @cindex refresh policies
@@ -114,7 +115,7 @@ Integer seconds (default @code{0}, disabled).  Periodic background
 @code{LIST ACTIVE} refresh interval for online non-denied servers.
 @end vtable
 
-@node Agent Configuration Section
+@node CfgAgent
 @section The @code{[agent]} and Category Sections
 @cindex Agent configuration
 @cindex expiry policy configuration
@@ -206,7 +207,7 @@ assigned to this category.
 @end table
 @end vtable
 
-@node Server Configuration Section
+@node CfgSrv
 @section The @code{[servers.@var{name}]} Section
 @cindex server configuration
 @cindex allow_insecure_auth
@@ -272,7 +273,7 @@ hosts and @code{"auto"} for remote hosts.
 
 @item read_only
 Optional boolean.  Defaults to @code{true} for @code{nntp},
-@code{rss}, and @code{smtp} servers, and @code{false} for writable
+@code{feed}, and @code{smtp} servers, and @code{false} for writable
 @code{imap} and @code{maildir} servers when omitted.  Setting
 @code{read_only = true} explicitly locks an @code{imap} or
 @code{maildir} server against write-back and folder mutations.
@@ -290,7 +291,7 @@ and @code{2} on remote servers).
 
 @item overview_depth
 Optional integer.  Per-server override of
-@code{general.default_overview_depth} (@code{0} = unlimited).
+@code{general.overview_depth} (@code{0} = unlimited).
 
 @item idle
 Optional boolean for @code{kind = "imap"} (default @code{true}).
@@ -310,7 +311,7 @@ and NAT timeout ceilings.
 
 @item auth
 Optional @code{[servers.@var{name}.auth]} table specifying the
-pluggable credential provider (@pxref{Credential Provider Reference}).
+pluggable credential provider (@pxref{CfgAuth}).
 @end vtable
 
 @subheading Declarative Feed Subscriptions (@code{[[feeds]]})
@@ -359,7 +360,7 @@ overrides for @code{idle_timeout_secs}, @code{io_timeout_secs},
 @code{background_auth}, @code{auto_sync_interval_secs}, and
 @code{auto_active_interval_secs}.
 
-@node Credential Provider Reference
+@node CfgAuth
 @section Credential Providers (@code{[servers.@var{name}.auth]})
 @cindex credential providers
 @cindex pass provider
@@ -419,3 +420,61 @@ sent: @code{"proactive"} (default for servers whose anonymous
 @code{LIST ACTIVE} hides full hierarchies) authenticates immediately
 after TLS upgrade, while @code{"on-demand"} authenticates only after
 receiving a @code{480} challenge.
+
+@node CfgRules
+@section Cross-Key Validation and Advisories
+@cindex configuration validation
+@cindex cross-key conflicts
+
+  @command{nnusd} and @command{nnusctl config check} validate
+@file{config.toml} against ten cross-key rules.  Hard errors reject
+loading immediately; advisories print structured warnings without
+blocking startup.
+
+@multitable @columnfractions .12 .46 .42
+@headitem Severity @tab Condition @tab Action
+@item Error
+@tab @code{kind = "maildir"} sets network keys (@code{host},
+@code{port}, @code{tls}, @code{compress}, @code{auth},
+@code{allow_insecure_auth}, @code{idle*}) or @code{body_storage}.
+@tab Rejects configuration; Maildir is mounted in place.
+@item Error
+@tab Non-@code{maildir} server sets @code{path}, @code{layout}, or
+@code{delete_mode}.
+@tab Rejects configuration; Maildir keys apply only to Maildir.
+@item Error
+@tab Non-@code{imap} server sets @code{idle}, @code{idle_mailboxes},
+or @code{idle_renew_secs}.
+@tab Rejects configuration; @code{IDLE} applies only to @code{imap}.
+@item Error
+@tab @code{kind = "feed"} sets @code{read_only = false}, or
+@code{mail_expiry_action = "move"} omits @code{mail_expiry_group}, or
+@code{mail_expiry_group} is set without @code{"move"}.
+@tab Rejects configuration.
+@item Error
+@tab @code{tls = "none"} with @code{auth} and
+@code{allow_insecure_auth = false}.
+@tab Rejects plaintext credential transmission.
+@item Warning
+@tab @code{kind = "nntp"} sets @code{read_only = false} or
+@code{body_storage = "maildir"}.
+@tab Warns that NNTP posting is inactive or Maildir adds inode cost.
+@item Warning
+@tab @code{mail_expiry_action != "keep"} when only read-only servers
+are configured.
+@tab Warns that mail expiry applies only to writable mail servers.
+@item Warning
+@tab @code{agent.covered_servers} lists an unknown, @code{maildir}, or
+@code{feed} server.
+@tab Warns that Agent prefetch skips non-network or missing servers.
+@item Warning
+@tab @code{background_auth = "anonymous"} with @code{auth} and
+@code{auto_sync_interval_secs > 0}, or remote feed
+@code{interval_secs < 900}.
+@tab Warns that periodic sync will skip auth or clamp to 900 s.
+@item Error
+@tab Invalid Emacs @code{defcustom} value set via Customize or
+@code{setopt}.
+@tab @code{:set} validator signals @code{user-error} and keeps prior
+value.
+@end multitable

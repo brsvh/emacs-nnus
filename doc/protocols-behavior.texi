@@ -2,128 +2,85 @@
 @c Included by doc/nnus.texi: External protocols, special behaviors,
 @c and intentional differences from GNU Emacs Gnus.
 
-@node NNTP Support
+@node Protocol
 @chapter External Protocols and NNTP Support
 @cindex external protocols
 @cindex NNTP support
 
-  Version @value{VERSION} of @code{nnus} implements an asynchronous,
-pipelined, strictly read-only @acronym{NNTP} client (@code{nnus-nntp}),
-a native incremental and writable @acronym{IMAP} client
-(@code{nnus-imap}), a token-preserving external and managed Maildir
-engine (@code{nnus-maildir}), an SSRF-hardened
+  Version @value{VERSION} provides an asynchronous read-only
+@acronym{NNTP} client (@code{nnus-nntp}), a native incremental and
+writable @acronym{IMAP} client (@code{nnus-imap}), a token-preserving
+Maildir engine (@code{nnus-maildir}), an SSRF-hardened
 @acronym{RSS}/Atom/@acronym{JSON} Feed client (@code{nnus-feed}), and
 tolerant @acronym{RFC} 5322 / @acronym{MIME} decoding
-(@code{nnus-mime}).  Outbound @code{smtp} transport is recognized in
-the configuration schema but is not yet active at runtime.
+(@code{nnus-mime}).  Outbound @code{smtp} transport is reserved in the
+configuration schema and is not yet active at runtime.
 
 @menu
-* Protocol RFC Compliance Matrix::  Implemented RFCs and boundaries.
-* NNTP Protocol Features::          Commands, TLS, auth, pooling.
-* NNTP Configuration::              Server config and credentials.
-* NNTP Command-Line Usage::         Testing, browsing, syncing.
-* NNTP Current Limitations::        Read-only scope and limits.
+* RFC Matrix: RFCs.              Standards compliance matrix.
+* NNTP Wire: NntpWire.           Read-only whitelist and pooling.
+* NNTP Config: NntpCfg.          NNTP server setup and credentials.
+* NNTP CLI: NntpCLI.             Testing, syncing, and fetching.
+* Limitations: NntpLim.          Current scope and limits.
 @end menu
 
-@node Protocol RFC Compliance Matrix
+@node RFCs
 @section Protocol and Format @acronym{RFC} Compliance Matrix
 @cindex RFC compliance matrix
 
-  The table below summarizes every internet standard implemented in
-the current release together with its exact enforcement boundaries:
+  The table below lists every internet standard implemented in
+@command{nnusd} together with its enforced scope:
 
-@table @code
+@multitable @columnfractions .26 .22 .52
+@headitem Standard @tab Crate @tab Implemented Scope and Boundaries
 @item RFC 3977 (NNTP)
-Pipelined @code{CAPABILITIES}, @code{MODE READER}, @code{LIST
-OVERVIEW.FMT}, @code{LIST ACTIVE}, @code{LIST NEWSGROUPS},
-@code{GROUP}, @code{OVER} (with @code{XOVER}/@code{HDR}/@code{XHDR}
-fallback), @code{ARTICLE} (by number or @code{<Message-ID>}),
-@code{HEAD}, @code{BODY}, @code{STAT}, and @code{QUIT}.  Strict
-read-only whitelist; posting and peer-feeding verbs are forbidden.
+@tab @code{nnus-nntp}
+@tab Pipelined @code{OVER}/@code{HDR}, @code{LIST ACTIVE},
+@code{ARTICLE}, @code{HEAD}, @code{BODY}, @code{STAT}.  Strict 16-verb
+read-only whitelist; posting verbs forbidden.
+@item RFC 4642 / 4643
+@tab @code{nnus-nntp}
+@tab Implicit @acronym{TLS} (563), fail-closed @code{STARTTLS} (119)
+rejecting trailing plaintext, and @acronym{TLS}-gated zeroized
+@code{AUTHINFO USER/PASS}.
+@item RFC 8054
+@tab @code{nnus-nntp}
+@tab Post-auth @code{COMPRESS DEFLATE} (@acronym{RFC} 1951 raw stream)
+with decompression size ceilings.
+@item RFC 3501 / 4315 / 4978 / 5819 / 6154
+@tab @code{nnus-imap}
+@tab Implicit @acronym{TLS} (993), fail-closed @code{STARTTLS} (143),
+@code{PLAIN}/@code{LOGIN}, post-auth @code{COMPRESS=DEFLATE},
+@code{LIST-STATUS}, @code{SPECIAL-USE}, @code{BODY.PEEK[]}.
+@item RFC 2177 / 6851 / 7162 / 7888
+@tab @code{nnus-imap}
+@tab @code{QRESYNC} / @code{CONDSTORE} / @code{HIGHESTMODSEQ} sync,
+@code{IDLE} push, Gmail @code{X-GM-EXT-1}, async @code{sync_oplog}
+@code{UID STORE}/@code{MOVE}/@code{APPEND} and mailbox lifecycle.
+@item RFC 4287 / RSS / JSON Feed 1.1 / OPML 2.0
+@tab @code{nnus-feed}
+@tab Pure-Rust @acronym{HTTP}/@acronym{TLS} with pre-connect
+@acronym{SSRF} blocking, conditional @code{GET} (@code{304}),
+@code{ammonia} HTML sanitization, explicit @file{file://}, revisions.
+@item RFC 5322 / 2045 / 2047
+@tab @code{nnus-mime}
+@tab Raw @code{CRLF} bytes preserved in @file{.nnpk}; recursive
+@acronym{MIME}, Base64/QP, @code{encoding_rs} charsets, header words,
+8-bit @code{mime_class}.
+@item RFC 3676 / 1843
+@tab @code{nnus-mime}
+@tab @code{format=flowed} prose unwrapping (diffs untouched) and
+@code{HZ-GB-2312} decoding via @code{GB18030} (@kbd{W Z}).
+@end multitable
 
-@item RFC 4642 (NNTP STARTTLS)
-Implicit @acronym{TLS} (@acronym{NNTPS}, e.g. port 563) and
-fail-closed @code{STARTTLS} (port 119) using @code{rustls} with
-system root certificates.  If @code{STARTTLS} is not advertised,
-connection fails closed.  If any unconsumed plaintext bytes remain in
-the read buffer immediately after receiving @code{382}, the
-connection aborts to prevent post-@code{STARTTLS} plaintext injection.
+  External @acronym{IMAP} sync reuses cached @file{.nnpk} bodies
+across @code{UIDVALIDITY} resets and merges external flag deltas so
+local read marks never revert.  Feed fetches reject loopback, private
+IPv4, link-local, CGNAT, ULA, and special-purpose IPv6 ranges before
+connecting, and block redirects from @code{http(s)://} to
+@file{file://}.
 
-@item RFC 4643 (NNTP AUTHINFO)
-@code{AUTHINFO USER}/@code{PASS} gated strictly on an active
-@acronym{TLS} session unless @code{allow_insecure_auth = true} is
-explicitly configured.  Transmission buffers are zeroized immediately
-after writing; audit logs record only the verb, never arguments.
-
-@item RFC 8054 (NNTP COMPRESS DEFLATE)
-Negotiated strictly after authentication to prevent compression
-oracle leaks.  Uses @acronym{RFC} 1951 raw @code{DEFLATE} with
-@code{Z_SYNC_FLUSH}; any trailing bytes arriving in the same packet as
-@code{206} are fed directly into the decompressor input buffer, and
-single-line/multiline decompression ceilings guard against
-decompression bombs.
-
-@item RFC 5322 (Internet Message Format)
-Unmodified raw message bytes (with original @code{CRLF} line endings)
-are preserved verbatim in @file{.nnpk} packfiles; header parsing
-normalizes @code{Message-ID}s, extracts @code{References} chains, and
-stores structured extra headers (@code{To}, @code{Cc},
-@code{Newsgroups}, @code{Followup-To}) in @code{article.extra}.
-
-@item RFC 2045 (MIME)
-Recursive @code{multipart/*} parsing, Base64 and Quoted-Printable
-decoding, @code{multipart/alternative} preference selection,
-@code{ammonia} HTML sanitization, tolerant charset conversion via
-@code{encoding_rs}, and 8-bit @code{mime_class} classification.
-
-@item RFC 2047 (MIME Header Extensions)
-Decoded on the fly for display headers, Summary @code{From} and
-@code{Subject} columns, and Tantivy indexing (toggleable via
-@kbd{W M w} for inspection).
-
-@item RFC 3676 (format=flowed)
-Unwraps @code{format=flowed} (and @code{DelSp=yes}) prose paragraphs
-while keeping code blocks, unified diffs, and signatures intact.
-
-@item RFC 1843 (HZ-GB-2312)
-Decodes @code{~@{...~@}} escapes cleanly to UTF-8 via
-@code{encoding_rs::GB18030} when @kbd{W Z} is enabled, without the
-multibyte buffer error affecting built-in Emacs @code{rfc1843-decode}.
-
-@item RFC 3501 / 4315 / 4978 / 5819 / 6154 / 6851 / 7162 / 7888 / 2177
-Native @acronym{IMAP} client (@code{nnus-imap}, zero @code{unsafe})
-supporting implicit @acronym{TLS} (port 993) and fail-closed
-@code{STARTTLS} (port 143, with post-upgrade trailing-byte injection
-rejection), @code{AUTHENTICATE PLAIN}/@code{LOGIN} with single-shot
-credential cache invalidation, post-auth @code{COMPRESS=DEFLATE},
-@code{LIST-STATUS}/@code{SPECIAL-USE} discovery, three-path
-incremental synchronization (@code{QRESYNC} @arrow{} @code{CONDSTORE}
-@arrow{} full scan, plus zero-fetch @code{HIGHESTMODSEQ} fast-skip),
-@code{UIDVALIDITY} epoch rotation reusing cached @file{.nnpk} bodies
-without re-download, @code{BODY.PEEK[]} downloads that never mutate
-server @code{\Seen}, Gmail @code{X-GM-EXT-1} deduplication and labels,
-background @code{IDLE} push watching gated by @code{background_auth},
-and asynchronous @code{sync_oplog} write-back (@code{UID STORE} with
-@code{UNCHANGEDSINCE}, @code{UID MOVE} with @code{UID COPY} +
-@code{UID EXPUNGE} fallback, @code{APPEND}, and mailbox
-@code{CREATE}/@code{RENAME}/@code{DELETE}).
-
-@item RFC 4287 (Atom) / RSS 0.9--2.0 / JSON Feed 1.1 / OPML 2.0
-Parsed via @code{nnus-feed} over pure-Rust @code{hyper} + @code{rustls}
-(@code{ring}) with pre-connect DNS/IP SSRF blocking (rejecting
-loopback, RFC 1918, link-local, CGNAT, ULA, IPv4-mapped private, and
-special-purpose IPv6 ranges such as 6to4, Teredo, site-local, and
-IPv4-translated addresses), explicit-only local @file{file://} sources
-(forbidden in redirects and HTML @code{<link rel="alternate">}
-auto-discovery), conditional @code{GET} (@code{ETag} and
-@code{Last-Modified}, @code{304}), bounded gzip/deflate decompression,
-@code{ammonia} HTML sanitization before storage, deterministic
-@code{<sha256_20(guid)@@feed-@var{gid}.nnus.invalid>} pseudo
-@code{Message-ID}s, and append-only @code{article_rev} revision
-tracking preserving read marks by default.
-@end table
-
-@node NNTP Protocol Features
+@node NntpWire
 @section Protocol Features, Whitelist, and Pooling
 
 @cindex NNTP, read-only commands
@@ -220,7 +177,7 @@ network round-trips.
 reads to eliminate delayed-@acronym{ACK} stalls during pipelined
 overview and body transfers.
 
-@node NNTP Configuration
+@node NntpCfg
 @section Configuration and Pluggable Credentials
 
 @cindex config.toml
@@ -234,15 +191,14 @@ are never stored in @file{meta.sqlite}, logged, or transmitted over
 IPC; credentials are cached in zeroized daemon memory with
 single-flight lookup and invalidated atomically on @code{481}/@code{482}
 rejection.  For the complete field-by-field specification,
-@pxref{Configuration and Credentials Reference}.
+@pxref{Config}.
 
-@node NNTP Command-Line Usage
+@node NntpCLI
 @section Synchronizing, Fetching, and Referring Articles
 
   @acronym{NNTP} administration and synchronization can be driven
-through @command{nnusctl} (@pxref{Invoking nnusctl}) using either
-named servers from @file{config.toml} or an explicit
-@option{--endpoint}:
+through @command{nnusctl} (@pxref{nnusctl}) using either named servers
+from @file{config.toml} or an explicit @option{--endpoint}:
 
 @example
 # Validate config.toml and verify configured credential providers
@@ -257,7 +213,7 @@ nnusctl server browse --server gmane --refresh \
   --pattern 'gmane.emacs.*' --limit 20
 
 # Synchronize overviews for a single group (subscribed level 3)
-nnusctl sync --overview --server gmane --group gmane.emacs.devel
+nnusctl sync --server gmane --group gmane.emacs.devel
 
 # Inspect discovered groups, levels, and active_status flags
 nnusctl group list --max-level 8 --json
@@ -282,7 +238,7 @@ nnusctl refer --thread 42 --group comp.security.ssh --limit 500 \
 nnusctl refer --mid '<example@@host.invalid>' --server local-inn
 @end example
 
-@node NNTP Current Limitations
+@node NntpLim
 @section Current Limitations
 
   Keep the following boundaries in mind for version @value{VERSION}:
@@ -304,8 +260,8 @@ with external @code{disk_flags} delta sync, strict cache-@code{Expiry}
 immunity, native Tantivy body indexing, and lossless
 @command{nnusctl maildir export}/@command{import}.  When writable
 (@code{read_only = false}), mark mutations, @kbd{B m}/@kbd{B c}/@kbd{B
-B}/@kbd{B DEL}/@kbd{B i}/@kbd{B I}, and @kbd{G m}/@kbd{G r}/@kbd{G
-DEL}/@kbd{G x} drain asynchronously via @code{sync_oplog} while
+B}/@kbd{B @key{DEL}}/@kbd{B i}/@kbd{B I}, and @kbd{G m}/@kbd{G r}/@kbd{G
+@key{DEL}}/@kbd{G x} drain asynchronously via @code{sync_oplog} while
 preserving all tokens before @samp{:2,} and unknown lowercase flags.
 Unread files in @file{new/} are never forcibly moved to @file{cur/},
 and pressing @kbd{*} copies raw bytes into @code{Pool::Persistent}
@@ -329,9 +285,9 @@ automatic @code{UID COPY} + @code{UID EXPUNGE} fallback when
 
 @item
 @strong{Implemented buffers and transports:} Interactive
-@file{*nnus-group*} (including Topic mode), @file{*nnus-server*},
-@file{*nnus-browse*}, @file{*nnus-category*}, @file{*nnus-summary*},
-and @file{*nnus-article*} buffers are implemented over local
+@samp{*nnus-group*} (including Topic mode), @samp{*nnus-server*},
+@samp{*nnus-browse*}, @samp{*nnus-category*}, @samp{*nnus-summary*},
+and @samp{*nnus-article*} buffers are implemented over local
 @file{.nnpk} and managed Maildir storage, bidirectional local
 Maildir, read-only @acronym{NNTP}, bidirectional @acronym{IMAP}, and
 @acronym{RSS}/Atom/@acronym{JSON} feeds.  Compose buffers,
@@ -339,7 +295,7 @@ OpenPGP/S-MIME verification, declarative scoring, and outbound sending
 are not yet active in @value{VERSION}.
 @end itemize
 
-@node Special Behaviors and Gnus Differences
+@node Behavior
 @chapter Special Behaviors and Differences from Gnus
 @cindex architecture behaviors
 @cindex differences from Gnus
@@ -350,12 +306,12 @@ architecture introduces several important runtime guarantees and
 intentional design differences.
 
 @menu
-* Non-Blocking Architecture and Policies::  Singleflight jobs, SWR.
-* Snapshots Threading and Marks::           ViewSnapRing, JWZ, expiry.
-* Differences from GNU Emacs Gnus::         Thirteen divergences.
+* Non-Blocking: NonBlock.        Singleflight jobs and refresh TTLs.
+* Invariants: Invar.             Snapshots, threads, and expiry.
+* Gnus Differences: GnusDiff.    Intentional differences from Gnus.
 @end menu
 
-@node Non-Blocking Architecture and Policies
+@node NonBlock
 @section Non-Blocking Singleflight Jobs and Refresh Policies
 @cindex non-blocking architecture
 @cindex singleflight jobs
@@ -404,7 +360,7 @@ skipped during silent TTL or timer sweeps and invoked only when the
 user explicitly triggers a refresh.
 @end itemize
 
-@node Snapshots Threading and Marks
+@node Invar
 @section View Snapshots, Thread Invariants, and Expiry Orthogonality
 @cindex ViewSnapRing
 @cindex thread invariants I1-I3
@@ -452,7 +408,7 @@ are unconditionally exempt from cache expiry.
 @item Unified async @code{sync_oplog} write-back for IMAP and Maildir
 Mark mutations (@code{marks.apply}, @code{group.catchup}, article
 selection) and writable backend operations (@kbd{B m}, @kbd{B c},
-@kbd{B B}, @kbd{B DEL}, @kbd{B i}, @kbd{B I}) commit locally in
+@kbd{B B}, @kbd{B @key{DEL}}, @kbd{B i}, @kbd{B I}) commit locally in
 SQLite within a single atomic transaction alongside durable
 @code{sync_oplog} entries, keeping foreground actions non-blocking
 even on 10,000-message catch-ups.  A background worker coalesces
@@ -480,7 +436,7 @@ deletions) and only deletes or archives @samp{E}-marked mail when
 explicitly configured.
 @end table
 
-@node Differences from GNU Emacs Gnus
+@node GnusDiff
 @section Intentional Differences from GNU Emacs Gnus
 @cindex Gnus differences, intentional
 

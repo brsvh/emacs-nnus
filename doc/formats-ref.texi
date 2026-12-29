@@ -1,7 +1,7 @@
 @c Copyright (C) 2026 Bingshan Chang <chang@@bingshan.org>.
 @c Included by doc/nnus.texi: .nnpk, meta.sqlite, and Tantivy formats.
 
-@node On-Disk Formats and Indexing Reference
+@node Formats
 @chapter On-Disk Formats and Indexing Reference
 @cindex on-disk formats
 @cindex storage architecture
@@ -16,12 +16,12 @@ chapter documents their exact byte layouts, schemas, and crash-safety
 invariants.
 
 @menu
-* Packfile Binary Format::      .nnpk headers, records, PackLoc.
-* SQLite Metadata Schema::      25 STRICT tables, enums, bitmaps.
-* Full-Text Index Architecture::  Tantivy schema, tokenizers, replay.
+* Packfile Format: PackFmt.      .nnpk header, records, and footer.
+* SQLite Schema: SqliteDB.       25 STRICT tables and bitmaps.
+* Tantivy Index: IndexFmt.       Two-tier schema and tokenizers.
 @end menu
 
-@node Packfile Binary Format
+@node PackFmt
 @section The @file{.nnpk} Binary Packfile Format
 @cindex nnpk binary format
 @cindex PackLoc encoding
@@ -141,7 +141,7 @@ and unlink dead packfiles only after SQLite @code{COMMIT}.  On startup
 recovery, unsealed open packfiles with torn trailing bytes are
 truncated back to the last valid @code{XXH3}-verified record boundary.
 
-@node SQLite Metadata Schema
+@node SqliteDB
 @section SQLite Metadata Database (@file{meta.sqlite})
 @cindex meta.sqlite schema
 @cindex STRICT tables
@@ -394,7 +394,7 @@ overridable when the authoritative header arrives).
 (@code{128}) @code{BINARY} (anchored @code{yEnc} or @code{uuencode}).
 @end table
 
-@node Full-Text Index Architecture
+@node IndexFmt
 @section Tantivy Full-Text Index Architecture
 @cindex Tantivy index schema
 @cindex tokenizers, nnus_text and nnus_ident

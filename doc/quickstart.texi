@@ -1,0 +1,157 @@
+@c Copyright (C) 2026 Bingshan Chang <chang@@bingshan.org>.
+@c Included by doc/nnus.texi: 5-minute Quick Start guide.
+
+@node Quick
+@chapter Quick Start
+@cindex quick start
+@cindex getting started
+@cindex initial setup
+
+  Follow these steps to configure your first account, start
+@command{nnusd}, and read mail or news in GNU Emacs within five
+minutes.
+
+@menu
+* Prerequisites: Prereqs.        Verify Emacs, textui, and XDG paths.
+* Write config.toml: FirstCfg.   Maildir, IMAP, NNTP, and Feed setup.
+* Start nnusd: RunDaemon.        Validate config and launch nnusd.
+* Configure Emacs: FirstRun.     Minimal init.el and first session.
+@end menu
+
+@node Prereqs
+@section Check Prerequisites
+
+  Verify your environment before creating a configuration file:
+
+@enumerate
+@item
+Run @command{nnusctl doctor} in a shell to check @acronym{XDG}
+directories, @file{tmpfs} staging availability, @acronym{SQLite}, and
+@command{gpg}.
+
+@item
+In GNU Emacs (30.1 or newer), run @kbd{M-x nnus-check-env} to confirm
+native @acronym{JSON} support, @code{textui} 0.9.0 or newer, and
+@command{nnusctl} discovery.
+@end enumerate
+
+@node FirstCfg
+@section Write @file{config.toml}
+@cindex config.toml quick start
+
+  Create @file{$XDG_CONFIG_HOME/nnus/config.toml} (usually
+@file{~/.config/nnus/config.toml}).
+
+  @strong{Caution:} Never put plaintext passwords in
+@file{config.toml}.  Use @code{provider = "pass"}, @code{"command"},
+@code{"authinfo"}, or @code{"file"} instead (@pxref{CfgAuth}).
+
+  Pick one or more of the blocks below to match your accounts:
+
+@example
+[general]
+overview_depth = 5000
+background_auth = "no-prompt"
+
+# 1. Local Maildir (offlineimap / mbsync)
+[servers.mail]
+kind = "maildir"
+path = "~/Mail/Personal"
+delete_mode = "trash-flag"
+
+# 2. Native IMAP account
+[servers.work]
+kind = "imap"
+host = "imap.example.org"
+port = 993
+tls = "implicit"
+[servers.work.auth]
+provider = "pass"
+entry = "mail/work"
+username = "alice@@example.org"
+
+# 3. Read-only NNTP news server
+[servers.gmane]
+kind = "nntp"
+host = "news.gmane.io"
+port = 119
+tls = "none"
+
+# 4. Syndication feed (RSS, Atom, or JSON Feed)
+[[feeds]]
+url = "https://planet.emacslife.com/atom.xml"
+name = "planet-emacs"
+interval_secs = 1800
+@end example
+
+  Mounting an external Maildir never deletes or moves unread files out
+of @file{new/}.  Local cache expiry skips @code{kind = "maildir"}
+servers automatically.
+
+@node RunDaemon
+@section Validate Configuration and Start @command{nnusd}
+
+@enumerate
+@item
+Validate your configuration and inspect any cross-key advisories:
+
+@example
+nnusctl config check
+@end example
+
+@item
+Test remote connectivity without writing to the database:
+
+@example
+nnusctl server test --server work
+@end example
+
+@item
+Start @command{nnusd} in a terminal or enable the user service:
+
+@example
+nnusd --foreground
+@end example
+
+@noindent
+To run @command{nnusd} automatically with @command{systemd}:
+
+@example
+systemctl --user enable --now nnusd.service
+@end example
+@end enumerate
+
+@node FirstRun
+@section Configure Emacs and Start Reading
+
+  Add a minimal setup to your @file{init.el}:
+
+@example
+(require 'nnus)
+(setopt nnus-ipc-remote-wait-policy 'non-blocking
+        nnus-group-default-sort 'alphabet
+        nnus-summary-end-of-article-action 'next-unread)
+@end example
+
+  Start your first reading session with these keys:
+
+@enumerate
+@item
+Run @kbd{M-x nnus} to open @samp{*nnus-group*}.
+
+@item
+Press @kbd{g} to synchronize subscribed groups in the background.
+
+@item
+Press @kbd{^} to open @samp{*nnus-server*}, then press @kbd{@key{RET}}
+on a server to browse and subscribe (@kbd{u}) to groups.
+
+@item
+Press @kbd{@key{SPC}} on a group in @samp{*nnus-group*} to enter
+@samp{*nnus-summary*} and read the first unread article.
+
+@item
+Press @kbd{@key{SPC}} to page through articles, @kbd{d} to mark read,
+@kbd{!} to tick, @kbd{/} to filter the summary, @kbd{G G} in Group to
+search locally, and @kbd{q} to exit.
+@end enumerate

@@ -19,10 +19,11 @@
 
 ;; Batch helper invoked by `build-aux/check-doc-sync.sh' to verify
 ;; zero drift between the live Emacs Lisp frontend (`lisp/*.el') and
-;; the Texinfo manual (`doc/*.texi').  Checks modules, modes, public
-;; keymaps, all 8 runtime keymap bindings, public interactive
-;; commands, user options (`defcustom'), semantic faces (`defface'),
-;; and public hooks.
+;; the split Texinfo frontend reference manuals (`doc/keymaps-ref.texi',
+;; `doc/commands-ref.texi', and `doc/options-faces-ref.texi').  Checks
+;; modules, modes, keymaps, all 8 runtime keymap bindings (`@item' and
+;; `@itemx'), semantic `@deffn Command' definitions, single-authoritative
+;; `@defopt' definitions, `@defvr Face' entries, and `@defvar' hooks.
 
 ;;; Code:
 
@@ -93,14 +94,37 @@
                      (length full))))
         (substring full start end)))))
 
-(defun nnus-doc-sync--check-items (errors label items text prefix)
+(defun nnus-doc-sync--count-occurrences (needle haystack)
+  "Count non-overlapping occurrences of NEEDLE in HAYSTACK."
+  (let ((count 0)
+        (pos 0))
+    (while (setq pos (string-search needle haystack pos))
+      (setq count (1+ count)
+            pos (+ pos (length needle))))
+    count))
+
+(defun nnus-doc-sync--check-items
+    (errors label items text prefix &optional exact-once)
   "Check ITEMS of kind LABEL against TEXT using Texinfo PREFIX.
+When EXACT-ONCE is non-nil, require exactly one definition across TEXT.
 Appends formatted diagnostics onto ERRORS and returns ERRORS."
   (dolist (item items)
-    (let ((needle (concat "\n" prefix " " item "\n")))
-      (unless (string-search needle text)
-        (push (format "missing %s: %s" label item) errors))))
+    (let* ((needle (concat "\n" prefix " " item "\n"))
+           (n (nnus-doc-sync--count-occurrences needle text)))
+      (cond
+       ((= n 0)
+        (push (format "missing %s (%s): %s" label prefix item) errors))
+       ((and exact-once (> n 1))
+        (push (format "duplicate %s (%s, %dx): %s" label prefix n item)
+              errors)))))
   errors)
+
+(defun nnus-doc-sync--read-file (path)
+  "Read UTF-8 file PATH into a string with leading newline."
+  (with-temp-buffer
+    (insert "\n")
+    (insert-file-contents path)
+    (buffer-string)))
 
 (defun nnus-doc-sync--read-all-texi (doc-dir)
   "Read and concatenate all non-FDL `.texi' files in DOC-DIR."
@@ -118,10 +142,12 @@ Appends formatted diagnostics onto ERRORS and returns ERRORS."
   "Verify LISP-DIR symbols and keymaps against DOC-DIR manuals."
   (let* ((el-files (sort (directory-files lisp-dir nil "\\`[^.].*\\.el\\'")
                          #'string<))
-         (ref-file (expand-file-name "frontend-ref.texi" doc-dir))
-         (text (with-temp-buffer
-                 (insert-file-contents ref-file)
-                 (buffer-string)))
+         (km-text (nnus-doc-sync--read-file
+                   (expand-file-name "keymaps-ref.texi" doc-dir)))
+         (cmd-text (nnus-doc-sync--read-file
+                    (expand-file-name "commands-ref.texi" doc-dir)))
+         (opt-text (nnus-doc-sync--read-file
+                    (expand-file-name "options-faces-ref.texi" doc-dir)))
          (all-texi (nnus-doc-sync--read-all-texi doc-dir))
          (errors nil)
          (modes nil)
@@ -138,7 +164,9 @@ Appends formatted diagnostics onto ERRORS and returns ERRORS."
          (when (nnus-doc-sync--public-p name)
            (when (and (fboundp sym) (commandp sym))
              (push name commands)
-             (when (string-suffix-p "-mode" name)
+             (when (and (string-suffix-p "-mode" name)
+                        (or (get sym 'derived-mode-parent)
+                            (eq sym 'nnus-topic-mode)))
                (push name modes)))
            (when (and (boundp sym) (keymapp (symbol-value sym))
                       (string-suffix-p "-map" name))
@@ -160,24 +188,24 @@ Appends formatted diagnostics onto ERRORS and returns ERRORS."
           hooks (sort (delete-dups hooks) #'string<)
           commands (sort (delete-dups commands) #'string<))
     (setq errors (nnus-doc-sync--check-items
-                  errors "module" el-files text "@item"))
+                  errors "module" el-files km-text "@item"))
     (setq errors (nnus-doc-sync--check-items
-                  errors "mode" modes text "@item"))
+                  errors "mode" modes km-text "@item"))
     (setq errors (nnus-doc-sync--check-items
-                  errors "keymap" keymaps text "@item"))
+                  errors "keymap" keymaps km-text "@item"))
     (setq errors (nnus-doc-sync--check-items
-                  errors "defcustom (@defopt)" customs all-texi
-                  "@defopt"))
+                  errors "defcustom" customs opt-text "@defopt" t))
     (setq errors (nnus-doc-sync--check-items
-                  errors "defcustom (index)" customs text "@item"))
+                  errors "defcustom (manual-wide)" customs all-texi
+                  "@defopt" t))
     (setq errors (nnus-doc-sync--check-items
-                  errors "defface" faces text "@item"))
+                  errors "defface" faces opt-text "@defvr Face" t))
     (setq errors (nnus-doc-sync--check-items
-                  errors "hook" hooks text "@defvar"))
+                  errors "hook" hooks opt-text "@defvar" t))
     (setq errors (nnus-doc-sync--check-items
-                  errors "command" commands text "@item"))
+                  errors "command" commands cmd-text "@deffn Command" t))
     (dolist (msym nnus-doc-sync--runtime-maps)
-      (let ((sec (nnus-doc-sync--section-text text msym)))
+      (let ((sec (nnus-doc-sync--section-text km-text msym)))
         (if (not sec)
             (push (format "missing keymap section: %s" msym) errors)
           (dolist (k (delete-dups
@@ -186,8 +214,10 @@ Appends formatted diagnostics onto ERRORS and returns ERRORS."
                         (symbol-value msym))
                        [])))
             (let* ((ek (nnus-doc-sync--texi-key k))
-                   (needle (concat "\n@item " ek "\n")))
-              (unless (string-search needle sec)
+                   (n1 (concat "\n@item " ek "\n"))
+                   (n2 (concat "\n@itemx " ek "\n")))
+              (unless (or (string-search n1 sec)
+                          (string-search n2 sec))
                 (push (format "missing binding in %s: %s" msym k)
                       errors)))))))
     (if errors

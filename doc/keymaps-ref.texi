@@ -1,0 +1,2729 @@
+@c Copyright (C) 2026 Bingshan Chang <chang@@bingshan.org>.
+@c Included by doc/nnus.texi: Modules, modes, and keymaps reference.
+
+@node Keymaps
+@chapter Modules, Modes, and Keymaps
+@cindex Emacs frontend reference
+@cindex keymaps reference
+
+  This chapter lists all 13 Emacs Lisp source modules, the role-based
+window invariants, all eight major and minor modes, all 29 public
+keymap variables, and every active key binding.
+
+@menu
+* Modules: Modules.              13 Lisp modules and window roles.
+* Modes and Keymaps: Modes.      Modes and complete key tables.
+@end menu
+
+@node Modules
+@section Lisp Modules and Window Architecture
+@cindex modules, Emacs Lisp
+@cindex window roles
+@cindex TextUI invariants
+
+  The Emacs Lisp frontend lives under @file{lisp/} as 13 acyclic
+modules with zero legacy Gnus dependencies (@code{gnus-*},
+@code{message}, @code{mml}, @code{mm-*}, @code{nntp}, @code{nnimap},
+@code{nnmail}, @code{mail-source}, @code{pop3}, and @code{smtpmail}
+are never loaded).  Double-hyphen (@code{--}) symbols stay strictly
+file-private; cross-module calls use only public functions, shared
+constants in @file{nnus-util.el}, or public hooks.
+
+@table @file
+@item nnus.el
+@cindex nnus.el
+Top-level entry point (@code{nnus}), @code{nnus-version},
+@code{nnus-check-env}, @code{nnus-ping}, and global
+@code{nnus-user-agent} registration.
+
+@item nnus-util.el
+@cindex nnus-util.el
+Root @code{defgroup} customization hierarchy, @code{:set} option
+validators, wire mark and thread flag bitmasks,
+@code{nnus-expert-user}, @code{nnus-plugged}, @code{nnus-bug}, and
+@code{nnus-info-find-node}.
+
+@item nnus-faces.el
+@cindex nnus-faces.el
+All 58 theme-neutral semantic faces inheriting strictly from core
+Emacs @file{faces.el} base faces.
+
+@item nnus-ipc.el
+@cindex nnus-ipc.el
+18-byte hexadecimal UDS frame codec, hardened process filter with
+reentrant wait guard, off-stack async dispatch, and configurable job
+wait policies.
+
+@item nnus-window.el
+@cindex nnus-window.el
+Role-based window shell (@code{group}, @code{summary},
+@code{article}, @code{server}, @code{browse}, @code{category}),
+@code{display-buffer-alist} routing, coalesced refreshes, and
+window-configuration restore.
+
+@item nnus-mime.el
+@cindex nnus-mime.el
+@acronym{MIME} part commands (@kbd{K *}, @kbd{b}, @kbd{O *}, @kbd{|},
+@kbd{X m}), clickable buttons, direct saving, async external viewers,
+and @file{tmpfs} @acronym{HTML} browsing.
+
+@item nnus-article.el
+@cindex nnus-article.el
+Flat top-level TextUI block-widget reader (@samp{*nnus-article*}),
+soft prose wrapping, verbatim diff and code blocks, declarative
+washing toggles (@kbd{W *}), and Summary key delegation.
+
+@item nnus-summary.el
+@cindex nnus-summary.el
+Anchored virtual-scrolling Summary buffer (@samp{*nnus-summary*}),
+three-window prefetch cache, marks and Process/Prefix (@kbd{#}),
+limit stack (@kbd{/ *}), folding and sorting (@kbd{T *},
+@kbd{C-c C-s *}), and referral.
+
+@item nnus-group.el
+@cindex nnus-group.el
+Group listing buffer (@samp{*nnus-group*}), pure-cursor navigation,
+subscription levels 1--9, set-based filters, kill and yank, sorting,
+catch-up, and public Group row contracts.
+
+@item nnus-topic.el
+@cindex nnus-topic.el
+Foldable hierarchical topic minor mode (@code{nnus-topic-mode})
+layered strictly on public @file{nnus-group.el} APIs.
+
+@item nnus-server.el
+@cindex nnus-server.el
+Server management buffer (@samp{*nnus-server*}), paginated
+active-group browse buffer (@samp{*nnus-browse*}), non-secret
+@file{config.toml} editing, and bogus-group checks.
+
+@item nnus-agent.el
+@cindex nnus-agent.el
+Declarative Agent controls (@kbd{J *}, @kbd{@@}), persistent article
+migration, and the @samp{*nnus-category*} policy editor.
+
+@item nnus-search.el
+@cindex nnus-search.el
+Local Tantivy full-text search across Group (@kbd{G G}, @kbd{G g}),
+Server (@kbd{G}), and Summary (@kbd{/ b}, @kbd{/ h}, @kbd{C-c C-p},
+@kbd{A W}).
+@end table
+
+  All TextUI-backed buffers enforce three rendering invariants so
+scrolling and typing stay non-blocking:
+
+@enumerate
+@item
+Open the role window (@code{nnus-window-open-role}), enable the
+derived major mode, and then call @code{textui-open}.
+
+@item
+Align Summary columns with @code{truncate-string-to-width} and cached
+@code{(space :align-to COL)} spacers; never call
+@code{string-pixel-width} during scrolling.
+
+@item
+Render large article bodies and diffs as flat top-level block widgets
+separated by @code{"\n"} blocks, never default TextUI @code{:text}
+elements.  Coalesce daemon push events over
+@code{nnus-window-refresh-delay} while preserving semantic anchors.
+@end enumerate
+
+@node Modes
+@section Modes and Keymaps
+@cindex modes reference
+@cindex Article to Summary delegation
+
+  @code{nnus} provides seven derived major modes (six descending from
+@code{textui-mode} plus @code{nnus-summary-create-mode} descending
+from @code{text-mode}) and one buffer-local minor mode:
+
+@table @code
+@item nnus-article-mode
+Major mode in @file{nnus-article.el}.  Major mode for reading articles
+in @samp{*nnus-article*}.
+
+@item nnus-browse-mode
+Major mode in @file{nnus-server.el}.  Major mode for browsing available
+newsgroups on a server.
+
+@item nnus-category-mode
+Major mode in @file{nnus-agent.el}.  Major mode for viewing and editing
+declarative Agent categories.
+
+@item nnus-group-mode
+Major mode in @file{nnus-group.el}.  Major mode for browsing newsgroups
+and folders in nnus.
+
+@item nnus-server-mode
+Major mode in @file{nnus-server.el}.  Major mode for managing nnus
+upstream servers.
+
+@item nnus-summary-create-mode
+Major mode in @file{nnus-summary.el}.  Lightweight major mode for
+creating a raw RFC 5322 article (@code{B I}).
+
+@item nnus-summary-mode
+Major mode in @file{nnus-summary.el}.  Major mode for viewing anchored
+threaded article summaries.
+
+@item nnus-topic-mode
+Minor mode in @file{nnus-topic.el}.  Minor mode for organizing
+@samp{*nnus-group*} into foldable topics.
+
+@end table
+
+  In @samp{*nnus-article*}, keys not bound directly in
+@code{nnus-article-mode-map} delegate transparently to the paired
+@samp{*nnus-summary*} buffer (reading full multi-key sequences with
+@code{read-key-sequence-vector} while preserving
+@code{current-prefix-arg}, digits, @kbd{C-u}, @kbd{M-x}, and
+@kbd{C-c}/@kbd{C-x}/@kbd{C-h} prefixes).
+
+  The following 29 public keymap variables are defined under
+@file{lisp/} (mode maps and prefix submaps):
+
+@table @code
+@item nnus-article-mime-button-map
+@vindex nnus-article-mime-button-map
+Defined in @file{nnus-mime.el}.  Keymap active when point sits on a MIME
+part button.
+
+@item nnus-article-mode-map
+@vindex nnus-article-mode-map
+Defined in @file{nnus-article.el}.  Keymap for @code{nnus-article-mode}
+with Summary key delegation.
+
+@item nnus-article-url-button-map
+@vindex nnus-article-url-button-map
+Defined in @file{nnus-article.el}.  Keymap active when point sits on a
+URL button in Article.
+
+@item nnus-browse-mode-map
+@vindex nnus-browse-mode-map
+Defined in @file{nnus-server.el}.  Keymap for @code{nnus-browse-mode}.
+
+@item nnus-category-mode-map
+@vindex nnus-category-mode-map
+Defined in @file{nnus-agent.el}.  Keymap for @code{nnus-category-mode}.
+
+@item nnus-group-agent-map
+@vindex nnus-group-agent-map
+Defined in @file{nnus-group.el}.  Prefix keymap for declarative Agent
+commands in @samp{*nnus-group*}.
+
+@item nnus-group-mode-map
+@vindex nnus-group-mode-map
+Defined in @file{nnus-group.el}.  Keymap for @code{nnus-group-mode}.
+
+@item nnus-server-mode-map
+@vindex nnus-server-mode-map
+Defined in @file{nnus-server.el}.  Keymap for @code{nnus-server-mode}.
+
+@item nnus-summary-agent-map
+@vindex nnus-summary-agent-map
+Defined in @file{nnus-summary.el}.  Prefix keymap for Summary Agent
+commands (@code{J *}).
+
+@item nnus-summary-backend-map
+@vindex nnus-summary-backend-map
+Defined in @file{nnus-summary.el}.  Prefix keymap for Summary backend
+commands (@code{B *}).
+
+@item nnus-summary-create-mode-map
+@vindex nnus-summary-create-mode-map
+Defined in @file{nnus-summary.el}.  Keymap for
+@code{nnus-summary-create-mode} (@code{B I} compose buffer).
+
+@item nnus-summary-extract-map
+@vindex nnus-summary-extract-map
+Defined in @file{nnus-summary.el}.  Prefix keymap for MIME part batch
+extraction (@code{X *}).
+
+@item nnus-summary-limit-map
+@vindex nnus-summary-limit-map
+Defined in @file{nnus-summary.el}.  Prefix keymap for Summary limit
+stack (@code{/} family).
+
+@item nnus-summary-mime-map
+@vindex nnus-summary-mime-map
+Defined in @file{nnus-summary.el}.  Prefix keymap for MIME part commands
+(@code{K *}).
+
+@item nnus-summary-mode-map
+@vindex nnus-summary-mode-map
+Defined in @file{nnus-summary.el}.  Keymap for @code{nnus-summary-mode}.
+
+@item nnus-summary-save-map
+@vindex nnus-summary-save-map
+Defined in @file{nnus-summary.el}.  Prefix keymap for article saving and
+piping (@code{O *}).
+
+@item nnus-summary-sort-map
+@vindex nnus-summary-sort-map
+Defined in @file{nnus-summary.el}.  Prefix keymap for Summary sorting
+commands.
+
+@item nnus-summary-sort-recent-map
+@vindex nnus-summary-sort-recent-map
+Defined in @file{nnus-summary.el}.  Sub-keymap for most-recent and marks
+sorting.
+
+@item nnus-summary-thread-map
+@vindex nnus-summary-thread-map
+Defined in @file{nnus-summary.el}.  Prefix keymap for Summary thread
+commands (@code{T *}).
+
+@item nnus-summary-wash-deuglify-map
+@vindex nnus-summary-wash-deuglify-map
+Defined in @file{nnus-summary.el}.  Sub-keymap for Outlook
+deuglification washes (@code{W Y *}).
+
+@item nnus-summary-wash-display-map
+@vindex nnus-summary-wash-display-map
+Defined in @file{nnus-summary.el}.  Sub-keymap for display, font, image,
+and emoji washes (@code{W D *}).
+
+@item nnus-summary-wash-empty-map
+@vindex nnus-summary-wash-empty-map
+Defined in @file{nnus-summary.el}.  Sub-keymap for whitespace and
+empty-line washing (@code{W E *}).
+
+@item nnus-summary-wash-header-fold-map
+@vindex nnus-summary-wash-header-fold-map
+Defined in @file{nnus-summary.el}.  Sub-keymap for header folding washes
+(@code{W G *}).
+
+@item nnus-summary-wash-hide-map
+@vindex nnus-summary-wash-hide-map
+Defined in @file{nnus-summary.el}.  Sub-keymap for hiding citations,
+signatures, and gruft (@code{W W *}).
+
+@item nnus-summary-wash-highlight-map
+@vindex nnus-summary-wash-highlight-map
+Defined in @file{nnus-summary.el}.  Sub-keymap for article highlight
+toggles (@code{W H *}).
+
+@item nnus-summary-wash-map
+@vindex nnus-summary-wash-map
+Defined in @file{nnus-summary.el}.  Prefix keymap for declarative
+article washing (@code{W *}).
+
+@item nnus-summary-wash-mime-map
+@vindex nnus-summary-wash-mime-map
+Defined in @file{nnus-summary.el}.  Sub-keymap for MIME decoding washes
+(@code{W M *}).
+
+@item nnus-summary-wash-time-map
+@vindex nnus-summary-wash-time-map
+Defined in @file{nnus-summary.el}.  Sub-keymap for Date header
+formatting washes (@code{W T *}).
+
+@item nnus-topic-mode-map
+@vindex nnus-topic-mode-map
+Defined in @file{nnus-topic.el}.  Keymap for @code{nnus-topic-mode} in
+@samp{*nnus-group*}.
+
+@end table
+
+@subheading Group Mode Keymap (@code{nnus-group-mode-map})
+
+@table @kbd
+@item #
+@itemx M m
+@code{nnus-group-mark-group} --- Add session process mark to N groups
+starting at point.
+
+@item ,
+@code{nnus-group-best-unread-group} --- Move cursor to the
+highest-priority (lowest-level) unread group.
+
+@item -
+@code{negative-argument} --- Begin a negative numeric argument for the
+next command.
+
+@item .
+@code{nnus-group-first-unread-group} --- Move cursor to the first
+displayed group with unread articles.
+
+@item 0
+@itemx 1
+@itemx 2
+@itemx 3
+@itemx 4
+@itemx 5
+@itemx 6
+@itemx 7
+@itemx 8
+@itemx 9
+@code{digit-argument} --- Part of the numeric argument for the next
+command.
+
+@item <
+@code{beginning-of-buffer} --- Move point to the beginning of the
+buffer.
+
+@item <delete>
+@itemx @key{DEL}
+@itemx p
+@code{nnus-group-prev-unread-group} --- Move cursor to the Nth previous
+unread group without entering it.
+
+@item <follow-link>
+Invoke @code{mouse-face}.
+
+@item <mouse-2>
+@code{nnus-mouse-pick-group} --- Select the newsgroup clicked by mouse
+EVENT.
+
+@item =
+@itemx @key{RET}
+@code{nnus-group-select-group} --- Select the newsgroup at point without
+auto-selecting an article.
+
+@item >
+@code{end-of-buffer} --- Move point to the end of the buffer.
+
+@item ?
+@code{nnus-group-describe-briefly} --- Display a one-line summary of
+common group buffer commands.
+
+@item A !
+@code{nnus-group-list-ticked} --- List all groups containing ticked
+articles.
+
+@item A / !
+@itemx A / ?
+@itemx A / A
+@itemx A / M
+@itemx A / c
+@itemx A / k
+@itemx A / l
+@itemx A / m
+@itemx A / s
+@itemx A / u
+@itemx A / z
+@code{nnus-group-list-limit} --- Limit the current group list to groups
+matching the final key.
+
+@item A ?
+@code{nnus-group-list-dormant} --- List all groups containing dormant
+articles.
+
+@item A A
+@code{nnus-group-list-active} --- Browse active groups from a configured
+server in @samp{*nnus-browse*}.
+
+@item A M
+@code{nnus-group-list-all-matching} --- List all groups whose names
+match REGEXP.
+
+@item A a
+@itemx C-c C-a
+@code{nnus-group-apropos} --- List all groups whose names match REGEXP.
+
+@item A c
+@code{nnus-group-list-persistent} --- List all groups containing
+persistent (@code{*}) articles (@code{A c}).
+
+@item A d
+@itemx C-c C-M-a
+@code{nnus-group-description-apropos} --- List groups whose names or
+descriptions match REGEXP.
+
+@item A f !
+@itemx A f ?
+@itemx A f A
+@itemx A f M
+@itemx A f c
+@itemx A f k
+@itemx A f l
+@itemx A f m
+@itemx A f s
+@itemx A f u
+@itemx A f z
+@code{nnus-group-list-flush} --- Remove groups matching the final key
+from the current group list.
+
+@item A k
+@itemx C-c C-l
+@code{nnus-group-list-killed} --- List all killed newsgroups (level 9).
+
+@item A l
+@code{nnus-group-list-level} --- List groups at subscription LEVEL.
+
+@item A m
+@code{nnus-group-list-matching} --- List groups with unread articles
+whose names match REGEXP.
+
+@item A p !
+@itemx A p ?
+@itemx A p A
+@itemx A p M
+@itemx A p c
+@itemx A p k
+@itemx A p l
+@itemx A p m
+@itemx A p s
+@itemx A p u
+@itemx A p z
+@code{nnus-group-list-plus} --- Add groups matching the final key to the
+current group list.
+
+@item A s
+@itemx l
+@code{nnus-group-list-groups} --- List subscribed groups with unread
+articles up to LEVEL.
+
+@item A u
+@itemx L
+@code{nnus-group-list-all-groups} --- List all groups with level up to
+LEVEL, including read groups.
+
+@item A z
+@code{nnus-group-list-zombies} --- List all zombie newsgroups (level 8).
+
+@item B
+@code{nnus-group-browse-foreign-server} --- Browse a foreign read-only
+NNTP server at HOST, PORT, and TLS.
+
+@item C
+@code{nnus-group-catchup-current-all} --- Mark all articles including
+ticked and dormant read in targets.
+
+@item C-M-<return>
+@code{nnus-group-select-group-ephemerally} --- Select the current group
+ephemerally without updating marks.
+
+@item C-c C-M-x
+@code{nnus-group-expire-all-groups} --- Run local cache expiry and
+compaction across all groups.
+
+@item C-c C-b
+@code{nnus-bug} --- Display instructions for reporting a bug in nnus.
+
+@item C-c C-d
+@itemx H d
+@code{nnus-group-describe-group} --- Display the description of the
+group at point.
+
+@item C-c C-s
+@itemx G S s
+@code{nnus-group-sort-groups} --- Sort all groups using
+@code{nnus-group-default-sort}.
+
+@item C-c C-x
+@code{nnus-group-expire-articles} --- Run local cache expiry and
+compaction on process/prefix groups.
+
+@item C-c M-g
+@code{nnus-group-activate-all-groups} --- Request background overview
+sync for all non-killed groups.
+
+@item C-c @key{TAB}
+@code{nnus-info-find-node} --- Open the nnus Texinfo manual in Info.
+
+@item C-k
+@itemx S k
+@code{nnus-group-kill-group} --- Kill process/prefix target groups
+(level 9) onto daemon kill ring.
+
+@item C-w
+@itemx S w
+@code{nnus-group-kill-region} --- Kill groups in region BEG..END,
+excluding the group at point.
+
+@item C-x C-t
+@code{nnus-group-transpose-groups} --- Move the current group up N
+places (down if N is negative).
+
+@item C-y
+@itemx S y
+@code{nnus-group-yank-group} --- Yank COUNT most recently killed groups
+before the current group.
+
+@item F
+@code{nnus-group-find-new-groups} --- Scan non-denied permanent NNTP and
+IMAP servers for new groups.
+
+@item G <delete>
+@itemx G @key{DEL}
+@code{nnus-group-delete-group} --- Delete the writable group or folder
+at point (@kbd{G @key{DEL}}, @code{G <delete>}).
+
+@item G G
+@code{nnus-group-read-ephemeral-search-group} --- Open an ephemeral
+search Summary buffer matching QUERY (@code{G G}).
+
+@item G M
+@code{nnus-group-read-ephemeral-group} --- Open GROUP on SERVER as an
+ephemeral Summary view.
+
+@item G P a
+@code{nnus-group-sort-selected-groups-by-alphabet} --- Sort
+process/prefix target groups alphabetically with ARG.
+
+@item G P l
+@code{nnus-group-sort-selected-groups-by-level} --- Sort process/prefix
+target groups by level with ARG.
+
+@item G P m
+@code{nnus-group-sort-selected-groups-by-method} --- Sort process/prefix
+target groups by server/method with ARG.
+
+@item G P n
+@code{nnus-group-sort-selected-groups-by-real-name} --- Sort
+process/prefix target groups by real name with ARG.
+
+@item G P r
+@code{nnus-group-sort-selected-groups-by-rank} --- Sort process/prefix
+target groups by rank with ARG.
+
+@item G P s
+@code{nnus-group-sort-selected-groups} --- Sort process/prefix target
+groups using @code{nnus-group-default-sort}.
+
+@item G P u
+@code{nnus-group-sort-selected-groups-by-unread} --- Sort process/prefix
+target groups by unread count with ARG.
+
+@item G R
+@code{nnus-group-make-rss-group} --- Subscribe to an RSS, Atom, or JSON
+Feed group at URL (@code{G R}).
+
+@item G S a
+@code{nnus-group-sort-groups-by-alphabet} --- Sort all groups
+alphabetically by name (REVERSE with prefix).
+
+@item G S l
+@code{nnus-group-sort-groups-by-level} --- Sort all groups by
+subscription level (REVERSE with prefix).
+
+@item G S m
+@code{nnus-group-sort-groups-by-method} --- Sort all groups by
+server/method name (REVERSE with prefix).
+
+@item G S n
+@code{nnus-group-sort-groups-by-real-name} --- Sort all groups by
+unprefixed real name (REVERSE with prefix).
+
+@item G S r
+@code{nnus-group-sort-groups-by-rank} --- Sort all groups by rank
+(REVERSE with prefix).
+
+@item G S u
+@code{nnus-group-sort-groups-by-unread} --- Sort all groups by unread
+count (REVERSE with prefix).
+
+@item G g
+@code{nnus-group-make-search-group} --- Create a persistent search group
+NAME for QUERY (@code{G g}).
+
+@item G m
+@code{nnus-group-make-group} --- Create a writable group or folder NAME
+on SERVER (@code{G m}).
+
+@item G r
+@code{nnus-group-rename-group} --- Rename the writable group at point
+(or GID) to NEW-NAME (@code{G r}).
+
+@item G x
+@code{nnus-group-expunge-group} --- Expunge deleted messages in the
+writable group at point (@code{G x}).
+
+@item H v
+@itemx V
+@code{nnus-group-version} --- Display the nnus version string in the
+echo area.
+
+@item J Y
+@code{nnus-agent-synchronize-flags} --- Synchronize pending offline
+flags with remote servers (@code{J Y}).
+
+@item J a
+@code{nnus-agent-add-group} --- Assign process/prefix target groups to
+Agent CATEGORY (@code{J a}).
+
+@item J c
+@code{nnus-enter-category-buffer} --- Open the @samp{*nnus-category*}
+declarative Agent policy buffer.
+
+@item J j
+@code{nnus-agent-toggle-plugged} --- Toggle whether nnus is plugged
+(online) or unplugged (offline).
+
+@item J o
+@code{nnus-agent-toggle-group-plugged} --- Toggle offline status of the
+server owning the group at point.
+
+@item J r
+@code{nnus-agent-remove-group} --- Remove process/prefix target groups
+from their Agent category (@code{J r}).
+
+@item J s
+@code{nnus-agent-fetch-session} --- Fetch policy-eligible and
+downloadable bodies across all groups.
+
+@item J u
+@code{nnus-agent-fetch-groups} --- Fetch policy-eligible bodies for
+process/prefix target groups (@code{J u}).
+
+@item M U
+@code{nnus-group-unmark-all-groups} --- Clear all session process marks
+in @samp{*nnus-group*}.
+
+@item M b
+@code{nnus-group-mark-buffer} --- Process-mark all currently displayed
+groups in @samp{*nnus-group*}.
+
+@item M r
+@code{nnus-group-mark-regexp} --- Process-mark all displayed groups
+whose names match REGEXP.
+
+@item M u
+@itemx M-#
+@code{nnus-group-unmark-group} --- Remove session process mark from N
+groups starting at point.
+
+@item M w
+@code{nnus-group-mark-region} --- Process-mark all displayed groups in
+the region BEG..END.
+
+@item M-&
+@code{nnus-group-universal-argument} --- Execute the next key command on
+all process/prefix target groups.
+
+@item M-@key{RET}
+@code{nnus-group-quick-select-group} --- Select the current group
+quickly, skipping extra hooks.
+
+@item M-@key{SPC}
+@code{nnus-group-visible-select-group} --- Select the current group
+without hiding already-read articles.
+
+@item M-c
+@code{nnus-group-clear-data} --- Clear all user marks and read ranges in
+process/prefix groups.
+
+@item M-d
+@code{nnus-group-describe-all-groups} --- Fetch descriptions for all
+groups and display them.
+
+@item M-g
+@code{nnus-group-get-new-news-this-group} --- Request background
+overview sync for N groups starting at point.
+
+@item M-i
+@code{nnus-symbolic-argument} --- Read symbolic prefix CHAR and execute
+the following key command.
+
+@item M-n
+@code{nnus-group-next-unread-group-same-level} --- Move cursor to the
+Nth next unread group at the current level.
+
+@item M-p
+@code{nnus-group-prev-unread-group-same-level} --- Move cursor to the
+Nth previous unread group at the current level.
+
+@item N
+@code{nnus-group-next-group} --- Move cursor to the Nth next group
+without entering it.
+
+@item P
+@code{nnus-group-prev-group} --- Move cursor to the Nth previous group
+without entering it.
+
+@item Q
+@code{nnus-group-quit} --- Quit nnus immediately and restore prior
+windows.
+
+@item R
+@code{nnus-group-restart} --- Reconnect to @code{nnusd} and reload the
+current group listing.
+
+@item S C-k
+@code{nnus-group-kill-level} --- Kill all groups currently at
+subscription LEVEL.
+
+@item S l
+@code{nnus-group-set-current-level} --- Set subscription LEVEL (1-9) on
+process/prefix target groups.
+
+@item S s
+@itemx U
+@code{nnus-group-toggle-subscription} --- Prompt for GROUP and toggle
+its subscription level.
+
+@item S t
+@itemx u
+@code{nnus-group-toggle-subscription-at-point} --- Toggle subscription
+(levels 3 and 6) on process/prefix groups.
+
+@item S z
+@code{nnus-group-kill-all-zombies} --- Kill all zombie groups (level 8)
+onto the daemon kill ring.
+
+@item @key{SPC}
+@code{nnus-group-read-group} --- Read news in the newsgroup at point.
+
+@item ^
+@code{nnus-group-enter-server-mode} --- Open the @samp{*nnus-server*}
+server management buffer.
+
+@item b
+@code{nnus-group-check-bogus-groups} --- Check subscribed groups for
+bogus or removed server entries.
+
+@item c
+@code{nnus-group-catchup-current} --- Mark all unread articles in target
+groups read, preserving ticks.
+
+@item g
+@code{nnus-group-get-new-news} --- Request background overview sync for
+subscribed groups up to LEVEL.
+
+@item j
+@code{nnus-group-jump-to-group} --- Move cursor to newsgroup GROUP,
+adding it to the list if needed.
+
+@item n
+@code{nnus-group-next-unread-group} --- Move cursor to the Nth next
+unread group without entering it.
+
+@item q
+@code{nnus-group-exit} --- Quit nnus, close all nnus buffers, and
+restore prior windows.
+
+@item s
+@code{nnus-group-save-newsrc} --- Confirm that group state is persisted
+continuously in SQLite WAL.
+
+@item t
+@code{nnus-topic-mode} --- Minor mode for organizing @samp{*nnus-group*}
+into foldable topics.
+
+@item z
+@code{nnus-group-suspend} --- Suspend nnus without closing
+@samp{*nnus-group*}.
+
+@end table
+
+@subheading Topic Minor Mode Keymap (@code{nnus-topic-mode-map})
+
+@table @kbd
+@item #
+@itemx T #
+@code{nnus-topic-mark-topic} --- Process-mark all displayed groups in
+the topic, or N groups.
+
+@item <mouse-2>
+@code{nnus-mouse-pick-topic} --- Toggle a clicked topic header or select
+a clicked group on EVENT.
+
+@item <tab>
+@itemx T <tab>
+@itemx T @key{TAB}
+@itemx @key{TAB}
+@code{nnus-topic-indent} --- Indent the current topic under its
+preceding sibling.
+
+@item =
+@itemx @key{RET}
+@code{nnus-topic-select-group} --- Toggle fold when on a topic header,
+or select the group at point.
+
+@item A T
+@code{nnus-topic-list-active} --- List known groups organized by topics
+in @samp{*nnus-group*}.
+
+@item C-M-i
+@itemx M-<tab>
+@code{nnus-topic-unindent} --- Unindent the current topic by one level
+toward top level.
+
+@item C-c C-x
+@code{nnus-topic-expire-articles} --- Expire local articles in the topic
+at point, or N groups.
+
+@item C-k
+@code{nnus-topic-kill-group} --- Kill group(s) at point, or kill/delete
+the topic at point.
+
+@item C-y
+@code{nnus-topic-yank-group} --- Yank COUNT recently killed groups into
+the current topic.
+
+@item M-#
+@itemx T M-#
+@code{nnus-topic-unmark-topic} --- Remove process marks from all groups
+in the topic, or N groups.
+
+@item M-g
+@code{nnus-topic-get-new-news-this-topic} --- Sync the topic subtree at
+point, or N groups starting at point.
+
+@item @key{SPC}
+@code{nnus-topic-read-group} --- Toggle fold when on a topic header, or
+read the group at point.
+
+@item T <delete>
+@itemx T @key{DEL}
+@code{nnus-topic-delete} --- Delete the current topic, moving its
+children and groups to parent.
+
+@item T C
+@code{nnus-topic-copy-matching} --- Copy all groups whose names match
+REGEXP into a prompted topic.
+
+@item T D
+@code{nnus-topic-remove-group} --- Remove process/prefix target groups
+from the topic at point.
+
+@item T H
+@code{nnus-topic-toggle-display-empty-topics} --- Toggle display of
+empty topics in @samp{*nnus-group*}.
+
+@item T M
+@code{nnus-topic-move-matching} --- Move all groups whose names match
+REGEXP into a prompted topic.
+
+@item T M-n
+@code{nnus-topic-goto-next-topic} --- Move cursor to the Nth next
+visible topic header.
+
+@item T M-p
+@code{nnus-topic-goto-previous-topic} --- Move cursor to the Nth
+previous visible topic header.
+
+@item T S a
+@code{nnus-topic-sort-groups-by-alphabet} --- Sort groups in the current
+topic alphabetically (REVERSE prefix).
+
+@item T S e
+@code{nnus-topic-sort-groups-by-server} --- Sort groups in the current
+topic by server (REVERSE prefix).
+
+@item T S l
+@code{nnus-topic-sort-groups-by-level} --- Sort groups in the current
+topic by level (REVERSE prefix).
+
+@item T S m
+@code{nnus-topic-sort-groups-by-method} --- Sort groups in the current
+topic by method (REVERSE prefix).
+
+@item T S r
+@code{nnus-topic-sort-groups-by-rank} --- Sort groups in the current
+topic by rank (REVERSE prefix).
+
+@item T S s
+@code{nnus-topic-sort-groups} --- Sort groups in the current topic using
+@code{nnus-group-default-sort}.
+
+@item T S u
+@code{nnus-topic-sort-groups-by-unread} --- Sort groups in the current
+topic by unread count (REVERSE prefix).
+
+@item T c
+@code{nnus-topic-copy-group} --- Copy process/prefix target groups into
+another topic.
+
+@item T h
+@code{nnus-topic-hide-topic} --- Fold (hide) the current topic.
+
+@item T j
+@code{nnus-topic-jump-to-topic} --- Move point to topic TID, unfolding
+any collapsed ancestors.
+
+@item T m
+@code{nnus-topic-move-group} --- Move process/prefix target groups to a
+prompted topic.
+
+@item T n
+@code{nnus-topic-create-topic} --- Create a new topic named NAME under
+the current topic.
+
+@item T r
+@code{nnus-topic-rename} --- Rename the current topic to NEW-NAME.
+
+@item T s
+@code{nnus-topic-show-topic} --- Expand (show) the current topic.
+
+@item c
+@code{nnus-topic-catchup-articles} --- Catch up the topic subtree at
+point, or the group(s) at point.
+
+@end table
+
+@subheading Server Mode Keymap (@code{nnus-server-mode-map})
+
+@table @kbd
+@item -
+@code{negative-argument} --- Begin a negative numeric argument for the
+next command.
+
+@item 0
+@itemx 1
+@itemx 2
+@itemx 3
+@itemx 4
+@itemx 5
+@itemx 6
+@itemx 7
+@itemx 8
+@itemx 9
+@code{digit-argument} --- Part of the numeric argument for the next
+command.
+
+@item <mouse-2>
+@code{nnus-server-pick-server} --- Select and browse the server clicked
+by mouse EVENT.
+
+@item C
+@code{nnus-server-close-server} --- Close the server at point and evict
+its pooled connections.
+
+@item C-c C-b
+@code{nnus-bug} --- Display instructions for reporting a bug in nnus.
+
+@item C-c @key{TAB}
+@code{nnus-info-find-node} --- Open the nnus Texinfo manual in Info.
+
+@item D
+@code{nnus-server-deny-server} --- Mark the server at point denied so
+nnus will not open it.
+
+@item G
+@code{nnus-server-read-ephemeral-search-group} --- Search all groups on
+the server at point for QUERY (@code{G}).
+
+@item J a
+@code{nnus-agent-add-server} --- Enroll the server at point in
+declarative Agent coverage.
+
+@item J j
+@code{nnus-agent-toggle-plugged} --- Toggle whether nnus is plugged
+(online) or unplugged (offline).
+
+@item J r
+@code{nnus-agent-remove-server} --- Remove the server at point from
+declarative Agent coverage.
+
+@item L
+@code{nnus-server-offline-server} --- Set the server at point offline so
+nnus skips network I/O.
+
+@item M-c
+@code{nnus-server-close-all-servers} --- Close all non-local servers.
+
+@item M-o
+@code{nnus-server-open-all-servers} --- Open all non-local permanent
+servers.
+
+@item O
+@code{nnus-server-open-server} --- Open the server at point and probe
+its capabilities.
+
+@item R
+@code{nnus-server-remove-denials} --- Clear denied status from all
+denied servers.
+
+@item @key{RET}
+@code{nnus-server-read-server} --- Browse newsgroups on the server at
+point in @samp{*nnus-browse*}.
+
+@item S
+@code{nnus-server-show-server} --- Display the redacted configuration
+and capabilities of server.
+
+@item @key{SPC}
+@code{nnus-server-read-server-in-server-buffer} --- Browse newsgroups on
+the server at point.
+
+@item a
+@code{nnus-server-add-server} --- Add a non-secret server definition
+NAME in @code{config.toml}.
+
+@item c
+@code{nnus-server-copy-server} --- Copy the server definition at point
+to NEW-NAME in @code{config.toml}.
+
+@item e
+@code{nnus-server-edit-server} --- Open @code{config.toml} positioned at
+the server definition at point.
+
+@item g
+@code{nnus-server-regenerate-server} --- Refresh the active group list
+of the server at point.
+
+@item k
+@code{nnus-server-kill-server} --- Remove the server at point from
+@code{config.toml} and push to kill ring.
+
+@item l
+@code{nnus-server-list-servers} --- Refresh the server list in
+@samp{*nnus-server*}.
+
+@item n
+@code{nnus-server-next-server} --- Move point down ARG server rows in
+@samp{*nnus-server*}.
+
+@item p
+@code{nnus-server-prev-server} --- Move point up ARG server rows in
+@samp{*nnus-server*}.
+
+@item q
+@code{nnus-server-exit} --- Exit @samp{*nnus-server*} and return to
+@samp{*nnus-group*}.
+
+@item s
+@code{nnus-server-scan-server} --- Scan subscribed groups on the server
+at point via @code{sync.now}.
+
+@item y
+@code{nnus-server-yank-server} --- Restore the most recently killed
+server into @code{config.toml}.
+
+@item z
+@code{nnus-server-compact-server} --- Run store maintenance for the
+server at point.
+
+@end table
+
+@subheading Browse Mode Keymap (@code{nnus-browse-mode-map})
+
+@table @kbd
+@item -
+@code{negative-argument} --- Begin a negative numeric argument for the
+next command.
+
+@item /
+@code{nnus-browse-filter} --- Filter @samp{*nnus-browse*} groups by
+substring or wildcard PATTERN.
+
+@item 0
+@itemx 1
+@itemx 2
+@itemx 3
+@itemx 4
+@itemx 5
+@itemx 6
+@itemx 7
+@itemx 8
+@itemx 9
+@code{digit-argument} --- Part of the numeric argument for the next
+command.
+
+@item <
+@itemx [
+@code{nnus-browse-prev-page} --- Move to the previous page in
+@samp{*nnus-browse*}.
+
+@item <delete>
+@code{nnus-browse-delete-group} --- Delete the browsed writable group at
+point (@code{<delete>}).
+
+@item =
+@itemx @key{RET}
+@code{nnus-browse-select-group} --- Select the browsed newsgroup at
+point in @samp{*nnus-summary*}.
+
+@item >
+@itemx ]
+@code{nnus-browse-next-page} --- Advance to the next page in
+@samp{*nnus-browse*}.
+
+@item ?
+@code{nnus-browse-describe-briefly} --- Display a one-line summary of
+@samp{*nnus-browse*} keys.
+
+@item C-c C-b
+@code{nnus-bug} --- Display instructions for reporting a bug in nnus.
+
+@item C-c C-c
+@itemx L
+@itemx Q
+@itemx l
+@itemx q
+@code{nnus-browse-exit} --- Exit @samp{*nnus-browse*} and return to
+@samp{*nnus-server*} or @samp{*nnus-group*}.
+
+@item C-c @key{TAB}
+@code{nnus-info-find-node} --- Open the nnus Texinfo manual in Info.
+
+@item @key{DEL}
+@itemx M-p
+@itemx P
+@itemx p
+@code{nnus-browse-prev-group} --- Move point up ARG groups in
+@samp{*nnus-browse*}, stepping pages.
+
+@item M-n
+@itemx N
+@itemx n
+@code{nnus-browse-next-group} --- Move point down ARG groups in
+@samp{*nnus-browse*}, stepping pages.
+
+@item @key{SPC}
+@code{nnus-browse-read-group} --- Enter the browsed newsgroup at point
+in @samp{*nnus-summary*}.
+
+@item d
+@code{nnus-browse-describe-group} --- Display the description of the
+group at point in @samp{*nnus-browse*}.
+
+@item g
+@code{nnus-browse-refresh} --- Refresh the server active list and reload
+the current browse page.
+
+@item u
+@code{nnus-browse-toggle-subscription-at-point} --- Toggle subscription
+for ARG groups starting at point in browse.
+
+@end table
+
+@subheading Summary Mode Keymap (@code{nnus-summary-mode-map})
+
+@table @kbd
+@item !
+@itemx M !
+@itemx M t
+@itemx u
+@code{nnus-summary-tick-article-forward} --- Tick N articles forwards
+(backwards if N is negative).
+
+@item #
+@itemx M #
+@itemx M P p
+@code{nnus-summary-mark-as-processable} --- Set the @code{#} process
+mark on the next N articles (or active region).
+
+@item &
+@code{nnus-summary-execute-command} --- Find articles whose HEADER
+matches REGEXP and run command KEYS.
+
+@item *
+@code{nnus-cache-enter-article} --- Persist the next N (or
+process-marked) articles (@code{*}).
+
+@item ,
+@itemx G b
+@code{nnus-summary-best-unread-article} --- Select the highest-scoring
+unread article in @samp{*nnus-summary*}.
+
+@item -
+@code{negative-argument} --- Begin a negative numeric argument for the
+next command.
+
+@item .
+@itemx G f
+@code{nnus-summary-first-unread-article} --- Select the first unread
+article in @samp{*nnus-summary*}.
+
+@item / *
+@code{nnus-summary-limit-include-cached} --- Limit @samp{*nnus-summary*}
+to persistent (@code{*}) articles (@code{/ *}).
+
+@item / .
+@code{nnus-summary-limit-to-unseen} --- Limit @samp{*nnus-summary*} to
+unseen articles.
+
+@item / /
+@itemx / s
+@code{nnus-summary-limit-to-subject} --- Limit @samp{*nnus-summary*} to
+articles whose Subject matches SUBJECT.
+
+@item / A
+@code{nnus-summary-limit-to-address} --- Limit @samp{*nnus-summary*} to
+articles matching ADDRESS in From/To/Cc.
+
+@item / C
+@code{nnus-summary-limit-mark-excluded-as-read} --- Mark all unread
+articles excluded by active limits as read (@code{/ C}).
+
+@item / D
+@code{nnus-summary-limit-include-dormant} --- Display hidden dormant
+(@code{?}) articles from this view's base set.
+
+@item / M
+@code{nnus-summary-limit-exclude-marks} --- Exclude articles in
+@samp{*nnus-summary*} marked with any char in MARKS.
+
+@item / N
+@code{nnus-summary-insert-new-articles} --- Insert newly arrived
+articles into @samp{*nnus-summary*} (@code{/ N}).
+
+@item / R
+@code{nnus-summary-limit-to-recipient} --- Limit @samp{*nnus-summary*}
+to articles matching RECIPIENT in To or Cc.
+
+@item / S
+@code{nnus-summary-limit-to-singletons} --- Limit @samp{*nnus-summary*}
+to single-article threads.
+
+@item / T
+@code{nnus-summary-limit-include-thread} --- Include hidden articles
+belonging to the current article's thread.
+
+@item / a
+@code{nnus-summary-limit-to-author} --- Limit @samp{*nnus-summary*} to
+articles whose From matches FROM.
+
+@item / b
+@code{nnus-summary-limit-to-bodies} --- Limit @samp{*nnus-summary*} to
+articles whose indexed bodies match QUERY.
+
+@item / c
+@code{nnus-summary-limit-exclude-childless-dormant} --- Hide dormant
+(@code{?}) articles that have no visible children.
+
+@item / d
+@code{nnus-summary-limit-exclude-dormant} --- Hide all dormant
+(@code{?}) articles in @samp{*nnus-summary*}.
+
+@item / h
+@code{nnus-summary-limit-to-headers} --- Limit @samp{*nnus-summary*} to
+articles whose indexed headers match QUERY.
+
+@item / m
+@code{nnus-summary-limit-to-marks} --- Limit @samp{*nnus-summary*} to
+articles marked with any char in MARKS.
+
+@item / n
+@code{nnus-summary-limit-to-articles} --- Limit @samp{*nnus-summary*} to
+Process/Prefix target articles N.
+
+@item / o
+@code{nnus-summary-insert-old-articles} --- Insert older or already-read
+articles from this group (@code{/ o}).
+
+@item / p
+@code{nnus-summary-limit-to-display-predicate} --- Limit
+@samp{*nnus-summary*} using the group's @code{display} parameter.
+
+@item / r
+@code{nnus-summary-limit-to-replied} --- Limit @samp{*nnus-summary*} to
+replied articles.
+
+@item / t
+@code{nnus-summary-limit-to-age} --- Limit @samp{*nnus-summary*} to
+articles older than (or equal) AGE days.
+
+@item / u
+@itemx x
+@code{nnus-summary-limit-to-unread} --- Limit @samp{*nnus-summary*} to
+articles that are not marked as read.
+
+@item / w
+@code{nnus-summary-pop-limit} --- Restore the previous Summary limit
+(@code{/ w}).
+
+@item / x
+@code{nnus-summary-limit-to-extra} --- Limit @samp{*nnus-summary*} to
+articles matching extra HEADER by REGEXP.
+
+@item 0
+@itemx 1
+@itemx 2
+@itemx 3
+@itemx 4
+@itemx 5
+@itemx 6
+@itemx 7
+@itemx 8
+@itemx 9
+@code{digit-argument} --- Part of the numeric argument for the next
+command.
+
+@item <
+@itemx A <
+@itemx A b
+@code{nnus-summary-beginning-of-article} --- Scroll the displayed
+article to its beginning.
+
+@item <backtab>
+@itemx A <backtab>
+@code{nnus-summary-button-backward} --- Move point in
+@samp{*nnus-article*} to the Nth previous button.
+
+@item <delete>
+@itemx A <delete>
+@itemx A @key{DEL}
+@itemx A S-@key{SPC}
+@itemx A p
+@itemx @key{DEL}
+@itemx S-@key{SPC}
+@code{nnus-summary-prev-page} --- Show previous page of the selected
+article (or scroll LINES down).
+
+@item <follow-link>
+Invoke @code{mouse-face}.
+
+@item <mouse-2>
+@code{nnus-mouse-pick-article} --- Select the Summary article clicked by
+mouse EVENT.
+
+@item <remap> <beginning-of-buffer>
+@code{nnus-summary-beginning-of-buffer} --- Jump to the first article in
+the Summary snapshot.
+
+@item <remap> <end-of-buffer>
+@code{nnus-summary-end-of-buffer} --- Jump to the last article in the
+Summary snapshot.
+
+@item <remap> <next-line>
+@code{nnus-summary-next-line} --- Move down N articles in
+@samp{*nnus-summary*}, fetching slices as needed.
+
+@item <remap> <previous-line>
+@code{nnus-summary-previous-line} --- Move up N articles in
+@samp{*nnus-summary*}, fetching slices as needed.
+
+@item <remap> <scroll-down-command>
+@code{nnus-summary-page-up} --- Scroll backward one screen in
+@samp{*nnus-summary*} (or ARG lines).
+
+@item <remap> <scroll-up-command>
+@code{nnus-summary-page-down} --- Scroll forward one screen in
+@samp{*nnus-summary*} (or ARG lines).
+
+@item <wheel-down>
+@code{nnus-summary-wheel-down} --- Scroll down three articles in
+@samp{*nnus-summary*} on mouse wheel.
+
+@item <wheel-up>
+@code{nnus-summary-wheel-up} --- Scroll up three articles in
+@samp{*nnus-summary*} on mouse wheel.
+
+@item =
+@code{nnus-summary-expand-window} --- Toggle @samp{*nnus-summary*}
+taking up the full Emacs frame.
+
+@item >
+@itemx A >
+@itemx A e
+@code{nnus-summary-end-of-article} --- Scroll the displayed article to
+its end.
+
+@item ?
+@itemx M ?
+@code{nnus-summary-mark-as-dormant} --- Mark N articles forward as
+dormant (backward if N is negative).
+
+@item @@
+@code{nnus-agent-toggle-mark} --- Toggle the downloadable (@code{%})
+mark on the next N articles (@code{@@}).
+
+@item A M-@key{RET}
+@itemx M-@key{RET}
+@code{nnus-summary-scroll-down} --- Scroll the current article down
+LINES lines (default 1).
+
+@item A R
+@code{nnus-summary-refer-references} --- Fetch all articles listed in
+the current article's References (@code{A R}).
+
+@item A @key{RET}
+@itemx @key{RET}
+@code{nnus-summary-scroll-up} --- Scroll the current article up LINES
+lines (default 1).
+
+@item A @key{SPC}
+@itemx A n
+@itemx @key{SPC}
+@code{nnus-summary-next-page} --- Show next page of the selected
+article, or select the next unread.
+
+@item A T
+@code{nnus-summary-refer-thread} --- Fetch all articles in the current
+thread (@code{A T}).
+
+@item A @key{TAB}
+@itemx @key{TAB}
+@code{nnus-summary-button-forward} --- Move point in
+@samp{*nnus-article*} to the Nth next button.
+
+@item A W
+@code{nnus-warp-to-article} --- Jump from a search Summary hit to its
+origin group (@code{A W}).
+
+@item A ^
+@itemx A r
+@itemx ^
+@code{nnus-summary-refer-parent-article} --- Refer and select the parent
+of the current article (@code{^}, @code{A ^}).
+
+@item A g
+@itemx g
+@code{nnus-summary-show-article} --- Force redisplay of the current
+article in @samp{*nnus-article*}.
+
+@item A s
+@itemx s
+@code{nnus-summary-isearch-article} --- Run incremental forward search
+inside @samp{*nnus-article*}.
+
+@item A w
+@itemx w
+@code{nnus-summary-browse-url} --- Scan the displayed article for URLs
+and browse the chosen link.
+
+@item B <backspace>
+@itemx B <delete>
+@itemx B @key{DEL}
+@code{nnus-summary-delete-article} --- Delete Process/Prefix target
+articles in a writable group (@kbd{B @key{DEL}}).
+
+@item B B
+@code{nnus-summary-crosspost-article} --- Crosspost Process/Prefix
+target articles into TO-GROUP (@code{B B}).
+
+@item B C-M-e
+@code{nnus-summary-expire-articles-now} --- Immediately expire
+@code{E}-marked local articles in this group (@code{B C-M-e}).
+
+@item B I
+@code{nnus-summary-create-article} --- Create a new RFC 5322 article in
+the current writable group (@code{B I}).
+
+@item B c
+@code{nnus-summary-copy-article} --- Copy Process/Prefix target articles
+to TO-GROUP (@code{B c}).
+
+@item B e
+@code{nnus-summary-expire-articles} --- Run local cache expiry and
+compaction for the current group (@code{B e}).
+
+@item B i
+@code{nnus-summary-import-article} --- Import an RFC 5322 FILE into the
+current writable group (@code{B i}).
+
+@item B m
+@code{nnus-summary-move-article} --- Move Process/Prefix target articles
+to TO-GROUP (@code{B m}).
+
+@item C-M-b
+@itemx M-<up>
+@itemx T p
+@code{nnus-summary-prev-thread} --- Move to the Nth previous thread at
+the same or shallower level (@code{T p}).
+
+@item C-M-f
+@itemx M-<down>
+@itemx T n
+@code{nnus-summary-next-thread} --- Move to the Nth next thread at the
+same or shallower level (@code{T n}).
+
+@item C-M-h
+@itemx T h
+@code{nnus-summary-hide-thread} --- Collapse the subthread rooted at the
+current article (@code{T h}).
+
+@item C-M-k
+@itemx T k
+@code{nnus-summary-kill-thread} --- Mark all articles in the current
+subthread.
+
+@item C-M-n
+@itemx G C-n
+@code{nnus-summary-next-same-subject} --- Select the Nth next article
+sharing the current subject.
+
+@item C-M-p
+@itemx G C-p
+@code{nnus-summary-prev-same-subject} --- Select the Nth previous
+article sharing the current subject.
+
+@item C-M-s
+@itemx T s
+@code{nnus-summary-show-thread} --- Expand the collapsed subthread at
+the current article (@code{T s}).
+
+@item C-M-t
+@itemx T T
+@code{nnus-summary-toggle-threads} --- Toggle threaded display in
+@samp{*nnus-summary*}.
+
+@item C-c C-b
+@code{nnus-bug} --- Display instructions for reporting a bug in nnus.
+
+@item C-c C-d
+@itemx H d
+@code{nnus-summary-describe-group} --- Describe the current newsgroup in
+the echo area.
+
+@item C-c C-p
+@code{nnus-summary-make-group-from-search} --- Persist the active search
+view as a permanent search group NAME.
+
+@item C-c C-r
+@itemx W r
+@code{nnus-summary-caesar-message} --- Rotate the current article with a
+Caesar cipher.
+
+@item C-c C-s C-a
+@code{nnus-summary-sort-by-author} --- Sort @samp{*nnus-summary*}
+alphabetically by author.
+
+@item C-c C-s C-c
+@code{nnus-summary-sort-by-chars} --- Sort @samp{*nnus-summary*} by
+article byte size.
+
+@item C-c C-s C-d
+@code{nnus-summary-sort-by-date} --- Sort @samp{*nnus-summary*} by
+article date.
+
+@item C-c C-s C-l
+@code{nnus-summary-sort-by-lines} --- Sort @samp{*nnus-summary*} by
+article line count.
+
+@item C-c C-s C-n
+@code{nnus-summary-sort-by-number} --- Sort @samp{*nnus-summary*} by
+article number.
+
+@item C-c C-s C-o
+@code{nnus-summary-sort-by-original} --- Restore the initial default
+Summary sort order.
+
+@item C-c C-s C-r
+@code{nnus-summary-sort-by-random} --- Sort @samp{*nnus-summary*} into a
+pseudorandom order.
+
+@item C-c C-s C-s
+@code{nnus-summary-sort-by-subject} --- Sort @samp{*nnus-summary*} by
+subject ignoring @code{Re:} prefixes.
+
+@item C-c C-s C-t
+@code{nnus-summary-sort-by-recipient} --- Sort @samp{*nnus-summary*}
+alphabetically by recipient.
+
+@item C-c C-s C-u
+@code{nnus-summary-sort-by-newsgroups} --- Sort @samp{*nnus-summary*}
+alphabetically by newsgroups.
+
+@item C-c C-s C-x
+@code{nnus-summary-sort-by-extra} --- Sort @samp{*nnus-summary*} by an
+extra header.
+
+@item C-c C-s @key{RET} C-d
+@code{nnus-summary-sort-by-most-recent-date} --- Sort
+@samp{*nnus-summary*} by most recent article date.
+
+@item C-c C-s @key{RET} C-n
+@code{nnus-summary-sort-by-most-recent-number} --- Sort
+@samp{*nnus-summary*} by most recent article number.
+
+@item C-c C-s @key{RET} @key{RET}
+@code{nnus-summary-sort-by-marks} --- Sort @samp{*nnus-summary*} by
+primary article mark.
+
+@item C-c @key{TAB}
+@itemx H i
+@code{nnus-info-find-node} --- Open the nnus Texinfo manual in Info.
+
+@item C-k
+@itemx M K
+@code{nnus-summary-kill-same-subject} --- Mark articles with the same
+normalized subject as read.
+
+@item C-l
+@code{nnus-summary-recenter} --- Center the current article row inside
+the Summary window.
+
+@item C-o
+@itemx O m
+@code{nnus-summary-save-article-mail} --- Append Process/Prefix articles
+for ARG in Unix mbox format to FILENAME.
+
+@item C-t
+@code{toggle-truncate-lines} --- Toggle truncating of long lines for the
+current buffer.
+
+@item C-w
+@code{nnus-summary-mark-region-as-read} --- Mark unread articles in
+region BEG..END as read.
+
+@item C-x C-s
+@itemx Z R
+@code{nnus-summary-reselect-current-group} --- Exit and reselect the
+current newsgroup.
+
+@item D
+@code{nnus-summary-mark-as-read-backward} --- Mark N articles as read
+backwards.
+
+@item E
+@itemx M e
+@itemx M x
+@code{nnus-summary-mark-as-expirable} --- Mark N articles forward as
+expirable (backward if N is negative).
+
+@item G M-n
+@itemx M-n
+@code{nnus-summary-next-unread-subject} --- Move point to the Nth next
+unread subject without selecting it.
+
+@item G M-p
+@itemx M-p
+@code{nnus-summary-prev-unread-subject} --- Move point to the Nth
+previous unread subject without selecting it.
+
+@item G N
+@itemx N
+@code{nnus-summary-next-article} --- Select the Nth next article in
+@samp{*nnus-summary*}.
+
+@item G P
+@itemx P
+@code{nnus-summary-prev-article} --- Select the Nth previous article in
+@samp{*nnus-summary*}.
+
+@item G U
+@itemx [
+@code{nnus-summary-prev-unseen-article} --- Select the Nth previous
+unseen article in @samp{*nnus-summary*}.
+
+@item G g
+@code{nnus-summary-goto-subject} --- Move point to ARTICLE (article
+number or @code{aid}) in @samp{*nnus-summary*}.
+
+@item G j
+@itemx j
+@code{nnus-summary-goto-article} --- Jump to ARTICLE (number, negative
+@code{aid}, or Message-ID) and display.
+
+@item G l
+@itemx l
+@code{nnus-summary-goto-last-article} --- Jump to and display the
+previously selected article.
+
+@item G n
+@itemx n
+@code{nnus-summary-next-unread-article} --- Select the Nth next unread
+article in @samp{*nnus-summary*}.
+
+@item G o
+@code{nnus-summary-pop-article} --- Pop N articles off reading history
+and display the target article.
+
+@item G p
+@itemx p
+@code{nnus-summary-prev-unread-article} --- Select the Nth previous
+unread article in @samp{*nnus-summary*}.
+
+@item G u
+@itemx ]
+@code{nnus-summary-next-unseen-article} --- Select the Nth next unseen
+article in @samp{*nnus-summary*}.
+
+@item H h
+@code{nnus-summary-describe-briefly} --- Display a brief summary of
+@samp{*nnus-summary*} keybindings.
+
+@item H v
+@code{nnus-version} --- Display the nnus version string in the echo
+area.
+
+@item J #
+@code{nnus-agent-mark-article} --- Mark the next N articles as
+downloadable (@code{%}) (@code{J #}).
+
+@item J M-#
+@code{nnus-agent-unmark-article} --- Remove the downloadable (@code{%})
+mark from the next N articles (@code{J M-#}).
+
+@item J S
+@code{nnus-agent-fetch-group} --- Fetch policy-eligible unfetched
+articles in this group (@code{J S}).
+
+@item J c
+@code{nnus-agent-catchup} --- Mark all unhandled unread articles in this
+group as read (@code{J c}).
+
+@item J j
+@code{nnus-agent-toggle-plugged} --- Toggle whether nnus is plugged
+(online) or unplugged (offline).
+
+@item J s
+@code{nnus-agent-summary-fetch-series} --- Fetch process-marked (or
+prefix ARG) articles into local cache (@code{J s}).
+
+@item J u
+@code{nnus-agent-summary-fetch-group} --- Fetch all downloadable
+(@code{%}) articles in this group (@code{J u}).
+
+@item K C
+@code{nnus-article-view-part-as-charset} --- View MIME part N decoded
+using explicit CHARSET (@code{K C}).
+
+@item K H
+@code{nnus-article-browse-html-article} --- View @code{text/html} parts
+of this article in a WWW browser (@code{K H}).
+
+@item K O
+@code{nnus-article-save-part-and-strip} --- Save MIME part N and replace
+it with an external body (@code{K O}).
+
+@item K b
+@code{nnus-summary-display-buttonized} --- Display @samp{*nnus-article*}
+fully MIME-buttonized (@code{K b}).
+
+@item K c
+@code{nnus-article-copy-part} --- Copy MIME part N into a dedicated
+buffer (@code{K c}).
+
+@item K e
+@code{nnus-article-view-part-externally} --- View MIME part N using an
+external viewer (@code{K e}).
+
+@item K i
+@code{nnus-article-inline-part} --- Toggle inlining MIME part N inside
+@samp{*nnus-article*} (@code{K i}).
+
+@item K j
+@code{nnus-article-jump-to-part} --- Jump point in @samp{*nnus-article*}
+to MIME part N (@code{K j}).
+
+@item K m
+@code{nnus-summary-repair-multipart} --- Repair a broken multipart
+article missing @code{Content-Type} (@code{K m}).
+
+@item K o
+@code{nnus-article-save-part} --- Save MIME part N to FILENAME
+(@code{K o}).
+
+@item K t
+@code{nnus-article-view-part-as-type} --- Choose MIME-TYPE and view MIME
+part N as that type (@code{K t}).
+
+@item K v
+@itemx W M b
+@itemx b
+@code{nnus-article-view-part} --- View or toggle MIME part N (@code{b},
+@code{K v}, @code{W M b}).
+
+@item K |
+@code{nnus-article-pipe-part} --- Pipe MIME part N to shell COMMAND
+(@code{K |}).
+
+@item M C
+@code{nnus-summary-catchup} --- Asynchronously mark unread articles in
+the Summary view as read.
+
+@item M C-c
+@code{nnus-summary-catchup-all} --- Asynchronously mark all articles in
+the Summary view as read.
+
+@item M H
+@code{nnus-summary-catchup-to-here} --- Asynchronously mark unread
+articles before point as read.
+
+@item M M ! !
+@code{nnus-summary-put-mark-as-ticked} --- Mark the current article as
+ticked without moving.
+
+@item M M ! N
+@code{nnus-summary-put-mark-as-ticked-next-unread} --- Mark the current
+article as ticked and move to the next unread.
+
+@item M M ! P
+@code{nnus-summary-put-mark-as-ticked-prev-unread} --- Mark the current
+article as ticked and move to previous unread.
+
+@item M M ! n
+@code{nnus-summary-put-mark-as-ticked-next} --- Mark the current article
+as ticked and move to the next article.
+
+@item M M ! p
+@code{nnus-summary-put-mark-as-ticked-prev} --- Mark the current article
+as ticked and move to the previous row.
+
+@item M M ? ?
+@code{nnus-summary-put-mark-as-dormant} --- Mark the current article as
+dormant without moving.
+
+@item M M ? N
+@code{nnus-summary-put-mark-as-dormant-next-unread} --- Mark the current
+article as dormant and move to the next unread.
+
+@item M M ? P
+@code{nnus-summary-put-mark-as-dormant-prev-unread} --- Mark the current
+article as dormant and move to previous unread.
+
+@item M M ? n
+@code{nnus-summary-put-mark-as-dormant-next} --- Mark the current
+article as dormant and move to the next article.
+
+@item M M ? p
+@code{nnus-summary-put-mark-as-dormant-prev} --- Mark the current
+article as dormant and move to the previous row.
+
+@item M M d N
+@code{nnus-summary-put-mark-as-read-next-unread} --- Mark the current
+article as read and move to the next unread.
+
+@item M M d P
+@code{nnus-summary-put-mark-as-read-prev-unread} --- Mark the current
+article as read and move to the previous unread.
+
+@item M M d d
+@code{nnus-summary-put-mark-as-read} --- Mark the current article as
+read without moving.
+
+@item M M d n
+@code{nnus-summary-put-mark-as-read-next} --- Mark the current article
+as read and move to the next article.
+
+@item M M d p
+@code{nnus-summary-put-mark-as-read-prev} --- Mark the current article
+as read and move to the previous article.
+
+@item M M e N
+@code{nnus-summary-put-mark-as-expirable-next-unread} --- Mark the
+current article as expirable and move to next unread.
+
+@item M M e P
+@code{nnus-summary-put-mark-as-expirable-prev-unread} --- Mark the
+current article as expirable and move to previous unread.
+
+@item M M e e
+@code{nnus-summary-put-mark-as-expirable} --- Mark the current article
+as expirable without moving.
+
+@item M M e n
+@code{nnus-summary-put-mark-as-expirable-next} --- Mark the current
+article as expirable and move to the next row.
+
+@item M M e p
+@code{nnus-summary-put-mark-as-expirable-prev} --- Mark the current
+article as expirable and move to previous row.
+
+@item M M u N
+@code{nnus-summary-put-mark-as-unread-next-unread} --- Mark the current
+article as unread and move to the next unread.
+
+@item M M u P
+@code{nnus-summary-put-mark-as-unread-prev-unread} --- Mark the current
+article as unread and move to previous unread.
+
+@item M M u n
+@code{nnus-summary-put-mark-as-unread-next} --- Mark the current article
+as unread and move to the next article.
+
+@item M M u p
+@code{nnus-summary-put-mark-as-unread-prev} --- Mark the current article
+as unread and move to the previous row.
+
+@item M M u u
+@code{nnus-summary-put-mark-as-unread} --- Mark the current article as
+unread without moving.
+
+@item M M-#
+@itemx M P u
+@itemx M-#
+@code{nnus-summary-unmark-as-processable} --- Remove the @code{#}
+process mark from the next N articles (or region).
+
+@item M P G
+@code{nnus-summary-unmark-by-regexp} --- Remove @code{#} process mark
+from articles matching REGEXP.
+
+@item M P R
+@code{nnus-summary-mark-by-regexp} --- Set @code{#} process mark on
+articles whose subjects match REGEXP.
+
+@item M P S
+@code{nnus-summary-mark-sparse-series} --- Complete @code{#} process
+marks for every series with a marked article.
+
+@item M P T
+@itemx T M-#
+@code{nnus-summary-unmark-thread} --- Clear the @code{#} process mark on
+all articles downwards in thread.
+
+@item M P U
+@code{nnus-summary-unmark-all-processable} --- Remove all @code{#}
+process marks in the current Summary buffer.
+
+@item M P a
+@code{nnus-summary-mark-all-series} --- Set the @code{#} process mark on
+all articles in series order.
+
+@item M P b
+@code{nnus-summary-mark-buffer} --- Set the @code{#} process mark on
+every article in this Summary view.
+
+@item M P g
+@code{nnus-summary-unmark-region} --- Remove the @code{#} process mark
+from all articles between BEG and END.
+
+@item M P i
+@code{nnus-summary-invert-processable} --- Invert @code{#} process marks
+across all articles in this Summary view.
+
+@item M P k
+@code{nnus-summary-kill-process-mark} --- Push the current @code{#}
+process mark set onto the stack and clear it.
+
+@item M P r
+@code{nnus-summary-mark-region} --- Set the @code{#} process mark on all
+articles between BEG and END.
+
+@item M P s
+@code{nnus-summary-mark-series} --- Set the @code{#} process mark on all
+articles in the current series.
+
+@item M P t
+@itemx T #
+@code{nnus-summary-mark-thread} --- Set the @code{#} process mark on all
+articles downwards in this thread.
+
+@item M P w
+@code{nnus-summary-save-process-mark} --- Push the current set of
+@code{#} process-marked articles onto the stack.
+
+@item M P y
+@code{nnus-summary-yank-process-mark} --- Pop the top saved @code{#}
+process mark set from the stack.
+
+@item M @key{SPC}
+@itemx M c
+@itemx M-u
+@code{nnus-summary-clear-mark-forward} --- Clear primary marks from N
+articles forward (backward if negative).
+
+@item M d
+@itemx M r
+@itemx d
+@code{nnus-summary-mark-as-read-forward} --- Mark N articles as read
+forwards (backwards if N is negative).
+
+@item M h
+@code{nnus-summary-catchup-from-here} --- Asynchronously mark unread
+articles from point to end as read.
+
+@item M k
+@itemx k
+@code{nnus-summary-kill-same-subject-and-select} --- Mark articles with
+the same subject as read and select next unread.
+
+@item M-&
+@code{nnus-summary-universal-argument} --- Execute a Summary command on
+all Process/Prefix target articles.
+
+@item M-*
+@code{nnus-cache-remove-article} --- Remove the next N (or
+process-marked) articles from persistent (@code{M-*}).
+
+@item M-R
+@code{nnus-summary-repeat-search-article-backward} --- Repeat the
+previous backward article regexp search.
+
+@item M-S
+@code{nnus-summary-repeat-search-article-forward} --- Repeat the
+previous forward article regexp search.
+
+@item M-U
+@code{nnus-summary-clear-mark-backward} --- Clear primary marks from N
+articles backward.
+
+@item M-^
+@code{nnus-summary-refer-article} --- Fetch and select the article
+identified by MESSAGE-ID (@code{M-^}).
+
+@item M-g
+@itemx Z G
+@code{nnus-summary-rescan-group} --- Adopt any pending @code{+N new}
+snapshot and rescan group from server.
+
+@item M-i
+@code{nnus-summary-symbolic-argument} --- Read symbolic prefix CHAR and
+execute the following Summary command.
+
+@item M-r
+@itemx M-s M-r
+@code{nnus-summary-search-article-backward} --- Search backward across
+Summary articles for REGEXP.
+
+@item M-s M-s
+@code{nnus-summary-search-article-forward} --- Search forward across
+Summary articles for REGEXP and select match.
+
+@item M-t
+@code{nnus-summary-toggle-display-buttonized} --- Toggle clickable URL
+and fold buttons in @samp{*nnus-article*}.
+
+@item O B
+@code{nnus-summary-write-article-body-file} --- Write Process/Prefix
+article bodies for ARG to FILENAME.
+
+@item O F
+@code{nnus-summary-write-article-file} --- Write Process/Prefix articles
+for ARG as raw RFC 5322 to FILENAME.
+
+@item O b
+@code{nnus-summary-save-article-body-file} --- Append Process/Prefix
+article bodies for ARG to FILENAME.
+
+@item O f
+@code{nnus-summary-save-article-file} --- Append Process/Prefix articles
+for ARG as raw RFC 5322 to FILENAME.
+
+@item O o
+@itemx o
+@code{nnus-summary-save-article} --- Save Process/Prefix articles for
+ARG using @code{nnus-summary-default-saver}.
+
+@item O p
+@itemx |
+@code{nnus-summary-pipe-output} --- Pipe Process/Prefix articles for ARG
+into shell COMMAND (@code{|}, @code{O p}).
+
+@item Q
+@itemx Z E
+@code{nnus-summary-exit-no-update} --- Exit @samp{*nnus-summary*}
+without updating @code{mark[seen]}.
+
+@item T E
+@code{nnus-summary-expire-thread} --- Mark all articles in the current
+subthread as expirable (@code{T E}).
+
+@item T H
+@code{nnus-summary-hide-all-threads} --- Collapse all top-level threads
+that have children (@code{T H}).
+
+@item T S
+@code{nnus-summary-show-all-threads} --- Expand all collapsed threads in
+@samp{*nnus-summary*} (@code{T S}).
+
+@item T d
+@code{nnus-summary-down-thread} --- Move down N child levels in the
+current thread (@code{T d}).
+
+@item T o
+@code{nnus-summary-top-thread} --- Move to the root (@code{depth 0}) of
+the current thread (@code{T o}).
+
+@item T t
+@code{nnus-summary-rethread-current} --- Force threading on and rethread
+the current article's thread (@code{T t}).
+
+@item T u
+@code{nnus-summary-up-thread} --- Move up N parent levels in the current
+thread (@code{T u}).
+
+@item U
+@code{nnus-summary-tick-article-backward} --- Tick N articles backwards.
+
+@item W 6
+@code{nnus-article-de-base64-unreadable} --- Toggle decoding raw Base64
+blocks in body text (@code{W 6}).
+
+@item W A
+@code{nnus-article-treat-ansi-sequences} --- Toggle stripping ANSI
+terminal escape sequences (@code{W A}).
+
+@item W B
+@code{nnus-article-add-buttons-to-head} --- Toggle clickable URL and
+email buttons in article headers (@code{W B}).
+
+@item W C
+@code{nnus-article-capitalize-sentences} --- Toggle capitalizing
+sentence-initial words (@code{W C}).
+
+@item W D D
+@code{nnus-article-remove-images} --- Remove inline images from
+@samp{*nnus-article*} (@code{W D D}).
+
+@item W D F
+@code{nnus-article-toggle-fonts} --- Toggle proportional fonts for
+rendered HTML prose (@code{W D F}).
+
+@item W D W
+@code{nnus-article-show-images} --- Show inline images in
+@samp{*nnus-article*} (@code{W D W}).
+
+@item W D e
+@code{nnus-article-emojize-symbols} --- Toggle emoji presentation on
+supported Unicode symbols (@code{W D e}).
+
+@item W E A
+@code{nnus-article-strip-all-blank-lines} --- Strip all blank lines from
+article prose (@code{W E A}).
+
+@item W E a
+@code{nnus-article-strip-blank-lines} --- Strip leading, trailing, and
+duplicate blank lines (@code{W E a}).
+
+@item W E e
+@code{nnus-article-strip-trailing-space} --- Strip trailing spaces from
+body lines (@code{W E e}).
+
+@item W E l
+@code{nnus-article-strip-leading-blank-lines} --- Strip leading blank
+lines from article prose (@code{W E l}).
+
+@item W E m
+@code{nnus-article-strip-multiple-blank-lines} --- Collapse consecutive
+blank lines into single blanks (@code{W E m}).
+
+@item W E s
+@code{nnus-article-strip-leading-space} --- Strip leading spaces from
+body lines (@code{W E s}).
+
+@item W E t
+@code{nnus-article-remove-trailing-blank-lines} --- Strip trailing blank
+lines from article prose (@code{W E t}).
+
+@item W E w
+@code{nnus-article-remove-leading-whitespace} --- Collapse excessive
+whitespace in article headers (@code{W E w}).
+
+@item W G f
+@code{nnus-article-fold-headers} --- Fold long RFC 5322 headers across
+continuation lines (@code{W G f}).
+
+@item W G n
+@code{nnus-article-fold-newsgroups} --- Fold Newsgroups and Followup-To
+headers (@code{W G n}).
+
+@item W G u
+@code{nnus-article-unfold-headers} --- Unfold multi-line RFC 5322
+headers into single lines (@code{W G u}).
+
+@item W H a
+@code{nnus-article-highlight} --- Toggle header, citation, and signature
+highlighting (@code{W H a}).
+
+@item W H c
+@code{nnus-article-highlight-citation} --- Toggle cited passage
+highlighting (@code{W H c}).
+
+@item W H h
+@code{nnus-article-highlight-headers} --- Toggle RFC 5322 header
+highlighting (@code{W H h}).
+
+@item W H s
+@code{nnus-article-highlight-signature} --- Toggle signature block
+highlighting (@code{W H s}).
+
+@item W L
+@code{nnus-article-toggle-truncate-lines} --- Toggle
+@code{truncate-lines} inside @samp{*nnus-article*} (@code{W L}).
+
+@item W M c
+@code{nnus-article-decode-charset} --- Redisplay the current article
+using explicit CHARSET (@code{W M c}).
+
+@item W M h
+@code{nnus-article-buttonize-attachments-in-header} --- Toggle clickable
+attachment buttons below headers (@code{W M h}).
+
+@item W M v
+@code{nnus-article-view-all-parts} --- Toggle showing every branch of
+@code{multipart/alternative} (@code{W M v}).
+
+@item W M w
+@code{nnus-article-decode-mime-words} --- Toggle RFC 2047 MIME
+encoded-word decoding (@code{W M w}).
+
+@item W Q
+@code{nnus-article-fill-long-lines} --- Toggle wrapping long body lines
+exceeding @code{fill-column} (@code{W Q}).
+
+@item W T e
+@code{nnus-article-date-lapsed} --- Display the Date header as relative
+elapsed time (@code{W T e}).
+
+@item W T i
+@code{nnus-article-date-iso8601} --- Format the Date header in compact
+ISO-8601 form (@code{W T i}).
+
+@item W T l
+@code{nnus-article-date-local} --- Display the Date header converted to
+local time (@code{W T l}).
+
+@item W T o
+@code{nnus-article-date-original} --- Display the original raw Date
+header string (@code{W T o}).
+
+@item W T p
+@code{nnus-article-date-english} --- Display the Date header in readable
+English prose (@code{W T p}).
+
+@item W T s
+@code{nnus-article-date-user} --- Format the Date header using
+@code{nnus-article-date-user-format}.
+
+@item W T u
+@itemx W T z
+@code{nnus-article-date-ut} --- Display the Date header converted to
+Universal Time (@code{W T u/z}).
+
+@item W U
+@code{nnus-article-treat-non-ascii} --- Toggle transliterating non-ASCII
+Unicode characters (@code{W U}).
+
+@item W W B
+@code{nnus-article-strip-banner} --- Toggle stripping mailing-list
+footer banners (@code{W W B}).
+
+@item W W C
+@code{nnus-article-hide-citation-in-followups} --- Toggle collapsing
+citations in followup articles (@code{W W C}).
+
+@item W W C-c
+@code{nnus-article-hide-citation-maybe} --- Toggle collapsing attributed
+cited passages.
+
+@item W W P
+@code{nnus-article-hide-pem} --- Toggle hiding inline PEM and OpenPGP
+armor blocks (@code{W W P}).
+
+@item W W a
+@code{nnus-article-hide} --- Toggle hiding gruft (headers, quotes, sig,
+PEM, banners) (@code{W W a}).
+
+@item W W b
+@code{nnus-article-hide-boring-headers} --- Hide boring headers by
+switching to standard header mode (@code{W W b}).
+
+@item W W c
+@code{nnus-article-hide-citation} --- Toggle collapsing all cited
+passages (@code{W W c}).
+
+@item W W h
+@code{nnus-article-hide-headers} --- Hide unwanted headers (@code{all}
+-> @code{standard}) or toggle all headers.
+
+@item W W l
+@code{nnus-article-hide-list-identifiers} --- Toggle hiding mailing-list
+@code{[tag]} prefixes in Subject (@code{W W l}).
+
+@item W W s
+@code{nnus-article-hide-signature} --- Toggle hiding article signature
+blocks (@code{W W s}).
+
+@item W Y a
+@code{nnus-article-outlook-repair-attribution} --- Toggle Outlook
+attribution repair (@code{W Y a}).
+
+@item W Y c
+@code{nnus-article-outlook-rearrange-citation} --- Toggle Outlook
+top-posted citation rearrangement (@code{W Y c}).
+
+@item W Y f
+@code{nnus-article-outlook-deuglify} --- Toggle full Outlook
+deuglification (unwrap, attrib, cite) (@code{W Y f}).
+
+@item W Y u
+@code{nnus-article-outlook-unwrap-lines} --- Toggle unwrapping broken
+Outlook citation lines (@code{W Y u}).
+
+@item W Z
+@code{nnus-article-decode-hz} --- Toggle HZ-GB-2312 (@code{~@{...~@}})
+decoding (@code{W Z}).
+
+@item W a
+@code{nnus-article-strip-headers-in-body} --- Toggle stripping embedded
+header blocks from body (@code{W a}).
+
+@item W b
+@code{nnus-article-add-buttons} --- Toggle clickable URL and fold
+buttons in article body (@code{W b}).
+
+@item W c
+@code{nnus-article-remove-cr} --- Toggle removing stray carriage-return
+characters (@code{W c}).
+
+@item W d
+@code{nnus-article-treat-smartquotes} --- Toggle replacing smartquotes
+and C1 punctuation (@code{W d}).
+
+@item W e
+@code{nnus-article-emphasize} --- Toggle @code{*bold*}, @code{/italic/},
+and @code{_underline_} emphasis (@code{W e}).
+
+@item W h
+@code{nnus-article-wash-html} --- Toggle between rendered HTML text and
+raw HTML source (@code{W h}).
+
+@item W i
+@code{nnus-summary-idna-message} --- Toggle decoding IDNA (@code{xn--})
+domains in current article (@code{W i}).
+
+@item W l
+@code{nnus-summary-stop-page-breaking} --- Toggle removing form-feed
+page breaks (@code{W l}).
+
+@item W m
+@code{nnus-summary-morse-message} --- Toggle decoding Morse code in the
+current article (@code{W m}).
+
+@item W o
+@code{nnus-article-treat-overstrike} --- Toggle resolving backspace
+overstrike sequences (@code{W o}).
+
+@item W q
+@code{nnus-article-de-quoted-unreadable} --- Toggle decoding raw
+Quoted-Printable runs in body text (@code{W q}).
+
+@item W t
+@itemx t
+@code{nnus-summary-toggle-header} --- Toggle between standard and full
+RFC 5322 headers in Article.
+
+@item W v
+@code{nnus-summary-verbose-headers} --- Toggle permanent full RFC 5322
+header display (@code{W v}).
+
+@item W w
+@code{nnus-article-fill-cited-article} --- Toggle refilling cited and
+prose paragraphs (@code{W w}).
+
+@item X m
+@code{nnus-summary-save-parts} --- Save MIME parts matching regexp TYPE
+to DIR for Process/Prefix ARG.
+
+@item Y c
+@code{nnus-summary-insert-cached-articles} --- Insert all persistent
+(@code{*}) articles for this group (@code{Y c}).
+
+@item Y d
+@code{nnus-summary-insert-dormant-articles} --- Insert all dormant
+articles for this group into @samp{*nnus-summary*}.
+
+@item Y g
+@code{nnus-summary-prepare} --- Regenerate the current Summary snapshot
+without losing position.
+
+@item Y t
+@code{nnus-summary-insert-ticked-articles} --- Insert all ticked
+articles for this group into @samp{*nnus-summary*}.
+
+@item Z C
+@code{nnus-summary-catchup-all-and-exit} --- Asynchronously mark all
+articles read, then exit Summary.
+
+@item Z N
+@code{nnus-summary-next-group} --- Exit the current group and enter the
+next unread group.
+
+@item Z P
+@code{nnus-summary-prev-group} --- Exit the current group and enter the
+previous unread group.
+
+@item Z Q
+@itemx Z Z
+@itemx q
+@code{nnus-summary-exit} --- Exit @samp{*nnus-summary*}, merging seen
+marks and returning to group list.
+
+@item Z c
+@itemx c
+@code{nnus-summary-catchup-and-exit} --- Asynchronously mark unread
+articles read, then exit Summary.
+
+@item Z n
+@code{nnus-summary-catchup-and-goto-next-group} --- Asynchronously catch
+up current group and open next unread group.
+
+@item Z p
+@code{nnus-summary-catchup-and-goto-prev-group} --- Asynchronously catch
+up current group and open previous unread group.
+
+@item Z s
+@code{nnus-summary-save-newsrc} --- Confirm durable state persistence in
+@code{nnusd}.
+
+@item h
+@code{nnus-summary-select-article-buffer} --- Display the current
+article and select the @samp{*nnus-article*} window.
+
+@end table
+
+@subheading Article Mode Keymap (@code{nnus-article-mode-map})
+
+@table @kbd
+@item !
+@itemx #
+@itemx &
+@itemx *
+@itemx ,
+@itemx .
+@itemx /
+@itemx <remap> <self-insert-command>
+@itemx =
+@itemx @@
+@itemx A
+@itemx B
+@itemx C-M-b
+@itemx C-M-f
+@itemx C-M-h
+@itemx C-M-k
+@itemx C-M-n
+@itemx C-M-p
+@itemx C-M-s
+@itemx C-M-t
+@itemx C-d
+@itemx C-k
+@itemx C-l
+@itemx C-o
+@itemx C-t
+@itemx C-w
+@itemx D
+@itemx E
+@itemx G
+@itemx H
+@itemx J
+@itemx K
+@itemx M
+@itemx M-#
+@itemx M-&
+@itemx M-*
+@itemx M-<down>
+@itemx M-<up>
+@itemx M-R
+@itemx M-@key{RET}
+@itemx M-S
+@itemx M-U
+@itemx M-^
+@itemx M-g
+@itemx M-i
+@itemx M-n
+@itemx M-p
+@itemx M-r
+@itemx M-s
+@itemx M-t
+@itemx M-u
+@itemx N
+@itemx O
+@itemx P
+@itemx Q
+@itemx T
+@itemx U
+@itemx W
+@itemx X
+@itemx Y
+@itemx Z
+@itemx [
+@itemx ]
+@itemx ^
+@itemx b
+@itemx c
+@itemx d
+@itemx e
+@itemx g
+@itemx j
+@itemx k
+@itemx l
+@itemx n
+@itemx o
+@itemx p
+@itemx q
+@itemx t
+@itemx u
+@itemx w
+@itemx x
+@itemx |
+@code{nnus-article-read-summary-keys} --- Read a Summary key sequence
+and run it in @samp{*nnus-summary*}.
+
+@item -
+@code{negative-argument} --- Begin a negative numeric argument for the
+next command.
+
+@item 0
+@itemx 1
+@itemx 2
+@itemx 3
+@itemx 4
+@itemx 5
+@itemx 6
+@itemx 7
+@itemx 8
+@itemx 9
+@code{digit-argument} --- Part of the numeric argument for the next
+command.
+
+@item <
+@code{beginning-of-buffer} --- Move point to the beginning of the
+buffer.
+
+@item <backtab>
+@code{backward-button} --- Move to the Nth previous button, or Nth next
+button if N is negative.
+
+@item <delete>
+@itemx @key{DEL}
+@itemx S-@key{SPC}
+@code{nnus-article-goto-prev-page} --- Scroll backward one page (or
+LINES lines) in @samp{*nnus-article*}.
+
+@item <mouse-2>
+@itemx @key{RET}
+@code{push-button} --- Perform the action specified by a button at
+location POS.
+
+@item >
+@code{end-of-buffer} --- Move point to the end of the buffer.
+
+@item ?
+@code{nnus-article-describe-briefly} --- Display a brief overview of
+@samp{*nnus-article*} commands.
+
+@item C-c C-b
+@code{nnus-bug} --- Display instructions for reporting a bug in nnus.
+
+@item C-c @key{TAB}
+@code{nnus-info-find-node} --- Open the nnus Texinfo manual in Info.
+
+@item C-c ^
+@code{nnus-article-refer-article} --- Fetch the article whose Message-ID
+appears around point (@code{C-c ^}).
+
+@item C-h b
+@code{nnus-article-describe-bindings} --- Show all keybindings active in
+@samp{*nnus-article*} for PREFIX.
+
+@item C-h c
+@code{nnus-article-describe-key-briefly} --- Describe the command bound
+to a key sequence in @samp{*nnus-article*}.
+
+@item C-h k
+@code{nnus-article-describe-key} --- Display full documentation for a
+key sequence in @samp{*nnus-article*}.
+
+@item @key{SPC}
+@code{nnus-article-goto-next-page} --- Scroll forward one page (or LINES
+lines) in @samp{*nnus-article*}.
+
+@item @key{TAB}
+@code{forward-button} --- Move to the Nth next button, or Nth previous
+button if N is negative.
+
+@item h
+@itemx s
+@code{nnus-article-show-summary} --- Select the paired
+@samp{*nnus-summary*} window from @samp{*nnus-article*}.
+
+@end table
+
+@subheading MIME Button Keymap (@code{nnus-article-mime-button-map})
+
+@table @kbd
+@item .
+@code{nnus-mime-action-on-part} --- Prompt for ACTION and apply it to
+the MIME part under point (@code{.}).
+
+@item <down-mouse-3>
+@code{nnus-mime-button-menu} --- Pop up a context menu of MIME actions
+at mouse EVENT.
+
+@item <mouse-2>
+@code{nnus-article-push-button} --- Activate the MIME or article button
+clicked by mouse EVENT.
+
+@item C
+@code{nnus-mime-view-part-as-charset} --- View the MIME part under point
+decoded using CHARSET (@code{C}).
+
+@item C-o
+@code{nnus-mime-save-part-and-strip} --- Save the MIME part under point
+and replace it with an external body.
+
+@item E
+@code{nnus-mime-view-part-internally} --- View the MIME part under point
+internally (@code{E}).
+
+@item @key{RET}
+@code{nnus-article-press-button} --- Activate the MIME or article button
+at point (@kbd{@key{RET}}).
+
+@item c
+@code{nnus-mime-copy-part} --- Copy the MIME part under point into a new
+buffer (@code{c}).
+
+@item e
+@code{nnus-mime-view-part-externally} --- View the MIME part under point
+using an external viewer (@code{e}).
+
+@item i
+@code{nnus-mime-inline-part} --- Toggle inlining the MIME part under
+point inside Article (@code{i}).
+
+@item o
+@code{nnus-mime-save-part} --- Save the MIME part under point to
+FILENAME (@code{o} on MIME button).
+
+@item t
+@code{nnus-mime-view-part-as-type} --- View the MIME part under point
+reinterpreted as MIME-TYPE.
+
+@item v
+@code{nnus-mime-view-part} --- Interactively choose COMMAND to view the
+MIME part under point (@code{v}).
+
+@item |
+@code{nnus-mime-pipe-part} --- Pipe the MIME part under point to shell
+COMMAND (@code{|}).
+
+@end table
+
+@subheading Agent Category Mode Keymap (@code{nnus-category-mode-map})
+
+@table @kbd
+@item -
+@code{negative-argument} --- Begin a negative numeric argument for the
+next command.
+
+@item 0
+@itemx 1
+@itemx 2
+@itemx 3
+@itemx 4
+@itemx 5
+@itemx 6
+@itemx 7
+@itemx 8
+@itemx 9
+@code{digit-argument} --- Part of the numeric argument for the next
+command.
+
+@item C-c C-b
+@code{nnus-bug} --- Display instructions for reporting a bug in nnus.
+
+@item C-c @key{TAB}
+@code{nnus-info-find-node} --- Open the nnus Texinfo manual in Info.
+
+@item a
+@code{nnus-category-add} --- Create a new declarative Agent category
+named NAME.
+
+@item c
+@code{nnus-category-copy} --- Copy the Agent category at point to
+NEW-NAME.
+
+@item e
+@code{nnus-agent-customize-category} --- Edit fetch and local expiry
+policies for the category at point.
+
+@item g
+@code{nnus-category-edit-groups} --- Edit the comma-separated group list
+for the category at point.
+
+@item k
+@code{nnus-category-kill} --- Delete the Agent category at point.
+
+@item l
+@code{nnus-category-list} --- Refresh the list of declarative Agent
+categories.
+
+@item p
+@code{nnus-category-edit-predicate} --- Edit the declarative fetch
+policy for the category at point.
+
+@item q
+@code{nnus-category-exit} --- Exit @samp{*nnus-category*} and return to
+@samp{*nnus-group*}.
+
+@end table

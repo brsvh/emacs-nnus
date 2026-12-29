@@ -225,7 +225,7 @@ else
     "$SRC_ROOT/lisp" "$DOC_DIR" || STATUS=1
 fi
 
-# 9. Texinfo zero-warning build, 4 printed indexes, and public doc hygiene
+# 9. Texinfo zero-warning Info & HTML build, 4 indexes, and typography gates
 pkg_ver="$(
   sed -n 's/^AC_INIT(\[nnus\],[[:space:]]*\[\([^]]*\)\]).*/\1/p' \
     "$SRC_ROOT/configure.ac"
@@ -237,6 +237,8 @@ cat >"$TMP_DIR/version.texi" <<EOF
 EOF
 "$MAKEINFO_BIN" -I "$DOC_DIR" -I "$TMP_DIR" --no-split --error-limit=0 \
   -o "$TMP_DIR/nnus.info" "$DOC_DIR/nnus.texi" || STATUS=1
+"$MAKEINFO_BIN" -I "$DOC_DIR" -I "$TMP_DIR" --html --no-split \
+  --error-limit=0 -o "$TMP_DIR/nnus.html" "$DOC_DIR/nnus.texi" || STATUS=1
 
 for idx in ky fn vr cp; do
   if ! grep -q "^@printindex $idx$" "$DOC_DIR/nnus.texi"; then
@@ -244,11 +246,133 @@ for idx in ky fn vr cp; do
   fi
 done
 
+# 9a. @direntry alignment at column 24
+if ! grep -q '^\* nnus: (nnus)\.         ' "$DOC_DIR/nnus.texi"; then
+  fail "doc/nnus.texi @direntry description must start at column 24"
+fi
+
+# 9b. Manpage version headers match configure.ac version
+for mp in "$DOC_DIR/nnusd.1" "$DOC_DIR/nnusctl.1" "$DOC_DIR/nnus-config.5"; do
+  if ! head -n 1 "$mp" | grep -Fq "\"nnus $pkg_ver\""; then
+    fail "$mp header does not match version nnus $pkg_ver"
+  fi
+done
+
+# 9c. Rendered nnus.info node headers <= 80 cols & uniform menu alignment
+if [ -f "$TMP_DIR/nnus.info" ]; then
+  awk '
+    /^File: nnus\.info,  Node:/ {
+      is_idx = ($0 ~ /Node: (KeyIdx|CmdIdx|VarIdx|CptIdx),/)
+      if (length($0) > 80) {
+        printf "check-doc-sync: Info node header > 80 cols (%d): %s\n",
+          length($0), $0 > "/dev/stderr"
+        err = 1
+      }
+    }
+    /^\* Menu:/ {
+      in_menu = !is_idx
+      menu_col = 0
+      next
+    }
+    in_menu && /^\x1f/ {
+      in_menu = 0
+      menu_col = 0
+      next
+    }
+    in_menu && /^\* / {
+      line = $0
+      # Measure visible label width before first colon (must be <= 20 so
+      # Emacs Info-mode aligns descriptions at col 24 cleanly).
+      colon = index(line, ":")
+      if (colon > 0) {
+        label_len = colon - 3
+        if (label_len > 20) {
+          printf "check-doc-sync: menu label > 20 chars (%d): %s\n",
+            label_len, line > "/dev/stderr"
+          err = 1
+        }
+      }
+      # Measure raw description start column after "::" or ": Node."
+      rest = substr(line, colon + 1)
+      if (substr(rest, 1, 1) == ":") {
+        after = colon + 2
+      } else {
+        dot = index(rest, ".")
+        after = colon + dot + 1
+      }
+      tail = substr(line, after)
+      match(tail, /^[ ]+/)
+      if (RLENGTH > 0) {
+        dcol = after + RLENGTH - 1
+        if (menu_col == 0) {
+          menu_col = dcol
+        } else if (dcol != menu_col) {
+          printf "check-doc-sync: misaligned menu col %d != %d: %s\n",
+            dcol, menu_col, line > "/dev/stderr"
+          err = 1
+        }
+      }
+    }
+    END { exit err }
+  ' "$TMP_DIR/nnus.info" || STATUS=1
+fi
+
+# 9d. Texinfo source hygiene: @samp for buffers, @key in @kbd, @example <= 70
+texi_files="$(find "$DOC_DIR" -maxdepth 1 -name '*.texi' ! -name 'fdl.texi' |
+  sort)"
+# shellcheck disable=SC2086
+if grep -En '@file\{\*nnus-' $texi_files >&2; then
+  fail "use @samp{*nnus-...*} instead of @file{*nnus-...*} for buffers"
+fi
+# shellcheck disable=SC2086
+awk '
+  {
+    line = $0
+    while (match(line, /@kbd\{/)) {
+      rest = substr(line, RSTART + 5)
+      depth = 1
+      body = ""
+      for (i = 1; i <= length(rest); i++) {
+        c = substr(rest, i, 1)
+        if (c == "{") depth++
+        else if (c == "}") {
+          depth--
+          if (depth == 0) {
+            body = substr(rest, 1, i - 1)
+            line = substr(rest, i + 1)
+            break
+          }
+        }
+      }
+      if (depth != 0) break
+      gsub(/@key\{(RET|SPC|TAB|DEL)\}/, "", body)
+      if (body ~ /(^|[^A-Za-z0-9_])(RET|SPC|TAB|DEL)([^A-Za-z0-9_]|$)/) {
+        printf "check-doc-sync: bare special key in @kbd{} %s:%d: %s\n",
+          FILENAME, FNR, $0 > "/dev/stderr"
+        err = 1
+      }
+    }
+  }
+  END { exit err }
+' $texi_files || STATUS=1
+# shellcheck disable=SC2086
+awk '
+  /^@example$/ { in_ex = 1; next }
+  /^@end example$/ { in_ex = 0; next }
+  in_ex && length($0) > 70 {
+    printf "check-doc-sync: @example line > 70 cols (%d) %s:%d: %s\n",
+      length($0), FILENAME, FNR, $0 > "/dev/stderr"
+    err = 1
+  }
+  END { exit err }
+' $texi_files || STATUS=1
+
 doc_files="$(find "$DOC_DIR" -maxdepth 1 \
   \( -name '*.texi' ! -name 'fdl.texi' -o -name '*.1' -o -name '*.5' \) |
   sort)"
 hygiene_re='(^|[^A-Za-z0-9_])(M[0-9]+|P[123])([^A-Za-z0-9_]|$)'
-hygiene_re="${hygiene_re}|Audit Cycle|\\.agents/|AGENTS\\.md|§[0-9]"
+hygiene_re="${hygiene_re}|Audit Cycle|Audit [0-9]|Round [0-9]"
+hygiene_re="${hygiene_re}|\\.agents/|AGENTS\\.md|§[0-9]"
 # shellcheck disable=SC2086
 if grep -En "$hygiene_re" $doc_files >&2; then
   fail "internal planning label or agent path leaked into doc/"

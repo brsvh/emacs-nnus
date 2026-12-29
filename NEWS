@@ -9,6 +9,19 @@ interfaces.
 
 * Changes in nnus 0.3.0 (Unreleased)
 
+** Documentation and manuals
+
+*** Overhaul Texinfo manual and manpages to ASD-STE100 and Texinfo 7.3.
+Added a five-minute Quick Start chapter (`doc/quickstart.texi`), split
+the frontend reference into dedicated keymaps (`doc/keymaps-ref.texi`),
+commands (`doc/commands-ref.texi`), and options/faces/hooks
+(`doc/options-faces-ref.texi`) chapters using semantic `@deffn Command`,
+single-authoritative `@defopt`, `@defvr Face`, `@defvar`, and grouped
+`@table @kbd` definitions, enabled `@xrefautomaticsectiontitle on`,
+aligned all `@direntry`, `@menu`, and `@detailmenu` layouts for
+72/80/120-column Info windows, and added cross-key validation tables to
+`doc/config-ref.texi` and `doc/nnus-config.5`.
+
 ** Emacs frontend (nnus.el)
 
 *** Canonicalize 18 user options, converge paging, and add `:set` checks.

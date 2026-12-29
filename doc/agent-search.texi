@@ -1,7 +1,7 @@
 @c Copyright (C) 2026 Bingshan Chang <chang@@bingshan.org>.
 @c Included by doc/nnus.texi: Persistent articles, Agent, and Search.
 
-@node Persistent Articles and Agent
+@node Agent
 @chapter Persistent Articles, Agent Policy, and Expiry
 
 @cindex persistent articles
@@ -27,15 +27,20 @@ and expired locally without ever mutating read bitmaps or remote
 read-only @acronym{NNTP} servers.
 @end itemize
 
-@defopt nnus-expert-user
-When non-@code{nil}, skip confirmation prompts for destructive actions
-such as immediate expiry (@kbd{B C-M-e}).  The default value is
-@code{nil}.
-@end defopt
+  Set @code{nnus-expert-user} to non-@code{nil} to skip confirmation
+prompts for destructive actions such as immediate expiry
+(@pxref{UserOpts}).
 
+@menu
+* Persistent Pool: Persist.      Pin articles into persistent packs.
+* Agent Policy: Category.        Categories and offline downloads.
+* Expiry: Expiry.                Local cache expiry and compaction.
+@end menu
+
+@node Persist
 @section Persistent Articles
 
-  In @file{*nnus-summary*} (and delegated from @file{*nnus-article*}),
+  In @samp{*nnus-summary*} (and delegated from @samp{*nnus-article*}),
 persistent articles are marked with @samp{*} in the third mark column:
 
 @table @kbd
@@ -50,21 +55,22 @@ Remove persistent status from the target articles and migrate their
 raw payloads back to the cache pool (@code{nnus-cache-remove-article}).
 
 @item / *
-Push a limit frame narrowing @file{*nnus-summary*} to persistent
+Push a limit frame narrowing @samp{*nnus-summary*} to persistent
 articles in the current group
 (@code{nnus-summary-limit-include-cached}).  Pop with @kbd{/ w}.
 
 @item Y c
 Insert all persistent articles belonging to the current group into
-@file{*nnus-summary*} (@code{nnus-summary-insert-cached-articles}).
+@samp{*nnus-summary*} (@code{nnus-summary-insert-cached-articles}).
 @end table
 
-  In @file{*nnus-group*}, press @kbd{A c}
+  In @samp{*nnus-group*}, press @kbd{A c}
 (@code{nnus-group-list-persistent}) to list every group holding at
 least one persistent article.  The composable group-set selectors
 @kbd{A p c}, @kbd{A f c}, and @kbd{A / c} use the same persistent
 predicate.
 
+@node Category
 @section Declarative Agent Policy and Category Buffer
 
   Rather than evaluating arbitrary Lisp download predicates,
@@ -75,7 +81,7 @@ predicate.
 network @acronym{I/O} immediately and shows @samp{[UNPLUGGED]} in
 buffer headers.
 
-  In @file{*nnus-group*}, the @kbd{J} prefix manages Agent state and
+  In @samp{*nnus-group*}, the @kbd{J} prefix manages Agent state and
 categories:
 
 @table @kbd
@@ -89,7 +95,7 @@ Toggle offline state for the server owning the group at point
 (@code{nnus-agent-toggle-group-plugged}).
 
 @item J c
-Open the @file{*nnus-category*} buffer
+Open the @samp{*nnus-category*} buffer
 (@code{nnus-enter-category-buffer}) to inspect and edit declarative
 categories.
 
@@ -115,13 +121,13 @@ Synchronize pending offline flags with servers
 (@code{nnus-agent-synchronize-flags}).
 @end table
 
-  In @file{*nnus-server*}, @kbd{L} sets the server at point offline
+  In @samp{*nnus-server*}, @kbd{L} sets the server at point offline
 (@code{nnus-server-offline-server}), @kbd{J a} enrolls it under Agent
 coverage (@code{nnus-agent-add-server}), @kbd{J r} removes it from
 Agent coverage (@code{nnus-agent-remove-server}), and @kbd{J j}
 toggles global plugged state.
 
-  In @file{*nnus-summary*} (and delegated from @file{*nnus-article*}),
+  In @samp{*nnus-summary*} (and delegated from @samp{*nnus-article*}),
 downloadable articles display @samp{%} in the third mark column:
 
 @table @kbd
@@ -156,7 +162,7 @@ unfetched articles with @kbd{C-u} (@code{nnus-agent-fetch-group}).
 Toggle global plugged state (@code{nnus-agent-toggle-plugged}).
 @end table
 
-  Inside @file{*nnus-category*} (@code{nnus-category-mode}), the
+  Inside @samp{*nnus-category*} (@code{nnus-category-mode}), the
 following commands edit @code{[agent.categories.*]} in
 @file{config.toml} atomically through @command{nnusd}:
 
@@ -189,15 +195,16 @@ Customize both fetch and local expiry day thresholds for the category
 at point (@code{nnus-agent-customize-category}).
 
 @item q
-Exit @file{*nnus-category*} and return to @file{*nnus-group*}
+Exit @samp{*nnus-category*} and return to @samp{*nnus-group*}
 (@code{nnus-category-exit}).
 
 @item C-c C-b
-@itemx C-c TAB
+@itemx C-c @key{TAB}
 Report a bug (@code{nnus-bug}) or open the @code{nnus} Info manual
 (@code{nnus-info-find-node}).
 @end table
 
+@node Expiry
 @section Local Expiry and Compaction
 
   On read-only @acronym{NNTP} groups, expiry operates strictly on
@@ -209,10 +216,10 @@ falls below 25%, compaction copies surviving frames into a fresh pack
 (bounded write amplification at most 1.4), commits SQLite, and
 unlinks the dead packfile.  On writable @acronym{IMAP} and Maildir
 groups, explicit @samp{E}-marked mail expiry is disabled by default
-(@code{mail_expiry_target = "none"}) and runs only when explicitly
-configured to @code{"delete"} or a local archive group; waiting days
-are measured from @code{COALESCE(arrived, date)} (or immediately with
-@kbd{B C-M-e}).
+(@code{mail_expiry_action = "keep"}) and runs only when explicitly
+configured to @code{"delete"} or @code{"move"} (with
+@code{mail_expiry_group}); waiting days are measured from
+@code{COALESCE(arrived, date)} (or immediately with @kbd{B C-M-e}).
 
   Writable @acronym{IMAP}, Maildir, and local archive groups also
 support Gnus @kbd{B} backend article operations asynchronously via
@@ -231,7 +238,7 @@ automatically).  Moving or copying from a writable Maildir or
 the message into @code{Pool::Persistent} before enqueuing any source
 removal.
 
-@item B DEL
+@item B @key{DEL}
 @itemx B <delete>
 @itemx B <backspace>
 Delete Process/Prefix target articles in a writable group
@@ -263,18 +270,18 @@ Mark all articles in the current subthread as expirable (@samp{E})
 (@code{nnus-summary-expire-thread}).
 
 @item C-c C-x
-In @file{*nnus-group*}, run local expiry on the current or
+In @samp{*nnus-group*}, run local expiry on the current or
 process-marked groups (@code{nnus-group-expire-articles}).  In
 @code{nnus-topic-mode}, pressing @kbd{C-c C-x} on a topic heading
 expires every group in that topic subtree
 (@code{nnus-topic-expire-articles}).
 
 @item C-c C-M-x
-In @file{*nnus-group*}, run local expiry and compaction across all
+In @samp{*nnus-group*}, run local expiry and compaction across all
 groups (@code{nnus-group-expire-all-groups}).
 @end table
 
-@node Searching and Search Groups
+@node Search
 @chapter Searching and Search Groups
 
 @cindex full-text search
@@ -290,6 +297,12 @@ bigram tokenization, and extracted source-code identifiers.  While a
 large index rebuild is in progress, queries transparently degrade to
 non-blocking SQLite header matching.
 
+@menu
+* Query Syntax: Query.           Tantivy search query operators.
+* Search Commands: SearchUI.     Group, Server, and Summary search.
+@end menu
+
+@node Query
 @section Query Syntax
 
   Queries support plain terms, double-quoted phrases, boolean
@@ -346,6 +359,7 @@ Look up exact @code{Message-ID} values directly via the SQLite hash
 index (wildcards @samp{*} and @samp{?} fall back to pattern matching).
 @end table
 
+@node SearchUI
 @section Interactive Search Commands
 
 @findex nnus-group-read-ephemeral-search-group
@@ -356,42 +370,42 @@ index (wildcards @samp{*} and @samp{?} fall back to pattern matching).
 @findex nnus-summary-limit-to-bodies
 @findex nnus-summary-limit-to-headers
   Search groups and body/header limits follow classic Gnus keybindings
-across @file{*nnus-group*}, @file{*nnus-server*},
-@file{*nnus-summary*}, and @file{*nnus-article*}:
+across @samp{*nnus-group*}, @samp{*nnus-server*},
+@samp{*nnus-summary*}, and @samp{*nnus-article*}:
 
 @table @kbd
 @item G G
-In @file{*nnus-group*}, prompt for a query and open an ephemeral
+In @samp{*nnus-group*}, prompt for a query and open an ephemeral
 search Summary buffer (@code{nnus-group-read-ephemeral-search-group}).
 The default scope covers @samp{#} process-marked groups, the current
 topic subtree when point is on a topic heading, or the group at point.
 With a prefix argument (@kbd{C-u G G}), search across all groups.
 
 @item G g
-In @file{*nnus-group*}, prompt for a group name and query to create a
+In @samp{*nnus-group*}, prompt for a group name and query to create a
 persistent search group stored under the built-in @code{local} server
 (@code{nnus-group-make-search-group}).  Saved search groups remain
-visible in @file{*nnus-group*} across daemon restarts and execute
+visible in @samp{*nnus-group*} across daemon restarts and execute
 their stored query when selected.
 
 @item G
-In @file{*nnus-server*}, prompt for a query and open an ephemeral
+In @samp{*nnus-server*}, prompt for a query and open an ephemeral
 search Summary buffer scoped to all groups belonging to the server at
 point (@code{nnus-server-read-ephemeral-search-group}).
 
 @item C-c C-p
-In an ephemeral search @file{*nnus-summary*}, persist the active query
+In an ephemeral search @samp{*nnus-summary*}, persist the active query
 and scope as a named permanent search group under @code{local}
 (@code{nnus-summary-make-group-from-search}).  Signals a user error
 outside a search group.
 
 @item A W
-In a search @file{*nnus-summary*} (or delegated from
-@file{*nnus-article*}), jump directly to the current hit's origin
+In a search @samp{*nnus-summary*} (or delegated from
+@samp{*nnus-article*}), jump directly to the current hit's origin
 newsgroup positioned on that article (@code{nnus-warp-to-article}).
 
 @item / b
-In @file{*nnus-summary*} (or @file{*nnus-article*}), narrow the
+In @samp{*nnus-summary*} (or @samp{*nnus-article*}), narrow the
 current view to articles whose indexed bodies match a query
 (@code{nnus-summary-limit-to-bodies}, excluding matches with
 @kbd{C-u / b}).  Never downloads unfetched articles over the network;
@@ -399,7 +413,7 @@ when unfetched articles exist in the view, reports the unindexed count
 as partial results.  Pop the limit with @kbd{/ w}.
 
 @item / h
-In @file{*nnus-summary*} (or @file{*nnus-article*}), narrow the
+In @samp{*nnus-summary*} (or @samp{*nnus-article*}), narrow the
 current view to articles whose indexed headers match a query
 (@code{nnus-summary-limit-to-headers}, excluding matches with
 @kbd{C-u / h}).
@@ -408,4 +422,4 @@ current view to articles whose indexed headers match a query
   Selecting or marking articles inside a search Summary buffer routes
 the mark updates to the matching origin group(s) (plus @acronym{NNTP}
 @code{Xref} siblings) and broadcasts live unread counts back to
-@file{*nnus-group*}.
+@samp{*nnus-group*}.

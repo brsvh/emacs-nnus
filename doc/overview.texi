@@ -3,100 +3,57 @@
 
 @node Overview
 @chapter Overview
+@cindex architecture overview
 
-  @dfn{nnus} splits mail and news handling into three cooperating
+  @dfn{nnus} splits mail and news reading across three cooperating
 components:
 
 @itemize @bullet
 @item
 @code{nnus} (@file{lisp/nnus.el}, started with @kbd{M-x nnus}), the
-lightweight GNU Emacs Lisp user interface with a hierarchical
+GNU Emacs Lisp frontend with a hierarchical
 @kbd{M-x customize-group @key{RET} nnus @key{RET}} option tree.
 
 @item
-@command{nnusd}, the external Rust background daemon responsible for
-synchronization, storage, indexing, @acronym{MIME} decoding, and
-queuing.
+@command{nnusd}, the Rust background daemon that runs network
+synchronization, storage, full-text indexing, @acronym{MIME} decoding,
+and write-back queues.
 
 @item
 @command{nnusctl}, the command-line control and diagnostics utility for
-@command{nnusd} and the local data store.
+@command{nnusd} and the local store.
 @end itemize
 
-  At the distribution and Nix packaging layer, @code{nnus} bundles the
-native binary suite (@command{nnusd}, @command{nnusctl}, and manual
-pages), while Nix exposes the GNU Emacs Lisp package separately as
-@code{emacs-nnus} (whose Emacs package name remains @code{nnus}).
+  At the distribution and Nix packaging layer, @code{nnus} packages
+the native binaries (@command{nnusd}, @command{nnusctl}, and manual
+pages).  Nix exposes the GNU Emacs Lisp package separately as
+@code{emacs-nnus}, while its Emacs package name remains @code{nnus}.
 
-@node Checking Your Environment
+  To configure your first account in five minutes, see @ref{Quick}.
+
+@node Env
 @chapter Checking Your Environment
+@cindex environment checks
+@cindex prerequisites
 
 @findex nnus-check-env
-  Before connecting to a daemon, you can verify local prerequisites
-from Emacs with @kbd{M-x nnus-check-env}.  This command checks that
-GNU Emacs is version 30.1 or newer, that native JSON parsing
-(@code{json-parse-buffer}) is built in, that @code{textui} is
-available with its required functions, and that @command{nnusctl} can
-report XDG directory status.
+  Before connecting to @command{nnusd}, verify your Emacs prerequisites
+with @kbd{M-x nnus-check-env}.  This command checks that GNU Emacs is
+version 30.1 or newer, that native @acronym{JSON} parsing
+(@code{json-parse-buffer}) is built in, that @code{textui} 0.9.0 or
+newer is loaded, and that @command{nnusctl} reports @acronym{XDG}
+directory status.
 
 @findex nnus-ping
-  Once @command{nnusd} is running, you can test the Unix domain socket
-connection from Emacs with @kbd{M-x nnus-ping}.  It completes the
-protocol version 1 @code{hello} handshake, echoes an optional byte
-count supplied via prefix argument, and reports the daemon version and
-staging mode in the echo area.
+  Once @command{nnusd} is running, test the Unix domain socket with
+@kbd{M-x nnus-ping}.  The command completes the protocol version 1
+@code{hello} handshake, echoes an optional prefix-argument byte count,
+and prints the daemon version and staging mode in the echo area.
 
-@defopt nnus-ipc-socket-file
-Explicit file name of the @command{nnusd} Unix domain socket.  When
-@code{nil} (the default), @code{nnus} resolves
-@file{$XDG_RUNTIME_DIR/nnus/nnusd.sock} if @env{XDG_RUNTIME_DIR} is
-set and absolute, falling back to
-@file{$XDG_STATE_HOME/nnus/run/nnusd.sock} without ever using
-@file{/tmp}.
-@end defopt
-
-@defopt nnus-ctl-program
-Name or file path of the @command{nnusctl} executable invoked by
-@code{nnus-check-env} and administrative helpers.  The default value
-is @code{"nnusctl"}.
-@end defopt
-
-@defopt nnus-daemon-program
-Name or file path of the @command{nnusd} daemon executable.  The
-default value is @code{"nnusd"}.
-@end defopt
-
-@defopt nnus-ipc-auto-start
-When non-@code{nil}, automatically spawn @command{nnusd} in the
-background if the configured Unix domain socket does not exist.  The
-default value is @code{nil}.
-@end defopt
-
-@defopt nnus-ipc-timeout
-Default timeout in seconds for synchronous @command{nnusd} @acronym{RPC}
-calls.  The default value is @code{60.0}.
-@end defopt
-
-@defopt nnus-ipc-remote-wait-policy
-Controls how the Emacs frontend waits for background remote
-@command{nnusd} jobs started by server open, active-list refresh,
-description lookup, or bogus-group checks.  The default value is
-@code{non-blocking}.
-
-@table @code
-@item non-blocking
-Return local cached data immediately, keep point responsive, and redraw
-buffers in place (preserving your current row anchor) as daemon push
-events arrive.
-
-@item wait-empty
-Return immediately whenever local cached rows already exist; wait
-(interruptibly with @kbd{C-g}) only when opening an uncached empty view.
-
-@item wait-explicit
-Wait (interruptibly with @kbd{C-g}) for explicit open and refresh
-commands to finish before returning.  Typing @kbd{C-g} detaches the
-frontend wait while leaving the daemon job running safely in the
-background.
-@end table
-@end defopt
+  Connection and startup behavior are controlled by
+@code{nnus-ipc-socket-file}, @code{nnus-ctl-program},
+@code{nnus-daemon-program}, @code{nnus-ipc-auto-start},
+@code{nnus-ipc-timeout}, and @code{nnus-ipc-remote-wait-policy}
+(default @code{non-blocking}, so network commands return immediately
+and update buffers in place).  For full descriptions and validation
+rules, see @ref{UserOpts}.

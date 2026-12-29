@@ -1,51 +1,32 @@
 @c Copyright (C) 2026 Bingshan Chang <chang@@bingshan.org>.
 @c Included by doc/nnus.texi: Group, Topic, Server, and Browse buffers.
 
-@node Browsing Groups
-@chapter Browsing Groups
+@node Groups
+@chapter Browsing Groups and Topics
 
 @findex nnus
 @findex nnus-group-open
   Start the interactive frontend with @kbd{M-x nnus}.  This connects to
 @command{nnusd} over the configured Unix domain socket, saves your
-current window configuration, and opens the @file{*nnus-group*} buffer
-in @code{nnus-group-mode}.  With a prefix argument (@kbd{C-u M-x nnus}),
-all subscribed groups up to @code{nnus-group-default-level} are listed,
-including groups with zero unread articles.
+current window configuration, and opens @samp{*nnus-group*} in
+@code{nnus-group-mode}.  With a prefix argument (@kbd{C-u M-x nnus}),
+all subscribed groups up to @code{nnus-group-default-level} (default
+@code{5}) appear, including groups with zero unread articles.
 
-@defopt nnus-group-default-level
-Default maximum subscription level listed in @file{*nnus-group*}.  The
-default value is @code{5}.
-@end defopt
-
-@defopt nnus-group-show-descriptions
-When non-@code{nil} (the default), display cached newsgroup
-descriptions alongside group names whenever the window is wide enough.
-@end defopt
-
-@defopt nnus-group-default-sort
-Default sort criterion used by @kbd{C-c C-s}, @kbd{G S s}, and
-@kbd{G P s}.  The default value is @code{alphabet}.
-@end defopt
-
-@defopt nnus-group-confirm-clear-data
-When non-@code{nil} (the default), prompt interactively before
-@kbd{M-c} clears all marks and read ranges for a group.
-@end defopt
-
-@defopt nnus-window-group-width
-Column width reserved for the left @file{*nnus-group*} pane when split
-next to additional views.  The default value is @code{32}.
-@end defopt
+  Group display, sorting, and pane width are configured through
+@code{nnus-group-default-level}, @code{nnus-group-show-descriptions},
+@code{nnus-group-default-sort} (default @code{alphabet}),
+@code{nnus-group-confirm-clear-data}, and
+@code{nnus-window-group-width} (@pxref{UserOpts}).
 
 @cindex group navigation
-  Cursor movement commands in @file{*nnus-group*} move point without
+  Cursor movement commands in @samp{*nnus-group*} move point without
 opening a summary buffer:
 
 @table @kbd
 @item n
 @itemx p
-@itemx DEL
+@itemx @key{DEL}
 Move to the next or previous group with unread articles.
 
 @item N
@@ -132,11 +113,11 @@ non-killed groups (@kbd{C-c M-g}).  Incoming @code{group.counts} and
 
 @item z
 Suspend @code{nnus}, restoring the previous window configuration while
-keeping @file{*nnus-group*} alive.
+keeping @samp{*nnus-group*} alive.
 
 @item q
 @itemx Q
-Quit @code{nnus}, close all @file{*nnus-*} buffers, disconnect from
+Quit @code{nnus}, close all @samp{*nnus-*} buffers, disconnect from
 @command{nnusd}, and restore the previous window configuration.
 
 @item R
@@ -148,7 +129,7 @@ Reconnect to @command{nnusd} and reload the current group listing.
 @itemx C-c TAB
 Show a one-line command summary (@kbd{?}), display the @code{nnus}
 version (@kbd{H v}, @kbd{V}), or open this Info manual
-(@kbd{C-c TAB}).
+(@kbd{C-c @key{TAB}}).
 @end table
 
 @cindex group subscription, levels, ordering, and catch-up
@@ -210,7 +191,7 @@ and dormant read (@kbd{C}), or clear all user marks and read ranges
 (@kbd{M-c}).
 
 @item t
-Toggle @code{nnus-topic-mode}, organizing @file{*nnus-group*} into a
+Toggle @code{nnus-topic-mode}, organizing @samp{*nnus-group*} into a
 nested, foldable topic hierarchy persisted in @command{nnusd}.
 
 @item G R
@@ -223,7 +204,7 @@ run asynchronously in @command{nnusd} without blocking Emacs.
 
 @item G m
 @itemx G r
-@itemx G DEL
+@itemx G @key{DEL}
 @itemx G <delete>
 @itemx G x
 Manage writable groups and folders on @code{local}, writable Maildir,
@@ -231,7 +212,7 @@ and writable @acronym{IMAP} servers asynchronously without blocking
 Emacs: create a group (@kbd{G m}, @code{nnus-group-make-group}; with
 @kbd{C-u} also prompt for subscription level), rename the group at
 point (@kbd{G r}, @code{nnus-group-rename-group}), delete it with
-double confirmation (@kbd{G DEL} or @kbd{G <delete>},
+double confirmation (@kbd{G @key{DEL}} or @kbd{G <delete>},
 @code{nnus-group-delete-group}; @kbd{C-u} forces deletion of non-empty
 folders and articles), or expunge trashed/deleted articles (@kbd{G x},
 @code{nnus-group-expunge-group}, unlinking Maildir @samp{:2,...T}
@@ -240,9 +221,15 @@ Read-only @acronym{NNTP}, Feed, and built-in system groups are always
 rejected.
 @end table
 
+@menu
+* Topics: Topics.                Organize groups in a topic tree.
+@end menu
+
+@node Topics
+@section Organizing Groups with Topics
 @cindex topic mode
 @cindex foldable topics
-  When @code{nnus-topic-mode} is active in @file{*nnus-group*}, cursor
+  When @code{nnus-topic-mode} is active in @samp{*nnus-group*}, cursor
 commands (@kbd{n}, @kbd{p}, @kbd{N}, @kbd{P}) automatically skip topic
 header lines and land only on visible group lines, while topic fold
 states persist across restarts:
@@ -250,28 +237,29 @@ states persist across restarts:
 @table @kbd
 @item T n
 @itemx T r
-@itemx T DEL
+@itemx T @key{DEL}
 Create a child topic under the current topic (or a top-level topic with
 @kbd{C-u}), rename the current topic (@kbd{T r}), or delete it
-(@kbd{T DEL}, @kbd{T <delete>}), migrating child topics and member
-groups back to its parent topic.
+(@kbd{T @key{DEL}}, @kbd{T <delete>}), migrating child topics and
+member groups back to its parent topic.
 
-@item TAB
-@itemx T TAB
-@itemx M-TAB
+@item @key{TAB}
+@itemx T @key{TAB}
+@itemx M-@key{TAB}
 @itemx C-M-i
-Indent the current topic under its preceding sibling (@kbd{TAB},
-@kbd{T TAB}) or unindent it one level toward top level (@kbd{M-TAB},
-@kbd{C-M-i}, or @kbd{C-u TAB}).  Cycles are rejected by @command{nnusd}.
+Indent the current topic under its preceding sibling (@kbd{@key{TAB}},
+@kbd{T @key{TAB}}) or unindent it one level toward top level
+(@kbd{M-@key{TAB}}, @kbd{C-M-i}, or @kbd{C-u @key{TAB}}).  Cycles are
+rejected by @command{nnusd}.
 
 @item T h
 @itemx T s
 @itemx T H
-@itemx RET
-@itemx SPC
+@itemx @key{RET}
+@itemx @key{SPC}
 @itemx <mouse-2>
 Fold (@kbd{T h}) or expand (@kbd{T s}) the current topic, toggle fold
-when point is on a topic header (@kbd{RET}, @kbd{SPC},
+when point is on a topic header (@kbd{@key{RET}}, @kbd{@key{SPC}},
 @kbd{<mouse-2>}), or toggle display of empty topics (@kbd{T H}).
 
 @item T m
@@ -316,7 +304,7 @@ List known groups organized by topic (@code{nnus-topic-list-active}).
 With @kbd{C-u}, refresh server active lists before listing.
 @end table
 
-@node Managing Servers
+@node Servers
 @chapter Managing Servers and Browsing Active Groups
 
 @cindex server buffer
@@ -326,23 +314,23 @@ With @kbd{C-u}, refresh server active lists before listing.
 @findex nnus-group-list-active
 @findex nnus-group-find-new-groups
 @findex nnus-group-check-bogus-groups
-  From @file{*nnus-group*}, you can inspect upstream servers, discover
+  From @samp{*nnus-group*}, you can inspect upstream servers, discover
 new groups, and browse thousands of remote newsgroups without loading
 them all into your subscribed group list:
 
 @table @kbd
 @item ^
-Open the @file{*nnus-server*} buffer in @code{nnus-server-mode}
+Open the @samp{*nnus-server*} buffer in @code{nnus-server-mode}
 (@code{nnus-group-enter-server-mode}).
 
 @item B
 Prompt for a read-only foreign @acronym{NNTP} host, port, and
-@acronym{TLS} mode and browse its active list in @file{*nnus-browse*}
+@acronym{TLS} mode and browse its active list in @samp{*nnus-browse*}
 (@code{nnus-group-browse-foreign-server}).  Retention of unsubscribed
 temporary servers is controlled by @code{nnus-browse-foreign-retention}.
 
 @item A A
-Open a configured server's active group list in @file{*nnus-browse*}
+Open a configured server's active group list in @samp{*nnus-browse*}
 (@code{nnus-group-list-active}).  Cached rows render immediately while
 stale caches revalidate in the background according to
 @code{active_refresh} and @code{background_auth}.  With @kbd{C-u},
@@ -364,7 +352,7 @@ fresh @code{LIST ACTIVE}.  Confirmation behavior is controlled by
 @code{nnus-server-bogus-confirm-policy}.
 @end table
 
-  In @file{*nnus-server*} (@code{nnus-server-mode}), each line displays
+  In @samp{*nnus-server*} (@code{nnus-server-mode}), each line displays
 a server's protocol kind, live runtime state (@samp{opened},
 @samp{opening}, @samp{closed}, @samp{denied}, or @samp{error}), name,
 known group count, and negotiated capability summary.  State, group
@@ -376,7 +364,7 @@ buffer automatically without moving point away from the selected server.
 @itemx @key{SPC}
 @itemx <mouse-2>
 Browse the newsgroups available on the server at point in
-@file{*nnus-browse*}.
+@samp{*nnus-browse*}.
 
 @item O
 @itemx M-o
@@ -392,7 +380,7 @@ all denied servers (@kbd{R}).
 @item S
 Display the server's redacted configuration (never containing
 passwords), connection count, and cached capabilities in
-@file{*nnus-server-info*}.
+@samp{*nnus-server-info*}.
 
 @item l
 @itemx g
@@ -418,72 +406,30 @@ most recently killed server back (@kbd{y}).
 @itemx p
 @itemx q
 Move to the next (@kbd{n}) or previous (@kbd{p}) server row, or exit
-back to @file{*nnus-group*} (@kbd{q}).
+back to @samp{*nnus-group*} (@kbd{q}).
 @end table
 
-  The @file{*nnus-browse*} buffer (@code{nnus-browse-mode}) displays a
+@menu
+* Browse Groups: Browse.         Paginated server group browsing.
+@end menu
+
+@node Browse
+@section Browsing Server Group Lists
+
+  The @samp{*nnus-browse*} buffer (@code{nnus-browse-mode}) displays a
 server's active list in fixed-size pages controlled by
-@code{nnus-browse-page-size} (default 500 rows), keeping redraws fast
-even for remote archives carrying tens of thousands of groups.  Each
+@code{nnus-browse-page-size} (default @code{500} rows), keeping
+redraws fast even for archives with tens of thousands of groups.  Each
 row shows the subscription flag (@samp{S} subscribed, @samp{U}
 unsubscribed, @samp{Z} zombie, @samp{K} killed), the @acronym{INN}
 posting status flag (@samp{y}, @samp{m}, @samp{n}, @samp{x}, or
 @samp{=}), estimated article count, group name, and cached description.
 
-@defopt nnus-browse-page-size
-Number of groups fetched per page in @file{*nnus-browse*}.  The default
-value is @code{500}.
-@end defopt
-
-@defopt nnus-server-bogus-cache-seconds
-Maximum cache age in seconds reused by
-@code{nnus-group-check-bogus-groups} (@kbd{b}) when no prefix argument
-is given.  When all subscribed @acronym{NNTP} servers have active lists
-fresher than this window, bogus groups are computed locally without
-contacting the network.  The default value is @code{300}.
-@end defopt
-
-@defopt nnus-server-bogus-confirm-policy
-Controls how @code{nnus-group-check-bogus-groups} acts when bogus
-subscribed groups are detected.  The default value is @code{focused}.
-
-@table @code
-@item focused
-Prompt with @code{y-or-n-p} only when @file{*nnus-group*} is the
-currently selected buffer and no minibuffer is active; otherwise report
-the findings so you can press @kbd{b} in @file{*nnus-group*} to confirm
-immediately from cache.
-
-@item always
-Prompt to kill bogus groups whenever no minibuffer is active (deferring
-briefly if a minibuffer is open).
-
-@item report
-Report bogus groups in the echo area without prompting or killing them.
-
-@item auto-kill
-Mark detected bogus groups killed immediately without prompting.
-@end table
-@end defopt
-
-@defopt nnus-browse-foreign-retention
-Retention policy for unsubscribed foreign servers browsed with @kbd{B}.
-Subscribing to any group on a temporary server automatically promotes
-it to permanent.  The default value is @code{on-exit}.
-
-@table @code
-@item on-exit
-Delete the temporary server and its unsubscribed zombie groups when
-closing @file{*nnus-browse*}.
-
-@item session
-Keep the temporary server cached until @command{nnusd} restarts, when
-unsubscribed ephemeral servers are swept automatically.
-
-@item persistent
-Store the browsed foreign server permanently like a regular server.
-@end table
-@end defopt
+  Bogus-group caching, confirmation behavior, page size, and foreign
+server retention are controlled by
+@code{nnus-server-bogus-cache-seconds},
+@code{nnus-server-bogus-confirm-policy}, @code{nnus-browse-page-size},
+and @code{nnus-browse-foreign-retention} (@pxref{UserOpts}).
 
 @table @kbd
 @item u
@@ -520,14 +466,14 @@ jump directly to the previous (@kbd{[}, @kbd{<}) or next (@kbd{]},
 @itemx l
 @itemx L
 @itemx C-c C-c
-Show a one-line key summary (@kbd{?}) or exit @file{*nnus-browse*}
+Show a one-line key summary (@kbd{?}) or exit @samp{*nnus-browse*}
 (@kbd{q}, @kbd{Q}, @kbd{l}, @kbd{L}, @kbd{C-c C-c}), automatically
-refreshing @file{*nnus-group*} if subscriptions changed.
+refreshing @samp{*nnus-group*} if subscriptions changed.
 
 @item @key{RET}
 @itemx =
 @itemx @key{SPC}
-Enter the group at point in @file{*nnus-summary*}
+Enter the group at point in @samp{*nnus-summary*}
 (@code{nnus-browse-select-group}, @code{nnus-browse-read-group}).
 Unsubscribed groups open ephemerally without modifying @code{seen}
 marks, and groups with no cached overviews start a non-blocking

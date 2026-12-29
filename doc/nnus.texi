@@ -8,6 +8,7 @@
 @set txicodequoteundirected
 @set txicodequotebacktick
 @documentlanguage en
+@xrefautomaticsectiontitle on
 
 @copying
 This manual describes nnus version @value{VERSION}.
@@ -26,7 +27,7 @@ Documentation License''.
 
 @dircategory Emacs
 @direntry
-* nnus: (nnus).       Modern daemon-backed mail and news reader.
+* nnus: (nnus).         Modern daemon-backed mail and news reader.
 @end direntry
 
 @titlepage
@@ -47,62 +48,147 @@ Documentation License''.
 @insertcopying
 
 @menu
-* Overview::                    Architecture and components.
-* Checking Your Environment::   Verifying Emacs, textui, and XDG paths.
-* Browsing Groups::             Navigating and listing groups in Emacs.
-* Managing Servers::            Server and paginated browse buffers.
-* Summary Buffer::              Anchored virtual scrolling summaries.
-* Article Buffer::              Reading articles and key delegation.
-* Persistent Articles and Agent::  Persistent storage and expiry.
-* Searching and Search Groups:: Full-text search and saved queries.
-* Emacs Frontend Reference::    Modules, modes, keys, options, faces.
-* NNTP Support::                External protocols and NNTP reference.
-* Special Behaviors and Gnus Differences::  Runtime semantics and diffs.
-* Invoking nnusd::              Running the background daemon.
-* Invoking nnusctl::            Command-line control utility.
-* Configuration and Credentials Reference::  config.toml and auth.
-* IPC Protocol Reference::      18-byte framing, 62 RPCs, events.
-* On-Disk Formats and Indexing Reference::  .nnpk, SQLite, Tantivy.
-* Key Index::                   Index of Emacs key bindings.
-* Command and Function Index::  Index of commands and functions.
-* Variable and Option Index::   Index of options, faces, and hooks.
-* Concept Index::               Index of concepts and topics.
-* GNU Free Documentation License::  License for this manual.
+Getting Started
+
+* Overview::                     Architecture and components.
+* Environment: Env.              Verify Emacs, textui, and XDG paths.
+* Quick Start: Quick.            Configure accounts in five minutes.
+
+User Guide
+
+* Browsing Groups: Groups.       List, filter, and organize groups.
+* Managing Servers: Servers.     Manage servers and browse lists.
+* Summary Buffer: Summary.       Virtual-scroll summaries and marks.
+* Article Buffer: Article.       Read, wash, save, and refer articles.
+* Agent and Expiry: Agent.       Persistent pool, Agent, and expiry.
+* Searching: Search.             Full-text Tantivy search groups.
+
+Technical Reference
+
+* Keymaps: Keymaps.              Modules, modes, and 29 keymaps.
+* Commands: Commands.            All 510 interactive Emacs commands.
+* Options and Faces: Options.    User options, faces, and hooks.
+* External Protocols: Protocol.  NNTP, IMAP, Maildir, and Feeds.
+* Special Behaviors: Behavior.   Non-blocking model and Gnus diffs.
+* Invoking nnusd: nnusd.         Daemon flags, signals, and systemd.
+* Invoking nnusctl: nnusctl.     CLI subcommands and exit codes.
+* Configuration: Config.         config.toml, auth, and validation.
+* IPC Protocol: IPC.             18-byte framing, 62 RPCs, events.
+* On-Disk Formats: Formats.      .nnpk packs, SQLite, and Tantivy.
+
+Indexes and Copying
+
+* Key Index: KeyIdx.             Emacs key bindings.
+* Command Index: CmdIdx.         Interactive commands and functions.
+* Variable Index: VarIdx.        User options, faces, and hooks.
+* Concept Index: CptIdx.         Concepts and technical topics.
+* Copying::                      GNU Free Documentation License.
+
+@detailmenu
+--- The Detailed Node Listing ---
+
+Quick Start
+
+* Prerequisites: Prereqs.        Verify Emacs, textui, and XDG paths.
+* Write config.toml: FirstCfg.   Maildir, IMAP, NNTP, and Feed setup.
+* Start nnusd: RunDaemon.        Validate config and launch nnusd.
+* Configure Emacs: FirstRun.     Minimal init.el and first session.
+
+Browsing Groups and Servers
+
+* Topics: Topics.                Organize groups in a topic tree.
+* Browse Groups: Browse.         Paginated server group browsing.
+
+Summary and Article Buffers
+
+* Limiting: Limits.              Composable Summary limit stack.
+* Threads and Sort: Threads.     Fold, kill, rethread, and sort.
+* Washing: Washing.              Non-destructive display washes.
+* MIME and Saving: MIME.         MIME parts, buttons, and saving.
+* Referring: Refer.              Ancestors, threads, and Message-IDs.
+
+Agent and Searching
+
+* Persistent Pool: Persist.      Pin articles into persistent packs.
+* Agent Policy: Category.        Categories and offline downloads.
+* Expiry: Expiry.                Local cache expiry and compaction.
+* Query Syntax: Query.           Tantivy search query operators.
+* Search Commands: SearchUI.     Group, Server, and Summary search.
+
+Emacs Frontend Reference
+
+* Modules: Modules.              13 Lisp modules and window roles.
+* Modes and Keymaps: Modes.      Modes and complete key tables.
+* User Options: UserOpts.        All 45 customizable user options.
+* Semantic Faces: Faces.         All 58 theme-neutral faces.
+* Hooks and Callbacks: Hooks.    Public hooks and callbacks.
+
+Protocols and Special Behaviors
+
+* RFC Matrix: RFCs.              Standards compliance matrix.
+* NNTP Wire: NntpWire.           Read-only whitelist and pooling.
+* NNTP Config: NntpCfg.          NNTP server setup and credentials.
+* NNTP CLI: NntpCLI.             Testing, syncing, and fetching.
+* Limitations: NntpLim.          Current scope and limits.
+* Non-Blocking: NonBlock.        Singleflight jobs and refresh TTLs.
+* Invariants: Invar.             Snapshots, threads, and expiry.
+* Gnus Differences: GnusDiff.    Intentional differences from Gnus.
+
+Daemon, Configuration, IPC, and Formats
+
+* nnusd Options: DaemonOpt.      Command-line flags for nnusd.
+* nnusd Runtime: DaemonRun.      Concurrency, signals, and systemd.
+* General Config: CfgGen.        Global defaults and policies.
+* Agent Config: CfgAgent.        Offline fetch and expiry categories.
+* Server Config: CfgSrv.         Per-server and feed definitions.
+* Credentials: CfgAuth.          Pluggable auth providers.
+* Config Validation: CfgRules.   Cross-key errors and advisories.
+* IPC Framing: IpcFrame.         18-byte framing and stage/ bypass.
+* RPC Methods: IpcRPC.           All 62 daemon RPC methods.
+* Server Events: IpcEvent.       Asynchronous push notifications.
+* Error Codes: IpcError.         All 34 RPC error codes.
+* Packfile Format: PackFmt.      .nnpk header, records, and footer.
+* SQLite Schema: SqliteDB.       25 STRICT tables and bitmaps.
+* Tantivy Index: IndexFmt.       Two-tier schema and tokenizers.
+@end detailmenu
 @end menu
 @end ifnottex
 
 @include overview.texi
+@include quickstart.texi
 @include group-topic.texi
 @include summary-article.texi
 @include agent-search.texi
-@include frontend-ref.texi
+@include keymaps-ref.texi
+@include commands-ref.texi
+@include options-faces-ref.texi
 @include protocols-behavior.texi
 @include daemon-ctl.texi
 @include config-ref.texi
 @include ipc-ref.texi
 @include formats-ref.texi
 
-@node Key Index
+@node KeyIdx
 @unnumbered Key Index
 
 @printindex ky
 
-@node Command and Function Index
+@node CmdIdx
 @unnumbered Command and Function Index
 
 @printindex fn
 
-@node Variable and Option Index
+@node VarIdx
 @unnumbered Variable and Option Index
 
 @printindex vr
 
-@node Concept Index
+@node CptIdx
 @unnumbered Concept Index
 
 @printindex cp
 
-@node GNU Free Documentation License
+@node Copying
 @appendix GNU Free Documentation License
 @include fdl.texi
 

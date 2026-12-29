@@ -1,7 +1,7 @@
 @c Copyright (C) 2026 Bingshan Chang <chang@@bingshan.org>.
 @c Included by doc/nnus.texi: 18-byte UDS IPC protocol reference.
 
-@node IPC Protocol Reference
+@node IPC
 @chapter IPC Protocol Reference
 @cindex IPC protocol reference
 @cindex Unix domain socket protocol
@@ -15,13 +15,13 @@ wire framing, @code{tmpfs} staging bypass, all 62 implemented
 error codes.
 
 @menu
-* IPC Wire Framing::            18-byte header, envelopes, staging.
-* IPC RPC Methods::             Complete catalog of 62 RPC methods.
-* IPC Server Events::           Unsolicited daemon event payloads.
-* IPC Error Codes::             Machine-readable RpcErrorCode table.
+* IPC Framing: IpcFrame.         18-byte framing and stage/ bypass.
+* RPC Methods: IpcRPC.           All 62 daemon RPC methods.
+* Server Events: IpcEvent.       Asynchronous push notifications.
+* Error Codes: IpcError.         All 34 RPC error codes.
 @end menu
 
-@node IPC Wire Framing
+@node IpcFrame
 @section Wire Framing, Envelopes, and Staging Bypass
 @cindex frame header, 18-byte IPC
 @cindex stage directory bypass
@@ -124,7 +124,7 @@ disabled (@code{stage: null} in @code{hello}) and payloads up to
 64 MiB fall back to in-band blobs.  @command{nnusd} never stages
 temporary or decoded data under @file{/tmp}.
 
-@node IPC RPC Methods
+@node IpcRPC
 @section Complete RPC Method Reference
 @cindex RPC methods
 
@@ -782,7 +782,7 @@ built-in @code{local} server.  Params: @code{name}, @code{q},
 @code{server}.
 @end table
 
-@node IPC Server Events
+@node IpcEvent
 @section Unsolicited Server Events
 @cindex server events, IPC
 
@@ -846,7 +846,7 @@ reader's active snapshot.  Payload: @code{view}, @code{snap_next},
 @code{pending}.
 @end table
 
-@node IPC Error Codes
+@node IpcError
 @section Wire Error Codes
 @cindex error codes, IPC
 @cindex RpcErrorCode

@@ -327,6 +327,46 @@ Active declarative configuration file.
 .I etc/config.toml.example
 Annotated example template distributed with nnus.
 .SH COPYRIGHT
+.SH DIAGNOSTICS
+.B nnusctl config check
+and
+.B nnusd
+reject cross-key configuration errors immediately: network keys or
+.B body_storage
+on
+.B maildir
+servers; Maildir keys
+.RB ( path ", " layout ", " delete_mode )
+on non-Maildir servers; IMAP
+.B idle*
+keys on non-IMAP servers;
+.B read_only = false
+on
+.B feed
+servers;
+.B mail_expiry_action = "move"
+without
+.B mail_expiry_group
+(or vice versa); and plaintext
+.B tls = "none"
+with
+.B auth
+unless
+.B allow_insecure_auth = true
+is explicitly set.
+Non-blocking advisories warn on
+.B nntp
+with
+.B read_only = false
+or
+.BR "body_storage = ""maildir""" ,
+mail expiry configured without writable mail servers, unknown or
+non-network servers in
+.BR agent.covered_servers ,
+periodic sync blocked by
+.BR "background_auth = ""anonymous""" ,
+and remote feed intervals below 900 seconds.
+.SH COPYRIGHT
 Copyright \(co 2026 Bingshan Chang <chang@bingshan.org>.
 License GPLv3+: GNU GPL version 3 or later.
 .SH SEE ALSO
