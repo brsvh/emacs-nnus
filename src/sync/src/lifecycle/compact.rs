@@ -33,8 +33,8 @@ use nnus_store::{
 use crate::SyncError;
 
 use super::target::{
-    TargetPackOpenSpec, load_pack_dict, open_or_create_target_pack,
-    seal_open_pack_if_dirty,
+    TargetPackOpenSpec, load_pack_dict, lock_pack_pool_write,
+    open_or_create_target_pack, seal_open_pack_if_dirty,
 };
 use super::{
     CompactConfig, CompactReport, commit_loc_migrations_chunked,
@@ -68,6 +68,7 @@ pub fn compact_pool(
     // When `force` is requested (explicit `nnusctl compact`), seal
     // open packs that already accumulated garbage frames first.
     if cfg.force {
+        let _pack_guard = lock_pack_pool_write(cfg.pool);
         let open_packs = reader.list_packs(
             Some(cfg.pool as i64),
             Some(PACK_STATE_OPEN),

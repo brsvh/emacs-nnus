@@ -109,6 +109,54 @@ fn locate_entry_path(
     })
 }
 
+/// Check whether a Maildir message still exists on disk under
+/// `folder_path` (trying `<subdir>/<filename>` first and falling
+/// back to a lock-free `base_prefix` scan across `cur/` and `new/`).
+///
+/// Returns `Ok(None)` if the entry is genuinely absent on disk.
+/// Used by incremental folder scanning to distinguish true external
+/// deletions from transient Linux `readdir`/`getdents64` skips when
+/// a concurrent `rename(2)` occurs mid-scan.
+///
+/// # Errors
+///
+/// Returns [`MaildirError`] if parsing the located filename or
+/// reading file metadata fails with a non-`NotFound` error.
+pub fn find_entry_meta(
+    folder_path: &Path,
+    subdir: MaildirSubdir,
+    filename: &str,
+    base_prefix: &str,
+) -> Result<Option<WrittenMaildirEntry>, MaildirError> {
+    let (found_sub, found_name, found_path) = match locate_entry_path(
+        folder_path,
+        subdir,
+        filename,
+        base_prefix,
+    ) {
+        Ok(found) => found,
+        Err(MaildirError::EntryNotFound { .. }) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let parsed = parse_filename(&found_name)?;
+    let meta = match fs::metadata(&found_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(err) => return Err(MaildirError::Io(err)),
+    };
+    Ok(Some(WrittenMaildirEntry {
+        subdir: found_sub,
+        filename: found_name,
+        base_prefix: parsed.base_prefix,
+        uid: parsed.uid,
+        disk_flags: parsed.flags.canonical_string(),
+        size: i64::try_from(meta.len()).unwrap_or(i64::MAX),
+        mtime_ns: metadata_mtime_ns(&meta),
+    }))
+}
+
 /// Atomically rename a Maildir message in place inside `folder_path`
 /// to apply updated standard flags (`DFPRST`) while preserving:
 ///

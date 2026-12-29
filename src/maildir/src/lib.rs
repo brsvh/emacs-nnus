@@ -78,6 +78,6 @@ pub use scan::{
 };
 pub use write::{
     WrittenMaildirEntry, create_folder, delete_folder,
-    deliver_cross_folder, expunge_trashed, folder_rel_path,
-    rename_folder, rename_same_folder, unlink_entry,
+    deliver_cross_folder, expunge_trashed, find_entry_meta,
+    folder_rel_path, rename_folder, rename_same_folder, unlink_entry,
 };

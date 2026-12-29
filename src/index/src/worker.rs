@@ -511,6 +511,12 @@ impl SearchIndex {
                         writer_threads.max(1),
                         INCREMENTAL_WRITER_HEAP,
                     )?;
+                    cleanup_uncommitted_index_files(
+                        &self.index_dir,
+                        &self.index,
+                        &self.reader,
+                        &w,
+                    );
                     idx_writer.insert(w)
                 }
             };
@@ -577,6 +583,12 @@ impl SearchIndex {
                         writer_threads.max(1),
                         INCREMENTAL_WRITER_HEAP,
                     )?;
+                    cleanup_uncommitted_index_files(
+                        &self.index_dir,
+                        &self.index,
+                        &self.reader,
+                        &w,
+                    );
                     idx_writer.insert(w)
                 }
             };
@@ -699,6 +711,12 @@ impl SearchIndex {
             )?,
             None => self.index.writer(REBUILD_WRITER_HEAP)?,
         };
+        cleanup_uncommitted_index_files(
+            &self.index_dir,
+            &self.index,
+            &self.reader,
+            &iw,
+        );
         iw.delete_all_documents()?;
 
         let mut after_aid = 0i64;
@@ -1030,6 +1048,49 @@ fn clear_dir_contents(dir: &Path) -> Result<(), IndexError> {
         }
     }
     Ok(())
+}
+
+/// Purge uncommitted segment and delete files left behind by an
+/// abrupt crash (`SIGKILL`) before `meta.json` advanced.
+///
+/// Must be called while the caller holds `IndexWriter` (Tantivy's
+/// exclusive writer lock) and before `prepare_commit()` allocates
+/// new opstamps.  Any `<seg>.<opstamp>.del` with `opstamp >
+/// metas.opstamp` is guaranteed uncommitted and invisible to live
+/// searchers, so removing it prevents permanent `FileAlreadyExists`
+/// failures on the next commit.
+fn cleanup_uncommitted_index_files(
+    index_dir: &Path,
+    index: &Index,
+    reader: &IndexReader,
+    iw: &IndexWriter,
+) {
+    let _ = reader.reload();
+    let _ = iw.garbage_collect_files().wait();
+    let Ok(metas) = index.load_metas() else {
+        return;
+    };
+    let committed_opstamp = metas.opstamp;
+    let Ok(entries) = fs::read_dir(index_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let os = entry.file_name();
+        let Some(name) = os.to_str() else {
+            continue;
+        };
+        let Some(stem) = name.strip_suffix(".del") else {
+            continue;
+        };
+        let Some((_, op_str)) = stem.rsplit_once('.') else {
+            continue;
+        };
+        if let Ok(op) = op_str.parse::<u64>()
+            && op > committed_opstamp
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn is_indexable_row(row: &IndexArticleRow) -> bool {
@@ -1533,6 +1594,85 @@ mod tests {
             .search(&reader, &SearchRequest::global("Crossposted"))?;
         assert!(fb.partial);
         assert_eq!(fb.aids, vec![u32::try_from(aid3).unwrap_or(0)]);
+
+        let _ = writer.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn crash_orphaned_del_files_are_cleaned_before_commit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_dir("crash-del");
+        let db_path = dir.join("meta.sqlite");
+        let idx_dir = dir.join("index");
+
+        let writer = StoreWriter::open(&db_path)?;
+        let reader = StoreReader::open(&db_path)?;
+        let sid = writer.ensure_server("nntp", "test-nntp", "{}")?;
+        let _g = writer.ensure_group(sid, "comp.crash", 0)?;
+        let r1 = OverviewRow::from_fields(
+            "comp.crash",
+            1,
+            "Crash recovery article".to_owned(),
+            "Alice <alice@gnu.org>".to_owned(),
+            "Mon, 12 Jan 2026 10:00:00 +0000",
+            "<crash1@example.org>",
+            "",
+            Some(120),
+            Some(4),
+        );
+        let rows: Vec<OverviewRow> = r1.into_iter().collect();
+        writer.import_overviews(sid, rows)?;
+
+        let idx = SearchIndex::open_or_create(&idx_dir)?;
+        let rep = idx.sync_from_queue(&reader, false)?;
+        assert_eq!(rep.docs_upserted, 1);
+
+        // Simulate SIGKILL mid-commit leaving uncommitted `.del`
+        // files at future opstamps (both tracked in `.managed.json`
+        // and untracked on disk).
+        let metas = idx.index.load_metas()?;
+        let seg_uuid = metas
+            .segments
+            .first()
+            .ok_or("missing segment")?
+            .id()
+            .uuid_string();
+        let next_op1 = metas.opstamp + 1;
+        let next_op2 = metas.opstamp + 2;
+        let orphan1 = format!("{seg_uuid}.{next_op1}.del");
+        let orphan2 = format!("{seg_uuid}.{next_op2}.del");
+        fs::write(idx_dir.join(&orphan1), b"partial-del-1")?;
+        fs::write(idx_dir.join(&orphan2), b"partial-del-2")?;
+        let managed_path = idx_dir.join(".managed.json");
+        if managed_path.is_file() {
+            let mut list: Vec<String> = serde_json::from_str(
+                &fs::read_to_string(&managed_path)?,
+            )?;
+            list.push(orphan1.clone());
+            fs::write(&managed_path, serde_json::to_string(&list)?)?;
+        }
+        drop(idx);
+
+        // Enqueue an update (which deletes + re-adds `aid1`,
+        // allocating `next_op1`/`next_op2`) and reopen.
+        let aid1 = reader
+            .lookup_by_mid("<crash1@example.org>")?
+            .ok_or("missing aid1")?
+            .aid;
+        writer.with_write_tx(move |tx| {
+            tx.execute(
+                "INSERT INTO index_queue(aid, op) VALUES (?1, 1)",
+                [aid1],
+            )?;
+            Ok(())
+        })?;
+
+        let idx2 = SearchIndex::open_or_create(&idx_dir)?;
+        let rep2 = idx2.sync_from_queue(&reader, false)?;
+        assert_eq!(rep2.docs_upserted, 1);
+        assert_eq!(idx2.status(&reader)?.docs, 1);
 
         let _ = writer.shutdown();
         let _ = fs::remove_dir_all(&dir);

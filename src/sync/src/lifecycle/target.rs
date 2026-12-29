@@ -15,8 +15,9 @@
 
 //! Target `.nnpk` pack allocation, reader caching, and sealing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use nnus_core::PackId;
 use nnus_pack::{
@@ -29,6 +30,60 @@ use nnus_store::{
 };
 
 use crate::SyncError;
+
+static CACHE_POOL_WRITE_LOCK: LazyLock<Mutex<()>> =
+    LazyLock::new(|| Mutex::new(()));
+static PERSISTENT_POOL_WRITE_LOCK: LazyLock<Mutex<()>> =
+    LazyLock::new(|| Mutex::new(()));
+static ACTIVE_ROLLER_PACKS: LazyLock<Mutex<HashSet<u32>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Serialize blocking open-pack appends, sealing, and matching
+/// SQLite `pack` commits within `pool`.
+///
+/// Must ONLY be acquired inside synchronous (`spawn_blocking`)
+/// sections and NEVER held across `.await`.
+pub(crate) fn lock_pack_pool_write(
+    pool: Pool,
+) -> MutexGuard<'static, ()> {
+    let lock = match pool {
+        Pool::Cache => &*CACHE_POOL_WRITE_LOCK,
+        Pool::Persistent => &*PERSISTENT_POOL_WRITE_LOCK,
+    };
+    match lock.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Mark `pack_id` as actively held open by a
+/// [`crate::CachePackRoller`] so concurrent open-pack reuse or
+/// sealing never opens the same file.
+pub(crate) fn register_active_roller_pack(pack_id: PackId) {
+    let mut guard = match ACTIVE_ROLLER_PACKS.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.insert(pack_id.get());
+}
+
+/// Release `pack_id` when its owning [`crate::CachePackRoller`] seals
+/// or drops.
+pub(crate) fn unregister_active_roller_pack(pack_id: PackId) {
+    let mut guard = match ACTIVE_ROLLER_PACKS.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.remove(&pack_id.get());
+}
+
+fn is_active_roller_pack(pack_id: PackId) -> bool {
+    let guard = match ACTIVE_ROLLER_PACKS.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.contains(&pack_id.get())
+}
 
 /// Compute UTC calendar year from Unix seconds (Howard Hinnant's
 /// civil-from-days algorithm, zero external dependencies).
@@ -119,6 +174,7 @@ pub(crate) fn open_or_create_target_pack(
             (spec.pool == Pool::Cache).then_some(spec.generation),
             spec.dict_id,
         )?
+        && !is_active_roller_pack(existing.id)
         && (existing.bytes as u64) < target_bytes
         && existing.path.exists()
         && existing.level == i64::from(spec.level)
@@ -224,7 +280,10 @@ pub(super) fn seal_open_pack_if_dirty(
     pack: &PackRow,
     now_secs: i64,
 ) -> Result<bool, SyncError> {
-    if pack.state != PACK_STATE_OPEN || !pack.path.exists() {
+    if pack.state != PACK_STATE_OPEN
+        || !pack.path.exists()
+        || is_active_roller_pack(pack.id)
+    {
         return Ok(false);
     }
     let dict = load_pack_dict(

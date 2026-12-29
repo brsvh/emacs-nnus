@@ -31,6 +31,9 @@ use nnus_store::{
 use sha2::{Digest, Sha256};
 
 use crate::SyncError;
+use crate::lifecycle::target::{
+    register_active_roller_pack, unregister_active_roller_pack,
+};
 
 /// Rolling cache-pool `.nnpk` writer flushing data before DB commit.
 #[derive(Debug)]
@@ -138,7 +141,10 @@ impl CachePackRoller {
         else {
             return Ok(None);
         };
-        let rep = old_pw.seal()?;
+        let pack_id = old_pw.header().pack_id;
+        let rep = old_pw.seal();
+        unregister_active_roller_pack(pack_id);
+        let rep = rep?;
         Ok(Some(PackMetaUpdate {
             pack_id: rep.pack_id,
             pool: Pool::Cache as i64,
@@ -189,6 +195,7 @@ impl CachePackRoller {
             sealed: None,
         })?;
         self.packs_created += 1;
+        register_active_roller_pack(pid);
         self.active = Some((pw, path, 0, 0));
         Ok(())
     }
@@ -245,6 +252,14 @@ impl CachePackRoller {
             live_bytes: bytes,
             sealed: None,
         }))
+    }
+}
+
+impl Drop for CachePackRoller {
+    fn drop(&mut self) {
+        if let Some((pw, _, _, _)) = self.active.take() {
+            unregister_active_roller_pack(pw.header().pack_id);
+        }
     }
 }
 

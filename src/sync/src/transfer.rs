@@ -63,7 +63,8 @@ use crate::SyncError;
 use crate::body::BodyResolver;
 use crate::imap::{download_imap_article, resolve_imap_server};
 use crate::lifecycle::target::{
-    TargetPackOpenSpec, open_or_create_target_pack,
+    TargetPackOpenSpec, lock_pack_pool_write,
+    open_or_create_target_pack,
 };
 use crate::maildir::{
     deliver_to_managed_maildir, resolve_maildir_server,
@@ -382,6 +383,13 @@ pub async fn execute_article_import(
     let dst_meta_c = dst_meta.clone();
     let attached = tokio::task::spawn_blocking(
         move || -> Result<_, SyncError> {
+            let _pack_guard = match dst_meta_c.server_kind.as_str() {
+                "local" if !use_managed_md => {
+                    Some(lock_pack_pool_write(Pool::Persistent))
+                }
+                "imap" => Some(lock_pack_pool_write(Pool::Cache)),
+                _ => None,
+            };
             let marks = ArticleTransferMarks::default();
             let (pack_update, maildir, enqueue_oplog) =
                 match dst_meta_c.server_kind.as_str() {
@@ -665,6 +673,13 @@ async fn deliver_and_attach_cross_backend(
     let ctx_c = ctx.clone();
     let dst_meta_c = dst_meta.clone();
     tokio::task::spawn_blocking(move || -> Result<_, SyncError> {
+        let _pack_guard = match dst_meta_c.server_kind.as_str() {
+            "local" if !use_managed_md => {
+                Some(lock_pack_pool_write(Pool::Persistent))
+            }
+            "imap" => Some(lock_pack_pool_write(Pool::Persistent)),
+            _ => None,
+        };
         let prepared = prepare_cross_backend_delivery(
             &ctx_c,
             &dst_meta_c,
@@ -1641,6 +1656,142 @@ mod tests {
         let err =
             delete_writable_group(&ctx, managed_gid, false).await;
         assert!(matches!(err, Err(SyncError::GroupNotEmpty(_))));
+
+        writer.shutdown()?;
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_persistent_moves_never_corrupt_open_pack()
+    -> Result<(), SyncError> {
+        let root = std::env::temp_dir().join(format!(
+            "nnus-sync-conc-pack-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let md_root = root.join("maildir");
+        let data_dir = root.join("data");
+        let pers_dir = data_dir.join("persistent");
+        let cache_dir = root.join("cache");
+        fs::create_dir_all(&pers_dir)?;
+        fs::create_dir_all(&cache_dir)?;
+
+        let mut expected_bodies = Vec::new();
+        for i in 0..16usize {
+            let pad = "x".repeat(256 + i * 37);
+            let body = format!(
+                concat!(
+                    "From: user{i}@example.org\r\n",
+                    "Message-ID: <conc-{i}@example.org>\r\n",
+                    "Date: Thu, 01 Jan 2026 00:10:00 +0000\r\n",
+                    "Subject: Conc {i}\r\n\r\n",
+                    "UniqueConcurrentPayload-{i}-{pad}\r\n"
+                ),
+                i = i,
+                pad = pad
+            );
+            deliver_atomic(
+                &md_root,
+                MaildirSubdir::Cur,
+                &format!("17000001{i:02}.M{i}P1.host,U={}", i + 1),
+                &MaildirFlags::default(),
+                body.as_bytes(),
+            )?;
+            expected_bodies.push(body);
+        }
+
+        let toml_src = format!(
+            concat!(
+                "[servers.conc-md]\n",
+                "kind = \"maildir\"\n",
+                "path = \"{}\"\n",
+                "layout = \"nested\"\n",
+                "read_only = false\n"
+            ),
+            md_root.display()
+        );
+        let cfg = NnusConfig::parse_toml(&toml_src)?;
+        let runtime = Arc::new(NntpRuntime::new(cfg));
+        let db = data_dir.join("meta.sqlite");
+        let writer = StoreWriter::open(&db)?;
+        let reader_pool = StoreReaderPool::new(&db, 8);
+        let ctx = TransferContext {
+            runtime: Arc::clone(&runtime),
+            writer: writer.clone(),
+            reader_pool: reader_pool.clone(),
+            data_dir: data_dir.clone(),
+            persistent_dir: pers_dir.clone(),
+            cache_dir: cache_dir.clone(),
+        };
+
+        let resolved =
+            resolve_maildir_server(&runtime, "conc-md", None)?;
+        let r = StoreReader::open(&db)?;
+        sync_maildir_server(&writer, &r, &resolved, None, false)?;
+        let inbox_gid = r
+            .resolve_group_on_server("INBOX", Some("conc-md"))?
+            .ok_or_else(|| {
+                SyncError::InvalidArg("missing INBOX".to_owned())
+            })?;
+        let mut aids = Vec::new();
+        for i in 0..16usize {
+            let aid = r
+                .lookup_by_mid(&format!("<conc-{i}@example.org>"))?
+                .ok_or_else(|| {
+                    SyncError::InvalidArg("missing mid".to_owned())
+                })?
+                .aid;
+            aids.push(Aid::new(aid));
+        }
+
+        // Launch 8 concurrent moves into the same Pool::Persistent
+        // packfile simultaneously.
+        let mut set = tokio::task::JoinSet::new();
+        for chunk in aids.chunks(2) {
+            let c = ctx.clone();
+            let batch = chunk.to_vec();
+            set.spawn(async move {
+                execute_article_move(
+                    &c,
+                    inbox_gid,
+                    &batch,
+                    "local:concurrent-archive",
+                )
+                .await
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            let rep = joined
+                .map_err(|e| SyncError::Task(e.to_string()))??;
+            assert_eq!(rep.count, 2);
+        }
+
+        // Every persistent `.nnpk` must pass fsck and every moved
+        // article must decode its exact original payload.
+        let packs =
+            r.list_packs(Some(Pool::Persistent as i64), None)?;
+        assert!(!packs.is_empty());
+        for pk in &packs {
+            let rep = nnus_pack::fsck_pack(
+                &pk.path,
+                None,
+                nnus_pack::FsckOptions { repair_open: false },
+            )?;
+            assert!(
+                rep.ok,
+                "pack {:?} corrupted: {:?}",
+                pk.path, rep.detail
+            );
+        }
+
+        let mut resolver = BodyResolver::new();
+        for (i, aid) in aids.iter().enumerate() {
+            let got = resolver
+                .read_raw_for_aid(&r, *aid, None)?
+                .unwrap_or_default();
+            assert_eq!(got, expected_bodies[i].as_bytes());
+        }
 
         writer.shutdown()?;
         let _ = fs::remove_dir_all(&root);

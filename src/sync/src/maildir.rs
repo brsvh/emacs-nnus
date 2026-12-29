@@ -52,8 +52,8 @@ use nnus_core::{
     expand_tilde_path, now_unix_secs,
 };
 use nnus_maildir::{
-    ScannedName, discover_folders, scan_folder_names, stat_file_meta,
-    stat_folder_mtimes,
+    MaildirSubdir, ScannedName, discover_folders, find_entry_meta,
+    scan_folder_names, stat_file_meta, stat_folder_mtimes,
 };
 use nnus_nntp::VerbAudit;
 use nnus_store::{
@@ -625,15 +625,47 @@ fn diff_scanned_folder(
         ));
     }
 
-    let removed: Vec<MaildirRemovedEntry> = existing
-        .iter()
-        .enumerate()
-        .filter(|(idx, _)| !matched.contains(idx))
-        .map(|(_, row)| MaildirRemovedEntry {
+    // Re-verify unmatched existing entries on disk before declaring
+    // them removed: POSIX `readdir`/`getdents64` may omit a file
+    // undergoing a concurrent same-folder `rename(2)` (from our
+    // async `sync_oplog` drainer or `offlineimap`/`mbsync`).
+    let mut removed = Vec::new();
+    for (idx, row) in existing.iter().enumerate() {
+        if matched.contains(&idx) {
+            continue;
+        }
+        let subdir = MaildirSubdir::from_str_subdir(&row.subdir)
+            .unwrap_or(MaildirSubdir::Cur);
+        if let Ok(Some(live)) = find_entry_meta(
+            folder_path,
+            subdir,
+            &row.filename,
+            &row.base_prefix,
+        ) && !live.disk_flags.contains('T')
+        {
+            if live.subdir.as_str() != row.subdir
+                || live.filename != row.filename
+                || live.disk_flags != row.disk_flags
+            {
+                updated.push(MaildirUpdatedEntry {
+                    artnum: row.artnum,
+                    aid: row.aid,
+                    subdir: live.subdir.as_str().to_owned(),
+                    filename: live.filename,
+                    uid: live.uid.and_then(|u| i64::try_from(u).ok()),
+                    old_disk_flags: row.disk_flags.clone(),
+                    new_disk_flags: live.disk_flags,
+                    size: live.size,
+                    mtime_ns: live.mtime_ns,
+                });
+            }
+            continue;
+        }
+        removed.push(MaildirRemovedEntry {
             artnum: row.artnum,
             aid: row.aid,
-        })
-        .collect();
+        });
+    }
 
     Ok(FolderScanDiff {
         added,
@@ -818,6 +850,95 @@ mod tests {
         assert!(ver.ok, "verify errors: {:?}", ver.errors);
 
         w.shutdown()?;
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn diff_scanned_folder_rescues_concurrent_rename_skip()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!(
+            "nnus-md-readdir-rescue-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let base1 = "1735000001.M1P1.h,U=1";
+        let base2 = "1735000002.M2P1.h,U=2";
+        let base3 = "1735000003.M3P1.h,U=3";
+        deliver_atomic(
+            &dir,
+            MaildirSubdir::Cur,
+            base1,
+            &MaildirFlags {
+                seen: true,
+                ..MaildirFlags::default()
+            },
+            b"From: a@b\r\nSubject: Live\r\n\r\nBody\r\n",
+        )?;
+        deliver_atomic(
+            &dir,
+            MaildirSubdir::Cur,
+            base2,
+            &MaildirFlags {
+                trashed: true,
+                ..MaildirFlags::default()
+            },
+            b"From: a@b\r\nSubject: Trashed\r\n\r\nBody\r\n",
+        )?;
+        // base3 is genuinely absent on disk.
+
+        let existing = vec![
+            MaildirEntryRow {
+                group_id: GroupId::new(1),
+                epoch: Epoch::new(0),
+                artnum: 1,
+                aid: nnus_core::Aid::new(1),
+                subdir: "cur".to_owned(),
+                filename: format!("{base1}:2,"),
+                base_prefix: base1.to_owned(),
+                uid: Some(1),
+                disk_flags: String::new(),
+                size: 32,
+                mtime_ns: 0,
+            },
+            MaildirEntryRow {
+                group_id: GroupId::new(1),
+                epoch: Epoch::new(0),
+                artnum: 2,
+                aid: nnus_core::Aid::new(2),
+                subdir: "cur".to_owned(),
+                filename: format!("{base2}:2,"),
+                base_prefix: base2.to_owned(),
+                uid: Some(2),
+                disk_flags: String::new(),
+                size: 32,
+                mtime_ns: 0,
+            },
+            MaildirEntryRow {
+                group_id: GroupId::new(1),
+                epoch: Epoch::new(0),
+                artnum: 3,
+                aid: nnus_core::Aid::new(3),
+                subdir: "cur".to_owned(),
+                filename: format!("{base3}:2,"),
+                base_prefix: base3.to_owned(),
+                uid: Some(3),
+                disk_flags: String::new(),
+                size: 32,
+                mtime_ns: 0,
+            },
+        ];
+
+        // Simulate a `readdir` pass that skipped all three entries.
+        let diff = diff_scanned_folder(&dir, &existing, Vec::new())?;
+        assert_eq!(diff.updated.len(), 1);
+        assert_eq!(diff.updated[0].artnum, 1);
+        assert_eq!(diff.updated[0].new_disk_flags, "S");
+        assert_eq!(diff.removed.len(), 2);
+        let rem_nums: Vec<u32> =
+            diff.removed.iter().map(|r| r.artnum).collect();
+        assert_eq!(rem_nums, vec![2, 3]);
+
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

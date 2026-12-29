@@ -510,25 +510,8 @@ fn apply_maildir_removed(
         "DELETE FROM group_article ",
         "WHERE grp = ?1 AND epoch = ?2 AND artnum = ?3"
     ))?;
-    let mut sel_state = tx.prepare_cached(
-        "SELECT state, loc FROM article WHERE id = ?1",
-    )?;
-    let mut has_md = tx.prepare_cached(
-        "SELECT 1 FROM maildir_entry WHERE aid = ?1 LIMIT 1",
-    )?;
-    let mut has_ga = tx.prepare_cached(
-        "SELECT 1 FROM group_article WHERE aid = ?1 LIMIT 1",
-    )?;
-    let mut downgrade_art = tx.prepare_cached(
-        "UPDATE article SET state = ?1 WHERE id = ?2 AND state = ?3",
-    )?;
-    let mut ins_iq = tx.prepare_cached(concat!(
-        "INSERT INTO index_queue(seq, aid, op) ",
-        "VALUES (?1, ?2, ?3)"
-    ))?;
 
-    let fetched_st = ArticleState::Fetched.as_i64();
-    let overview_st = ArticleState::Overview.as_i64();
+    let mut removed_aids = HashSet::new();
     let mut count = 0usize;
 
     for item in entries {
@@ -548,35 +531,15 @@ fn apply_maildir_removed(
         marks.clear_all(item.artnum);
         let aid = item.aid.get();
         affected_aids.insert(aid);
-
-        let still_in_group = has_ga
-            .query_row([aid], |_| Ok(true))
-            .optional()?
-            .unwrap_or(false);
-        let still_has_md = has_md
-            .query_row([aid], |_| Ok(true))
-            .optional()?
-            .unwrap_or(false);
-        let art_row: Option<(i64, Option<i64>)> = sel_state
-            .query_row([aid], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?;
-        if let Some((st, loc)) = art_row {
-            if st == fetched_st && loc.is_none() && !still_has_md {
-                downgrade_art.execute((
-                    overview_st,
-                    aid,
-                    fetched_st,
-                ))?;
-                let op = if still_in_group { 3i64 } else { 4i64 };
-                ins_iq.execute((alloc_seq(next_iq), aid, op))?;
-            } else {
-                let op = if still_in_group { 2i64 } else { 4i64 };
-                ins_iq.execute((alloc_seq(next_iq), aid, op))?;
-            }
-        }
+        removed_aids.insert(aid);
         count += 1;
     }
 
+    super::transfer::reconcile_removed_aids_in_tx(
+        tx,
+        &removed_aids,
+        next_iq,
+    )?;
     Ok(count)
 }
 
@@ -1083,6 +1046,71 @@ mod tests {
                 mtime_ns: 3000,
             })?;
         assert!(ok);
+
+        // Removing the sole active membership via Maildir scan must
+        // set XFLAG_FORGOTTEN and enqueue index_queue op=4 so SQLite
+        // live counts and Tantivy stay strictly aligned.
+        let md_only_mid = "<maildir-only-del@example.org>";
+        let md_only_res =
+            w.commit_maildir_scan(MaildirScanCommit {
+                group_id: md_gid,
+                rel_path: "INBOX".to_owned(),
+                cur_mtime_ns: 4000,
+                new_mtime_ns: 4000,
+                scanned_at: 4000,
+                added: vec![MaildirNewEntry {
+                    mid: md_only_mid.to_owned(),
+                    mid_h: crate::mid_hash(md_only_mid),
+                    subject: "Temp".to_owned(),
+                    author: "Bob <b@example.org>".to_owned(),
+                    date: Some(4000),
+                    lines: Some(2),
+                    mime_class: Some(0),
+                    body_h: Some([2u8; 16]),
+                    subj_h: None,
+                    refs: None,
+                    ref_mids: Vec::new(),
+                    refs_malformed: false,
+                    extra: None,
+                    subdir: "cur".to_owned(),
+                    filename: "1701.M2:2,".to_owned(),
+                    base_prefix: "1701.M2".to_owned(),
+                    uid: None,
+                    disk_flags: String::new(),
+                    size: 40,
+                    mtime_ns: 4000,
+                }],
+                updated: Vec::new(),
+                removed: Vec::new(),
+            })?;
+        assert_eq!(md_only_res.added, 1);
+        let del_aid = md_only_res.added_aids[0];
+        let del_num = reader
+            .group_article_artnums_for_aids(md_gid, &[del_aid])?[0]
+            .1;
+        let rem_res = w.commit_maildir_scan(MaildirScanCommit {
+            group_id: md_gid,
+            rel_path: "INBOX".to_owned(),
+            cur_mtime_ns: 5000,
+            new_mtime_ns: 5000,
+            scanned_at: 5000,
+            added: Vec::new(),
+            updated: Vec::new(),
+            removed: vec![MaildirRemovedEntry {
+                artnum: del_num,
+                aid: del_aid,
+            }],
+        })?;
+        assert_eq!(rem_res.removed, 1);
+        let xflags: i64 = reader.with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT xflags FROM article WHERE id = ?1",
+                [del_aid.get()],
+                |r| r.get(0),
+            )?)
+        })?;
+        assert_ne!(xflags & XFLAG_FORGOTTEN, 0);
+
         let ver = reader.verify()?;
         assert!(ver.ok, "verify errors: {:?}", ver.errors);
 

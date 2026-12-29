@@ -37,8 +37,8 @@ use crate::body::BodyResolver;
 use crate::nntp::classify_extra;
 
 use super::target::{
-    TargetPackOpenSpec, load_pack_dict, open_cached_reader,
-    open_or_create_target_pack,
+    TargetPackOpenSpec, load_pack_dict, lock_pack_pool_write,
+    open_cached_reader, open_or_create_target_pack,
 };
 use super::{PersistMigrationReport, commit_loc_migrations_chunked};
 
@@ -161,6 +161,7 @@ pub fn migrate_articles_pool(
             )
         };
 
+    let _pack_guard = lock_pack_pool_write(dst_pool);
     let mut target = open_or_create_target_pack(
         store_writer,
         reader,
@@ -374,6 +375,7 @@ pub fn store_downloaded_persistent_articles(
         return Ok((0, 0));
     }
     let now_secs = now_unix_secs();
+    let _pack_guard = lock_pack_pool_write(Pool::Persistent);
     let mut target = open_or_create_target_pack(
         store_writer,
         reader,
