@@ -454,6 +454,8 @@ async fn dovecot_live_qresync_idle_compress_peek_and_uidvalidity()
     );
 
     writer.shutdown().map_err(|e| e.to_string())?;
+    drop(bridge);
+    let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
 
@@ -588,6 +590,8 @@ async fn dovecot_live_100k_mailbox_initial_sync_bench()
     );
 
     writer.shutdown().map_err(|e| e.to_string())?;
+    drop(bridge);
+    let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
 
@@ -752,5 +756,7 @@ async fn dovecot_live_writable_ops_and_1000_oplog_replay_bench()
         .map_err(|e| e.to_string())?;
 
     writer.shutdown().map_err(|e| e.to_string())?;
+    drop(bridge);
+    let _ = fs::remove_dir_all(&dir);
     Ok(())
 }

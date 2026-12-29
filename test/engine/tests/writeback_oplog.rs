@@ -831,6 +831,7 @@ async fn maildir_10k_catchup_under_50ms_and_async_rename_drain()
     assert_eq!(read_bm.len(), N as u64);
 
     writer.shutdown().map_err(|e| e.to_string())?;
+    let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
 

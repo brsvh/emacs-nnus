@@ -371,6 +371,7 @@ fn daemon_writeback_seven_rpcs_unplugged_sync_flags_and_expiry()
 
     cli.call("view.close", json!({ "view": vid }))?;
     daemon.stop();
+    let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
 
@@ -505,5 +506,6 @@ fn daemon_maildir_10k_background_drain_keeps_uds_hol_p99_under_10ms()
     );
 
     daemon.stop();
+    let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
