@@ -16,8 +16,11 @@
 //! `article.move` (`B m`), `article.copy` (`B c`, `B B`, `B i`,
 //! `B I`), and `article.delete` (`B DEL`) RPC handlers.
 
-use std::fs;
-use std::path::PathBuf;
+use std::fs::OpenOptions;
+use std::io::Read as _;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use nnus_core::{Aid, GroupId};
@@ -294,6 +297,46 @@ pub(crate) async fn handle_article_move(
     )
 }
 
+/// Open `path` without blocking on FIFOs, verify it is a regular
+/// file within `limit` bytes, and read at most `limit` bytes.
+fn read_bounded_import_file(
+    path: &Path,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NONBLOCK);
+    let file = opts.open(path).map_err(|err| {
+        format!("failed opening import_file: {err}")
+    })?;
+    let meta = file.metadata().map_err(|err| {
+        format!("failed stating import_file: {err}")
+    })?;
+    if !meta.is_file() {
+        return Err("import_file must be a regular file".to_owned());
+    }
+    if meta.len() > limit as u64 {
+        return Err(format!(
+            "import file exceeds {} MiB limit",
+            limit / (1024 * 1024)
+        ));
+    }
+    let mut buf =
+        Vec::with_capacity((meta.len() as usize).min(limit));
+    let mut limited = file.take((limit as u64).saturating_add(1));
+    limited.read_to_end(&mut buf).map_err(|err| {
+        format!("failed reading import_file: {err}")
+    })?;
+    if buf.len() > limit {
+        return Err(format!(
+            "import file exceeds {} MiB limit",
+            limit / (1024 * 1024)
+        ));
+    }
+    Ok(buf)
+}
+
 /// Handle `article.copy` (`B c`, `B B`, `B i`, `B I`).
 pub(crate) async fn handle_article_copy(
     id: u64,
@@ -325,25 +368,17 @@ pub(crate) async fn handle_article_copy(
             blob
         } else if let Some(ref fpath) = params.import_file {
             let p = PathBuf::from(fpath.trim());
-            match tokio::task::spawn_blocking(move || fs::read(&p))
-                .await
+            match tokio::task::spawn_blocking(move || {
+                read_bounded_import_file(&p, MAX_BLOB_BYTES)
+            })
+            .await
             {
-                Ok(Ok(bytes)) => {
-                    if bytes.len() > MAX_BLOB_BYTES {
-                        return error_frame(
-                            Some(id),
-                            RpcErrorCode::InvalidParams,
-                            "import file exceeds 64 MiB limit"
-                                .to_owned(),
-                        );
-                    }
-                    bytes
-                }
-                Ok(Err(err)) => {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(msg)) => {
                     return error_frame(
                         Some(id),
                         RpcErrorCode::InvalidParams,
-                        format!("failed reading import_file: {err}"),
+                        msg,
                     );
                 }
                 Err(err) => {
@@ -574,4 +609,50 @@ pub(crate) async fn handle_article_delete(
         },
         Vec::new(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_file_reader_rejects_fifo_dir_and_oversized() {
+        let dir = std::env::temp_dir().join(format!(
+            "nnusd-import-guard-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+
+        // Directory is rejected.
+        assert!(read_bounded_import_file(&dir, 64).is_err());
+
+        // Oversized regular file is rejected without full read.
+        let big = dir.join("big.eml");
+        let _ = std::fs::write(&big, vec![b'x'; 128]);
+        assert!(read_bounded_import_file(&big, 64).is_err());
+
+        // Valid regular file succeeds.
+        let ok = dir.join("ok.eml");
+        let _ = std::fs::write(&ok, b"Subject: hi\r\n\r\nbody\r\n");
+        let got = read_bounded_import_file(&ok, 64);
+        assert_eq!(
+            got.ok().as_deref(),
+            Some(&b"Subject: hi\r\n\r\nbody\r\n"[..])
+        );
+
+        // Named FIFO pipe is rejected immediately without blocking.
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("pipe.eml");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status();
+            if status.is_ok_and(|s| s.success()) {
+                assert!(read_bounded_import_file(&fifo, 64).is_err());
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

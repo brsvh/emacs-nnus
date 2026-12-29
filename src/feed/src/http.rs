@@ -266,6 +266,13 @@ impl FeedHttpClient {
         let path_owned = path.to_path_buf();
         let limit = self.max_body_bytes;
         let body = tokio::task::spawn_blocking(move || {
+            let pre_meta = std::fs::metadata(&path_owned)?;
+            if !pre_meta.is_file() {
+                return Err(FeedError::InvalidSource(format!(
+                    "local feed path '{}' is not a regular file",
+                    path_owned.display()
+                )));
+            }
             let file = std::fs::File::open(&path_owned)?;
             let meta = file.metadata()?;
             if !meta.is_file() {
