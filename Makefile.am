@@ -94,6 +94,7 @@ EXTRA_DIST = \
 	build-aux/check-extra-dist.sh \
 	build-aux/check-no-gnus.sh \
 	build-aux/check-rustdoc.sh \
+	build-aux/run-e2e.sh \
 	src/core/Cargo.toml \
 	src/core/src/auth.rs \
 	src/core/src/config.rs \
@@ -455,6 +456,8 @@ EXTRA_DIST = \
 	bench \
 	bench-elisp \
 	bench-rust \
+	check-e2e \
+	check-e2e-full \
 	check-engine \
 	check-live \
 	check-live-external \
@@ -550,6 +553,16 @@ check-nnusctl: rust-build
 check-nnus: elisp-check
 
 check-local: dag-check dist-check doc-check rust-check gnus-check elisp-check
+
+check-e2e: rust-build
+	CARGO="$(CARGO)" EMACS="$(EMACS)" TEXTUI_DIR="$(TEXTUI_DIR)" \
+		$(SHELL) "$(srcdir)/build-aux/run-e2e.sh" --tier1 \
+		--srcdir "$(srcdir)" --builddir "$(abs_top_builddir)"
+
+check-e2e-full: rust-build
+	CARGO="$(CARGO)" EMACS="$(EMACS)" TEXTUI_DIR="$(TEXTUI_DIR)" \
+		$(SHELL) "$(srcdir)/build-aux/run-e2e.sh" --tier2 \
+		--srcdir "$(srcdir)" --builddir "$(abs_top_builddir)"
 
 check-live:
 	$(CARGO) test $(CARGO_COMMON_FLAGS) $(CARGO_PROFILE_FLAG) \

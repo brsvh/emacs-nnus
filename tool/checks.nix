@@ -47,6 +47,7 @@ let
       (projectRoot + /build-aux/check-extra-dist.sh)
       (projectRoot + /build-aux/check-no-gnus.sh)
       (projectRoot + /build-aux/check-rustdoc.sh)
+      (projectRoot + /build-aux/run-e2e.sh)
       (projectRoot + /configure.ac)
       (projectRoot + /doc/agent-search.texi)
       (projectRoot + /doc/commands-ref.texi)
@@ -98,6 +99,7 @@ let
       (projectRoot + /build-aux/check-extra-dist.sh)
       (projectRoot + /build-aux/check-no-gnus.sh)
       (projectRoot + /build-aux/check-rustdoc.sh)
+      (projectRoot + /build-aux/run-e2e.sh)
       (projectRoot + /configure.ac)
       (projectRoot + /doc/agent-search.texi)
       (projectRoot + /doc/commands-ref.texi)
@@ -192,7 +194,8 @@ in
         build-aux/check-doc-sync.sh \
         build-aux/check-extra-dist.sh \
         build-aux/check-no-gnus.sh \
-        build-aux/check-rustdoc.sh
+        build-aux/check-rustdoc.sh \
+        build-aux/run-e2e.sh
     )
 
     mkdir -p "$out"

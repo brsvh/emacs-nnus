@@ -7,7 +7,17 @@ This file describes user-visible changes in nnus, organized by
 component.  See the manual '(nnus)' for configuration and Lisp
 interfaces.
 
-* Changes in nnus 0.3.0 (Unreleased)
+* Changes in nnus 0.3.0
+
+** Build and testing
+
+*** Add Tier-1 and Tier-2 automated end-to-end verification targets.
+Added `make check-e2e` (Tier-1 isolated offline suite covering the
+combinatorial configuration matrix, daemon lifecycle, four-protocol
+mocks, crash recovery, and live-daemon Emacs flows within 60 seconds)
+and `make check-e2e-full` (Tier-2 full release gate adding live local
+INN, rootless Dovecot IMAP, and out-of-tree VPATH `distcheck`), driven
+by `build-aux/run-e2e.sh`.
 
 ** Documentation and manuals
 
