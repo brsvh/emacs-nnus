@@ -1780,21 +1780,56 @@ Only adopts SNAP if BUF is live and still bound to VIEW-ID."
                               (nnus-summary--adopt-snap
                                snap t)))))))))))))))))
 
+(defvar nnus-summary--pending-view-ops (make-hash-table :test 'eql)
+  "Map of daemon view handle to count of in-flight async mutations.")
+
+(defvar nnus-summary--deferred-view-close (make-hash-table :test 'eql)
+  "Map of daemon view handle to deferred `view.close' `:merge_seen'.")
+
+(defun nnus-summary--begin-view-op (vid)
+  "Record an in-flight asynchronous mutation targeting daemon view VID."
+  (when (integerp vid)
+    (puthash vid
+             (1+ (gethash vid nnus-summary--pending-view-ops 0))
+             nnus-summary--pending-view-ops)))
+
+(defun nnus-summary--end-view-op (vid)
+  "Finish one async mutation on VID and run any deferred `view.close'."
+  (when (integerp vid)
+    (let ((left (1- (gethash vid nnus-summary--pending-view-ops 0))))
+      (if (> left 0)
+          (puthash vid left nnus-summary--pending-view-ops)
+        (remhash vid nnus-summary--pending-view-ops)
+        (let ((deferred (gethash vid nnus-summary--deferred-view-close
+                                 'none)))
+          (unless (eq deferred 'none)
+            (remhash vid nnus-summary--deferred-view-close)
+            (when (nnus-ipc-connected-p)
+              (ignore-errors
+                (nnus-ipc-call-async
+                 "view.close"
+                 (list :view vid :merge_seen deferred)
+                 #'ignore #'ignore)))))))))
+
 (defun nnus-summary--close-daemon-view (merge-seen)
   "Close the daemon view handle for the current buffer if still open.
 When MERGE-SEEN is non-nil and view is not ephemeral, merge displayed
-article numbers into `mark[seen]'."
+article numbers into `mark[seen]'.  If asynchronous mutations on this
+view are still in flight, defers `view.close' until they complete."
   (when (and nnus-summary--view (not (nnus-summary--s-closed (nnus-summary--st))))
     (let ((vh nnus-summary--view)
           (do-merge (and merge-seen (not (nnus-summary--s-ephemeral (nnus-summary--st))))))
       (setf (nnus-summary--s-closed (nnus-summary--st)) t
             nnus-summary--view nil)
-      (when (nnus-ipc-connected-p)
-        (ignore-errors
-          (nnus-ipc-call
-           "view.close"
-           (list :view vh
-                 :merge_seen (if do-merge t :false))))))))
+      (if (> (gethash vh nnus-summary--pending-view-ops 0) 0)
+          (puthash vh (if do-merge t :false)
+                   nnus-summary--deferred-view-close)
+        (when (nnus-ipc-connected-p)
+          (ignore-errors
+            (nnus-ipc-call
+             "view.close"
+             (list :view vh
+                   :merge_seen (if do-merge t :false)))))))))
 
 (defun nnus-summary--on-kill ()
   "Release timers, hooks, and daemon view handle when buffer dies."
@@ -4409,15 +4444,21 @@ completion echo-area notice, and ON-DONE runs after the daemon reply."
       (setq params (plist-put params :targets targets)))
     (when include-protected
       (setq params (plist-put params :include_protected t)))
+    (nnus-summary--begin-view-op vid)
     (nnus-ipc-call-async
      "marks.apply"
      params
      (lambda (res _blob)
-       (nnus-summary--apply-catchup-reply
-        buf vid scope res msg-fmt on-done))
+       (unwind-protect
+           (nnus-summary--apply-catchup-reply
+            buf vid scope res msg-fmt on-done)
+         (nnus-summary--end-view-op vid)))
      (lambda (err)
-       (message "Catch-up failed: %s"
-                (or (plist-get err :message) err))))
+       (unwind-protect
+           (message "Catch-up failed: %s"
+                    (or (and (listp err) (plist-get err :msg))
+                        (format "%s" err)))
+         (nnus-summary--end-view-op vid))))
     t))
 
 (defun nnus-summary--catchup-with-continuation
