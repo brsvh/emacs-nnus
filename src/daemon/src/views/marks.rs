@@ -281,9 +281,16 @@ pub(crate) async fn handle_marks_apply(
             } else {
                 (0, 0)
             };
+        let applied = affected_aids.len();
+        let resolved = if params.omit_resolved {
+            Vec::new()
+        } else {
+            to_i64_vec(&affected_aids)
+        };
         let out = MarksApplyResult {
             unread,
-            resolved: to_i64_vec(&affected_aids),
+            applied,
+            resolved,
             xref,
             process_count,
         };
@@ -348,9 +355,16 @@ pub(crate) async fn handle_marks_apply(
     state.notify_oplog_dirty();
     state.emit_counts_for_groups(&changed_gids, true).await;
 
+    let applied = res.affected_aids.len();
+    let resolved = if params.omit_resolved {
+        Vec::new()
+    } else {
+        to_i64_vec(&res.affected_aids)
+    };
     let out = MarksApplyResult {
         unread: res.unread,
-        resolved: to_i64_vec(&res.affected_aids),
+        applied,
+        resolved,
         xref: res.xref,
         process_count,
     };

@@ -627,10 +627,45 @@
                   (nnus-summary-beginning-of-buffer)
                   (nnus-summary-clear-mark-forward 1)
                   (nnus-summary-tick-article-forward 1)
-                  (should (= (nnus-summary-catchup nil t) 1))
+                  ;; Verify `:omit_resolved t' returns scalar `:applied'
+                  ;; with empty `:resolved' vector.
+                  (let ((om (car (nnus-ipc-call
+                                  "marks.apply"
+                                  (list :view nnus-summary--view
+                                        :op "seen"
+                                        :scope "all"
+                                        :omit_resolved t)))))
+                    (should (= (plist-get om :applied) 3))
+                    (should (= (length (plist-get om :resolved)) 0)))
+                  (should (nnus-summary-catchup nil t))
+                  (let ((deadline (+ (float-time) 2.0)))
+                    (while (and (or (/= nnus-summary--unread 2)
+                                    (/= 0 (logand
+                                           (nnus-summary--row-mflags
+                                            (aref nnus-summary--rows 0))
+                                           nnus-mflag-unread)))
+                                (< (float-time) deadline))
+                      (accept-process-output nil 0.02)))
                   (should (= nnus-summary--unread 2))
-                  (should (= (nnus-summary-catchup-all t) 3))
+                  (should (zerop (logand (nnus-summary--row-mflags
+                                          (aref nnus-summary--rows 0))
+                                         nnus-mflag-unread)))
+                  (should (/= 0 (logand (nnus-summary--row-mflags
+                                         (aref nnus-summary--rows 1))
+                                        nnus-mflag-ticked)))
+                  (should (nnus-summary-catchup-all t))
+                  (let ((deadline (+ (float-time) 2.0)))
+                    (while (and (or (/= nnus-summary--unread 0)
+                                    (/= 0 (logand
+                                           (nnus-summary--row-mflags
+                                            (aref nnus-summary--rows 1))
+                                           nnus-mflag-ticked)))
+                                (< (float-time) deadline))
+                      (accept-process-output nil 0.02)))
                   (should (= nnus-summary--unread 0))
+                  (should (zerop (logand (nnus-summary--row-mflags
+                                          (aref nnus-summary--rows 1))
+                                         nnus-mflag-ticked)))
                   (nnus-summary-exit-no-update)))
               ;; Verify SQLite store invariants via `nnusctl db verify'.
               (should

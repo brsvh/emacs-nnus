@@ -498,6 +498,11 @@ pub struct MarksApplyParams {
     /// articles unless `include_protected` is set.
     #[serde(default)]
     pub unread_only: bool,
+    /// When `true`, omit the per-article `resolved` ID array from
+    /// the reply and report only the scalar `applied` count so bulk
+    /// catch-up stays O(1) on the wire.
+    #[serde(default)]
+    pub omit_resolved: bool,
 }
 
 /// Result returned by `marks.apply`.
@@ -505,7 +510,11 @@ pub struct MarksApplyParams {
 pub struct MarksApplyResult {
     /// Updated unread count for the primary group.
     pub unread: i64,
-    /// Resolved `aid`s mutated in the primary group.
+    /// Total number of primary-group articles mutated.
+    #[serde(default)]
+    pub applied: usize,
+    /// Resolved `aid`s mutated in the primary group (empty when
+    /// `omit_resolved` was requested).
     pub resolved: Vec<i64>,
     /// Sibling NNTP groups updated via Xref propagation as
     /// `[gid, unread]`.

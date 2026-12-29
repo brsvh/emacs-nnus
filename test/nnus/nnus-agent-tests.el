@@ -78,6 +78,20 @@
     (should (eq (keymap-lookup nnus-article-mode-map key)
                 #'nnus-article-read-summary-keys))))
 
+(ert-deftest nnus-agent-apply-policy-preserves-omitted-plugged-p ()
+  "Verify partial policy plists do not clobber `nnus-plugged'."
+  (let ((nnus-plugged t)
+        (nnus-agent--covered-servers '("local")))
+    (nnus-agent-apply-policy-result '(:ok t))
+    (should (eq nnus-plugged t))
+    (should (equal nnus-agent--covered-servers '("local")))
+    (nnus-agent-apply-policy-result '(:plugged :false))
+    (should-not nnus-plugged)
+    (nnus-agent-apply-policy-result
+     '(:plugged t :covered_servers ["s1"]))
+    (should (eq nnus-plugged t))
+    (should (equal nnus-agent--covered-servers '("s1")))))
+
 (defun nnus-category-test--wait-job (job)
   "Wait briefly until background JOB finishes on `nnusd'."
   (when job

@@ -66,11 +66,14 @@
 (defun nnus-agent-apply-policy-result (res)
   "Sync cached plugged state and covered servers from policy RES."
   (when res
-    (let ((plugged (plist-get res :plugged))
-          (covered (plist-get res :covered_servers)))
-      (setq nnus-plugged (not (or (null plugged) (eq plugged :false))))
-      (setq nnus-agent--covered-servers
-            (if (vectorp covered) (append covered nil) covered))))
+    (when (plist-member res :plugged)
+      (let ((plugged (plist-get res :plugged)))
+        (setq nnus-plugged
+              (not (or (null plugged) (eq plugged :false))))))
+    (when (plist-member res :covered_servers)
+      (let ((covered (plist-get res :covered_servers)))
+        (setq nnus-agent--covered-servers
+              (if (vectorp covered) (append covered nil) covered)))))
   res)
 
 (defun nnus-agent-sync-state ()

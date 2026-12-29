@@ -4347,12 +4347,85 @@ With prefix argument BACKWARD, iterate matches in reverse order."
 
 ;;;; Catch-up commands (`c`, `Z c`, `Z C`, `Z n`, `Z p`, `M C`, `M h`)
 
-(defun nnus-summary-catchup (&optional all quietly)
-  "Mark unread articles in the current Summary view as read.
-With prefix argument ALL, also mark ticked and dormant articles as
-read.  When QUIETLY is non-nil or `nnus-interactive-catchup' is nil,
-skip confirmation.  Returns the count of marked articles, or nil."
-  (interactive "P")
+(defun nnus-summary--apply-catchup-reply (buf vid scope res msg-fmt
+                                              &optional on-done)
+  "Apply asynchronous `marks.apply' reply RES for BUF and view VID.
+Updates visible rows in O(viewport) for SCOPE (`\"all\"',
+`\"unread-only\"', `\"from-here\"', or `\"to-here\"'), reports
+MSG-FMT with the applied count, and calls ON-DONE when non-nil."
+  (when (buffer-live-p buf)
+    (with-current-buffer buf
+      (when (eql nnus-summary--view vid)
+        (let* ((unread (plist-get res :unread))
+               (pcount (plist-get res :process_count))
+               (prev-pcount nnus-summary--process-count)
+               (cnt (or (plist-get res :applied)
+                        (length (or (plist-get res :resolved) [])))))
+          (when (integerp unread)
+            (setq nnus-summary--unread unread))
+          (when (integerp pcount)
+            (setq nnus-summary--process-count pcount))
+          (cond
+           ((equal scope "all")
+            (nnus-summary--apply-local-mflags
+             'all
+             (lambda (mf) (nnus-summary--mflags-for-op mf "read"))))
+           ((equal scope "unread-only")
+            (nnus-summary--apply-local-mflags
+             'all
+             (lambda (mf)
+               (if (and (/= 0 (logand mf nnus-mflag-unread))
+                        (zerop (logand mf
+                                       (logior nnus-mflag-ticked
+                                               nnus-mflag-dormant))))
+                   (nnus-summary--mflags-for-op mf "read")
+                 mf))))
+           (t
+            (nnus-summary--refresh-visible-from-daemon)))
+          (unless (nnus-summary--repaint-header-in-place)
+            (nnus-summary--refresh-buffer buf)
+            (nnus-summary--goto-index-in-buffer
+             nnus-summary--anchor-index))
+          (when (/= prev-pcount nnus-summary--process-count)
+            (nnus-summary--repaint-footer-in-place))
+          (message msg-fmt cnt (if (= cnt 1) "" "s"))
+          (when on-done
+            (funcall on-done)))))))
+
+(defun nnus-summary--dispatch-catchup-async
+    (targets scope include-protected msg-fmt &optional on-done)
+  "Submit non-blocking bulk read-marking RPC for TARGETS and SCOPE.
+INCLUDE-PROTECTED forwards `:include_protected', MSG-FMT formats the
+completion echo-area notice, and ON-DONE runs after the daemon reply."
+  (unless nnus-summary--view
+    (user-error "No active summary view"))
+  (let* ((buf (current-buffer))
+         (vid nnus-summary--view)
+         (params (list :view vid
+                       :op "read"
+                       :scope scope
+                       :omit_resolved t)))
+    (when targets
+      (setq params (plist-put params :targets targets)))
+    (when include-protected
+      (setq params (plist-put params :include_protected t)))
+    (nnus-ipc-call-async
+     "marks.apply"
+     params
+     (lambda (res _blob)
+       (nnus-summary--apply-catchup-reply
+        buf vid scope res msg-fmt on-done))
+     (lambda (err)
+       (message "Catch-up failed: %s"
+                (or (plist-get err :message) err))))
+    t))
+
+(defun nnus-summary--catchup-with-continuation
+    (&optional all quietly on-done)
+  "Confirm and asynchronously catch up current Summary view.
+With ALL non-nil, include ticked and dormant articles.  With QUIETLY
+non-nil or `nnus-interactive-catchup' nil, skip confirmation.  When
+dispatched, returns non-nil and invokes ON-DONE after completion."
   (unless nnus-summary--view
     (user-error "No active summary view"))
   (when (or quietly
@@ -4361,72 +4434,90 @@ skip confirmation.  Returns the count of marked articles, or nil."
              (if all
                  "Mark absolutely all articles as read? "
                "Mark all unread articles as read? ")))
-    (let* ((scope (if all "all" "unread-only"))
-           (res (nnus-summary--apply-marks-rpc "read" nil scope))
-           (cnt (length (or (plist-get res :resolved) []))))
-      (message "Marked %d article%s as read"
-               cnt (if (= cnt 1) "" "s"))
-      cnt)))
+    (nnus-summary--dispatch-catchup-async
+     nil
+     (if all "all" "unread-only")
+     nil
+     "Marked %d article%s as read"
+     on-done)))
+
+(defun nnus-summary-catchup (&optional all quietly)
+  "Asynchronously mark unread articles in the Summary view as read.
+With prefix argument ALL, also mark ticked and dormant articles as
+read.  When QUIETLY is non-nil or `nnus-interactive-catchup' is nil,
+skip confirmation.  Submits a non-blocking `marks.apply' request and
+returns non-nil when dispatched, or nil if canceled."
+  (interactive "P")
+  (nnus-summary--catchup-with-continuation all quietly nil))
 
 (defun nnus-summary-catchup-all (&optional quietly)
-  "Mark all articles in the current Summary view as read.
-When QUIETLY is non-nil, skip confirmation."
+  "Asynchronously mark all articles in the Summary view as read.
+When QUIETLY is non-nil, skip confirmation.  Returns non-nil when
+the non-blocking `marks.apply' request is dispatched."
   (interactive "P")
-  (nnus-summary-catchup t quietly))
+  (nnus-summary--catchup-with-continuation t quietly nil))
 
 (defun nnus-summary-catchup-from-here (&optional all)
-  "Mark unread articles from point (inclusive) to end as read.
-With prefix argument ALL, also mark ticked and dormant articles."
+  "Asynchronously mark unread articles from point to end as read.
+With prefix argument ALL, also mark ticked and dormant articles.
+Runs non-blocking via `marks.apply' and updates visible rows on
+completion."
   (interactive "P")
   (let ((aid (nnus-summary--aid-at-point)))
     (unless aid
       (user-error "No article on current line"))
-    (let* ((res (nnus-summary--apply-marks-rpc
-                 "read" (list :current aid) "from-here" (and all t)))
-           (cnt (length (or (plist-get res :resolved) []))))
-      (message "Marked %d article%s as read from here"
-               cnt (if (= cnt 1) "" "s")))))
+    (nnus-summary--dispatch-catchup-async
+     (list :current aid)
+     "from-here"
+     (and all t)
+     "Marked %d article%s as read from here")))
 
 (defun nnus-summary-catchup-to-here (&optional all)
-  "Mark unread articles before point as read.
-With prefix argument ALL, also mark ticked and dormant articles."
+  "Asynchronously mark unread articles before point as read.
+With prefix argument ALL, also mark ticked and dormant articles.
+Runs non-blocking via `marks.apply' and updates visible rows on
+completion."
   (interactive "P")
   (let ((aid (nnus-summary--aid-at-point)))
     (unless aid
       (user-error "No article on current line"))
-    (let* ((res (nnus-summary--apply-marks-rpc
-                 "read" (list :current aid) "to-here" (and all t)))
-           (cnt (length (or (plist-get res :resolved) []))))
-      (message "Marked %d article%s as read up to here"
-               cnt (if (= cnt 1) "" "s")))))
+    (nnus-summary--dispatch-catchup-async
+     (list :current aid)
+     "to-here"
+     (and all t)
+     "Marked %d article%s as read up to here")))
 
 (defun nnus-summary-catchup-and-exit (&optional all quietly)
-  "Mark unread articles in this group as read, then exit Summary.
+  "Asynchronously mark unread articles read, then exit Summary.
 With prefix argument ALL, mark ticked and dormant articles too.
-When QUIETLY is non-nil, skip confirmation."
+When QUIETLY is non-nil, skip confirmation.  Exits the Summary
+buffer non-blockingly once the `marks.apply' request finishes."
   (interactive "P")
-  (when (nnus-summary-catchup all quietly)
-    (nnus-summary-exit)))
+  (nnus-summary--catchup-with-continuation
+   all quietly #'nnus-summary-exit))
 
 (defun nnus-summary-catchup-all-and-exit (&optional quietly)
-  "Mark all articles in this group as read, then exit Summary.
-When QUIETLY is non-nil, skip confirmation."
+  "Asynchronously mark all articles read, then exit Summary.
+When QUIETLY is non-nil, skip confirmation.  Exits non-blockingly
+once the `marks.apply' request finishes."
   (interactive "P")
   (nnus-summary-catchup-and-exit t quietly))
 
 (defun nnus-summary-catchup-and-goto-next-group (&optional all)
-  "Catch up the current group and open the next unread group.
-With prefix argument ALL, mark ticked and dormant articles too."
+  "Asynchronously catch up current group and open next unread group.
+With prefix argument ALL, mark ticked and dormant articles too.
+Navigates non-blockingly once the `marks.apply' request finishes."
   (interactive "P")
-  (when (nnus-summary-catchup all)
-    (nnus-summary-next-group)))
+  (nnus-summary--catchup-with-continuation
+   all nil #'nnus-summary-next-group))
 
 (defun nnus-summary-catchup-and-goto-prev-group (&optional all)
-  "Catch up the current group and open the previous unread group.
-With prefix argument ALL, mark ticked and dormant articles too."
+  "Asynchronously catch up current group and open previous unread group.
+With prefix argument ALL, mark ticked and dormant articles too.
+Navigates non-blockingly once the `marks.apply' request finishes."
   (interactive "P")
-  (when (nnus-summary-catchup all)
-    (nnus-summary-prev-group)))
+  (nnus-summary--catchup-with-continuation
+   all nil #'nnus-summary-prev-group))
 
 ;;;; Insert ticked / dormant articles into current view (`Y t`, `Y d`)
 
