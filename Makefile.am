@@ -385,6 +385,7 @@ EXTRA_DIST = \
 	test/bench/src/lib.rs \
 	test/engine/Cargo.toml \
 	test/engine/src/lib.rs \
+	test/engine/tests/config_combinatorial.rs \
 	test/engine/tests/feed_sync.rs \
 	test/engine/tests/imap_dovecot_live.rs \
 	test/engine/tests/imap_sync.rs \
@@ -415,6 +416,7 @@ EXTRA_DIST = \
 	test/nnus/run-tests.el \
 	test/nnusctl/Cargo.toml \
 	test/nnusctl/src/lib.rs \
+	test/nnusctl/tests/cli_config_matrix.rs \
 	test/nnusctl/tests/cli_env.rs \
 	test/nnusctl/tests/cli_feed.rs \
 	test/nnusctl/tests/cli_imap.rs \
