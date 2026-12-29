@@ -214,6 +214,10 @@ fn is_public_v4(v4: Ipv4Addr) -> bool {
     if a == 192 && b == 0 && c == 0 {
         return false;
     }
+    // 192.88.99.0/24 (deprecated 6to4 relay anycast, RFC 7526)
+    if a == 192 && b == 88 && c == 99 {
+        return false;
+    }
     // 198.18.0.0/15 (benchmarking, RFC 2544)
     if a == 198 && (b & 0xfe) == 18 {
         return false;
@@ -235,16 +239,49 @@ fn is_public_v6(v6: Ipv6Addr) -> bool {
         return false;
     }
     let seg = v6.segments();
-    // IPv4-compatible ::/96
+    // Deprecated site-local fec0::/10 (RFC 3879)
+    if (seg[0] & 0xffc0) == 0xfec0 {
+        return false;
+    }
+    // IPv4-compatible ::/96 (RFC 4291)
     if seg[0..6] == [0; 6] {
+        return false;
+    }
+    // IPv4-translated ::ffff:0:0:0/96 (RFC 2765)
+    if seg[0..4] == [0; 4] && seg[4] == 0xffff && seg[5] == 0 {
         return false;
     }
     // Discard-only 100::/64 (RFC 6666)
     if seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 {
         return false;
     }
+    // Teredo tunneling 2001:0000::/32 (RFC 4380)
+    if seg[0] == 0x2001 && seg[1] == 0x0000 {
+        return false;
+    }
+    // Benchmarking 2001:0002::/48 (RFC 5180)
+    if seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0 {
+        return false;
+    }
+    // ORCHID 2001:10::/28 (RFC 4843) and ORCHIDv2 2001:20::/28
+    // (RFC 7343)
+    if seg[0] == 0x2001
+        && ((seg[1] & 0xfff0) == 0x0010
+            || (seg[1] & 0xfff0) == 0x0020)
+    {
+        return false;
+    }
     // Documentation 2001:db8::/32 (RFC 3849)
     if seg[0] == 0x2001 && seg[1] == 0x0db8 {
+        return false;
+    }
+    // Deprecated 6to4 2002::/16 (RFC 3056 / RFC 7526): embeds an
+    // arbitrary IPv4 address in segments 1..=2.
+    if seg[0] == 0x2002 {
+        return false;
+    }
+    // SRv6 SID prefix 5f00::/16 (RFC 9602)
+    if seg[0] == 0x5f00 {
         return false;
     }
     // Well-known NAT64 prefix 64:ff9b::/96 (RFC 6052): check
@@ -297,6 +334,11 @@ pub fn validate_ip(
 /// Returns [`FeedError::InvalidSource`], [`FeedError::Io`], or
 /// [`FeedError::SsrfBlocked`] if resolution fails or any returned
 /// address violates `policy`.
+///
+/// # Cancellation
+///
+/// Dropping the returned future aborts awaiting the DNS lookup with
+/// no state mutation or resource leak.
 pub async fn resolve_and_validate_addrs(
     url: &Url,
     policy: SsrfPolicy,
@@ -361,8 +403,22 @@ mod tests {
             "::ffff:127.0.0.1",
             "::ffff:10.0.0.5",
             "::ffff:169.254.169.254",
+            "::ffff:0:127.0.0.1",
+            "::ffff:0:10.0.0.1",
             "64:ff9b::127.0.0.1",
             "64:ff9b::10.0.0.1",
+            "64:ff9b:1::1",
+            "2002:7f00:0001::1",
+            "2002:a9fe:a9fe::1",
+            "2002:0a00:0001::1",
+            "fec0::1",
+            "feff::1",
+            "2001:0000::1",
+            "2001:0002::1",
+            "2001:0010::1",
+            "2001:0020::1",
+            "5f00::1",
+            "192.88.99.1",
         ];
         for s in blocked {
             let ip: IpAddr =

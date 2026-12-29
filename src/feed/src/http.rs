@@ -806,6 +806,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn blocks_redirects_to_special_ipv6_ranges()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut responses = Vec::new();
+        for status in [
+            "301 Moved Permanently",
+            "302 Found",
+            "303 See Other",
+            "307 Temporary Redirect",
+            "308 Permanent Redirect",
+        ] {
+            for target in [
+                "http://[2002:7f00:0001::1]/secret",
+                "http://[fec0::1]/secret",
+                "http://[2001:0000::1]/secret",
+            ] {
+                responses.push(format!(
+                    concat!(
+                        "HTTP/1.1 {0}\r\n",
+                        "Location: {1}\r\n",
+                        "Content-Length: 0\r\n\r\n"
+                    ),
+                    status, target
+                ));
+            }
+        }
+        let count = responses.len();
+        let addr = spawn_raw_http_server(responses).await?;
+        let client = FeedHttpClient::with_test_policy(true, None);
+        for _ in 0..count {
+            let res = client
+                .fetch(
+                    &format!("http://{addr}/feed.xml"),
+                    FetchOrigin::UserExplicit,
+                    &FetchHeaders::default(),
+                )
+                .await;
+            assert!(
+                matches!(res, Err(FeedError::SsrfBlocked(_))),
+                "expected SsrfBlocked, got {res:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn handles_conditional_304_and_gzip_bomb_cap()
     -> Result<(), Box<dyn std::error::Error>> {
         let addr = spawn_raw_http_server(vec![

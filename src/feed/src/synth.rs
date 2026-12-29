@@ -16,8 +16,11 @@
 //! Deterministic pseudo-`Message-ID` generation and RFC 5322 message
 //! synthesis for syndication feed entries.
 
+use std::collections::HashSet;
+
 use nnus_core::GroupId;
 use sha2::{Digest, Sha256};
+use url::Url;
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::ParsedEntry;
@@ -156,7 +159,7 @@ pub fn synthesize_rfc5322(
     )));
     if let Some(ref link) = entry.link {
         let clean_link = sanitize_single_line(link);
-        if !clean_link.is_empty() {
+        if is_safe_http_link(&clean_link) {
             raw.push_str("\r\nX-Nnus-Feed-Link: ");
             raw.push_str(&clean_link);
         }
@@ -172,7 +175,7 @@ pub fn synthesize_rfc5322(
     if entry.is_html {
         if let Some(ref link) = entry.link {
             let clean_link = sanitize_single_line(link);
-            if !clean_link.is_empty() {
+            if is_safe_http_link(&clean_link) {
                 let esc = escape_html(&clean_link);
                 raw.push_str("<p><a href=\"");
                 raw.push_str(&esc);
@@ -181,11 +184,14 @@ pub fn synthesize_rfc5322(
                 raw.push_str("</a></p>\n");
             }
         }
-        raw.push_str(&entry.content_html);
+        // Sanitize untrusted feed HTML before persisting into
+        // storage so external browser opens or raw exports never
+        // carry scripts, frames, event handlers, or tracking pixels.
+        raw.push_str(&sanitize_feed_html(&entry.content_html));
     } else {
         if let Some(ref link) = entry.link {
             let clean_link = sanitize_single_line(link);
-            if !clean_link.is_empty() {
+            if is_safe_http_link(&clean_link) {
                 raw.push_str(&clean_link);
                 raw.push_str("\n\n");
             }
@@ -208,6 +214,32 @@ pub fn synthesize_rfc5322(
         bytes,
         lines,
     }
+}
+
+fn is_safe_http_link(link: &str) -> bool {
+    Url::parse(link)
+        .is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+}
+
+fn sanitize_feed_html(html: &str) -> String {
+    let mut schemes: HashSet<&str> = HashSet::new();
+    schemes.insert("http");
+    schemes.insert("https");
+    schemes.insert("mailto");
+    schemes.insert("news");
+    schemes.insert("nntp");
+
+    let mut builder = ammonia::Builder::default();
+    builder
+        .rm_tags(["img", "picture", "source", "iframe", "script"])
+        .add_clean_content_tags([
+            "iframe", "noscript", "noframes", "noembed", "object",
+            "embed", "svg", "math", "template", "title", "xmp",
+            "textarea",
+        ])
+        .url_schemes(schemes)
+        .link_rel(None);
+    builder.clean(html).to_string()
 }
 
 fn sanitize_single_line(s: &str) -> String {
@@ -436,5 +468,51 @@ mod tests {
         );
         assert!(raw_str.contains("&amp;b=2"));
         assert!(raw_str.contains("<p>Body text</p>"));
+    }
+
+    #[test]
+    fn sanitizes_xss_payloads_and_unsafe_entry_links() {
+        let gid = GroupId::new(7);
+        let entry = ParsedEntry {
+            guid: "xss-entry".to_owned(),
+            guid_hash: 2,
+            title: "Alert".to_owned(),
+            author: "Mallory".to_owned(),
+            link: Some("javascript:alert(1)".to_owned()),
+            published: 1_700_000_010,
+            updated: 1_700_000_010,
+            content_html: concat!(
+                "<script>alert('xss')</script>",
+                "<iframe src=\"https://evil.invalid/x\"></iframe>",
+                "<img src=\"x\" onerror=\"alert(2)\">",
+                "<svg onload=\"alert(3)\"><desc>s</desc></svg>",
+                "<p>Safe <a href=\"javascript:evil()\">bad</a> ",
+                "<a href=\"https://gnu.org\">good</a></p>"
+            )
+            .to_owned(),
+            is_html: true,
+            content_hash: 100,
+            categories: Vec::new(),
+        };
+        let art =
+            synthesize_rfc5322("Feed", gid, &entry, 1_700_000_015);
+        let raw_str = String::from_utf8_lossy(&art.raw);
+        for forbidden in [
+            "<script",
+            "alert(",
+            "<iframe",
+            "<img",
+            "onerror",
+            "<svg",
+            "onload",
+            "javascript:",
+        ] {
+            assert!(
+                !raw_str.to_ascii_lowercase().contains(forbidden),
+                "synthesized message retained {forbidden}: {raw_str}"
+            );
+        }
+        assert!(raw_str.contains("Safe"));
+        assert!(raw_str.contains("https://gnu.org"));
     }
 }

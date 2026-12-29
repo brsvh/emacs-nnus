@@ -1195,6 +1195,7 @@ dependencies = [
 name = "nnus-feed"
 version = "0.2.0"
 dependencies = [
+ "ammonia",
  "feed-rs",
  "flate2",
  "html5ever",
