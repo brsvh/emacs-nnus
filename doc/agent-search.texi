@@ -68,7 +68,7 @@ predicate.
 @section Declarative Agent Policy and Category Buffer
 
   Rather than evaluating arbitrary Lisp download predicates,
-@code{nnus} stores declarative prefetch and local expiry rules in
+@command{nnusd} stores declarative prefetch and local expiry rules in
 @code{[agent]} and @code{[agent.categories.@var{name}]} tables inside
 @file{$XDG_CONFIG_HOME/nnus/config.toml}.  Toggling plugged mode
 (@kbd{J j}) or marking a server offline (@kbd{L} or @kbd{J o}) halts

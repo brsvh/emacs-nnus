@@ -156,7 +156,7 @@ trigger at most one transparent reconnect on a fresh socket.
 
 @cindex LIST OVERVIEW.FMT
 @cindex OVER fallback to HDR
-  Before downloading overview rows, @code{nnus} queries
+  Before downloading overview rows, @command{nnusd} queries
 @code{CAPABILITIES} and @code{LIST OVERVIEW.FMT} to validate column
 order and detect @code{Xref:full}, tolerating legacy @acronym{INN}
 @code{Bytes:} and @code{Lines:} fields as well as trailing extra
@@ -510,10 +510,11 @@ SQLite.
 @item
 @strong{Declarative XDG storage and @code{textui} rendering:} Instead
 of storing server definitions and marks in @file{~/.newsrc.eld} and
-rendering ad-hoc text buffers, @code{nnus} stores configuration in
-@file{$XDG_CONFIG_HOME/nnus/config.toml}, state in SQLite
-@code{STRICT} WAL + @file{.nnpk}, and renders all buffers via
-@code{yibie/textui} top-level block widgets with fixed-width columns.
+rendering ad-hoc text buffers, @command{nnusd} stores configuration in
+@file{$XDG_CONFIG_HOME/nnus/config.toml} and state in SQLite
+@code{STRICT} WAL + @file{.nnpk}, while @code{nnus} renders all
+buffers via @code{yibie/textui} top-level block widgets with
+fixed-width columns.
 
 @item
 @strong{Strict read-only NNTP double insurance:} Rather than
@@ -533,7 +534,7 @@ HZ-GB-2312 sequences in multibyte buffers; @code{nnus} decodes
 @strong{Declarative Agent policies and local NNTP cache expiry:}
 Instead of storing arbitrary Emacs Lisp predicate forms under
 @file{~/News/agent/lib/categories} and restricting @kbd{B e} expiry to
-writable mail backends, @code{nnus} stores declarative
+writable mail backends, @command{nnusd} stores declarative
 @code{[agent.categories.*]} TOML tables in @file{config.toml} and runs
 bitmap-preserving local @file{.nnpk} cache expiry and compaction on
 read-only NNTP groups without touching remote servers.
@@ -541,8 +542,8 @@ read-only NNTP groups without touching remote servers.
 @item
 @strong{Declarative Rust washing (@kbd{W *}):} Instead of mutating
 the @file{*Article*} buffer in place with imperative
-@code{gnus-article-treat-*} hooks, @code{nnus} evaluates wash toggles
-declaratively inside @code{nnus-mime} during @code{article.get},
+@code{gnus-article-treat-*} hooks, @command{nnusd} evaluates wash
+toggles declaratively inside @code{nnus-mime} during @code{article.get},
 never mutating stored @file{.nnpk} frames and keeping inline OpenPGP
 armor and unified diffs intact across prose washes.
 

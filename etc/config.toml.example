@@ -32,8 +32,9 @@ background_auth = "warm-or-noninteractive"
 # (0 = disabled; reloaded dynamically by server.reload).
 auto_sync_interval_secs = 0
 auto_active_interval_secs = 0
-# Any of the seven policy keys above can also be overridden inside
-# an individual [servers.<name>] section.
+# Any of the eleven keys above can also be overridden inside
+# an individual [servers.<name>] section (using `overview_depth' for
+# `default_overview_depth').
 
 # -------------------------------------------------------------------
 # Declarative Agent body-prefetch and local cache expiry policies

@@ -37,7 +37,7 @@ resets optional periodic refresh timers.  See also
   The @code{[general]} table sets global defaults for transport
 timeouts, initial overview sliding windows, on-demand cache
 revalidation, silent background credential gating, and optional
-periodic refresh timers.  Seven policy keys below can also be
+periodic refresh timers.  All eleven keys below can also be
 overridden inside any @code{[servers.@var{name}]} table.
 
 @vtable @code

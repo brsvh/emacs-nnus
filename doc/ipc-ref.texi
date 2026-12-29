@@ -10,13 +10,13 @@
 @code{nnus} frontend and @command{nnusctl}) uses a compact, framed
 @acronym{JSON}-@acronym{RPC} plus binary-blob protocol over a local
 Unix domain socket (mode @code{0600}).  This chapter documents the
-wire framing, @code{tmpfs} staging bypass, all 55 implemented
+wire framing, @code{tmpfs} staging bypass, all 62 implemented
 @acronym{RPC} methods, all 7 server-pushed events, and all 34 wire
 error codes.
 
 @menu
 * IPC Wire Framing::            18-byte header, envelopes, staging.
-* IPC RPC Methods::             Complete catalog of 55 RPC methods.
+* IPC RPC Methods::             Complete catalog of 62 RPC methods.
 * IPC Server Events::           Unsolicited daemon event payloads.
 * IPC Error Codes::             Machine-readable RpcErrorCode table.
 @end menu

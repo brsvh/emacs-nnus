@@ -15,7 +15,7 @@ every theme-neutral semantic face, and all public extension hooks.
 * Lisp Modules and Window Architecture::  Modules, roles, and TextUI.
 * Modes and Keymaps::                     Modes and complete bindings.
 * Interactive Commands Reference::        All public Emacs commands.
-* User Options Reference::               Customization tree and options.
+* User Options Reference::                User options and defaults.
 * Semantic Faces Reference::              All 58 theme-neutral faces.
 * Hooks and Extension Points::            Public hooks and callbacks.
 @end menu

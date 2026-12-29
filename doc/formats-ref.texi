@@ -6,13 +6,13 @@
 @cindex on-disk formats
 @cindex storage architecture
 
-  @code{nnus} splits local state cleanly into three specialized stores:
-append-only Zstd-compressed @file{.nnpk} packfiles for unmodified raw
-@acronym{RFC} 5322 article bytes, a 25-table SQLite @code{STRICT} WAL
-database (@file{meta.sqlite}) for metadata, threading, and
-@code{RoaringBitmap} marks, and a rebuildable two-tier Tantivy
-full-text index (@file{$XDG_CACHE_HOME/nnus/index/}).  This chapter
-documents their exact byte layouts, schemas, and crash-safety
+  @command{nnusd} splits local state cleanly into three specialized
+stores: append-only Zstd-compressed @file{.nnpk} packfiles for
+unmodified raw @acronym{RFC} 5322 article bytes, a 25-table SQLite
+@code{STRICT} WAL database (@file{meta.sqlite}) for metadata,
+threading, and @code{RoaringBitmap} marks, and a rebuildable two-tier
+Tantivy full-text index (@file{$XDG_CACHE_HOME/nnus/index/}).  This
+chapter documents their exact byte layouts, schemas, and crash-safety
 invariants.
 
 @menu

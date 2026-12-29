@@ -7,7 +7,7 @@ This file describes user-visible changes in nnus, organized by
 component.  See the manual '(nnus)' for configuration and Lisp
 interfaces.
 
-* Changes in nnus 0.2.0 (Unreleased)
+* Changes in nnus 0.2.0
 
 ** Emacs frontend (nnus.el)
 
