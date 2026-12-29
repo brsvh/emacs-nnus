@@ -559,17 +559,21 @@ Checkpoint SQLite WAL frames for server @code{server_id} or
 
 @subheading Views and Marks (10 Methods)
 
-  Summary windows return 9-column positional rows with labels
+  Summary windows return 10-column positional rows with labels
 @code{["aid", "depth", "tflags", "mflags", "date", "lines", "from",
-"subject", "score"]}.  The 14-bit @code{mflags} integer packs live
-mark bits: 0 @code{UNREAD}, 1 @code{TICKED}, 2 @code{DORMANT}, 3
-@code{SPARSE}, 4 @code{PERSISTENT}, 5 @code{EXPIRABLE}, and 6
-@code{REPLIED}.  High @code{mflags} bits encode 7 @code{FORWARDED},
-8 @code{SAVED}, 9 @code{UNSEEN}, 10 @code{PROCESSABLE}, 11
-@code{KILLED}, 12 @code{DOWNLOADABLE}, and 13 @code{FETCHED}.  The
-@code{tflags} high byte encodes tree topology: bit 8
-@code{LAST_CHILD}, bit 9 @code{HAS_CHILDREN}, and bit 10
-@code{COLLAPSED}.
+"subject", "score", "mime_class"]}.  The 14-bit @code{mflags} integer
+packs live mark bits: 0 @code{UNREAD}, 1 @code{TICKED}, 2
+@code{DORMANT}, 3 @code{SPARSE}, 4 @code{PERSISTENT}, 5
+@code{EXPIRABLE}, and 6 @code{REPLIED}.  High @code{mflags} bits
+encode 7 @code{FORWARDED}, 8 @code{SAVED}, 9 @code{UNSEEN}, 10
+@code{PROCESSABLE}, 11 @code{KILLED}, 12 @code{DOWNLOADABLE}, and 13
+@code{FETCHED}.  The @code{tflags} high byte encodes tree topology:
+bit 8 @code{LAST_CHILD}, bit 9 @code{HAS_CHILDREN}, and bit 10
+@code{COLLAPSED}.  The 8-bit @code{mime_class} integer packs cached
+article classification flags (0 @code{MULTIPART}, 1 @code{HTML}, 2
+@code{ATTACHMENT}, 3 @code{SIGNED}, 4 @code{ENCRYPTED}, 5
+@code{PATCH}, 6 @code{NON_UTF8}, 7 @code{BINARY}; @code{0} when
+unclassified).
 
   Methods accepting @code{targets} use @code{TargetsWire}
 (@code{@{view, n, region: [start_aid, end_aid], process, current,

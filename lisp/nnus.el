@@ -4,7 +4,7 @@
 
 ;; Author: Bingshan Chang <chang@bingshan.org>
 ;; Maintainer: Bingshan Chang <chang@bingshan.org>
-;; Version: 0.3.0
+;; Version: 0.4.0
 ;; Package-Requires: ((emacs "30.1") (textui "0.9.0"))
 ;; Keywords: mail, news
 ;; URL: https://github.com/brsvh/emacs-nnus
@@ -54,7 +54,7 @@
 (require 'seq)
 (require 'subr-x)
 
-(defconst nnus-version "0.3.0"
+(defconst nnus-version "0.4.0"
   "Version string of the nnus Emacs frontend.")
 
 (defvar nnus--required-textui-functions

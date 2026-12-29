@@ -130,6 +130,8 @@ pub struct HydratedArticleRow {
     pub mid: String,
     /// Residency state (`article.state`).
     pub state: i64,
+    /// Stored 8-bit `article.mime_class` bitmask (`0` when unset).
+    pub mime_class: u32,
 }
 
 /// Bitmask constants passed to
@@ -796,19 +798,24 @@ impl StoreReader {
     ) -> Result<Vec<Option<HydratedArticleRow>>, StoreError> {
         let mut stmt = self.conn.prepare_cached(concat!(
             "SELECT COALESCE(lines, 0), COALESCE(author, ''), ",
-            "COALESCE(subject, ''), mid, state ",
+            "COALESCE(subject, ''), mid, state, ",
+            "COALESCE(mime_class, 0) ",
             "FROM article WHERE id = ?1"
         ))?;
         let mut out = Vec::with_capacity(aids.len());
         for &aid in aids {
             let row = stmt
                 .query_row([i64::from(aid)], |r| {
+                    let raw_mc: i64 = r.get(5)?;
+                    let mime_class =
+                        u32::try_from(raw_mc).unwrap_or(0) & 0xFF;
                     Ok(HydratedArticleRow {
                         lines: r.get(0)?,
                         author: r.get(1)?,
                         subject: r.get(2)?,
                         mid: r.get(3)?,
                         state: r.get(4)?,
+                        mime_class,
                     })
                 })
                 .optional()?;

@@ -1117,7 +1117,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nnus-bench"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "nnus-core",
  "nnus-pack",
@@ -1127,7 +1127,7 @@ dependencies = [
 
 [[package]]
 name = "nnus-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1138,7 +1138,7 @@ dependencies = [
 
 [[package]]
 name = "nnus-ctl-tests"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "nnus-maildir",
  "nnus-nntp",
@@ -1151,7 +1151,7 @@ dependencies = [
 
 [[package]]
 name = "nnus-daemon-tests"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "nnus-core",
  "nnus-index",
@@ -1170,7 +1170,7 @@ dependencies = [
 
 [[package]]
 name = "nnus-engine-tests"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "nnus-core",
  "nnus-feed",
@@ -1193,7 +1193,7 @@ dependencies = [
 
 [[package]]
 name = "nnus-feed"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ammonia",
  "feed-rs",
@@ -1221,7 +1221,7 @@ dependencies = [
 
 [[package]]
 name = "nnus-imap"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "flate2",
  "nnus-core",
@@ -1238,7 +1238,7 @@ dependencies = [
 
 [[package]]
 name = "nnus-index"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "nnus-core",
  "nnus-mime",
@@ -1254,7 +1254,7 @@ dependencies = [
 
 [[package]]
 name = "nnus-maildir"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "nnus-core",
  "serde",
@@ -1263,7 +1263,7 @@ dependencies = [
 
 [[package]]
 name = "nnus-mime"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ammonia",
  "encoding_rs",
@@ -1275,7 +1275,7 @@ dependencies = [
 
 [[package]]
 name = "nnus-nntp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "flate2",
  "libc",
@@ -1293,7 +1293,7 @@ dependencies = [
 
 [[package]]
 name = "nnus-pack"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "nnus-core",
@@ -1306,7 +1306,7 @@ dependencies = [
 
 [[package]]
 name = "nnus-proto"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1315,7 +1315,7 @@ dependencies = [
 
 [[package]]
 name = "nnus-store"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "nnus-core",
  "nnus-pack",
@@ -1329,7 +1329,7 @@ dependencies = [
 
 [[package]]
 name = "nnus-sync"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "nnus-core",
  "nnus-feed",
@@ -1354,7 +1354,7 @@ dependencies = [
 
 [[package]]
 name = "nnus-test-support"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "flate2",
  "libc",
@@ -1372,7 +1372,7 @@ dependencies = [
 
 [[package]]
 name = "nnus-thread"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "nnus-core",
  "nnus-store",
@@ -1385,7 +1385,7 @@ dependencies = [
 
 [[package]]
 name = "nnusctl"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "nnus-core",
  "nnus-index",
@@ -1405,7 +1405,7 @@ dependencies = [
 
 [[package]]
 name = "nnusd"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "nnus-core",

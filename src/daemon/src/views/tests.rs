@@ -127,7 +127,8 @@ async fn view_lifecycle_snap_expired_grew_and_seen_merge()
     assert_eq!(opened.snap, 1);
     assert_eq!(opened.total, 15);
     assert_eq!(opened.unseen, 15);
-    assert_eq!(opened.cols.len(), 9);
+    assert_eq!(opened.cols.len(), 10);
+    assert_eq!(opened.cols[9], "mime_class");
 
     // Fetch window anchored at first unread.
     let win1 = handle_view_window(

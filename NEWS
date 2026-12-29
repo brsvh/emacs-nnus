@@ -7,6 +7,17 @@ This file describes user-visible changes in nnus, organized by
 component.  See the manual '(nnus)' for configuration and Lisp
 interfaces.
 
+* Changes in nnus 0.4.0 (Unreleased)
+
+** IPC protocol and CLI (nnusd / nnusctl)
+
+*** Expose `article.mime_class` in `view.window` Summary rows.
+Appended the 8-bit `mime_class` classification bitmask as the 10th
+positional column of `SUMMARY_COLS` in `view.window` and search view
+responses (`["aid", "depth", "tflags", "mflags", "date", "lines",
+"from", "subject", "score", "mime_class"]`), hydrated directly from
+SQLite without expanding in-memory thread snapshots.
+
 * Changes in nnus 0.3.0
 
 ** Build and testing

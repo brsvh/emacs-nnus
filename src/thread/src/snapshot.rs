@@ -34,9 +34,17 @@ use serde::Serialize;
 use crate::ThreadError;
 
 /// Canonical Summary window column names (`view.window`).
-pub const SUMMARY_COLS: [&str; 9] = [
-    "aid", "depth", "tflags", "mflags", "date", "lines", "from",
-    "subject", "score",
+pub const SUMMARY_COLS: [&str; 10] = [
+    "aid",
+    "depth",
+    "tflags",
+    "mflags",
+    "date",
+    "lines",
+    "from",
+    "subject",
+    "score",
+    "mime_class",
 ];
 
 /// `mflags` bit 0: article is unread in this group.
@@ -188,6 +196,10 @@ pub struct SnapshotEntry {
     pub tree_bits: u16,
 }
 
+// Keep `SnapshotEntry` strictly 32 bytes so 347k-row snapshots stay
+// well inside the 18 MiB heap budget.
+const _: () = assert!(size_of::<SnapshotEntry>() == 32);
+
 impl SnapshotEntry {
     /// Whether this entry is the last sibling under its parent.
     #[must_use]
@@ -283,6 +295,8 @@ pub struct HydratedRow {
     pub subject: String,
     /// Declarative score (`0` when scoring is disabled).
     pub score: i64,
+    /// Stored 8-bit `article.mime_class` bitmask (`0` when unknown).
+    pub mime_class: u32,
     /// Ancestor vertical-bar continuation prefix for ASCII trees.
     pub guide_prefix: String,
 }
@@ -310,7 +324,7 @@ pub struct WindowSlice {
 
 /// Single positional wire row tuple matching [`SUMMARY_COLS`].
 pub type WireSummaryRow<'a> =
-    (u32, u16, u16, u16, i64, i64, &'a str, &'a str, i64);
+    (u32, u16, u16, u16, i64, i64, &'a str, &'a str, i64, u32);
 
 /// Wire-format JSON view of [`WindowSlice`] matching the
 /// `view.window`.
@@ -329,7 +343,7 @@ pub struct WindowSliceJson<'a> {
     /// Whether `anchor_fallback` triggered.
     pub fallback: bool,
     /// Positional column names.
-    pub cols: [&'static str; 9],
+    pub cols: [&'static str; 10],
     /// Positional row tuples matching `cols`.
     pub rows: Vec<WireSummaryRow<'a>>,
     /// Tree-drawing guide prefixes aligned 1-to-1 with `rows`.
@@ -357,6 +371,7 @@ impl WindowSlice {
                 r.author.as_str(),
                 r.subject.as_str(),
                 r.score,
+                r.mime_class,
             ));
             guides.push(r.guide_prefix.as_str());
         }
@@ -1875,19 +1890,27 @@ impl ThreadSnapshot {
                 mf &= !MFLAG_PROCESSABLE;
             }
             entry.mflags = mf;
-            let (lines, disp_author, disp_subject) = match row_opt {
-                Some(row) if row.state == 0 => (
-                    row.lines,
-                    "<sparse>".to_owned(),
-                    format!("[missing <{}>]", row.mid),
-                ),
-                Some(row) => (row.lines, row.author, row.subject),
-                None => (
-                    0,
-                    "<sparse>".to_owned(),
-                    "[missing <>]".to_owned(),
-                ),
-            };
+            let (lines, disp_author, disp_subject, mime_class) =
+                match row_opt {
+                    Some(row) if row.state == 0 => (
+                        row.lines,
+                        "<sparse>".to_owned(),
+                        format!("[missing <{}>]", row.mid),
+                        0,
+                    ),
+                    Some(row) => (
+                        row.lines,
+                        row.author,
+                        row.subject,
+                        row.mime_class,
+                    ),
+                    None => (
+                        0,
+                        "<sparse>".to_owned(),
+                        "[missing <>]".to_owned(),
+                        0,
+                    ),
+                };
 
             let guide = self.compute_guide_prefix(start + offset);
             hydrated.push(HydratedRow {
@@ -1896,6 +1919,7 @@ impl ThreadSnapshot {
                 author: disp_author,
                 subject: disp_subject,
                 score: 0,
+                mime_class,
                 guide_prefix: guide,
             });
         }
@@ -3424,6 +3448,97 @@ mod tests {
         assert_eq!(ser, vec![a1, a2]);
 
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn window_slice_hydrates_mime_class() -> Result<(), String> {
+        assert_eq!(size_of::<SnapshotEntry>(), 32);
+        assert_eq!(SUMMARY_COLS.len(), 10);
+        assert_eq!(SUMMARY_COLS[9], "mime_class");
+
+        let db = test_db_path("mime-class-wire");
+        let writer =
+            StoreWriter::open(&db).map_err(|e| e.to_string())?;
+        let sid: ServerId = writer
+            .ensure_server("nntp", "local-nntp", "{}")
+            .map_err(|e| e.to_string())?;
+        let row = parse_overview_tsv_line(concat!(
+            "gmane.mime\t1\t[PATCH] Attach\tAlice <a@ex.org>\t",
+            "Thu, 01 Jan 2026 00:01:00 +0000\t",
+            "<mc1@f.test>\t\t100\t5\tXref: local gmane.mime:1"
+        ))
+        .ok_or_else(|| "parse overview".to_owned())?;
+        import_and_stitch_overviews(&writer, sid, vec![row])
+            .map_err(|e| e.to_string())?;
+        let gid = writer
+            .ensure_group(sid, "gmane.mime", 0)
+            .map_err(|e| e.to_string())?;
+
+        let reader =
+            StoreReader::open(&db).map_err(|e| e.to_string())?;
+        let snap = ThreadSnapshot::build(
+            &reader,
+            gid,
+            1,
+            ViewMode::Threaded,
+            SortOrder::Artnum,
+            &HashSet::new(),
+        )
+        .map_err(|e| e.to_string())?;
+        let aid = snap.entries()[0].aid;
+
+        // Unclassified article hydrates as 0.
+        let s0 = snap
+            .slice_window(
+                &reader,
+                Some(Aid::new(i64::from(aid))),
+                WindowAnchorPos::First,
+                None,
+                0,
+                5,
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(s0.to_wire_json().rows[0].9, 0);
+
+        // Classified article hydrates 8-bit mime_class
+        // (ATTACHMENT | PATCH).
+        let pack_id =
+            nnus_core::PackId::new(1).map_err(|e| e.to_string())?;
+        let loc = nnus_core::PackLoc::new(pack_id, 64)
+            .map_err(|e| e.to_string())?;
+        writer
+            .record_fetched_bodies(
+                vec![nnus_store::FetchedBodyUpdate {
+                    aid: Aid::new(i64::from(aid)),
+                    loc,
+                    body_h: [7u8; 16],
+                    bytes: 128,
+                    mime_class: Some(0x24),
+                    extra: None,
+                }],
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+        writer.shutdown().map_err(|e| e.to_string())?;
+
+        let s1 = snap
+            .slice_window(
+                &reader,
+                Some(Aid::new(i64::from(aid))),
+                WindowAnchorPos::First,
+                None,
+                0,
+                5,
+            )
+            .map_err(|e| e.to_string())?;
+        let wire = s1.to_wire_json();
+        assert_eq!(wire.cols[9], "mime_class");
+        assert_eq!(wire.rows[0].9, 0x24);
+
+        if let Some(parent) = db.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
         Ok(())
     }
 }
