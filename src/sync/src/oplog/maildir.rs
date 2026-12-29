@@ -175,24 +175,59 @@ async fn resolve_group_folder_path(
     .map_err(|e| SyncError::Task(e.to_string()))?
 }
 
-fn run_maildir_micro_batch(
-    reader_pool: &StoreReaderPool,
-    writer: &StoreWriter,
-    group_id: GroupId,
-    folder_path: &Path,
-    rows: Vec<OplogRow>,
-) -> Result<OplogDrainReport, SyncError> {
-    let mut report = OplogDrainReport::default();
-    let mut completions = Vec::with_capacity(rows.len());
-    let mut renames: Vec<MaildirWritebackRename> = Vec::new();
-    let mut removed_artnums: Vec<u32> = Vec::new();
-    let mut touched_disk = false;
+struct MaildirBatchAcc {
+    report: OplogDrainReport,
+    completions: Vec<OplogCompletion>,
+    renames: Vec<MaildirWritebackRename>,
+    removed_artnums: Vec<u32>,
+    touched_disk: bool,
+}
 
-    // Cache live `maildir_entry` rows referenced by this micro-batch.
+impl MaildirBatchAcc {
+    fn new(capacity: usize) -> Self {
+        Self {
+            report: OplogDrainReport::default(),
+            completions: Vec::with_capacity(capacity),
+            renames: Vec::new(),
+            removed_artnums: Vec::new(),
+            touched_disk: false,
+        }
+    }
+
+    fn complete_done(&mut self, seqs: &[i64]) {
+        for &seq in seqs {
+            self.report.rows_completed += 1;
+            self.completions.push(OplogCompletion {
+                seq,
+                state: OplogState::Done,
+                error: None,
+                increment_tries: false,
+            });
+        }
+    }
+
+    fn complete_failed(&mut self, seqs: &[i64], msg: &str) {
+        for &seq in seqs {
+            self.report.rows_failed += 1;
+            self.completions.push(OplogCompletion {
+                seq,
+                state: OplogState::Failed,
+                error: Some(msg.to_owned()),
+                increment_tries: true,
+            });
+        }
+    }
+}
+
+fn load_batch_maildir_entries(
+    reader_pool: &StoreReaderPool,
+    group_id: GroupId,
+    rows: &[OplogRow],
+) -> Result<HashMap<(i64, u32), MaildirEntryRow>, SyncError> {
     let mut entries_map: HashMap<(i64, u32), MaildirEntryRow> =
         HashMap::new();
     reader_pool.with_reader(|r| {
-        for row in &rows {
+        for row in rows {
             if row.artnum == 0 {
                 continue;
             }
@@ -208,6 +243,178 @@ fn run_maildir_micro_batch(
         }
         Ok(())
     })?;
+    Ok(entries_map)
+}
+
+fn apply_maildir_flag_run(
+    folder_path: &Path,
+    run: &[OplogRow],
+    entries_map: &mut HashMap<(i64, u32), MaildirEntryRow>,
+    acc: &mut MaildirBatchAcc,
+) {
+    let coalesced = coalesce_flag_run(run);
+    for ((ep, artnum), delta) in coalesced {
+        let Some(entry) = entries_map.get_mut(&(ep, artnum)) else {
+            // Entry was already removed or deleted locally.
+            acc.complete_done(&delta.seqs);
+            continue;
+        };
+        let Some(subdir) =
+            MaildirSubdir::from_str_subdir(&entry.subdir)
+        else {
+            acc.complete_failed(
+                &delta.seqs,
+                &format!("invalid subdir '{}'", entry.subdir),
+            );
+            continue;
+        };
+
+        let mut want = MaildirFlags::parse_str(&entry.disk_flags);
+        apply_mask_to_maildir_flags(
+            &mut want,
+            delta.add_mask,
+            delta.rem_mask,
+        );
+        match rename_same_folder(
+            folder_path,
+            subdir,
+            &entry.filename,
+            &entry.base_prefix,
+            &want,
+        ) {
+            Ok(written) => {
+                acc.touched_disk = true;
+                entry.subdir = written.subdir.as_str().to_owned();
+                entry.filename = written.filename.clone();
+                entry.base_prefix = written.base_prefix.clone();
+                entry.uid =
+                    written.uid.and_then(|u| i64::try_from(u).ok());
+                entry.disk_flags = written.disk_flags.clone();
+                entry.mtime_ns = written.mtime_ns;
+                acc.renames.push(MaildirWritebackRename {
+                    artnum,
+                    subdir: entry.subdir.clone(),
+                    filename: written.filename,
+                    base_prefix: written.base_prefix,
+                    uid: entry.uid,
+                    disk_flags: written.disk_flags,
+                    mtime_ns: written.mtime_ns,
+                });
+                acc.complete_done(&delta.seqs);
+            }
+            Err(MaildirError::EntryNotFound { .. }) => {
+                // Vanished externally on disk: clean up row.
+                acc.removed_artnums.push(artnum);
+                acc.complete_done(&delta.seqs);
+            }
+            Err(err) => {
+                acc.complete_failed(&delta.seqs, &err.to_string());
+            }
+        }
+    }
+}
+
+fn apply_maildir_expunge_row(
+    folder_path: &Path,
+    row: &OplogRow,
+    entries_map: &HashMap<(i64, u32), MaildirEntryRow>,
+    acc: &mut MaildirBatchAcc,
+) {
+    if row.artnum == 0 {
+        match expunge_trashed(folder_path) {
+            Ok(_) => {
+                acc.touched_disk = true;
+                acc.complete_done(&[row.seq]);
+            }
+            Err(err) => {
+                let (c, f, d) = retry_or_fail_completions(
+                    std::slice::from_ref(row),
+                    &err.to_string(),
+                );
+                acc.report.rows_failed += f;
+                acc.report.rows_deferred += d;
+                acc.completions.extend(c);
+            }
+        }
+        return;
+    }
+
+    let arg: OplogExpungeArg =
+        serde_json::from_str(row.arg.as_deref().unwrap_or("{}"))
+            .unwrap_or_default();
+    let entry_opt = entries_map.get(&(row.epoch.get(), row.artnum));
+    let subdir_str = arg
+        .subdir
+        .as_deref()
+        .or_else(|| entry_opt.map(|e| e.subdir.as_str()))
+        .unwrap_or("cur");
+    let filename = arg
+        .filename
+        .as_deref()
+        .or_else(|| entry_opt.map(|e| e.filename.as_str()))
+        .unwrap_or("");
+    let base_prefix = arg
+        .base_prefix
+        .as_deref()
+        .or_else(|| entry_opt.map(|e| e.base_prefix.as_str()))
+        .unwrap_or("");
+
+    if base_prefix.is_empty() {
+        acc.complete_done(&[row.seq]);
+        return;
+    }
+    let subdir = MaildirSubdir::from_str_subdir(subdir_str)
+        .unwrap_or(MaildirSubdir::Cur);
+
+    let op_res: Result<(), MaildirError> = if arg.mode == "unlink" {
+        unlink_entry(folder_path, subdir, filename, base_prefix)
+            .map(|_| ())
+    } else {
+        let mut want = entry_opt.map_or_else(
+            || {
+                parse_filename(filename)
+                    .map(|p| p.flags)
+                    .unwrap_or_default()
+            },
+            |e| MaildirFlags::parse_str(&e.disk_flags),
+        );
+        want.trashed = true;
+        rename_same_folder(
+            folder_path,
+            subdir,
+            filename,
+            base_prefix,
+            &want,
+        )
+        .map(|_| ())
+    };
+    match op_res {
+        Ok(()) | Err(MaildirError::EntryNotFound { .. }) => {
+            acc.touched_disk = true;
+            acc.complete_done(&[row.seq]);
+        }
+        Err(err) => {
+            let (c, f, d) = retry_or_fail_completions(
+                std::slice::from_ref(row),
+                &err.to_string(),
+            );
+            acc.report.rows_failed += f;
+            acc.report.rows_deferred += d;
+            acc.completions.extend(c);
+        }
+    }
+}
+
+fn run_maildir_micro_batch(
+    reader_pool: &StoreReaderPool,
+    writer: &StoreWriter,
+    group_id: GroupId,
+    folder_path: &Path,
+    rows: Vec<OplogRow>,
+) -> Result<OplogDrainReport, SyncError> {
+    let mut acc = MaildirBatchAcc::new(rows.len());
+    let mut entries_map =
+        load_batch_maildir_entries(reader_pool, group_id, &rows)?;
 
     let mut idx = 0usize;
     while idx < rows.len() {
@@ -224,256 +431,33 @@ fn run_maildir_micro_batch(
             {
                 idx += 1;
             }
-            let coalesced = coalesce_flag_run(&rows[start..idx]);
-            for ((ep, artnum), delta) in coalesced {
-                let Some(entry) = entries_map.get_mut(&(ep, artnum))
-                else {
-                    // Entry was already removed or deleted locally.
-                    for seq in delta.seqs {
-                        report.rows_completed += 1;
-                        completions.push(OplogCompletion {
-                            seq,
-                            state: OplogState::Done,
-                            error: None,
-                            increment_tries: false,
-                        });
-                    }
-                    continue;
-                };
-                let Some(subdir) =
-                    MaildirSubdir::from_str_subdir(&entry.subdir)
-                else {
-                    for seq in delta.seqs {
-                        report.rows_failed += 1;
-                        completions.push(OplogCompletion {
-                            seq,
-                            state: OplogState::Failed,
-                            error: Some(format!(
-                                "invalid subdir '{}'",
-                                entry.subdir
-                            )),
-                            increment_tries: true,
-                        });
-                    }
-                    continue;
-                };
-
-                let mut want =
-                    MaildirFlags::parse_str(&entry.disk_flags);
-                apply_mask_to_maildir_flags(
-                    &mut want,
-                    delta.add_mask,
-                    delta.rem_mask,
-                );
-                match rename_same_folder(
-                    folder_path,
-                    subdir,
-                    &entry.filename,
-                    &entry.base_prefix,
-                    &want,
-                ) {
-                    Ok(written) => {
-                        touched_disk = true;
-                        entry.subdir =
-                            written.subdir.as_str().to_owned();
-                        entry.filename = written.filename.clone();
-                        entry.base_prefix =
-                            written.base_prefix.clone();
-                        entry.uid = written
-                            .uid
-                            .and_then(|u| i64::try_from(u).ok());
-                        entry.disk_flags = written.disk_flags.clone();
-                        entry.mtime_ns = written.mtime_ns;
-                        renames.push(MaildirWritebackRename {
-                            artnum,
-                            subdir: entry.subdir.clone(),
-                            filename: written.filename,
-                            base_prefix: written.base_prefix,
-                            uid: entry.uid,
-                            disk_flags: written.disk_flags,
-                            mtime_ns: written.mtime_ns,
-                        });
-                        for seq in delta.seqs {
-                            report.rows_completed += 1;
-                            completions.push(OplogCompletion {
-                                seq,
-                                state: OplogState::Done,
-                                error: None,
-                                increment_tries: false,
-                            });
-                        }
-                    }
-                    Err(MaildirError::EntryNotFound { .. }) => {
-                        // Vanished externally on disk: clean up row.
-                        removed_artnums.push(artnum);
-                        for seq in delta.seqs {
-                            report.rows_completed += 1;
-                            completions.push(OplogCompletion {
-                                seq,
-                                state: OplogState::Done,
-                                error: None,
-                                increment_tries: false,
-                            });
-                        }
-                    }
-                    Err(err) => {
-                        let msg = err.to_string();
-                        for seq in delta.seqs {
-                            report.rows_failed += 1;
-                            completions.push(OplogCompletion {
-                                seq,
-                                state: OplogState::Failed,
-                                error: Some(msg.clone()),
-                                increment_tries: true,
-                            });
-                        }
-                    }
-                }
-            }
+            apply_maildir_flag_run(
+                folder_path,
+                &rows[start..idx],
+                &mut entries_map,
+                &mut acc,
+            );
             continue;
         }
 
         let row = &rows[idx];
         idx += 1;
         match row.op {
-            OplogOp::Expunge => {
-                if row.artnum == 0 {
-                    match expunge_trashed(folder_path) {
-                        Ok(_) => {
-                            touched_disk = true;
-                            report.rows_completed += 1;
-                            completions.push(OplogCompletion {
-                                seq: row.seq,
-                                state: OplogState::Done,
-                                error: None,
-                                increment_tries: false,
-                            });
-                        }
-                        Err(err) => {
-                            let (c, f, d) = retry_or_fail_completions(
-                                std::slice::from_ref(row),
-                                &err.to_string(),
-                            );
-                            report.rows_failed += f;
-                            report.rows_deferred += d;
-                            completions.extend(c);
-                        }
-                    }
-                } else {
-                    let arg: OplogExpungeArg = serde_json::from_str(
-                        row.arg.as_deref().unwrap_or("{}"),
-                    )
-                    .unwrap_or_default();
-                    let entry_opt = entries_map
-                        .get(&(row.epoch.get(), row.artnum));
-                    let subdir_str = arg
-                        .subdir
-                        .as_deref()
-                        .or_else(|| {
-                            entry_opt.map(|e| e.subdir.as_str())
-                        })
-                        .unwrap_or("cur");
-                    let filename = arg
-                        .filename
-                        .as_deref()
-                        .or_else(|| {
-                            entry_opt.map(|e| e.filename.as_str())
-                        })
-                        .unwrap_or("");
-                    let base_prefix = arg
-                        .base_prefix
-                        .as_deref()
-                        .or_else(|| {
-                            entry_opt.map(|e| e.base_prefix.as_str())
-                        })
-                        .unwrap_or("");
-
-                    if base_prefix.is_empty() {
-                        report.rows_completed += 1;
-                        completions.push(OplogCompletion {
-                            seq: row.seq,
-                            state: OplogState::Done,
-                            error: None,
-                            increment_tries: false,
-                        });
-                        continue;
-                    }
-                    let subdir =
-                        MaildirSubdir::from_str_subdir(subdir_str)
-                            .unwrap_or(MaildirSubdir::Cur);
-
-                    let op_res: Result<(), MaildirError> = if arg.mode
-                        == "unlink"
-                    {
-                        unlink_entry(
-                            folder_path,
-                            subdir,
-                            filename,
-                            base_prefix,
-                        )
-                        .map(|_| ())
-                    } else {
-                        let mut want = entry_opt.map_or_else(
-                            || {
-                                parse_filename(filename)
-                                    .map(|p| p.flags)
-                                    .unwrap_or_default()
-                            },
-                            |e| {
-                                MaildirFlags::parse_str(&e.disk_flags)
-                            },
-                        );
-                        want.trashed = true;
-                        rename_same_folder(
-                            folder_path,
-                            subdir,
-                            filename,
-                            base_prefix,
-                            &want,
-                        )
-                        .map(|_| ())
-                    };
-                    match op_res {
-                        Ok(())
-                        | Err(MaildirError::EntryNotFound {
-                            ..
-                        }) => {
-                            touched_disk = true;
-                            report.rows_completed += 1;
-                            completions.push(OplogCompletion {
-                                seq: row.seq,
-                                state: OplogState::Done,
-                                error: None,
-                                increment_tries: false,
-                            });
-                        }
-                        Err(err) => {
-                            let (c, f, d) = retry_or_fail_completions(
-                                std::slice::from_ref(row),
-                                &err.to_string(),
-                            );
-                            report.rows_failed += f;
-                            report.rows_deferred += d;
-                            completions.extend(c);
-                        }
-                    }
-                }
-            }
+            OplogOp::Expunge => apply_maildir_expunge_row(
+                folder_path,
+                row,
+                &entries_map,
+                &mut acc,
+            ),
             _ => {
                 // Move/Copy on Maildir already deliver atomically in
                 // the transfer handler; mark any stray row done.
-                report.rows_completed += 1;
-                completions.push(OplogCompletion {
-                    seq: row.seq,
-                    state: OplogState::Done,
-                    error: None,
-                    increment_tries: false,
-                });
+                acc.complete_done(&[row.seq]);
             }
         }
     }
 
-    let (cur_ns, new_ns) = if touched_disk {
+    let (cur_ns, new_ns) = if acc.touched_disk {
         stat_folder_mtimes(folder_path)
             .map(|m| (m.cur_mtime_ns, m.new_mtime_ns))
             .unwrap_or((0, 0))
@@ -481,22 +465,22 @@ fn run_maildir_micro_batch(
         (0, 0)
     };
 
-    writer.complete_oplog_batch(completions)?;
-    if !renames.is_empty()
-        || !removed_artnums.is_empty()
-        || touched_disk
+    writer.complete_oplog_batch(acc.completions)?;
+    if !acc.renames.is_empty()
+        || !acc.removed_artnums.is_empty()
+        || acc.touched_disk
     {
         writer.commit_maildir_writeback(
             group_id,
             Epoch::new(0),
-            renames,
-            removed_artnums,
+            acc.renames,
+            acc.removed_artnums,
             cur_ns,
             new_ns,
             now_unix_secs(),
         )?;
     }
-    Ok(report)
+    Ok(acc.report)
 }
 
 fn apply_mask_to_maildir_flags(

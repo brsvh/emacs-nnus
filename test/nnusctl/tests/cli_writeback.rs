@@ -29,27 +29,6 @@ use nnus_test_support::mock_imap::{
 };
 use serde_json::{Value, json};
 
-fn wait_job_done(
-    cli: &mut RpcClient,
-    job: u64,
-) -> Result<(), String> {
-    let ev = cli.wait_event(
-        "job.state",
-        |p| {
-            p["job"].as_u64() == Some(job)
-                && matches!(
-                    p["state"].as_str(),
-                    Some("done" | "failed")
-                )
-        },
-        Duration::from_secs(10),
-    )?;
-    if ev["state"].as_str() != Some("done") {
-        return Err(format!("job {job} failed: {ev}"));
-    }
-    Ok(())
-}
-
 #[test]
 fn cli_oplog_status_and_flush_offline_and_live_socket()
 -> Result<(), String> {
@@ -63,34 +42,13 @@ fn cli_oplog_status_and_flush_offline_and_live_socket()
         .map_err(|e| e.to_string())?;
     mock.push_message(
         "INBOX",
-        MockImapMessage {
-            uid: 1,
-            date: "Mon, 01 Jan 2026 12:00:00 +0000".to_owned(),
-            internaldate: "01-Jan-2026 12:00:00 +0000".to_owned(),
-            subject: "Oplog CLI".to_owned(),
-            from_name: "Alice".to_owned(),
-            from_mailbox: "alice".to_owned(),
-            from_host: "example.org".to_owned(),
-            to: Vec::new(),
-            cc: Vec::new(),
-            message_id: "<ctl-op-1@t>".to_owned(),
-            in_reply_to: None,
-            references: None,
-            raw_body: concat!(
-                "From: Alice <alice@example.org>\r\n",
-                "Date: Mon, 01 Jan 2026 12:00:00 +0000\r\n",
-                "Subject: Oplog CLI\r\n",
-                "Message-ID: <ctl-op-1@t>\r\n",
-                "\r\n",
-                "Body\r\n"
-            )
-            .as_bytes()
-            .to_vec(),
-            flags: Vec::new(),
-            modseq: 1,
-            gm_msgid: None,
-            gm_labels: Vec::new(),
-        },
+        MockImapMessage::simple(
+            1,
+            "<ctl-op-1@t>",
+            "Oplog CLI",
+            "Body",
+            &[],
+        ),
     );
 
     let dir = secure_temp_dir("ctl-oplog", "cli")?;
@@ -149,7 +107,7 @@ fn cli_oplog_status_and_flush_offline_and_live_socket()
             json!({ "sid": sid, "refresh": true }),
         )?;
         if let Some(j) = br["job"].as_u64() {
-            wait_job_done(&mut cli, j)?;
+            cli.wait_job_done(j, Duration::from_secs(10))?;
         }
         cli.call(
             "group.subscribe",
@@ -172,7 +130,7 @@ fn cli_oplog_status_and_flush_offline_and_live_socket()
             .ok_or("INBOX missing")?;
         let sn = cli.call("sync.now", json!({ "groups": [gid] }))?;
         if let Some(j) = sn["job"].as_u64() {
-            wait_job_done(&mut cli, j)?;
+            cli.wait_job_done(j, Duration::from_secs(10))?;
         }
         cli.call(
             "agent.policy",

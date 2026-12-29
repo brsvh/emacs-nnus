@@ -28,27 +28,6 @@ use nnus_test_support::harness::{
 };
 use serde_json::{Value, json};
 
-fn wait_job_done(
-    cli: &mut RpcClient,
-    job: u64,
-) -> Result<(), String> {
-    let ev = cli.wait_event(
-        "job.state",
-        |p| {
-            p["job"].as_u64() == Some(job)
-                && matches!(
-                    p["state"].as_str(),
-                    Some("done" | "failed")
-                )
-        },
-        Duration::from_secs(10),
-    )?;
-    if ev["state"].as_str() != Some("done") {
-        return Err(format!("job {job} failed: {ev}"));
-    }
-    Ok(())
-}
-
 #[test]
 fn daemon_feed_add_poll_revisions_ssrf_sanitize_and_search()
 -> Result<(), String> {
@@ -166,7 +145,7 @@ fn daemon_feed_add_poll_revisions_ssrf_sanitize_and_search()
     let job = add_res["job"]
         .as_u64()
         .ok_or("feed.add missing async job")?;
-    wait_job_done(&mut cli, job)?;
+    cli.wait_job_done(job, Duration::from_secs(10))?;
 
     // 4. Open view and fetch article 1: verify HTML sanitization
     //    stripped <script> and tracking <img>.
@@ -247,7 +226,7 @@ fn daemon_feed_add_poll_revisions_ssrf_sanitize_and_search()
         cli.call("sync.now", json!({"groups": [atom_gid]}))?;
     let sjob =
         sync_res["job"].as_u64().ok_or("sync.now missing job")?;
-    wait_job_done(&mut cli, sjob)?;
+    cli.wait_job_done(sjob, Duration::from_secs(10))?;
 
     let reader = StoreReader::open(&db).map_err(|e| e.to_string())?;
     let revs = reader

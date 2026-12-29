@@ -526,6 +526,35 @@ impl RpcClient {
         }
         Err(format!("timed out waiting for event '{topic}'"))
     }
+
+    /// Wait up to `timeout` for background `job` to reach terminal
+    /// `"done"` state via `job.state` push events.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string on timeout, I/O error, or `"failed"`
+    /// job terminal state.
+    pub fn wait_job_done(
+        &mut self,
+        job: u64,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let ev = self.wait_event(
+            "job.state",
+            |p| {
+                p["job"].as_u64() == Some(job)
+                    && matches!(
+                        p["state"].as_str(),
+                        Some("done" | "failed")
+                    )
+            },
+            timeout,
+        )?;
+        if ev["state"].as_str() != Some("done") {
+            return Err(format!("job {job} failed: {ev}"));
+        }
+        Ok(())
+    }
 }
 
 /// Perform one synchronous JSON-RPC request/response roundtrip over

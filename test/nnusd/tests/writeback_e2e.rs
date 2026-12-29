@@ -34,51 +34,6 @@ use nnus_test_support::mock_imap::{
 };
 use serde_json::{Value, json};
 
-fn imap_msg(
-    uid: u32,
-    mid: &str,
-    subject: &str,
-    body: &str,
-) -> MockImapMessage {
-    let raw = format!(
-        concat!(
-            "From: Alice <alice@example.org>\r\n",
-            "To: Bob <bob@example.org>\r\n",
-            "Date: Mon, 01 Jan 2026 12:00:00 +0000\r\n",
-            "Subject: {subject}\r\n",
-            "Message-ID: {mid}\r\n",
-            "\r\n",
-            "{body}\r\n"
-        ),
-        subject = subject,
-        mid = mid,
-        body = body,
-    );
-    MockImapMessage {
-        uid,
-        date: "Mon, 01 Jan 2026 12:00:00 +0000".to_owned(),
-        internaldate: "01-Jan-2026 12:00:00 +0000".to_owned(),
-        subject: subject.to_owned(),
-        from_name: "Alice".to_owned(),
-        from_mailbox: "alice".to_owned(),
-        from_host: "example.org".to_owned(),
-        to: vec![(
-            "Bob".to_owned(),
-            "bob".to_owned(),
-            "example.org".to_owned(),
-        )],
-        cc: Vec::new(),
-        message_id: mid.to_owned(),
-        in_reply_to: None,
-        references: None,
-        raw_body: raw.into_bytes(),
-        flags: Vec::new(),
-        modseq: 1,
-        gm_msgid: None,
-        gm_labels: Vec::new(),
-    }
-}
-
 fn write_md(
     dir: &Path,
     fname: &str,
@@ -103,27 +58,6 @@ fn write_md(
     .map_err(|e| e.to_string())
 }
 
-fn wait_job_done(
-    cli: &mut RpcClient,
-    job: u64,
-) -> Result<(), String> {
-    let ev = cli.wait_event(
-        "job.state",
-        |p| {
-            p["job"].as_u64() == Some(job)
-                && matches!(
-                    p["state"].as_str(),
-                    Some("done" | "failed")
-                )
-        },
-        Duration::from_secs(10),
-    )?;
-    if ev["state"].as_str() != Some("done") {
-        return Err(format!("job {job} failed: {ev}"));
-    }
-    Ok(())
-}
-
 #[test]
 fn daemon_writeback_seven_rpcs_unplugged_sync_flags_and_expiry()
 -> Result<(), String> {
@@ -137,15 +71,33 @@ fn daemon_writeback_seven_rpcs_unplugged_sync_flags_and_expiry()
     mock.add_mailbox("Archive", 200, Some("\\Archive"), false);
     mock.push_message(
         "INBOX",
-        imap_msg(1, "<e2e-wb-1@t>", "Msg One", "Body one"),
+        MockImapMessage::simple(
+            1,
+            "<e2e-wb-1@t>",
+            "Msg One",
+            "Body one",
+            &[],
+        ),
     );
     mock.push_message(
         "INBOX",
-        imap_msg(2, "<e2e-wb-2@t>", "Msg Two", "Body two"),
+        MockImapMessage::simple(
+            2,
+            "<e2e-wb-2@t>",
+            "Msg Two",
+            "Body two",
+            &[],
+        ),
     );
     mock.push_message(
         "INBOX",
-        imap_msg(3, "<e2e-wb-3@t>", "Msg Three", "Body three"),
+        MockImapMessage::simple(
+            3,
+            "<e2e-wb-3@t>",
+            "Msg Three",
+            "Body three",
+            &[],
+        ),
     );
 
     let dir = secure_temp_dir("nnusd-wb", "rpcs")?;
@@ -184,7 +136,7 @@ fn daemon_writeback_seven_rpcs_unplugged_sync_flags_and_expiry()
         json!({ "sid": im_sid, "refresh": true }),
     )?;
     if let Some(j) = br["job"].as_u64() {
-        wait_job_done(&mut cli, j)?;
+        cli.wait_job_done(j, Duration::from_secs(10))?;
     }
     cli.call(
         "group.subscribe",
@@ -211,7 +163,7 @@ fn daemon_writeback_seven_rpcs_unplugged_sync_flags_and_expiry()
     let sn =
         cli.call("sync.now", json!({ "groups": [inbox_gid] }))?;
     if let Some(j) = sn["job"].as_u64() {
-        wait_job_done(&mut cli, j)?;
+        cli.wait_job_done(j, Duration::from_secs(10))?;
     }
 
     // 1. Open view, go unplugged (`J j`), mark Msg One read -> oplog
@@ -364,7 +316,7 @@ fn daemon_writeback_seven_rpcs_unplugged_sync_flags_and_expiry()
         json!({ "gid": inbox_gid, "sync": false }),
     )?;
     if let Some(j) = ex["job"].as_u64() {
-        wait_job_done(&mut cli, j)?;
+        cli.wait_job_done(j, Duration::from_secs(10))?;
     }
 
     let arc_gid = cp["target_gid"].as_i64().ok_or("target_gid")?;
@@ -474,7 +426,7 @@ fn daemon_maildir_10k_background_drain_keeps_uds_hol_p99_under_10ms()
         json!({ "sid": sid, "refresh": true }),
     )?;
     if let Some(j) = br["job"].as_u64() {
-        wait_job_done(&mut cli, j)?;
+        cli.wait_job_done(j, Duration::from_secs(10))?;
     }
     let gl = cli.call(
         "group.list",
@@ -490,7 +442,7 @@ fn daemon_maildir_10k_background_drain_keeps_uds_hol_p99_under_10ms()
     cli.call("group.level", json!({ "targets": [gid], "level": 3 }))?;
     let sn = cli.call("sync.now", json!({ "groups": [gid] }))?;
     if let Some(j) = sn["job"].as_u64() {
-        wait_job_done(&mut cli, j)?;
+        cli.wait_job_done(j, Duration::from_secs(10))?;
     }
 
     // Trigger 10,000-message foreground catch-up!

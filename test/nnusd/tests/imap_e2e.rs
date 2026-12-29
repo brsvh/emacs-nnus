@@ -30,72 +30,6 @@ use nnus_test_support::mock_imap::{
 };
 use serde_json::{Value, json};
 
-fn imap_msg(
-    uid: u32,
-    mid: &str,
-    subject: &str,
-    body_token: &str,
-) -> MockImapMessage {
-    let raw = format!(
-        concat!(
-            "From: Alice <alice@example.org>\r\n",
-            "To: Bob <bob@example.org>\r\n",
-            "Date: Mon, 01 Jan 2026 12:00:00 +0000\r\n",
-            "Subject: {subject}\r\n",
-            "Message-ID: {mid}\r\n",
-            "\r\n",
-            "Hello IMAP {body_token}\r\n"
-        ),
-        subject = subject,
-        mid = mid,
-        body_token = body_token,
-    );
-    MockImapMessage {
-        uid,
-        date: "Mon, 01 Jan 2026 12:00:00 +0000".to_owned(),
-        internaldate: "01-Jan-2026 12:00:00 +0000".to_owned(),
-        subject: subject.to_owned(),
-        from_name: "Alice".to_owned(),
-        from_mailbox: "alice".to_owned(),
-        from_host: "example.org".to_owned(),
-        to: vec![(
-            "Bob".to_owned(),
-            "bob".to_owned(),
-            "example.org".to_owned(),
-        )],
-        cc: Vec::new(),
-        message_id: mid.to_owned(),
-        in_reply_to: None,
-        references: None,
-        raw_body: raw.into_bytes(),
-        flags: Vec::new(),
-        modseq: 1,
-        gm_msgid: None,
-        gm_labels: Vec::new(),
-    }
-}
-
-fn wait_job_done(
-    cli: &mut RpcClient,
-    job: u64,
-) -> Result<(), String> {
-    let ev = cli.wait_event(
-        "job.state",
-        |p| {
-            p["job"].as_u64() == Some(job)
-                && matches!(
-                    p["state"].as_str(),
-                    Some("done" | "failed")
-                )
-        },
-        Duration::from_secs(10),
-    )?;
-    if ev["state"].as_str() != Some("done") {
-        return Err(format!("job {job} failed: {ev}"));
-    }
-    Ok(())
-}
-
 #[test]
 fn daemon_imap_browse_sync_fetch_idle_persist_search_and_unplugged()
 -> Result<(), String> {
@@ -115,15 +49,22 @@ fn daemon_imap_browse_sync_fetch_idle_persist_search_and_unplugged()
     mock.add_mailbox("Work", 101, None, false);
     mock.push_message(
         "INBOX",
-        imap_msg(1, "<im1@e2e.test>", "First IMAP", "NeedleImap_101"),
+        MockImapMessage::simple(
+            1,
+            "<im1@e2e.test>",
+            "First IMAP",
+            "Hello IMAP NeedleImap_101",
+            &[],
+        ),
     );
     mock.push_message(
         "INBOX",
-        imap_msg(
+        MockImapMessage::simple(
             2,
             "<im2@e2e.test>",
             "Second IMAP",
-            "NeedleImap_202",
+            "Hello IMAP NeedleImap_202",
+            &[],
         ),
     );
 
@@ -160,7 +101,7 @@ fn daemon_imap_browse_sync_fetch_idle_persist_search_and_unplugged()
     let open_job = open_res["jobs"][0]
         .as_u64()
         .ok_or("server.open missing job")?;
-    wait_job_done(&mut cli, open_job)
+    cli.wait_job_done(open_job, Duration::from_secs(10))
         .map_err(|e| format!("step 1 server.open: {e}"))?;
 
     // 2. server.browse discovers INBOX and Work at zombie level 8.
@@ -169,7 +110,7 @@ fn daemon_imap_browse_sync_fetch_idle_persist_search_and_unplugged()
         json!({"name": "mock-imap", "refresh": true}),
     )?;
     if let Some(j) = br["job"].as_u64() {
-        wait_job_done(&mut cli, j)
+        cli.wait_job_done(j, Duration::from_secs(10))
             .map_err(|e| format!("step 2 server.browse: {e}"))?;
     }
     let br2: Value =
@@ -215,7 +156,7 @@ fn daemon_imap_browse_sync_fetch_idle_persist_search_and_unplugged()
     let j = v0["job"]
         .as_u64()
         .ok_or("view.open missing auto-sync job")?;
-    wait_job_done(&mut cli, j)
+    cli.wait_job_done(j, Duration::from_secs(10))
         .map_err(|e| format!("step 3 view.open auto-sync: {e}"))?;
     let v1: Value = cli.call(
         "view.open",
@@ -262,11 +203,12 @@ fn daemon_imap_browse_sync_fetch_idle_persist_search_and_unplugged()
     std::thread::sleep(Duration::from_millis(250));
     mock.push_message(
         "INBOX",
-        imap_msg(
+        MockImapMessage::simple(
             3,
             "<im3@e2e.test>",
             "Live IDLE Arrival",
-            "NeedleIdle_303",
+            "Hello IMAP NeedleIdle_303",
+            &[],
         ),
     );
     let ev = cli
@@ -331,19 +273,20 @@ fn daemon_imap_browse_sync_fetch_idle_persist_search_and_unplugged()
     //    already cached bodies remain readable.
     mock.push_message(
         "INBOX",
-        imap_msg(
+        MockImapMessage::simple(
             4,
             "<im4@e2e.test>",
             "Offline Check",
-            "NeedleOffline_404",
+            "Hello IMAP NeedleOffline_404",
+            &[],
         ),
     );
     let syn: Value =
         cli.call("sync.now", json!({"groups": [inbox_gid]}))?;
     if let Some(j) = syn["job"].as_u64() {
-        wait_job_done(&mut cli, j)?;
+        cli.wait_job_done(j, Duration::from_secs(10))?;
     } else if let Some(j) = syn["jobs"][0].as_u64() {
-        wait_job_done(&mut cli, j)?;
+        cli.wait_job_done(j, Duration::from_secs(10))?;
     }
     let _: Value = cli.call(
         "agent.policy",

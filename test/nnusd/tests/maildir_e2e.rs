@@ -29,27 +29,6 @@ use nnus_test_support::harness::{
 };
 use serde_json::{Value, json};
 
-fn wait_job_done(
-    cli: &mut RpcClient,
-    job: u64,
-) -> Result<(), String> {
-    let ev = cli.wait_event(
-        "job.state",
-        |p| {
-            p["job"].as_u64() == Some(job)
-                && matches!(
-                    p["state"].as_str(),
-                    Some("done" | "failed")
-                )
-        },
-        Duration::from_secs(10),
-    )?;
-    if ev["state"].as_str() != Some("done") {
-        return Err(format!("job {job} failed: {ev}"));
-    }
-    Ok(())
-}
-
 #[test]
 fn maildir_server_browse_sync_relocate_persist_expire_and_search()
 -> Result<(), String> {
@@ -133,7 +112,7 @@ fn maildir_server_browse_sync_relocate_persist_expire_and_search()
         .flatten()
         .filter_map(Value::as_u64)
     {
-        wait_job_done(&mut cli, j)?;
+        cli.wait_job_done(j, Duration::from_secs(10))?;
     }
 
     let browse = cli.call(
@@ -141,7 +120,7 @@ fn maildir_server_browse_sync_relocate_persist_expire_and_search()
         json!({ "sid": md_sid, "refresh": true }),
     )?;
     if let Some(j) = browse["job"].as_u64() {
-        wait_job_done(&mut cli, j)?;
+        cli.wait_job_done(j, Duration::from_secs(10))?;
     }
     let browse2 = cli.call(
         "server.browse",
@@ -182,7 +161,7 @@ fn maildir_server_browse_sync_relocate_persist_expire_and_search()
         json!({ "groups": [inbox_gid, work_gid] }),
     )?;
     let sjob = sync_r["job"].as_u64().ok_or("missing sync job")?;
-    wait_job_done(&mut cli, sjob)?;
+    cli.wait_job_done(sjob, Duration::from_secs(10))?;
 
     // Unread file in INBOX/new must NEVER be moved to cur/.
     assert!(inbox.join("new").join(&f_inbox).exists());

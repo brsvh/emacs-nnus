@@ -638,6 +638,245 @@ async fn process_fetched_doc(
     })
 }
 
+enum StagedFeedItem {
+    Passthrough(Result<FeedPollReport, (GroupId, SyncError)>),
+    NotModified {
+        group_id: GroupId,
+        name: String,
+        url: String,
+        unread: i64,
+        state: FeedStateUpdate,
+    },
+    Failed {
+        group_id: GroupId,
+        state: FeedStateUpdate,
+        error: SyncError,
+    },
+    ReadyCommit {
+        name: String,
+        url: String,
+        commit: Box<FeedPollCommit>,
+    },
+}
+
+fn append_feed_frames(
+    writer: &StoreWriter,
+    roller: &mut CachePackRoller,
+    new_entries: Vec<PreparedNew>,
+    updated_entries: Vec<PreparedUpdated>,
+) -> Result<(Vec<FeedNewEntry>, Vec<FeedUpdatedEntry>), SyncError> {
+    let mut built_new = Vec::with_capacity(new_entries.len());
+    for item in new_entries {
+        let rec = roller.append(writer, Aid::new(0), &item.raw)?;
+        built_new.push(FeedNewEntry {
+            guid: item.guid,
+            guid_h: item.guid_h,
+            content_h: item.content_h,
+            updated: item.updated,
+            mid: item.mid,
+            mid_h: item.mid_h,
+            subject: item.subject,
+            author: item.author,
+            date: item.date,
+            bytes: item.bytes,
+            lines: item.lines,
+            mime_class: item.mime_class,
+            extra: item.extra,
+            loc: rec.loc,
+            body_h: xxh3_128(&item.raw).to_le_bytes(),
+        });
+        if roller.needs_roll()
+            && let Ok(Some(sm)) = roller.seal_active()
+        {
+            let _ = writer.upsert_pack_meta(sm);
+        }
+    }
+
+    let mut built_upd = Vec::with_capacity(updated_entries.len());
+    for item in updated_entries {
+        let rec = roller.append(writer, item.aid, &item.raw)?;
+        let new_body_h = xxh3_128(&item.raw).to_le_bytes();
+        built_upd.push(FeedUpdatedEntry {
+            guid: item.guid,
+            guid_h: item.guid_h,
+            aid: item.aid,
+            content_h: item.content_h,
+            updated: item.updated,
+            subject: item.subject,
+            author: item.author,
+            date: item.date,
+            bytes: item.bytes,
+            lines: item.lines,
+            mime_class: item.mime_class,
+            extra: item.extra,
+            new_loc: rec.loc,
+            new_body_h,
+        });
+        if roller.needs_roll()
+            && let Ok(Some(sm)) = roller.seal_active()
+        {
+            let _ = writer.upsert_pack_meta(sm);
+        }
+    }
+    Ok((built_new, built_upd))
+}
+
+fn stage_prepared_outcome(
+    writer: &StoreWriter,
+    roller: &mut Option<CachePackRoller>,
+    gid: GroupId,
+    res: Result<PreparedOutcome, SyncError>,
+) -> StagedFeedItem {
+    match res {
+        Err(err) => StagedFeedItem::Passthrough(Err((gid, err))),
+        Ok(PreparedOutcome::NotDue {
+            group_id,
+            name,
+            url,
+            unread,
+        }) => StagedFeedItem::Passthrough(Ok(FeedPollReport {
+            group_id: group_id.get(),
+            name,
+            url,
+            not_due: true,
+            unread,
+            ..FeedPollReport::default()
+        })),
+        Ok(PreparedOutcome::NotModified {
+            group_id,
+            name,
+            url,
+            unread,
+            state,
+        }) => StagedFeedItem::NotModified {
+            group_id,
+            name,
+            url,
+            unread,
+            state,
+        },
+        Ok(PreparedOutcome::Failed {
+            group_id,
+            state,
+            error,
+        }) => StagedFeedItem::Failed {
+            group_id,
+            state,
+            error,
+        },
+        Ok(PreparedOutcome::Fetched {
+            group_id,
+            name,
+            url,
+            fetched_at,
+            refresh_unread_on_update,
+            new_name,
+            new_params_json,
+            description,
+            new_entries,
+            updated_entries,
+            state,
+        }) => {
+            let built = if let Some(r) = roller.as_mut() {
+                append_feed_frames(
+                    writer,
+                    r,
+                    new_entries,
+                    updated_entries,
+                )
+            } else {
+                Ok((Vec::new(), Vec::new()))
+            };
+            match built {
+                Err(err) => {
+                    StagedFeedItem::Passthrough(Err((group_id, err)))
+                }
+                Ok((built_new, built_upd)) => {
+                    StagedFeedItem::ReadyCommit {
+                        name,
+                        url,
+                        commit: Box::new(FeedPollCommit {
+                            group_id,
+                            fetched_at,
+                            refresh_unread_on_update,
+                            new_name,
+                            new_params_json,
+                            description,
+                            new_entries: built_new,
+                            updated_entries: built_upd,
+                            state,
+                            pack_meta: None,
+                        }),
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn commit_staged_feed_item(
+    writer: &StoreWriter,
+    item: StagedFeedItem,
+    shared_pack_meta: &mut Option<nnus_store::PackMetaUpdate>,
+) -> Result<FeedPollReport, (GroupId, SyncError)> {
+    match item {
+        StagedFeedItem::Passthrough(r) => r,
+        StagedFeedItem::NotModified {
+            group_id,
+            name,
+            url,
+            unread,
+            state,
+        } => match writer.upsert_feed_state(state) {
+            Ok(()) => Ok(FeedPollReport {
+                group_id: group_id.get(),
+                name,
+                url,
+                not_modified: true,
+                unread,
+                http_status: Some(304),
+                ..FeedPollReport::default()
+            }),
+            Err(err) => Err((group_id, SyncError::Store(err))),
+        },
+        StagedFeedItem::Failed {
+            group_id,
+            state,
+            error,
+        } => {
+            let _ = writer.upsert_feed_state(state);
+            Err((group_id, error))
+        }
+        StagedFeedItem::ReadyCommit {
+            name,
+            url,
+            mut commit,
+        } => {
+            let gid = commit.group_id;
+            if !commit.new_entries.is_empty()
+                || !commit.updated_entries.is_empty()
+            {
+                commit.pack_meta = shared_pack_meta.take();
+            }
+            match writer.commit_feed_poll(*commit) {
+                Ok(res) => Ok(FeedPollReport {
+                    group_id: res.group_id,
+                    name,
+                    url,
+                    not_due: false,
+                    not_modified: false,
+                    added: res.added,
+                    updated: res.updated,
+                    unread: res.unread,
+                    total: res.total,
+                    http_status: Some(200),
+                }),
+                Err(err) => Err((gid, SyncError::Store(err))),
+            }
+        }
+    }
+}
+
 fn commit_prepared_batch(
     writer: &StoreWriter,
     cache_dir: &Path,
@@ -675,202 +914,12 @@ fn commit_prepared_batch(
     // Phase 2a: Append every new/updated synthesized frame to the
     // shared CachePackRoller and perform one fdatasync before
     // committing SQLite metadata rows.
-    enum StagedItem {
-        Passthrough(Result<FeedPollReport, (GroupId, SyncError)>),
-        NotModified {
-            group_id: GroupId,
-            name: String,
-            url: String,
-            unread: i64,
-            state: FeedStateUpdate,
-        },
-        Failed {
-            group_id: GroupId,
-            state: FeedStateUpdate,
-            error: SyncError,
-        },
-        ReadyCommit {
-            name: String,
-            url: String,
-            commit: Box<FeedPollCommit>,
-        },
-    }
-
-    let mut staged = Vec::with_capacity(prepared.len());
-    for (_, gid, res) in prepared {
-        match res {
-            Err(err) => {
-                staged.push(StagedItem::Passthrough(Err((gid, err))));
-            }
-            Ok(PreparedOutcome::NotDue {
-                group_id,
-                name,
-                url,
-                unread,
-            }) => {
-                staged.push(StagedItem::Passthrough(Ok(
-                    FeedPollReport {
-                        group_id: group_id.get(),
-                        name,
-                        url,
-                        not_due: true,
-                        unread,
-                        ..FeedPollReport::default()
-                    },
-                )));
-            }
-            Ok(PreparedOutcome::NotModified {
-                group_id,
-                name,
-                url,
-                unread,
-                state,
-            }) => {
-                staged.push(StagedItem::NotModified {
-                    group_id,
-                    name,
-                    url,
-                    unread,
-                    state,
-                });
-            }
-            Ok(PreparedOutcome::Failed {
-                group_id,
-                state,
-                error,
-            }) => {
-                staged.push(StagedItem::Failed {
-                    group_id,
-                    state,
-                    error,
-                });
-            }
-            Ok(PreparedOutcome::Fetched {
-                group_id,
-                name,
-                url,
-                fetched_at,
-                refresh_unread_on_update,
-                new_name,
-                new_params_json,
-                description,
-                new_entries,
-                updated_entries,
-                state,
-            }) => {
-                let mut built_new =
-                    Vec::with_capacity(new_entries.len());
-                let mut built_upd =
-                    Vec::with_capacity(updated_entries.len());
-                let mut pack_err: Option<SyncError> = None;
-
-                if let Some(ref mut r) = roller {
-                    for item in new_entries {
-                        match r.append(writer, Aid::new(0), &item.raw)
-                        {
-                            Ok(rec) => {
-                                built_new.push(FeedNewEntry {
-                                    guid: item.guid,
-                                    guid_h: item.guid_h,
-                                    content_h: item.content_h,
-                                    updated: item.updated,
-                                    mid: item.mid,
-                                    mid_h: item.mid_h,
-                                    subject: item.subject,
-                                    author: item.author,
-                                    date: item.date,
-                                    bytes: item.bytes,
-                                    lines: item.lines,
-                                    mime_class: item.mime_class,
-                                    extra: item.extra,
-                                    loc: rec.loc,
-                                    body_h: xxh3_128(&item.raw)
-                                        .to_le_bytes(),
-                                });
-                                if r.needs_roll()
-                                    && let Ok(Some(sm)) =
-                                        r.seal_active()
-                                {
-                                    let _ =
-                                        writer.upsert_pack_meta(sm);
-                                }
-                            }
-                            Err(err) => {
-                                pack_err = Some(err);
-                                break;
-                            }
-                        }
-                    }
-                    if pack_err.is_none() {
-                        for item in updated_entries {
-                            match r
-                                .append(writer, item.aid, &item.raw)
-                            {
-                                Ok(rec) => {
-                                    let new_body_h =
-                                        xxh3_128(&item.raw)
-                                            .to_le_bytes();
-                                    built_upd.push(
-                                        FeedUpdatedEntry {
-                                            guid: item.guid,
-                                            guid_h: item.guid_h,
-                                            aid: item.aid,
-                                            content_h: item.content_h,
-                                            updated: item.updated,
-                                            subject: item.subject,
-                                            author: item.author,
-                                            date: item.date,
-                                            bytes: item.bytes,
-                                            lines: item.lines,
-                                            mime_class: item
-                                                .mime_class,
-                                            extra: item.extra,
-                                            new_loc: rec.loc,
-                                            new_body_h,
-                                        },
-                                    );
-                                    if r.needs_roll()
-                                        && let Ok(Some(sm)) =
-                                            r.seal_active()
-                                    {
-                                        let _ = writer
-                                            .upsert_pack_meta(sm);
-                                    }
-                                }
-                                Err(err) => {
-                                    pack_err = Some(err);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if let Some(err) = pack_err {
-                    staged.push(StagedItem::Passthrough(Err((
-                        group_id, err,
-                    ))));
-                } else {
-                    staged.push(StagedItem::ReadyCommit {
-                        name,
-                        url,
-                        commit: Box::new(FeedPollCommit {
-                            group_id,
-                            fetched_at,
-                            refresh_unread_on_update,
-                            new_name,
-                            new_params_json,
-                            description,
-                            new_entries: built_new,
-                            updated_entries: built_upd,
-                            state,
-                            pack_meta: None,
-                        }),
-                    });
-                }
-            }
-        }
-    }
+    let staged: Vec<StagedFeedItem> = prepared
+        .into_iter()
+        .map(|(_, gid, res)| {
+            stage_prepared_outcome(writer, &mut roller, gid, res)
+        })
+        .collect();
 
     // Single fdatasync for all frames written across this poll batch.
     let mut shared_pack_meta = match roller.as_mut() {
@@ -880,18 +929,20 @@ fn commit_prepared_batch(
                 return staged
                     .into_iter()
                     .map(|s| match s {
-                        StagedItem::Passthrough(r) => r,
-                        StagedItem::NotModified {
+                        StagedFeedItem::Passthrough(r) => r,
+                        StagedFeedItem::NotModified {
+                            group_id,
+                            ..
+                        }
+                        | StagedFeedItem::Failed {
                             group_id, ..
-                        }
-                        | StagedItem::Failed { group_id, .. } => {
-                            Err((
-                                group_id,
-                                SyncError::Task(err.to_string()),
-                            ))
-                        }
-                        StagedItem::ReadyCommit {
-                            commit, ..
+                        } => Err((
+                            group_id,
+                            SyncError::Task(err.to_string()),
+                        )),
+                        StagedFeedItem::ReadyCommit {
+                            commit,
+                            ..
                         } => Err((
                             commit.group_id,
                             SyncError::Task(err.to_string()),
@@ -904,69 +955,16 @@ fn commit_prepared_batch(
     };
 
     // Phase 2b: Commit metadata to SQLite (attaching pack_meta once).
-    let mut out = Vec::with_capacity(staged.len());
-    for item in staged {
-        match item {
-            StagedItem::Passthrough(r) => out.push(r),
-            StagedItem::NotModified {
-                group_id,
-                name,
-                url,
-                unread,
-                state,
-            } => match writer.upsert_feed_state(state) {
-                Ok(()) => out.push(Ok(FeedPollReport {
-                    group_id: group_id.get(),
-                    name,
-                    url,
-                    not_modified: true,
-                    unread,
-                    http_status: Some(304),
-                    ..FeedPollReport::default()
-                })),
-                Err(err) => {
-                    out.push(Err((group_id, SyncError::Store(err))));
-                }
-            },
-            StagedItem::Failed {
-                group_id,
-                state,
-                error,
-            } => {
-                let _ = writer.upsert_feed_state(state);
-                out.push(Err((group_id, error)));
-            }
-            StagedItem::ReadyCommit {
-                name,
-                url,
-                mut commit,
-            } => {
-                let gid = commit.group_id;
-                if !commit.new_entries.is_empty()
-                    || !commit.updated_entries.is_empty()
-                {
-                    commit.pack_meta = shared_pack_meta.take();
-                }
-                match writer.commit_feed_poll(*commit) {
-                    Ok(res) => out.push(Ok(FeedPollReport {
-                        group_id: res.group_id,
-                        name,
-                        url,
-                        not_due: false,
-                        not_modified: false,
-                        added: res.added,
-                        updated: res.updated,
-                        unread: res.unread,
-                        total: res.total,
-                        http_status: Some(200),
-                    })),
-                    Err(err) => {
-                        out.push(Err((gid, SyncError::Store(err))));
-                    }
-                }
-            }
-        }
-    }
+    let out: Vec<_> = staged
+        .into_iter()
+        .map(|item| {
+            commit_staged_feed_item(
+                writer,
+                item,
+                &mut shared_pack_meta,
+            )
+        })
+        .collect();
     if let Some(meta) = shared_pack_meta {
         let _ = writer.upsert_pack_meta(meta);
     }

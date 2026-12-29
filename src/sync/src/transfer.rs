@@ -546,6 +546,341 @@ pub async fn execute_article_import(
     })
 }
 
+type TransferSourceItem = (
+    Aid,
+    u32,
+    ArticleTransferMarks,
+    Option<nnus_store::MaildirEntryRow>,
+);
+
+async fn load_transfer_source_items(
+    reader_pool: &StoreReaderPool,
+    src_gid: GroupId,
+    aids: &[Aid],
+) -> Result<(Epoch, Vec<TransferSourceItem>), SyncError> {
+    let pool = reader_pool.clone();
+    let aids_vec = aids.to_vec();
+    tokio::task::spawn_blocking(move || -> Result<_, SyncError> {
+        pool.try_with_reader(|r| {
+            let st = r.group_sync_state(src_gid)?;
+            let ep = Epoch::new(st.epoch);
+            let pairs =
+                r.group_article_artnums_for_aids(src_gid, &aids_vec)?;
+            let mut out = Vec::with_capacity(pairs.len());
+            for (aid, num) in pairs {
+                let marks =
+                    r.group_article_transfer_marks(src_gid, num)?;
+                let md_entry =
+                    r.maildir_entry_for_artnum(src_gid, ep, num)?;
+                out.push((aid, num, marks, md_entry));
+            }
+            Ok((ep, out))
+        })
+    })
+    .await
+    .map_err(|e| SyncError::Task(e.to_string()))?
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "same-IMAP fast-path attach context"
+)]
+async fn attach_same_imap_article(
+    ctx: &TransferContext,
+    src_gid: GroupId,
+    src_epoch: Epoch,
+    src_num: u32,
+    dst_meta: &GroupViewMeta,
+    aid: Aid,
+    marks: ArticleTransferMarks,
+    sflags: i64,
+    is_move: bool,
+    crosspost: bool,
+) -> Result<nnus_store::AttachArticleResult, SyncError> {
+    let op_kind = if is_move {
+        OplogOp::Move
+    } else {
+        OplogOp::Copy
+    };
+    let arg = serde_json::json!(OplogTransferArg {
+        dst_group: dst_meta.group_name.clone(),
+        dst_gid: Some(dst_meta.group_id.get()),
+        aid: Some(aid.get()),
+        append: false,
+        flags: marks_to_oplog_flag_str(marks),
+    })
+    .to_string();
+    let w = ctx.writer.clone();
+    let dst_gid = dst_meta.group_id;
+    tokio::task::spawn_blocking(move || {
+        w.attach_article_to_group(AttachArticleRequest {
+            group_id: dst_gid,
+            existing_aid: Some(aid),
+            new_message: None,
+            explicit_artnum: None,
+            dedup_in_group: crosspost,
+            sflags,
+            marks,
+            pack_update: None,
+            maildir: None,
+            enqueue_oplog: if is_move {
+                None
+            } else {
+                Some(NewOplogEntry {
+                    group_id: src_gid,
+                    epoch: src_epoch,
+                    artnum: src_num,
+                    op: op_kind,
+                    arg: Some(arg),
+                    base_modseq: None,
+                })
+            },
+        })
+    })
+    .await
+    .map_err(|e| SyncError::Task(e.to_string()))?
+    .map_err(SyncError::from)
+}
+
+struct PreparedCrossDelivery {
+    pack_update: Option<AttachPackUpdate>,
+    maildir: Option<AttachMaildirEntry>,
+    extra_oplog: Option<NewOplogEntry>,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cross-backend durable delivery context"
+)]
+async fn deliver_and_attach_cross_backend(
+    ctx: &TransferContext,
+    dst_meta: &GroupViewMeta,
+    use_managed_md: bool,
+    aid: Aid,
+    marks: ArticleTransferMarks,
+    sflags: i64,
+    crosspost: bool,
+    raw: Vec<u8>,
+) -> Result<nnus_store::AttachArticleResult, SyncError> {
+    let ctx_c = ctx.clone();
+    let dst_meta_c = dst_meta.clone();
+    tokio::task::spawn_blocking(move || -> Result<_, SyncError> {
+        let prepared = prepare_cross_backend_delivery(
+            &ctx_c,
+            &dst_meta_c,
+            use_managed_md,
+            aid,
+            marks,
+            &raw,
+        )?;
+        ctx_c
+            .writer
+            .attach_article_to_group(AttachArticleRequest {
+                group_id: dst_meta_c.group_id,
+                existing_aid: Some(aid),
+                new_message: None,
+                explicit_artnum: None,
+                dedup_in_group: crosspost,
+                sflags,
+                marks,
+                pack_update: prepared.pack_update,
+                maildir: prepared.maildir,
+                enqueue_oplog: prepared.extra_oplog,
+            })
+            .map_err(SyncError::from)
+    })
+    .await
+    .map_err(|e| SyncError::Task(e.to_string()))?
+}
+
+fn prepare_cross_backend_delivery(
+    ctx: &TransferContext,
+    dst_meta: &GroupViewMeta,
+    use_managed_md: bool,
+    aid: Aid,
+    marks: ArticleTransferMarks,
+    raw: &[u8],
+) -> Result<PreparedCrossDelivery, SyncError> {
+    match dst_meta.server_kind.as_str() {
+        "maildir" => {
+            let md = deliver_to_external_maildir_group(
+                ctx, dst_meta, marks, raw,
+            )?;
+            Ok(PreparedCrossDelivery {
+                pack_update: None,
+                maildir: Some(md),
+                extra_oplog: None,
+            })
+        }
+        "local" if use_managed_md => {
+            let md = deliver_to_managed_maildir(
+                &ctx.data_dir,
+                &dst_meta.server_name,
+                &dst_meta.group_name,
+                marks,
+                raw,
+            )?;
+            Ok(PreparedCrossDelivery {
+                pack_update: None,
+                maildir: Some(md),
+                extra_oplog: None,
+            })
+        }
+        "local" => {
+            let pu = persist_raw_for_transfer(ctx, aid, raw)?;
+            Ok(PreparedCrossDelivery {
+                pack_update: Some(pu),
+                maildir: None,
+                extra_oplog: None,
+            })
+        }
+        "imap" => {
+            let (ep, needs_pack_backup) =
+                ctx.reader_pool.try_with_reader(|r| {
+                    let ep =
+                        r.group_sync_state(dst_meta.group_id)?.epoch;
+                    let has_loc = r
+                        .article_loc_hint(aid)?
+                        .and_then(|h| h.loc)
+                        .is_some();
+                    Ok::<_, SyncError>((ep, !has_loc))
+                })?;
+            // When copying or moving from an external Maildir (where
+            // `article.loc` is NULL) to IMAP, durably persist the raw
+            // bytes into `.nnpk` `Pool::Persistent` BEFORE removing
+            // the Maildir source so the queued IMAP `APPEND` cannot
+            // lose the body if Maildir drains while IMAP is offline
+            // or unplugged.
+            let pu = if needs_pack_backup {
+                Some(persist_raw_for_transfer(ctx, aid, raw)?)
+            } else {
+                None
+            };
+            let arg_json = serde_json::json!(OplogTransferArg {
+                dst_group: dst_meta.group_name.clone(),
+                dst_gid: Some(dst_meta.group_id.get()),
+                aid: Some(aid.get()),
+                append: true,
+                flags: marks_to_oplog_flag_str(marks),
+            })
+            .to_string();
+            let op = NewOplogEntry {
+                group_id: dst_meta.group_id,
+                epoch: Epoch::new(ep),
+                artnum: 0,
+                op: OplogOp::Copy,
+                arg: Some(arg_json),
+                base_modseq: None,
+            };
+            Ok(PreparedCrossDelivery {
+                pack_update: pu,
+                maildir: None,
+                extra_oplog: Some(op),
+            })
+        }
+        other => Err(SyncError::ReadOnlyServer(format!(
+            "cannot write to '{other}' group"
+        ))),
+    }
+}
+
+fn persist_raw_for_transfer(
+    ctx: &TransferContext,
+    aid: Aid,
+    raw: &[u8],
+) -> Result<AttachPackUpdate, SyncError> {
+    let body_h = xxh3_128(raw).to_le_bytes();
+    let (mime_class, _) = classify_extra(raw);
+    ctx.reader_pool.try_with_reader(|r| {
+        write_body_to_pack(
+            &ctx.writer,
+            r,
+            Pool::Persistent,
+            &ctx.persistent_dir,
+            aid,
+            raw,
+            ArticleState::Persistent,
+            Some(body_h),
+            mime_class,
+        )
+    })
+}
+
+async fn remove_moved_source_articles(
+    ctx: &TransferContext,
+    src_gid: GroupId,
+    src_epoch: Epoch,
+    src_meta: &GroupViewMeta,
+    dst_meta: &GroupViewMeta,
+    same_imap_server: bool,
+    source_removals: &[(u32, Option<nnus_store::MaildirEntryRow>)],
+) -> Result<nnus_store::RemoveArticlesResult, SyncError> {
+    let artnums: Vec<u32> =
+        source_removals.iter().map(|&(n, _)| n).collect();
+    let mut oplog_ops: Vec<(u32, OplogOp, Option<String>)> =
+        Vec::new();
+    if same_imap_server {
+        let arg = serde_json::json!(OplogTransferArg {
+            dst_group: dst_meta.group_name.clone(),
+            dst_gid: Some(dst_meta.group_id.get()),
+            aid: None,
+            append: false,
+            flags: String::new(),
+        })
+        .to_string();
+        for &num in &artnums {
+            oplog_ops.push((num, OplogOp::Move, Some(arg.clone())));
+        }
+    } else if src_meta.server_kind == "imap" {
+        let arg = serde_json::json!(OplogExpungeArg {
+            mode: "uid_expunge".to_owned(),
+            subdir: None,
+            filename: None,
+            base_prefix: None,
+        })
+        .to_string();
+        for &num in &artnums {
+            oplog_ops.push((
+                num,
+                OplogOp::Expunge,
+                Some(arg.clone()),
+            ));
+        }
+    } else if src_meta.server_kind == "maildir" {
+        let resolved = resolve_maildir_server(
+            &ctx.runtime,
+            &src_meta.server_name,
+            Some(&src_meta.server_config),
+        )?;
+        let mode = match resolved.delete_mode {
+            MaildirDeleteMode::Unlink => "unlink",
+            MaildirDeleteMode::TrashFlag | _ => "trash",
+        };
+        for (num, md_opt) in source_removals {
+            let arg = md_opt.as_ref().map(|e| {
+                serde_json::json!(OplogExpungeArg {
+                    mode: mode.to_owned(),
+                    subdir: Some(e.subdir.clone()),
+                    filename: Some(e.filename.clone()),
+                    base_prefix: Some(e.base_prefix.clone()),
+                })
+                .to_string()
+            });
+            oplog_ops.push((*num, OplogOp::Expunge, arg));
+        }
+    }
+
+    let w = ctx.writer.clone();
+    tokio::task::spawn_blocking(move || {
+        w.remove_group_articles_local(
+            src_gid, src_epoch, artnums, oplog_ops,
+        )
+    })
+    .await
+    .map_err(|e| SyncError::Task(e.to_string()))?
+    .map_err(SyncError::from)
+}
+
 async fn execute_article_transfer(
     ctx: &TransferContext,
     src_gid: GroupId,
@@ -574,9 +909,10 @@ async fn execute_article_transfer(
         });
     }
     if crosspost
-        && src_meta.server_kind != "maildir"
-        && src_meta.server_kind != "imap"
-        && src_meta.server_kind != "local"
+        && !matches!(
+            src_meta.server_kind.as_str(),
+            "maildir" | "imap" | "local"
+        )
     {
         return Err(SyncError::ReadOnlyServer(format!(
             "cannot crosspost from '{}' server '{}'",
@@ -593,31 +929,9 @@ async fn execute_article_transfer(
     let same_imap_server = src_meta.server_kind == "imap"
         && dst_meta.server_kind == "imap"
         && src_meta.server_id == dst_meta.server_id;
-
-    let pool = ctx.reader_pool.clone();
-    let aids_vec = aids.to_vec();
-    let (src_epoch, items) = tokio::task::spawn_blocking(
-        move || -> Result<_, SyncError> {
-            pool.try_with_reader(|r| {
-                let st = r.group_sync_state(src_gid)?;
-                let ep = Epoch::new(st.epoch);
-                let pairs = r.group_article_artnums_for_aids(
-                    src_gid, &aids_vec,
-                )?;
-                let mut out = Vec::with_capacity(pairs.len());
-                for (aid, num) in pairs {
-                    let marks =
-                        r.group_article_transfer_marks(src_gid, num)?;
-                    let md_entry =
-                        r.maildir_entry_for_artnum(src_gid, ep, num)?;
-                    out.push((aid, num, marks, md_entry));
-                }
-                Ok((ep, out))
-            })
-        },
-    )
-    .await
-    .map_err(|e| SyncError::Task(e.to_string()))??;
+    let (src_epoch, items) =
+        load_transfer_source_items(&ctx.reader_pool, src_gid, aids)
+            .await?;
 
     let mut report = ArticleTransferReport {
         dst_gid: dst_meta.group_id.get(),
@@ -625,7 +939,6 @@ async fn execute_article_transfer(
     };
     let use_managed_md =
         server_uses_managed_maildir(&ctx.runtime, &dst_meta);
-
     let mut source_removals: Vec<(
         u32,
         Option<nnus_store::MaildirEntryRow>,
@@ -633,216 +946,28 @@ async fn execute_article_transfer(
 
     for (aid, src_num, marks, src_md_opt) in items {
         let sflags = marks_to_sflags(marks);
-        if same_imap_server {
-            // Fast path: attach locally in destination mailbox and
-            // enqueue same-server IMAP `UID MOVE` or `UID COPY`.
-            let op_kind = if is_move {
-                OplogOp::Move
-            } else {
-                OplogOp::Copy
-            };
-            let arg = serde_json::json!(OplogTransferArg {
-                dst_group: dst_meta.group_name.clone(),
-                dst_gid: Some(dst_meta.group_id.get()),
-                aid: Some(aid.get()),
-                append: false,
-                flags: marks_to_oplog_flag_str(marks),
-            })
-            .to_string();
-            let w = ctx.writer.clone();
-            let dst_gid = dst_meta.group_id;
-            let attached = tokio::task::spawn_blocking(move || {
-                w.attach_article_to_group(AttachArticleRequest {
-                    group_id: dst_gid,
-                    existing_aid: Some(aid),
-                    new_message: None,
-                    explicit_artnum: None,
-                    dedup_in_group: crosspost,
-                    sflags,
-                    marks,
-                    pack_update: None,
-                    maildir: None,
-                    enqueue_oplog: if is_move {
-                        None
-                    } else {
-                        Some(NewOplogEntry {
-                            group_id: src_gid,
-                            epoch: src_epoch,
-                            artnum: src_num,
-                            op: op_kind,
-                            arg: Some(arg.clone()),
-                            base_modseq: None,
-                        })
-                    },
-                })
-            })
-            .await
-            .map_err(|e| SyncError::Task(e.to_string()))??;
-            report.count += 1;
-            report.aids.push(attached.aid.get());
-            report.dst_unread = attached.unread;
-            if attached.oplog_seq.is_some() {
-                report.oplog_enqueued += 1;
-            }
-            if is_move {
-                source_removals.push((src_num, src_md_opt));
-            }
-            continue;
-        }
-
-        // Cross-folder Maildir, cross-backend archive, or
-        // cross-server IMAP APPEND: load raw RFC 5322 bytes first.
-        let raw =
-            load_or_fetch_raw_body(ctx, &src_meta, aid, src_num)
-                .await?;
-        let ctx_c = ctx.clone();
-        let dst_meta_c = dst_meta.clone();
-        let attached = tokio::task::spawn_blocking(
-            move || -> Result<_, SyncError> {
-                let (pack_update, maildir, extra_oplog) =
-                    match dst_meta_c.server_kind.as_str() {
-                        "maildir" => {
-                            let md =
-                                deliver_to_external_maildir_group(
-                                    &ctx_c,
-                                    &dst_meta_c,
-                                    marks,
-                                    &raw,
-                                )?;
-                            (None, Some(md), None)
-                        }
-                        "local" if use_managed_md => {
-                            let md = deliver_to_managed_maildir(
-                                &ctx_c.data_dir,
-                                &dst_meta_c.server_name,
-                                &dst_meta_c.group_name,
-                                marks,
-                                &raw,
-                            )?;
-                            (None, Some(md), None)
-                        }
-                        "local" => {
-                            let body_h = xxh3_128(&raw).to_le_bytes();
-                            let (mime_class, _) =
-                                classify_extra(&raw);
-                            let pu = ctx_c
-                                .reader_pool
-                                .try_with_reader(|r| {
-                                    write_body_to_pack(
-                                        &ctx_c.writer,
-                                        r,
-                                        Pool::Persistent,
-                                        &ctx_c.persistent_dir,
-                                        aid,
-                                        &raw,
-                                        ArticleState::Persistent,
-                                        Some(body_h),
-                                        mime_class,
-                                    )
-                                })?;
-                            (Some(pu), None, None)
-                        }
-                        "imap" => {
-                            let (ep, needs_pack_backup) = ctx_c
-                                .reader_pool
-                                .try_with_reader(|r| {
-                                    let ep = r
-                                        .group_sync_state(
-                                            dst_meta_c.group_id,
-                                        )?
-                                        .epoch;
-                                    let has_loc = r
-                                        .article_loc_hint(aid)?
-                                        .and_then(|h| h.loc)
-                                        .is_some();
-                                    Ok::<_, SyncError>((ep, !has_loc))
-                                })?;
-                            // When copying or moving from an external
-                            // Maildir (where `article.loc` is NULL)
-                            // to IMAP, durably persist the raw bytes
-                            // into `.nnpk` `Pool::Persistent` BEFORE
-                            // removing the Maildir source so the
-                            // queued IMAP `APPEND` cannot lose the
-                            // body if Maildir drains while IMAP is
-                            // offline or unplugged.
-                            let pu = if needs_pack_backup {
-                                let body_h =
-                                    xxh3_128(&raw).to_le_bytes();
-                                let (mime_class, _) =
-                                    classify_extra(&raw);
-                                Some(
-                                    ctx_c
-                                        .reader_pool
-                                        .try_with_reader(|r| {
-                                            write_body_to_pack(
-                                            &ctx_c.writer,
-                                            r,
-                                            Pool::Persistent,
-                                            &ctx_c.persistent_dir,
-                                            aid,
-                                            &raw,
-                                            ArticleState::Persistent,
-                                            Some(body_h),
-                                            mime_class,
-                                        )
-                                        })?,
-                                )
-                            } else {
-                                None
-                            };
-                            let flags =
-                                marks_to_oplog_flag_str(marks);
-                            let arg_json =
-                                serde_json::json!(OplogTransferArg {
-                                    dst_group: dst_meta_c
-                                        .group_name
-                                        .clone(),
-                                    dst_gid: Some(
-                                        dst_meta_c.group_id.get()
-                                    ),
-                                    aid: Some(aid.get()),
-                                    append: true,
-                                    flags,
-                                })
-                                .to_string();
-                            let op = NewOplogEntry {
-                                group_id: dst_meta_c.group_id,
-                                epoch: Epoch::new(ep),
-                                artnum: 0,
-                                op: OplogOp::Copy,
-                                arg: Some(arg_json),
-                                base_modseq: None,
-                            };
-                            (pu, None, Some(op))
-                        }
-                        other => {
-                            return Err(SyncError::ReadOnlyServer(
-                                format!(
-                                    "cannot write to '{other}' group"
-                                ),
-                            ));
-                        }
-                    };
-                ctx_c
-                    .writer
-                    .attach_article_to_group(AttachArticleRequest {
-                        group_id: dst_meta_c.group_id,
-                        existing_aid: Some(aid),
-                        new_message: None,
-                        explicit_artnum: None,
-                        dedup_in_group: crosspost,
-                        sflags,
-                        marks,
-                        pack_update,
-                        maildir,
-                        enqueue_oplog: extra_oplog,
-                    })
-                    .map_err(SyncError::from)
-            },
-        )
-        .await
-        .map_err(|e| SyncError::Task(e.to_string()))??;
-
+        let attached = if same_imap_server {
+            attach_same_imap_article(
+                ctx, src_gid, src_epoch, src_num, &dst_meta, aid,
+                marks, sflags, is_move, crosspost,
+            )
+            .await?
+        } else {
+            let raw =
+                load_or_fetch_raw_body(ctx, &src_meta, aid, src_num)
+                    .await?;
+            deliver_and_attach_cross_backend(
+                ctx,
+                &dst_meta,
+                use_managed_md,
+                aid,
+                marks,
+                sflags,
+                crosspost,
+                raw,
+            )
+            .await?
+        };
         report.count += 1;
         report.aids.push(attached.aid.get());
         report.dst_unread = attached.unread;
@@ -858,73 +983,16 @@ async fn execute_article_transfer(
     // durably written and committed in SQLite, remove source rows
     // and enqueue source `sync_oplog` deletion/move.
     if is_move && !source_removals.is_empty() {
-        let artnums: Vec<u32> =
-            source_removals.iter().map(|&(n, _)| n).collect();
-        let mut oplog_ops: Vec<(u32, OplogOp, Option<String>)> =
-            Vec::new();
-        if same_imap_server {
-            let arg = serde_json::json!(OplogTransferArg {
-                dst_group: dst_meta.group_name.clone(),
-                dst_gid: Some(dst_meta.group_id.get()),
-                aid: None,
-                append: false,
-                flags: String::new(),
-            })
-            .to_string();
-            for &num in &artnums {
-                oplog_ops.push((
-                    num,
-                    OplogOp::Move,
-                    Some(arg.clone()),
-                ));
-            }
-        } else if src_meta.server_kind == "imap" {
-            let arg = serde_json::json!(OplogExpungeArg {
-                mode: "uid_expunge".to_owned(),
-                subdir: None,
-                filename: None,
-                base_prefix: None,
-            })
-            .to_string();
-            for &num in &artnums {
-                oplog_ops.push((
-                    num,
-                    OplogOp::Expunge,
-                    Some(arg.clone()),
-                ));
-            }
-        } else if src_meta.server_kind == "maildir" {
-            let resolved = resolve_maildir_server(
-                &ctx.runtime,
-                &src_meta.server_name,
-                Some(&src_meta.server_config),
-            )?;
-            let mode = match resolved.delete_mode {
-                MaildirDeleteMode::Unlink => "unlink",
-                MaildirDeleteMode::TrashFlag | _ => "trash",
-            };
-            for (num, md_opt) in &source_removals {
-                let arg = md_opt.as_ref().map(|e| {
-                    serde_json::json!(OplogExpungeArg {
-                        mode: mode.to_owned(),
-                        subdir: Some(e.subdir.clone()),
-                        filename: Some(e.filename.clone()),
-                        base_prefix: Some(e.base_prefix.clone()),
-                    })
-                    .to_string()
-                });
-                oplog_ops.push((*num, OplogOp::Expunge, arg));
-            }
-        }
-
-        let w = ctx.writer.clone();
-        let rem = tokio::task::spawn_blocking(move || {
-            w.remove_group_articles_local(
-                src_gid, src_epoch, artnums, oplog_ops,
-            )
-        })
-        .await
-        .map_err(|e| SyncError::Task(e.to_string()))??;
+        let rem = remove_moved_source_articles(
+            ctx,
+            src_gid,
+            src_epoch,
+            &src_meta,
+            &dst_meta,
+            same_imap_server,
+            &source_removals,
+        )
+        .await?;
         report.src_unread = Some(rem.unread);
         report.oplog_enqueued += rem.oplog_seqs.len();
     }

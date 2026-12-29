@@ -54,52 +54,6 @@ use nnus_test_support::mock_imap::{
     MockImapConfig, MockImapMessage, MockImapServer,
 };
 
-fn make_imap_msg(
-    uid: u32,
-    mid: &str,
-    subject: &str,
-    body: &str,
-    flags: Vec<&str>,
-) -> MockImapMessage {
-    let raw = format!(
-        concat!(
-            "From: Alice <alice@example.org>\r\n",
-            "To: Bob <bob@example.org>\r\n",
-            "Date: Mon, 01 Jan 2026 12:00:00 +0000\r\n",
-            "Subject: {subject}\r\n",
-            "Message-ID: {mid}\r\n",
-            "\r\n",
-            "{body}\r\n"
-        ),
-        subject = subject,
-        mid = mid,
-        body = body,
-    );
-    MockImapMessage {
-        uid,
-        date: "Mon, 01 Jan 2026 12:00:00 +0000".to_owned(),
-        internaldate: "01-Jan-2026 12:00:00 +0000".to_owned(),
-        subject: subject.to_owned(),
-        from_name: "Alice".to_owned(),
-        from_mailbox: "alice".to_owned(),
-        from_host: "example.org".to_owned(),
-        to: vec![(
-            "Bob".to_owned(),
-            "bob".to_owned(),
-            "example.org".to_owned(),
-        )],
-        cc: Vec::new(),
-        message_id: mid.to_owned(),
-        in_reply_to: None,
-        references: None,
-        raw_body: raw.into_bytes(),
-        flags: flags.into_iter().map(str::to_owned).collect(),
-        modseq: 1,
-        gm_msgid: None,
-        gm_labels: Vec::new(),
-    }
-}
-
 fn write_raw_maildir(
     dir: &Path,
     subdir: &str,
@@ -158,22 +112,22 @@ async fn imap_oplog_condstore_conflict_move_fallback_and_lifecycle()
     mock.add_mailbox("Archive", 200, Some("\\Archive"), false);
     mock.push_message(
         "INBOX",
-        make_imap_msg(
+        MockImapMessage::simple(
             1,
             "<wb-im-1@test>",
             "Conflict Test",
             "Body 1",
-            vec![],
+            &[],
         ),
     );
     mock.push_message(
         "INBOX",
-        make_imap_msg(
+        MockImapMessage::simple(
             2,
             "<wb-im-2@test>",
             "Move Fallback",
             "Body 2",
-            vec![],
+            &[],
         ),
     );
 
