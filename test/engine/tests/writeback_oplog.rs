@@ -16,10 +16,10 @@
 //! Offline engine integration tests for IMAP & Maildir unified async
 //! `sync_oplog` write-back, `CONDSTORE` `[MODIFIED]` conflict
 //! resolution, `UID MOVE` & non-`MOVE` fallback, Maildir token and
-//! custom-flag preservation, `A2` managed Maildir storage + Tantivy
-//! indexing, `B2` crash-safe cold/hot archive, `1A` writable mail
-//! `E`-expiry, read-only NNTP rejection, and 10,000-message Maildir
-//! catch-up latency.
+//! custom-flag preservation, opt-in managed Maildir storage + Tantivy
+//! indexing, crash-safe cold/hot archiving, writable mail `E`-expiry,
+//! read-only NNTP rejection, and 10,000-message Maildir catch-up
+//! latency.
 
 use std::fs;
 use std::io::Write as _;
@@ -276,6 +276,26 @@ async fn imap_oplog_condstore_conflict_move_fallback_and_lifecycle()
             .any(|f| f.eq_ignore_ascii_case("\\Flagged")),
         "\\Flagged server-wins must keep remote flag: {srv_flags:?}"
     );
+    // Reconciled server-won flags must also update local SQLite
+    // `mark` bitmaps so local views match the server immediately.
+    let (_, read_bm) = readers
+        .with_reader(|r| {
+            r.group_mark_bitmap(inbox_gid, ArticleMark::Read)
+        })
+        .map_err(|e| e.to_string())?;
+    let (_, tick_bm) = readers
+        .with_reader(|r| {
+            r.group_mark_bitmap(inbox_gid, ArticleMark::Ticked)
+        })
+        .map_err(|e| e.to_string())?;
+    assert!(
+        read_bm.contains(1),
+        "local Read mark must include UID 1 after conflict merge"
+    );
+    assert!(
+        tick_bm.contains(1),
+        "local Ticked mark must include server-won \\Flagged on UID 1"
+    );
 
     // Move UID 2 INBOX -> Archive with `move_ext = false` verifying
     // UID COPY + UID STORE +FLAGS (\Deleted) + UID EXPUNGE fallback!
@@ -511,7 +531,7 @@ async fn maildir_tokens_managed_archive_and_writable_expiry()
 
     // 3. Managed Maildir storage (`local:ManagedArc`) + Tantivy
     //    body indexing!
-    let cp_a2 = execute_article_copy(
+    let cp_managed = execute_article_copy(
         &ctx,
         inbox_gid,
         &[aid_arc],
@@ -520,8 +540,8 @@ async fn maildir_tokens_managed_archive_and_writable_expiry()
     )
     .await
     .map_err(|e| e.to_string())?;
-    assert_eq!(cp_a2.count, 1);
-    let managed_gid = GroupId::new(cp_a2.dst_gid);
+    assert_eq!(cp_managed.count, 1);
+    let managed_gid = GroupId::new(cp_managed.dst_gid);
     let managed_dir = ctx.data_dir.join("maildir/local/ManagedArc");
     assert!(
         managed_dir.join("cur").is_dir(),
@@ -570,7 +590,7 @@ async fn maildir_tokens_managed_archive_and_writable_expiry()
     );
 
     // 4. Cold archive into local `.nnpk` `Persistent` (`ColdArc`).
-    let toml_b2 = format!(
+    let toml_cold = format!(
         concat!(
             "[servers.mext]\n",
             "kind = \"maildir\"\n",
@@ -580,23 +600,23 @@ async fn maildir_tokens_managed_archive_and_writable_expiry()
         ),
         ext_root.display()
     );
-    let cfg_nnpk = NnusConfig::parse_toml(&toml_b2)
+    let cfg_nnpk = NnusConfig::parse_toml(&toml_cold)
         .map_err(|e| e.to_string())?;
-    let ctx_b2 = make_transfer_ctx(
+    let ctx_cold = make_transfer_ctx(
         &dir,
         cfg_nnpk,
         writer.clone(),
         readers.clone(),
     );
-    let mv_b2 = execute_article_move(
-        &ctx_b2,
+    let mv_cold = execute_article_move(
+        &ctx_cold,
         inbox_gid,
         &[aid_arc],
         "local:ColdArc",
     )
     .await
     .map_err(|e| e.to_string())?;
-    assert_eq!(mv_b2.count, 1);
+    assert_eq!(mv_cold.count, 1);
     let art_state = readers
         .with_reader(|r| {
             Ok(r.article_record(aid_arc)?.map(|rec| rec.state))
@@ -604,7 +624,7 @@ async fn maildir_tokens_managed_archive_and_writable_expiry()
         .map_err(|e| e.to_string())?;
     assert_eq!(art_state, Some(ArticleState::Persistent as i64));
     drain_pending_oplog(
-        &ctx_b2.runtime,
+        &ctx_cold.runtime,
         &writer,
         &readers,
         Some(inbox_gid),
@@ -624,7 +644,7 @@ async fn maildir_tokens_managed_archive_and_writable_expiry()
         }),
         "trash-flag must set T flag: {cur_after_trash:?}"
     );
-    let exp_out = expunge_writable_group(&ctx_b2, inbox_gid)
+    let exp_out = expunge_writable_group(&ctx_cold, inbox_gid)
         .await
         .map_err(|e| e.to_string())?;
     // Both moved source messages (`aid_tok` -> Work and `aid_arc` ->
@@ -643,7 +663,7 @@ async fn maildir_tokens_managed_archive_and_writable_expiry()
         .map_err(|e| e.to_string())?;
     let default_agent = AgentConfig::default();
     let rep_none = run_writable_mail_expiry(
-        &ctx_b2,
+        &ctx_cold,
         &default_agent,
         &[inbox_gid],
         true,
@@ -665,7 +685,7 @@ async fn maildir_tokens_managed_archive_and_writable_expiry()
         },
     );
     let rep_arc = run_writable_mail_expiry(
-        &ctx_b2,
+        &ctx_cold,
         &arc_agent,
         &[inbox_gid],
         true,
@@ -854,6 +874,242 @@ async fn maildir_10k_catchup_under_50ms_and_async_rename_drain()
         .with_reader(|r| r.group_mark_bitmap(gid, ArticleMark::Read))
         .map_err(|e| e.to_string())?;
     assert_eq!(read_bm.len(), N as u64);
+
+    writer.shutdown().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn delete_forgets_self_move_noop_and_maildir_to_imap_safe()
+-> Result<(), String> {
+    let mock = MockImapServer::spawn(MockImapConfig {
+        condstore: true,
+        qresync: true,
+        move_ext: true,
+        ..Default::default()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    mock.add_mailbox("Imported", 300, None, false);
+
+    let dir = secure_temp_dir("wb-audit", "safety")?;
+    let mroot = dir.join("maildir");
+    for sub in ["cur", "new", "tmp"] {
+        fs::create_dir_all(mroot.join(sub))
+            .map_err(|e| e.to_string())?;
+    }
+    let base_self = "1700000100.M1P1.h,U=11,FMD5=1111aaaa";
+    let base_del = "1700000101.M2P1.h,U=12,FMD5=2222bbbb";
+    let base_im = "1700000102.M3P1.h,U=13,FMD5=3333cccc";
+    write_raw_maildir(
+        &mroot,
+        "cur",
+        &format!("{base_self}:2,Sa"),
+        "<self-move@test>",
+        "Self Move Subject",
+        "Keep tokens intact",
+    )?;
+    write_raw_maildir(
+        &mroot,
+        "cur",
+        &format!("{base_del}:2,S"),
+        "<ghost-del@test>",
+        "GhostUniqueToken991",
+        "Must never reappear after rebuild",
+    )?;
+    write_raw_maildir(
+        &mroot,
+        "cur",
+        &format!("{base_im}:2,S"),
+        "<md-to-imap@test>",
+        "Cross Server Move",
+        "Payload survives Maildir drain before IMAP APPEND",
+    )?;
+
+    let db = dir.join("meta.sqlite");
+    let writer = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+    let readers = StoreReaderPool::new(&db, 4);
+    let toml = format!(
+        concat!(
+            "[servers.md]\n",
+            "kind = \"maildir\"\n",
+            "path = \"{}\"\n",
+            "read_only = false\n",
+            "delete_mode = \"unlink\"\n\n",
+            "[servers.im]\n",
+            "kind = \"imap\"\n",
+            "host = \"127.0.0.1\"\n",
+            "port = {}\n",
+            "tls = \"none\"\n",
+            "read_only = false\n"
+        ),
+        mroot.display(),
+        mock.addr().port()
+    );
+    let cfg =
+        NnusConfig::parse_toml(&toml).map_err(|e| e.to_string())?;
+    let ctx =
+        make_transfer_ctx(&dir, cfg, writer.clone(), readers.clone());
+
+    let mres = resolve_maildir_server(&ctx.runtime, "md", None)
+        .map_err(|e| e.to_string())?;
+    readers
+        .with_reader(|r| {
+            sync_maildir_server(&writer, r, &mres, None, false)
+                .map_err(|e| {
+                    nnus_store::StoreError::InvalidInput(
+                        e.to_string(),
+                    )
+                })
+        })
+        .map_err(|e| e.to_string())?;
+    let ires = resolve_imap_server(&ctx.runtime, "im", None)
+        .map_err(|e| e.to_string())?;
+    let im_sid = writer
+        .upsert_server_config(
+            "imap",
+            "im",
+            &ires.redacted_config_json,
+        )
+        .map_err(|e| e.to_string())?;
+    sync_imap_active_list(&writer, im_sid, &ires, None)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let md_gid = readers
+        .with_reader(|r| {
+            r.resolve_group_on_server("INBOX", Some("md"))
+        })
+        .map_err(|e| e.to_string())?
+        .ok_or("md INBOX missing")?;
+    let im_gid = readers
+        .with_reader(|r| {
+            r.resolve_group_on_server("Imported", Some("im"))
+        })
+        .map_err(|e| e.to_string())?
+        .ok_or("im Imported missing")?;
+    let rows = readers
+        .with_reader(|r| r.summary_window(md_gid, 0, 10))
+        .map_err(|e| e.to_string())?;
+    let aid_by_subj = |needle: &str| -> Result<Aid, String> {
+        rows.iter()
+            .find(|r| {
+                r.subject
+                    .as_deref()
+                    .is_some_and(|s| s.contains(needle))
+            })
+            .map(|r| Aid::new(r.aid))
+            .ok_or_else(|| format!("missing {needle}"))
+    };
+    let aid_self = aid_by_subj("Self Move")?;
+    let aid_del = aid_by_subj("GhostUniqueToken991")?;
+    let aid_im = aid_by_subj("Cross Server Move")?;
+
+    // 1. Self-move is a clean no-op preserving file & sync tokens.
+    let self_rep =
+        execute_article_move(&ctx, md_gid, &[aid_self], "md:INBOX")
+            .await
+            .map_err(|e| e.to_string())?;
+    assert_eq!(self_rep.count, 0);
+    assert!(
+        mroot
+            .join("cur")
+            .join(format!("{base_self}:2,Sa"))
+            .is_file()
+    );
+
+    // 2. Deleting a message keeps it absent from both Tantivy rebuild
+    // and SQLite LIKE fallback search.
+    let del_rep = execute_article_delete(&ctx, md_gid, &[aid_del])
+        .await
+        .map_err(|e| e.to_string())?;
+    assert_eq!(del_rep.deleted, 1);
+
+    let idx_dir = dir.join("search");
+    let index = SearchIndex::open_or_create(&idx_dir)
+        .map_err(|e| e.to_string())?;
+    let mut body_reader = BodyResolver::new();
+    let _ = readers
+        .with_reader(|r| {
+            index
+                .rebuild_full_with_reader(r, false, &mut body_reader)
+                .map_err(|e| {
+                    nnus_store::StoreError::InvalidInput(
+                        e.to_string(),
+                    )
+                })
+        })
+        .map_err(|e| e.to_string())?;
+    let hits = readers
+        .with_reader(|r| {
+            index
+                .search(
+                    r,
+                    &SearchRequest {
+                        query: "GhostUniqueToken991".to_owned(),
+                        mode: SearchMode::General,
+                        scope: SearchScope::All,
+                        limit: 10,
+                        within_aids: None,
+                    },
+                )
+                .map_err(|e| {
+                    nnus_store::StoreError::InvalidInput(
+                        e.to_string(),
+                    )
+                })
+        })
+        .map_err(|e| e.to_string())?;
+    assert!(
+        hits.aids.is_empty(),
+        "deleted email resurrected in Tantivy rebuild: {:?}",
+        hits.aids
+    );
+    let like_hits = readers
+        .with_reader(|r| {
+            r.like_search_fallback(
+                &["GhostUniqueToken991".to_owned()],
+                None,
+                10,
+            )
+        })
+        .map_err(|e| e.to_string())?;
+    assert!(
+        like_hits.is_empty(),
+        "deleted email resurrected in LIKE fallback: {like_hits:?}"
+    );
+
+    // 3. Move Maildir -> IMAP: drain Maildir (unlinks source file!)
+    // FIRST, then drain IMAP APPEND -> body must still survive!
+    let mv_im =
+        execute_article_move(&ctx, md_gid, &[aid_im], "im:Imported")
+            .await
+            .map_err(|e| e.to_string())?;
+    assert_eq!(mv_im.count, 1);
+    let md_drain = drain_pending_oplog(
+        &ctx.runtime,
+        &writer,
+        &readers,
+        Some(md_gid),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    assert_eq!(md_drain.rows_failed, 0);
+    assert!(
+        !mroot.join("cur").join(format!("{base_im}:2,S")).exists(),
+        "source Maildir file should be unlinked before IMAP drain"
+    );
+    let im_drain = drain_pending_oplog(
+        &ctx.runtime,
+        &writer,
+        &readers,
+        Some(im_gid),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    assert_eq!(im_drain.rows_failed, 0);
+    assert_eq!(im_drain.rows_completed, 1);
+    assert_eq!(mock.mailbox_uids("Imported").len(), 1);
 
     writer.shutdown().map_err(|e| e.to_string())?;
     Ok(())

@@ -167,6 +167,12 @@ impl StoreReader {
             "extra, mid, loc, bytes, mime_class ",
             "FROM article ",
             "WHERE id > ?1 AND state > 0 AND (xflags & ?2) = 0 ",
+            "AND EXISTS (",
+            "  SELECT 1 FROM group_article ga ",
+            "  JOIN group_info g ",
+            "    ON g.id = ga.grp AND g.epoch = ga.epoch ",
+            "  WHERE ga.aid = article.id",
+            ") ",
             "ORDER BY id ASC LIMIT ?3"
         ))?;
         let mut rows =
@@ -236,6 +242,12 @@ impl StoreReader {
             "SELECT a.id, a.subject, a.author ",
             "FROM article a ",
             "WHERE a.state > 0 AND (a.xflags & ?1) = 0 ",
+            "AND EXISTS (",
+            "  SELECT 1 FROM group_article ga ",
+            "  JOIN group_info g ",
+            "    ON g.id = ga.grp AND g.epoch = ga.epoch ",
+            "  WHERE ga.aid = a.id",
+            ") ",
             "ORDER BY COALESCE(a.date, 0) DESC, a.id DESC"
         ))?;
         let mut mem_stmt = self.conn.prepare_cached(concat!(

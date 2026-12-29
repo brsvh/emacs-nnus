@@ -22,13 +22,13 @@
 //! - **Write-guard**: NNTP, RSS/Feed, SMTP, and `read_only = true`
 //!   servers are unconditionally rejected with
 //!   [`SyncError::ReadOnlyServer`].
-//! - **Cross-backend archive safety (`B2`)**: moving an article from
+//! - **Cross-backend archive safety**: moving an article from
 //!   Maildir or IMAP into a `local` archive group writes and
 //!   `fdatasync`s the destination `.nnpk` `Pool::Persistent` frame
 //!   (or opt-in managed Maildir file) and commits SQLite destination
 //!   metadata **before** removing the source row and enqueuing
 //!   source `sync_oplog` deletion.
-//! - **Managed Maildir (`A2`)**: when a destination server configures
+//! - **Managed Maildir**: when a destination server configures
 //!   `body_storage = "maildir"`, raw RFC 5322 bytes are written to
 //!   `<data_dir>/maildir/<server>/<group>/cur/` instead of `.nnpk`.
 
@@ -541,6 +541,14 @@ async fn execute_article_transfer(
     )
     .await?;
     ensure_group_writable(&ctx.runtime, &dst_meta)?;
+    if is_move && dst_meta.group_id == src_gid {
+        // Moving an article onto its own group is a no-op; never
+        // duplicate or destroy existing Maildir sync tokens.
+        return Ok(ArticleTransferReport {
+            dst_gid: dst_meta.group_id.get(),
+            ..ArticleTransferReport::default()
+        });
+    }
     if crosspost
         && src_meta.server_kind != "maildir"
         && src_meta.server_kind != "imap"
@@ -658,7 +666,7 @@ async fn execute_article_transfer(
             continue;
         }
 
-        // Cross-folder Maildir, cross-backend B2 archive, or
+        // Cross-folder Maildir, cross-backend archive, or
         // cross-server IMAP APPEND: load raw RFC 5322 bytes first.
         let raw =
             load_or_fetch_raw_body(ctx, &src_meta, aid, src_num)
@@ -711,14 +719,53 @@ async fn execute_article_transfer(
                             (Some(pu), None, None)
                         }
                         "imap" => {
-                            let ep = ctx_c
+                            let (ep, needs_pack_backup) = ctx_c
                                 .reader_pool
-                                .with_reader(|r| {
-                                    r.group_sync_state(
-                                        dst_meta_c.group_id,
-                                    )
-                                })?
-                                .epoch;
+                                .try_with_reader(|r| {
+                                    let ep = r
+                                        .group_sync_state(
+                                            dst_meta_c.group_id,
+                                        )?
+                                        .epoch;
+                                    let has_loc = r
+                                        .article_loc_hint(aid)?
+                                        .and_then(|h| h.loc)
+                                        .is_some();
+                                    Ok::<_, SyncError>((ep, !has_loc))
+                                })?;
+                            // When copying or moving from an external
+                            // Maildir (where `article.loc` is NULL)
+                            // to IMAP, durably persist the raw bytes
+                            // into `.nnpk` `Pool::Persistent` BEFORE
+                            // removing the Maildir source so the
+                            // queued IMAP `APPEND` cannot lose the
+                            // body if Maildir drains while IMAP is
+                            // offline or unplugged.
+                            let pu = if needs_pack_backup {
+                                let body_h =
+                                    xxh3_128(&raw).to_le_bytes();
+                                let (mime_class, _) =
+                                    classify_extra(&raw);
+                                Some(
+                                    ctx_c
+                                        .reader_pool
+                                        .try_with_reader(|r| {
+                                            write_body_to_pack(
+                                            &ctx_c.writer,
+                                            r,
+                                            Pool::Persistent,
+                                            &ctx_c.persistent_dir,
+                                            aid,
+                                            &raw,
+                                            ArticleState::Persistent,
+                                            Some(body_h),
+                                            mime_class,
+                                        )
+                                        })?,
+                                )
+                            } else {
+                                None
+                            };
                             let flags =
                                 marks_to_oplog_flag_str(marks);
                             let arg_json =
@@ -742,7 +789,7 @@ async fn execute_article_transfer(
                                 arg: Some(arg_json),
                                 base_modseq: None,
                             };
-                            (None, None, Some(op))
+                            (pu, None, Some(op))
                         }
                         other => {
                             return Err(SyncError::ReadOnlyServer(
@@ -1400,7 +1447,8 @@ mod tests {
             sync_maildir_server(&writer, &r, &resolved, None, false)?;
         assert_eq!(rescan.groups_skipped, 1);
 
-        // 2. B2 archive move: Maildir -> local:archive.2026 (.nnpk).
+        // 2. Cross-backend archive move:
+        // Maildir -> local:archive.2026 (.nnpk).
         let moved = execute_article_move(
             &ctx,
             inbox_gid,
@@ -1433,8 +1481,8 @@ mod tests {
         let exp = expunge_writable_group(&ctx, inbox_gid).await?;
         assert_eq!(exp.expunged, 1);
 
-        // 3. 1A Mail E-expiry archives m2 to managed Maildir when
-        // general.body_storage = Maildir.
+        // 3. Writable mail E-expiry archives m2 to managed Maildir
+        // when general.body_storage = Maildir.
         let mut cfg2 = runtime.config();
         cfg2.general.body_storage = BodyStorage::Maildir;
         runtime.replace_config(cfg2);

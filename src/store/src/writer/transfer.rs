@@ -1079,9 +1079,10 @@ fn apply_transfer_marks_in_tx(
     Ok(())
 }
 
-/// Reconcile `article.state` and `index_queue` after removing one or
-/// more group memberships (`group_article` / `maildir_entry`).
-fn reconcile_removed_aids_in_tx(
+/// Reconcile `article.state`, `XFLAG_FORGOTTEN`, and `index_queue`
+/// after removing one or more group memberships (`group_article` /
+/// `maildir_entry`).
+pub(super) fn reconcile_removed_aids_in_tx(
     tx: &Transaction<'_>,
     affected_aids: &HashSet<i64>,
     next_iq: &mut i64,
@@ -1108,6 +1109,10 @@ fn reconcile_removed_aids_in_tx(
     let mut upd_ov = tx.prepare_cached(
         "UPDATE article SET state = ?1 WHERE id = ?2",
     )?;
+    let mut upd_forgotten = tx.prepare_cached(concat!(
+        "UPDATE article SET xflags = xflags | ?1 ",
+        "WHERE id = ?2"
+    ))?;
     let mut ins_iq = tx.prepare_cached(concat!(
         "INSERT INTO index_queue(seq, aid, op) ",
         "VALUES (?1, ?2, ?3)"
@@ -1138,6 +1143,7 @@ fn reconcile_removed_aids_in_tx(
             if loc.is_none() && !still_has_md && state >= fetched_st {
                 upd_ov.execute((ov_st, aid))?;
             }
+            upd_forgotten.execute((XFLAG_FORGOTTEN, aid))?;
             ins_iq.execute((alloc_seq(next_iq), aid, 4))?;
             continue;
         }

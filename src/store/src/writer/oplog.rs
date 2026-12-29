@@ -25,8 +25,10 @@ use super::StoreWriter;
 use super::cmd::WriteCmd;
 use super::engine::WriterEngine;
 use super::marks_global::{
-    recalc_global_marks_in_tx, write_group_mark_bitmap,
+    next_index_seq_in_tx, recalc_global_marks_in_tx,
+    write_group_mark_bitmap,
 };
+use super::transfer::reconcile_removed_aids_in_tx;
 use crate::StoreError;
 use crate::marks::ArticleMark;
 use crate::oplog::{
@@ -407,6 +409,8 @@ impl WriterEngine {
         highest_modseq: Option<u64>,
     ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
+        let mut affected_aids = HashSet::new();
+        let mut global_dirty = false;
         if !sflag_updates.is_empty() {
             let mut upd = tx.prepare_cached(concat!(
                 "UPDATE group_article SET ",
@@ -414,6 +418,32 @@ impl WriterEngine {
                 "modseq = COALESCE(?2, modseq) ",
                 "WHERE grp = ?3 AND epoch = ?4 AND artnum = ?5"
             ))?;
+            let mut sel_aid = tx.prepare_cached(concat!(
+                "SELECT aid FROM group_article ",
+                "WHERE grp = ?1 AND epoch = ?2 AND artnum = ?3"
+            ))?;
+            let (_, mut read_ver, mut read_bm) =
+                load_group_mark_bitmap(
+                    &tx,
+                    group.get(),
+                    ArticleMark::Read,
+                )?;
+            let (_, mut rep_ver, mut rep_bm) =
+                load_group_mark_bitmap(
+                    &tx,
+                    group.get(),
+                    ArticleMark::Replied,
+                )?;
+            let (_, mut tick_ver, mut tick_bm) =
+                load_group_mark_bitmap(
+                    &tx,
+                    group.get(),
+                    ArticleMark::Ticked,
+                )?;
+            let mut read_dirty = false;
+            let mut rep_dirty = false;
+            let mut tick_dirty = false;
+
             for &(uid, sflags, modseq) in sflag_updates {
                 let ms_i64 =
                     modseq.and_then(|v| i64::try_from(v).ok());
@@ -424,6 +454,78 @@ impl WriterEngine {
                     epoch.get(),
                     i64::from(uid),
                 ))?;
+                if let Some(aid) = sel_aid
+                    .query_row(
+                        (group.get(), epoch.get(), i64::from(uid)),
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()?
+                {
+                    affected_aids.insert(aid);
+                }
+                let want_read = (sflags & 1) != 0;
+                if want_read {
+                    read_dirty |= read_bm.insert(uid);
+                } else {
+                    read_dirty |= read_bm.remove(uid);
+                }
+                let want_rep = (sflags & 2) != 0;
+                if want_rep {
+                    rep_dirty |= rep_bm.insert(uid);
+                } else {
+                    rep_dirty |= rep_bm.remove(uid);
+                }
+                let want_tick = (sflags & 4) != 0;
+                if want_tick {
+                    tick_dirty |= tick_bm.insert(uid);
+                } else {
+                    tick_dirty |= tick_bm.remove(uid);
+                }
+            }
+            if read_dirty {
+                read_ver += 1;
+                write_group_mark_bitmap(
+                    &tx,
+                    group.get(),
+                    ArticleMark::Read,
+                    epoch.get(),
+                    read_ver,
+                    &read_bm,
+                )?;
+                let unread = compute_group_unread(
+                    &tx,
+                    group.get(),
+                    epoch.get(),
+                    &read_bm,
+                )?;
+                tx.execute(
+                    "UPDATE group_info SET unread = ?1 WHERE id = ?2",
+                    (unread, group.get()),
+                )?;
+                global_dirty = true;
+            }
+            if rep_dirty {
+                rep_ver += 1;
+                write_group_mark_bitmap(
+                    &tx,
+                    group.get(),
+                    ArticleMark::Replied,
+                    epoch.get(),
+                    rep_ver,
+                    &rep_bm,
+                )?;
+            }
+            if tick_dirty {
+                tick_ver += 1;
+                write_group_mark_bitmap(
+                    &tx,
+                    group.get(),
+                    ArticleMark::Ticked,
+                    epoch.get(),
+                    tick_ver,
+                    &tick_bm,
+                )?;
+                global_dirty = true;
             }
         }
         if let Some(hms) =
@@ -441,7 +543,19 @@ impl WriterEngine {
                 (hms, group.get(), epoch.get()),
             )?;
         }
+        let pending = if global_dirty && !affected_aids.is_empty() {
+            Some(recalc_global_marks_in_tx(
+                &tx,
+                &self.global_marks,
+                &affected_aids,
+            )?)
+        } else {
+            None
+        };
         tx.commit()?;
+        if let Some(p) = pending {
+            self.apply_pending_global_marks(p);
+        }
         Ok(())
     }
 
@@ -583,12 +697,23 @@ impl WriterEngine {
             )?;
         }
 
+        let mut next_iq = if !affected.is_empty() {
+            let mut seq =
+                next_index_seq_in_tx(&tx, self.next_index_seq)?;
+            reconcile_removed_aids_in_tx(&tx, &affected, &mut seq)?;
+            Some(seq)
+        } else {
+            None
+        };
         let pending = recalc_global_marks_in_tx(
             &tx,
             &self.global_marks,
             &affected,
         )?;
         tx.commit()?;
+        if let Some(seq) = next_iq.take() {
+            self.next_index_seq = seq;
+        }
         self.apply_pending_global_marks(pending);
         Ok(())
     }

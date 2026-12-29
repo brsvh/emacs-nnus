@@ -19,7 +19,7 @@
 
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use nnus_core::MaildirLayout;
 
@@ -388,26 +388,127 @@ pub fn create_folder(
     })
 }
 
+/// Validate that `rel_path` is strictly relative (no leading `/`,
+/// Windows prefixes, `..`, or backslashes), not a symlink, and
+/// canonicalizes strictly underneath `root`.
+fn resolve_safe_folder_path(
+    root: &Path,
+    rel_path: &str,
+    must_exist: bool,
+) -> Result<(PathBuf, PathBuf), MaildirError> {
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return Err(MaildirError::InvalidPath {
+            path: root.to_path_buf(),
+            reason: "cannot modify root INBOX Maildir".to_owned(),
+        });
+    }
+    if trimmed.contains('\\') || trimmed.contains('\0') {
+        return Err(MaildirError::InvalidPath {
+            path: PathBuf::from(trimmed),
+            reason: "invalid path separator in Maildir rel_path"
+                .to_owned(),
+        });
+    }
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::Normal(_) => {}
+            Component::CurDir => {}
+            Component::ParentDir
+            | Component::RootDir
+            | Component::Prefix(_) => {
+                return Err(MaildirError::InvalidPath {
+                    path: PathBuf::from(trimmed),
+                    reason: "Maildir path escapes root".to_owned(),
+                });
+            }
+        }
+    }
+    let canon_root = fs::canonicalize(root)?;
+    let candidate = root.join(trimmed);
+    match fs::symlink_metadata(&candidate) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(MaildirError::InvalidPath {
+                    path: candidate,
+                    reason: "refusing to follow symlinked folder"
+                        .to_owned(),
+                });
+            }
+            let canon_target = fs::canonicalize(&candidate)?;
+            if !canon_target.starts_with(&canon_root)
+                || canon_target == canon_root
+            {
+                return Err(MaildirError::InvalidPath {
+                    path: candidate,
+                    reason: "target resolves outside Maildir root"
+                        .to_owned(),
+                });
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if must_exist {
+                return Err(MaildirError::InvalidPath {
+                    path: candidate,
+                    reason: "source Maildir folder does not exist"
+                        .to_owned(),
+                });
+            }
+        }
+        Err(err) => return Err(MaildirError::Io(err)),
+    }
+    Ok((canon_root, candidate))
+}
+
+/// Verify that the nearest existing ancestor of `target` stays
+/// strictly within `canon_root` (preventing symlink escapes when
+/// creating parent directories for a rename destination).
+fn ensure_ancestors_within_root(
+    canon_root: &Path,
+    target: &Path,
+) -> Result<(), MaildirError> {
+    let mut cur = target.parent();
+    while let Some(dir) = cur {
+        if let Ok(meta) = fs::symlink_metadata(dir) {
+            if meta.file_type().is_symlink() {
+                return Err(MaildirError::InvalidPath {
+                    path: dir.to_path_buf(),
+                    reason: "destination parent is a symlink"
+                        .to_owned(),
+                });
+            }
+            let canon = fs::canonicalize(dir)?;
+            if !canon.starts_with(canon_root) {
+                return Err(MaildirError::InvalidPath {
+                    path: dir.to_path_buf(),
+                    reason: "destination parent escapes Maildir root"
+                        .to_owned(),
+                });
+            }
+            return Ok(());
+        }
+        cur = dir.parent();
+    }
+    Ok(())
+}
+
 /// Rename an existing Maildir folder under `root` to `new_name`.
 ///
-/// Refuses to rename the root `INBOX` (`rel_path == "."`).
+/// Refuses to rename the root `INBOX` (`rel_path == "."`) or any
+/// path escaping `root`.
 ///
 /// # Errors
 ///
-/// Returns [`MaildirError`] on invalid name, existing target, or
-/// filesystem rename failure.
+/// Returns [`MaildirError`] on invalid name, path traversal,
+/// existing target, or filesystem rename failure.
 pub fn rename_folder(
     root: &Path,
     layout: MaildirLayout,
     old_rel_path: &str,
     new_name: &str,
 ) -> Result<DiscoveredFolder, MaildirError> {
-    if old_rel_path.trim().is_empty() || old_rel_path == "." {
-        return Err(MaildirError::InvalidPath {
-            path: root.to_path_buf(),
-            reason: "cannot rename root INBOX Maildir".to_owned(),
-        });
-    }
+    let (canon_root, src) =
+        resolve_safe_folder_path(root, old_rel_path, true)?;
     let new_rel = folder_rel_path(layout, new_name)?;
     if new_rel == "." {
         return Err(MaildirError::InvalidPath {
@@ -415,8 +516,7 @@ pub fn rename_folder(
             reason: "cannot rename folder onto root INBOX".to_owned(),
         });
     }
-    let src = root.join(old_rel_path);
-    let dst = root.join(&new_rel);
+    let (_, dst) = resolve_safe_folder_path(root, &new_rel, false)?;
     if !src.is_dir() {
         return Err(MaildirError::InvalidPath {
             path: src,
@@ -426,6 +526,7 @@ pub fn rename_folder(
     if dst.exists() {
         return Err(MaildirError::FolderExists(dst));
     }
+    ensure_ancestors_within_root(&canon_root, &dst)?;
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -439,31 +540,39 @@ pub fn rename_folder(
 
 /// Delete a Maildir folder directory under `root`.
 ///
-/// Refuses to delete root `INBOX` (`rel_path == "."`).  When the
-/// folder contains messages in `cur/` or `new/` and `force` is
+/// Refuses to delete root `INBOX` (`rel_path == "."`), symlinks, or
+/// any path escaping `root`.  When the folder contains messages in
+/// `cur/` or `new/` or nested child subdirectories and `force` is
 /// `false`, returns [`MaildirError::FolderNotEmpty`] without
 /// touching disk.
 ///
 /// # Errors
 ///
-/// Returns [`MaildirError`] on protected root, non-empty folder
-/// without `force`, or filesystem removal error.
+/// Returns [`MaildirError`] on protected root, path traversal,
+/// non-empty folder without `force`, or filesystem removal error.
 pub fn delete_folder(
     root: &Path,
     rel_path: &str,
     force: bool,
 ) -> Result<usize, MaildirError> {
-    if rel_path.trim().is_empty() || rel_path == "." {
-        return Err(MaildirError::InvalidPath {
-            path: root.to_path_buf(),
-            reason: "cannot delete root INBOX Maildir".to_owned(),
-        });
-    }
-    let target = root.join(rel_path);
+    let (_, target) =
+        resolve_safe_folder_path(root, rel_path, false)?;
     if !target.exists() {
         return Ok(0);
     }
     let mut msg_count = 0usize;
+    let mut nested_children = 0usize;
+    for entry in fs::read_dir(&target)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if matches!(name_str.as_ref(), "cur" | "new" | "tmp") {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            nested_children += 1;
+        }
+    }
     for sub in ["cur", "new"] {
         let p = target.join(sub);
         if p.is_dir() {
@@ -479,10 +588,10 @@ pub fn delete_folder(
             }
         }
     }
-    if msg_count > 0 && !force {
+    if (msg_count > 0 || nested_children > 0) && !force {
         return Err(MaildirError::FolderNotEmpty {
             path: target,
-            count: msg_count,
+            count: msg_count.max(nested_children),
         });
     }
     fs::remove_dir_all(&target)?;
@@ -565,6 +674,77 @@ mod tests {
         assert_eq!(exp, vec![base.to_owned()]);
 
         let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn folder_ops_reject_traversal_symlinks_and_nested_children()
+    -> Result<(), MaildirError> {
+        let base = std::env::temp_dir().join(format!(
+            "nnus-maildir-contain-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("maildir");
+        let outside = base.join("outside");
+        ensure_maildir_dirs(&root)?;
+        fs::create_dir_all(&outside)?;
+
+        // Reject absolute and parent-traversal paths.
+        assert!(matches!(
+            delete_folder(&root, "/tmp", true),
+            Err(MaildirError::InvalidPath { .. })
+        ));
+        assert!(matches!(
+            delete_folder(&root, "../outside", true),
+            Err(MaildirError::InvalidPath { .. })
+        ));
+        assert!(matches!(
+            rename_folder(
+                &root,
+                MaildirLayout::Nested,
+                "../outside",
+                "Hijack",
+            ),
+            Err(MaildirError::InvalidPath { .. })
+        ));
+        assert!(outside.is_dir());
+
+        // Reject symlinks inside root pointing outside.
+        #[cfg(unix)]
+        {
+            let link = root.join("Escape");
+            std::os::unix::fs::symlink(&outside, &link)?;
+            assert!(matches!(
+                delete_folder(&root, "Escape", true),
+                Err(MaildirError::InvalidPath { .. })
+            ));
+            assert!(matches!(
+                rename_folder(
+                    &root,
+                    MaildirLayout::Nested,
+                    "Escape",
+                    "Renamed",
+                ),
+                Err(MaildirError::InvalidPath { .. })
+            ));
+            assert!(outside.is_dir());
+        }
+
+        // Empty parent with nested child folder cannot be deleted
+        // without force=true.
+        let parent =
+            create_folder(&root, MaildirLayout::Nested, "Work")?;
+        let _child =
+            create_folder(&root, MaildirLayout::Nested, "Work/Sub")?;
+        assert!(matches!(
+            delete_folder(&root, &parent.rel_path, false),
+            Err(MaildirError::FolderNotEmpty { count: 1, .. })
+        ));
+        assert!(root.join("Work/Sub").is_dir());
+        assert_eq!(delete_folder(&root, &parent.rel_path, true)?, 0);
+
+        let _ = fs::remove_dir_all(&base);
         Ok(())
     }
 }
