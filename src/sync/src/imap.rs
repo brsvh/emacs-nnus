@@ -271,6 +271,11 @@ pub fn resolve_imap_server(
 /// Probe connectivity, TLS/`STARTTLS`, authentication, compression,
 /// and IMAP extensions in strictly read-only mode.
 ///
+/// # Cancellation
+///
+/// Cancel-safe: dropping the future closes any temporary socket or
+/// poisons and discards a checked-out pooled socket.
+///
 /// # Errors
 ///
 /// Returns [`SyncError`] on connect, TLS, auth, or protocol failure.
@@ -401,6 +406,11 @@ fn mailbox_entries_to_active(
 /// Discover all selectable IMAP mailboxes via `LIST` (and
 /// `LIST-STATUS`), persisting both zombie `group_info` entries and
 /// `SPECIAL-USE` / delimiter parameters into SQLite.
+///
+/// # Cancellation
+///
+/// Cancel-safe during the IMAP `LIST` fetch (discarding any poisoned
+/// socket); once the SQLite upsert begins, it completes atomically.
 ///
 /// # Errors
 ///

@@ -136,6 +136,12 @@ pub struct ArticleDeleteReport {
 /// the destination copy **before** removing the source row and
 /// queuing source `sync_oplog` removal.
 ///
+/// # Cancellation
+///
+/// Destination durability precedes source removal: dropping mid-move
+/// before source removal leaves every already-written destination
+/// copy intact without deleting the source article.
+///
 /// # Errors
 ///
 /// Returns [`SyncError::ReadOnlyServer`] if either source or
@@ -161,6 +167,12 @@ pub async fn execute_article_move(
 
 /// Copy (or crosspost when `crosspost == true`) `aids` from `src_gid`
 /// to `dst_group_spec` (`B c` / `B B`).
+///
+/// # Cancellation
+///
+/// Dropping mid-batch stops copying remaining articles; articles
+/// already committed to the destination group remain consistent and
+/// source rows are never modified.
 ///
 /// # Errors
 ///
@@ -191,6 +203,12 @@ pub async fn execute_article_copy(
 /// Removes local rows immediately so Summary updates in milliseconds
 /// and enqueues asynchronous `sync_oplog` deletion (`trash-flag` or
 /// `unlink` on Maildir; `\Deleted` + `UID EXPUNGE` on IMAP).
+///
+/// # Cancellation
+///
+/// Dropping before the blocking SQLite commit leaves source rows
+/// untouched; once submitted, local removal and `sync_oplog`
+/// insertion commit atomically.
 ///
 /// # Errors
 ///
@@ -297,6 +315,12 @@ pub async fn execute_article_delete(
 
 /// Import raw RFC 5322 bytes into writable destination group
 /// `dst_gid` (`B i` from file or `B I` from compose buffer).
+///
+/// # Cancellation
+///
+/// Dropping before the blocking delivery/SQLite commit aborts
+/// cleanly; once the blocking write starts, payload persistence and
+/// SQLite attach complete together.
 ///
 /// # Errors
 ///

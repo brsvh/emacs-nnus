@@ -56,6 +56,12 @@ pub struct MailExpiryReport {
 /// and `maildir` groups whose effective Agent category configures
 /// `mail_expiry_target`.
 ///
+/// # Cancellation
+///
+/// Dropping the future stops processing remaining candidate groups;
+/// any group already processed retains destination-before-source
+/// crash consistency via `sync_oplog`.
+///
 /// # Errors
 ///
 /// Returns [`SyncError`] on SQLite, storage, or transfer failure.

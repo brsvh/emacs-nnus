@@ -79,6 +79,11 @@ impl ImapConn<ReadWrite> {
     /// Select `mailbox` read-write via `SELECT`, optionally passing
     /// `CONDSTORE` or `QRESYNC` parameters.
     ///
+    /// # Cancellation
+    ///
+    /// Dropping the future mid-response leaves [`Self::is_poisoned`]
+    /// set so pooled callers close and discard the socket.
+    ///
     /// # Errors
     ///
     /// Returns [`ImapError`] on malformed name, I/O, or rejection.
@@ -131,6 +136,12 @@ impl ImapConn<ReadWrite> {
     /// Returns any UIDs reported in `[MODIFIED <uidset>]` so the
     /// caller can perform conflict resolution without failing the
     /// whole batch.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping mid-response leaves [`Self::is_poisoned`] set so the
+    /// socket is discarded rather than reused; any `UID STORE`
+    /// already transmitted may still take effect on the server.
     ///
     /// # Errors
     ///
@@ -202,6 +213,12 @@ impl ImapConn<ReadWrite> {
     /// Copy `uids` from the selected mailbox to `dest_mailbox` via
     /// `UID COPY`.
     ///
+    /// # Cancellation
+    ///
+    /// Dropping mid-response leaves [`Self::is_poisoned`] set so the
+    /// socket is discarded; an already-sent `UID COPY` may still
+    /// complete on the server.
+    ///
     /// # Errors
     ///
     /// Returns [`ImapError`] on malformed destination, I/O, or
@@ -255,6 +272,13 @@ impl ImapConn<ReadWrite> {
     /// using RFC 6851 `UID MOVE` when advertised or falling back to
     /// `UID COPY` + `UID STORE +FLAGS.SILENT (\Deleted)` + `UID
     /// EXPUNGE` (or `EXPUNGE`).
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping mid-operation leaves [`Self::is_poisoned`] set so the
+    /// socket is closed; in non-`MOVE` fallback mode, cancellation
+    /// after `UID COPY` can leave a copy in `dest_mailbox` until the
+    /// caller retries.
     ///
     /// # Errors
     ///
@@ -322,6 +346,12 @@ impl ImapConn<ReadWrite> {
     /// Expunge specific `\Deleted` `uids` using RFC 4315 `UID
     /// EXPUNGE` when advertised, falling back to `EXPUNGE`.
     ///
+    /// # Cancellation
+    ///
+    /// Dropping mid-response leaves [`Self::is_poisoned`] set so the
+    /// socket is discarded; an already-transmitted expunge may still
+    /// complete on the server.
+    ///
     /// # Errors
     ///
     /// Returns [`ImapError`] on I/O or server rejection.
@@ -366,6 +396,12 @@ impl ImapConn<ReadWrite> {
     /// Permanently remove all `\Deleted` messages from the selected
     /// mailbox via `EXPUNGE`.
     ///
+    /// # Cancellation
+    ///
+    /// Dropping mid-response leaves [`Self::is_poisoned`] set so the
+    /// socket is discarded; an already-transmitted `EXPUNGE` may
+    /// still complete on the server.
+    ///
     /// # Errors
     ///
     /// Returns [`ImapError`] on I/O or server rejection.
@@ -397,6 +433,12 @@ impl ImapConn<ReadWrite> {
 
     /// Append a raw RFC 5322 message into `mailbox` with optional
     /// initial `flags` via RFC 3501 `APPEND`.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping mid-upload or mid-reply leaves [`Self::is_poisoned`]
+    /// set so the socket is closed rather than reused with a partial
+    /// literal stream.
     ///
     /// # Errors
     ///
@@ -482,6 +524,11 @@ impl ImapConn<ReadWrite> {
 
     /// Create a new mailbox on the upstream server via `CREATE`.
     ///
+    /// # Cancellation
+    ///
+    /// Dropping mid-response leaves [`Self::is_poisoned`] set so the
+    /// socket is discarded cleanly.
+    ///
     /// # Errors
     ///
     /// Returns [`ImapError`] on malformed name, I/O, or rejection.
@@ -496,6 +543,11 @@ impl ImapConn<ReadWrite> {
 
     /// Rename `old_name` to `new_name` on the upstream server via
     /// `RENAME`.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping mid-response leaves [`Self::is_poisoned`] set so the
+    /// socket is discarded cleanly.
     ///
     /// # Errors
     ///
@@ -516,6 +568,12 @@ impl ImapConn<ReadWrite> {
 
     /// Permanently delete `mailbox` on the upstream server via
     /// `DELETE`.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping mid-response leaves [`Self::is_poisoned`] set so the
+    /// socket is discarded; an already-sent `DELETE` may still
+    /// execute on the server.
     ///
     /// # Errors
     ///

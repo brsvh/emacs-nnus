@@ -84,6 +84,12 @@ pub struct GroupExpungeOutcome {
 /// Rejects `nntp`, `rss`, `smtp`, `read_only = true` servers, and
 /// collisions with reserved `local` system groups (`drafts`/`queue`).
 ///
+/// # Cancellation
+///
+/// Dropping mid-IMAP `CREATE` discards the pooled socket; if the
+/// server already processed `CREATE`, the next active-list sync
+/// discovers the mailbox cleanly.
+///
 /// # Errors
 ///
 /// Returns [`SyncError::ReadOnlyServer`] for non-writable servers or
@@ -230,6 +236,11 @@ pub async fn create_writable_group(
 
 /// Rename a writable folder/mailbox/archive group (`G r`).
 ///
+/// # Cancellation
+///
+/// Dropping mid-IMAP `RENAME` discards the pooled socket; local
+/// SQLite rename runs only after the backend rename succeeds.
+///
 /// # Errors
 ///
 /// Returns [`SyncError::ReadOnlyServer`] for non-writable servers or
@@ -342,6 +353,11 @@ pub async fn rename_writable_group(
 /// refuses `nntp`, `rss`, `read_only = true`, and built-in
 /// `drafts`/`queue` groups.
 ///
+/// # Cancellation
+///
+/// Dropping mid-IMAP `DELETE` discards the pooled socket; SQLite
+/// cascade deletion runs only after the backend deletion returns.
+///
 /// # Errors
 ///
 /// Returns [`SyncError::ReadOnlyServer`],
@@ -440,6 +456,12 @@ pub async fn delete_writable_group(
 ///
 /// On Maildir, unlinks `:2,...T` files and updates folder `mtime`s.
 /// On IMAP, selects the mailbox and executes `EXPUNGE`.
+///
+/// # Cancellation
+///
+/// Dropping mid-IMAP `EXPUNGE` discards the pooled socket; on
+/// Maildir, the blocking unlink pass runs to completion before
+/// updating folder `mtime`s.
 ///
 /// # Errors
 ///

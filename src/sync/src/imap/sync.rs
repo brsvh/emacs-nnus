@@ -709,6 +709,12 @@ fn header_to_store_message(
 /// Synchronize one mailbox or all subscribed mailboxes of an IMAP
 /// server (auto-discovering mailboxes via `LIST` on cold start).
 ///
+/// # Cancellation
+///
+/// Dropping the future aborts awaiting IMAP network I/O and discards
+/// any in-flight pooled connection; mailboxes already committed in
+/// SQLite remain consistent.
+///
 /// # Errors
 ///
 /// Returns [`SyncError`] on network, protocol, or store failure.

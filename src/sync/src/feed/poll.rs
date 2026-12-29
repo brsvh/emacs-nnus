@@ -145,6 +145,11 @@ enum PreparedOutcome {
 /// `next_fetch` scheduling while still using conditional `ETag` /
 /// `Last-Modified` validators).
 ///
+/// # Cancellation
+///
+/// Cancel-safe during HTTP/file fetch; once the blocking SQLite/pack
+/// commit phase begins, the active transaction runs to completion.
+///
 /// # Errors
 ///
 /// Returns [`SyncError`] if the group is missing or fetching/parsing
@@ -180,6 +185,12 @@ pub async fn poll_feed_group(
 /// Poll multiple feed groups using bounded async concurrency for
 /// network/file I/O and a single shared [`CachePackRoller`] flush
 /// for all newly added or updated entries.
+///
+/// # Cancellation
+///
+/// Dropping the future aborts all in-flight HTTP fetch tasks in the
+/// internal `JoinSet`; once the blocking pack/SQLite commit phase is
+/// entered, that atomic batch finishes cleanly.
 pub async fn poll_feeds_concurrent(
     writer: &StoreWriter,
     reader_pool: &StoreReaderPool,

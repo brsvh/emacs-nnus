@@ -265,6 +265,12 @@ pub async fn drain_pending_oplog(
 
 /// Drain pending `sync_oplog` entries for one `group_id`.
 ///
+/// # Cancellation
+///
+/// Dropping the future aborts remaining micro-batches and discards
+/// any in-flight pooled IMAP socket; claimed rows left `InFlight`
+/// reset to `Pending` automatically on next startup recovery.
+///
 /// # Errors
 ///
 /// Returns [`SyncError`] on fatal SQLite error.

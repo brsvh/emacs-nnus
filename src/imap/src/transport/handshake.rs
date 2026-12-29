@@ -56,6 +56,11 @@ impl ImapConn<ReadOnly> {
     /// 5. Optional post-auth RFC 4978 `COMPRESS DEFLATE`;
     /// 6. Optional `ENABLE QRESYNC` / `ENABLE CONDSTORE`.
     ///
+    /// # Cancellation
+    ///
+    /// Cancel-safe: dropping the future aborts the handshake and
+    /// immediately closes the in-progress TCP/TLS socket.
+    ///
     /// # Errors
     ///
     /// Returns [`ImapError`] on connect, TLS, authentication,
@@ -77,6 +82,11 @@ impl ImapConn<ReadWrite> {
     /// `COMPRESS=DEFLATE`, and `ENABLE QRESYNC`/`CONDSTORE`
     /// negotiation sequence as
     /// [`ImapConn::connect_readonly_configured`].
+    ///
+    /// # Cancellation
+    ///
+    /// Cancel-safe: dropping the future aborts the handshake and
+    /// immediately closes the in-progress TCP/TLS socket.
     ///
     /// # Errors
     ///

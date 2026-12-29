@@ -34,6 +34,12 @@ use crate::{ImapError, Mode};
 impl<M: Mode> ImapConn<M> {
     /// Query `CAPABILITY` and refresh [`Self::capabilities`].
     ///
+    /// # Cancellation
+    ///
+    /// Dropping the future before the tagged reply arrives leaves
+    /// [`Self::is_poisoned`] set so pooled callers discard the socket
+    /// instead of reusing a desynchronized stream.
+    ///
     /// # Errors
     ///
     /// Returns [`ImapError`] on I/O, timeout, or protocol failure.
@@ -63,6 +69,11 @@ impl<M: Mode> ImapConn<M> {
 
     /// Enumerate selectable and container mailboxes via `LIST "" "*"`
     /// (with RFC 5819 `RETURN (STATUS ...)` when advertised).
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the future mid-response leaves [`Self::is_poisoned`]
+    /// set so pooled callers close and replace the socket.
     ///
     /// # Errors
     ///
@@ -138,6 +149,11 @@ impl<M: Mode> ImapConn<M> {
     /// Fetch `STATUS` counters for a single mailbox without
     /// selecting it.
     ///
+    /// # Cancellation
+    ///
+    /// Dropping the future mid-response leaves [`Self::is_poisoned`]
+    /// set so pooled callers close and replace the socket.
+    ///
     /// # Errors
     ///
     /// Returns [`ImapError`] on malformed name, I/O, or protocol
@@ -184,6 +200,11 @@ impl<M: Mode> ImapConn<M> {
     /// Open `mailbox` strictly read-only via `EXAMINE` (never
     /// `SELECT`), optionally supplying `CONDSTORE` or `QRESYNC`
     /// parameters.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the future mid-response leaves [`Self::is_poisoned`]
+    /// set so pooled callers close and replace the socket.
     ///
     /// # Errors
     ///
@@ -244,6 +265,12 @@ impl<M: Mode> ImapConn<M> {
     /// `uid_range_spec` (e.g. `"1:1000"` or `"101:*"`).
     ///
     /// Strictly uses `BODY.PEEK[...]` so `\Seen` is never modified.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the future mid-response or mid-literal leaves
+    /// [`Self::is_poisoned`] set so pooled callers discard the socket
+    /// cleanly without leaking partial literals.
     ///
     /// # Errors
     ///
@@ -308,6 +335,11 @@ impl<M: Mode> ImapConn<M> {
     /// Fetch flag and optional `MODSEQ` / `X-GM-LABELS` updates for
     /// `uid_range_spec`, optionally filtered by RFC 7162
     /// `(CHANGEDSINCE <modseq>)`.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the future mid-response leaves [`Self::is_poisoned`]
+    /// set so pooled callers discard the socket cleanly.
     ///
     /// # Errors
     ///
@@ -375,6 +407,12 @@ impl<M: Mode> ImapConn<M> {
     /// `UID FETCH <set> (UID BODY.PEEK[])` so `\Seen` is never
     /// altered.
     ///
+    /// # Cancellation
+    ///
+    /// Dropping the future mid-literal leaves [`Self::is_poisoned`]
+    /// set so pooled callers close the socket rather than reusing a
+    /// partially consumed stream.
+    ///
     /// # Errors
     ///
     /// Returns [`ImapError`] on I/O, timeout, or protocol error.
@@ -420,6 +458,11 @@ impl<M: Mode> ImapConn<M> {
     /// Return all live UIDs in the currently examined mailbox via
     /// `UID SEARCH ALL`.
     ///
+    /// # Cancellation
+    ///
+    /// Dropping the future mid-response leaves [`Self::is_poisoned`]
+    /// set so pooled callers discard the socket cleanly.
+    ///
     /// # Errors
     ///
     /// Returns [`ImapError`] on I/O, timeout, or protocol error.
@@ -457,6 +500,11 @@ impl<M: Mode> ImapConn<M> {
 
     /// Search the currently examined mailbox for a specific
     /// `Message-ID` header value via `UID SEARCH HEADER MESSAGE-ID`.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping the future mid-response leaves [`Self::is_poisoned`]
+    /// set so pooled callers discard the socket cleanly.
     ///
     /// # Errors
     ///
@@ -498,6 +546,11 @@ impl<M: Mode> ImapConn<M> {
 
     /// Send a lightweight `NOOP` heartbeat.
     ///
+    /// # Cancellation
+    ///
+    /// Dropping the future mid-response leaves [`Self::is_poisoned`]
+    /// set so pooled callers discard the socket cleanly.
+    ///
     /// # Errors
     ///
     /// Returns [`ImapError`] on I/O, timeout, or protocol error.
@@ -523,6 +576,11 @@ impl<M: Mode> ImapConn<M> {
     }
 
     /// Send `LOGOUT` and mark the connection closed.
+    ///
+    /// # Cancellation
+    ///
+    /// Cancel-safe: `self` is consumed by value, so dropping the
+    /// future closes the underlying socket immediately.
     ///
     /// # Errors
     ///

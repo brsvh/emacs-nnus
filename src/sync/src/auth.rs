@@ -221,6 +221,12 @@ impl CredentialCache {
     /// Resolve credentials for `server`, bypassing or reusing the
     /// single-flight cache.
     ///
+    /// # Cancellation
+    ///
+    /// Cancel-safe: dropping the future releases the per-server async
+    /// mutex and terminates any in-flight external credential child
+    /// process via `kill_on_drop`.
+    ///
     /// # Errors
     ///
     /// Returns [`AuthError`] if no auth is configured, file rules are
@@ -262,6 +268,11 @@ impl CredentialCache {
 
     /// Invalidate cached credentials for `server` if the stored
     /// generation still equals `failed_generation`.
+    ///
+    /// # Cancellation
+    ///
+    /// Cancel-safe: dropping the future before acquiring the server
+    /// slot lock leaves cached credentials unchanged.
     pub async fn invalidate_server(
         &self,
         server: &str,
@@ -283,6 +294,11 @@ impl CredentialCache {
 
     /// Probe credential resolution for `server` and return a redacted
     /// diagnostic report (never exposes passwords or account names).
+    ///
+    /// # Cancellation
+    ///
+    /// Cancel-safe: dropping the future cancels any in-flight
+    /// provider lookup without mutating the credential cache.
     pub async fn check_server(
         &self,
         server: &str,

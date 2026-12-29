@@ -117,6 +117,12 @@ pub async fn download_imap_article(
 /// `Pool::Cache` with `fdatasync` before committing `loc` and
 /// `body_h` into SQLite.
 ///
+/// # Cancellation
+///
+/// Dropping the future between chunks poisons and discards any active
+/// pooled IMAP socket; previously flushed chunks remain safely
+/// committed in SQLite.
+///
 /// # Errors
 ///
 /// Returns [`SyncError`] on network, packfile, or store failure.

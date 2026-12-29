@@ -145,6 +145,11 @@ impl ImapPool {
 
     /// Force a brand-new connection (skipping idle reuse).
     ///
+    /// # Cancellation
+    ///
+    /// Cancel-safe: dropping the future releases the semaphore permit
+    /// and closes any partially established socket.
+    ///
     /// # Errors
     ///
     /// Returns [`ImapError`] if acquiring a permit or opening a
@@ -408,6 +413,12 @@ impl ImapRwPool {
 
     /// Acquire a pooled writable IMAP connection.
     ///
+    /// # Cancellation
+    ///
+    /// Cancel-safe: dropping the future releases the semaphore permit
+    /// and closes any partially established socket without returning
+    /// it to the pool.
+    ///
     /// # Errors
     ///
     /// Returns [`ImapError`] on semaphore or connection failure.
@@ -418,6 +429,11 @@ impl ImapRwPool {
     }
 
     /// Force a brand-new writable IMAP connection.
+    ///
+    /// # Cancellation
+    ///
+    /// Cancel-safe: dropping the future releases the semaphore permit
+    /// and closes any partially established socket.
     ///
     /// # Errors
     ///
@@ -459,6 +475,12 @@ impl ImapRwPool {
 
     /// Run a writable IMAP operation with 1-shot retry on stale
     /// disconnect.
+    ///
+    /// # Cancellation
+    ///
+    /// Cancel-safe at the pool layer: dropping mid-operation triggers
+    /// [`PooledImapRwConn`]'s `Drop` guard, closing poisoned sockets
+    /// instead of returning them to the idle pool.
     ///
     /// # Errors
     ///
