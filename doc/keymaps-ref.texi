@@ -80,12 +80,33 @@ Flat top-level TextUI block-widget reader (@samp{*nnus-article*}),
 soft prose wrapping, verbatim diff and code blocks, declarative
 washing toggles (@kbd{W *}), and Summary key delegation.
 
+@item nnus-summary-core.el
+@cindex nnus-summary-core.el
+Core Summary state, declarative column layout, sticky four-zone
+@code{header-line-format}, pre-cached @code{mime_class} badge
+rendering, three-window prefetch cache, and shared view and mark
+@acronym{RPC} primitives.
+
+@item nnus-summary-marks.el
+@cindex nnus-summary-marks.el
+Summary marking commands (@kbd{d}, @kbd{!}, @kbd{?}, @kbd{E},
+@kbd{M-u}), the 25-command @kbd{M M} precision marking matrix,
+Process/Prefix batching (@kbd{#}, @kbd{M-&}, @kbd{&}), and catch-up
+commands (@kbd{c}, @kbd{Z *}).
+
+@item nnus-summary-ops.el
+@cindex nnus-summary-ops.el
+Summary limiting (@kbd{/ *}), thread folding and rethreading
+(@kbd{T *}), sorting (@kbd{C-c C-s *}), saving and piping (@kbd{O *},
+@kbd{X m}), persistence (@kbd{*}), Agent controls (@kbd{J *}), and
+writable backend mail operations (@kbd{B *}).
+
 @item nnus-summary.el
 @cindex nnus-summary.el
-Anchored virtual-scrolling Summary buffer (@samp{*nnus-summary*}),
-three-window prefetch cache, marks and Process/Prefix (@kbd{#}),
-limit stack (@kbd{/ *}), folding and sorting (@kbd{T *},
-@kbd{C-c C-s *}), and referral.
+Top-level Summary entry points (@samp{*nnus-summary*} and search
+views), article selection and reading orchestration, ancestor and
+thread referral (@kbd{^}, @kbd{A *}), daemon event dispatch, keymaps,
+and @code{nnus-summary-mode}.
 
 @item nnus-group.el
 @cindex nnus-group.el

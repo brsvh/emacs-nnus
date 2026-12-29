@@ -20,6 +20,9 @@ dist_lisp_LISP = \
 	lisp/nnus-render.el \
 	lisp/nnus-search.el \
 	lisp/nnus-server.el \
+	lisp/nnus-summary-core.el \
+	lisp/nnus-summary-marks.el \
+	lisp/nnus-summary-ops.el \
 	lisp/nnus-summary.el \
 	lisp/nnus-topic.el \
 	lisp/nnus-util.el \

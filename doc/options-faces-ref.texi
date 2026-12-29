@@ -235,11 +235,35 @@ Default: @code{focused}.  Group: @code{nnus-server}.
 
 @subheading Summary Buffer Options
 
+@defopt nnus-summary-author-style
+Author display style for @samp{*nnus-summary*} rows.  Value
+@code{name-or-address} prints the @acronym{RFC} 5322 display name
+when present and the email address otherwise; @code{name-only}
+shortens bare addresses to their local part; @code{address-only}
+always prints the email address.  Invalid symbols signal
+@code{user-error} via @code{:set}.
+
+Default: @code{name-or-address}.  Group: @code{nnus-summary}.
+@end defopt
+
 @defopt nnus-summary-auto-select-first
 When non-@code{nil}, entering a group with @kbd{@key{SPC}} opens and
 displays the first unread article automatically.
 
 Default: @code{t}.  Type: boolean.  Group: @code{nnus-summary}.
+@end defopt
+
+@defopt nnus-summary-columns
+Declarative column layout for @samp{*nnus-summary*}.  Preset
+@code{modern} renders marks, smart dates, author, and subject with
+inline @code{mime_class} badges.  Preset @code{classic} renders marks,
+@acronym{ISO} dates, line count, author, and subject.  Custom lists
+accept column keys (@code{marks}, @code{date}, @code{lines},
+@code{score}, @code{author}, @code{badges}, @code{subject}) or
+@code{(KEY . PLIST)} specifications.  Invalid layouts signal
+@code{user-error} via @code{:set}.
+
+Default: @code{modern}.  Group: @code{nnus-summary}.
 @end defopt
 
 @defopt nnus-summary-confirm-catchup
@@ -252,10 +276,23 @@ Default: @code{t}.  Type: boolean.  Group: @code{nnus-summary}.
 
 @defopt nnus-summary-date-format
 Time format string passed to @code{format-time-string} when rendering
-the date column in @samp{*nnus-summary*}.
+the date column in @samp{*nnus-summary*} under @code{classic} layout
+or when @code{nnus-summary-date-style} is @code{custom}.
 
 Default: @code{"%Y-%m-%d"}.  Type: string.  Group:
 @code{nnus-summary}.
+@end defopt
+
+@defopt nnus-summary-date-style
+Date formatting style for @samp{*nnus-summary*} rows.  Value
+@code{smart} prints @samp{HH:MM} for today, @samp{Mon DD} for the
+current year, and @samp{YYYY-MM-DD} for older years; @code{relative}
+prints compact ages (@samp{5m}, @samp{3h}, @samp{4d}); @code{iso}
+prints @samp{YYYY-MM-DD}; @code{custom} honors
+@code{nnus-summary-date-format}.  Invalid symbols signal
+@code{user-error} via @code{:set}.
+
+Default: @code{smart}.  Group: @code{nnus-summary}.
 @end defopt
 
 @defopt nnus-summary-default-mode
@@ -375,6 +412,27 @@ thread replies instead of limiting to the current group.  Prefix
 argument @kbd{C-u A T} toggles this setting for one invocation.
 
 Default: @code{nil}.  Type: boolean.  Group: @code{nnus-summary}.
+@end defopt
+
+@defopt nnus-summary-scroll-margin
+Number of context rows kept visible above or below point during line
+motion in @samp{*nnus-summary*}.  Set to @code{0} to scroll only when
+point reaches the window edge.  Must be an integer @code{>= 0};
+negative values signal @code{user-error} via @code{:set}.
+
+Default: @code{2} rows.  Type: integer (@code{>= 0}).  Group:
+@code{nnus-summary}.
+@end defopt
+
+@defopt nnus-summary-thread-guide-style
+Thread tree guide style for @samp{*nnus-summary*} rows.  Value
+@code{auto} selects Unicode box-drawing guides on graphical frames
+and @acronym{ASCII} guides on terminals; @code{unicode} and
+@code{ascii} force their respective styles; @code{compact} narrows
+indentation for tight windows.  Invalid symbols signal
+@code{user-error} via @code{:set}.
+
+Default: @code{auto}.  Group: @code{nnus-summary}.
 @end defopt
 
 @subheading Article Display Options

@@ -400,16 +400,16 @@
             (with-current-buffer sbuf
               ;; 1st `SPC` selects row 0 (aid 101).
               (nnus-summary-next-page)
-              (should (= nnus-summary--current-article 101))
-              (should (= nnus-summary--unread 2))
+              (should (= nnus-summary-current-article 101))
+              (should (= nnus-summary-unread 2))
               ;; 2nd `SPC` at end of short body advances to unread 102.
               (nnus-summary-next-page)
-              (should (= nnus-summary--current-article 102))
+              (should (= nnus-summary-current-article 102))
               ;; `l` returns to 101; `G o` pops back cleanly.
               (nnus-summary-goto-last-article)
-              (should (= nnus-summary--current-article 101))
+              (should (= nnus-summary-current-article 101))
               (nnus-summary-pop-article 1)
-              (should (= nnus-summary--current-article 102))
+              (should (= nnus-summary-current-article 102))
               ;; `t` toggles full headers (`Message-ID` appears).
               (nnus-summary-toggle-header)
               (with-current-buffer (get-buffer nnus-article-buffer-name)
@@ -419,7 +419,7 @@
               (nnus-summary-beginning-of-buffer)
               (let ((nnus-ipc-remote-wait-policy 'wait-explicit))
                 (nnus-summary-search-article-forward "MAGIC-TOKEN"))
-              (should (= nnus-summary--current-article 102))
+              (should (= nnus-summary-current-article 102))
               ;; Cold article 103 uses non-blocking async; switching
               ;; back to 101 discards stale 103 callback render.
               (nnus-summary-next-line 1)
@@ -430,7 +430,7 @@
                 (should (search-forward "Fetching article 103" nil t)))
               (nnus-summary-beginning-of-buffer)
               (nnus-summary-select-article)
-              (should (= nnus-summary--current-article 101))
+              (should (= nnus-summary-current-article 101))
               ;; Deliver stale async reply for 103: must NOT overwrite
               ;; displayed aid 101!
               (let ((cb (cdr (car async-cbs)))
@@ -593,7 +593,7 @@
                 (with-current-buffer sbuf
                   ;; Select #1 (fetches from loopback NNTP & marks read).
                   (nnus-summary-next-page)
-                  (should (= nnus-summary--unread 2))
+                  (should (= nnus-summary-unread 2))
                   (with-current-buffer
                       (get-buffer nnus-article-buffer-name)
                     (goto-char (point-min))
@@ -610,14 +610,14 @@
                     (should (search-forward "X-Extra-Test" nil t)))
                   ;; `SPC' advances to ticked #2, keeping tick + unread.
                   (nnus-summary-next-page)
-                  (should (= nnus-summary--unread 2))
-                  (let ((r2 (nnus-summary--row-at-point)))
-                    (should (/= (logand (nnus-summary--row-mflags r2)
+                  (should (= nnus-summary-unread 2))
+                  (let ((r2 (nnus-summary-row-at-point)))
+                    (should (/= (logand (nnus-summary-row-mflags r2)
                                         nnus-mflag-ticked)
                                 0)))
                   ;; `SPC' advances to #3 and caches it.
                   (nnus-summary-next-page)
-                  (should (= nnus-summary--unread 1))
+                  (should (= nnus-summary-unread 1))
                   ;; Hot-cache `SPC' cruise timing (#1 -> #3 <= 30 ms).
                   (nnus-summary-beginning-of-buffer)
                   (let ((t0 (float-time)))
@@ -1299,9 +1299,9 @@
                                    "\n>From line in body"
                                    (buffer-string))))
                         ;; Saved secondary mark `S' is now set in Summary.
-                        (let ((row (nnus-summary--row-at-point)))
+                        (let ((row (nnus-summary-row-at-point)))
                           (should (/= (logand
-                                       (nnus-summary--row-mflags row)
+                                       (nnus-summary-row-mflags row)
                                        nnus-mflag-saved)
                                       0)))
                         (nnus-summary-write-article-file nil rf)
@@ -1407,7 +1407,7 @@
   (let ((deadline (+ (float-time) (or timeout 5.0))))
     (while (and (< (float-time) deadline)
                 (buffer-live-p sbuf)
-                (buffer-local-value 'nnus-summary--refer-pending sbuf))
+                (buffer-local-value 'nnus-summary-refer-pending sbuf))
       (accept-process-output nil 0.02)
       (sleep-for 0.01))
     ;; Also pump async `article.get' display if an article is loading.
@@ -1600,7 +1600,7 @@
                                                :sync t)))
                   (with-current-buffer sbuf
                     ;; Initially unread view shows leaf (1) and rep1 (3).
-                    (should (= nnus-summary--total 2))
+                    (should (= nnus-summary-total 2))
                     ;; 1. `-2 ^' on leaf jumps straight to grandparent,
                     ;;    never fetching `<parent@lab.test>'.
                     (nnus-summary-goto-subject 1)
@@ -1628,28 +1628,28 @@
                     ;; 3. `A R' on leaf fetches `<parent@lab.test>' and
                     ;;    keeps point on leaf.
                     (nnus-summary-goto-subject 1)
-                    (let ((leaf-aid (nnus-summary--aid-at-point)))
+                    (let ((leaf-aid (nnus-summary-aid-at-point)))
                       (nnus-summary-refer-references)
                       (nnus-article-tests--wait-refer sbuf)
                       (should (member "<parent@lab.test>"
                                       requested-mids))
-                      (should (eql (nnus-summary--aid-at-point)
+                      (should (eql (nnus-summary-aid-at-point)
                                    leaf-aid)))
                     ;; 4. `A T' on rep1 pulls read `<t-root>' locally
                     ;;    without cross-group `<t-rep2>'; `C-u A T'
                     ;;    pulls cross-group `<t-rep2>'.
                     (nnus-summary-goto-subject 3)
-                    (let ((rep1-aid (nnus-summary--aid-at-point))
-                          (tot-before nnus-summary--total))
+                    (let ((rep1-aid (nnus-summary-aid-at-point))
+                          (tot-before nnus-summary-total))
                       (nnus-summary-refer-thread nil)
-                      (should (> nnus-summary--total tot-before))
-                      (should (eql (nnus-summary--aid-at-point)
+                      (should (> nnus-summary-total tot-before))
+                      (should (eql (nnus-summary-aid-at-point)
                                    rep1-aid))
-                      (let ((tot-grp nnus-summary--total))
+                      (let ((tot-grp nnus-summary-total))
                         (nnus-summary-refer-thread '(4))
-                        (should (= nnus-summary--total
+                        (should (= nnus-summary-total
                                    (1+ tot-grp)))
-                        (should (eql (nnus-summary--aid-at-point)
+                        (should (eql (nnus-summary-aid-at-point)
                                      rep1-aid))))
                     ;; 5. `M-^' and `j <mid>' fetch/select external ID.
                     (nnus-summary-refer-article "ext-only@lab.test")
@@ -1675,7 +1675,7 @@
                                       requested-mids))
                       (nnus-summary-refer-article
                        "<missing-430@lab.test>")
-                      (should-not nnus-summary--refer-pending)
+                      (should-not nnus-summary-refer-pending)
                       (should (= (length requested-mids)
                                  cnt-after-first))))
                   (nnus-summary-exit)))

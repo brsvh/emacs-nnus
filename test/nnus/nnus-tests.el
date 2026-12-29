@@ -110,7 +110,7 @@
       (let ((nnus-summary-end-of-article-action action)
             (nnus-summary-goto-unread goto)
             (picked nil))
-        (cl-letf (((symbol-function 'nnus-summary--aid-at-point)
+        (cl-letf (((symbol-function 'nnus-summary-aid-at-point)
                    (lambda () 42))
                   ((symbol-function
                     'nnus-summary--article-showing-current-p)

@@ -63,14 +63,14 @@ TEARDOWN is non-nil, call TEARDOWN after each timed run."
     (nth 1 (sort samples #'<))))
 
 (defun nnus-frame-bench--wait-summary (buf timeout)
-  "Wait up to TIMEOUT seconds for `nnus-summary--view' in BUF."
+  "Wait up to TIMEOUT seconds for `nnus-summary-view' in BUF."
   (let ((deadline (+ (float-time) timeout)))
     (while (and (buffer-live-p buf)
-                (null (buffer-local-value 'nnus-summary--view buf))
+                (null (buffer-local-value 'nnus-summary-view buf))
                 (< (float-time) deadline))
       (accept-process-output nil 0.02))
     (unless (and (buffer-live-p buf)
-                 (buffer-local-value 'nnus-summary--view buf))
+                 (buffer-local-value 'nnus-summary-view buf))
       (error "Timed out waiting for Summary view"))))
 
 (defun nnus-frame-bench-run ()

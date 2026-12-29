@@ -29,7 +29,7 @@
 (require 'cl-lib)
 (require 'subr-x)
 
-(defvar nnus-summary--view)
+(defvar nnus-summary-view)
 
 (defun nnus-test-find-nnusd ()
   "Return executable `NNUSD_BIN' path when runnable, else nil."
@@ -109,14 +109,14 @@ Return the live daemon process once SOCK accepts connections."
       (delete-process daemon))))
 
 (defun nnus-test-wait-summary-open (buf &optional timeout)
-  "Wait up to TIMEOUT seconds for `nnus-summary--view' in BUF."
+  "Wait up to TIMEOUT seconds for `nnus-summary-view' in BUF."
   (let ((deadline (+ (float-time) (or timeout 2.0))))
     (while (and (buffer-live-p buf)
-                (null (buffer-local-value 'nnus-summary--view buf))
+                (null (buffer-local-value 'nnus-summary-view buf))
                 (< (float-time) deadline))
       (accept-process-output nil 0.02))
     (and (buffer-live-p buf)
-         (buffer-local-value 'nnus-summary--view buf))))
+         (buffer-local-value 'nnus-summary-view buf))))
 
 (defun nnus-test-wait-pipe-done (proc &optional timeout)
   "Wait up to TIMEOUT seconds for asynchronous pipe PROC to finish."

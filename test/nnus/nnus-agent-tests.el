@@ -223,35 +223,35 @@
               ;; 3. Summary Agent marks (`@', `J #', `J M-#', `J c'),
               ;;    `T E', and `B e' / `B C-M-e'.
               (with-current-buffer sbuf
-                (should (= nnus-summary--total 4))
+                (should (= nnus-summary-total 4))
                 ;; `@' toggles downloadable `%` on row 0 and steps.
                 (nnus-agent-toggle-mark 1)
-                (should (/= (logand (nnus-summary--row-mflags
-                                     (aref nnus-summary--rows 0))
+                (should (/= (logand (nnus-summary-row-mflags
+                                     (aref nnus-summary-rows 0))
                                     nnus-mflag-downloadable)
                             0))
                 ;; `J #' marks row 1 downloadable; `J M-#' clears it.
                 (nnus-agent-mark-article 1)
-                (should (/= (logand (nnus-summary--row-mflags
-                                     (aref nnus-summary--rows 1))
+                (should (/= (logand (nnus-summary-row-mflags
+                                     (aref nnus-summary-rows 1))
                                     nnus-mflag-downloadable)
                             0))
                 (nnus-summary-previous-line 1)
                 (nnus-agent-unmark-article 1)
-                (should (= (logand (nnus-summary--row-mflags
-                                    (aref nnus-summary--rows 1))
+                (should (= (logand (nnus-summary-row-mflags
+                                    (aref nnus-summary-rows 1))
                                    nnus-mflag-downloadable)
                            0))
                 ;; `J c' marks unhandled articles (rows 1..3) read,
                 ;; sparing downloadable row 0!
                 (let ((caught (nnus-agent-catchup)))
                   (should (= caught 3))
-                  (should (= nnus-summary--unread 1)))
+                  (should (= nnus-summary-unread 1)))
                 ;; `T E' marks thread (rows 0..1) expirable.
                 (nnus-summary-beginning-of-buffer)
                 (should (= (nnus-summary-expire-thread) 2))
-                (should (/= (logand (nnus-summary--row-mflags
-                                     (aref nnus-summary--rows 0))
+                (should (/= (logand (nnus-summary-row-mflags
+                                     (aref nnus-summary-rows 0))
                                     nnus-mflag-expirable)
                             0))
                 ;; `B e' and `B C-M-e' return jobs cleanly.

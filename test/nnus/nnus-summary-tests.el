@@ -216,7 +216,7 @@
                                (anc
                                 (or (cl-position
                                      anc all-rows
-                                     :key #'nnus-summary--row-aid)
+                                     :key #'nnus-summary-row-aid)
                                     0))
                                ((equal at "last") (1- total))
                                (t 0)))
@@ -225,7 +225,7 @@
                              (sub (cl-subseq all-rows start end))
                              (guides (make-vector (length sub) "")))
                         (cons (list :snap req-snap
-                                    :anchor (nnus-summary--row-aid
+                                    :anchor (nnus-summary-row-aid
                                              (aref all-rows idx))
                                     :index idx
                                     :start_index start
@@ -239,11 +239,11 @@
                            (dir (or (plist-get params :dir) 1))
                            (fidx (or (cl-position
                                       from all-rows
-                                      :key #'nnus-summary--row-aid)
+                                      :key #'nnus-summary-row-aid)
                                      0))
                            (nidx (max 0 (min (1- (length all-rows))
                                              (+ fidx (* 2 dir))))))
-                      (cons (list :article_id (nnus-summary--row-aid
+                      (cons (list :article_id (nnus-summary-row-aid
                                                (aref all-rows nidx))
                                   :index nidx
                                   :wrapped :false)
@@ -258,52 +258,53 @@
           (progn
             (setq buf (nnus-summary-open :group 7 :all t :sync t))
             (with-current-buffer buf
-              (should (= nnus-summary--total 120))
-              (should (= nnus-summary--anchor-index 0))
+              (should (= nnus-summary-total 120))
+              (should (= nnus-summary-anchor-index 0))
               (should (= window-rpcs 1))
               ;; Scrolling within prefetched slice uses 0 extra RPCs.
               (nnus-summary-next-line 5)
-              (should (= nnus-summary--anchor-index 5))
+              (should (= nnus-summary-anchor-index 5))
               (should (= window-rpcs 1))
               ;; Simulate `view.grew': viewport stays motionless,
               ;; header badge records `+3 new'.
-              (let ((old-aid nnus-summary--anchor-aid)
-                    (old-snap nnus-summary--snap))
+              (let ((old-aid nnus-summary-anchor-aid)
+                    (old-snap nnus-summary-snap))
                 (setq cur-snap 2)
-                (nnus-summary--handle-event
+                (nnus-summary-handle-event
                  "view.grew"
                  (list :view 42 :snap_next 2 :pending 3))
-                (should (= nnus-summary--snap old-snap))
-                (should (= nnus-summary--snap-next 2))
-                (should (= nnus-summary--pending-new 3))
-                (should (= nnus-summary--anchor-aid old-aid)))
+                (should (= nnus-summary-snap old-snap))
+                (should (= nnus-summary-snap-next 2))
+                (should (= nnus-summary-pending-new 3))
+                (should (= nnus-summary-anchor-aid old-aid)))
               ;; Expire snap 1 on daemon and jump to end -> auto-retries
               ;; with `current_snap = 3' without error!
               (setq cur-snap 3
                     min-snap 2)
               (nnus-summary-end-of-buffer)
-              (should (= nnus-summary--snap 3))
-              (should (= nnus-summary--anchor-index 119))
+              (should (= nnus-summary-snap 3))
+              (should (= nnus-summary-anchor-index 119))
               ;; Verify rows remain rendered after in-place viewport
               ;; refreshes (adjacent `r-to'/`f-from' markers must not
               ;; collide and erase the rows region).
-              (should (nnus-summary--refresh-viewport-in-place))
+              (should (nnus-summary-refresh-viewport-in-place))
               (should (= (count-lines (point-min) (point-max))
-                         (+ 2 (length nnus-summary--rows))))
-              (should (nnus-summary--first-row-pos))
-              (should (nnus-summary--goto-index-in-buffer 119))
-              (should (= (nnus-summary--aid-at-point) 1120))
+                         (length nnus-summary-rows)))
+              (should (stringp (nnus-summary-render-header-line)))
+              (should (nnus-summary-first-row-pos))
+              (should (nnus-summary-goto-index 119))
+              (should (= (nnus-summary-aid-at-point) 1120))
               (should (string-match-p "Subject #120"
                                       (buffer-substring-no-properties
                                        (point-min) (point-max))))
               ;; Repeat in-place refresh a second time to verify stable
               ;; markers across consecutive fast-path scrolls.
-              (should (nnus-summary--refresh-viewport-in-place))
+              (should (nnus-summary-refresh-viewport-in-place))
               (should (= (count-lines (point-min) (point-max))
-                         (+ 2 (length nnus-summary--rows))))
+                         (length nnus-summary-rows)))
               ;; `M-p' navigates unread backward.
               (nnus-summary-prev-unread-subject 1)
-              (should (= nnus-summary--anchor-index 117))
+              (should (= nnus-summary-anchor-index 117))
               ;; `Q' exits with `merge_seen = :false'.
               (nnus-summary-exit-no-update))
             (should (eq (plist-get (car close-calls) :merge_seen)
@@ -364,12 +365,12 @@
                   (should (buffer-live-p sbuf))
                   (should (nnus-test-wait-summary-open sbuf))
                   (with-current-buffer sbuf
-                    (should (= nnus-summary--total 40))
-                    (should (= nnus-summary--unseen 40))
+                    (should (= nnus-summary-total 40))
+                    (should (= nnus-summary-unseen 40))
                     (nnus-summary-next-line 10)
-                    (should (= nnus-summary--anchor-index 10))
+                    (should (= nnus-summary-anchor-index 10))
                     (nnus-summary-goto-subject 35)
-                    (should (= nnus-summary--anchor-index 34))
+                    (should (= nnus-summary-anchor-index 34))
                     (nnus-summary-exit)))
                 ;; Reopen: `mark[seen]' merged -> unseen == 0.
                 (with-current-buffer gbuf
@@ -378,7 +379,7 @@
                   (should (buffer-live-p sbuf2))
                   (should (nnus-test-wait-summary-open sbuf2))
                   (with-current-buffer sbuf2
-                    (should (= nnus-summary--unseen 0))
+                    (should (= nnus-summary-unseen 0))
                     (nnus-summary-exit-no-update)))
                 (when (buffer-live-p gbuf)
                   (with-current-buffer gbuf
@@ -498,13 +499,13 @@
               ;; Single-row `M M ! !' repaints `!` in place without
               ;; disturbing buffer line count.
               (nnus-summary-put-mark-as-ticked)
-              (should (= (count-lines (point-min) (point-max)) 12))
+              (should (= (count-lines (point-min) (point-max)) 10))
               (should (= (char-after (line-beginning-position)) ?!))
-              (should (= nnus-summary--anchor-index 0))
+              (should (= nnus-summary-anchor-index 0))
               ;; `#` adds process mark in col 2 and advances point.
               (nnus-summary-mark-as-processable nil)
-              (should (= nnus-summary--process-count 1))
-              (should (= nnus-summary--anchor-index 1))
+              (should (= nnus-summary-process-count 1))
+              (should (= nnus-summary-anchor-index 1))
               ;; `M-& d' sends single batched `marks.apply' with
               ;; `:process t' and consumes process marks.
               (cl-letf (((symbol-function 'read-key-sequence-vector)
@@ -515,7 +516,7 @@
                                                 :targets)
                                      :process)
                           t))
-              (should (= nnus-summary--process-count 0))
+              (should (= nnus-summary-process-count 0))
               ;; `&` matches via `view.process' `match' and batches
               ;; `marks.apply' with `:article_ids [1001 1002]'.
               (nnus-summary-execute-command "Subject" "Subject" [?!])
@@ -610,27 +611,27 @@
               (let ((sbuf (nnus-summary-open :group 1 :all nil)))
                 (should (nnus-test-wait-summary-open sbuf))
                 (with-current-buffer sbuf
-                  (should (= nnus-summary--total 2))
+                  (should (= nnus-summary-total 2))
                   ;; `Y d' pulls standalone dormant #3 into view.
                   (nnus-summary-insert-dormant-articles)
                   (let ((deadline (+ (float-time) 2.0)))
-                    (while (and (< nnus-summary--total 3)
+                    (while (and (< nnus-summary-total 3)
                                 (< (float-time) deadline))
                       (accept-process-output nil 0.02)))
-                  (should (= nnus-summary--total 3))
+                  (should (= nnus-summary-total 3))
                   ;; `T #' marks subthread (#1 + #2), `M-& d' marks
                   ;; both read and propagates Xref to `comp.x2'.
                   (nnus-summary-beginning-of-buffer)
                   (nnus-summary-mark-thread)
-                  (should (= nnus-summary--process-count 2))
+                  (should (= nnus-summary-process-count 2))
                   (cl-letf (((symbol-function 'read-key-sequence-vector)
                              (lambda (&rest _) [?d])))
                     (nnus-summary-universal-argument nil))
-                  (should (= nnus-summary--process-count 0))
-                  (should (= nnus-summary--unread 1))
+                  (should (= nnus-summary-process-count 0))
+                  (should (= nnus-summary-unread 1))
                   ;; `M P y' pops the consumed process set back.
                   (nnus-summary-yank-process-mark)
-                  (should (= nnus-summary--process-count 2))
+                  (should (= nnus-summary-process-count 2))
                   ;; Verify `comp.x2' unread dropped to 0 via Xref.
                   (let* ((gl (car (nnus-ipc-call "group.list"
                                                  '(:max_level 5))))
@@ -650,7 +651,7 @@
                   ;; with empty `:resolved' vector.
                   (let ((om (car (nnus-ipc-call
                                   "marks.apply"
-                                  (list :view nnus-summary--view
+                                  (list :view nnus-summary-view
                                         :op "seen"
                                         :scope "all"
                                         :omit_resolved t)))))
@@ -658,32 +659,32 @@
                     (should (= (length (plist-get om :resolved)) 0)))
                   (should (nnus-summary-catchup nil t))
                   (let ((deadline (+ (float-time) 2.0)))
-                    (while (and (or (/= nnus-summary--unread 2)
+                    (while (and (or (/= nnus-summary-unread 2)
                                     (/= 0 (logand
-                                           (nnus-summary--row-mflags
-                                            (aref nnus-summary--rows 0))
+                                           (nnus-summary-row-mflags
+                                            (aref nnus-summary-rows 0))
                                            nnus-mflag-unread)))
                                 (< (float-time) deadline))
                       (accept-process-output nil 0.02)))
-                  (should (= nnus-summary--unread 2))
-                  (should (zerop (logand (nnus-summary--row-mflags
-                                          (aref nnus-summary--rows 0))
+                  (should (= nnus-summary-unread 2))
+                  (should (zerop (logand (nnus-summary-row-mflags
+                                          (aref nnus-summary-rows 0))
                                          nnus-mflag-unread)))
-                  (should (/= 0 (logand (nnus-summary--row-mflags
-                                         (aref nnus-summary--rows 1))
+                  (should (/= 0 (logand (nnus-summary-row-mflags
+                                         (aref nnus-summary-rows 1))
                                         nnus-mflag-ticked)))
                   (should (nnus-summary-catchup-all t))
                   (let ((deadline (+ (float-time) 2.0)))
-                    (while (and (or (/= nnus-summary--unread 0)
+                    (while (and (or (/= nnus-summary-unread 0)
                                     (/= 0 (logand
-                                           (nnus-summary--row-mflags
-                                            (aref nnus-summary--rows 1))
+                                           (nnus-summary-row-mflags
+                                            (aref nnus-summary-rows 1))
                                            nnus-mflag-ticked)))
                                 (< (float-time) deadline))
                       (accept-process-output nil 0.02)))
-                  (should (= nnus-summary--unread 0))
-                  (should (zerop (logand (nnus-summary--row-mflags
-                                          (aref nnus-summary--rows 1))
+                  (should (= nnus-summary-unread 0))
+                  (should (zerop (logand (nnus-summary-row-mflags
+                                          (aref nnus-summary-rows 1))
                                          nnus-mflag-ticked)))
                   (nnus-summary-exit-no-update)))
               ;; Verify SQLite store invariants via `nnusctl db verify'.
@@ -704,17 +705,17 @@
       (unwind-protect
           (progn
             (with-current-buffer buf
-              (setq nnus-summary--view 42
-                    nnus-summary--total 0
-                    nnus-summary--snap-next nil
-                    nnus-summary--pending-new 0))
-            (cl-letf (((symbol-function 'nnus-summary--adopt-snap)
+              (setq nnus-summary-view 42
+                    nnus-summary-total 0
+                    nnus-summary-snap-next nil
+                    nnus-summary-pending-new 0))
+            (cl-letf (((symbol-function 'nnus-summary-adopt-snap)
                        (lambda (snap _keep)
                          (setq adopted snap
                                in-filter-when-adopted
                                fake-in-filter))))
               ;; Fire event synchronously as if inside IPC filter.
-              (nnus-summary--handle-event
+              (nnus-summary-handle-event
                "view.grew" '(:view 42 :snap_next 2 :pending 5))
               ;; Must NOT have run synchronously on the filter stack.
               (should-not adopted)
@@ -784,7 +785,7 @@
             ;; Two back-to-back async opens: first reply becomes stale
             ;; and must trigger orphan `view.close' without overwriting.
             (setq buf (nnus-summary-open :group 1 :all t))
-            (should (null (buffer-local-value 'nnus-summary--view buf)))
+            (should (null (buffer-local-value 'nnus-summary-view buf)))
             (setq buf (nnus-summary-open :group 2 :all t))
             (should (= (length async-reqs) 2))
             (let ((second (car async-reqs))
@@ -798,7 +799,7 @@
                        "")
               (should (member 11 closed-views))
               (should (null (buffer-local-value
-                             'nnus-summary--view buf)))
+                             'nnus-summary-view buf)))
               ;; Deliver current second open reply -> adopts view 22.
               (funcall (nth 2 second)
                        (list :view 22 :snap 1 :group_id 2 :group "g.new"
@@ -806,8 +807,8 @@
                              :ephemeral :false)
                        "")
               (with-current-buffer buf
-                (should (= nnus-summary--view 22))
-                (should (= nnus-summary--total 3))
+                (should (= nnus-summary-view 22))
+                (should (= nnus-summary-total 3))
                 ;; Async `M-s M-s' returns immediately and chains.
                 (nnus-summary-search-article-forward "NEEDLE")
                 (should (= (length async-reqs) 1))
@@ -841,7 +842,7 @@
                                                (vector
                                                 0 (string-bytes b2)))))
                            b2))
-                (should (= nnus-summary--anchor-index 2))
+                (should (= nnus-summary-anchor-index 2))
                 ;; Non-blocking `w' on uncached row 0 queues async
                 ;; `article.get' and opens URL in `:on-ready'.
                 (nnus-summary-beginning-of-buffer)
@@ -873,7 +874,7 @@
                 ;; not count as loaded; pressing `w' retries cleanly.
                 (setq opened-url nil
                       async-reqs nil)
-                (aset (aref nnus-summary--rows 0) 3 1)
+                (aset (aref nnus-summary-rows 0) 3 1)
                 (with-current-buffer
                     (get-buffer nnus-article-buffer-name)
                   (setq nnus-article--status
@@ -911,8 +912,8 @@
                (lambda (fmt &rest args)
                  (push (apply #'format fmt args) msgs))))
       (with-temp-buffer
-        (setq-local nnus-summary--gid 7)
-        (setq-local nnus-summary--group-name "gmane.emacs.devel")
+        (setq-local nnus-summary-gid 7)
+        (setq-local nnus-summary-group-name "gmane.emacs.devel")
         (let ((nnus-ipc-remote-wait-policy 'non-blocking))
           (nnus-summary-describe-group)
           (should (string-match-p "refreshing in background" (car msgs)))
@@ -1052,11 +1053,11 @@
             (with-current-buffer buf
               ;; `/ a' pushes limit & updates header/footer badges.
               (nnus-summary-limit-to-author "alice")
-              (should (= nnus-summary--limit-depth 1))
+              (should (= nnus-summary-limit-depth 1))
               (should (string-match-p "limit 1"
-                                      (nnus-summary--header-limit-badge)))
+                                      (nnus-summary-header-limit-badge)))
               (should (string-match-p "lim:1"
-                                      (nnus-summary--footer-string)))
+                                      (nnus-summary-footer-string)))
               ;; `/ t' default sets younger=:false; prefix sets t.
               (nnus-summary-limit-to-age 7 nil)
               (let ((last-push (assoc "view.limit.push" calls)))
@@ -1076,7 +1077,7 @@
                 (should-not (plist-get (cdr mcall) :include_protected)))
               ;; `/ w' pops limit back to depth 0.
               (nnus-summary-pop-limit)
-              (should (= nnus-summary--limit-depth 0))
+              (should (= nnus-summary-limit-depth 0))
               ;; `/ o' prompts when `prompt_needed' is returned.
               (cl-letf (((symbol-function 'read-string)
                          (lambda (&rest _) "10")))
@@ -1087,7 +1088,7 @@
                 (should (= (plist-get (cdr last-push) :count) 10)))
               ;; `/ N' sets non-blocking sync job cleanly.
               (nnus-summary-insert-new-articles)
-              (should (= nnus-summary--sync-job 55))))
+              (should (= nnus-summary-sync-job 55))))
         (when (buffer-live-p buf)
           (kill-buffer buf))
         (setq display-buffer-alist orig-alist)))))
@@ -1137,29 +1138,29 @@
                 (setq buf (nnus-summary-open :group gid :all t
                                              :sync t))
                 (with-current-buffer buf
-                  (should (= nnus-summary--total 3))
+                  (should (= nnus-summary-total 3))
                   ;; Push author limit -> 2 rows; mark 1 read; pop ->
                   ;; 3 rows with live read mark preserved!
                   (nnus-summary-limit-to-author "alice")
-                  (should (= nnus-summary--total 2))
-                  (should (= nnus-summary--limit-depth 1))
+                  (should (= nnus-summary-total 2))
+                  (should (= nnus-summary-limit-depth 1))
                   (nnus-summary-mark-as-read-forward 1)
                   ;; `/ u' narrows to remaining 1 unread Alice row.
                   (nnus-summary-limit-to-unread nil)
-                  (should (= nnus-summary--total 1))
-                  (should (= nnus-summary--limit-depth 2))
+                  (should (= nnus-summary-total 1))
+                  (should (= nnus-summary-limit-depth 2))
                   ;; `/ C' marks excluded unread (#2 Bob) read.
                   (should (= (nnus-summary-limit-mark-excluded-as-read)
                              1))
                   ;; `/ w' pops 1 level back to 2 Alice rows.
                   (nnus-summary-pop-limit)
-                  (should (= nnus-summary--total 2))
-                  (should (= nnus-summary--limit-depth 1))
+                  (should (= nnus-summary-total 2))
+                  (should (= nnus-summary-limit-depth 1))
                   ;; `C-u / w' restores all 3 rows, unread count == 1.
                   (nnus-summary-pop-limit '(4))
-                  (should (= nnus-summary--total 3))
-                  (should (= nnus-summary--limit-depth 0))
-                  (should (= nnus-summary--unread 1))
+                  (should (= nnus-summary-total 3))
+                  (should (= nnus-summary-limit-depth 0))
+                  (should (= nnus-summary-unread 1))
                   ;; Empty stack `/ w' signals user-error.
                   (should-error (nnus-summary-pop-limit)
                                 :type 'user-error))))
@@ -1243,68 +1244,68 @@
                 (setq buf (nnus-summary-open :group gid :all t
                                              :sort 'date :sync t))
                 (with-current-buffer buf
-                  (should (= nnus-summary--total 5))
-                  (let ((a1 (aref (aref nnus-summary--rows 0) 0))
-                        (a2 (aref (aref nnus-summary--rows 1) 0))
-                        (a3 (aref (aref nnus-summary--rows 2) 0))
-                        (a4 (aref (aref nnus-summary--rows 3) 0))
-                        (a5 (aref (aref nnus-summary--rows 4) 0)))
+                  (should (= nnus-summary-total 5))
+                  (let ((a1 (aref (aref nnus-summary-rows 0) 0))
+                        (a2 (aref (aref nnus-summary-rows 1) 0))
+                        (a3 (aref (aref nnus-summary-rows 2) 0))
+                        (a4 (aref (aref nnus-summary-rows 3) 0))
+                        (a5 (aref (aref nnus-summary-rows 4) 0)))
                     ;; Navigate down -> down -> up -> top.
                     (should (= (nnus-summary-down-thread 1) 0))
-                    (should (eql (nnus-summary--aid-at-point) a2))
+                    (should (eql (nnus-summary-aid-at-point) a2))
                     ;; Arbitrary-depth collapse on depth-1 node `a2'.
                     (should (nnus-summary-hide-thread))
-                    (should (= nnus-summary--total 4))
+                    (should (= nnus-summary-total 4))
                     ;; `T s' expands depth-1 node `a2' back.
                     (should (nnus-summary-show-thread))
-                    (should (= nnus-summary--total 5))
+                    (should (= nnus-summary-total 5))
                     (should (= (nnus-summary-down-thread 1) 0))
-                    (should (eql (nnus-summary--aid-at-point) a3))
+                    (should (eql (nnus-summary-aid-at-point) a3))
                     (should (= (nnus-summary-up-thread 1) 0))
-                    (should (eql (nnus-summary--aid-at-point) a2))
+                    (should (eql (nnus-summary-aid-at-point) a2))
                     (should (eql (nnus-summary-top-thread) a1))
                     ;; `T H' / `T S' collapse and expand all threads.
                     (should (nnus-summary-hide-all-threads))
-                    (should (= nnus-summary--total 3))
+                    (should (= nnus-summary-total 3))
                     (should (nnus-summary-show-all-threads))
-                    (should (= nnus-summary--total 5))
+                    (should (= nnus-summary-total 5))
                     ;; `T n' / `T p' step between thread roots.
                     (should (= (nnus-summary-next-thread 1) 0))
-                    (should (eql (nnus-summary--aid-at-point) a4))
+                    (should (eql (nnus-summary-aid-at-point) a4))
                     (should (= (nnus-summary-prev-thread 1) 0))
-                    (should (eql (nnus-summary--aid-at-point) a1))
+                    (should (eql (nnus-summary-aid-at-point) a1))
                     ;; `T k' kills subthread, hides it, jumps to `a4'.
                     (should (= (nnus-summary-kill-thread nil) 3))
-                    (should (= nnus-summary--total 3))
-                    (should (eql (nnus-summary--aid-at-point) a4))
+                    (should (= nnus-summary-total 3))
+                    (should (eql (nnus-summary-aid-at-point) a4))
                     ;; `C-u T k' on `a1' expands and restores unread.
                     (nnus-summary-prev-thread 1)
-                    (should (eql (nnus-summary--aid-at-point) a1))
+                    (should (eql (nnus-summary-aid-at-point) a1))
                     (should (= (nnus-summary-kill-thread '(4)) 3))
-                    (should (= nnus-summary--total 5))
+                    (should (= nnus-summary-total 5))
                     ;; Sorting: author asc -> Alice (a4), Bob (a5),
                     ;; Charlie (a1->a2->a3).
                     (nnus-summary-sort-by-author)
-                    (should (equal nnus-summary--sort-label "author"))
-                    (should (eql (aref (aref nnus-summary--rows 0) 0)
+                    (should (equal nnus-summary-sort-label "author"))
+                    (should (eql (aref (aref nnus-summary-rows 0) 0)
                                  a4))
-                    (should (eql (aref (aref nnus-summary--rows 1) 0)
+                    (should (eql (aref (aref nnus-summary-rows 1) 0)
                                  a5))
                     ;; Most recent date desc -> Charlie (09:00),
                     ;; Bob (05:00), Alice (04:00).
                     (nnus-summary-sort-by-most-recent-date)
-                    (should (eql (aref (aref nnus-summary--rows 0) 0)
+                    (should (eql (aref (aref nnus-summary-rows 0) 0)
                                  a1))
-                    (should (eql (aref (aref nnus-summary--rows 3) 0)
+                    (should (eql (aref (aref nnus-summary-rows 3) 0)
                                  a5))
                     ;; Original restores date asc and clears badge.
                     (nnus-summary-sort-by-original)
-                    (should (equal nnus-summary--sort-label ""))
+                    (should (equal nnus-summary-sort-label ""))
                     ;; `T T' toggles to flat; `T t' rethreads back.
                     (should-not (nnus-summary-toggle-threads))
-                    (should (eq nnus-summary--mode 'flat))
+                    (should (eq nnus-summary-layout-mode 'flat))
                     (nnus-summary-rethread-current)
-                    (should (eq nnus-summary--mode 'threaded))))))
+                    (should (eq nnus-summary-layout-mode 'threaded))))))
           (when (buffer-live-p buf)
             (kill-buffer buf))
           (nnus-ipc-disconnect nil)
@@ -1320,16 +1321,16 @@
     (unwind-protect
         (progn
           (with-current-buffer buf
-            (setq nnus-summary--view nil
-                  nnus-summary--sync-job 77
-                  nnus-summary--snap-next 2
-                  nnus-summary--status "syncing #77..."))
-          (cl-letf (((symbol-function 'nnus-summary--adopt-snap)
+            (setq nnus-summary-view nil
+                  nnus-summary-sync-job 77
+                  nnus-summary-snap-next 2
+                  nnus-summary-status "syncing #77..."))
+          (cl-letf (((symbol-function 'nnus-summary-adopt-snap)
                      (lambda (&rest _) (setq adopted t)))
                     ((symbol-function
-                      'nnus-summary--repaint-header-in-place)
+                      'nnus-summary-repaint-header)
                      #'ignore))
-            (nnus-summary--handle-event
+            (nnus-summary-handle-event
              "job.state" '(:job 77 :state "done"))
             (accept-process-output nil 0.05)
             (should-not adopted)))
@@ -1365,18 +1366,18 @@
     (unwind-protect
         (with-current-buffer sbuf
           (nnus-summary-mode)
-          (setq nnus-summary--view 11
-                nnus-summary--gid 4
-                nnus-summary--group-name "INBOX"
-                nnus-summary--anchor-aid 101
-                nnus-summary--process-count 0)
-          (cl-letf (((symbol-function 'nnus-summary--aid-at-point)
+          (setq nnus-summary-view 11
+                nnus-summary-gid 4
+                nnus-summary-group-name "INBOX"
+                nnus-summary-anchor-aid 101
+                nnus-summary-process-count 0)
+          (cl-letf (((symbol-function 'nnus-summary-aid-at-point)
                      (lambda () 101))
                     ((symbol-function
-                      'nnus-summary--repaint-header-in-place)
+                      'nnus-summary-repaint-header)
                      #'ignore)
                     ((symbol-function
-                      'nnus-summary--refresh-visible-from-daemon)
+                      'nnus-summary-refresh-visible)
                      #'ignore)
                     ((symbol-function 'nnus-ipc-call-async)
                      (lambda (method &optional params cb _err blob)
@@ -1442,6 +1443,100 @@
         (kill-buffer sbuf))
       (when-let* ((cb (get-buffer "*nnus-create-article*")))
         (kill-buffer cb)))))
+
+(ert-deftest nnus-summary-modern-columns-badges-and-scroll-margin-p ()
+  "Verify declarative columns, `mime_class' badges, header-line, and margin."
+  (let* ((orig-alist display-buffer-alist)
+         (nnus-window--saved-config nil)
+         (nnus-ipc-remote-wait-policy 'wait-explicit)
+         (nnus-summary-scroll-margin 2)
+         (nnus-ui-glyph-style 'ascii)
+         (all-rows
+          (let ((vec (make-vector 30 nil)))
+            (dotimes (i 30)
+              (let ((mc (cond ((= i 0) nnus-mime-class-attachment)
+                              ((= i 1) (logior nnus-mime-class-patch
+                                               nnus-mime-class-signed))
+                              (t 0))))
+                (aset vec i
+                      (vector (+ 2001 i) 0 0 1 (+ 1766000000 (* i 60))
+                              42 "Alice <alice@example.org>"
+                              (format "Article #%d" (1+ i)) 0 mc))))
+            vec))
+         (buf nil))
+    (cl-letf (((symbol-function 'nnus-ipc-ensure-connection)
+               (lambda (&rest _) 'fake))
+              ((symbol-function 'nnus-ipc-connected-p) (lambda () t))
+              ((symbol-function 'nnus-ipc-call)
+               (lambda (method &optional params _blob _timeout)
+                 (pcase method
+                   ("view.open"
+                    (cons (list :view 88 :snap 1 :group_id 11
+                                :group "comp.modern"
+                                :server "local"
+                                :total (length all-rows)
+                                :unread 30 :unseen 30
+                                :ephemeral :false)
+                          ""))
+                   ("view.window"
+                    (let* ((bef (or (plist-get params :before) 20))
+                           (aft (or (plist-get params :after) 40))
+                           (anc (plist-get params :anchor))
+                           (idx (if anc
+                                    (max 0 (min 29 (- anc 2001)))
+                                  0))
+                           (lo (max 0 (- idx bef)))
+                           (hi (min 30 (+ idx aft 1)))
+                           (sub (cl-subseq all-rows lo hi)))
+                      (cons (list :snap 1 :anchor (+ 2001 idx)
+                                  :index idx :start_index lo
+                                  :total 30 :fallback :false
+                                  :rows sub
+                                  :guides (make-vector (length sub) ""))
+                            "")))
+                   ("view.close"
+                    (cons (list :closed t :seen_merged 0) ""))
+                   (_ (cons nil ""))))))
+      (unwind-protect
+          (progn
+            ;; Default sticky header-line + modern columns + inline badges.
+            (setq buf (nnus-summary-open :group 11 :all t :sync t))
+            (with-current-buffer buf
+              (should (consp header-line-format))
+              (let ((hl (nnus-summary-render-header-line)))
+                (should (string-match-p "\\[Summary\\]" hl))
+                (should (string-match-p "comp\\.modern" hl)))
+              (let ((txt (buffer-substring-no-properties
+                          (point-min) (point-max))))
+                (should (string-match-p "Article #1  @" txt))
+                (should (string-match-p "Article #2  \\+ S" txt)))
+              ;; Moving into bottom scroll margin triggers lookahead scroll.
+              (let ((init-start nnus-summary-start-index)
+                    (page-h (nnus-summary-page-height)))
+                (nnus-summary-next-line (- page-h 2))
+                (should (> nnus-summary-start-index init-start)))
+              ;; Classic preset + disabled sticky header-line adds chrome.
+              (let ((nnus-ui-use-header-line nil)
+                    (nnus-summary-columns 'classic))
+                (nnus-summary-refresh-buffer buf)
+                (should (null header-line-format))
+                (should (= (count-lines (point-min) (point-max))
+                           (+ 2 (length nnus-summary-rows)))))
+              ;; Custom declarative column order with explicit `badges'.
+              (let ((nnus-summary-columns '(marks badges author subject)))
+                (nnus-summary-refresh-buffer buf)
+                (let ((txt (buffer-substring-no-properties
+                            (point-min) (point-max))))
+                  (should (string-match-p "Alice" txt))
+                  (should (string-match-p "Article #1" txt))))
+              ;; Validators reject invalid option values.
+              (should-error
+               (nnus-summary-core--set-columns
+                'nnus-summary-columns '(bogus))
+               :type 'user-error)))
+        (when (buffer-live-p buf)
+          (kill-buffer buf))
+        (setq display-buffer-alist orig-alist)))))
 
 (provide 'nnus-summary-tests)
 ;;; nnus-summary-tests.el ends here

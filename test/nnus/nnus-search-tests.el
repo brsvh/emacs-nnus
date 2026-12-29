@@ -117,13 +117,13 @@
                              "中文搜索" '(4))))
                   (should (nnus-test-wait-summary-open sbuf 5.0))
                   (with-current-buffer sbuf
-                    (should (= nnus-summary--total 1))
-                    (should (equal nnus-summary--search-query
+                    (should (= nnus-summary-total 1))
+                    (should (equal nnus-summary-search-query
                                    "中文搜索"))
-                    (should (vectorp nnus-summary--origins))
-                    (should (= (length nnus-summary--origins) 1))
+                    (should (vectorp nnus-summary-origins))
+                    (should (= (length nnus-summary-origins) 1))
                     (should (equal
-                             (aref (aref nnus-summary--origins 0) 1)
+                             (aref (aref nnus-summary-origins 0) 1)
                              "comp.search.cjk"))
 
                     ;; 2. `C-c C-p' persists the active search view.
@@ -134,14 +134,14 @@
                                      "local")))
 
                     ;; 3. `A W' warps to the origin group at that aid.
-                    (let ((hit-aid (nnus-summary--aid-at-point)))
+                    (let ((hit-aid (nnus-summary-aid-at-point)))
                       (nnus-warp-to-article)
                       (should (nnus-test-wait-summary-open sbuf 5.0))
-                      (should (equal nnus-summary--group-name
+                      (should (equal nnus-summary-group-name
                                      "comp.search.cjk"))
-                      (should (eql (nnus-summary--aid-at-point)
+                      (should (eql (nnus-summary-aid-at-point)
                                    hit-aid))
-                      (should-not nnus-summary--search-query)
+                      (should-not nnus-summary-search-query)
                       ;; `C-c C-p' outside a search view signals error.
                       (should-error
                        (nnus-summary-make-group-from-search "bad")
@@ -159,21 +159,21 @@
                   (let ((sbuf (nnus-summary-open
                                :group sgid :all t :sync t)))
                     (with-current-buffer sbuf
-                      (should (= nnus-summary--total 2))
-                      (should (equal nnus-summary--search-query
+                      (should (= nnus-summary-total 2))
+                      (should (equal nnus-summary-search-query
                                      "json_parse_buffer"))
 
                       ;; 5. `/ h' narrows by indexed headers; `/ w' pops.
                       (nnus-summary-limit-to-headers "from:alice")
-                      (should (= nnus-summary--total 1))
+                      (should (= nnus-summary-total 1))
                       (nnus-summary-pop-limit)
-                      (should (= nnus-summary--total 2))
+                      (should (= nnus-summary-total 2))
 
                       ;; 6. `C-u / h' excludes matching headers.
                       (nnus-summary-limit-to-headers "from:alice" t)
-                      (should (= nnus-summary--total 1))
+                      (should (= nnus-summary-total 1))
                       (nnus-summary-pop-limit)
-                      (should (= nnus-summary--total 2))
+                      (should (= nnus-summary-total 2))
 
                       ;; 7. `/ b' on unfetched headers reports unindexed.
                       (let ((err (should-error
@@ -199,8 +199,8 @@
                                "from:alice")))
                     (should (nnus-test-wait-summary-open sbuf 5.0))
                     (with-current-buffer sbuf
-                      (should (= nnus-summary--total 1))
-                      (should (eq nnus-summary--return-to 'server))
+                      (should (= nnus-summary-total 1))
+                      (should (eq nnus-summary-return-to 'server))
                       (nnus-summary-exit)))))))
         (nnus-test-kill-buffers)
         (nnus-ipc-close-connection)
