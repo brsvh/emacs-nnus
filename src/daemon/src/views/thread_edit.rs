@@ -236,7 +236,8 @@ pub(super) async fn handle_view_thread_kill(
         let mut g = lock_entry(entry_arc);
         let ver = g.ring.current_version().saturating_add(1);
         g.collapsed_aids = next_c;
-        g.ring.push_with_version(ver, Arc::clone(&vis));
+        let un_arc = Arc::clone(&g.uncollapsed_snap);
+        g.ring.push_with_uncollapsed(ver, Arc::clone(&vis), un_arc);
         (vis, ver)
     } else {
         let g = lock_entry(entry_arc);
@@ -485,7 +486,7 @@ pub(super) async fn handle_view_thread_rethread(
         g.mode = ViewMode::Threaded;
         g.base_snap = base_arc;
         g.base_sort_gen = sgen;
-        g.uncollapsed_snap = uncollapsed_arc;
+        g.uncollapsed_snap = Arc::clone(&uncollapsed_arc);
         g.header_slab = new_slab;
         g.limit_stack = new_frames
             .into_iter()
@@ -503,7 +504,7 @@ pub(super) async fn handle_view_thread_rethread(
             0,
             true,
         );
-        g.ring.push_with_version(ver, visible);
+        g.ring.push_with_uncollapsed(ver, visible, uncollapsed_arc);
         out
     };
     response_frame(id, &res, Vec::new())

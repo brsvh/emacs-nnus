@@ -286,7 +286,11 @@ pub(super) async fn handle_limit_insert_old(
             let new_total = visible.len();
             let unread = visible.unread_count();
             let unseen = visible.unseen_count();
-            g.ring.push_with_version(ver, visible);
+            g.ring.push_with_uncollapsed(
+                ver,
+                visible,
+                uncollapsed_arc,
+            );
             let res = ViewLimitResult {
                 snap: ver,
                 total: new_total,
@@ -497,7 +501,7 @@ pub(super) async fn handle_limit_insert_new(
         let new_total = visible.len();
         let unread = visible.unread_count();
         let unseen = visible.unseen_count();
-        g.ring.push_with_version(ver, visible);
+        g.ring.push_with_uncollapsed(ver, visible, uncollapsed_arc);
         let res = ViewLimitResult {
             snap: ver,
             total: new_total,
@@ -771,8 +775,8 @@ pub(super) async fn handle_limit_persistent(
         sort_gen: sgen,
         label: label.clone(),
     });
-    g.uncollapsed_snap = next_un_arc;
-    g.ring.push_with_version(ver, visible);
+    g.uncollapsed_snap = Arc::clone(&next_un_arc);
+    g.ring.push_with_uncollapsed(ver, visible, next_un_arc);
 
     let res = ViewLimitResult {
         snap: ver,
@@ -932,8 +936,8 @@ pub(super) async fn handle_limit_index_search(
         sort_gen: sgen,
         label: label.clone(),
     });
-    g.uncollapsed_snap = next_un;
-    g.ring.push_with_version(ver, visible);
+    g.uncollapsed_snap = Arc::clone(&next_un);
+    g.ring.push_with_uncollapsed(ver, visible, next_un);
 
     let res = ViewLimitResult {
         snap: ver,

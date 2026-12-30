@@ -32,6 +32,7 @@ use nnus_test_support::harness::{
 use nnus_test_support::mock_imap::{
     MockImapConfig, MockImapMessage, MockImapServer,
 };
+use nnus_thread::XFLAG_SYNC_PENDING;
 use serde_json::{Value, json};
 
 fn write_md(
@@ -76,7 +77,7 @@ fn daemon_writeback_seven_rpcs_unplugged_sync_flags_and_expiry()
             "<e2e-wb-1@t>",
             "Msg One",
             "Body one",
-            &[],
+            &["$Important", "work"],
         ),
     );
     mock.push_message(
@@ -174,6 +175,9 @@ fn daemon_writeback_seven_rpcs_unplugged_sync_flags_and_expiry()
         "view.open",
         json!({ "group_id": inbox_gid, "all": true }),
     )?;
+    assert_eq!(vo["server_kind"].as_str(), Some("imap"));
+    assert_eq!(vo["read_only"].as_bool(), Some(false));
+    assert!(vo["last_sync"].as_i64().unwrap_or(0) > 0);
     let vid = vo["view"].as_u64().ok_or("view id missing")?;
     let snap = vo["snap"].as_u64().ok_or("snap missing")?;
     let win = cli.call(
@@ -186,6 +190,7 @@ fn daemon_writeback_seven_rpcs_unplugged_sync_flags_and_expiry()
             "after": 10
         }),
     )?;
+    assert_eq!(win["labels"][0], json!(["$Important", "work"]));
     let wrows = win["rows"].as_array().ok_or("rows missing")?;
     assert_eq!(wrows.len(), 3);
     let aid1 = wrows[0][0].as_i64().ok_or("aid1")?;
@@ -213,6 +218,22 @@ fn daemon_writeback_seven_rpcs_unplugged_sync_flags_and_expiry()
             .any(|f| f.eq_ignore_ascii_case("\\Seen")),
         "IMAP oplog must defer while unplugged"
     );
+    let win_pend = cli.call(
+        "view.window",
+        json!({
+            "view": vid,
+            "snap": snap,
+            "at": "first",
+            "before": 0,
+            "after": 10
+        }),
+    )?;
+    assert_eq!(win_pend["writeback_pending"].as_u64(), Some(1));
+    assert_ne!(
+        win_pend["rows"][0][11].as_u64().unwrap_or(0)
+            & u64::from(XFLAG_SYNC_PENDING),
+        0
+    );
 
     cli.call(
         "agent.policy",
@@ -228,6 +249,22 @@ fn daemon_writeback_seven_rpcs_unplugged_sync_flags_and_expiry()
                 .iter()
                 .any(|f| f.eq_ignore_ascii_case("\\Seen")),
         "expected sync-flags or background worker to push \\Seen"
+    );
+    let win_clear = cli.call(
+        "view.window",
+        json!({
+            "view": vid,
+            "snap": snap,
+            "at": "first",
+            "before": 0,
+            "after": 10
+        }),
+    )?;
+    assert!(win_clear.get("writeback_pending").is_none());
+    assert_eq!(
+        win_clear["rows"][0][11].as_u64().unwrap_or(0)
+            & u64::from(XFLAG_SYNC_PENDING),
+        0
     );
 
     // 2. `article.copy` (B c), `import_file` (B i), `blob` (B I).

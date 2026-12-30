@@ -732,8 +732,8 @@ fn commit_limit_push(
                 sort_gen: sgen,
                 label: label.clone(),
             });
-            g.uncollapsed_snap = next_un;
-            g.ring.push_with_version(ver, visible);
+            g.uncollapsed_snap = Arc::clone(&next_un);
+            g.ring.push_with_uncollapsed(ver, visible, next_un);
             let res = ViewLimitResult {
                 snap: ver,
                 total: new_total,
@@ -908,7 +908,11 @@ pub(crate) async fn handle_view_limit_pop(
                     let unread = visible.unread_count();
                     let unseen = visible.unseen_count();
                     let depth = g.limit_stack.len();
-                    g.ring.push_with_version(ver, visible);
+                    g.ring.push_with_uncollapsed(
+                        ver,
+                        visible,
+                        Arc::clone(&target_un),
+                    );
                     PopPlan::Fast(ViewLimitResult {
                         snap: ver,
                         total: new_total,
@@ -993,7 +997,7 @@ pub(crate) async fn handle_view_limit_pop(
             let new_total = visible.len();
             let unread = visible.unread_count();
             let unseen = visible.unseen_count();
-            g.ring.push_with_version(ver, visible);
+            g.ring.push_with_uncollapsed(ver, visible, un_arc);
             let res = ViewLimitResult {
                 snap: ver,
                 total: new_total,

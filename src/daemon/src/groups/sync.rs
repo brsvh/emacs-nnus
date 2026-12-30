@@ -347,6 +347,7 @@ async fn run_server_sync_targets(
                 state.set_server_runtime_state(
                     sid_i64, "opened", None,
                 );
+                state.record_group_sync(t.group_id);
                 done += 1;
                 state.events.emit_sync_progress(
                     SyncProgressEvent {

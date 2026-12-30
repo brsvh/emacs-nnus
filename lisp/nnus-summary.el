@@ -318,6 +318,7 @@ and invokes ON-READY."
               nnus-summary-anchor-aid nil
               nnus-summary-anchor-index 0
               (nnus-summary-s-window-cache st) nil
+              (nnus-summary-s-row-cache-sig st) nil
               (nnus-summary-s-header-widget st) nil
               (nnus-summary-s-rows-widget st) nil
               (nnus-summary-s-footer-widget st) nil
@@ -412,6 +413,7 @@ when the sequence still matches; FAIL-PREFIX labels errors."
               nnus-summary-rows []
               (nnus-summary-s-guides st) []
               (nnus-summary-s-window-cache st) nil
+              (nnus-summary-s-row-cache-sig st) nil
               (nnus-summary-s-header-widget st) nil
               (nnus-summary-s-rows-widget st) nil
               (nnus-summary-s-footer-widget st) nil
@@ -824,6 +826,7 @@ With prefix argument ALL, include read articles or prompt per
                          :all (plist-get sel :all)
                          :last (plist-get sel :last)
                          :ephemeral eph
+                         :mode nnus-summary-layout-mode
                          :return-to ret))))
 
 (defun nnus-summary-rescan-group (&optional all)

@@ -266,6 +266,7 @@ fn submit_feed_group_poll_job(
             {
                 Ok(rep) => {
                     st.set_server_runtime_state(sid, "opened", None);
+                    st.record_group_sync(gid);
                     st.events.emit_sync_progress(
                         SyncProgressEvent {
                             server: "feeds".to_owned(),
@@ -372,6 +373,7 @@ pub(crate) async fn poll_feed_server_targets(
                 state.set_server_runtime_state(
                     sid_i64, "opened", None,
                 );
+                state.record_group_sync(GroupId::new(rep.group_id));
                 state.events.emit_sync_progress(
                     SyncProgressEvent {
                         server: "feeds".to_owned(),

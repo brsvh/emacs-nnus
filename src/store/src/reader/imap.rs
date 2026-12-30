@@ -16,9 +16,11 @@
 //! Read-only SQLite queries for IMAP incremental sync state,
 //! keyword/label lookup, and on-demand IMAP article body location.
 
+use std::collections::HashMap;
+
 use nnus_core::{Aid, Epoch, GroupId, ServerId};
 use roaring::RoaringBitmap;
-use rusqlite::OptionalExtension;
+use rusqlite::{OptionalExtension, params_from_iter};
 
 use super::StoreReader;
 use crate::StoreError;
@@ -297,6 +299,108 @@ impl StoreReader {
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
             out.push(r.get::<_, String>(0)?);
+        }
+        Ok(out)
+    }
+
+    /// Return sorted IMAP keywords / Gmail labels in one batch query
+    /// for a slice of active-epoch `artnums`, hitting
+    /// `PRIMARY KEY (grp, epoch, artnum, kw)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn group_article_keywords_batch(
+        &self,
+        group_id: GroupId,
+        epoch: Epoch,
+        artnums: &[u32],
+    ) -> Result<HashMap<u32, Vec<String>>, StoreError> {
+        let mut out: HashMap<u32, Vec<String>> = HashMap::new();
+        if artnums.is_empty() {
+            return Ok(out);
+        }
+        for chunk in artnums.chunks(500) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                concat!(
+                    "SELECT gak.artnum, k.name ",
+                    "FROM group_article_kw gak ",
+                    "JOIN keyword k ON k.id = gak.kw ",
+                    "WHERE gak.grp = ? AND gak.epoch = ? ",
+                    "  AND gak.artnum IN ({}) ",
+                    "ORDER BY gak.artnum ASC, k.name ASC"
+                ),
+                placeholders
+            );
+            let mut params: Vec<i64> =
+                Vec::with_capacity(2 + chunk.len());
+            params.push(group_id.get());
+            params.push(epoch.get());
+            for &n in chunk {
+                params.push(i64::from(n));
+            }
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(params))?;
+            while let Some(r) = rows.next()? {
+                let raw: i64 = r.get(0)?;
+                let name: String = r.get(1)?;
+                if let Ok(artnum) = u32::try_from(raw) {
+                    out.entry(artnum).or_default().push(name);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Batch-fetch custom IMAP keywords for cross-group search
+    /// origins `(group_id, artnum)`, grouped by active `group_info`
+    /// epoch so each query hits the `(grp, epoch, artnum, kw)` key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn group_article_keywords_for_origins(
+        &self,
+        origins: &[(GroupId, u32)],
+    ) -> Result<HashMap<(GroupId, u32), Vec<String>>, StoreError>
+    {
+        let mut by_group: HashMap<GroupId, Vec<u32>> = HashMap::new();
+        for &(gid, artnum) in origins {
+            if artnum > 0 {
+                by_group.entry(gid).or_default().push(artnum);
+            }
+        }
+        let mut out: HashMap<(GroupId, u32), Vec<String>> =
+            HashMap::new();
+        for (gid, mut nums) in by_group {
+            nums.sort_unstable();
+            nums.dedup();
+            let epoch: Option<i64> = self
+                .conn
+                .query_row(
+                    concat!(
+                        "SELECT g.epoch FROM group_info g ",
+                        "JOIN server s ON s.id = g.server ",
+                        "WHERE g.id = ?1 AND s.kind = 'imap'"
+                    ),
+                    [gid.get()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(ep) = epoch else {
+                continue;
+            };
+            let kw = self.group_article_keywords_batch(
+                gid,
+                Epoch::new(ep),
+                &nums,
+            )?;
+            for (artnum, names) in kw {
+                out.insert((gid, artnum), names);
+            }
         }
         Ok(out)
     }

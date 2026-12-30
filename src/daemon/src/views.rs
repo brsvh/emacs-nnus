@@ -87,7 +87,8 @@ pub(super) struct LimitFrame {
 }
 
 /// Search metadata retained on ephemeral and saved search views for
-/// `A W` origin warping, mark propagation, and threading toggles.
+/// `A W` origin warping, mark propagation, BM25 score projection,
+/// and threading toggles.
 #[derive(Debug, Clone)]
 pub(crate) struct SearchViewMeta {
     pub(crate) query: String,
@@ -95,6 +96,8 @@ pub(crate) struct SearchViewMeta {
     pub(crate) scope_groups: Option<Vec<GroupId>>,
     pub(crate) origins: HashMap<u32, ArticleOrigin>,
     pub(crate) all_aids: Vec<u32>,
+    pub(crate) scores: HashMap<u32, u8>,
+    pub(crate) like_fallback: bool,
 }
 
 /// Specification passed to [`ViewManager::insert`] when registering a
@@ -103,6 +106,9 @@ pub(crate) struct SearchViewMeta {
 pub(crate) struct ViewInsertSpec {
     pub(crate) session: String,
     pub(crate) group_id: GroupId,
+    pub(crate) server_kind: String,
+    pub(crate) group_kind: i64,
+    pub(crate) read_only: bool,
     pub(crate) mode: ViewMode,
     pub(crate) sort: SortOrder,
     pub(crate) filter: SnapshotFilter,
@@ -117,6 +123,9 @@ pub(super) struct ViewEntry {
     pub(super) id: u64,
     pub(super) session: String,
     pub(super) group_id: GroupId,
+    pub(super) server_kind: String,
+    pub(super) group_kind: i64,
+    pub(super) read_only: bool,
     pub(super) mode: ViewMode,
     pub(super) default_sort: SortOrder,
     pub(super) active_sort: Option<SortSpec>,
@@ -291,12 +300,19 @@ impl ViewManager {
         let access = self.touch_seq();
         let initial_arc = Arc::new(spec.initial);
         let mut ring = ViewSnapRing::new();
-        ring.push_arc(Arc::clone(&initial_arc));
+        ring.push_with_uncollapsed(
+            initial_arc.snap,
+            Arc::clone(&initial_arc),
+            Arc::clone(&initial_arc),
+        );
         let session = spec.session;
         let entry = Arc::new(StdMutex::new(ViewEntry {
             id,
             session: session.clone(),
             group_id: spec.group_id,
+            server_kind: spec.server_kind,
+            group_kind: spec.group_kind,
+            read_only: spec.read_only,
             mode: spec.mode,
             default_sort: spec.sort,
             active_sort: None,
@@ -467,7 +483,7 @@ impl ViewManager {
                 g.mode,
                 &g.collapsed_aids,
             );
-            g.ring.push_with_version(ver, visible);
+            g.ring.push_with_uncollapsed(ver, visible, next_arc);
             Some(ver)
         } else {
             g.pending_base = Some((next_arc, next_slab));
@@ -884,7 +900,7 @@ impl ViewManager {
             g.mode,
             &g.collapsed_aids,
         );
-        g.ring.push_with_version(ver, visible);
+        g.ring.push_with_uncollapsed(ver, visible, uncollapsed);
         Some(ver)
     }
 

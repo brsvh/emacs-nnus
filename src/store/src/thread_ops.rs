@@ -132,6 +132,14 @@ pub struct HydratedArticleRow {
     pub state: i64,
     /// Stored 8-bit `article.mime_class` bitmask (`0` when unset).
     pub mime_class: u32,
+    /// Stored raw byte size (`article.bytes`), if known.
+    pub bytes: Option<i64>,
+    /// Persistent extended flags (`article.xflags`).
+    pub xflags: i64,
+    /// Optional JSON extra headers blob (`article.extra`).
+    pub extra: Option<String>,
+    /// Normalized subject hash (`article.subj_h`), if present.
+    pub subj_h: Option<i64>,
 }
 
 /// Bitmask constants passed to
@@ -799,7 +807,8 @@ impl StoreReader {
         let mut stmt = self.conn.prepare_cached(concat!(
             "SELECT COALESCE(lines, 0), COALESCE(author, ''), ",
             "COALESCE(subject, ''), mid, state, ",
-            "COALESCE(mime_class, 0) ",
+            "COALESCE(mime_class, 0), bytes, COALESCE(xflags, 0), ",
+            "extra, subj_h ",
             "FROM article WHERE id = ?1"
         ))?;
         let mut out = Vec::with_capacity(aids.len());
@@ -816,10 +825,53 @@ impl StoreReader {
                         mid: r.get(3)?,
                         state: r.get(4)?,
                         mime_class,
+                        bytes: r.get(6)?,
+                        xflags: r.get(7)?,
+                        extra: r.get(8)?,
+                        subj_h: r.get(9)?,
                     })
                 })
                 .optional()?;
             out.push(row);
+        }
+        Ok(out)
+    }
+
+    /// Load normalized subject hashes for a small set of parent
+    /// article IDs outside the hydrated slice, falling back to
+    /// [`crate::subj_hash`] when `article.subj_h` is `NULL` (as on
+    /// replies carrying a `References` header).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn load_article_subj_hashes(
+        &self,
+        aids: &[u32],
+    ) -> Result<HashMap<u32, i64>, StoreError> {
+        if aids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut stmt = self.conn.prepare_cached(concat!(
+            "SELECT subj_h, subject FROM article ",
+            "WHERE id = ?1 AND state <> 0"
+        ))?;
+        let mut out = HashMap::with_capacity(aids.len());
+        for &aid in aids {
+            if let Some((sh_opt, subj)) = stmt
+                .query_row([i64::from(aid)], |r| {
+                    Ok((
+                        r.get::<_, Option<i64>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                    ))
+                })
+                .optional()?
+                && let Some(sh) = sh_opt.or_else(|| {
+                    subj.as_deref().and_then(crate::hash::subj_hash)
+                })
+            {
+                out.insert(aid, sh);
+            }
         }
         Ok(out)
     }

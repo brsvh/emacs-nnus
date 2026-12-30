@@ -57,6 +57,9 @@
                             i i)
                     (format "Re: [PATCH %d/70] Optimize nnus IPC path"
                             (1+ i))
+                    0
+                    0
+                    2048
                     0)))
     (nnus-bench--make-frame
      ?r

@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex as StdMutex, Weak};
 
-use nnus_core::Aid;
+use nnus_core::{Aid, GroupId, now_unix_secs};
 use nnus_index::SearchIndex;
 use nnus_pack::PackFsckRepairer;
 use nnus_proto::{RpcErrorCode, ServerStateEvent};
@@ -242,6 +242,7 @@ pub(crate) struct RuntimePolicyState {
     pub(crate) plugged: Arc<AtomicBool>,
     pub(crate) server_rt:
         Arc<StdMutex<HashMap<i64, ServerRuntimeInfo>>>,
+    pub(crate) group_last_sync: Arc<StdMutex<HashMap<i64, i64>>>,
 }
 
 impl RuntimePolicyState {
@@ -257,6 +258,7 @@ impl RuntimePolicyState {
             show_empty_topics: Arc::new(AtomicBool::new(true)),
             plugged: Arc::new(AtomicBool::new(initial_plugged)),
             server_rt: Arc::new(StdMutex::new(HashMap::new())),
+            group_last_sync: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
 }
@@ -336,6 +338,29 @@ impl DaemonState {
     /// Return the configured `meta.sqlite` file path.
     pub(crate) fn db_path(&self) -> &Path {
         self.store.db_path()
+    }
+
+    /// Record the current UTC Unix timestamp as the last completed
+    /// sync time for `group_id`.
+    pub(crate) fn record_group_sync(&self, group_id: GroupId) {
+        let mut guard = match self.policy.group_last_sync.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.insert(group_id.get(), now_unix_secs());
+    }
+
+    /// Return the last recorded in-memory sync Unix timestamp for
+    /// `group_id`, if any.
+    pub(crate) fn last_group_sync(
+        &self,
+        group_id: GroupId,
+    ) -> Option<i64> {
+        let guard = match self.policy.group_last_sync.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.get(&group_id.get()).copied()
     }
 
     pub(crate) async fn shared_writer(

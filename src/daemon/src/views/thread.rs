@@ -213,7 +213,8 @@ async fn handle_view_thread_nav(
         let mut g = lock_entry(entry_arc);
         let actual_ver = g.ring.current_version().saturating_add(1);
         g.collapsed_aids = next_c;
-        g.ring.push_with_version(actual_ver, vis);
+        let un_arc = Arc::clone(&g.uncollapsed_snap);
+        g.ring.push_with_uncollapsed(actual_ver, vis, un_arc);
         true
     } else {
         false
@@ -453,7 +454,8 @@ async fn handle_view_thread_fold(
         let out = thread_result_from_snap(
             &vis, ver, mode, anchor_out, 0, true,
         );
-        g.ring.push_with_version(ver, vis);
+        let un_arc = Arc::clone(&g.uncollapsed_snap);
+        g.ring.push_with_uncollapsed(ver, vis, un_arc);
         out
     };
     response_frame(id, &res, Vec::new())
@@ -711,7 +713,11 @@ async fn handle_view_thread_toggle(
             0,
             true,
         );
-        g.ring.push_with_version(ver, uncollapsed_arc);
+        g.ring.push_with_uncollapsed(
+            ver,
+            Arc::clone(&uncollapsed_arc),
+            uncollapsed_arc,
+        );
         out
     };
     response_frame(id, &res, Vec::new())

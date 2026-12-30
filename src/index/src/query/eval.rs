@@ -16,7 +16,7 @@
 //! Search query compilation, fast global single-branch execution, and
 //! branch-level mark/scope evaluation.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -54,6 +54,38 @@ struct QueryEvalCtx<'a> {
     limit: usize,
     partial: bool,
     unindexed: usize,
+    with_scores: bool,
+}
+
+fn branch_has_positive_text(branch: &[Clause]) -> bool {
+    branch
+        .iter()
+        .any(|c| !c.negated && matches!(c.atom, Atom::Text { .. }))
+}
+
+fn normalize_scores(
+    raw: impl IntoIterator<Item = (u32, f32)>,
+) -> HashMap<u32, u8> {
+    let pairs: Vec<(u32, f32)> = raw
+        .into_iter()
+        .filter(|&(_, s)| s.is_finite() && s > 0.0)
+        .collect();
+    let max_s = pairs.iter().map(|&(_, s)| s).fold(0.0_f32, f32::max);
+    if max_s <= 0.0 {
+        return HashMap::new();
+    }
+    let mut out = HashMap::with_capacity(pairs.len());
+    for (aid, s) in pairs {
+        let pct = ((s / max_s) * 100.0).round().clamp(1.0, 100.0);
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped strictly into 1.0..=100.0"
+        )]
+        let score_u8 = pct as u8;
+        out.insert(aid, score_u8);
+    }
+    out
 }
 
 /// Execute a parsed search request against `searcher` and SQLite
@@ -87,6 +119,8 @@ pub(crate) fn execute_search(
             truncated: false,
             partial: false,
             unindexed: 0,
+            scores: HashMap::new(),
+            used_like_fallback: false,
         });
     }
 
@@ -110,19 +144,27 @@ pub(crate) fn execute_search(
                 include_filter: within_bm
                     .map(|b| Arc::new(b.clone())),
                 exclude_filter: None,
+                with_scores: false,
             },
         )?;
         let aids: Vec<u32> =
-            items.into_iter().map(|(a, _)| a).collect();
+            items.into_iter().map(|(a, _, _)| a).collect();
         return Ok(SearchOutcome {
             truncated: total > aids.len(),
             total_matches: total,
             aids,
             partial,
             unindexed,
+            scores: HashMap::new(),
+            used_like_fallback: false,
         });
     }
 
+    let with_scores = req.compute_scores
+        && parsed
+            .branches
+            .iter()
+            .any(|b| branch_has_positive_text(b));
     let ctx = QueryEvalCtx {
         searcher,
         schema,
@@ -134,6 +176,7 @@ pub(crate) fn execute_search(
         limit,
         partial,
         unindexed,
+        with_scores,
     };
 
     // Fast path: single branch with global scope, no `mid:` clauses,
@@ -153,14 +196,23 @@ pub(crate) fn execute_search(
     // `within_aids`, and global or group-scoped `is:*` marks.
     let mut union_dates: Vec<(u32, i64)> = Vec::new();
     let mut union_seen = RoaringBitmap::new();
+    let mut union_scores: HashMap<u32, f32> = HashMap::new();
     let mut cached_gm: Option<GlobalMarks> = None;
 
     for branch in &parsed.branches {
         let (branch_bm, branch_dates) =
             eval_branch(&ctx, branch, &mut cached_gm)?;
-        for (aid, date) in branch_dates {
-            if branch_bm.contains(aid) && union_seen.insert(aid) {
-                union_dates.push((aid, date));
+        for (aid, date, sc) in branch_dates {
+            if branch_bm.contains(aid) {
+                if union_seen.insert(aid) {
+                    union_dates.push((aid, date));
+                }
+                if ctx.with_scores && sc.is_finite() && sc > 0.0 {
+                    union_scores
+                        .entry(aid)
+                        .and_modify(|prev| *prev = prev.max(sc))
+                        .or_insert(sc);
+                }
             }
         }
     }
@@ -173,6 +225,14 @@ pub(crate) fn execute_search(
     union_dates.truncate(limit);
     let aids: Vec<u32> =
         union_dates.into_iter().map(|(a, _)| a).collect();
+    let scores =
+        if ctx.with_scores {
+            normalize_scores(aids.iter().filter_map(|&a| {
+                union_scores.get(&a).map(|&s| (a, s))
+            }))
+        } else {
+            HashMap::new()
+        };
 
     Ok(SearchOutcome {
         aids,
@@ -180,6 +240,8 @@ pub(crate) fn execute_search(
         truncated,
         partial,
         unindexed,
+        scores,
+        used_like_fallback: false,
     })
 }
 
@@ -232,6 +294,7 @@ fn try_fast_global_single_branch(
         &non_mark,
         &SearchScope::All,
         ctx.mode,
+        ctx.with_scores,
     )?;
     let (items, total) = ctx.searcher.search(
         tq.as_ref(),
@@ -239,23 +302,34 @@ fn try_fast_global_single_branch(
             limit: ctx.limit,
             include_filter: include_bm,
             exclude_filter: exclude_bm,
+            with_scores: ctx.with_scores,
         },
     )?;
-    let aids: Vec<u32> = items.into_iter().map(|(a, _)| a).collect();
+    let scores = if ctx.with_scores {
+        normalize_scores(items.iter().map(|&(a, _, s)| (a, s)))
+    } else {
+        HashMap::new()
+    };
+    let aids: Vec<u32> =
+        items.into_iter().map(|(a, _, _)| a).collect();
     Ok(Some(SearchOutcome {
         truncated: total > aids.len(),
         total_matches: total,
         aids,
         partial: ctx.partial,
         unindexed: ctx.unindexed,
+        scores,
+        used_like_fallback: false,
     }))
 }
+
+type BranchEval = (RoaringBitmap, Vec<(u32, i64, f32)>);
 
 fn eval_branch(
     ctx: &QueryEvalCtx<'_>,
     branch: &[Clause],
     cached_gm: &mut Option<GlobalMarks>,
-) -> Result<(RoaringBitmap, Vec<(u32, i64)>), IndexError> {
+) -> Result<BranchEval, IndexError> {
     let (
         searcher,
         schema,
@@ -342,17 +416,21 @@ fn eval_branch(
         return Ok((RoaringBitmap::new(), Vec::new()));
     }
 
+    let branch_scores =
+        ctx.with_scores && branch_has_positive_text(branch);
     let tq = compile_tantivy_clauses(
         schema,
         reader,
         &tantivy_clauses,
         scope,
         mode,
+        branch_scores,
     )?;
     let (mut bm, dates) = searcher.search(
         tq.as_ref(),
         &BitmapAidCollector {
             within: eff_within.map(Arc::new),
+            with_scores: branch_scores,
         },
     )?;
     if !mid_exclude.is_empty() {
@@ -527,6 +605,7 @@ fn compile_tantivy_clauses(
     clauses: &[&Clause],
     scope: &SearchScope,
     mode: SearchMode,
+    with_scores: bool,
 ) -> Result<Box<dyn Query>, IndexError> {
     let mut subqueries: Vec<(Occur, Box<dyn Query>)> = Vec::new();
     let mut has_positive = false;
@@ -544,7 +623,13 @@ fn compile_tantivy_clauses(
             has_positive = true;
             Occur::Must
         };
-        let q = compile_atom(schema, reader, &clause.atom, mode)?;
+        let q = compile_atom(
+            schema,
+            reader,
+            &clause.atom,
+            mode,
+            with_scores && !clause.negated,
+        )?;
         subqueries.push((occur, q));
     }
 
@@ -599,6 +684,7 @@ fn compile_atom(
     reader: &StoreReader,
     atom: &Atom,
     mode: SearchMode,
+    with_scores: bool,
 ) -> Result<Box<dyn Query>, IndexError> {
     match atom {
         Atom::Text {
@@ -606,7 +692,12 @@ fn compile_atom(
             value,
             phrase,
         } => Ok(compile_text_atom(
-            schema, target, value, *phrase, mode,
+            schema,
+            target,
+            value,
+            *phrase,
+            mode,
+            with_scores,
         )),
         Atom::Group(pat) => {
             let gids = reader.group_ids_matching_pattern(pat)?;
@@ -638,6 +729,7 @@ fn compile_text_atom(
     value: &str,
     phrase: bool,
     mode: SearchMode,
+    with_scores: bool,
 ) -> Box<dyn Query> {
     let mut fields: Vec<(Field, FieldKind)> = Vec::new();
     match target {
@@ -684,7 +776,8 @@ fn compile_text_atom(
 
     let mut branches: Vec<(Occur, Box<dyn Query>)> = Vec::new();
     for (field, kind) in fields {
-        if let Some(q) = build_field_query(field, kind, value, phrase)
+        if let Some(q) =
+            build_field_query(field, kind, value, phrase, with_scores)
         {
             branches.push((Occur::Should, q));
         }
@@ -713,6 +806,7 @@ fn build_field_query(
     kind: FieldKind,
     value: &str,
     phrase: bool,
+    with_scores: bool,
 ) -> Option<Box<dyn Query>> {
     let terms = match kind {
         FieldKind::TextPos => analyze_text_terms(value),
@@ -722,10 +816,16 @@ fn build_field_query(
     if terms.is_empty() {
         return None;
     }
+    let rec_opt = if with_scores && matches!(kind, FieldKind::TextPos)
+    {
+        IndexRecordOption::WithFreqs
+    } else {
+        IndexRecordOption::Basic
+    };
     if terms.len() == 1 {
         return Some(Box::new(TermQuery::new(
             Term::from_field_text(field, &terms[0]),
-            IndexRecordOption::Basic,
+            rec_opt,
         )));
     }
     // Use PhraseQuery for quoted phrases and multi-bigram CJK runs
@@ -747,7 +847,7 @@ fn build_field_query(
                 Occur::Must,
                 Box::new(TermQuery::new(
                     Term::from_field_text(field, t),
-                    IndexRecordOption::Basic,
+                    rec_opt,
                 )) as Box<dyn Query>,
             )
         })

@@ -153,7 +153,10 @@ pub(crate) async fn drain_oplog_for_daemon(
         )
         .await
         .map_err(|e| e.to_string())?;
-        if rep.rows_conflict > 0 {
+        if rep.rows_completed > 0
+            || rep.rows_conflict > 0
+            || rep.rows_failed > 0
+        {
             state.emit_counts_for_groups(&[gid.get()], true).await;
         }
         total.groups_processed += rep.groups_processed;

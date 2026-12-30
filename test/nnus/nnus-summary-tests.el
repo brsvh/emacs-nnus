@@ -1638,5 +1638,163 @@
       (let ((res2 (nnus-summary-format-viewport ctx-wide)))
         (should (string-match-p "Hello" (plist-get res2 :text)))))))
 
+(ert-deftest nnus-summary-live-daemon-projections-p ()
+  "End-to-end 12-column Summary projections against live `nnusd'."
+  (let* ((nnusd (nnus-test-find-nnusd))
+         (nnusctl (nnus-test-find-nnusctl nnusd)))
+    (if (not (and nnusd nnusctl))
+        (ert-skip "Set NNUSD_BIN to run live Summary projections test")
+      (let* ((dir (make-temp-file "nnus-sum-proj-" t))
+             (sock (expand-file-name "nnusd.sock" dir))
+             (db (expand-file-name "meta.sqlite" dir))
+             (tsv (expand-file-name "seed.tsv" dir))
+             (atom (expand-file-name "feed.atom" dir))
+             (nnus-ipc-socket-file sock)
+             (nnus-summary-large-group-threshold nil)
+             (nnus-ui-use-header-line t)
+             (nnus-ui-glyph-style 'ascii)
+             (orig-alist display-buffer-alist)
+             (nnus-window--saved-config nil)
+             (process-environment (nnus-test-sandbox-env dir))
+             (daemon nil))
+        (unwind-protect
+            (cl-letf (((symbol-function 'window-body-width)
+                       (lambda (&optional _w _p) 96)))
+              (with-temp-file tsv
+                (insert
+                 (concat
+                  "comp.proj\t1\tInitial Topic\tAlice <a@ex>\t"
+                  "Thu, 01 Jan 2026 00:00:00 +0000\t<p1@ex>\t\t"
+                  "2048\t12\tXref: local comp.proj:1\n"
+                  "comp.proj\t2\tRe: Initial Topic\tBob <b@ex>\t"
+                  "Thu, 01 Jan 2026 00:01:00 +0000\t<p2@ex>\t<p1@ex>\t"
+                  "1024\t8\tXref: local comp.proj:2\n"
+                  "comp.proj\t3\tRenamed Branch\tCarol <c@ex>\t"
+                  "Thu, 01 Jan 2026 00:02:00 +0000\t<p3@ex>\t"
+                  "<p1@ex> <p2@ex>\t3072\t16\tXref: local comp.proj:3\n")))
+              (with-temp-file atom
+                (insert
+                 (concat
+                  "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+                  "<feed xmlns=\"http://www.w3.org/2005/Atom\">\n"
+                  "  <title>Proj Atom</title>\n"
+                  "  <id>urn:uuid:proj-atom</id>\n"
+                  "  <updated>2026-01-01T00:00:00Z</updated>\n"
+                  "  <entry>\n"
+                  "    <title>Feed Story</title>\n"
+                  "    <id>proj-item-1</id>\n"
+                  "    <author><name>Dana</name></author>\n"
+                  "    <link href=\"https://example.org/story/1\"/>\n"
+                  "    <updated>2026-01-01T01:00:00Z</updated>\n"
+                  "    <content type=\"html\">"
+                  "&lt;p&gt;ProjectionNeedleAlpha&lt;/p&gt;</content>\n"
+                  "  </entry>\n"
+                  "</feed>\n")))
+              (should
+               (= 0 (call-process nnusctl nil nil nil
+                                  "db" "import-tsv" tsv
+                                  "--server" "local-nntp"
+                                  "--db" db)))
+              (setq daemon
+                    (nnus-test-start-daemon
+                     "nnusd-proj" nnusd sock db))
+              ;; 1. Threaded NNTP: 12-col bytes/xflags, changed subject,
+              ;;    paired uncollapsed thread_meta, read-only header.
+              (let ((sbuf (nnus-summary-open :group 1 :all t :sync t)))
+                (with-current-buffer sbuf
+                  (should (= nnus-summary-total 3))
+                  (should (= (length (aref nnus-summary-rows 0)) 12))
+                  (should (= (nnus-summary-row-bytes
+                              (aref nnus-summary-rows 0))
+                             2048))
+                  (should (/= (logand (nnus-summary-row-xflags
+                                       (aref nnus-summary-rows 2))
+                                      nnus-xflag-subject-changed)
+                              0))
+                  (let ((txt (buffer-substring-no-properties
+                              (point-min) (point-max)))
+                        (hl (nnus-summary-render-header-line)))
+                    (should (string-match-p "3/3" txt))
+                    (should (string-match-p "Renamed Branch" txt))
+                    (should (string-match-p "2\\.0K" txt))
+                    (should (string-match-p "Group:" hl))
+                    (should (string-match-p "read-only" hl)))
+                  ;; Collapse root and mark read: header reflects 3/3.
+                  (nnus-summary-hide-thread)
+                  (should (= nnus-summary-total 1))
+                  (should (string-match-p
+                           "\\[\\+\\]3/3"
+                           (buffer-substring-no-properties
+                            (point-min) (point-max))))
+                  (nnus-summary-exit-no-update)))
+              ;; 2. Feed group: add file:// Atom, edit for v2 revision,
+              ;;    open flat two-line and verify Feed:/[v2*]/URL/upd.
+              (let* ((add (car (nnus-ipc-call
+                                "feed.add"
+                                (list :url (concat "file://" atom)
+                                      :sync t))))
+                     (fgid (plist-get add :group_id)))
+                (should (integerp fgid))
+                (with-temp-file atom
+                  (insert
+                   (concat
+                    "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+                    "<feed xmlns=\"http://www.w3.org/2005/Atom\">\n"
+                    "  <title>Proj Atom</title>\n"
+                    "  <id>urn:uuid:proj-atom</id>\n"
+                    "  <updated>2026-01-02T00:00:00Z</updated>\n"
+                    "  <entry>\n"
+                    "    <title>Feed Story Edited</title>\n"
+                    "    <id>proj-item-1</id>\n"
+                    "    <author><name>Dana</name></author>\n"
+                    "    <link href=\"https://example.org/story/1\"/>\n"
+                    "    <updated>2026-01-02T01:00:00Z</updated>\n"
+                    "    <content type=\"html\">"
+                    "&lt;p&gt;ProjectionNeedleBeta&lt;/p&gt;</content>\n"
+                    "  </entry>\n"
+                    "</feed>\n")))
+                (let* ((sn (car (nnus-ipc-call
+                                 "sync.now"
+                                 (list :groups (vector fgid)))))
+                       (sjob (plist-get sn :job)))
+                  (when sjob
+                    (nnus-ipc-wait-jobs sjob 10.0 "Feed sync")))
+                (let ((fbuf (nnus-summary-open
+                             :group fgid :all t :mode 'flat :sync t)))
+                  (with-current-buffer fbuf
+                    (let ((txt (buffer-substring-no-properties
+                                (point-min) (point-max)))
+                          (hl (nnus-summary-render-header-line)))
+                      (should (string-match-p "Feed:" hl))
+                      (should (string-match-p "Update:" hl))
+                      (should (string-match-p "\\[v2\\*\\]" txt))
+                      (should (string-match-p "https://example\\.org"
+                                              txt)))
+                    (nnus-summary-exit-no-update))))
+              ;; 3. Search view: BM25 100% + Query: header + origin.
+              (let ((deadline (+ (float-time) 5.0))
+                    (qbuf nil))
+                (while (and (null qbuf) (< (float-time) deadline))
+                  (let ((b (nnus-summary-open-search
+                            "ProjectionNeedleBeta" :sync t)))
+                    (if (> (buffer-local-value 'nnus-summary-total b) 0)
+                        (setq qbuf b)
+                      (with-current-buffer b
+                        (nnus-summary-exit-no-update))
+                      (sleep-for 0.1))))
+                (should (buffer-live-p qbuf))
+                (with-current-buffer qbuf
+                  (let ((txt (buffer-substring-no-properties
+                              (point-min) (point-max)))
+                        (hl (nnus-summary-render-header-line)))
+                    (should (string-match-p "Query:" hl))
+                    (should (string-match-p "BM25 100%" txt))
+                    (should (string-match-p "Proj Atom" txt)))
+                  (nnus-summary-exit-no-update))))
+          (nnus-ipc-close-connection)
+          (setq display-buffer-alist orig-alist)
+          (nnus-test-stop-daemon daemon)
+          (ignore-errors (delete-directory dir t)))))))
+
 (provide 'nnus-summary-tests)
 ;;; nnus-summary-tests.el ends here

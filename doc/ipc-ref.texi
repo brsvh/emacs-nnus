@@ -559,21 +559,29 @@ Checkpoint SQLite WAL frames for server @code{server_id} or
 
 @subheading Views and Marks (10 Methods)
 
-  Summary windows return 10-column positional rows with labels
+  Summary windows return 12-column positional rows with labels
 @code{["aid", "depth", "tflags", "mflags", "date", "lines", "from",
-"subject", "score", "mime_class"]}.  The 14-bit @code{mflags} integer
-packs live mark bits: 0 @code{UNREAD}, 1 @code{TICKED}, 2
-@code{DORMANT}, 3 @code{SPARSE}, 4 @code{PERSISTENT}, 5
-@code{EXPIRABLE}, and 6 @code{REPLIED}.  High @code{mflags} bits
+"subject", "score", "mime_class", "bytes", "xflags"]}.  The 14-bit
+@code{mflags} integer packs live mark bits: 0 @code{UNREAD}, 1
+@code{TICKED}, 2 @code{DORMANT}, 3 @code{SPARSE}, 4 @code{PERSISTENT},
+5 @code{EXPIRABLE}, and 6 @code{REPLIED}.  High @code{mflags} bits
 encode 7 @code{FORWARDED}, 8 @code{SAVED}, 9 @code{UNSEEN}, 10
 @code{PROCESSABLE}, 11 @code{KILLED}, 12 @code{DOWNLOADABLE}, and 13
-@code{FETCHED}.  The @code{tflags} high byte encodes tree topology:
+@code{FETCHED}.  The @code{tflags} low byte carries persistent thread
+diagnostics (0 @code{SUBJECT_FALLBACK}, 1 @code{CYCLE_BROKEN}, 2
+@code{REFS_INCONSISTENT}, 3 @code{REFS_MALFORMED}, 4
+@code{PROVISIONAL_PARENT}), and its high byte encodes tree topology:
 bit 8 @code{LAST_CHILD}, bit 9 @code{HAS_CHILDREN}, and bit 10
 @code{COLLAPSED}.  The 8-bit @code{mime_class} integer packs cached
 article classification flags (0 @code{MULTIPART}, 1 @code{HTML}, 2
 @code{ATTACHMENT}, 3 @code{SIGNED}, 4 @code{ENCRYPTED}, 5
 @code{PATCH}, 6 @code{NON_UTF8}, 7 @code{BINARY}; @code{0} when
-unclassified).
+unclassified).  Column @code{bytes} holds the article byte size
+(@code{0} when unknown).  The 16-bit @code{xflags} integer packs
+persistent article flags in its low byte (0 @code{REMOTE_ABSENT}, 1
+@code{SERVER_GONE}, 2 @code{FORGOTTEN}, 3 @code{HAS_REVISIONS}) and
+window-derived status flags in its high byte (8 @code{SYNC_PENDING},
+9 @code{SYNC_FAILED}, 10 @code{SUBJECT_CHANGED}).
 
   Methods accepting @code{targets} use @code{TargetsWire}
 (@code{@{view, n, region: [start_aid, end_aid], process, current,
@@ -591,9 +599,11 @@ Open a session-scoped Summary view for @code{group_id} or
 @code{include_ticked}, @code{include_dormant}, @code{ephemeral},
 @code{auto_sync} (default @code{true}).  Result: @code{view},
 @code{snap}, @code{group_id}, @code{group}, @code{server},
-@code{total}, @code{unread}, @code{unseen}, @code{ephemeral},
-@code{cols}, @code{job}, @code{search_query}, @code{search_scope},
-@code{partial}, @code{unindexed}.
+@code{server_kind}, @code{group_kind}, @code{read_only},
+@code{last_sync}, @code{total}, @code{unread}, @code{unseen},
+@code{ephemeral}, @code{cols}, @code{job}, @code{search_query},
+@code{search_scope}, @code{partial}, @code{unindexed},
+@code{truncated}, @code{like_fallback}.
 
 @item view.window
 @cindex view.window (RPC)
@@ -604,8 +614,15 @@ or @code{"last"}) with @code{before} (default @code{10}), @code{after}
 @code{view}, @code{snap}, @code{anchor}, @code{artnum}, @code{at},
 @code{prev_index}, @code{before}, @code{after}.  Result: @code{snap},
 @code{anchor}, @code{index}, @code{start_index}, @code{total},
-@code{fallback}, @code{cols}, @code{rows}, @code{guides}, and optional
-@code{origins} (for search groups).  Returns @code{snap_expired} with
+@code{fallback}, @code{cols}, @code{rows}, @code{guides}, and sparse
+optional projections @code{origins} (search views), @code{thread_meta}
+(@code{[unread, total, has_ticked]} on thread roots and folded rows),
+@code{labels} (IMAP keywords), @code{recipients} (@code{to},
+@code{cc}, @code{list_id}, @code{newsgroups}, @code{url}),
+@code{revisions} (@code{[count, unseen]}), @code{updated} (Feed
+update timestamps), @code{rsv} (normalized @code{1..100} search
+relevance scores), @code{like_fallback}, @code{writeback_pending}, and
+@code{writeback_failed}.  Returns @code{snap_expired} with
 @code{@{requested, current_snap@}} when @code{snap} was evicted from
 the 2-version ring.
 
@@ -777,10 +794,11 @@ return matching @code{article_ids} within @code{within_view}.  Params:
 @code{@{server: sid@}}), @code{limit} (default @code{10000}),
 @code{mode}, @code{sort}, @code{within_view}, @code{field_mode},
 @code{title}.  Result: @code{view}, @code{snap}, @code{group_id},
-@code{group}, @code{server}, @code{total}, @code{unread},
+@code{group}, @code{server}, @code{server_kind}, @code{group_kind},
+@code{read_only}, @code{last_sync}, @code{total}, @code{unread},
 @code{unseen}, @code{ephemeral}, @code{cols}, @code{query},
 @code{scope}, @code{total_matches}, @code{truncated}, @code{partial},
-@code{unindexed}, @code{article_ids}.
+@code{unindexed}, @code{like_fallback}, @code{article_ids}.
 
 @item search.save
 @cindex search.save (RPC)

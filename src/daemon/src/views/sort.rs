@@ -266,14 +266,14 @@ pub(crate) async fn handle_view_sort(
             g.base_snap = Arc::clone(&new_un);
             g.base_sort_gen = g.sort_gen;
         }
-        g.uncollapsed_snap = new_un;
+        g.uncollapsed_snap = Arc::clone(&new_un);
         if cp_arc.is_some() {
             g.crossposts = cp_arc;
         }
         let total = visible.len();
         let unread = visible.unread_count();
         let unseen = visible.unseen_count();
-        g.ring.push_with_version(ver, visible);
+        g.ring.push_with_uncollapsed(ver, visible, new_un);
         ViewSortResult {
             snap: ver,
             total,

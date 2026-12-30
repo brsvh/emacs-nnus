@@ -127,8 +127,13 @@ async fn view_lifecycle_snap_expired_grew_and_seen_merge()
     assert_eq!(opened.snap, 1);
     assert_eq!(opened.total, 15);
     assert_eq!(opened.unseen, 15);
-    assert_eq!(opened.cols.len(), 10);
+    assert_eq!(opened.cols.len(), 12);
     assert_eq!(opened.cols[9], "mime_class");
+    assert_eq!(opened.cols[10], "bytes");
+    assert_eq!(opened.cols[11], "xflags");
+    assert_eq!(opened.server_kind, "nntp");
+    assert_eq!(opened.group_kind, 0);
+    assert!(opened.read_only);
 
     // Fetch window anchored at first unread.
     let win1 = handle_view_window(
@@ -147,6 +152,13 @@ async fn view_lifecycle_snap_expired_grew_and_seen_merge()
     let win1_val: serde_json::Value = decode_resp(&win1)?;
     assert_eq!(win1_val["snap"], 1);
     assert_eq!(win1_val["total"], 15);
+    assert!(win1_val["thread_meta"].is_array());
+    assert!(win1_val.get("labels").is_none());
+    assert!(win1_val.get("revisions").is_none());
+    assert!(win1_val.get("updated").is_none());
+    assert!(win1_val.get("writeback_pending").is_none());
+    assert!(win1_val.get("writeback_failed").is_none());
+    assert_eq!(win1_val["rows"][0][10].as_u64(), Some(120));
     let anchor_aid = win1_val["anchor"]
         .as_i64()
         .ok_or_else(|| "missing anchor".to_owned())?;

@@ -19,7 +19,7 @@
 use std::collections::HashMap;
 
 use nnus_core::{Aid, GroupId, PackLoc, ServerId};
-use rusqlite::OptionalExtension;
+use rusqlite::{OptionalExtension, params_from_iter};
 
 use super::StoreReader;
 use super::types::{
@@ -86,6 +86,100 @@ impl StoreReader {
                 content_h: r.get(4)?,
                 updated: r.get(5)?,
             });
+        }
+        Ok(out)
+    }
+
+    /// Batch-fetch `feed_item.updated` timestamps for `aids` in Feed
+    /// group `group_id` via the `PRIMARY KEY (grp, guid_h, guid)`
+    /// prefix.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn feed_item_updated_batch(
+        &self,
+        group_id: GroupId,
+        aids: &[u32],
+    ) -> Result<HashMap<u32, i64>, StoreError> {
+        let mut out = HashMap::new();
+        if aids.is_empty() {
+            return Ok(out);
+        }
+        for chunk in aids.chunks(500) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                concat!(
+                    "SELECT aid, updated FROM feed_item ",
+                    "WHERE grp = ? AND updated IS NOT NULL ",
+                    "  AND aid IN ({})"
+                ),
+                placeholders
+            );
+            let mut params: Vec<i64> =
+                Vec::with_capacity(1 + chunk.len());
+            params.push(group_id.get());
+            for &aid in chunk {
+                params.push(i64::from(aid));
+            }
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(params))?;
+            while let Some(r) = rows.next()? {
+                let raw_aid: i64 = r.get(0)?;
+                let upd: i64 = r.get(1)?;
+                if let Ok(aid) = u32::try_from(raw_aid)
+                    && upd > 0
+                {
+                    out.insert(aid, upd);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Batch-aggregate stored revision counts from `article_rev` for
+    /// `aids` via `PRIMARY KEY (aid, rev)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn article_rev_summary_batch(
+        &self,
+        aids: &[u32],
+    ) -> Result<HashMap<u32, u32>, StoreError> {
+        let mut out = HashMap::new();
+        if aids.is_empty() {
+            return Ok(out);
+        }
+        for chunk in aids.chunks(500) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                concat!(
+                    "SELECT aid, COUNT(*) ",
+                    "FROM article_rev ",
+                    "WHERE aid IN ({}) ",
+                    "GROUP BY aid"
+                ),
+                placeholders
+            );
+            let params: Vec<i64> =
+                chunk.iter().map(|&a| i64::from(a)).collect();
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(params))?;
+            while let Some(r) = rows.next()? {
+                let raw_aid: i64 = r.get(0)?;
+                let total_i: i64 = r.get(1)?;
+                if let Ok(aid) = u32::try_from(raw_aid) {
+                    let tot = u32::try_from(total_i).unwrap_or(0);
+                    if tot > 0 {
+                        out.insert(aid, tot);
+                    }
+                }
+            }
         }
         Ok(out)
     }

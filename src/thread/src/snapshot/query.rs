@@ -31,8 +31,8 @@ use super::{
     HeaderSlab, HydratedRow, MFLAG_DORMANT, MFLAG_EXPIRABLE,
     MFLAG_KILLED, MFLAG_PERSISTENT, MFLAG_PROCESSABLE, MFLAG_SPARSE,
     MFLAG_TICKED, MFLAG_UNREAD, MFLAG_UNSEEN, SnapshotEntry,
-    SnapshotMatchField, ThreadSnapshot, WindowAnchorPos, WindowSlice,
-    WindowSliceSpec,
+    SnapshotMatchField, ThreadSnapshot, ViewMode, WindowAnchorPos,
+    WindowSlice, WindowSliceSpec, XFLAG_SUBJECT_CHANGED,
 };
 use crate::ThreadError;
 
@@ -638,6 +638,36 @@ impl ThreadSnapshot {
         let slice_aids: Vec<u32> =
             slice.iter().map(|e| e.aid).collect();
         let loaded = reader.load_hydrated_articles(&slice_aids)?;
+
+        let mut subj_hashes: HashMap<u32, i64> =
+            HashMap::with_capacity(slice.len());
+        for (&base_entry, row_opt) in slice.iter().zip(loaded.iter())
+        {
+            if let Some(row) = row_opt
+                && row.state != 0
+                && let Some(sh) = row
+                    .subj_h
+                    .or_else(|| nnus_store::subj_hash(&row.subject))
+            {
+                subj_hashes.insert(base_entry.aid, sh);
+            }
+        }
+        let mut missing_parents: Vec<u32> = Vec::new();
+        for &base_entry in slice {
+            if base_entry.depth > 0
+                && base_entry.parent != 0
+                && !subj_hashes.contains_key(&base_entry.parent)
+                && !missing_parents.contains(&base_entry.parent)
+            {
+                missing_parents.push(base_entry.parent);
+            }
+        }
+        if !missing_parents.is_empty() {
+            let parent_hashes =
+                reader.load_article_subj_hashes(&missing_parents)?;
+            subj_hashes.extend(parent_hashes);
+        }
+
         let mut hydrated = Vec::with_capacity(slice.len());
 
         for (offset, (&base_entry, row_opt)) in
@@ -651,27 +681,59 @@ impl ThreadSnapshot {
                 mf &= !MFLAG_PROCESSABLE;
             }
             entry.mflags = mf;
-            let (lines, disp_author, disp_subject, mime_class) =
-                match row_opt {
-                    Some(row) if row.state == 0 => (
-                        row.lines,
-                        "<sparse>".to_owned(),
-                        format!("[missing <{}>]", row.mid),
-                        0,
-                    ),
-                    Some(row) => (
-                        row.lines,
-                        row.author,
-                        row.subject,
-                        row.mime_class,
-                    ),
-                    None => (
-                        0,
-                        "<sparse>".to_owned(),
-                        "[missing <>]".to_owned(),
-                        0,
-                    ),
-                };
+            let (
+                lines,
+                disp_author,
+                disp_subject,
+                mime_class,
+                bytes,
+                bytes_missing,
+                mut xflags,
+                extra,
+            ) = match row_opt {
+                Some(row) if row.state == 0 => (
+                    row.lines,
+                    "<sparse>".to_owned(),
+                    format!("[missing <{}>]", row.mid),
+                    0,
+                    0,
+                    false,
+                    (row.xflags & 0x00FF) as u16,
+                    None,
+                ),
+                Some(row) => (
+                    row.lines,
+                    row.author,
+                    row.subject,
+                    row.mime_class,
+                    row.bytes
+                        .and_then(|b| u64::try_from(b).ok())
+                        .unwrap_or(0),
+                    row.bytes.is_none(),
+                    (row.xflags & 0x00FF) as u16,
+                    row.extra,
+                ),
+                None => (
+                    0,
+                    "<sparse>".to_owned(),
+                    "[missing <>]".to_owned(),
+                    0,
+                    0,
+                    false,
+                    0,
+                    None,
+                ),
+            };
+            if entry.depth > 0
+                && entry.parent != 0
+                && let (Some(&cur_sh), Some(&par_sh)) = (
+                    subj_hashes.get(&entry.aid),
+                    subj_hashes.get(&entry.parent),
+                )
+                && cur_sh != par_sh
+            {
+                xflags |= XFLAG_SUBJECT_CHANGED;
+            }
 
             let guide = self.compute_guide_prefix(start + offset);
             hydrated.push(HydratedRow {
@@ -681,6 +743,10 @@ impl ThreadSnapshot {
                 subject: disp_subject,
                 score: 0,
                 mime_class,
+                bytes,
+                bytes_missing,
+                xflags,
+                extra,
                 guide_prefix: guide,
             });
         }
@@ -694,6 +760,58 @@ impl ThreadSnapshot {
             start_index: start,
             rows: hydrated,
         })
+    }
+
+    /// Compute sparse `[unread, total, has_ticked]` subthread counts
+    /// for each root (`depth == 0`) or collapsed row in
+    /// `slice_entries` using this uncollapsed snapshot's live
+    /// `mflags`.
+    ///
+    /// Returns `None` in flat mode or when no entry in
+    /// `slice_entries` needs a thread count badge.
+    #[must_use]
+    pub fn thread_meta_for_slice(
+        &self,
+        slice_entries: &[SnapshotEntry],
+    ) -> Option<Vec<Option<[u32; 3]>>> {
+        if self.mode != ViewMode::Threaded || slice_entries.is_empty()
+        {
+            return None;
+        }
+        let mut out = Vec::with_capacity(slice_entries.len());
+        let mut any = false;
+        for entry in slice_entries {
+            if entry.depth != 0 && !entry.is_collapsed() {
+                out.push(None);
+                continue;
+            }
+            let Some(&u_idx_u32) = self.aid_to_index.get(&entry.aid)
+            else {
+                out.push(None);
+                continue;
+            };
+            let u_idx = u_idx_u32 as usize;
+            let base_depth = self.entries[u_idx].depth;
+            let mut unread = 0u32;
+            let mut total = 0u32;
+            let mut has_ticked = 0u32;
+            for j in u_idx..self.entries.len() {
+                if j > u_idx && self.entries[j].depth <= base_depth {
+                    break;
+                }
+                total = total.saturating_add(1);
+                let mf = self.mflags_at(j);
+                if (mf & MFLAG_UNREAD) != 0 {
+                    unread = unread.saturating_add(1);
+                }
+                if (mf & MFLAG_TICKED) != 0 {
+                    has_ticked = 1;
+                }
+            }
+            any = true;
+            out.push(Some([unread, total, has_ticked]));
+        }
+        any.then_some(out)
     }
 
     fn resolve_anchor(

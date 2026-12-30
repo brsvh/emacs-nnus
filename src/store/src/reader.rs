@@ -39,6 +39,9 @@ use crate::StoreError;
 use crate::schema::apply_pragmas;
 
 pub use imap::{ImapArticleLocation, ImapGroupSyncState};
+pub use oplog::{
+    GroupOplogSummary, OPLOG_ROW_FAILED, OPLOG_ROW_PENDING,
+};
 pub use types::{
     AgentFetchCandidate, ArticleLocHint, ArticleLocRow,
     ArticleOrigin, ArticleRecord, ArticleRevRow, BodyLocator,

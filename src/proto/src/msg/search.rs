@@ -94,6 +94,18 @@ pub struct SearchQueryResult {
     pub group: String,
     /// Server label (`"search"` or `"local"`).
     pub server: String,
+    /// Backend kind (`"search"` for ephemeral search views).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub server_kind: String,
+    /// Group kind (`3` for search views).
+    #[serde(default)]
+    pub group_kind: i64,
+    /// Whether the view is read-only.
+    #[serde(default)]
+    pub read_only: bool,
+    /// Optional last sync Unix timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync: Option<i64>,
     /// Visible rows in the opened search view (or matched count).
     pub total: usize,
     /// Unread articles in the opened search view.
@@ -119,6 +131,9 @@ pub struct SearchQueryResult {
     /// Count of candidate articles lacking the required index tier.
     #[serde(default)]
     pub unindexed: usize,
+    /// True when search used SQLite `LIKE` fallback during rebuild.
+    #[serde(default)]
+    pub like_fallback: bool,
     /// Matched article IDs (populated when `within_view` is set).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub article_ids: Vec<i64>,

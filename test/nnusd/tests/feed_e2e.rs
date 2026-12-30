@@ -158,6 +158,10 @@ fn daemon_feed_add_poll_revisions_ssrf_sanitize_and_search()
         view["view"].as_u64().ok_or("view.open missing view")?;
     assert_eq!(view["total"].as_u64(), Some(2));
     assert_eq!(view["group"].as_str(), Some("Local Atom Feed"));
+    assert_eq!(view["server_kind"].as_str(), Some("feed"));
+    assert_eq!(view["group_kind"].as_i64(), Some(2));
+    assert_eq!(view["read_only"].as_bool(), Some(true));
+    assert!(view["last_sync"].as_i64().unwrap_or(0) > 0);
 
     let win: Value = cli.call(
         "view.window",
@@ -167,6 +171,11 @@ fn daemon_feed_add_poll_revisions_ssrf_sanitize_and_search()
             "after": 10
         }),
     )?;
+    assert_eq!(
+        win["recipients"][0]["url"].as_str(),
+        Some("https://example.org/posts/1")
+    );
+    assert!(win["updated"][0].as_i64().unwrap_or(0) > 0);
     let aid1 =
         win["rows"][0][0].as_i64().ok_or("window missing aid1")?;
     let (art, blob) = cli
@@ -248,7 +257,36 @@ fn daemon_feed_add_poll_revisions_ssrf_sanitize_and_search()
     // item-1 stayed Read, item-2 retained unread, item-3 new unread
     assert_eq!(atom_row.unread, 2);
 
-    // 6. Tantivy body search indexes synthesized feed HTML.
+    // Reopen feed view to verify revisions `[count, unseen]` and
+    // updated timestamp projection on edited item-1.
+    let view2: Value = cli.call(
+        "view.open",
+        json!({"group_id": atom_gid, "all": true}),
+    )?;
+    let win2: Value = cli.call(
+        "view.window",
+        json!({
+            "view": view2["view"],
+            "snap": view2["snap"],
+            "after": 10
+        }),
+    )?;
+    let rev_row = win2["rows"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter().position(|r| r[0].as_i64() == Some(aid1))
+        })
+        .ok_or("aid1 missing in reopened feed window")?;
+    assert_ne!(
+        win2["rows"][rev_row][11].as_u64().unwrap_or(0)
+            & (XFLAG_HAS_REVISIONS as u64),
+        0
+    );
+    assert_eq!(win2["revisions"][rev_row], json!([2, 0]));
+    assert!(win2["updated"][rev_row].as_i64().unwrap_or(0) > 0);
+
+    // 6. Tantivy body search indexes synthesized feed HTML and
+    //    projects normalized BM25 `rsv` + search view metadata.
     let mut found_body = false;
     for _ in 0..30 {
         let sres: Value = cli.call(
@@ -256,6 +294,19 @@ fn daemon_feed_add_poll_revisions_ssrf_sanitize_and_search()
             json!({"q": "body:FeedNeedleBeta_882", "limit": 10}),
         )?;
         if sres["total"].as_u64().unwrap_or(0) >= 1 {
+            assert_eq!(sres["server_kind"].as_str(), Some("search"));
+            assert_eq!(sres["group_kind"].as_i64(), Some(3));
+            assert_eq!(sres["read_only"].as_bool(), Some(false));
+            let swin: Value = cli.call(
+                "view.window",
+                json!({
+                    "view": sres["view"],
+                    "snap": sres["snap"],
+                    "after": 10
+                }),
+            )?;
+            assert_eq!(swin["rsv"][0].as_u64(), Some(100));
+            assert!(swin["origins"][0].is_array());
             found_body = true;
             break;
         }

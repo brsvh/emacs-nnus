@@ -107,6 +107,7 @@ pub(crate) fn submit_imap_mailbox_sync(
             {
                 Ok(rep) => {
                     st.set_server_runtime_state(sid, "opened", None);
+                    st.record_group_sync(gid);
                     st.events.emit_sync_progress(
                         SyncProgressEvent {
                             server: server_name,

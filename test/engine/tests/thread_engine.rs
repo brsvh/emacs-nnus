@@ -580,8 +580,10 @@ fn snapshot_ring_anchor_fallback_and_cli_thread_dump_fsck()
             serde_json::from_slice(&dump_json.stdout)
                 .map_err(|e| e.to_string())?;
         assert_eq!(dv["total"], 4);
-        assert_eq!(dv["cols"].as_array().map(Vec::len), Some(10));
+        assert_eq!(dv["cols"].as_array().map(Vec::len), Some(12));
         assert_eq!(dv["cols"][9], "mime_class");
+        assert_eq!(dv["cols"][10], "bytes");
+        assert_eq!(dv["cols"][11], "xflags");
         assert_eq!(dv["rows"].as_array().map(Vec::len), Some(4));
     } else {
         let writer =

@@ -107,6 +107,33 @@ fn resolve_view_target_group(
     })
 }
 
+fn compute_group_read_only(
+    server_kind: &str,
+    group_kind: i64,
+    server_config: &str,
+) -> bool {
+    if group_kind == GroupKind::Feed.as_i64() || server_kind == "feed"
+    {
+        return true;
+    }
+    if group_kind == GroupKind::Search.as_i64()
+        || server_kind == "search"
+    {
+        return false;
+    }
+    let cfg_ro =
+        serde_json::from_str::<serde_json::Value>(server_config)
+            .ok()
+            .and_then(|v| {
+                v.get("read_only")
+                    .and_then(serde_json::Value::as_bool)
+            });
+    match server_kind {
+        "nntp" => cfg_ro.unwrap_or(true),
+        _ => cfg_ro.unwrap_or(false),
+    }
+}
+
 /// Handle `view.open`.
 pub(crate) async fn handle_view_open(
     id: u64,
@@ -140,6 +167,7 @@ pub(crate) async fn handle_view_open(
             target: GroupViewMeta,
             snap: Box<ThreadSnapshot>,
             slab: Box<HeaderSlab>,
+            last_sync: Option<i64>,
         },
         SavedSearch {
             target: GroupViewMeta,
@@ -198,10 +226,23 @@ pub(crate) async fn handle_view_open(
                     format!("failed building snapshot: {e}"),
                 )
             })?;
+            let last_sync =
+                st.last_group_sync(target.group_id).or_else(|| {
+                    reader
+                        .group_last_sync_fallback(
+                            target.group_id,
+                            target.server_id,
+                            &target.server_kind,
+                            target.group_kind,
+                        )
+                        .ok()
+                        .flatten()
+                });
             Ok(BuiltViewKind::Group {
                 target,
                 snap: Box::new(snap),
                 slab: Box::new(slab),
+                last_sync,
             })
         })
     })
@@ -223,6 +264,9 @@ pub(crate) async fn handle_view_open(
             let view_id = state.views.insert(ViewInsertSpec {
                 session: session.to_owned(),
                 group_id: target.group_id,
+                server_kind: "search".to_owned(),
+                group_kind: target.group_kind,
+                read_only: false,
                 mode,
                 sort,
                 filter: SnapshotFilter::all(),
@@ -237,6 +281,10 @@ pub(crate) async fn handle_view_open(
                 group_id: target.group_id.get(),
                 group: target.group_name,
                 server: target.server_name,
+                server_kind: "search".to_owned(),
+                group_kind: target.group_kind,
+                read_only: false,
+                last_sync: None,
                 total,
                 unread,
                 unseen,
@@ -250,16 +298,31 @@ pub(crate) async fn handle_view_open(
                 search_scope: Some(sc),
                 partial: outcome.partial,
                 unindexed: outcome.unindexed,
+                truncated: outcome.truncated,
+                like_fallback: outcome.used_like_fallback,
             };
             response_frame(id, &res, Vec::new())
         }
-        Ok(Ok(BuiltViewKind::Group { target, snap, slab })) => {
+        Ok(Ok(BuiltViewKind::Group {
+            target,
+            snap,
+            slab,
+            last_sync,
+        })) => {
             let total = snap.len();
             let unread = snap.unread_count();
             let unseen = snap.unseen_count();
+            let read_only = compute_group_read_only(
+                &target.server_kind,
+                target.group_kind,
+                &target.server_config,
+            );
             let view_id = state.views.insert(ViewInsertSpec {
                 session: session.to_owned(),
                 group_id: target.group_id,
+                server_kind: target.server_kind.clone(),
+                group_kind: target.group_kind,
+                read_only,
                 mode,
                 sort,
                 filter,
@@ -297,6 +360,10 @@ pub(crate) async fn handle_view_open(
                 group_id: target.group_id.get(),
                 group: target.group_name,
                 server: target.server_name,
+                server_kind: target.server_kind,
+                group_kind: target.group_kind,
+                read_only,
+                last_sync,
                 total,
                 unread,
                 unseen,
@@ -310,6 +377,8 @@ pub(crate) async fn handle_view_open(
                 search_scope: None,
                 partial: false,
                 unindexed: 0,
+                truncated: false,
+                like_fallback: false,
             };
             response_frame(id, &res, Vec::new())
         }
@@ -390,6 +459,7 @@ pub(super) fn submit_single_group_sync(
             {
                 Ok(rep) => {
                     st.set_server_runtime_state(sid, "opened", None);
+                    st.record_group_sync(gid);
                     st.events.emit_sync_progress(
                         nnus_proto::SyncProgressEvent {
                             server: sname,
@@ -477,6 +547,7 @@ fn submit_single_maildir_sync(
             match res {
                 Ok(rep) => {
                     st.set_server_runtime_state(sid, "opened", None);
+                    st.record_group_sync(gid);
                     st.events.emit_sync_progress(
                         nnus_proto::SyncProgressEvent {
                             server: sname,

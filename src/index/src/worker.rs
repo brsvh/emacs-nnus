@@ -849,6 +849,8 @@ impl SearchIndex {
                 truncated: false,
                 partial: true,
                 unindexed,
+                scores: std::collections::HashMap::new(),
+                used_like_fallback: true,
             });
         }
 
@@ -1457,6 +1459,7 @@ mod tests {
                 mode: SearchMode::General,
                 limit: 100,
                 within_aids: None,
+                compute_scores: false,
             },
         )?;
         assert!(
@@ -1478,6 +1481,7 @@ mod tests {
                 mode: SearchMode::General,
                 limit: 100,
                 within_aids: None,
+                compute_scores: false,
             },
         )?;
         assert_eq!(
@@ -1498,6 +1502,7 @@ mod tests {
                 mode: SearchMode::BodyOnly,
                 limit: 100,
                 within_aids: Some(within),
+                compute_scores: false,
             },
         )?;
         assert_eq!(
@@ -1584,8 +1589,7 @@ mod tests {
 
         // 12. Fresh empty index (`needs_rebuild == true`) on a
         //     non-empty store falls back to SQLite `LIKE` search
-        //     with `partial = true` before the background worker
-        //     starts rebuilding.
+        //     with `partial = true` and `used_like_fallback = true`.
         let cold_dir = dir.join("index-cold");
         let cold_idx = SearchIndex::open_or_create(&cold_dir)?;
         assert!(cold_idx.needs_rebuild());
@@ -1593,7 +1597,49 @@ mod tests {
         let fb = cold_idx
             .search(&reader, &SearchRequest::global("Crossposted"))?;
         assert!(fb.partial);
+        assert!(fb.used_like_fallback);
         assert_eq!(fb.aids, vec![u32::try_from(aid3).unwrap_or(0)]);
+
+        // 13. BM25 `compute_scores` produces normalized 1..=100
+        //     scores on positive text queries (both bounded and
+        //     bitmap collectors) and stays empty for mark-only or
+        //     non-scoring requests.
+        let mut req_text = SearchRequest::global("Crossposted");
+        req_text.compute_scores = true;
+        let scored_bounded = idx2.search(&reader, &req_text)?;
+        assert!(!scored_bounded.used_like_fallback);
+        assert_eq!(
+            scored_bounded
+                .scores
+                .get(&u32::try_from(aid3).unwrap_or(0))
+                .copied(),
+            Some(100)
+        );
+
+        let mut req_bitmap = SearchRequest {
+            query: "Crossposted".to_owned(),
+            scope: SearchScope::Groups(vec![g2]),
+            mode: SearchMode::General,
+            limit: 100,
+            within_aids: None,
+            compute_scores: true,
+        };
+        let scored_bitmap = idx2.search(&reader, &req_bitmap)?;
+        assert_eq!(
+            scored_bitmap
+                .scores
+                .get(&u32::try_from(aid3).unwrap_or(0))
+                .copied(),
+            Some(100)
+        );
+
+        req_bitmap.query = "is:unread".to_owned();
+        let mark_only = idx2.search(&reader, &req_bitmap)?;
+        assert!(mark_only.scores.is_empty());
+
+        let no_scores = idx2
+            .search(&reader, &SearchRequest::global("Crossposted"))?;
+        assert!(no_scores.scores.is_empty());
 
         let _ = writer.shutdown();
         let _ = fs::remove_dir_all(&dir);

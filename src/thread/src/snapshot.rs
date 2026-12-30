@@ -39,7 +39,7 @@ mod slab;
 mod tests;
 
 pub use query::render_ascii_tree;
-pub use ring::ViewSnapRing;
+pub use ring::{SnapshotPair, ViewSnapRing};
 pub use slab::HeaderSlab;
 
 use std::collections::{HashMap, HashSet};
@@ -51,7 +51,7 @@ use roaring::RoaringBitmap;
 use serde::Serialize;
 
 /// Canonical Summary window column names (`view.window`).
-pub const SUMMARY_COLS: [&str; 10] = [
+pub const SUMMARY_COLS: [&str; 12] = [
     "aid",
     "depth",
     "tflags",
@@ -62,7 +62,19 @@ pub const SUMMARY_COLS: [&str; 10] = [
     "subject",
     "score",
     "mime_class",
+    "bytes",
+    "xflags",
 ];
+
+/// Derived `xflags` high-byte bit 8: article has pending/in-flight
+/// `sync_oplog` write-back.
+pub const XFLAG_SYNC_PENDING: u16 = 1 << 8;
+/// Derived `xflags` high-byte bit 9: article has failed or conflicted
+/// `sync_oplog` write-back.
+pub const XFLAG_SYNC_FAILED: u16 = 1 << 9;
+/// Derived `xflags` high-byte bit 10: child normalized subject
+/// differs from its visible parent's normalized subject.
+pub const XFLAG_SUBJECT_CHANGED: u16 = 1 << 10;
 
 /// `mflags` bit 0: article is unread in this group.
 pub const MFLAG_UNREAD: u16 = 1 << 0;
@@ -299,6 +311,39 @@ pub enum SnapshotMatchField {
     Any,
 }
 
+/// Optional decoded recipient, mailing-list, newsgroup, and feed URL
+/// metadata projected from `article.extra` for one Summary row.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct RowRecipients {
+    /// Decoded `To` header value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    /// Decoded `Cc` header value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cc: Option<String>,
+    /// Decoded `List-Id` mailing list header value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub list_id: Option<String>,
+    /// Decoded `Newsgroups` header value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub newsgroups: Option<String>,
+    /// Synthesized feed item permalink (`X-Nnus-Feed-Link`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+impl RowRecipients {
+    /// Return whether all optional metadata fields are absent.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.to.is_none()
+            && self.cc.is_none()
+            && self.list_id.is_none()
+            && self.newsgroups.is_none()
+            && self.url.is_none()
+    }
+}
+
 /// Hydrated row inside a [`WindowSlice`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HydratedRow {
@@ -314,6 +359,16 @@ pub struct HydratedRow {
     pub score: i64,
     /// Stored 8-bit `article.mime_class` bitmask (`0` when unknown).
     pub mime_class: u32,
+    /// Raw byte size (`0` when unknown).
+    pub bytes: u64,
+    /// True when `article.bytes` was `NULL` (eligible for Maildir
+    /// size fallback).
+    pub bytes_missing: bool,
+    /// 16-bit extended flags (low byte from `article.xflags`, high
+    /// byte derived in window hydration).
+    pub xflags: u16,
+    /// Raw `article.extra` JSON string when present.
+    pub extra: Option<String>,
     /// Ancestor vertical-bar continuation prefix for ASCII trees.
     pub guide_prefix: String,
 }
@@ -340,8 +395,20 @@ pub struct WindowSlice {
 }
 
 /// Single positional wire row tuple matching [`SUMMARY_COLS`].
-pub type WireSummaryRow<'a> =
-    (u32, u16, u16, u16, i64, i64, &'a str, &'a str, i64, u32);
+pub type WireSummaryRow<'a> = (
+    u32,
+    u16,
+    u16,
+    u16,
+    i64,
+    i64,
+    &'a str,
+    &'a str,
+    i64,
+    u32,
+    u64,
+    u16,
+);
 
 /// Wire-format JSON view of [`WindowSlice`] matching the
 /// `view.window`.
@@ -360,7 +427,7 @@ pub struct WindowSliceJson<'a> {
     /// Whether `anchor_fallback` triggered.
     pub fallback: bool,
     /// Positional column names.
-    pub cols: [&'static str; 10],
+    pub cols: [&'static str; 12],
     /// Positional row tuples matching `cols`.
     pub rows: Vec<WireSummaryRow<'a>>,
     /// Tree-drawing guide prefixes aligned 1-to-1 with `rows`.
@@ -369,6 +436,36 @@ pub struct WindowSliceJson<'a> {
     /// views (`A W` warp).  Omitted on ordinary group views.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origins: Option<Vec<Option<(i64, String, u32)>>>,
+    /// Sparse per-row `[unread, total, has_ticked]` counts populated
+    /// on thread roots and collapsed rows in threaded views.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_meta: Option<Vec<Option<[u32; 3]>>>,
+    /// Sparse per-row sorted IMAP keyword / Gmail label lists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labels: Option<Vec<Option<Vec<String>>>>,
+    /// Sparse per-row recipient, list, newsgroup, and feed URL hints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipients: Option<Vec<Option<RowRecipients>>>,
+    /// Sparse per-row `[rev_count, rev_unseen]` revision summaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revisions: Option<Vec<Option<[u32; 2]>>>,
+    /// Sparse per-row `feed_item.updated` Unix timestamps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated: Option<Vec<Option<i64>>>,
+    /// Sparse per-row normalized `1..=100` BM25 search scores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rsv: Option<Vec<Option<u8>>>,
+    /// True when the search view used SQLite `LIKE` fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub like_fallback: Option<bool>,
+    /// View-level pending/in-flight `sync_oplog` count (writable
+    /// `imap`/`maildir` views only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writeback_pending: Option<usize>,
+    /// View-level failed/conflicted `sync_oplog` count (writable
+    /// `imap`/`maildir` views only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writeback_failed: Option<usize>,
 }
 
 impl WindowSlice {
@@ -389,6 +486,8 @@ impl WindowSlice {
                 r.subject.as_str(),
                 r.score,
                 r.mime_class,
+                r.bytes,
+                r.xflags,
             ));
             guides.push(r.guide_prefix.as_str());
         }
@@ -403,6 +502,15 @@ impl WindowSlice {
             rows,
             guides,
             origins: None,
+            thread_meta: None,
+            labels: None,
+            recipients: None,
+            revisions: None,
+            updated: None,
+            rsv: None,
+            like_fallback: None,
+            writeback_pending: None,
+            writeback_failed: None,
         }
     }
 }

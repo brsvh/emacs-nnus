@@ -22,6 +22,8 @@ mod parser;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
+
 use nnus_core::{GroupId, ServerId};
 use roaring::RoaringBitmap;
 
@@ -113,6 +115,9 @@ pub struct SearchRequest {
     /// Optional explicit set of candidate `aid`s (for `within_view`
     /// limit evaluation).
     pub within_aids: Option<AidFilter>,
+    /// When `true` and the query includes at least one positive text
+    /// clause, compute normalized `1..=100` BM25 scores per match.
+    pub compute_scores: bool,
 }
 
 impl SearchRequest {
@@ -126,6 +131,7 @@ impl SearchRequest {
             mode: SearchMode::General,
             limit: 10_000,
             within_aids: None,
+            compute_scores: false,
         }
     }
 }
@@ -145,6 +151,13 @@ pub struct SearchOutcome {
     pub partial: bool,
     /// Number of candidate articles lacking the required index tier.
     pub unindexed: usize,
+    /// Normalized `1..=100` BM25 relevance scores per matched `aid`
+    /// (empty when `compute_scores` is false or query has no
+    /// positive text clause).
+    pub scores: HashMap<u32, u8>,
+    /// True when execution fell back to SQLite `LIKE` header search
+    /// while a full Tantivy rebuild was pending or running.
+    pub used_like_fallback: bool,
 }
 
 /// One parsed user mark filter (`is:*` / `mark:*`).

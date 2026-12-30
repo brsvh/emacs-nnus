@@ -58,12 +58,16 @@ snapshot, view, and sync transfer modules into modern
 
 ** IPC protocol and CLI (nnusd / nnusctl)
 
-*** Expose `article.mime_class` in `view.window` Summary rows.
-Appended the 8-bit `mime_class` classification bitmask as the 10th
-positional column of `SUMMARY_COLS` in `view.window` and search view
-responses (`["aid", "depth", "tflags", "mflags", "date", "lines",
-"from", "subject", "score", "mime_class"]`), hydrated directly from
-SQLite without expanding in-memory thread snapshots.
+*** Expose 12-column Summary rows and sparse metadata projections.
+Extended `SUMMARY_COLS` in `view.window` and search responses to 12
+positional columns (`["aid", "depth", "tflags", "mflags", "date",
+"lines", "from", "subject", "score", "mime_class", "bytes", "xflags"]`)
+and added sparse optional view and window projections (`server_kind`,
+`group_kind`, `read_only`, `last_sync`, `truncated`, `like_fallback`,
+`thread_meta`, `labels`, `recipients`, `revisions`, `updated`, `rsv`,
+`writeback_pending`, and `writeback_failed`).  Also updated
+`sync_oplog` flush notifications so Summary write-back counters refresh
+promptly without extra NNTP queries.
 
 * Changes in nnus 0.3.0
 

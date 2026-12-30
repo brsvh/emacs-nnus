@@ -882,4 +882,65 @@ impl StoreReader {
         }
         Ok(out)
     }
+
+    /// Cold-start fallback for a group's last sync Unix timestamp
+    /// when `nnusd` has not yet recorded an in-memory sync since
+    /// startup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn group_last_sync_fallback(
+        &self,
+        group_id: GroupId,
+        server_id: ServerId,
+        server_kind: &str,
+        group_kind: i64,
+    ) -> Result<Option<i64>, StoreError> {
+        if group_kind == GroupKind::Feed.as_i64()
+            || server_kind == "feed"
+        {
+            let ts: Option<i64> = self
+                .conn
+                .query_row(
+                    concat!(
+                        "SELECT last_fetch FROM feed_state ",
+                        "WHERE grp = ?1"
+                    ),
+                    [group_id.get()],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            return Ok(ts.filter(|&v| v > 0));
+        }
+        if server_kind == "maildir" {
+            let ts: Option<i64> = self
+                .conn
+                .query_row(
+                    concat!(
+                        "SELECT CASE WHEN last_scan > 0 ",
+                        "THEN last_scan ",
+                        "ELSE MAX(cur_mtime_ns, new_mtime_ns) ",
+                        "/ 1000000000 END ",
+                        "FROM maildir_folder_state WHERE grp = ?1"
+                    ),
+                    [group_id.get()],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            return Ok(ts.filter(|&v| v > 0));
+        }
+        let ts: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT active_fetched FROM server WHERE id = ?1",
+                [server_id.get()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(ts.filter(|&v| v > 0))
+    }
 }

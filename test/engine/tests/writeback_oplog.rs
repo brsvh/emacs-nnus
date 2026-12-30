@@ -529,6 +529,7 @@ async fn maildir_tokens_managed_archive_and_writable_expiry()
                         mode: SearchMode::BodyOnly,
                         limit: 10,
                         within_aids: None,
+                        compute_scores: false,
                     },
                 )
                 .map_err(|e| {
@@ -1007,6 +1008,7 @@ async fn delete_forgets_self_move_noop_and_maildir_to_imap_safe()
                         scope: SearchScope::All,
                         limit: 10,
                         within_aids: None,
+                        compute_scores: false,
                     },
                 )
                 .map_err(|e| {

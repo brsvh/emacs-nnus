@@ -16,8 +16,10 @@
 //! Read-only SQLite queries for `sync_oplog`, writable mail
 //! `Expirable` candidates, and article transfer metadata.
 
+use std::collections::HashMap;
+
 use nnus_core::{Aid, Epoch, GroupId};
-use rusqlite::OptionalExtension;
+use rusqlite::{OptionalExtension, params_from_iter};
 
 use super::StoreReader;
 use super::types::MaildirEntryRow;
@@ -29,6 +31,25 @@ use crate::oplog::{
 };
 use crate::recovery::load_group_mark_bitmap;
 use crate::state::ArticleState;
+
+/// Row-level `sync_oplog` bit: pending or in-flight write-back.
+pub const OPLOG_ROW_PENDING: u8 = 1 << 0;
+
+/// Row-level `sync_oplog` bit: conflict or failed write-back.
+pub const OPLOG_ROW_FAILED: u8 = 1 << 1;
+
+/// Group-level and per-article `sync_oplog` summary for Summary
+/// window projections on writable `imap`/`maildir` groups.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupOplogSummary {
+    /// Total pending or in-flight `sync_oplog` rows for the group.
+    pub pending: usize,
+    /// Total conflict or failed `sync_oplog` rows for the group.
+    pub failed: usize,
+    /// Bitmask (`OPLOG_ROW_PENDING` / `OPLOG_ROW_FAILED`) keyed by
+    /// active-epoch `artnum` for rows in the requested slice.
+    pub by_artnum: HashMap<u32, u8>,
+}
 
 impl StoreReader {
     /// Return aggregate row counts across `sync_oplog` states.
@@ -259,6 +280,150 @@ impl StoreReader {
             forwarded: fwd_bm.contains(artnum),
             expirable: exp_bm.contains(artnum),
         })
+    }
+
+    /// Return group-level `sync_oplog` counts (`pending`, `failed`)
+    /// and per-`artnum` row status flags for `slice_artnums` in one
+    /// batch query (omitting the row query when counts are zero).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn group_oplog_summary(
+        &self,
+        group_id: GroupId,
+        epoch: Epoch,
+        slice_artnums: &[u32],
+    ) -> Result<GroupOplogSummary, StoreError> {
+        let mut summary = GroupOplogSummary::default();
+        {
+            let mut stmt = self.conn.prepare_cached(concat!(
+                "SELECT state, COUNT(*) FROM sync_oplog ",
+                "WHERE grp = ?1 AND state IN (0, 1, 3, 4) ",
+                "GROUP BY state"
+            ))?;
+            let mut rows = stmt.query([group_id.get()])?;
+            while let Some(r) = rows.next()? {
+                let st: i64 = r.get(0)?;
+                let cnt =
+                    usize::try_from(r.get::<_, i64>(1)?).unwrap_or(0);
+                match OplogState::from_i64(st) {
+                    Some(
+                        OplogState::Pending | OplogState::InFlight,
+                    ) => {
+                        summary.pending =
+                            summary.pending.saturating_add(cnt);
+                    }
+                    Some(
+                        OplogState::Conflict | OplogState::Failed,
+                    ) => {
+                        summary.failed =
+                            summary.failed.saturating_add(cnt);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if (summary.pending == 0 && summary.failed == 0)
+            || slice_artnums.is_empty()
+        {
+            return Ok(summary);
+        }
+        for chunk in slice_artnums.chunks(500) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                concat!(
+                    "SELECT artnum, state FROM sync_oplog ",
+                    "WHERE grp = ? AND epoch = ? ",
+                    "  AND state IN (0, 1, 3, 4) ",
+                    "  AND artnum IN ({})"
+                ),
+                placeholders
+            );
+            let mut params: Vec<i64> =
+                Vec::with_capacity(2 + chunk.len());
+            params.push(group_id.get());
+            params.push(epoch.get());
+            for &n in chunk {
+                params.push(i64::from(n));
+            }
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(params))?;
+            while let Some(r) = rows.next()? {
+                let raw_num: i64 = r.get(0)?;
+                let st: i64 = r.get(1)?;
+                let Ok(artnum) = u32::try_from(raw_num) else {
+                    continue;
+                };
+                let bit = match OplogState::from_i64(st) {
+                    Some(
+                        OplogState::Pending | OplogState::InFlight,
+                    ) => OPLOG_ROW_PENDING,
+                    Some(
+                        OplogState::Conflict | OplogState::Failed,
+                    ) => OPLOG_ROW_FAILED,
+                    _ => 0,
+                };
+                if bit != 0 {
+                    *summary.by_artnum.entry(artnum).or_insert(0) |=
+                        bit;
+                }
+            }
+        }
+        Ok(summary)
+    }
+
+    /// Batch-fetch `maildir_entry.size` for active-epoch `artnums`
+    /// lacking `article.bytes`, hitting
+    /// `PRIMARY KEY (grp, epoch, artnum)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn maildir_entry_sizes_batch(
+        &self,
+        group_id: GroupId,
+        epoch: Epoch,
+        artnums: &[u32],
+    ) -> Result<HashMap<u32, i64>, StoreError> {
+        let mut out = HashMap::new();
+        if artnums.is_empty() {
+            return Ok(out);
+        }
+        for chunk in artnums.chunks(500) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                concat!(
+                    "SELECT artnum, size FROM maildir_entry ",
+                    "WHERE grp = ? AND epoch = ? ",
+                    "  AND artnum IN ({})"
+                ),
+                placeholders
+            );
+            let mut params: Vec<i64> =
+                Vec::with_capacity(2 + chunk.len());
+            params.push(group_id.get());
+            params.push(epoch.get());
+            for &n in chunk {
+                params.push(i64::from(n));
+            }
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(params))?;
+            while let Some(r) = rows.next()? {
+                let raw_num: i64 = r.get(0)?;
+                let size: i64 = r.get(1)?;
+                if let Ok(artnum) = u32::try_from(raw_num)
+                    && size > 0
+                {
+                    out.insert(artnum, size);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Look up one `maildir_entry` row by primary key `(group_id,

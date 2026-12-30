@@ -141,6 +141,19 @@ pub struct ViewOpenResult {
     pub group: String,
     /// Owning server name.
     pub server: String,
+    /// Owning server backend kind (`"nntp"`, `"imap"`, `"maildir"`,
+    /// `"feed"`, `"local"`, or `"search"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub server_kind: String,
+    /// Persisted `group_info.kind` (`0..=6`).
+    #[serde(default)]
+    pub group_kind: i64,
+    /// Whether the owning server or group is read-only.
+    #[serde(default)]
+    pub read_only: bool,
+    /// Last successful sync Unix timestamp for this group, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync: Option<i64>,
     /// Total rows in the initial snapshot.
     pub total: usize,
     /// Unread article count in the initial snapshot.
@@ -167,6 +180,12 @@ pub struct ViewOpenResult {
     /// Count of candidate articles lacking the required index tier.
     #[serde(default)]
     pub unindexed: usize,
+    /// True when saved-search results were capped by `limit`.
+    #[serde(default)]
+    pub truncated: bool,
+    /// True when search used SQLite `LIKE` fallback during rebuild.
+    #[serde(default)]
+    pub like_fallback: bool,
 }
 
 /// Parameters for `view.window`.

@@ -235,8 +235,9 @@ fn decode_article_inner(
     }
 }
 
-/// Optional extra headers (`To`, `Cc`, `Keywords`) persisted as JSON
-/// in `article.extra` when available from full bodies or envelopes.
+/// Optional extra headers (`To`, `Cc`, `Keywords`, `List-Id`,
+/// `Newsgroups`, `X-Nnus-Feed-Link`) persisted as JSON in
+/// `article.extra` when available from full bodies or envelopes.
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
 )]
@@ -250,6 +251,15 @@ pub struct ExtraHeaders {
     /// Decoded `Keywords` header value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keywords: Option<String>,
+    /// Decoded `List-Id` mailing list header value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_id: Option<String>,
+    /// Decoded `Newsgroups` header value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newsgroups: Option<String>,
+    /// Synthesized feed item permalink (`X-Nnus-Feed-Link`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 impl ExtraHeaders {
@@ -259,6 +269,9 @@ impl ExtraHeaders {
         self.to.is_none()
             && self.cc.is_none()
             && self.keywords.is_none()
+            && self.list_id.is_none()
+            && self.newsgroups.is_none()
+            && self.url.is_none()
     }
 }
 
@@ -828,6 +841,21 @@ fn extract_extra_from_message(
             && name.eq_ignore_ascii_case("Keywords")
         {
             extra.keywords = format_header_value(&hdr.value())
+                .filter(|v| !v.is_empty());
+        } else if extra.list_id.is_none()
+            && name.eq_ignore_ascii_case("List-Id")
+        {
+            extra.list_id = format_header_value(&hdr.value())
+                .filter(|v| !v.is_empty());
+        } else if extra.newsgroups.is_none()
+            && name.eq_ignore_ascii_case("Newsgroups")
+        {
+            extra.newsgroups = format_header_value(&hdr.value())
+                .filter(|v| !v.is_empty());
+        } else if extra.url.is_none()
+            && name.eq_ignore_ascii_case("X-Nnus-Feed-Link")
+        {
+            extra.url = format_header_value(&hdr.value())
                 .filter(|v| !v.is_empty());
         }
     }

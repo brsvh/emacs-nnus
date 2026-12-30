@@ -521,8 +521,10 @@ Copies raw blob `[BBEG, END)' out of BUF only when non-empty."
     (nnus-ipc--fail-pending
      proc "disconnected" "daemon disconnected")
     (when (eq proc nnus-ipc--connection)
+      (clrhash nnus-ipc--job-states)
       (setq nnus-ipc--connection nil
             nnus-ipc--connection-socket nil
+            nnus-ipc--job-order nil
             nnus-ipc--job-waiters nil)
       (run-hooks 'nnus-ipc-disconnect-hook))))
 
@@ -654,8 +656,11 @@ string.  Returns the numeric request ID."
 (defun nnus-ipc-close-connection ()
   "Close the shared persistent `nnusd' connection if open."
   (let ((proc nnus-ipc--connection))
+    (clrhash nnus-ipc--job-states)
     (setq nnus-ipc--connection nil
-          nnus-ipc--connection-socket nil)
+          nnus-ipc--connection-socket nil
+          nnus-ipc--job-order nil
+          nnus-ipc--job-waiters nil)
     (when proc
       (nnus-ipc-disconnect proc))))
 

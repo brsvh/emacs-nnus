@@ -30,10 +30,15 @@ pub struct ViewSnapRing {
     previous: Option<RingSlot>,
 }
 
+/// Paired `(visible, uncollapsed)` thread snapshots retained for one
+/// version in [`ViewSnapRing`].
+pub type SnapshotPair = (Arc<ThreadSnapshot>, Arc<ThreadSnapshot>);
+
 #[derive(Debug)]
 struct RingSlot {
     snap: u64,
     snapshot: Arc<ThreadSnapshot>,
+    uncollapsed: Arc<ThreadSnapshot>,
 }
 
 impl ViewSnapRing {
@@ -67,10 +72,25 @@ impl ViewSnapRing {
         snap_ver: u64,
         snapshot: Arc<ThreadSnapshot>,
     ) {
+        let uncollapsed = Arc::clone(&snapshot);
+        self.push_with_uncollapsed(snap_ver, snapshot, uncollapsed);
+    }
+
+    /// Push a visible `snapshot` paired with its matching
+    /// `uncollapsed` snapshot under `snap_ver` so `thread_meta`
+    /// queries remain consistent for both current and previous ring
+    /// slots.
+    pub fn push_with_uncollapsed(
+        &mut self,
+        snap_ver: u64,
+        snapshot: Arc<ThreadSnapshot>,
+        uncollapsed: Arc<ThreadSnapshot>,
+    ) {
         self.previous = self.current.take();
         self.current = Some(RingSlot {
             snap: snap_ver,
             snapshot,
+            uncollapsed,
         });
     }
 
@@ -92,57 +112,65 @@ impl ViewSnapRing {
         self.current.as_ref().map(|s| Arc::clone(&s.snapshot))
     }
 
-    /// Update live `mflags` across every retained snapshot in the
-    /// ring for `action`.
+    fn unique_arcs(&self) -> Vec<&Arc<ThreadSnapshot>> {
+        fn push_unique<'a>(
+            out: &mut Vec<&'a Arc<ThreadSnapshot>>,
+            arc: &'a Arc<ThreadSnapshot>,
+        ) {
+            if !out.iter().any(|p| Arc::ptr_eq(p, arc)) {
+                out.push(arc);
+            }
+        }
+        let mut out: Vec<&Arc<ThreadSnapshot>> =
+            Vec::with_capacity(4);
+        if let Some(ref cur) = self.current {
+            push_unique(&mut out, &cur.snapshot);
+            push_unique(&mut out, &cur.uncollapsed);
+        }
+        if let Some(ref prev) = self.previous {
+            push_unique(&mut out, &prev.snapshot);
+            push_unique(&mut out, &prev.uncollapsed);
+        }
+        out
+    }
+
+    /// Update live `mflags` across every unique retained snapshot
+    /// (both visible and paired uncollapsed) in the ring for
+    /// `action`.
     pub fn apply_mflags_action(
         &self,
         aids: &[u32],
         action: MarkAction,
     ) {
-        if let Some(ref cur) = self.current {
-            cur.snapshot.apply_mflags_action(aids, action);
-        }
-        if let Some(ref prev) = self.previous
-            && !self.current.as_ref().is_some_and(|c| {
-                Arc::ptr_eq(&c.snapshot, &prev.snapshot)
-            })
-        {
-            prev.snapshot.apply_mflags_action(aids, action);
+        for snap in self.unique_arcs() {
+            snap.apply_mflags_action(aids, action);
         }
     }
 
-    /// Update live `mflags` across every retained snapshot in the
-    /// ring using raw bit masks.
+    /// Update live `mflags` across every unique retained snapshot
+    /// (both visible and paired uncollapsed) in the ring using raw
+    /// bit masks.
     pub fn apply_mflags_bits(
         &self,
         aids: &[u32],
         set_bits: u16,
         clear_bits: u16,
     ) {
-        if let Some(ref cur) = self.current {
-            cur.snapshot
-                .apply_mflags_bits(aids, set_bits, clear_bits);
-        }
-        if let Some(ref prev) = self.previous
-            && !self.current.as_ref().is_some_and(|c| {
-                Arc::ptr_eq(&c.snapshot, &prev.snapshot)
-            })
-        {
-            prev.snapshot
-                .apply_mflags_bits(aids, set_bits, clear_bits);
+        for snap in self.unique_arcs() {
+            snap.apply_mflags_bits(aids, set_bits, clear_bits);
         }
     }
 
-    /// Apply ephemeral article selection marks across every retained
-    /// snapshot in the ring, returning the current snapshot's new
-    /// `mflags` if `aid` is present.
+    /// Apply ephemeral article selection marks across every unique
+    /// retained snapshot in the ring, returning the current
+    /// snapshot's new `mflags` if `aid` is present.
     pub fn apply_selected_ephemeral(&self, aid: u32) -> Option<u16> {
-        if let Some(ref prev) = self.previous
-            && !self.current.as_ref().is_some_and(|c| {
-                Arc::ptr_eq(&c.snapshot, &prev.snapshot)
-            })
-        {
-            let _ = prev.snapshot.apply_selected_ephemeral(aid);
+        let cur_ptr = self.current.as_ref().map(|c| &c.snapshot);
+        for snap in self.unique_arcs() {
+            if cur_ptr.is_some_and(|c| Arc::ptr_eq(c, snap)) {
+                continue;
+            }
+            let _ = snap.apply_selected_ephemeral(aid);
         }
         self.current.as_ref().and_then(|cur| {
             cur.snapshot.apply_selected_ephemeral(aid)
@@ -187,15 +215,35 @@ impl ViewSnapRing {
         &self,
         snap: u64,
     ) -> Result<Arc<ThreadSnapshot>, ThreadError> {
+        self.get_pair(snap).map(|(vis, _)| vis)
+    }
+
+    /// Clone `(visible, uncollapsed)` shared snapshots for `snap`,
+    /// returning [`ThreadError::SnapExpired`] if evicted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ThreadError::SnapExpired`] when `snap` is neither
+    /// the current nor previous retained version.
+    pub fn get_pair(
+        &self,
+        snap: u64,
+    ) -> Result<SnapshotPair, ThreadError> {
         if let Some(ref cur) = self.current
             && cur.snap == snap
         {
-            return Ok(Arc::clone(&cur.snapshot));
+            return Ok((
+                Arc::clone(&cur.snapshot),
+                Arc::clone(&cur.uncollapsed),
+            ));
         }
         if let Some(ref prev) = self.previous
             && prev.snap == snap
         {
-            return Ok(Arc::clone(&prev.snapshot));
+            return Ok((
+                Arc::clone(&prev.snapshot),
+                Arc::clone(&prev.uncollapsed),
+            ));
         }
         Err(ThreadError::SnapExpired {
             requested: snap,

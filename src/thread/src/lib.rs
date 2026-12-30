@@ -63,12 +63,13 @@ pub use snapshot::{
     MFLAG_EXPIRABLE, MFLAG_FETCHED, MFLAG_FORWARDED, MFLAG_KILLED,
     MFLAG_PERSISTENT, MFLAG_PROCESSABLE, MFLAG_REPLIED, MFLAG_SAVED,
     MFLAG_SPARSE, MFLAG_TICKED, MFLAG_UNREAD, MFLAG_UNSEEN,
-    SUMMARY_COLS, SearchSnapshotSpec, SnapshotEntry, SnapshotFilter,
-    SnapshotMatchField, SnapshotSpec, SortOrder,
-    TFLAG_TREE_COLLAPSED, TFLAG_TREE_HAS_CHILDREN,
+    RowRecipients, SUMMARY_COLS, SearchSnapshotSpec, SnapshotEntry,
+    SnapshotFilter, SnapshotMatchField, SnapshotPair, SnapshotSpec,
+    SortOrder, TFLAG_TREE_COLLAPSED, TFLAG_TREE_HAS_CHILDREN,
     TFLAG_TREE_LAST_CHILD, ThreadSnapshot, ViewMode, ViewSnapRing,
     WindowAnchorPos, WindowSlice, WindowSliceJson, WindowSliceSpec,
-    WireSummaryRow, render_ascii_tree,
+    WireSummaryRow, XFLAG_SUBJECT_CHANGED, XFLAG_SYNC_FAILED,
+    XFLAG_SYNC_PENDING, render_ascii_tree,
 };
 pub use sort::{
     ResortOutcome, SortKey, SortSpec, extract_author_sort_key,

@@ -188,7 +188,7 @@ the resolved glyph style."
               (and (vectorp rev-info) (> (aref rev-info 0) 0)))
       (push '(revision . nnus-ui-attention) pairs)
       (when (and (vectorp rev-info) (> (aref rev-info 0) 0))
-        (let ((ver (1+ (aref rev-info 0)))
+        (let ((ver (aref rev-info 0))
               (unseen (and (> (length rev-info) 1)
                            (> (aref rev-info 1) 0))))
           (setq badge (cons (format "[v%d%s]" ver (if unseen "*" ""))
@@ -542,28 +542,31 @@ glyph lookup, face composition, and micro-badge truncation."
 Each element of GROUPS is `(ORDER PRIORITY TEXT FACE)'.  Items with
 `PRIORITY = 100' (date) are never dropped.  Returns `(KEPT . WIDTH)'
 ordered by ascending `ORDER'."
-  (let* ((active (seq-filter
-                  (lambda (g) (not (string-empty-p (nth 2 g))))
-                  groups))
-         (calc-w
-          (lambda (gs)
-            (let ((sum 0))
-              (dolist (g gs)
-                (setq sum (+ sum (string-width (nth 2 g)))))
-              (if (> (length gs) 1)
-                  (+ sum (* 2 (1- (length gs))))
-                sum)))))
-    (while (and (> (funcall calc-w active) max-right-w)
-                (seq-some (lambda (g) (< (nth 1 g) 100)) active))
+  (let ((active nil)
+        (total-w 0)
+        (cnt 0))
+    (dolist (g groups)
+      (let ((txt (nth 2 g)))
+        (unless (string-empty-p txt)
+          (let ((gw (string-width txt)))
+            (push (cons gw g) active)
+            (setq total-w (+ total-w gw (if (> cnt 0) 2 0))
+                  cnt (1+ cnt))))))
+    (setq active (nreverse active))
+    (while (and (> total-w max-right-w) (> cnt 1))
       (let ((drop nil))
-        (dolist (g active)
-          (when (and (< (nth 1 g) 100)
-                     (or (null drop) (< (nth 1 g) (nth 1 drop))))
-            (setq drop g)))
-        (setq active (delq drop active))))
-    (let ((ordered (sort (copy-sequence active)
-                         (lambda (a b) (< (nth 0 a) (nth 0 b))))))
-      (cons ordered (funcall calc-w ordered)))))
+        (dolist (pair active)
+          (let ((prio (nth 1 (cdr pair))))
+            (when (and (< prio 100)
+                       (or (null drop) (< prio (nth 1 (cdr drop)))))
+              (setq drop pair))))
+        (if (null drop)
+            (setq cnt 0)
+          (setq active (delq drop active)
+                cnt (1- cnt)
+                total-w (- total-w (car drop) (if (> cnt 0) 2 0))))))
+    (let ((kept (mapcar #'cdr active)))
+      (cons kept total-w))))
 
 (defun nnus-summary-format--emit-right-groups
     (b packed row-props bg-face)
@@ -1250,44 +1253,114 @@ Returns span vector `[BEG END INTERACT CONTENT-COL VIS-H LINES]'."
       (vector beg (nth 2 b) (car res) (+ 3 leading-w)
               vis-h (cdr res)))))
 
+(defun nnus-summary-format--build-string (b)
+  "Materialize builder B into a single propertized string."
+  (let ((str (apply #'concat (nreverse (nth 0 b)))))
+    (dolist (seg (nth 1 b))
+      (let ((sb (nth 0 seg))
+            (se (nth 1 seg)))
+        (when (< sb se)
+          (set-text-properties sb se (nth 2 seg) str))))
+    str))
+
+(defun nnus-summary-format--shift-span (sp off)
+  "Return span vector SP shifted forward by character offset OFF."
+  (if (= off 0)
+      sp
+    (vector (+ (aref sp 0) off)
+            (+ (aref sp 1) off)
+            (+ (aref sp 2) off)
+            (aref sp 3)
+            (aref sp 4)
+            (mapcar (lambda (ln)
+                      (cons (+ (car ln) off) (+ (cdr ln) off)))
+                    (aref sp 5)))))
+
+(defun nnus-summary-format--build-row-cached
+    (rows idx gidx ctx leading-w cache)
+  "Return `(PROPPED-STRING . REL-SPAN)' for IDX in ROWS using CACHE.
+GIDX is the global snapshot index; CTX supplies layout context and
+LEADING-W sets the left gutter width."
+  (let* ((n (length rows))
+         (row (aref rows idx))
+         (layout (plist-get ctx :layout))
+         (aid (aref row 0))
+         (depth (aref row 1))
+         (tflags (aref row 2))
+         (mflags (aref row 3))
+         (xflags (nnus-summary-format--row-xflags row))
+         (active-p (eql aid (plist-get ctx :active-aid)))
+         (end-p (or (= idx (1- n))
+                    (= (aref (aref rows (1+ idx)) 1) 0)))
+         (collapsed (/= (logand tflags nnus-tflag-collapsed) 0))
+         (tmeta (when (and (eq layout 'thread) (or (= depth 0) collapsed))
+                  (nnus-summary-format--thread-meta-at ctx idx)))
+         (ckey (when (hash-table-p cache)
+                 (list aid gidx mflags tflags xflags active-p
+                       end-p leading-w tmeta)))
+         (hit (and ckey (gethash ckey cache))))
+    (or hit
+        (let* ((rb (nnus-summary-format--make-builder))
+               (rel-sp (nnus-summary-format--emit-one-entry
+                        rb rows idx gidx ctx leading-w))
+               (rstr (nnus-summary-format--build-string rb))
+               (entry (cons rstr rel-sp)))
+          (when ckey
+            (when (> (hash-table-count cache) 512)
+              (clrhash cache))
+            (puthash ckey entry cache))
+          entry))))
+
 (defun nnus-summary-format-viewport (ctx)
   "Format the complete `*nnus-summary*' viewport described by CTX.
-Returns plist `(:text :segments :row-spans :banner-lines :leading-w)'."
-  (let* ((b (nnus-summary-format--make-builder))
-         (rows (or (plist-get ctx :rows) []))
+Returns plist `(:text :row-spans :banner-lines :leading-w)' where
+`:text' is a fully propertized string ready for direct insertion."
+  (let* ((rows (or (plist-get ctx :rows) []))
          (n (length rows))
          (start-idx (or (plist-get ctx :start-index) 0))
          (w (max 36 (or (plist-get ctx :width) 80)))
          (gstyle (or (plist-get ctx :gstyle)
                      (nnus-render-effective-glyph-style)))
+         (cache (plist-get ctx :row-cache))
          (full-ctx (append (list :width w
                                  :gstyle gstyle
                                  :now (or (plist-get ctx :now)
                                           (floor (float-time))))
                            ctx))
          (leading-w (nnus-summary-format--compute-leading-w full-ctx))
+         (hdr-b (nnus-summary-format--make-builder))
          (banner-lines (nnus-summary-format--emit-banners
-                        b (plist-get ctx :banners) w))
-         (spans (make-vector n nil)))
-    (if (= n 0)
-        (nnus-summary-format--emit-empty-notice
-         b (or (plist-get ctx :empty-notice)
-               '("(no articles in view)" . nil))
-         w)
-      (dotimes (i n)
-        (aset spans i
-              (nnus-summary-format--emit-one-entry
-               b rows i (+ start-idx i) full-ctx leading-w))))
-    (list :text (apply #'concat (nreverse (nth 0 b)))
-          :segments (nreverse (nth 1 b))
+                        hdr-b (plist-get ctx :banners) w))
+         (spans (make-vector n nil))
+         (chunks nil)
+         (cur-off 0))
+    (when (= n 0)
+      (nnus-summary-format--emit-empty-notice
+       hdr-b (or (plist-get ctx :empty-notice)
+                 '("(no articles in view)" . nil))
+       w))
+    (when (> (nth 2 hdr-b) 0)
+      (let ((pstr (nnus-summary-format--build-string hdr-b)))
+        (push pstr chunks)
+        (setq cur-off (length pstr))))
+    (dotimes (i n)
+      (let* ((entry (nnus-summary-format--build-row-cached
+                     rows i (+ start-idx i) full-ctx leading-w cache))
+             (rstr (car entry))
+             (rel-sp (cdr entry)))
+        (push rstr chunks)
+        (aset spans i (nnus-summary-format--shift-span rel-sp cur-off))
+        (setq cur-off (+ cur-off (length rstr)))))
+    (list :text (if chunks (apply #'concat (nreverse chunks)) "")
           :row-spans spans
           :banner-lines banner-lines
           :leading-w leading-w)))
 
 (defun nnus-summary-format-single-row (ctx rel-idx leading-w)
   "Format only logical row REL-IDX in CTX using fixed LEADING-W.
-Returns plist `(:text :segments :span)' for O(1) in-place repaint."
-  (let* ((b (nnus-summary-format--make-builder))
+Returns plist `(:text :span)' with fully propertized `:text' for
+O(1) in-place repaint."
+  (let* ((rb (nnus-summary-format--make-builder))
          (rows (plist-get ctx :rows))
          (start-idx (or (plist-get ctx :start-index) 0))
          (w (max 36 (or (plist-get ctx :width) 80)))
@@ -1299,10 +1372,9 @@ Returns plist `(:text :segments :span)' for O(1) in-place repaint."
                                           (floor (float-time))))
                            ctx))
          (span (nnus-summary-format--emit-one-entry
-                b rows rel-idx (+ start-idx rel-idx)
+                rb rows rel-idx (+ start-idx rel-idx)
                 full-ctx leading-w)))
-    (list :text (apply #'concat (nreverse (nth 0 b)))
-          :segments (nreverse (nth 1 b))
+    (list :text (nnus-summary-format--build-string rb)
           :span span)))
 
 (defun nnus-summary-format-header-spec (ctx)

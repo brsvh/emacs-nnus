@@ -17,6 +17,7 @@
 //! mark overlays, and hydrated wire slices.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use nnus_core::{PackLoc, ServerId};
 use nnus_store::{
@@ -502,8 +503,10 @@ fn live_mflags_dormant_filtering_subthread_and_series()
 #[test]
 fn window_slice_hydrates_mime_class() -> Result<(), String> {
     assert_eq!(size_of::<SnapshotEntry>(), 32);
-    assert_eq!(SUMMARY_COLS.len(), 10);
+    assert_eq!(SUMMARY_COLS.len(), 12);
     assert_eq!(SUMMARY_COLS[9], "mime_class");
+    assert_eq!(SUMMARY_COLS[10], "bytes");
+    assert_eq!(SUMMARY_COLS[11], "xflags");
 
     let db = test_db_path("mime-class-wire");
     let writer = StoreWriter::open(&db).map_err(|e| e.to_string())?;
@@ -534,7 +537,7 @@ fn window_slice_hydrates_mime_class() -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     let aid = snap.entries()[0].aid;
 
-    // Unclassified article hydrates as 0.
+    // Unclassified article hydrates as 0 with overview bytes=100.
     let s0 = snap
         .slice_window(
             &reader,
@@ -545,10 +548,13 @@ fn window_slice_hydrates_mime_class() -> Result<(), String> {
             5,
         )
         .map_err(|e| e.to_string())?;
-    assert_eq!(s0.to_wire_json().rows[0].9, 0);
+    let w0 = s0.to_wire_json();
+    assert_eq!(w0.rows[0].9, 0);
+    assert_eq!(w0.rows[0].10, 100);
+    assert_eq!(w0.rows[0].11, 0);
 
     // Classified article hydrates 8-bit mime_class
-    // (ATTACHMENT | PATCH).
+    // (ATTACHMENT | PATCH) and updated bytes=128.
     let pack_id =
         nnus_core::PackId::new(1).map_err(|e| e.to_string())?;
     let loc = nnus_core::PackLoc::new(pack_id, 64)
@@ -580,7 +586,145 @@ fn window_slice_hydrates_mime_class() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let wire = s1.to_wire_json();
     assert_eq!(wire.cols[9], "mime_class");
+    assert_eq!(wire.cols[10], "bytes");
+    assert_eq!(wire.cols[11], "xflags");
     assert_eq!(wire.rows[0].9, 0x24);
+    assert_eq!(wire.rows[0].10, 128);
+
+    if let Some(parent) = db.parent() {
+        let _ = std::fs::remove_dir_all(parent);
+    }
+    Ok(())
+}
+
+#[test]
+fn subject_changed_and_ring_paired_thread_meta() -> Result<(), String>
+{
+    let db = test_db_path("subj-changed-ring-meta");
+    let writer = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+    let sid: ServerId = writer
+        .ensure_server("nntp", "local-nntp", "{}")
+        .map_err(|e| e.to_string())?;
+    let lines = [
+        concat!(
+            "comp.subj\t1\tPatch v1\tAlice <a@ex>\t",
+            "Thu, 01 Jan 2026 00:00:00 +0000\t<s1@ex>\t\t",
+            "200\t10\tXref: local comp.subj:1"
+        ),
+        concat!(
+            "comp.subj\t2\tRe: Patch v1\tBob <b@ex>\t",
+            "Thu, 01 Jan 2026 00:01:00 +0000\t<s2@ex>\t<s1@ex>\t",
+            "210\t11\tXref: local comp.subj:2"
+        ),
+        concat!(
+            "comp.subj\t3\tRenamed: New Topic\tCarol <c@ex>\t",
+            "Thu, 01 Jan 2026 00:02:00 +0000\t<s3@ex>\t",
+            "<s1@ex> <s2@ex>\t220\t12\tXref: local comp.subj:3"
+        ),
+        concat!(
+            "comp.subj\t4\tRe: Renamed: New Topic\tDave <d@ex>\t",
+            "Thu, 01 Jan 2026 00:03:00 +0000\t<s4@ex>\t",
+            "<s1@ex> <s2@ex> <s3@ex>\t230\t13\t",
+            "Xref: local comp.subj:4"
+        ),
+    ];
+    let parsed: Vec<_> = lines
+        .iter()
+        .map(|l| {
+            parse_overview_tsv_line(l)
+                .ok_or_else(|| format!("bad tsv: {l}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    import_and_stitch_overviews(&writer, sid, parsed)
+        .map_err(|e| e.to_string())?;
+    let gid = writer
+        .ensure_group(sid, "comp.subj", 0)
+        .map_err(|e| e.to_string())?;
+    writer.shutdown().map_err(|e| e.to_string())?;
+
+    let reader = StoreReader::open(&db).map_err(|e| e.to_string())?;
+    let full = Arc::new(
+        ThreadSnapshot::build(
+            &reader,
+            gid,
+            1,
+            ViewMode::Threaded,
+            SortOrder::Artnum,
+            &HashSet::new(),
+        )
+        .map_err(|e| e.to_string())?,
+    );
+    assert_eq!(full.len(), 4);
+    let a1 = full.entries()[0].aid;
+    let a2 = full.entries()[1].aid;
+    let a3 = full.entries()[2].aid;
+
+    // Anchor at #3 with before=0 so parent #2 is outside the slice;
+    // batch parent subj_h lookup must still set XFLAG_SUBJECT_CHANGED
+    // on #3 and leave #4 clear.
+    let sub = full
+        .slice_window(
+            &reader,
+            Some(Aid::new(i64::from(a3))),
+            WindowAnchorPos::First,
+            None,
+            0,
+            2,
+        )
+        .map_err(|e| e.to_string())?;
+    assert_eq!(sub.rows.len(), 2);
+    assert_ne!(sub.rows[0].xflags & XFLAG_SUBJECT_CHANGED, 0);
+    assert_eq!(sub.rows[1].xflags & XFLAG_SUBJECT_CHANGED, 0);
+
+    // Pair collapsed snapshot with full uncollapsed snapshot in ring.
+    let mut collapsed_set = HashSet::new();
+    collapsed_set.insert(a1);
+    let collapsed = Arc::new(
+        ThreadSnapshot::build(
+            &reader,
+            gid,
+            2,
+            ViewMode::Threaded,
+            SortOrder::Artnum,
+            &collapsed_set,
+        )
+        .map_err(|e| e.to_string())?,
+    );
+    assert_eq!(collapsed.len(), 1);
+
+    let mut ring = ViewSnapRing::new();
+    ring.push_with_uncollapsed(
+        1,
+        Arc::clone(&full),
+        Arc::clone(&full),
+    );
+    ring.push_with_uncollapsed(
+        2,
+        Arc::clone(&collapsed),
+        Arc::clone(&full),
+    );
+
+    let (vis2, unc2) = ring.get_pair(2).map_err(|e| e.to_string())?;
+    let meta0 = unc2
+        .thread_meta_for_slice(vis2.entries())
+        .ok_or("missing thread_meta")?;
+    assert_eq!(meta0, vec![Some([4, 4, 0])]);
+
+    // Mutate marks on hidden children #2 (Read) and #3 (Tick): ring
+    // must propagate to paired uncollapsed snapshot atomically.
+    ring.apply_mflags_action(&[a2], MarkAction::Read);
+    ring.apply_mflags_action(&[a3], MarkAction::Tick);
+    let meta1 = unc2
+        .thread_meta_for_slice(vis2.entries())
+        .ok_or("missing updated thread_meta")?;
+    assert_eq!(meta1, vec![Some([3, 4, 1])]);
+
+    // Previous slot (snap 1) remains intact and updated as well.
+    let (vis1, unc1) = ring.get_pair(1).map_err(|e| e.to_string())?;
+    let prev_meta = unc1
+        .thread_meta_for_slice(&vis1.entries()[..1])
+        .ok_or("missing prev thread_meta")?;
+    assert_eq!(prev_meta, vec![Some([3, 4, 1])]);
 
     if let Some(parent) = db.parent() {
         let _ = std::fs::remove_dir_all(parent);

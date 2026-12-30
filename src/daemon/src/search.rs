@@ -33,8 +33,8 @@ use nnus_proto::{
     ViewModeWire, ViewSortWire,
 };
 use nnus_store::{
-    ArticleOrigin, BUILTIN_LOCAL_SERVER, LEVEL_DEFAULT_SUBSCRIBED,
-    MarkAction,
+    ArticleOrigin, BUILTIN_LOCAL_SERVER, GroupKind,
+    LEVEL_DEFAULT_SUBSCRIBED, MarkAction,
 };
 use nnus_sync::BodyResolver;
 use nnus_thread::{
@@ -420,6 +420,7 @@ pub(crate) fn execute_and_build_search_view_blocking(
             mode: SearchMode::General,
             limit: limit.max(1),
             within_aids: None,
+            compute_scores: true,
         };
         let outcome =
             idx.search(reader, &req).map_err(map_index_err)?;
@@ -481,6 +482,8 @@ pub(crate) fn execute_and_build_search_view_blocking(
             scope_groups,
             origins: primary_origins,
             all_aids: outcome.aids.clone(),
+            scores: outcome.scores.clone(),
+            like_fallback: outcome.used_like_fallback,
         };
         Ok(BuiltSearchView {
             snap,
@@ -512,6 +515,7 @@ pub(crate) fn evaluate_within_view_blocking(
             mode,
             limit: cap,
             within_aids: Some(within_aids),
+            compute_scores: false,
         };
         idx.search(reader, &req).map_err(map_index_err)
     })
@@ -810,6 +814,10 @@ pub(crate) async fn handle_search_query(
                     group_id: 0,
                     group: String::new(),
                     server: "search".to_owned(),
+                    server_kind: "search".to_owned(),
+                    group_kind: GroupKind::Search.as_i64(),
+                    read_only: false,
+                    last_sync: None,
                     total: aids.len(),
                     unread: 0,
                     unseen: 0,
@@ -824,6 +832,7 @@ pub(crate) async fn handle_search_query(
                     truncated: outcome.truncated,
                     partial: outcome.partial,
                     unindexed: outcome.unindexed,
+                    like_fallback: outcome.used_like_fallback,
                     article_ids: aids,
                 };
                 response_frame(id, &res, Vec::new())
@@ -883,6 +892,9 @@ pub(crate) async fn handle_search_query(
     let view_id = state.views.insert(ViewInsertSpec {
         session: session.to_owned(),
         group_id: GroupId::new(0),
+        server_kind: "search".to_owned(),
+        group_kind: GroupKind::Search.as_i64(),
+        read_only: false,
         mode,
         sort,
         filter: nnus_thread::SnapshotFilter::all(),
@@ -902,6 +914,10 @@ pub(crate) async fn handle_search_query(
         group_id: 0,
         group: title,
         server: "search".to_owned(),
+        server_kind: "search".to_owned(),
+        group_kind: GroupKind::Search.as_i64(),
+        read_only: false,
+        last_sync: None,
         total,
         unread,
         unseen,
@@ -913,6 +929,7 @@ pub(crate) async fn handle_search_query(
         truncated: outcome.truncated,
         partial: outcome.partial,
         unindexed: outcome.unindexed,
+        like_fallback: outcome.used_like_fallback,
         article_ids: Vec::new(),
     };
     response_frame(id, &res, Vec::new())

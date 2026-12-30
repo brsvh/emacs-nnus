@@ -225,6 +225,7 @@ pub(crate) fn run_search(
             mode: SearchMode::General,
             limit,
             within_aids: None,
+            compute_scores: false,
         },
     ) {
         Ok(o) => o,
