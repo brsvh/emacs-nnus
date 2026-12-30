@@ -89,6 +89,31 @@
   "Face for filter, limit, or sync status in sticky header-lines."
   :group 'nnus-faces)
 
+(defface nnus-header-line-action-label
+  '((t :inherit (bold font-lock-function-name-face)))
+  "Face for action prefixes such as `Update:' in sticky header-lines."
+  :group 'nnus-faces)
+
+(defface nnus-header-line-action-value
+  '((t :inherit font-lock-constant-face))
+  "Face for action timestamps and totals in sticky header-lines."
+  :group 'nnus-faces)
+
+(defface nnus-header-line-info-label
+  '((t :inherit (bold font-lock-keyword-face)))
+  "Face for context prefixes such as `Group:' in sticky header-lines."
+  :group 'nnus-faces)
+
+(defface nnus-header-line-info-value
+  '((t :inherit (bold italic font-lock-string-face)))
+  "Face for primary group, query, or path names in sticky header-lines."
+  :group 'nnus-faces)
+
+(defface nnus-header-line-unread
+  '((t :inherit (bold nnus-ui-accent)))
+  "Face for unread counts in sticky header-lines."
+  :group 'nnus-faces)
+
 (defface nnus-header-line-stats
   '((t :inherit nnus-ui-muted))
   "Face for right-aligned counts and progress in sticky header-lines."
@@ -127,6 +152,23 @@
 (defface nnus-summary-badge-encrypted
   '((t :inherit nnus-ui-attention))
   "Face for encrypted article badges in `*nnus-summary*'."
+  :group 'nnus-faces)
+
+(defface nnus-summary-badge-error
+  '((t :inherit (bold error)))
+  "Face for error badges such as failed write-back or bad signatures."
+  :group 'nnus-faces)
+
+(defface nnus-summary-banner-warning
+  '((((type graphic)) :inherit (nnus-surface-card nnus-ui-warning))
+    (t :inherit (header-line nnus-ui-warning)))
+  "Face for soft-wrapped warning banners in `*nnus-summary*'."
+  :group 'nnus-faces)
+
+(defface nnus-summary-banner-error
+  '((((type graphic)) :inherit (nnus-surface-card error))
+    (t :inherit (header-line error)))
+  "Face for soft-wrapped error banners in `*nnus-summary*'."
   :group 'nnus-faces)
 
 (defface nnus-article-header-card
@@ -304,9 +346,102 @@
   "Face for persistent article markers in `*nnus-summary*'."
   :group 'nnus-faces)
 
-(defface nnus-summary-killed
+(defface nnus-summary-current
+  '((((type graphic)) :inherit nnus-surface-card)
+    (t :inherit highlight))
+  "Surface face highlighting the focused logical entry in Summary."
+  :group 'nnus-faces)
+
+(defface nnus-summary-active
+  '((((type graphic)) :inherit nnus-surface-card)
+    (t :inherit default))
+  "Subtle face highlighting the row currently shown in Article."
+  :group 'nnus-faces)
+
+(defface nnus-summary-active-bar
+  '((t :inherit (bold nnus-ui-accent)))
+  "Face for the active-article left gutter bar in `*nnus-summary*'."
+  :group 'nnus-faces)
+
+(defface nnus-summary-undated
+  '((((type graphic)) :inherit nnus-surface-card)
+    (t :inherit default))
+  "Subtle face highlighting Summary entries missing a valid date."
+  :group 'nnus-faces)
+
+(defface nnus-summary-thread-unread
+  '((t :inherit (bold default)))
+  "Face for thread heading subjects with unread articles."
+  :group 'nnus-faces)
+
+(defface nnus-summary-thread-read
+  '((t :inherit (bold shadow)))
+  "Face for fully read thread heading subjects."
+  :group 'nnus-faces)
+
+(defface nnus-summary-thread-count-unread
+  '((t :inherit (bold nnus-ui-accent)))
+  "Face for unread/total counts on threads containing unread rows."
+  :group 'nnus-faces)
+
+(defface nnus-summary-thread-count
+  '((t :inherit shadow))
+  "Face for 0/total counts on fully read threads."
+  :group 'nnus-faces)
+
+(defface nnus-summary-author-unread
+  '((t :inherit (bold italic default)))
+  "Face for author names on unread Summary entries."
+  :group 'nnus-faces)
+
+(defface nnus-summary-author-read
   '((t :inherit (italic shadow)))
-  "Face for killed article lines in `*nnus-summary*'."
+  "Face for author names on read Summary entries."
+  :group 'nnus-faces)
+
+(defface nnus-summary-author-ticked
+  '((t :inherit (bold italic warning)))
+  "Face for author names on ticked Summary entries."
+  :group 'nnus-faces)
+
+(defface nnus-summary-date-unread
+  '((t :inherit (bold default)))
+  "Face for right-aligned dates on unread Summary entries."
+  :group 'nnus-faces)
+
+(defface nnus-summary-date-read
+  '((t :inherit shadow))
+  "Face for right-aligned dates on read Summary entries."
+  :group 'nnus-faces)
+
+(defface nnus-summary-label
+  '((t :inherit font-lock-constant-face))
+  "Face for keyword and label tags in `*nnus-summary*'."
+  :group 'nnus-faces)
+
+(defface nnus-summary-origin
+  '((t :inherit nnus-ui-info))
+  "Face for origin group names, paths, or feed sources in Summary."
+  :group 'nnus-faces)
+
+(defface nnus-summary-expirable
+  '((t :inherit (italic warning)))
+  "Face for expirable article subjects in `*nnus-summary*'."
+  :group 'nnus-faces)
+
+(defface nnus-summary-killed
+  '((t :inherit (italic shadow) :strike-through t))
+  "Face for killed or canceled article subjects in `*nnus-summary*'."
+  :group 'nnus-faces)
+
+(defface nnus-summary-high-unread
+  '((t :inherit (bold nnus-ui-accent)))
+  "Face for high-scored unread article subjects in `*nnus-summary*'."
+  :group 'nnus-faces)
+
+(defface nnus-summary-low-unread
+  '((t :inherit (italic shadow)))
+  "Face for low-scored unread article subjects in `*nnus-summary*'."
   :group 'nnus-faces)
 
 (defface nnus-summary-mark

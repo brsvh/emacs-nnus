@@ -138,10 +138,14 @@ Default: @code{auto}.  Type: symbol.  Group: @code{nnus-ui}.
 @end defopt
 
 @defopt nnus-ui-surface-tint
-When non-@code{nil}, derive a subtle graphic-frame surface background
-for @code{nnus-surface-card} by blending @code{default} background and
-foreground via built-in @code{color-blend}.  Resets automatically to
-@code{unspecified} on text terminals or when @code{nil}.
+When non-@code{nil}, derive subtle graphic-frame surface backgrounds
+for @code{nnus-surface-card}, @code{nnus-summary-current},
+@code{nnus-summary-active}, @code{nnus-summary-undated},
+@code{nnus-summary-banner-warning}, and
+@code{nnus-summary-banner-error} by blending @code{default}
+background and foreground via built-in @code{color-blend}.  Resets
+automatically to @code{unspecified} on text terminals or when
+@code{nil}.
 
 Default: @code{t}.  Type: boolean.  Group: @code{nnus-ui}.
 @end defopt
@@ -265,19 +269,6 @@ displays the first unread article automatically.
 Default: @code{t}.  Type: boolean.  Group: @code{nnus-summary}.
 @end defopt
 
-@defopt nnus-summary-columns
-Declarative column layout for @samp{*nnus-summary*}.  Preset
-@code{modern} renders marks, smart dates, author, and subject with
-inline @code{mime_class} badges.  Preset @code{classic} renders marks,
-@acronym{ISO} dates, line count, author, and subject.  Custom lists
-accept column keys (@code{marks}, @code{date}, @code{lines},
-@code{score}, @code{author}, @code{badges}, @code{subject}) or
-@code{(KEY . PLIST)} specifications.  Invalid layouts signal
-@code{user-error} via @code{:set}.
-
-Default: @code{modern}.  Group: @code{nnus-summary}.
-@end defopt
-
 @defopt nnus-summary-confirm-catchup
 When non-@code{nil}, ask confirmation before catching up an entire
 group with @kbd{c} or @kbd{C}.  Skipped when @code{nnus-expert-user}
@@ -288,8 +279,8 @@ Default: @code{t}.  Type: boolean.  Group: @code{nnus-summary}.
 
 @defopt nnus-summary-date-format
 Time format string passed to @code{format-time-string} when rendering
-the date column in @samp{*nnus-summary*} under @code{classic} layout
-or when @code{nnus-summary-date-style} is @code{custom}.
+the date field in @samp{*nnus-summary*} and
+@code{nnus-summary-date-style} is @code{custom}.
 
 Default: @code{"%Y-%m-%d"}.  Type: string.  Group:
 @code{nnus-summary}.
@@ -347,6 +338,17 @@ signal @code{user-error} via @code{:set}.
 Default: @code{next-unread}.  Group: @code{nnus-summary}.
 @end defopt
 
+@defopt nnus-summary-entry-padding
+Vertical spacing in line-height units inserted between top-level
+entries or thread groups in @samp{*nnus-summary*} on graphical frames.
+Text terminals always disable fractional padding.  Must be a number
+between @code{0} and @code{2.0}; out-of-range values signal
+@code{user-error} via @code{:set}.
+
+Default: @code{0.2}.  Type: number (@code{0..2.0}).  Group:
+@code{nnus-summary}.
+@end defopt
+
 @defopt nnus-summary-extra-headers
 List of extra header field names offered during minibuffer completion
 for @kbd{/ x} (@code{nnus-summary-limit-to-extra}) and
@@ -354,6 +356,16 @@ for @kbd{/ x} (@code{nnus-summary-limit-to-extra}) and
 
 Default: @code{("To" "Cc" "Keywords")}.  Type: list of strings.
 Group: @code{nnus-summary}.
+@end defopt
+
+@defopt nnus-summary-flat-style
+Flat Summary row presentation used when @samp{*nnus-summary*} displays
+a flat view (including Feed and search views).  Value @code{two-line}
+renders a two-line card per article; @code{single-line} renders a
+compact single-line row.  Invalid symbols signal @code{user-error} via
+@code{:set}.
+
+Default: @code{two-line}.  Group: @code{nnus-summary}.
 @end defopt
 
 @defopt nnus-summary-goto-unread
@@ -436,6 +448,16 @@ Default: @code{2} rows.  Type: integer (@code{>= 0}).  Group:
 @code{nnus-summary}.
 @end defopt
 
+@defopt nnus-summary-slot-align
+Alignment mode for leading status slots and trailing content badges in
+@samp{*nnus-summary*}.  Value @code{compact} packs active glyphs
+contiguously on a @code{2ch} grid with zero empty gaps; @code{fixed}
+reserves fixed slot columns.  Invalid symbols signal @code{user-error}
+via @code{:set}.
+
+Default: @code{compact}.  Group: @code{nnus-summary}.
+@end defopt
+
 @defopt nnus-summary-thread-guide-style
 Thread tree guide style for @samp{*nnus-summary*} rows.  Value
 @code{auto} selects Unicode box-drawing guides on graphical frames
@@ -445,6 +467,29 @@ indentation for tight windows.  Invalid symbols signal
 @code{user-error} via @code{:set}.
 
 Default: @code{auto}.  Group: @code{nnus-summary}.
+@end defopt
+
+@defopt nnus-summary-thread-inner-padding
+Vertical spacing in line-height units inserted between adjacent rows
+inside a thread in @samp{*nnus-summary*} on graphical frames.  Text
+terminals always disable fractional padding.  Must be a number between
+@code{0} and @code{2.0}; out-of-range values signal @code{user-error}
+via @code{:set}.
+
+Default: @code{0}.  Type: number (@code{0..2.0}).  Group:
+@code{nnus-summary}.
+@end defopt
+
+@defopt nnus-summary-user-addresses
+Matcher identifying the user's own email addresses in
+@samp{*nnus-summary*}.  Accepts @code{nil}, a regular expression
+string, a list of case-insensitive email address strings, or a
+predicate function receiving the raw @code{From} string.  When an
+article matches and recipient headers are available, Summary displays
+the recipient with an outgoing prefix.  Invalid values signal
+@code{user-error} via @code{:set}.
+
+Default: @code{nil}.  Group: @code{nnus-summary}.
 @end defopt
 
 @subheading Article Display Options
@@ -789,6 +834,16 @@ Inherits @code{(bold nnus-ui-accent)}.  Leading view badge in sticky
 @code{nnus} header-lines.
 @end defvr
 
+@defvr Face nnus-header-line-action-label
+Inherits @code{(bold font-lock-function-name-face)}.  Action prefixes
+such as @samp{Update:} in sticky header-lines.
+@end defvr
+
+@defvr Face nnus-header-line-action-value
+Inherits @code{font-lock-constant-face}.  Action timestamps and totals
+in sticky header-lines.
+@end defvr
+
 @defvr Face nnus-header-line-extra
 Inherits @code{nnus-ui-info}.  Secondary filter, limit, or sync status
 in sticky header-lines.
@@ -799,9 +854,24 @@ Inherits @code{bold}.  Primary group or view context in sticky
 header-lines.
 @end defvr
 
+@defvr Face nnus-header-line-info-label
+Inherits @code{(bold font-lock-keyword-face)}.  Context prefixes such
+as @samp{Group:} in sticky header-lines.
+@end defvr
+
+@defvr Face nnus-header-line-info-value
+Inherits @code{(bold italic font-lock-string-face)}.  Primary group,
+query, or path names in sticky header-lines.
+@end defvr
+
 @defvr Face nnus-header-line-stats
 Inherits @code{nnus-ui-muted}.  Right-aligned counts and progress in
 sticky header-lines.
+@end defvr
+
+@defvr Face nnus-header-line-unread
+Inherits @code{(bold nnus-ui-accent)}.  Unread counts in sticky
+header-lines.
 @end defvr
 
 @defvr Face nnus-header-status
@@ -834,8 +904,34 @@ Inherits @code{bold}.  Server names in @samp{*nnus-server*}.
 Inherits @code{success}.  Opened servers in @samp{*nnus-server*}.
 @end defvr
 
+@defvr Face nnus-summary-active
+Inherits @code{nnus-surface-card} on graphic frames and @code{default}
+on terminals.  Subtle highlight on the Summary row currently displayed
+in @samp{*nnus-article*}.
+@end defvr
+
+@defvr Face nnus-summary-active-bar
+Inherits @code{(bold nnus-ui-accent)}.  Left gutter reading indicator
+bar in @samp{*nnus-summary*}.
+@end defvr
+
 @defvr Face nnus-summary-author
 Inherits @code{default}.  Article authors in @samp{*nnus-summary*}.
+@end defvr
+
+@defvr Face nnus-summary-author-read
+Inherits @code{(italic shadow)}.  Author names on read Summary
+entries.
+@end defvr
+
+@defvr Face nnus-summary-author-ticked
+Inherits @code{(bold italic warning)}.  Author names on ticked
+Summary entries.
+@end defvr
+
+@defvr Face nnus-summary-author-unread
+Inherits @code{(bold italic default)}.  Author names on unread Summary
+entries.
 @end defvr
 
 @defvr Face nnus-summary-badge-attachment
@@ -848,6 +944,11 @@ Inherits @code{nnus-ui-attention}.  Encrypted article badges in
 @samp{*nnus-summary*}.
 @end defvr
 
+@defvr Face nnus-summary-badge-error
+Inherits @code{(bold error)}.  Error badges such as failed write-back
+or bad signatures in @samp{*nnus-summary*}.
+@end defvr
+
 @defvr Face nnus-summary-badge-patch
 Inherits @code{font-lock-constant-face}.  Diff and patch badges in
 @samp{*nnus-summary*}.
@@ -858,8 +959,35 @@ Inherits @code{nnus-ui-positive}.  Cryptographically signed badges in
 @samp{*nnus-summary*}.
 @end defvr
 
+@defvr Face nnus-summary-banner-error
+Inherits @code{(nnus-surface-card error)} on graphic frames and
+@code{(header-line error)} on terminals.  Soft-wrapped error banners
+in @samp{*nnus-summary*}.
+@end defvr
+
+@defvr Face nnus-summary-banner-warning
+Inherits @code{(nnus-surface-card nnus-ui-warning)} on graphic frames
+and @code{(header-line nnus-ui-warning)} on terminals.  Soft-wrapped
+warning banners in @samp{*nnus-summary*}.
+@end defvr
+
+@defvr Face nnus-summary-current
+Inherits @code{nnus-surface-card} on graphic frames and
+@code{highlight} on terminals.  Surface face highlighting the focused
+logical entry in @samp{*nnus-summary*}.
+@end defvr
+
 @defvr Face nnus-summary-date
 Inherits @code{shadow}.  Article dates in @samp{*nnus-summary*}.
+@end defvr
+
+@defvr Face nnus-summary-date-read
+Inherits @code{shadow}.  Right-aligned dates on read Summary entries.
+@end defvr
+
+@defvr Face nnus-summary-date-unread
+Inherits @code{(bold default)}.  Right-aligned dates on unread Summary
+entries.
 @end defvr
 
 @defvr Face nnus-summary-dormant
@@ -867,8 +995,23 @@ Inherits @code{(italic shadow)}.  Dormant article lines in
 @samp{*nnus-summary*}.
 @end defvr
 
+@defvr Face nnus-summary-expirable
+Inherits @code{(italic warning)}.  Expirable article subjects in
+@samp{*nnus-summary*}.
+@end defvr
+
+@defvr Face nnus-summary-high-unread
+Inherits @code{(bold nnus-ui-accent)}.  High-scored unread article
+subjects in @samp{*nnus-summary*}.
+@end defvr
+
 @defvr Face nnus-summary-killed
-Inherits @code{(italic shadow)}.  Killed article lines in
+Inherits @code{(italic shadow)} with @code{:strike-through t}.
+Killed or canceled article subjects in @samp{*nnus-summary*}.
+@end defvr
+
+@defvr Face nnus-summary-label
+Inherits @code{font-lock-constant-face}.  Keyword and label tags in
 @samp{*nnus-summary*}.
 @end defvr
 
@@ -876,9 +1019,19 @@ Inherits @code{(italic shadow)}.  Killed article lines in
 Inherits @code{shadow}.  Article line counts in @samp{*nnus-summary*}.
 @end defvr
 
+@defvr Face nnus-summary-low-unread
+Inherits @code{(italic shadow)}.  Low-scored unread article subjects
+in @samp{*nnus-summary*}.
+@end defvr
+
 @defvr Face nnus-summary-mark
 Inherits @code{warning}.  Status mark indicators in
 @samp{*nnus-summary*}.
+@end defvr
+
+@defvr Face nnus-summary-origin
+Inherits @code{nnus-ui-info}.  Origin group names, paths, or feed
+sources in @samp{*nnus-summary*}.
 @end defvr
 
 @defvr Face nnus-summary-pending
@@ -901,6 +1054,26 @@ Inherits @code{(italic shadow)}.  Sparse placeholder rows in
 @samp{*nnus-summary*}.
 @end defvr
 
+@defvr Face nnus-summary-thread-count
+Inherits @code{shadow}.  Fully read @samp{0/N} thread counts in
+@samp{*nnus-summary*}.
+@end defvr
+
+@defvr Face nnus-summary-thread-count-unread
+Inherits @code{(bold nnus-ui-accent)}.  Unread/total thread counts on
+threads containing unread rows.
+@end defvr
+
+@defvr Face nnus-summary-thread-read
+Inherits @code{(bold shadow)}.  Fully read thread heading subjects in
+@samp{*nnus-summary*}.
+@end defvr
+
+@defvr Face nnus-summary-thread-unread
+Inherits @code{(bold default)}.  Thread heading subjects containing
+unread articles.
+@end defvr
+
 @defvr Face nnus-summary-ticked
 Inherits @code{(bold warning)}.  Ticked article lines in
 @samp{*nnus-summary*}.
@@ -909,6 +1082,12 @@ Inherits @code{(bold warning)}.  Ticked article lines in
 @defvr Face nnus-summary-tree
 Inherits @code{shadow}.  Thread tree guide characters in
 @samp{*nnus-summary*}.
+@end defvr
+
+@defvr Face nnus-summary-undated
+Inherits @code{nnus-surface-card} on graphic frames and @code{default}
+on terminals.  Subtle highlight on Summary entries missing a valid
+date.
 @end defvr
 
 @defvr Face nnus-summary-unread

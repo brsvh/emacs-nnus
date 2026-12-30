@@ -41,8 +41,18 @@
     (should (eq uni (nnus-render-glyph-table 'unicode)))
     (should (equal (nnus-render-glyph 'unread uni) "●"))
     (should (equal (nnus-render-glyph 'ticked uni) "★"))
+    (should (equal (nnus-render-glyph 'dormant uni) "☾"))
+    (should (equal (nnus-render-glyph 'read uni) "○"))
+    (should (equal (nnus-render-glyph 'persistent uni) "▣"))
+    (should (equal (nnus-render-glyph 'encrypted uni) "◈"))
+    (should (equal (nnus-render-glyph 'sync-pending uni) "↻"))
+    (should (equal (nnus-render-glyph 'undownloaded uni) "◌"))
+    (should (equal (nnus-render-glyph 'sparse uni) "⋯"))
     (should (equal (nnus-render-glyph 'unread asc) "*"))
     (should (equal (nnus-render-glyph 'ticked asc) "!"))
+    (should (equal (nnus-render-glyph 'dormant asc) "?"))
+    (should (equal (nnus-render-glyph 'sync-pending asc) "~"))
+    (should (equal (nnus-render-glyph 'sparse asc) "Q"))
     (should (equal (nnus-render-glyph 'attachment asc) "@")))
   ;; When `nerd-icons' is absent on a graphic frame, degrade cleanly
   ;; to `unicode'; on TTY degrade to `ascii'.
@@ -56,9 +66,10 @@
       (should (eq (nnus-render-effective-glyph-style) 'unicode)))
     (cl-letf (((symbol-function 'display-graphic-p) (lambda (&optional _) nil)))
       (should (eq (nnus-render-effective-glyph-style) 'ascii))))
-  ;; Soft `nerd-icons' integration caches resolved glyphs once.
+  ;; Soft `nerd-icons' integration caches resolved glyphs and family.
   (nnus-render-clear-caches)
   (let ((calls 0)
+        (seen-names nil)
         (nnus-ui-glyph-style 'nerd-icons))
     (cl-letf (((symbol-function 'display-graphic-p) (lambda (&optional _) t))
               ((symbol-function 'require)
@@ -66,15 +77,36 @@
               ((symbol-function 'nerd-icons-mdicon)
                (lambda (name &rest _)
                  (setq calls (1+ calls))
-                 (if (equal name "nf-md-star") "NSTAR" "NG"))))
+                 (push name seen-names)
+                 (propertize
+                  (if (equal name "nf-md-star")
+                      "NSTAR"
+                    "NG")
+                  'face '(:family "Material Design Icons")))))
       (should (eq (nnus-render-effective-glyph-style) 'nerd-icons))
       (let ((tbl1 (nnus-render-glyph-table 'nerd-icons)))
         (should (> calls 0))
+        (should (member "nf-md-file_compare" seen-names))
+        (should (member "nf-md-exclamation_thick" seen-names))
+        (should-not (member "nf-md-file_diff" seen-names))
         (let ((first-calls calls)
               (tbl2 (nnus-render-glyph-table 'nerd-icons)))
           (should (eq tbl1 tbl2))
           (should (= calls first-calls))
-          (should (equal (nnus-render-glyph 'ticked tbl1) "NSTAR"))))))
+          (should (equal (nnus-render-glyph 'ticked tbl1) "NSTAR"))
+          ;; Slot cell and MIME badges must preserve nerd-icons `:family'.
+          (let* ((cell (nnus-render-slot-cell
+                        'ticked 'nnus-summary-ticked 'nerd-icons))
+                 (fprop (get-text-property 0 'face cell))
+                 (mentry (nnus-render-mime-badge-entry
+                          nnus-mime-class-patch 'nerd-icons))
+                 (mface (nth 2 (car (cdr mentry)))))
+            (should (equal fprop
+                           '(nnus-summary-ticked
+                             (:family "Material Design Icons"))))
+            (should (equal mface
+                           '(nnus-summary-badge-patch
+                             (:family "Material Design Icons")))))))))
   (nnus-render-clear-caches))
 
 (ert-deftest nnus-render-mime-class-badge-cache-p ()
@@ -199,14 +231,95 @@
    :type 'user-error))
 
 (ert-deftest nnus-render-header-line-latency-budget-p ()
-  "Verify 4-zone `nnus-render-header-line' stays well under 0.5 ms/call."
-  (let ((t0 (float-time)))
-    (dotimes (_ 100)
-      (nnus-render-header-line
-       "[Summary]" "gmane.emacs.devel" "local-inn · +3 new"
-       "42/1200 unread · 15/1200" 80))
-    (let ((avg-ms (/ (* 1000.0 (- (float-time) t0)) 100.0)))
-      (should (< avg-ms 0.5)))))
+  "Verify header-line builders stay fast and never call pixel width."
+  (let ((px-calls 0)
+        (spec (list :action-label "Update:"
+                    :action-value "12:00"
+                    :info-label "Group:"
+                    :info-value "gmane.emacs.devel"
+                    :unread 12
+                    :shown 400
+                    :style 'ascii
+                    :extras '((10 "limit:2" nnus-header-line-extra)
+                              (20 "sort:date" nnus-ui-muted)))))
+    (cl-letf (((symbol-function 'string-pixel-width)
+               (lambda (&rest _)
+                 (setq px-calls (1+ px-calls))
+                 0)))
+      (let ((t0 (float-time)))
+        (dotimes (_ 100)
+          (nnus-render-header-line
+           "[Summary]" "gmane.emacs.devel" "local-inn · +3 new"
+           "42/1200 unread · 15/1200" 80))
+        (let ((avg-ms (/ (* 1000.0 (- (float-time) t0)) 100.0)))
+          (should (< avg-ms 0.5))))
+      ;; Two-zone header-line: priority pruning, memoization, speed.
+      (let ((h1 (nnus-render-header-line-zones spec 100))
+            (h2 (nnus-render-header-line-zones spec 100))
+            (h-tight (nnus-render-header-line-zones spec 44)))
+        (should (eq h1 h2))
+        (should (string-match-p "limit:2" h1))
+        (should (string-match-p "12" h-tight))
+        (should-not (string-match-p "sort:date" h-tight)))
+      (should (= px-calls 0)))))
+
+(ert-deftest nnus-render-helpers-wrap-and-surface-tint-p ()
+  "Verify pure Summary helpers, calendar-year smart date, and tint."
+  ;; Group abbreviation, middle truncation, compact count, labels, bytes.
+  (should (equal (nnus-render-abbreviate-group "gmane.emacs.devel" 10)
+                 "g.e.devel"))
+  (should (equal (nnus-render-truncate-middle "abcdefghijkl" 8 nil)
+                 "abcd…jkl"))
+  (should (equal (nnus-render-truncate-middle "abcdefghijkl" 8 t)
+                 "abcd~jkl"))
+  (should (equal (nnus-render-compact-count 999) "999"))
+  (should (equal (nnus-render-compact-count 1234) "1.2k"))
+  (should (equal (nnus-render-compact-count 1234567) "1.2M"))
+  (should (equal (nnus-render-format-labels '("work" "vip") 20 nil)
+                 "work,vip"))
+  (should (equal (nnus-render-format-labels
+                  '("alpha" "beta" "gamma") 10 nil)
+                 "alpha +2"))
+  (should (equal (nnus-render-format-bytes 512) "512B"))
+  (should (equal (nnus-render-format-bytes 12700) "12K"))
+  (should (equal (nnus-render-format-bytes 3355443) "3.2M"))
+  ;; Calendar-year boundary for smart dates (Jan 5 vs Dec 20 prev year).
+  (let* ((jan5 (float-time (encode-time 0 0 12 5 1 2026)))
+         (dec20 (float-time (encode-time 0 0 12 20 12 2025)))
+         (jan2 (float-time (encode-time 0 0 12 2 1 2026))))
+    (should (equal (nnus-render-format-date dec20 'smart nil jan5)
+                   "2025-12-20"))
+    (should (string-match-p "\\`Jan"
+                            (nnus-render-format-date
+                             jan2 'smart nil jan5))))
+  ;; Prose wrapping helper in `nnus-render'.
+  (let ((wrapped (nnus-wrap-text "alpha beta gamma delta epsilon" 12)))
+    (should (string-match-p "\n" wrapped)))
+  ;; New Summary semantic faces and killed strike-through.
+  (should (eq (face-attribute 'nnus-summary-killed :strike-through) t))
+  (dolist (f '(nnus-header-line-action-label
+               nnus-header-line-action-value
+               nnus-header-line-info-label
+               nnus-header-line-info-value
+               nnus-header-line-unread
+               nnus-summary-current nnus-summary-active
+               nnus-summary-active-bar nnus-summary-undated
+               nnus-summary-thread-unread nnus-summary-thread-read
+               nnus-summary-thread-count-unread
+               nnus-summary-thread-count
+               nnus-summary-author-unread nnus-summary-author-read
+               nnus-summary-author-ticked
+               nnus-summary-date-unread nnus-summary-date-read
+               nnus-summary-label nnus-summary-origin
+               nnus-summary-expirable nnus-summary-high-unread
+               nnus-summary-low-unread nnus-summary-badge-error
+               nnus-summary-banner-warning nnus-summary-banner-error))
+    (should (facep f)))
+  ;; TTY disables surface tinting completely.
+  (cl-letf (((symbol-function 'display-graphic-p) (lambda (&optional _) nil)))
+    (nnus-render-refresh-surface-tint)
+    (should (eq (face-attribute 'nnus-summary-current :background)
+                'unspecified))))
 
 (provide 'nnus-render-tests)
 ;;; nnus-render-tests.el ends here

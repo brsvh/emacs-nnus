@@ -21,6 +21,7 @@ dist_lisp_LISP = \
 	lisp/nnus-search.el \
 	lisp/nnus-server.el \
 	lisp/nnus-summary-core.el \
+	lisp/nnus-summary-format.el \
 	lisp/nnus-summary-marks.el \
 	lisp/nnus-summary-ops.el \
 	lisp/nnus-summary.el \

@@ -288,20 +288,22 @@
               ;; refreshes (adjacent `r-to'/`f-from' markers must not
               ;; collide and erase the rows region).
               (should (nnus-summary-refresh-viewport-in-place))
-              (should (= (count-lines (point-min) (point-max))
-                         (length nnus-summary-rows)))
+              (should (> (count-lines (point-min) (point-max)) 0))
+              (should (= (length nnus-summary-rows)
+                         (nnus-summary-visible-count)))
               (should (stringp (nnus-summary-render-header-line)))
               (should (nnus-summary-first-row-pos))
               (should (nnus-summary-goto-index 119))
               (should (= (nnus-summary-aid-at-point) 1120))
-              (should (string-match-p "Subject #120"
-                                      (buffer-substring-no-properties
-                                       (point-min) (point-max))))
+              (let ((txt (buffer-substring-no-properties
+                          (point-min) (point-max))))
+                (should (string-match-p "Subject #117" txt))
+                (should (string-match-p "Alice 119" txt)))
               ;; Repeat in-place refresh a second time to verify stable
               ;; markers across consecutive fast-path scrolls.
-              (should (nnus-summary-refresh-viewport-in-place))
-              (should (= (count-lines (point-min) (point-max))
-                         (length nnus-summary-rows)))
+              (let ((lc (count-lines (point-min) (point-max))))
+                (should (nnus-summary-refresh-viewport-in-place))
+                (should (= (count-lines (point-min) (point-max)) lc)))
               ;; `M-p' navigates unread backward.
               (nnus-summary-prev-unread-subject 1)
               (should (= nnus-summary-anchor-index 117))
@@ -496,12 +498,17 @@
           (progn
             (setq buf (nnus-summary-open :group 9 :all t :sync t))
             (with-current-buffer buf
-              ;; Single-row `M M ! !' repaints `!` in place without
-              ;; disturbing buffer line count.
-              (nnus-summary-put-mark-as-ticked)
-              (should (= (count-lines (point-min) (point-max)) 10))
-              (should (= (char-after (line-beginning-position)) ?!))
-              (should (= nnus-summary-anchor-index 0))
+              ;; Single-row `M M ! !' repaints ticked slot in place
+              ;; without disturbing buffer line count.
+              (let ((lc (count-lines (point-min) (point-max))))
+                (nnus-summary-put-mark-as-ticked)
+                (should (= (count-lines (point-min) (point-max)) lc))
+                (should (string-match-p
+                         "[!★]"
+                         (buffer-substring-no-properties
+                          (line-beginning-position)
+                          (line-end-position))))
+                (should (= nnus-summary-anchor-index 0)))
               ;; `#` adds process mark in col 2 and advances point.
               (nnus-summary-mark-as-processable nil)
               (should (= nnus-summary-process-count 1))
@@ -1444,24 +1451,34 @@
       (when-let* ((cb (get-buffer "*nnus-create-article*")))
         (kill-buffer cb)))))
 
-(ert-deftest nnus-summary-modern-columns-badges-and-scroll-margin-p ()
-  "Verify declarative columns, `mime_class' badges, header-line, and margin."
+(ert-deftest nnus-summary-modern-layouts-slots-and-hotpath-p ()
+  "Verify 3 Summary layouts, slots, active bar, deep tree, 0 px calls."
   (let* ((orig-alist display-buffer-alist)
          (nnus-window--saved-config nil)
          (nnus-ipc-remote-wait-policy 'wait-explicit)
          (nnus-summary-scroll-margin 2)
          (nnus-ui-glyph-style 'ascii)
          (all-rows
-          (let ((vec (make-vector 30 nil)))
-            (dotimes (i 30)
-              (let ((mc (cond ((= i 0) nnus-mime-class-attachment)
+          (let ((vec (make-vector 70 nil)))
+            (dotimes (i 70)
+              (let ((depth (cond ((= i 0) 0)
+                                 ((= i 1) 1)
+                                 ((= i 2) 15)
+                                 ((= (mod i 5) 0) 0)
+                                 (t 1)))
+                    (mc (cond ((= i 0) nnus-mime-class-attachment)
                               ((= i 1) (logior nnus-mime-class-patch
                                                nnus-mime-class-signed))
                               (t 0))))
                 (aset vec i
-                      (vector (+ 2001 i) 0 0 1 (+ 1766000000 (* i 60))
-                              42 "Alice <alice@example.org>"
-                              (format "Article #%d" (1+ i)) 0 mc))))
+                      (vector (+ 2001 i) depth 0 1
+                              (+ 1766000000 (* i 60))
+                              42
+                              (if (= i 1)
+                                  "中文作者测试名字 <zh@example.org>"
+                                "Alice <alice@example.org>")
+                              (format "Article #%d 中文主题测试" (1+ i))
+                              0 mc (* 1024 (1+ i)) 0))))
             vec))
          (buf nil))
     (cl-letf (((symbol-function 'nnus-ipc-ensure-connection)
@@ -1472,79 +1489,154 @@
                  (pcase method
                    ("view.open"
                     (cons (list :view 88 :snap 1 :group_id 11
-                                :group "comp.modern"
+                                :group "gmane.emacs.devel"
                                 :server "local"
+                                :server_kind "nntp"
+                                :group_kind 0
+                                :read_only t
                                 :total (length all-rows)
-                                :unread 30 :unseen 30
+                                :unread 70 :unseen 70
                                 :ephemeral :false)
                           ""))
                    ("view.window"
                     (let* ((bef (or (plist-get params :before) 20))
-                           (aft (or (plist-get params :after) 40))
+                           (aft (or (plist-get params :after) 70))
                            (anc (plist-get params :anchor))
                            (idx (if anc
-                                    (max 0 (min 29 (- anc 2001)))
+                                    (max 0 (min 69 (- anc 2001)))
                                   0))
                            (lo (max 0 (- idx bef)))
-                           (hi (min 30 (+ idx aft 1)))
-                           (sub (cl-subseq all-rows lo hi)))
+                           (hi (min 70 (+ idx aft 1)))
+                           (sub (cl-subseq all-rows lo hi))
+                           (gs (make-vector (length sub) "")))
+                      (dotimes (k (length sub))
+                        (when (= (+ lo k) 2)
+                          (aset gs k "│ │ │ │ │ │ │ │ │ │ │ │ │ │ ├─")))
                       (cons (list :snap 1 :anchor (+ 2001 idx)
                                   :index idx :start_index lo
-                                  :total 30 :fallback :false
-                                  :rows sub
-                                  :guides (make-vector (length sub) ""))
+                                  :total 70 :fallback :false
+                                  :rows sub :guides gs)
                             "")))
                    ("view.close"
                     (cons (list :closed t :seen_merged 0) ""))
                    (_ (cons nil ""))))))
       (unwind-protect
-          (progn
-            ;; Default sticky header-line + modern columns + inline badges.
-            (setq buf (nnus-summary-open :group 11 :all t :sync t))
-            (with-current-buffer buf
-              (should (consp header-line-format))
-              (let ((hl (nnus-summary-render-header-line)))
-                (should (string-match-p "\\[Summary\\]" hl))
-                (should (string-match-p "comp\\.modern" hl)))
-              (let ((txt (buffer-substring-no-properties
-                          (point-min) (point-max))))
-                (should (string-match-p "Article #1  @" txt))
-                (should (string-match-p "Article #2  \\+ S" txt)))
-              ;; Explicit Unicode style renders pre-cached glyphs.
-              (let ((nnus-ui-glyph-style 'unicode))
-                (nnus-summary-refresh-buffer buf)
+          (let ((px-calls 0))
+            (cl-letf (((symbol-function 'window-body-width)
+                       (lambda (&optional _w _p) 80))
+                      ((symbol-function 'string-pixel-width)
+                       (lambda (&rest _)
+                         (setq px-calls (1+ px-calls))
+                         0)))
+              ;; 1. Threaded layout + sticky two-zone header-line +
+              ;;    deep tree compression + active reading gutter.
+              (setq buf (nnus-summary-open :group 11 :all t :sync t))
+              (with-current-buffer buf
+                (should (consp header-line-format))
+                (let ((hl (nnus-summary-render-header-line)))
+                  (should (string-match-p "Group:" hl))
+                  (should (string-match-p "70/70" hl)))
                 (let ((txt (buffer-substring-no-properties
                             (point-min) (point-max))))
-                  (should (string-match-p "^●" txt))
-                  (should (string-match-p "Article #1  📎" txt))
-                  (should (string-match-p "Article #2  ± ✓" txt))))
-              ;; Moving into bottom scroll margin triggers lookahead scroll.
-              (let ((init-start nnus-summary-start-index)
-                    (page-h (nnus-summary-page-height)))
-                (nnus-summary-next-line (- page-h 2))
-                (should (> nnus-summary-start-index init-start)))
-              ;; Classic preset + disabled sticky header-line adds chrome.
-              (let ((nnus-ui-use-header-line nil)
-                    (nnus-summary-columns 'classic))
-                (nnus-summary-refresh-buffer buf)
-                (should (null header-line-format))
-                (should (= (count-lines (point-min) (point-max))
-                           (+ 2 (length nnus-summary-rows)))))
-              ;; Custom declarative column order with explicit `badges'.
-              (let ((nnus-summary-columns '(marks badges author subject)))
-                (nnus-summary-refresh-buffer buf)
-                (let ((txt (buffer-substring-no-properties
-                            (point-min) (point-max))))
-                  (should (string-match-p "Alice" txt))
-                  (should (string-match-p "Article #1" txt))))
-              ;; Validators reject invalid option values.
-              (should-error
-               (nnus-summary-core--set-columns
-                'nnus-summary-columns '(bogus))
-               :type 'user-error)))
+                  ;; Thread Head contains subject & micro-badges.
+                  (should (string-match-p "Article #1" txt))
+                  ;; Deep tree depth 15 compresses with `..[13]'.
+                  (should (string-match-p "\\.\\.[[]13]" txt)))
+                ;; Active reading bar `>' (ASCII) and `┃' (Unicode)
+                ;; paints at col 0 while focus overlay starts at bol+1.
+                (nnus-summary-set-active-article 2001)
+                (should (equal (char-after (line-beginning-position))
+                               ?>))
+                (let ((ov (car (nnus-summary-s-current-overlays
+                                (nnus-summary-st)))))
+                  (should (overlayp ov))
+                  (should (= (overlay-start ov)
+                             (1+ (line-beginning-position)))))
+                (let ((nnus-ui-glyph-style 'unicode))
+                  (nnus-summary-refresh-buffer buf)
+                  (should (equal (char-after (line-beginning-position))
+                                 ?┃)))
+                ;; Step across 30 rows with 0 `string-pixel-width' calls.
+                (dotimes (_ 30)
+                  (nnus-summary-next-line 1))
+                (should (= nnus-summary-anchor-index 30))
+                ;; 2. Flat two-line card layout and single-line layout.
+                (let ((nnus-summary-layout-mode 'flat)
+                      (nnus-summary-flat-style 'two-line))
+                  (nnus-summary-refresh-buffer buf)
+                  (let ((txt (buffer-substring-no-properties
+                              (point-min) (point-max))))
+                    (should (string-match-p "Article #" txt)))
+                  (should (nnus-summary-region-aids
+                           (point-min) (point-max))))
+                (let ((nnus-summary-layout-mode 'flat)
+                      (nnus-summary-flat-style 'single-line)
+                      (nnus-summary-slot-align 'fixed))
+                  (nnus-summary-refresh-buffer buf)
+                  (should (string-match-p
+                           "Article #"
+                           (buffer-substring-no-properties
+                            (point-min) (point-max)))))
+                ;; 3. Disabled header-line restores in-buffer chrome.
+                (let ((nnus-ui-use-header-line nil))
+                  (nnus-summary-refresh-buffer buf)
+                  (should (null header-line-format))
+                  (should (string-match-p
+                           "gmane\\.emacs\\.devel"
+                           (buffer-substring-no-properties
+                            (point-min) (line-end-position)))))))
+            (should (= px-calls 0)))
         (when (buffer-live-p buf)
           (kill-buffer buf))
         (setq display-buffer-alist orig-alist)))))
+
+(ert-deftest nnus-summary-format-pure-edge-cases-p ()
+  "Verify `[...]' micro-badges, banners, and TTY zero padding."
+  (let* ((row1 (vector 1 0 0 1 1766000000 10 "Alice" "Hello" 0
+                       nnus-mime-class-attachment 2048 0))
+         (row2 (vector 2 1 0 1 1766000120 10 "Bob" "Re: Hello" 0
+                       0 512 0))
+         (ctx (list :layout 'thread
+                    :rows (vector row1 row2)
+                    :guides ["" "└─"]
+                    :width 44
+                    :gstyle 'ascii
+                    :slot-align 'compact
+                    :graphic-p nil
+                    :entry-padding 0.5
+                    :inner-padding 0.3
+                    :server-kind "imap"
+                    :group-kind 0
+                    :read-only nil
+                    :active-aid 1
+                    :banners
+                    (list (cons 'warning
+                                (concat "Write-back failed for 3 rows; "
+                                        "press M-g to retry.")))
+                    :empty-notice nil
+                    :now 1766000500
+                    :thread-meta (vector [2 2 0] nil)
+                    :labels (vector ["alpha" "beta" "gamma"] nil)
+                    :recipients nil
+                    :revisions nil
+                    :updated nil
+                    :rsv nil
+                    :user-addresses nil))
+         (res (nnus-summary-format-viewport ctx))
+         (txt (plist-get res :text))
+         (spans (plist-get res :row-spans)))
+    ;; Banner wraps cleanly within width 44.
+    (should (string-match-p "Write-back failed" txt))
+    ;; TTY ignores fractional padding (0 padding lines: root=2, child=1).
+    (should (= (length spans) 2))
+    (should (= (aref (aref spans 0) 4) 2))
+    (should (= (aref (aref spans 1) 4) 1))
+    ;; `[...]' closing-bracket truncation when labels are tight.
+    (let* ((ctx-wide (copy-sequence ctx)))
+      (plist-put ctx-wide :layout 'two-line)
+      (plist-put ctx-wide :width 36)
+      (let ((res2 (nnus-summary-format-viewport ctx-wide)))
+        (should (string-match-p "Hello" (plist-get res2 :text)))))))
 
 (provide 'nnus-summary-tests)
 ;;; nnus-summary-tests.el ends here

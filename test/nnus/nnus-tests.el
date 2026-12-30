@@ -65,6 +65,12 @@
            (nnus-summary-large-group-threshold nil 0 (-1 t))
            (nnus-summary-large-ephemeral-threshold nil 50 (-5 t))
            (nnus-summary-default-mode flat threaded (bogus))
+           (nnus-summary-flat-style single-line two-line (bogus "flat"))
+           (nnus-summary-slot-align fixed compact (bogus t))
+           (nnus-summary-entry-padding 0 2.0 (-0.1 2.5 "0.2"))
+           (nnus-summary-thread-inner-padding 0.5 0 (-0.1 2.5 "0"))
+           (nnus-summary-user-addresses "me@ex" ("a@ex" "b@ex")
+                                        (123 (123)))
            (nnus-summary-default-sort date artnum ("date" bogus))
            (nnus-summary-goto-unread never nil (always))
            (nnus-summary-end-of-article-action next-article stop

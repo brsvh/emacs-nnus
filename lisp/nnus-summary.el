@@ -128,6 +128,8 @@ Only adopts SNAP if BUF is live and still bound to VIEW-ID."
                 ((equal st "done")
                  (setq nnus-summary-sync-job nil
                        nnus-summary-status nil)
+                 (setf (nnus-summary-s-last-sync (nnus-summary-st))
+                       (floor (float-time)))
                  (if (and (= nnus-summary-total 0)
                           (= nnus-summary-limit-depth 0)
                           nnus-summary-snap-next)
@@ -157,7 +159,31 @@ Only adopts SNAP if BUF is live and still bound to VIEW-ID."
              (seq-doseq (r rows)
                (when (eql (aref r 0) nnus-summary-gid)
                  (setq nnus-summary-unread (aref r 1))
-                 (nnus-window-request-refresh buf)))))
+                 (nnus-window-request-refresh buf)
+                 (let* ((st (nnus-summary-st))
+                        (sk (nnus-summary-s-server-kind st))
+                        (wb (+ (or (nnus-summary-s-writeback-pending st) 0)
+                               (or (nnus-summary-s-writeback-failed st) 0))))
+                   (when (and nnus-summary-view
+                              (or (> wb 0)
+                                  (member sk '("imap" "maildir"))))
+                     (when (timerp (nnus-summary-s-oplog-refresh-timer st))
+                       (cancel-timer
+                        (nnus-summary-s-oplog-refresh-timer st)))
+                     (let ((vid nnus-summary-view))
+                       (setf (nnus-summary-s-oplog-refresh-timer st)
+                             (run-at-time
+                              0.1 nil
+                              (lambda ()
+                                (when (buffer-live-p buf)
+                                  (with-current-buffer buf
+                                    (setf (nnus-summary-s-oplog-refresh-timer
+                                           (nnus-summary-st))
+                                          nil)
+                                    (when (and vid
+                                               (eql nnus-summary-view vid))
+                                      (nnus-summary-refresh-visible)
+                                      (nnus-summary-repaint-header))))))))))))))
           ("article.referred"
            (when (eql (plist-get payload :view) nnus-summary-view)
              (let ((job (plist-get payload :job))
@@ -204,6 +230,10 @@ Only adopts SNAP if BUF is live and still bound to VIEW-ID."
   (when (timerp (nnus-summary-s-resize-timer (nnus-summary-st)))
     (cancel-timer (nnus-summary-s-resize-timer (nnus-summary-st))))
   (setf (nnus-summary-s-resize-timer (nnus-summary-st)) nil)
+  (when (timerp (nnus-summary-s-oplog-refresh-timer (nnus-summary-st)))
+    (cancel-timer
+     (nnus-summary-s-oplog-refresh-timer (nnus-summary-st))))
+  (setf (nnus-summary-s-oplog-refresh-timer (nnus-summary-st)) nil)
   (remove-hook 'nnus-ipc-event-functions #'nnus-summary-handle-event)
   (nnus-summary-close-daemon-view nil))
 
@@ -217,67 +247,93 @@ Applies view metadata (MODE, SORT, ALL, LAST, RETURN-TO,
 INCLUDE-TICKED, INCLUDE-DORMANT), loads the initial slice anchored at
 ANCHOR-AID / SCREEN-ROW or first-unread, optionally runs SELECT-FIRST,
 and invokes ON-READY."
-  (let ((vh (plist-get res :view))
-        (snap (plist-get res :snap))
-        (gid (plist-get res :group_id))
-        (gname (or (plist-get res :group) ""))
-        (sname (or (plist-get res :server) ""))
-        (total (or (plist-get res :total) 0))
-        (unread (or (plist-get res :unread) 0))
-        (unseen (or (plist-get res :unseen) 0))
-        (eph (eq (plist-get res :ephemeral) t))
-        (job (plist-get res :job))
-        (sq (or (plist-get res :search_query) (plist-get res :query)))
-        (sc (or (plist-get res :search_scope) (plist-get res :scope)))
-        (spart (eq (plist-get res :partial) t))
-        (sunidx (or (plist-get res :unindexed) 0)))
+  (let* ((vh (plist-get res :view))
+         (snap (plist-get res :snap))
+         (gid (plist-get res :group_id))
+         (gname (or (plist-get res :group) ""))
+         (sname (or (plist-get res :server) ""))
+         (total (or (plist-get res :total) 0))
+         (unread (or (plist-get res :unread) 0))
+         (unseen (or (plist-get res :unseen) 0))
+         (eph (eq (plist-get res :ephemeral) t))
+         (job (plist-get res :job))
+         (sq (or (plist-get res :search_query) (plist-get res :query)))
+         (sc (or (plist-get res :search_scope) (plist-get res :scope)))
+         (spart (eq (plist-get res :partial) t))
+         (sunidx (or (plist-get res :unindexed) 0))
+         (strunc (eq (plist-get res :truncated) t))
+         (slike (eq (plist-get res :like_fallback) t))
+         (skind (or (plist-get res :server_kind)
+                    (if (and (stringp sq) (not (string-empty-p sq)))
+                        "search"
+                      "nntp")))
+         (gkind (plist-get res :group_kind))
+         (ronly (eq (plist-get res :read_only) t))
+         (lsync (plist-get res :last_sync)))
     (with-current-buffer buf
-      (setf nnus-summary-view vh
-            nnus-summary-snap snap
-            nnus-summary-snap-next nil
-            nnus-summary-pending-new 0
-            nnus-summary-gid gid
-            nnus-summary-group-name gname
-            (nnus-summary-s-server-name (nnus-summary-st)) sname
-            nnus-summary-layout-mode (or mode 'threaded)
-            nnus-summary-sort (or sort 'activity)
-            (nnus-summary-s-all (nnus-summary-st)) (and all t)
-            (nnus-summary-s-last (nnus-summary-st)) last
-            (nnus-summary-s-ephemeral (nnus-summary-st)) eph
-            nnus-summary-return-to (or return-to 'group)
-            nnus-summary-search-query sq
-            (nnus-summary-s-search-scope (nnus-summary-st)) sc
-            (nnus-summary-s-search-partial (nnus-summary-st)) spart
-            (nnus-summary-s-search-unindexed (nnus-summary-st)) sunidx
-            nnus-summary-origins nil
-            nnus-summary-total total
-            nnus-summary-unread unread
-            nnus-summary-unseen unseen
-            nnus-summary-sync-job job
-            nnus-summary-refer-pending nil
-            nnus-summary-status
-            (when job (format "syncing #%d..." job))
-            nnus-summary-rows []
-            (nnus-summary-s-guides (nnus-summary-st)) []
-            nnus-summary-start-index 0
-            nnus-summary-anchor-aid nil
-            nnus-summary-anchor-index 0
-            (nnus-summary-s-window-cache (nnus-summary-st)) nil
-            (nnus-summary-s-header-widget (nnus-summary-st)) nil
-            (nnus-summary-s-rows-widget (nnus-summary-st)) nil
-            (nnus-summary-s-footer-widget (nnus-summary-st)) nil
-            (nnus-summary-s-last-page-h (nnus-summary-st)) nil
-            (nnus-summary-s-include-ticked (nnus-summary-st)) (and include-ticked t)
-            (nnus-summary-s-include-dormant (nnus-summary-st)) (and include-dormant t)
-            nnus-summary-process-count 0
-            nnus-summary-limit-depth 0
-            (nnus-summary-s-limit-label (nnus-summary-st)) ""
-            nnus-summary-sort-label ""
-            nnus-summary-current-article nil
-            (nnus-summary-s-article-history (nnus-summary-st)) nil
-            (nnus-summary-s-last-search-regexp (nnus-summary-st)) nil
-            (nnus-summary-s-expanded-config (nnus-summary-st)) nil
-            (nnus-summary-s-closed (nnus-summary-st)) nil)
+      (let ((st (nnus-summary-st)))
+        (setf nnus-summary-view vh
+              nnus-summary-snap snap
+              nnus-summary-snap-next nil
+              nnus-summary-pending-new 0
+              nnus-summary-gid gid
+              nnus-summary-group-name gname
+              (nnus-summary-s-server-name st) sname
+              (nnus-summary-s-server-kind st) skind
+              (nnus-summary-s-group-kind st) gkind
+              (nnus-summary-s-read-only st) ronly
+              (nnus-summary-s-last-sync st) lsync
+              nnus-summary-layout-mode (or mode 'threaded)
+              nnus-summary-sort (or sort 'activity)
+              (nnus-summary-s-all st) (and all t)
+              (nnus-summary-s-last st) last
+              (nnus-summary-s-ephemeral st) eph
+              nnus-summary-return-to (or return-to 'group)
+              nnus-summary-search-query sq
+              (nnus-summary-s-search-scope st) sc
+              (nnus-summary-s-search-partial st) spart
+              (nnus-summary-s-search-unindexed st) sunidx
+              (nnus-summary-s-search-truncated st) strunc
+              (nnus-summary-s-search-like-fallback st) slike
+              (nnus-summary-s-writeback-pending st) 0
+              (nnus-summary-s-writeback-failed st) 0
+              nnus-summary-origins nil
+              (nnus-summary-s-thread-meta st) nil
+              (nnus-summary-s-labels st) nil
+              (nnus-summary-s-recipients st) nil
+              (nnus-summary-s-revisions st) nil
+              (nnus-summary-s-updated st) nil
+              (nnus-summary-s-rsv st) nil
+              (nnus-summary-s-row-spans st) []
+              nnus-summary-total total
+              nnus-summary-unread unread
+              nnus-summary-unseen unseen
+              nnus-summary-sync-job job
+              nnus-summary-refer-pending nil
+              nnus-summary-status
+              (when job (format "syncing #%d..." job))
+              nnus-summary-rows []
+              (nnus-summary-s-guides st) []
+              nnus-summary-start-index 0
+              nnus-summary-anchor-aid nil
+              nnus-summary-anchor-index 0
+              (nnus-summary-s-window-cache st) nil
+              (nnus-summary-s-header-widget st) nil
+              (nnus-summary-s-rows-widget st) nil
+              (nnus-summary-s-footer-widget st) nil
+              (nnus-summary-s-last-page-h st) nil
+              (nnus-summary-s-include-ticked st) (and include-ticked t)
+              (nnus-summary-s-include-dormant st)
+              (and include-dormant t)
+              nnus-summary-process-count 0
+              nnus-summary-limit-depth 0
+              (nnus-summary-s-limit-label st) ""
+              nnus-summary-sort-label ""
+              nnus-summary-current-article nil
+              (nnus-summary-s-article-history st) nil
+              (nnus-summary-s-last-search-regexp st) nil
+              (nnus-summary-s-expanded-config st) nil
+              (nnus-summary-s-closed st) nil))
       (nnus-summary--load-initial-slice
        buf total gname job select-first anchor-aid screen-row)
       (when (functionp on-ready)
@@ -425,22 +481,24 @@ and SCREEN-ROW restore a specific viewport anchor; ON-READY runs once
 the view opens; SYNC forces a synchronous `view.open' RPC."
   (nnus-ipc-ensure-connection)
   (nnus-summary--close-existing-buffer)
-  (let ((params (list :mode (symbol-name (or mode 'threaded))
-                      :sort (symbol-name (or sort 'activity))
-                      :all (if all t :false)
-                      :ephemeral (if ephemeral t :false)
-                      :include_ticked (if include-ticked t :false)
-                      :include_dormant (if include-dormant t :false)
-                      :auto_sync (if auto-sync t :false)))
-        (do-sync (or sync
-                     (and (fboundp 'nnus-ipc-should-wait-p)
-                          (nnus-ipc-should-wait-p t t))))
-        (apply-fn
-         (lambda (buf res)
-           (nnus-summary--apply-open-result
-            buf res mode sort all last return-to
-            include-ticked include-dormant
-            select-first anchor-aid screen-row on-ready))))
+  (let* ((eff-mode (or mode nnus-summary-default-mode 'threaded))
+         (eff-sort (or sort nnus-summary-default-sort 'activity))
+         (params (list :mode (symbol-name eff-mode)
+                       :sort (symbol-name eff-sort)
+                       :all (if all t :false)
+                       :ephemeral (if ephemeral t :false)
+                       :include_ticked (if include-ticked t :false)
+                       :include_dormant (if include-dormant t :false)
+                       :auto_sync (if auto-sync t :false)))
+         (do-sync (or sync
+                      (and (fboundp 'nnus-ipc-should-wait-p)
+                           (nnus-ipc-should-wait-p t t))))
+         (apply-fn
+          (lambda (buf res)
+            (nnus-summary--apply-open-result
+             buf res eff-mode eff-sort all last return-to
+             include-ticked include-dormant
+             select-first anchor-aid screen-row on-ready))))
     (when group
       (setq params (plist-put params :group_id group)))
     (when server
@@ -480,7 +538,7 @@ the view opens; SYNC forces a synchronous `view.open' RPC."
 ;;;###autoload
 (cl-defun nnus-summary-open-search
     (query &key (scope "all")
-           (mode nnus-summary-default-mode)
+           (mode 'flat)
            (sort nnus-summary-default-sort)
            (return-to 'group)
            title (limit 10000) select-first sync)
@@ -530,27 +588,29 @@ results asynchronously."
          return-to "searching..." apply-search "search failed")))))
 
 (defun nnus-summary-page-down (&optional arg)
-  "Scroll forward one screen in `*nnus-summary*' (or ARG lines)."
+  "Scroll forward one screen in `*nnus-summary*' (or ARG articles).
+With numeric prefix ARG, advance by ARG logical articles."
   (interactive "P")
   (when (> nnus-summary-total 0)
-    (let* ((page-h (nnus-summary-page-height))
+    (let* ((vis-n (nnus-summary-visible-count))
            (step (if arg
                      (prefix-numeric-value arg)
-                   (max 1 (- page-h next-screen-context-lines))))
+                   (max 1 (- vis-n next-screen-context-lines))))
            (target (min (1- nnus-summary-total)
                         (+ nnus-summary-anchor-index step)))
-           (new-start (min (max 0 (- nnus-summary-total page-h))
+           (new-start (min (max 0 (- nnus-summary-total vis-n))
                            (+ nnus-summary-start-index step))))
       (nnus-summary-show-index target (max 0 (- target new-start))))))
 
 (defun nnus-summary-page-up (&optional arg)
-  "Scroll backward one screen in `*nnus-summary*' (or ARG lines)."
+  "Scroll backward one screen in `*nnus-summary*' (or ARG articles).
+With numeric prefix ARG, move backward by ARG logical articles."
   (interactive "P")
   (when (> nnus-summary-total 0)
-    (let* ((page-h (nnus-summary-page-height))
+    (let* ((vis-n (nnus-summary-visible-count))
            (step (if arg
                      (prefix-numeric-value arg)
-                   (max 1 (- page-h next-screen-context-lines))))
+                   (max 1 (- vis-n next-screen-context-lines))))
            (target (max 0 (- nnus-summary-anchor-index step)))
            (new-start (max 0 (- nnus-summary-start-index step))))
       (nnus-summary-show-index target (max 0 (- target new-start))))))
@@ -575,9 +635,9 @@ results asynchronously."
   "Jump to the last article in the Summary snapshot."
   (interactive)
   (when (> nnus-summary-total 0)
-    (let ((page-h (nnus-summary-page-height)))
+    (let ((vis-n (nnus-summary-visible-count)))
       (nnus-summary-show-index
-       (1- nnus-summary-total) (1- page-h)))))
+       (1- nnus-summary-total) (max 0 (1- vis-n))))))
 
 (defun nnus-summary-next-unread-subject (&optional n)
   "Move point to the Nth next unread subject without selecting it."
@@ -623,7 +683,7 @@ results asynchronously."
   "Center the current article row inside the Summary window."
   (interactive)
   (when (> nnus-summary-total 0)
-    (let ((mid (/ (nnus-summary-page-height) 2)))
+    (let ((mid (/ (nnus-summary-visible-count) 2)))
       (nnus-summary-show-index nnus-summary-anchor-index mid))))
 
 (defun nnus-summary-expand-window (&optional arg)
@@ -904,16 +964,9 @@ argument ALL, reopen the group with read articles included."
        (lambda (old) (logior old nnus-mflag-fetched)))))))
 
 (defun nnus-summary--record-article-history (aid &optional no-history)
-  "Record transition to AID in the summary state article history.
+  "Record transition to AID and repaint active reading bar indicators.
 When NO-HISTORY is non-nil, update current article without pushing."
-  (unless no-history
-    (when (and nnus-summary-current-article
-               (not (eql nnus-summary-current-article aid)))
-      (push nnus-summary-current-article
-            (nnus-summary-s-article-history (nnus-summary-st)))
-      (when (> (length (nnus-summary-s-article-history (nnus-summary-st))) 256)
-        (setcdr (nthcdr 255 (nnus-summary-s-article-history (nnus-summary-st))) nil))))
-  (setq nnus-summary-current-article aid))
+  (nnus-summary-set-active-article aid no-history))
 
 (defun nnus-summary--article-window (&optional ensure)
   "Return the live `*nnus-article*' window, opening one if ENSURE."
@@ -958,6 +1011,7 @@ forces synchronous fetch; ON-READY runs when article display finishes."
   (let ((aid (nnus-summary-aid-at-point)))
     (unless aid
       (user-error "No article on current line"))
+    (nnus-summary-set-active-article aid)
     (let* ((row (nnus-summary-row-at-point))
            (mflags (if row (nnus-summary-row-mflags row) 0))
            (fetched-p (/= (logand mflags nnus-mflag-fetched)
@@ -1475,6 +1529,7 @@ display raw RFC 5322 source."
   (let ((aid (nnus-summary-aid-at-point)))
     (unless aid
       (user-error "No article on current line"))
+    (nnus-summary-set-active-article aid)
     (let* ((row (nnus-summary-row-at-point))
            (mflags (if row (nnus-summary-row-mflags row) 0))
            (fetched-p (/= (logand mflags nnus-mflag-fetched)
@@ -1883,6 +1938,8 @@ With prefix argument SECONDARY, open with
           (when aid
             (setq nnus-summary-anchor-aid aid
                   nnus-summary-anchor-index (or idx 0))
+            (when (integerp idx)
+              (nnus-summary-goto-index idx))
             (nnus-summary-select-article)))))))
 
 ;;;; Keymap and major mode

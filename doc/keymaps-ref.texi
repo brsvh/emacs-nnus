@@ -50,10 +50,13 @@ Theme-neutral semantic faces inheriting strictly from core Emacs
 
 @item nnus-render.el
 @cindex nnus-render.el
-Shared modern @acronym{UI} rendering primitives: sticky four-zone
-@code{header-line-format}, pre-cached tri-mode glyph tables,
-@code{article.mime_class} badge caches, smart dates, declarative
-column width resolution, and optional theme-derived surface tinting.
+Shared modern @acronym{UI} rendering primitives: sticky header-line
+formatters (four-zone and priority-filtered two-zone), pre-cached
+tri-mode glyph tables with @code{2ch} slot cells,
+@code{article.mime_class} badge caches, calendar-year smart dates,
+prose word wrapping (@code{nnus-wrap-text}), group-name abbreviation,
+label and byte formatters, declarative column width resolution, and
+optional theme-derived graphic surface tinting.
 
 @item nnus-ipc.el
 @cindex nnus-ipc.el
@@ -80,12 +83,20 @@ Flat top-level TextUI block-widget reader (@samp{*nnus-article*}),
 soft prose wrapping, verbatim diff and code blocks, declarative
 washing toggles (@kbd{W *}), and Summary key delegation.
 
+@item nnus-summary-format.el
+@cindex nnus-summary-format.el
+Pure functional Summary layout engine rendering @code{thread},
+@code{two-line}, and @code{single-line} layouts, compact or fixed
+@code{2ch} status and content slots, active reading gutters, deep
+thread tree compression, soft-wrapped notices, and two-zone
+header-line specifications.
+
 @item nnus-summary-core.el
 @cindex nnus-summary-core.el
-Core Summary state, declarative column layout, sticky four-zone
-@code{header-line-format}, pre-cached @code{mime_class} badge
-rendering, three-window prefetch cache, and shared view and mark
-@acronym{RPC} primitives.
+Core Summary state, customizable layout and padding options, sticky
+two-zone @code{header-line-format}, anchor-centric bidirectional
+viewport packing, three-window prefetch cache, overlay focus tracking,
+and shared view and mark @acronym{RPC} primitives.
 
 @item nnus-summary-marks.el
 @cindex nnus-summary-marks.el

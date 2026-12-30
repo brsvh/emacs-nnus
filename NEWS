@@ -26,26 +26,35 @@ Added `lisp/nnus-render.el` with pre-cached `'unicode` (GUI default),
 O(1) pre-cached `article.mime_class` visual badges (attachment, patch,
 signed, encrypted), and Group rows render protocol micro-badges.
 
-*** Declarative layouts, Article header cards, and public hooks.
-Added `nnus-summary-columns` (`'modern` default, `'classic`, or custom
-column list), `nnus-summary-date-style` (`'smart`, `'relative`,
-`'iso`, `'custom`), `nnus-summary-author-style`,
+*** Modernized Summary layouts, Article header cards, and public hooks.
+Replaced the legacy column list in `*nnus-summary*' with three purpose-built
+layouts (`thread` discussion trees with virtual headers, `two-line` cards,
+and `single-line` rows), compact right-packed `2ch` status and content
+slots, a priority-filtered two-zone header-line, an active reading gutter,
+deep thread-tree compression, and soft-wrapped diagnostic banners.  Added
+`nnus-summary-flat-style` (`'two-line` default, or `'single-line`),
+`nnus-summary-slot-align` (`'compact` default, or `'fixed`),
+`nnus-summary-entry-padding` (default `0.2` on graphic frames, disabled
+on TTY), `nnus-summary-thread-inner-padding` (default `0`),
+`nnus-summary-user-addresses`, `nnus-summary-date-style` (`'smart`,
+`'relative`, `'iso`, `'custom`), `nnus-summary-author-style`,
 `nnus-summary-thread-guide-style`, `nnus-summary-scroll-margin`
 (default `2`), `nnus-group-columns`, `nnus-article-visible-headers`,
 `nnus-article-header-style` (`'card` default with theme-derived
 `nnus-ui-surface-tint` via `color-blend`),
 `nnus-article-quote-fold-lines` (default `8`),
-`nnus-article-default-wash`, human-readable attachment pills, eight
-theme-neutral semantic UI faces, differentiated `nnus-article-quote-1`
+`nnus-article-default-wash`, human-readable attachment pills, theme-neutral
+semantic UI and Summary faces, differentiated `nnus-article-quote-1`
 through `-3` faces, and public hooks `nnus-article-prepare-hook`,
 `nnus-after-sync-functions`, and `nnus-before-exit-hook`.
 
 *** Modularize Summary frontend and large Rust engine modules.
-Split `lisp/nnus-summary.el` into an acyclic four-module DAG
-(`nnus-summary-core.el`, `nnus-summary-marks.el`,
-`nnus-summary-ops.el`, `nnus-summary.el`) with zero cross-file
-private references, and split large Rust snapshot, view, and sync
-transfer modules into modern `foo.rs + foo/*.rs` submodule trees.
+Split `lisp/nnus-summary.el` into an acyclic five-module DAG
+(`nnus-summary-format.el`, `nnus-summary-core.el`,
+`nnus-summary-marks.el`, `nnus-summary-ops.el`, `nnus-summary.el`)
+with zero cross-file private references, and split large Rust
+snapshot, view, and sync transfer modules into modern
+`foo.rs + foo/*.rs` submodule trees.
 
 ** IPC protocol and CLI (nnusd / nnusctl)
 

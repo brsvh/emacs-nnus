@@ -238,8 +238,7 @@ Called with `(SUMMARY-HINT AID-HINT)' and returns a plist with keys
   (parts nil)
   (urls nil)
   (request-seq 0)
-  (pending-header-spans nil)
-  (wrap-scratch nil))
+  (pending-header-spans nil))
 
 (defvar-local nnus-article--doc nil
   "Buffer-local `nnus-article-state' struct for `*nnus-article*'.")
@@ -270,67 +269,6 @@ Called with `(SUMMARY-HINT AID-HINT)' and returns a plist with keys
 
 (defvar-local nnus-article--highlight-signature t
   "Non-nil when signature blocks receive signature face (`W H s').")
-
-;;;; Fast prose soft wrapping (no per-character layout properties)
-
-(defun nnus-article--wrap-buffer ()
-  "Return a reusable scratch buffer for `nnus-wrap-text'."
-  (or (and (buffer-live-p (nnus-article--s-wrap-scratch (nnus-article--doc)))
-           (nnus-article--s-wrap-scratch (nnus-article--doc)))
-      (setf (nnus-article--s-wrap-scratch (nnus-article--doc))
-            (let ((b (generate-new-buffer " *nnus-wrap*")))
-              (with-current-buffer b
-                (buffer-disable-undo))
-              b))))
-
-(defun nnus-wrap-text (text width &optional prefix)
-  "Soft-wrap TEXT to WIDTH display columns using C column primitives.
-Hard newlines are preserved; long lines break at the last blank
-before WIDTH, or hard-break at WIDTH when no blank exists (for
-example continuous CJK runs or long URLs).  Tabs are expanded first.
-When PREFIX is a string, repeat it on continuation lines; when PREFIX
-is `quote', preserve each line's own leading `>' citation prefix."
-  (let ((col (max 16 (or width 72)))
-        (buf (nnus-article--wrap-buffer)))
-    (with-current-buffer buf
-      (erase-buffer)
-      (insert (or text ""))
-      (untabify (point-min) (point-max))
-      (goto-char (point-min))
-      (while (not (eobp))
-        (let* ((bol (point))
-               (line-prefix
-                (cond
-                 ((eq prefix 'quote)
-                  (if (looking-at "[ \t]*\\(?:>[ \t]*\\)+")
-                      (let ((m (match-string 0)))
-                        (if (< (string-width m) (- col 8))
-                            m
-                          ""))
-                    ""))
-                 ((stringp prefix) prefix)
-                 (t "")))
-               (plen (length line-prefix)))
-          (while (progn (move-to-column col) (not (eolp)))
-            (when (> (current-column) col)
-              (backward-char))
-            (when (<= (point) (+ bol plen))
-              (goto-char (+ bol plen))
-              (unless (eolp)
-                (forward-char 1)))
-            (let ((brk (point)))
-              (skip-chars-backward "^ \t" (+ bol plen))
-              (if (> (point) (+ bol plen))
-                  (progn
-                    (delete-horizontal-space)
-                    (insert "\n"))
-                (goto-char brk)
-                (insert "\n"))
-              (when (> plen 0)
-                (insert line-prefix))
-              (setq bol (line-beginning-position)))))
-        (forward-line 1))
-      (buffer-string))))
 
 ;;;; URL and toggle buttons
 
@@ -2746,12 +2684,6 @@ Resolves delegated keys to the underlying `*nnus-summary*' command."
   (describe-bindings (and prefix (read-key-sequence-vector
                                   "Describe bindings for prefix: "))))
 
-(defun nnus-article--on-kill ()
-  "Clean up reusable wrap scratch buffer when `*nnus-article*' dies."
-  (when (buffer-live-p (nnus-article--s-wrap-scratch (nnus-article--doc)))
-    (kill-buffer (nnus-article--s-wrap-scratch (nnus-article--doc))))
-  (setf (nnus-article--s-wrap-scratch (nnus-article--doc)) nil))
-
 ;;;; Keymap and major mode
 
 (defvar-keymap nnus-article-mode-map
@@ -2864,8 +2796,7 @@ remain reachable while overriding inherited `special-mode-map' keys."
                                  'all
                                'standard)
                :emphasis-p nnus-article-emphasize
-               :buttonize-body nnus-article-display-buttonized))
-  (add-hook 'kill-buffer-hook #'nnus-article--on-kill nil t))
+               :buttonize-body nnus-article-display-buttonized)))
 
 (provide 'nnus-article)
 ;;; nnus-article.el ends here

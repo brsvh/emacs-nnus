@@ -1,4 +1,4 @@
-;;; nnus-summary-core.el --- Summary state, renderer, and cache -*- lexical-binding: t; -*-
+;;; nnus-summary-core.el --- Summary state, viewport, and cache -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026 Bingshan Chang <chang@bingshan.org>
 
@@ -19,17 +19,16 @@
 
 ;;; Commentary:
 
-;; Core state, declarative column renderer, sticky 4-zone
-;; `header-line-format', 3-window prefetch cache, and shared view/mark
-;; RPC primitives for `*nnus-summary*'.
+;; Core buffer state, multi-line virtual viewport packing, current-row
+;; overlay focus, sticky two-zone `header-line-format', 3-window
+;; prefetch cache, and shared view/mark RPC primitives for
+;; `*nnus-summary*'.
 ;;
-;; This module sits at the base of the Summary module DAG
-;; (`nnus-summary-core' <- `nnus-summary-marks' / `nnus-summary-ops'
-;; <- `nnus-summary') with zero circular `require's and zero
-;; cross-file `--' private accesses.  Summary row layout uses fixed
-;; `(space :align-to COL)' spacers and pre-cached glyph tables from
-;; `nnus-render' so hot-path scrolling never calls `string-pixel-width'
-;; or dynamic icon generators.
+;; Delegates pure row, banner, and header-line formatting to
+;; `nnus-summary-format' and shared glyph/alignment primitives to
+;; `nnus-render', keeping zero circular `require's, zero cross-file
+;; `--' accesses, and zero `string-pixel-width' calls on the scroll
+;; hot path.
 
 ;;; Code:
 
@@ -37,6 +36,7 @@
 (require 'nnus-faces)
 (require 'nnus-ipc)
 (require 'nnus-render)
+(require 'nnus-summary-format)
 (require 'nnus-util)
 (require 'nnus-window)
 (require 'seq)
@@ -47,6 +47,7 @@
 (declare-function nnus-summary-save-article-mail "nnus-summary-ops"
                   (&optional arg))
 
+;;;; Customization Options
 
 (defcustom nnus-summary-large-group-threshold 200
   "Article count threshold above which entering a group prompts.
@@ -69,11 +70,63 @@ Set to nil to open ephemeral groups without prompting."
   :group 'nnus-summary)
 
 (defcustom nnus-summary-default-mode 'threaded
-  "Default thread display layout when opening `*nnus-summary*'."
+  "Default thread display layout when opening `*nnus-summary*'.
+`threaded' uses thread headings plus member rows; `flat' uses
+`nnus-summary-flat-style'."
   :type '(choice (const :tag "Threaded" threaded)
                  (const :tag "Flat" flat))
   :set (lambda (sym val)
          (nnus-util-set-choice sym val '(threaded flat)))
+  :group 'nnus-summary)
+
+(defcustom nnus-summary-flat-style 'two-line
+  "Card or row style used when `*nnus-summary*' is in `flat' mode.
+`two-line' renders stacked two-line cards (default for Web Feeds and
+Search views).  `single-line' renders compact single-line rows."
+  :type '(choice (const :tag "Two-line cards" two-line)
+                 (const :tag "Compact single-line" single-line))
+  :set (lambda (sym val)
+         (nnus-util-set-choice sym val '(two-line single-line)))
+  :group 'nnus-summary)
+
+(defcustom nnus-summary-slot-align 'compact
+  "Alignment mode for the four leading status icon slots in Summary.
+`compact' omits empty status slots and packs active icons tightly on
+a `2ch' grid against the content column.  `fixed' reserves a fixed
+column for each of the four status slots."
+  :type '(choice (const :tag "Compact right-aligned grid" compact)
+                 (const :tag "Fixed four-slot columns" fixed))
+  :set (lambda (sym val)
+         (nnus-util-set-choice sym val '(compact fixed)))
+  :group 'nnus-summary)
+
+(defcustom nnus-summary-entry-padding 0.2
+  "Vertical outer breathing space around Summary entries on GUI.
+Measured as a multiple of line height (`0' to `2.0').  Disabled
+automatically on TTY frames where rows stay strictly integer lines."
+  :type 'number
+  :set (lambda (sym val)
+         (nnus-util-set-number-range sym val 0 2.0))
+  :group 'nnus-summary)
+
+(defcustom nnus-summary-thread-inner-padding 0
+  "Vertical spacing between sibling rows inside a thread on GUI.
+Measured as a multiple of line height (`0' to `2.0').  Defaults to
+`0' to keep thread members compact; disabled automatically on TTY."
+  :type 'number
+  :set (lambda (sym val)
+         (nnus-util-set-number-range sym val 0 2.0))
+  :group 'nnus-summary)
+
+(defcustom nnus-summary-user-addresses nil
+  "Own email addresses or regexp used to identify sent and direct mail.
+Accepts nil, a regexp string, or a list of email address strings.
+When non-nil, self-authored rows show recipient arrows and incoming
+messages addressed directly to you display recipient markers."
+  :type '(choice (const :tag "None" nil)
+                 (regexp :tag "Address regexp")
+                 (repeat :tag "Address list" string))
+  :set #'nnus-util-set-address-matcher
   :group 'nnus-summary)
 
 (defcustom nnus-summary-default-sort 'activity
@@ -86,7 +139,8 @@ Set to nil to open ephemeral groups without prompting."
   :group 'nnus-summary)
 
 (defcustom nnus-summary-date-format "%Y-%m-%d"
-  "Format string passed to `format-time-string' for Summary dates."
+  "Format string passed to `format-time-string' for Summary dates.
+Used when `nnus-summary-date-style' is set to `custom'."
   :type 'string
   :group 'nnus-summary)
 
@@ -179,48 +233,6 @@ the current invocation."
   :type 'boolean
   :group 'nnus-summary)
 
-(defconst nnus-summary-core--valid-columns
-  '(marks date lines score author badges subject)
-  "Valid column keys accepted by `nnus-summary-columns'.")
-
-(defun nnus-summary-core--set-columns (sym val)
-  "Validate and set `nnus-summary-columns' SYM to VAL."
-  (cond
-   ((memq val '(modern classic))
-    (set-default sym val))
-   ((and (listp val) (> (length val) 0)
-         (cl-every
-          (lambda (item)
-            (let ((k (if (consp item) (car item) item)))
-              (memq k nnus-summary-core--valid-columns)))
-          val))
-    (set-default sym val))
-   (t
-    (user-error
-     "Invalid `%s': expected `modern', `classic', or column list"
-     sym))))
-
-(defcustom nnus-summary-columns 'modern
-  "Declarative column layout for `*nnus-summary*'.
-Accepts `modern' (balanced marks, smart date, author, subject with
-inline MIME badges), `classic' (marks, ISO date, line count, author,
-subject), or a custom list of column keys (`marks', `date', `lines',
-`score', `author', `badges', `subject') or `(KEY . PLIST)' specs."
-  :type '(choice
-          (const :tag "Modern layout" modern)
-          (const :tag "Classic layout" classic)
-          (repeat (choice
-                   (const marks)
-                   (const date)
-                   (const lines)
-                   (const score)
-                   (const author)
-                   (const badges)
-                   (const subject)
-                   (cons symbol plist))))
-  :set #'nnus-summary-core--set-columns
-  :group 'nnus-summary)
-
 (defcustom nnus-summary-date-style 'smart
   "Date formatting style for `*nnus-summary*' rows.
 `smart' shows `HH:MM' for today, `Mon DD' for this year, and
@@ -282,13 +294,10 @@ non-nil.  Accepts strings (`\"all\"', `\"default\"', `\"unread\"',
 (defvar nnus-summary--cache-limit 3
   "Maximum number of prefetched window slices cached per buffer.")
 
-;;;; Bitmask constants matching `nnus-thread' wire flags
-
-
 (defconst nnus-summary-async-view-threshold 5000
   "Row-count threshold above which heavy view ops run asynchronously.")
 
-;;;; Buffer-local Summary view state
+;;;; Buffer-local Summary View State
 
 (cl-defstruct (nnus-summary-state
                (:constructor nnus-summary-make-state)
@@ -299,18 +308,35 @@ non-nil.  Accepts strings (`\"all\"', `\"default\"', `\"unread\"',
   (search-seq 0)
   (view-op-seq 0)
   (server-name "")
+  (server-kind "nntp")
+  (group-kind nil)
+  (read-only nil)
+  (last-sync nil)
   (all nil)
   (last nil)
   (ephemeral nil)
   (search-scope nil)
   (search-partial nil)
   (search-unindexed 0)
+  (search-truncated nil)
+  (search-like-fallback nil)
+  (writeback-pending 0)
+  (writeback-failed 0)
   (guides [])
+  (thread-meta nil)
+  (labels nil)
+  (recipients nil)
+  (revisions nil)
+  (updated nil)
+  (rsv nil)
+  (row-spans [])
+  (leading-w 8)
+  (banner-lines 0)
+  (current-overlays nil)
   (window-cache nil)
-  (pending-spans nil)
-  (metrics-width nil)
-  (metrics nil)
+  (pending-render nil)
   (resize-timer nil)
+  (oplog-refresh-timer nil)
   (expanded-config nil)
   (header-widget nil)
   (rows-widget nil)
@@ -413,7 +439,7 @@ non-nil.  Accepts strings (`\"all\"', `\"default\"', `\"unread\"',
 (defvar-local nnus-summary-current-article nil
   "Article ID (`aid') currently selected for reading, or nil.")
 
-;;;; Positional row accessors (matching `view.window' wire layout)
+;;;; Positional Row Accessors (10-col and 12-col Wire Compatible)
 
 (defsubst nnus-summary-row-aid (row)
   "Return `aid' from Summary positional ROW."
@@ -453,11 +479,17 @@ non-nil.  Accepts strings (`\"all\"', `\"default\"', `\"unread\"',
 
 (defsubst nnus-summary-row-mime-class (row)
   "Return 8-bit `mime_class' bitmask from Summary positional ROW."
-  (if (> (length row) 9)
-      (or (aref row 9) 0)
-    0))
+  (if (> (length row) 9) (or (aref row 9) 0) 0))
 
-;;;; Gnus-aligned article count prompting
+(defsubst nnus-summary-row-bytes (row)
+  "Return byte size column from Summary positional ROW, or 0."
+  (if (> (length row) 10) (or (aref row 10) 0) 0))
+
+(defsubst nnus-summary-row-xflags (row)
+  "Return extended flags column from Summary positional ROW, or 0."
+  (if (> (length row) 11) (or (aref row 11) 0) 0))
+
+;;;; Gnus-Aligned Article Count Prompting
 
 (defun nnus-summary-resolve-selection
     (group-name unread ticked total &optional all-arg ephemeral-p)
@@ -519,618 +551,239 @@ Returns a plist `(:all BOOL :last INT-OR-NIL)' or nil if aborted."
                   (list :all only-read-p :last select))))))
         (list :all only-read-p :last nil))))))
 
-;;;; Column formatting and modern declarative rendering (no pixel width)
+;;;; Viewport Context, Banners, and Overlay Focus Management
 
-(defun nnus-summary-core--sanitize (str)
-  "Replace control characters in STR with single spaces."
-  (if (and (stringp str)
-           (string-match-p "[\000-\037\177]" str))
-      (replace-regexp-in-string "[\000-\037\177]+" " " str)
-    (or str "")))
+(defun nnus-summary-effective-layout ()
+  "Return active Summary layout symbol (`thread', `two-line', or `single-line')."
+  (if (eq nnus-summary-layout-mode 'threaded)
+      'thread
+    (or nnus-summary-flat-style 'two-line)))
 
-(defun nnus-summary-core--fit-width (str max-width)
-  "Truncate STR to MAX-WIDTH display columns using fast ASCII path."
-  (let ((clean (nnus-summary-core--sanitize str)))
-    (if (<= max-width 0)
-        ""
-      (if (and (<= (string-bytes clean) max-width)
-               (= (string-bytes clean) (length clean)))
-          clean
-        (if (= (string-bytes clean) (length clean))
-            (if (> (length clean) max-width)
-                (concat (substring clean 0 (max 0 (1- max-width)))
-                        "~")
-              clean)
-          (truncate-string-to-width clean max-width nil nil "~"))))))
-
-(defun nnus-summary-core--pad-right-align (str width)
-  "Right-align ASCII string STR within WIDTH columns using spaces."
-  (let ((pad (- width (length str))))
-    (if (> pad 0)
-        (concat (make-string pad ?\s) str)
-      str)))
-
-(defvar nnus-summary-core--plist-date
-  '(face nnus-summary-date read-only t front-sticky t)
-  "Shared text property list for Summary date cells.")
-
-(defvar nnus-summary-core--plist-lines
-  '(face nnus-summary-lines read-only t front-sticky t)
-  "Shared text property list for Summary line-count and score cells.")
-
-(defvar nnus-summary-core--plist-author
-  '(face nnus-summary-author read-only t front-sticky t)
-  "Shared text property list for Summary author cells.")
-
-(defvar nnus-summary-core--plist-tree
-  '(face nnus-summary-tree read-only t front-sticky t)
-  "Shared text property list for Summary thread guide prefixes.")
-
-(defvar nnus-summary-core--plist-nl
-  '(read-only t front-sticky t)
-  "Shared text property list for Summary line terminators.")
-
-(defvar nnus-summary-core--face-plists
-  '((nnus-summary-unread
-     face nnus-summary-unread mouse-face highlight
-     read-only t front-sticky t)
-    (nnus-summary-read
-     face nnus-summary-read mouse-face highlight
-     read-only t front-sticky t)
-    (nnus-summary-ticked
-     face nnus-summary-ticked mouse-face highlight
-     read-only t front-sticky t)
-    (nnus-summary-dormant
-     face nnus-summary-dormant mouse-face highlight
-     read-only t front-sticky t)
-    (nnus-summary-sparse
-     face nnus-summary-sparse mouse-face highlight
-     read-only t front-sticky t)
-    (nnus-summary-killed
-     face nnus-summary-killed mouse-face highlight
-     read-only t front-sticky t)
-    (nnus-summary-mark
-     face nnus-summary-mark read-only t front-sticky t)
-    (nnus-summary-persistent
-     face nnus-summary-persistent read-only t front-sticky t)
-    (nnus-summary-badge-attachment
-     face nnus-summary-badge-attachment read-only t front-sticky t)
-    (nnus-summary-badge-patch
-     face nnus-summary-badge-patch read-only t front-sticky t)
-    (nnus-summary-badge-signed
-     face nnus-summary-badge-signed read-only t front-sticky t)
-    (nnus-summary-badge-encrypted
-     face nnus-summary-badge-encrypted read-only t front-sticky t)
-    (nnus-ui-accent
-     face nnus-ui-accent read-only t front-sticky t)
-    (nnus-ui-positive
-     face nnus-ui-positive read-only t front-sticky t)
-    (nnus-ui-warning
-     face nnus-ui-warning read-only t front-sticky t)
-    (nnus-ui-negative
-     face nnus-ui-negative read-only t front-sticky t)
-    (nnus-ui-info
-     face nnus-ui-info read-only t front-sticky t)
-    (nnus-ui-muted
-     face nnus-ui-muted read-only t front-sticky t))
-  "Alist mapping Summary semantic faces to shared property lists.")
-
-(defsubst nnus-summary-core--face-plist (face)
-  "Return shared text property list for semantic FACE."
-  (or (cdr (assq face nnus-summary-core--face-plists))
-      (list 'face face 'read-only t 'front-sticky t)))
-
-(defun nnus-summary-core--column-specs (width)
-  "Return normalized column specifications for WIDTH."
-  (let ((author-w (if (>= width 90) 20 (if (>= width 78) 16 14))))
-    (cond
-     ((eq nnus-summary-columns 'classic)
-      `((marks 3)
-        (date 10)
-        (lines 5)
-        (author ,author-w :min 10)
-        (subject :grow t :min 14)))
-     ((eq nnus-summary-columns 'modern)
-      `((marks 3)
-        (date 10)
-        (author ,author-w :min 10)
-        (subject :grow t :min 16)))
-     ((listp nnus-summary-columns)
-      (mapcar
-       (lambda (item)
-         (if (consp item)
-             (let* ((id (car item))
-                    (rest (cdr item)))
-               (cond
-                ((integerp (car rest)) item)
-                ((plist-get rest :width)
-                 (append (list id (plist-get rest :width)) rest))
-                ((or (plist-get rest :flex) (plist-get rest :grow))
-                 (append (list id :grow t) rest))
-                (t (list id :grow t))))
-           (pcase item
-             ('marks '(marks 3))
-             ('date '(date 10))
-             ('lines '(lines 5))
-             ('score '(score 5))
-             ('badges '(badges 6))
-             ('author `(author ,author-w :min 10))
-             ('subject '(subject :grow t :min 14))
-             (_ (list item 8)))))
-       nnus-summary-columns))
-     (t
-      `((marks 3)
-        (date 10)
-        (author ,author-w :min 10)
-        (subject :grow t :min 16))))))
-
-(defun nnus-summary-core--column-metrics (width)
-  "Return cached declarative column layout metrics for WIDTH."
-  (let* ((w (max 48 (or width 80)))
-         (st (nnus-summary-st))
-         (gstyle (nnus-render-effective-glyph-style))
-         (sig (list w nnus-summary-columns nnus-summary-date-style
-                    nnus-summary-author-style
-                    nnus-summary-thread-guide-style gstyle)))
-    (unless (equal (nnus-summary-s-metrics-width st) sig)
-      (let* ((classic-p (eq nnus-summary-columns 'classic))
-             (specs (nnus-summary-core--column-specs w))
-             (resolved (nnus-render-resolve-columns specs w 1))
-             (has-badges nil)
-             (cols nil)
-             (idx 0))
-        (dolist (entry resolved)
-          (let* ((key (plist-get entry :id))
-                 (col (plist-get entry :col))
-                 (cw (plist-get entry :width))
-                 (sp (when (> idx 0)
-                       (list 'display `(space :align-to ,col)
-                             'read-only t 'front-sticky t))))
-            (when (eq key 'badges)
-              (setq has-badges t))
-            (push (vector key col cw sp) cols)
-            (setq idx (1+ idx))))
-        (setf (nnus-summary-s-metrics-width st) sig
-              (nnus-summary-s-metrics st)
-              (list :width w
-                    :classic-p classic-p
-                    :gstyle gstyle
-                    :gtbl (nnus-render-glyph-table gstyle)
-                    :has-badges has-badges
-                    :cols (vconcat (nreverse cols))))))
-    (nnus-summary-s-metrics st)))
-
-(defun nnus-summary-core--mark-slots (mflags classic-p gtbl)
-  "Return `(TEXT F1 F2 F3)' for the 3-column mark slot of MFLAGS.
-When CLASSIC-P is non-nil or GTBL is ASCII, emit classic Gnus ASCII
-mark letters; otherwise emit pre-cached single-column glyphs from
-GTBL."
-  (let* ((sparse (/= (logand mflags nnus-mflag-sparse) 0))
-         (ticked (/= (logand mflags nnus-mflag-ticked) 0))
-         (dormant (/= (logand mflags nnus-mflag-dormant) 0))
-         (unread (/= (logand mflags nnus-mflag-unread) 0))
-         (killed (/= (logand mflags nnus-mflag-killed) 0))
-         (exp (/= (logand mflags nnus-mflag-expirable) 0))
-         (unseen (/= (logand mflags nnus-mflag-unseen) 0))
-         (replied (/= (logand mflags nnus-mflag-replied) 0))
-         (forwarded (/= (logand mflags nnus-mflag-forwarded) 0))
-         (saved (/= (logand mflags nnus-mflag-saved) 0))
-         (persist (/= (logand mflags nnus-mflag-persistent) 0))
-         (download (/= (logand mflags nnus-mflag-downloadable) 0))
-         (proc (/= (logand mflags nnus-mflag-processable) 0)))
-    (if (or classic-p (eq (nnus-render-effective-glyph-style) 'ascii))
-        (let ((c1 (cond
-                   (sparse "?") (ticked "!") (dormant "?")
-                   (exp "E") (killed "K") (unread " ") (t "O")))
-              (c2 (cond
-                   (replied "A") (forwarded "F") (saved "S")
-                   (unseen ".") (t " ")))
-              (c3 (cond
-                   (proc "#") (persist "*") (download "%") (t " ")))
-              (face (cond
-                     (sparse 'nnus-summary-sparse)
-                     (ticked 'nnus-summary-ticked)
-                     (persist 'nnus-summary-persistent)
-                     (t 'nnus-summary-mark))))
-          (list (concat c1 c2 c3) face face face))
-      (let ((c1 (cond
-                 (sparse (nnus-render-glyph 'sparse gtbl))
-                 (ticked (nnus-render-glyph 'ticked gtbl))
-                 (dormant (nnus-render-glyph 'dormant gtbl))
-                 (exp (nnus-render-glyph 'expirable gtbl))
-                 (killed (nnus-render-glyph 'killed gtbl))
-                 (unread (nnus-render-glyph 'unread gtbl))
-                 (t (nnus-render-glyph 'read gtbl))))
-            (f1 (cond
-                 (sparse 'nnus-summary-sparse)
-                 (ticked 'nnus-summary-ticked)
-                 (dormant 'nnus-summary-dormant)
-                 (exp 'nnus-ui-negative)
-                 (killed 'nnus-summary-killed)
-                 (unread 'nnus-ui-accent)
-                 (t 'nnus-summary-read)))
-            (c2 (cond
-                 (replied (nnus-render-glyph 'replied gtbl))
-                 (forwarded (nnus-render-glyph 'forwarded gtbl))
-                 (saved (nnus-render-glyph 'saved gtbl))
-                 (unseen (nnus-render-glyph 'unseen gtbl))
-                 (t " ")))
-            (f2 (cond
-                 (replied 'nnus-ui-positive)
-                 (forwarded 'nnus-ui-info)
-                 (saved 'nnus-summary-mark)
-                 (unseen 'nnus-ui-info)
-                 (t 'nnus-summary-mark)))
-            (c3 (cond
-                 (proc (nnus-render-glyph 'process gtbl))
-                 (persist (nnus-render-glyph 'persistent gtbl))
-                 (download (nnus-render-glyph 'downloadable gtbl))
-                 (t " ")))
-            (f3 (cond
-                 (proc 'nnus-ui-warning)
-                 (persist 'nnus-summary-persistent)
-                 (download 'nnus-ui-info)
-                 (t 'nnus-summary-mark))))
-        (list (concat c1 c2 c3) f1 f2 f3)))))
-
-(defun nnus-summary-core--subject-face (mflags)
-  "Return the primary semantic face for a Summary row's MFLAGS."
-  (cond
-   ((/= (logand mflags nnus-mflag-sparse) 0)
-    'nnus-summary-sparse)
-   ((/= (logand mflags nnus-mflag-ticked) 0)
-    'nnus-summary-ticked)
-   ((/= (logand mflags nnus-mflag-dormant) 0)
-    'nnus-summary-dormant)
-   ((/= (logand mflags nnus-mflag-killed) 0)
-    'nnus-summary-killed)
-   ((/= (logand mflags nnus-mflag-unread) 0)
-    'nnus-summary-unread)
-   (t 'nnus-summary-read)))
-
-(defun nnus-summary-core--format-row
-    (row guide gidx metrics now offset)
-  "Format one positional ROW with GUIDE at GIDX using METRICS and NOW.
-OFFSET is the buffer-relative start offset of the row.  Returns
-`(LINE . SPAN-VEC)' where SPAN-VEC carries metadata and paint spans."
-  (let* ((aid (nnus-summary-row-aid row))
-         (tflags (nnus-summary-row-tflags row))
-         (mflags (nnus-summary-row-mflags row))
-         (mclass (nnus-summary-row-mime-class row))
-         (cols (plist-get metrics :cols))
-         (classic-p (plist-get metrics :classic-p))
-         (gstyle (plist-get metrics :gstyle))
-         (gtbl (plist-get metrics :gtbl))
-         (has-badges (plist-get metrics :has-badges))
-         (sface (nnus-summary-core--subject-face mflags))
-         (parts nil)
-         (segs nil)
-         (pos offset)
-         (first-face nil))
-    (dotimes (ci (length cols))
-      (let* ((cd (aref cols ci))
-             (key (aref cd 0))
-             (cw (aref cd 2))
-             (sp (aref cd 3)))
-        (when sp
-          (push " " parts)
-          (push (list pos (1+ pos) sp) segs)
-          (setq pos (1+ pos)))
-        (pcase key
-          ('marks
-           (let* ((ms (nnus-summary-core--mark-slots
-                       mflags classic-p gtbl))
-                  (txt (nth 0 ms))
-                  (f1 (nth 1 ms))
-                  (f2 (nth 2 ms))
-                  (f3 (nth 3 ms))
-                  (len (length txt)))
-             (unless first-face (setq first-face f1))
-             (push txt parts)
-             (when (>= len 1)
-               (push (list pos (1+ pos)
-                           (nnus-summary-core--face-plist f1))
-                     segs))
-             (when (>= len 2)
-               (push (list (1+ pos) (+ pos 2)
-                           (nnus-summary-core--face-plist f2))
-                     segs))
-             (when (>= len 3)
-               (push (list (+ pos 2) (+ pos len)
-                           (nnus-summary-core--face-plist f3))
-                     segs))
-             (setq pos (+ pos len))))
-          ('date
-           (let* ((dstyle (if classic-p 'custom nnus-summary-date-style))
-                  (raw-d (nnus-render-format-date
-                          (nnus-summary-row-date row)
-                          dstyle nnus-summary-date-format now))
-                  (txt (nnus-summary-core--pad-right-align
-                        (nnus-summary-core--fit-width raw-d cw) cw))
-                  (end (+ pos (length txt))))
-             (unless first-face (setq first-face 'nnus-summary-date))
-             (push txt parts)
-             (push (list pos end nnus-summary-core--plist-date) segs)
-             (setq pos end)))
-          ('lines
-           (let* ((lines (nnus-summary-row-lines row))
-                  (raw (if (> lines 0)
-                           (format "%d" lines)
-                         "-"))
-                  (txt (nnus-summary-core--pad-right-align
-                        (nnus-summary-core--fit-width raw cw) cw))
-                  (end (+ pos (length txt))))
-             (unless first-face (setq first-face 'nnus-summary-lines))
-             (push txt parts)
-             (push (list pos end nnus-summary-core--plist-lines) segs)
-             (setq pos end)))
-          ('score
-           (let* ((sc (nnus-summary-row-score row))
-                  (raw (if (/= sc 0) (format "%+d" sc) "0"))
-                  (txt (nnus-summary-core--pad-right-align
-                        (nnus-summary-core--fit-width raw cw) cw))
-                  (end (+ pos (length txt))))
-             (unless first-face (setq first-face 'nnus-summary-lines))
-             (push txt parts)
-             (push (list pos end nnus-summary-core--plist-lines) segs)
-             (setq pos end)))
-          ('author
-           (let* ((raw (nnus-summary-core--sanitize
-                        (nnus-summary-row-author row)))
-                  (fmt (nnus-render-format-author
-                        raw nnus-summary-author-style))
-                  (txt (nnus-summary-core--fit-width fmt cw))
-                  (end (+ pos (length txt))))
-             (unless first-face (setq first-face 'nnus-summary-author))
-             (push txt parts)
-             (push (list pos end nnus-summary-core--plist-author) segs)
-             (setq pos end)))
-          ('badges
-           (let* ((entry (nnus-render-mime-badge-entry mclass gstyle))
-                  (btxt (car entry))
-                  (bspans (cdr entry))
-                  (txt (if (string-empty-p btxt)
-                           ""
-                         (nnus-summary-core--fit-width btxt cw)))
-                  (tlen (length txt))
-                  (end (+ pos tlen)))
-             (unless first-face (setq first-face 'nnus-summary-mark))
-             (when (> tlen 0)
-               (push txt parts)
-               (dolist (bs bspans)
-                 (let ((sb (min tlen (nth 0 bs)))
-                       (se (min tlen (nth 1 bs))))
-                   (when (< sb se)
-                     (push (list (+ pos sb) (+ pos se)
-                                 (nnus-summary-core--face-plist
-                                  (nth 2 bs)))
-                           segs))))
-               (setq pos end))))
-          ('subject
-           (let* ((gstr (nnus-render-format-guide
-                         guide nnus-summary-thread-guide-style))
-                  (collapsed
-                   (/= (logand tflags nnus-tflag-collapsed) 0))
-                  (col-pfx (if collapsed
-                               (if (or classic-p (eq gstyle 'ascii))
-                                   "[+] "
-                                 (concat
-                                  (nnus-render-glyph
-                                   'thread-folded gtbl)
-                                  " "))
-                             ""))
-                  (prefix (if (string-empty-p col-pfx)
-                              gstr
-                            (concat gstr col-pfx)))
-                  (pref-w (string-width prefix))
-                  (bentry (unless (or has-badges (= mclass 0))
-                            (nnus-render-mime-badge-entry
-                             mclass gstyle)))
-                  (btxt (and bentry (car bentry)))
-                  (bspans (and bentry (cdr bentry)))
-                  (has-b (and (stringp btxt)
-                              (not (string-empty-p btxt))))
-                  (badge-w (if has-b (+ 2 (string-width btxt)) 0))
-                  (avail (max 8 (- cw pref-w badge-w)))
-                  (subj-s (nnus-summary-core--fit-width
-                           (nnus-summary-row-subject row) avail))
-                  (sf-pl (nnus-summary-core--face-plist sface)))
-             (unless first-face (setq first-face sface))
-             (when (> (length prefix) 0)
-               (let ((end (+ pos (length prefix))))
-                 (push prefix parts)
-                 (push (list pos end nnus-summary-core--plist-tree)
-                       segs)
-                 (setq pos end)))
-             (when (> (length subj-s) 0)
-               (let ((end (+ pos (length subj-s))))
-                 (push subj-s parts)
-                 (push (list pos end sf-pl) segs)
-                 (setq pos end)))
-             (when has-b
-               (push "  " parts)
-               (push (list pos (+ pos 2) nnus-summary-core--plist-nl)
-                     segs)
-               (setq pos (+ pos 2))
-               (let ((bstart pos)
-                     (blen (length btxt)))
-                 (push btxt parts)
-                 (dolist (bs bspans)
-                   (push (list (+ bstart (nth 0 bs))
-                               (+ bstart (nth 1 bs))
-                               (nnus-summary-core--face-plist
-                                (nth 2 bs)))
-                         segs))
-                 (setq pos (+ pos blen)))))))))
-    (push "\n" parts)
-    (let ((p-nl pos)
-          (p-end (1+ pos)))
-      (push (list p-nl p-end nnus-summary-core--plist-nl) segs)
-      (cons (apply #'concat (nreverse parts))
-            (vector offset p-end aid gidx mflags tflags
-                    (or first-face 'nnus-summary-mark)
-                    (nreverse segs))))))
-
-(defun nnus-summary-core--paint-one-span (from sp)
-  "Paint a single Summary row span SP relative to buffer offset FROM."
-  (let* ((p0 (+ from (aref sp 0)))
-         (p-end (+ from (aref sp 1)))
-         (aid (aref sp 2))
-         (gidx (aref sp 3))
-         (mflags (aref sp 4))
-         (tflags (aref sp 5))
-         (f0 (aref sp 6))
-         (segs (aref sp 7)))
-    (dolist (seg segs)
-      (let ((sb (+ from (nth 0 seg)))
-            (se (+ from (nth 1 seg))))
-        (when (< sb se)
-          (set-text-properties sb se (nth 2 seg)))))
-    (when (< p0 p-end)
-      (add-text-properties
-       p0 (1+ p0)
-       (list 'nnus-aid aid
-             'nnus-index gidx
-             'nnus-mflags mflags
-             'nnus-tflags tflags
-             'face f0
-             'read-only t
-             'front-sticky t)))))
-
-;;;; TextUI custom block widgets (`define-widget')
-
-(defun nnus-summary-core--rows-layout (widget width)
-  "Build plain text and span metadata for Summary rows WIDGET at WIDTH."
-  (let* ((rows (widget-get widget :rows))
-         (guides (widget-get widget :guides))
-         (start-index (or (widget-get widget :start-index) 0))
-         (syncing (widget-get widget :syncing))
-         (st (nnus-summary-st))
-         (n (length rows))
-         (g-len (length guides)))
-    (setf (nnus-summary-s-pending-spans st) nil)
-    (if (= n 0)
-        (if syncing
-            "  (syncing overviews in background...)\n"
-          "  (no articles in view)\n")
-      (let* ((m (nnus-summary-core--column-metrics width))
-             (now (floor (float-time)))
-             (chunks (make-vector n nil))
-             (spans (make-vector n nil))
-             (offset 0))
-        (dotimes (i n)
-          (let* ((row (aref rows i))
-                 (guide (if (< i g-len) (aref guides i) ""))
-                 (res (nnus-summary-core--format-row
-                       row guide (+ start-index i) m now offset))
-                 (line (car res))
-                 (sp (cdr res)))
-            (aset chunks i line)
-            (aset spans i sp)
-            (setq offset (aref sp 1))))
-        (setf (nnus-summary-s-pending-spans st) (cons m spans))
-        (apply #'concat (append chunks nil))))))
-
-(defun nnus-summary-core--paint-rows (from to)
-  "Paint row faces, spacers, and metadata properties across FROM..TO."
-  (let ((inhibit-read-only t)
-        (buffer-undo-list t)
-        (st (nnus-summary-st)))
-    (if (null (nnus-summary-s-pending-spans st))
-        (set-text-properties from to
-                             '(face shadow read-only t front-sticky t))
-      (let ((spans (cdr (nnus-summary-s-pending-spans st))))
-        (dotimes (i (length spans))
-          (nnus-summary-core--paint-one-span from (aref spans i)))
-        (setf (nnus-summary-s-pending-spans st) nil)))))
-
-(defun nnus-summary-core--rows-attach (widget from to)
-  "Attach `nnus-summary-rows' WIDGET to FROM..TO and paint properties."
-  (nnus-window-block-attach widget from to)
-  (setf (nnus-summary-s-rows-widget (nnus-summary-st)) widget)
-  (nnus-summary-core--paint-rows from to))
-
-(define-widget 'nnus-summary-rows 'default
-  "Top-level block widget rendering `*nnus-summary*' rows."
-  :textui-layout #'nnus-summary-core--rows-layout
-  :textui-attach #'nnus-summary-core--rows-attach)
-
-;;;; Sticky 4-zone `header-line-format' and classic block frame layout
+(defun nnus-summary-visible-count ()
+  "Return logical article count rendered in the current viewport."
+  (max 1 (length nnus-summary-rows)))
 
 (defun nnus-summary-page-height ()
-  "Return the number of article rows that fit in the Summary window."
+  "Return visual line height available for the Summary rows block."
   (let ((win (get-buffer-window (current-buffer) t))
         (chrome (if nnus-ui-use-header-line 0 2)))
     (if (window-live-p win)
         (max 4 (- (window-body-height win) chrome))
       20)))
 
-(defun nnus-summary-render-header-line ()
-  "Return the propertized 4-zone sticky `header-line-format' string."
-  (let* ((st (nnus-summary-st))
-         (search-p (and (stringp nnus-summary-search-query)
-                        (not (string-empty-p nnus-summary-search-query))))
-         (action
-          (cond
-           (search-p
-            (propertize "[Search]" 'face 'nnus-header-line-action))
-           ((not nnus-plugged)
-            (propertize "[Offline]" 'face 'nnus-ui-warning))
-           (nnus-summary-sync-job
-            (propertize "[Sync]" 'face 'nnus-ui-info))
-           (t
-            (propertize "[Summary]" 'face 'nnus-header-line-action))))
-         (info (if (and (stringp nnus-summary-group-name)
-                        (not (string-empty-p nnus-summary-group-name)))
-                   nnus-summary-group-name
-                 "nnus"))
-         (extras nil)
-         (srv (nnus-summary-s-server-name st)))
-    (when (and (not search-p) (stringp srv) (not (string-empty-p srv)))
-      (push srv extras))
-    (when (> nnus-summary-pending-new 0)
-      (push (propertize (format "+%d new" nnus-summary-pending-new)
-                        'face 'nnus-summary-pending)
-            extras))
-    (when (> nnus-summary-process-count 0)
-      (push (propertize (format "#%d" nnus-summary-process-count)
-                        'face 'nnus-ui-warning)
-            extras))
-    (when (> nnus-summary-limit-depth 0)
-      (let ((lbl (nnus-summary-s-limit-label st)))
-        (push (propertize
-               (if (and (stringp lbl) (not (string-empty-p lbl)))
-                   (format "lim:%d %s" nnus-summary-limit-depth lbl)
-                 (format "lim:%d" nnus-summary-limit-depth))
-               'face 'nnus-ui-warning)
-              extras)))
-    (when (and (stringp nnus-summary-sort-label)
-               (not (string-empty-p nnus-summary-sort-label)))
-      (push (format "sort:%s" nnus-summary-sort-label) extras))
-    (when (eq nnus-summary-layout-mode 'flat)
-      (push "flat" extras))
-    (when (nnus-summary-s-ephemeral st)
-      (push "ephemeral" extras))
-    (when (and (nnus-summary-s-search-partial st)
-               (> (nnus-summary-s-search-unindexed st) 0))
-      (push (format "partial:%d" (nnus-summary-s-search-unindexed st))
-            extras))
+(defun nnus-summary-core--active-banners ()
+  "Return list of `(KIND . TEXT)' banners active in current buffer."
+  (let ((st (nnus-summary-st))
+        (out nil))
+    (when (and nnus-summary-view (not (nnus-ipc-connected-p)))
+      (push (cons 'error
+                  "Connection to nnusd lost.  Press M-g to reconnect.")
+            out))
+    (let ((wf (or (nnus-summary-s-writeback-failed st) 0)))
+      (when (> wf 0)
+        (push
+         (cons 'error
+               (format
+                "%d write-back operation%s failed or conflicted; inspect with nnusctl oplog list."
+                wf (if (= wf 1) "" "s")))
+         out)))
+    (let ((parts nil))
+      (when (and (nnus-summary-s-search-partial st)
+                 (> (nnus-summary-s-search-unindexed st) 0))
+        (push (format "Partial index: %d article(s) not yet indexed"
+                      (nnus-summary-s-search-unindexed st))
+              parts))
+      (when (nnus-summary-s-search-truncated st)
+        (push "Results capped at search limit" parts))
+      (when (nnus-summary-s-search-like-fallback st)
+        (push "Index rebuilding; using SQLite fallback search" parts))
+      (when parts
+        (push (cons 'warning (mapconcat #'identity (nreverse parts)
+                                        " · "))
+              out)))
     (when (and (stringp nnus-summary-status)
                (not (string-empty-p nnus-summary-status)))
-      (push (propertize nnus-summary-status 'face 'nnus-ui-info)
-            extras))
-    (let* ((extra-str
-            (when extras
-              (mapconcat #'identity (nreverse extras) " · ")))
-           (stats
-            (if (> nnus-summary-total 0)
-                (format "%d/%d unread · %d/%d"
-                        nnus-summary-unread nnus-summary-total
-                        (1+ nnus-summary-anchor-index)
-                        nnus-summary-total)
-              "0/0")))
-      (nnus-render-header-line
-       action info extra-str stats (window-body-width)))))
+      (push (cons (if (string-prefix-p "sync error:" nnus-summary-status)
+                      'error
+                    'warning)
+                  nnus-summary-status)
+            out))
+    (nreverse out)))
+
+(defun nnus-summary-core--empty-notice ()
+  "Return `(TEXT . HINT)' empty-state notice for current buffer."
+  (cond
+   (nnus-summary-sync-job
+    (cons "Syncing overviews in background…" nil))
+   ((> nnus-summary-limit-depth 0)
+    (cons "No articles match the active limit."
+          "[/ w] widen · [M-g] rescan"))
+   (nnus-summary-search-query
+    (cons "No articles matched this search query."
+          "[q] exit"))
+   (t
+    (cons "No articles in view."
+          "[C-x C-s] reselect · [M-g] rescan"))))
+
+(defun nnus-summary-core--build-format-ctx (width)
+  "Build pure formatting context plist for WIDTH."
+  (let* ((st (nnus-summary-st))
+         (win (get-buffer-window (current-buffer) t))
+         (frame (and (window-live-p win) (window-frame win)))
+         (graphic-p (display-graphic-p frame))
+         (gstyle (nnus-render-effective-glyph-style frame)))
+    (list :rows nnus-summary-rows
+          :guides (nnus-summary-s-guides st)
+          :origins nnus-summary-origins
+          :thread-meta (nnus-summary-s-thread-meta st)
+          :labels (nnus-summary-s-labels st)
+          :recipients (nnus-summary-s-recipients st)
+          :revisions (nnus-summary-s-revisions st)
+          :updated (nnus-summary-s-updated st)
+          :rsv (nnus-summary-s-rsv st)
+          :start-index nnus-summary-start-index
+          :width width
+          :layout (nnus-summary-effective-layout)
+          :slot-align nnus-summary-slot-align
+          :entry-padding nnus-summary-entry-padding
+          :inner-padding nnus-summary-thread-inner-padding
+          :date-style nnus-summary-date-style
+          :date-format nnus-summary-date-format
+          :author-style nnus-summary-author-style
+          :guide-style nnus-summary-thread-guide-style
+          :user-addresses nnus-summary-user-addresses
+          :active-aid nnus-summary-current-article
+          :server-kind (nnus-summary-s-server-kind st)
+          :group-kind (nnus-summary-s-group-kind st)
+          :like-fallback (nnus-summary-s-search-like-fallback st)
+          :banners (nnus-summary-core--active-banners)
+          :empty-notice (nnus-summary-core--empty-notice)
+          :graphic-p graphic-p
+          :gstyle gstyle)))
+
+(defun nnus-summary-core--paint-segments (from segs)
+  "Apply formatted property SEGS relative to buffer offset FROM."
+  (dolist (seg segs)
+    (let ((sb (+ from (nth 0 seg)))
+          (se (+ from (nth 1 seg))))
+      (when (< sb se)
+        (set-text-properties sb se (nth 2 seg))))))
+
+(defun nnus-summary-sync-current-overlay (&optional rel-idx)
+  "Move reused focus overlays to interactive lines of REL-IDX.
+Covers `[bol+1 .. eol-1]' so left and right `safe-gap' columns and
+virtual Thread Head lines stay unshaded."
+  (let* ((st (nnus-summary-st))
+         (rw (nnus-summary-s-rows-widget st))
+         (r-from (and rw (widget-get rw :from)))
+         (rbeg (and (markerp r-from)
+                    (eq (marker-buffer r-from) (current-buffer))
+                    (marker-position r-from)))
+         (spans (nnus-summary-s-row-spans st))
+         (rel (or rel-idx
+                  (and nnus-summary-anchor-index
+                       (- nnus-summary-anchor-index
+                          nnus-summary-start-index))))
+         (span (and (vectorp spans) (integerp rel)
+                    (>= rel 0) (< rel (length spans))
+                    (aref spans rel)))
+         (lines (and rbeg span (aref span 5)))
+         (ovs (nnus-summary-s-current-overlays st))
+         (used nil))
+    (dolist (ln lines)
+      (let* ((lbeg (+ rbeg (car ln)))
+             (lend (+ rbeg (cdr ln)))
+             (obeg (min (point-max) (1+ lbeg)))
+             (oend (max obeg (min (point-max) (1- lend))))
+             (ov (or (pop ovs)
+                     (let ((o (make-overlay obeg oend nil t nil)))
+                       (overlay-put o 'face 'nnus-summary-current)
+                       (overlay-put o 'priority 10)
+                       o))))
+        (if (< obeg oend)
+            (progn
+              (move-overlay ov obeg oend (current-buffer))
+              (overlay-put ov 'face 'nnus-summary-current)
+              (push ov used))
+          (delete-overlay ov)
+          (push ov used))))
+    (dolist (extra ovs)
+      (delete-overlay extra)
+      (push extra used))
+    (setf (nnus-summary-s-current-overlays st) (nreverse used))))
+
+;;;; TextUI Custom Block Widgets (`define-widget')
+
+(defun nnus-summary-core--rows-layout (widget width)
+  "Build plain text and render metadata for WIDGET within WIDTH cols."
+  (let* ((st (nnus-summary-st))
+         (w (max 36 (or width 80)))
+         (ctx (nnus-summary-core--build-format-ctx w))
+         (rendered (nnus-summary-format-viewport ctx)))
+    (ignore widget)
+    (setf (nnus-summary-s-pending-render st) rendered
+          (nnus-summary-s-row-spans st) (plist-get rendered :row-spans)
+          (nnus-summary-s-leading-w st) (plist-get rendered :leading-w)
+          (nnus-summary-s-banner-lines st)
+          (or (plist-get rendered :banner-lines) 0))
+    (plist-get rendered :text)))
+
+(defun nnus-summary-core--paint-rows (from _to)
+  "Paint formatted segments starting at FROM across Summary rows."
+  (let* ((inhibit-read-only t)
+         (buffer-undo-list t)
+         (st (nnus-summary-st))
+         (rendered (nnus-summary-s-pending-render st)))
+    (when rendered
+      (nnus-summary-core--paint-segments
+       from (plist-get rendered :segments))
+      (setf (nnus-summary-s-pending-render st) nil))))
+
+(defun nnus-summary-core--rows-attach (widget from to)
+  "Attach `nnus-summary-rows' WIDGET to FROM..TO and paint properties."
+  (nnus-window-block-attach widget from to)
+  (setf (nnus-summary-s-rows-widget (nnus-summary-st)) widget)
+  (nnus-summary-core--paint-rows from to)
+  (nnus-summary-sync-current-overlay))
+
+(define-widget 'nnus-summary-rows 'default
+  "Top-level block widget rendering `*nnus-summary*' rows."
+  :textui-layout #'nnus-summary-core--rows-layout
+  :textui-attach #'nnus-summary-core--rows-attach)
+
+;;;; Sticky Two-Zone `header-line-format' and Classic Block Fallback
+
+(defun nnus-summary-render-header-line ()
+  "Return propertized two-zone sticky `header-line-format' string."
+  (let* ((st (nnus-summary-st))
+         (spec
+          (nnus-summary-format-header-spec
+           (list :server-kind (nnus-summary-s-server-kind st)
+                 :group-kind (nnus-summary-s-group-kind st)
+                 :group-name nnus-summary-group-name
+                 :search-query nnus-summary-search-query
+                 :closed (nnus-summary-s-closed st)
+                 :plugged nnus-plugged
+                 :syncing (or nnus-summary-sync-job
+                              nnus-summary-refer-pending)
+                 :last-sync (nnus-summary-s-last-sync st)
+                 :writeback-failed (nnus-summary-s-writeback-failed st)
+                 :writeback-pending
+                 (nnus-summary-s-writeback-pending st)
+                 :search-partial (nnus-summary-s-search-partial st)
+                 :search-unindexed (nnus-summary-s-search-unindexed st)
+                 :limit-depth nnus-summary-limit-depth
+                 :limit-label (nnus-summary-s-limit-label st)
+                 :pending-new nnus-summary-pending-new
+                 :process-count nnus-summary-process-count
+                 :symbolic-arg nnus-summary-symbolic-arg
+                 :read-only (nnus-summary-s-read-only st)
+                 :ephemeral (nnus-summary-s-ephemeral st)
+                 :layout-mode nnus-summary-layout-mode
+                 :sort-label nnus-summary-sort-label
+                 :unread nnus-summary-unread
+                 :total nnus-summary-total))))
+    (nnus-render-header-line-zones spec (window-body-width))))
 
 (defun nnus-summary-sync-header-line ()
   "Sync buffer-local `header-line-format' with `nnus-ui-use-header-line'."
@@ -1145,7 +798,7 @@ OFFSET is the buffer-relative start offset of the row.  Returns
          (pend (widget-get widget :pending))
          (stat (widget-get widget :status))
          (text (concat title eph pend stat)))
-    (concat (nnus-summary-core--fit-width text (max 24 (1- width)))
+    (concat (nnus-render-fit-width text (max 24 (1- width)) t)
             "\n")))
 
 (defun nnus-summary-core--paint-header (widget from to)
@@ -1181,9 +834,9 @@ OFFSET is the buffer-relative start offset of the row.  Returns
 
 (defun nnus-summary-core--footer-layout (widget width)
   "Lay out classic Summary footer line for WIDGET at WIDTH."
-  (concat (nnus-summary-core--fit-width
+  (concat (nnus-render-fit-width
            (or (widget-get widget :text) "")
-           (max 24 (1- width)))
+           (max 24 (1- width)) t)
           "\n"))
 
 (defun nnus-summary-core--footer-attach (widget from to)
@@ -1241,10 +894,6 @@ Returns non-nil if the fast path succeeded; nil requests full refresh."
            rbeg rend-old
            (<= (point-min) rbeg) (<= rbeg rend-old)
            (<= rend-old (point-max)))
-      (widget-put rw :rows nnus-summary-rows)
-      (widget-put rw :guides (nnus-summary-s-guides st))
-      (widget-put rw :start-index nnus-summary-start-index)
-      (widget-put rw :syncing (and nnus-summary-sync-job t))
       (let* ((inhibit-read-only t)
              (inhibit-modification-hooks t)
              (buffer-undo-list t)
@@ -1256,6 +905,7 @@ Returns non-nil if the fast path succeeded; nil requests full refresh."
           (set-marker r-from rbeg)
           (set-marker r-to rend)
           (nnus-summary-core--paint-rows rbeg rend)))
+      (nnus-summary-sync-current-overlay)
       (buffer-disable-undo)
       (force-mode-line-update)
       t)
@@ -1277,10 +927,6 @@ Returns non-nil if the fast path succeeded; nil requests full refresh."
                    (<= rend-old fbeg-old)
                    (<= fbeg-old fend-old)
                    (<= fend-old (point-max)))
-          (widget-put rw :rows nnus-summary-rows)
-          (widget-put rw :guides (nnus-summary-s-guides st))
-          (widget-put rw :start-index nnus-summary-start-index)
-          (widget-put rw :syncing (and nnus-summary-sync-job t))
           (widget-put fw :text (nnus-summary-footer-string))
           (let* ((inhibit-read-only t)
                  (inhibit-modification-hooks t)
@@ -1308,6 +954,7 @@ Returns non-nil if the fast path succeeded; nil requests full refresh."
                    fbeg fend
                    '(face nnus-header-status
                           read-only t front-sticky t))))))
+          (nnus-summary-sync-current-overlay)
           (buffer-disable-undo)
           t))))))
 
@@ -1322,56 +969,93 @@ Returns non-nil if the fast path succeeded; nil requests full refresh."
         (when nnus-ui-use-header-line
           (force-mode-line-update))))))
 
-;;;; Single-row optimistic in-place repaint (<= 2 ms GUI hot path)
+;;;; Single-Row Optimistic In-Place Repaint (<= 2 ms Hot Path)
+
+(defun nnus-summary-core--shift-span (sp delta)
+  "Return copy of span vector SP with offsets shifted by DELTA."
+  (vector (+ (aref sp 0) delta)
+          (+ (aref sp 1) delta)
+          (+ (aref sp 2) delta)
+          (aref sp 3)
+          (aref sp 4)
+          (mapcar (lambda (ln)
+                    (cons (+ (car ln) delta) (+ (cdr ln) delta)))
+                  (aref sp 5))))
 
 (defun nnus-summary-repaint-row (rel-idx)
-  "Repaint only row REL-IDX in place without rebuilding the viewport.
-Returns non-nil on success, or nil if a full refresh is required."
+  "Repaint only logical row REL-IDX in place using cached `row-spans'.
+Shifts subsequent relative span offsets and widget markers when the
+replacement length changes.  Returns non-nil on success."
   (let* ((st (nnus-summary-st))
          (rw (nnus-summary-s-rows-widget st))
+         (fw (unless nnus-ui-use-header-line
+               (nnus-summary-s-footer-widget st)))
          (r-from (and rw (widget-get rw :from)))
          (r-to (and rw (widget-get rw :to)))
          (rbeg (and (markerp r-from)
                     (eq (marker-buffer r-from) (current-buffer))
                     (marker-position r-from)))
+         (spans (nnus-summary-s-row-spans st))
          (n (length nnus-summary-rows)))
-    (when (and rbeg (>= rel-idx 0) (< rel-idx n))
-      (let* ((row (aref nnus-summary-rows rel-idx))
-             (aid (nnus-summary-row-aid row))
-             (guides (nnus-summary-s-guides st))
-             (guide (if (< rel-idx (length guides))
-                        (aref guides rel-idx)
-                      ""))
-             (gidx (+ nnus-summary-start-index rel-idx))
+    (when (and rbeg (vectorp spans) (= (length spans) n)
+               (>= rel-idx 0) (< rel-idx n))
+      (let* ((old-sp (aref spans rel-idx))
+             (p0 (+ rbeg (aref old-sp 0)))
+             (p1 (+ rbeg (aref old-sp 1)))
              (win (get-buffer-window (current-buffer) t))
              (w (if (window-live-p win)
-                    (max 48 (1- (window-body-width win)))
+                    (max 36 (1- (window-body-width win)))
                   80))
-             (m (nnus-summary-core--column-metrics w)))
-        (save-excursion
-          (goto-char rbeg)
-          (forward-line rel-idx)
-          (let ((p0 (point))
-                (lend (line-end-position)))
-            (when (eql (get-text-property p0 'nnus-aid) aid)
-              (let* ((inhibit-read-only t)
-                     (inhibit-modification-hooks t)
-                     (buffer-undo-list t)
-                     (res (nnus-summary-core--format-row
-                           row guide gidx m (floor (float-time)) 0))
-                     (line (car res))
-                     (sp (cdr res))
-                     (line-body (substring line 0 (1- (length line))))
-                     (old-end (and (markerp r-to)
-                                   (marker-position r-to)))
-                     (delta (- (length line-body) (- lend p0))))
-                (delete-region p0 lend)
+             (ctx (nnus-summary-core--build-format-ctx w))
+             (res (nnus-summary-format-single-row
+                   ctx rel-idx (nnus-summary-s-leading-w st)))
+             (text (plist-get res :text))
+             (segs (plist-get res :segments))
+             (new-sp (plist-get res :span))
+             (delta (- (length text) (- p1 p0))))
+        (when (and (<= (point-min) p0) (<= p0 p1) (<= p1 (point-max)))
+          (let ((pt-in-row (and (>= (point) p0) (< (point) p1))))
+            (save-excursion
+              (let ((inhibit-read-only t)
+                    (inhibit-modification-hooks t)
+                    (buffer-undo-list t)
+                    (old-end (and (markerp r-to) (marker-position r-to)))
+                    (f-from (and fw (widget-get fw :from)))
+                    (f-to (and fw (widget-get fw :to)))
+                    (fbeg-old (and fw (markerp (widget-get fw :from))
+                                   (marker-position
+                                    (widget-get fw :from))))
+                    (fend-old (and fw (markerp (widget-get fw :to))
+                                   (marker-position
+                                    (widget-get fw :to)))))
+                (delete-region p0 p1)
                 (goto-char p0)
-                (insert line-body)
-                (when (and old-end (/= delta 0))
-                  (set-marker r-to (+ old-end delta)))
-                (nnus-summary-core--paint-one-span p0 sp))
-              t)))))))
+                (insert text)
+                (nnus-summary-core--paint-segments p0 segs)
+                (aset spans rel-idx
+                      (nnus-summary-core--shift-span
+                       new-sp (aref old-sp 0)))
+                (when (/= delta 0)
+                  (let ((j (1+ rel-idx)))
+                    (while (< j n)
+                      (aset spans j
+                            (nnus-summary-core--shift-span
+                             (aref spans j) delta))
+                      (setq j (1+ j))))
+                  (when old-end
+                    (set-marker r-to (+ old-end delta)))
+                  (when (and f-from fbeg-old)
+                    (set-marker f-from (+ fbeg-old delta)))
+                  (when (and f-to fend-old)
+                    (set-marker f-to (+ fend-old delta))))))
+            (when pt-in-row
+              (let ((dest (min (point-max)
+                               (+ rbeg (aref (aref spans rel-idx) 2)))))
+                (goto-char dest)
+                (when (window-live-p win)
+                  (set-window-point win dest)))))
+          (nnus-summary-sync-current-overlay)
+          t)))))
 
 (defun nnus-summary-header-limit-badge ()
   "Return the header badge string for active limits, or empty."
@@ -1391,8 +1075,7 @@ Returns non-nil on success, or nil if a full refresh is required."
      (if (and (stringp nnus-summary-search-query)
               (not (string-empty-p nnus-summary-search-query)))
          (format "  [search: %s]"
-                 (nnus-summary-core--fit-width
-                  nnus-summary-search-query 32))
+                 (nnus-render-fit-width nnus-summary-search-query 32 t))
        "")
      (if (and (nnus-summary-s-search-partial st)
               (> (nnus-summary-s-search-unindexed st) 0))
@@ -1496,7 +1179,8 @@ Returns non-nil on success, or nil if a full refresh is required."
                  (if (>= old-pt hend-old)
                      (+ old-pt delta)
                    (min old-pt hend-new)))
-                (set-window-point win (point)))))
+                (set-window-point win (point))
+                (nnus-summary-sync-current-overlay))))
           t)))))
 
 (defun nnus-summary-repaint-footer ()
@@ -1585,6 +1269,8 @@ Returns non-nil on success, or nil if a full refresh is required."
          (list :type 'nnus-summary-footer
                :text footer))))))
 
+;;;; Optimistic Local Mark & Active-Article Updates
+
 (defun nnus-summary-mflags-for-op (mflags op)
   "Return updated MFLAGS after applying mark OP string."
   (let ((primary (logior nnus-mflag-ticked
@@ -1641,36 +1327,105 @@ Returns non-nil on success, or nil if a full refresh is required."
        (logand mflags (lognot nnus-mflag-downloadable)))
       (_ mflags))))
 
+(defun nnus-summary-core--find-visible-root (rows rel-idx)
+  "Return index of the owning `depth == 0' root for REL-IDX in ROWS."
+  (let ((i rel-idx))
+    (while (and (> i 0) (> (aref (aref rows i) 1) 0))
+      (setq i (1- i)))
+    (and (>= i 0) (= (aref (aref rows i) 1) 0) i)))
+
+(defun nnus-summary-core--adjust-thread-meta
+    (tmeta rows rel-idx old-mf new-mf)
+  "Adjust cached TMETA entry for owning root of REL-IDX in ROWS.
+Returns the owning root index if modified, or nil."
+  (when (and (vectorp tmeta) (= (length tmeta) (length rows)))
+    (let* ((old-u (if (/= (logand old-mf nnus-mflag-unread) 0) 1 0))
+           (new-u (if (/= (logand new-mf nnus-mflag-unread) 0) 1 0))
+           (old-t (if (/= (logand old-mf nnus-mflag-ticked) 0) 1 0))
+           (new-t (if (/= (logand new-mf nnus-mflag-ticked) 0) 1 0))
+           (du (- new-u old-u)))
+      (when (or (/= du 0) (/= old-t new-t))
+        (when-let* ((root-i
+                     (nnus-summary-core--find-visible-root
+                      rows rel-idx))
+                    (entry (aref tmeta root-i)))
+          (when (vectorp entry)
+            (let ((next-u (max 0 (+ (aref entry 0) du)))
+                  (next-t (if (> new-t 0)
+                              1
+                            (if (and (= old-t 1) (= new-t 0))
+                                (let ((j root-i)
+                                      (any 0)
+                                      (n (length rows)))
+                                  (while (and (< j n)
+                                              (or (= j root-i)
+                                                  (> (aref (aref rows j)
+                                                           1)
+                                                     0)))
+                                    (when (/= (logand
+                                               (aref (aref rows j) 3)
+                                               nnus-mflag-ticked)
+                                              0)
+                                      (setq any 1))
+                                    (setq j (1+ j)))
+                                  any)
+                              (aref entry 2)))))
+              (aset tmeta root-i (vector next-u (aref entry 1) next-t))
+              root-i)))))))
+
 (defun nnus-summary-apply-local-mflags (aids fn)
   "Apply FN to `mflags' of rows matching AIDS and repaint visible rows.
-AIDS is a vector or list of `aid' integers, or `all' for every row."
-  (let ((aid-table
-         (unless (eq aids 'all)
-           (let ((ht (make-hash-table :test 'eql)))
-             (seq-doseq (a aids)
-               (puthash a t ht))
-             ht)))
-        (dirty-rels nil))
-    ;; Update cached slices.
-    (dolist (slice (nnus-summary-s-window-cache (nnus-summary-st)))
-      (let ((srows (plist-get slice :rows)))
+AIDS is a vector or list of `aid' integers, or `all' for every row.
+Updates owning Thread Head counts when unread or ticked marks change."
+  (let* ((st (nnus-summary-st))
+         (aid-table
+          (unless (eq aids 'all)
+            (let ((ht (make-hash-table :test 'eql)))
+              (seq-doseq (a aids)
+                (puthash a t ht))
+              ht)))
+         (threaded-p (eq (nnus-summary-effective-layout) 'thread))
+         (dirty-rels nil))
+    ;; Update cached slices and their `thread_meta' counters.
+    (dolist (slice (nnus-summary-s-window-cache st))
+      (let ((srows (plist-get slice :rows))
+            (stmeta (plist-get slice :thread-meta)))
         (dotimes (i (length srows))
           (let* ((r (aref srows i))
                  (a (nnus-summary-row-aid r)))
             (when (or (eq aids 'all) (gethash a aid-table))
-              (aset r 3 (funcall fn (aref r 3))))))))
+              (let* ((old-mf (aref r 3))
+                     (new-mf (funcall fn old-mf)))
+                (aset r 3 new-mf)
+                (when threaded-p
+                  (nnus-summary-core--adjust-thread-meta
+                   stmeta srows i old-mf new-mf))))))))
     ;; Update currently rendered rows and collect dirty indices.
-    (dotimes (i (length nnus-summary-rows))
-      (let* ((r (aref nnus-summary-rows i))
-             (a (nnus-summary-row-aid r)))
-        (when (or (eq aids 'all) (gethash a aid-table))
-          (aset r 3 (funcall fn (aref r 3)))
-          (push i dirty-rels))))
+    (let ((vtmeta (nnus-summary-s-thread-meta st)))
+      (dotimes (i (length nnus-summary-rows))
+        (let* ((r (aref nnus-summary-rows i))
+               (a (nnus-summary-row-aid r)))
+          (when (or (eq aids 'all) (gethash a aid-table))
+            (let* ((old-mf (aref r 3))
+                   (new-mf (funcall fn old-mf)))
+              (aset r 3 new-mf)
+              (cl-pushnew i dirty-rels)
+              (when threaded-p
+                (when-let* ((root-i
+                             (nnus-summary-core--adjust-thread-meta
+                              vtmeta nnus-summary-rows i
+                              old-mf new-mf)))
+                  (cl-pushnew root-i dirty-rels))
+                (when (null vtmeta)
+                  (when-let* ((root-i
+                               (nnus-summary-core--find-visible-root
+                                nnus-summary-rows i)))
+                    (cl-pushnew root-i dirty-rels)))))))))
     (cond
      ((null dirty-rels) nil)
      ((<= (length dirty-rels) 8)
       (let ((ok t))
-        (dolist (rel dirty-rels)
+        (dolist (rel (sort dirty-rels #'<))
           (unless (nnus-summary-repaint-row rel)
             (setq ok nil)))
         (unless ok
@@ -1679,8 +1434,25 @@ AIDS is a vector or list of `aid' integers, or `all' for every row."
      (t
       (unless (nnus-summary-refresh-viewport-in-place)
         (nnus-summary-refresh-buffer (current-buffer)))
-      (nnus-summary-goto-index
-       nnus-summary-anchor-index)))))
+      (nnus-summary-goto-index nnus-summary-anchor-index)))))
+
+(defun nnus-summary-set-active-article (aid &optional no-history)
+  "Set the active reading article to AID and repaint old and new rows.
+When NO-HISTORY is nil, push the previous active article onto history."
+  (let ((old nnus-summary-current-article))
+    (unless no-history
+      (when (and old (not (eql old aid)))
+        (let ((st (nnus-summary-st)))
+          (push old (nnus-summary-s-article-history st))
+          (when (> (length (nnus-summary-s-article-history st)) 256)
+            (setcdr (nthcdr 255 (nnus-summary-s-article-history st))
+                    nil)))))
+    (setq nnus-summary-current-article aid)
+    (unless (eql old aid)
+      (dotimes (i (length nnus-summary-rows))
+        (let ((row-aid (nnus-summary-row-aid (aref nnus-summary-rows i))))
+          (when (or (eql row-aid old) (eql row-aid aid))
+            (nnus-summary-repaint-row i)))))))
 
 (defun nnus-summary-refresh-visible ()
   "Clear local window cache and redraw current viewport from `nnusd'."
@@ -1704,15 +1476,17 @@ AIDS is a vector or list of `aid' integers, or `all' for every row."
       (nnus-summary-apply-slice
        slice (max 0 (- idx screen-row)) page-h idx))))
 
-;;;; Row inspection and point placement
+;;;; Row Inspection and Logical Point Placement
 
 (defun nnus-summary-aid-at-point ()
-  "Return the `aid' on the current Summary line, or nil."
-  (get-text-property (line-beginning-position) 'nnus-aid))
+  "Return the article ID on the current Summary line, or nil."
+  (or (get-text-property (point) 'nnus-aid)
+      (get-text-property (line-beginning-position) 'nnus-aid)))
 
 (defun nnus-summary-index-at-point ()
   "Return the zero-based global snapshot index at point, or nil."
-  (get-text-property (line-beginning-position) 'nnus-index))
+  (or (get-text-property (point) 'nnus-index)
+      (get-text-property (line-beginning-position) 'nnus-index)))
 
 (defun nnus-summary-first-row-pos ()
   "Return buffer position of the first rendered Summary row, or nil."
@@ -1725,22 +1499,39 @@ AIDS is a vector or list of `aid' integers, or `all' for every row."
 
 (defun nnus-summary-goto-index (target-index)
   "Move point in the rendered Summary buffer to global TARGET-INDEX.
-Returns non-nil if TARGET-INDEX is currently rendered."
-  (let* ((n (length nnus-summary-rows))
-         (start nnus-summary-start-index))
+Lands directly on the interactive line content start via `row-spans'
+and updates the reused focus overlay.  Returns non-nil on success."
+  (let* ((st (nnus-summary-st))
+         (n (length nnus-summary-rows))
+         (start nnus-summary-start-index)
+         (spans (nnus-summary-s-row-spans st))
+         (rw (nnus-summary-s-rows-widget st))
+         (r-from (and rw (widget-get rw :from)))
+         (rbeg (and (markerp r-from)
+                    (eq (marker-buffer r-from) (current-buffer))
+                    (marker-position r-from))))
     (when (and (> n 0)
                (>= target-index start)
                (< target-index (+ start n)))
-      (let ((first (nnus-summary-first-row-pos))
-            (rel (- target-index start)))
-        (when first
-          (goto-char first)
-          (forward-line rel)
-          (beginning-of-line)
-          (let ((aid (nnus-summary-aid-at-point)))
+      (let* ((rel (- target-index start))
+             (sp (and (vectorp spans) (< rel (length spans))
+                      (aref spans rel)))
+             (dest (if (and rbeg sp)
+                       (min (point-max) (+ rbeg (aref sp 2)))
+                     (when-let* ((first (nnus-summary-first-row-pos)))
+                       (save-excursion
+                         (goto-char first)
+                         (forward-line rel)
+                         (line-beginning-position))))))
+        (when dest
+          (goto-char dest)
+          (let ((aid (or (nnus-summary-aid-at-point)
+                         (nnus-summary-row-aid
+                          (aref nnus-summary-rows rel)))))
             (when aid
               (setq nnus-summary-anchor-aid aid
                     nnus-summary-anchor-index target-index))
+            (nnus-summary-sync-current-overlay rel)
             (when-let* ((win (get-buffer-window (current-buffer) t)))
               (set-window-point win (point))
               (set-window-start win (point-min) t))
@@ -1766,10 +1557,7 @@ Returns non-nil if TARGET-INDEX is currently rendered."
   "Restore Summary point to ANCHOR `aid' after `textui-refresh'."
   (buffer-disable-undo)
   (or (and anchor (nnus-summary-goto-aid-in-buffer anchor))
-      (nnus-summary-goto-index
-       nnus-summary-anchor-index)))
-
-;;;; Article selection, reading, navigation, and cross-article search
+      (nnus-summary-goto-index nnus-summary-anchor-index)))
 
 (defun nnus-summary-row-at-point ()
   "Return the rendered positional row vector at point, or nil."
@@ -1778,7 +1566,7 @@ Returns non-nil if TARGET-INDEX is currently rendered."
     (when (and rel (>= rel 0) (< rel (length nnus-summary-rows)))
       (aref nnus-summary-rows rel))))
 
-;;;; 3-window local prefetch cache and `snap_expired' retry
+;;;; 3-Window Local Prefetch Cache & Anchor-Centric Viewport Packing
 
 (defun nnus-summary--cache-put (slice)
   "Insert SLICE plist into the 3-entry MRU local window cache."
@@ -1791,37 +1579,117 @@ Returns non-nil if TARGET-INDEX is currently rendered."
                   (nnus-summary-s-window-cache (nnus-summary-st)))
                  (1- nnus-summary--cache-limit))))))
 
-(defun nnus-summary--cache-find (snap start end)
-  "Return a cached slice for SNAP covering `[START, END)', or nil."
+(defun nnus-summary--cache-find (snap start end &optional must-idx)
+  "Return a cached slice for SNAP covering `[START, END)' and MUST-IDX."
   (seq-find
    (lambda (c)
      (and (eql (plist-get c :snap) snap)
           (<= (plist-get c :start) start)
-          (>= (plist-get c :end) end)))
+          (>= (plist-get c :end) end)
+          (or (null must-idx)
+              (and (<= (plist-get c :start) must-idx)
+                   (< must-idx (plist-get c :end))))))
    (nnus-summary-s-window-cache (nnus-summary-st))))
+
+(defun nnus-summary-core--subseq-opt (vec beg end)
+  "Return sub-vector `[BEG, END)' of VEC when VEC is long enough."
+  (when (and (vectorp vec) (>= (length vec) end))
+    (cl-subseq vec beg end)))
+
+(defun nnus-summary-core--estimate-banner-lines ()
+  "Return estimated visual line count for active top banners."
+  (let ((banners (nnus-summary-core--active-banners)))
+    (if (null banners)
+        0
+      (let* ((win (get-buffer-window (current-buffer) t))
+             (w (if (window-live-p win)
+                    (max 36 (1- (window-body-width win)))
+                  80))
+             (inner (max 16 (- w 4)))
+             (cnt 0))
+        (dolist (bn banners cnt)
+          (setq cnt (+ cnt (length
+                            (split-string
+                             (nnus-wrap-text (cdr bn) inner) "\n")))))))))
+
+(defun nnus-summary-core--pack-slice-bounds
+    (s-rows s-start view-start avail-lines target-index)
+  "Compute `(REL-BEG . REL-END)' packing S-ROWS within AVAIL-LINES.
+S-START is the snapshot index of `S-ROWS[0]'; VIEW-START is the
+desired top index.  Anchors around TARGET-INDEX so TARGET-INDEX stays
+visible even on multi-line layouts or at the bottom of the snapshot."
+  (let* ((s-len (length s-rows))
+         (layout (nnus-summary-effective-layout))
+         (win (get-buffer-window (current-buffer) t))
+         (graphic-p (display-graphic-p
+                     (and (window-live-p win) (window-frame win))))
+         (ep nnus-summary-entry-padding)
+         (ip nnus-summary-thread-inner-padding))
+    (if (= s-len 0)
+        (cons 0 0)
+      (let* ((t-rel (max 0 (min (1- s-len) (- target-index s-start))))
+             (lo (max 0 (min t-rel (- view-start s-start))))
+             (budget (max 1.0 (float avail-lines)))
+             (used 0.0)
+             (i lo))
+        ;; Sum heights from `lo' through `t-rel'.
+        (while (<= i t-rel)
+          (setq used (+ used (nnus-summary-format-row-height
+                              s-rows i layout graphic-p ep ip))
+                i (1+ i)))
+        ;; Advance `lo' if `t-rel' would overflow the viewport.
+        (while (and (< lo t-rel) (> used budget))
+          (setq used (- used (nnus-summary-format-row-height
+                              s-rows lo layout graphic-p ep ip))
+                lo (1+ lo)))
+        ;; Pack forward below `t-rel'.
+        (let ((hi (1+ t-rel))
+              (done nil))
+          (while (and (< hi s-len) (not done))
+            (let ((h (nnus-summary-format-row-height
+                      s-rows hi layout graphic-p ep ip)))
+              (if (<= (+ used h) budget)
+                  (setq used (+ used h)
+                        hi (1+ hi))
+                (setq done t))))
+          ;; At snapshot bottom, backfill upward while budget remains.
+          (when (= hi s-len)
+            (let ((back-done nil))
+              (while (and (> lo 0) (not back-done))
+                (let ((h (nnus-summary-format-row-height
+                          s-rows (1- lo) layout graphic-p ep ip)))
+                  (if (<= (+ used h) budget)
+                      (setq used (+ used h)
+                            lo (1- lo))
+                    (setq back-done t))))))
+          (cons lo hi))))))
 
 (defun nnus-summary-apply-slice
     (slice view-start page-h target-index)
-  "Render `[VIEW-START, VIEW-START + PAGE-H)' from SLICE at TARGET-INDEX."
-  (let* ((total (plist-get slice :total))
+  "Render SLICE packed into PAGE-H visual lines around TARGET-INDEX.
+VIEW-START hints the desired top snapshot index.  Maintains the
+four-argument signature for external tests and differential harnesses."
+  (let* ((st (nnus-summary-st))
+         (total (plist-get slice :total))
          (s-start (plist-get slice :start))
          (s-rows (plist-get slice :rows))
          (s-guides (plist-get slice :guides))
          (s-origins (plist-get slice :origins))
-         (s-len (length s-rows))
-         (max-start (max 0 (- total page-h)))
-         (clamped-start (max s-start (min view-start max-start)))
-         (rel-beg (max 0 (- clamped-start s-start)))
-         (rel-end (min s-len (+ rel-beg page-h)))
+         (blines (nnus-summary-core--estimate-banner-lines))
+         (avail (max 2 (- (max 4 page-h) blines)))
+         (bounds (nnus-summary-core--pack-slice-bounds
+                  s-rows s-start view-start avail target-index))
+         (rel-beg (car bounds))
+         (rel-end (cdr bounds))
+         (clamped-start (+ s-start rel-beg))
          (vis-rows (cl-subseq s-rows rel-beg rel-end))
-         (vis-guides (if (>= (length s-guides) rel-end)
-                         (cl-subseq s-guides rel-beg rel-end)
-                       (make-vector (length vis-rows) "")))
-         (vis-origins
-          (when (and (vectorp s-origins)
-                     (>= (length s-origins) rel-end))
-            (cl-subseq s-origins rel-beg rel-end)))
          (vis-n (length vis-rows))
+         (vis-guides (if (and (vectorp s-guides)
+                              (>= (length s-guides) rel-end))
+                         (cl-subseq s-guides rel-beg rel-end)
+                       (make-vector vis-n "")))
+         (vis-origins (nnus-summary-core--subseq-opt
+                       s-origins rel-beg rel-end))
          (clamped-target
           (if (> vis-n 0)
               (max clamped-start
@@ -1830,14 +1698,41 @@ Returns non-nil if TARGET-INDEX is currently rendered."
     (setf nnus-summary-total total
           nnus-summary-start-index clamped-start
           nnus-summary-rows vis-rows
-          (nnus-summary-s-guides (nnus-summary-st)) vis-guides
+          (nnus-summary-s-guides st) vis-guides
           nnus-summary-origins vis-origins
-          (nnus-summary-s-last-page-h (nnus-summary-st)) page-h
+          (nnus-summary-s-thread-meta st)
+          (nnus-summary-core--subseq-opt
+           (plist-get slice :thread-meta) rel-beg rel-end)
+          (nnus-summary-s-labels st)
+          (nnus-summary-core--subseq-opt
+           (plist-get slice :labels) rel-beg rel-end)
+          (nnus-summary-s-recipients st)
+          (nnus-summary-core--subseq-opt
+           (plist-get slice :recipients) rel-beg rel-end)
+          (nnus-summary-s-revisions st)
+          (nnus-summary-core--subseq-opt
+           (plist-get slice :revisions) rel-beg rel-end)
+          (nnus-summary-s-updated st)
+          (nnus-summary-core--subseq-opt
+           (plist-get slice :updated) rel-beg rel-end)
+          (nnus-summary-s-rsv st)
+          (nnus-summary-core--subseq-opt
+           (plist-get slice :rsv) rel-beg rel-end)
+          (nnus-summary-s-last-page-h st) page-h
           nnus-summary-anchor-index clamped-target
           nnus-summary-anchor-aid
           (when (> vis-n 0)
             (nnus-summary-row-aid
              (aref vis-rows (- clamped-target clamped-start)))))
+    (when (plist-member slice :writeback-pending)
+      (setf (nnus-summary-s-writeback-pending st)
+            (or (plist-get slice :writeback-pending) 0)))
+    (when (plist-member slice :writeback-failed)
+      (setf (nnus-summary-s-writeback-failed st)
+            (or (plist-get slice :writeback-failed) 0)))
+    (when (plist-member slice :like-fallback)
+      (setf (nnus-summary-s-search-like-fallback st)
+            (and (plist-get slice :like-fallback) t)))
     (unless (nnus-summary-refresh-viewport-in-place)
       (nnus-summary-refresh-buffer (current-buffer)))
     (nnus-summary-goto-index clamped-target)))
@@ -1860,7 +1755,8 @@ Returns non-nil if TARGET-INDEX is currently rendered."
                (setf nnus-summary-snap next-snap
                      nnus-summary-snap-next nil
                      nnus-summary-pending-new 0
-                     (nnus-summary-s-window-cache (nnus-summary-st)) nil)
+                     (nnus-summary-s-window-cache (nnus-summary-st))
+                     nil)
                (plist-put req :snap next-snap)
                (car (nnus-ipc-call method req)))
            (signal (car err) (cdr err))))))))
@@ -1910,38 +1806,65 @@ the corresponding `view.window' RPC parameters."
                         :fallback (eq (plist-get res :fallback) t)
                         :rows rows
                         :guides guides
-                        :origins origins)))
+                        :origins origins
+                        :thread-meta (plist-get res :thread_meta)
+                        :labels (plist-get res :labels)
+                        :recipients (plist-get res :recipients)
+                        :revisions (plist-get res :revisions)
+                        :updated (plist-get res :updated)
+                        :rsv (plist-get res :rsv))))
+      (when (plist-member res :writeback_pending)
+        (setq slice (plist-put slice :writeback-pending
+                               (or (plist-get res :writeback_pending)
+                                   0))))
+      (when (plist-member res :writeback_failed)
+        (setq slice (plist-put slice :writeback-failed
+                               (or (plist-get res :writeback_failed)
+                                   0))))
+      (when (plist-member res :like_fallback)
+        (setq slice (plist-put slice :like-fallback
+                               (eq (plist-get res :like_fallback) t))))
       (setq nnus-summary-snap snap
             nnus-summary-total total)
       (nnus-summary--cache-put slice)
       slice)))
 
 (defun nnus-summary-show-index (target-index &optional screen-row)
-  "Display global TARGET-INDEX, placing it near SCREEN-ROW when given."
-  (let* ((total nnus-summary-total)
-         (page-h (nnus-summary-page-height)))
+  "Display global TARGET-INDEX, placing it near logical SCREEN-ROW."
+  (let* ((st (nnus-summary-st))
+         (total nnus-summary-total)
+         (page-h (nnus-summary-page-height))
+         (vis-n (nnus-summary-visible-count)))
     (if (<= total 0)
         (progn
           (setf nnus-summary-rows []
-                (nnus-summary-s-guides (nnus-summary-st)) []
+                (nnus-summary-s-guides st) []
                 nnus-summary-origins nil
+                (nnus-summary-s-thread-meta st) nil
+                (nnus-summary-s-labels st) nil
+                (nnus-summary-s-recipients st) nil
+                (nnus-summary-s-revisions st) nil
+                (nnus-summary-s-updated st) nil
+                (nnus-summary-s-rsv st) nil
+                (nnus-summary-s-row-spans st) []
                 nnus-summary-start-index 0
                 nnus-summary-anchor-index 0
                 nnus-summary-anchor-aid nil)
           (nnus-summary-refresh-buffer (current-buffer)))
       (let* ((clamped (max 0 (min (1- total) target-index)))
-             (max-start (max 0 (- total page-h)))
              (desired-start
               (if screen-row
-                  (max 0 (min max-start (- clamped screen-row)))
+                  (max 0 (min clamped (- clamped screen-row)))
                 (cond
                  ((< clamped nnus-summary-start-index) clamped)
-                 ((>= clamped (+ nnus-summary-start-index page-h))
-                  (max 0 (- clamped (1- page-h))))
+                 ((>= clamped (+ nnus-summary-start-index vis-n))
+                  (max 0 (- clamped (max 0 (1- vis-n)))))
                  (t nnus-summary-start-index))))
-             (desired-end (min total (+ desired-start page-h)))
+             (desired-end (min total (+ desired-start
+                                        (max vis-n 1))))
              (cached (nnus-summary--cache-find
-                      nnus-summary-snap desired-start desired-end)))
+                      nnus-summary-snap desired-start desired-end
+                      clamped)))
         (if cached
             (nnus-summary-apply-slice
              cached desired-start page-h clamped)
@@ -1995,20 +1918,22 @@ When KEEP-SCREEN-ROW is non-nil, keep the anchor on its current
 screen row.  When ANCHOR-OVERRIDE is non-nil, anchor at that `aid'.
 When IN-PLACE is non-nil, keep existing block widgets so the
 viewport updates in place without a full `textui-refresh'."
-  (let* ((anchor (or anchor-override nnus-summary-anchor-aid))
+  (let* ((st (nnus-summary-st))
+         (anchor (or anchor-override nnus-summary-anchor-aid))
          (prev-idx nnus-summary-anchor-index)
          (screen-row
           (and keep-screen-row
                (max 0 (- nnus-summary-anchor-index
                          nnus-summary-start-index))))
-         (page-h (nnus-summary-page-height)))
+         (page-h (nnus-summary-page-height))
+         (vis-n (nnus-summary-visible-count)))
     (setf nnus-summary-snap next-snap
           nnus-summary-snap-next nil
           nnus-summary-pending-new 0
-          (nnus-summary-s-window-cache (nnus-summary-st)) nil)
+          (nnus-summary-s-window-cache st) nil)
     (unless in-place
-      (setf (nnus-summary-s-rows-widget (nnus-summary-st)) nil
-            (nnus-summary-s-footer-widget (nnus-summary-st)) nil))
+      (setf (nnus-summary-s-rows-widget st) nil
+            (nnus-summary-s-footer-widget st) nil))
     (let* ((slice
             (if anchor
                 (nnus-summary-fetch-and-cache
@@ -2023,16 +1948,16 @@ viewport updates in place without a full `textui-refresh'."
            (idx (plist-get slice :index))
            (start (if screen-row
                       (max 0 (- idx screen-row))
-                    (max 0 (- idx (/ page-h 4))))))
+                    (max 0 (- idx (/ vis-n 4))))))
       (nnus-summary-apply-slice slice start page-h idx)
       (when in-place
         (unless (nnus-summary-repaint-header)
           (nnus-summary-refresh-buffer (current-buffer)))))))
 
-;;;; Resize debounce and daemon event handling
+;;;; Resize Debounce and Daemon View Lifecycle
 
 (defun nnus-summary-on-resize (&optional _frame)
-  "Debounced handler for Summary window height changes."
+  "Debounced handler for Summary window size changes."
   (when (timerp (nnus-summary-s-resize-timer (nnus-summary-st)))
     (cancel-timer (nnus-summary-s-resize-timer (nnus-summary-st))))
   (let ((buf (current-buffer)))
@@ -2042,21 +1967,24 @@ viewport updates in place without a full `textui-refresh'."
            (lambda ()
              (when (buffer-live-p buf)
                (with-current-buffer buf
-                 (setf (nnus-summary-s-resize-timer (nnus-summary-st)) nil)
-                 (when (and nnus-summary-view
-                            (> nnus-summary-total 0))
-                   (let* ((win (get-buffer-window buf t))
-                          (w (and (window-live-p win)
-                                  (max 0 (1- (window-body-width win)))))
-                          (page-h (nnus-summary-page-height)))
-                     (when (or (not (eql page-h
-                                         (nnus-summary-s-last-page-h (nnus-summary-st))))
-                               (not (and (boundp 'textui--last-width)
-                                         (eql w textui--last-width))))
-                       (let ((row (max 0 (- nnus-summary-anchor-index
-                                            nnus-summary-start-index))))
-                         (nnus-summary-show-index
-                          nnus-summary-anchor-index row))))))))))))
+                 (let ((st (nnus-summary-st)))
+                   (setf (nnus-summary-s-resize-timer st) nil)
+                   (when (and nnus-summary-view
+                              (> nnus-summary-total 0))
+                     (let* ((win (get-buffer-window buf t))
+                            (w (and (window-live-p win)
+                                    (max 0 (1- (window-body-width
+                                                win)))))
+                            (page-h (nnus-summary-page-height)))
+                       (when (or (not (eql page-h
+                                           (nnus-summary-s-last-page-h
+                                            st)))
+                                 (not (and (boundp 'textui--last-width)
+                                           (eql w textui--last-width))))
+                         (let ((row (max 0 (- nnus-summary-anchor-index
+                                              nnus-summary-start-index))))
+                           (nnus-summary-show-index
+                            nnus-summary-anchor-index row)))))))))))))
 
 (defvar nnus-summary--pending-view-ops (make-hash-table :test 'eql)
   "Map of daemon view handle to count of in-flight async mutations.")
@@ -2094,28 +2022,30 @@ viewport updates in place without a full `textui-refresh'."
 When MERGE-SEEN is non-nil and view is not ephemeral, merge displayed
 article numbers into `mark[seen]'.  If asynchronous mutations on this
 view are still in flight, defers `view.close' until they complete."
-  (when (and nnus-summary-view (not (nnus-summary-s-closed (nnus-summary-st))))
-    (let ((vh nnus-summary-view)
-          (do-merge (and merge-seen (not (nnus-summary-s-ephemeral (nnus-summary-st))))))
-      (setf (nnus-summary-s-closed (nnus-summary-st)) t
-            nnus-summary-view nil)
-      (if (> (gethash vh nnus-summary--pending-view-ops 0) 0)
-          (puthash vh (if do-merge t :false)
-                   nnus-summary--deferred-view-close)
-        (when (nnus-ipc-connected-p)
-          (ignore-errors
-            (nnus-ipc-call
-             "view.close"
-             (list :view vh
-                   :merge_seen (if do-merge t :false)))))))))
+  (let ((st (nnus-summary-st)))
+    (when (and nnus-summary-view (not (nnus-summary-s-closed st)))
+      (let ((vh nnus-summary-view)
+            (do-merge (and merge-seen
+                           (not (nnus-summary-s-ephemeral st)))))
+        (setf (nnus-summary-s-closed st) t
+              nnus-summary-view nil)
+        (if (> (gethash vh nnus-summary--pending-view-ops 0) 0)
+            (puthash vh (if do-merge t :false)
+                     nnus-summary--deferred-view-close)
+          (when (nnus-ipc-connected-p)
+            (ignore-errors
+              (nnus-ipc-call
+               "view.close"
+               (list :view vh
+                     :merge_seen (if do-merge t :false))))))))))
 
-;;;; Interactive virtual line motion (honoring `nnus-summary-scroll-margin')
+;;;; Interactive Virtual Line Motion (Using Logical Visible Count)
 
 (defun nnus-summary-next-line (&optional n)
-  "Move down N articles in `*nnus-summary*', fetching slices as needed.
-When `nnus-summary-scroll-margin' is positive, scrolls the viewport
-before point reaches the top or bottom edge whenever more articles
-exist outside the current slice."
+  "Move down N logical articles in `*nnus-summary*', fetching slices.
+With numeric prefix N, step N articles (backward when negative).
+Honors `nnus-summary-scroll-margin' relative to the visible logical
+article count."
   (interactive "p")
   (when (> nnus-summary-total 0)
     (let* ((step (or n 1))
@@ -2123,9 +2053,9 @@ exist outside the current slice."
                     nnus-summary-anchor-index))
            (target (max 0 (min (1- nnus-summary-total)
                                (+ cur step))))
-           (page-h (nnus-summary-page-height))
+           (vis-n (nnus-summary-visible-count))
            (margin (min (max 0 nnus-summary-scroll-margin)
-                        (/ (max 0 (1- page-h)) 2)))
+                        (/ (max 0 (1- vis-n)) 2)))
            (win-end (+ nnus-summary-start-index
                        (length nnus-summary-rows))))
       (cond
@@ -2133,7 +2063,7 @@ exist outside the current slice."
              (> margin 0)
              (< win-end nnus-summary-total)
              (>= target (- win-end margin)))
-        (nnus-summary-show-index target (max 0 (- page-h 1 margin))))
+        (nnus-summary-show-index target (max 0 (- vis-n 1 margin))))
        ((and (< step 0)
              (> margin 0)
              (> nnus-summary-start-index 0)
@@ -2146,11 +2076,12 @@ exist outside the current slice."
         (nnus-summary-show-index target))))))
 
 (defun nnus-summary-previous-line (&optional n)
-  "Move up N articles in `*nnus-summary*', fetching slices as needed."
+  "Move up N logical articles in `*nnus-summary*', fetching slices.
+With numeric prefix N, step backward N articles."
   (interactive "p")
   (nnus-summary-next-line (- (or n 1))))
 
-;;;; Point-only unread and subject navigation (`M-n', `M-p', `G g')
+;;;; Point-Only Unread and Subject Navigation (`M-n', `M-p', `G g')
 
 (defun nnus-summary-step-nav (dir pred count &optional quiet)
   "Jump point via `view.next' in DIR matching PRED by COUNT.
@@ -2174,39 +2105,40 @@ QUIET is non-nil, suppress the no-more-articles message."
           (progn
             (unless (nnus-summary-goto-index idx)
               (nnus-summary-show-index
-               idx (/ (nnus-summary-page-height) 3)))
+               idx (/ (nnus-summary-visible-count) 3)))
             aid)
         (unless quiet
           (message "No more %s articles" pred))
         nil))))
 
-;;;; Marking, Process/Prefix (`#`), and Catch-up commands
+;;;; Region Selection (GUI Padding-Line Safe) and Marks RPC
 
 (defun nnus-summary-region-aids (beg end)
-  "Return `[START-AID END-AID]' for Summary region BEG..END, or nil."
+  "Return `[START-AID END-AID]' for Summary region BEG..END, or nil.
+Safely narrows past standalone GUI padding lines without falling back
+to unrelated rows outside `[BEG, END]'."
   (save-excursion
-    (let ((lo (min beg end))
-          (hi (max beg end))
-          (a1 nil)
-          (a2 nil))
-      (goto-char lo)
-      (beginning-of-line)
-      (setq a1 (nnus-summary-aid-at-point))
-      (unless a1
-        (when-let* ((first (nnus-summary-first-row-pos)))
-          (when (<= first hi)
-            (goto-char first)
-            (setq a1 (nnus-summary-aid-at-point)))))
-      (goto-char hi)
-      (when (and (> hi lo) (bolp))
-        (forward-line -1))
-      (beginning-of-line)
-      (setq a2 (nnus-summary-aid-at-point))
-      (unless a2
-        (let ((n (length nnus-summary-rows)))
-          (when (> n 0)
-            (setq a2 (nnus-summary-row-aid
-                      (aref nnus-summary-rows (1- n)))))))
+    (let* ((lo (min beg end))
+           (hi (max beg end))
+           (a1 (progn
+                 (goto-char lo)
+                 (or (nnus-summary-aid-at-point)
+                     (let ((p (next-single-property-change
+                               lo 'nnus-aid nil hi)))
+                       (and p (< p hi)
+                            (get-text-property p 'nnus-aid))))))
+           (hi-pos (progn
+                     (goto-char hi)
+                     (when (and (> hi lo) (bolp))
+                       (forward-char -1))
+                     (point)))
+           (a2 (or (get-text-property hi-pos 'nnus-aid)
+                   (get-text-property (line-beginning-position)
+                                      'nnus-aid)
+                   (let ((p (previous-single-property-change
+                             hi-pos 'nnus-aid nil lo)))
+                     (and p (> p lo)
+                          (get-text-property (1- p) 'nnus-aid))))))
       (when (and a1 a2)
         (vector a1 a2)))))
 
@@ -2237,7 +2169,6 @@ Returns the daemon response plist."
       (when (integerp pcount)
         (setq nnus-summary-process-count pcount))
       (if (and (> prev-pcount 0) (eql nnus-summary-process-count 0))
-          ;; Process marks were consumed onto stack: drop `#` bits too.
           (nnus-summary-apply-local-mflags
            resolved
            (lambda (mf)
@@ -2248,13 +2179,12 @@ Returns the daemon response plist."
          (lambda (mf) (nnus-summary-mflags-for-op mf op))))
       (unless (nnus-summary-repaint-header)
         (nnus-summary-refresh-buffer (current-buffer))
-        (nnus-summary-goto-index
-         nnus-summary-anchor-index))
+        (nnus-summary-goto-index nnus-summary-anchor-index))
       (when (/= prev-pcount nnus-summary-process-count)
         (nnus-summary-repaint-footer))
       res)))
 
-;;;; Process/Prefix (`#`, `M P *`, `T #`, `M-&`, `&`)
+;;;; Process/Prefix (`#`, `M P *`, `T #`, `M-&`, `&`) and Async Ops
 
 (defun nnus-summary-process-rpc
     (op &optional targets pattern field unmark backward)
@@ -2322,7 +2252,8 @@ the view and sequence still match, or logs ERR-FALLBACK on RPC error."
        (when (and (buffer-live-p buf)
                   (eql vid (buffer-local-value
                             'nnus-summary-view buf))
-                  (eql seq (nnus-summary-s-view-op-seq (nnus-summary-st buf))))
+                  (eql seq (nnus-summary-s-view-op-seq
+                            (nnus-summary-st buf))))
          (with-current-buffer buf
            (setq nnus-summary-status nil)
            (funcall on-ok res))))
@@ -2330,7 +2261,8 @@ the view and sequence still match, or logs ERR-FALLBACK on RPC error."
        (when (and (buffer-live-p buf)
                   (eql vid (buffer-local-value
                             'nnus-summary-view buf))
-                  (eql seq (nnus-summary-s-view-op-seq (nnus-summary-st buf))))
+                  (eql seq (nnus-summary-s-view-op-seq
+                            (nnus-summary-st buf))))
          (with-current-buffer buf
            (setq nnus-summary-status nil)
            (nnus-summary-repaint-header)

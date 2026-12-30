@@ -155,6 +155,21 @@ the decoded daemon event plist.")
 (defconst nnus-mflag-fetched (ash 1 13)
   "Article mark bit: full body cached locally.")
 
+(defconst nnus-tflag-subject-fallback (ash 1 0)
+  "Thread flag bit: parent linked via bounded subject fallback.")
+
+(defconst nnus-tflag-cycle-broken (ash 1 1)
+  "Thread flag bit: cyclic reference dropped to preserve tree order.")
+
+(defconst nnus-tflag-refs-inconsistent (ash 1 2)
+  "Thread flag bit: References prefix disagreed with parent chain.")
+
+(defconst nnus-tflag-refs-malformed (ash 1 3)
+  "Thread flag bit: raw References header contained malformed tokens.")
+
+(defconst nnus-tflag-provisional-parent (ash 1 4)
+  "Thread flag bit: provisional parent inferred on sparse node.")
+
 (defconst nnus-tflag-last-child (ash 1 8)
   "Thread flag bit: last sibling under its parent.")
 
@@ -163,6 +178,29 @@ the decoded daemon event plist.")
 
 (defconst nnus-tflag-collapsed (ash 1 10)
   "Thread flag bit: subthread is folded.")
+
+;;;; Wire `article.xflags' and Derived View Flag Constants
+
+(defconst nnus-xflag-remote-absent (ash 1 0)
+  "Extended flag bit: remote server reported article absent (430).")
+
+(defconst nnus-xflag-server-gone (ash 1 1)
+  "Extended flag bit: article fell below server active low watermark.")
+
+(defconst nnus-xflag-forgotten (ash 1 2)
+  "Extended flag bit: header metadata expired or forgotten.")
+
+(defconst nnus-xflag-has-revisions (ash 1 3)
+  "Extended flag bit: feed article has stored upstream revisions.")
+
+(defconst nnus-xflag-sync-pending (ash 1 8)
+  "Derived view flag bit: article has pending write-back operations.")
+
+(defconst nnus-xflag-sync-failed (ash 1 9)
+  "Derived view flag bit: article has failed or conflicted write-back.")
+
+(defconst nnus-xflag-subject-changed (ash 1 10)
+  "Derived view flag bit: subject differs from visible parent row.")
 
 ;;;; Wire `article.mime_class' Bitmask Constants
 
@@ -212,6 +250,28 @@ When EXCLUSIVE is non-nil, VAL must be strictly greater than MIN-VAL."
                (if exclusive (> val min-val) (>= val min-val)))
     (user-error "%s must be a number %s %s (got %S)"
                 sym (if exclusive ">" ">=") min-val val))
+  (set-default sym val))
+
+(defun nnus-util-set-number-range (sym val min-val max-val)
+  "Validate number VAL for option SYM within MIN-VAL..MAX-VAL."
+  (unless (and (numberp val) (>= val min-val) (<= val max-val))
+    (user-error "%s must be a number between %s and %s (got %S)"
+                sym min-val max-val val))
+  (set-default sym val))
+
+(defun nnus-util-set-address-matcher (sym val)
+  "Validate VAL for SYM as nil, a regexp string, or list of strings."
+  (unless (or (null val)
+              (stringp val)
+              (and (listp val)
+                   (not (null val))
+                   (let ((ok t))
+                     (dolist (item val ok)
+                       (unless (stringp item)
+                         (setq ok nil))))))
+    (user-error
+     "%s must be nil, a regexp string, or a list of strings (got %S)"
+     sym val))
   (set-default sym val))
 
 (defun nnus-util-set-choice (sym val choices)

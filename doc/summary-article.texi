@@ -29,17 +29,25 @@ a negative prefix @minus{}@var{n} loads the @var{n} oldest; @kbd{C-u}
 includes already-read articles.  When a group has zero unread or
 ticked articles, all cached articles become candidates automatically.
 
-  Summary display, columns, dates, authors, thread guides, scrolling,
-and paging are controlled by @code{nnus-summary-columns} (default
-@code{modern} with inline @code{mime_class} badges, @code{classic}, or
-a custom list), @code{nnus-summary-date-style} (default @code{smart}),
+  Summary display, layouts, slots, dates, authors, thread guides,
+padding, scrolling, and paging are controlled by
+@code{nnus-summary-default-mode} (default @code{threaded}; Feed and
+search views open in @code{flat}), @code{nnus-summary-flat-style}
+(default @code{two-line} cards, or @code{single-line}),
+@code{nnus-summary-slot-align} (default @code{compact} right-packed
+@code{2ch} slots, or @code{fixed}),
+@code{nnus-summary-entry-padding} (default @code{0.2} on graphic
+frames, disabled on terminals),
+@code{nnus-summary-thread-inner-padding} (default @code{0}),
+@code{nnus-summary-user-addresses} (enabling outgoing recipient
+display), @code{nnus-summary-date-style} (default @code{smart}),
 @code{nnus-summary-date-format}, @code{nnus-summary-author-style},
 @code{nnus-summary-thread-guide-style},
 @code{nnus-summary-scroll-margin} (default @code{2} rows),
 @code{nnus-summary-large-group-threshold},
 @code{nnus-summary-large-ephemeral-threshold},
-@code{nnus-summary-default-mode}, @code{nnus-summary-default-sort},
-@code{nnus-summary-goto-unread}, @code{nnus-summary-confirm-catchup},
+@code{nnus-summary-default-sort}, @code{nnus-summary-goto-unread},
+@code{nnus-summary-confirm-catchup},
 @code{nnus-summary-process-mark-toggle},
 @code{nnus-summary-auto-select-first}, and
 @code{nnus-summary-end-of-article-action} (@pxref{UserOpts}).  Visual

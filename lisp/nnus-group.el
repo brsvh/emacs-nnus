@@ -1215,12 +1215,14 @@ When SELECT-FIRST is non-nil, auto-display the landing article."
           (select-window win)
           existing)
       (let ((sel (nnus-summary-resolve-selection
-                  name unread ticked total all ephemeral)))
+                  name unread ticked total all ephemeral))
+            (kind (nnus-group-row-kind row)))
         (when sel
           (nnus-summary-open :group gid
                              :all (plist-get sel :all)
                              :last (plist-get sel :last)
                              :ephemeral ephemeral
+                             :mode (when (memq kind '(2 3)) 'flat)
                              :return-to 'group
                              :select-first select-first))))))
 
