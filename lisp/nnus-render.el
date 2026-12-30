@@ -126,11 +126,11 @@ automatically on TTY frames."
     (score-high . "↑")
     (score-low . "↓")
     (sync-failed . "✕")
-    (sync-pending . "↻")
+    (sync-pending . "⟳")
     (remote-absent . "⊘")
     (persistent . "▣")
     (downloadable . "⇣")
-    (undownloaded . "◌")
+    (undownloaded . "·")
     (replied-forwarded . "⇄")
     (replied . "↶")
     (forwarded . "↷")
@@ -143,13 +143,13 @@ automatically on TTY frames."
     (expirable . "◷")
     (killed . "×")
     (unseen . "✦")
-    (unread . "●")
-    (read . "○")
+    (unread . "•")
+    (read . "◦")
     (draft . "✎")
     (draft-hold . "↛")
     (queue-delayed . "◷")
-    (queue-sending . "↗")
-    (queue-retry . "↻")
+    (queue-sending . "→")
+    (queue-retry . "⟳")
     (queue-failed . "✕")
     (queue-uncertain . "?")
     (attachment . "⊞")
@@ -159,19 +159,19 @@ automatically on TTY frames."
     (signed-unknown . "?")
     (encrypted . "◈")
     (decrypted . "◇")
-    (importance-high . "‼")
+    (importance-high . "!")
     (calendar . "▦")
     (calendar-cancel . "✕")
     (revision . "Δ")
     (thread-folded . "▸")
-    (total . "≡")
+    (total . "≈")
     (undated . "⚠")
     ;; Non-Summary shared UI glyphs
     (topic-open . "▾")
     (topic-closed . "▸")
-    (server-open . "●")
-    (server-closed . "○")
-    (server-offline . "◌")
+    (server-open . "•")
+    (server-closed . "◦")
+    (server-offline . "·")
     (server-denied . "✕")
     (server-error . "!")
     (server-opening . "◐")
@@ -1023,6 +1023,49 @@ STYLE is `name-or-address' (default), `name-only', or `address-only'."
            addr
            clean)))))
 
+(defun nnus-render--format-guide-prefix (guide eff)
+  "Transform daemon 2-col GUIDE into aligned prefix for EFF style.
+`unicode' and `ascii' expand each 2-col ancestor step (`│ ' or `  ')
+to 3 columns so child branches align directly beneath their parent's
+author after the 3-col branch plus space (`├─ ' or `+- ').  `compact'
+keeps 2-col ancestor steps paired with 1-col branches (`├' or `└')."
+  (let ((len (length guide)))
+    (if (< len 2)
+        guide
+      (let* ((tail (substring guide (- len 2)))
+             (branch-p (or (equal tail "├─") (equal tail "└─")))
+             (head (if branch-p (substring guide 0 (- len 2)) guide))
+             (parts nil)
+             (i 0)
+             (hlen (length head)))
+        (while (< i hlen)
+          (let ((chunk (if (<= (+ i 2) hlen)
+                           (substring head i (+ i 2))
+                         (substring head i))))
+            (push
+             (pcase eff
+               ('ascii
+                (cond
+                 ((equal chunk "│ ") "|  ")
+                 ((equal chunk "  ") "   ")
+                 (t (replace-regexp-in-string "│" "|" chunk t t))))
+               ('compact chunk)
+               (_
+                (cond
+                 ((equal chunk "│ ") "│  ")
+                 ((equal chunk "  ") "   ")
+                 (t chunk))))
+             parts)
+            (setq i (+ i (length chunk)))))
+        (when branch-p
+          (push
+           (pcase eff
+             ('ascii (if (equal tail "├─") "+-" "`-"))
+             ('compact (if (equal tail "├─") "├" "└"))
+             (_ tail))
+           parts))
+        (apply #'concat (nreverse parts))))))
+
 (defun nnus-render-format-guide
     (guide style &optional collapsed-p frame)
   "Style daemon tree GUIDE string for STYLE and COLLAPSED-P on FRAME.
@@ -1034,17 +1077,7 @@ STYLE is `auto', `unicode', `ascii', or `compact'."
                     'unicode)
                 style))
          (g (if (stringp guide) guide ""))
-         (styled
-          (pcase eff
-            ('ascii
-             (let ((s (replace-regexp-in-string "├─" "+-" g t t)))
-               (setq s (replace-regexp-in-string "└─" "`-" s t t))
-               (replace-regexp-in-string "│" "|" s t t)))
-            ('compact
-             (let ((s (replace-regexp-in-string "├─" "├" g t t)))
-               (setq s (replace-regexp-in-string "└─" "└" s t t))
-               (replace-regexp-in-string "│ " "│" s t t)))
-            (_ g))))
+         (styled (nnus-render--format-guide-prefix g eff)))
     (if collapsed-p
         (let ((fold (if (eq eff 'ascii) "[+] " "▸ ")))
           (concat styled fold))
@@ -1157,7 +1190,14 @@ Uses Emacs built-in `color-blend' on graphic frames when
               (setq tinted t))))))
     (unless tinted
       (dolist (sp specs)
-        (set-face-attribute (nth 0 sp) nil :background 'unspecified)))
+        (set-face-attribute (nth 0 sp) nil :background 'unspecified))
+      ;; Keep GUI focus highlight background-only when tinting is off.
+      (when (display-graphic-p)
+        (let ((hl-bg (face-background 'highlight nil t)))
+          (when (and (stringp hl-bg)
+                     (not (string-prefix-p "unspecified" hl-bg)))
+            (set-face-attribute
+             'nnus-summary-current nil :background hl-bg)))))
     (nnus-render-clear-caches)
     tinted))
 

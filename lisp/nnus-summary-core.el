@@ -100,10 +100,11 @@ column for each of the four status slots."
          (nnus-util-set-choice sym val '(compact fixed)))
   :group 'nnus-summary)
 
-(defcustom nnus-summary-entry-padding 0.2
-  "Vertical outer breathing space around Summary entries on GUI.
-Measured as a multiple of line height (`0' to `2.0').  Disabled
-automatically on TTY frames where rows stay strictly integer lines."
+(defcustom nnus-summary-entry-padding 0.5
+  "Vertical separator height between Summary entries on GUI frames.
+Measured as a multiple of line height (`0' to `2.0'), inserted once
+between adjacent threads or flat entries.  Disabled automatically on
+TTY frames where rows stay strictly integer lines."
   :type 'number
   :set (lambda (sym val)
          (nnus-util-set-number-range sym val 0 2.0))
@@ -1652,45 +1653,83 @@ visible even on multi-line layouts or at the bottom of the snapshot."
          (graphic-p (display-graphic-p
                      (and (window-live-p win) (window-frame win))))
          (ep nnus-summary-entry-padding)
-         (ip nnus-summary-thread-inner-padding))
+         (ip nnus-summary-thread-inner-padding)
+         ;; Include a small rounding cushion (~1 px on 15-19 px fonts)
+         ;; so GUI sub-line separators never overflow `window-body-height'.
+         (ep-eff (if (and graphic-p (numberp ep) (> ep 0))
+                     (+ ep 0.06)
+                   0.0))
+         (ip-eff (if (and graphic-p (numberp ip) (> ip 0))
+                     (+ ip 0.06)
+                   0.0)))
     (if (= s-len 0)
         (cons 0 0)
-      (let* ((t-rel (max 0 (min (1- s-len) (- target-index s-start))))
-             (lo (max 0 (min t-rel (- view-start s-start))))
-             (budget (max 1.0 (float avail-lines)))
-             (used 0.0)
-             (i lo))
-        ;; Sum heights from `lo' through `t-rel'.
-        (while (<= i t-rel)
-          (setq used (+ used (nnus-summary-format-row-height
-                              s-rows i layout graphic-p ep ip))
-                i (1+ i)))
-        ;; Advance `lo' if `t-rel' would overflow the viewport.
-        (while (and (< lo t-rel) (> used budget))
-          (setq used (- used (nnus-summary-format-row-height
-                              s-rows lo layout graphic-p ep ip))
-                lo (1+ lo)))
-        ;; Pack forward below `t-rel'.
-        (let ((hi (1+ t-rel))
-              (done nil))
-          (while (and (< hi s-len) (not done))
-            (let ((h (nnus-summary-format-row-height
-                      s-rows hi layout graphic-p ep ip)))
-              (if (<= (+ used h) budget)
-                  (setq used (+ used h)
-                        hi (1+ hi))
-                (setq done t))))
-          ;; At snapshot bottom, backfill upward while budget remains.
-          (when (= hi s-len)
-            (let ((back-done nil))
-              (while (and (> lo 0) (not back-done))
-                (let ((h (nnus-summary-format-row-height
-                          s-rows (1- lo) layout graphic-p ep ip)))
-                  (if (<= (+ used h) budget)
-                      (setq used (+ used h)
-                            lo (1- lo))
-                    (setq back-done t))))))
-          (cons lo hi))))))
+      (cl-labels
+          ((base-h (k)
+             (let* ((r (aref s-rows k))
+                    (d (aref r 1))
+                    (col (/= (logand (aref r 2)
+                                     nnus-tflag-collapsed)
+                             0)))
+               (pcase layout
+                 ('two-line 2.0)
+                 ('single-line 1.0)
+                 (_ (if (and (= d 0) (not col)) 2.0 1.0)))))
+           (gap-h (k)
+             (if (and (eq layout 'thread)
+                      (> (aref (aref s-rows k) 1) 0))
+                 ip-eff
+               ep-eff)))
+        (let* ((t-rel (max 0 (min (1- s-len) (- target-index s-start))))
+               (lo (max 0 (min t-rel (- view-start s-start))))
+               (budget (max 1.0 (float avail-lines)))
+               (used (base-h lo))
+               (i (1+ lo)))
+          ;; Sum heights from `lo' through `t-rel'.
+          (while (<= i t-rel)
+            (setq used (+ used (gap-h i) (base-h i))
+                  i (1+ i)))
+          ;; Advance `lo' if `t-rel' would overflow the viewport.
+          (while (and (< lo t-rel) (> used budget))
+            (setq used (- used (base-h lo) (gap-h (1+ lo)))
+                  lo (1+ lo)))
+          ;; Pack forward below `t-rel'.
+          (let ((hi (1+ t-rel))
+                (done nil))
+            (while (and (< hi s-len) (not done))
+              (let ((h (+ (gap-h hi) (base-h hi))))
+                (if (<= (+ used h) budget)
+                    (setq used (+ used h)
+                          hi (1+ hi))
+                  (setq done t))))
+            ;; At snapshot bottom, backfill upward while budget remains.
+            (when (= hi s-len)
+              (let ((back-done nil))
+                (while (and (> lo 0) (not back-done))
+                  (let ((h (+ (base-h (1- lo)) (gap-h lo))))
+                    (if (<= (+ used h) budget)
+                        (setq used (+ used h)
+                              lo (1- lo))
+                      (setq back-done t))))))
+            (cons lo hi)))))))
+
+(defun nnus-summary-core--avail-visual-lines (page-h blines)
+  "Return available visual line budget for PAGE-H minus BLINES.
+On graphic frames when PAGE-H matches the live window height, uses
+exact pixel height divided by `frame-char-height' (with a small
+safety margin) so the viewport fills the window without overflowing."
+  (let* ((win (get-buffer-window (current-buffer) t))
+         (frame (and (window-live-p win) (window-frame win)))
+         (base (max 2 (- (max 4 page-h) blines))))
+    (if (and frame (display-graphic-p frame)
+             (eql page-h (nnus-summary-page-height)))
+        (let* ((ch (max 1 (frame-char-height frame)))
+               (px (window-body-height win t))
+               (chrome (if nnus-ui-use-header-line 0 2))
+               (exact (- (/ (float px) (float ch))
+                         chrome blines 0.1)))
+          (max 2.0 exact))
+      base)))
 
 (defun nnus-summary-apply-slice
     (slice view-start page-h target-index)
@@ -1713,7 +1752,8 @@ four-argument signature for external tests and differential harnesses."
       (setf (nnus-summary-s-search-like-fallback st)
             (and (plist-get slice :like-fallback) t)))
     (let* ((blines (nnus-summary-core--estimate-banner-lines))
-           (avail (max 2 (- (max 4 page-h) blines)))
+           (avail (nnus-summary-core--avail-visual-lines
+                   page-h blines))
            (bounds (nnus-summary-core--pack-slice-bounds
                     s-rows s-start view-start avail target-index))
            (rel-beg (car bounds))
@@ -1884,7 +1924,7 @@ the corresponding `view.window' RPC parameters."
                   (max 0 (- clamped (max 0 (1- vis-n)))))
                  (t nnus-summary-start-index))))
              (desired-end (min total (+ desired-start
-                                        (max vis-n 1))))
+                                        (max vis-n page-h 1))))
              (cached (nnus-summary--cache-find
                       nnus-summary-snap desired-start desired-end
                       clamped)))

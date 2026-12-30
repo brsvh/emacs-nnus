@@ -637,9 +637,9 @@ With numeric prefix ARG, move backward by ARG logical articles."
   "Jump to the last article in the Summary snapshot."
   (interactive)
   (when (> nnus-summary-total 0)
-    (let ((vis-n (nnus-summary-visible-count)))
+    (let ((page-h (nnus-summary-page-height)))
       (nnus-summary-show-index
-       (1- nnus-summary-total) (max 0 (1- vis-n))))))
+       (1- nnus-summary-total) (max 0 (1- page-h))))))
 
 (defun nnus-summary-next-unread-subject (&optional n)
   "Move point to the Nth next unread subject without selecting it."
@@ -2427,6 +2427,8 @@ With prefix argument SECONDARY, open with
   "Major mode for viewing anchored threaded article summaries."
   (buffer-disable-undo)
   (setq-local truncate-lines t)
+  (setq-local scroll-margin 0)
+  (setq-local scroll-conservatively 101)
   (setq-local cursor-type 'bar)
   (nnus-render-activate-theme-sync)
   (nnus-summary-sync-header-line)

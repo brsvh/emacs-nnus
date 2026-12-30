@@ -34,7 +34,7 @@ slots, a priority-filtered two-zone header-line, an active reading gutter,
 deep thread-tree compression, and soft-wrapped diagnostic banners.  Added
 `nnus-summary-flat-style` (`'two-line` default, or `'single-line`),
 `nnus-summary-slot-align` (`'compact` default, or `'fixed`),
-`nnus-summary-entry-padding` (default `0.2` on graphic frames, disabled
+`nnus-summary-entry-padding` (default `0.5` on graphic frames, disabled
 on TTY), `nnus-summary-thread-inner-padding` (default `0`),
 `nnus-summary-user-addresses`, `nnus-summary-date-style` (`'smart`,
 `'relative`, `'iso`, `'custom`), `nnus-summary-author-style`,

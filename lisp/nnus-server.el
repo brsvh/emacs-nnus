@@ -262,17 +262,15 @@ server to persistent."
 
 ;;;; `*nnus-server*' two-phase block widget
 
-(defun nnus-server--state-glyph (state gtbl)
-  "Return pre-cached status glyph string for server STATE from GTBL."
-  (nnus-render-glyph
-   (pcase state
-     ("opened" 'server-open)
-     ("opening" 'server-opening)
-     ("offline" 'server-offline)
-     ("denied" 'server-denied)
-     ("error" 'server-error)
-     (_ 'server-closed))
-   gtbl))
+(defun nnus-server--state-glyph-key (state)
+  "Return glyph key symbol for server STATE."
+  (pcase state
+    ("opened" 'server-open)
+    ("opening" 'server-opening)
+    ("offline" 'server-offline)
+    ("denied" 'server-denied)
+    ("error" 'server-error)
+    (_ 'server-closed)))
 
 (defun nnus-server--rows-layout (_widget width)
   "Lay out server rows as plain text and span descriptors for WIDTH."
@@ -298,7 +296,10 @@ server to persistent."
                  (groups (nnus-server--row-groups row))
                  (caps (nnus-server--caps-summary
                         (nnus-server--row-caps row)))
-                 (glyph (nnus-server--state-glyph state gtbl))
+                 (gkey (nnus-server--state-glyph-key state))
+                 (glyph (nnus-render-glyph gkey gtbl))
+                 (st-face (nnus-server--state-face state))
+                 (g-face (nnus-render-glyph-face st-face gkey))
                  (lead (format " %s " glyph))
                  (kind-s (format "{%s}" kind))
                  (prefix (format "%s%-7s (%-6s) " lead kind-s state))
@@ -318,6 +319,8 @@ server to persistent."
                                       fit-name))))
                         ?\s))
                  (line (concat prefix pad1 fit-name pad2 fit-meta "\n"))
+                 (g-beg (1+ offset))
+                 (g-end (+ g-beg (length glyph)))
                  (state-beg (+ offset (length lead) 8))
                  (state-end (+ state-beg (length state) 2))
                  (name-beg (+ offset (length prefix) (length pad1)))
@@ -327,7 +330,7 @@ server to persistent."
             (push line parts)
             (push (vector offset state-beg state-end
                           name-beg name-end meta-beg line-end
-                          sid (nnus-server--state-face state))
+                          sid st-face g-beg g-end g-face)
                   spans)
             (setq offset line-end)))
         (setq nnus-server--pending-spans (nreverse spans))
@@ -347,9 +350,14 @@ server to persistent."
             (mt-beg (+ from (aref sp 5)))
             (end (+ from (aref sp 6)))
             (sid (aref sp 7))
-            (st-face (aref sp 8)))
+            (st-face (aref sp 8))
+            (g-beg (+ from (aref sp 9)))
+            (g-end (+ from (aref sp 10)))
+            (g-face (aref sp 11)))
         (put-text-property beg (1+ beg) 'nnus-sid sid)
         (put-text-property beg st-beg 'face 'nnus-server-meta)
+        (when (< g-beg g-end)
+          (put-text-property g-beg g-end 'face g-face))
         (put-text-property st-beg st-end 'face st-face)
         (put-text-property nm-beg nm-end 'face 'nnus-server-name)
         (put-text-property nm-beg nm-end 'mouse-face 'highlight)

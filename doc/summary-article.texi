@@ -36,7 +36,7 @@ search views open in @code{flat}), @code{nnus-summary-flat-style}
 (default @code{two-line} cards, or @code{single-line}),
 @code{nnus-summary-slot-align} (default @code{compact} right-packed
 @code{2ch} slots, or @code{fixed}),
-@code{nnus-summary-entry-padding} (default @code{0.2} on graphic
+@code{nnus-summary-entry-padding} (default @code{0.5} on graphic
 frames, disabled on terminals),
 @code{nnus-summary-thread-inner-padding} (default @code{0}),
 @code{nnus-summary-user-addresses} (enabling outgoing recipient

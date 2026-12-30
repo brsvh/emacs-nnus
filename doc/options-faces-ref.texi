@@ -339,13 +339,13 @@ Default: @code{next-unread}.  Group: @code{nnus-summary}.
 @end defopt
 
 @defopt nnus-summary-entry-padding
-Vertical spacing in line-height units inserted between top-level
-entries or thread groups in @samp{*nnus-summary*} on graphical frames.
-Text terminals always disable fractional padding.  Must be a number
-between @code{0} and @code{2.0}; out-of-range values signal
-@code{user-error} via @code{:set}.
+Vertical separator height in line-height units inserted once between
+adjacent thread groups or flat entries in @samp{*nnus-summary*} on
+graphical frames.  Text terminals always disable fractional padding.
+Must be a number between @code{0} and @code{2.0}; out-of-range values
+signal @code{user-error} via @code{:set}.
 
-Default: @code{0.2}.  Type: number (@code{0..2.0}).  Group:
+Default: @code{0.5}.  Type: number (@code{0..2.0}).  Group:
 @code{nnus-summary}.
 @end defopt
 
@@ -905,9 +905,9 @@ Inherits @code{success}.  Opened servers in @samp{*nnus-server*}.
 @end defvr
 
 @defvr Face nnus-summary-active
-Inherits @code{nnus-surface-card} on graphic frames and @code{default}
-on terminals.  Subtle highlight on the Summary row currently displayed
-in @samp{*nnus-article*}.
+Background-only tint face on graphic frames; preserves underlying
+text foreground and font attributes.  Subtle highlight on the Summary
+row currently displayed in @samp{*nnus-article*}.
 @end defvr
 
 @defvr Face nnus-summary-active-bar
@@ -972,9 +972,10 @@ warning banners in @samp{*nnus-summary*}.
 @end defvr
 
 @defvr Face nnus-summary-current
-Inherits @code{nnus-surface-card} on graphic frames and
-@code{highlight} on terminals.  Surface face highlighting the focused
-logical entry in @samp{*nnus-summary*}.
+Background-only surface face on graphic frames (preserving underlying
+foreground, weight, slant, and font family) and inherits
+@code{highlight} on terminals.  Highlights the focused logical entry
+in @samp{*nnus-summary*}.
 @end defvr
 
 @defvr Face nnus-summary-date
@@ -1085,9 +1086,9 @@ Inherits @code{shadow}.  Thread tree guide characters in
 @end defvr
 
 @defvr Face nnus-summary-undated
-Inherits @code{nnus-surface-card} on graphic frames and @code{default}
-on terminals.  Subtle highlight on Summary entries missing a valid
-date.
+Background-only tint face on graphic frames; preserves underlying
+text foreground and font attributes.  Subtle highlight on Summary
+entries missing a valid date.
 @end defvr
 
 @defvr Face nnus-summary-unread
@@ -1096,8 +1097,9 @@ Inherits @code{bold}.  Unread article subjects in
 @end defvr
 
 @defvr Face nnus-surface-card
-Inherits @code{default}.  Subtle card surface face optionally tinted
-on graphic frames via @code{nnus-ui-surface-tint}.
+Background-only card surface face optionally tinted on graphic frames
+via @code{nnus-ui-surface-tint} without overriding foreground or font
+attributes.
 @end defvr
 
 @defvr Face nnus-surface-separator

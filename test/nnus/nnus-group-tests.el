@@ -734,5 +734,50 @@
         (when (get-buffer nnus-group-buffer-name)
           (kill-buffer nnus-group-buffer-name))))))
 
+(ert-deftest nnus-group-nerd-icons-preserves-font-family-p ()
+  "Verify `*nnus-group*' keeps Nerd Font `:family' on glyph spans."
+  (nnus-render-clear-caches)
+  (let* ((orig-alist display-buffer-alist)
+         (nnus-window--saved-config nil)
+         (nnus-ui-glyph-style 'nerd-icons)
+         (nnus-group-columns 'modern)
+         (rows (list (vector 1 3 5 2 20 "comp.lang.lisp" "y" 0
+                             nil 0 "Lisp"))))
+    (cl-letf (((symbol-function 'nnus-render-effective-glyph-style)
+               (lambda (&optional _) 'nerd-icons))
+              ((symbol-function 'require)
+               (lambda (_feat &optional _file _noerror) t))
+              ((symbol-function 'nerd-icons-mdicon)
+               (lambda (name &rest _)
+                 (propertize
+                  (if (equal name "nf-md-star") "S" "N")
+                  'face '(:family "Symbols Nerd Font Mono"))))
+              ((symbol-function 'nnus-ipc-ensure-connection)
+               (lambda () 'fake))
+              ((symbol-function 'nnus-ipc-connected-p) (lambda () t))
+              ((symbol-function 'nnus-ipc-call)
+               (nnus-group-test--fake-call rows))
+              ((symbol-function 'nnus-agent-sync-state) #'ignore))
+      (unwind-protect
+          (let ((buf (nnus-group-open t)))
+            (with-current-buffer buf
+              (goto-char (point-min))
+              ;; Ticked mark at col 0 preserves Nerd Font `:family'.
+              (should (equal (get-text-property (point) 'face)
+                             '(nnus-group-ticked
+                               (:family "Symbols Nerd Font Mono"))))
+              ;; Protocol badge preserves Nerd Font `:family'.
+              (let ((pos (search-forward "N comp.lang.lisp")))
+                (should pos)
+                (should
+                 (equal (get-text-property
+                         (- pos (length "N comp.lang.lisp")) 'face)
+                        '(nnus-group-protocol
+                          (:family "Symbols Nerd Font Mono")))))))
+        (nnus-render-clear-caches)
+        (setq display-buffer-alist orig-alist)
+        (when (get-buffer nnus-group-buffer-name)
+          (kill-buffer nnus-group-buffer-name))))))
+
 (provide 'nnus-group-tests)
 ;;; nnus-group-tests.el ends here

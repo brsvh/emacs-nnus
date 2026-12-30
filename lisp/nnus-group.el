@@ -300,16 +300,14 @@ currently equals EXPECTED."
   ["0" "1" "2" "3" "4" "5" "6" "7" "8" "9"]
   "Pre-allocated digit strings for group levels 0..9.")
 
-(defun nnus-group--protocol-glyph (kind gtbl)
-  "Return pre-cached protocol badge string for group KIND from GTBL."
-  (nnus-render-glyph
-   (pcase kind
-     (0 'proto-nntp)
-     (1 'proto-mail)
-     (2 'proto-feed)
-     (3 'proto-search)
-     (_ 'proto-local))
-   gtbl))
+(defun nnus-group--protocol-glyph-key (kind)
+  "Return glyph key symbol for group KIND."
+  (pcase kind
+    (0 'proto-nntp)
+    (1 'proto-mail)
+    (2 'proto-feed)
+    (3 'proto-search)
+    (_ 'proto-local)))
 
 (defun nnus-group-build-row-entry
     (row metrics process-marks offset &optional pad topic-owner)
@@ -334,10 +332,14 @@ TOPIC-OWNER is the owning topic ID.  Returns `(LINE . SPAN)'."
                         (and (listp nnus-group-columns)
                              (memq 'kind nnus-group-columns))))
          (gtbl (and show-kind (nnus-render-glyph-table)))
+         (kind-key (and show-kind
+                        (nnus-group--protocol-glyph-key kind)))
          (kind-str (if show-kind
-                       (concat (nnus-group--protocol-glyph kind gtbl)
-                               " ")
+                       (concat (nnus-render-glyph kind-key gtbl) " ")
                      ""))
+         (kind-face (and kind-key
+                         (nnus-render-glyph-face
+                          'nnus-group-protocol kind-key)))
          (col-span (plist-get metrics :name-max))
          (name-max (max 6 (- col-span pad-len)))
          (lvl-str (if (and (<= 0 level) (<= level 9))
@@ -348,9 +350,14 @@ TOPIC-OWNER is the owning topic ID.  Returns `(LINE . SPAN)'."
                          (if classic-p "*"
                            (nnus-render-glyph 'ticked)))
                         (t " ")))
-         (mark-face (cond (proc-p 'nnus-group-process)
-                          ((> ticked 0) 'nnus-group-ticked)
-                          (t nil)))
+         (mark-face
+          (cond (proc-p 'nnus-group-process)
+                ((> ticked 0)
+                 (if classic-p
+                     'nnus-group-ticked
+                   (nnus-render-glyph-face
+                    'nnus-group-ticked 'ticked)))
+                (t nil)))
          (cnt-str (if classic-p
                       (format " %6d:  " unread)
                     (format " %6d  " unread)))
@@ -386,7 +393,7 @@ TOPIC-OWNER is the owning topic ID.  Returns `(LINE . SPAN)'."
     (cons line
           (vector 'group offset prefix-end cnt-end kind-end name-end
                   line-end gid topic-owner mark-face cnt-face
-                  (nnus-group--name-face row) has-desc))))
+                  (nnus-group--name-face row) has-desc kind-face))))
 
 (defun nnus-group--apply-spans (from spans)
   "Apply layout SPANS directly to current buffer starting at FROM."
@@ -403,7 +410,8 @@ TOPIC-OWNER is the owning topic ID.  Returns `(LINE . SPAN)'."
               (mark-face (aref sp 9))
               (cnt-face (aref sp 10))
               (name-face (aref sp 11))
-              (has-desc (aref sp 12)))
+              (has-desc (aref sp 12))
+              (kind-face (and (> (length sp) 13) (aref sp 13))))
           (put-text-property beg (1+ beg) 'nnus-gid gid)
           (when owner
             (put-text-property beg (1+ beg) 'nnus-topic-owner owner))
@@ -415,8 +423,12 @@ TOPIC-OWNER is the owning topic ID.  Returns `(LINE . SPAN)'."
             (put-text-property beg pref-end 'face 'nnus-group-level))
           (put-text-property pref-end cnt-end 'face cnt-face)
           (when (< cnt-end kind-end)
-            (put-text-property cnt-end kind-end
-                               'face 'nnus-group-protocol))
+            (let ((glyph-end (max cnt-end (1- kind-end))))
+              (when (< cnt-end glyph-end)
+                (put-text-property cnt-end glyph-end 'face
+                                   (or kind-face 'nnus-group-protocol)))
+              (put-text-property glyph-end kind-end
+                                 'face 'nnus-group-protocol)))
           (put-text-property kind-end name-end 'face name-face)
           (put-text-property kind-end name-end 'mouse-face 'highlight)
           (put-text-property kind-end name-end 'follow-link t)

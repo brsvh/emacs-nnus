@@ -308,29 +308,28 @@ the resolved glyph style."
 STYLE selects guide glyph preset and ASCII-P forces ASCII fallback.
 Applies loose-thread dashed glyphs and collapses deep subtrees as
 `│ …[N]├─ ' when wider than MAX-W."
-  (let* ((base (nnus-render-format-guide guide style nil))
+  (let* ((eff-style (if (or (null style) (eq style 'auto))
+                        (if ascii-p 'ascii 'unicode)
+                      style))
+         (base (nnus-render-format-guide guide eff-style nil))
          (loose-mask (logior nnus-tflag-subject-fallback
                              nnus-tflag-cycle-broken
                              nnus-tflag-refs-inconsistent
                              nnus-tflag-provisional-parent))
          (loose-p (/= (logand tflags loose-mask) 0))
+         (last-p (/= (logand tflags nnus-tflag-last-child) 0))
          (styled
           (if (and loose-p (not (string-empty-p base)))
-              (if ascii-p
-                  (replace-regexp-in-string
-                   "[+`]-" (if (/= (logand tflags
-                                           nnus-tflag-last-child)
-                                   0)
-                               "`~"
-                             ":~")
-                   base t t)
-                (replace-regexp-in-string
-                 "[├└]─" (if (/= (logand tflags
-                                         nnus-tflag-last-child)
-                                 0)
-                             "╰┈"
-                           "┆┈")
-                 base t t))
+              (pcase eff-style
+                ('ascii
+                 (replace-regexp-in-string
+                  "[+`]-\\'" (if last-p "`~" ":~") base t t))
+                ('compact
+                 (replace-regexp-in-string
+                  "[├└]\\'" (if last-p "╰" "┆") base t t))
+                (_
+                 (replace-regexp-in-string
+                  "[├└]─\\'" (if last-p "╰┈" "┆┈") base t t)))
             base))
          (out (if (or (string-empty-p styled)
                       (string-suffix-p " " styled))
@@ -338,13 +337,18 @@ Applies loose-thread dashed glyphs and collapses deep subtrees as
                 (concat styled " "))))
     (if (<= (string-width out) max-w)
         out
-      (let* ((last-p (/= (logand tflags nnus-tflag-last-child) 0))
-             (hidden (max 1 (- depth 2)))
-             (tail (cond
-                    (ascii-p (if last-p "`- " "+- "))
-                    (loose-p (if last-p "╰┈ " "┆┈ "))
-                    (t (if last-p "└─ " "├─ "))))
-             (pfx (if ascii-p
+      (let* ((hidden (max 1 (- depth 2)))
+             (tail (pcase eff-style
+                     ('ascii (if last-p "`- " "+- "))
+                     ('compact
+                      (cond
+                       (loose-p (if last-p "╰ " "┆ "))
+                       (t (if last-p "└ " "├ "))))
+                     (_
+                      (cond
+                       (loose-p (if last-p "╰┈ " "┆┈ "))
+                       (t (if last-p "└─ " "├─ "))))))
+             (pfx (if (eq eff-style 'ascii)
                       (format "| ..[%d]%s" hidden tail)
                     (format "│ …[%d]%s" hidden tail))))
         (if (<= (string-width pfx) max-w)
@@ -354,7 +358,7 @@ Applies loose-thread dashed glyphs and collapses deep subtrees as
 (defun nnus-summary-format--author-display (row recips ctx ascii-p)
   "Format author display string for ROW with RECIPS, CTX, and ASCII-P.
 Handles `→ To/Newsgroups' for self-authored or archive messages and
-`» › ᶜ ≡' recipient relationship prefixes."
+`» › c ≈' recipient relationship prefixes."
   (let* ((raw-from (nnus-summary-format--sanitize (aref row 6)))
          (astyle (plist-get ctx :author-style))
          (uaddrs (plist-get ctx :user-addresses))
@@ -384,9 +388,9 @@ Handles `→ To/Newsgroups' for self-authored or archive messages and
                   (if ascii-p ">> " "» ")))
                ((and uaddrs
                      (nnus-summary-format--addr-match-p cc uaddrs))
-                (if ascii-p "c " "ᶜ "))
+                "c ")
                ((and (stringp list-id) (not (string-empty-p list-id)))
-                (if ascii-p "= " "≡ "))
+                (if ascii-p "= " "≈ "))
                (t ""))))
         (concat rel base))))))
 
@@ -1118,10 +1122,13 @@ CTX supplies viewport context and LEADING-W sets the left gutter."
 ;;;; Padding, Banners, and Public Entry Points
 
 (defun nnus-summary-format--emit-pad-line (b height)
-  "Emit a standalone GUI vertical padding line of HEIGHT into B."
+  "Emit a standalone GUI vertical separator line of HEIGHT into B.
+Uses face `:height' so sub-line heights below `1.0' render faithfully
+without being clamped to a full line height."
   (when (and (numberp height) (> height 0))
     (nnus-summary-format--emit
-     b "\n" (list 'line-height height 'read-only t 'front-sticky t))))
+     b "\n" (list 'face (list :height height)
+                  'read-only t 'front-sticky t))))
 
 (defun nnus-summary-format--emit-banners (b banners width)
   "Emit soft-wrapped BANNERS into builder B within WIDTH columns.
@@ -1192,10 +1199,11 @@ Wraps text within WIDTH columns."
     (rows idx layout graphic-p entry-pad inner-pad)
   "Return visual line height of logical row IDX in ROWS.
 Pure O(1) arithmetic supporting bidirectional line-budget packing.
-LAYOUT is `thread', `two-line', or `single-line'.  TTY (`graphic-p'
-nil) always yields integer line heights with zero padding."
-  (let* ((n (length rows))
-         (row (aref rows idx))
+LAYOUT is `thread', `two-line', or `single-line'.  Row 0 has no
+leading separator; subsequent rows add a single inter-entry or
+intra-thread separator on graphic frames.  TTY (`graphic-p' nil)
+always yields integer line heights with zero padding."
+  (let* ((row (aref rows idx))
          (depth (aref row 1))
          (collapsed (/= (logand (aref row 2) nnus-tflag-collapsed) 0))
          (ep (if (and graphic-p (numberp entry-pad) (> entry-pad 0))
@@ -1203,42 +1211,34 @@ nil) always yields integer line heights with zero padding."
                0))
          (ip (if (and graphic-p (numberp inner-pad) (> inner-pad 0))
                  inner-pad
-               0)))
+               0))
+         (sep (if (= idx 0)
+                  0
+                (if (and (eq layout 'thread) (> depth 0)) ip ep))))
     (pcase layout
-      ('two-line (+ 2 (* 2 ep)))
-      ('single-line (+ 1 (* 2 ep)))
+      ('two-line (+ 2 sep))
+      ('single-line (+ 1 sep))
       (_
-       (let* ((base (if (and (= depth 0) (not collapsed)) 2 1))
-              (top-p (if (= depth 0) ep ip))
-              (end-p (or (= idx (1- n))
-                         (= (aref (aref rows (1+ idx)) 1) 0)))
-              (bot-p (if end-p ep 0)))
-         (+ base top-p bot-p))))))
+       (let ((base (if (and (= depth 0) (not collapsed)) 2 1)))
+         (+ base sep))))))
 
 (defun nnus-summary-format--emit-one-entry
     (b rows idx gidx ctx leading-w)
   "Emit row IDX of ROWS (global GIDX) with padding into builder B.
 CTX supplies layout context and LEADING-W sets leading column width.
 Returns span vector `[BEG END INTERACT CONTENT-COL VIS-H LINES]'."
-  (let* ((n (length rows))
-         (row (aref rows idx))
+  (let* ((row (aref rows idx))
          (depth (aref row 1))
          (layout (plist-get ctx :layout))
          (graphic-p (plist-get ctx :graphic-p))
-         (ep (or (plist-get ctx :entry-padding) 0.2))
+         (ep (or (plist-get ctx :entry-padding) 0.5))
          (ip (or (plist-get ctx :inner-padding) 0))
          (vis-h (nnus-summary-format-row-height
                  rows idx layout graphic-p ep ip))
          (beg (nth 2 b))
-         (top-pad (when graphic-p
-                    (if (and (eq layout 'thread) (> depth 0)) ip ep)))
-         (bot-pad (when graphic-p
-                    (if (eq layout 'thread)
-                        (when (or (= idx (1- n))
-                                  (= (aref (aref rows (1+ idx)) 1) 0))
-                          ep)
-                      ep))))
-    (nnus-summary-format--emit-pad-line b top-pad)
+         (sep-pad (when (and graphic-p (> idx 0))
+                    (if (and (eq layout 'thread) (> depth 0)) ip ep))))
+    (nnus-summary-format--emit-pad-line b sep-pad)
     (let ((res (pcase layout
                  ('two-line
                   (nnus-summary-format--format-entry-two-line
@@ -1249,7 +1249,6 @@ Returns span vector `[BEG END INTERACT CONTENT-COL VIS-H LINES]'."
                  (_
                   (nnus-summary-format--format-entry-thread
                    b row idx gidx ctx leading-w)))))
-      (nnus-summary-format--emit-pad-line b bot-pad)
       (vector beg (nth 2 b) (car res) (+ 3 leading-w)
               vis-h (cdr res)))))
 
@@ -1281,8 +1280,7 @@ Returns span vector `[BEG END INTERACT CONTENT-COL VIS-H LINES]'."
   "Return `(PROPPED-STRING . REL-SPAN)' for IDX in ROWS using CACHE.
 GIDX is the global snapshot index; CTX supplies layout context and
 LEADING-W sets the left gutter width."
-  (let* ((n (length rows))
-         (row (aref rows idx))
+  (let* ((row (aref rows idx))
          (layout (plist-get ctx :layout))
          (aid (aref row 0))
          (depth (aref row 1))
@@ -1290,14 +1288,13 @@ LEADING-W sets the left gutter width."
          (mflags (aref row 3))
          (xflags (nnus-summary-format--row-xflags row))
          (active-p (eql aid (plist-get ctx :active-aid)))
-         (end-p (or (= idx (1- n))
-                    (= (aref (aref rows (1+ idx)) 1) 0)))
+         (first-p (= idx 0))
          (collapsed (/= (logand tflags nnus-tflag-collapsed) 0))
          (tmeta (when (and (eq layout 'thread) (or (= depth 0) collapsed))
                   (nnus-summary-format--thread-meta-at ctx idx)))
          (ckey (when (hash-table-p cache)
                  (list aid gidx mflags tflags xflags active-p
-                       end-p leading-w tmeta)))
+                       first-p leading-w tmeta)))
          (hit (and ckey (gethash ckey cache))))
     (or hit
         (let* ((rb (nnus-summary-format--make-builder))

@@ -664,5 +664,44 @@
                             nnus-browse-buffer-name))
           (when (get-buffer name) (kill-buffer name)))))))
 
+(ert-deftest nnus-server-nerd-icons-preserves-font-family-p ()
+  "Verify `*nnus-server*' keeps Nerd Font `:family' on status icons."
+  (nnus-render-clear-caches)
+  (let ((orig-alist display-buffer-alist)
+        (nnus-window--saved-config nil)
+        (nnus-ui-glyph-style 'nerd-icons))
+    (cl-letf (((symbol-function 'nnus-render-effective-glyph-style)
+               (lambda (&optional _) 'nerd-icons))
+              ((symbol-function 'require)
+               (lambda (_feat &optional _file _noerror) t))
+              ((symbol-function 'nerd-icons-mdicon)
+               (lambda (_name &rest _)
+                 (propertize "O"
+                             'face '(:family "Symbols Nerd Font Mono"))))
+              ((symbol-function 'nnus-ipc-ensure-connection)
+               (lambda () 'fake))
+              ((symbol-function 'nnus-ipc-connected-p) (lambda () t))
+              ((symbol-function 'nnus-ipc-call)
+               (lambda (method &optional _params _blob _timeout)
+                 (pcase method
+                   ("server.list"
+                    (cons (list :rows
+                                [[1 "local" "local" "opened"
+                                    2 nil nil nil]])
+                          ""))
+                   (_ (cons nil ""))))))
+      (unwind-protect
+          (let ((sbuf (nnus-group-enter-server-mode)))
+            (with-current-buffer sbuf
+              (goto-char (point-min))
+              ;; Status icon at col 1 preserves `:family' and face.
+              (should (equal (get-text-property (1+ (point)) 'face)
+                             '(nnus-server-opened
+                               (:family "Symbols Nerd Font Mono"))))))
+        (nnus-render-clear-caches)
+        (setq display-buffer-alist orig-alist)
+        (when (get-buffer nnus-server-buffer-name)
+          (kill-buffer nnus-server-buffer-name))))))
+
 (provide 'nnus-server-tests)
 ;;; nnus-server-tests.el ends here

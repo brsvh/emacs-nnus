@@ -120,7 +120,7 @@
   :group 'nnus-faces)
 
 (defface nnus-surface-card
-  '((t :inherit default))
+  '((t))
   "Subtle card surface face optionally tinted on graphic frames."
   :group 'nnus-faces)
 
@@ -347,14 +347,13 @@
   :group 'nnus-faces)
 
 (defface nnus-summary-current
-  '((((type graphic)) :inherit nnus-surface-card)
+  '((((type graphic)))
     (t :inherit highlight))
   "Surface face highlighting the focused logical entry in Summary."
   :group 'nnus-faces)
 
 (defface nnus-summary-active
-  '((((type graphic)) :inherit nnus-surface-card)
-    (t :inherit default))
+  '((t))
   "Subtle face highlighting the row currently shown in Article."
   :group 'nnus-faces)
 
@@ -364,8 +363,7 @@
   :group 'nnus-faces)
 
 (defface nnus-summary-undated
-  '((((type graphic)) :inherit nnus-surface-card)
-    (t :inherit default))
+  '((t))
   "Subtle face highlighting Summary entries missing a valid date."
   :group 'nnus-faces)
 

@@ -1638,6 +1638,113 @@
       (let ((res2 (nnus-summary-format-viewport ctx-wide)))
         (should (string-match-p "Hello" (plist-get res2 :text)))))))
 
+(ert-deftest nnus-summary-format-padding-and-guide-alignment-p ()
+  "Verify GUI single sub-line separators and parent-aligned guides."
+  (let* ((r0 (vector 1 0 0 1 1766000000 10 "Richard"
+                     "Build CVS" 0 0 2048 0))
+         (r1 (vector 2 1 0 1 1766000060 10 "Eli"
+                     "Re: Build CVS" 0 0 1024 0))
+         (r2 (vector 3 2 nnus-tflag-last-child 1 1766000120 10
+                     "Stefan" "Re: Build CVS" 0 0 1024 0))
+         (r3 (vector 4 0 0 1 1766000180 10 "Matt"
+                     "Second thread" 0 0 512 0))
+         (rows (vector r0 r1 r2 r3))
+         (guides ["" "├─" "│ └─" ""])
+         (ctx (list :layout 'thread
+                    :rows rows
+                    :guides guides
+                    :width 80
+                    :gstyle 'unicode
+                    :guide-style 'unicode
+                    :slot-align 'compact
+                    :graphic-p t
+                    :entry-padding 0.5
+                    :inner-padding 0
+                    :server-kind "nntp"
+                    :group-kind 0
+                    :active-aid nil
+                    :banners nil
+                    :empty-notice nil
+                    :now 1766000500
+                    :thread-meta (vector [3 3 0] nil nil [1 1 0])
+                    :labels nil :recipients nil :revisions nil
+                    :updated nil :rsv nil :user-addresses nil))
+         (res (nnus-summary-format-viewport ctx))
+         (txt (plist-get res :text))
+         (spans (plist-get res :row-spans))
+         (lines (split-string txt "\n" nil)))
+    ;; Row 0 starts immediately with no leading blank separator; no
+    ;; trailing separator after row 3; exactly 1 separator between
+    ;; thread 1 (r0..r2) and thread 2 (r3), using face `:height 0.5'.
+    (should-not (string-empty-p (nth 0 lines)))
+    (should (= (aref (aref spans 0) 4) 2))
+    (should (= (aref (aref spans 1) 4) 1))
+    (should (= (aref (aref spans 2) 4) 1))
+    (should (= (aref (aref spans 3) 4) 2.5))
+    (let ((sep-pos (aref (aref spans 3) 0)))
+      (should (equal (aref txt sep-pos) ?\n))
+      (should (equal (get-text-property sep-pos 'face txt)
+                     '(:height 0.5)))
+      (should-not (get-text-property sep-pos 'line-height txt)))
+    ;; Depth-2 `└' aligns directly beneath depth-1 author `Eli' (+3).
+    (let ((l-r1 (nth 2 lines))
+          (l-r2 (nth 3 lines)))
+      (should (string-match-p "├─ Eli" l-r1))
+      (should (string-match-p "│  └─ Stefan" l-r2))
+      (should (= (+ (string-match "├─ " l-r1) 3)
+                 (string-match "└─ " l-r2))))
+    ;; Compact guide style uses 2-col steps so `└' aligns at +2.
+    (let* ((cctx (append (list :guide-style 'compact) ctx))
+           (cres (nnus-summary-format-viewport cctx))
+           (clines (split-string (plist-get cres :text) "\n" nil)))
+      (should (string-match-p "├ Eli" (nth 2 clines)))
+      (should (string-match-p "│ └ Stefan" (nth 3 clines)))
+      (should (= (+ (string-match "├ " (nth 2 clines)) 2)
+                 (string-match "└ " (nth 3 clines)))))
+    ;; Flat `two-line' emits single inter-card separator (0 before r0).
+    (let* ((fctx (append (list :layout 'two-line) ctx))
+           (fres (nnus-summary-format-viewport fctx))
+           (fspans (plist-get fres :row-spans)))
+      (should (= (aref (aref fspans 0) 4) 2))
+      (should (= (aref (aref fspans 1) 4) 2.5))
+      (should (= (aref (aref fspans 3) 4) 2.5)))))
+
+(ert-deftest nnus-summary-show-index-requests-full-page-cache-p ()
+  "Verify scrolling from sparse rows into dense rows requests `page-h'."
+  (let ((buf (get-buffer-create "*nnus-sum-cache-test*"))
+        (row [1000 0 0 1 1 1 "A" "S" 0 0 100 0])
+        (fetched nil))
+    (unwind-protect
+        (with-current-buffer buf
+          (nnus-summary-mode)
+          (setq nnus-summary-view 7
+                nnus-summary-snap 1
+                nnus-summary-total 100
+                nnus-summary-start-index 0
+                nnus-summary-anchor-index 5
+                nnus-summary-anchor-aid 1005
+                nnus-summary-rows (make-vector 8 row))
+          ;; Cache only covers 0..14 (short tail for a 25-line window).
+          (nnus-summary--cache-put
+           (list :snap 1 :start 0 :end 14 :total 100
+                 :rows (make-vector 14 row)))
+          (cl-letf (((symbol-function 'nnus-summary-page-height)
+                     (lambda () 25))
+                    ((symbol-function 'nnus-summary-fetch-and-cache)
+                     (lambda (&rest args)
+                       (setq fetched args)
+                       (list :snap 1 :start 5 :end 55 :total 100
+                             :index 10 :anchor 1010
+                             :rows (make-vector 50 row))))
+                    ((symbol-function 'nnus-summary-apply-slice)
+                     #'ignore))
+            ;; Stepping to index 10 needs up to 5+25=30 > 14, so it
+            ;; must miss the short cache tail and fetch a fresh slice.
+            (nnus-summary-show-index 10 5)
+            (should fetched)))
+      (when (buffer-live-p buf)
+        (kill-buffer buf)))))
+
 (ert-deftest nnus-summary-live-daemon-projections-p ()
   "End-to-end 12-column Summary projections against live `nnusd'."
   (let* ((nnusd (nnus-test-find-nnusd))
