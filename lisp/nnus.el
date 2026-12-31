@@ -31,11 +31,12 @@
 ;;
 ;; This library loads the subsystem modules (`nnus-group',
 ;; `nnus-group-format', `nnus-summary', `nnus-summary-format',
-;; `nnus-article', `nnus-mime', `nnus-server', `nnus-topic',
-;; `nnus-agent', `nnus-search', `nnus-ipc', `nnus-window',
-;; `nnus-render', `nnus-faces', `nnus-util'), registers the global
-;; `nnus-user-agent' mail user agent, and provides `nnus',
-;; `nnus-check-env', `nnus-ping', and `nnus-version'.
+;; `nnus-article', `nnus-article-format', `nnus-article-html',
+;; `nnus-mime', `nnus-server', `nnus-topic', `nnus-agent',
+;; `nnus-search', `nnus-ipc', `nnus-window', `nnus-render',
+;; `nnus-faces', `nnus-util'), registers the global `nnus-user-agent'
+;; mail user agent, and provides `nnus', `nnus-check-env', `nnus-ping',
+;; and `nnus-version'.
 
 ;;; Code:
 

@@ -77,11 +77,28 @@ window-configuration restore.
 @kbd{X m}), clickable buttons, direct saving, async external viewers,
 and @file{tmpfs} @acronym{HTML} browsing.
 
+@item nnus-article-format.el
+@cindex nnus-article-format.el
+Pure functional Article layout engine rendering aligned header cards,
+boring-header suppression, suspicious-header warnings, soft-wrapped
+attachment pills, graphic prose measure limits, tiered vertical quote
+bars, full-band diffs and code blocks, soft-wrapped banners, and
+adaptive two-zone Article header-line specifications.
+
+@item nnus-article-html.el
+@cindex nnus-article-html.el
+Three-tier @acronym{HTML} rendering router (@code{webkit}, @code{shr},
+@code{text}, and @code{source}), theme-derived dynamic @acronym{CSS}
+generation with a per-article light-paper toggle, remote-image privacy
+banners, and deterministic embedded @code{xwidget-webkit} lifecycle
+cleanup.
+
 @item nnus-article.el
 @cindex nnus-article.el
 Flat top-level TextUI block-widget reader (@samp{*nnus-article*}),
-soft prose wrapping, verbatim diff and code blocks, declarative
-washing toggles (@kbd{W *}), and Summary key delegation.
+delegating layout to @file{nnus-article-format.el} and @acronym{HTML}
+routing to @file{nnus-article-html.el}, declarative washing toggles
+(@kbd{W *}), and Summary key delegation.
 
 @item nnus-summary-format.el
 @cindex nnus-summary-format.el

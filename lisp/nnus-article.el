@@ -34,6 +34,8 @@
 (require 'button)
 (require 'cl-lib)
 (require 'diff-mode)
+(require 'nnus-article-format)
+(require 'nnus-article-html)
 (require 'nnus-faces)
 (require 'nnus-ipc)
 (require 'nnus-mime)
@@ -120,12 +122,124 @@
   (set-default sym val))
 
 (defcustom nnus-article-visible-headers
-  '("Subject" "From" "To" "Cc" "Newsgroups" "Date")
+  '("From" "To" "Cc" "Newsgroups" "Reply-To" "Followup-To"
+    "Mail-Followup-To" "Subject" "Date" "X-Nnus-Feed-Link")
   "Ordered list of RFC 5322 header fields shown in standard mode.
 Headers appear in this order when `nnus-article-verbose-headers' is
 nil.  Using `nnus-summary-toggle-header' shows all headers."
   :type '(repeat string)
   :set #'nnus-article--set-visible-headers
+  :group 'nnus-article)
+
+(defun nnus-article--set-boring-headers (sym val)
+  "Validate and set `nnus-article-boring-headers' SYM to VAL."
+  (let ((allowed '(empty reply-to followup-to)))
+    (unless (and (listp val)
+                 (cl-every (lambda (x) (memq x allowed)) val))
+      (user-error "%s entries must be among %S (got %S)"
+                  sym allowed val)))
+  (set-default sym val))
+
+(defcustom nnus-article-boring-headers
+  '(empty reply-to followup-to)
+  "Redundant header categories hidden automatically in standard mode.
+`empty' hides headers with empty values, `reply-to' hides a Reply-To
+identical to From, and `followup-to' hides a Followup-To identical
+to Newsgroups.  Ignored when displaying all headers."
+  :type '(repeat (choice (const :tag "Empty values" empty)
+                         (const :tag "Duplicate Reply-To" reply-to)
+                         (const :tag "Duplicate Followup-To"
+                                followup-to)))
+  :set #'nnus-article--set-boring-headers
+  :group 'nnus-article)
+
+(defcustom nnus-article-show-header-attachments t
+  "When non-nil, show clickable attachment pills below the headers.
+Applies automatically when an article has attachments or feed
+enclosures; `W M h' still toggles the pill bar per article."
+  :type 'boolean
+  :group 'nnus-article)
+
+(defun nnus-article--set-max-prose-width (sym val)
+  "Validate and set `nnus-article-max-prose-width' SYM to VAL."
+  (unless (or (null val)
+              (and (integerp val) (>= val 40) (<= val 200)))
+    (user-error
+     "%s must be nil or an integer between 40 and 200 (got %S)"
+     sym val))
+  (set-default sym val))
+
+(defcustom nnus-article-max-prose-width 92
+  "Maximum soft-wrap column width for prose on graphic frames.
+Leaves breathing room on the right in wide windows while keeping
+text left-aligned.  Set to nil for full window width; ignored on
+TTY frames."
+  :type '(choice (const :tag "Full window width" nil)
+                 integer)
+  :set #'nnus-article--set-max-prose-width
+  :group 'nnus-article)
+
+(defcustom nnus-article-quote-bar t
+  "When non-nil, render GUI quote prefixes as tiered vertical bars.
+On text terminals, quoted passages always retain ASCII `>' markers."
+  :type 'boolean
+  :group 'nnus-article)
+
+(defcustom nnus-article-html-renderer 'auto
+  "Preferred renderer for `text/html' article parts.
+`auto' prefers sibling plain text when present, uses embedded
+`xwidget-webkit' for rich HTML on graphic frames, and uses `shr' or
+plain text for simple HTML.  `webkit', `shr', and `text' request
+those renderers with automatic fallback when unavailable."
+  :type '(choice (const :tag "Automatic three-tier routing" auto)
+                 (const :tag "Embedded xwidget-webkit" webkit)
+                 (const :tag "Built-in shr" shr)
+                 (const :tag "Daemon plain text" text))
+  :set (lambda (sym val)
+         (nnus-util-set-choice sym val '(auto webkit shr text)))
+  :group 'nnus-article)
+
+(defcustom nnus-article-xwidget-max-height-ratio 0.72
+  "Maximum embedded HTML widget height as a fraction of window height.
+Short HTML documents shrink to fit with zero internal scrollbar;
+longer documents cap at this ratio so `SPC' and `DEL' scroll them
+smoothly before paging the buffer."
+  :type 'number
+  :set (lambda (sym val)
+         (nnus-util-set-number-range sym val 0.35 0.95))
+  :group 'nnus-article)
+
+(defcustom nnus-article-block-remote-images t
+  "Remote image privacy policy for rendered HTML parts.
+When t (the default), block remote images across all backends and
+display a privacy banner with one-key `W D W' per-article override.
+When `feed-only-allow', permit non-tracking remote images on Web
+Feeds while blocking other backends.  When nil, allow non-tracking
+remote images by default.  Tracking pixels are always stripped."
+  :type '(choice (const :tag "Block across all backends" t)
+                 (const :tag "Allow on Web Feeds only"
+                        feed-only-allow)
+                 (const :tag "Allow non-tracking remote images" nil))
+  :set (lambda (sym val)
+         (nnus-util-set-choice sym val '(t nil feed-only-allow)))
+  :group 'nnus-article)
+
+(defcustom nnus-article-html-dark-mode 'theme
+  "Default background styling for embedded HTML under dark themes.
+`theme' injects live dark colors derived from the active Emacs
+theme.  `paper' defaults to a high-contrast light paper background
+for marketing newsletters.  Per-article toggling is always available."
+  :type '(choice (const :tag "Match active Emacs theme" theme)
+                 (const :tag "Light paper background" paper))
+  :set (lambda (sym val)
+         (nnus-util-set-choice sym val '(theme paper)))
+  :group 'nnus-article)
+
+(defcustom nnus-article-suspicious-header-check t
+  "When non-nil, warn on spoofed display names, Bidi overrides, or IDN.
+Inspects visible headers and displays a soft-wrapped warning banner
+beneath the header card when suspicious patterns are detected."
+  :type 'boolean
   :group 'nnus-article)
 
 (defcustom nnus-article-header-style 'card
@@ -191,6 +305,10 @@ Called with `(SUMMARY-HINT AID-HINT)' and returns a plist with keys
   "\\([[:alnum:]._%+-]+@[[:alnum:].-]+\\.[[:alpha:]]\\{2,\\}\\)"
   "Regexp matching email addresses buttonized in article headers.")
 
+(defvar nnus-article--mid-regexp
+  "<\\([^ \t\n\r<>@]+@[^ \t\n\r<>@]+\\)>"
+  "Regexp matching `<id@host>' Message-ID references in article text.")
+
 (defvar nnus-article--emphasis-regexp
   (concat
    "\\(?:\\`\\|[ \t\n(\\[\"']\\)"
@@ -237,8 +355,18 @@ Called with `(SUMMARY-HINT AID-HINT)' and returns a plist with keys
   (headers nil)
   (parts nil)
   (urls nil)
-  (request-seq 0)
-  (pending-header-spans nil))
+  (thread-info nil)
+  (xref nil)
+  (fetched-remote nil)
+  (revisions nil)
+  (html-renderer nil)
+  (html-paper-p nil)
+  (remote-images-override nil)
+  (html-embeds nil)
+  (layout-meta nil)
+  (last-width nil)
+  (resize-timer nil)
+  (request-seq 0))
 
 (defvar-local nnus-article--doc nil
   "Buffer-local `nnus-article-state' struct for `*nnus-article*'.")
@@ -303,6 +431,52 @@ Called with `(SUMMARY-HINT AID-HINT)' and returns a plist with keys
   'action #'nnus-article--url-action
   'help-echo "RET or mouse-2: browse URL; u: copy URL")
 
+(defun nnus-article--mid-action (button)
+  "Refer to the Message-ID stored on BUTTON via the Summary buffer."
+  (let ((mid (button-get button 'nnus-mid))
+        (sum (nnus-article--summary-buffer)))
+    (unless (and (stringp mid) (not (string-empty-p mid)))
+      (user-error "No Message-ID on button"))
+    (unless (buffer-live-p sum)
+      (user-error "No summary buffer"))
+    (with-current-buffer sum
+      (nnus-summary-refer-article mid))))
+
+(define-button-type 'nnus-article-mid
+  'face 'nnus-article-mid-button
+  'follow-link t
+  'action #'nnus-article--mid-action
+  'help-echo "RET or mouse-2: fetch referenced article")
+
+(defun nnus-article--action-btn-run (button)
+  "Dispatch inline toolbar or banner action stored on BUTTON."
+  (let ((act (or (button-get button 'nnus-html-action)
+                 (button-get button 'nnus-banner-action)))
+        (doc (nnus-article--doc)))
+    (pcase act
+      ((or 'webkit 'shr 'text)
+       (setf (nnus-article--s-html-renderer doc) act)
+       (when (eq (plist-get (nnus-article--s-wash doc) :html_source) t)
+         (nnus-article-wash-html -1))
+       (nnus-article-refresh (current-buffer) t))
+      ('source
+       (setf (nnus-article--s-html-renderer doc) 'source)
+       (unless (eq (plist-get (nnus-article--s-wash doc) :html_source) t)
+         (nnus-article-wash-html 1)))
+      ('ext (nnus-article-browse-html-article))
+      ('paper (nnus-article-toggle-html-paper))
+      ('load-images (nnus-article-show-images))
+      ('repair-multipart (nnus-article-repair-multipart))
+      ('decode-charset (call-interactively #'nnus-article-decode-charset))
+      ('expand-xwidget
+       (nnus-article-html-toggle-expand
+        (current-buffer) (button-get button 'nnus-part-id))))))
+
+(define-button-type 'nnus-article-action
+  'follow-link t
+  'action #'nnus-article--action-btn-run
+  'help-echo "RET or mouse-2: run article view action")
+
 (defun nnus-article--fold-action (button)
   "Toggle collapsed state for the part referenced by BUTTON."
   (let ((part-id (button-get button 'nnus-part-id)))
@@ -365,6 +539,30 @@ When MAKE-BUTTONS is non-nil, wrap matches in `nnus-article-url'."
                               :type 'nnus-article-url
                               'nnus-url url)))))))
 
+(defun nnus-article--buttonize-mids (from to &optional header-only-refs)
+  "Turn `<id@host>' references in FROM..TO into referral buttons.
+When HEADER-ONLY-REFS is non-nil, only buttonize lines belonging to
+`References:', `In-Reply-To:', or `Message-ID:' headers so sender
+email addresses in `From:'/`To:' stay distinct."
+  (save-excursion
+    (goto-char from)
+    (while (re-search-forward nnus-article--mid-regexp to t)
+      (let* ((beg (match-beginning 0))
+             (end (match-end 0))
+             (mid (buffer-substring-no-properties beg end))
+             (ok (or (not header-only-refs)
+                     (save-excursion
+                       (beginning-of-line)
+                       (let ((case-fold-search t))
+                         (looking-at-p
+                          "[ \t]*\\(?:References\\|In-Reply-To\\|Message-ID\\):"))))))
+        (when (and ok (> end beg)
+                   (not (button-at beg))
+                   (not (button-at (1- end))))
+          (make-text-button beg end
+                            :type 'nnus-article-mid
+                            'nnus-mid mid))))))
+
 (defun nnus-article--apply-emphasis (from to)
   "Highlight `*bold*', `/italic/', and `_underline_' inside FROM..TO."
   (save-excursion
@@ -407,145 +605,139 @@ When MAKE-BUTTONS is non-nil, wrap matches in `nnus-article-url'."
 
 ;;;; Top-level flat TextUI custom block widgets
 
-(defun nnus-article--header-face-for (name)
-  "Return the semantic value face for RFC 5322 header NAME."
-  (pcase (downcase name)
-    ("subject" 'nnus-article-header-subject)
-    ("from" 'nnus-article-header-from)
-    (_ 'nnus-article-header-value)))
+(defun nnus-article--buttonize-link-headers (from to)
+  "Buttonize URLs in feed and archive headers within FROM..TO."
+  (save-excursion
+    (goto-char from)
+    (let ((case-fold-search t))
+      (while (< (point) to)
+        (let ((bol (point))
+              (eol (min to (line-end-position))))
+          (when (looking-at-p
+                 "[ \t]*\\(?:X-Nnus-Feed-Link\\|Archived-At\\|List-Archive\\):")
+            (nnus-article--buttonize-urls bol eol t))
+          (forward-line 1))))))
 
-(defun nnus-article--order-headers (headers)
-  "Order and filter HEADERS according to `nnus-article-visible-headers'.
-When `headers-mode' is `all' or `nnus-article-visible-headers' is nil,
-return HEADERS unchanged."
-  (let ((doc (nnus-article--doc)))
-    (if (or (eq (nnus-article--s-headers-mode doc) 'all)
-            (nnus-article--s-raw-mode doc)
-            (null nnus-article-visible-headers))
-        headers
-      (let ((by-key (make-hash-table :test 'equal))
-            (ordered nil))
-        (dolist (pair headers)
-          (let* ((name (if (vectorp pair) (aref pair 0) (car pair)))
-                 (k (downcase (or name ""))))
-            (puthash k (append (gethash k by-key) (list pair)) by-key)))
-        (dolist (want nnus-article-visible-headers)
-          (dolist (pair (gethash (downcase want) by-key))
-            (push pair ordered)))
-        (if ordered (nreverse ordered) headers)))))
+(defun nnus-article--put-layout-meta (key val)
+  "Store layout metadata VAL under KEY on the active article state."
+  (let* ((doc (nnus-article--doc))
+         (tbl (or (nnus-article--s-layout-meta doc)
+                  (setf (nnus-article--s-layout-meta doc)
+                        (make-hash-table :test 'equal)))))
+    (puthash key val tbl)))
+
+(defun nnus-article--get-layout-meta (key)
+  "Retrieve layout metadata for KEY from the active article state."
+  (let ((tbl (nnus-article--s-layout-meta (nnus-article--doc))))
+    (and (hash-table-p tbl) (gethash key tbl))))
 
 (defun nnus-article--headers-layout (widget width)
   "Format RFC 5322 headers for WIDGET wrapped to WIDTH columns."
-  (let* ((raw-headers (widget-get widget :headers))
-         (headers (nnus-article--order-headers raw-headers))
-         (status (widget-get widget :status))
-         (col (max 24 (or width 72)))
-         (style nnus-article-header-style)
-         (chunks nil)
-         (spans nil)
-         (off 0))
-    (setf (nnus-article--s-pending-header-spans (nnus-article--doc)) nil)
-    (dolist (pair headers)
-      (let* ((name (if (vectorp pair) (aref pair 0) (car pair)))
-             (raw-val (if (vectorp pair) (aref pair 1) (cdr pair)))
-             (val (if (and (nnus-article--s-date-user-p (nnus-article--doc))
-                           (integerp (nnus-article--s-date-epoch (nnus-article--doc)))
-                           (equal (downcase name) "date"))
-                      (format-time-string
-                       nnus-article-date-user-format
-                       (seconds-to-time (nnus-article--s-date-epoch (nnus-article--doc))))
-                    raw-val))
-             (prefix (concat name ": "))
-             (wrapped (nnus-wrap-text (concat prefix val) col "  "))
-             (line (concat wrapped "\n"))
-             (len (length line))
-             (nlen (length prefix)))
-        (push (list off (+ off nlen) (+ off len)
-                    (nnus-article--header-face-for name))
-              spans)
-        (push line chunks)
-        (setq off (+ off len))))
-    (when (and (stringp status) (not (string-empty-p status)))
-      (let ((sline (concat (nnus-wrap-text status col) "\n")))
-        (push (list off off (+ off (length sline))
-                    'nnus-article-notice)
-              spans)
-        (push sline chunks)
-        (setq off (+ off (length sline)))))
-    (when (> off 0)
-      (if (memq style '(card compact))
-          (let* ((rule-ch (if (eq (nnus-render-effective-glyph-style)
-                                  'ascii)
-                              ?- ?─))
-                 (rule (concat (make-string (min col 72) rule-ch) "\n")))
-            (push (list off off (+ off (length rule))
-                        'nnus-surface-separator)
-                  spans)
-            (push rule chunks)
-            (setq off (+ off (length rule))))
-        (push "\n" chunks)
-        (setq off (1+ off))))
-    (setf (nnus-article--s-pending-header-spans (nnus-article--doc)) (nreverse spans))
-    (apply #'concat (nreverse chunks))))
+  (let* ((doc (nnus-article--doc))
+         (headers (widget-get widget :headers))
+         (sctx (nnus-article--summary-context
+                nnus-article--summary nnus-article--aid))
+         (parts (nnus-article--s-parts doc))
+         (enc-cnt (cl-count-if
+                   (lambda (p)
+                     (let ((m (or (plist-get p :mime) "")))
+                       (or (string-prefix-p "audio/" m)
+                           (string-prefix-p "video/" m))))
+                   parts))
+         (ctx-line
+          (nnus-article-format-context-line
+           (list :thread (nnus-article--s-thread-info doc)
+                 :xref (nnus-article--s-xref doc)
+                 :server-kind (plist-get sctx :server-kind)
+                 :group-name (plist-get sctx :group-name)
+                 :enclosures enc-cnt
+                 :revisions (nnus-article--s-revisions doc)
+                 :fetched-remote (nnus-article--s-fetched-remote doc)
+                 :gstyle (nnus-render-effective-glyph-style))))
+         (res
+          (nnus-article-format-headers
+           (list :headers headers
+                 :width (max 24 (or width 72))
+                 :style nnus-article-header-style
+                 :all-p (or (eq (nnus-article--s-headers-mode doc) 'all)
+                            (nnus-article--s-raw-mode doc))
+                 :highlight-p nnus-article--highlight-headers
+                 :date-user-p (nnus-article--s-date-user-p doc)
+                 :date-epoch (nnus-article--s-date-epoch doc)
+                 :date-user-format nnus-article-date-user-format
+                 :visible-headers nnus-article-visible-headers
+                 :boring-headers nnus-article-boring-headers
+                 :context-line ctx-line
+                 :gstyle (nnus-render-effective-glyph-style)
+                 :graphic-p (display-graphic-p)))))
+    (nnus-article--put-layout-meta 'headers (plist-get res :header-end))
+    (plist-get res :text)))
 
 (defun nnus-article--headers-attach (widget from to)
-  "Attach header block WIDGET to FROM..TO and apply semantic faces."
+  "Attach header block WIDGET to FROM..TO and wire header buttons."
   (nnus-window-block-attach widget from to)
-  (let ((inhibit-read-only t)
-        (buffer-undo-list t)
-        (card-p (eq nnus-article-header-style 'card)))
+  (let* ((inhibit-read-only t)
+         (buffer-undo-list t)
+         (hdr-end (min to (+ from (or (nnus-article--get-layout-meta
+                                       'headers)
+                                      (- to from))))))
     (add-text-properties from to '(read-only t front-sticky t))
-    (dolist (sp (nnus-article--s-pending-header-spans (nnus-article--doc)))
-      (let ((p0 (+ from (nth 0 sp)))
-            (pn (+ from (nth 1 sp)))
-            (p1 (+ from (nth 2 sp)))
-            (vface (nth 3 sp)))
-        (cond
-         ((memq vface '(nnus-article-notice nnus-surface-separator))
-          (put-text-property p0 p1 'face vface))
-         (nnus-article--highlight-headers
-          (when (< p0 pn)
-            (put-text-property p0 pn 'face 'nnus-article-header-name))
-          (when (< pn p1)
-            (put-text-property pn p1 'face vface))
-          (when card-p
-            (add-face-text-property
-             p0 p1 'nnus-article-header-card t)))
-         (t
-          (put-text-property p0 p1 'face 'default)))))
+    (nnus-article--buttonize-link-headers from hdr-end)
+    (nnus-article--buttonize-mids from hdr-end t)
     (when (nnus-article--s-buttonize-headers (nnus-article--doc))
-      (nnus-article--buttonize-urls from to t)
-      (nnus-article--buttonize-emails from to))
-    (setf (nnus-article--s-pending-header-spans (nnus-article--doc)) nil)))
+      (nnus-article--buttonize-urls from hdr-end t)
+      (nnus-article--buttonize-emails from hdr-end))))
 
 (define-widget 'nnus-article-headers 'default
   "Top-level block widget rendering RFC 5322 article headers."
   :textui-layout #'nnus-article--headers-layout
   :textui-attach #'nnus-article--headers-attach)
 
-(defun nnus-article--header-attachments-layout (widget _width)
-  "Format clickable attachment summary pill buttons for WIDGET."
-  (let ((atts (widget-get widget :attachments))
-        (chunks (list "Attachments:"))
-        (spans nil)
-        (off (length "Attachments:")))
-    (setf (nnus-article--s-pending-att-spans (nnus-article--doc)) nil)
-    (dolist (part atts)
-      (let* ((pid (or (plist-get part :id) 0))
-             (name (or (plist-get part :name)
-                       (plist-get part :mime)
-                       "part"))
-             (bytes (or (plist-get part :bytes) 0))
-             (btn (format "[#%d %s (%s)]"
-                          pid name (nnus-article--format-size bytes))))
-        (push " " chunks)
-        (setq off (1+ off))
-        (push (list off (+ off (length btn)) pid) spans)
-        (push btn chunks)
-        (setq off (+ off (length btn)))))
-    (push "\n\n" chunks)
-    (setf (nnus-article--s-pending-att-spans (nnus-article--doc)) (nreverse spans))
-    (apply #'concat (nreverse chunks))))
+(defun nnus-article--banner-layout (widget width)
+  "Format soft-wrapped banner WIDGET within WIDTH columns."
+  (let* ((txt (or (widget-get widget :text) ""))
+         (res (nnus-article-format-banner
+               (or (widget-get widget :kind) 'warning)
+               txt
+               (max 24 (or width 72))
+               (nnus-render-effective-glyph-style)
+               (display-graphic-p)
+               (widget-get widget :actions))))
+    (nnus-article--put-layout-meta
+     (cons 'banner txt) (plist-get res :buttons))
+    (plist-get res :text)))
+
+(defun nnus-article--banner-attach (widget from to)
+  "Attach soft-wrapped banner WIDGET to FROM..TO and wire actions."
+  (nnus-window-block-attach widget from to)
+  (let ((inhibit-read-only t)
+        (buffer-undo-list t)
+        (txt (or (widget-get widget :text) "")))
+    (add-text-properties from to '(read-only t front-sticky t))
+    (dolist (btn (nnus-article--get-layout-meta (cons 'banner txt)))
+      (let ((p0 (+ from (nth 0 btn)))
+            (p1 (+ from (nth 1 btn)))
+            (prop (nth 2 btn))
+            (val (nth 3 btn)))
+        (when (< p0 p1)
+          (make-text-button p0 p1
+                            :type 'nnus-article-action
+                            prop val))))))
+
+(define-widget 'nnus-article-banner 'default
+  "Top-level block widget for soft-wrapped notice and warning banners."
+  :textui-layout #'nnus-article--banner-layout
+  :textui-attach #'nnus-article--banner-attach)
+
+(defun nnus-article--header-attachments-layout (widget width)
+  "Format clickable attachment summary pill buttons for WIDGET at WIDTH."
+  (let* ((atts (widget-get widget :attachments))
+         (res (nnus-article-format-attachment-pills
+               atts (max 24 (or width 72))
+               (nnus-render-effective-glyph-style)
+               (display-graphic-p))))
+    (nnus-article--put-layout-meta 'att-pills (plist-get res :spans))
+    (plist-get res :text)))
 
 (defun nnus-article--header-attachments-attach (widget from to)
   "Attach header attachment summary WIDGET to FROM..TO."
@@ -553,110 +745,70 @@ return HEADERS unchanged."
   (let ((inhibit-read-only t)
         (buffer-undo-list t))
     (add-text-properties from to '(read-only t front-sticky t))
-    (put-text-property from to 'face 'nnus-article-attachment)
-    (dolist (sp (nnus-article--s-pending-att-spans (nnus-article--doc)))
+    (dolist (sp (nnus-article--get-layout-meta 'att-pills))
       (let ((p0 (+ from (nth 0 sp)))
             (p1 (+ from (nth 1 sp)))
             (pid (nth 2 sp)))
         (when (< p0 p1)
           (make-text-button p0 p1
                             :type 'nnus-article-part-jump
-                            'nnus-jump-part-id pid))))
-    (setf (nnus-article--s-pending-att-spans (nnus-article--doc)) nil)))
+                            'nnus-jump-part-id pid))))))
 
 (define-widget 'nnus-article-header-attachments 'default
   "Top-level block widget listing attachment jump buttons in header."
   :textui-layout #'nnus-article--header-attachments-layout
   :textui-attach #'nnus-article--header-attachments-attach)
 
-(defun nnus-article--quote-face (depth)
-  "Return the quote face corresponding to nesting DEPTH."
-  (cond
-   ((or (null depth) (<= depth 1)) 'nnus-article-quote-1)
-   ((= depth 2) 'nnus-article-quote-2)
-   (t 'nnus-article-quote-3)))
-
-(defun nnus-article--part-face (kind depth)
-  "Return the body face for decoded part KIND and quote DEPTH."
-  (pcase kind
-    ("quote" (if nnus-article--highlight-citation
-                 (nnus-article--quote-face depth)
-               'default))
-    ("signature" (if nnus-article--highlight-signature
-                     'nnus-article-signature
-                   'default))
-    ("html-text" (if nnus-article-proportional-fonts
-                     'nnus-article-html-proportional
-                   'default))
-    ("code" 'nnus-article-code)
-    ("notice" 'nnus-article-notice)
-    ("attachment" 'nnus-article-attachment)
-    (_ 'default)))
-
-(defun nnus-article--fold-label (part)
-  "Return the collapsed summary banner string for PART."
-  (let ((kind (plist-get part :kind))
-        (lines (or (plist-get part :lines) 0))
-        (bytes (or (plist-get part :bytes) 0))
-        (mime (or (plist-get part :mime) "text/plain")))
-    (if (equal kind "quote")
-        (format "[+%d quoted lines, RET to expand]\n" lines)
-      (format "[+%d KiB %s (%d lines), RET to expand]\n"
-              (max 1 (/ (+ bytes 1023) 1024)) mime lines))))
-
 (defun nnus-article--prose-layout (widget width)
   "Soft-wrap prose, quote, or signature WIDGET to WIDTH columns."
-  (let* ((part (widget-get widget :part))
-         (kind (plist-get part :kind))
-         (collapsed (plist-get part :collapsed))
-         (collapsible (plist-get part :collapsible))
-         (text (or (plist-get part :text) ""))
-         (col (max 20 (1- (or width 72)))))
-    (if collapsed
-        (nnus-article--fold-label part)
-      (let* ((prefix (if (equal kind "quote") 'quote nil))
-             (wrapped (nnus-wrap-text text col prefix))
-             (head (if (and collapsible
-                            (nnus-article--s-buttonize-body (nnus-article--doc)))
-                       "[- fold]\n"
-                     "")))
-        (concat head wrapped
-                (if (string-suffix-p "\n" wrapped) "" "\n"))))))
+  (let* ((doc (nnus-article--doc))
+         (part (widget-get widget :part))
+         (res (nnus-article-format-prose
+               part
+               (list :width (max 24 (or width 72))
+                     :max-prose-width nnus-article-max-prose-width
+                     :quote-bar nnus-article-quote-bar
+                     :gstyle (nnus-render-effective-glyph-style)
+                     :graphic-p (display-graphic-p)
+                     :highlight-citation nnus-article--highlight-citation
+                     :highlight-signature nnus-article--highlight-signature
+                     :proportional-fonts nnus-article-proportional-fonts
+                     :buttonize-body (nnus-article--s-buttonize-body doc)
+                     :attribution-author
+                     (widget-get widget :attribution-author)
+                     :next-is-quote (widget-get widget :next-is-quote)))))
+    (nnus-article--put-layout-meta
+     (cons 'prose (plist-get part :id)) res)
+    (plist-get res :text)))
 
 (defun nnus-article--prose-attach (widget from to)
-  "Attach prose block WIDGET to FROM..TO with faces and buttons."
+  "Attach prose block WIDGET to FROM..TO with fold, URL, and MID buttons."
   (nnus-window-block-attach widget from to)
   (let* ((inhibit-read-only t)
          (buffer-undo-list t)
+         (doc (nnus-article--doc))
          (part (widget-get widget :part))
          (pid (plist-get part :id))
-         (kind (plist-get part :kind))
-         (depth (plist-get part :depth))
+         (meta (nnus-article--get-layout-meta (cons 'prose pid)))
          (collapsed (plist-get part :collapsed))
-         (collapsible (plist-get part :collapsible))
-         (face (nnus-article--part-face kind depth)))
+         (fbeg (plist-get meta :fold-beg))
+         (fend (plist-get meta :fold-end))
+         (bstart (or (plist-get meta :body-start) 0)))
     (add-text-properties
      from to
      (list 'nnus-part-id pid 'read-only t 'front-sticky t))
-    (if collapsed
-        (let ((bend (max from (1- to))))
-          (put-text-property from to 'face 'nnus-article-fold)
-          (make-text-button from bend
-                            :type 'nnus-article-fold
-                            'nnus-part-id pid))
-      (let ((body-from from))
-        (when (and collapsible
-                   (nnus-article--s-buttonize-body (nnus-article--doc))
-                   (< (+ from 8) to))
-          (make-text-button from (+ from 8)
-                            :type 'nnus-article-fold
-                            'nnus-part-id pid)
-          (setq body-from (min to (+ from 9))))
+    (when (and (integerp fbeg) (integerp fend) (< fbeg fend))
+      (make-text-button (+ from fbeg) (min to (+ from fend))
+                        :type 'nnus-article-fold
+                        'nnus-part-id pid))
+    (unless collapsed
+      (let ((body-from (min to (+ from bstart))))
         (when (< body-from to)
-          (put-text-property body-from to 'face face)
           (nnus-article--buttonize-urls
-           body-from to (nnus-article--s-buttonize-body (nnus-article--doc)))
-          (when (nnus-article--s-emphasis-p (nnus-article--doc))
+           body-from to (nnus-article--s-buttonize-body doc))
+          (when (nnus-article--s-buttonize-body doc)
+            (nnus-article--buttonize-mids body-from to nil))
+          (when (nnus-article--s-emphasis-p doc)
             (nnus-article--apply-emphasis body-from to)))))))
 
 (define-widget 'nnus-article-prose 'default
@@ -664,50 +816,19 @@ return HEADERS unchanged."
   :textui-layout #'nnus-article--prose-layout
   :textui-attach #'nnus-article--prose-attach)
 
-(defun nnus-article--paint-diff-lines (from to)
-  "Highlight unified diff lines across FROM..TO within line budget."
-  (save-excursion
-    (goto-char from)
-    (let ((count 0)
-          (limit nnus-article-max-diff-fontify-lines))
-      (while (and (< (point) to) (< count limit))
-        (let* ((bol (point))
-               (eol (min to (line-end-position)))
-               (c (char-after bol))
-               (face
-                (cond
-                 ((or (looking-at-p "diff --git ")
-                      (looking-at-p "--- ")
-                      (looking-at-p "\\+\\+\\+ "))
-                  'diff-file-header)
-                 ((looking-at-p "index ")
-                  'diff-header)
-                 ((looking-at-p "@@ ")
-                  'diff-hunk-header)
-                 ((eq c ?+) 'diff-added)
-                 ((eq c ?-) 'diff-removed)
-                 (t 'nnus-article-code))))
-          (put-text-property bol eol 'face face))
-        (setq count (1+ count))
-        (forward-line 1))
-      (when (< (point) to)
-        (put-text-property (point) to 'face 'nnus-article-code)))))
-
 (defun nnus-article--verbatim-layout (widget width)
-  "Lay out verbatim diff, code, or raw WIDGET at column WIDTH.
-Unwrapped diffs and code stay verbatim; wrapped blocks wrap at WIDTH."
+  "Lay out verbatim diff, code, or raw WIDGET at column WIDTH."
   (let* ((part (widget-get widget :part))
-         (collapsed (plist-get part :collapsed))
-         (wrapped-p (plist-get part :code-wrapped))
-         (text (or (plist-get part :text) "")))
-    (cond
-     (collapsed (nnus-article--fold-label part))
-     (wrapped-p
-      (let ((w (nnus-wrap-text text (max 20 (1- (or width 72)))
-                               "↪ ")))
-        (concat w (if (string-suffix-p "\n" w) "" "\n"))))
-     (t
-      (concat text (if (string-suffix-p "\n" text) "" "\n"))))))
+         (res (nnus-article-format-verbatim
+               part
+               (list :width (max 24 (or width 72))
+                     :max-diff-fontify-lines
+                     nnus-article-max-diff-fontify-lines
+                     :gstyle (nnus-render-effective-glyph-style)
+                     :graphic-p (display-graphic-p)))))
+    (nnus-article--put-layout-meta
+     (cons 'verbatim (plist-get part :id)) res)
+    (plist-get res :text)))
 
 (defun nnus-article--verbatim-attach (widget from to)
   "Attach diff, code, or raw block WIDGET to FROM..TO."
@@ -716,52 +837,232 @@ Unwrapped diffs and code stay verbatim; wrapped blocks wrap at WIDTH."
          (buffer-undo-list t)
          (part (widget-get widget :part))
          (pid (plist-get part :id))
-         (kind (plist-get part :kind))
-         (collapsed (plist-get part :collapsed)))
+         (meta (nnus-article--get-layout-meta (cons 'verbatim pid)))
+         (fbeg (plist-get meta :fold-beg))
+         (fend (plist-get meta :fold-end)))
     (add-text-properties
      from to
      (list 'nnus-part-id pid 'read-only t 'front-sticky t))
-    (cond
-     (collapsed
-      (let ((bend (max from (1- to))))
-        (put-text-property from to 'face 'nnus-article-fold)
-        (make-text-button from bend
-                          :type 'nnus-article-fold
-                          'nnus-part-id pid)))
-     ((equal kind "diff")
-      (nnus-article--paint-diff-lines from to))
-     (t
-      (put-text-property from to 'face 'nnus-article-code)))))
+    (when (and (integerp fbeg) (integerp fend) (< fbeg fend))
+      (make-text-button (+ from fbeg) (min to (+ from fend))
+                        :type 'nnus-article-fold
+                        'nnus-part-id pid))))
 
 (define-widget 'nnus-article-verbatim 'default
   "Top-level block widget for raw diffs, code blocks, and raw source."
   :textui-layout #'nnus-article--verbatim-layout
   :textui-attach #'nnus-article--verbatim-attach)
 
-(defun nnus-article--format-size (bytes)
-  "Format integer BYTES as a concise human-readable byte string."
-  (let ((n (max 0 (or bytes 0))))
-    (cond
-     ((>= n (* 1024 1024)) (format "%.1f MiB" (/ (float n) 1048576.0)))
-     ((>= n 1024) (format "%.1f KiB" (/ (float n) 1024.0)))
-     (t (format "%d B" n)))))
+(defun nnus-article--effective-html-renderer (part &optional doc)
+  "Return effective HTML renderer symbol for PART using DOC overrides."
+  (let* ((st (or doc (nnus-article--doc)))
+         (pref (or (nnus-article--s-html-renderer st)
+                   nnus-article-html-renderer))
+         (raw-p (nnus-article--s-raw-mode st))
+         (hsrc-p (eq (plist-get (nnus-article--s-wash st) :html_source)
+                     t)))
+    (nnus-article-html-choose-renderer part pref raw-p hsrc-p)))
 
-(defun nnus-article--mime-button-label (part)
-  "Format the bracketed MIME button label string for PART."
-  (let* ((pid (or (plist-get part :id) 0))
-         (mime (or (plist-get part :mime) "application/octet-stream"))
-         (name (plist-get part :name))
-         (bytes (or (plist-get part :bytes) 0))
-         (size-s (nnus-article--format-size bytes)))
-    (if (and (stringp name) (not (string-empty-p name)))
-        (format "[%d. %s; %s (%s)]" pid mime name size-s)
-      (format "[%d. %s (%s)]" pid mime size-s))))
+(defun nnus-article--html-block-remote-p (&optional doc)
+  "Return non-nil when remote HTML images are blocked for DOC."
+  (let* ((st (or doc (nnus-article--doc)))
+         (sctx (nnus-article--summary-context
+                nnus-article--summary nnus-article--aid)))
+    (nnus-article-html-block-remote-p
+     nnus-article-block-remote-images
+     (plist-get sctx :server-kind)
+     (nnus-article--s-remote-images-override st))))
+
+(defun nnus-article--html-layout (widget width)
+  "Lay out hybrid HTML block WIDGET within WIDTH columns."
+  (let* ((doc (nnus-article--doc))
+         (part (widget-get widget :part))
+         (pid (plist-get part :id))
+         (w (max 24 (or width 72)))
+         (gstyle (nnus-render-effective-glyph-style))
+         (graphic-p (display-graphic-p))
+         (eff (nnus-article--effective-html-renderer part doc))
+         (block-rem (nnus-article--html-block-remote-p doc))
+         (meta (plist-get part :html-meta))
+         (embed (cdr (assq pid (nnus-article--s-html-embeds doc))))
+         (bar (nnus-article-html-switcher-bar
+               (list :active eff
+                     :width w
+                     :gstyle gstyle
+                     :graphic-p graphic-p
+                     :webkit-ok (nnus-article-html-webkit-available-p)
+                     :shr-ok (nnus-article-html-shr-available-p)
+                     :dark-p (nnus-article-html-dark-frame-p)
+                     :paper-p (nnus-article--s-html-paper-p doc)
+                     :part-id pid)))
+         (priv (nnus-article-html-privacy-banner
+                meta block-rem w gstyle graphic-p))
+         (chunks nil)
+         (off 0)
+         (buttons nil)
+         (body-off nil)
+         (xw-anchor nil)
+         (xw-fbeg nil)
+         (xw-fend nil))
+    (let ((btxt (plist-get bar :text)))
+      (dolist (btn (plist-get bar :buttons))
+        (push (list (+ off (nth 0 btn)) (+ off (nth 1 btn))
+                    (nth 2 btn) (nth 3 btn))
+              buttons))
+      (push btxt chunks)
+      (setq off (+ off (length btxt))))
+    (when priv
+      (let ((ptxt (plist-get priv :text)))
+        (dolist (btn (plist-get priv :buttons))
+          (push (list (+ off (nth 0 btn)) (+ off (nth 1 btn))
+                      (nth 2 btn) (nth 3 btn))
+                buttons))
+        (push ptxt chunks)
+        (setq off (+ off (length ptxt)))))
+    (let ((gap (nnus-article-format-pad-line 0.18 graphic-p)))
+      (when (> (length gap) 0)
+        (push gap chunks)
+        (setq off (+ off (length gap)))))
+    (setq body-off off)
+    (cond
+     ((and (eq eff 'webkit) embed)
+      (let ((prefix (propertize " " 'face 'default
+                                'read-only t 'front-sticky t))
+            (anchor (propertize " " 'read-only t 'front-sticky t))
+            (nl (propertize "\n" 'read-only t 'front-sticky t))
+            (ft (propertize "  loading HTML..."
+                            'face 'nnus-ui-muted
+                            'read-only t 'front-sticky t)))
+        (push prefix chunks)
+        (setq off (+ off (length prefix))
+              xw-anchor off)
+        (push anchor chunks)
+        (setq off (+ off (length anchor)))
+        (push nl chunks)
+        (setq off (+ off (length nl))
+              xw-fbeg off)
+        (push ft chunks)
+        (setq off (+ off (length ft))
+              xw-fend off)
+        (push nl chunks)
+        (setq off (+ off (length nl)))))
+     ((and (eq eff 'shr) embed (stringp (plist-get embed :html)))
+      (let ((rendered (nnus-article-html-render-shr
+                       (plist-get embed :html)
+                       w (not block-rem)
+                       nnus-article-proportional-fonts)))
+        (push rendered chunks)
+        (setq off (+ off (length rendered)))))
+     ((eq eff 'source)
+      (let ((v (nnus-article-format-verbatim
+                part (list :width w
+                           :max-diff-fontify-lines
+                           nnus-article-max-diff-fontify-lines
+                           :gstyle gstyle
+                           :graphic-p graphic-p))))
+        (push (plist-get v :text) chunks)
+        (setq off (+ off (length (plist-get v :text))))))
+     (t
+      (let ((p (nnus-article-format-prose
+                part (list :width w
+                           :max-prose-width nnus-article-max-prose-width
+                           :quote-bar nnus-article-quote-bar
+                           :gstyle gstyle
+                           :graphic-p graphic-p
+                           :highlight-citation
+                           nnus-article--highlight-citation
+                           :highlight-signature
+                           nnus-article--highlight-signature
+                           :proportional-fonts
+                           nnus-article-proportional-fonts
+                           :buttonize-body
+                           (nnus-article--s-buttonize-body doc)))))
+        (push (plist-get p :text) chunks)
+        (setq off (+ off (length (plist-get p :text)))))))
+    (nnus-article--put-layout-meta
+     (cons 'html pid)
+     (list :buttons (nreverse buttons)
+           :body-off body-off
+           :eff-renderer eff
+           :xw-anchor xw-anchor
+           :xw-fbeg xw-fbeg
+           :xw-fend xw-fend
+           :embed embed))
+    (apply #'concat (nreverse chunks))))
+
+(defun nnus-article--html-attach (widget from to)
+  "Attach hybrid HTML WIDGET to FROM..TO, buttons, and `xwidget'."
+  (nnus-window-block-attach widget from to)
+  (let* ((inhibit-read-only t)
+         (buffer-undo-list t)
+         (doc (nnus-article--doc))
+         (part (widget-get widget :part))
+         (pid (plist-get part :id))
+         (meta (nnus-article--get-layout-meta (cons 'html pid)))
+         (eff (plist-get meta :eff-renderer))
+         (body-off (or (plist-get meta :body-off) 0))
+         (xw-anchor (plist-get meta :xw-anchor))
+         (xw-fbeg (plist-get meta :xw-fbeg))
+         (xw-fend (plist-get meta :xw-fend))
+         (embed (plist-get meta :embed)))
+    (add-text-properties
+     from to
+     (list 'nnus-part-id pid 'read-only t 'front-sticky t))
+    (dolist (btn (plist-get meta :buttons))
+      (let ((p0 (+ from (nth 0 btn)))
+            (p1 (+ from (nth 1 btn)))
+            (prop (nth 2 btn))
+            (val (nth 3 btn)))
+        (when (< p0 p1)
+          (make-text-button p0 p1
+                            :type 'nnus-article-action
+                            prop val
+                            'nnus-part-id pid))))
+    (cond
+     ((and (eq eff 'webkit) (integerp xw-anchor) embed)
+      (let* ((win (get-buffer-window (current-buffer) t))
+             (cw (frame-char-width))
+             (w-px (if (window-live-p win)
+                       (max 220 (- (window-body-width win t) (* 2 cw)))
+                     640))
+             (h-px (if (window-live-p win)
+                       (max 140
+                            (floor (* (window-body-height win t)
+                                      nnus-article-xwidget-max-height-ratio)))
+                     420))
+             (apos (+ from xw-anchor))
+             (fb (and (integerp xw-fbeg)
+                      (copy-marker (+ from xw-fbeg))))
+             (fe (and (integerp xw-fend)
+                      (copy-marker (+ from xw-fend)))))
+        (delete-region apos (1+ apos))
+        (nnus-article-html-mount-xwidget
+         (current-buffer) apos w-px h-px embed
+         (list :part-id pid
+               :paper-p (nnus-article--s-html-paper-p doc)
+               :footer-beg fb
+               :footer-end fe))))
+     ((memq eff '(text shr))
+      (let ((bfrom (min to (+ from body-off))))
+        (when (< bfrom to)
+          (nnus-article--buttonize-urls
+           bfrom to (nnus-article--s-buttonize-body doc))))))))
+
+(define-widget 'nnus-article-html 'default
+  "Top-level block widget for hybrid HTML parts with inline toolbar."
+  :textui-layout #'nnus-article--html-layout
+  :textui-attach #'nnus-article--html-attach)
 
 (defun nnus-article--mime-button-layout (widget width)
   "Lay out a clickable MIME part button WIDGET within WIDTH columns."
   (let* ((part (widget-get widget :part))
-         (label (nnus-article--mime-button-label part)))
-    (concat (nnus-wrap-text label (max 24 (1- (or width 72)))) "\n")))
+         (res (nnus-article-format-mime-button
+               part (max 24 (or width 72))
+               (nnus-render-effective-glyph-style)
+               (display-graphic-p))))
+    (nnus-article--put-layout-meta
+     (cons 'mime (plist-get part :id)) res)
+    (plist-get res :text)))
 
 (defun nnus-article--mime-button-attach (widget from to)
   "Attach MIME part button WIDGET to FROM..TO."
@@ -770,15 +1071,15 @@ Unwrapped diffs and code stay verbatim; wrapped blocks wrap at WIDTH."
          (buffer-undo-list t)
          (part (widget-get widget :part))
          (pid (plist-get part :id))
-         (bend (max from (1- to))))
-    (add-text-properties
-     from to
-     (list 'nnus-part-id pid
-           'nnus-mime-part part
-           'read-only t
-           'front-sticky t))
-    (when (< from bend)
-      (make-text-button from bend
+         (meta (nnus-article--get-layout-meta (cons 'mime pid)))
+         (b0 (+ from (or (plist-get meta :btn-start) 0)))
+         (b1 (min to (+ from (or (plist-get meta :btn-end)
+                                 (max 0 (1- (- to from))))))))
+    (add-text-properties from to '(read-only t front-sticky t))
+    (when (< b0 b1)
+      (add-text-properties
+       b0 b1 (list 'nnus-part-id pid 'nnus-mime-part part))
+      (make-text-button b0 b1
                         :type 'nnus-article-mime-part
                         'nnus-part-id pid
                         'nnus-mime-part part))))
@@ -817,6 +1118,25 @@ Unwrapped diffs and code stay verbatim; wrapped blocks wrap at WIDTH."
   :textui-layout #'nnus-article--sep-layout
   :textui-attach #'nnus-article--sep-attach)
 
+(defun nnus-article--gap-layout (widget _width)
+  "Emit a subtle GUI sub-line gap for WIDGET, or empty on TTY."
+  (nnus-article-format-pad-line
+   (or (widget-get widget :height) 0.22)
+   (display-graphic-p)))
+
+(defun nnus-article--gap-attach (widget from to)
+  "Attach GUI gap WIDGET to FROM..TO."
+  (nnus-window-block-attach widget from to)
+  (let ((inhibit-read-only t)
+        (buffer-undo-list t))
+    (when (< from to)
+      (add-text-properties from to '(read-only t front-sticky t)))))
+
+(define-widget 'nnus-article-gap 'default
+  "Subtle GUI-only vertical spacing line (zero height on TTY)."
+  :textui-layout #'nnus-article--gap-layout
+  :textui-attach #'nnus-article--gap-attach)
+
 ;;;; Frame assembly and refresh
 
 (defun nnus-article--image-rows (part)
@@ -827,8 +1147,11 @@ Unwrapped diffs and code stay verbatim; wrapped blocks wrap at WIDTH."
                     (ceiling (/ (float h) 16.0))))
       12)))
 
-(defun nnus-article--part-widget (part)
-  "Convert decoded PART plist into a top-level TextUI element."
+(defun nnus-article--part-widget
+    (part &optional attribution-author next-is-quote)
+  "Convert decoded PART plist into a top-level TextUI element.
+Optional ATTRIBUTION-AUTHOR and NEXT-IS-QUOTE enrich quote folds and
+citation lead-in highlighting."
   (let ((kind (plist-get part :kind))
         (file (plist-get part :file)))
     (cond
@@ -845,12 +1168,17 @@ Unwrapped diffs and code stay verbatim; wrapped blocks wrap at WIDTH."
                              "image"))))
      ((or (equal kind "attachment") (equal kind "image"))
       (list :type 'nnus-article-attachment :part part))
+     ((equal kind "html-text")
+      (list :type 'nnus-article-html :part part))
      ((or (equal kind "diff")
           (equal kind "code")
           (equal kind "raw"))
       (list :type 'nnus-article-verbatim :part part))
      (t
-      (list :type 'nnus-article-prose :part part)))))
+      (list :type 'nnus-article-prose
+            :part part
+            :attribution-author attribution-author
+            :next-is-quote next-is-quote)))))
 
 (defun nnus-article--header-lookup (headers target)
   "Return the value of RFC 5322 header TARGET in HEADERS, or nil."
@@ -864,43 +1192,92 @@ Unwrapped diffs and code stay verbatim; wrapped blocks wrap at WIDTH."
             (setq found val)))))
     found))
 
+(defun nnus-article--window-pos-label ()
+  "Return concise scroll progress string (`All', `Top', `Bot', or `NN%')."
+  (let ((win (get-buffer-window (current-buffer) t)))
+    (if (not (window-live-p win))
+        "All"
+      (let ((top (<= (window-start win) (point-min)))
+            (bot (>= (window-end win t) (point-max))))
+        (cond
+         ((and top bot) "All")
+         (top "Top")
+         (bot "Bot")
+         (t (let* ((tot (max 1 (- (point-max) (point-min))))
+                   (pct (min 99 (max 1
+                                     (floor (* 100.0
+                                               (/ (float (- (window-start win)
+                                                            (point-min)))
+                                                  (float tot))))))))
+              (format "%d%%" pct))))))))
+
+(defun nnus-article--standalone-p ()
+  "Return non-nil when `*nnus-article*' has no paired Summary window."
+  (let ((sum (nnus-article--summary-buffer)))
+    (or (one-window-p t)
+        (not (and (buffer-live-p sum)
+                  (get-buffer-window sum t))))))
+
 (defun nnus-article--render-header-line ()
-  "Return the sticky four-zone `header-line-format' string for Article."
+  "Return sticky two-zone `header-line-format' string for Article."
   (let* ((doc (nnus-article--doc))
          (headers (nnus-article--s-headers doc))
-         (raw-p (nnus-article--s-raw-mode doc))
-         (action (propertize (if raw-p "[Raw]" "[Article]")
-                             'face 'nnus-header-line-action))
-         (subj (nnus-article--header-lookup headers "subject"))
-         (from (nnus-article--header-lookup headers "from"))
-         (info (cond
-                ((and (stringp subj) (not (string-empty-p subj))) subj)
-                (nnus-article--aid (format "Article #%d" nnus-article--aid))
-                (t "No article")))
-         (extras nil)
-         (mclass (nnus-article--s-mime-class doc))
-         (bentry (and (> mclass 0) (nnus-render-mime-badge-entry mclass)))
-         (epoch (nnus-article--s-date-epoch doc))
+         (parts (nnus-article--s-parts doc))
+         (sctx (nnus-article--summary-context
+                nnus-article--summary nnus-article--aid))
+         (html-part (seq-find (lambda (p)
+                                (equal (plist-get p :kind) "html-text"))
+                              parts))
+         (hren (when html-part
+                 (nnus-article--effective-html-renderer html-part doc)))
          (att-cnt (cl-count-if
-                   (lambda (p) (equal (plist-get p :kind) "attachment"))
-                   (nnus-article--s-parts doc)))
-         (stats-parts nil))
-    (when (and (stringp from) (not (string-empty-p from)))
-      (push (nnus-render-format-author from 'name-or-address) extras))
-    (when (and bentry (not (string-empty-p (car bentry))))
-      (push (car bentry) extras))
-    (when (nnus-article--s-charset doc)
-      (push (nnus-article--s-charset doc) extras))
-    (when (> att-cnt 0)
-      (push (format "%d att" att-cnt) stats-parts))
-    (when (and (integerp epoch) (> epoch 0))
-      (push (nnus-render-format-date epoch 'smart) stats-parts))
-    (nnus-render-header-line
-     action info
-     (when extras (mapconcat #'identity (nreverse extras) " · "))
-     (when stats-parts
-       (mapconcat #'identity (nreverse stats-parts) " · "))
-     (window-body-width))))
+                   (lambda (p)
+                     (and (equal (plist-get p :kind) "attachment")
+                          (let ((m (or (plist-get p :mime) "")))
+                            (not (or (string-prefix-p "audio/" m)
+                                     (string-prefix-p "video/" m))))))
+                   parts))
+         (enc-cnt (cl-count-if
+                   (lambda (p)
+                     (let ((m (or (plist-get p :mime) "")))
+                       (and (equal (plist-get p :kind) "attachment")
+                            (or (string-prefix-p "audio/" m)
+                                (string-prefix-p "video/" m)))))
+                   parts))
+         (undown-p (seq-some (lambda (p)
+                               (eq (plist-get p :undownloaded) t))
+                             parts))
+         (susp-p (and nnus-article-suspicious-header-check
+                      (not (null (nnus-article-format-suspicious-headers
+                                  headers)))))
+         (spec
+          (nnus-article-format-header-line-spec
+           (list :raw-p (nnus-article--s-raw-mode doc)
+                 :html-source-p
+                 (eq (plist-get (nnus-article--s-wash doc) :html_source) t)
+                 :headers-mode (nnus-article--s-headers-mode doc)
+                 :loading-p (and (stringp nnus-article--status)
+                                 (string-match-p "Fetching\\|Loading"
+                                                 nnus-article--status))
+                 :subject (nnus-article--header-lookup headers "subject")
+                 :aid nnus-article--aid
+                 :suspicious-p susp-p
+                 :offline-p (not nnus-plugged)
+                 :wash (nnus-article--s-wash doc)
+                 :server-kind (plist-get sctx :server-kind)
+                 :html-renderer hren
+                 :charset (nnus-article--s-charset doc)
+                 :prefer (nnus-article--s-prefer doc)
+                 :att-count att-cnt
+                 :enc-count enc-cnt
+                 :undownloaded-p undown-p
+                 :group-name (plist-get sctx :group-name)
+                 :unread (plist-get sctx :unread)
+                 :standalone-p (nnus-article--standalone-p)
+                 :date-epoch (nnus-article--s-date-epoch doc)
+                 :pos-label (nnus-article--window-pos-label)
+                 :gstyle (nnus-render-effective-glyph-style)))))
+    (nnus-render-header-line-zones spec (window-body-width))))
 
 (defun nnus-article--sync-header-line ()
   "Sync buffer-local `header-line-format' with `nnus-ui-use-header-line'."
@@ -908,37 +1285,104 @@ Unwrapped diffs and code stay verbatim; wrapped blocks wrap at WIDTH."
               (when nnus-ui-use-header-line
                 '(:eval (nnus-article--render-header-line)))))
 
+(defun nnus-article--extract-trailing-author (part)
+  "Return citation author from the last non-empty line of text PART."
+  (when (and part (equal (plist-get part :kind) "text"))
+    (let* ((txt (or (plist-get part :text) ""))
+           (lines (nreverse (split-string txt "\n")))
+           (last-ln (seq-find (lambda (s)
+                                (not (string-empty-p (string-trim s))))
+                              lines)))
+      (and last-ln (nnus-article-format-extract-author last-ln)))))
+
 (defun nnus-article--render (_state)
   "Render `*nnus-article*' as a flat top-level sequence of blocks."
   (nnus-article--sync-header-line)
-  (setf (nnus-article--s-urls (nnus-article--doc)) nil)
-  (let ((items nil))
-    (when (or (nnus-article--s-headers (nnus-article--doc)) nnus-article--status)
-      (push (list :type 'nnus-article-headers
-                  :headers (nnus-article--s-headers (nnus-article--doc))
-                  :status nnus-article--status)
-            items))
+  (let* ((doc (nnus-article--doc))
+         (headers (nnus-article--s-headers doc))
+         (parts (nnus-article--s-parts doc))
+         (graphic-p (display-graphic-p))
+         (items nil))
+    (setf (nnus-article--s-urls doc) nil
+          (nnus-article--s-layout-meta doc)
+          (make-hash-table :test 'equal))
+    (when headers
+      (push (list :type 'nnus-article-headers :headers headers) items))
+    (when (and (stringp nnus-article--status)
+               (not (string-empty-p nnus-article--status)))
+      (let ((bkind (if (string-match-p "unavailable\\|error\\|offline"
+                                       nnus-article--status)
+                       'error
+                     'info)))
+        (push (list :type 'nnus-article-banner
+                    :kind bkind
+                    :text nnus-article--status)
+              items)))
     (unless nnus-article--status
-      (when (nnus-article--s-header-attachments (nnus-article--doc))
+      (when (and nnus-article-suspicious-header-check headers)
+        (let ((warns (nnus-article-format-suspicious-headers headers)))
+          (when warns
+            (when graphic-p
+              (push (list :type 'nnus-article-gap :height 0.18) items))
+            (push (list :type 'nnus-article-banner
+                        :kind 'warning
+                        :text (concat "Header warning: "
+                                      (mapconcat #'identity warns "; ")))
+                  items))))
+      (let ((revs (nnus-article--s-revisions doc)))
+        (when (and (integerp revs) (> revs 1))
+          (when graphic-p
+            (push (list :type 'nnus-article-gap :height 0.18) items))
+          (push (list :type 'nnus-article-banner
+                      :kind 'info
+                      :text (format "Feed entry updated (%d stored revisions)"
+                                    revs))
+                items)))
+      (when (nnus-article--s-header-attachments doc)
         (let ((atts (seq-filter
                      (lambda (p)
                        (let ((k (plist-get p :kind)))
                          (or (equal k "attachment")
-                             (and (nnus-article--s-show-images (nnus-article--doc))
+                             (and (nnus-article--s-show-images doc)
                                   (equal k "image")))))
-                     (nnus-article--s-parts (nnus-article--doc)))))
+                     parts)))
           (when atts
+            (when graphic-p
+              (push (list :type 'nnus-article-gap :height 0.18) items))
             (push (list :type 'nnus-article-header-attachments
                         :attachments atts)
                   items))))
-      (let ((first t)
-            (no-blank (eq (plist-get (nnus-article--s-wash (nnus-article--doc))
-                                     :all_blank_lines)
-                          t)))
-        (dolist (part (nnus-article--s-parts (nnus-article--doc)))
-          (unless (and (not (nnus-article--s-show-images (nnus-article--doc)))
-                       (equal (plist-get part :kind) "image"))
-            (unless first
+      (let* ((vis-parts
+              (seq-remove
+               (lambda (p)
+                 (and (not (nnus-article--s-show-images doc))
+                      (equal (plist-get p :kind) "image")))
+               parts))
+             (vec (vconcat vis-parts))
+             (n (length vec))
+             (no-blank (eq (plist-get (nnus-article--s-wash doc)
+                                      :all_blank_lines)
+                           t)))
+        (dotimes (i n)
+          (let* ((part (aref vec i))
+                 (prev (and (> i 0) (aref vec (1- i))))
+                 (next (and (< (1+ i) n) (aref vec (1+ i))))
+                 (next-is-quote (and next
+                                     (equal (plist-get next :kind) "quote")))
+                 (attrib-author (and (equal (plist-get part :kind) "quote")
+                                     (nnus-article--extract-trailing-author
+                                      prev)))
+                 (pid (plist-get part :id))
+                 (kind (plist-get part :kind))
+                 (inlined (cdr (assq pid
+                                     (nnus-article--s-inlined-parts doc))))
+                 (is-att (or (equal kind "attachment")
+                             (and (equal kind "image")
+                                  (not (and (stringp
+                                             (plist-get part :file))
+                                            (file-readable-p
+                                             (plist-get part :file))))))))
+            (when (> i 0)
               (let* ((txt (plist-get part :text))
                      (starts-blank
                       (and (not (plist-get part :collapsed))
@@ -946,74 +1390,65 @@ Unwrapped diffs and code stay verbatim; wrapped blocks wrap at WIDTH."
                            (string-prefix-p "\n" txt))))
                 (unless (or no-blank starts-blank)
                   (push (list :type 'nnus-article-sep) items))))
-            (setq first nil)
-            (let* ((pid (plist-get part :id))
-                   (kind (plist-get part :kind))
-                   (inlined (cdr (assq pid (nnus-article--s-inlined-parts (nnus-article--doc)))))
-                   (is-att (or (equal kind "attachment")
-                               (and (equal kind "image")
-                                    (not (and (stringp
-                                               (plist-get part :file))
-                                              (file-readable-p
-                                               (plist-get part
-                                                          :file))))))))
-              (when (and (nnus-article--s-mime-buttons-all (nnus-article--doc)) (not is-att))
-                (push (list :type 'nnus-article-mime-button :part part)
-                      items))
-              (if (and inlined (not is-att))
-                  (let* ((notice-p (plist-get inlined :notice-p))
-                         (imime (or (plist-get inlined :mime)
-                                    (plist-get part :mime)
-                                    "text/plain"))
-                         (ikind (cond
-                                 (notice-p "notice")
-                                 ((member imime
-                                          '("text/x-diff"
-                                            "text/x-patch"))
-                                  "diff")
-                                 (t "text")))
-                         (ipart (list :id pid
-                                      :kind ikind
-                                      :mime imime
-                                      :bytes (or (plist-get inlined
-                                                            :bytes)
-                                                 0)
-                                      :text (or (plist-get inlined :text)
-                                                ""))))
-                    (push (nnus-article--part-widget ipart) items))
-                (push (nnus-article--part-widget part) items)
-                (when (and inlined is-att)
-                  (let* ((notice-p (plist-get inlined :notice-p))
-                         (imime (or (plist-get inlined :mime)
-                                    (plist-get part :mime)
-                                    "text/plain"))
-                         (ikind (cond
-                                 (notice-p "notice")
-                                 ((member imime
-                                          '("text/x-diff"
-                                            "text/x-patch"))
-                                  "diff")
-                                 (t "text")))
-                         (ipart (list :id pid
-                                      :kind ikind
-                                      :mime imime
-                                      :bytes (or (plist-get inlined
-                                                            :bytes)
-                                                 0)
-                                      :text (or (plist-get inlined :text)
-                                                ""))))
-                    (push (nnus-article--part-widget ipart) items)))))))))
+            (when (and (nnus-article--s-mime-buttons-all doc)
+                       (not is-att))
+              (push (list :type 'nnus-article-mime-button :part part)
+                    items))
+            (if (and inlined (not is-att))
+                (let* ((notice-p (plist-get inlined :notice-p))
+                       (imime (or (plist-get inlined :mime)
+                                  (plist-get part :mime)
+                                  "text/plain"))
+                       (ikind (cond
+                               (notice-p "notice")
+                               ((member imime
+                                        '("text/x-diff" "text/x-patch"))
+                                "diff")
+                               (t "text")))
+                       (ipart (list :id pid
+                                    :kind ikind
+                                    :mime imime
+                                    :bytes (or (plist-get inlined :bytes)
+                                               0)
+                                    :text (or (plist-get inlined :text)
+                                              ""))))
+                  (push (nnus-article--part-widget ipart) items))
+              (push (nnus-article--part-widget
+                     part attrib-author next-is-quote)
+                    items)
+              (when (and inlined is-att)
+                (let* ((notice-p (plist-get inlined :notice-p))
+                       (imime (or (plist-get inlined :mime)
+                                  (plist-get part :mime)
+                                  "text/plain"))
+                       (ikind (cond
+                               (notice-p "notice")
+                               ((member imime
+                                        '("text/x-diff" "text/x-patch"))
+                                "diff")
+                               (t "text")))
+                       (ipart (list :id pid
+                                    :kind ikind
+                                    :mime imime
+                                    :bytes (or (plist-get inlined :bytes)
+                                               0)
+                                    :text (or (plist-get inlined :text)
+                                              ""))))
+                  (push (nnus-article--part-widget ipart) items))))))))
     (or (nreverse items)
-        (list (list :type 'nnus-article-headers
-                    :headers nil
-                    :status "(no article selected)")))))
+        (list (list :type 'nnus-article-banner
+                    :kind 'info
+                    :text "(no article selected)")))))
 
 (defun nnus-article-refresh (&optional buffer preserve-pos)
   "Refresh `*nnus-article*' BUFFER while keeping undo disabled.
-When PRESERVE-POS is non-nil, keep buffer point and window start."
+Deterministically cleans up live embedded `xwidget' objects before
+re-rendering.  When PRESERVE-POS is non-nil, keep buffer point and
+window start."
   (let ((buf (or buffer (current-buffer))))
     (when (buffer-live-p buf)
       (with-current-buffer buf
+        (nnus-article-html-cleanup-buffer buf)
         (let* ((old-pt (and preserve-pos (point)))
                (win (get-buffer-window buf t))
                (old-ws (and preserve-pos (window-live-p win)
@@ -1131,6 +1566,20 @@ HIDE-CITATION controls whether quote parts honor explicit folding."
              (h (plist-get wp :h))
              (file (plist-get wp :file))
              (bslice (plist-get wp :blob))
+             (html-meta (let ((hm (plist-get wp :html_meta)))
+                          (when (listp hm)
+                            (list :rich (eq (plist-get hm :rich) t)
+                                  :has-plain-alt
+                                  (eq (plist-get hm :has_plain_alt) t)
+                                  :remote-images
+                                  (or (plist-get hm :remote_images) 0)
+                                  :tracking-pixels
+                                  (or (plist-get hm :tracking_pixels) 0)
+                                  :remote-domains
+                                  (plist-get hm :remote_domains)
+                                  :cid-images
+                                  (or (plist-get hm :cid_images) 0)))))
+             (undownloaded (eq (plist-get wp :undownloaded) t))
              (text
               (cond
                ((or (equal kind "image") (equal kind "attachment")) nil)
@@ -1168,6 +1617,8 @@ HIDE-CITATION controls whether quote parts honor explicit folding."
                     :w w
                     :h h
                     :file file
+                    :html-meta html-meta
+                    :undownloaded undownloaded
                     :text text)
               out)))
     (nreverse out)))
@@ -1226,10 +1677,16 @@ HIDE-CITATION controls whether quote parts honor explicit folding."
           nnus-article-display-buttonized
           (nnus-article--s-buttonize-headers doc) nil
           (nnus-article--s-header-attachments doc)
-          (and (memq 'header-attachments nnus-article-default-wash) t)
+          (or nnus-article-show-header-attachments
+              (and (memq 'header-attachments nnus-article-default-wash) t))
           (nnus-article--s-show-images doc) t
           (nnus-article--s-mime-buttons-all doc) nil
-          (nnus-article--s-inlined-parts doc) nil)))
+          (nnus-article--s-inlined-parts doc) nil
+          (nnus-article--s-html-renderer doc) nil
+          (nnus-article--s-html-paper-p doc)
+          (eq nnus-article-html-dark-mode 'paper)
+          (nnus-article--s-remote-images-override doc) nil
+          (nnus-article--s-html-embeds doc) nil)))
 
 (defun nnus-article--wire-wash (wash)
   "Build wire-ready `:wash' plist from buffer WASH plist, or nil."
@@ -1278,21 +1735,28 @@ Unless SKIP-SELECT-HOOK is non-nil, notifies
                         summary-buf aid res))
   (when (buffer-live-p buf)
     (with-current-buffer buf
-      (let ((hide-cit (and wash (plist-get wash :hide_citation))))
+      (nnus-article-html-cleanup-buffer buf)
+      (let ((hide-cit (and wash (plist-get wash :hide_citation)))
+            (doc (nnus-article--doc)))
         (setf nnus-article--summary summary-buf
               nnus-article--aid aid
-              (nnus-article--s-residency (nnus-article--doc)) (or (plist-get res :state) 2)
-              (nnus-article--s-mime-class (nnus-article--doc))
+              (nnus-article--s-residency doc) (or (plist-get res :state) 2)
+              (nnus-article--s-mime-class doc)
               (or (plist-get res :mime_class) 0)
-              (nnus-article--s-date-epoch (nnus-article--doc)) (plist-get res :date_epoch)
-              (nnus-article--s-headers-mode (nnus-article--doc)) headers-mode
-              (nnus-article--s-raw-mode (nnus-article--doc)) (and raw-mode t)
-              (nnus-article--s-charset (nnus-article--doc)) charset
-              (nnus-article--s-wash (nnus-article--doc)) wash
-              (nnus-article--s-prefer (nnus-article--doc)) prefer
-              (nnus-article--s-headers (nnus-article--doc))
+              (nnus-article--s-date-epoch doc) (plist-get res :date_epoch)
+              (nnus-article--s-thread-info doc) (plist-get res :thread)
+              (nnus-article--s-xref doc) (plist-get res :xref)
+              (nnus-article--s-fetched-remote doc)
+              (eq (plist-get res :fetched_remote) t)
+              (nnus-article--s-revisions doc) (plist-get res :revisions)
+              (nnus-article--s-headers-mode doc) headers-mode
+              (nnus-article--s-raw-mode doc) (and raw-mode t)
+              (nnus-article--s-charset doc) charset
+              (nnus-article--s-wash doc) wash
+              (nnus-article--s-prefer doc) prefer
+              (nnus-article--s-headers doc)
               (append (or (plist-get res :headers) []) nil)
-              (nnus-article--s-parts (nnus-article--doc))
+              (nnus-article--s-parts doc)
               (nnus-article--decode-parts
                (or (plist-get res :parts) []) blob raw-mode hide-cit)
               nnus-article--status nil)
@@ -1305,10 +1769,12 @@ Unless SKIP-SELECT-HOOK is non-nil, notifies
   "Display ERR-MSG for AID in BUF linked to SUMMARY-BUF."
   (when (buffer-live-p buf)
     (with-current-buffer buf
+      (nnus-article-html-cleanup-buffer buf)
       (setf nnus-article--summary summary-buf
             nnus-article--aid aid
             (nnus-article--s-headers (nnus-article--doc)) nil
             (nnus-article--s-parts (nnus-article--doc)) nil
+            (nnus-article--s-html-embeds (nnus-article--doc)) nil
             nnus-article--status
             (format "[Article %d unavailable: %s]" aid err-msg))
       (nnus-article-refresh buf nil)))
@@ -1372,9 +1838,11 @@ sequence no longer equals SEQ.  Applies EFF-HEADERS, RAW, CHARSET,
 EFF-WASH, EFF-PREFER, and PRESERVE-POS for SUMMARY-BUF, then invokes
 ON-READY."
   (with-current-buffer buf
+    (nnus-article-html-cleanup-buffer buf)
     (setf nnus-article--aid aid
           (nnus-article--s-headers (nnus-article--doc)) nil
           (nnus-article--s-parts (nnus-article--doc)) nil
+          (nnus-article--s-html-embeds (nnus-article--doc)) nil
           nnus-article--status
           (format "[Fetching article %d%s...]"
                   aid
@@ -1470,6 +1938,7 @@ rendering succeeds."
      ((window-live-p awin)
       (set-window-parameter awin 'nnus-role nil)))
     (when (buffer-live-p abuf)
+      (nnus-article-html-cleanup-buffer abuf)
       (kill-buffer abuf))))
 
 ;;;; Declarative article washing and display toggles
@@ -1899,44 +2368,110 @@ With prefix ARG, positive enables and non-positive disables."
 
 ;;;###autoload
 (defun nnus-article-show-images ()
-  "Show inline images in `*nnus-article*' (`W D W')."
+  "Show inline and remote HTML images for the current article (`W D W').
+Overrides `nnus-article-block-remote-images' for this article only;
+switching to another article automatically restores the default
+privacy policy."
   (interactive)
   (let* ((ctx (nnus-article-wash-context))
          (abuf (nth 1 ctx))
          (same-p (nth 3 ctx))
          (need-fetch nil))
     (with-current-buffer abuf
-      (setf need-fetch
-            (and (eq (plist-get (nnus-article--s-wash (nnus-article--doc)) :remove_images) t)
-                 (not (seq-some
-                       (lambda (p)
-                         (equal (plist-get p :kind) "image"))
-                       (nnus-article--s-parts (nnus-article--doc)))))
-            (nnus-article--s-show-images (nnus-article--doc)) t
-            (nnus-article--s-wash (nnus-article--doc))
-            (nnus-article--plist-delete
-             (nnus-article--s-wash (nnus-article--doc)) :remove_images)))
+      (let ((doc (nnus-article--doc)))
+        (setf need-fetch
+              (and (eq (plist-get (nnus-article--s-wash doc) :remove_images) t)
+                   (not (seq-some
+                         (lambda (p)
+                           (equal (plist-get p :kind) "image"))
+                         (nnus-article--s-parts doc))))
+              (nnus-article--s-show-images doc) t
+              (nnus-article--s-remote-images-override doc) 'allow
+              (nnus-article--s-html-embeds doc) nil
+              (nnus-article--s-wash doc)
+              (nnus-article--plist-delete
+               (nnus-article--s-wash doc) :remove_images))))
     (if (and same-p (not need-fetch))
         (nnus-article-refresh abuf t)
       (nnus-article-redisplay-washed ctx t))
-    (message "Article inline images: shown")))
+    (message "Article images: shown (current article)")))
 
 ;;;###autoload
 (defun nnus-article-remove-images ()
-  "Remove inline images from `*nnus-article*' (`W D D')."
+  "Hide inline and remote HTML images in `*nnus-article*' (`W D D')."
   (interactive)
   (let* ((ctx (nnus-article-wash-context))
          (abuf (nth 1 ctx))
          (same-p (nth 3 ctx)))
     (with-current-buffer abuf
-      (setf (nnus-article--s-show-images (nnus-article--doc)) nil
-            (nnus-article--s-wash (nnus-article--doc))
-            (plist-put (copy-sequence (nnus-article--s-wash (nnus-article--doc)))
-                       :remove_images t)))
+      (let ((doc (nnus-article--doc)))
+        (setf (nnus-article--s-show-images doc) nil
+              (nnus-article--s-remote-images-override doc) 'block
+              (nnus-article--s-html-embeds doc) nil
+              (nnus-article--s-wash doc)
+              (plist-put (copy-sequence (nnus-article--s-wash doc))
+                         :remove_images t))))
     (if same-p
         (nnus-article-refresh abuf t)
       (nnus-article-redisplay-washed ctx nil))
-    (message "Article inline images: hidden")))
+    (message "Article images: hidden")))
+
+;;;###autoload
+(defun nnus-article-cycle-html-renderer ()
+  "Cycle the HTML renderer for the current article (`webkit'|`shr'|`text').
+Only offers renderers available in the active frame environment;
+on text terminals, toggles between rendered text and HTML source."
+  (interactive)
+  (let* ((ctx (nnus-article-wash-context))
+         (abuf (nth 1 ctx))
+         (next nil))
+    (with-current-buffer abuf
+      (let* ((doc (nnus-article--doc))
+             (part (seq-find (lambda (p)
+                               (equal (plist-get p :kind) "html-text"))
+                             (nnus-article--s-parts doc)))
+             (cur (if part
+                      (nnus-article--effective-html-renderer part doc)
+                    (or (nnus-article--s-html-renderer doc) 'text)))
+             (ring (delq nil
+                         (list (when (nnus-article-html-webkit-available-p)
+                                 'webkit)
+                               (when (and (display-graphic-p)
+                                          (nnus-article-html-shr-available-p))
+                                 'shr)
+                               'text
+                               'source)))
+             (tail (cdr (memq cur ring))))
+        (setq next (or (car tail) (car ring)))
+        (setf (nnus-article--s-html-renderer doc) next)))
+    (if (eq next 'source)
+        (nnus-article-wash-html 1)
+      (with-current-buffer abuf
+        (when (eq (plist-get (nnus-article--s-wash (nnus-article--doc))
+                             :html_source)
+                  t)
+          (nnus-article-wash-html -1)))
+      (nnus-article-refresh abuf t))
+    (message "HTML renderer: %s" next)
+    next))
+
+;;;###autoload
+(defun nnus-article-toggle-html-paper ()
+  "Toggle light-paper styling for embedded HTML in the current article.
+Applies to the current article only and restores the configured
+`nnus-article-html-dark-mode' default on the next article."
+  (interactive)
+  (let* ((ctx (nnus-article-wash-context))
+         (abuf (nth 1 ctx))
+         (next nil))
+    (with-current-buffer abuf
+      (let ((doc (nnus-article--doc)))
+        (setq next (not (nnus-article--s-html-paper-p doc)))
+        (setf (nnus-article--s-html-paper-p doc) next)
+        (nnus-article-html-restyle-buffer abuf next)))
+    (nnus-article-refresh abuf t)
+    (message "HTML paper background: %s" (if next "light paper" "theme"))
+    next))
 
 ;;;###autoload
 (defun nnus-article-emojize-symbols (&optional arg)
@@ -2456,32 +2991,40 @@ PART-NUM is `:none', omit part resolution."
 
 (defun nnus-article-goto-next-page (&optional lines)
   "Scroll forward one page (or LINES lines) in `*nnus-article*'.
-At the end of the article, delegate to `nnus-summary-next-page' so
-`SPC' advances to the next unread article."
+Scrolls any capped visible embedded `xwidget' before paging the
+buffer.  At the end of the article, delegate to
+`nnus-summary-next-page' so `SPC' advances to the next unread
+article."
   (interactive "P")
-  (let ((sum nnus-article--summary))
-    (if (pos-visible-in-window-p (point-max))
-        (if (buffer-live-p sum)
-            (let ((swin (get-buffer-window sum t)))
-              (if (window-live-p swin)
-                  (with-selected-window swin
-                    (with-current-buffer sum
-                      (nnus-summary-next-page lines)))
-                (with-current-buffer sum
-                  (nnus-summary-next-page lines))))
-          (message "End of article"))
-      (if lines
-          (scroll-up (prefix-numeric-value lines))
-        (scroll-up-command)))))
+  (unless (and (null lines)
+               (nnus-article-html-scroll-xwidget (current-buffer) 'down))
+    (let ((sum nnus-article--summary))
+      (if (pos-visible-in-window-p (point-max))
+          (if (buffer-live-p sum)
+              (let ((swin (get-buffer-window sum t)))
+                (if (window-live-p swin)
+                    (with-selected-window swin
+                      (with-current-buffer sum
+                        (nnus-summary-next-page lines)))
+                  (with-current-buffer sum
+                    (nnus-summary-next-page lines))))
+            (message "End of article"))
+        (if lines
+            (scroll-up (prefix-numeric-value lines))
+          (scroll-up-command))))))
 
 (defun nnus-article-goto-prev-page (&optional lines)
-  "Scroll backward one page (or LINES lines) in `*nnus-article*'."
+  "Scroll backward one page (or LINES lines) in `*nnus-article*'.
+Scrolls any capped visible embedded `xwidget' upward before paging
+the Emacs buffer."
   (interactive "P")
-  (if (pos-visible-in-window-p (point-min))
-      (message "Beginning of article")
-    (if lines
-        (scroll-down (prefix-numeric-value lines))
-      (scroll-down-command))))
+  (unless (and (null lines)
+               (nnus-article-html-scroll-xwidget (current-buffer) 'up))
+    (if (pos-visible-in-window-p (point-min))
+        (message "Beginning of article")
+      (if lines
+          (scroll-down (prefix-numeric-value lines))
+        (scroll-down-command)))))
 
 (defun nnus-article-toggle-wrap-code ()
   "Toggle line wrapping for the verbatim code or diff block at point."
@@ -2782,6 +3325,68 @@ remain reachable while overriding inherited `special-mode-map' keys."
 
 (nnus-article-install-delegation)
 
+(defun nnus-article--on-kill-buffer ()
+  "Cancel resize timers and clean up embedded `xwidget's on kill."
+  (let ((doc nnus-article--doc))
+    (when (and doc (timerp (nnus-article--s-resize-timer doc)))
+      (cancel-timer (nnus-article--s-resize-timer doc))
+      (setf (nnus-article--s-resize-timer doc) nil)))
+  (nnus-article-html-cleanup-buffer (current-buffer)))
+
+(defun nnus-article--on-before-exit ()
+  "Clean up embedded `xwidget' objects before exiting nnus."
+  (when-let* ((buf (get-buffer nnus-article-buffer-name)))
+    (nnus-article-html-cleanup-buffer buf)))
+
+(defun nnus-article--on-theme-change (&rest _args)
+  "Restyle mounted HTML `xwidget' objects when the Emacs theme changes."
+  (when-let* ((buf (get-buffer nnus-article-buffer-name)))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (nnus-article-html-restyle-buffer
+         buf (nnus-article--s-html-paper-p (nnus-article--doc)))))))
+
+(defun nnus-article--run-resize (buf)
+  "Reflow BUF and resize mounted `xwidget' widgets after window resize."
+  (when (buffer-live-p buf)
+    (with-current-buffer buf
+      (let* ((doc (nnus-article--doc))
+             (win (get-buffer-window buf t)))
+        (setf (nnus-article--s-resize-timer doc) nil)
+        (when (window-live-p win)
+          (let ((w (window-body-width win)))
+            (unless (eql w (nnus-article--s-last-width doc))
+              (setf (nnus-article--s-last-width doc) w)
+              (if (> (nnus-article-html-xwidget-count buf) 0)
+                  (let* ((cw (frame-char-width))
+                         (w-px (max 220 (- (window-body-width win t)
+                                           (* 2 cw))))
+                         (h-px (max 140
+                                    (floor
+                                     (* (window-body-height win t)
+                                        nnus-article-xwidget-max-height-ratio)))))
+                    (nnus-article-html-resize-xwidgets buf w-px h-px))
+                (nnus-article-refresh buf t)))))))))
+
+(defun nnus-article--on-window-size-change (_frame)
+  "Schedule debounced reflow when `*nnus-article*' window width changes."
+  (when-let* ((buf (get-buffer nnus-article-buffer-name)))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (let* ((doc (nnus-article--doc))
+               (win (get-buffer-window buf t))
+               (w (and (window-live-p win) (window-body-width win))))
+          (when (and w (not (eql w (nnus-article--s-last-width doc))))
+            (when (timerp (nnus-article--s-resize-timer doc))
+              (cancel-timer (nnus-article--s-resize-timer doc)))
+            (setf (nnus-article--s-resize-timer doc)
+                  (run-with-idle-timer
+                   0.12 nil #'nnus-article--run-resize buf))))))))
+
+(add-hook 'nnus-before-exit-hook #'nnus-article--on-before-exit)
+(when (boundp 'enable-theme-functions)
+  (add-hook 'enable-theme-functions #'nnus-article--on-theme-change))
+
 ;;;###autoload
 (define-derived-mode nnus-article-mode textui-mode "nnus-Art"
   "Major mode for reading articles in `*nnus-article*'."
@@ -2796,7 +3401,12 @@ remain reachable while overriding inherited `special-mode-map' keys."
                                  'all
                                'standard)
                :emphasis-p nnus-article-emphasize
-               :buttonize-body nnus-article-display-buttonized)))
+               :buttonize-body nnus-article-display-buttonized
+               :header-attachments nnus-article-show-header-attachments
+               :html-paper-p (eq nnus-article-html-dark-mode 'paper)))
+  (add-hook 'kill-buffer-hook #'nnus-article--on-kill-buffer nil t)
+  (add-hook 'window-size-change-functions
+            #'nnus-article--on-window-size-change nil t))
 
 (provide 'nnus-article)
 ;;; nnus-article.el ends here

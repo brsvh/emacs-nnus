@@ -54,12 +54,26 @@ semantic UI, Group, and Summary faces, differentiated
 `nnus-article-prepare-hook`, `nnus-after-sync-functions`,
 `nnus-before-exit-hook`, and `nnus-summary-active-group-functions`.
 
-*** Modularize Summary frontend and large Rust engine modules.
+*** Modularize Summary and Article frontends and large Rust modules.
 Split `lisp/nnus-summary.el` into an acyclic five-module DAG
 (`nnus-summary-format.el`, `nnus-summary-core.el`,
-`nnus-summary-marks.el`, `nnus-summary-ops.el`, `nnus-summary.el`)
-with zero cross-file private references, and split large Rust
-snapshot, view, and sync transfer modules into modern
+`nnus-summary-marks.el`, `nnus-summary-ops.el`, `nnus-summary.el`) and
+split `lisp/nnus-article.el` into three acyclic modules
+(`nnus-article-format.el`, `nnus-article-html.el`, `nnus-article.el`)
+with zero cross-file private references.  Upgraded `*nnus-article*`
+with aligned header cards, boring-header suppression
+(`nnus-article-boring-headers`), suspicious-header detection
+(`nnus-article-suspicious-header-check`), default soft-wrapped
+attachment jump pills (`nnus-article-show-header-attachments`),
+graphic prose reading measure (`nnus-article-max-prose-width`), tiered
+graphic quote bars (`nnus-article-quote-bar`), attribution-line
+highlighting, enhanced quote-fold summaries, clickable `<mid@host>`
+referral buttons, three-tier HTML routing and privacy controls
+(`nnus-article-html-renderer`, `nnus-article-xwidget-max-height-ratio`,
+`nnus-article-block-remote-images`, `nnus-article-html-dark-mode`,
+`nnus-article-cycle-html-renderer`, `nnus-article-toggle-html-paper`),
+and an adaptive split/standalone sticky header-line.  Also split large
+Rust snapshot, view, and sync transfer modules into modern
 `foo.rs + foo/*.rs` submodule trees.
 
 ** IPC protocol and CLI (nnusd / nnusctl)

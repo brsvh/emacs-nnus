@@ -2417,6 +2417,13 @@ Invoke interactively with @kbd{M-x nnus-article-copy-string}.  Signals
 @code{user-error} when required buffer context or input is missing.
 @end deffn
 
+@deffn Command nnus-article-cycle-html-renderer
+Cycle the @acronym{HTML} renderer for the current article across
+available backends (@code{webkit}, @code{shr}, @code{text}, and
+@code{source}).  Invoke interactively with
+@kbd{M-x nnus-article-cycle-html-renderer}.
+@end deffn
+
 @deffn Command nnus-article-date-english
 Display the Date header in readable English prose.  Default binding:
 @kbd{W T p} (Summary).
@@ -2807,6 +2814,13 @@ positive enables and non-positive disables.  Default binding:
 Toggle proportional fonts for rendered HTML prose.  With prefix
 @var{arg}, positive enables and non-positive disables.  Default
 binding: @kbd{W D F} (Summary).
+@end deffn
+
+@deffn Command nnus-article-toggle-html-paper
+Toggle light-paper background styling for embedded @acronym{HTML} in
+the current article without modifying
+@code{nnus-article-html-dark-mode}.  Invoke interactively with
+@kbd{M-x nnus-article-toggle-html-paper}.
 @end deffn
 
 @deffn Command nnus-article-toggle-truncate-lines

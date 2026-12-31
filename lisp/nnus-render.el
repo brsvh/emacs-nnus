@@ -198,7 +198,22 @@ automatically on TTY frames."
     (group-error . "✕")
     (groups-total . "≈")
     (sep-h . "─")
-    (quote-bar . "│"))
+    (quote-bar . "│")
+    ;; Article, HTML, privacy, and security glyphs
+    (html-webkit . "◈")
+    (html-text . "≡")
+    (html-source . "<>")
+    (external-link . "↗")
+    (image-blocked . "⊘")
+    (privacy-shield . "⛨")
+    (light-paper . "☀")
+    (dark-theme . "☾")
+    (enclosure . "♪")
+    (feed-link . "↗")
+    (warn-icon . "⚠")
+    (cloud-download . "⇣")
+    (certificate . "✓")
+    (code-tags . "‹›"))
   "Built-in zero-dependency Unicode glyph alist.")
 
 (defvar nnus-render--glyph-ascii
@@ -279,7 +294,22 @@ automatically on TTY frames."
     (group-error . "!")
     (groups-total . "#")
     (sep-h . "-")
-    (quote-bar . "|"))
+    (quote-bar . "|")
+    ;; Article, HTML, privacy, and security glyphs
+    (html-webkit . "W")
+    (html-text . "T")
+    (html-source . "H")
+    (external-link . "^")
+    (image-blocked . "!")
+    (privacy-shield . "P")
+    (light-paper . "L")
+    (dark-theme . "D")
+    (enclosure . "A")
+    (feed-link . ">")
+    (warn-icon . "!")
+    (cloud-download . "v")
+    (certificate . "S")
+    (code-tags . "<"))
   "Built-in zero-dependency ASCII glyph alist.")
 
 (defvar nnus-render--nerd-specs
@@ -357,7 +387,22 @@ automatically on TTY frames."
     (imap-idle md "nf-md-lightning_bolt")
     (auth-needed md "nf-md-key_outline")
     (group-error md "nf-md-alert_circle_outline")
-    (groups-total md "nf-md-folder_multiple_outline"))
+    (groups-total md "nf-md-folder_multiple_outline")
+    ;; Article, HTML, privacy, and security glyphs
+    (html-webkit md "nf-md-web")
+    (html-text md "nf-md-text_box_outline")
+    (html-source md "nf-md-file_code_outline")
+    (external-link md "nf-md-open_in_new")
+    (image-blocked md "nf-md-image_off_outline")
+    (privacy-shield md "nf-md-shield_lock_outline")
+    (light-paper md "nf-md-weather_sunny")
+    (dark-theme md "nf-md-weather_night")
+    (enclosure md "nf-md-headphones")
+    (feed-link md "nf-md-link_variant")
+    (warn-icon md "nf-md-alert_outline")
+    (cloud-download md "nf-md-cloud_download_outline")
+    (certificate md "nf-md-certificate_outline")
+    (code-tags md "nf-md-code_tags"))
   "Optional `nerd-icons' glyph specifications cached once on demand.")
 
 (defvar nnus-render--glyph-tables (make-hash-table :test 'eq)
@@ -855,47 +900,83 @@ Optional TOTAL-ICON overrides the total glyph key (default `total')."
             (concat u-g " " u-s "  " t-g " " shown-s)))
       (concat t-g " " shown-s))))
 
+(defun nnus-render--filter-header-extras (extras standalone-p)
+  "Filter header-line EXTRAS according to STANDALONE-P frame state.
+Each element is `(PRIORITY TEXT FACE . PROPS)'.  Items carrying
+`:standalone-only t' appear only when STANDALONE-P is non-nil;
+items carrying `:split-only t' appear only when STANDALONE-P is nil."
+  (let ((kept nil))
+    (dolist (item extras)
+      (let* ((props (nthcdr 3 item))
+             (only-alone (plist-get props :standalone-only))
+             (only-split (plist-get props :split-only)))
+        (when (and (or (not only-alone) standalone-p)
+                   (or (not only-split) (not standalone-p)))
+          (push item kept))))
+    (nreverse kept)))
+
 (defun nnus-render--format-header-extras
-    (extras budget ascii-p)
+    (extras budget ascii-p &optional standalone-p)
   "Pack priority-sorted EXTRAS within BUDGET display columns.
-Each item in EXTRAS is `(PRIORITY TEXT FACE)'.  Lower numeric
-PRIORITY is higher urgency.  When ASCII-P is non-nil, uses ` | ' as
-separator.  Returns propertized string or empty."
-  (if (or (null extras) (<= budget 4))
-      ""
-    (let* ((sorted (sort (copy-sequence extras)
-                         (lambda (a b) (< (car a) (car b)))))
-           (sep (propertize (if ascii-p " | " " · ")
-                            'face 'nnus-ui-muted))
-           (sep-w 3)
-           (parts nil)
-           (used 0))
-      (dolist (item sorted)
-        (let* ((txt (nth 1 item))
-               (face (or (nth 2 item) 'nnus-header-line-extra))
-               (tw (string-width txt))
-               (need (if parts (+ sep-w tw) tw)))
-          (cond
-           ((<= (+ used need) budget)
-            (when parts (push sep parts))
-            (push (propertize txt 'face face) parts)
-            (setq used (+ used need)))
-           ((null parts)
-            (let ((cut (nnus-render-fit-width txt budget ascii-p)))
-              (push (propertize cut 'face face) parts)
-              (setq used (string-width cut)))))))
-      (if parts (apply #'concat (nreverse parts)) ""))))
+Each item in EXTRAS is `(PRIORITY TEXT FACE . PROPS)'.  Lower
+numeric PRIORITY is higher urgency.  When ASCII-P is non-nil, uses
+` | ' as separator.  STANDALONE-P filters `:standalone-only' and
+`:split-only' entries.  Returns propertized string or empty."
+  (let ((filtered (nnus-render--filter-header-extras
+                   extras standalone-p)))
+    (if (or (null filtered) (<= budget 4))
+        ""
+      (let* ((sorted (sort (copy-sequence filtered)
+                           (lambda (a b) (< (car a) (car b)))))
+             (sep (propertize (if ascii-p " | " " · ")
+                              'face 'nnus-ui-muted))
+             (sep-w 3)
+             (parts nil)
+             (used 0))
+        (dolist (item sorted)
+          (let* ((txt (nth 1 item))
+                 (face (or (nth 2 item) 'nnus-header-line-extra))
+                 (tw (string-width txt))
+                 (need (if parts (+ sep-w tw) tw)))
+            (cond
+             ((<= (+ used need) budget)
+              (when parts (push sep parts))
+              (push (propertize txt 'face face) parts)
+              (setq used (+ used need)))
+             ((null parts)
+              (let ((cut (nnus-render-fit-width txt budget ascii-p)))
+                (push (propertize cut 'face face) parts)
+                (setq used (string-width cut)))))))
+        (if parts (apply #'concat (nreverse parts)) "")))))
+
+(defun nnus-render--format-header-stats-spec (spec width gstyle tbl)
+  "Return right-docked stats string from SPEC for WIDTH, GSTYLE, TBL.
+When SPEC provides `:stats-text', `:stats-wide', or `:stats-narrow',
+format that text with `nnus-header-line-stats'; otherwise format
+`:unread' and `:shown' counters."
+  (let ((custom (or (if (<= width 90)
+                        (plist-get spec :stats-narrow)
+                      (plist-get spec :stats-wide))
+                    (plist-get spec :stats-text))))
+    (if (stringp custom)
+        (propertize custom 'face 'nnus-header-line-stats)
+      (nnus-render--format-header-stats
+       (plist-get spec :unread)
+       (plist-get spec :shown)
+       width gstyle tbl
+       (plist-get spec :total-icon)))))
 
 (defun nnus-render-header-line-zones (spec &optional width)
   "Format two-zone sticky header-line from SPEC within WIDTH columns.
 SPEC is a plist with keys `:action-label', `:action-value',
 `:action-face', `:info-label', `:info-value', `:extras' (list of
-`(PRIORITY TEXT FACE)'), `:unread' (integer or nil), `:shown'
+`(PRIORITY TEXT FACE . PROPS)'), `:unread' (integer or nil), `:shown'
 \(integer), optional `:style', optional `:total-icon' (default
-`total'), and optional `:sidebar-threshold' / `:sidebar-label' /
-`:sidebar-face' for compact narrow-sidebar rendering.  Results are
-single-slot memoized for O(1) `redisplay' and never call
-`string-pixel-width'."
+`total'), optional `:standalone-p', optional `:stats-text' /
+`:stats-wide' / `:stats-narrow', and optional `:sidebar-threshold' /
+`:sidebar-label' / `:sidebar-face' for compact narrow-sidebar
+rendering.  Results are single-slot memoized for O(1) `redisplay'
+and never call `string-pixel-width'."
   (let* ((w (max 20 (or width (window-body-width) 80)))
          (gstyle (or (plist-get spec :style)
                      (nnus-render-effective-glyph-style)))
@@ -949,18 +1030,16 @@ single-slot memoized for O(1) `redisplay' and never call
                            "")
                          (propertize act-val 'face act-face)))
                        (act-w (string-width act-s))
-                       (stats-s (nnus-render--format-header-stats
-                                 (plist-get spec :unread)
-                                 (plist-get spec :shown)
-                                 w gstyle tbl
-                                 (plist-get spec :total-icon)))
+                       (stats-s (nnus-render--format-header-stats-spec
+                                 spec w gstyle tbl))
                        (stats-w (string-width stats-s))
                        (extras-max
                         (min (floor (* 0.48 inner))
                              (max 0 (- inner act-w stats-w 14))))
                        (extra-s (nnus-render--format-header-extras
                                  (plist-get spec :extras)
-                                 extras-max ascii-p))
+                                 extras-max ascii-p
+                                 (plist-get spec :standalone-p)))
                        (extra-w (string-width extra-s))
                        (rhs-s (if (string-empty-p extra-s)
                                   stats-s
@@ -983,14 +1062,19 @@ single-slot memoized for O(1) `redisplay' and never call
                             (- info-avail
                                (1+ (string-width info-lbl)))
                           info-avail))
+                       (has-space (string-match-p "[ \t]" info-raw))
                        (info-val
                         (cond
-                         ((string-match-p
-                           "/\\|\\.mbox\\|\\.gz\\|https?://" info-raw)
+                         ((and (not has-space)
+                               (string-match-p
+                                "/\\|\\.mbox\\|\\.gz\\|https?://"
+                                info-raw))
                           (nnus-render-truncate-middle
                            info-raw val-budget ascii-p))
-                         ((>= (length (split-string info-raw "\\." nil))
-                              3)
+                         ((and (not has-space)
+                               (>= (length (split-string
+                                            info-raw "\\." nil))
+                                   3))
                           (nnus-render-abbreviate-group
                            info-raw val-budget ascii-p))
                          (t
@@ -1276,6 +1360,11 @@ Uses Emacs built-in `color-blend' on graphic frames when
                  (nnus-group-current default 0.08)
                  (nnus-group-active font-lock-keyword-face 0.05)
                  (nnus-topic-heading default 0.055)
+                 (nnus-article-header-card default 0.055)
+                 (nnus-article-code-block default 0.045)
+                 (nnus-article-html-bar default 0.065)
+                 (nnus-article-banner-info font-lock-type-face 0.09)
+                 (nnus-article-banner-positive success 0.09)
                  (nnus-summary-banner-warning warning 0.10)
                  (nnus-summary-banner-error error 0.10))))
     (when (and nnus-ui-surface-tint

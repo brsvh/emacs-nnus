@@ -466,24 +466,44 @@ Ephemeral views update only in-memory flags without touching
 @file{meta.sqlite}.
 
   Each decoded part renders as a flat top-level @code{textui} block
-widget.  Prose, quotes, signatures, and sanitized @acronym{HTML}
-soft-wrap to window width inside @code{:textui-layout} via
-@code{nnus-wrap-text}.  Unified diffs and code stay verbatim with
-@code{truncate-lines} enabled and highlighting up to
-@code{nnus-article-max-diff-fontify-lines}.  Long quotes and oversized
-parts start folded behind clickable buttons, and inline images load
-via @file{stage/} files when available.
+widget aligned within consistent one-column outer safe gaps.  Prose,
+quotes, signatures, and rendered @acronym{HTML} soft-wrap inside
+@code{:textui-layout} via @code{nnus-wrap-text}; on graphic frames
+prose wraps to at most @code{nnus-article-max-prose-width} columns
+(default @code{92}, left-aligned), while text terminals always fill
+the full window width.  Unified diffs and code stay verbatim with
+@code{truncate-lines} enabled, highlighting up to
+@code{nnus-article-max-diff-fontify-lines} and shading code blocks
+with a subtle graphic surface tint.  Citation attribution lines
+receive @code{nnus-article-cite-attribution}, graphic frames draw
+tiered vertical quote bars when @code{nnus-article-quote-bar} is
+non-@code{nil} (terminals always retain @samp{>}), and folded quotes
+display the attributed author, line count, and byte size.  Inline
+@samp{<id@@host>} references buttonize for one-click referral.
 
-  The @code{nnus-article-*} options control header cards
-(@code{nnus-article-header-style}, default @code{card}), ordered
-visible headers (@code{nnus-article-visible-headers}), quote-fold line
-thresholds (@code{nnus-article-quote-fold-lines}, default @code{8}),
-default wash transforms (@code{nnus-article-default-wash}),
-buttonization, inline size limits, image height,
-@code{truncate-lines}, date formats, verbose headers, emphasis, and
-proportional @acronym{HTML} fonts (@pxref{UserOpts}).  Attachment
-summary pills display human-readable sizes styled with
-@code{nnus-article-attachment-pill}, and
+  Header cards (@code{nnus-article-header-style}, default @code{card})
+align visible header labels in standard mode, suppress redundant
+fields listed in @code{nnus-article-boring-headers}, highlight
+crossposted @code{Newsgroups} and routing headers, and warn on
+spoofed display names, Unicode bidirectional overrides, or Punycode
+domains when @code{nnus-article-suspicious-header-check} is enabled.
+When an article includes attachments or feed enclosures and
+@code{nnus-article-show-header-attachments} is non-@code{nil} (the
+default), clickable soft-wrapped jump pills appear beneath the header
+card (@kbd{W M h} toggles them per article).
+
+  For @code{text/html} parts, @code{nnus-article-html-renderer}
+(default @code{auto}) routes between embedded @code{xwidget-webkit},
+built-in @code{shr}, and daemon plain text with an inline toolbar,
+live theme-derived @acronym{CSS} (@code{nnus-article-html-dark-mode},
+@code{nnus-article-toggle-html-paper}), and per-article renderer
+cycling (@code{nnus-article-cycle-html-renderer}).  Remote images stay
+blocked across all backends by default
+(@code{nnus-article-block-remote-images}) behind a soft-wrapped
+privacy banner with one-key @kbd{W D W} per-article release.  The
+sticky two-zone header-line adapts automatically between split and
+standalone windows, showing active washes, overrides, and group
+context when standalone (@pxref{UserOpts}).
 @code{nnus-article-prepare-hook} runs in @samp{*nnus-article*} after
 each render.
 

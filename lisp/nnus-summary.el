@@ -2477,6 +2477,12 @@ With prefix argument SECONDARY, open with
                     (buffer-local-value 'nnus-summary-view sum)))
          (gid (and (buffer-live-p sum)
                    (buffer-local-value 'nnus-summary-gid sum)))
+         (gname (and (buffer-live-p sum)
+                     (buffer-local-value 'nnus-summary-group-name sum)))
+         (unread (and (buffer-live-p sum)
+                      (buffer-local-value 'nnus-summary-unread sum)))
+         (skind (and (buffer-live-p sum)
+                     (nnus-summary-s-server-kind (nnus-summary-st sum))))
          (fetched-p
           (and aid (buffer-live-p sum)
                (with-current-buffer sum
@@ -2490,6 +2496,9 @@ With prefix argument SECONDARY, open with
           :aid aid
           :view view
           :group gid
+          :group-name gname
+          :unread unread
+          :server-kind skind
           :fetched-p fetched-p)))
 
 (add-hook 'nnus-article-selected-functions
@@ -2499,8 +2508,6 @@ With prefix argument SECONDARY, open with
 (setq nnus-article-summary-context-function
       #'nnus-summary--article-context)
 (nnus-article-install-delegation nnus-summary-mode-map)
-
-(provide 'nnus-summary)
 
 (provide 'nnus-summary)
 ;;; nnus-summary.el ends here

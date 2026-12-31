@@ -529,6 +529,30 @@ Default: @code{nil}.  Group: @code{nnus-summary}.
 
 @subheading Article Display Options
 
+@defopt nnus-article-block-remote-images
+Remote image privacy policy for rendered @acronym{HTML} parts in
+@samp{*nnus-article*}.  Value @code{t} blocks remote images across all
+backends and displays a privacy banner with one-key @kbd{W D W}
+per-article override; @code{feed-only-allow} allows non-tracking
+remote images on Web Feeds only; @code{nil} allows non-tracking remote
+images globally.  Tracking pixels are always stripped.  Invalid
+symbols signal @code{user-error} via @code{:set}.
+
+Default: @code{t}.  Group: @code{nnus-article}.
+@end defopt
+
+@defopt nnus-article-boring-headers
+List of redundant header categories hidden automatically in standard
+header mode: @code{empty} hides empty values, @code{reply-to} hides a
+@code{Reply-To} matching @code{From}, and @code{followup-to} hides a
+@code{Followup-To} matching @code{Newsgroups}.  Ignored when showing
+all headers.  Invalid symbols signal @code{user-error} via
+@code{:set}.
+
+Default: @code{(empty reply-to followup-to)}.  Group:
+@code{nnus-article}.
+@end defopt
+
 @defopt nnus-article-date-user-format
 Time format string passed to @code{format-time-string} by
 @code{nnus-article-date-user} (@kbd{W T s}).
@@ -584,6 +608,27 @@ separates headers with a blank line.  Invalid symbols signal
 Default: @code{card}.  Group: @code{nnus-article}.
 @end defopt
 
+@defopt nnus-article-html-dark-mode
+Default background styling for embedded @acronym{HTML} under dark
+Emacs themes.  Value @code{theme} injects live dark colors derived
+from the active theme; @code{paper} uses a high-contrast light paper
+background.  Invalid symbols signal @code{user-error} via @code{:set}.
+
+Default: @code{theme}.  Group: @code{nnus-article}.
+@end defopt
+
+@defopt nnus-article-html-renderer
+Preferred renderer for @code{text/html} parts in
+@samp{*nnus-article*}.  Value @code{auto} routes rich layouts to
+embedded @code{xwidget-webkit} on graphic frames and simple parts to
+@code{shr} or daemon plain text; @code{webkit}, @code{shr}, and
+@code{text} select those renderers with automatic fallback when
+unavailable.  Invalid symbols signal @code{user-error} via
+@code{:set}.
+
+Default: @code{auto}.  Group: @code{nnus-article}.
+@end defopt
+
 @defopt nnus-article-image-max-rows
 Maximum vertical text rows allocated to an inline image part in
 @samp{*nnus-article*}.  Must be an integer @code{>= 1}; smaller values
@@ -612,11 +657,30 @@ Default: @code{1048576} bytes (1 MiB).  Type: integer
 (@code{>= 1024}).  Group: @code{nnus-article}.
 @end defopt
 
+@defopt nnus-article-max-prose-width
+Maximum soft-wrap column width for prose, quotes, and signatures in
+@samp{*nnus-article*} on graphic frames (left-aligned with breathing
+space on the right).  Set to @code{nil} for full window width;
+terminals always use full window width.  Must be @code{nil} or an
+integer in @code{40..200}; invalid values signal @code{user-error} via
+@code{:set}.
+
+Default: @code{92} columns.  Group: @code{nnus-article}.
+@end defopt
+
 @defopt nnus-article-proportional-fonts
 When non-@code{nil}, render @acronym{HTML} prose blocks with the
 @code{nnus-article-html-proportional} face (@code{variable-pitch}).
 
 Default: @code{nil}.  Type: boolean.  Group: @code{nnus-article}.
+@end defopt
+
+@defopt nnus-article-quote-bar
+When non-@code{nil}, render leading quote markers on graphic frames as
+tiered colored vertical bars (@samp{│}).  Text terminals always retain
+@acronym{ASCII} @samp{>} prefixes.
+
+Default: @code{t}.  Type: boolean.  Group: @code{nnus-article}.
 @end defopt
 
 @defopt nnus-article-quote-fold-lines
@@ -628,6 +692,22 @@ integer @code{>= 1}; smaller values signal @code{user-error} via
 
 Default: @code{8} lines.  Type: integer (@code{>= 1}).  Group:
 @code{nnus-article}.
+@end defopt
+
+@defopt nnus-article-show-header-attachments
+When non-@code{nil}, automatically display clickable attachment and
+enclosure jump pills below the header card whenever an article carries
+attachments.  @kbd{W M h} still toggles the pill bar per article.
+
+Default: @code{t}.  Type: boolean.  Group: @code{nnus-article}.
+@end defopt
+
+@defopt nnus-article-suspicious-header-check
+When non-@code{nil}, inspect visible headers for display-name email
+spoofing, Unicode bidirectional overrides, and Punycode @acronym{IDN}
+domains, showing a warning banner beneath the header card on a match.
+
+Default: @code{t}.  Type: boolean.  Group: @code{nnus-article}.
 @end defopt
 
 @defopt nnus-article-truncate-lines
@@ -650,8 +730,20 @@ mode in @samp{*nnus-article*}.  Pressing @kbd{t} or @kbd{W v} shows
 all headers returned by @command{nnusd}.  Invalid entries signal
 @code{user-error} via @code{:set}.
 
-Default: @code{("Subject" "From" "To" "Cc" "Newsgroups" "Date")}.
-Type: list of strings.  Group: @code{nnus-article}.
+Default: @code{("From" "To" "Cc" "Newsgroups" "Reply-To" "Followup-To"
+"Mail-Followup-To" "Subject" "Date" "X-Nnus-Feed-Link")}.  Type: list
+of strings.  Group: @code{nnus-article}.
+@end defopt
+
+@defopt nnus-article-xwidget-max-height-ratio
+Maximum height of an embedded @code{xwidget-webkit} @acronym{HTML}
+container as a fraction of the @samp{*nnus-article*} window height.
+Short documents shrink to fit; taller documents cap at this ratio so
+@kbd{@key{SPC}} and @kbd{@key{DEL}} scroll them smoothly before paging
+the buffer.  Must be a number in @code{0.35..0.95}; invalid values
+signal @code{user-error} via @code{:set}.
+
+Default: @code{0.72}.  Group: @code{nnus-article}.
 @end defopt
 
 @subheading MIME and Saving Options
@@ -693,9 +785,32 @@ Inherits @code{(nnus-surface-card nnus-ui-info)}.  Clickable
 attachment pills in @samp{*nnus-article*}.
 @end defvr
 
+@defvr Face nnus-article-banner-info
+Background-only tint face on graphic frames and inherits
+@code{header-line} on terminals.  Informational banners in
+@samp{*nnus-article*}.
+@end defvr
+
+@defvr Face nnus-article-banner-positive
+Background-only tint face on graphic frames and inherits
+@code{header-line} on terminals.  Positive cryptographic verification
+boundaries in @samp{*nnus-article*}.
+@end defvr
+
+@defvr Face nnus-article-cite-attribution
+Inherits @code{(italic nnus-ui-info)}.  Citation attribution lead-in
+lines preceding quoted blocks in @samp{*nnus-article*}.
+@end defvr
+
 @defvr Face nnus-article-code
 Inherits @code{fixed-pitch}.  Verbatim code blocks in
 @samp{*nnus-article*}.
+@end defvr
+
+@defvr Face nnus-article-code-block
+Background-only tint face on graphic frames; preserves underlying
+foreground and font family.  Subtle surface shading for verbatim code
+blocks in @samp{*nnus-article*}.
 @end defvr
 
 @defvr Face nnus-article-emphasis-bold
@@ -719,8 +834,19 @@ toggle buttons.
 @end defvr
 
 @defvr Face nnus-article-header-card
-Inherits @code{nnus-surface-card}.  @acronym{RFC} 5322 header card
-surface in @samp{*nnus-article*}.
+Background-only tint face on graphic frames; preserves underlying
+foreground and font family.  @acronym{RFC} 5322 header card surface in
+@samp{*nnus-article*}.
+@end defvr
+
+@defvr Face nnus-article-header-crosspost
+Inherits @code{(bold warning)}.  Comma-separated crossposted
+@code{Newsgroups} header values in @samp{*nnus-article*}.
+@end defvr
+
+@defvr Face nnus-article-header-date
+Inherits @code{nnus-ui-muted}.  @code{Date} and @code{X-Sent} header
+values in @samp{*nnus-article*}.
 @end defvr
 
 @defvr Face nnus-article-header-from
@@ -730,6 +856,12 @@ Inherits @code{(bold underline)}.  @code{From} header value in
 
 @defvr Face nnus-article-header-name
 Inherits @code{bold}.  @acronym{RFC} 5322 header field names in
+@samp{*nnus-article*}.
+@end defvr
+
+@defvr Face nnus-article-header-routing
+Inherits @code{nnus-ui-attention}.  Reply and followup routing headers
+(@code{Reply-To}, @code{Followup-To}, @code{Mail-Followup-To}) in
 @samp{*nnus-article*}.
 @end defvr
 
@@ -743,9 +875,20 @@ Inherits @code{default}.  @acronym{RFC} 5322 header field values in
 @samp{*nnus-article*}.
 @end defvr
 
+@defvr Face nnus-article-html-bar
+Background-only tint face on graphic frames and inherits
+@code{header-line} on terminals.  Inline @acronym{HTML} renderer
+switcher toolbar in @samp{*nnus-article*}.
+@end defvr
+
 @defvr Face nnus-article-html-proportional
 Inherits @code{variable-pitch}.  @acronym{HTML} prose when
 @code{nnus-article-proportional-fonts} is non-@code{nil}.
+@end defvr
+
+@defvr Face nnus-article-mid-button
+Inherits @code{(underline nnus-ui-info)}.  Clickable
+@code{Message-ID} referral buttons in @samp{*nnus-article*}.
 @end defvr
 
 @defvr Face nnus-article-mime-button

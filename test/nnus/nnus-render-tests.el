@@ -76,7 +76,26 @@
     (should (equal (nnus-render-glyph 'proto-maildir asc) "M"))
     (should (equal (nnus-render-glyph 'role-inbox asc) "I"))
     (should (equal (nnus-render-glyph 'imap-idle asc) "~"))
-    (should (equal (nnus-render-glyph 'groups-total asc) "#")))
+    (should (equal (nnus-render-glyph 'groups-total asc) "#"))
+    ;; Article, HTML, privacy, and security tri-mode glyphs.
+    (should (equal (nnus-render-glyph 'html-webkit uni) "◈"))
+    (should (equal (nnus-render-glyph 'html-text uni) "≡"))
+    (should (equal (nnus-render-glyph 'html-source uni) "<>"))
+    (should (equal (nnus-render-glyph 'external-link uni) "↗"))
+    (should (equal (nnus-render-glyph 'image-blocked uni) "⊘"))
+    (should (equal (nnus-render-glyph 'privacy-shield uni) "⛨"))
+    (should (equal (nnus-render-glyph 'light-paper uni) "☀"))
+    (should (equal (nnus-render-glyph 'dark-theme uni) "☾"))
+    (should (equal (nnus-render-glyph 'enclosure uni) "♪"))
+    (should (equal (nnus-render-glyph 'feed-link uni) "↗"))
+    (should (equal (nnus-render-glyph 'warn-icon uni) "⚠"))
+    (should (equal (nnus-render-glyph 'cloud-download uni) "⇣"))
+    (should (equal (nnus-render-glyph 'certificate uni) "✓"))
+    (should (equal (nnus-render-glyph 'code-tags uni) "‹›"))
+    (should (equal (nnus-render-glyph 'html-webkit asc) "W"))
+    (should (equal (nnus-render-glyph 'image-blocked asc) "!"))
+    (should (equal (nnus-render-glyph 'cloud-download asc) "v"))
+    (should (equal (nnus-render-glyph 'certificate asc) "S")))
   ;; When `nerd-icons' is absent on a graphic frame, degrade cleanly
   ;; to `unicode'; on TTY degrade to `ascii'.
   (let ((nnus-ui-glyph-style 'nerd-icons))
@@ -111,6 +130,9 @@
         (should (> calls 0))
         (should (member "nf-md-file_compare" seen-names))
         (should (member "nf-md-exclamation_thick" seen-names))
+        (should (member "nf-md-web" seen-names))
+        (should (member "nf-md-image_off_outline" seen-names))
+        (should (member "nf-md-cloud_download_outline" seen-names))
         (should-not (member "nf-md-file_diff" seen-names))
         (let ((first-calls calls)
               (tbl2 (nnus-render-glyph-table 'nerd-icons)))
@@ -308,7 +330,32 @@
         (should-not (string-match-p "sort:date" h-tight))
         (should (string-match-p "Topics" h-side))
         (should (string-match-p "1\\.2k" h-side))
-        (should-not (string-match-p "2m ago" h-side)))
+        (should-not (string-match-p "2m ago" h-side))
+        ;; Standalone vs split extra filtering and space+dot subjects.
+        (let* ((aspec
+                (list :action-label ""
+                      :action-value "Article"
+                      :action-face 'nnus-header-line-action
+                      :info-label "Subject:"
+                      :info-value "Re: Emacs 30.1.2 release notes"
+                      :extras
+                      '((4 "W:sig" nnus-header-line-extra)
+                        (10 "g.e.devel | 4u" nnus-ui-muted
+                            :standalone-only t)
+                        (10 "split-tag" nnus-ui-muted :split-only t))
+                      :stats-wide "12:00 | All"
+                      :stats-narrow "12:00"
+                      :style 'ascii))
+               (h-split (nnus-render-header-line-zones
+                         (append aspec '(:standalone-p nil)) 110))
+               (h-alone (nnus-render-header-line-zones
+                         (append aspec '(:standalone-p t)) 110)))
+          (should (string-match-p "Emacs 30\\.1\\.2" h-split))
+          (should (string-match-p "split-tag" h-split))
+          (should-not (string-match-p "g\\.e\\.devel" h-split))
+          (should (string-match-p "g\\.e\\.devel" h-alone))
+          (should-not (string-match-p "split-tag" h-alone))
+          (should (string-match-p "12:00 | All" h-alone))))
       (should (= px-calls 0)))))
 
 (ert-deftest nnus-render-helpers-wrap-and-surface-tint-p ()
@@ -369,14 +416,21 @@
                nnus-summary-label nnus-summary-origin
                nnus-summary-expirable nnus-summary-high-unread
                nnus-summary-low-unread nnus-summary-badge-error
-               nnus-summary-banner-warning nnus-summary-banner-error))
+               nnus-summary-banner-warning nnus-summary-banner-error
+               nnus-article-header-crosspost nnus-article-header-routing
+               nnus-article-header-date nnus-article-cite-attribution
+               nnus-article-code-block nnus-article-html-bar
+               nnus-article-banner-info nnus-article-banner-positive
+               nnus-article-mid-button))
     (should (facep f)))
   ;; Surface tint faces never inherit `default', so focus overlays
   ;; preserve underlying foreground, weight, slant, and Nerd Font.
   (dolist (f '(nnus-surface-card nnus-summary-active
                                  nnus-summary-undated
                                  nnus-group-active
-                                 nnus-topic-heading))
+                                 nnus-topic-heading
+                                 nnus-article-header-card
+                                 nnus-article-code-block))
     (should (eq (face-attribute f :inherit) 'unspecified))
     (should (eq (face-attribute f :foreground) 'unspecified))
     (should (eq (face-attribute f :family) 'unspecified))
@@ -388,6 +442,10 @@
     (should (eq (face-attribute 'nnus-summary-current :background)
                 'unspecified))
     (should (eq (face-attribute 'nnus-group-current :background)
+                'unspecified))
+    (should (eq (face-attribute 'nnus-article-header-card :background)
+                'unspecified))
+    (should (eq (face-attribute 'nnus-article-code-block :background)
                 'unspecified)))
   ;; Graphic mode sets only `:background' (even when tinting is off).
   (let ((nnus-ui-surface-tint nil))

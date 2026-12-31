@@ -172,8 +172,8 @@
   :group 'nnus-faces)
 
 (defface nnus-article-header-card
-  '((t :inherit nnus-surface-card))
-  "Face for the RFC 5322 header card in `*nnus-article*'."
+  '((t))
+  "Subtle surface band face for RFC 5322 header cards on GUI."
   :group 'nnus-faces)
 
 (defface nnus-article-attachment-pill
@@ -561,6 +561,54 @@
 (defface nnus-article-header-from
   '((t :inherit (bold underline)))
   "Face for the From header value in `*nnus-article*'."
+  :group 'nnus-faces)
+
+(defface nnus-article-header-crosspost
+  '((t :inherit (bold warning)))
+  "Face for crossposted comma-separated Newsgroups headers."
+  :group 'nnus-faces)
+
+(defface nnus-article-header-routing
+  '((t :inherit nnus-ui-attention))
+  "Face for reply and followup routing headers in `*nnus-article*'."
+  :group 'nnus-faces)
+
+(defface nnus-article-header-date
+  '((t :inherit nnus-ui-muted))
+  "Face for Date and X-Sent header values in `*nnus-article*'."
+  :group 'nnus-faces)
+
+(defface nnus-article-cite-attribution
+  '((t :inherit (italic nnus-ui-info)))
+  "Face for citation attribution lead-in lines in `*nnus-article*'."
+  :group 'nnus-faces)
+
+(defface nnus-article-code-block
+  '((t))
+  "Subtle surface tint face for verbatim code blocks on GUI."
+  :group 'nnus-faces)
+
+(defface nnus-article-html-bar
+  '((((type graphic)))
+    (t :inherit header-line))
+  "Surface face for the inline HTML renderer switcher toolbar."
+  :group 'nnus-faces)
+
+(defface nnus-article-banner-info
+  '((((type graphic)))
+    (t :inherit header-line))
+  "Surface face for informational banners inside `*nnus-article*'."
+  :group 'nnus-faces)
+
+(defface nnus-article-banner-positive
+  '((((type graphic)))
+    (t :inherit header-line))
+  "Surface face for positive verification boundaries in Article."
+  :group 'nnus-faces)
+
+(defface nnus-article-mid-button
+  '((t :inherit (underline nnus-ui-info)))
+  "Face for clickable Message-ID referral buttons in Article."
   :group 'nnus-faces)
 
 (defface nnus-article-quote-1

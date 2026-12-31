@@ -288,16 +288,19 @@
               ;; Undo stays disabled after `textui-refresh'.
               (should (eq buffer-undo-list t))
               (should truncate-lines)
-              ;; Diff line stays verbatim (> 120 chars unwrapped).
+              ;; Diff line stays verbatim (> 120 chars unwrapped) with
+              ;; 1ch safe-gap on column 0 and `diff-added' on content.
               (goto-char (point-min))
               (should (search-forward (concat "+" (make-string 120 ?b))
                                       nil t))
+              (should (eq (get-text-property (match-beginning 0) 'face)
+                          'diff-added))
               (should (eq (get-text-property (line-beginning-position)
                                              'face)
-                          'diff-added))
+                          'default))
               ;; Quote >= 8 lines starts folded; button expands it.
               (goto-char (point-min))
-              (should (search-forward "[+9 quoted lines" nil t))
+              (should (search-forward "[+ 9 quoted lines" nil t))
               (push-button (match-beginning 0))
               (goto-char (point-min))
               (should (search-forward "> q9" nil t))
@@ -746,7 +749,14 @@
                                       nil t))
               (should-not (button-at (match-beginning 0)))
               (nnus-article-add-buttons)
-              ;; `W M h' inserts header attachment jump buttons.
+              ;; `W M h' toggles header attachment jump buttons off/on
+              ;; (they now appear by default when attachments exist).
+              (goto-char (point-min))
+              (should (search-forward "[#5 doc.pdf" nil t))
+              (nnus-article-buttonize-attachments-in-header)
+              (should (= rpc-count 1))
+              (goto-char (point-min))
+              (should-not (search-forward "[#5 doc.pdf" nil t))
               (nnus-article-buttonize-attachments-in-header)
               (should (= rpc-count 1))
               (goto-char (point-min))
@@ -934,7 +944,7 @@
                                  "Mon, 01 Dec 2025 10:00:00 UT" txt))
                         (should-not (string-match-p "\\[wash-list\\]" txt))
                         (should-not (string-match-p "Sig line" txt))
-                        (should (string-match-p "\\[\\+1 quoted" txt))
+                        (should (string-match-p "\\[\\+ 1 quoted line" txt))
                         (should-not (string-match-p "\n\n\n" txt))
                         (should-not (string-match-p "\x0c" txt))))
                     ;; `W h' shows raw HTML source; `W h' toggles back.
@@ -947,13 +957,13 @@
                     (nnus-article-view-all-parts)
                     (nnus-article-hide-headers)
                     (with-current-buffer abuf
-                      (should-not (string-match-p "^From:"
+                      (should-not (string-match-p "^[ ]*From:"
                                                   (buffer-string))))
                     ;; `g' resets all transient washes cleanly.
                     (nnus-summary-show-article)
                     (with-current-buffer abuf
                       (let ((txt (buffer-string)))
-                        (should (string-match-p "^From:" txt))
+                        (should (string-match-p "^[ ]*From:" txt))
                         (should (string-match-p "Uryyb" txt))))
                     ;; `W v' enables persistent verbose headers across next.
                     (nnus-summary-verbose-headers)
@@ -1768,7 +1778,7 @@
             (with-current-buffer abuf
               (should (consp header-line-format))
               (let ((hl (nnus-article--render-header-line)))
-                (should (string-match-p "\\[Article\\]" hl))
+                (should (string-match-p "Article" hl))
                 (should (string-match-p "Card Test" hl))
                 (should (string-match-p "1 att" hl)))
               (let ((txt (buffer-substring-no-properties
@@ -1784,7 +1794,216 @@
                          "\\[#4 report\\.pdf (2\\.0 MiB)\\]" txt))
                 ;; Short quote (< 8 lines) stays expanded; 9-line folds.
                 (should (string-match-p "> c" txt))
-                (should (string-match-p "\\[\\+9 quoted lines" txt))))))
+                (should (string-match-p "\\[\\+ 9 quoted lines" txt))))))
+      (nnus-article-close)
+      (when (buffer-live-p sum) (kill-buffer sum))
+      (setq display-buffer-alist orig-alist))))
+
+(ert-deftest nnus-article-modern-layout-security-and-tty-p ()
+  "Verify option validators, header rules, quote bars, MIDs, and TTY."
+  ;; 1. Option `:set' validators reject invalid values cleanly.
+  (should-error
+   (funcall (get 'nnus-article-boring-headers 'custom-set)
+            'nnus-article-boring-headers '(bogus))
+   :type 'user-error)
+  (should-error
+   (funcall (get 'nnus-article-max-prose-width 'custom-set)
+            'nnus-article-max-prose-width 12)
+   :type 'user-error)
+  (should-error
+   (funcall (get 'nnus-article-html-renderer 'custom-set)
+            'nnus-article-html-renderer 'invalid)
+   :type 'user-error)
+  (should-error
+   (funcall (get 'nnus-article-xwidget-max-height-ratio 'custom-set)
+            'nnus-article-xwidget-max-height-ratio 0.1)
+   :type 'user-error)
+  (should-error
+   (funcall (get 'nnus-article-block-remote-images 'custom-set)
+            'nnus-article-block-remote-images 'maybe)
+   :type 'user-error)
+  (should-error
+   (funcall (get 'nnus-article-html-dark-mode 'custom-set)
+            'nnus-article-html-dark-mode 'sepia)
+   :type 'user-error)
+  ;; 2. Boring headers suppressed in standard mode, kept in all mode.
+  (let* ((hdrs '(("From" . "Alice <a@ex.org>")
+                 ("Reply-To" . "a@ex.org")
+                 ("Newsgroups" . "comp.emacs,comp.lang.lisp")
+                 ("Followup-To" . "comp.emacs, comp.lang.lisp")
+                 ("Cc" . "")
+                 ("Subject" . "Hello")))
+         (std (nnus-article-format-filter-headers
+               hdrs nnus-article-visible-headers
+               '(empty reply-to followup-to) nil))
+         (all (nnus-article-format-filter-headers
+               hdrs nnus-article-visible-headers
+               '(empty reply-to followup-to) t)))
+    (should-not (assoc "Reply-To" std))
+    (should-not (assoc "Followup-To" std))
+    (should-not (assoc "Cc" std))
+    (should (= (length all) 6)))
+  ;; 3. Crosspost, routing, and date semantic header faces.
+  (should (eq (nnus-article-format-header-face
+               "Newsgroups" "comp.emacs,gnu.emacs.help")
+              'nnus-article-header-crosspost))
+  (should (eq (nnus-article-format-header-face "Followup-To" "poster")
+              'nnus-article-header-routing))
+  (should (eq (nnus-article-format-header-face "Date" "Mon, 1 Dec")
+              'nnus-article-header-date))
+  ;; 4. Suspicious header detection (display spoof, Bidi, Punycode IDN).
+  (let ((warns (nnus-article-format-suspicious-headers
+                (list (cons "From"
+                            (concat "ceo@trusted.org "
+                                    "\u202E<evil@xn--phish-9sa.test>"))
+                      (cons "Subject" "Urgent")))))
+    (should (= (length warns) 3)))
+  ;; 5. GUI 92ch prose cap + vertical quote bars vs TTY full width + `>'.
+  (should (= (nnus-article-format-prose-width 140 92 t) 92))
+  (should (= (nnus-article-format-prose-width 140 92 nil) 136))
+  (should (equal (nnus-article-format-pad-line 0.22 nil) ""))
+  (should-not (string-empty-p (nnus-article-format-pad-line 0.22 t)))
+  (let* ((qpart (list :id 2 :kind "quote" :depth 2
+                      :text "> top\n>> nested\n"))
+         (gui-q (plist-get
+                 (nnus-article-format-prose
+                  qpart (list :width 80 :max-prose-width 92
+                              :quote-bar t :gstyle 'unicode
+                              :graphic-p t :highlight-citation t))
+                 :text))
+         (tty-q (plist-get
+                 (nnus-article-format-prose
+                  qpart (list :width 80 :max-prose-width 92
+                              :quote-bar t :gstyle 'ascii
+                              :graphic-p nil :highlight-citation t))
+                 :text)))
+    (should (string-match-p "│ top" gui-q))
+    (should (string-match-p "│ │ nested" gui-q))
+    (should (string-match-p "> top" tty-q))
+    (should (string-match-p ">> nested" tty-q))
+    (should-not (string-match-p "│" tty-q)))
+  ;; 6. Attribution line face + enhanced folded quote summary.
+  (should (nnus-article-format-attribution-line-p
+           "On Mon, Alice Dev <a@ex.org> wrote:"))
+  (should (equal (nnus-article-format-extract-author
+                  "On Mon, Alice Dev <a@ex.org> wrote:")
+                 "Alice Dev"))
+  (let ((fl (nnus-article-format-fold-label
+             (list :kind "quote" :lines 12 :bytes 480)
+             'unicode "Alice Dev")))
+    (should (string-match-p "▸ Quoted from Alice Dev · 12 lines · 480 B"
+                            fl)))
+  ;; 7. Cryptographic dual-boundary visual primitive + undownloaded MIME.
+  (let ((cb-s (plist-get
+               (nnus-article-format-crypto-boundary
+                'start 'good "OpenPGP Signed" 80 'unicode t
+                "Key: ABCD1234" t)
+               :text))
+        (cb-e (plist-get
+               (nnus-article-format-crypto-boundary
+                'end 'good "OpenPGP Signed" 80 'unicode t)
+               :text))
+        (mb (plist-get
+             (nnus-article-format-mime-button
+              (list :id 3 :mime "application/pdf" :name "big.pdf"
+                    :bytes 2048 :undownloaded t)
+              80 'ascii nil)
+             :text)))
+    (should (string-match-p "OpenPGP Signed" cb-s))
+    (should (string-match-p "Key: ABCD1234" cb-s))
+    (should (string-match-p "content below is NOT signed" cb-e))
+    (should (string-match-p "not downloaded (A C to fetch)" mb)))
+  ;; 8. Three-tier HTML routing + no-xwidget degradation + zero pixel-width.
+  (let ((px-calls 0)
+        (rich-part (list :id 4 :kind "html-text" :bytes 8192
+                         :html-meta (list :rich t :remote-images 2
+                                          :tracking-pixels 1
+                                          :remote-domains '("cdn.ex")))))
+    (cl-letf (((symbol-function 'string-pixel-width)
+               (lambda (&rest _) (setq px-calls (1+ px-calls)) 0))
+              ((symbol-function 'display-graphic-p)
+               (lambda (&optional _) nil)))
+      (should (eq (nnus-article-html-choose-renderer rich-part 'auto)
+                  'text))
+      (should (eq (nnus-article-html-choose-renderer rich-part 'webkit)
+                  'text)))
+    (cl-letf (((symbol-function 'string-pixel-width)
+               (lambda (&rest _) (setq px-calls (1+ px-calls)) 0))
+              ((symbol-function 'display-graphic-p)
+               (lambda (&optional _) t))
+              ((symbol-function 'nnus-article-html-webkit-available-p)
+               (lambda (&optional _) nil))
+              ((symbol-function 'nnus-article-html-shr-available-p)
+               (lambda () t)))
+      (should (eq (nnus-article-html-choose-renderer rich-part 'webkit)
+                  'shr))
+      (should (eq (nnus-article-html-choose-renderer rich-part 'auto)
+                  'shr))
+      (let* ((bar (nnus-article-html-switcher-bar
+                   (list :active 'shr :width 80 :gstyle 'unicode
+                         :graphic-p t :webkit-ok nil :shr-ok t
+                         :part-id 4)))
+             (priv (nnus-article-html-privacy-banner
+                    (plist-get rich-part :html-meta) t 80 'unicode t)))
+        (should (string-match-p "shr\\*" (plist-get bar :text)))
+        (should-not (string-match-p "WebKit" (plist-get bar :text)))
+        (should (string-match-p "blocked 2 remote images"
+                                (plist-get priv :text)))
+        (should (string-match-p "stripped 1 tracking pixel"
+                                (plist-get priv :text)))))
+    ;; Remote image policy: block by default even on feed; feed-only-allow
+    ;; permits feed only; per-article override always wins.
+    (should (nnus-article-html-block-remote-p t "feed" nil))
+    (should-not (nnus-article-html-block-remote-p
+                 'feed-only-allow "feed" nil))
+    (should (nnus-article-html-block-remote-p
+             'feed-only-allow "imap" nil))
+    (should-not (nnus-article-html-block-remote-p t "imap" 'allow))
+    (should (nnus-article-html-block-remote-p nil "feed" 'block))
+    ;; Live CSS generator produces theme-derived variables cleanly.
+    (let ((css (nnus-article-html-build-css nil)))
+      (should (string-match-p "--nnus-bg:" css))
+      (should (string-match-p "\\.nnus-img-placeholder" css)))
+    ;; Zero `string-pixel-width' calls during entire format pass.
+    (should (= px-calls 0)))
+  ;; 9. Full render verifies `<mid@host>' button referral and 0 px-width.
+  (let* ((orig-alist display-buffer-alist)
+         (nnus-window--saved-config nil)
+         (sum (generate-new-buffer "*nnus-art-mid-sum*"))
+         (referred nil)
+         (px-calls 0)
+         (body "On Mon, Alice wrote:\nSee <ref-99@ex.org> for patch.\n")
+         (b1 (encode-coding-string body 'utf-8-unix)))
+    (unwind-protect
+        (cl-letf (((symbol-function 'string-pixel-width)
+                   (lambda (&rest _) (setq px-calls (1+ px-calls)) 0))
+                  ((symbol-function 'nnus-summary-refer-article)
+                   (lambda (mid) (setq referred mid)))
+                  ((symbol-function 'nnus-ipc-call)
+                   (lambda (_m _p &rest _)
+                     (cons
+                      (list :article_id 123
+                            :state 2
+                            :mime_class 0
+                            :headers
+                            [["From" "Alice <a@ex.org>"]
+                             ["Subject" "Ref test"]]
+                            :parts
+                            (vector
+                             (list :id 1 :kind "text" :mime "text/plain"
+                                   :fold :false :bytes (string-bytes b1)
+                                   :lines 2
+                                   :blob (vector 0 (string-bytes b1)))))
+                      b1))))
+          (nnus-article-display sum 123 :sync t :select nil)
+          (with-current-buffer (get-buffer nnus-article-buffer-name)
+            (goto-char (point-min))
+            (should (search-forward "<ref-99@ex.org>" nil t))
+            (should (button-at (match-beginning 0)))
+            (push-button (match-beginning 0))
+            (should (equal referred "<ref-99@ex.org>"))
+            (nnus-article--render-header-line))
+          (should (= px-calls 0)))
       (nnus-article-close)
       (when (buffer-live-p sum) (kill-buffer sum))
       (setq display-buffer-alist orig-alist))))
