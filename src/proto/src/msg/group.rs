@@ -19,7 +19,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Positional column labels returned by `group.list`.
-pub const GROUP_COLS: [&str; 11] = [
+pub const GROUP_COLS: [&str; 14] = [
     "gid",
     "level",
     "unread",
@@ -31,22 +31,45 @@ pub const GROUP_COLS: [&str; 11] = [
     "topic",
     "pos",
     "desc",
+    "server",
+    "server_kind",
+    "server_state",
 ];
 
-/// Positional wire tuple for one `group.list` row matching
+/// Positional wire row for one `group.list` entry matching
 /// [`GROUP_COLS`].
-pub type GroupRowWire = (
-    i64,
-    i64,
-    i64,
-    u64,
-    u64,
-    String,
-    Option<String>,
-    i64,
-    Option<i64>,
-    i64,
-    Option<String>,
+///
+/// Serializes on the wire as a 14-element positional JSON array.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupRowWire(
+    /// Column 0 (`gid`): group database identifier.
+    pub i64,
+    /// Column 1 (`level`): Gnus subscription level (`1..=9`).
+    pub i64,
+    /// Column 2 (`unread`): active-epoch unread article count.
+    pub i64,
+    /// Column 3 (`ticked`): active-epoch ticked article count.
+    pub u64,
+    /// Column 4 (`total`): active-epoch or active-estimate total.
+    pub u64,
+    /// Column 5 (`name`): canonical group or mailbox name.
+    pub String,
+    /// Column 6 (`active_status`): posting status flag (`y`/`m`/`n`).
+    pub Option<String>,
+    /// Column 7 (`kind`): numeric group kind (`0..=6`).
+    pub i64,
+    /// Column 8 (`topic`): primary assigned topic ID, if any.
+    pub Option<i64>,
+    /// Column 9 (`pos`): flat display order position.
+    pub i64,
+    /// Column 10 (`desc`): optional cached description text.
+    pub Option<String>,
+    /// Column 11 (`server`): owning server name.
+    pub String,
+    /// Column 12 (`server_kind`): owning backend kind string.
+    pub String,
+    /// Column 13 (`server_state`): effective runtime server state.
+    pub String,
 );
 
 /// Selector accepting either `"all"` or an explicit list of group
@@ -93,6 +116,9 @@ pub struct GroupListParams {
     /// Include cached `description` text in column 10 (`desc`).
     #[serde(default)]
     pub with_desc: bool,
+    /// Include per-group Two-Line detail metadata in `detail`.
+    #[serde(default)]
+    pub with_detail: bool,
     /// Restrict results to groups with `unread > 0`.
     #[serde(default)]
     pub unread_only: bool,
@@ -107,6 +133,89 @@ pub struct GroupListParams {
     pub persistent_only: bool,
 }
 
+/// Sparse per-group health and sync status projected in `group.list`.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct GroupRowHealth {
+    /// True when an active RFC 2177 IMAP `IDLE` watcher is attached
+    /// to this mailbox.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub imap_idle: bool,
+    /// Most recent feed fetch error message, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feed_error: Option<String>,
+    /// Most recent failing HTTP status code for a feed group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feed_http_status: Option<u16>,
+    /// Pending or in-flight `sync_oplog` count for this group.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub oplog_pending: u32,
+    /// Conflict or failed `sync_oplog` count for this group.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub oplog_failed: u32,
+    /// Unix UTC timestamp of the last recorded sync or scan for this
+    /// group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync: Option<i64>,
+}
+
+impl GroupRowHealth {
+    /// Return `true` when this health record carries no non-default
+    /// signals.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        !self.imap_idle
+            && self.feed_error.is_none()
+            && self.feed_http_status.is_none()
+            && self.oplog_pending == 0
+            && self.oplog_failed == 0
+            && self.last_sync.is_none()
+    }
+}
+
+/// Optional per-group detail metadata returned by `group.list` when
+/// `with_detail` is `true`.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct GroupRowDetail {
+    /// Active-epoch dormant article count.
+    #[serde(default)]
+    pub dormant: u64,
+    /// Lowest synced overview article number, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ov_low: Option<i64>,
+    /// Highest synced overview article number, if synced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ov_high: Option<i64>,
+    /// Remote active low watermark, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_low: Option<i64>,
+    /// Remote active high watermark, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_high: Option<i64>,
+    /// Remote active article count estimate, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_count: Option<i64>,
+    /// Highest IMAP `CONDSTORE`/`QRESYNC` `MODSEQ` value, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highest_modseq: Option<i64>,
+    /// Effective body storage label (`"nnpk"`, `"maildir"`, or
+    /// `"ext-maildir"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_storage: Option<String>,
+    /// Total active-epoch `maildir_entry` bytes for Maildir groups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maildir_bytes: Option<u64>,
+    /// Effective non-default Agent category name for this group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_category: Option<String>,
+    /// Compact summary of user-visible group parameters, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params_summary: Option<String>,
+}
+
 /// Result returned by the `group.list` RPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupListResult {
@@ -114,6 +223,35 @@ pub struct GroupListResult {
     pub cols: Vec<String>,
     /// Positional group rows.
     pub rows: Vec<GroupRowWire>,
+    /// Optional sparse RFC 6154 `SPECIAL-USE` attributes aligned
+    /// with `rows`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub special_use: Option<Vec<Option<String>>>,
+    /// Optional sparse per-group health records aligned with `rows`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<Vec<Option<GroupRowHealth>>>,
+    /// Optional per-group Two-Line detail records aligned with `rows`
+    /// (present only when `with_detail` is `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Vec<Option<GroupRowDetail>>>,
+    /// Global daemon network plugged state (`true` when online).
+    #[serde(default = "default_true")]
+    pub plugged: bool,
+    /// Most recent sync Unix UTC timestamp across visible groups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync: Option<i64>,
+    /// Total pending or in-flight `sync_oplog` operations across all
+    /// groups.
+    #[serde(default)]
+    pub writeback_pending: u32,
+    /// Total conflict or failed `sync_oplog` operations across all
+    /// groups.
+    #[serde(default)]
+    pub writeback_failed: u32,
+    /// Count of non-blocking configuration warnings reported by the
+    /// active configuration.
+    #[serde(default)]
+    pub config_warnings: u32,
 }
 
 /// Parameters for the `group.describe` RPC.
@@ -596,4 +734,16 @@ const fn default_subscribe_level() -> i64 {
 
 const fn default_yank_count() -> usize {
     1
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+const fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }

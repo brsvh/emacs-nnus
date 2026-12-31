@@ -57,10 +57,11 @@ pub use group::{
     GroupExpungeResult, GroupKillParams, GroupKillResult,
     GroupLevelParams, GroupLevelResult, GroupListParams,
     GroupListResult, GroupMoveParams, GroupMoveResult,
-    GroupRenameParams, GroupRenameResult, GroupRowWire,
-    GroupSelector, GroupSortKeyWire, GroupSortParams,
-    GroupSortResult, GroupSubscribeParams, GroupSubscribeResult,
-    GroupYankParams, GroupYankResult, SyncNowParams, SyncNowResult,
+    GroupRenameParams, GroupRenameResult, GroupRowDetail,
+    GroupRowHealth, GroupRowWire, GroupSelector, GroupSortKeyWire,
+    GroupSortParams, GroupSortResult, GroupSubscribeParams,
+    GroupSubscribeResult, GroupYankParams, GroupYankResult,
+    SyncNowParams, SyncNowResult,
 };
 pub use lifecycle::{
     AgentCategoryWire, AgentFetchParams, AgentFetchResult,

@@ -3479,3 +3479,248 @@ fn index_queue_seq_stays_monotonic_after_full_prune_and_reopen()
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn group_wire_projection_and_maildir_bytes_skip_article_scan()
+-> Result<(), String> {
+    use crate::{
+        GroupKind, NewOplogEntry, OplogCompletion, OplogOp,
+        OplogState,
+    };
+    let dir = std::env::temp_dir()
+        .join(format!("nnus-store-grp-proj-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let db = dir.join("meta.sqlite");
+    let w = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+
+    let imap_sid = w
+        .ensure_server("imap", "fastmail", r#"{"host":"imap.ex"}"#)
+        .map_err(|e| e.to_string())?;
+    let inbox = w
+        .ensure_group(imap_sid, "INBOX", GroupKind::Mailbox.as_i64())
+        .map_err(|e| e.to_string())?;
+    w.set_group_params(
+        inbox,
+        Some(r#"{"special_use":"\\Inbox","strict_refs":true}"#),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let feed_sid = w
+        .ensure_server("feed", "feeds", "{}")
+        .map_err(|e| e.to_string())?;
+    let fg = w
+        .ensure_group(
+            feed_sid,
+            "broken.rss",
+            GroupKind::Feed.as_i64(),
+        )
+        .map_err(|e| e.to_string())?;
+    w.upsert_feed_state(FeedStateUpdate {
+        group_id: fg,
+        etag: None,
+        last_modified: None,
+        last_fetch: 1_767_000_100,
+        next_fetch: 1_767_001_000,
+        http_status: Some(404),
+        error: Some("HTTP 404 Not Found".to_owned()),
+    })
+    .map_err(|e| e.to_string())?;
+
+    let md_sid = w
+        .ensure_server("maildir", "work-md", r#"{"path":"/mail"}"#)
+        .map_err(|e| e.to_string())?;
+    let md_gid = w
+        .ensure_group(md_sid, "INBOX", GroupKind::Mailbox.as_i64())
+        .map_err(|e| e.to_string())?;
+    w.commit_maildir_scan(MaildirScanCommit {
+        group_id: md_gid,
+        rel_path: "INBOX".to_owned(),
+        cur_mtime_ns: 100,
+        new_mtime_ns: 100,
+        scanned_at: 1_767_000_200,
+        added: vec![
+            MaildirNewEntry {
+                subdir: "cur".to_owned(),
+                filename: "1700.P1Q1,U=1:2,S".to_owned(),
+                base_prefix: "1700.P1Q1,U=1".to_owned(),
+                uid: Some(1),
+                disk_flags: "S".to_owned(),
+                size: 4096,
+                mtime_ns: 100,
+                mid: "md-1@ex".to_owned(),
+                mid_h: mid_hash("md-1@ex"),
+                subject: "One".to_owned(),
+                author: "Alice <a@ex>".to_owned(),
+                date: Some(1_767_000_000),
+                refs: None,
+                ref_mids: Vec::new(),
+                refs_malformed: false,
+                subj_h: None,
+                lines: Some(10),
+                mime_class: None,
+                extra: None,
+                body_h: None,
+            },
+            MaildirNewEntry {
+                subdir: "new".to_owned(),
+                filename: "1701.P2Q2,U=2".to_owned(),
+                base_prefix: "1701.P2Q2,U=2".to_owned(),
+                uid: Some(2),
+                disk_flags: String::new(),
+                size: 2048,
+                mtime_ns: 101,
+                mid: "md-2@ex".to_owned(),
+                mid_h: mid_hash("md-2@ex"),
+                subject: "Two".to_owned(),
+                author: "Bob <b@ex>".to_owned(),
+                date: Some(1_767_000_010),
+                refs: None,
+                ref_mids: Vec::new(),
+                refs_malformed: false,
+                subj_h: None,
+                lines: Some(5),
+                mime_class: None,
+                extra: None,
+                body_h: None,
+            },
+        ],
+        updated: Vec::new(),
+        removed: Vec::new(),
+    })
+    .map_err(|e| e.to_string())?;
+
+    // Enqueue 3 sync_oplog rows: 1 pending, 1 failed, 1 done.
+    let seqs = w
+        .enqueue_oplog(vec![
+            NewOplogEntry {
+                group_id: inbox,
+                epoch: Epoch::new(0),
+                artnum: 1,
+                op: OplogOp::AddFlags,
+                arg: Some("S".to_owned()),
+                base_modseq: None,
+            },
+            NewOplogEntry {
+                group_id: inbox,
+                epoch: Epoch::new(0),
+                artnum: 2,
+                op: OplogOp::AddFlags,
+                arg: Some("F".to_owned()),
+                base_modseq: None,
+            },
+            NewOplogEntry {
+                group_id: inbox,
+                epoch: Epoch::new(0),
+                artnum: 3,
+                op: OplogOp::RemoveFlags,
+                arg: Some("S".to_owned()),
+                base_modseq: None,
+            },
+        ])
+        .map_err(|e| e.to_string())?;
+    let _ = w
+        .complete_oplog_batch(vec![
+            OplogCompletion {
+                seq: seqs[1],
+                state: OplogState::Failed,
+                error: Some("server rejected".to_owned()),
+                increment_tries: true,
+            },
+            OplogCompletion {
+                seq: seqs[2],
+                state: OplogState::Done,
+                error: None,
+                increment_tries: false,
+            },
+        ])
+        .map_err(|e| e.to_string())?;
+
+    let rdr = StoreReader::open(&db).map_err(|e| e.to_string())?;
+    let wire =
+        rdr.group_list_wire(1, 9).map_err(|e| e.to_string())?;
+    assert_eq!(wire.len(), 3);
+
+    let r_imap = wire
+        .iter()
+        .find(|r| r.gid == inbox.get())
+        .ok_or("imap group missing")?;
+    assert_eq!(r_imap.server_name, "fastmail");
+    assert_eq!(r_imap.server_kind, "imap");
+    assert!(
+        r_imap
+            .params
+            .as_deref()
+            .is_some_and(|p| p.contains("Inbox"))
+    );
+
+    let r_feed = wire
+        .iter()
+        .find(|r| r.gid == fg.get())
+        .ok_or("feed group missing")?;
+    assert_eq!(r_feed.server_kind, "feed");
+    assert_eq!(r_feed.feed_http_status, Some(404));
+    assert_eq!(
+        r_feed.feed_error.as_deref(),
+        Some("HTTP 404 Not Found")
+    );
+    assert_eq!(r_feed.feed_last_fetch, Some(1_767_000_100));
+
+    let r_md = wire
+        .iter()
+        .find(|r| r.gid == md_gid.get())
+        .ok_or("maildir group missing")?;
+    assert_eq!(r_md.server_kind, "maildir");
+    assert_eq!(r_md.maildir_last_scan, Some(1_767_000_200));
+
+    let counts =
+        rdr.oplog_group_counts().map_err(|e| e.to_string())?;
+    assert_eq!(counts.get(&inbox.get()), Some(&(1, 1)));
+    assert_eq!(counts.len(), 1);
+
+    let mbytes =
+        rdr.maildir_group_bytes().map_err(|e| e.to_string())?;
+    assert_eq!(mbytes.get(&md_gid.get()), Some(&6144));
+    assert_eq!(mbytes.len(), 1);
+
+    // Verify EXPLAIN QUERY PLAN never scans `article` or
+    // `group_article`.
+    let raw_conn =
+        Connection::open(&db).map_err(|e| e.to_string())?;
+    let queries = [
+        concat!(
+            "EXPLAIN QUERY PLAN ",
+            "SELECT g.id, g.server, s.name, s.kind, fs.error, ",
+            "mfs.last_scan FROM group_info g ",
+            "JOIN server s ON s.id = g.server ",
+            "LEFT JOIN feed_state fs ON fs.grp = g.id ",
+            "LEFT JOIN maildir_folder_state mfs ON mfs.grp = g.id ",
+            "WHERE g.level >= 1 AND g.level <= 5 ORDER BY g.pos, g.id"
+        ),
+        concat!(
+            "EXPLAIN QUERY PLAN ",
+            "SELECT me.grp, COALESCE(SUM(me.size), 0) ",
+            "FROM maildir_entry me ",
+            "JOIN group_info g ",
+            "  ON g.id = me.grp AND g.epoch = me.epoch ",
+            "GROUP BY me.grp"
+        ),
+    ];
+    for q in queries {
+        let mut stmt =
+            raw_conn.prepare(q).map_err(|e| e.to_string())?;
+        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+        while let Some(r) = rows.next().map_err(|e| e.to_string())? {
+            let detail: String =
+                r.get(3).map_err(|e| e.to_string())?;
+            assert!(
+                !detail.contains("article"),
+                "unexpected article scan in query plan: {detail}"
+            );
+        }
+    }
+
+    w.shutdown().map_err(|e| e.to_string())?;
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

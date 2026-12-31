@@ -64,14 +64,19 @@ snapshot, view, and sync transfer modules into modern
 
 ** IPC protocol and CLI (nnusd / nnusctl)
 
-*** Expose 12-column Summary rows and sparse metadata projections.
+*** Expose 12-column Summary and 14-column Group sparse projections.
 Extended `SUMMARY_COLS` in `view.window` and search responses to 12
 positional columns (`["aid", "depth", "tflags", "mflags", "date",
 "lines", "from", "subject", "score", "mime_class", "bytes", "xflags"]`)
 and added sparse optional view and window projections (`server_kind`,
 `group_kind`, `read_only`, `last_sync`, `truncated`, `like_fallback`,
 `thread_meta`, `labels`, `recipients`, `revisions`, `updated`, `rsv`,
-`writeback_pending`, and `writeback_failed`).  Also updated
+`writeback_pending`, and `writeback_failed`).  Extended `GROUP_COLS` in
+`group.list` to 14 positional columns (adding `server`, `server_kind`,
+and `server_state`), added the optional `with_detail` parameter, and
+exposed sparse `special_use`, `health`, and `detail` arrays alongside
+view-level `plugged`, `last_sync`, `writeback_pending`,
+`writeback_failed`, and `config_warnings` scalars.  Also updated
 `sync_oplog` flush notifications so Summary write-back counters refresh
 promptly without extra NNTP queries.
 

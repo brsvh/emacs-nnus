@@ -16,7 +16,7 @@
 //! Shared `nnusd` runtime state: single-writer/pooled-reader store
 //! handles, protocol backends, dedicated workers, and policy state.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -243,6 +243,7 @@ pub(crate) struct RuntimePolicyState {
     pub(crate) server_rt:
         Arc<StdMutex<HashMap<i64, ServerRuntimeInfo>>>,
     pub(crate) group_last_sync: Arc<StdMutex<HashMap<i64, i64>>>,
+    pub(crate) idle_active: Arc<StdMutex<HashSet<(i64, String)>>>,
 }
 
 impl RuntimePolicyState {
@@ -259,6 +260,7 @@ impl RuntimePolicyState {
             plugged: Arc::new(AtomicBool::new(initial_plugged)),
             server_rt: Arc::new(StdMutex::new(HashMap::new())),
             group_last_sync: Arc::new(StdMutex::new(HashMap::new())),
+            idle_active: Arc::new(StdMutex::new(HashSet::new())),
         }
     }
 }
@@ -361,6 +363,50 @@ impl DaemonState {
             Err(poisoned) => poisoned.into_inner(),
         };
         guard.get(&group_id.get()).copied()
+    }
+
+    /// Snapshot all in-memory group last-sync timestamps under a
+    /// short lock.
+    pub(crate) fn snapshot_group_last_sync(
+        &self,
+    ) -> HashMap<i64, i64> {
+        let guard = match self.policy.group_last_sync.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.clone()
+    }
+
+    /// Record that `(sid, mailbox)` currently has an active RFC 2177
+    /// IMAP `IDLE` watcher.
+    pub(crate) fn mark_imap_idle(&self, sid: i64, mailbox: &str) {
+        let mut guard = match self.policy.idle_active.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.insert((sid, mailbox.to_owned()));
+    }
+
+    /// Remove `(sid, mailbox)` from the active IMAP `IDLE` watcher
+    /// set.
+    pub(crate) fn clear_imap_idle(&self, sid: i64, mailbox: &str) {
+        let mut guard = match self.policy.idle_active.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.remove(&(sid, mailbox.to_owned()));
+    }
+
+    /// Snapshot the active `(server_id, mailbox)` IMAP `IDLE` set
+    /// under a short lock.
+    pub(crate) fn snapshot_imap_idle(
+        &self,
+    ) -> HashSet<(i64, String)> {
+        let guard = match self.policy.idle_active.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.clone()
     }
 
     pub(crate) async fn shared_writer(

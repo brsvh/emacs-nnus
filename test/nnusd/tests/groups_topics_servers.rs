@@ -161,7 +161,7 @@ async fn daemon_group_rpcs_and_duplex_events_work_end_to_end()
     let list_json: serde_json::Value =
         serde_json::from_slice(&list_out.stdout)
             .map_err(|e| e.to_string())?;
-    assert_eq!(list_json["cols"].as_array().map(Vec::len), Some(11));
+    assert_eq!(list_json["cols"].as_array().map(Vec::len), Some(14));
     assert_eq!(list_json["rows"].as_array().map(Vec::len), Some(2));
 
     // 2. group.describe --refresh via nnusctl rpc returns cached
@@ -1374,5 +1374,197 @@ async fn daemon_server_lifecycle_browse_pagination_and_config_edit()
         .map_err(|e| e.to_string())?;
     let vr = reader.verify().map_err(|e| e.to_string())?;
     assert!(vr.ok, "store verify failed: {vr:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn group_list_14_cols_and_sparse_projections_e2e()
+-> Result<(), String> {
+    let Some(nnusd) = find_bin("NNUSD_BIN", "nnusd") else {
+        return Ok(());
+    };
+    let Some(nnusctl) = find_bin("NNUSCTL_BIN", "nnusctl") else {
+        return Ok(());
+    };
+    let dir = make_temp_dir(&env::temp_dir(), "nnus-grp-proj-e2e")?;
+    let db = dir.join("meta.sqlite");
+    let sock = dir.join("nnusd.sock");
+    let md_dir = dir.join("maildir");
+    fs::create_dir_all(md_dir.join("INBOX/cur"))
+        .map_err(|e| e.to_string())?;
+    fs::create_dir_all(md_dir.join("INBOX/new"))
+        .map_err(|e| e.to_string())?;
+    fs::create_dir_all(md_dir.join("INBOX/tmp"))
+        .map_err(|e| e.to_string())?;
+    fs::write(
+        md_dir.join("INBOX/cur/1700000001.P1Q1,U=1:2,S"),
+        concat!(
+            "From: Alice <alice@example.org>\r\n",
+            "Subject: Maildir Projection\r\n",
+            "Date: Fri, 26 Dec 2026 10:00:00 +0000\r\n",
+            "Message-ID: <md-proj-1@example.org>\r\n\r\n",
+            "Hello from external Maildir.\r\n"
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let cfg_file = dir.join("config.toml");
+    fs::write(
+        &cfg_file,
+        format!(
+            concat!(
+                "[servers.work-md]\n",
+                "kind = \"maildir\"\n",
+                "path = \"{}\"\n",
+                "[servers.news]\n",
+                "kind = \"nntp\"\n",
+                "host = \"127.0.0.1\"\n",
+                "body_storage = \"maildir\"\n"
+            ),
+            md_dir.display()
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+
+    {
+        let w = nnus_store::StoreWriter::open(&db)
+            .map_err(|e| e.to_string())?;
+        let imap_sid = w
+            .ensure_server(
+                "imap",
+                "fastmail",
+                r#"{"host":"imap.ex"}"#,
+            )
+            .map_err(|e| e.to_string())?;
+        let inbox = w
+            .ensure_group(
+                imap_sid,
+                "INBOX",
+                nnus_store::GroupKind::Mailbox.as_i64(),
+            )
+            .map_err(|e| e.to_string())?;
+        w.set_group_params(
+            inbox,
+            Some(r#"{"special_use":"\\Inbox","strict_refs":true}"#),
+        )
+        .map_err(|e| e.to_string())?;
+        let feed_sid = w
+            .ensure_server("feed", "feeds", "{}")
+            .map_err(|e| e.to_string())?;
+        let fg = w
+            .ensure_group(
+                feed_sid,
+                "broken.rss",
+                nnus_store::GroupKind::Feed.as_i64(),
+            )
+            .map_err(|e| e.to_string())?;
+        w.upsert_feed_state(nnus_store::FeedStateUpdate {
+            group_id: fg,
+            etag: None,
+            last_modified: None,
+            last_fetch: 1_767_000_100,
+            next_fetch: 1_767_001_000,
+            http_status: Some(404),
+            error: Some("HTTP 404".to_owned()),
+        })
+        .map_err(|e| e.to_string())?;
+        w.shutdown().map_err(|e| e.to_string())?;
+    }
+
+    let mut daemon = DaemonGuard::spawn_with_config(
+        &nnusd,
+        &sock,
+        Some(&db),
+        Some(&cfg_file),
+        None,
+        &dir,
+        dir.clone(),
+    )?;
+
+    let rpc = |method: &str, params: &str| {
+        let out = Command::new(&nnusctl)
+            .args(["rpc", "--socket"])
+            .arg(&sock)
+            .args([method, params])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(format!(
+                "{method} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        serde_json::from_slice::<serde_json::Value>(&out.stdout)
+            .map_err(|e| e.to_string())
+    };
+
+    let _ = rpc(
+        "server.browse",
+        r#"{"server":"work-md","refresh":true}"#,
+    )?;
+    let _ = rpc(
+        "group.subscribe",
+        r#"{"server":"work-md","names":["INBOX"],"level":2}"#,
+    )?;
+    let sn = rpc("sync.now", r#"{"groups":"all"}"#)?;
+    assert!(sn["job"].as_u64().is_some());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let check = rpc(
+            "group.list",
+            r#"{"max_level":5,"with_detail":true}"#,
+        )?;
+        let has_bytes =
+            check["detail"].as_array().into_iter().flatten().any(
+                |d| {
+                    d.get("maildir_bytes")
+                        .and_then(serde_json::Value::as_u64)
+                        .is_some_and(|b| b > 0)
+                },
+            );
+        if has_bytes || Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let gl1 = rpc("group.list", r#"{"max_level":5}"#)?;
+    assert_eq!(gl1["cols"].as_array().map(Vec::len), Some(14));
+    assert!(gl1.get("detail").is_none());
+    assert_eq!(gl1["plugged"], true);
+    assert_eq!(gl1["config_warnings"], 1);
+    let rows1 = gl1["rows"].as_array().ok_or("missing rows")?;
+    let imap_i = rows1
+        .iter()
+        .position(|r| r[11] == "fastmail" && r[5] == "INBOX")
+        .ok_or("fastmail INBOX missing")?;
+    assert_eq!(rows1[imap_i][12], "imap");
+    assert_eq!(gl1["special_use"][imap_i], "\\Inbox");
+
+    let feed_i = rows1
+        .iter()
+        .position(|r| r[5] == "broken.rss")
+        .ok_or("broken.rss missing")?;
+    assert_eq!(gl1["health"][feed_i]["feed_http_status"], 404);
+    assert_eq!(gl1["health"][feed_i]["feed_error"], "HTTP 404");
+
+    let gl2 =
+        rpc("group.list", r#"{"max_level":5,"with_detail":true}"#)?;
+    let rows2 = gl2["rows"].as_array().ok_or("missing rows2")?;
+    let md_i = rows2
+        .iter()
+        .position(|r| r[11] == "work-md" && r[5] == "INBOX")
+        .ok_or("work-md INBOX missing")?;
+    assert_eq!(rows2[md_i][12], "maildir");
+    assert_eq!(gl2["detail"][md_i]["body_storage"], "ext-maildir");
+    assert!(
+        gl2["detail"][md_i]["maildir_bytes"]
+            .as_u64()
+            .is_some_and(|b| b > 100)
+    );
+
+    let code = daemon.stop_gracefully()?;
+    assert_eq!(code, 0);
+    let _ = fs::remove_dir_all(&dir);
     Ok(())
 }

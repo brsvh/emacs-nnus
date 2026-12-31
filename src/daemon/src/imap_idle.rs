@@ -55,6 +55,37 @@ struct IdleTaskHandle {
     join: JoinHandle<()>,
 }
 
+/// RAII guard registering `(server_id, mailbox)` in
+/// [`DaemonState::mark_imap_idle`] while an IMAP `IDLE` loop is
+/// active and unregistering it on drop without holding any lock
+/// across `.await`.
+struct IdleActiveGuard {
+    state: Arc<DaemonState>,
+    sid: i64,
+    mailbox: String,
+}
+
+impl IdleActiveGuard {
+    fn enter(
+        state: &Arc<DaemonState>,
+        sid: i64,
+        mailbox: String,
+    ) -> Self {
+        state.mark_imap_idle(sid, &mailbox);
+        Self {
+            state: Arc::clone(state),
+            sid,
+            mailbox,
+        }
+    }
+}
+
+impl Drop for IdleActiveGuard {
+    fn drop(&mut self) {
+        self.state.clear_imap_idle(self.sid, &self.mailbox);
+    }
+}
+
 /// Submit a singleflight background incremental sync job for one
 /// IMAP mailbox group, emitting `sync.progress`, `group.counts`,
 /// `view.grew`, and Tantivy index dirty notifications on completion.
@@ -350,6 +381,8 @@ async fn run_idle_loop(
             continue;
         }
 
+        let _idle_guard =
+            IdleActiveGuard::enter(&state, srv.id, mailbox.clone());
         loop {
             match conn.idle(renew, &mut cancel_rx).await {
                 Ok(

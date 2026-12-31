@@ -895,5 +895,92 @@
         (when (get-buffer nnus-group-buffer-name)
           (kill-buffer nnus-group-buffer-name))))))
 
+(ert-deftest nnus-group-live-daemon-14col-projections-and-two-line-p ()
+  "Verify live `nnusd' 14-col `group.list', sparse projections, and reload."
+  (when-let* ((nnusd (nnus-test-find-nnusd)))
+    (let* ((dir (make-temp-file "nnus-el-grp-proj-" t))
+           (sock (expand-file-name "nnusd.sock" dir))
+           (db (expand-file-name "meta.sqlite" dir))
+           (md (expand-file-name "maildir" dir))
+           (cfg (expand-file-name "config.toml" dir))
+           (nnus-ipc-socket-file sock)
+           (nnus-ipc-auto-start nil)
+           (process-environment (nnus-test-sandbox-env dir))
+           (daemon nil)
+           (orig-alist display-buffer-alist)
+           (nnus-window--saved-config nil)
+           (nnus-ui-glyph-style 'ascii)
+           (nnus-group-layout 'two-line))
+      (make-directory (expand-file-name "INBOX/cur" md) t)
+      (make-directory (expand-file-name "INBOX/new" md) t)
+      (make-directory (expand-file-name "INBOX/tmp" md) t)
+      (with-temp-file
+          (expand-file-name "INBOX/cur/1700000001.P1Q1,U=1:2," md)
+        (insert "From: Alice <a@ex.org>\r\n"
+                "Subject: Live Maildir\r\n"
+                "Date: Fri, 26 Dec 2026 10:00:00 +0000\r\n"
+                "Message-ID: <el-md-1@ex.org>\r\n\r\n"
+                "Body payload for live projection.\r\n"))
+      (with-temp-file cfg
+        (insert
+         (format "[servers.work-md]\nkind = \"maildir\"\npath = %S\n" md)
+         "[servers.news]\nkind = \"nntp\"\nhost = \"127.0.0.1\"\n"
+         "body_storage = \"maildir\"\n"))
+      (unwind-protect
+          (progn
+            (setq daemon
+                  (nnus-test-start-daemon
+                   "nnusd-grp-proj" nnusd sock db cfg))
+            (nnus-ipc-ensure-connection)
+            (nnus-ipc-call "server.browse"
+                           '(:server "work-md" :refresh t))
+            (nnus-ipc-call "group.subscribe"
+                           '(:server "work-md" :names ["INBOX"]
+                                     :level 2))
+            (let ((sn (car (nnus-ipc-call "sync.now"
+                                          '(:groups "all")))))
+              (should (integerp (plist-get sn :job))))
+            (let ((deadline (+ (float-time) 5.0)))
+              (while (and (< (float-time) deadline)
+                          (null
+                           (let* ((r (car (nnus-ipc-call
+                                           "group.list"
+                                           '(:max_level 5
+                                                        :with_detail t))))
+                                  (dt (plist-get r :detail)))
+                             (and (vectorp dt) (> (length dt) 0)
+                                  (plist-get (aref dt 0)
+                                             :maildir_bytes)))))
+                (accept-process-output nil 0.03)))
+            (let ((px-calls 0)
+                  (buf nil))
+              (cl-letf (((symbol-function 'string-pixel-width)
+                         (lambda (&rest _)
+                           (setq px-calls (1+ px-calls))
+                           0)))
+                (setq buf (nnus-group-open t))
+                (with-current-buffer buf
+                  (should (= (length (car nnus-group--rows)) 14))
+                  (should (equal (aref (car nnus-group--rows) 11)
+                                 "work-md"))
+                  (should (equal (aref (car nnus-group--rows) 12)
+                                 "maildir"))
+                  (should (= (plist-get nnus-group--view-meta
+                                        :config-warnings)
+                             1))
+                  (should (hash-table-p nnus-group--detail))
+                  (let ((txt (buffer-string)))
+                    (should (string-match-p "INBOX" txt))
+                    (should (string-match-p "ext-maildir" txt))
+                    (should (string-match-p "L2" txt)))
+                  (nnus-group-exit)))
+              (should (= px-calls 0))))
+        (nnus-ipc-close-connection)
+        (setq display-buffer-alist orig-alist)
+        (when (get-buffer nnus-group-buffer-name)
+          (kill-buffer nnus-group-buffer-name))
+        (nnus-test-stop-daemon daemon)
+        (ignore-errors (delete-directory dir t))))))
+
 (provide 'nnus-group-tests)
 ;;; nnus-group-tests.el ends here

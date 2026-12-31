@@ -20,17 +20,22 @@ mod lifecycle;
 mod manage;
 mod sync;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use nnus_core::{RefreshPolicy, ServerId, now_unix_secs};
+use nnus_core::{
+    BodyStorage, DEFAULT_AGENT_CATEGORY, NnusConfig, RefreshPolicy,
+    ServerId, now_unix_secs,
+};
 use nnus_proto::{
     GROUP_COLS, GroupDescribeParams, GroupDescribeResult,
     GroupDescriptionsEvent, GroupListParams, GroupListResult,
-    GroupRowWire, GroupSelector, RawFrame, RpcErrorCode,
-    SyncProgressEvent,
+    GroupRowDetail, GroupRowHealth, GroupRowWire, GroupSelector,
+    RawFrame, RpcErrorCode, SyncProgressEvent,
 };
-use nnus_store::{ServerRow, validate_group_level};
+use nnus_store::{
+    GroupKind, GroupWireRow, ServerRow, validate_group_level,
+};
 use nnus_sync::BackendServerRef;
 
 pub(crate) use self::lifecycle::{
@@ -102,6 +107,7 @@ pub(crate) async fn handle_group_list(
 
     let store = state.store.clone();
     let persistent_only = params.persistent_only;
+    let with_detail = params.with_detail;
     let res = tokio::task::spawn_blocking(move || {
         store.with_reader(|reader| {
             let raw_rows = reader
@@ -122,12 +128,30 @@ pub(crate) async fn handle_group_list(
             } else {
                 None
             };
-            Ok((raw_rows, pers_gids))
+            let oplog_counts =
+                reader.oplog_group_counts().map_err(|e| {
+                    (
+                        RpcErrorCode::StoreError,
+                        format!("oplog group counts query: {e}"),
+                    )
+                })?;
+            let maildir_bytes = if with_detail {
+                Some(reader.maildir_group_bytes().map_err(|e| {
+                    (
+                        RpcErrorCode::StoreError,
+                        format!("maildir group bytes query: {e}"),
+                    )
+                })?)
+            } else {
+                None
+            };
+            Ok((raw_rows, pers_gids, oplog_counts, maildir_bytes))
         })
     })
     .await;
 
-    let (raw_rows, pers_gids) = match res {
+    let (raw_rows, pers_gids, oplog_counts, maildir_bytes) = match res
+    {
         Ok(Ok(r)) => r,
         Ok(Err((code, msg))) => {
             return error_frame(Some(id), code, msg);
@@ -141,8 +165,155 @@ pub(crate) async fn handle_group_list(
         }
     };
 
+    let result = assemble_group_list_result(
+        state,
+        &params,
+        raw_rows,
+        pers_gids.as_ref(),
+        &oplog_counts,
+        maildir_bytes.as_ref(),
+    );
+    response_frame(id, &result, Vec::new())
+}
+
+fn extract_special_use(
+    params_obj: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Option<String> {
+    params_obj
+        .and_then(|m| m.get("special_use"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn summarize_group_params(
+    params_obj: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Option<String> {
+    let obj = params_obj?;
+    let mut parts: Vec<String> = Vec::new();
+    if obj.get("strict_refs").and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        parts.push("[strict-refs]".to_owned());
+    }
+    if obj.get("read_only").and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        parts.push("[ro]".to_owned());
+    }
+    if obj
+        .get("refresh_unread_on_update")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        parts.push("[refresh-unread]".to_owned());
+    }
+    if let Some(target) = obj
+        .get("expiry_target")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("[expiry:{target}]"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
+fn resolve_body_storage_label(
+    cfg: &NnusConfig,
+    row: &GroupWireRow,
+) -> Option<String> {
+    if row.kind == GroupKind::Search.as_i64() {
+        return None;
+    }
+    if row.server_kind == "maildir" {
+        return Some("ext-maildir".to_owned());
+    }
+    let bs = if let Some(srv) = cfg.server(&row.server_name) {
+        srv.effective_body_storage(&cfg.general)
+    } else if row.server_kind == "local" {
+        cfg.general.body_storage
+    } else {
+        serde_json::from_str::<serde_json::Value>(&row.server_config)
+            .ok()
+            .and_then(|v| {
+                v.get("body_storage")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|s| {
+                        if s == "maildir" {
+                            BodyStorage::Maildir
+                        } else {
+                            BodyStorage::Nnpk
+                        }
+                    })
+            })
+            .unwrap_or(cfg.general.body_storage)
+    };
+    let label = match bs {
+        BodyStorage::Maildir => "maildir",
+        BodyStorage::Nnpk | _ => "nnpk",
+    };
+    Some(label.to_owned())
+}
+
+fn compute_row_last_sync(
+    row: &GroupWireRow,
+    mem_sync: &HashMap<i64, i64>,
+) -> Option<i64> {
+    [
+        mem_sync.get(&row.gid).copied(),
+        row.feed_last_fetch,
+        row.maildir_last_scan,
+        row.active_seen,
+        row.server_active_fetched,
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|&ts| ts > 0)
+    .max()
+}
+
+fn assemble_group_list_result(
+    state: &DaemonState,
+    params: &GroupListParams,
+    raw_rows: Vec<GroupWireRow>,
+    pers_gids: Option<&HashSet<i64>>,
+    oplog_counts: &HashMap<i64, (u32, u32)>,
+    maildir_bytes: Option<&HashMap<i64, u64>>,
+) -> GroupListResult {
+    let cfg = state.nntp().config();
+    let plugged = state.is_plugged();
+    let idle_active = state.snapshot_imap_idle();
+    let mem_sync = state.snapshot_group_last_sync();
+    let config_warnings =
+        u32::try_from(cfg.warnings().len()).unwrap_or(u32::MAX);
+
+    let mut writeback_pending: u32 = 0;
+    let mut writeback_failed: u32 = 0;
+    for &(pend, fail) in oplog_counts.values() {
+        writeback_pending = writeback_pending.saturating_add(pend);
+        writeback_failed = writeback_failed.saturating_add(fail);
+    }
+
     let mut rows: Vec<GroupRowWire> =
         Vec::with_capacity(raw_rows.len());
+    let mut special_use_vec: Vec<Option<String>> =
+        Vec::with_capacity(raw_rows.len());
+    let mut health_vec: Vec<Option<GroupRowHealth>> =
+        Vec::with_capacity(raw_rows.len());
+    let mut detail_vec: Vec<Option<GroupRowDetail>> =
+        if params.with_detail {
+            Vec::with_capacity(raw_rows.len())
+        } else {
+            Vec::new()
+        };
+    let mut has_special_use = false;
+    let mut has_health = false;
+    let mut view_last_sync: Option<i64> = None;
+
     for g in raw_rows {
         if let Some(ref srv) = params.server
             && g.server_name != *srv
@@ -167,7 +338,7 @@ pub(crate) async fn handle_group_list(
         }
         if params.unread_only
             && g.unread <= 0
-            && g.kind != nnus_store::GroupKind::Search.as_i64()
+            && g.kind != GroupKind::Search.as_i64()
         {
             continue;
         }
@@ -177,17 +348,100 @@ pub(crate) async fn handle_group_list(
         if params.dormant_only && g.dormant == 0 {
             continue;
         }
-        if let Some(ref pset) = pers_gids
+        if let Some(pset) = pers_gids
             && !pset.contains(&g.gid)
         {
             continue;
         }
+
+        let (server_state, _) = state.effective_server_state(
+            g.server_id,
+            &g.server_kind,
+            g.server_state,
+        );
+        let parsed_params = g.params.as_deref().and_then(|s| {
+            serde_json::from_str::<serde_json::Value>(s).ok()
+        });
+        let params_obj = parsed_params
+            .as_ref()
+            .and_then(serde_json::Value::as_object);
+
+        let su = extract_special_use(params_obj);
+        if su.is_some() {
+            has_special_use = true;
+        }
+        special_use_vec.push(su);
+
+        let row_last_sync = compute_row_last_sync(&g, &mem_sync);
+        if let Some(ts) = row_last_sync {
+            view_last_sync =
+                Some(view_last_sync.map_or(ts, |cur| cur.max(ts)));
+        }
+
+        let (op_pend, op_fail) =
+            oplog_counts.get(&g.gid).copied().unwrap_or((0, 0));
+        let imap_idle = g.server_kind == "imap"
+            && idle_active.contains(&(g.server_id, g.name.clone()));
+        let feed_error =
+            g.feed_error.clone().filter(|s| !s.is_empty());
+        let feed_http_status = g
+            .feed_http_status
+            .and_then(|c| u16::try_from(c).ok())
+            .filter(|&c| feed_error.is_some() || c >= 400);
+        let has_signal = imap_idle
+            || feed_error.is_some()
+            || feed_http_status.is_some()
+            || op_pend > 0
+            || op_fail > 0;
+        let health_entry = if has_signal || params.with_detail {
+            let h = GroupRowHealth {
+                imap_idle,
+                feed_error,
+                feed_http_status,
+                oplog_pending: op_pend,
+                oplog_failed: op_fail,
+                last_sync: row_last_sync,
+            };
+            if h.is_empty() { None } else { Some(h) }
+        } else {
+            None
+        };
+        if health_entry.is_some() {
+            has_health = true;
+        }
+        health_vec.push(health_entry);
+
+        if params.with_detail {
+            let (cat_name, _) =
+                cfg.agent.effective_category_for_group(&g.name);
+            let agent_category = (cat_name != DEFAULT_AGENT_CATEGORY)
+                .then_some(cat_name);
+            let body_storage = resolve_body_storage_label(&cfg, &g);
+            let mbytes = maildir_bytes
+                .and_then(|m| m.get(&g.gid).copied())
+                .filter(|&b| b > 0);
+            let ov_high = (g.ov_high > 0).then_some(g.ov_high);
+            detail_vec.push(Some(GroupRowDetail {
+                dormant: g.dormant,
+                ov_low: g.ov_low,
+                ov_high,
+                active_low: g.active_low,
+                active_high: g.active_high,
+                active_count: g.active_count,
+                highest_modseq: g.highest_modseq,
+                body_storage,
+                maildir_bytes: mbytes,
+                agent_category,
+                params_summary: summarize_group_params(params_obj),
+            }));
+        }
+
         let desc = if params.with_desc {
             g.description
         } else {
             None
         };
-        rows.push((
+        rows.push(GroupRowWire(
             g.gid,
             g.level,
             g.unread,
@@ -199,11 +453,25 @@ pub(crate) async fn handle_group_list(
             g.topic,
             g.pos,
             desc,
+            g.server_name,
+            g.server_kind,
+            server_state,
         ));
     }
 
     let cols = GROUP_COLS.iter().map(|s| (*s).to_owned()).collect();
-    response_frame(id, &GroupListResult { cols, rows }, Vec::new())
+    GroupListResult {
+        cols,
+        rows,
+        special_use: has_special_use.then_some(special_use_vec),
+        health: has_health.then_some(health_vec),
+        detail: params.with_detail.then_some(detail_vec),
+        plugged,
+        last_sync: view_last_sync,
+        writeback_pending,
+        writeback_failed,
+        config_warnings,
+    }
 }
 
 /// Handle `group.describe`: return cached descriptions immediately
@@ -543,4 +811,285 @@ pub(crate) async fn handle_group_describe(
         },
         Vec::new(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nnus_core::{Epoch, NnusConfig};
+    use nnus_proto::ResponseEnvelope;
+    use nnus_store::{
+        FeedStateUpdate, MaildirNewEntry, MaildirScanCommit,
+        NewOplogEntry, OplogCompletion, OplogOp, OplogState,
+        SERVER_STATE_DISABLED,
+    };
+
+    #[tokio::test]
+    async fn handle_group_list_projects_14_cols_and_detail()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "nnus-daemon-grp-list-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let stage = Arc::new(crate::stage::StageManager::new(
+            None, None, None,
+        ));
+        let state = DaemonState::new_for_tests(&dir, stage);
+
+        // Configure an NNTP server with body_storage = "maildir" to
+        // generate 1 non-blocking config warning, plus an Agent
+        // category.
+        let cfg_toml = concat!(
+            "[servers.news]\n",
+            "kind = \"nntp\"\n",
+            "host = \"127.0.0.1\"\n",
+            "body_storage = \"maildir\"\n",
+            "[agent.categories.work]\n",
+            "groups = [\"INBOX\"]\n"
+        );
+        let cfg = NnusConfig::parse_toml(cfg_toml)
+            .map_err(|e| e.to_string())?;
+        state.nntp().replace_config(cfg);
+        state.set_plugged(false);
+
+        let w = state.shared_writer().await?;
+        let imap_sid = w
+            .ensure_server(
+                "imap",
+                "fastmail",
+                r#"{"host":"imap.ex"}"#,
+            )
+            .map_err(|e| e.to_string())?;
+        let inbox = w
+            .ensure_group(
+                imap_sid,
+                "INBOX",
+                GroupKind::Mailbox.as_i64(),
+            )
+            .map_err(|e| e.to_string())?;
+        w.set_group_params(
+            inbox,
+            Some(r#"{"special_use":"\\Inbox","strict_refs":true}"#),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let feed_sid = w
+            .ensure_server("feed", "feeds", "{}")
+            .map_err(|e| e.to_string())?;
+        let fgrp = w
+            .ensure_group(
+                feed_sid,
+                "broken.rss",
+                GroupKind::Feed.as_i64(),
+            )
+            .map_err(|e| e.to_string())?;
+        w.upsert_feed_state(FeedStateUpdate {
+            group_id: fgrp,
+            etag: None,
+            last_modified: None,
+            last_fetch: 1_767_000_100,
+            next_fetch: 1_767_001_000,
+            http_status: Some(404),
+            error: Some("HTTP 404".to_owned()),
+        })
+        .map_err(|e| e.to_string())?;
+
+        let md_sid = w
+            .ensure_server(
+                "maildir",
+                "work-md",
+                r#"{"path":"/mail"}"#,
+            )
+            .map_err(|e| e.to_string())?;
+        let md_grp = w
+            .ensure_group(
+                md_sid,
+                "INBOX",
+                GroupKind::Mailbox.as_i64(),
+            )
+            .map_err(|e| e.to_string())?;
+        w.commit_maildir_scan(MaildirScanCommit {
+            group_id: md_grp,
+            rel_path: "INBOX".to_owned(),
+            cur_mtime_ns: 10,
+            new_mtime_ns: 10,
+            scanned_at: 1_767_000_200,
+            added: vec![MaildirNewEntry {
+                subdir: "cur".to_owned(),
+                filename: "1700.P1Q1,U=1:2,S".to_owned(),
+                base_prefix: "1700.P1Q1,U=1".to_owned(),
+                uid: Some(1),
+                disk_flags: "S".to_owned(),
+                size: 12_345,
+                mtime_ns: 10,
+                mid: "m-d1@ex".to_owned(),
+                mid_h: 12345,
+                subject: "Hi".to_owned(),
+                author: "Alice <a@ex>".to_owned(),
+                date: Some(1_767_000_000),
+                refs: None,
+                ref_mids: Vec::new(),
+                refs_malformed: false,
+                subj_h: None,
+                lines: Some(3),
+                mime_class: None,
+                extra: None,
+                body_h: None,
+            }],
+            updated: Vec::new(),
+            removed: Vec::new(),
+        })
+        .map_err(|e| e.to_string())?;
+
+        let denied_sid = w
+            .ensure_server("nntp", "news", r#"{"host":"127.0.0.1"}"#)
+            .map_err(|e| e.to_string())?;
+        w.update_server_state(denied_sid, SERVER_STATE_DISABLED)
+            .map_err(|e| e.to_string())?;
+        let _ngrp = w
+            .ensure_group(
+                denied_sid,
+                "comp.lang.rust",
+                GroupKind::Newsgroup.as_i64(),
+            )
+            .map_err(|e| e.to_string())?;
+
+        let seqs = w
+            .enqueue_oplog(vec![
+                NewOplogEntry {
+                    group_id: inbox,
+                    epoch: Epoch::new(0),
+                    artnum: 1,
+                    op: OplogOp::AddFlags,
+                    arg: Some("S".to_owned()),
+                    base_modseq: None,
+                },
+                NewOplogEntry {
+                    group_id: inbox,
+                    epoch: Epoch::new(0),
+                    artnum: 2,
+                    op: OplogOp::AddFlags,
+                    arg: Some("F".to_owned()),
+                    base_modseq: None,
+                },
+            ])
+            .map_err(|e| e.to_string())?;
+        let _ = w
+            .complete_oplog_batch(vec![OplogCompletion {
+                seq: seqs[1],
+                state: OplogState::Failed,
+                error: Some("denied".to_owned()),
+                increment_tries: true,
+            }])
+            .map_err(|e| e.to_string())?;
+
+        // Mark IMAP IDLE active; single-line call omits detail.
+        state.mark_imap_idle(imap_sid.get(), "INBOX");
+        let f1 = handle_group_list(
+            1,
+            serde_json::json!({ "max_level": 5 }),
+            &state,
+        )
+        .await;
+        let env1: ResponseEnvelope = serde_json::from_slice(&f1.json)
+            .map_err(|e| e.to_string())?;
+        let r1: GroupListResult = serde_json::from_value(env1.r)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(r1.cols.len(), 14);
+        assert_eq!(r1.rows.len(), 4);
+        assert!(r1.detail.is_none());
+        assert!(!r1.plugged);
+        assert_eq!(r1.writeback_pending, 1);
+        assert_eq!(r1.writeback_failed, 1);
+        assert_eq!(r1.config_warnings, 1);
+        assert_eq!(r1.last_sync, Some(1_767_000_200));
+
+        let imap_idx = r1
+            .rows
+            .iter()
+            .position(|r| r.0 == inbox.get())
+            .ok_or("imap row missing")?;
+        assert_eq!(r1.rows[imap_idx].11, "fastmail");
+        assert_eq!(r1.rows[imap_idx].12, "imap");
+        assert_eq!(
+            r1.special_use
+                .as_ref()
+                .and_then(|v| v[imap_idx].as_deref()),
+            Some("\\Inbox")
+        );
+        let imap_h = r1
+            .health
+            .as_ref()
+            .and_then(|v| v[imap_idx].as_ref())
+            .ok_or("imap health missing")?;
+        assert!(imap_h.imap_idle);
+        assert_eq!(imap_h.oplog_pending, 1);
+        assert_eq!(imap_h.oplog_failed, 1);
+
+        let feed_idx = r1
+            .rows
+            .iter()
+            .position(|r| r.0 == fgrp.get())
+            .ok_or("feed row missing")?;
+        let feed_h = r1
+            .health
+            .as_ref()
+            .and_then(|v| v[feed_idx].as_ref())
+            .ok_or("feed health missing")?;
+        assert_eq!(feed_h.feed_http_status, Some(404));
+        assert_eq!(feed_h.feed_error.as_deref(), Some("HTTP 404"));
+
+        let news_idx = r1
+            .rows
+            .iter()
+            .position(|r| r.5 == "comp.lang.rust")
+            .ok_or("news row missing")?;
+        assert_eq!(r1.rows[news_idx].13, "denied");
+
+        // Clear IDLE and request `with_detail: true`.
+        state.clear_imap_idle(imap_sid.get(), "INBOX");
+        let f2 = handle_group_list(
+            2,
+            serde_json::json!({
+                "max_level": 5,
+                "with_detail": true
+            }),
+            &state,
+        )
+        .await;
+        let env2: ResponseEnvelope = serde_json::from_slice(&f2.json)
+            .map_err(|e| e.to_string())?;
+        let r2: GroupListResult = serde_json::from_value(env2.r)
+            .map_err(|e| e.to_string())?;
+        let imap_h2 = r2
+            .health
+            .as_ref()
+            .and_then(|v| v[imap_idx].as_ref())
+            .ok_or("imap health2 missing")?;
+        assert!(!imap_h2.imap_idle);
+        let det = r2.detail.as_ref().ok_or("detail missing")?;
+        let imap_d =
+            det[imap_idx].as_ref().ok_or("imap detail missing")?;
+        assert_eq!(imap_d.agent_category.as_deref(), Some("work"));
+        assert_eq!(
+            imap_d.params_summary.as_deref(),
+            Some("[strict-refs]")
+        );
+        assert_eq!(imap_d.body_storage.as_deref(), Some("nnpk"));
+
+        let md_idx = r2
+            .rows
+            .iter()
+            .position(|r| r.0 == md_grp.get())
+            .ok_or("md row missing")?;
+        let md_d = det[md_idx].as_ref().ok_or("md detail missing")?;
+        assert_eq!(md_d.body_storage.as_deref(), Some("ext-maildir"));
+        assert_eq!(md_d.maildir_bytes, Some(12_345));
+
+        state.store.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

@@ -319,6 +319,14 @@ pub struct GroupWireRow {
     pub server_id: i64,
     /// Owning server name (`server.name`).
     pub server_name: String,
+    /// Owning server backend kind (`server.kind`).
+    pub server_kind: String,
+    /// Persisted server state code (`server.state`).
+    pub server_state: i64,
+    /// Redacted server configuration JSON (`server.config`).
+    pub server_config: String,
+    /// Last successful server active-list sync timestamp.
+    pub server_active_fetched: Option<i64>,
     /// Subscription level (`1..=9`).
     pub level: i64,
     /// Cached active-epoch unread article count.
@@ -344,6 +352,33 @@ pub struct GroupWireRow {
     pub description: Option<String>,
     /// Unix timestamp when `description` was last fetched.
     pub desc_fetched: Option<i64>,
+    /// Lowest synced overview article number (`group_info.ov_low`).
+    pub ov_low: Option<i64>,
+    /// Highest synced overview article number (`group_info.ov_high`).
+    pub ov_high: i64,
+    /// Remote active low watermark (`group_info.active_low`).
+    pub active_low: Option<i64>,
+    /// Remote active high watermark (`group_info.active_high`).
+    pub active_high: Option<i64>,
+    /// Remote active article count estimate
+    /// (`group_info.active_count`).
+    pub active_count: Option<i64>,
+    /// Last active-list observation timestamp
+    /// (`group_info.active_seen`).
+    pub active_seen: Option<i64>,
+    /// Highest IMAP `MODSEQ` (`group_info.highest_modseq`).
+    pub highest_modseq: Option<i64>,
+    /// Optional raw JSON parameters (`group_info.params`).
+    pub params: Option<String>,
+    /// Latest feed fetch error (`feed_state.error`), if any.
+    pub feed_error: Option<String>,
+    /// Latest feed HTTP status (`feed_state.http_status`), if any.
+    pub feed_http_status: Option<i64>,
+    /// Latest feed fetch Unix timestamp (`feed_state.last_fetch`).
+    pub feed_last_fetch: Option<i64>,
+    /// Latest Maildir folder scan timestamp
+    /// (`maildir_folder_state.last_scan`).
+    pub maildir_last_scan: Option<i64>,
 }
 
 /// Target metadata for background `sync.now` / `group.backfill` jobs.

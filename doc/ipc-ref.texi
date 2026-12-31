@@ -298,11 +298,22 @@ removing local rows immediately and enqueuing asynchronous
 Query groups in positional tabular format.  Params: @code{max_level}
 (default @code{5}), @code{min_level} (default @code{1}), @code{server}
 (name), @code{topic_id} (tid), @code{pattern}, @code{kinds} (integer
-array), @code{with_desc}, @code{unread_only}, @code{ticked_only},
-@code{dormant_only}, @code{persistent_only}.  Result: @code{cols}
-(@code{["gid", "level", "unread", "ticked", "total", "name",
-"active_status", "kind", "topic", "pos", "desc"]}) and @code{rows}
-(11-element tuples).
+array), @code{with_desc}, @code{with_detail} (default @code{false}),
+@code{unread_only}, @code{ticked_only}, @code{dormant_only},
+@code{persistent_only}.  Result: @code{cols} (@code{["gid", "level",
+"unread", "ticked", "total", "name", "active_status", "kind", "topic",
+"pos", "desc", "server", "server_kind", "server_state"]}), @code{rows}
+(14-element tuples), optional sparse parallel arrays @code{special_use}
+(RFC 6154 role strings), @code{health} (@code{imap_idle},
+@code{feed_error}, @code{feed_http_status}, @code{oplog_pending},
+@code{oplog_failed}, @code{last_sync}), and @code{detail} (included only
+when @code{with_detail} is true: @code{dormant}, @code{ov_low},
+@code{ov_high}, @code{active_low}, @code{active_high},
+@code{active_count}, @code{highest_modseq}, @code{body_storage},
+@code{maildir_bytes}, @code{agent_category}, @code{params_summary}),
+plus view-level scalars @code{plugged}, @code{last_sync},
+@code{writeback_pending}, @code{writeback_failed}, and
+@code{config_warnings}.
 
 @item group.describe
 @cindex group.describe (RPC)

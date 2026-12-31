@@ -205,6 +205,9 @@ the compact sidebar layout and header-line."
 (defvar-local nnus-group--disconnected nil
   "Non-nil after IPC disconnect until the next successful reload.")
 
+(defvar nnus-group--pending-list-meta nil
+  "Parsed metadata from the latest `nnus-group-query-rows' call.")
+
 (defvar-local nnus-group--special-use nil
   "Optional hash table mapping `gid' to RFC 6154 `special_use'.")
 
@@ -680,6 +683,99 @@ the option updates immediately and takes full effect when widened."
       (nnus-window-refresh-preserving-anchor (current-buffer))))
   (message "Group layout: %s" nnus-group-layout))
 
+(defun nnus-group--list-params (params)
+  "Augment `group.list' PARAMS with `:with_detail' for `two-line'."
+  (let ((copy (copy-sequence params)))
+    (if (eq nnus-group-layout 'two-line)
+        (plist-put copy :with_detail t)
+      copy)))
+
+(defun nnus-group--merge-table (dst src)
+  "Merge entries from hash table SRC into DST, returning DST or SRC."
+  (cond
+   ((null src) dst)
+   ((null dst) src)
+   (t
+    (maphash (lambda (k v) (puthash k v dst)) src)
+    dst)))
+
+(defun nnus-group--parse-list-response (res &optional name-rx desc-rx)
+  "Parse `group.list' response RES with optional NAME-RX and DESC-RX.
+Returns `(ROWS . META)' where META holds optional sparse tables and
+view-level scalars."
+  (let* ((raw (plist-get res :rows))
+         (all (if (vectorp raw) (append raw nil) raw))
+         (su-vec (plist-get res :special_use))
+         (hl-vec (plist-get res :health))
+         (dt-vec (plist-get res :detail))
+         (su-tbl (and (vectorp su-vec) (make-hash-table :test 'eql)))
+         (hl-tbl (and (vectorp hl-vec) (make-hash-table :test 'eql)))
+         (dt-tbl (and (vectorp dt-vec) (make-hash-table :test 'eql)))
+         (idx 0)
+         (kept nil))
+    (dolist (row all)
+      (let ((gid (nnus-group-row-gid row))
+            (name (nnus-group-row-name row))
+            (desc (or (nnus-group-row-desc row) "")))
+        (when (and su-tbl (< idx (length su-vec)))
+          (let ((v (aref su-vec idx)))
+            (when (and (stringp v) (not (string-empty-p v)))
+              (puthash gid v su-tbl))))
+        (when (and hl-tbl (< idx (length hl-vec)))
+          (let ((v (aref hl-vec idx)))
+            (when (and v (listp v))
+              (puthash gid v hl-tbl))))
+        (when (and dt-tbl (< idx (length dt-vec)))
+          (let ((v (aref dt-vec idx)))
+            (when (and v (listp v))
+              (puthash gid v dt-tbl))))
+        (when (and (or (null name-rx)
+                       (string-match-p name-rx name))
+                   (or (null desc-rx)
+                       (string-match-p desc-rx name)
+                       (string-match-p desc-rx desc)))
+          (push row kept)))
+      (setq idx (1+ idx)))
+    (cons
+     (nreverse kept)
+     (list :special-use
+           (and su-tbl (> (hash-table-count su-tbl) 0) su-tbl)
+           :health
+           (and hl-tbl (> (hash-table-count hl-tbl) 0) hl-tbl)
+           :detail
+           (and dt-tbl (> (hash-table-count dt-tbl) 0) dt-tbl)
+           :view-meta
+           (list :last-sync (plist-get res :last_sync)
+                 :writeback-pending
+                 (or (plist-get res :writeback_pending) 0)
+                 :writeback-failed
+                 (or (plist-get res :writeback_failed) 0)
+                 :config-warnings
+                 (or (plist-get res :config_warnings) 0))
+           :plugged-present (and (plist-member res :plugged) t)
+           :plugged (eq (plist-get res :plugged) t)))))
+
+(defun nnus-group--apply-list-meta (meta &optional merge)
+  "Install parsed `group.list' META into buffer-local projection state.
+When MERGE is non-nil, preserve existing hash entries for other rows."
+  (when meta
+    (if merge
+        (setq nnus-group--special-use
+              (nnus-group--merge-table
+               nnus-group--special-use (plist-get meta :special-use))
+              nnus-group--health
+              (nnus-group--merge-table
+               nnus-group--health (plist-get meta :health))
+              nnus-group--detail
+              (nnus-group--merge-table
+               nnus-group--detail (plist-get meta :detail)))
+      (setq nnus-group--special-use (plist-get meta :special-use)
+            nnus-group--health (plist-get meta :health)
+            nnus-group--detail (plist-get meta :detail)))
+    (setq nnus-group--view-meta (plist-get meta :view-meta))
+    (when (plist-get meta :plugged-present)
+      (setq nnus-plugged (plist-get meta :plugged)))))
+
 (defun nnus-group-set-rows (rows &optional label query keep-gid)
   "Replace displayed ROWS in `*nnus-group*' and refresh synchronously.
 LABEL updates the header filter label, QUERY records the reload
@@ -688,6 +784,9 @@ spec, and KEEP-GID restores point to that group when present."
         (target-tid (and (null keep-gid)
                          (get-text-property
                           (line-beginning-position) 'nnus-tid))))
+    (when nnus-group--pending-list-meta
+      (nnus-group--apply-list-meta nnus-group--pending-list-meta)
+      (setq nnus-group--pending-list-meta nil))
     (setq nnus-group--rows rows
           nnus-group--disconnected nil
           nnus-group--index (nnus-group--rebuild-index rows))
@@ -704,19 +803,14 @@ spec, and KEEP-GID restores point to that group when present."
 
 (defun nnus-group-query-rows (params &optional name-rx desc-rx)
   "Call `group.list' with PARAMS and optional NAME-RX / DESC-RX.
-Returns a list of mutable positional group row vectors."
-  (let* ((res (car (nnus-ipc-call "group.list" params)))
-         (raw (plist-get res :rows))
-         (rows (if (vectorp raw) (append raw nil) raw)))
-    (cl-loop for row in rows
-             for name = (nnus-group-row-name row)
-             for desc = (or (nnus-group-row-desc row) "")
-             when (and (or (null name-rx)
-                           (string-match-p name-rx name))
-                       (or (null desc-rx)
-                           (string-match-p desc-rx name)
-                           (string-match-p desc-rx desc)))
-             collect row)))
+Returns a list of mutable positional group row vectors and caches
+any sparse projection metadata for the next `nnus-group-set-rows'."
+  (let* ((res (car (nnus-ipc-call
+                    "group.list" (nnus-group--list-params params))))
+         (parsed (nnus-group--parse-list-response
+                  res name-rx desc-rx)))
+    (setq nnus-group--pending-list-meta (cdr parsed))
+    (car parsed)))
 
 (defun nnus-group--combine-rows (op other)
   "Combine `nnus-group--rows' with OTHER using set operator OP.
@@ -798,7 +892,10 @@ OP is one of `plus' (union), `flush' (difference), or `limit'
   (let* ((keys (this-command-keys-vector))
          (subkey (aref keys (1- (length keys))))
          (other (nnus-group--subkey-query subkey arg))
+         (meta nnus-group--pending-list-meta)
          (next (nnus-group--combine-rows op other)))
+    (setq nnus-group--pending-list-meta nil)
+    (nnus-group--apply-list-meta meta t)
     (nnus-group-set-rows
      next (format "%s:%c" op subkey))))
 
@@ -2052,27 +2149,16 @@ When KEEP-GID is non-nil, move point to KEEP-GID after refresh."
              (desc-rx (plist-get query :desc-rx)))
         (nnus-ipc-call-async
          "group.list"
-         params
+         (nnus-group--list-params params)
          (lambda (res _blob)
            (when (buffer-live-p buf)
              (with-current-buffer buf
-               (let* ((raw (plist-get res :rows))
-                      (all (if (vectorp raw)
-                               (append raw nil)
-                             raw))
-                      (rows
-                       (cl-loop
-                        for row in all
-                        for rname = (nnus-group-row-name row)
-                        for desc = (or (nnus-group-row-desc row) "")
-                        when (and (or (null name-rx)
-                                      (string-match-p name-rx rname))
-                                  (or (null desc-rx)
-                                      (string-match-p desc-rx rname)
-                                      (string-match-p desc-rx desc)))
-                        collect row)))
+               (let ((parsed (nnus-group--parse-list-response
+                              res name-rx desc-rx)))
+                 (setq nnus-group--pending-list-meta nil)
+                 (nnus-group--apply-list-meta (cdr parsed))
                  (nnus-group-set-rows
-                  rows nil nil keep-gid))))))))))
+                  (car parsed) nil nil keep-gid))))))))))
 
 ;;;###autoload
 (defun nnus-group-make-rss-group (url &optional name)
@@ -2345,6 +2431,8 @@ blocking Emacs."
                        (format "%s %s (%d/%d)" phase grp done total)
                      (format "%s %s" phase grp)))
              (nnus-window-request-refresh buf)))
+          ("server.state"
+           (run-at-time 0 nil #'nnus-group--reload-async buf))
           ("job.state"
            (let ((state (plist-get payload :state))
                  (kind (plist-get payload :kind))
@@ -2362,7 +2450,10 @@ blocking Emacs."
               ((equal state "failed")
                (setq nnus-group--status
                      (format "failed: %s" (or err "error")))
-               (nnus-window-request-refresh buf))))))))))
+               (nnus-window-request-refresh buf)
+               (when (member kind '("feed-poll" "expunge"))
+                 (run-at-time
+                  0 nil #'nnus-group--reload-async buf)))))))))))
 
 (defun nnus-group--on-kill ()
   "Detach global event hooks when the last group buffer is killed."

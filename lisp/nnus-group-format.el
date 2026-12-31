@@ -391,10 +391,13 @@ SIDEBAR-P tightens per-tag width caps; ASCII-P selects `~' ellipsis."
           (setq used (+ used need)))))
     (cons (nreverse kept) used)))
 
-(defun nnus-group-format--format-detail-right (row detail health now)
+(defun nnus-group-format--format-detail-right
+    (row detail health now &optional ascii-p)
   "Build right-docked Two-Line metadata string for ROW.
-DETAIL, HEALTH, and NOW supply watermarks, storage, and sync time."
+DETAIL, HEALTH, and NOW supply watermarks, storage, and sync time.
+ASCII-P selects ` | ' instead of ` · ' as the separator."
   (let ((parts nil)
+        (sep (if ascii-p " | " " · "))
         (tot (or (aref row 4) 0))
         (dorm (or (and detail (plist-get detail :dormant)) 0))
         (ov-hi (and detail (plist-get detail :ov_high)))
@@ -423,7 +426,7 @@ DETAIL, HEALTH, and NOW supply watermarks, storage, and sync time."
         (push (if sz (format "%s %s" bstor sz) bstor) parts)))
     (when (and (integerp lsync) (> lsync 0))
       (push (nnus-render-format-date lsync 'relative nil now) parts))
-    (mapconcat #'identity (nreverse parts) " · ")))
+    (mapconcat #'identity (nreverse parts) sep)))
 
 (defun nnus-group-format--format-detail-left
     (row detail srv-disambig max-w ascii-p)
@@ -642,7 +645,7 @@ Returns a span vector `[group GID OWNER BEG END INTERACT LINES]'."
       (let* ((l2-beg (cdr b))
              (lvl-col (max 2 (- proto-col 3)))
              (dr (nnus-group-format--format-detail-right
-                  row detail health (plist-get ctx :now)))
+                  row detail health (plist-get ctx :now) ascii-p))
              (dr-w (string-width dr))
              (l2-avail (max 8 (- right-end name-col
                                  (if (> dr-w 0) (+ dr-w 2) 0))))

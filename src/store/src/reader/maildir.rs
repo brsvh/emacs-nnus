@@ -16,6 +16,8 @@
 //! Read-only SQLite queries for Maildir sidecar metadata, body
 //! location resolution, and group export enumeration.
 
+use std::collections::HashMap;
+
 use nnus_core::{Aid, Epoch, GroupId, PackLoc};
 use rusqlite::OptionalExtension;
 
@@ -30,6 +32,39 @@ use crate::marks::ArticleMark;
 use crate::recovery::load_group_mark_bitmap;
 
 impl StoreReader {
+    /// Return total active-epoch message bytes stored in
+    /// `maildir_entry` per group in a single grouped query.
+    ///
+    /// Queries only `maildir_entry` joined to `group_info` on active
+    /// epoch and never scans `article` or `group_article`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn maildir_group_bytes(
+        &self,
+    ) -> Result<HashMap<i64, u64>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(concat!(
+            "SELECT me.grp, COALESCE(SUM(me.size), 0) ",
+            "FROM maildir_entry me ",
+            "JOIN group_info g ",
+            "  ON g.id = me.grp AND g.epoch = me.epoch ",
+            "GROUP BY me.grp"
+        ))?;
+        let mut rows = stmt.query([])?;
+        let mut out = HashMap::new();
+        while let Some(r) = rows.next()? {
+            let grp: i64 = r.get(0)?;
+            let raw: i64 = r.get(1)?;
+            if let Ok(bytes) = u64::try_from(raw)
+                && bytes > 0
+            {
+                out.insert(grp, bytes);
+            }
+        }
+        Ok(out)
+    }
+
     /// Return persisted `maildir_folder_state` metadata for
     /// `group_id`, if present.
     ///

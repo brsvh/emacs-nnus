@@ -96,6 +96,39 @@ impl StoreReader {
         Ok(stats)
     }
 
+    /// Return per-group `(pending_or_inflight, conflict_or_failed)`
+    /// counts from `sync_oplog` in a single grouped query, omitting
+    /// completed (`state = 2`) rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn oplog_group_counts(
+        &self,
+    ) -> Result<HashMap<i64, (u32, u32)>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(concat!(
+            "SELECT grp, ",
+            "  SUM(CASE WHEN state IN (0, 1) THEN 1 ELSE 0 END), ",
+            "  SUM(CASE WHEN state IN (3, 4) THEN 1 ELSE 0 END) ",
+            "FROM sync_oplog ",
+            "WHERE state != 2 ",
+            "GROUP BY grp"
+        ))?;
+        let mut rows = stmt.query([])?;
+        let mut out = HashMap::new();
+        while let Some(r) = rows.next()? {
+            let grp: i64 = r.get(0)?;
+            let pend =
+                u32::try_from(r.get::<_, i64>(1)?).unwrap_or(0);
+            let fail =
+                u32::try_from(r.get::<_, i64>(2)?).unwrap_or(0);
+            if pend > 0 || fail > 0 {
+                out.insert(grp, (pend, fail));
+            }
+        }
+        Ok(out)
+    }
+
     /// Return distinct group IDs that currently have at least one
     /// `Pending` (`state = 0`) row in `sync_oplog`, ordered by oldest
     /// queued sequence first.

@@ -216,3 +216,96 @@ fn group_rpc_payloads_deserialize_defaults() -> Result<(), String> {
     assert!(vs.case_fold);
     Ok(())
 }
+
+#[test]
+fn group_list_14_cols_and_sparse_projections_roundtrip()
+-> Result<(), String> {
+    assert_eq!(GROUP_COLS.len(), 14);
+    assert_eq!(GROUP_COLS[11], "server");
+    assert_eq!(GROUP_COLS[12], "server_kind");
+    assert_eq!(GROUP_COLS[13], "server_state");
+
+    let params: GroupListParams =
+        serde_json::from_str("{}").map_err(|e| e.to_string())?;
+    assert!(!params.with_detail);
+    let with_det: GroupListParams =
+        serde_json::from_str(r#"{"with_detail":true}"#)
+            .map_err(|e| e.to_string())?;
+    assert!(with_det.with_detail);
+
+    let health = GroupRowHealth {
+        imap_idle: true,
+        feed_error: None,
+        feed_http_status: None,
+        oplog_pending: 0,
+        oplog_failed: 2,
+        last_sync: Some(1_767_000_000),
+    };
+    assert!(!health.is_empty());
+    assert!(GroupRowHealth::default().is_empty());
+    let h_val =
+        serde_json::to_value(&health).map_err(|e| e.to_string())?;
+    assert_eq!(h_val["imap_idle"], true);
+    assert_eq!(h_val["oplog_failed"], 2);
+    assert!(h_val.get("oplog_pending").is_none());
+    assert!(h_val.get("feed_error").is_none());
+
+    let detail = GroupRowDetail {
+        dormant: 4,
+        ov_low: Some(10),
+        ov_high: Some(500),
+        active_low: Some(1),
+        active_high: Some(500),
+        active_count: Some(500),
+        highest_modseq: Some(42),
+        body_storage: Some("ext-maildir".to_owned()),
+        maildir_bytes: Some(8192),
+        agent_category: Some("work".to_owned()),
+        params_summary: Some("[strict-refs]".to_owned()),
+    };
+
+    let res = GroupListResult {
+        cols: GROUP_COLS.iter().map(|s| (*s).to_owned()).collect(),
+        rows: vec![GroupRowWire(
+            1,
+            2,
+            5,
+            1,
+            20,
+            "INBOX".to_owned(),
+            None,
+            1,
+            Some(9),
+            0,
+            Some("Work mail".to_owned()),
+            "fastmail".to_owned(),
+            "imap".to_owned(),
+            "opened".to_owned(),
+        )],
+        special_use: Some(vec![Some("\\Inbox".to_owned())]),
+        health: Some(vec![Some(health)]),
+        detail: Some(vec![Some(detail)]),
+        plugged: false,
+        last_sync: Some(1_767_000_000),
+        writeback_pending: 3,
+        writeback_failed: 2,
+        config_warnings: 1,
+    };
+    let val =
+        serde_json::to_value(&res).map_err(|e| e.to_string())?;
+    assert_eq!(val["cols"].as_array().map(Vec::len), Some(14));
+    assert_eq!(val["rows"][0].as_array().map(Vec::len), Some(14));
+    assert_eq!(val["rows"][0][11], "fastmail");
+    assert_eq!(val["rows"][0][12], "imap");
+    assert_eq!(val["rows"][0][13], "opened");
+    assert_eq!(val["special_use"][0], "\\Inbox");
+    assert_eq!(val["detail"][0]["maildir_bytes"], 8192);
+    assert_eq!(val["plugged"], false);
+    assert_eq!(val["writeback_pending"], 3);
+    assert_eq!(val["writeback_failed"], 2);
+    assert_eq!(val["config_warnings"], 1);
+    let back: GroupListResult =
+        serde_json::from_value(val).map_err(|e| e.to_string())?;
+    assert_eq!(back, res);
+    Ok(())
+}
