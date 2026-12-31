@@ -53,7 +53,30 @@
     (should (equal (nnus-render-glyph 'dormant asc) "?"))
     (should (equal (nnus-render-glyph 'sync-pending asc) "~"))
     (should (equal (nnus-render-glyph 'sparse asc) "Q"))
-    (should (equal (nnus-render-glyph 'attachment asc) "@")))
+    (should (equal (nnus-render-glyph 'attachment asc) "@"))
+    ;; Group, Topic, and RFC 6154 Special-Use tri-mode glyphs.
+    (should (equal (nnus-render-glyph 'proto-nntp uni) "§"))
+    (should (equal (nnus-render-glyph 'proto-imap uni) "✉"))
+    (should (equal (nnus-render-glyph 'proto-maildir uni) "▤"))
+    (should (equal (nnus-render-glyph 'proto-feed uni) "◉"))
+    (should (equal (nnus-render-glyph 'proto-search uni) "⌕"))
+    (should (equal (nnus-render-glyph 'proto-queue uni) "◷"))
+    (should (equal (nnus-render-glyph 'proto-drafts uni) "✎"))
+    (should (equal (nnus-render-glyph 'proto-archive uni) "▣"))
+    (should (equal (nnus-render-glyph 'proto-nndoc uni) "☰"))
+    (should (equal (nnus-render-glyph 'role-inbox uni) "⇩"))
+    (should (equal (nnus-render-glyph 'role-sent uni) "→"))
+    (should (equal (nnus-render-glyph 'role-trash uni) "×"))
+    (should (equal (nnus-render-glyph 'role-junk uni) "⚠"))
+    (should (equal (nnus-render-glyph 'imap-idle uni) "↯"))
+    (should (equal (nnus-render-glyph 'auth-needed uni) "◈"))
+    (should (equal (nnus-render-glyph 'group-error uni) "✕"))
+    (should (equal (nnus-render-glyph 'groups-total uni) "≈"))
+    (should (equal (nnus-render-glyph 'proto-imap asc) "I"))
+    (should (equal (nnus-render-glyph 'proto-maildir asc) "M"))
+    (should (equal (nnus-render-glyph 'role-inbox asc) "I"))
+    (should (equal (nnus-render-glyph 'imap-idle asc) "~"))
+    (should (equal (nnus-render-glyph 'groups-total asc) "#")))
   ;; When `nerd-icons' is absent on a graphic frame, degrade cleanly
   ;; to `unicode'; on TTY degrade to `ascii'.
   (let ((nnus-ui-glyph-style 'nerd-icons))
@@ -266,11 +289,26 @@
       ;; Two-zone header-line: priority pruning, memoization, speed.
       (let ((h1 (nnus-render-header-line-zones spec 100))
             (h2 (nnus-render-header-line-zones spec 100))
-            (h-tight (nnus-render-header-line-zones spec 44)))
+            (h-tight (nnus-render-header-line-zones spec 44))
+            (h-side (nnus-render-header-line-zones
+                     (list :action-label "Update:"
+                           :action-value "2m ago"
+                           :info-label "Topics:"
+                           :info-value "subscribed"
+                           :unread 1234
+                           :shown 18
+                           :total-icon 'groups-total
+                           :sidebar-threshold 48
+                           :sidebar-label "Topics"
+                           :style 'ascii)
+                     32)))
         (should (eq h1 h2))
         (should (string-match-p "limit:2" h1))
         (should (string-match-p "12" h-tight))
-        (should-not (string-match-p "sort:date" h-tight)))
+        (should-not (string-match-p "sort:date" h-tight))
+        (should (string-match-p "Topics" h-side))
+        (should (string-match-p "1\\.2k" h-side))
+        (should-not (string-match-p "2m ago" h-side)))
       (should (= px-calls 0)))))
 
 (ert-deftest nnus-render-helpers-wrap-and-surface-tint-p ()
@@ -305,13 +343,21 @@
   ;; Prose wrapping helper in `nnus-render'.
   (let ((wrapped (nnus-wrap-text "alpha beta gamma delta epsilon" 12)))
     (should (string-match-p "\n" wrapped)))
-  ;; New Summary semantic faces and killed strike-through.
+  ;; New Summary and Group semantic faces and killed strike-through.
   (should (eq (face-attribute 'nnus-summary-killed :strike-through) t))
+  (should (eq (face-attribute 'nnus-group-killed :strike-through) t))
   (dolist (f '(nnus-header-line-action-label
                nnus-header-line-action-value
                nnus-header-line-info-label
                nnus-header-line-info-value
                nnus-header-line-unread
+               nnus-group-current nnus-group-active
+               nnus-group-active-bar nnus-topic-heading
+               nnus-topic-sub nnus-group-mail-1
+               nnus-group-mail-1-empty nnus-group-mail-low
+               nnus-group-mail-low-empty nnus-group-news-high
+               nnus-group-news-low nnus-group-server
+               nnus-group-meta nnus-group-error
                nnus-summary-current nnus-summary-active
                nnus-summary-active-bar nnus-summary-undated
                nnus-summary-thread-unread nnus-summary-thread-read
@@ -328,7 +374,9 @@
   ;; Surface tint faces never inherit `default', so focus overlays
   ;; preserve underlying foreground, weight, slant, and Nerd Font.
   (dolist (f '(nnus-surface-card nnus-summary-active
-                                 nnus-summary-undated))
+                                 nnus-summary-undated
+                                 nnus-group-active
+                                 nnus-topic-heading))
     (should (eq (face-attribute f :inherit) 'unspecified))
     (should (eq (face-attribute f :foreground) 'unspecified))
     (should (eq (face-attribute f :family) 'unspecified))
@@ -338,6 +386,8 @@
   (cl-letf (((symbol-function 'display-graphic-p) (lambda (&optional _) nil)))
     (nnus-render-refresh-surface-tint)
     (should (eq (face-attribute 'nnus-summary-current :background)
+                'unspecified))
+    (should (eq (face-attribute 'nnus-group-current :background)
                 'unspecified)))
   ;; Graphic mode sets only `:background' (even when tinting is off).
   (let ((nnus-ui-surface-tint nil))
@@ -346,12 +396,10 @@
                (lambda (face &rest _)
                  (if (eq face 'highlight) "#d0d0d0" "#ffffff"))))
       (nnus-render-refresh-surface-tint)
-      (should (equal (face-attribute 'nnus-summary-current :background)
-                     "#d0d0d0"))
-      (should (eq (face-attribute 'nnus-summary-current :foreground)
-                  'unspecified))
-      (should (eq (face-attribute 'nnus-summary-current :family)
-                  'unspecified))))
+      (dolist (f '(nnus-summary-current nnus-group-current))
+        (should (equal (face-attribute f :background) "#d0d0d0"))
+        (should (eq (face-attribute f :foreground) 'unspecified))
+        (should (eq (face-attribute f :family) 'unspecified)))))
   (nnus-render-refresh-surface-tint))
 
 (provide 'nnus-render-tests)

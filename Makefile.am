@@ -14,6 +14,7 @@ dist_lisp_LISP = \
 	lisp/nnus-agent.el \
 	lisp/nnus-article.el \
 	lisp/nnus-faces.el \
+	lisp/nnus-group-format.el \
 	lisp/nnus-group.el \
 	lisp/nnus-ipc.el \
 	lisp/nnus-mime.el \

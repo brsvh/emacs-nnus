@@ -126,61 +126,69 @@
           (let ((buf (nnus-group-open t)))
             (with-current-buffer buf
               (nnus-topic-mode 1)
-              ;; All topics and ungrouped comp.misc rendered.
-              (should (string-match-p "▼ Emacs" (buffer-string)))
-              (should (string-match-p "  ▼ Org" (buffer-string)))
-              (should (string-match-p "▼ Empty" (buffer-string)))
-              (should (string-match-p "comp\\.misc" (buffer-string)))
-              ;; `n'/`p' skip topic headers and land ONLY on group rows.
-              (goto-char (point-min))
-              (nnus-group-next-unread-group)
-              (should (= (nnus-group-gid-at-point) 1))
-              (should-not (nnus-topic-tid-at-point))
-              (nnus-group-next-unread-group)
-              (should (= (nnus-group-gid-at-point) 2))
-              (nnus-group-next-unread-group)
-              (should (= (nnus-group-gid-at-point) 3))
-              (nnus-group-next-unread-group)
-              (should (= (nnus-group-gid-at-point) 4))
-              (nnus-group-prev-unread-group)
-              (should (= (nnus-group-gid-at-point) 3))
-              ;; Navigate between topic headers via `T M-n'/`T M-p'.
-              ;; With sticky header-line, `point-min' is already topic 10.
-              (goto-char (point-min))
-              (should (= (nnus-topic-tid-at-point) 10))
-              (nnus-topic-goto-next-topic)
-              (should (= (nnus-topic-tid-at-point) 11))
-              (nnus-topic-goto-previous-topic)
-              (should (= (nnus-topic-tid-at-point) 10))
-              ;; Fold Emacs (`T h'): hides gid 1, subtopic Org, gid 2.
-              (nnus-topic-hide-topic)
-              (should (string-match-p "▶ Emacs.*\\+2 hidden"
-                                      (buffer-string)))
-              (should-not (string-match-p "gmane\\.emacs\\.devel"
-                                          (buffer-string)))
-              ;; `n' from collapsed Emacs lands directly on Rust gid 3.
-              (nnus-group-next-unread-group)
-              (should (= (nnus-group-gid-at-point) 3))
-              ;; `T H' hides empty topic `Empty'.
-              (nnus-topic-toggle-display-empty-topics)
-              (should-not (string-match-p "Empty" (buffer-string)))
-              ;; Unfold Emacs (`T s') and catch up subtree (`c').
-              (nnus-group-goto-tid 10)
-              (nnus-topic-show-topic)
-              (should (string-match-p "gmane\\.emacs\\.org"
-                                      (buffer-string)))
-              (nnus-group-goto-tid 10)
-              (nnus-topic-catchup-articles)
-              (should (= (nnus-group-row-unread
-                          (gethash 1 nnus-group--index))
-                         0))
-              (should (= (nnus-group-row-unread
-                          (gethash 2 nnus-group--index))
-                         0))
-              ;; Turning off `nnus-topic-mode' restores flat layout.
-              (nnus-topic-mode -1)
-              (should-not nnus-group-rows-formatter)
-              (should-not (string-match-p "▼ Emacs" (buffer-string))))
+              (let* ((open-g (regexp-quote
+                              (nnus-render-glyph 'topic-open)))
+                     (clos-g (regexp-quote
+                              (nnus-render-glyph 'topic-closed))))
+                ;; All topics and ungrouped comp.misc rendered.
+                (should (string-match-p (concat open-g " +Emacs")
+                                        (buffer-string)))
+                (should (string-match-p (concat open-g " +Org")
+                                        (buffer-string)))
+                (should (string-match-p (concat open-g " +Empty")
+                                        (buffer-string)))
+                (should (string-match-p "comp\\.misc" (buffer-string)))
+                ;; `n'/`p' skip topic headers and land ONLY on groups.
+                (goto-char (point-min))
+                (nnus-group-next-unread-group)
+                (should (= (nnus-group-gid-at-point) 1))
+                (should-not (nnus-topic-tid-at-point))
+                (nnus-group-next-unread-group)
+                (should (= (nnus-group-gid-at-point) 2))
+                (nnus-group-next-unread-group)
+                (should (= (nnus-group-gid-at-point) 3))
+                (nnus-group-next-unread-group)
+                (should (= (nnus-group-gid-at-point) 4))
+                (nnus-group-prev-unread-group)
+                (should (= (nnus-group-gid-at-point) 3))
+                ;; Navigate between topic headers via `T M-n'/`T M-p'.
+                (goto-char (point-min))
+                (should (= (nnus-topic-tid-at-point) 10))
+                (nnus-topic-goto-next-topic)
+                (should (= (nnus-topic-tid-at-point) 11))
+                (nnus-topic-goto-previous-topic)
+                (should (= (nnus-topic-tid-at-point) 10))
+                ;; Fold Emacs (`T h'): hides gid 1, subtopic Org, gid 2.
+                (nnus-topic-hide-topic)
+                (should (string-match-p
+                         (concat clos-g " +Emacs.*(\\+2)")
+                         (buffer-string)))
+                (should-not (string-match-p "gmane\\.emacs\\.devel"
+                                            (buffer-string)))
+                ;; `n' from collapsed Emacs lands on Rust gid 3.
+                (nnus-group-next-unread-group)
+                (should (= (nnus-group-gid-at-point) 3))
+                ;; `T H' hides empty topic `Empty'.
+                (nnus-topic-toggle-display-empty-topics)
+                (should-not (string-match-p "Empty" (buffer-string)))
+                ;; Unfold Emacs (`T s') and catch up subtree (`c').
+                (nnus-group-goto-tid 10)
+                (nnus-topic-show-topic)
+                (should (string-match-p "gmane\\.emacs\\.org"
+                                        (buffer-string)))
+                (nnus-group-goto-tid 10)
+                (nnus-topic-catchup-articles)
+                (should (= (nnus-group-row-unread
+                            (gethash 1 nnus-group--index))
+                           0))
+                (should (= (nnus-group-row-unread
+                            (gethash 2 nnus-group--index))
+                           0))
+                ;; Turning off `nnus-topic-mode' restores flat layout.
+                (nnus-topic-mode -1)
+                (should-not nnus-group-rows-formatter)
+                (should-not (string-match-p (concat open-g " +Emacs")
+                                            (buffer-string)))))
             (nnus-window-quit t))
         (setq display-buffer-alist orig-alist)
         (when (get-buffer nnus-group-buffer-name)
@@ -322,21 +330,27 @@
                           ""))
                    (_ (error "Unexpected RPC %s" method))))))
       (unwind-protect
-          (let ((buf (nnus-group-open t)))
-            (with-current-buffer buf
-              (nnus-topic-mode 1)
-              ;; Warm one pass, then take median of 5 refreshes.
-              (textui-refresh buf)
-              (let* ((samples
-                      (sort
-                       (cl-loop repeat 5
-                                collect
-                                (let ((t0 (float-time)))
-                                  (textui-refresh buf)
-                                  (* 1e3 (- (float-time) t0))))
-                       #'<))
-                     (median (nth 2 samples)))
-                (should (< median 50.0))))
+          (let ((buf (nnus-group-open t))
+                (px-calls 0))
+            (cl-letf (((symbol-function 'string-pixel-width)
+                       (lambda (&rest _)
+                         (setq px-calls (1+ px-calls))
+                         0)))
+              (with-current-buffer buf
+                (nnus-topic-mode 1)
+                ;; Warm one pass, then take median of 5 refreshes.
+                (textui-refresh buf)
+                (let* ((samples
+                        (sort
+                         (cl-loop repeat 5
+                                  collect
+                                  (let ((t0 (float-time)))
+                                    (textui-refresh buf)
+                                    (* 1e3 (- (float-time) t0))))
+                         #'<))
+                       (median (nth 2 samples)))
+                  (should (< median 50.0))
+                  (should (= px-calls 0)))))
             (nnus-window-quit t))
         (setq display-buffer-alist orig-alist)
         (when (get-buffer nnus-group-buffer-name)
@@ -372,19 +386,65 @@
                                   nnus-topic--topics))))
                   (should (nnus-group-goto-tid work-tid))
                   (nnus-topic-hide-topic)
-                  (should (string-match-p "▶ Work" (buffer-string)))))
+                  (should (string-match-p
+                           (concat (regexp-quote
+                                    (nnus-render-glyph 'topic-closed))
+                                   " +Work")
+                           (buffer-string)))))
               (nnus-group-exit))
             ;; Reopen and verify `Work' is still folded!
             (let ((buf2 (nnus-group-open t)))
               (with-current-buffer buf2
                 (nnus-topic-mode 1)
-                (should (string-match-p "▶ Work" (buffer-string)))
+                (should (string-match-p
+                         (concat (regexp-quote
+                                  (nnus-render-glyph 'topic-closed))
+                                 " +Work")
+                         (buffer-string)))
                 (should-not (string-match-p "Sub" (buffer-string))))
               (nnus-group-exit)))
         (nnus-ipc-close-connection)
         (setq display-buffer-alist orig-alist)
         (nnus-test-stop-daemon daemon)
         (ignore-errors (delete-directory dir t))))))
+
+(ert-deftest nnus-topic-rollups-and-deep-nesting-compression-p ()
+  "Verify subtree rollups (`!', `#', ticked) and deep `..[4]' clamp."
+  (let* ((row1 (vector 1 1 7 2 40 "work.mail" "x" 1 nil 1 "Broken"
+                       "srv" "imap" "denied"))
+         (rows (list row1))
+         (pmarks (let ((h (make-hash-table :test 'eql)))
+                   (puthash 1 t h)
+                   h))
+         (entries
+          (list
+           (list :kind 'topic
+                 :row (vector 10 nil "Top" 1 :false)
+                 :depth 0
+                 :stats '(1 7 2 1 1))
+           (list :kind 'topic
+                 :row (vector 14 13 "Deep" 1 :false)
+                 :depth 4
+                 :stats '(1 7 2 1 1))
+           (list :kind 'group :row row1 :depth 5 :owner 14)))
+         (res (nnus-group-format-viewport
+               (list :rows rows
+                     :entries entries
+                     :width 96
+                     :layout 'single-line
+                     :sidebar-threshold 48
+                     :graphic-p nil
+                     :gstyle 'ascii
+                     :process-marks pmarks)))
+         (txt (plist-get res :text)))
+    ;; Topic rollup shows error `!1', process `#1', ticked `!2', `1g'.
+    (should (string-match-p "!1" txt))
+    (should (string-match-p "#1" txt))
+    (should (string-match-p "!2" txt))
+    (should (string-match-p "1g" txt))
+    ;; Deep topic (depth 4) and deep group (depth 5) compress indent.
+    (should (string-match-p "\\.\\.[[]4] " txt))
+    (should (string-match-p "\\.\\.[[]5] " txt))))
 
 (provide 'nnus-topic-tests)
 ;;; nnus-topic-tests.el ends here

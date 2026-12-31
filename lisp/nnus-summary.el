@@ -235,7 +235,8 @@ Only adopts SNAP if BUF is live and still bound to VIEW-ID."
      (nnus-summary-s-oplog-refresh-timer (nnus-summary-st))))
   (setf (nnus-summary-s-oplog-refresh-timer (nnus-summary-st)) nil)
   (remove-hook 'nnus-ipc-event-functions #'nnus-summary-handle-event)
-  (nnus-summary-close-daemon-view nil))
+  (nnus-summary-close-daemon-view nil)
+  (run-hook-with-args 'nnus-summary-active-group-functions nil))
 
 ;;;; Public entry point for opening `*nnus-summary*'
 
@@ -335,6 +336,7 @@ and invokes ON-READY."
               (nnus-summary-s-last-search-regexp st) nil
               (nnus-summary-s-expanded-config st) nil
               (nnus-summary-s-closed st) nil))
+      (run-hook-with-args 'nnus-summary-active-group-functions gid)
       (nnus-summary--load-initial-slice
        buf total gname job select-first anchor-aid screen-row)
       (when (functionp on-ready)

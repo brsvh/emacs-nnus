@@ -30,12 +30,12 @@
 ;; news reader frontend backed by the external `nnusd' daemon.
 ;;
 ;; This library loads the subsystem modules (`nnus-group',
-;; `nnus-summary', `nnus-summary-format', `nnus-article', `nnus-mime',
-;; `nnus-server', `nnus-topic', `nnus-agent', `nnus-search',
-;; `nnus-ipc', `nnus-window', `nnus-render', `nnus-faces',
-;; `nnus-util'), registers the global `nnus-user-agent' mail user
-;; agent, and provides `nnus', `nnus-check-env', `nnus-ping', and
-;; `nnus-version'.
+;; `nnus-group-format', `nnus-summary', `nnus-summary-format',
+;; `nnus-article', `nnus-mime', `nnus-server', `nnus-topic',
+;; `nnus-agent', `nnus-search', `nnus-ipc', `nnus-window',
+;; `nnus-render', `nnus-faces', `nnus-util'), registers the global
+;; `nnus-user-agent' mail user agent, and provides `nnus',
+;; `nnus-check-env', `nnus-ping', and `nnus-version'.
 
 ;;; Code:
 

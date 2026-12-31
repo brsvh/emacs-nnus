@@ -175,11 +175,28 @@ automatically on TTY frames."
     (server-denied . "✕")
     (server-error . "!")
     (server-opening . "◐")
-    (proto-nntp . "N")
-    (proto-mail . "M")
-    (proto-feed . "F")
-    (proto-search . "S")
-    (proto-local . "L")
+    (proto-nntp . "§")
+    (proto-mail . "✉")
+    (proto-imap . "✉")
+    (proto-maildir . "▤")
+    (proto-feed . "◉")
+    (proto-search . "⌕")
+    (proto-queue . "◷")
+    (proto-drafts . "✎")
+    (proto-archive . "▣")
+    (proto-nndoc . "☰")
+    (proto-local . "▣")
+    (role-inbox . "⇩")
+    (role-sent . "→")
+    (role-drafts . "✎")
+    (role-trash . "×")
+    (role-junk . "⚠")
+    (role-archive . "▣")
+    (role-all . "≈")
+    (imap-idle . "↯")
+    (auth-needed . "◈")
+    (group-error . "✕")
+    (groups-total . "≈")
     (sep-h . "─")
     (quote-bar . "│"))
   "Built-in zero-dependency Unicode glyph alist.")
@@ -241,9 +258,26 @@ automatically on TTY frames."
     (server-opening . "~")
     (proto-nntp . "N")
     (proto-mail . "M")
+    (proto-imap . "I")
+    (proto-maildir . "M")
     (proto-feed . "F")
     (proto-search . "S")
+    (proto-queue . "Q")
+    (proto-drafts . "D")
+    (proto-archive . "A")
+    (proto-nndoc . "C")
     (proto-local . "L")
+    (role-inbox . "I")
+    (role-sent . ">")
+    (role-drafts . "D")
+    (role-trash . "X")
+    (role-junk . "$")
+    (role-archive . "A")
+    (role-all . "*")
+    (imap-idle . "~")
+    (auth-needed . "?")
+    (group-error . "!")
+    (groups-total . "#")
     (sep-h . "-")
     (quote-bar . "|"))
   "Built-in zero-dependency ASCII glyph alist.")
@@ -304,9 +338,26 @@ automatically on TTY frames."
     (server-opening md "nf-md-sync")
     (proto-nntp md "nf-md-newspaper_variant_outline")
     (proto-mail md "nf-md-email_outline")
+    (proto-imap md "nf-md-email_outline")
+    (proto-maildir md "nf-md-folder_outline")
     (proto-feed md "nf-md-rss")
     (proto-search md "nf-md-magnify")
-    (proto-local md "nf-md-archive_outline"))
+    (proto-queue md "nf-md-send_clock_outline")
+    (proto-drafts md "nf-md-email_edit_outline")
+    (proto-archive md "nf-md-archive_outline")
+    (proto-nndoc md "nf-md-file_document_outline")
+    (proto-local md "nf-md-archive_outline")
+    (role-inbox md "nf-md-inbox_arrow_down_outline")
+    (role-sent md "nf-md-send_outline")
+    (role-drafts md "nf-md-email_edit_outline")
+    (role-trash md "nf-md-trash_can_outline")
+    (role-junk md "nf-md-shield_alert_outline")
+    (role-archive md "nf-md-archive_outline")
+    (role-all md "nf-md-email_multiple_outline")
+    (imap-idle md "nf-md-lightning_bolt")
+    (auth-needed md "nf-md-key_outline")
+    (group-error md "nf-md-alert_circle_outline")
+    (groups-total md "nf-md-folder_multiple_outline"))
   "Optional `nerd-icons' glyph specifications cached once on demand.")
 
 (defvar nnus-render--glyph-tables (make-hash-table :test 'eq)
@@ -774,17 +825,20 @@ without calling `string-pixel-width'."
 
 ;;;; Structured Two-Zone Summary `header-line-format' (Memoized)
 
-(defun nnus-render--format-header-stats (unread shown width gstyle tbl)
-  "Build right-side stats string for UNREAD, SHOWN, WIDTH, GSTYLE, TBL."
+(defun nnus-render--format-header-stats
+    (unread shown width gstyle tbl &optional total-icon)
+  "Build right-side stats string for UNREAD, SHOWN, WIDTH, GSTYLE, TBL.
+Optional TOTAL-ICON overrides the total glyph key (default `total')."
   (let* ((narrow-p (<= width 90))
+         (tkey (or total-icon 'total))
          (u-g (propertize
                (nnus-render-glyph 'unread tbl)
                'face (nnus-render-glyph-face
                       'nnus-header-line-unread 'unread gstyle)))
          (t-g (propertize
-               (nnus-render-glyph 'total tbl)
+               (nnus-render-glyph tkey tbl)
                'face (nnus-render-glyph-face
-                      'nnus-ui-muted 'total gstyle)))
+                      'nnus-ui-muted tkey gstyle)))
          (shown-s (propertize
                    (nnus-render-compact-count (or shown 0))
                    'face 'nnus-header-line-action-value)))
@@ -833,13 +887,16 @@ separator.  Returns propertized string or empty."
       (if parts (apply #'concat (nreverse parts)) ""))))
 
 (defun nnus-render-header-line-zones (spec &optional width)
-  "Format Summary two-zone sticky header-line from SPEC within WIDTH.
+  "Format two-zone sticky header-line from SPEC within WIDTH columns.
 SPEC is a plist with keys `:action-label', `:action-value',
 `:action-face', `:info-label', `:info-value', `:extras' (list of
 `(PRIORITY TEXT FACE)'), `:unread' (integer or nil), `:shown'
-\(integer), and optional `:style'.  Results are single-slot memoized
-for O(1) `redisplay' and never call `string-pixel-width'."
-  (let* ((w (max 36 (or width (window-body-width) 80)))
+\(integer), optional `:style', optional `:total-icon' (default
+`total'), and optional `:sidebar-threshold' / `:sidebar-label' /
+`:sidebar-face' for compact narrow-sidebar rendering.  Results are
+single-slot memoized for O(1) `redisplay' and never call
+`string-pixel-width'."
+  (let* ((w (max 20 (or width (window-body-width) 80)))
          (gstyle (or (plist-get spec :style)
                      (nnus-render-effective-glyph-style)))
          (mkey (list w gstyle spec)))
@@ -847,75 +904,115 @@ for O(1) `redisplay' and never call `string-pixel-width'."
         nnus-render--header-zones-val
       (let* ((ascii-p (eq gstyle 'ascii))
              (tbl (nnus-render-glyph-table gstyle))
-             (inner (max 16 (- w 4)))
-             (act-lbl (or (plist-get spec :action-label) ""))
-             (act-val (or (plist-get spec :action-value) ""))
-             (act-face (or (plist-get spec :action-face)
-                           'nnus-header-line-action-value))
-             (show-act-lbl (and (> w 84)
-                                (not (string-empty-p act-lbl))))
-             (act-s
-              (concat
-               (if show-act-lbl
-                   (propertize (concat act-lbl " ")
-                               'face 'nnus-header-line-action-label)
-                 "")
-               (propertize act-val 'face act-face)))
-             (act-w (string-width act-s))
-             (stats-s (nnus-render--format-header-stats
-                       (plist-get spec :unread)
-                       (plist-get spec :shown)
-                       w gstyle tbl))
-             (stats-w (string-width stats-s))
-             (extras-max (min (floor (* 0.48 inner))
-                              (max 0 (- inner act-w stats-w 14))))
-             (extra-s (nnus-render--format-header-extras
-                       (plist-get spec :extras)
-                       extras-max ascii-p))
-             (extra-w (string-width extra-s))
-             (rhs-s (if (string-empty-p extra-s)
-                        stats-s
-                      (concat extra-s "   " stats-s)))
-             (rhs-w (if (string-empty-p extra-s)
-                        stats-w
-                      (+ extra-w 3 stats-w)))
-             (lhs-gap (if (> act-w 0) 2 0))
-             (info-avail (max 4 (- inner act-w lhs-gap rhs-w 2)))
-             (info-lbl (or (plist-get spec :info-label) ""))
-             (info-raw (or (plist-get spec :info-value) ""))
-             (use-info-lbl (and (not (string-empty-p info-lbl))
-                                (>= (- info-avail
-                                       (1+ (string-width info-lbl)))
-                                    10)))
-             (val-budget (if use-info-lbl
-                             (- info-avail (1+ (string-width info-lbl)))
-                           info-avail))
-             (info-val
-              (cond
-               ((string-match-p "/\\|\\.mbox\\|\\.gz\\|https?://"
-                                info-raw)
-                (nnus-render-truncate-middle
-                 info-raw val-budget ascii-p))
-               ((>= (length (split-string info-raw "\\." nil)) 3)
-                (nnus-render-abbreviate-group
-                 info-raw val-budget ascii-p))
-               (t
-                (nnus-render-fit-width info-raw val-budget ascii-p))))
-             (info-s
-              (concat
-               (if use-info-lbl
-                   (propertize (concat info-lbl " ")
-                               'face 'nnus-header-line-info-label)
-                 "")
-               (propertize info-val 'face 'nnus-header-line-info-value)))
-             (lhs (concat "  "
-                          act-s
-                          (if (> lhs-gap 0) "  " "")
-                          info-s))
-             (rhs-off (+ 2 rhs-w))
-             (res (concat lhs
+             (sb-thresh (plist-get spec :sidebar-threshold))
+             (res
+              (if (and (integerp sb-thresh) (<= w sb-thresh))
+                  (let* ((unread (or (plist-get spec :unread) 0))
+                         (u-g (propertize
+                               (nnus-render-glyph 'unread tbl)
+                               'face (nnus-render-glyph-face
+                                      'nnus-header-line-unread
+                                      'unread gstyle)))
+                         (u-s (propertize
+                               (nnus-render-compact-count unread)
+                               'face (if (> unread 0)
+                                         'nnus-header-line-unread
+                                       'nnus-header-line-action-value)))
+                         (rhs (concat u-g " " u-s))
+                         (rhs-w (string-width rhs))
+                         (lbl-raw (or (plist-get spec :sidebar-label)
+                                      (plist-get spec :action-value)
+                                      ""))
+                         (lbl-face (or (plist-get spec :sidebar-face)
+                                       'nnus-header-line-info-label))
+                         (lbl-max (max 4 (- w 6 rhs-w)))
+                         (lbl (nnus-render-fit-width
+                               lbl-raw lbl-max ascii-p)))
+                    (concat "  "
+                            (propertize lbl 'face lbl-face)
+                            (nnus-render-align-right-spacer (+ 2 rhs-w))
+                            rhs))
+                (let* ((inner (max 16 (- w 4)))
+                       (act-lbl (or (plist-get spec :action-label) ""))
+                       (act-val (or (plist-get spec :action-value) ""))
+                       (act-face (or (plist-get spec :action-face)
+                                     'nnus-header-line-action-value))
+                       (show-act-lbl (and (> w 84)
+                                          (not (string-empty-p
+                                                act-lbl))))
+                       (act-s
+                        (concat
+                         (if show-act-lbl
+                             (propertize
+                              (concat act-lbl " ")
+                              'face 'nnus-header-line-action-label)
+                           "")
+                         (propertize act-val 'face act-face)))
+                       (act-w (string-width act-s))
+                       (stats-s (nnus-render--format-header-stats
+                                 (plist-get spec :unread)
+                                 (plist-get spec :shown)
+                                 w gstyle tbl
+                                 (plist-get spec :total-icon)))
+                       (stats-w (string-width stats-s))
+                       (extras-max
+                        (min (floor (* 0.48 inner))
+                             (max 0 (- inner act-w stats-w 14))))
+                       (extra-s (nnus-render--format-header-extras
+                                 (plist-get spec :extras)
+                                 extras-max ascii-p))
+                       (extra-w (string-width extra-s))
+                       (rhs-s (if (string-empty-p extra-s)
+                                  stats-s
+                                (concat extra-s "   " stats-s)))
+                       (rhs-w (if (string-empty-p extra-s)
+                                  stats-w
+                                (+ extra-w 3 stats-w)))
+                       (lhs-gap (if (> act-w 0) 2 0))
+                       (info-avail
+                        (max 4 (- inner act-w lhs-gap rhs-w 2)))
+                       (info-lbl (or (plist-get spec :info-label) ""))
+                       (info-raw (or (plist-get spec :info-value) ""))
+                       (use-info-lbl
+                        (and (not (string-empty-p info-lbl))
+                             (>= (- info-avail
+                                    (1+ (string-width info-lbl)))
+                                 10)))
+                       (val-budget
+                        (if use-info-lbl
+                            (- info-avail
+                               (1+ (string-width info-lbl)))
+                          info-avail))
+                       (info-val
+                        (cond
+                         ((string-match-p
+                           "/\\|\\.mbox\\|\\.gz\\|https?://" info-raw)
+                          (nnus-render-truncate-middle
+                           info-raw val-budget ascii-p))
+                         ((>= (length (split-string info-raw "\\." nil))
+                              3)
+                          (nnus-render-abbreviate-group
+                           info-raw val-budget ascii-p))
+                         (t
+                          (nnus-render-fit-width
+                           info-raw val-budget ascii-p))))
+                       (info-s
+                        (concat
+                         (if use-info-lbl
+                             (propertize
+                              (concat info-lbl " ")
+                              'face 'nnus-header-line-info-label)
+                           "")
+                         (propertize
+                          info-val 'face 'nnus-header-line-info-value)))
+                       (lhs (concat "  "
+                                    act-s
+                                    (if (> lhs-gap 0) "  " "")
+                                    info-s))
+                       (rhs-off (+ 2 rhs-w)))
+                  (concat lhs
                           (nnus-render-align-right-spacer rhs-off)
-                          rhs-s)))
+                          rhs-s)))))
         (setq nnus-render--header-zones-key mkey
               nnus-render--header-zones-val res)
         res))))
@@ -1176,6 +1273,9 @@ Uses Emacs built-in `color-blend' on graphic frames when
                  (nnus-summary-current default 0.08)
                  (nnus-summary-active font-lock-keyword-face 0.05)
                  (nnus-summary-undated warning 0.06)
+                 (nnus-group-current default 0.08)
+                 (nnus-group-active font-lock-keyword-face 0.05)
+                 (nnus-topic-heading default 0.055)
                  (nnus-summary-banner-warning warning 0.10)
                  (nnus-summary-banner-error error 0.10))))
     (when (and nnus-ui-surface-tint
@@ -1191,13 +1291,15 @@ Uses Emacs built-in `color-blend' on graphic frames when
     (unless tinted
       (dolist (sp specs)
         (set-face-attribute (nth 0 sp) nil :background 'unspecified))
-      ;; Keep GUI focus highlight background-only when tinting is off.
+      ;; Keep GUI focus highlights background-only when tinting is off.
       (when (display-graphic-p)
         (let ((hl-bg (face-background 'highlight nil t)))
           (when (and (stringp hl-bg)
                      (not (string-prefix-p "unspecified" hl-bg)))
             (set-face-attribute
-             'nnus-summary-current nil :background hl-bg)))))
+             'nnus-summary-current nil :background hl-bg)
+            (set-face-attribute
+             'nnus-group-current nil :background hl-bg)))))
     (nnus-render-clear-caches)
     tinted))
 

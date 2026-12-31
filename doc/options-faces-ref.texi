@@ -141,7 +141,8 @@ Default: @code{auto}.  Type: symbol.  Group: @code{nnus-ui}.
 When non-@code{nil}, derive subtle graphic-frame surface backgrounds
 for @code{nnus-surface-card}, @code{nnus-summary-current},
 @code{nnus-summary-active}, @code{nnus-summary-undated},
-@code{nnus-summary-banner-warning}, and
+@code{nnus-group-current}, @code{nnus-group-active},
+@code{nnus-topic-heading}, @code{nnus-summary-banner-warning}, and
 @code{nnus-summary-banner-error} by blending @code{default}
 background and foreground via built-in @code{color-blend}.  Resets
 automatically to @code{unspecified} on text terminals or when
@@ -159,18 +160,6 @@ Default: @code{t}.  Type: boolean.  Group: @code{nnus-ui}.
 @end defopt
 
 @subheading Group Buffer Options
-
-@defopt nnus-group-columns
-Declarative column layout for @samp{*nnus-group*}.  Preset
-@code{modern} renders mark, protocol micro-badge, level, unread count,
-group name, and optional description.  Preset @code{classic} renders
-the classic compact group line.  Custom lists accept column keys
-(@code{mark}, @code{kind}, @code{level}, @code{status}, @code{unread},
-@code{ticked}, @code{name}, @code{desc}).  Invalid values signal
-@code{user-error} via @code{:set}.
-
-Default: @code{modern}.  Group: @code{nnus-group}.
-@end defopt
 
 @defopt nnus-group-confirm-clear-data
 When non-@code{nil}, prompt interactively before @kbd{M-c} wipes all
@@ -198,11 +187,57 @@ symbols signal @code{user-error} via @code{:set}.
 Default: @code{alphabet}.  Group: @code{nnus-group}.
 @end defopt
 
+@defopt nnus-group-entry-padding
+Vertical separator height in line-height units inserted once between
+adjacent group rows in @samp{*nnus-group*} on graphic frames.  Text
+terminals always disable fractional padding.  Must be a number in
+@code{0..2.0}; out-of-range values signal @code{user-error} via
+@code{:set}.
+
+Default: @code{0.2}.  Type: number (@code{0..2.0}).  Group:
+@code{nnus-group}.
+@end defopt
+
+@defopt nnus-group-layout
+Row presentation for @samp{*nnus-group*} on normal-width windows.
+Value @code{single-line} renders compact single-line rows (with an
+aligned description column at 96 columns or wider); @code{two-line}
+expands a second detail line with subscription level, watermarks,
+storage mode, Agent category, and last sync time.  Narrow sidebars
+automatically use @code{single-line}.  Invalid symbols signal
+@code{user-error} via @code{:set}.
+
+Default: @code{single-line}.  Group: @code{nnus-group}.
+@end defopt
+
 @defopt nnus-group-show-descriptions
-When non-@code{nil}, show cached newsgroup descriptions next to group
-names in @samp{*nnus-group*} when window width permits.
+When non-@code{nil}, show cached newsgroup descriptions in
+@samp{*nnus-group*} at 96 columns or wider in @code{single-line} mode
+and on line 2 of @code{two-line} mode.
 
 Default: @code{t}.  Type: boolean.  Group: @code{nnus-group}.
+@end defopt
+
+@defopt nnus-group-sidebar-width-threshold
+Maximum window width in columns treated as a narrow sidebar for
+@samp{*nnus-group*}.  At or below this width, Group switches
+automatically to compact single-line rows and a compact sidebar
+header-line.  Must be an integer in @code{20..80}; out-of-range
+values signal @code{user-error} via @code{:set}.
+
+Default: @code{48}.  Type: integer (@code{20..80}).  Group:
+@code{nnus-group}.
+@end defopt
+
+@defopt nnus-group-topic-padding
+Vertical separator height in line-height units inserted before
+non-first top-level topic headings in @samp{*nnus-group*} on graphic
+frames.  Text terminals always disable fractional padding.  Must be a
+number in @code{0..2.0}; out-of-range values signal @code{user-error}
+via @code{:set}.
+
+Default: @code{0.35}.  Type: number (@code{0..2.0}).  Group:
+@code{nnus-group}.
 @end defopt
 
 @subheading Server and Browse Options
@@ -762,12 +797,30 @@ Inherits @code{default}.  Unsubscribed or zombie groups in
 @samp{*nnus-browse*}.
 @end defvr
 
+@defvr Face nnus-group-active
+Background-only tint face on graphic frames; preserves underlying
+foreground and font attributes.  Highlights the group currently open
+in @samp{*nnus-summary*}.
+@end defvr
+
+@defvr Face nnus-group-active-bar
+Inherits @code{(bold nnus-ui-accent)}.  Left gutter active-Summary
+indicator bar in @samp{*nnus-group*}.
+@end defvr
+
 @defvr Face nnus-group-count
 Inherits @code{bold}.  Non-zero unread counts in @samp{*nnus-group*}.
 @end defvr
 
 @defvr Face nnus-group-count-zero
 Inherits @code{shadow}.  Zero unread counts in @samp{*nnus-group*}.
+@end defvr
+
+@defvr Face nnus-group-current
+Background-only surface face on graphic frames (preserving underlying
+foreground, weight, slant, and font family) and inherits
+@code{highlight} on terminals.  Highlights the focused row in
+@samp{*nnus-group*}.
 @end defvr
 
 @defvr Face nnus-group-description
@@ -779,14 +832,54 @@ Inherits @code{shadow}.  Newsgroup descriptions in
 Inherits @code{shadow}.  Empty groups in @samp{*nnus-group*}.
 @end defvr
 
+@defvr Face nnus-group-error
+Inherits @code{(bold error)}.  Group-level and server-level error
+badges in @samp{*nnus-group*}.
+@end defvr
+
 @defvr Face nnus-group-killed
-Inherits @code{(italic shadow)}.  Killed groups (level 9) in
-@samp{*nnus-group*}.
+Inherits @code{(italic shadow)} with @code{:strike-through t}.
+Killed groups (level 9) in @samp{*nnus-group*}.
 @end defvr
 
 @defvr Face nnus-group-level
 Inherits @code{shadow}.  Subscription level indicators in
 @samp{*nnus-group*}.
+@end defvr
+
+@defvr Face nnus-group-mail-1
+Inherits @code{(bold nnus-ui-accent)}.  High-priority level 1--2 mail
+groups with unread messages in @samp{*nnus-group*}.
+@end defvr
+
+@defvr Face nnus-group-mail-1-empty
+Inherits @code{nnus-ui-accent}.  High-priority level 1--2 mail groups
+with zero unread messages in @samp{*nnus-group*}.
+@end defvr
+
+@defvr Face nnus-group-mail-low
+Inherits @code{(bold default)}.  Level 3--5 mail groups with unread
+messages in @samp{*nnus-group*}.
+@end defvr
+
+@defvr Face nnus-group-mail-low-empty
+Inherits @code{shadow}.  Level 3--5 mail groups with zero unread
+messages in @samp{*nnus-group*}.
+@end defvr
+
+@defvr Face nnus-group-meta
+Inherits @code{nnus-ui-muted}.  Two-line group detail metadata in
+@samp{*nnus-group*}.
+@end defvr
+
+@defvr Face nnus-group-news-high
+Inherits @code{(bold nnus-ui-info)}.  Level 1--2 news, feed, and
+search groups with unread articles in @samp{*nnus-group*}.
+@end defvr
+
+@defvr Face nnus-group-news-low
+Inherits @code{default}.  Level 4--5 news and feed groups with unread
+articles in @samp{*nnus-group*}.
 @end defvr
 
 @defvr Face nnus-group-process
@@ -801,6 +894,11 @@ Inherits @code{nnus-ui-info}.  Protocol source badges in
 
 @defvr Face nnus-group-read
 Inherits @code{default}.  Subscribed groups with zero unread articles.
+@end defvr
+
+@defvr Face nnus-group-server
+Inherits @code{nnus-ui-muted}.  Server disambiguation suffixes in
+@samp{*nnus-group*}.
 @end defvr
 
 @defvr Face nnus-group-status
@@ -1121,6 +1219,16 @@ Inherits @code{shadow}.  Topic unread and collapsed counts in
 Inherits @code{shadow}.  Empty topic headers in @samp{*nnus-group*}.
 @end defvr
 
+@defvr Face nnus-topic-heading
+Background-only subtle surface band face for top-level topic headers
+in @samp{*nnus-group*} on graphic frames.
+@end defvr
+
+@defvr Face nnus-topic-sub
+Inherits @code{(bold font-lock-keyword-face)}.  Nested sub-topic
+headers in @samp{*nnus-group*} without a background tint.
+@end defvr
+
 @defvr Face nnus-ui-accent
 Inherits @code{font-lock-keyword-face}.  Semantic accent foreground
 face derived from the active theme.
@@ -1252,6 +1360,13 @@ Calls each function with
 @defvar nnus-server-mode-hook
 Normal hook run after entering @code{nnus-server-mode} in
 @samp{*nnus-server*}.  Global variable.
+@end defvar
+
+@defvar nnus-summary-active-group-functions
+Abnormal hook run when @samp{*nnus-summary*} opens, switches groups,
+or closes.  Calls each function with @code{(@var{gid})}, where
+@var{gid} is the active group ID or @code{nil} when Summary closes.
+Global variable.
 @end defvar
 
 @defvar nnus-summary-create-mode-hook

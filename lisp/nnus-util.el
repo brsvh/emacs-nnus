@@ -111,6 +111,11 @@ the decoded daemon event plist.")
 (defvar nnus-before-exit-hook nil
   "Normal hook run immediately before exiting an nnus session.")
 
+(defvar nnus-summary-active-group-functions nil
+  "Abnormal hook run when `*nnus-summary*' opens, switches, or closes.
+Each function is called with `(GID)' where GID is the integer group
+ID currently displayed in Summary, or nil when Summary closes.")
+
 ;;;; Wire Mark & Thread Flag Constants
 
 (defconst nnus-mflag-unread (ash 1 0)

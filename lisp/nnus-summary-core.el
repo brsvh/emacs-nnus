@@ -2093,6 +2093,7 @@ view are still in flight, defers `view.close' until they complete."
                            (not (nnus-summary-s-ephemeral st)))))
         (setf (nnus-summary-s-closed st) t
               nnus-summary-view nil)
+        (run-hook-with-args 'nnus-summary-active-group-functions nil)
         (if (> (gethash vh nnus-summary--pending-view-ops 0) 0)
             (puthash vh (if do-merge t :false)
                      nnus-summary--deferred-view-close)

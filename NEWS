@@ -39,14 +39,20 @@ on TTY), `nnus-summary-thread-inner-padding` (default `0`),
 `nnus-summary-user-addresses`, `nnus-summary-date-style` (`'smart`,
 `'relative`, `'iso`, `'custom`), `nnus-summary-author-style`,
 `nnus-summary-thread-guide-style`, `nnus-summary-scroll-margin`
-(default `2`), `nnus-group-columns`, `nnus-article-visible-headers`,
+(default `2`), responsive Group and Topic layouts via
+`lisp/nnus-group-format.el` (`nnus-group-layout`,
+`nnus-group-entry-padding`, `nnus-group-topic-padding`,
+`nnus-group-sidebar-width-threshold`, `nnus-group-toggle-layout`,
+RFC 6154 role icons, flush-right status slots, and narrow-sidebar
+adaptation), `nnus-article-visible-headers`,
 `nnus-article-header-style` (`'card` default with theme-derived
 `nnus-ui-surface-tint` via `color-blend`),
 `nnus-article-quote-fold-lines` (default `8`),
 `nnus-article-default-wash`, human-readable attachment pills, theme-neutral
-semantic UI and Summary faces, differentiated `nnus-article-quote-1`
-through `-3` faces, and public hooks `nnus-article-prepare-hook`,
-`nnus-after-sync-functions`, and `nnus-before-exit-hook`.
+semantic UI, Group, and Summary faces, differentiated
+`nnus-article-quote-1` through `-3` faces, and public hooks
+`nnus-article-prepare-hook`, `nnus-after-sync-functions`,
+`nnus-before-exit-hook`, and `nnus-summary-active-group-functions`.
 
 *** Modularize Summary frontend and large Rust engine modules.
 Split `lisp/nnus-summary.el` into an acyclic five-module DAG

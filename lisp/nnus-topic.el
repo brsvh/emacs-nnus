@@ -29,6 +29,7 @@
 (require 'cl-lib)
 (require 'nnus-util)
 (require 'nnus-faces)
+(require 'nnus-group-format)
 (require 'nnus-group)
 (require 'nnus-ipc)
 (require 'nnus-window)
@@ -78,13 +79,19 @@
   (let ((v (aref row 4)))
     (and v (not (eq v :false)))))
 
+(defun nnus-topic-show-empty-p ()
+  "Return non-nil when empty topics are currently displayed."
+  nnus-topic--show-empty)
+
 (defun nnus-topic-tid-at-point ()
   "Return topic ID if point is on a topic header line, else nil."
-  (get-text-property (line-beginning-position) 'nnus-tid))
+  (or (get-text-property (point) 'nnus-tid)
+      (get-text-property (line-beginning-position) 'nnus-tid)))
 
 (defun nnus-topic--owner-at-point ()
   "Return owning topic ID if point is on a topic member group line."
-  (get-text-property (line-beginning-position) 'nnus-topic-owner))
+  (or (get-text-property (point) 'nnus-topic-owner)
+      (get-text-property (line-beginning-position) 'nnus-topic-owner)))
 
 (defun nnus-topic--current-topic ()
   "Return topic ID at point or owning the group at point, or nil."
@@ -205,143 +212,122 @@ in `*nnus-group*'."
     (nreverse acc)))
 
 (defun nnus-topic--compute-stats ()
-  "Compute `(GROUPS . UNREAD)' displayed totals for every topic ID."
+  "Compute `(GROUPS UNREAD TICKED MARKED ERRORS)' per topic ID."
   (let ((stats (make-hash-table
                 :test 'eql :size (max 16 (length nnus-topic--topics))))
-        (visiting (make-hash-table :test 'eql)))
+        (visiting (make-hash-table :test 'eql))
+        (pmarks (nnus-group-process-marks)))
     (cl-labels
         ((calc (tid)
            (or (gethash tid stats)
                (if (gethash tid visiting)
-                   (cons 0 0)
+                   '(0 0 0 0 0)
                  (puthash tid t visiting)
                  (let ((gcount 0)
-                       (ucount 0))
+                       (ucount 0)
+                       (tcount 0)
+                       (mcount 0)
+                       (ecount 0))
                    (dolist (gid (and nnus-topic--member-gids
                                      (gethash tid
                                               nnus-topic--member-gids)))
                      (when-let* ((row (nnus-group-row-by-gid gid)))
                        (setq gcount (1+ gcount)
                              ucount (+ ucount
-                                       (nnus-group-row-unread row)))))
+                                       (or (nnus-group-row-unread row)
+                                           0))
+                             tcount (+ tcount
+                                       (or (nnus-group-row-ticked row)
+                                           0)))
+                       (when (and (hash-table-p pmarks)
+                                  (gethash gid pmarks))
+                         (setq mcount (1+ mcount)))
+                       (when (nnus-group-format-row-has-error-p
+                              row (nnus-group-row-health gid))
+                         (setq ecount (1+ ecount)))))
                    (dolist (child (and nnus-topic--children
                                        (gethash tid
                                                 nnus-topic--children)))
                      (let ((sub (calc child)))
-                       (setq gcount (+ gcount (car sub))
-                             ucount (+ ucount (cdr sub)))))
-                   (let ((pair (cons gcount ucount)))
-                     (puthash tid pair stats)
-                     pair))))))
+                       (setq gcount (+ gcount (nth 0 sub))
+                             ucount (+ ucount (nth 1 sub))
+                             tcount (+ tcount (nth 2 sub))
+                             mcount (+ mcount (nth 3 sub))
+                             ecount (+ ecount (nth 4 sub)))))
+                   (let ((res (list gcount ucount tcount mcount ecount)))
+                     (puthash tid res stats)
+                     res))))))
       (dolist (row nnus-topic--topics)
         (calc (nnus-topic--row-tid row))))
     stats))
 
-(defun nnus-topic--build-header-entry (row depth gcount ucount offset)
-  "Build plain text and span descriptor for topic ROW at OFFSET.
-DEPTH is the nesting level, while GCOUNT and UCOUNT give the subtree
-displayed group and unread counts."
-  (let* ((tid (nnus-topic--row-tid row))
-         (name (nnus-topic--row-name row))
-         (hidden (nnus-topic--row-hidden-p row))
-         (indent (if (> depth 0) (make-string (* 2 depth) ?\s) ""))
-         (marker (if hidden "▶ " "▼ "))
-         (face (if (> gcount 0) 'nnus-topic 'nnus-topic-empty))
-         (suffix (cond
-                  ((and hidden (> gcount 0))
-                   (format "  (%d unread, +%d hidden)\n" ucount gcount))
-                  (hidden "  (collapsed)\n")
-                  ((= gcount 0) "  (empty)\n")
-                  (t (format "  (%d)\n" ucount))))
-         (line (concat indent marker name suffix))
-         (name-start (+ offset (length indent)))
-         (name-end (+ name-start (length marker) (length name)))
-         (line-end (+ offset (length line))))
-    (cons line
-          (vector 'topic offset name-start name-end line-end
-                  tid depth face))))
-
-(defun nnus-topic--format-tree (rows metrics process-marks)
-  "Render ROWS into `(PLAIN-TEXT . SPANS)' for `*nnus-group*'.
-METRICS holds column widths and PROCESS-MARKS is the session table."
-  (if (and (null nnus-topic--topics) (null rows))
-      (propertize
-       "  (No topics or groups shown.  Press T n or L.)\n"
-       'face 'nnus-group-empty
-       'read-only t
-       'front-sticky t)
-    (let ((stats (nnus-topic--compute-stats))
-          (visited (make-hash-table :test 'eql))
-          (lines nil)
-          (spans nil)
-          (offset 0))
-      (cl-labels
-          ((emit-topic (tid depth)
-             (unless (gethash tid visited)
-               (puthash tid t visited)
-               (when-let* ((trow (and nnus-topic--by-id
-                                      (gethash tid nnus-topic--by-id))))
-                 (let* ((st (or (gethash tid stats) '(0 . 0)))
-                        (gcount (car st))
-                        (ucount (cdr st))
-                        (hidden (nnus-topic--row-hidden-p trow)))
-                   (when (or nnus-topic--show-empty (> gcount 0))
-                     (let ((hdr (nnus-topic--build-header-entry
-                                 trow depth gcount ucount offset)))
-                       (push (car hdr) lines)
-                       (push (cdr hdr) spans)
-                       (setq offset (+ offset (length (car hdr)))))
-                     (unless hidden
-                       (let ((g-pad (make-string (* 2 (1+ depth)) ?\s)))
+(defun nnus-topic--format-tree (rows ctx)
+  "Render hierarchical topic tree over ROWS using CTX.
+Delegates pure formatting to `nnus-group-format-viewport'."
+  (let* ((ascii-p (eq (plist-get ctx :gstyle) 'ascii))
+         (entries nil))
+    (when (or nnus-topic--topics rows)
+      (let ((stats (nnus-topic--compute-stats))
+            (visited (make-hash-table :test 'eql)))
+        (cl-labels
+            ((emit-topic (tid depth)
+               (unless (gethash tid visited)
+                 (puthash tid t visited)
+                 (when-let* ((trow (and nnus-topic--by-id
+                                        (gethash tid
+                                                 nnus-topic--by-id))))
+                   (let* ((st (or (gethash tid stats) '(0 0 0 0 0)))
+                          (gcount (nth 0 st))
+                          (hidden (nnus-topic--row-hidden-p trow)))
+                     (when (or nnus-topic--show-empty (> gcount 0))
+                       (push (list :kind 'topic
+                                   :row trow
+                                   :depth depth
+                                   :stats st)
+                             entries)
+                       (unless hidden
                          (dolist (grow (nnus-topic--ordered-member-rows
                                         tid))
-                           (let ((entry
-                                  (nnus-group-build-row-entry
-                                   grow metrics process-marks
-                                   offset g-pad tid)))
-                             (push (car entry) lines)
-                             (push (cdr entry) spans)
-                             (setq offset
-                                   (+ offset (length (car entry)))))))
-                       (dolist (child (and nnus-topic--children
-                                           (gethash tid
-                                                    nnus-topic--children)))
-                         (emit-topic child (1+ depth))))))))))
-        (dolist (root (and nnus-topic--children
-                           (gethash nil nnus-topic--children)))
-          (emit-topic root 0)))
-      ;; Append displayed groups not assigned to any topic.
-      (let ((ungrouped
-             (seq-remove
-              (lambda (row)
-                (and nnus-topic--assigned-gids
-                     (gethash (nnus-group-row-gid row)
-                              nnus-topic--assigned-gids)))
-              rows)))
-        (when ungrouped
-          (when nnus-topic--topics
-            (let ((banner "(Ungrouped)\n"))
-              (push banner lines)
-              (push (vector 'topic offset offset
-                            (+ offset (length banner))
-                            (+ offset (length banner))
-                            nil 0 'nnus-topic-empty)
-                    spans)
-              (setq offset (+ offset (length banner)))))
-          (dolist (row ungrouped)
-            (let ((entry (nnus-group-build-row-entry
-                          row metrics process-marks offset)))
-              (push (car entry) lines)
-              (push (cdr entry) spans)
-              (setq offset (+ offset (length (car entry))))))))
-      (if (null lines)
-          (propertize
-           "  (All topics hidden.  Press T H to show empty topics.)\n"
-           'face 'nnus-topic-empty
-           'read-only t
-           'front-sticky t)
-        (cons (apply #'concat (nreverse lines))
-              (nreverse spans))))))
+                           (push (list :kind 'group
+                                       :row grow
+                                       :depth (1+ depth)
+                                       :owner tid)
+                                 entries))
+                         (dolist (child (and nnus-topic--children
+                                             (gethash
+                                              tid
+                                              nnus-topic--children)))
+                           (emit-topic child (1+ depth))))))))))
+          (dolist (root (and nnus-topic--children
+                             (gethash nil nnus-topic--children)))
+            (emit-topic root 0)))
+        (let ((ungrouped
+               (seq-remove
+                (lambda (row)
+                  (and nnus-topic--assigned-gids
+                       (gethash (nnus-group-row-gid row)
+                                nnus-topic--assigned-gids)))
+                rows)))
+          (when ungrouped
+            (when nnus-topic--topics
+              (push (list :kind 'ungrouped :depth 0) entries))
+            (dolist (row ungrouped)
+              (push (list :kind 'group :row row :depth 0 :owner nil)
+                    entries))))))
+    (let ((notice
+           (cond
+            ((and (null nnus-topic--topics) (null rows))
+             (cons "No topics or groups shown."
+                   (if ascii-p "[T n] new topic | [L] list all"
+                     "[T n] new topic · [L] list all")))
+            (t
+             (cons "All topics hidden."
+                   (if ascii-p "[T H] show empty | [L] list all"
+                     "[T H] show empty · [L] list all"))))))
+      (nnus-group-format-viewport
+       (append (list :entries (nreverse entries)
+                     :empty-notice notice)
+               ctx)))))
 
 (defun nnus-topic--read-topic-id (prompt &optional allow-empty)
   "Prompt for a topic name with PROMPT and return its topic ID.
@@ -463,6 +449,11 @@ Optional prefix argument ALL is forwarded to `nnus-group-read-group'."
   "Toggle a clicked topic header or select a clicked group on EVENT."
   (interactive "e")
   (mouse-set-point event)
+  (cond
+   ((nnus-topic-tid-at-point)
+    (nnus-group-goto-tid (nnus-topic-tid-at-point)))
+   ((nnus-group-gid-at-point)
+    (nnus-group-goto-gid (nnus-group-gid-at-point))))
   (nnus-topic-select-group))
 
 (defun nnus-topic-move-group (&optional arg)

@@ -51,8 +51,8 @@ Theme-neutral semantic faces inheriting strictly from core Emacs
 @item nnus-render.el
 @cindex nnus-render.el
 Shared modern @acronym{UI} rendering primitives: sticky header-line
-formatters (four-zone and priority-filtered two-zone), pre-cached
-tri-mode glyph tables with @code{2ch} slot cells,
+formatters (four-zone, priority-filtered two-zone, and narrow-sidebar
+mode), pre-cached tri-mode glyph tables with @code{2ch} slot cells,
 @code{article.mime_class} badge caches, calendar-year smart dates,
 prose word wrapping (@code{nnus-wrap-text}), group-name abbreviation,
 label and byte formatters, declarative column width resolution, and
@@ -119,16 +119,26 @@ views), article selection and reading orchestration, ancestor and
 thread referral (@kbd{^}, @kbd{A *}), daemon event dispatch, keymaps,
 and @code{nnus-summary-mode}.
 
+@item nnus-group-format.el
+@cindex nnus-group-format.el
+Pure functional Group and Topic layout engine implementing responsive
+single-line, two-line, and narrow-sidebar tiers, flush-right leading
+status slots, @acronym{RFC} 6154 role and protocol icons, topic
+rollups, duplicate-name disambiguation, and two-zone header-line
+specifications.
+
 @item nnus-group.el
 @cindex nnus-group.el
 Group listing buffer (@samp{*nnus-group*}), pure-cursor navigation,
 subscription levels 1--9, set-based filters, kill and yank, sorting,
-catch-up, and public Group row contracts.
+catch-up, focus overlays, active Summary gutter sync, and public Group
+row contracts.
 
 @item nnus-topic.el
 @cindex nnus-topic.el
 Foldable hierarchical topic minor mode (@code{nnus-topic-mode})
-layered strictly on public @file{nnus-group.el} APIs.
+layered on public @file{nnus-group.el} and @file{nnus-group-format.el}
+contracts.
 
 @item nnus-server.el
 @cindex nnus-server.el

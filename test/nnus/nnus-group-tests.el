@@ -379,7 +379,7 @@
               (nnus-group-mark-group 2)
               (should (= (hash-table-count nnus-group--process-marks)
                          2))
-              (should (string-match-p "^#" (buffer-string)))
+              (should (string-match-p "#" (buffer-string)))
               ;; Toggle subscription on marked groups (`u').
               (nnus-group-toggle-subscription-at-point)
               (should (= (hash-table-count nnus-group--process-marks)
@@ -683,7 +683,7 @@
           (kill-buffer nnus-group-buffer-name))))))
 
 (ert-deftest nnus-group-modern-ui-header-line-and-hooks-p ()
-  "Verify Group columns, protocol badges, sticky header-line, and hooks."
+  "Verify Group layouts, protocol badges, two-zone header, and hooks."
   (let* ((orig-alist display-buffer-alist)
          (nnus-window--saved-config nil)
          (nnus-ui-glyph-style 'ascii)
@@ -708,16 +708,15 @@
             (with-current-buffer buf
               (should (consp header-line-format))
               (let ((hl (nnus-group--render-header-line)))
-                (should (string-match-p "\\[Groups\\]" hl))
-                (should (string-match-p "8 unread" hl)))
+                (should (string-match-p "Groups:" hl))
+                (should (string-match-p "8" hl)))
               (let ((txt (buffer-substring-no-properties
                           (point-min) (point-max))))
-                (should (string-match-p "N comp\\.lang\\.lisp" txt))
-                (should (string-match-p "M INBOX" txt))
-                (should (string-match-p "F planet-emacs" txt)))
-              ;; Classic preset omits protocol badges and adds header.
-              (let ((nnus-ui-use-header-line nil)
-                    (nnus-group-columns 'classic))
+                (should (string-match-p "N +comp\\.lang\\.lisp" txt))
+                (should (string-match-p "I +INBOX" txt))
+                (should (string-match-p "F +planet-emacs" txt)))
+              ;; Disabled header-line restores in-buffer classic title.
+              (let ((nnus-ui-use-header-line nil))
                 (textui-refresh buf)
                 (should (null header-line-format))
                 (should (string-match-p "Groups" (buffer-string))))
@@ -740,7 +739,6 @@
   (let* ((orig-alist display-buffer-alist)
          (nnus-window--saved-config nil)
          (nnus-ui-glyph-style 'nerd-icons)
-         (nnus-group-columns 'modern)
          (rows (list (vector 1 3 5 2 20 "comp.lang.lisp" "y" 0
                              nil 0 "Lisp"))))
     (cl-letf (((symbol-function 'nnus-render-effective-glyph-style)
@@ -761,20 +759,138 @@
       (unwind-protect
           (let ((buf (nnus-group-open t)))
             (with-current-buffer buf
-              (goto-char (point-min))
-              ;; Ticked mark at col 0 preserves Nerd Font `:family'.
-              (should (equal (get-text-property (point) 'face)
-                             '(nnus-group-ticked
-                               (:family "Symbols Nerd Font Mono"))))
-              ;; Protocol badge preserves Nerd Font `:family'.
-              (let ((pos (search-forward "N comp.lang.lisp")))
-                (should pos)
-                (should
-                 (equal (get-text-property
-                         (- pos (length "N comp.lang.lisp")) 'face)
-                        '(nnus-group-protocol
-                          (:family "Symbols Nerd Font Mono")))))))
+              (let ((case-fold-search nil))
+                (goto-char (point-min))
+                ;; Protocol badge preserves Nerd Font `:family'.
+                (let ((p1 (search-forward "N" nil t)))
+                  (should p1)
+                  (should
+                   (equal (get-text-property (1- p1) 'face)
+                          '(nnus-group-protocol
+                            (:family "Symbols Nerd Font Mono")))))
+                ;; Right-side ticked star preserves Nerd Font `:family'.
+                (let ((p2 (search-forward "S" nil t)))
+                  (should p2)
+                  (should
+                   (equal (get-text-property (1- p2) 'face)
+                          '(nnus-group-ticked
+                            (:family "Symbols Nerd Font Mono"))))))))
         (nnus-render-clear-caches)
+        (setq display-buffer-alist orig-alist)
+        (when (get-buffer nnus-group-buffer-name)
+          (kill-buffer nnus-group-buffer-name))))))
+
+(ert-deftest nnus-group-modern-layouts-sidebar-overlay-and-hotpath-p ()
+  "Verify responsive tiers, sidebar `@server', overlay, bar, 0 px."
+  (let* ((orig-alist display-buffer-alist)
+         (nnus-window--saved-config nil)
+         (nnus-ui-glyph-style 'ascii)
+         (nnus-group-layout 'single-line)
+         (rows (list
+                (vector 1 1 12 3 80 "INBOX" nil 1 nil 0 "Work mail"
+                        "fastmail" "imap" "opened")
+                (vector 2 2 4 0 30 "INBOX" nil 1 nil 1 "Local mail"
+                        "work-md" "maildir" "opened")
+                (vector 3 3 9 0 50 "gmane.comp.emacs.devel.long.mirror"
+                        "y" 0 nil 2 "Emacs dev list"
+                        "local-inn" "nntp" "opened")))
+         (px-calls 0)
+         (async-calls nil))
+    (cl-letf (((symbol-function 'string-pixel-width)
+               (lambda (&rest _)
+                 (setq px-calls (1+ px-calls))
+                 0))
+              ((symbol-function 'nnus-ipc-ensure-connection)
+               (lambda (&rest _) 'fake))
+              ((symbol-function 'nnus-ipc-connected-p) (lambda () t))
+              ((symbol-function 'nnus-ipc-call)
+               (nnus-group-test--fake-call rows))
+              ((symbol-function 'nnus-ipc-call-async)
+               (lambda (method params &rest _)
+                 (push (cons method params) async-calls)
+                 1))
+              ((symbol-function 'nnus-agent-sync-state) #'ignore))
+      (unwind-protect
+          (let ((buf (nnus-group-open t)))
+            (with-current-buffer buf
+              ;; Focus overlay starts at bol+1 (excludes safe-gap).
+              (let ((ov (car nnus-group--current-overlays)))
+                (should (overlayp ov))
+                (should (= (overlay-start ov)
+                           (1+ (line-beginning-position)))))
+              ;; Active Summary hook sets left safe-gap gutter bar.
+              (run-hook-with-args
+               'nnus-summary-active-group-functions 1)
+              (textui-refresh buf)
+              (nnus-group-goto-gid 1)
+              (should (equal (char-after (line-beginning-position)) ?>))
+              ;; Process mark `#` and ticked star `!` are orthogonal.
+              (nnus-group-mark-group 1)
+              (nnus-group-goto-gid 1)
+              (let ((line (buffer-substring-no-properties
+                           (line-beginning-position)
+                           (line-end-position))))
+                (should (string-match-p "#" line))
+                (should (string-match-p "! 3" line)))
+              ;; Narrow 26ch flat sidebar keeps `@server' disambig and
+              ;; forces single-line even when `nnus-group-layout' is
+              ;; `two-line'.
+              (let* ((res-sb
+                      (nnus-group-format-viewport
+                       (list :rows rows
+                             :entries
+                             (nnus-group-format-flat-entries rows)
+                             :width 26
+                             :layout 'two-line
+                             :sidebar-threshold 48
+                             :show-desc t
+                             :graphic-p nil
+                             :gstyle 'ascii
+                             :process-marks nil)))
+                     (txt (plist-get res-sb :text)))
+                (should (string-match-p "INBOX @fa" txt))
+                (should (string-match-p "INBOX @wo" txt))
+                (should-not (string-match-p "L1" txt)))
+              ;; Wide two-line mode shows `L1' and toggles cleanly.
+              (let* ((res-2l
+                      (nnus-group-format-viewport
+                       (list :rows rows
+                             :entries
+                             (nnus-group-format-flat-entries rows)
+                             :width 100
+                             :layout 'two-line
+                             :sidebar-threshold 48
+                             :show-desc t
+                             :graphic-p t
+                             :entry-padding 0.2
+                             :gstyle 'unicode
+                             :process-marks nil)))
+                     (txt (plist-get res-2l :text))
+                     (spans (plist-get res-2l :spans)))
+                (should (string-match-p "L1" txt))
+                (should (= (length (aref (car spans) 6)) 2))
+                ;; GUI separator uses face `:height', never line-height.
+                (let ((sep-pos (1- (aref (nth 1 spans) 3))))
+                  (should (equal (aref txt sep-pos) ?\n))
+                  (should (equal (get-text-property sep-pos 'face txt)
+                                 '(:height 0.2)))
+                  (should-not
+                   (get-text-property sep-pos 'line-height txt))))
+              ;; Offline banner soft-wraps cleanly via `nnus-wrap-text'.
+              (let ((nnus-plugged nil))
+                (textui-refresh buf)
+                (should (string-match-p "Offline mode"
+                                        (buffer-string))))
+              ;; Interactive layout toggle switches cleanly.
+              (let ((nnus-group-layout 'single-line))
+                (nnus-group-toggle-layout)
+                (should (eq nnus-group-layout 'two-line))
+                (should (assoc "group.list" async-calls))
+                (nnus-group-toggle-layout)
+                (should (eq nnus-group-layout 'single-line))))
+            (should (= px-calls 0))
+            (nnus-window-quit t))
+        (run-hook-with-args 'nnus-summary-active-group-functions nil)
         (setq display-buffer-alist orig-alist)
         (when (get-buffer nnus-group-buffer-name)
           (kill-buffer nnus-group-buffer-name))))))

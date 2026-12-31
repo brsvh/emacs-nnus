@@ -598,6 +598,12 @@ Suspend nnus without closing @samp{*nnus-group*}.  Default binding:
 @kbd{z} (Group).
 @end deffn
 
+@deffn Command nnus-group-toggle-layout
+Toggle @samp{*nnus-group*} between @code{single-line} and
+@code{two-line} layout and refresh the buffer.  Invoke interactively
+via @kbd{M-x nnus-group-toggle-layout}.
+@end deffn
+
 @deffn Command nnus-group-toggle-subscription
 Prompt for @var{group} and toggle its subscription level.  Default
 binding: @kbd{U}, @kbd{S s} (Group).  Follows Process/Prefix

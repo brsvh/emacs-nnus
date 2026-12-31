@@ -227,8 +227,69 @@
   :group 'nnus-faces)
 
 (defface nnus-group-killed
-  '((t :inherit (italic shadow)))
+  '((t :inherit (italic shadow) :strike-through t))
   "Face for killed groups."
+  :group 'nnus-faces)
+
+(defface nnus-group-current
+  '((((type graphic)))
+    (t :inherit highlight))
+  "Surface face highlighting the focused row in `*nnus-group*'."
+  :group 'nnus-faces)
+
+(defface nnus-group-active
+  '((t))
+  "Subtle face highlighting the group currently open in Summary."
+  :group 'nnus-faces)
+
+(defface nnus-group-active-bar
+  '((t :inherit (bold nnus-ui-accent)))
+  "Face for the active-Summary left gutter bar in `*nnus-group*'."
+  :group 'nnus-faces)
+
+(defface nnus-group-mail-1
+  '((t :inherit (bold nnus-ui-accent)))
+  "Face for high-priority Level 1-2 mail groups with unread mail."
+  :group 'nnus-faces)
+
+(defface nnus-group-mail-1-empty
+  '((t :inherit nnus-ui-accent))
+  "Face for high-priority Level 1-2 mail groups with zero unread."
+  :group 'nnus-faces)
+
+(defface nnus-group-mail-low
+  '((t :inherit (bold default)))
+  "Face for Level 3-5 mail groups with unread articles."
+  :group 'nnus-faces)
+
+(defface nnus-group-mail-low-empty
+  '((t :inherit shadow))
+  "Face for Level 3-5 mail groups with zero unread articles."
+  :group 'nnus-faces)
+
+(defface nnus-group-news-high
+  '((t :inherit (bold nnus-ui-info)))
+  "Face for Level 1-2 news, feed, and search groups with unread."
+  :group 'nnus-faces)
+
+(defface nnus-group-news-low
+  '((t :inherit default))
+  "Face for Level 4-5 news and feed groups with unread articles."
+  :group 'nnus-faces)
+
+(defface nnus-group-server
+  '((t :inherit nnus-ui-muted))
+  "Face for server disambiguation suffixes in `*nnus-group*'."
+  :group 'nnus-faces)
+
+(defface nnus-group-meta
+  '((t :inherit nnus-ui-muted))
+  "Face for two-line group detail metadata in `*nnus-group*'."
+  :group 'nnus-faces)
+
+(defface nnus-group-error
+  '((t :inherit (bold error)))
+  "Face for group-level and server-level error badges in Group."
   :group 'nnus-faces)
 
 (defface nnus-group-level
@@ -269,6 +330,16 @@
 (defface nnus-topic-count
   '((t :inherit shadow))
   "Face for topic unread and collapsed counts in `*nnus-group*'."
+  :group 'nnus-faces)
+
+(defface nnus-topic-heading
+  '((t))
+  "Subtle surface band face for top-level topic headers on GUI."
+  :group 'nnus-faces)
+
+(defface nnus-topic-sub
+  '((t :inherit (bold font-lock-keyword-face)))
+  "Face for nested sub-topic headers without a background tint."
   :group 'nnus-faces)
 
 (defface nnus-server-name

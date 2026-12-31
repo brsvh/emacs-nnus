@@ -50,6 +50,10 @@
   (let ((specs
          '((nnus-group-default-level 1 9 (0 10 "5"))
            (nnus-group-default-sort unread score ("alphabet" bogus))
+           (nnus-group-layout two-line single-line (bogus "two-line"))
+           (nnus-group-entry-padding 0 2.0 (-0.1 2.5 "0.2"))
+           (nnus-group-topic-padding 0 2.0 (-0.1 2.5 "0.35"))
+           (nnus-group-sidebar-width-threshold 20 80 (19 81 "48"))
            (nnus-ipc-timeout 0.5 120.0 (0 -1 "60"))
            (nnus-ipc-remote-wait-policy wait-empty wait-explicit
                                         (bogus "non-blocking"))

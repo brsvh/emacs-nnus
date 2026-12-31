@@ -13,16 +13,25 @@ configuration, and opens @samp{*nnus-group*} in
 subscribed groups up to @code{nnus-group-default-level} (default
 @code{5}) appear, including read groups.
 
-  Six user options configure group display, sorting, and layout:
-@code{nnus-group-columns} (default @code{modern}, with protocol
-micro-badges, or @code{classic}), @code{nnus-group-default-level},
-@code{nnus-group-show-descriptions}, @code{nnus-group-default-sort}
-(default @code{alphabet}), @code{nnus-group-confirm-clear-data}, and
+  Nine user options configure group display, spacing, sorting, and
+responsive layout: @code{nnus-group-layout} (default
+@code{single-line}, or @code{two-line} rich detail; toggle with
+@kbd{M-x nnus-group-toggle-layout}), @code{nnus-group-entry-padding}
+(default @code{0.2} on graphic frames),
+@code{nnus-group-topic-padding} (default @code{0.35} before non-first
+top-level topics on graphic frames),
+@code{nnus-group-sidebar-width-threshold} (default @code{48} columns
+for automatic narrow-sidebar adaptation alongside
+@samp{*nnus-summary*}), @code{nnus-group-default-level},
+@code{nnus-group-show-descriptions} (shown in an aligned column at
+96 columns or wider), @code{nnus-group-default-sort} (default
+@code{alphabet}), @code{nnus-group-confirm-clear-data}, and
 @code{nnus-window-group-width} (@pxref{UserOpts}).  When
 @code{nnus-ui-use-header-line} is non-@code{nil} (the default),
-@samp{*nnus-group*}, @samp{*nnus-server*}, @samp{*nnus-browse*}, and
-@samp{*nnus-category*} display a sticky four-zone
-@code{header-line-format}.
+@samp{*nnus-group*} displays a priority-filtered two-zone
+@code{header-line-format} that automatically compacts in narrow
+sidebars, while @samp{*nnus-server*}, @samp{*nnus-browse*}, and
+@samp{*nnus-category*} display sticky four-zone header-lines.
 
 @cindex group navigation
   Cursor movement commands in @samp{*nnus-group*} move point without
