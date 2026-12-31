@@ -210,8 +210,12 @@ the Emacs buffer."
       (when (and open-pos close-pos
                  (<= open-pos pt) (<= pt close-pos))
         (let* ((raw (buffer-substring-no-properties open-pos close-pos))
-               (joined (replace-regexp-in-string
-                        "\r?\n[ \t]*\\(?:[│|>][ \t]*\\)*" "" raw)))
+               (inner (substring raw 1 (1- (length raw))))
+               (joined (concat
+                        "<"
+                        (replace-regexp-in-string
+                         "\r?\n[ \t]*\\(?:[│|][ \t]*\\)*" "" inner)
+                        ">")))
           (when (string-match-p
                  "\\`<[^ \t\n\r<>@]+@[^ \t\n\r<>@]+>\\'" joined)
             joined))))))
