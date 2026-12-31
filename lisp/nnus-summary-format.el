@@ -1206,6 +1206,28 @@ Returns plist `(:text :row-spans :banner-lines :leading-w)' where
           :banner-lines banner-lines
           :leading-w leading-w)))
 
+(defun nnus-summary-format-leading-w (ctx)
+  "Compute fixed leading status gutter width for Summary CTX."
+  (nnus-summary-format--compute-leading-w
+   (append (list :width (max 36 (or (plist-get ctx :width) 80))
+                 :gstyle (or (plist-get ctx :gstyle)
+                             (nnus-render-effective-glyph-style)))
+           ctx)))
+
+(defun nnus-summary-format-row-cached (ctx rel-idx leading-w)
+  "Return cached `(TEXT . REL-SPAN)' for REL-IDX in CTX at LEADING-W."
+  (let* ((rows (plist-get ctx :rows))
+         (start-idx (or (plist-get ctx :start-index) 0))
+         (full-ctx (append (list :width (max 36 (or (plist-get ctx :width) 80))
+                                 :gstyle (or (plist-get ctx :gstyle)
+                                             (nnus-render-effective-glyph-style))
+                                 :now (or (plist-get ctx :now)
+                                          (floor (float-time))))
+                           ctx)))
+    (nnus-summary-format--build-row-cached
+     rows rel-idx (+ start-idx rel-idx) full-ctx leading-w
+     (plist-get ctx :row-cache))))
+
 (defun nnus-summary-format-single-row (ctx rel-idx leading-w)
   "Format only logical row REL-IDX in CTX using fixed LEADING-W.
 Returns plist `(:text :span)' with fully propertized `:text' for

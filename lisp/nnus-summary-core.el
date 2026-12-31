@@ -1080,5 +1080,61 @@ to unrelated rows outside `[BEG, END]'."
     (when (and aid orig (vectorp orig) (>= (length orig) 3))
       (list aid (aref orig 0) (aref orig 1) (aref orig 2)))))
 
+(defun nnus-summary-shift-span (sp delta)
+  "Return copy of Summary span vector SP with offsets shifted by DELTA."
+  (let ((lines nil))
+    (dolist (ln (aref sp 5))
+      (push (cons (+ (car ln) delta) (+ (cdr ln) delta)) lines))
+    (vector (+ (aref sp 0) delta)
+            (+ (aref sp 1) delta)
+            (+ (aref sp 2) delta)
+            (aref sp 3)
+            (aref sp 4)
+            (nreverse lines))))
+
+(defun nnus-summary-scroll-overlap-p (old-rows new-rows delta keep)
+  "Return non-nil if KEEP rows match between OLD-ROWS+DELTA and NEW-ROWS."
+  (let ((i 0)
+        (ok t))
+    (while (and ok (< i keep))
+      (let ((a (aref old-rows (+ delta i)))
+            (b (aref new-rows i)))
+        (unless (and (eql (aref a 0) (aref b 0))
+                     (eql (aref a 1) (aref b 1))
+                     (eql (aref a 2) (aref b 2))
+                     (eql (aref a 3) (aref b 3)))
+          (setq ok nil)))
+      (setq i (1+ i)))
+    ok))
+
+(defun nnus-summary-subseq-opt (vec beg end)
+  "Return sub-vector `[BEG, END)' of VEC when VEC is long enough."
+  (when (and (vectorp vec) (>= (length vec) end))
+    (cl-subseq vec beg end)))
+
+(defun nnus-summary-cache-put (slice &optional limit)
+  "Insert SLICE plist into the MRU window cache keeping LIMIT entries."
+  (let ((snap (plist-get slice :snap))
+        (cap (or limit 3)))
+    (setf (nnus-summary-s-window-cache (nnus-summary-st))
+          (cons slice
+                (seq-take
+                 (seq-filter
+                  (lambda (c) (eql (plist-get c :snap) snap))
+                  (nnus-summary-s-window-cache (nnus-summary-st)))
+                 (1- cap))))))
+
+(defun nnus-summary-cache-find (snap start end &optional must-idx)
+  "Return a cached slice for SNAP covering `[START, END)' and MUST-IDX."
+  (seq-find
+   (lambda (c)
+     (and (eql (plist-get c :snap) snap)
+          (<= (plist-get c :start) start)
+          (>= (plist-get c :end) end)
+          (or (null must-idx)
+              (and (<= (plist-get c :start) must-idx)
+                   (< must-idx (plist-get c :end))))))
+   (nnus-summary-s-window-cache (nnus-summary-st))))
+
 (provide 'nnus-summary-core)
 ;;; nnus-summary-core.el ends here

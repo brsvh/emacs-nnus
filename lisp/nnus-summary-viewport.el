@@ -292,17 +292,6 @@ Returns non-nil if the fast path succeeded; nil requests full refresh."
 
 ;;;; Single-Row Optimistic In-Place Repaint (<= 2 ms Hot Path)
 
-(defun nnus-summary-viewport--shift-span (sp delta)
-  "Return copy of span vector SP with offsets shifted by DELTA."
-  (vector (+ (aref sp 0) delta)
-          (+ (aref sp 1) delta)
-          (+ (aref sp 2) delta)
-          (aref sp 3)
-          (aref sp 4)
-          (mapcar (lambda (ln)
-                    (cons (+ (car ln) delta) (+ (cdr ln) delta)))
-                  (aref sp 5))))
-
 (defun nnus-summary-repaint-row (rel-idx)
   "Repaint only logical row REL-IDX in place using cached `row-spans'.
 Shifts subsequent relative span offsets and widget markers when the
@@ -352,13 +341,13 @@ replacement length changes.  Returns non-nil on success."
                 (goto-char p0)
                 (insert text)
                 (aset spans rel-idx
-                      (nnus-summary-viewport--shift-span
+                      (nnus-summary-shift-span
                        new-sp (aref old-sp 0)))
                 (when (/= delta 0)
                   (let ((j (1+ rel-idx)))
                     (while (< j n)
                       (aset spans j
-                            (nnus-summary-viewport--shift-span
+                            (nnus-summary-shift-span
                              (aref spans j) delta))
                       (setq j (1+ j))))
                   (when old-end
@@ -679,34 +668,6 @@ When NO-HISTORY is nil, push the previous active article onto history."
 
 ;;;; 3-Window Local Prefetch Cache & Anchor-Centric Viewport Packing
 
-(defun nnus-summary--cache-put (slice)
-  "Insert SLICE plist into the 3-entry MRU local window cache."
-  (let ((snap (plist-get slice :snap)))
-    (setf (nnus-summary-s-window-cache (nnus-summary-st))
-          (cons slice
-                (seq-take
-                 (seq-filter
-                  (lambda (c) (eql (plist-get c :snap) snap))
-                  (nnus-summary-s-window-cache (nnus-summary-st)))
-                 (1- nnus-summary--cache-limit))))))
-
-(defun nnus-summary--cache-find (snap start end &optional must-idx)
-  "Return a cached slice for SNAP covering `[START, END)' and MUST-IDX."
-  (seq-find
-   (lambda (c)
-     (and (eql (plist-get c :snap) snap)
-          (<= (plist-get c :start) start)
-          (>= (plist-get c :end) end)
-          (or (null must-idx)
-              (and (<= (plist-get c :start) must-idx)
-                   (< must-idx (plist-get c :end))))))
-   (nnus-summary-s-window-cache (nnus-summary-st))))
-
-(defun nnus-summary-viewport--subseq-opt (vec beg end)
-  "Return sub-vector `[BEG, END)' of VEC when VEC is long enough."
-  (when (and (vectorp vec) (>= (length vec) end))
-    (cl-subseq vec beg end)))
-
 (defun nnus-summary-viewport--estimate-banner-lines ()
   "Return estimated visual line count for active top banners."
   (let ((banners (nnus-summary-active-banners)))
@@ -808,12 +769,84 @@ safety margin) so the viewport fills the window without overflowing."
           (max 2.0 exact))
       base)))
 
+(defun nnus-summary-viewport--try-scroll-down (old-start old-rows)
+  "Incrementally scroll down when OLD-START/OLD-ROWS overlap new slice.
+Returns non-nil on O(1) incremental update; nil requests full repaint."
+  (let* ((st (nnus-summary-st))
+         (delta (- nnus-summary-start-index old-start))
+         (old-n (length old-rows))
+         (new-n (length nnus-summary-rows))
+         (keep (and (> delta 0) (< delta old-n)
+                    (min (- old-n delta) new-n)))
+         (old-spans (nnus-summary-s-row-spans st))
+         (rw (nnus-summary-s-rows-widget st))
+         (win (get-buffer-window (current-buffer) t))
+         (w (and (window-live-p win) (max 0 (1- (window-body-width win)))))
+         (r-from (and rw (widget-get rw :from)))
+         (r-to (and rw (widget-get rw :to)))
+         (rbeg (and (markerp r-from)
+                    (eq (marker-buffer r-from) (current-buffer))
+                    (marker-position r-from)))
+         (rend (and (markerp r-to)
+                    (eq (marker-buffer r-to) (current-buffer))
+                    (marker-position r-to))))
+    (when (and nnus-ui-use-header-line keep (>= keep 4) (<= delta 4)
+               w (boundp 'textui--last-width) (eql w textui--last-width)
+               (eql (nnus-summary-s-banner-lines st) 0)
+               rbeg rend (vectorp old-spans) (= (length old-spans) old-n)
+               (nnus-summary-scroll-overlap-p
+                old-rows nnus-summary-rows delta keep))
+      (let* ((ctx (nnus-summary-build-format-ctx w))
+             (lw (nnus-summary-s-leading-w st)))
+        (when (and (null (plist-get ctx :banners))
+                   (eql lw (nnus-summary-format-leading-w ctx)))
+          (let* ((inhibit-read-only t)
+                 (inhibit-modification-hooks t)
+                 (buffer-undo-list t)
+                 (sp-first (aref old-spans delta))
+                 (r0 (nnus-summary-format-row-cached ctx 0 lw))
+                 (shift (- (length (car r0)) (aref sp-first 1)))
+                 (new-spans (make-vector new-n nil)))
+            (delete-region rbeg (+ rbeg (aref sp-first 1)))
+            (goto-char rbeg)
+            (insert (car r0))
+            (aset new-spans 0 (cdr r0))
+            (let ((j 1))
+              (while (< j keep)
+                (aset new-spans j
+                      (nnus-summary-shift-span
+                       (aref old-spans (+ delta j)) shift))
+                (setq j (1+ j))))
+            (let* ((tail-pos (+ rbeg (aref (aref new-spans (1- keep)) 1)))
+                   (cur-end (+ rend shift)))
+              (when (< tail-pos cur-end)
+                (delete-region tail-pos cur-end))
+              (goto-char tail-pos)
+              (let ((j keep)
+                    (off (- tail-pos rbeg)))
+                (while (< j new-n)
+                  (let ((ent (nnus-summary-format-row-cached ctx j lw)))
+                    (insert (car ent))
+                    (aset new-spans j
+                          (nnus-summary-shift-span (cdr ent) off))
+                    (setq off (+ off (length (car ent)))
+                          j (1+ j))))
+                (set-marker r-from rbeg)
+                (set-marker r-to (+ rbeg off))
+                (setf (nnus-summary-s-row-spans st) new-spans
+                      (nnus-summary-s-pending-render st) nil)))
+            (nnus-summary-sync-current-overlay)
+            (buffer-disable-undo)
+            t))))))
+
 (defun nnus-summary-apply-slice
     (slice view-start page-h target-index)
   "Render SLICE packed into PAGE-H visual lines around TARGET-INDEX.
 VIEW-START hints the desired top snapshot index.  Maintains the
 four-argument signature for external tests and differential harnesses."
   (let* ((st (nnus-summary-st))
+         (old-start nnus-summary-start-index)
+         (old-rows nnus-summary-rows)
          (total (plist-get slice :total))
          (s-start (plist-get slice :start))
          (s-rows (plist-get slice :rows))
@@ -842,7 +875,7 @@ four-argument signature for external tests and differential harnesses."
                                 (>= (length s-guides) rel-end))
                            (cl-subseq s-guides rel-beg rel-end)
                          (make-vector vis-n "")))
-           (vis-origins (nnus-summary-viewport--subseq-opt
+           (vis-origins (nnus-summary-subseq-opt
                          s-origins rel-beg rel-end))
            (clamped-target
             (if (> vis-n 0)
@@ -855,22 +888,22 @@ four-argument signature for external tests and differential harnesses."
             (nnus-summary-s-guides st) vis-guides
             nnus-summary-origins vis-origins
             (nnus-summary-s-thread-meta st)
-            (nnus-summary-viewport--subseq-opt
+            (nnus-summary-subseq-opt
              (plist-get slice :thread-meta) rel-beg rel-end)
             (nnus-summary-s-labels st)
-            (nnus-summary-viewport--subseq-opt
+            (nnus-summary-subseq-opt
              (plist-get slice :labels) rel-beg rel-end)
             (nnus-summary-s-recipients st)
-            (nnus-summary-viewport--subseq-opt
+            (nnus-summary-subseq-opt
              (plist-get slice :recipients) rel-beg rel-end)
             (nnus-summary-s-revisions st)
-            (nnus-summary-viewport--subseq-opt
+            (nnus-summary-subseq-opt
              (plist-get slice :revisions) rel-beg rel-end)
             (nnus-summary-s-updated st)
-            (nnus-summary-viewport--subseq-opt
+            (nnus-summary-subseq-opt
              (plist-get slice :updated) rel-beg rel-end)
             (nnus-summary-s-rsv st)
-            (nnus-summary-viewport--subseq-opt
+            (nnus-summary-subseq-opt
              (plist-get slice :rsv) rel-beg rel-end)
             (nnus-summary-s-last-page-h st) page-h
             nnus-summary-anchor-index clamped-target
@@ -878,7 +911,9 @@ four-argument signature for external tests and differential harnesses."
             (when (> vis-n 0)
               (nnus-summary-row-aid
                (aref vis-rows (- clamped-target clamped-start)))))
-      (unless (nnus-summary-refresh-viewport-in-place)
+      (unless (or (nnus-summary-viewport--try-scroll-down
+                   old-start old-rows)
+                  (nnus-summary-refresh-viewport-in-place))
         (nnus-summary-refresh-buffer (current-buffer)))
       (nnus-summary-goto-index clamped-target))))
 
@@ -942,7 +977,7 @@ the corresponding `view.window' RPC parameters."
                         (eq (plist-get res :like_fallback) t))))
       (setq nnus-summary-snap snap
             nnus-summary-total total)
-      (nnus-summary--cache-put slice)
+      (nnus-summary-cache-put slice nnus-summary--cache-limit)
       slice)))
 
 (defun nnus-summary-refresh-visible ()
@@ -1002,7 +1037,7 @@ the corresponding `view.window' RPC parameters."
                  (t nnus-summary-start-index))))
              (desired-end (min total (+ desired-start
                                         (max vis-n page-h 1))))
-             (cached (nnus-summary--cache-find
+             (cached (nnus-summary-cache-find
                       nnus-summary-snap desired-start desired-end
                       clamped)))
         (if cached

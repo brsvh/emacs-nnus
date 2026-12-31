@@ -1725,7 +1725,7 @@
                 nnus-summary-anchor-aid 1005
                 nnus-summary-rows (make-vector 8 row))
           ;; Cache only covers 0..14 (short tail for a 25-line window).
-          (nnus-summary--cache-put
+          (nnus-summary-cache-put
            (list :snap 1 :start 0 :end 14 :total 100
                  :rows (make-vector 14 row)))
           (cl-letf (((symbol-function 'nnus-summary-page-height)

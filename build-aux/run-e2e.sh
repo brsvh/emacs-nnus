@@ -187,10 +187,14 @@ ensure_bins() {
 }
 
 emacs_load_flags() {
+  bflag=""
+  if [ "$BUILD_ABS" != "$SRC_ABS" ] && [ -d "$BUILD_ABS/lisp" ]; then
+    bflag="-L $BUILD_ABS/lisp "
+  fi
   if [ -n "$TEXTUI_DIR" ] && [ -d "$TEXTUI_DIR" ]; then
-    printf '%s\n' "-L $SRC_ABS/lisp -L $TEXTUI_DIR"
+    printf '%s\n' "${bflag}-L $SRC_ABS/lisp -L $TEXTUI_DIR"
   else
-    printf '%s\n' "-L $SRC_ABS/lisp"
+    printf '%s\n' "${bflag}-L $SRC_ABS/lisp"
   fi
 }
 
