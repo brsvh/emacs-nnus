@@ -249,6 +249,7 @@ EXTRA_DIST = \
 	src/mime/src/error.rs \
 	src/mime/src/flowed.rs \
 	src/mime/src/html.rs \
+	src/mime/src/html/embed.rs \
 	src/mime/src/lib.rs \
 	src/mime/src/parts.rs \
 	src/mime/src/wash.rs \
