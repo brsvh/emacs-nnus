@@ -20,14 +20,15 @@ use std::sync::Arc;
 use nnus_core::{Aid, GroupId};
 use nnus_mime::{
     DateFormatMode, DecodeOptions, DecodedPart, HeaderDisplayMode,
-    HeaderFoldMode, PartKind, QuoteHideMode, WashOptions,
-    classify_raw, decode_article,
+    HeaderFoldMode, HtmlAnalysis, PartKind, QuoteHideMode,
+    WashOptions, classify_raw, decode_article,
 };
 use nnus_proto::{
     ArticleGetParams, ArticleGetResult, ArticleHeadersWire,
-    ArticlePartWire, ArticleThreadWire, ArticleWashWire,
-    MAX_BLOB_BYTES, RawFrame, RpcErrorCode, STAGE_THRESHOLD_BYTES,
-    WashDateModeWire, WashHeaderFoldWire, WashQuoteHideWire,
+    ArticleHtmlMetaWire, ArticlePartWire, ArticleThreadWire,
+    ArticleWashWire, MAX_BLOB_BYTES, RawFrame, RpcErrorCode,
+    STAGE_THRESHOLD_BYTES, WashDateModeWire, WashHeaderFoldWire,
+    WashQuoteHideWire,
 };
 
 use super::fetch::{LoadedArticle, load_or_fetch_article};
@@ -314,6 +315,8 @@ fn build_raw_article_result(
             h: None,
             blob: part_blob,
             file: part_file,
+            html_meta: None,
+            undownloaded: false,
         }],
         crypto: Vec::new(),
         thread: ArticleThreadWire {
@@ -326,6 +329,7 @@ fn build_raw_article_result(
         xref: req.sel.xref,
         fetched_remote: req.fetched_remote,
         date_epoch: None,
+        revisions: req.loaded.revisions,
     };
     (result, blob_buf)
 }
@@ -418,6 +422,8 @@ impl PartPacker<'_> {
             h: part.height,
             blob: part_blob,
             file: part_file,
+            html_meta: part.html_meta.map(map_html_meta_wire),
+            undownloaded: false,
         }
     }
 
@@ -499,8 +505,20 @@ fn build_decoded_article_result(
         xref: req.sel.xref,
         fetched_remote: req.fetched_remote,
         date_epoch: decoded.date_epoch,
+        revisions: req.loaded.revisions,
     };
     (result, packer.blob_buf)
+}
+
+fn map_html_meta_wire(meta: HtmlAnalysis) -> ArticleHtmlMetaWire {
+    ArticleHtmlMetaWire {
+        rich: meta.rich,
+        has_plain_alt: meta.has_plain_alt,
+        remote_images: meta.remote_images,
+        tracking_pixels: meta.tracking_pixels,
+        remote_domains: meta.remote_domains,
+        cid_images: meta.cid_images,
+    }
 }
 
 fn map_wash_options(

@@ -33,6 +33,7 @@ pub(super) struct LoadedArticle {
     pub(super) parent: Option<i64>,
     pub(super) root: Option<i64>,
     pub(super) depth: u32,
+    pub(super) revisions: Option<u32>,
     pub(super) raw: Vec<u8>,
 }
 
@@ -288,11 +289,14 @@ fn load_raw_article_or_fetch_hint_with_reader(
             (map_sync_err_code(&e), format!("body read failed: {e}"))
         })?
     {
+        let revisions =
+            reader.article_rev_count(aid).ok().filter(|&n| n > 1);
         return Ok(ArticleLoadOutcome::Cached(LoadedArticle {
             state: rec.state,
             parent: rec.parent,
             root: rec.root,
             depth: rec.depth,
+            revisions,
             raw,
         }));
     }
@@ -420,11 +424,14 @@ fn load_raw_article_with_reader(
             ),
         ));
     };
+    let revisions =
+        reader.article_rev_count(aid).ok().filter(|&n| n > 1);
     Ok(LoadedArticle {
         state: rec.state,
         parent: rec.parent,
         root: rec.root,
         depth: rec.depth,
+        revisions,
         raw,
     })
 }

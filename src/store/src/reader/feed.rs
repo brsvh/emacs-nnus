@@ -184,6 +184,23 @@ impl StoreReader {
         Ok(out)
     }
 
+    /// Return the stored revision count from `article_rev` for `aid`
+    /// via `PRIMARY KEY (aid, rev)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] on query failure.
+    pub fn article_rev_count(
+        &self,
+        aid: Aid,
+    ) -> Result<u32, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT COUNT(*) FROM article_rev WHERE aid = ?1",
+        )?;
+        let count: i64 = stmt.query_row([aid.get()], |r| r.get(0))?;
+        Ok(u32::try_from(count).unwrap_or(0))
+    }
+
     /// Return all stored revision snapshots for `aid` ordered by
     /// ascending `rev`.
     ///

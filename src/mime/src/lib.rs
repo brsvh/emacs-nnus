@@ -62,16 +62,20 @@ pub use classify::{
     has_inline_pgp_signed, has_patch_lines,
 };
 pub use decode::{
-    BrowseHtmlBundle, DecodeOptions, DecodedArticle, ExtraHeaders,
-    ExtractedPart, HeaderDisplayMode, classify_and_extract_extra,
-    classify_raw, decode_article, extract_article_part,
-    extract_browse_html_bundle, extract_extra_headers,
+    BrowseHtmlBundle, DecodeOptions, DecodedArticle, EmbedCidMode,
+    EmbedHtmlBundle, ExtraHeaders, ExtractedPart, HeaderDisplayMode,
+    classify_and_extract_extra, classify_raw, decode_article,
+    extract_article_part, extract_browse_html_bundle,
+    extract_embed_html_bundle, extract_extra_headers,
     extract_raw_body_bytes, format_mbox_article,
     repair_broken_multipart,
 };
 pub use error::MimeError;
 pub use flowed::unflow_rfc3676;
-pub use html::{sanitize_and_render_html, sanitize_html};
+pub use html::{
+    EmbedHtmlOutput, HtmlAnalysis, analyze_html_part,
+    sanitize_and_render_html, sanitize_html, sanitize_html_embed,
+};
 pub use parts::{
     DecodedPart, PartKind, PartPayload, probe_image_dimensions,
     split_text_into_parts,

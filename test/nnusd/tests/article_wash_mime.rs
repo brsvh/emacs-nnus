@@ -879,3 +879,391 @@ fn daemon_article_part_save_10mib_quota_degrade_and_inband()
     let _ = fs::remove_dir_all(&work);
     Ok(())
 }
+
+#[test]
+fn daemon_article_embed_html_meta_revisions_and_no_tmp()
+-> Result<(), String> {
+    let nnusd = find_bin("nnusd")?;
+    let work = temp_dir("embed-html");
+    let db = work.join("meta.sqlite");
+    let packs = work.join("cache").join("g1");
+    fs::create_dir_all(&packs).map_err(|e| e.to_string())?;
+
+    // Minimal valid 1x1 PNG (not a tracking img because width=64).
+    let png_b64 = concat!(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQV",
+        "R42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
+    );
+    let raw_no_cid = concat!(
+        "From: Newsletter <news@example.org>\r\n",
+        "Subject: Weekly Update\r\n",
+        "Date: Sun, 27 Dec 2026 10:00:00 +0000\r\n",
+        "Message-ID: <embed-nocid@ex>\r\n",
+        "X-Nnus-Feed-Link: https://lwn.net/Articles/4242/\r\n",
+        "Archived-At: <https://lists.gnu.org/archive/4242>\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: text/html; charset=utf-8\r\n\r\n",
+        "<script>alert('xss')</script>",
+        "<iframe src=\"https://evil.invalid/f\"></iframe>",
+        "<form action=\"https://phish.invalid\"><input></form>",
+        "<table><tr><td>ColA</td><td>ColB</td></tr></table>",
+        "<img src=\"https://cdn.example.org/hero.png\" ",
+        "alt=\"Hero\" width=\"400\">",
+        "<img src=\"https://trk.evil/px.gif\" ",
+        "width=\"1\" height=\"1\">",
+        "<p><a href=\"https://gnu.org\">GNU</a></p>\r\n"
+    );
+    let raw_with_cid = format!(
+        concat!(
+            "From: Digest <digest@example.org>\r\n",
+            "Subject: Illustrated Digest\r\n",
+            "Date: Sun, 27 Dec 2026 11:00:00 +0000\r\n",
+            "Message-ID: <embed-cid@ex>\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/alternative; ",
+            "boundary=\"ALT\"\r\n",
+            "\r\n",
+            "--ALT\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+            "Plain fallback.\r\n",
+            "--ALT\r\n",
+            "Content-Type: multipart/related; ",
+            "boundary=\"REL\"\r\n\r\n",
+            "--REL\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n\r\n",
+            "<p>Logo: <img src=\"cid:logo@ex\" width=\"64\"></p>",
+            "<img src=\"https://cdn.example.org/banner.jpg\" ",
+            "alt=\"Banner\">\r\n",
+            "--REL\r\n",
+            "Content-Type: image/png\r\n",
+            "Content-ID: <logo@ex>\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "{png_b64}\r\n",
+            "--REL--\r\n",
+            "--ALT--\r\n"
+        ),
+        png_b64 = png_b64
+    );
+
+    let writer = StoreWriter::open(&db).map_err(|e| e.to_string())?;
+    writer
+        .ensure_zdict_row(0, "none", &[0u8; 32], "", 0)
+        .map_err(|e| e.to_string())?;
+    let a1 = writer
+        .insert_message_with_hash(
+            mid_hash("embed-nocid@ex"),
+            "embed-nocid@ex",
+            Some("Weekly Update"),
+            Some("Newsletter <news@example.org>"),
+            Some(1_766_829_600),
+            1,
+        )
+        .map_err(|e| e.to_string())?;
+    let a2 = writer
+        .insert_message_with_hash(
+            mid_hash("embed-cid@ex"),
+            "embed-cid@ex",
+            Some("Illustrated Digest"),
+            Some("Digest <digest@example.org>"),
+            Some(1_766_833_200),
+            1,
+        )
+        .map_err(|e| e.to_string())?;
+
+    let pid = PackId::new(1).map_err(|e| e.to_string())?;
+    let pack_path = packs.join("pack-00000001.nnpk");
+    let mut pw =
+        PackWriter::create(&pack_path, Pool::Cache, pid, None)
+            .map_err(|e| e.to_string())?;
+    let r1 = pw
+        .append(a1, RecordKind::ArticleRaw, raw_no_cid.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let r2 = pw
+        .append(a2, RecordKind::ArticleRaw, raw_with_cid.as_bytes())
+        .map_err(|e| e.to_string())?;
+    pw.sync().map_err(|e| e.to_string())?;
+    let meta = PackMetaUpdate {
+        pack_id: pid,
+        pool: Pool::Cache as i64,
+        generation: 1,
+        path: pack_path.display().to_string(),
+        dict_id: 0,
+        level: 3,
+        state: 0,
+        frames: 2,
+        bytes: pw.current_offset() as i64,
+        live_frames: 2,
+        live_bytes: i64::from(r1.comp_len + r2.comp_len),
+        sealed: None,
+    };
+    writer
+        .record_fetched_bodies(
+            vec![
+                FetchedBodyUpdate {
+                    aid: a1,
+                    loc: r1.loc,
+                    body_h: [11u8; 16],
+                    bytes: i64::from(r1.raw_len),
+                    mime_class: Some(
+                        classify_raw(raw_no_cid.as_bytes()).as_i64(),
+                    ),
+                    extra: None,
+                },
+                FetchedBodyUpdate {
+                    aid: a2,
+                    loc: r2.loc,
+                    body_h: [12u8; 16],
+                    bytes: i64::from(r2.raw_len),
+                    mime_class: Some(
+                        classify_raw(raw_with_cid.as_bytes())
+                            .as_i64(),
+                    ),
+                    extra: None,
+                },
+            ],
+            Some(meta),
+        )
+        .map_err(|e| e.to_string())?;
+    writer.shutdown().map_err(|e| e.to_string())?;
+
+    // Seed two article_rev rows for a1 to verify revisions count.
+    {
+        let conn = rusqlite::Connection::open(&db)
+            .map_err(|e| e.to_string())?;
+        conn.execute(
+            concat!(
+                "INSERT INTO article_rev",
+                "(aid, rev, loc, body_h, seen) VALUES ",
+                "(?1, 1, ?2, ",
+                "X'0102030405060708090a0b0c0d0e0f10', 1), ",
+                "(?1, 2, ?2, ",
+                "X'1112131415161718191a1b1c1d1e1f20', 0)"
+            ),
+            (a1.get(), r1.loc.as_raw()),
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    // 1. Live daemon with active tmpfs XDG_RUNTIME_DIR.
+    let sock = work.join("nnusd-embed.sock");
+    let child = Command::new(&nnusd)
+        .args([
+            "--foreground",
+            "--socket",
+            &sock.display().to_string(),
+            "--db",
+            &db.display().to_string(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let _guard = ChildGuard(child);
+    if !wait_for_socket(&sock, Duration::from_secs(5)) {
+        return Err("embed socket missing".to_owned());
+    }
+    let mut stream =
+        UnixStream::connect(&sock).map_err(|e| e.to_string())?;
+    let _ = rpc_roundtrip(
+        &mut stream,
+        1,
+        "hello",
+        serde_json::to_value(&HelloParams {
+            proto: PROTOCOL_VERSION,
+            client: "embed-test".to_owned(),
+            emacs: None,
+            session: "embed-sess".to_owned(),
+        })
+        .map_err(|e| e.to_string())?,
+    )?;
+
+    // article.get on a1 returns X-Nnus-Feed-Link, Archived-At,
+    // html_meta, and revisions = Some(2).
+    let (v1, _) = rpc_roundtrip(
+        &mut stream,
+        2,
+        "article.get",
+        serde_json::to_value(&ArticleGetParams {
+            article_id: a1.get(),
+            prefer: vec![
+                "text/html".to_owned(),
+                "text/plain".to_owned(),
+            ],
+            raw: false,
+            quote_fold: true,
+            headers: nnus_proto::ArticleHeadersWire::Standard,
+            charset: None,
+            wash: None,
+            select: false,
+            view: None,
+            group_id: None,
+            fetch: false,
+        })
+        .map_err(|e| e.to_string())?,
+    )?;
+    let g1: ArticleGetResult =
+        serde_json::from_value(v1).map_err(|e| e.to_string())?;
+    assert_eq!(g1.revisions, Some(2));
+    assert!(g1.headers.iter().any(|[k, v]| {
+        k == "X-Nnus-Feed-Link"
+            && v == "https://lwn.net/Articles/4242/"
+    }));
+    assert!(g1.headers.iter().any(|[k, v]| {
+        k == "Archived-At"
+            && v == "<https://lists.gnu.org/archive/4242>"
+    }));
+    let hm1 = g1
+        .parts
+        .iter()
+        .find(|p| p.kind == "html-text")
+        .and_then(|p| p.html_meta.as_ref())
+        .ok_or("missing html_meta on a1")?;
+    assert!(hm1.rich);
+    assert_eq!(hm1.remote_images, 1);
+    assert_eq!(hm1.tracking_pixels, 1);
+    assert_eq!(hm1.remote_domains, vec!["cdn.example.org"]);
+
+    // embed-html on a1 (0 cid:): in-memory blob, blocked remote img,
+    // XSS/tracking stripped, strict CSP present.
+    let (ve1, be1) = rpc_roundtrip(
+        &mut stream,
+        3,
+        "article.part",
+        serde_json::json!({
+            "article_id": a1.get(),
+            "op": "embed-html",
+            "allow_remote_images": false
+        }),
+    )?;
+    let pe1: nnus_proto::ArticlePartResult =
+        serde_json::from_value(ve1).map_err(|e| e.to_string())?;
+    assert_eq!(pe1.mode, "blob");
+    assert!(pe1.file.is_none());
+    let html1 = String::from_utf8_lossy(&be1);
+    assert!(html1.contains("img-src 'self' data: file:;"));
+    assert!(html1.contains("[Blocked image: Hero]"));
+    assert!(!html1.contains("<script"));
+    assert!(!html1.contains("<iframe"));
+    assert!(!html1.contains("<form"));
+    assert!(!html1.contains("trk.evil"));
+    assert!(!html1.contains("cdn.example.org/hero.png"));
+
+    // embed-html with allow_remote_images: true keeps hero.png while
+    // STILL stripping tracking pixel and XSS.
+    let (ve2, be2) = rpc_roundtrip(
+        &mut stream,
+        4,
+        "article.part",
+        serde_json::json!({
+            "article_id": a1.get(),
+            "op": "embed-html",
+            "allow_remote_images": true
+        }),
+    )?;
+    let pe2: nnus_proto::ArticlePartResult =
+        serde_json::from_value(ve2).map_err(|e| e.to_string())?;
+    assert_eq!(pe2.mode, "blob");
+    let html2 = String::from_utf8_lossy(&be2);
+    assert!(
+        html2.contains("img-src 'self' data: file: https: http:;")
+    );
+    assert!(
+        html2.contains("src=\"https://cdn.example.org/hero.png\"")
+    );
+    assert!(!html2.contains("trk.evil"));
+    assert!(!html2.contains("<script"));
+
+    // embed-html on a2 (has cid: PNG) with tmpfs XDG_RUNTIME_DIR
+    // stages under $XDG_RUNTIME_DIR/nnus/stage/ with cid-1.png.
+    let has_tmpfs_rt = env::var_os("XDG_RUNTIME_DIR").is_some();
+    let (ve3, be3) = rpc_roundtrip(
+        &mut stream,
+        5,
+        "article.part",
+        serde_json::json!({
+            "article_id": a2.get(),
+            "op": "embed-html",
+            "allow_remote_images": false
+        }),
+    )?;
+    let pe3: nnus_proto::ArticlePartResult =
+        serde_json::from_value(ve3).map_err(|e| e.to_string())?;
+    if has_tmpfs_rt && pe3.mode == "stage" {
+        let fpath =
+            pe3.file.as_deref().ok_or("missing staged file")?;
+        assert!(!fpath.starts_with("/tmp/"));
+        let staged_html =
+            fs::read_to_string(fpath).map_err(|e| e.to_string())?;
+        assert!(staged_html.contains("src=\"cid-1.png\""));
+        let sibling = Path::new(fpath)
+            .parent()
+            .ok_or("missing stage parent")?
+            .join("cid-1.png");
+        assert!(sibling.exists());
+    } else {
+        assert_eq!(pe3.mode, "blob");
+        let fallback_html = String::from_utf8_lossy(&be3);
+        assert!(fallback_html.contains("data:image/png;base64,"));
+    }
+
+    drop(stream);
+    drop(_guard);
+
+    // 2. Without XDG_RUNTIME_DIR: embed-html with cid: PNG inlines
+    //    data:image/png;base64 in memory (`mode = "blob"`) with zero
+    //    files under `/tmp`.
+    let sock_nort = work.join("nnusd-embed-nort.sock");
+    let child_nort = Command::new(&nnusd)
+        .env_remove("XDG_RUNTIME_DIR")
+        .args([
+            "--foreground",
+            "--socket",
+            &sock_nort.display().to_string(),
+            "--db",
+            &db.display().to_string(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let _guard_nort = ChildGuard(child_nort);
+    if !wait_for_socket(&sock_nort, Duration::from_secs(5)) {
+        return Err("embed no-rt socket missing".to_owned());
+    }
+    let mut s2 =
+        UnixStream::connect(&sock_nort).map_err(|e| e.to_string())?;
+    let _ = rpc_roundtrip(
+        &mut s2,
+        1,
+        "hello",
+        serde_json::to_value(&HelloParams {
+            proto: PROTOCOL_VERSION,
+            client: "embed-nort".to_owned(),
+            emacs: None,
+            session: "embed-nort-sess".to_owned(),
+        })
+        .map_err(|e| e.to_string())?,
+    )?;
+    let (vn, bn) = rpc_roundtrip(
+        &mut s2,
+        2,
+        "article.part",
+        serde_json::json!({
+            "article_id": a2.get(),
+            "op": "embed-html",
+            "allow_remote_images": false
+        }),
+    )?;
+    let pn: nnus_proto::ArticlePartResult =
+        serde_json::from_value(vn).map_err(|e| e.to_string())?;
+    assert_eq!(pn.mode, "blob");
+    assert!(pn.file.is_none());
+    let inline_html = String::from_utf8_lossy(&bn);
+    assert!(inline_html.contains("src=\"data:image/png;base64,"));
+    assert!(inline_html.contains("[Blocked image: Banner]"));
+
+    drop(s2);
+    drop(_guard_nort);
+    let _ = fs::remove_dir_all(&work);
+    Ok(())
+}

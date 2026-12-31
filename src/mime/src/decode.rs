@@ -32,7 +32,10 @@ use crate::classify::{
     has_inline_pgp_signed, has_patch_lines,
 };
 use crate::flowed::unflow_rfc3676;
-use crate::html::sanitize_and_render_html;
+use crate::html::{
+    HtmlAnalysis, analyze_html_part, encode_base64,
+    sanitize_and_render_html, sanitize_html_embed,
+};
 use crate::parts::{
     DecodedPart, PartKind, PartPayload, probe_image_dimensions,
     split_text_into_parts,
@@ -109,6 +112,8 @@ struct DecodeCtx<'a> {
     next_id: u32,
     parts: Vec<DecodedPart>,
     noquote: String,
+    cid_images: u32,
+    has_plain_alt: bool,
 }
 
 /// Decode a raw RFC 5322 article into UTF-8 headers, structured
@@ -143,6 +148,8 @@ fn decode_article_inner(
         next_id: 1,
         parts: Vec::new(),
         noquote: String::new(),
+        cid_images: 0,
+        has_plain_alt: false,
     };
 
     let charset_override = opts
@@ -183,6 +190,7 @@ fn decode_article_inner(
     };
 
     let date_epoch = msg.date().map(|dt| dt.to_timestamp());
+    ctx.cid_images = count_cid_images(msg.root_part());
     let mut headers =
         extract_display_headers(raw, &msg, opts.headers);
     if opts.wash.has_header_wash() && !headers.is_empty() {
@@ -365,6 +373,7 @@ fn walk_tree(
                         lines: Some(1),
                         width: None,
                         height: None,
+                        html_meta: None,
                         payload: PartPayload::Text(
                             concat!(
                                 "[Encrypted MIME message; ",
@@ -378,6 +387,12 @@ fn walk_tree(
             }
             "alternative" => {
                 if let Some(ctx) = out {
+                    let prev_plain = ctx.has_plain_alt;
+                    ctx.has_plain_alt = prev_plain
+                        || children.iter().any(|c| {
+                            let (t, s) = part_mime_pair(c);
+                            t == "text" && s == "plain"
+                        });
                     if ctx.opts.wash.view_all_parts {
                         for &child in &children {
                             walk_tree(
@@ -408,6 +423,7 @@ fn walk_tree(
                             }
                         }
                     }
+                    ctx.has_plain_alt = prev_plain;
                 } else {
                     for &child in &children {
                         walk_tree(child, None, mime_class, saw_leaf);
@@ -456,6 +472,7 @@ fn walk_tree(
                 lines: Some(1),
                 width: None,
                 height: None,
+                html_meta: None,
                 payload: PartPayload::Text(
                     concat!(
                         "[Encrypted payload; decryption ",
@@ -499,6 +516,7 @@ fn walk_tree(
                 lines: None,
                 width: dims.map(|(w, _)| w),
                 height: dims.map(|(_, h)| h),
+                html_meta: None,
                 payload: PartPayload::Binary(bytes),
             });
         }
@@ -523,6 +541,7 @@ fn walk_tree(
                 lines: None,
                 width: None,
                 height: None,
+                html_meta: None,
                 payload: PartPayload::Binary(bytes),
             });
         }
@@ -546,6 +565,11 @@ fn walk_tree(
             if dt.non_utf8 {
                 mime_class.insert(MimeClass::NON_UTF8);
             }
+            let analysis = analyze_html_part(
+                &dt.text,
+                ctx.has_plain_alt,
+                ctx.cid_images,
+            );
             if ctx.opts.wash.html_source {
                 let raw_html = dt.text;
                 let line_count =
@@ -563,6 +587,7 @@ fn walk_tree(
                     lines: Some(line_count),
                     width: None,
                     height: None,
+                    html_meta: Some(analysis),
                     payload: PartPayload::Text(raw_html),
                 });
                 return;
@@ -595,6 +620,7 @@ fn walk_tree(
                 lines: Some(line_count),
                 width: None,
                 height: None,
+                html_meta: Some(analysis),
                 payload: PartPayload::Text(rendered),
             });
         } else if is_non_utf8_text_part(&part) {
@@ -656,6 +682,7 @@ fn walk_tree(
                 lines: Some(lines),
                 width: None,
                 height: None,
+                html_meta: None,
                 payload: PartPayload::Text(text),
             });
             return;
@@ -690,6 +717,7 @@ fn walk_tree(
             lines: None,
             width: None,
             height: None,
+            html_meta: None,
             payload: PartPayload::Binary(bytes),
         });
     }
@@ -924,6 +952,8 @@ fn extract_standard_headers(
         "Mail-Followup-To",
         "Apparently-To",
         "Resent-From",
+        "X-Nnus-Feed-Link",
+        "Archived-At",
     ];
     for wanted in order {
         for hdr in msg.headers().iter() {
@@ -1089,6 +1119,33 @@ pub struct BrowseHtmlBundle {
     pub html: Vec<u8>,
     /// Sibling inline media files `(safe_filename, raw_bytes)`.
     pub resources: Vec<(String, Vec<u8>)>,
+}
+
+/// Strategy controlling how inline `cid:` images are delivered by
+/// [`extract_embed_html_bundle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmbedCidMode {
+    /// Rewrite referenced raster `cid:` images to sibling filenames
+    /// in [`EmbedHtmlBundle::resources`] for `tmpfs` staging.
+    StageFiles,
+    /// Inline small whitelisted raster `cid:` images directly as
+    /// `data:<mime>;base64,...` URIs with zero disk I/O (used when
+    /// `$XDG_RUNTIME_DIR` staging is unavailable).
+    InlineDataUri,
+}
+
+/// Sanitized, CSP-hardened HTML bundle for embedded article viewing
+/// (`article.part` `"embed-html"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbedHtmlBundle {
+    /// Complete UTF-8 HTML5 document bytes carrying a strict CSP
+    /// `<meta>` header.
+    pub html: Vec<u8>,
+    /// Sibling inline raster media files `(safe_filename, raw_bytes)`
+    /// to write alongside the HTML when staging via `tmpfs`.
+    pub resources: Vec<(String, Vec<u8>)>,
+    /// Structural complexity and privacy counts for the raw HTML.
+    pub analysis: HtmlAnalysis,
 }
 
 /// Detect a multipart article whose `Content-Type` header is missing
@@ -1545,6 +1602,274 @@ fn collect_html_and_cids(
     }
 }
 
+/// Extract and sanitize `text/html` content and inline `cid:` raster
+/// images for embedded WebKit or `shr` rendering (`embed-html`).
+///
+/// Honors `allow_remote_images` (always stripping tracking pixels),
+/// never permits SVG/script execution, and supports `tmpfs` sibling
+/// staging ([`EmbedCidMode::StageFiles`]) or zero-disk small-image
+/// `data:` URI inlining ([`EmbedCidMode::InlineDataUri`]).
+#[must_use]
+pub fn extract_embed_html_bundle(
+    raw: &[u8],
+    part_id: Option<u32>,
+    allow_remote_images: bool,
+    repair_multipart: bool,
+    cid_mode: EmbedCidMode,
+) -> Option<EmbedHtmlBundle> {
+    const MAX_INLINE_IMG_BYTES: usize = 512 * 1024;
+    const MAX_INLINE_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+
+    let repaired;
+    let eff = if repair_multipart
+        && let Some(fixed) = repair_broken_multipart(raw)
+    {
+        repaired = fixed;
+        repaired.as_slice()
+    } else {
+        raw
+    };
+    let msg = MessageParser::new().parse(eff)?;
+    let mut html_chunks: Vec<String> = Vec::new();
+    let mut cid_items: Vec<CidResource> = Vec::new();
+    let mut has_plain_alt = false;
+    collect_embed_html_and_cids(
+        msg.root_part(),
+        &mut html_chunks,
+        &mut cid_items,
+        &mut has_plain_alt,
+    );
+    if html_chunks.is_empty() {
+        return None;
+    }
+
+    let raw_html =
+        select_embed_html_chunk(eff, &html_chunks, part_id);
+    let analysis = analyze_html_part(
+        &raw_html,
+        has_plain_alt,
+        u32::try_from(cid_items.len()).unwrap_or(u32::MAX),
+    );
+
+    let mut rewritten = raw_html;
+    let mut resources: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut inlined_total = 0usize;
+    let mut next_idx = 1usize;
+
+    for item in cid_items {
+        let Some((norm_mime, ext)) =
+            safe_embed_raster_mime(&item.mime)
+        else {
+            continue;
+        };
+        match cid_mode {
+            EmbedCidMode::StageFiles => {
+                let fname = format!("cid-{next_idx}.{ext}");
+                let (next_html, matched) =
+                    replace_cid_ci(&rewritten, &item.cid, &fname);
+                if matched {
+                    rewritten = next_html;
+                    resources.push((fname, item.bytes));
+                    next_idx += 1;
+                }
+            }
+            EmbedCidMode::InlineDataUri => {
+                let size = item.bytes.len();
+                if size <= MAX_INLINE_IMG_BYTES
+                    && inlined_total.saturating_add(size)
+                        <= MAX_INLINE_TOTAL_BYTES
+                {
+                    let data_uri = format!(
+                        "data:{norm_mime};base64,{}",
+                        encode_base64(&item.bytes)
+                    );
+                    let (next_html, matched) = replace_cid_ci(
+                        &rewritten, &item.cid, &data_uri,
+                    );
+                    if matched {
+                        rewritten = next_html;
+                        inlined_total =
+                            inlined_total.saturating_add(size);
+                    }
+                }
+            }
+        }
+    }
+
+    let sanitized =
+        sanitize_html_embed(&rewritten, allow_remote_images);
+    Some(EmbedHtmlBundle {
+        html: sanitized.html.into_bytes(),
+        resources,
+        analysis,
+    })
+}
+
+struct CidResource {
+    cid: String,
+    mime: String,
+    bytes: Vec<u8>,
+}
+
+fn count_cid_images(part: MessagePart<'_>) -> u32 {
+    let (ctype, _) = part_mime_pair(&part);
+    if part.is_multipart() || ctype == "multipart" {
+        return part.children().map(count_cid_images).sum();
+    }
+    if let MpPartKind::Message(nested) = part.kind() {
+        return count_cid_images(nested.root_part());
+    }
+    if ctype == "image"
+        && part
+            .content_id()
+            .map(|c| c.trim().trim_matches(['<', '>']))
+            .is_some_and(|c| !c.is_empty())
+    {
+        1
+    } else {
+        0
+    }
+}
+
+fn collect_embed_html_and_cids(
+    part: MessagePart<'_>,
+    html_chunks: &mut Vec<String>,
+    cid_items: &mut Vec<CidResource>,
+    has_plain_alt: &mut bool,
+) {
+    let (ctype, subtype) = part_mime_pair(&part);
+    if part.is_multipart() || ctype == "multipart" {
+        let children: Vec<MessagePart<'_>> =
+            part.children().collect();
+        if subtype == "alternative"
+            && children.iter().any(|c| {
+                let (t, s) = part_mime_pair(c);
+                t == "text" && s == "plain"
+            })
+        {
+            *has_plain_alt = true;
+        }
+        for child in children {
+            collect_embed_html_and_cids(
+                child,
+                html_chunks,
+                cid_items,
+                has_plain_alt,
+            );
+        }
+        return;
+    }
+    if let MpPartKind::Message(nested) = part.kind() {
+        collect_embed_html_and_cids(
+            nested.root_part(),
+            html_chunks,
+            cid_items,
+            has_plain_alt,
+        );
+        return;
+    }
+    if ctype == "text" && subtype == "html" {
+        let dt = decode_part_text(&part, None);
+        if !dt.text.trim().is_empty() {
+            html_chunks.push(dt.text);
+        }
+        return;
+    }
+    if ctype == "image"
+        && let Some(raw_cid) = part.content_id()
+    {
+        let cid = raw_cid
+            .trim()
+            .trim_start_matches('<')
+            .trim_end_matches('>');
+        if !cid.is_empty() {
+            cid_items.push(CidResource {
+                cid: cid.to_owned(),
+                mime: format!("{ctype}/{subtype}"),
+                bytes: part.decoded().into_owned(),
+            });
+        }
+    }
+}
+
+fn select_embed_html_chunk(
+    raw: &[u8],
+    chunks: &[String],
+    part_id: Option<u32>,
+) -> String {
+    if chunks.len() == 1 {
+        return chunks[0].clone();
+    }
+    if let Some(pid) = part_id {
+        let opts = DecodeOptions {
+            wash: WashOptions {
+                view_all_parts: true,
+                ..WashOptions::default()
+            },
+            ..DecodeOptions::default()
+        };
+        let dec = decode_article(raw, &opts);
+        let mut html_ord = 0usize;
+        for p in &dec.parts {
+            if p.kind == PartKind::HtmlText {
+                if p.id == pid
+                    && let Some(chunk) = chunks.get(html_ord)
+                {
+                    return chunk.clone();
+                }
+                html_ord += 1;
+            }
+        }
+    }
+    chunks.join("\n<hr>\n")
+}
+
+fn safe_embed_raster_mime(
+    mime: &str,
+) -> Option<(&'static str, &'static str)> {
+    match mime.to_ascii_lowercase().as_str() {
+        "image/png" => Some(("image/png", "png")),
+        "image/jpeg" | "image/jpg" => Some(("image/jpeg", "jpg")),
+        "image/gif" => Some(("image/gif", "gif")),
+        "image/webp" => Some(("image/webp", "webp")),
+        _ => None,
+    }
+}
+
+fn replace_cid_ci(
+    html: &str,
+    cid: &str,
+    replacement: &str,
+) -> (String, bool) {
+    let needle = format!("cid:{cid}");
+    let nbytes = needle.as_bytes();
+    let hbytes = html.as_bytes();
+    if nbytes.is_empty() || hbytes.len() < nbytes.len() {
+        return (html.to_owned(), false);
+    }
+    let mut out = String::with_capacity(html.len());
+    let mut i = 0usize;
+    let mut matched = false;
+    while i < hbytes.len() {
+        if i + nbytes.len() <= hbytes.len()
+            && hbytes[i..i + nbytes.len()]
+                .eq_ignore_ascii_case(nbytes)
+        {
+            out.push_str(replacement);
+            i += nbytes.len();
+            matched = true;
+        } else if let Some(ch) =
+            html.get(i..).and_then(|s| s.chars().next())
+        {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (out, matched)
+}
+
 fn escape_html_basic(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -1709,5 +2034,106 @@ mod tests {
 
         let body = extract_raw_body_bytes(broken.as_bytes());
         assert!(body.starts_with(b"--BOUND123"));
+    }
+
+    #[test]
+    fn standard_headers_include_feed_link_archived_at_and_html_meta()
+    {
+        let raw = concat!(
+            "From: Feed <feed@example.org>\r\n",
+            "Subject: Weekly Digest\r\n",
+            "Date: Sun, 27 Dec 2026 10:00:00 +0000\r\n",
+            "X-Nnus-Feed-Link: https://lwn.net/Articles/999/\r\n",
+            "Archived-At: <https://lists.gnu.org/archive/msg1>\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/alternative; ",
+            "boundary=\"ALT\"\r\n",
+            "\r\n",
+            "--ALT\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+            "Plain summary.\r\n",
+            "--ALT\r\n",
+            "Content-Type: multipart/related; ",
+            "boundary=\"REL\"\r\n\r\n",
+            "--REL\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n\r\n",
+            "<table><tr><td>A</td><td>B</td></tr></table>",
+            "<img src=\"cid:logo@ex\" alt=\"Logo\">",
+            "<img src=\"https://cdn.example.org/pic.png\" ",
+            "alt=\"Pic\">",
+            "<img src=\"https://trk.evil/p.gif\" ",
+            "width=\"1\" height=\"1\">",
+            "<script>alert(1)</script>\r\n",
+            "--REL\r\n",
+            "Content-Type: image/png\r\n",
+            "Content-ID: <logo@ex>\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "iVBORw0KGgo=\r\n",
+            "--REL--\r\n",
+            "--ALT--\r\n"
+        );
+        let opts = DecodeOptions {
+            prefer: vec![
+                "text/html".to_owned(),
+                "text/plain".to_owned(),
+            ],
+            ..DecodeOptions::default()
+        };
+        let dec = decode_article(raw.as_bytes(), &opts);
+        assert!(dec.headers.iter().any(|(k, v)| {
+            k == "X-Nnus-Feed-Link"
+                && v == "https://lwn.net/Articles/999/"
+        }));
+        assert!(dec.headers.iter().any(|(k, v)| {
+            k == "Archived-At"
+                && v == "<https://lists.gnu.org/archive/msg1>"
+        }));
+        let html_part =
+            dec.parts.iter().find(|p| p.kind == PartKind::HtmlText);
+        let meta = html_part.and_then(|p| p.html_meta.as_ref());
+        assert!(meta.is_some_and(|m| {
+            m.rich
+                && m.has_plain_alt
+                && m.cid_images == 1
+                && m.remote_images == 1
+                && m.tracking_pixels == 1
+                && m.remote_domains == vec!["cdn.example.org"]
+        }));
+
+        // StageFiles mode produces cid-1.png resource and blocks
+        // remote images + scripts + tracking pixels.
+        let staged = extract_embed_html_bundle(
+            raw.as_bytes(),
+            None,
+            false,
+            false,
+            EmbedCidMode::StageFiles,
+        );
+        assert!(staged.is_some());
+        if let Some(b) = staged {
+            let s = String::from_utf8_lossy(&b.html);
+            assert!(s.contains("src=\"cid-1.png\""));
+            assert!(s.contains("[Blocked image: Pic]"));
+            assert!(!s.contains("trk.evil"));
+            assert!(!s.contains("<script"));
+            assert_eq!(b.resources.len(), 1);
+            assert_eq!(b.resources[0].0, "cid-1.png");
+        }
+
+        // InlineDataUri mode returns zero disk resources and inlines
+        // small PNG as data:image/png;base64,...
+        let inlined = extract_embed_html_bundle(
+            raw.as_bytes(),
+            None,
+            false,
+            false,
+            EmbedCidMode::InlineDataUri,
+        );
+        assert!(inlined.is_some());
+        if let Some(b) = inlined {
+            let s = String::from_utf8_lossy(&b.html);
+            assert!(s.contains("src=\"data:image/png;base64,"));
+            assert!(b.resources.is_empty());
+        }
     }
 }

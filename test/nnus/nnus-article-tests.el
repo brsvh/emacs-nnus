@@ -35,6 +35,8 @@
 (require 'nnus-summary)
 (require 'nnus-test-helpers)
 
+(declare-function xwidget-get "xwidget" (xwidget prop))
+
 (ert-deftest nnus-article-keymap-audit-p ()
   "Verify all 105 Summary, Article, and URL button bindings."
   ;; Summary article selection & reading bindings (67).
@@ -2007,6 +2009,325 @@
       (nnus-article-close)
       (when (buffer-live-p sum) (kill-buffer sum))
       (setq display-buffer-alist orig-alist))))
+
+(ert-deftest nnus-article-html-xwidget-privacy-scroll-and-cleanup-p ()
+  "Verify xwidget lifecycle, policy intercept, scroll takeover, and W D W."
+  (let* ((orig-alist display-buffer-alist)
+         (nnus-window--saved-config nil)
+         (nnus-article-html-renderer 'webkit)
+         (nnus-article-block-remote-images t)
+         (sum (generate-new-buffer "*nnus-art-xw-sum*"))
+         (props (make-hash-table :test 'eq))
+         (live-xws nil)
+         (killed-xws nil)
+         (zombies-reaped 0)
+         (query-flags nil)
+         (loaded-htmls nil)
+         (scripts-run nil)
+         (browsed-urls nil)
+         (embed-calls nil)
+         (next-xw-id 0)
+         (html-src "<html><body><p>Rich</p></body></html>"))
+    (unwind-protect
+        (cl-letf
+            (((symbol-function 'display-graphic-p) (lambda (&optional _) t))
+             ((symbol-function 'color-name-to-rgb)
+              (lambda (name &optional _frame)
+                (if (equal name "unspecified-fg")
+                    '(0.1 0.1 0.1)
+                  '(1.0 1.0 1.0))))
+             ((symbol-function 'nnus-article-html-webkit-available-p)
+              (lambda (&optional _) t))
+             ((symbol-function 'nnus-ipc-connected-p) (lambda () t))
+             ((symbol-function 'xwidget-insert)
+              (lambda (pos _type _title _w _h &optional _args)
+                (setq next-xw-id (1+ next-xw-id))
+                (let ((xw (intern (format "mock-xw-%d" next-xw-id))))
+                  (push xw live-xws)
+                  (put-text-property pos (1+ pos) 'display
+                                     (list 'xwidget :xwidget xw))
+                  xw)))
+             ((symbol-function 'xwidget-live-p)
+              (lambda (xw) (and (memq xw live-xws) t)))
+             ((symbol-function 'kill-xwidget)
+              (lambda (xw)
+                (setq live-xws (delq xw live-xws))
+                (push xw killed-xws)))
+             ((symbol-function 'xwidget-delete-zombies)
+              (lambda () (setq zombies-reaped (1+ zombies-reaped))))
+             ((symbol-function 'get-buffer-xwidgets)
+              (lambda (_buf) (copy-sequence live-xws)))
+             ((symbol-function 'set-xwidget-query-on-exit-flag)
+              (lambda (xw flag) (push (cons xw flag) query-flags)))
+             ((symbol-function 'xwidget-put)
+              (lambda (xw k v)
+                (puthash xw (plist-put (gethash xw props) k v) props)))
+             ((symbol-function 'xwidget-get)
+              (lambda (xw k) (plist-get (gethash xw props) k)))
+             ((symbol-function 'xwidget-resize)
+              (lambda (_xw _w _h) nil))
+             ((symbol-function 'xwidget-webkit-load-html)
+              (lambda (xw html &optional _base)
+                (push (cons xw html) loaded-htmls)))
+             ((symbol-function 'xwidget-webkit-execute-script)
+              (lambda (xw js &optional cb)
+                (push (cons xw js) scripts-run)
+                (when (functionp cb)
+                  (let ((last-input-event
+                         (list 'xwidget-event xw 'javascript-callback
+                               cb 1200)))
+                    (funcall (xwidget-get xw 'callback)
+                             xw 'javascript-callback)))))
+             ((symbol-function 'browse-url)
+              (lambda (url &rest _) (push url browsed-urls)))
+             ((symbol-function 'pos-visible-in-window-p)
+              (lambda (&rest _) t))
+             ((symbol-function 'nnus-mime-fetch-embed-html)
+              (lambda (aid pid allow-remote on-ok &optional _on-err _rep)
+                (push (list aid pid allow-remote) embed-calls)
+                (funcall on-ok
+                         (list :mode "blob"
+                               :file nil
+                               :html html-src
+                               :notice nil
+                               :bytes (string-bytes html-src)
+                               :degraded nil))))
+             ((symbol-function 'nnus-ipc-call)
+              (lambda (_m params &rest _)
+                (let* ((aid (plist-get params :article_id))
+                       (txt (encode-coding-string "Fallback" 'utf-8-unix)))
+                  (cons
+                   (list :article_id aid
+                         :state 2
+                         :mime_class 2
+                         :headers [["From" "News <n@ex.org>"]
+                                   ["Subject" (format "Art %d" aid)]]
+                         :parts
+                         (vector
+                          (list :id 1 :kind "html-text" :mime "text/html"
+                                :fold :false :bytes 4096 :lines 4
+                                :html_meta
+                                (list :rich t :has_plain_alt :false
+                                      :remote_images 2 :tracking_pixels 1
+                                      :remote_domains ["cdn.ex"]
+                                      :cid_images 0)
+                                :blob (vector 0 (string-bytes txt)))))
+                   txt)))))
+          ;; 1. Open article 501: triggers async embed-html (blocked),
+          ;;    mounts xwidget, keeps major-mode = `nnus-article-mode'.
+          (nnus-article-display sum 501 :sync t :select nil)
+          (let ((abuf (get-buffer nnus-article-buffer-name)))
+            (should (buffer-live-p abuf))
+            (with-current-buffer abuf
+              (should (eq major-mode 'nnus-article-mode))
+              (should (= (length embed-calls) 1))
+              (should (equal (car embed-calls) '(501 1 nil)))
+              (should (= (nnus-article-html-xwidget-count abuf) 1))
+              (let* ((xw (car live-xws))
+                     (cb (xwidget-get xw 'callback)))
+                (should (equal (assq xw query-flags) (cons xw nil)))
+                (should (string-match-p "nnus-theme-css"
+                                        (cdr (car loaded-htmls))))
+                ;; 2. load-changed measures scrollHeight (1200) -> capped,
+                ;;    enabling SPC/DEL inner scroll takeover before buffer.
+                (let ((last-input-event
+                       (list 'xwidget-event xw 'load-changed
+                             "load-finished")))
+                  (funcall cb xw 'load-changed))
+                (should (string-match-p "\\[Expand\\]" (buffer-string)))
+                (should (nnus-article-html-scroll-xwidget abuf 'down))
+                (should (string-match-p "window\\.scrollTo"
+                                        (cdr (car scripts-run))))
+                (should (nnus-article-html-scroll-xwidget abuf 'up))
+                (should-not (nnus-article-html-scroll-xwidget abuf 'up))
+                ;; Expand toggles to full height and removes inner scroll.
+                (should (nnus-article-html-toggle-expand abuf 1))
+                (should (string-match-p "\\[Collapse\\]" (buffer-string)))
+                (should-not (nnus-article-html-scroll-xwidget abuf 'down))
+                ;; 3. decide-policy intercepts external link -> browse-url
+                ;;    and reloads local sanitized HTML.
+                (let ((reloads-before (length loaded-htmls))
+                      (last-input-event
+                       (list 'xwidget-event xw 'decide-policy
+                             "https://gnu.org/nnus")))
+                  (funcall cb xw 'decide-policy)
+                  (should (equal (car browsed-urls)
+                                 "https://gnu.org/nnus"))
+                  (should (> (length loaded-htmls) reloads-before)))
+                ;; download-callback is silently suppressed.
+                (should-not (funcall cb xw 'download-callback)))
+              ;; 4. Light paper toggle restyles live xwidget.
+              (let ((scripts-before (length scripts-run)))
+                (nnus-article-toggle-html-paper)
+                (should (> (length scripts-run) scripts-before)))
+              ;; 5. W D W releases remote images for current article only.
+              (nnus-article-show-images)
+              (should (equal (car embed-calls) '(501 1 t)))
+              ;; 6. Switching to article 502 resets remote-image policy
+              ;;    back to blocked AND kills previous xwidget cleanly.
+              (nnus-article-display sum 502 :sync t :select nil)
+              (should (equal (car embed-calls) '(502 1 nil)))
+              (should (= (length live-xws) 1))
+              (should (>= (length killed-xws) 2))
+              (should (>= zombies-reaped 2)))
+            ;; 7. Closing / killing buffer leaves zero live xwidgets.
+            (nnus-article-close)
+            (should (null live-xws))
+            (should (>= zombies-reaped 3))))
+      (nnus-article-close)
+      (when (buffer-live-p sum) (kill-buffer sum))
+      (setq display-buffer-alist orig-alist))))
+
+(ert-deftest nnus-article-live-daemon-embed-html-and-meta-p ()
+  "End-to-end live `nnusd' test for `html_meta', headers, and `embed-html'."
+  (let* ((nnusd (nnus-test-find-nnusd))
+         (nnusctl (nnus-test-find-nnusctl nnusd)))
+    (if (not (and nnusd nnusctl))
+        (ert-skip "Set NNUSD_BIN to run live embed-html test")
+      (let* ((dir (make-temp-file "nnus-embed-live-" t))
+             (db (expand-file-name "meta.sqlite" dir))
+             (sock (expand-file-name "nnusd.sock" dir))
+             (tsv (expand-file-name "ov.tsv" dir))
+             (orig-alist display-buffer-alist)
+             (nnus-ipc-socket-file sock)
+             (nnus-ipc-remote-wait-policy 'wait-explicit)
+             (nnus-summary-large-group-threshold nil)
+             (nnus-summary-auto-select-first nil)
+             (nnus-window--saved-config nil)
+             (raw-html
+              (concat
+               "From: LWN <lwn@example.org>\r\n"
+               "Newsgroups: comp.feed\r\n"
+               "Subject: Kernel Weekly\r\n"
+               "Date: Sun, 27 Dec 2026 10:00:00 +0000\r\n"
+               "Message-ID: <embed-live-1@ex>\r\n"
+               "X-Nnus-Feed-Link: https://lwn.net/Articles/777/\r\n"
+               "Archived-At: <https://lists.gnu.org/archive/777>\r\n"
+               "MIME-Version: 1.0\r\n"
+               "Content-Type: text/html; charset=utf-8\r\n\r\n"
+               "<script>alert(1)</script>"
+               "<table><tr><td>A</td><td>B</td></tr></table>"
+               "<img src=\"https://cdn.example.org/h.png\" alt=\"Hero\">"
+               "<img src=\"https://trk.evil/p.gif\" width=\"1\" height=\"1\">"
+               "<p>Hello embedded HTML.</p>\r\n"))
+             (mock-srv nil)
+             (mock-port nil)
+             (daemon nil))
+        (let ((process-environment (nnus-test-sandbox-env dir)))
+          (unwind-protect
+              (progn
+                (setq mock-srv
+                      (make-network-process
+                       :name "nnus-embed-mock-nntp"
+                       :server t
+                       :host "127.0.0.1"
+                       :service 0
+                       :family 'ipv4
+                       :coding 'raw-text
+                       :noquery t
+                       :log (lambda (_s client _msg)
+                              (process-send-string
+                               client "201 mock ready\r\n"))
+                       :filter
+                       (lambda (proc chunk)
+                         (dolist (line (split-string chunk "\r?\n" t))
+                           (cond
+                            ((string-match-p "\\`CAPABILITIES\\b" line)
+                             (process-send-string
+                              proc
+                              "101 Caps:\r\nVERSION 2\r\nREADER\r\n.\r\n"))
+                            ((string-match-p "\\`MODE READER\\b" line)
+                             (process-send-string proc "201 ok\r\n"))
+                            ((string-match "\\`ARTICLE \\(<[^>]+>\\)"
+                                           line)
+                             (process-send-string
+                              proc
+                              (concat "220 0 <embed-live-1@ex>\r\n"
+                                      raw-html ".\r\n")))
+                            ((string-match-p "\\`QUIT\\b" line)
+                             (process-send-string proc "205 bye\r\n")
+                             (delete-process proc))
+                            (t
+                             (process-send-string proc "500 err\r\n")))))))
+                (setq mock-port (process-contact mock-srv :service))
+                (let ((cfg-dir (expand-file-name "nnus" dir)))
+                  (make-directory cfg-dir t)
+                  (with-temp-file (expand-file-name "config.toml" cfg-dir)
+                    (insert
+                     (format
+                      (concat "[servers.mock]\n"
+                              "kind = \"nntp\"\n"
+                              "host = \"127.0.0.1\"\n"
+                              "port = %d\n"
+                              "tls = \"none\"\n"
+                              "compress = \"off\"\n")
+                      mock-port))))
+                (with-temp-file tsv
+                  (insert
+                   (concat
+                    "comp.feed\t1\tKernel Weekly\tLWN\t"
+                    "Sun, 27 Dec 2026 10:00:00 +0000\t<embed-live-1@ex>\t\t"
+                    "400\t10\tXref: mock comp.feed:1\n")))
+                (should (= 0 (call-process
+                              nnusctl nil nil nil
+                              "db" "import-tsv" tsv
+                              "--server" "mock" "--db" db)))
+                (setq daemon (nnus-test-start-daemon
+                              "nnusd-embed-live" nnusd sock db))
+                (let ((sbuf (nnus-summary-open :group 1 :all t)))
+                  (with-current-buffer sbuf
+                    (nnus-summary-next-page)
+                    (let ((abuf (get-buffer nnus-article-buffer-name)))
+                      (with-current-buffer abuf
+                        (let ((txt (buffer-string)))
+                          (should (string-match-p
+                                   "https://lwn\\.net/Articles/777/" txt))
+                          (should (string-match-p
+                                   "https://lists\\.gnu\\.org/archive/777"
+                                   txt))
+                          (should (string-match-p "blocked 1 remote image"
+                                                  txt))
+                          (should (string-match-p
+                                   "stripped 1 tracking[[:space:]\n]+pixel"
+                                   txt)))
+                        ;; Async embed-html roundtrip (blocked vs allowed).
+                        (let ((got-blocked nil)
+                              (got-allowed nil))
+                          (nnus-mime-fetch-embed-html
+                           1 1 nil
+                           (lambda (p) (setq got-blocked p)))
+                          (nnus-mime-fetch-embed-html
+                           1 1 t
+                           (lambda (p) (setq got-allowed p)))
+                          (let ((deadline (+ (float-time) 5.0)))
+                            (while (and (or (null got-blocked)
+                                            (null got-allowed))
+                                        (< (float-time) deadline))
+                              (accept-process-output nil 0.02)))
+                          (should got-blocked)
+                          (should got-allowed)
+                          (should (equal (plist-get got-blocked :mode)
+                                         "blob"))
+                          (should (string-match-p
+                                   "\\[Blocked image: Hero\\]"
+                                   (plist-get got-blocked :html)))
+                          (should-not (string-match-p
+                                       "<script\\|trk\\.evil"
+                                       (plist-get got-blocked :html)))
+                          (should (string-match-p
+                                   "https://cdn\\.example\\.org/h\\.png"
+                                   (plist-get got-allowed :html)))
+                          (should-not (string-match-p
+                                       "<script\\|trk\\.evil"
+                                       (plist-get got-allowed :html)))))))
+                  (nnus-summary-exit)))
+            (nnus-article-close)
+            (nnus-ipc-close-connection)
+            (setq display-buffer-alist orig-alist)
+            (when (and mock-srv (process-live-p mock-srv))
+              (delete-process mock-srv))
+            (nnus-test-stop-daemon daemon)
+            (ignore-errors (delete-directory dir t))))))))
 
 (provide 'nnus-article-tests)
 ;;; nnus-article-tests.el ends here

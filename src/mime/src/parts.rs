@@ -17,6 +17,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::html::HtmlAnalysis;
+
 /// Semantic kind of a decoded article part.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize,
@@ -129,6 +131,9 @@ pub struct DecodedPart {
     pub width: Option<u32>,
     /// Image pixel height when probed.
     pub height: Option<u32>,
+    /// Structural complexity and privacy metadata for `html-text`
+    /// parts.
+    pub html_meta: Option<HtmlAnalysis>,
     /// Decoded content bytes or UTF-8 string.
     pub payload: PartPayload,
 }
@@ -232,6 +237,7 @@ pub fn split_text_into_parts(
                 lines: Some(1),
                 width: None,
                 height: None,
+                html_meta: None,
                 payload: PartPayload::Text(notice),
             });
             continue;
@@ -278,6 +284,7 @@ pub fn split_text_into_parts(
                 lines: Some(1),
                 width: None,
                 height: None,
+                html_meta: None,
                 payload: PartPayload::Text(notice),
             });
             continue;
@@ -487,6 +494,7 @@ impl TextPartSpec<'_> {
             lines: Some(self.lines),
             width: None,
             height: None,
+            html_meta: None,
             payload: PartPayload::Text(self.text),
         }
     }

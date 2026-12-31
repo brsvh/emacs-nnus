@@ -123,7 +123,8 @@
 
 (defcustom nnus-article-visible-headers
   '("From" "To" "Cc" "Newsgroups" "Reply-To" "Followup-To"
-    "Mail-Followup-To" "Subject" "Date" "X-Nnus-Feed-Link")
+    "Mail-Followup-To" "Subject" "Date" "X-Nnus-Feed-Link"
+    "Archived-At")
   "Ordered list of RFC 5322 header fields shown in standard mode.
 Headers appear in this order when `nnus-article-verbose-headers' is
 nil.  Using `nnus-summary-toggle-header' shows all headers."
@@ -456,9 +457,11 @@ Called with `(SUMMARY-HINT AID-HINT)' and returns a plist with keys
     (pcase act
       ((or 'webkit 'shr 'text)
        (setf (nnus-article--s-html-renderer doc) act)
-       (when (eq (plist-get (nnus-article--s-wash doc) :html_source) t)
-         (nnus-article-wash-html -1))
-       (nnus-article-refresh (current-buffer) t))
+       (if (eq (plist-get (nnus-article--s-wash doc) :html_source) t)
+           (nnus-article-wash-html -1)
+         (nnus-article-refresh (current-buffer) t)
+         (when (memq act '(webkit shr))
+           (nnus-article--maybe-fetch-embed-html (current-buffer)))))
       ('source
        (setf (nnus-article--s-html-renderer doc) 'source)
        (unless (eq (plist-get (nnus-article--s-wash doc) :html_source) t)
@@ -884,7 +887,11 @@ email addresses in `From:'/`To:' stay distinct."
          (eff (nnus-article--effective-html-renderer part doc))
          (block-rem (nnus-article--html-block-remote-p doc))
          (meta (plist-get part :html-meta))
-         (embed (cdr (assq pid (nnus-article--s-html-embeds doc))))
+         (raw-embed (cdr (assq pid (nnus-article--s-html-embeds doc))))
+         (embed (and raw-embed
+                     (not (plist-get raw-embed :pending))
+                     raw-embed))
+         (embed-notice (and embed (plist-get embed :notice)))
          (bar (nnus-article-html-switcher-bar
                (list :active eff
                      :width w
@@ -924,8 +931,18 @@ email addresses in `From:'/`To:' stay distinct."
         (push gap chunks)
         (setq off (+ off (length gap)))))
     (setq body-off off)
+    (when (and (stringp embed-notice)
+               (not (string-empty-p embed-notice)))
+      (let* ((nb (nnus-article-format-banner
+                  'warning embed-notice w gstyle graphic-p nil))
+             (ntxt (plist-get nb :text)))
+        (push ntxt chunks)
+        (setq off (+ off (length ntxt))
+              body-off off)))
     (cond
-     ((and (eq eff 'webkit) embed)
+     ((and (eq eff 'webkit) embed (not embed-notice)
+           (or (stringp (plist-get embed :html))
+               (stringp (plist-get embed :file))))
       (let ((prefix (propertize " " 'face 'default
                                 'read-only t 'front-sticky t))
             (anchor (propertize " " 'read-only t 'front-sticky t))
@@ -1035,7 +1052,6 @@ email addresses in `From:'/`To:' stay distinct."
                       (copy-marker (+ from xw-fbeg))))
              (fe (and (integerp xw-fend)
                       (copy-marker (+ from xw-fend)))))
-        (delete-region apos (1+ apos))
         (nnus-article-html-mount-xwidget
          (current-buffer) apos w-px h-px embed
          (list :part-id pid
@@ -1761,9 +1777,83 @@ Unless SKIP-SELECT-HOOK is non-nil, notifies
                (or (plist-get res :parts) []) blob raw-mode hide-cit)
               nnus-article--status nil)
         (nnus-article-refresh buf preserve-pos)
+        (nnus-article--maybe-fetch-embed-html buf)
         (run-hooks 'nnus-article-prepare-hook)
         (when nnus-ui-use-header-line
           (force-mode-line-update))))))
+
+(defun nnus-article--maybe-fetch-embed-html (buf)
+  "Asynchronously fetch sanitized embedded HTML for parts in BUF.
+Triggers `article.part' `embed-html' only for `html-text' parts whose
+effective renderer is `webkit' or `shr' when a connected daemon is
+available and the current remote-image mode is not already cached."
+  (when (and (buffer-live-p buf)
+             (fboundp 'nnus-ipc-connected-p)
+             (nnus-ipc-connected-p))
+    (with-current-buffer buf
+      (let* ((doc (nnus-article--doc))
+             (aid nnus-article--aid)
+             (seq (nnus-article--s-request-seq doc))
+             (allow-remote (if (nnus-article--html-block-remote-p doc)
+                               nil
+                             t))
+             (repair-p (eq (plist-get (nnus-article--s-wash doc)
+                                      :repair_multipart)
+                           t)))
+        (when (integerp aid)
+          (dolist (part (nnus-article--s-parts doc))
+            (when (equal (plist-get part :kind) "html-text")
+              (let* ((pid (plist-get part :id))
+                     (eff (nnus-article--effective-html-renderer
+                           part doc))
+                     (cur (cdr (assq pid
+                                     (nnus-article--s-html-embeds doc)))))
+                (when (and (integerp pid)
+                           (memq eff '(webkit shr))
+                           (not (and cur
+                                     (eq (plist-get cur :allow-remote)
+                                         allow-remote))))
+                  (let ((alist (assq-delete-all
+                                pid (nnus-article--s-html-embeds doc))))
+                    (setf (nnus-article--s-html-embeds doc)
+                          (cons (cons pid
+                                      (list :pending t
+                                            :allow-remote allow-remote))
+                                alist)))
+                  (nnus-mime-fetch-embed-html
+                   aid pid allow-remote
+                   (lambda (payload)
+                     (when (buffer-live-p buf)
+                       (with-current-buffer buf
+                         (let ((cur-doc (nnus-article--doc)))
+                           (when (and (eql nnus-article--aid aid)
+                                      (eql (nnus-article--s-request-seq
+                                            cur-doc)
+                                           seq))
+                             (let ((next (plist-put
+                                          (copy-sequence payload)
+                                          :allow-remote allow-remote))
+                                   (rest (assq-delete-all
+                                          pid
+                                          (nnus-article--s-html-embeds
+                                           cur-doc))))
+                               (setf (nnus-article--s-html-embeds cur-doc)
+                                     (cons (cons pid next) rest))
+                               (nnus-article-refresh buf t)))))))
+                   (lambda (_err)
+                     (when (buffer-live-p buf)
+                       (with-current-buffer buf
+                         (let ((cur-doc (nnus-article--doc)))
+                           (when (and (eql nnus-article--aid aid)
+                                      (eql (nnus-article--s-request-seq
+                                            cur-doc)
+                                           seq))
+                             (setf (nnus-article--s-html-embeds cur-doc)
+                                   (assq-delete-all
+                                    pid
+                                    (nnus-article--s-html-embeds
+                                     cur-doc))))))))
+                   repair-p))))))))))
 
 (defun nnus-article--apply-error (buf summary-buf aid err-msg)
   "Display ERR-MSG for AID in BUF linked to SUMMARY-BUF."
@@ -2392,7 +2482,9 @@ privacy policy."
               (nnus-article--plist-delete
                (nnus-article--s-wash doc) :remove_images))))
     (if (and same-p (not need-fetch))
-        (nnus-article-refresh abuf t)
+        (progn
+          (nnus-article-refresh abuf t)
+          (nnus-article--maybe-fetch-embed-html abuf))
       (nnus-article-redisplay-washed ctx t))
     (message "Article images: shown (current article)")))
 
@@ -2412,7 +2504,9 @@ privacy policy."
               (plist-put (copy-sequence (nnus-article--s-wash doc))
                          :remove_images t))))
     (if same-p
-        (nnus-article-refresh abuf t)
+        (progn
+          (nnus-article-refresh abuf t)
+          (nnus-article--maybe-fetch-embed-html abuf))
       (nnus-article-redisplay-washed ctx nil))
     (message "Article images: hidden")))
 
@@ -2446,12 +2540,17 @@ on text terminals, toggles between rendered text and HTML source."
         (setf (nnus-article--s-html-renderer doc) next)))
     (if (eq next 'source)
         (nnus-article-wash-html 1)
-      (with-current-buffer abuf
-        (when (eq (plist-get (nnus-article--s-wash (nnus-article--doc))
-                             :html_source)
-                  t)
-          (nnus-article-wash-html -1)))
-      (nnus-article-refresh abuf t))
+      (let ((was-src nil))
+        (with-current-buffer abuf
+          (setq was-src
+                (eq (plist-get (nnus-article--s-wash (nnus-article--doc))
+                               :html_source)
+                    t)))
+        (if was-src
+            (nnus-article-wash-html -1)
+          (nnus-article-refresh abuf t)
+          (when (memq next '(webkit shr))
+            (nnus-article--maybe-fetch-embed-html abuf)))))
     (message "HTML renderer: %s" next)
     next))
 

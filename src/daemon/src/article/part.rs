@@ -24,9 +24,10 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrd};
 
 use nnus_core::{Aid, GroupId};
 use nnus_mime::{
-    DecodeOptions, HeaderDisplayMode, WashOptions,
+    DecodeOptions, EmbedCidMode, HeaderDisplayMode, WashOptions,
     extract_article_part, extract_browse_html_bundle,
-    extract_raw_body_bytes, format_mbox_article,
+    extract_embed_html_bundle, extract_raw_body_bytes,
+    format_mbox_article,
 };
 use nnus_proto::{
     ArticlePartOpWire, ArticlePartParams, ArticlePartResult,
@@ -162,6 +163,15 @@ fn execute_part_op(
             stage_ready,
         );
     }
+    if params.op == ArticlePartOpWire::EmbedHtml {
+        return handle_embed_html(
+            raw,
+            params,
+            mgr,
+            sess,
+            stage_ready,
+        );
+    }
 
     let (meta, bytes) = extract_part_payload(raw, params)?;
     if params.op == ArticlePartOpWire::Save {
@@ -284,6 +294,166 @@ fn handle_browse_html(
         Err(err) => Err((
             RpcErrorCode::StageWriteError,
             format!("failed staging HTML export: {err}"),
+        )),
+    }
+}
+
+fn handle_embed_html(
+    raw: &[u8],
+    params: &ArticlePartParams,
+    mgr: &Arc<StageManager>,
+    sess: Option<&str>,
+    stage_ready: bool,
+) -> PartWorkResult {
+    let cid_mode = if stage_ready {
+        EmbedCidMode::StageFiles
+    } else {
+        EmbedCidMode::InlineDataUri
+    };
+    let Some(bundle) = extract_embed_html_bundle(
+        raw,
+        params.part,
+        params.allow_remote_images,
+        params.repair_multipart,
+        cid_mode,
+    ) else {
+        return Err((
+            RpcErrorCode::NotFound,
+            "article contains no text/html part".to_owned(),
+        ));
+    };
+
+    let tag = if params.allow_remote_images {
+        "remote"
+    } else {
+        "blocked"
+    };
+    let hname = format!("a{}-embed-{tag}.html", params.article_id);
+
+    // Zero `cid:` resources (or no-tmpfs `InlineDataUri` fallback):
+    // deliver sanitized HTML in-memory as a `blob` with zero disk
+    // I/O (never writes to `/tmp`).
+    if bundle.resources.is_empty() {
+        let len = bundle.html.len();
+        if len > MAX_BLOB_BYTES {
+            let notice = format!(
+                concat!(
+                    "[Embedded HTML omitted: {len} bytes ",
+                    "exceeds 64 MiB transfer limit]"
+                ),
+                len = len
+            );
+            return Ok(notice_part_result(
+                PartMeta {
+                    aid: params.article_id,
+                    part: params.part,
+                    mime: "text/html".to_owned(),
+                    name: Some(hname),
+                    bytes: len,
+                },
+                notice,
+            ));
+        }
+        return Ok((
+            ArticlePartResult {
+                article_id: params.article_id,
+                part: params.part,
+                mime: "text/html".to_owned(),
+                name: Some(hname),
+                bytes: len,
+                mode: "blob".to_owned(),
+                file: None,
+                blob: Some([0, len]),
+                saved_marked: false,
+                mflags: None,
+                degraded: false,
+            },
+            bundle.html,
+        ));
+    }
+
+    let total_bytes: usize = bundle.html.len()
+        + bundle
+            .resources
+            .iter()
+            .map(|(_, b)| b.len())
+            .sum::<usize>();
+    let quota = mgr.session_quota_bytes();
+    if quota > 0 && (total_bytes as u64) > quota {
+        let notice = format!(
+            concat!(
+                "[Embedded HTML omitted: {total_bytes} bytes ",
+                "exceeds session staging quota ({quota} bytes)]"
+            ),
+            total_bytes = total_bytes,
+            quota = quota
+        );
+        return Ok(notice_part_result(
+            PartMeta {
+                aid: params.article_id,
+                part: params.part,
+                mime: "text/html".to_owned(),
+                name: Some(hname),
+                bytes: total_bytes,
+            },
+            notice,
+        ));
+    }
+    let Some(s) = sess else {
+        return Err((
+            RpcErrorCode::StageUnavailable,
+            "missing stage session".to_owned(),
+        ));
+    };
+    let mut pin = StagePinGuard::new(Arc::clone(mgr), s.to_owned());
+    for (rname, rbytes) in &bundle.resources {
+        let _ =
+            mgr.write_file_pinned(s, rname, rbytes, Some(&mut pin));
+    }
+    match mgr.write_file_pinned(
+        s,
+        &hname,
+        &bundle.html,
+        Some(&mut pin),
+    ) {
+        Ok(path) => Ok((
+            ArticlePartResult {
+                article_id: params.article_id,
+                part: params.part,
+                mime: "text/html".to_owned(),
+                name: Some(hname),
+                bytes: bundle.html.len(),
+                mode: "stage".to_owned(),
+                file: Some(path.to_string_lossy().into_owned()),
+                blob: None,
+                saved_marked: false,
+                mflags: None,
+                degraded: false,
+            },
+            Vec::new(),
+        )),
+        Err(err) if err.kind() == io::ErrorKind::FileTooLarge => {
+            let notice = format!(
+                concat!(
+                    "[Embedded HTML omitted: {bytes} bytes ",
+                    "exceeds staging quota]"
+                ),
+                bytes = bundle.html.len()
+            );
+            Ok(notice_part_result(
+                PartMeta {
+                    aid: params.article_id,
+                    part: params.part,
+                    mime: "text/html".to_owned(),
+                    name: Some(hname),
+                    bytes: bundle.html.len(),
+                },
+                notice,
+            ))
+        }
+        Err(err) => Err((
+            RpcErrorCode::StageWriteError,
+            format!("failed staging embedded HTML: {err}"),
         )),
     }
 }

@@ -172,6 +172,41 @@ KIND is `notice' (with UTF-8 text PAYLOAD) or `bytes' (unibyte string)."
      (t
       (cons 'bytes (or blob ""))))))
 
+(defun nnus-mime-fetch-embed-html
+    (aid part-id allow-remote on-ok &optional on-err repair-multipart)
+  "Fetch sanitized embedded HTML for AID and PART-ID asynchronously.
+ALLOW-REMOTE controls whether non-tracking remote images are permitted
+for this single fetch.  Calls ON-OK with a payload plist containing
+`:mode', `:file', `:html', `:notice', `:bytes', and `:degraded', or
+ON-ERR with the daemon error plist on failure.  Optional
+REPAIR-MULTIPART forwards broken-multipart repair."
+  (let ((params (list :article_id aid
+                      :op "embed-html"
+                      :allow_remote_images (if allow-remote t :false)
+                      :fetch t)))
+    (when (integerp part-id)
+      (setq params (plist-put params :part part-id)))
+    (when repair-multipart
+      (setq params (plist-put params :repair_multipart t)))
+    (nnus-ipc-call-async
+     "article.part" params
+     (lambda (res blob)
+       (let* ((mode (or (plist-get res :mode) "blob"))
+              (file (plist-get res :file))
+              (got (nnus-mime-reply-bytes (cons res blob)))
+              (notice-p (eq (car got) 'notice))
+              (html (unless notice-p
+                      (decode-coding-string (cdr got) 'utf-8-unix)))
+              (notice (and notice-p (cdr got))))
+         (funcall on-ok
+                  (list :mode mode
+                        :file file
+                        :html html
+                        :notice notice
+                        :bytes (or (plist-get res :bytes) 0)
+                        :degraded (eq (plist-get res :degraded) t)))))
+     on-err)))
+
 (defun nnus-mime-text-p (mime)
   "Return non-nil when MIME is normally viewable as inline text."
   (let ((m (downcase (or mime ""))))

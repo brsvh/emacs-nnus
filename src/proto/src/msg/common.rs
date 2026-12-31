@@ -252,6 +252,10 @@ pub(super) const fn default_true() -> bool {
     true
 }
 
+pub(super) const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 pub(super) fn deserialize_explicit_option<'de, D, T>(
     deserializer: D,
 ) -> Result<Option<Option<T>>, D::Error>

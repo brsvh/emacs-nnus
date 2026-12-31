@@ -19,7 +19,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::common::default_true;
+use super::common::{default_true, is_false};
 use super::view::TargetsWire;
 
 /// Wire header visibility mode for `article.get`.
@@ -320,6 +320,34 @@ pub struct ArticleGetParams {
     pub fetch: bool,
 }
 
+/// Privacy and layout metadata extracted from a `text/html` part.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct ArticleHtmlMetaWire {
+    /// True when the HTML uses rich layout (multi-column tables,
+    /// inline `cid:` images, figures/SVG, or multiple content
+    /// images) that benefits from WebKit rendering.
+    #[serde(default)]
+    pub rich: bool,
+    /// True when a sibling `text/plain` branch exists inside an
+    /// enclosing `multipart/alternative`.
+    #[serde(default)]
+    pub has_plain_alt: bool,
+    /// Count of non-tracking remote `http(s)://` image references.
+    #[serde(default)]
+    pub remote_images: u32,
+    /// Count of detected tracking pixels (`1x1`, `0x0`, or hidden).
+    #[serde(default)]
+    pub tracking_pixels: u32,
+    /// Deduplicated remote image hostnames (capped at 8).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_domains: Vec<String>,
+    /// Count of inline `cid:` image resources referenced by HTML.
+    #[serde(default)]
+    pub cid_images: u32,
+}
+
 /// Wire descriptor for one decoded article part.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArticlePartWire {
@@ -361,6 +389,14 @@ pub struct ArticlePartWire {
     /// when staged via `tmpfs` bypass.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
+    /// Optional HTML complexity and remote-image metadata for
+    /// `html-text` parts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html_meta: Option<ArticleHtmlMetaWire>,
+    /// True when the attachment payload has not been downloaded yet
+    /// (for example on lazy IMAP fetches).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub undownloaded: bool,
 }
 
 /// Thread placement metadata returned by `article.get`.
@@ -410,6 +446,10 @@ pub struct ArticleGetResult {
     /// Parsed article `Date:` Unix timestamp in seconds, if valid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub date_epoch: Option<i64>,
+    /// Stored article revision count when greater than `1` (e.g.
+    /// updated feed entries in `article_rev`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revisions: Option<u32>,
 }
 
 /// Parameters for the `article.raw` RPC.
@@ -453,6 +493,9 @@ pub enum ArticlePartOpWire {
     Pipe,
     /// Stage HTML parts and `cid:` images for external WWW browsing.
     BrowseHtml,
+    /// Return sanitized, CSP-hardened HTML (in-memory blob or
+    /// tmpfs-staged `cid:` bundle) for embedded article rendering.
+    EmbedHtml,
 }
 
 /// Output format for `article.part` save or pipe operations.
@@ -481,7 +524,7 @@ pub struct ArticlePartParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part: Option<u32>,
     /// Requested operation (`save`, `view`, `inline`, `as-type`,
-    /// `charset`, `pipe`, or `browse-html`).
+    /// `charset`, `pipe`, `browse-html`, or `embed-html`).
     pub op: ArticlePartOpWire,
     /// Destination file path when `op == "save"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -511,6 +554,10 @@ pub struct ArticlePartParams {
     /// Include RFC 5322 headers in staged HTML (`browse-html`).
     #[serde(default = "default_true")]
     pub include_headers: bool,
+    /// Permit non-tracking remote `http(s)://` images in
+    /// `embed-html` output (default `false`).
+    #[serde(default)]
+    pub allow_remote_images: bool,
     /// Optional active Summary view handle for `mark[saved]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<u64>,
@@ -540,7 +587,8 @@ pub struct ArticlePartResult {
     pub name: Option<String>,
     /// Byte length of the extracted or saved payload.
     pub bytes: usize,
-    /// Delivery mode (`"saved"`, `"stage"`, `"inband"`, `"notice"`).
+    /// Delivery mode (`"saved"`, `"stage"`, `"inband"`, `"blob"`,
+    /// `"notice"`).
     pub mode: String,
     /// Output or staged file path when `mode` is `"saved"` or
     /// `"stage"`.

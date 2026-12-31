@@ -200,15 +200,20 @@ supporting @code{html_source}, @code{view_all_parts},
 protected marks), @code{view}, @code{group_id}, @code{fetch} (default
 @code{true}).  Result: @code{article_id}, @code{state} (@code{2}
 fetched or @code{3} persistent), @code{mime_class} (8-bit mask),
-@code{headers} (ordered @code{[[name, value], ...]}), @code{parts}
-(objects with @code{id}, @code{kind}, @code{mime},
+@code{headers} (ordered @code{[[name, value], ...]}),
+@code{parts} (objects with @code{id}, @code{kind}, @code{mime},
 @code{charset_orig}, @code{name}, @code{depth}, @code{fold},
-@code{bytes}, @code{lines}, @code{w}, @code{h}, and either
+@code{bytes}, @code{lines}, @code{w}, @code{h}, optional
+@code{html_meta} with @code{rich}/@code{has_plain_alt}/
+@code{remote_images}/@code{tracking_pixels}/@code{remote_domains}/
+@code{cid_images}, optional @code{undownloaded}, and either
 @code{blob: [offset, len]} or @code{file}), @code{crypto},
 @code{thread} (@code{@{parent, root, depth@}}), @code{unread},
-@code{mflags}, @code{xref}, @code{fetched_remote}, @code{date_epoch}.
-@command{nnusd} delivers part payloads in the frame blob or via
-@file{stage/}.
+@code{mflags}, @code{xref}, @code{fetched_remote}, @code{date_epoch},
+and optional @code{revisions} (when stored revision count exceeds 1).
+Standard headers also include @code{X-Nnus-Feed-Link} and
+@code{Archived-At} when present.  @command{nnusd} delivers part
+payloads in the frame blob or via @file{stage/}.
 
 @item article.raw
 @cindex article.raw (RPC)
@@ -219,20 +224,28 @@ staged; otherwise raw bytes occupy the frame blob).
 
 @item article.part
 @cindex article.part (RPC)
-Extract, save, re-decode, pipe, or stage a MIME part or whole
-article.  Params: @code{article_id}, @code{part} (optional 1-indexed
-part ID), @code{op} (@code{"save"}, @code{"view"}, @code{"inline"},
-@code{"as-type"}, @code{"charset"}, @code{"pipe"}, or
-@code{"browse-html"}), @code{dest}, @code{append}, @code{format}
-(@code{"part"}, @code{"raw"}, @code{"body"}, or @code{"mbox"}),
-@code{mime}, @code{charset}, @code{prefer}, @code{view_all_parts},
+Extract, save, re-decode, pipe, sanitize for embedded HTML viewing, or
+stage a MIME part or whole article.  Params: @code{article_id},
+@code{part} (optional 1-indexed part ID), @code{op} (@code{"save"},
+@code{"view"}, @code{"inline"}, @code{"as-type"}, @code{"charset"},
+@code{"pipe"}, @code{"browse-html"}, or @code{"embed-html"}),
+@code{dest}, @code{append}, @code{format} (@code{"part"},
+@code{"raw"}, @code{"body"}, or @code{"mbox"}), @code{mime},
+@code{charset}, @code{prefer}, @code{view_all_parts},
 @code{repair_multipart}, @code{include_headers} (default @code{true}),
-@code{view}, @code{group_id}, @code{mark_saved} (default @code{true}),
-@code{fetch} (default @code{true}).  Result: @code{article_id},
-@code{part}, @code{mime}, @code{name}, @code{bytes}, @code{mode}
-(@code{"saved"}, @code{"stage"}, @code{"inband"}, or @code{"notice"}),
-@code{file}, @code{blob: [offset, len]}, @code{saved_marked},
-@code{mflags}, @code{degraded}.
+@code{allow_remote_images} (default @code{false}, used by
+@code{"embed-html"}), @code{view}, @code{group_id}, @code{mark_saved}
+(default @code{true}), @code{fetch} (default @code{true}).  Result:
+@code{article_id}, @code{part}, @code{mime}, @code{name},
+@code{bytes}, @code{mode} (@code{"saved"}, @code{"stage"},
+@code{"inband"}, @code{"blob"}, or @code{"notice"}), @code{file},
+@code{blob: [offset, len]}, @code{saved_marked}, @code{mflags},
+@code{degraded}.  For @code{"embed-html"}, @command{nnusd} returns
+sanitized, @acronym{CSP}-hardened @acronym{HTML} in-memory
+(@code{"blob"}) when no @code{cid:} images are present, stages
+@code{cid:} bundles under @file{stage/} (@code{"stage"}) when
+@env{XDG_RUNTIME_DIR} is available, or inlines small raster images as
+@code{data:} URIs in-memory without writing to @file{/tmp}.
 
 @item article.refer
 @cindex article.refer (RPC)

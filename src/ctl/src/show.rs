@@ -655,6 +655,8 @@ fn show_standalone(
             h: p.height,
             blob: part_blob,
             file: None,
+            html_meta: None,
+            undownloaded: false,
         });
     }
     let res = ArticleGetResult {
@@ -678,6 +680,7 @@ fn show_standalone(
         xref: Vec::new(),
         fetched_remote: false,
         date_epoch: decoded.date_epoch,
+        revisions: None,
     };
     render_article_wire(&res, &blob, out)
 }
@@ -787,6 +790,8 @@ mod tests {
                 h: None,
                 blob: Some([999, 10]),
                 file: None,
+                html_meta: None,
+                undownloaded: false,
             }],
             crypto: Vec::new(),
             thread: ArticleThreadWire {
@@ -799,6 +804,7 @@ mod tests {
             xref: Vec::new(),
             fetched_remote: false,
             date_epoch: None,
+            revisions: None,
         };
         let mut out = Vec::new();
         let err = render_article_wire(&res, b"", &mut out);

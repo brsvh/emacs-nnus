@@ -94,6 +94,18 @@ view-level `plugged`, `last_sync`, `writeback_pending`,
 `sync_oplog` flush notifications so Summary write-back counters refresh
 promptly without extra NNTP queries.
 
+*** Add embedded HTML sanitization, metadata, and revision projection.
+Extended `article.get` responses with optional per-part `html_meta`
+(`rich`, `has_plain_alt`, `remote_images`, `tracking_pixels`,
+`remote_domains`, `cid_images`), optional `undownloaded`, optional
+`revisions` (when `article_rev` contains multiple revisions), and
+`X-Nnus-Feed-Link` / `Archived-At` in standard headers.  Added the
+`"embed-html"` operation and `allow_remote_images` parameter to
+`article.part`, delivering `ammonia`-sanitized, CSP-hardened HTML
+in-memory (`mode: "blob"`) or via `tmpfs` staging for `cid:` bundles
+with small-image `data:` URI fallback when `$XDG_RUNTIME_DIR` is
+unavailable (never writing to `/tmp`).
+
 * Changes in nnus 0.3.0
 
 ** Build and testing

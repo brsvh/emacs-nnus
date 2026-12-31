@@ -309,3 +309,78 @@ fn group_list_14_cols_and_sparse_projections_roundtrip()
     assert_eq!(back, res);
     Ok(())
 }
+
+#[test]
+fn article_html_meta_revisions_and_embed_html_roundtrip()
+-> Result<(), String> {
+    let ep: ArticlePartParams = serde_json::from_str(
+        r#"{"article_id":7,"part":2,"op":"embed-html"}"#,
+    )
+    .map_err(|e| e.to_string())?;
+    assert_eq!(ep.op, ArticlePartOpWire::EmbedHtml);
+    assert!(!ep.allow_remote_images);
+
+    let ep_allow: ArticlePartParams = serde_json::from_str(concat!(
+        r#"{"article_id":7,"op":"embed-html","#,
+        r#""allow_remote_images":true}"#,
+    ))
+    .map_err(|e| e.to_string())?;
+    assert!(ep_allow.allow_remote_images);
+
+    let meta = ArticleHtmlMetaWire {
+        rich: true,
+        has_plain_alt: true,
+        remote_images: 2,
+        tracking_pixels: 1,
+        remote_domains: vec!["cdn.example.org".to_owned()],
+        cid_images: 1,
+    };
+    let part = ArticlePartWire {
+        id: 2,
+        kind: "html-text".to_owned(),
+        mime: "text/html".to_owned(),
+        charset_orig: Some("utf-8".to_owned()),
+        name: None,
+        depth: None,
+        fold: false,
+        bytes: 42,
+        lines: Some(3),
+        w: None,
+        h: None,
+        blob: Some([0, 42]),
+        file: None,
+        html_meta: Some(meta),
+        undownloaded: false,
+    };
+    let pv =
+        serde_json::to_value(&part).map_err(|e| e.to_string())?;
+    assert_eq!(pv["html_meta"]["rich"], true);
+    assert_eq!(pv["html_meta"]["remote_images"], 2);
+    assert_eq!(pv["html_meta"]["tracking_pixels"], 1);
+    assert!(pv.get("undownloaded").is_none());
+
+    let res = ArticleGetResult {
+        article_id: 7,
+        state: 2,
+        mime_class: 0x02,
+        headers: vec![[
+            "X-Nnus-Feed-Link".to_owned(),
+            "https://lwn.net/Articles/1/".to_owned(),
+        ]],
+        parts: vec![part],
+        crypto: Vec::new(),
+        thread: ArticleThreadWire::default(),
+        unread: None,
+        mflags: None,
+        xref: Vec::new(),
+        fetched_remote: false,
+        date_epoch: None,
+        revisions: Some(3),
+    };
+    let rv = serde_json::to_value(&res).map_err(|e| e.to_string())?;
+    assert_eq!(rv["revisions"], 3);
+    let back: ArticleGetResult =
+        serde_json::from_value(rv).map_err(|e| e.to_string())?;
+    assert_eq!(back, res);
+    Ok(())
+}

@@ -13,9 +13,18 @@
 // You should have received a copy of the GNU General Public License
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
-//! HTML sanitization (`ammonia`) and plain-text rendering.
+//! HTML sanitization (`ammonia`), complexity analysis, and
+//! plain-text or embedded rendering.
+
+mod embed;
 
 use std::collections::HashSet;
+
+pub(crate) use embed::encode_base64;
+pub use embed::{
+    EmbedHtmlOutput, HtmlAnalysis, analyze_html_part,
+    sanitize_html_embed,
+};
 
 use crate::charset::normalize_lf;
 use crate::error::MimeError;

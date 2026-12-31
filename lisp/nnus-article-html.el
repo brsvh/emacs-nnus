@@ -708,7 +708,8 @@ the entry plist or nil when `xwidget-webkit' is unavailable."
              (buffer-undo-list t)
              (init-w (max 200 (or width-px 640)))
              (init-h (max 120 (min 360 (or max-h-px 360))))
-             (xw (xwidget-insert pos 'webkit "nnus-html" init-w init-h))
+             (xw (save-excursion
+                   (xwidget-insert pos 'webkit "nnus-html" init-w init-h)))
              (entry (list :xwidget xw
                           :buffer buffer
                           :part-id (plist-get opts :part-id)

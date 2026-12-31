@@ -731,8 +731,8 @@ all headers returned by @command{nnusd}.  Invalid entries signal
 @code{user-error} via @code{:set}.
 
 Default: @code{("From" "To" "Cc" "Newsgroups" "Reply-To" "Followup-To"
-"Mail-Followup-To" "Subject" "Date" "X-Nnus-Feed-Link")}.  Type: list
-of strings.  Group: @code{nnus-article}.
+"Mail-Followup-To" "Subject" "Date" "X-Nnus-Feed-Link" "Archived-At")}.
+Type: list of strings.  Group: @code{nnus-article}.
 @end defopt
 
 @defopt nnus-article-xwidget-max-height-ratio

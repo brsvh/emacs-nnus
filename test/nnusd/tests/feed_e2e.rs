@@ -181,6 +181,18 @@ fn daemon_feed_add_poll_revisions_ssrf_sanitize_and_search()
     let (art, blob) = cli
         .call_with_blob("article.get", json!({"article_id": aid1}))?;
     assert_eq!(art["parts"][0]["kind"].as_str(), Some("html-text"));
+    assert!(art["revisions"].is_null());
+    assert!(
+        art["headers"].as_array().is_some_and(|hdrs| hdrs
+            .iter()
+            .any(|h| {
+                h[0].as_str() == Some("X-Nnus-Feed-Link")
+                    && h[1].as_str()
+                        == Some("https://example.org/posts/1")
+            })),
+        "missing X-Nnus-Feed-Link in standard headers: {}",
+        art["headers"]
+    );
     let rendered = String::from_utf8_lossy(&blob);
     assert!(
         rendered.contains("FeedNeedleAlpha_771"),
@@ -256,6 +268,11 @@ fn daemon_feed_add_poll_revisions_ssrf_sanitize_and_search()
         .ok_or("missing atom feed group")?;
     // item-1 stayed Read, item-2 retained unread, item-3 new unread
     assert_eq!(atom_row.unread, 2);
+
+    // article.get on revised aid1 projects `revisions: 2`.
+    let (art_rev, _) = cli
+        .call_with_blob("article.get", json!({"article_id": aid1}))?;
+    assert_eq!(art_rev["revisions"].as_u64(), Some(2));
 
     // Reopen feed view to verify revisions `[count, unseen]` and
     // updated timestamp projection on edited item-1.

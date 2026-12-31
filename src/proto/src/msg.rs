@@ -32,12 +32,13 @@ mod tests;
 pub use article::{
     ArticleCopyParams, ArticleCopyResult, ArticleDeleteParams,
     ArticleDeleteResult, ArticleGetParams, ArticleGetResult,
-    ArticleHeadersWire, ArticleMoveParams, ArticleMoveResult,
-    ArticlePartOpWire, ArticlePartParams, ArticlePartResult,
-    ArticlePartWire, ArticleRawParams, ArticleRawResult,
-    ArticleReferModeWire, ArticleReferParams, ArticleReferResult,
-    ArticleSaveFormatWire, ArticleThreadWire, ArticleWashWire,
-    WashDateModeWire, WashHeaderFoldWire, WashQuoteHideWire,
+    ArticleHeadersWire, ArticleHtmlMetaWire, ArticleMoveParams,
+    ArticleMoveResult, ArticlePartOpWire, ArticlePartParams,
+    ArticlePartResult, ArticlePartWire, ArticleRawParams,
+    ArticleRawResult, ArticleReferModeWire, ArticleReferParams,
+    ArticleReferResult, ArticleSaveFormatWire, ArticleThreadWire,
+    ArticleWashWire, WashDateModeWire, WashHeaderFoldWire,
+    WashQuoteHideWire,
 };
 pub use common::{
     ErrorBody, ErrorEnvelope, EventEnvelope, RequestEnvelope,
