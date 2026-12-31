@@ -29,6 +29,14 @@ let
     zstd
     ;
 
+  buildAuxFiles = fileset.fileFilter (
+    file: file.hasExt "sh" || file.hasExt "el" || file.hasExt "txt"
+  ) (projectRoot + /build-aux);
+
+  docSourceFiles = fileset.fileFilter (
+    file: file.hasExt "texi" || file.hasExt "1" || file.hasExt "5"
+  ) (projectRoot + /doc);
+
   autotoolsSrc = fileset.toSource {
     fileset = fileset.unions [
       (projectRoot + /COPYING)
@@ -38,36 +46,9 @@ let
       (projectRoot + /NEWS)
       (projectRoot + /README)
       (projectRoot + /autogen.sh)
-      (projectRoot + /build-aux/check-crate-dag.sh)
-      (projectRoot + /build-aux/check-doc-sync.el)
-      (projectRoot + /build-aux/check-doc-sync.sh)
-      (projectRoot + /build-aux/check-elisp-docs.el)
-      (projectRoot + /build-aux/check-elisp-privacy.el)
-      (projectRoot + /build-aux/check-elisp.el)
-      (projectRoot + /build-aux/check-extra-dist.sh)
-      (projectRoot + /build-aux/check-frame-latency.el)
-      (projectRoot + /build-aux/check-no-gnus.sh)
-      (projectRoot + /build-aux/check-rustdoc.sh)
-      (projectRoot + /build-aux/run-e2e.sh)
+      buildAuxFiles
       (projectRoot + /configure.ac)
-      (projectRoot + /doc/agent-search.texi)
-      (projectRoot + /doc/commands-ref.texi)
-      (projectRoot + /doc/config-ref.texi)
-      (projectRoot + /doc/daemon-ctl.texi)
-      (projectRoot + /doc/fdl.texi)
-      (projectRoot + /doc/formats-ref.texi)
-      (projectRoot + /doc/group-topic.texi)
-      (projectRoot + /doc/ipc-ref.texi)
-      (projectRoot + /doc/keymaps-ref.texi)
-      (projectRoot + /doc/nnus-config.5)
-      (projectRoot + /doc/nnus.texi)
-      (projectRoot + /doc/nnusctl.1)
-      (projectRoot + /doc/nnusd.1)
-      (projectRoot + /doc/options-faces-ref.texi)
-      (projectRoot + /doc/overview.texi)
-      (projectRoot + /doc/protocols-behavior.texi)
-      (projectRoot + /doc/quickstart.texi)
-      (projectRoot + /doc/summary-article.texi)
+      docSourceFiles
       (projectRoot + /etc)
       (projectRoot + /lisp)
       (projectRoot + /src)
@@ -91,36 +72,9 @@ let
       (projectRoot + /NEWS)
       (projectRoot + /README)
       (projectRoot + /autogen.sh)
-      (projectRoot + /build-aux/check-crate-dag.sh)
-      (projectRoot + /build-aux/check-doc-sync.el)
-      (projectRoot + /build-aux/check-doc-sync.sh)
-      (projectRoot + /build-aux/check-elisp-docs.el)
-      (projectRoot + /build-aux/check-elisp-privacy.el)
-      (projectRoot + /build-aux/check-elisp.el)
-      (projectRoot + /build-aux/check-extra-dist.sh)
-      (projectRoot + /build-aux/check-frame-latency.el)
-      (projectRoot + /build-aux/check-no-gnus.sh)
-      (projectRoot + /build-aux/check-rustdoc.sh)
-      (projectRoot + /build-aux/run-e2e.sh)
+      buildAuxFiles
       (projectRoot + /configure.ac)
-      (projectRoot + /doc/agent-search.texi)
-      (projectRoot + /doc/commands-ref.texi)
-      (projectRoot + /doc/config-ref.texi)
-      (projectRoot + /doc/daemon-ctl.texi)
-      (projectRoot + /doc/fdl.texi)
-      (projectRoot + /doc/formats-ref.texi)
-      (projectRoot + /doc/group-topic.texi)
-      (projectRoot + /doc/ipc-ref.texi)
-      (projectRoot + /doc/keymaps-ref.texi)
-      (projectRoot + /doc/nnus-config.5)
-      (projectRoot + /doc/nnus.texi)
-      (projectRoot + /doc/nnusctl.1)
-      (projectRoot + /doc/nnusd.1)
-      (projectRoot + /doc/options-faces-ref.texi)
-      (projectRoot + /doc/overview.texi)
-      (projectRoot + /doc/protocols-behavior.texi)
-      (projectRoot + /doc/quickstart.texi)
-      (projectRoot + /doc/summary-article.texi)
+      docSourceFiles
       (projectRoot + /etc)
       (projectRoot + /flake.lock)
       (projectRoot + /flake.nix)
@@ -147,6 +101,25 @@ in
     doCheck = true;
 
     installPhase = ''
+      stage="$TMPDIR/nnus-destdir-smoke"
+      rm -rf "$stage"
+      make install DESTDIR="$stage"
+      "$stage$prefix/bin/nnusd" --version
+      "$stage$prefix/bin/nnusctl" --version
+      "$stage$prefix/bin/nnusctl" config check \
+        --config etc/config.toml.example --json >/dev/null
+      "${emacs}/bin/emacs" --batch -Q \
+        --eval "(progn
+          (require 'info)
+          (info \"$stage$prefix/share/info/nnus.info\")
+          (Info-goto-node \"Top\"))"
+      make uninstall DESTDIR="$stage"
+      remaining="$(find "$stage" -type f ! -name dir)"
+      if [ -n "$remaining" ]; then
+        echo "uninstall left orphaned files:" >&2
+        printf '%s\n' "$remaining" >&2
+        exit 1
+      fi
       mkdir -p "$out"
     '';
 
@@ -179,6 +152,25 @@ in
     src = autotoolsSrc;
   };
 
+  emacs-nnus-smoke =
+    runCommand "nnus-emacs-package-smoke"
+      {
+        nativeBuildInputs = [
+          (emacsPackages.emacsWithPackages (epkgs: [
+            epkgs.nnus
+          ]))
+        ];
+      }
+      ''
+        emacs --batch -Q \
+          --eval "(progn
+            (require 'nnus)
+            (require 'info)
+            (info \"nnus\")
+            (Info-goto-node \"Top\"))"
+        mkdir -p "$out"
+      '';
+
   lint = runCommand "nnus-lint" { } ''
     work="$(mktemp -d)"
     trap 'rm -rf "$work"' EXIT
@@ -190,14 +182,8 @@ in
       cd "$work"
       ${getExe formatter} --fail-on-change
       ${getExe editorconfig-checker} -exclude '^\.editorconfig$'
-      ${getExe shellcheck} \
-        autogen.sh \
-        build-aux/check-crate-dag.sh \
-        build-aux/check-doc-sync.sh \
-        build-aux/check-extra-dist.sh \
-        build-aux/check-no-gnus.sh \
-        build-aux/check-rustdoc.sh \
-        build-aux/run-e2e.sh
+      find build-aux -maxdepth 1 -name '*.sh' -print0 \
+        | xargs -0 ${getExe shellcheck} autogen.sh
     )
 
     mkdir -p "$out"

@@ -73,5 +73,26 @@ AS_IF([test "x$TEXTUI_DIR" != "x"],
 AC_SUBST([TEXTUI_DIR])
 AC_SUBST([EMACS_TEXTUI_FLAG])
 
+AC_MSG_CHECKING([for yibie/textui >= 0.9.0])
+AS_IF([
+    "$EMACS" --batch -Q $EMACS_TEXTUI_FLAG \
+    --eval '(progn
+    (require '\''textui)
+    (require '\''lisp-mnt)
+    (let* ((f (or (locate-library "textui.el")
+    (locate-library "textui.el.gz")))
+    (ver (and f (with-temp-buffer
+    (insert-file-contents f)
+    (or (lm-header "package-version")
+    (lm-version))))))
+    (kill-emacs (if (and ver (version<= "0.9.0" ver)) 0 1))))' \
+    >/dev/null 2>&1
+  ],
+  [AC_MSG_RESULT([yes])],
+  [AC_MSG_RESULT([no])
+    AC_MSG_ERROR([yibie/textui >= 0.9.0 is required;
+      pass --with-textui=DIR (and DISTCHECK_CONFIGURE_FLAGS="--with-textui=DIR"
+      for distcheck)])])
+
 AC_CONFIG_FILES([Makefile])
 AC_OUTPUT

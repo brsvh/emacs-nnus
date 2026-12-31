@@ -181,24 +181,14 @@
           cargoManifest = importTOML (projectRoot + /Cargo.toml);
           version = cargoManifest.workspace.package.version;
 
+          docTexiFiles = fileset.fileFilter (file: file.hasExt "texi") (
+            projectRoot + /doc
+          );
+
           src = fileset.toSource {
             fileset = fileset.unions [
               (projectRoot + /NEWS)
-              (projectRoot + /doc/agent-search.texi)
-              (projectRoot + /doc/commands-ref.texi)
-              (projectRoot + /doc/config-ref.texi)
-              (projectRoot + /doc/daemon-ctl.texi)
-              (projectRoot + /doc/fdl.texi)
-              (projectRoot + /doc/formats-ref.texi)
-              (projectRoot + /doc/group-topic.texi)
-              (projectRoot + /doc/ipc-ref.texi)
-              (projectRoot + /doc/keymaps-ref.texi)
-              (projectRoot + /doc/nnus.texi)
-              (projectRoot + /doc/options-faces-ref.texi)
-              (projectRoot + /doc/overview.texi)
-              (projectRoot + /doc/protocols-behavior.texi)
-              (projectRoot + /doc/quickstart.texi)
-              (projectRoot + /doc/summary-article.texi)
+              docTexiFiles
               (projectRoot + /lisp)
             ];
 

@@ -10,8 +10,12 @@ fi
 
 FORBIDDEN='gnus(-[^)"[:space:]]*)?|message'
 FORBIDDEN="${FORBIDDEN}|mml([0-9]+|-[^)\"[:space:]]*)?"
-FORBIDDEN="${FORBIDDEN}|mm-[^)\"[:space:]]*|nntp|nnimap|nnmail"
-FORBIDDEN="${FORBIDDEN}|mail-source|pop3|smtpmail"
+FORBIDDEN="${FORBIDDEN}|mm-[^)\"[:space:]]*"
+FORBIDDEN="${FORBIDDEN}|nntp|nnimap|nnmail(dir)?|nnml|nnfolder"
+FORBIDDEN="${FORBIDDEN}|nnmbox|nnmh|nnbabyl|nndoc|nndraft|nnrss"
+FORBIDDEN="${FORBIDDEN}|nnselect|nnspool|nnvirtual|nnweb|nnagent"
+FORBIDDEN="${FORBIDDEN}|nnir|nnoo|nnheader|mail-source|pop3"
+FORBIDDEN="${FORBIDDEN}|smtpmail|spam"
 P_REQ="\((require|autoload)[[:space:]]+'(${FORBIDDEN})([)[:space:]]|\$)"
 P_AUTO="\(autoload[[:space:]]+'[^)[:space:]]+[[:space:]]+"
 P_AUTO="${P_AUTO}\"(${FORBIDDEN})(\.elc?)?\""

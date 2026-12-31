@@ -49,7 +49,9 @@ ELISP_CHECK_FILES = \
 	build-aux/check-doc-sync.el \
 	build-aux/check-elisp.el \
 	build-aux/check-elisp-docs.el \
+	build-aux/check-elisp-lsloc.el \
 	build-aux/check-elisp-privacy.el \
+	build-aux/check-elisp-style.el \
 	build-aux/check-frame-latency.el \
 	test/nnus/run-tests.el \
 	test/nnus/nnus-test-helpers.el \
@@ -111,11 +113,15 @@ EXTRA_DIST = \
 	build-aux/check-doc-sync.sh \
 	build-aux/check-elisp.el \
 	build-aux/check-elisp-docs.el \
+	build-aux/check-elisp-lsloc.el \
 	build-aux/check-elisp-privacy.el \
+	build-aux/check-elisp-style.el \
 	build-aux/check-extra-dist.sh \
 	build-aux/check-frame-latency.el \
+	build-aux/check-lsloc.sh \
 	build-aux/check-no-gnus.sh \
 	build-aux/check-rustdoc.sh \
+	build-aux/rust-fn-lsloc-waivers.txt \
 	build-aux/run-e2e.sh \
 	src/core/Cargo.toml \
 	src/core/src/auth.rs \
@@ -509,8 +515,6 @@ EXTRA_DIST = \
 	check-e2e \
 	check-e2e-full \
 	check-engine \
-	check-live \
-	check-live-external \
 	check-local \
 	check-nnus \
 	check-nnusctl \
@@ -522,6 +526,7 @@ EXTRA_DIST = \
 	elisp-check \
 	gnus-check \
 	install-exec-local \
+	lsloc-check \
 	rust-build \
 	rust-check \
 	uninstall-local
@@ -568,6 +573,10 @@ gnus-check:
 	$(SHELL) "$(srcdir)/build-aux/check-no-gnus.sh" \
 		"$(srcdir)/lisp" "$(srcdir)/test/nnus" "$(srcdir)/test/bench"
 
+lsloc-check:
+	EMACS="$(EMACS)" \
+		$(SHELL) "$(srcdir)/build-aux/check-lsloc.sh" "$(srcdir)"
+
 elisp-check: rust-build
 	@for f in $(ELISP_CHECK_FILES); do \
 		$(EMACS) --batch -Q -L "$(srcdir)/lisp" -L "$(srcdir)/test/nnus" \
@@ -579,7 +588,10 @@ elisp-check: rust-build
 		-l "$(srcdir)/build-aux/check-elisp-docs.el" "$(srcdir)/lisp"
 	$(EMACS) --batch -Q \
 		-l "$(srcdir)/build-aux/check-elisp-privacy.el" \
-		-- --max-cross-pairs 0 --max-cycles 0 "$(srcdir)/lisp"
+		-- --max-cross-pairs 0 --max-cycles 0 --max-peer-handoffs 3 \
+		"$(srcdir)/lisp"
+	$(EMACS) --batch -Q \
+		-l "$(srcdir)/build-aux/check-elisp-style.el" "$(srcdir)/lisp"
 	NNUSCTL_BIN="$(CARGO_BIN_DIR)/nnusctl" \
 	NNUSD_BIN="$(CARGO_BIN_DIR)/nnusd" \
 	$(EMACS) --batch -Q -L "$(srcdir)/lisp" $(EMACS_TEXTUI_FLAG) \
@@ -602,7 +614,8 @@ check-nnusctl: rust-build
 
 check-nnus: elisp-check
 
-check-local: dag-check dist-check doc-check rust-check gnus-check elisp-check
+check-local: dag-check dist-check doc-check lsloc-check \
+	rust-check gnus-check elisp-check
 
 check-e2e: rust-build
 	CARGO="$(CARGO)" EMACS="$(EMACS)" TEXTUI_DIR="$(TEXTUI_DIR)" \
@@ -613,38 +626,6 @@ check-e2e-full: rust-build
 	CARGO="$(CARGO)" EMACS="$(EMACS)" TEXTUI_DIR="$(TEXTUI_DIR)" \
 		$(SHELL) "$(srcdir)/build-aux/run-e2e.sh" --tier2 \
 		--srcdir "$(srcdir)" --builddir "$(abs_top_builddir)"
-
-check-live:
-	$(CARGO) test $(CARGO_COMMON_FLAGS) $(CARGO_PROFILE_FLAG) \
-		-p nnus-engine-tests --test nntp_overview --test nntp_bodies \
-		-- --ignored
-	@dovecot_imap="$${NNUS_DOVECOT_IMAP:-}"; \
-	if [ -z "$$dovecot_imap" ] && command -v doveadm >/dev/null 2>&1; then \
-		da="$$(command -v doveadm)"; \
-		cand="$$(dirname "$$(dirname "$$da")")/libexec/dovecot/imap"; \
-		[ -x "$$cand" ] && dovecot_imap="$$cand"; \
-	fi; \
-	if [ -z "$$dovecot_imap" ]; then \
-		for cand in /nix/store/*-dovecot-*/libexec/dovecot/imap; do \
-			[ -x "$$cand" ] && dovecot_imap="$$cand" && break; \
-		done; \
-	fi; \
-	if [ -n "$$dovecot_imap" ]; then \
-		NNUS_DOVECOT_IMAP="$$dovecot_imap" \
-		$(CARGO) test $(CARGO_COMMON_FLAGS) $(CARGO_PROFILE_FLAG) \
-		-p nnus-engine-tests --test imap_dovecot_live \
-		-- --ignored --nocapture; \
-	else \
-		echo "check-live: Dovecot imap not found (set NNUS_DOVECOT_IMAP)" >&2; \
-		exit 1; \
-	fi
-
-check-live-external: rust-build
-	NNUS_LIVE_EXTERNAL=1 \
-	NNUSCTL_BIN="$(CARGO_BIN_DIR)/nnusctl" \
-	$(CARGO) test $(CARGO_COMMON_FLAGS) $(CARGO_PROFILE_FLAG) \
-	-p nnus-engine-tests --test nntp_external_live \
-	-- --ignored --nocapture
 
 bench-rust:
 	$(MKDIR_P) "$(abs_top_builddir)/bench-results"
