@@ -191,10 +191,17 @@ fn summarize_group_params(
 ) -> Option<String> {
     let obj = params_obj?;
     let mut parts: Vec<String> = Vec::new();
-    if obj.get("strict_refs").and_then(serde_json::Value::as_bool)
-        == Some(true)
+    if obj
+        .get("subject_fallback")
+        .and_then(serde_json::Value::as_bool)
+        == Some(false)
     {
         parts.push("[strict-refs]".to_owned());
+    }
+    if obj.get("visible").and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        parts.push("[pinned]".to_owned());
     }
     if obj.get("read_only").and_then(serde_json::Value::as_bool)
         == Some(true)
@@ -871,7 +878,10 @@ mod tests {
             .map_err(|e| e.to_string())?;
         w.set_group_params(
             inbox,
-            Some(r#"{"special_use":"\\Inbox","strict_refs":true}"#),
+            Some(concat!(
+                r#"{"special_use":"\\Inbox","#,
+                r#""subject_fallback":false,"visible":true}"#,
+            )),
         )
         .map_err(|e| e.to_string())?;
 
@@ -1075,7 +1085,7 @@ mod tests {
         assert_eq!(imap_d.agent_category.as_deref(), Some("work"));
         assert_eq!(
             imap_d.params_summary.as_deref(),
-            Some("[strict-refs]")
+            Some("[strict-refs] [pinned]")
         );
         assert_eq!(imap_d.body_storage.as_deref(), Some("nnpk"));
 

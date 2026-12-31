@@ -3502,7 +3502,10 @@ fn group_wire_projection_and_maildir_bytes_skip_article_scan()
         .map_err(|e| e.to_string())?;
     w.set_group_params(
         inbox,
-        Some(r#"{"special_use":"\\Inbox","strict_refs":true}"#),
+        Some(concat!(
+            r#"{"special_use":"\\Inbox","#,
+            r#""subject_fallback":false,"visible":true}"#,
+        )),
     )
     .map_err(|e| e.to_string())?;
 

@@ -1445,7 +1445,10 @@ async fn group_list_14_cols_and_sparse_projections_e2e()
             .map_err(|e| e.to_string())?;
         w.set_group_params(
             inbox,
-            Some(r#"{"special_use":"\\Inbox","strict_refs":true}"#),
+            Some(concat!(
+                r#"{"special_use":"\\Inbox","#,
+                r#""subject_fallback":false,"visible":true}"#,
+            )),
         )
         .map_err(|e| e.to_string())?;
         let feed_sid = w
@@ -1551,6 +1554,14 @@ async fn group_list_14_cols_and_sparse_projections_e2e()
     let gl2 =
         rpc("group.list", r#"{"max_level":5,"with_detail":true}"#)?;
     let rows2 = gl2["rows"].as_array().ok_or("missing rows2")?;
+    let imap_i2 = rows2
+        .iter()
+        .position(|r| r[11] == "fastmail" && r[5] == "INBOX")
+        .ok_or("fastmail INBOX missing in detail")?;
+    assert_eq!(
+        gl2["detail"][imap_i2]["params_summary"],
+        "[strict-refs] [pinned]"
+    );
     let md_i = rows2
         .iter()
         .position(|r| r[11] == "work-md" && r[5] == "INBOX")

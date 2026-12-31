@@ -436,12 +436,17 @@
                      :graphic-p nil
                      :gstyle 'ascii
                      :process-marks pmarks)))
-         (txt (plist-get res :text)))
-    ;; Topic rollup shows error `!1', process `#1', ticked `!2', `1g'.
+         (txt (plist-get res :text))
+         (top-span (car (plist-get res :spans))))
+    ;; Topic rollup shows `!1', `#1', ticked `! 2', and `1g'.
     (should (string-match-p "!1" txt))
     (should (string-match-p "#1" txt))
-    (should (string-match-p "!2" txt))
+    (should (string-match-p "! 2" txt))
     (should (string-match-p "1g" txt))
+    ;; Topic chevron reserves 2ch icon + 1ch gap (`align-to 5').
+    (should (equal (get-text-property
+                    (1- (aref top-span 5)) 'display txt)
+                   '(space :align-to 5)))
     ;; Deep topic (depth 4) and deep group (depth 5) compress indent.
     (should (string-match-p "\\.\\.[[]4] " txt))
     (should (string-match-p "\\.\\.[[]5] " txt))))
