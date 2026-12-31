@@ -162,8 +162,11 @@ in
         ];
       }
       ''
-        emacs --batch -Q \
+        HOME="$TMPDIR" emacs --batch -q \
           --eval "(progn
+            (package-initialize)
+            (unless (memq 'nnus package-activated-list)
+              (error \"nnus package was not activated\"))
             (require 'nnus)
             (require 'info)
             (info \"nnus\")

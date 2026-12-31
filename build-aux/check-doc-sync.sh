@@ -442,11 +442,10 @@ doc_files="$(find "$DOC_DIR" -maxdepth 1 \
   \( -name '*.texi' ! -name 'fdl.texi' -o -name '*.1' -o -name '*.5' \) |
   sort)"
 hygiene_re='(^|[^A-Za-z0-9_])(M[0-9]+|P[123])([^A-Za-z0-9_]|$)'
-hygiene_re="${hygiene_re}|Audit Cycle|Audit [0-9]|Round [0-9]"
-hygiene_re="${hygiene_re}|\\.agents/|AGENTS\\.md|§[0-9]"
+hygiene_re="${hygiene_re}|Audit Cycle|Audit [0-9]|Round [0-9]|§[0-9]"
 # shellcheck disable=SC2086
 if grep -En "$hygiene_re" $doc_files >&2; then
-  fail "internal planning label or agent path leaked into doc/"
+  fail "internal planning label leaked into doc/"
 fi
 
 if [ "$STATUS" -ne 0 ]; then

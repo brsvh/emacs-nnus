@@ -210,40 +210,44 @@ the Emacs buffer."
       (when (and open-pos close-pos
                  (<= open-pos pt) (<= pt close-pos))
         (let* ((raw (buffer-substring-no-properties open-pos close-pos))
-               (joined (replace-regexp-in-string "\r?\n" "" raw)))
+               (joined (replace-regexp-in-string
+                        "\r?\n[ \t]*\\(?:[│|>][ \t]*\\)*" "" raw)))
           (when (string-match-p
                  "\\`<[^ \t\n\r<>@]+@[^ \t\n\r<>@]+>\\'" joined)
             joined))))))
 
 (defun nnus-article--message-id-at-point ()
   "Extract a `<id@host>' or `news:id@host' reference on the current line."
-  (let* ((bol (line-beginning-position))
-         (eol (line-end-position))
-         (pt (point))
-         (rx (concat
-              "\\(?:<\\([^ \t\n\r<>@]+@[^ \t\n\r<>@]+\\)>\\|"
-              "\\b[Nn][Ee][Ww][Ss]:"
-              "\\([^ \t\n\r<>@]+@[^ \t\n\r<>@]+\\)\\)"))
-         (best nil)
-         (best-dist most-positive-fixnum))
-    (save-excursion
-      (goto-char bol)
-      (while (re-search-forward rx eol t)
-        (let* ((mbeg (match-beginning 0))
-               (mend (match-end 0))
-               (m1 (match-string-no-properties 1))
-               (m2 (match-string-no-properties 2))
-               (id (or m1
-                       (and m2
-                            (string-trim-right m2 "[.,;:!?)\"']+"))))
-               (dist (cond
-                      ((and (<= mbeg pt) (<= pt mend)) 0)
-                      ((>= mbeg pt) (- mbeg pt))
-                      (t (+ 100000 (- pt mend))))))
-          (when (and id (< dist best-dist))
-            (setq best (concat "<" id ">")
-                  best-dist dist)))))
-    (or best (nnus-article--wrapped-message-id-at-point))))
+  (or (when-let* ((btn (button-at (point)))
+                  (mid (button-get btn 'nnus-mid)))
+        (and (stringp mid) (not (string-empty-p mid)) mid))
+      (let* ((bol (line-beginning-position))
+             (eol (line-end-position))
+             (pt (point))
+             (rx (concat
+                  "\\(?:<\\([^ \t\n\r<>@]+@[^ \t\n\r<>@]+\\)>\\|"
+                  "\\b[Nn][Ee][Ww][Ss]:"
+                  "\\([^ \t\n\r<>@]+@[^ \t\n\r<>@]+\\)\\)"))
+             (best nil)
+             (best-dist most-positive-fixnum))
+        (save-excursion
+          (goto-char bol)
+          (while (re-search-forward rx eol t)
+            (let* ((mbeg (match-beginning 0))
+                   (mend (match-end 0))
+                   (m1 (match-string-no-properties 1))
+                   (m2 (match-string-no-properties 2))
+                   (id (or m1
+                           (and m2
+                                (string-trim-right m2 "[.,;:!?)\"']+"))))
+                   (dist (cond
+                          ((and (<= mbeg pt) (<= pt mend)) 0)
+                          ((>= mbeg pt) (- mbeg pt))
+                          (t (+ 100000 (- pt mend))))))
+              (when (and id (< dist best-dist))
+                (setq best (concat "<" id ">")
+                      best-dist dist)))))
+        (or best (nnus-article--wrapped-message-id-at-point)))))
 
 (defun nnus-article--refer-mid (mid)
   "Refer to Message-ID MID via the paired Summary buffer."

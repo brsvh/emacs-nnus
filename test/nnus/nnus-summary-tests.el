@@ -1903,5 +1903,44 @@
           (nnus-test-stop-daemon daemon)
           (ignore-errors (delete-directory dir t)))))))
 
+(ert-deftest nnus-summary-scroll-down-snap-change-repaints-meta-p ()
+  "Verify downward scroll repaints retained rows when snapshot advances."
+  (with-temp-buffer
+    (nnus-summary-mode)
+    (let* ((nnus-ui-use-header-line t)
+           (nnus-summary-layout-mode 'threaded)
+           (nnus-summary-snap 1)
+           (rows
+            (vector
+             [100 0 0 1 1700000000 10 "Alice" "Thread 0" 0 0 512 0]
+             [101 0 0 1 1700000001 10 "Bob" "Thread 1" 0 0 512 0]
+             [102 0 0 1 1700000002 10 "Cara" "Thread 2" 0 0 512 0]
+             [103 0 0 1 1700000003 10 "Dan" "Thread 3" 0 0 512 0]
+             [104 0 0 1 1700000004 10 "Eve" "Thread 4" 0 0 512 0]
+             [105 0 0 1 1700000005 10 "Fay" "Thread 5" 0 0 512 0]
+             [106 0 0 1 1700000006 10 "Gus" "Thread 6" 0 0 512 0]))
+           (tmeta1 (vector [1 1 0] [1 1 0] [3 5 0] [1 1 0]
+                           [1 1 0] [1 1 0] [1 1 0]))
+           (tmeta2 (vector [1 1 0] [1 1 0] [0 5 0] [1 1 0]
+                           [1 1 0] [1 1 0] [1 1 0]))
+           (slice1 (list :total 7 :start 0 :rows rows
+                         :thread-meta tmeta1))
+           (slice2 (list :total 7 :start 0 :rows rows
+                         :thread-meta tmeta2)))
+      (textui-open (buffer-name)
+                   (lambda (_w)
+                     (list (list :type 'nnus-summary-rows))))
+      (set-window-buffer (selected-window) (current-buffer))
+      (setq-local textui--last-width
+                  (max 0 (1- (window-body-width (selected-window)))))
+      (nnus-summary-apply-slice slice1 0 12 0)
+      (should (string-match-p "3/5" (buffer-string)))
+      ;; Snapshot advances and row 2's unread count changes 3/5 -> 0/5
+      ;; concurrently with a 1-row downward scroll.
+      (setq nnus-summary-snap 2)
+      (nnus-summary-apply-slice slice2 1 12 1)
+      (should (string-match-p "0/5" (buffer-string)))
+      (should-not (string-match-p "3/5" (buffer-string))))))
+
 (provide 'nnus-summary-tests)
 ;;; nnus-summary-tests.el ends here

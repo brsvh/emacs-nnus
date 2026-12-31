@@ -2329,5 +2329,26 @@
             (nnus-test-stop-daemon daemon)
             (ignore-errors (delete-directory dir t))))))))
 
+(ert-deftest nnus-article-refer-wrapped-margin-mid-p ()
+  "Verify `nnus-article-refer-article' reconstructs wrapped `<id@host>'."
+  (let ((captured nil))
+    (with-temp-buffer
+      (cl-letf (((symbol-function 'nnus-article-summary-buffer)
+                 (lambda () (current-buffer)))
+                ((symbol-function 'nnus-summary-refer-article)
+                 (lambda (mid) (setq captured mid))))
+        (insert "  Body citing <ref-cited\n  @example.test> inline.\n")
+        (goto-char (point-min))
+        (should (search-forward "ref-cited" nil t))
+        (nnus-article-refer-article)
+        (should (equal captured "<ref-cited@example.test>"))
+        (erase-buffer)
+        (setq captured nil)
+        (insert "  │ Quoted <ref-quoted\n  │ @example.test> here.\n")
+        (goto-char (point-min))
+        (should (search-forward "ref-quoted" nil t))
+        (nnus-article-refer-article)
+        (should (equal captured "<ref-quoted@example.test>"))))))
+
 (provide 'nnus-article-tests)
 ;;; nnus-article-tests.el ends here

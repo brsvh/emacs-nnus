@@ -16,7 +16,8 @@
 //! Integration tests: batch `ARTICLE` body checkout, crosspost
 //! deduplication, disconnect/resume zero-duplicate frames, `430`
 //! 30-day `remote_absent` cooldown, `provisional_parent` referral
-//! override, CLI commands, and opt-in live `:1119` bench.
+//! override, CLI commands, and opt-in `NNUS_LIVE_NNTP_ENDPOINT`
+//! read-only benchmark.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;

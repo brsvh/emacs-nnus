@@ -14,7 +14,7 @@
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Integration fault-injection tests against `mock_nntp` and
-//! opt-in live `:1119` read-only audit E2E test.
+//! opt-in `NNUS_LIVE_NNTP_ENDPOINT` read-only audit E2E test.
 
 use std::collections::BTreeMap;
 use std::fs;

@@ -57,7 +57,11 @@
           (nnus-summary-s-row-spans st) (plist-get rendered :row-spans)
           (nnus-summary-s-leading-w st) (plist-get rendered :leading-w)
           (nnus-summary-s-banner-lines st)
-          (or (plist-get rendered :banner-lines) 0))
+          (or (plist-get rendered :banner-lines) 0)
+          (nnus-summary-s-rendered-snap st) nnus-summary-snap
+          (nnus-summary-s-rendered-active-aid st)
+          nnus-summary-current-article
+          (nnus-summary-s-rendered-layout st) nnus-summary-layout-mode)
     (plist-get rendered :text)))
 
 (defun nnus-summary-viewport--paint-rows (widget from to)
@@ -791,6 +795,13 @@ Returns non-nil on O(1) incremental update; nil requests full repaint."
                     (eq (marker-buffer r-to) (current-buffer))
                     (marker-position r-to))))
     (when (and nnus-ui-use-header-line keep (>= keep 4) (<= delta 4)
+               (eql (nnus-summary-s-rendered-snap st) nnus-summary-snap)
+               (eql (nnus-summary-s-rendered-active-aid st)
+                    nnus-summary-current-article)
+               (eq (nnus-summary-s-rendered-layout st)
+                   nnus-summary-layout-mode)
+               (or (not (eq nnus-summary-layout-mode 'threaded))
+                   (vectorp (nnus-summary-s-thread-meta st)))
                w (boundp 'textui--last-width) (eql w textui--last-width)
                (eql (nnus-summary-s-banner-lines st) 0)
                rbeg rend (vectorp old-spans) (= (length old-spans) old-n)
