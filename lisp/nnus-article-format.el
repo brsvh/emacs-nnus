@@ -341,7 +341,7 @@ and `:graphic-p'.  Returns plist `(:text STR :header-end POS)'."
              (cont-indent (if align-p
                               (make-string lbl-w ?\s)
                             "  "))
-             (wrapped (nnus-wrap-text val val-w))
+             (wrapped (nnus-render-wrap-text val val-w))
              (lines (split-string wrapped "\n"))
              (nface (if hl-p
                         (nnus-article-format--compose-face
@@ -375,7 +375,7 @@ and `:graphic-p'.  Returns plist `(:text STR :header-end POS)'."
           (nnus-article-format--emit b "\n" base-props)
           (setq first nil))))
     (when (and (stringp ctx-line) (not (string-empty-p ctx-line)))
-      (let* ((wrapped (split-string (nnus-wrap-text ctx-line inner) "\n"))
+      (let* ((wrapped (split-string (nnus-render-wrap-text ctx-line inner) "\n"))
              (cface (nnus-article-format--compose-face
                      'nnus-ui-muted card-bg))
              (pad-face (or card-bg 'default)))
@@ -418,16 +418,16 @@ appended cleanly without truncation.  Returns `(:text :buttons)'."
          (inner (max 16 (- w 4)))
          (tbl (nnus-render-glyph-table gstyle))
          (spec (pcase kind
-                 ('error '(warn-icon nnus-summary-banner-error error))
+                 ('error '(warn-icon nnus-ui-banner-error error))
                  ('positive
-                  '(certificate nnus-article-banner-positive
+                  '(certificate nnus-ui-banner-positive
                                 nnus-ui-positive))
-                 ('info '(feed-link nnus-article-banner-info
+                 ('info '(feed-link nnus-ui-banner-info
                                     nnus-ui-info))
                  ('privacy
-                  '(image-blocked nnus-summary-banner-warning
+                  '(image-blocked nnus-ui-banner-warning
                                   nnus-ui-warning))
-                 (_ '(warn-icon nnus-summary-banner-warning
+                 (_ '(warn-icon nnus-ui-banner-warning
                                 nnus-ui-warning))))
          (gkey (nth 0 spec))
          (bg (nth 1 spec))
@@ -438,7 +438,8 @@ appended cleanly without truncation.  Returns `(:text :buttons)'."
          (tface (nnus-article-format--compose-face fg bg))
          (prefix-w (if (string-empty-p glyph) 0 (+ (string-width glyph) 1)))
          (wrapped (split-string
-                   (nnus-wrap-text (or text "") (max 12 (- inner prefix-w)))
+                   (nnus-render-wrap-text
+                    (or text "") (max 12 (- inner prefix-w)))
                    "\n"))
          (b (nnus-article-format--make-builder))
          (buttons nil)
@@ -789,7 +790,7 @@ CTX carries `:width', `:max-prose-width', `:quote-bar', `:gstyle',
                      (bar-w (* 2 (min 6 d)))
                      (wrap-w (max 16 (- measure bar-w)))
                      (wlines (split-string
-                              (nnus-wrap-text body wrap-w) "\n"))
+                              (nnus-render-wrap-text body wrap-w) "\n"))
                      (qface (nnus-article-format--quote-face d)))
                 (dolist (wl wlines)
                   (nnus-article-format--emit
@@ -801,7 +802,7 @@ CTX carries `:width', `:max-prose-width', `:quote-bar', `:gstyle',
                   (nnus-article-format--emit b "\n" base-props))))))
          (t
           (let* ((prefix (if (equal kind "quote") 'quote nil))
-                 (wrapped (nnus-wrap-text
+                 (wrapped (nnus-render-wrap-text
                            (string-trim-right text "\n")
                            measure prefix))
                  (lines (split-string wrapped "\n"))
@@ -891,8 +892,9 @@ Respects `:max-diff-fontify-lines', `:graphic-p', `:gstyle', and
                     :fold-beg fbeg
                     :fold-end fend))))
       (let* ((body (if wrapped-p
-                       (nnus-wrap-text (string-trim-right text "\n")
-                                       inner "↪ ")
+                       (nnus-render-wrap-text
+                        (string-trim-right text "\n")
+                        inner "↪ ")
                      (string-trim-right text "\n")))
              (lines (split-string body "\n"))
              (code-bg (and graphic-p (equal kind "code")
@@ -961,7 +963,7 @@ Returns plist `(:text STR :btn-start POS :btn-end POS)'."
          (label (if (and (stringp name) (not (string-empty-p name)))
                     (format "[%d. %s; %s (%s)]" pid mime name sz)
                   (format "[%d. %s (%s)]" pid mime sz)))
-         (wrapped (nnus-wrap-text label (max 16 (- inner 2))))
+         (wrapped (nnus-render-wrap-text label (max 16 (- inner 2))))
          (b (nnus-article-format--make-builder))
          (ro-props '(read-only t front-sticky t))
          (btn-props (list 'nnus-part-id pid

@@ -23,7 +23,7 @@
 ;; top-level flat `yibie/textui' custom block widgets (never `:type
 ;; :text' on large bodies or diffs).  Prose, quotes, signatures, and
 ;; rendered HTML soft-wrap to window width inside `:textui-layout' via
-;; `nnus-wrap-text'; unified diffs and code stay verbatim with
+;; `nnus-render-wrap-text'; unified diffs and code stay verbatim with
 ;; `truncate-lines' enabled.  Unbound keys delegate seamlessly to the
 ;; paired `*nnus-summary*' buffer while keeping article paging, button
 ;; navigation, digits, `C-u', `M-x', and `C-c' prefixes intact.

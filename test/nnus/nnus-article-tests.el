@@ -21,7 +21,7 @@
 
 ;; ERT tests for `nnus-article.el' and Summary article selection:
 ;; keymap audit across all 105 Summary/Article/URL bindings, full
-;; 27-assertion Article->Summary key delegation, `nnus-wrap-text'
+;; 27-assertion Article->Summary key delegation, `nnus-render-wrap-text'
 ;; zero-overwidth wrapping, raw diff rendering, quote folding, URL
 ;; collection/copy, cold async fetch with stale-reply discard,
 ;; cross-article search, and live `nnusd' end-to-end verification.
@@ -223,14 +223,14 @@
 
 (ert-deftest nnus-article-wrap-diff-fold-and-urls-p ()
   "Verify prose wrapping, raw diffs, quote fold, and URL buttons."
-  ;; 1. `nnus-wrap-text' wraps ASCII, CJK, and quote prefixes <= 40.
+  ;; 1. `nnus-render-wrap-text' wraps ASCII, CJK, and quote <= 40.
   (let* ((prose (concat "This is a long English paragraph with\t"
                         "tabs and 中文连续字符测试字符串测试测试 "
                         "https://example.org/very/long/path/segment"))
-         (wrapped (nnus-wrap-text prose 40))
+         (wrapped (nnus-render-wrap-text prose 40))
          (qtext (concat "> > Quoted line that easily exceeds "
                         "forty display columns in total width"))
-         (qwrapped (nnus-wrap-text qtext 40 'quote)))
+         (qwrapped (nnus-render-wrap-text qtext 40 'quote)))
     (dolist (line (split-string wrapped "\n"))
       (should (<= (string-width line) 40)))
     (dolist (line (split-string qwrapped "\n"))

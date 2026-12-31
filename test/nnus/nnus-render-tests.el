@@ -388,7 +388,8 @@
                             (nnus-render-format-date
                              jan2 'smart nil jan5))))
   ;; Prose wrapping helper in `nnus-render'.
-  (let ((wrapped (nnus-wrap-text "alpha beta gamma delta epsilon" 12)))
+  (let ((wrapped (nnus-render-wrap-text
+                  "alpha beta gamma delta epsilon" 12)))
     (should (string-match-p "\n" wrapped)))
   ;; New Summary and Group semantic faces and killed strike-through.
   (should (eq (face-attribute 'nnus-summary-killed :strike-through) t))
@@ -416,11 +417,11 @@
                nnus-summary-label nnus-summary-origin
                nnus-summary-expirable nnus-summary-high-unread
                nnus-summary-low-unread nnus-summary-badge-error
-               nnus-summary-banner-warning nnus-summary-banner-error
+               nnus-ui-banner-warning nnus-ui-banner-error
                nnus-article-header-crosspost nnus-article-header-routing
                nnus-article-header-date nnus-article-cite-attribution
                nnus-article-code-block nnus-article-html-bar
-               nnus-article-banner-info nnus-article-banner-positive
+               nnus-ui-banner-info nnus-ui-banner-positive
                nnus-article-mid-button))
     (should (facep f)))
   ;; Surface tint faces never inherit `default', so focus overlays

@@ -142,11 +142,12 @@ When non-@code{nil}, derive subtle graphic-frame surface backgrounds
 for @code{nnus-surface-card}, @code{nnus-summary-current},
 @code{nnus-summary-active}, @code{nnus-summary-undated},
 @code{nnus-group-current}, @code{nnus-group-active},
-@code{nnus-topic-heading}, @code{nnus-summary-banner-warning}, and
-@code{nnus-summary-banner-error} by blending @code{default}
-background and foreground via built-in @code{color-blend}.  Resets
-automatically to @code{unspecified} on text terminals or when
-@code{nil}.
+@code{nnus-topic-heading}, @code{nnus-article-header-card},
+@code{nnus-article-code-block}, @code{nnus-article-html-bar}, and
+@code{nnus-ui-banner-@{info,positive,warning,error@}} by blending
+@code{default} background and foreground via built-in
+@code{color-blend}.  Resets automatically to @code{unspecified} on
+text terminals or when @code{nil}.
 
 Default: @code{t}.  Type: boolean.  Group: @code{nnus-ui}.
 @end defopt
@@ -785,18 +786,6 @@ Inherits @code{(nnus-surface-card nnus-ui-info)}.  Clickable
 attachment pills in @samp{*nnus-article*}.
 @end defvr
 
-@defvr Face nnus-article-banner-info
-Background-only tint face on graphic frames and inherits
-@code{header-line} on terminals.  Informational banners in
-@samp{*nnus-article*}.
-@end defvr
-
-@defvr Face nnus-article-banner-positive
-Background-only tint face on graphic frames and inherits
-@code{header-line} on terminals.  Positive cryptographic verification
-boundaries in @samp{*nnus-article*}.
-@end defvr
-
 @defvr Face nnus-article-cite-attribution
 Inherits @code{(italic nnus-ui-info)}.  Citation attribution lead-in
 lines preceding quoted blocks in @samp{*nnus-article*}.
@@ -1200,18 +1189,6 @@ Inherits @code{nnus-ui-positive}.  Cryptographically signed badges in
 @samp{*nnus-summary*}.
 @end defvr
 
-@defvr Face nnus-summary-banner-error
-Inherits @code{(nnus-surface-card error)} on graphic frames and
-@code{(header-line error)} on terminals.  Soft-wrapped error banners
-in @samp{*nnus-summary*}.
-@end defvr
-
-@defvr Face nnus-summary-banner-warning
-Inherits @code{(nnus-surface-card nnus-ui-warning)} on graphic frames
-and @code{(header-line nnus-ui-warning)} on terminals.  Soft-wrapped
-warning banners in @samp{*nnus-summary*}.
-@end defvr
-
 @defvr Face nnus-summary-current
 Background-only surface face on graphic frames (preserving underlying
 foreground, weight, slant, and font family) and inherits
@@ -1380,6 +1357,30 @@ face derived from the active theme.
 @defvr Face nnus-ui-attention
 Inherits @code{warning}.  Semantic attention face for highlighted
 marks and alerts.
+@end defvr
+
+@defvr Face nnus-ui-banner-error
+Inherits @code{(nnus-surface-card error)} on graphic frames and
+@code{(header-line error)} on terminals.  Soft-wrapped error banners
+across @code{nnus} views.
+@end defvr
+
+@defvr Face nnus-ui-banner-info
+Background-only tint face on graphic frames and inherits
+@code{header-line} on terminals.  Soft-wrapped informational banners
+across @code{nnus} views.
+@end defvr
+
+@defvr Face nnus-ui-banner-positive
+Background-only tint face on graphic frames and inherits
+@code{header-line} on terminals.  Soft-wrapped positive verification
+banners across @code{nnus} views.
+@end defvr
+
+@defvr Face nnus-ui-banner-warning
+Inherits @code{(nnus-surface-card nnus-ui-warning)} on graphic frames
+and @code{(header-line nnus-ui-warning)} on terminals.  Soft-wrapped
+warning banners across @code{nnus} views.
 @end defvr
 
 @defvr Face nnus-ui-info

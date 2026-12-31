@@ -468,9 +468,9 @@ Ephemeral views update only in-memory flags without touching
   Each decoded part renders as a flat top-level @code{textui} block
 widget aligned within consistent one-column outer safe gaps.  Prose,
 quotes, signatures, and rendered @acronym{HTML} soft-wrap inside
-@code{:textui-layout} via @code{nnus-wrap-text}; on graphic frames
-prose wraps to at most @code{nnus-article-max-prose-width} columns
-(default @code{92}, left-aligned), while text terminals always fill
+@code{:textui-layout} via @code{nnus-render-wrap-text}.  On graphic
+frames prose wraps to at most @code{nnus-article-max-prose-width}
+columns (default @code{92}, left-aligned), while text terminals fill
 the full window width.  Unified diffs and code stay verbatim with
 @code{truncate-lines} enabled, highlighting up to
 @code{nnus-article-max-diff-fontify-lines} and shading code blocks

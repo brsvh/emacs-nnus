@@ -30,7 +30,7 @@
 ;;   preservation and automatic fallback to `unicode' when absent).
 ;; - Pre-cached `2ch' slot cells, O(1) 16-state `article.mime_class'
 ;;   badge lookup, `(space :align-to COL)' / `(- right OFFSET)'
-;;   spacers, fast prose soft wrapping (`nnus-wrap-text'), smart
+;;   spacers, fast prose soft wrapping (`nnus-render-wrap-text'), smart
 ;;   calendar-year dates, author/group/label/byte formatters, and
 ;;   theme-derived GUI surface tinting via Emacs built-in
 ;;   `color-blend'.
@@ -118,7 +118,7 @@ automatically on TTY frames."
   "Last cached header-line string from `nnus-render-header-line-zones'.")
 
 (defvar nnus-render--wrap-scratch nil
-  "Reusable hidden scratch buffer for `nnus-wrap-text'.")
+  "Reusable hidden scratch buffer for `nnus-render-wrap-text'.")
 
 (defvar nnus-render--glyph-unicode
   '((active-bar . "┃")
@@ -570,7 +570,7 @@ When ASCII-P is non-nil, uses `~' instead of `…'."
 ;;;; Fast Prose Soft Wrapping (Shared by Article and Summary Banners)
 
 (defun nnus-render--wrap-buffer ()
-  "Return a reusable hidden scratch buffer for `nnus-wrap-text'."
+  "Return a reusable hidden scratch buffer for `nnus-render-wrap-text'."
   (or (and (buffer-live-p nnus-render--wrap-scratch)
            nnus-render--wrap-scratch)
       (setq nnus-render--wrap-scratch
@@ -579,7 +579,7 @@ When ASCII-P is non-nil, uses `~' instead of `…'."
                 (buffer-disable-undo))
               b))))
 
-(defun nnus-wrap-text (text width &optional prefix)
+(defun nnus-render-wrap-text (text width &optional prefix)
   "Soft-wrap TEXT to WIDTH display columns using C column primitives.
 Hard newlines are preserved; long lines break at the last blank
 before WIDTH, or hard-break at WIDTH when no blank exists (for
@@ -1363,10 +1363,10 @@ Uses Emacs built-in `color-blend' on graphic frames when
                  (nnus-article-header-card default 0.055)
                  (nnus-article-code-block default 0.045)
                  (nnus-article-html-bar default 0.065)
-                 (nnus-article-banner-info font-lock-type-face 0.09)
-                 (nnus-article-banner-positive success 0.09)
-                 (nnus-summary-banner-warning warning 0.10)
-                 (nnus-summary-banner-error error 0.10))))
+                 (nnus-ui-banner-info font-lock-type-face 0.09)
+                 (nnus-ui-banner-positive success 0.09)
+                 (nnus-ui-banner-warning warning 0.10)
+                 (nnus-ui-banner-error error 0.10))))
     (when (and nnus-ui-surface-tint
                (display-graphic-p)
                (fboundp 'color-blend))

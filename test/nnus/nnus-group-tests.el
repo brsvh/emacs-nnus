@@ -876,7 +876,7 @@
                                  '(:height 0.2)))
                   (should-not
                    (get-text-property sep-pos 'line-height txt))))
-              ;; Offline banner soft-wraps cleanly via `nnus-wrap-text'.
+              ;; Offline banner soft-wraps via `nnus-render-wrap-text'.
               (let ((nnus-plugged nil))
                 (textui-refresh buf)
                 (should (string-match-p "Offline mode"

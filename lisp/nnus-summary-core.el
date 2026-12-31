@@ -1639,7 +1639,8 @@ and updates the reused focus overlay.  Returns non-nil on success."
         (dolist (bn banners cnt)
           (setq cnt (+ cnt (length
                             (split-string
-                             (nnus-wrap-text (cdr bn) inner) "\n")))))))))
+                             (nnus-render-wrap-text (cdr bn) inner)
+                             "\n")))))))))
 
 (defun nnus-summary-core--pack-slice-bounds
     (s-rows s-start view-start avail-lines target-index)

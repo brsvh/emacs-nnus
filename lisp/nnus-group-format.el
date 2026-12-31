@@ -843,9 +843,10 @@ Returns a span vector `[topic TID DEPTH BEG END INTERACT LINES]'."
       (let* ((kind (car bn))
              (txt (cdr bn))
              (face (if (eq kind 'error)
-                       'nnus-summary-banner-error
-                     'nnus-summary-banner-warning))
-             (wrapped (split-string (nnus-wrap-text txt inner) "\n")))
+                       'nnus-ui-banner-error
+                     'nnus-ui-banner-warning))
+             (wrapped (split-string
+                       (nnus-render-wrap-text txt inner) "\n")))
         (dolist (line wrapped)
           (let ((pad (max 0 (- inner (string-width line)))))
             (nnus-group-format--emit
@@ -865,7 +866,8 @@ Returns a span vector `[topic TID DEPTH BEG END INTERACT LINES]'."
   (let* ((inner (max 16 (- width 4)))
          (text (or (car notice) "No groups shown."))
          (hint (cdr notice))
-         (wrapped (split-string (nnus-wrap-text text inner) "\n"))
+         (wrapped (split-string
+                   (nnus-render-wrap-text text inner) "\n"))
          (last-idx (1- (length wrapped)))
          (i 0))
     (dolist (line wrapped)

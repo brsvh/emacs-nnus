@@ -159,16 +159,28 @@
   "Face for error badges such as failed write-back or bad signatures."
   :group 'nnus-faces)
 
-(defface nnus-summary-banner-warning
+(defface nnus-ui-banner-warning
   '((((type graphic)) :inherit (nnus-surface-card nnus-ui-warning))
     (t :inherit (header-line nnus-ui-warning)))
-  "Face for soft-wrapped warning banners in `*nnus-summary*'."
+  "Face for soft-wrapped warning banners across nnus views."
   :group 'nnus-faces)
 
-(defface nnus-summary-banner-error
+(defface nnus-ui-banner-error
   '((((type graphic)) :inherit (nnus-surface-card error))
     (t :inherit (header-line error)))
-  "Face for soft-wrapped error banners in `*nnus-summary*'."
+  "Face for soft-wrapped error banners across nnus views."
+  :group 'nnus-faces)
+
+(defface nnus-ui-banner-info
+  '((((type graphic)))
+    (t :inherit header-line))
+  "Face for soft-wrapped informational banners across nnus views."
+  :group 'nnus-faces)
+
+(defface nnus-ui-banner-positive
+  '((((type graphic)))
+    (t :inherit header-line))
+  "Face for soft-wrapped positive verification banners across views."
   :group 'nnus-faces)
 
 (defface nnus-article-header-card
@@ -592,18 +604,6 @@
   '((((type graphic)))
     (t :inherit header-line))
   "Surface face for the inline HTML renderer switcher toolbar."
-  :group 'nnus-faces)
-
-(defface nnus-article-banner-info
-  '((((type graphic)))
-    (t :inherit header-line))
-  "Surface face for informational banners inside `*nnus-article*'."
-  :group 'nnus-faces)
-
-(defface nnus-article-banner-positive
-  '((((type graphic)))
-    (t :inherit header-line))
-  "Surface face for positive verification boundaries in Article."
   :group 'nnus-faces)
 
 (defface nnus-article-mid-button

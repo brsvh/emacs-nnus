@@ -1139,9 +1139,10 @@ Returns the number of rendered visual banner lines."
       (let* ((kind (car bn))
              (txt (cdr bn))
              (face (if (eq kind 'error)
-                       'nnus-summary-banner-error
-                     'nnus-summary-banner-warning))
-             (wrapped (split-string (nnus-wrap-text txt inner) "\n")))
+                       'nnus-ui-banner-error
+                     'nnus-ui-banner-warning))
+             (wrapped (split-string
+                       (nnus-render-wrap-text txt inner) "\n")))
         (dolist (line wrapped)
           (let ((pad (max 0 (- inner (string-width line)))))
             (nnus-summary-format--emit
@@ -1162,7 +1163,8 @@ Wraps text within WIDTH columns."
   (let* ((inner (max 16 (- width 4)))
          (text (or (car notice) "(no articles in view)"))
          (hint (cdr notice))
-         (wrapped (split-string (nnus-wrap-text text inner) "\n"))
+         (wrapped (split-string
+                   (nnus-render-wrap-text text inner) "\n"))
          (last-idx (1- (length wrapped)))
          (i 0))
     (dolist (line wrapped)

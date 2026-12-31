@@ -54,9 +54,9 @@ Shared modern @acronym{UI} rendering primitives: sticky header-line
 formatters (four-zone, priority-filtered two-zone, and narrow-sidebar
 mode), pre-cached tri-mode glyph tables with @code{2ch} slot cells,
 @code{article.mime_class} badge caches, calendar-year smart dates,
-prose word wrapping (@code{nnus-wrap-text}), group-name abbreviation,
-label and byte formatters, declarative column width resolution, and
-optional theme-derived graphic surface tinting.
+prose word wrapping (@code{nnus-render-wrap-text}), group-name
+abbreviation, label and byte formatters, declarative column width
+resolution, and optional theme-derived graphic surface tinting.
 
 @item nnus-ipc.el
 @cindex nnus-ipc.el
