@@ -248,12 +248,14 @@ ACTIVE-P, TBL, GSTYLE, BG-FACE, and ROW-PROPS configure the gutter."
    b " " (append (list 'face (or bg-face 'default)) row-props)))
 
 (defun nnus-group-format--emit-line-end (b bg-face row-props)
-  "Emit right-padding, safe-gap, and newline closing a row in B.
-BG-FACE tints the interior padding; ROW-PROPS attach row metadata."
-  (nnus-render-emit
-   b " " (append (list 'face (or bg-face 'default)) row-props))
-  (nnus-render-emit
-   b " " '(face default read-only t front-sticky t))
+  "Close a Group or Topic row in B with optional BG-FACE right-pad.
+ROW-PROPS attaches row metadata.  When BG-FACE is non-nil, emits 1ch
+tinted right-pad while leaving the outer 1ch safe gap implicit.  When
+BG-FACE is nil (including all TTY rows), omits the invisible trailing
+space so split TTY panes never touch the `$' truncation column."
+  (when bg-face
+    (nnus-render-emit
+     b " " (append (list 'face bg-face) row-props)))
   (nnus-render-emit b "\n" '(read-only t front-sticky t)))
 
 ;;;; Inline Tags, Two-Line Detail, and Right-Docked Stats
@@ -329,9 +331,10 @@ format the tags."
     (sort (nreverse tags) (lambda (a b) (< (car a) (car b))))))
 
 (defun nnus-group-format--select-tags
-    (tags tag-budget left-avail sidebar-p ascii-p)
+    (tags tag-budget left-avail sidebar-p ascii-p &optional gstyle)
   "Pack TAGS within TAG-BUDGET and LEFT-AVAIL, returning `(KEPT . W)'.
-SIDEBAR-P tightens per-tag width caps; ASCII-P selects `~' ellipsis."
+SIDEBAR-P tightens per-tag width caps; ASCII-P selects `~' ellipsis.
+GSTYLE accounts for wide GUI symbol glyphs."
   (let ((kept nil)
         (used 0))
     (dolist (tg tags)
@@ -339,7 +342,7 @@ SIDEBAR-P tightens per-tag width caps; ASCII-P selects `~' ellipsis."
                       (max 4 (min 12 (1- tag-budget)))
                     (max 10 (min 22 (floor (* left-avail 0.42))))))
              (txt (nnus-group-format--fit-tag (nth 1 tg) cap ascii-p))
-             (tw (string-width txt))
+             (tw (nnus-render-visual-width txt gstyle))
              (need (+ 1 tw)))
         (when (and (> tw 0) (<= (+ used need) tag-budget))
           (push (cons txt (nth 2 tg)) kept)
@@ -408,7 +411,7 @@ selects the separator and ellipsis."
     (let ((joined (mapconcat #'identity (nreverse parts) sep)))
       (if (string-empty-p joined)
           ""
-        (nnus-render-fit-width joined (max 6 max-w) ascii-p)))))
+        (nnus-render-fit-width joined (max 1 max-w) ascii-p)))))
 
 ;;;; Group and Topic Row Emitters
 
@@ -451,7 +454,6 @@ Returns `(INTERACT-POS . LINE-SPAN)'."
                   bg-face))
          (right-w (plist-get env :right-w))
          (right-start (plist-get env :right-start))
-         (right-gap (plist-get env :right-gap))
          (desc-col (plist-get env :desc-col))
          (desc (plist-get env :desc))
          (show-tick (plist-get env :show-tick))
@@ -502,23 +504,25 @@ Returns `(INTERACT-POS . LINE-SPAN)'."
          (append (list 'face (nnus-render-compose-face
                               'nnus-group-description bg-face))
                  row-props))))
-    (nnus-render-emit-spacer
-     b (nnus-render-align-right-spacer (+ 2 right-w))
-     (append (list 'face (or bg-face 'default)) row-props))
     (when show-tick
       (let ((tf (nnus-render-compose-face
                  (nnus-render-glyph-face 'nnus-group-ticked
                                          'ticked gstyle)
                  bg-face)))
+        (nnus-render-emit-spacer
+         b (nnus-render-align-right-spacer (+ 2 right-w))
+         (append (list 'face (or bg-face 'default)) row-props))
         (nnus-render-emit
          b (nnus-render-glyph 'ticked tbl)
          (append (list 'face tf) row-props))
         (nnus-render-emit
-         b (concat " " (plist-get env :tck-s)
-                   (make-string right-gap ?\s))
+         b (concat " " (plist-get env :tck-s))
          (append (list 'face (nnus-render-compose-face
                               'nnus-group-ticked bg-face))
                  row-props))))
+    (nnus-render-emit-spacer
+     b (nnus-render-align-right-spacer 7)
+     (append (list 'face (or bg-face 'default)) row-props))
     (nnus-render-emit
      b (plist-get env :unr-str)
      (append (list 'face (plist-get env :unr-face)) row-props))
@@ -538,15 +542,22 @@ Returns `(BEG . END)' span for the emitted detail line."
          (proto-col (plist-get env :proto-col))
          (name-col (plist-get env :name-col))
          (lvl-col (max 2 (- proto-col 3)))
-         (dr (nnus-group-format--format-detail-right
-              row (plist-get env :detail) (plist-get env :health)
-              (plist-get ctx :now) ascii-p))
-         (dr-w (string-width dr))
-         (l2-avail (max 8 (- (plist-get env :right-end) name-col
+         (dr-raw (nnus-group-format--format-detail-right
+                  row (plist-get env :detail) (plist-get env :health)
+                  (plist-get ctx :now) ascii-p))
+         (dr-w (nnus-render-visual-width dr-raw gstyle))
+         (show-dr (and (> dr-w 0)
+                       (<= (+ name-col dr-w 6)
+                           (plist-get env :right-end))))
+         (dr (if show-dr dr-raw ""))
+         (dr-w (if show-dr dr-w 0))
+         (l2-avail (max 0 (- (plist-get env :right-end) name-col
                              (if (> dr-w 0) (+ dr-w 2) 0))))
-         (dl (nnus-group-format--format-detail-left
-              row (plist-get env :detail) (plist-get env :srv-disambig)
-              l2-avail ascii-p))
+         (dl (if (> l2-avail 0)
+                 (nnus-group-format--format-detail-left
+                  row (plist-get env :detail) (plist-get env :srv-disambig)
+                  l2-avail ascii-p)
+               ""))
          (mf (nnus-render-compose-face 'nnus-group-meta bg-face)))
     (nnus-group-format--emit-gutter
      b (plist-get env :active-p) tbl gstyle bg-face row-props)
@@ -569,9 +580,10 @@ Returns `(BEG . END)' span for the emitted detail line."
            b (nnus-render-align-right-spacer (+ 2 dr-w))
            (append (list 'face (or bg-face 'default)) row-props))
           (nnus-render-emit b dr (append (list 'face mf) row-props)))
-      (nnus-render-emit-spacer
-       b (nnus-render-align-right-spacer 2)
-       (append (list 'face (or bg-face 'default)) row-props)))
+      (when bg-face
+        (nnus-render-emit-spacer
+         b (nnus-render-align-right-spacer 2)
+         (append (list 'face bg-face) row-props))))
     (nnus-group-format--emit-line-end b bg-face row-props)
     (cons l2-beg (1- (cdr b)))))
 
@@ -630,9 +642,12 @@ Returns `(BEG . END)' span for the emitted detail line."
          (right-end (- w 2))
          (show-tick (and (> tck 0) (> w 38)))
          (tck-s (and show-tick (nnus-render-compact-count tck)))
+         (tck-icon-w (if show-tick
+                         (nnus-render-glyph-cells 'ticked gstyle)
+                       0))
          (right-gap (if sidebar-p 1 2))
          (right-w (+ 5 (if show-tick
-                           (+ 2 (string-width tck-s) right-gap)
+                           (+ tck-icon-w 1 (string-width tck-s) right-gap)
                          0)))
          (right-start (- right-end right-w))
          (desc-col (min 56 (max 42 (floor (* w 0.44)))))
@@ -644,7 +659,7 @@ Returns `(BEG . END)' span for the emitted detail line."
          (left-lim (if desc-on
                        (- desc-col 2)
                      (- right-start (if sidebar-p 1 2))))
-         (left-avail (max 6 (- left-lim name-col)))
+         (left-avail (max 1 (- left-lim name-col)))
          (tags (nnus-group-format--collect-tags
                 row health srv-disambig sidebar-p
                 (plist-get ctx :has-topics) ascii-p))
@@ -652,7 +667,7 @@ Returns `(BEG . END)' span for the emitted detail line."
                         (max 4 (string-width name))))
          (tag-pack (nnus-group-format--select-tags
                     tags (max 0 (- left-avail min-name))
-                    left-avail sidebar-p ascii-p)))
+                    left-avail sidebar-p ascii-p gstyle)))
     (list :gid gid :owner owner :desc desc :two-line-p two-line-p
           :gstyle gstyle :tbl (nnus-render-glyph-table gstyle)
           :active-p active-p :health health :detail detail
@@ -678,7 +693,7 @@ Returns `(BEG . END)' span for the emitted detail line."
                      row unr lvl bg-face)
           :kept-tags (car tag-pack)
           :name-fit (nnus-group-format--fit-name
-                     name (max 4 (- left-avail (cdr tag-pack)))
+                     name (max 1 (- left-avail (cdr tag-pack)))
                      ascii-p))))
 
 (defun nnus-group-format--emit-group (b entry ctx)
@@ -707,9 +722,17 @@ error, process mark, ticked, and group-count chips."
         (r-parts nil)
         (r-w 5))
     (when (and (> ecnt 0) (or (not sidebar-p) (> w 26)))
-      (let ((txt (format (if ascii-p "!%d" "⚠%d") ecnt)))
-        (push (list (cons txt 'nnus-group-error)) r-parts)
-        (setq r-w (+ r-w (string-width txt) 2))))
+      (let* ((eg (if ascii-p "!" (nnus-render-glyph 'group-error tbl)))
+             (ef (if ascii-p
+                     'nnus-group-error
+                   (nnus-render-glyph-face
+                    'nnus-group-error 'group-error gstyle)))
+             (ns (number-to-string ecnt))
+             (ew (+ (if ascii-p 1 (nnus-render-glyph-cells
+                                   'group-error gstyle))
+                    (string-width ns))))
+        (push (list (cons eg ef) (cons ns 'nnus-group-error)) r-parts)
+        (setq r-w (+ r-w ew 2))))
     (when (and (> mcnt 0) (not sidebar-p))
       (let ((txt (format "#%d" mcnt)))
         (push (list (cons txt 'nnus-group-process)) r-parts)
@@ -718,11 +741,13 @@ error, process mark, ticked, and group-count chips."
       (let* ((tg (nnus-render-glyph 'ticked tbl))
              (ts (nnus-render-compact-count tcnt))
              (tf (nnus-render-glyph-face
-                  'nnus-group-ticked 'ticked gstyle)))
+                  'nnus-group-ticked 'ticked gstyle))
+             (tw (+ (nnus-render-glyph-cells 'ticked gstyle)
+                    1 (string-width ts))))
         (push (list (cons tg tf)
                     (cons (concat " " ts) 'nnus-group-ticked))
               r-parts)
-        (setq r-w (+ r-w 2 (string-width ts) 2))))
+        (setq r-w (+ r-w tw 2))))
     (when (and (not sidebar-p) (not hidden) (> gcnt 0))
       (let ((txt (format "%dg" gcnt)))
         (push (list (cons txt 'nnus-topic-count)) r-parts)
@@ -762,7 +787,7 @@ error, process mark, ticked, and group-count chips."
          (r-w (cdr rollups))
          (start-col (+ 2 ind-w))
          (chev-end (+ start-col (string-width deep-txt) 3))
-         (avail (max 6 (- w 2 r-w chev-end 2)))
+         (avail (max 1 (- w 2 r-w chev-end 2)))
          (show-sfx (and (> (string-width sfx) 0)
                         (>= (- avail (string-width sfx)) 4))))
     (list :tid tid :depth depth :gstyle gstyle :tbl tbl
@@ -834,18 +859,22 @@ Returns a span vector `[topic TID DEPTH BEG END INTERACT LINES]'."
        (append (list 'face (nnus-render-compose-face
                             'nnus-topic-count bg-face))
                row-props)))
-    (nnus-render-emit-spacer
-     b (nnus-render-align-right-spacer (+ 2 (plist-get env :r-w)))
-     (append (list 'face (or bg-face 'default)) row-props))
-    (dolist (rp (plist-get env :r-parts))
-      (dolist (seg rp)
+    (when (plist-get env :r-parts)
+      (nnus-render-emit-spacer
+       b (nnus-render-align-right-spacer (+ 2 (plist-get env :r-w)))
+       (append (list 'face (or bg-face 'default)) row-props))
+      (dolist (rp (plist-get env :r-parts))
+        (dolist (seg rp)
+          (nnus-render-emit
+           b (car seg)
+           (append (list 'face (nnus-render-compose-face
+                                (cdr seg) bg-face))
+                   row-props)))
         (nnus-render-emit
-         b (car seg)
-         (append (list 'face (nnus-render-compose-face
-                              (cdr seg) bg-face))
-                 row-props)))
-      (nnus-render-emit
-       b "  " (append (list 'face (or bg-face 'default)) row-props)))
+         b "  " (append (list 'face (or bg-face 'default)) row-props))))
+    (nnus-render-emit-spacer
+     b (nnus-render-align-right-spacer 7)
+     (append (list 'face (or bg-face 'default)) row-props))
     (nnus-render-emit
      b (plist-get env :unr-str)
      (append (list 'face (plist-get env :unr-f)) row-props))
@@ -889,7 +918,7 @@ Returns a span vector `[topic TID DEPTH BEG END INTERACT LINES]'."
 Returns plist `(:text :spans :banner-lines)' where `:text' is a fully
 propertized string ready for direct buffer insertion and `:spans' is
 a list of row span descriptors relative to offset 0."
-  (let* ((w (max 20 (or (plist-get ctx :width) 80)))
+  (let* ((w (max 12 (or (plist-get ctx :width) 80)))
          (thresh (or (plist-get ctx :sidebar-threshold) 48))
          (sidebar-p (<= w thresh))
          (gstyle (or (plist-get ctx :gstyle)

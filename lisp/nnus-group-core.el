@@ -511,7 +511,7 @@ ASCII-P chooses ASCII punctuation."
   "Format all group rows for WIDGET at column WIDTH."
   (let* ((rows (widget-get widget :rows))
          (formatter (widget-get widget :formatter))
-         (w (max 20 (or width 80)))
+         (w (max 12 (or width 80)))
          (ctx (nnus-group--build-format-ctx w))
          (rendered
           (if (functionp formatter)
@@ -1099,7 +1099,7 @@ Optional KEEP-GID preserves cursor position on that group."
 (defun nnus-group--on-resize (&optional _frame)
   "Schedule reflow when `*nnus-group*' window width changes."
   (when-let* ((win (get-buffer-window (current-buffer) t)))
-    (let ((w (max 20 (1- (window-body-width win)))))
+    (let ((w (max 12 (1- (window-body-width win)))))
       (unless (eql w nnus-group--last-width)
         (nnus-window-request-refresh (current-buffer) 0.02)))))
 

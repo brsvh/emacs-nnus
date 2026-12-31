@@ -332,13 +332,14 @@ GRAPHIC-P, DARK-P, ACTIVE renderer, and PAPER-P choose the toggle."
    (t nil)))
 
 (defun nnus-article-html--emit-switcher-rhs
-    (b rhs-spec inner graphic-p bg base-props buttons)
+    (b rhs-spec cur-w inner graphic-p gstyle bg base-props buttons)
   "Emit right-side chip RHS-SPEC or trailing pad into builder B.
-INNER, GRAPHIC-P, BG, BASE-PROPS, and BUTTONS accumulate button spans.
-Returns updated BUTTONS."
+CUR-W, INNER, GRAPHIC-P, GSTYLE, BG, BASE-PROPS, and BUTTONS track
+visual columns and accumulate button spans.  Returns updated BUTTONS."
   (let* ((rhs-txt (and rhs-spec (nth 1 rhs-spec)))
-         (rhs-w (if rhs-txt (string-width rhs-txt) 0))
-         (cur-w (max 0 (- (cdr b) 2))))
+         (rhs-w (if rhs-txt
+                    (nnus-render-visual-width rhs-txt gstyle)
+                  0)))
     (if (and rhs-txt (<= (+ cur-w 2 rhs-w) inner))
         (progn
           (if graphic-p
@@ -370,8 +371,8 @@ Returns updated BUTTONS."
 CTX carries `:active' (`webkit', `shr', `text', `source'), `:width',
 `:gstyle', `:graphic-p', `:webkit-ok', `:shr-ok', `:dark-p',
 `:paper-p', and `:part-id'.  Returns `(:text STR :buttons SPANS)'."
-  (let* ((w (max 24 (or (plist-get ctx :width) 72)))
-         (inner (max 16 (- w 4)))
+  (let* ((w (max 8 (or (plist-get ctx :width) 72)))
+         (inner (max 4 (- w 4)))
          (gstyle (or (plist-get ctx :gstyle)
                      (nnus-render-effective-glyph-style)))
          (ascii-p (eq gstyle 'ascii))
@@ -385,6 +386,7 @@ CTX carries `:active' (`webkit', `shr', `text', `source'), `:width',
                  (_ 'html-text)))
          (glyph (nnus-render-glyph gkey (nnus-render-glyph-table gstyle)))
          (sep (if narrow-p "|" " | "))
+         (sep-w (string-width sep))
          (items (nnus-article-html--switcher-items
                  graphic-p narrow-p
                  (plist-get ctx :webkit-ok) (plist-get ctx :shr-ok)))
@@ -395,38 +397,65 @@ CTX carries `:active' (`webkit', `shr', `text', `source'), `:width',
                            'read-only t 'front-sticky t))
          (b (nnus-render-make-builder))
          (buttons nil)
+         (cur-w 0)
          (first t))
     (nnus-render-emit b " " (append '(face default) base-props))
     (nnus-render-emit b " " (append (list 'face bg) base-props))
     (unless (string-empty-p glyph)
+      (let ((gw (1+ (nnus-render-glyph-cells gkey gstyle))))
+        (when (< (+ cur-w gw 4) inner)
+          (nnus-render-emit
+           b glyph
+           (append (list 'face (list (nnus-render-glyph-face
+                                      'nnus-ui-accent gkey gstyle)
+                                     bg))
+                   base-props))
+          (nnus-render-emit b " " (append (list 'face bg) base-props))
+          (setq cur-w (+ cur-w gw)))))
+    (let ((pfx (if narrow-p "[" (if ascii-p "[HTML: " "[HTML · "))))
       (nnus-render-emit
-       b glyph
-       (append (list 'face (list (nnus-render-glyph-face
-                                  'nnus-ui-accent gkey gstyle)
-                                 bg))
-               base-props))
-      (nnus-render-emit b " " (append (list 'face bg) base-props)))
-    (nnus-render-emit
-     b (if narrow-p "[" (if ascii-p "[HTML: " "[HTML · "))
-     (append (list 'face (list 'nnus-ui-muted bg)) base-props))
+       b pfx (append (list 'face (list 'nnus-ui-muted bg)) base-props))
+      (setq cur-w (+ cur-w (nnus-render-visual-width pfx gstyle))))
     (dolist (it items)
-      (unless first
-        (nnus-render-emit
-         b sep (append (list 'face (list 'nnus-ui-muted bg)) base-props)))
       (let* ((sym (car it))
              (lbl (concat (cadr it) (if (eq sym active) "*" "")))
-             (face (if (eq sym active)
-                       (list 'bold 'nnus-ui-accent bg)
-                     (list 'nnus-ui-info bg)))
-             (p0 (cdr b)))
-        (nnus-render-emit b lbl (append (list 'face face) base-props))
-        (push (list p0 (cdr b) 'nnus-html-action sym) buttons))
-      (setq first nil))
+             (lw (nnus-render-visual-width lbl gstyle))
+             (need (+ (if first 0 sep-w) lw 1)))
+        (when (and (not first) (> (+ cur-w need) inner))
+          (if graphic-p
+              (nnus-render-emit-spacer
+               b (nnus-render-align-right-spacer 1)
+               (append (list 'face bg) base-props))
+            (nnus-render-emit
+             b (make-string (max 1 (1+ (- inner cur-w))) ?\s)
+             (append (list 'face bg) base-props)))
+          (nnus-render-emit b "\n" (append '(face default) base-props))
+          (nnus-render-emit b " " (append '(face default) base-props))
+          (nnus-render-emit b " " (append (list 'face bg) base-props))
+          (setq cur-w 0
+                first t))
+        (unless first
+          (nnus-render-emit
+           b sep (append (list 'face (list 'nnus-ui-muted bg)) base-props))
+          (setq cur-w (+ cur-w sep-w)))
+        (let* ((fit-lbl (if (> (+ cur-w lw 1) inner)
+                            (nnus-render-fit-width
+                             lbl (max 1 (- inner cur-w 1)) ascii-p)
+                          lbl))
+               (face (if (eq sym active)
+                         (list 'bold 'nnus-ui-accent bg)
+                       (list 'nnus-ui-info bg)))
+               (p0 (cdr b)))
+          (nnus-render-emit b fit-lbl (append (list 'face face) base-props))
+          (push (list p0 (cdr b) 'nnus-html-action sym) buttons)
+          (setq cur-w (+ cur-w (nnus-render-visual-width fit-lbl gstyle))))
+        (setq first nil)))
     (nnus-render-emit
      b "]" (append (list 'face (list 'nnus-ui-muted bg)) base-props))
+    (setq cur-w (1+ cur-w))
     (setq buttons (nnus-article-html--emit-switcher-rhs
-                   b rhs-spec inner graphic-p bg base-props buttons))
-    (nnus-render-emit b " " (append '(face default) base-props))
+                   b rhs-spec cur-w inner graphic-p gstyle
+                   bg base-props buttons))
     (nnus-render-emit b "\n" (append '(face default) base-props))
     (list :text (nnus-render-build b)
           :buttons (nreverse buttons))))
@@ -481,6 +510,28 @@ Returns plist `(:text :buttons)' or nil when no banner is needed."
 
 ;;;; Built-in `shr' Renderer (Zero Gnus Dependencies)
 
+(defun nnus-article-html--refill-scaled-headings (inner)
+  "Refill `shr-h1' heading lines in current buffer to fit INNER cols."
+  (let* ((h1 (and (facep 'shr-h1)
+                  (face-attribute 'shr-h1 :height nil t)))
+         (scale (if (and (numberp h1) (> h1 1.0))
+                    (max 1.05 (float h1))
+                  1.3))
+         (hcol (max 8 (floor (/ (float inner) (+ scale 0.08))))))
+    (goto-char (point-min))
+    (while (< (point) (point-max))
+      (let* ((bol (line-beginning-position))
+             (eol (line-end-position))
+             (f (get-text-property bol 'face))
+             (h1-p (or (eq f 'shr-h1)
+                       (and (listp f) (memq 'shr-h1 f)))))
+        (if (and h1-p (> (- eol bol) hcol))
+            (let ((fill-column hcol))
+              (fill-region bol eol nil t)
+              (goto-char (line-end-position))
+              (forward-line 1))
+          (forward-line 1))))))
+
 (defun nnus-article-html-render-shr
     (html width &optional allow-remote proportional-p)
   "Render sanitized HTML string with Emacs built-in `shr' inside WIDTH.
@@ -489,7 +540,7 @@ PROPORTIONAL-P is nil, uses monospace alignment.  Returns a
 propertized string prefixed with a 2-column left margin."
   (if (not (nnus-article-html-shr-available-p))
       ""
-    (let* ((inner (max 20 (- (max 24 (or width 72)) 4)))
+    (let* ((inner (max 8 (- (max 12 (or width 72)) 4)))
            (dom
             (with-temp-buffer
               (insert (or html ""))
@@ -500,6 +551,7 @@ propertized string prefixed with a 2-column left margin."
                     (shr-inhibit-images (not allow-remote))
                     (shr-use-fonts proportional-p))
                 (shr-insert-document dom))
+              (nnus-article-html--refill-scaled-headings inner)
               (string-trim-right (buffer-string) "\n"))))
       (if (string-empty-p rendered)
           ""
@@ -550,13 +602,18 @@ propertized string prefixed with a 2-column left margin."
                (page (min pages
                           (1+ (floor (/ (float (+ scroll-y 8))
                                         (max 1.0 (float cur-h)))))))
-               (status
+               (status-raw
                 (cond
                  (expanded "expanded · 0 inner scroll · [Collapse]")
                  (capped
                   (format "%d/%d · SPC scrolls · [Expand]"
                           page pages))
-                 (t "fit-to-content · 0 inner scroll"))))
+                 (t "fit-to-content · 0 inner scroll")))
+               (win (get-buffer-window buf t))
+               (max-w (if (window-live-p win)
+                          (max 12 (- (window-body-width win) 4))
+                        68))
+               (status (nnus-render-fit-width status-raw max-w)))
           (save-excursion
             (delete-region f-beg f-end)
             (goto-char f-beg)

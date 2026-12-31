@@ -183,10 +183,81 @@ immediately without prompting."
     ("error" 'server-error)
     (_ 'server-closed)))
 
+(defun nnus-server--format-row (row offset avail wide-p med-p name-col meta-col gtbl)
+  "Format one server ROW at byte OFFSET inside AVAIL columns.
+WIDE-P, MED-P, NAME-COL, META-COL, and GTBL control responsive layout.
+Returns `(LINE . SPAN-VEC)'."
+  (let* ((sid (nnus-server--row-sid row))
+         (kind (nnus-server--row-kind row))
+         (name (nnus-server--row-name row))
+         (state (nnus-server--row-state row))
+         (groups (nnus-server--row-groups row))
+         (caps (nnus-server--caps-summary (nnus-server--row-caps row)))
+         (gkey (nnus-server--state-glyph-key state))
+         (glyph (nnus-render-glyph gkey gtbl))
+         (st-face (nnus-server--state-face state))
+         (g-face (nnus-render-glyph-face st-face gkey))
+         (lead (format " %s " glyph))
+         (lead-vis (+ 2 (nnus-render-glyph-cells gkey)))
+         (kind-s (format "{%s}" kind))
+         (pre-st (if med-p (format "%s%-7s " lead kind-s) lead))
+         (pre-st-vis (if med-p
+                         (+ lead-vis (max 7 (string-width kind-s)) 1)
+                       lead-vis))
+         (st-tok (if med-p
+                     (format "(%-6s)" state)
+                   (format "(%s)" (substring state 0
+                                             (min 4 (length state))))))
+         (prefix (concat pre-st st-tok " "))
+         (pref-vis (+ pre-st-vis (string-width st-tok) 1))
+         (pad1-n (if wide-p (max 1 (- name-col pref-vis)) 0))
+         (pad1 (make-string pad1-n ?\s))
+         (after-pad1 (+ pref-vis pad1-n))
+         (show-meta (and wide-p (> (- avail meta-col) 6)
+                         (> (- meta-col after-pad1) 5)))
+         (name-max (max 1 (if show-meta
+                              (- meta-col after-pad1 1)
+                            (- avail after-pad1))))
+         (fit-name (nnus-window-fit-width name name-max))
+         (name-vis (nnus-window-str-width fit-name))
+         (pad2-n (if show-meta
+                     (max 1 (- meta-col (+ after-pad1 name-vis)))
+                   0))
+         (pad2 (make-string pad2-n ?\s))
+         (meta-avail (if show-meta
+                         (max 0 (- avail (+ after-pad1 name-vis pad2-n)))
+                       0))
+         (meta-str (if (string-empty-p caps)
+                       (format "%d groups" groups)
+                     (format "%d groups  %s" groups caps)))
+         (fit-meta (if (> meta-avail 0)
+                       (nnus-window-fit-width meta-str meta-avail)
+                     ""))
+         (line (concat prefix pad1 fit-name
+                       (if (> (length fit-meta) 0)
+                           (concat pad2 fit-meta)
+                         "")
+                       "\n"))
+         (g-beg (1+ offset))
+         (g-end (+ g-beg (length glyph)))
+         (state-beg (+ offset (length pre-st)))
+         (state-end (+ state-beg (length st-tok)))
+         (name-beg (+ offset (length prefix) (length pad1)))
+         (name-end (+ name-beg (length fit-name)))
+         (meta-beg (if (> (length fit-meta) 0)
+                       (+ name-end (length pad2))
+                     name-end))
+         (line-end (+ offset (length line))))
+    (cons line
+          (vector offset state-beg state-end
+                  name-beg name-end meta-beg line-end
+                  sid st-face g-beg g-end g-face))))
+
 (defun nnus-server--rows-layout (_widget width)
   "Lay out server rows as plain text and span descriptors for WIDTH."
   (let* ((rows nnus-server--rows)
-         (w (max 40 width))
+         (w (max 12 (or width 80)))
+         (avail (max 8 (1- w)))
          (gtbl (nnus-render-glyph-table))
          (parts nil)
          (spans nil)
@@ -194,56 +265,24 @@ immediately without prompting."
     (if (null rows)
         (progn
           (setq nnus-server--pending-spans nil)
-          "  (No servers configured; press `a' to add one)\n")
-      (let* ((name-col 26)
-             (meta-col (min 52 (max 38 (/ (* w 55) 100))))
-             (name-max (max 8 (- meta-col name-col 1)))
-             (caps-max (max 8 (- w meta-col 1))))
+          (concat "  "
+                  (nnus-render-fit-width
+                   "(No servers configured; press `a' to add one)"
+                   (max 4 (- avail 2)))
+                  "\n"))
+      (let* ((wide-p (>= avail 52))
+             (med-p (>= avail 34))
+             (name-col (if wide-p 26 0))
+             (meta-col (if wide-p
+                           (min 54 (max 38 (/ (* avail 58) 100)))
+                         0)))
         (dolist (row rows)
-          (let* ((sid (nnus-server--row-sid row))
-                 (kind (nnus-server--row-kind row))
-                 (name (nnus-server--row-name row))
-                 (state (nnus-server--row-state row))
-                 (groups (nnus-server--row-groups row))
-                 (caps (nnus-server--caps-summary
-                        (nnus-server--row-caps row)))
-                 (gkey (nnus-server--state-glyph-key state))
-                 (glyph (nnus-render-glyph gkey gtbl))
-                 (st-face (nnus-server--state-face state))
-                 (g-face (nnus-render-glyph-face st-face gkey))
-                 (lead (format " %s " glyph))
-                 (kind-s (format "{%s}" kind))
-                 (prefix (format "%s%-7s (%-6s) " lead kind-s state))
-                 (pad1 (make-string
-                        (max 1 (- name-col (string-width prefix)))
-                        ?\s))
-                 (fit-name (nnus-window-fit-width name name-max))
-                 (meta-str (if (string-empty-p caps)
-                               (format "%d groups" groups)
-                             (format "%d groups  %s" groups caps)))
-                 (fit-meta (nnus-window-fit-width meta-str caps-max))
-                 (pad2 (make-string
-                        (max 1 (- meta-col
-                                  (+ (string-width prefix)
-                                     (length pad1)
-                                     (nnus-window-str-width
-                                      fit-name))))
-                        ?\s))
-                 (line (concat prefix pad1 fit-name pad2 fit-meta "\n"))
-                 (g-beg (1+ offset))
-                 (g-end (+ g-beg (length glyph)))
-                 (state-beg (+ offset (length lead) 8))
-                 (state-end (+ state-beg (length state) 2))
-                 (name-beg (+ offset (length prefix) (length pad1)))
-                 (name-end (+ name-beg (length fit-name)))
-                 (meta-beg (+ name-end (length pad2)))
-                 (line-end (+ offset (length line))))
-            (push line parts)
-            (push (vector offset state-beg state-end
-                          name-beg name-end meta-beg line-end
-                          sid st-face g-beg g-end g-face)
-                  spans)
-            (setq offset line-end)))
+          (let ((res (nnus-server--format-row
+                      row offset avail wide-p med-p
+                      name-col meta-col gtbl)))
+            (push (car res) parts)
+            (push (cdr res) spans)
+            (setq offset (+ offset (length (car res))))))
         (setq nnus-server--pending-spans (nreverse spans))
         (apply #'concat (nreverse parts))))))
 

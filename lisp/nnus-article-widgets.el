@@ -306,7 +306,7 @@ email addresses in `From:'/`To:' stay distinct."
          (res
           (nnus-article-format-headers
            (list :headers headers
-                 :width (max 24 (or width 72))
+                 :width (max 8 (or width 72))
                  :style nnus-article-header-style
                  :all-p (or (eq (nnus-article-state-headers-mode doc)
                                 'all)
@@ -349,7 +349,7 @@ email addresses in `From:'/`To:' stay distinct."
          (res (nnus-article-format-banner
                (or (widget-get widget :kind) 'warning)
                txt
-               (max 24 (or width 72))
+               (max 8 (or width 72))
                (nnus-render-effective-glyph-style)
                (display-graphic-p)
                (widget-get widget :actions))))
@@ -383,7 +383,7 @@ email addresses in `From:'/`To:' stay distinct."
   "Format clickable attachment summary pill buttons for WIDGET at WIDTH."
   (let* ((atts (widget-get widget :attachments))
          (res (nnus-article-format-attachment-pills
-               atts (max 24 (or width 72))
+               atts (max 8 (or width 72))
                (nnus-render-effective-glyph-style)
                (display-graphic-p))))
     (nnus-article--put-layout-meta 'att-pills (plist-get res :spans))
@@ -415,7 +415,7 @@ email addresses in `From:'/`To:' stay distinct."
          (part (widget-get widget :part))
          (res (nnus-article-format-prose
                part
-               (list :width (max 24 (or width 72))
+               (list :width (max 8 (or width 72))
                      :max-prose-width nnus-article-max-prose-width
                      :quote-bar nnus-article-quote-bar
                      :gstyle (nnus-render-effective-glyph-style)
@@ -474,7 +474,7 @@ email addresses in `From:'/`To:' stay distinct."
   (let* ((part (widget-get widget :part))
          (res (nnus-article-format-verbatim
                part
-               (list :width (max 24 (or width 72))
+               (list :width (max 8 (or width 72))
                      :max-diff-fontify-lines
                      nnus-article-max-diff-fontify-lines
                      :gstyle (nnus-render-effective-glyph-style)
@@ -620,7 +620,7 @@ DOC.  Returns `(:chunks :xw-anchor :xw-fbeg :xw-fend)'."
   (let* ((doc (nnus-article-doc))
          (part (widget-get widget :part))
          (pid (plist-get part :id))
-         (w (max 24 (or width 72)))
+         (w (max 8 (or width 72)))
          (gstyle (nnus-render-effective-glyph-style))
          (graphic-p (display-graphic-p))
          (eff (nnus-article-effective-html-renderer part doc))
@@ -694,7 +694,7 @@ DOC.  Returns `(:chunks :xw-anchor :xw-fbeg :xw-fend)'."
       (let* ((win (get-buffer-window (current-buffer) t))
              (cw (frame-char-width))
              (w-px (if (window-live-p win)
-                       (max 220 (- (window-body-width win t) (* 2 cw)))
+                       (max 40 (- (window-body-width win t) (* 2 cw)))
                      640))
              (h-px
               (if (window-live-p win)
@@ -729,7 +729,7 @@ DOC.  Returns `(:chunks :xw-anchor :xw-fbeg :xw-fend)'."
   "Lay out a clickable MIME part button WIDGET within WIDTH columns."
   (let* ((part (widget-get widget :part))
          (res (nnus-article-format-mime-button
-               part (max 24 (or width 72))
+               part (max 8 (or width 72))
                (nnus-render-effective-glyph-style)
                (display-graphic-p))))
     (nnus-article--put-layout-meta

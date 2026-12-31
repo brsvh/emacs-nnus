@@ -154,6 +154,55 @@
       (length (directory-files stage-dir nil "\\`[^.]"))
     0))
 
+(defun nnus-ui-e2e--assert-no-overflow (win label &optional skip-diff)
+  "Assert zero truncated or overflowing lines in WIN for LABEL.
+Uses `window-text-pixel-size' on GUI and Emacs `posn-at-point'
+truncation detection on both GUI and TTY.  When SKIP-DIFF is non-nil,
+ignores verbatim unified diff lines."
+  (when (window-live-p win)
+    (redisplay t)
+    (let* ((buf (window-buffer win))
+           (graphic-p (display-graphic-p (window-frame win)))
+           (wb-px (and graphic-p (window-body-width win t)))
+           (lno 0))
+      (with-current-buffer buf
+        (save-excursion
+          (goto-char (point-min))
+          (while (< (point) (point-max))
+            (setq lno (1+ lno))
+            (let* ((bol (line-beginning-position))
+                   (eol (line-end-position))
+                   (txt (buffer-substring-no-properties bol eol)))
+              (unless (and skip-diff
+                           (or (string-prefix-p "  +" txt)
+                               (string-prefix-p "  -" txt)
+                               (string-prefix-p "  diff --git" txt)
+                               (string-prefix-p "  @@" txt)))
+                (let* ((p-bol (posn-at-point bol win))
+                       (p-last (and (> eol bol)
+                                    (posn-at-point (1- eol) win)))
+                       (p-end (and (> eol bol) (posn-at-point eol win)))
+                       (trunc-p
+                        (and p-bol (> eol bol)
+                             (or (null p-end)
+                                 (and p-last
+                                      (equal
+                                       (if graphic-p
+                                           (posn-x-y p-last)
+                                         (posn-col-row p-last))
+                                       (if graphic-p
+                                           (posn-x-y p-end)
+                                         (posn-col-row p-end))))))))
+                  (when (and graphic-p
+                             (> (car (window-text-pixel-size
+                                      win bol eol t))
+                                wb-px))
+                    (error "GUI overflow in %s L%d: %S" label lno txt))
+                  (when trunc-p
+                    (error "Truncated line in %s L%d: %S"
+                           label lno txt)))))
+            (forward-line 1)))))))
+
 (defun nnus-ui-e2e--run-tty ()
   "Verify real `-nw' TTY 0lh, zero `color-blend', and key workflow."
   (when (display-graphic-p)
@@ -175,6 +224,8 @@
         (redisplay t)
         (when (nnus-ui-e2e--buffer-has-height-prop-p gbuf)
           (error "TTY Group buffer leaked `:height' pad property"))
+        (nnus-ui-e2e--assert-no-overflow
+         (get-buffer-window gbuf t) "tty-group")
         (with-current-buffer gbuf
           (execute-kbd-macro (kbd "RET")))
         (let ((sbuf (get-buffer nnus-summary-buffer-name)))
@@ -184,6 +235,10 @@
           (redisplay t)
           (when (nnus-ui-e2e--buffer-has-height-prop-p sbuf)
             (error "TTY Summary buffer leaked `:height' pad property"))
+          (nnus-ui-e2e--assert-no-overflow
+           (get-buffer-window sbuf t) "tty-summary")
+          (when-let* ((gwin (get-buffer-window gbuf t)))
+            (nnus-ui-e2e--assert-no-overflow gwin "tty-group-sidebar"))
           (with-current-buffer sbuf
             (execute-kbd-macro (kbd "n"))
             (redisplay t)
@@ -193,6 +248,8 @@
             (let ((abuf (nnus-ui-e2e--wait-article 5.0)))
               (when (nnus-ui-e2e--buffer-has-height-prop-p abuf)
                 (error "TTY Article leaked `:height' pad property"))
+              (nnus-ui-e2e--assert-no-overflow
+               (get-buffer-window abuf t) "tty-article" t)
               (execute-kbd-macro (kbd "SPC"))
               (redisplay t)
               (execute-kbd-macro (kbd "DEL"))
@@ -370,16 +427,34 @@ STAGE-DIR is checked to confirm zero leaked stage files on cleanup."
     (redisplay t)
     (let ((gbuf (nnus-group-open t)))
       (redisplay t)
+      ;; Verify zero overflow on Group across styles and layouts.
+      (dolist (gstyle '(unicode ascii))
+        (let ((nnus-ui-glyph-style gstyle))
+          (nnus-render-clear-caches)
+          (dolist (lay '(single-line two-line))
+            (with-current-buffer gbuf
+              (setq nnus-group-layout lay)
+              (textui-refresh gbuf))
+            (nnus-ui-e2e--assert-no-overflow
+             (get-buffer-window gbuf t)
+             (format "gui-group/%s/%s" gstyle lay)))))
+      (with-current-buffer gbuf
+        (setq nnus-group-layout 'single-line)
+        (textui-refresh gbuf))
       ;; Verify secondary views: Server and Category.
       (with-current-buffer gbuf
         (nnus-group-enter-server-mode)
         (redisplay t)
         (when-let* ((srv (get-buffer "*nnus-server*")))
+          (nnus-ui-e2e--assert-no-overflow
+           (get-buffer-window srv t) "gui-server")
           (with-current-buffer srv
             (nnus-server-exit)))
         (nnus-enter-category-buffer)
         (redisplay t)
         (when-let* ((cat (get-buffer "*nnus-category*")))
+          (nnus-ui-e2e--assert-no-overflow
+           (get-buffer-window cat t) "gui-category")
           (with-current-buffer cat
             (nnus-category-exit))))
       ;; Open Summary on benchmark/UI group.
@@ -408,10 +483,18 @@ STAGE-DIR is checked to confirm zero leaked stage files on cleanup."
               (unless f
                 (error "Focused Summary row lost face at line %d"
                        (line-number-at-pos)))))
-          ;; Dynamic resize checks.
+          ;; Dynamic resize and zero-overflow checks across layouts.
           (dolist (sz '((80 . 24) (120 . 36) (160 . 48) (120 . 36)))
             (set-frame-size (selected-frame) (car sz) (cdr sz))
-            (redisplay t)))
+            (let ((deadline (+ (float-time) 0.4)))
+              (while (and (< (float-time) deadline)
+                          (/= (frame-width) (car sz)))
+                (redisplay t)
+                (sleep-for 0.01)))
+            (redisplay t)
+            (nnus-ui-e2e--assert-no-overflow
+             (get-buffer-window sbuf t)
+             (format "gui-summary/%dx%d" (car sz) (cdr sz)))))
         ;; 2. HTML fallback + xwidget 5-path lifecycle.
         (setq xwidget-status
               (nnus-ui-e2e--check-html-and-xwidget sbuf stage-dir))

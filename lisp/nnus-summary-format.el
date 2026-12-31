@@ -470,7 +470,7 @@ control the badge content and styling."
 GSTYLE, TBL, ROW-PROPS, BG-FACE, MAX-BADGE-W, and ASCII-P control
 glyph lookup, face composition, and micro-badge truncation."
   (let ((pairs (car content))
-        (badge (cdr content)))
+        (badge (and (> max-badge-w 0) (cdr content))))
     (when (or pairs badge)
       (nnus-render-seg-emit
        b " " (append (list 'face (or bg-face 'default)) row-props)))
@@ -493,31 +493,37 @@ glyph lookup, face composition, and micro-badge truncation."
          b txt (append (list 'face bf) row-props))))))
 
 (defun nnus-summary-format--content-slots-width
-    (content max-badge-w)
-  "Return column width of CONTENT slots capped by MAX-BADGE-W."
+    (content max-badge-w &optional gstyle)
+  "Return column width of CONTENT slots capped by MAX-BADGE-W in GSTYLE."
   (let ((pairs (car content))
         (badge (cdr content)))
     (if (and (null pairs) (null badge))
         0
-      (+ 1
-         (* 2 (length pairs))
-         (if badge (min max-badge-w (string-width (car badge))) 0)))))
+      (let ((pw 0))
+        (dolist (p pairs)
+          (setq pw (+ pw 1 (nnus-render-glyph-cells (car p) gstyle))))
+        (+ 1 pw
+           (if (and badge (> max-badge-w 0))
+               (min max-badge-w
+                    (nnus-render-visual-width (car badge) gstyle))
+             0))))))
 
 ;;;; Right-Docked Optional Groups Priority Packing
 
 (defun nnus-summary-format--pack-right-groups
-    (groups max-right-w)
+    (groups max-right-w &optional gstyle)
   "Drop lowest-priority optional GROUPS until total width `<= MAX-RIGHT-W'.
 Each element of GROUPS is `(ORDER PRIORITY TEXT FACE)'.  Items with
-`PRIORITY = 100' (date) are never dropped.  Returns `(KEPT . WIDTH)'
-ordered by ascending `ORDER'."
+`PRIORITY = 100' (date) are kept last and dropped only when even a
+single item exceeds MAX-RIGHT-W.  GSTYLE accounts for wide GUI glyphs.
+Returns `(KEPT . WIDTH)' ordered by ascending `ORDER'."
   (let ((active nil)
         (total-w 0)
         (cnt 0))
     (dolist (g groups)
       (let ((txt (nth 2 g)))
         (unless (string-empty-p txt)
-          (let ((gw (string-width txt)))
+          (let ((gw (nnus-render-visual-width txt gstyle)))
             (push (cons gw g) active)
             (setq total-w (+ total-w gw (if (> cnt 0) 2 0))
                   cnt (1+ cnt))))))
@@ -534,13 +540,15 @@ ordered by ascending `ORDER'."
           (setq active (delq drop active)
                 cnt (1- cnt)
                 total-w (- total-w (car drop) (if (> cnt 0) 2 0))))))
-    (let ((kept (mapcar #'cdr active)))
-      (cons kept total-w))))
+    (if (> total-w max-right-w)
+        (cons nil 0)
+      (cons (mapcar #'cdr active) total-w))))
 
 (defun nnus-summary-format--emit-right-groups
     (b packed row-props bg-face)
   "Emit right-docked PACKED `(GROUPS . WIDTH)' into B with ROW-PROPS.
-BG-FACE applies optional graphic surface tinting."
+BG-FACE applies optional graphic surface tinting.  Leaves the outer
+1ch safe gap implicit so lines never touch column `right'."
   (let ((groups (car packed))
         (rw (cdr packed))
         (first t))
@@ -560,13 +568,13 @@ BG-FACE applies optional graphic surface tinting."
              (append (list 'face (nnus-render-compose-face
                                   (nth 3 g) bg-face))
                      row-props))))
-      (nnus-render-seg-emit-spacer
-       b (nnus-render-align-right-spacer 2)
-       (append (list 'face (or bg-face 'default)) row-props))))
-  (nnus-render-seg-emit
-   b " " (append (list 'face (or bg-face 'default)) row-props))
-  (nnus-render-seg-emit b " " '(face default read-only t
-                                     front-sticky t))
+      (when bg-face
+        (nnus-render-seg-emit-spacer
+         b (nnus-render-align-right-spacer 2)
+         (append (list 'face bg-face) row-props)))))
+  (when bg-face
+    (nnus-render-seg-emit
+     b " " (append (list 'face bg-face) row-props)))
   (nnus-render-seg-emit b "\n" '(read-only t front-sticky t)))
 
 (defun nnus-summary-format--date-cell (row upd-ts ctx)
@@ -625,7 +633,8 @@ CTX supplies viewport context and LEADING-W sets left gutter width."
          (mflags (aref row 3))
          (score (aref row 8))
          (w (plist-get ctx :width))
-         (content-col (+ 3 leading-w))
+         (eff-lw (min leading-w (max 0 (- w 8))))
+         (content-col (min (+ 3 eff-lw) (max 2 (- w 4))))
          (gstyle (plist-get ctx :gstyle))
          (ascii-p (eq gstyle 'ascii))
          (graphic-p (plist-get ctx :graphic-p))
@@ -674,7 +683,23 @@ CTX supplies viewport context and LEADING-W sets left gutter width."
                      (nnus-summary-format--row-bytes row))
           :orig-txt (nnus-summary-format--origin-text
                      orig (if (> w 86) 18 14) ascii-p)
-          :inner-avail (max 16 (- w content-col 2)))))
+          :inner-avail (max 1 (- w content-col 2)))))
+
+(defun nnus-summary-format--content-budget
+    (inner packed content gstyle &optional min-body)
+  "Compute `(LEFT-AVAIL BADGE-MAX CONTENT-W SHOW-C)' for content slots.
+INNER is remaining width, PACKED is `(GROUPS . W)' from right packing,
+CONTENT is the slot pair, GSTYLE selects glyph widths, and MIN-BODY is
+minimum space reserved for subject or author text."
+  (let* ((rw (cdr packed))
+         (left-avail (max 1 (- inner rw (if (> rw 0) 2 0))))
+         (badge-max (if (>= left-avail 20)
+                        (min 34 (floor (* 0.45 left-avail)))
+                      0))
+         (cw (nnus-summary-format--content-slots-width
+              content badge-max gstyle))
+         (show-c (<= (+ cw (or min-body 4)) left-avail)))
+    (list left-avail badge-max cw show-c)))
 
 (defun nnus-summary-format--emit-thread-collapsed
     (b idx ctx env right-cand)
@@ -682,25 +707,27 @@ CTX supplies viewport context and LEADING-W sets left gutter width."
 Returns `(INTERACT-POS . INTERACT-LINES)'."
   (let* ((lbeg (nth 2 b))
          (inner (plist-get env :inner-avail))
+         (gstyle (plist-get env :gstyle))
          (ascii-p (plist-get env :ascii-p))
          (content (plist-get env :content))
          (row-props (plist-get env :row-props))
          (bg-face (plist-get env :bg-face))
          (packed (nnus-summary-format--pack-right-groups
-                  right-cand (max 10 (- inner 18))))
-         (left-avail (max 12 (- inner (cdr packed) 2)))
-         (badge-max (min 34 (max 12 (floor (* 0.45 left-avail)))))
-         (cw (nnus-summary-format--content-slots-width content badge-max))
+                  right-cand (max 0 (- inner 18)) gstyle))
+         (cb (nnus-summary-format--content-budget
+              inner packed content gstyle 4))
          (subj-fit (nnus-render-fit-width
-                    (plist-get env :subj) (max 8 (- left-avail cw))
+                    (plist-get env :subj)
+                    (max 1 (- (nth 0 cb)
+                              (if (nth 3 cb) (nth 2 cb) 0)))
                     ascii-p))
          (interact-pos 0))
     (nnus-summary-format--emit-gutter
      b (plist-get env :active-p) (plist-get env :tbl)
-     (plist-get env :gstyle) bg-face row-props)
+     gstyle bg-face row-props)
     (nnus-summary-format--emit-count-lead
      b (nnus-summary-format--thread-meta-at ctx idx) t
-     (plist-get env :content-col) (plist-get env :gstyle)
+     (plist-get env :content-col) gstyle
      (plist-get env :graphic-p) (plist-get env :tbl) row-props bg-face)
     (setq interact-pos (nth 2 b))
     (nnus-render-seg-emit
@@ -709,9 +736,10 @@ Returns `(INTERACT-POS . INTERACT-LINES)'."
                           (plist-get env :sface) bg-face)
                    'mouse-face 'highlight)
              row-props))
-    (nnus-summary-format--emit-content-slots
-     b content (plist-get env :gstyle) (plist-get env :tbl)
-     row-props bg-face badge-max ascii-p)
+    (when (nth 3 cb)
+      (nnus-summary-format--emit-content-slots
+       b content gstyle (plist-get env :tbl)
+       row-props bg-face (nth 1 cb) ascii-p))
     (nnus-summary-format--emit-right-groups b packed row-props bg-face)
     (cons interact-pos (list (cons lbeg (1- (nth 2 b)))))))
 
@@ -721,6 +749,7 @@ Returns `(INTERACT-POS . INTERACT-LINES)'."
 IDX, CTX, and RIGHT-CAND configure metadata and right-side columns."
   (let* ((meta (nnus-summary-format--thread-meta-at ctx idx))
          (inner (plist-get env :inner-avail))
+         (gstyle (plist-get env :gstyle))
          (ascii-p (plist-get env :ascii-p))
          (row-props (plist-get env :row-props))
          (bg-face (plist-get env :bg-face))
@@ -732,14 +761,16 @@ IDX, CTX, and RIGHT-CAND configure metadata and right-side columns."
                       (cons nil 0)
                     (nnus-summary-format--pack-right-groups
                      (list (list 0 5 orig-txt 'nnus-summary-origin))
-                     (max 8 (- inner 16)))))
+                     (max 0 (- inner 16)) gstyle)))
          (h-subj (nnus-render-fit-width
                   (plist-get env :subj)
-                  (max 10 (- inner (cdr h-right) 2)) ascii-p)))
+                  (max 1 (- inner (cdr h-right)
+                            (if (> (cdr h-right) 0) 2 0)))
+                  ascii-p)))
     (nnus-summary-format--emit-gutter
-     b nil (plist-get env :tbl) (plist-get env :gstyle) nil row-props)
+     b nil (plist-get env :tbl) gstyle nil row-props)
     (nnus-summary-format--emit-count-lead
-     b meta nil (plist-get env :content-col) (plist-get env :gstyle)
+     b meta nil (plist-get env :content-col) gstyle
      (plist-get env :graphic-p) (plist-get env :tbl) row-props nil)
     (nnus-render-seg-emit
      b h-subj (append (list 'face h-face 'mouse-face 'highlight)
@@ -749,25 +780,25 @@ IDX, CTX, and RIGHT-CAND configure metadata and right-side columns."
            (slots (nnus-summary-format--status-slots
                    row (plist-get env :skind)))
            (packed (nnus-summary-format--pack-right-groups
-                    right-cand (max 10 (- inner 16))))
-           (left-avail (max 12 (- inner (cdr packed) 2)))
+                    right-cand (max 0 (- inner 16)) gstyle))
            (content (plist-get env :content))
-           (badge-max (min 34 (max 12 (floor (* 0.45 left-avail)))))
-           (cw (nnus-summary-format--content-slots-width
-                content badge-max))
+           (cb (nnus-summary-format--content-budget
+                inner packed content gstyle 4))
            (auth (nnus-summary-format--author-display
                   row (plist-get env :recips) ctx ascii-p))
            (aface (nnus-summary-format--author-face
                    (plist-get env :mflags)))
            (auth-fit (nnus-render-fit-width
-                      auth (max 10 (- left-avail cw)) ascii-p))
+                      auth (max 1 (- (nth 0 cb)
+                                     (if (nth 3 cb) (nth 2 cb) 0)))
+                      ascii-p))
            (interact-pos 0))
       (nnus-summary-format--emit-gutter
        b (plist-get env :active-p) (plist-get env :tbl)
-       (plist-get env :gstyle) bg-face row-props)
+       gstyle bg-face row-props)
       (nnus-summary-format--emit-leading-slots
        b slots (plist-get env :leading-w) (plist-get env :content-col)
-       (plist-get env :slot-align) (plist-get env :gstyle)
+       (plist-get env :slot-align) gstyle
        (plist-get env :graphic-p) (plist-get env :tbl)
        row-props bg-face)
       (setq interact-pos (nth 2 b))
@@ -776,9 +807,10 @@ IDX, CTX, and RIGHT-CAND configure metadata and right-side columns."
        (append (list 'face (nnus-render-compose-face aface bg-face)
                      'mouse-face 'highlight)
                row-props))
-      (nnus-summary-format--emit-content-slots
-       b content (plist-get env :gstyle) (plist-get env :tbl)
-       row-props bg-face badge-max ascii-p)
+      (when (nth 3 cb)
+        (nnus-summary-format--emit-content-slots
+         b content gstyle (plist-get env :tbl)
+         row-props bg-face (nth 1 cb) ascii-p))
       (nnus-summary-format--emit-right-groups b packed row-props bg-face)
       (cons interact-pos (list (cons lbeg (1- (nth 2 b))))))))
 
@@ -787,6 +819,7 @@ IDX, CTX, and RIGHT-CAND configure metadata and right-side columns."
   "Emit child thread member ROW at IDX into B using CTX, ENV, RIGHT-CAND."
   (let* ((lbeg (nth 2 b))
          (inner (plist-get env :inner-avail))
+         (gstyle (plist-get env :gstyle))
          (ascii-p (plist-get env :ascii-p))
          (row-props (plist-get env :row-props))
          (bg-face (plist-get env :bg-face))
@@ -796,17 +829,22 @@ IDX, CTX, and RIGHT-CAND configure metadata and right-side columns."
                      (plist-get ctx :guides) idx)
                     ""))
          (packed (nnus-summary-format--pack-right-groups
-                  right-cand (max 10 (- inner 18))))
-         (left-avail (max 14 (- inner (cdr packed) 2)))
+                  right-cand (max 0 (- inner 18)) gstyle))
          (content (plist-get env :content))
-         (badge-max (min 34 (max 12 (floor (* 0.45 left-avail)))))
-         (cw (nnus-summary-format--content-slots-width content badge-max))
-         (tree-cap (max 4 (min (floor (* 0.42 left-avail))
-                               (- left-avail cw 14))))
-         (gstr (nnus-summary-format--compress-guide
-                guide (aref row 1) (plist-get env :tflags) tree-cap
-                (plist-get ctx :guide-style) ascii-p))
-         (rem-left (max 10 (- left-avail (string-width gstr) cw)))
+         (cb (nnus-summary-format--content-budget
+              inner packed content gstyle 6))
+         (left-avail (nth 0 cb))
+         (badge-max (nth 1 cb))
+         (show-c (nth 3 cb))
+         (eff-cw (if show-c (nth 2 cb) 0))
+         (tree-cap (max 0 (min (floor (* 0.42 left-avail))
+                               (- left-avail eff-cw 4))))
+         (gstr (if (>= tree-cap 2)
+                   (nnus-summary-format--compress-guide
+                    guide (aref row 1) (plist-get env :tflags) tree-cap
+                    (plist-get ctx :guide-style) ascii-p)
+                 ""))
+         (rem-left (max 1 (- left-avail (string-width gstr) eff-cw)))
          (auth (nnus-summary-format--author-display
                 row (plist-get env :recips) ctx ascii-p))
          (aface (nnus-summary-format--author-face
@@ -828,10 +866,10 @@ IDX, CTX, and RIGHT-CAND configure metadata and right-side columns."
          (interact-pos 0))
     (nnus-summary-format--emit-gutter
      b (plist-get env :active-p) (plist-get env :tbl)
-     (plist-get env :gstyle) bg-face row-props)
+     gstyle bg-face row-props)
     (nnus-summary-format--emit-leading-slots
      b slots (plist-get env :leading-w) (plist-get env :content-col)
-     (plist-get env :slot-align) (plist-get env :gstyle)
+     (plist-get env :slot-align) gstyle
      (plist-get env :graphic-p) (plist-get env :tbl) row-props bg-face)
     (when (> (length gstr) 0)
       (nnus-render-seg-emit
@@ -853,9 +891,10 @@ IDX, CTX, and RIGHT-CAND configure metadata and right-side columns."
        b chg-txt (append (list 'face (nnus-render-compose-face
                                       (plist-get env :sface) bg-face))
                          row-props)))
-    (nnus-summary-format--emit-content-slots
-     b content (plist-get env :gstyle) (plist-get env :tbl)
-     row-props bg-face badge-max ascii-p)
+    (when show-c
+      (nnus-summary-format--emit-content-slots
+       b content gstyle (plist-get env :tbl)
+       row-props bg-face badge-max ascii-p))
     (nnus-summary-format--emit-right-groups b packed row-props bg-face)
     (cons interact-pos (list (cons lbeg (1- (nth 2 b)))))))
 
@@ -888,6 +927,7 @@ Returns `(INTERACT-POS . INTERACT-LINES)'."
 CTX, ENV, and BOT-SLOTS supply metadata and bottom leading slots."
   (let* ((l2-beg (nth 2 b))
          (inner (plist-get env :inner-avail))
+         (gstyle (plist-get env :gstyle))
          (ascii-p (plist-get env :ascii-p))
          (row-props (plist-get env :row-props))
          (bg-face (plist-get env :bg-face))
@@ -895,12 +935,13 @@ CTX, ENV, and BOT-SLOTS supply metadata and bottom leading slots."
          (r2 (nnus-summary-format--pack-right-groups
               (list (list 0 10 (plist-get env :size-txt) 'nnus-ui-muted)
                     (list 1 100 (nth 0 dcell) (nth 1 dcell)))
-              (max 10 (- inner 14))))
-         (left-avail (max 12 (- inner (cdr r2) 2)))
+              (max 0 (- inner 14)) gstyle))
          (content (plist-get env :content))
-         (badge-max (min 34 (max 12 (floor (* 0.45 left-avail)))))
-         (cw (nnus-summary-format--content-slots-width content badge-max))
-         (rem-left (max 10 (- left-avail cw)))
+         (cb (nnus-summary-format--content-budget
+              inner r2 content gstyle 4))
+         (badge-max (nth 1 cb))
+         (show-c (nth 3 cb))
+         (rem-left (max 1 (- (nth 0 cb) (if show-c (nth 2 cb) 0))))
          (recips (plist-get env :recips))
          (auth (nnus-summary-format--author-display
                 row recips ctx ascii-p))
@@ -926,10 +967,10 @@ CTX, ENV, and BOT-SLOTS supply metadata and bottom leading slots."
               (nnus-render-fit-width note-raw note-avail ascii-p)))))
     (nnus-summary-format--emit-gutter
      b (plist-get env :active-p) (plist-get env :tbl)
-     (plist-get env :gstyle) bg-face row-props)
+     gstyle bg-face row-props)
     (nnus-summary-format--emit-leading-slots
      b bot-slots (plist-get env :leading-w) (plist-get env :content-col)
-     (plist-get env :slot-align) (plist-get env :gstyle)
+     (plist-get env :slot-align) gstyle
      (plist-get env :graphic-p) (plist-get env :tbl) row-props bg-face)
     (nnus-render-seg-emit
      b auth-fit
@@ -946,9 +987,10 @@ CTX, ENV, and BOT-SLOTS supply metadata and bottom leading slots."
        (append (list 'face (nnus-render-compose-face
                             'nnus-summary-origin bg-face))
                row-props)))
-    (nnus-summary-format--emit-content-slots
-     b content (plist-get env :gstyle) (plist-get env :tbl)
-     row-props bg-face badge-max ascii-p)
+    (when show-c
+      (nnus-summary-format--emit-content-slots
+       b content gstyle (plist-get env :tbl)
+       row-props bg-face badge-max ascii-p))
     (nnus-summary-format--emit-right-groups b r2 row-props bg-face)
     (cons l2-beg (1- (nth 2 b)))))
 
@@ -962,6 +1004,7 @@ CTX supplies viewport context and LEADING-W sets the left gutter."
          (top-slots (vector (aref slots 2) (aref slots 3)))
          (bot-slots (vector (aref slots 0) (aref slots 1)))
          (inner (plist-get env :inner-avail))
+         (gstyle (plist-get env :gstyle))
          (row-props (plist-get env :row-props))
          (bg-face (plist-get env :bg-face))
          (r1 (nnus-summary-format--pack-right-groups
@@ -969,19 +1012,19 @@ CTX supplies viewport context and LEADING-W sets the left gutter."
                           'nnus-summary-origin)
                     (list 1 -1 (plist-get env :lbl-txt)
                           'nnus-summary-label))
-              (max 0 (- inner 20))))
+              (max 0 (- inner 20)) gstyle))
          (s-fit (nnus-render-fit-width
                  (plist-get env :subj)
-                 (max 10 (- inner (cdr r1) 2))
+                 (max 1 (- inner (cdr r1) (if (> (cdr r1) 0) 2 0)))
                  (plist-get env :ascii-p)))
          (l1-beg (nth 2 b))
          (interact-pos 0))
     (nnus-summary-format--emit-gutter
      b (plist-get env :active-p) (plist-get env :tbl)
-     (plist-get env :gstyle) bg-face row-props)
+     gstyle bg-face row-props)
     (nnus-summary-format--emit-leading-slots
      b top-slots (plist-get env :leading-w) (plist-get env :content-col)
-     (plist-get env :slot-align) (plist-get env :gstyle)
+     (plist-get env :slot-align) gstyle
      (plist-get env :graphic-p) (plist-get env :tbl) row-props bg-face)
     (setq interact-pos (nth 2 b))
     (nnus-render-seg-emit
@@ -1002,6 +1045,7 @@ CTX supplies viewport context and LEADING-W sets the left gutter."
   (let* ((env (nnus-summary-format--entry-env row idx gidx ctx leading-w))
          (w (plist-get env :w))
          (inner (plist-get env :inner-avail))
+         (gstyle (plist-get env :gstyle))
          (ascii-p (plist-get env :ascii-p))
          (row-props (plist-get env :row-props))
          (bg-face (plist-get env :bg-face))
@@ -1024,22 +1068,24 @@ CTX supplies viewport context and LEADING-W sets the left gutter."
                               'nnus-ui-muted)
                         (list 3 20 auth-txt aface)
                         (list 4 100 (nth 0 dcell) (nth 1 dcell)))
-                  (max 10 (- inner subj-floor 2))))
-         (left-avail (max 10 (- inner (cdr packed) 2)))
+                  (max 0 (- inner subj-floor 2)) gstyle))
          (content (plist-get env :content))
-         (badge-max (min 34 (max 12 (floor (* 0.45 left-avail)))))
-         (cw (nnus-summary-format--content-slots-width content badge-max))
+         (cb (nnus-summary-format--content-budget
+              inner packed content gstyle 4))
+         (badge-max (nth 1 cb))
+         (show-c (nth 3 cb))
          (subj-fit (nnus-render-fit-width
-                    (plist-get env :subj) (max 8 (- left-avail cw))
+                    (plist-get env :subj)
+                    (max 1 (- (nth 0 cb) (if show-c (nth 2 cb) 0)))
                     ascii-p))
          (lbeg (nth 2 b))
          (interact-pos 0))
     (nnus-summary-format--emit-gutter
      b (plist-get env :active-p) (plist-get env :tbl)
-     (plist-get env :gstyle) bg-face row-props)
+     gstyle bg-face row-props)
     (nnus-summary-format--emit-leading-slots
      b slots (plist-get env :leading-w) (plist-get env :content-col)
-     (plist-get env :slot-align) (plist-get env :gstyle)
+     (plist-get env :slot-align) gstyle
      (plist-get env :graphic-p) (plist-get env :tbl) row-props bg-face)
     (setq interact-pos (nth 2 b))
     (nnus-render-seg-emit
@@ -1048,9 +1094,10 @@ CTX supplies viewport context and LEADING-W sets the left gutter."
                           (plist-get env :sface) bg-face)
                    'mouse-face 'highlight)
              row-props))
-    (nnus-summary-format--emit-content-slots
-     b content (plist-get env :gstyle) (plist-get env :tbl)
-     row-props bg-face badge-max ascii-p)
+    (when show-c
+      (nnus-summary-format--emit-content-slots
+       b content gstyle (plist-get env :tbl)
+       row-props bg-face badge-max ascii-p))
     (nnus-summary-format--emit-right-groups b packed row-props bg-face)
     (cons interact-pos (list (cons lbeg (1- (nth 2 b)))))))
 
@@ -1159,6 +1206,14 @@ LEADING-W sets the left gutter width."
             (puthash ckey entry cache))
           entry))))
 
+(defun nnus-summary-format--normalize-ctx (ctx)
+  "Return CTX augmented with normalized `:width', `:gstyle', and `:now'."
+  (append (list :width (max 8 (or (plist-get ctx :width) 80))
+                :gstyle (or (plist-get ctx :gstyle)
+                            (nnus-render-effective-glyph-style))
+                :now (or (plist-get ctx :now) (floor (float-time))))
+          ctx))
+
 (defun nnus-summary-format-viewport (ctx)
   "Format the complete `*nnus-summary*' viewport described by CTX.
 Returns plist `(:text :row-spans :banner-lines :leading-w)' where
@@ -1166,15 +1221,9 @@ Returns plist `(:text :row-spans :banner-lines :leading-w)' where
   (let* ((rows (or (plist-get ctx :rows) []))
          (n (length rows))
          (start-idx (or (plist-get ctx :start-index) 0))
-         (w (max 36 (or (plist-get ctx :width) 80)))
-         (gstyle (or (plist-get ctx :gstyle)
-                     (nnus-render-effective-glyph-style)))
+         (full-ctx (nnus-summary-format--normalize-ctx ctx))
+         (w (plist-get full-ctx :width))
          (cache (plist-get ctx :row-cache))
-         (full-ctx (append (list :width w
-                                 :gstyle gstyle
-                                 :now (or (plist-get ctx :now)
-                                          (floor (float-time))))
-                           ctx))
          (leading-w (nnus-summary-format--compute-leading-w full-ctx))
          (hdr-b (nnus-render-make-seg-builder))
          (banner-lines (nnus-render-emit-banners
@@ -1209,21 +1258,13 @@ Returns plist `(:text :row-spans :banner-lines :leading-w)' where
 (defun nnus-summary-format-leading-w (ctx)
   "Compute fixed leading status gutter width for Summary CTX."
   (nnus-summary-format--compute-leading-w
-   (append (list :width (max 36 (or (plist-get ctx :width) 80))
-                 :gstyle (or (plist-get ctx :gstyle)
-                             (nnus-render-effective-glyph-style)))
-           ctx)))
+   (nnus-summary-format--normalize-ctx ctx)))
 
 (defun nnus-summary-format-row-cached (ctx rel-idx leading-w)
   "Return cached `(TEXT . REL-SPAN)' for REL-IDX in CTX at LEADING-W."
   (let* ((rows (plist-get ctx :rows))
          (start-idx (or (plist-get ctx :start-index) 0))
-         (full-ctx (append (list :width (max 36 (or (plist-get ctx :width) 80))
-                                 :gstyle (or (plist-get ctx :gstyle)
-                                             (nnus-render-effective-glyph-style))
-                                 :now (or (plist-get ctx :now)
-                                          (floor (float-time))))
-                           ctx)))
+         (full-ctx (nnus-summary-format--normalize-ctx ctx)))
     (nnus-summary-format--build-row-cached
      rows rel-idx (+ start-idx rel-idx) full-ctx leading-w
      (plist-get ctx :row-cache))))
@@ -1235,14 +1276,7 @@ O(1) in-place repaint."
   (let* ((rb (nnus-render-make-seg-builder))
          (rows (plist-get ctx :rows))
          (start-idx (or (plist-get ctx :start-index) 0))
-         (w (max 36 (or (plist-get ctx :width) 80)))
-         (gstyle (or (plist-get ctx :gstyle)
-                     (nnus-render-effective-glyph-style)))
-         (full-ctx (append (list :width w
-                                 :gstyle gstyle
-                                 :now (or (plist-get ctx :now)
-                                          (floor (float-time))))
-                           ctx))
+         (full-ctx (nnus-summary-format--normalize-ctx ctx))
          (span (nnus-summary-format--emit-one-entry
                 rb rows rel-idx (+ start-idx rel-idx)
                 full-ctx leading-w)))

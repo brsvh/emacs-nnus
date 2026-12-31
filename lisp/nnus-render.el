@@ -169,7 +169,7 @@ accurately on graphic frames."
 Each item of BANNERS is `(KIND . TEXT)' where KIND is `error' or
 `warning'.  Returns the number of rendered visual banner lines."
   (let ((lines-out 0)
-        (inner (max 16 (- width 4))))
+        (inner (max 4 (- width 4))))
     (dolist (bn banners)
       (let* ((kind (car bn))
              (txt (cdr bn))
@@ -179,14 +179,12 @@ Each item of BANNERS is `(KIND . TEXT)' where KIND is `error' or
              (wrapped (split-string
                        (nnus-render-wrap-text txt inner) "\n")))
         (dolist (line wrapped)
-          (let ((pad (max 0 (- inner (string-width line)))))
+          (let ((pad (max 0 (- inner (nnus-render-visual-width line)))))
             (funcall emit-fn
                      b " " '(face default read-only t front-sticky t))
             (funcall emit-fn
                      b (concat " " line (make-string (1+ pad) ?\s))
                      (list 'face face 'read-only t 'front-sticky t))
-            (funcall emit-fn
-                     b " " '(face default read-only t front-sticky t))
             (funcall emit-fn
                      b "\n" '(read-only t front-sticky t))
             (setq lines-out (1+ lines-out))))))
@@ -198,7 +196,7 @@ Each item of BANNERS is `(KIND . TEXT)' where KIND is `error' or
 EMIT-FN appends chunks and SPACER-FN appends aligned spacers into B
 within WIDTH columns.  FALLBACK provides default text; TEXT-FACE and
 HINT-FACE override the default muted and info faces."
-  (let* ((inner (max 16 (- width 4)))
+  (let* ((inner (max 4 (- width 3)))
          (text (or (car notice) fallback "(empty)"))
          (hint (cdr notice))
          (tface (or text-face 'nnus-ui-muted))
@@ -208,32 +206,32 @@ HINT-FACE override the default muted and info faces."
          (last-idx (1- (length wrapped)))
          (i 0))
     (dolist (line wrapped)
-      (let ((can-hint (and (= i last-idx)
-                           (stringp hint)
-                           (not (string-empty-p hint))
-                           (<= (+ (string-width line) 2
-                                  (string-width hint))
-                               inner))))
+      (let* ((lw (nnus-render-visual-width line))
+             (hw (if (and (stringp hint) (not (string-empty-p hint)))
+                     (nnus-render-visual-width hint)
+                   0))
+             (can-hint (and (= i last-idx)
+                            (> hw 0)
+                            (<= (+ lw 2 hw) inner))))
         (funcall emit-fn
                  b "  " '(face default read-only t front-sticky t))
         (funcall emit-fn
                  b line (list 'face tface 'read-only t 'front-sticky t))
         (when can-hint
           (funcall spacer-fn
-                   b (nnus-render-align-right-spacer
-                      (+ 2 (string-width hint)))
+                   b (nnus-render-align-right-spacer (+ 2 hw))
                    '(face default read-only t front-sticky t))
           (funcall emit-fn
                    b hint (list 'face hface 'read-only t 'front-sticky t)))
         (funcall emit-fn b "\n" '(read-only t front-sticky t))
-        (when (and (= i last-idx) (not can-hint)
-                   (stringp hint) (not (string-empty-p hint)))
-          (funcall emit-fn
-                   b "  " '(face default read-only t front-sticky t))
-          (funcall emit-fn
-                   b (nnus-render-fit-width hint inner)
-                   (list 'face hface 'read-only t 'front-sticky t))
-          (funcall emit-fn b "\n" '(read-only t front-sticky t))))
+        (when (and (= i last-idx) (not can-hint) (> hw 0))
+          (dolist (hl (split-string
+                       (nnus-render-wrap-text hint inner) "\n"))
+            (funcall emit-fn
+                     b "  " '(face default read-only t front-sticky t))
+            (funcall emit-fn
+                     b hl (list 'face hface 'read-only t 'front-sticky t))
+            (funcall emit-fn b "\n" '(read-only t front-sticky t)))))
       (setq i (1+ i)))))
 
 ;;;; Fast Prose Soft Wrapping and Width-Safe Truncation
@@ -267,7 +265,7 @@ before WIDTH, or hard-break at WIDTH when no blank exists (for
 example continuous CJK runs or long URLs).  Tabs are expanded first.
 When PREFIX is a string, repeat it on continuation lines; when PREFIX
 is `quote', preserve each line's own leading `>' citation prefix."
-  (let ((col (max 16 (or width 72)))
+  (let ((col (max 4 (or width 72)))
         (buf (nnus-render--wrap-buffer)))
     (with-current-buffer buf
       (erase-buffer)
@@ -445,7 +443,7 @@ Zones are ACTION (leading view badge), INFO (primary context),
 EXTRA (secondary filter/sync status), and STATS (right-aligned
 counts).  Truncates EXTRA then INFO on narrow 72/80-column windows
 without calling `string-pixel-width'."
-  (let* ((w (max 24 (or width (window-body-width) 80)))
+  (let* ((w (max 8 (or width (window-body-width) 80)))
          (act-s (if (and (stringp action) (not (string-empty-p action)))
                     (concat " " action)
                   ""))
@@ -454,9 +452,9 @@ without calling `string-pixel-width'."
          (stats-s (if (and (stringp stats) (not (string-empty-p stats)))
                       (concat stats " ")
                     ""))
-         (act-w (string-width act-s))
-         (stats-w (string-width stats-s))
-         (avail (max 4 (- w act-w stats-w 3)))
+         (act-w (nnus-render-visual-width act-s))
+         (stats-w (nnus-render-visual-width stats-s))
+         (avail (max 1 (- w act-w stats-w 3)))
          (info-s "")
          (extra-s ""))
     (unless (string-empty-p info-raw)
@@ -611,14 +609,14 @@ GSTYLE, TBL, and ASCII-P control glyph selection and truncation."
                          'nnus-header-line-unread
                        'nnus-header-line-action-value)))
          (rhs (concat u-g " " u-s))
-         (rhs-w (string-width rhs))
+         (rhs-w (nnus-render-visual-width rhs gstyle))
          (lbl-raw (or (plist-get spec :sidebar-label)
                       (plist-get spec :action-value)
                       ""))
          (lbl-face (or (plist-get spec :sidebar-face)
                        'nnus-header-line-info-label))
          (lbl (nnus-render-fit-width
-               lbl-raw (max 4 (- w 6 rhs-w)) ascii-p)))
+               lbl-raw (max 1 (- w 6 rhs-w)) ascii-p)))
     (concat "  "
             (propertize lbl 'face lbl-face)
             (nnus-render-align-right-spacer (+ 2 rhs-w))
@@ -639,7 +637,7 @@ GSTYLE, TBL, and ASCII-P control glyph selection and truncation."
 (defun nnus-render--format-header-full (spec w gstyle tbl ascii-p)
   "Format standard two-zone header-line from SPEC within W columns.
 GSTYLE, TBL, and ASCII-P control glyphs and width-safe truncation."
-  (let* ((inner (max 16 (- w 4)))
+  (let* ((inner (max 6 (- w 4)))
          (act-lbl (or (plist-get spec :action-label) ""))
          (act-val (or (plist-get spec :action-value) ""))
          (act-face (or (plist-get spec :action-face)
@@ -651,16 +649,16 @@ GSTYLE, TBL, and ASCII-P control glyphs and width-safe truncation."
                                  'face 'nnus-header-line-action-label)
                    "")
                  (propertize act-val 'face act-face)))
-         (act-w (string-width act-s))
+         (act-w (nnus-render-visual-width act-s gstyle))
          (stats-s (nnus-render--format-header-stats-spec
                    spec w gstyle tbl))
-         (stats-w (string-width stats-s))
+         (stats-w (nnus-render-visual-width stats-s gstyle))
          (extras-max (min (floor (* 0.48 inner))
                           (max 0 (- inner act-w stats-w 14))))
          (extra-s (nnus-render--format-header-extras
                    (plist-get spec :extras) extras-max ascii-p
                    (plist-get spec :standalone-p)))
-         (extra-w (string-width extra-s))
+         (extra-w (nnus-render-visual-width extra-s gstyle))
          (rhs-s (if (string-empty-p extra-s)
                     stats-s
                   (concat extra-s "   " stats-s)))
@@ -668,7 +666,7 @@ GSTYLE, TBL, and ASCII-P control glyphs and width-safe truncation."
                     stats-w
                   (+ extra-w 3 stats-w)))
          (lhs-gap (if (> act-w 0) 2 0))
-         (info-avail (max 4 (- inner act-w lhs-gap rhs-w 2)))
+         (info-avail (max 1 (- inner act-w lhs-gap rhs-w 2)))
          (info-lbl (or (plist-get spec :info-label) ""))
          (info-raw (or (plist-get spec :info-value) ""))
          (use-lbl (and (not (string-empty-p info-lbl))
@@ -702,7 +700,7 @@ SPEC is a plist with keys `:action-label', `:action-value',
 `:sidebar-label' / `:sidebar-face' for compact narrow-sidebar
 rendering.  Results are single-slot memoized for O(1) `redisplay'
 and never call `string-pixel-width'."
-  (let* ((w (max 20 (or width (window-body-width) 80)))
+  (let* ((w (max 8 (or width (window-body-width) 80)))
          (gstyle (or (plist-get spec :style)
                      (nnus-render-effective-glyph-style)))
          (mkey (list w gstyle spec)))

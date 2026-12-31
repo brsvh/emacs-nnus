@@ -49,7 +49,7 @@
 (defun nnus-summary-viewport--rows-layout (widget width)
   "Build plain text and render metadata for WIDGET within WIDTH cols."
   (let* ((st (nnus-summary-st))
-         (w (max 36 (or width 80)))
+         (w (max 8 (or width 80)))
          (ctx (nnus-summary-build-format-ctx w))
          (rendered (nnus-summary-format-viewport ctx)))
     (ignore widget)
@@ -141,7 +141,7 @@
          (pend (widget-get widget :pending))
          (stat (widget-get widget :status))
          (text (concat title eph pend stat)))
-    (concat (nnus-render-fit-width text (max 24 (1- width)) t)
+    (concat (nnus-render-fit-width text (max 8 (1- width)) t)
             "\n")))
 
 (defun nnus-summary-viewport--paint-header (widget from to)
@@ -179,7 +179,7 @@
   "Lay out classic Summary footer line for WIDGET at WIDTH."
   (concat (nnus-render-fit-width
            (or (widget-get widget :text) "")
-           (max 24 (1- width)) t)
+           (max 8 (1- width)) t)
           "\n"))
 
 (defun nnus-summary-viewport--footer-attach (widget from to)
@@ -318,7 +318,7 @@ replacement length changes.  Returns non-nil on success."
              (p1 (+ rbeg (aref old-sp 1)))
              (win (get-buffer-window (current-buffer) t))
              (w (if (window-live-p win)
-                    (max 36 (1- (window-body-width win)))
+                    (max 8 (1- (window-body-width win)))
                   80))
              (ctx (nnus-summary-build-format-ctx w))
              (res (nnus-summary-format-single-row
@@ -679,9 +679,9 @@ When NO-HISTORY is nil, push the previous active article onto history."
         0
       (let* ((win (get-buffer-window (current-buffer) t))
              (w (if (window-live-p win)
-                    (max 36 (1- (window-body-width win)))
+                    (max 8 (1- (window-body-width win)))
                   80))
-             (inner (max 16 (- w 4)))
+             (inner (max 4 (- w 4)))
              (cnt 0))
         (dolist (bn banners cnt)
           (setq cnt (+ cnt (length

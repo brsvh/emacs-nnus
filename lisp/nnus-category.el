@@ -111,9 +111,31 @@
         (format "r:%dd u:%dd E:%dd f:%dd" rd ud ew fg)
       (format "r:%dd u:%dd E:%dd" rd ud ew))))
 
+(defun nnus-category--column-plan (width)
+  "Return responsive column widths plist for category table at WIDTH.
+Guarantees every rendered column ends strictly within `(1- WIDTH)'."
+  (let* ((w (max 12 (or width 80)))
+         (avail (max 8 (1- w))))
+    (cond
+     ((>= avail 72)
+      (list :avail avail :name-w 14
+            :fetch-col 18 :fetch-w 20
+            :exp-col 40 :exp-w 20
+            :grp-col 62 :grp-w (max 6 (- avail 62))))
+     ((>= avail 50)
+      (list :avail avail :name-w 13
+            :fetch-col 17 :fetch-w 16
+            :exp-col 35 :exp-w (max 8 (- avail 35))))
+     ((>= avail 30)
+      (list :avail avail :name-w 12
+            :fetch-col 16 :fetch-w (max 8 (- avail 16))))
+     (t
+      (list :avail avail :name-w (max 4 (- avail 2)))))))
+
 (defun nnus-category--format-row (cat width)
   "Format category plist CAT into a single aligned line for WIDTH."
-  (let* ((name (or (plist-get cat :name) "default"))
+  (let* ((plan (nnus-category--column-plan width))
+         (name (or (plist-get cat :name) "default"))
          (fetch-s (nnus-category--format-fetch cat))
          (exp-s (nnus-category--format-expire cat))
          (grps (plist-get cat :groups))
@@ -128,21 +150,25 @@
                                       (string-join
                                        (seq-take glist 3) ", "))
                             ""))))
-         (w (max 56 (or width 80)))
-         (fetch-col 18)
-         (exp-col 40)
-         (grp-col 62)
-         (gmax (max 10 (- w grp-col 1)))
-         (line (concat
-                "  "
-                (nnus-render-fit-width name 14)
-                (nnus-render-align-spacer fetch-col)
-                (nnus-render-fit-width fetch-s 20)
-                (nnus-render-align-spacer exp-col)
-                (nnus-render-fit-width exp-s 20)
-                (nnus-render-align-spacer grp-col)
-                (nnus-render-fit-width gtext gmax))))
-    (propertize line
+         (parts (list "  "
+                      (nnus-render-fit-width
+                       name (plist-get plan :name-w)))))
+    (when-let* ((fc (plist-get plan :fetch-col)))
+      (setq parts (nconc parts
+                         (list (nnus-render-align-spacer fc)
+                               (nnus-render-fit-width
+                                fetch-s (plist-get plan :fetch-w))))))
+    (when-let* ((ec (plist-get plan :exp-col)))
+      (setq parts (nconc parts
+                         (list (nnus-render-align-spacer ec)
+                               (nnus-render-fit-width
+                                exp-s (plist-get plan :exp-w))))))
+    (when-let* ((gc (plist-get plan :grp-col)))
+      (setq parts (nconc parts
+                         (list (nnus-render-align-spacer gc)
+                               (nnus-render-fit-width
+                                gtext (plist-get plan :grp-w))))))
+    (propertize (apply #'concat parts)
                 'nnus-category name
                 'face (if (equal name "default")
                           'nnus-group-empty
@@ -150,23 +176,45 @@
 
 (defun nnus-category--rows-layout (widget width)
   "Return rendered lines for the `*nnus-category*' block WIDGET at WIDTH."
-  (let ((rows (widget-get widget :rows))
-        (w (max 56 (or width 80))))
+  (let* ((rows (widget-get widget :rows))
+         (w (max 12 (or width 80)))
+         (plan (nnus-category--column-plan w)))
     (if (or (null rows) (= (length rows) 0))
-        (propertize "  (no Agent categories)\n"
-                    'face 'nnus-group-empty)
-      (let* ((hdr (propertize
-                   (concat
-                    "  Category"
-                    (nnus-render-align-spacer 18) "Fetch"
-                    (nnus-render-align-spacer 40) "Expiry"
-                    (nnus-render-align-spacer 62) "Groups\n")
-                   'face 'nnus-ui-muted))
-             (body (mapconcat
-                    (lambda (cat) (nnus-category--format-row cat w))
-                    (if (vectorp rows) (append rows nil) rows)
-                    "\n")))
-        (concat hdr body "\n")))))
+        (propertize
+         (concat "  "
+                 (nnus-render-fit-width
+                  "(no Agent categories)"
+                  (max 4 (- (plist-get plan :avail) 2)))
+                 "\n")
+         'face 'nnus-group-empty)
+      (let* ((hparts (list "  "
+                           (nnus-render-fit-width
+                            "Category" (plist-get plan :name-w))))
+             (fc (plist-get plan :fetch-col))
+             (ec (plist-get plan :exp-col))
+             (gc (plist-get plan :grp-col)))
+        (when fc
+          (setq hparts (nconc hparts
+                              (list (nnus-render-align-spacer fc)
+                                    (nnus-render-fit-width
+                                     "Fetch" (plist-get plan :fetch-w))))))
+        (when ec
+          (setq hparts (nconc hparts
+                              (list (nnus-render-align-spacer ec)
+                                    (nnus-render-fit-width
+                                     "Expiry" (plist-get plan :exp-w))))))
+        (when gc
+          (setq hparts (nconc hparts
+                              (list (nnus-render-align-spacer gc)
+                                    (nnus-render-fit-width
+                                     "Groups" (plist-get plan :grp-w))))))
+        (let* ((hdr (propertize (concat (apply #'concat hparts) "\n")
+                                'face 'nnus-ui-muted))
+               (body (mapconcat
+                      (lambda (cat) (nnus-category--format-row cat w))
+                      (if (vectorp rows) (append rows nil) rows)
+                      "\n")))
+          (concat hdr body "\n"))))))
 
 (define-widget 'nnus-category-rows 'default
   "Top-level block widget rendering `*nnus-category*' rows."

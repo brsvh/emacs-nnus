@@ -1034,8 +1034,8 @@ rendering succeeds."
               (setf (nnus-article-state-last-width doc) w)
               (if (> (nnus-article-html-xwidget-count buf) 0)
                   (let* ((cw (frame-char-width))
-                         (w-px (max 220 (- (window-body-width win t)
-                                           (* 2 cw))))
+                         (w-px (max 40 (- (window-body-width win t)
+                                          (* 2 cw))))
                          (h-px
                           (max 140
                                (floor

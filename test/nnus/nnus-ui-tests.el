@@ -344,5 +344,191 @@
   (should (commandp #'nnus-group-browse-foreign-server))
   (should (fboundp #'nnus-browse-open)))
 
+(defun nnus-ui-test--line-visual-end (line width gstyle)
+  "Compute right-most visual column of LINE inside WIDTH under GSTYLE.
+Interprets `(space :align-to COL)' and `(space :align-to (- right N))'
+display properties and wide GUI glyph widths."
+  (let ((col 0)
+        (pos 0)
+        (len (length line)))
+    (while (< pos len)
+      (let* ((next (or (next-single-property-change pos 'display line)
+                       len))
+             (disp (get-text-property pos 'display line)))
+        (if (and (consp disp) (eq (car disp) 'space)
+                 (plist-get (cdr disp) :align-to))
+            (let* ((spec (plist-get (cdr disp) :align-to))
+                   (target
+                    (cond
+                     ((numberp spec) spec)
+                     ((and (consp spec) (eq (car spec) '-)
+                           (eq (nth 1 spec) 'right)
+                           (numberp (nth 2 spec)))
+                      (- width (nth 2 spec)))
+                     (t col))))
+              (setq col (max col target)))
+          (let ((seg (substring line pos next)))
+            (setq col (+ col (nnus-render-visual-width seg gstyle)))))
+        (setq pos next)))
+    col))
+
+(defun nnus-ui-test--assert-fits (text width gstyle label)
+  "Assert every line in TEXT fits visually within WIDTH under GSTYLE.
+LABEL identifies the failing view and configuration."
+  (let ((lno 0))
+    (dolist (ln (split-string (or text "") "\n"))
+      (setq lno (1+ lno))
+      (let ((end (nnus-ui-test--line-visual-end ln width gstyle)))
+        (should (or (<= end width)
+                    (ert-fail
+                     (format "%s L%d overflow: end=%s > width=%d (%S)"
+                             label lno end width ln))))))))
+
+(ert-deftest nnus-ui-zero-overflow-all-views-and-styles-p ()
+  "Verify zero overflowing lines across all views, layouts, and styles."
+  (nnus-render-clear-caches)
+  (let* ((grows
+          (append
+           (nnus-ui-test--group-rows)
+           (list
+            (vector 5 1 99999 12 123456
+                    "comp.lang.rust.async.very.long.group.name"
+                    "m" 0 0 1 "Long desc with ⚠ symbols and 中文"
+                    "local" "nntp" "opened"))))
+         (health (let ((ht (make-hash-table :test 'eql)))
+                   (puthash 2 '(:oplog_failed 3 :server_state "auth_needed")
+                            ht)
+                   ht))
+         (detail (let ((ht (make-hash-table :test 'eql)))
+                   (puthash 1 '(:ov_high 1200 :active_count 1500
+                                         :agent_category "offline")
+                            ht)
+                   ht))
+         (gentries
+          (list
+           (list :kind 'topic
+                 :row (vector 1 nil "技术讨论 / Deep Topic Name" 0 nil)
+                 :depth 0 :stats '(5 99999 15 2 1))
+           (list :kind 'topic
+                 :row (vector 2 1 "Nested Subtopic" 0 nil)
+                 :depth 4 :stats '(2 19 3 1 1))
+           (list :kind 'group :row (nth 0 grows) :depth 1 :owner 1)
+           (list :kind 'group :row (nth 1 grows) :depth 4 :owner 2)
+           (list :kind 'group :row (nth 4 grows) :depth 2 :owner 1)))
+         (srows
+          (vconcat
+           (nnus-ui-test--summary-rows)
+           (vector
+            (vector 104 3 nnus-tflag-collapsed nnus-mflag-ticked
+                    1767004000 60 "Bob <bob@example.org>"
+                    "Collapsed deep thread with ⚠ symbols and 中文"
+                    0 15 8192 nnus-xflag-has-revisions))))
+         (revs (vector [3 1] nil nil [2 0]))
+         (atts '((:id 2 :mime "application/pdf"
+                      :name "2026-annual-architecture-spec-final.pdf"
+                      :bytes 2457600)
+                 (:id 3 :mime "text/plain"
+                      :name "中文附件文件名测试报告.txt"
+                      :bytes 8192 :undownloaded t)))
+         (hdrs '(("From" . "Fake <a@evil.test> <real@xn--bcher.example>")
+                 ("Subject" . "超长主题：多附件与安全边界测试")
+                 ("X-Extremely-Long-Custom-Verification-Header" .
+                  "unbroken-token-abcdefghijklmnopqrstuvwxyz012345")))
+         (banners '((error . "Daemon disconnected: reconnect failed.")
+                    (warning . "2 IMAP writeback ops failed (⚠)."))))
+    (nnus-ui-test--with-mock-nerd-icons
+      (dolist (gstyle '(unicode ascii nerd-icons))
+        (dolist (width '(28 40 60 80 120 160))
+          (dolist (gp '(nil t))
+            (dolist (lay '(single-line two-line))
+              (nnus-ui-test--assert-fits
+               (plist-get
+                (nnus-group-format-viewport
+                 (list :rows grows :entries gentries :width width
+                       :layout lay :gstyle gstyle :graphic-p gp
+                       :show-desc t :health health :detail detail
+                       :banners banners :now 1767005000))
+                :text)
+               width gstyle (format "group/%s/%s/gp=%s/w=%d"
+                                    gstyle lay gp width)))
+            (dolist (lay '(thread two-line single-line))
+              (nnus-ui-test--assert-fits
+               (plist-get
+                (nnus-summary-format-viewport
+                 (list :rows srows :width width :layout lay
+                       :gstyle gstyle :graphic-p gp :active-aid 101
+                       :revisions revs :banners banners
+                       :now 1767005000))
+                :text)
+               width gstyle (format "summary/%s/%s/gp=%s/w=%d"
+                                    gstyle lay gp width)))
+            (nnus-ui-test--assert-fits
+             (concat
+              (plist-get
+               (nnus-article-format-headers
+                (list :headers hdrs :width width :style 'card :all-p t
+                      :highlight-p t :gstyle gstyle :graphic-p gp))
+               :text)
+              (plist-get
+               (nnus-article-format-banner
+                'warning "Header warning with actions" width gstyle gp
+                '(("[Load images]" nnus-act load)))
+               :text)
+              (plist-get
+               (nnus-article-format-attachment-pills atts width gstyle gp)
+               :text)
+              (plist-get
+               (nnus-article-format-prose
+                '(:id 1 :kind "quote" :collapsed t :lines 40 :bytes 2048)
+                (list :width width :gstyle gstyle :graphic-p gp
+                      :attribution-author "Very Long Author Name"))
+               :text)
+              (plist-get
+               (nnus-article-format-verbatim
+                '(:id 2 :kind "code" :code-wrapped t
+                      :text "let very_long_identifier = fn(a, b, c, d);")
+                (list :width width :gstyle gstyle :graphic-p gp))
+               :text)
+              (plist-get
+               (nnus-article-html-switcher-bar
+                (list :active 'webkit :width width :gstyle gstyle
+                      :graphic-p gp :webkit-ok t :shr-ok t :dark-p t
+                      :part-id 5))
+               :text)
+              (plist-get
+               (nnus-article-format-mime-button
+                (nth 1 atts) width gstyle gp)
+               :text))
+             width gstyle (format "article/%s/gp=%s/w=%d"
+                                  gstyle gp width)))
+          (let ((nnus-ui-glyph-style gstyle)
+                (nnus-server--rows
+                 (list (vector 1 "imap" "work-corp-imap.example.com"
+                               "auth_needed" 128
+                               '(:tls_version "TLSv1.3"
+                                              :implementation "Dovecot")
+                               nil nil)))
+                (nnus-browse--rows
+                 (list (vector "gmane.emacs.devel.very.long.group"
+                               "y" 1 50000 50000 3
+                               "GNU Emacs core development mailing list")))
+                (cats (vector
+                       (list :name "offline-priority"
+                             :fetch_mode "recent" :recent_count 200
+                             :expire_read_days 7 :expire_unread_days 30
+                             :expirable_wait_days 7 :forget_after_days 90
+                             :groups ["gmane.emacs.devel" "INBOX"]))))
+            (nnus-ui-test--assert-fits
+             (nnus-server--rows-layout nil width)
+             width gstyle (format "server/%s/w=%d" gstyle width))
+            (nnus-ui-test--assert-fits
+             (nnus-browse--rows-layout nil width)
+             width gstyle (format "browse/%s/w=%d" gstyle width))
+            (nnus-ui-test--assert-fits
+             (nnus-category--rows-layout
+              (list 'nnus-category-rows :rows cats) width)
+             width gstyle (format "category/%s/w=%d" gstyle width)))))))
+  (nnus-render-clear-caches))
+
 (provide 'nnus-ui-tests)
 ;;; nnus-ui-tests.el ends here

@@ -497,6 +497,48 @@ the Nerd Font glyph family alongside semantic foreground colors."
               face)))
       face)))
 
+(defun nnus-render-visual-width (text &optional gstyle)
+  "Return conservative display column width of TEXT under GSTYLE.
+Pure ASCII strings take an O(1) C path via `string-width'.  On
+non-ASCII graphic styles, adds 1 cell for narrow-reported PUA and
+symbol codepoints that commonly render at 1.4-2.1ch in GUI fonts."
+  (let ((s (if (stringp text) text "")))
+    (if (or (eq gstyle 'ascii)
+            (= (length s) (string-bytes s)))
+        (string-width s)
+      (let ((w (string-width s))
+            (n (length s))
+            (i 0))
+        (while (< i n)
+          (let ((ch (aref s i)))
+            (when (and (> ch #x7f)
+                       (= (char-width ch) 1)
+                       (or (and (>= ch #x2190) (<= ch #x21ff))
+                           (= ch #x229e)
+                           (and (>= ch #x2300) (<= ch #x23ff))
+                           (and (>= ch #x2600) (<= ch #x27bf))
+                           (and (>= ch #x2b00) (<= ch #x2bff))
+                           (and (>= ch #xe000) (<= ch #xf8ff))
+                           (>= ch #xf0000)))
+              (setq w (1+ w))))
+          (setq i (1+ i)))
+        w))))
+
+(defun nnus-render-glyph-cells (key &optional style frame)
+  "Return conservative display cell width (`0', `1', or `2') for KEY.
+STYLE and FRAME select the resolved glyph preset.  Never calls
+`string-pixel-width': ASCII glyphs use exact `string-width', Nerd
+Font PUA glyphs reserve 2 cells, and Unicode glyphs delegate to
+`nnus-render-visual-width' so right-aligned rows never overflow."
+  (let* ((eff (or style (nnus-render-effective-glyph-style frame)))
+         (tbl (nnus-render-glyph-table eff frame))
+         (g (nnus-render-glyph key tbl)))
+    (cond
+     ((or (not (stringp g)) (string-empty-p g)) 0)
+     ((eq eff 'ascii) (string-width g))
+     ((eq eff 'nerd-icons) (max 2 (string-width g)))
+     (t (nnus-render-visual-width g eff)))))
+
 (defun nnus-render-slot-cell (key face &optional style frame)
   "Return a pre-cached `2ch' cell string for KEY styled with FACE.
 STYLE and FRAME select the resolved glyph preset.  Composes any Nerd

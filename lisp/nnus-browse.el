@@ -144,7 +144,8 @@ server to persistent."
 (defun nnus-browse--rows-layout (_widget width)
   "Lay out one browse page as plain text and spans for WIDTH."
   (let* ((rows nnus-browse--rows)
-         (w (max 44 width))
+         (w (max 12 (or width 80)))
+         (avail (max 8 (1- w)))
          (parts nil)
          (spans nil)
          (offset 0)
@@ -152,16 +153,21 @@ server to persistent."
     (if (null rows)
         (progn
           (setq nnus-browse--pending-spans nil)
-          "  (No matching groups on this server)\n")
-      (let* ((desc-on (>= w 64))
-             (name-col 15)
+          (concat "  "
+                  (nnus-render-fit-width
+                   "(No matching groups on this server)"
+                   (max 4 (- avail 2)))
+                  "\n"))
+      (let* ((compact-p (< avail 28))
+             (desc-on (>= avail 62))
+             (name-col (if compact-p 4 15))
              (desc-col (if desc-on
                            (min (+ name-col 38)
-                                (max (+ name-col 20)
-                                     (/ (* w 60) 100)))
-                         w))
-             (name-max (max 10 (- desc-col name-col 1)))
-             (desc-max (if desc-on (max 8 (- w desc-col 1)) 0))
+                                (max (+ name-col 18)
+                                     (/ (* avail 60) 100)))
+                         avail))
+             (name-max (max 1 (- desc-col name-col (if desc-on 1 0))))
+             (desc-max (if desc-on (max 0 (- avail desc-col)) 0))
              (col-span (- desc-col name-col)))
         (dolist (row rows)
           (let* ((name (nnus-browse--row-name row))
@@ -178,20 +184,27 @@ server to persistent."
                         ((>= lvl 9) "K")
                         (t "U")))
                  (desc (nnus-browse--row-desc row))
-                 (has-desc (and desc-on (stringp desc)
+                 (prefix (if compact-p
+                             (format "%s %s " flag st-ch)
+                           (format "%s [%s] %8d " flag st-ch cnt)))
+                 (pref-w (string-width prefix))
+                 (eff-nmax (max 1 (min name-max (- avail pref-w))))
+                 (fit-name (nnus-window-fit-width name eff-nmax))
+                 (used-left (+ pref-w (nnus-window-str-width fit-name)))
+                 (gap-n (if desc-on
+                            (max 1 (- col-span
+                                      (nnus-window-str-width fit-name)))
+                          0))
+                 (eff-dmax (if desc-on
+                               (min desc-max
+                                    (max 0 (- avail used-left gap-n)))
+                             0))
+                 (has-desc (and desc-on (> eff-dmax 3)
+                                (stringp desc)
                                 (not (string-empty-p desc))))
-                 (prefix (format "%s [%s] %8d " flag st-ch cnt))
-                 (fit-name (nnus-window-fit-width name name-max))
                  (fit-desc (and has-desc
-                                (nnus-window-fit-width
-                                 desc desc-max)))
-                 (gap (if has-desc
-                          (make-string
-                           (max 1 (1+ (- col-span
-                                         (nnus-window-str-width
-                                          fit-name))))
-                           ?\s)
-                        ""))
+                                (nnus-window-fit-width desc eff-dmax)))
+                 (gap (if has-desc (make-string gap-n ?\s) ""))
                  (line (if has-desc
                            (concat prefix fit-name gap fit-desc "\n")
                          (concat prefix fit-name "\n")))

@@ -64,7 +64,7 @@ so terminals preserve a strict integer line grid."
 
 (defun nnus-article-format-rule (width gstyle)
   "Return a full-width inner horizontal rule line for WIDTH and GSTYLE."
-  (let* ((inner (max 16 (- (max 24 (or width 72)) 4)))
+  (let* ((inner (max 4 (- (max 8 (or width 72)) 4)))
          (ch (if (eq gstyle 'ascii) ?- ?─))
          (rule (make-string inner ch)))
     (concat
@@ -259,8 +259,7 @@ CARD-BG tints full row width on GUI; BASE-PROPS tags read-only text."
     (when card-bg
       (nnus-render-emit-spacer
        b (nnus-render-align-right-spacer 1)
-       (append (list 'face card-bg) base-props))
-      (nnus-render-emit b " " (append '(face default) base-props)))
+       (append (list 'face card-bg) base-props)))
     (nnus-render-emit b "\n" base-props)))
 
 (defun nnus-article-format--emit-header-pair
@@ -276,7 +275,11 @@ DATE-FMT, and BASE-PROPS configure formatting."
                   (format-time-string
                    date-fmt (seconds-to-time date-epoch))
                 (or raw-val "")))
-         (prefix (concat name ":"))
+         (raw-prefix (concat name ":"))
+         (max-pfx (max 4 (- inner 5)))
+         (prefix (if (> (string-width raw-prefix) max-pfx)
+                     (nnus-render-fit-width raw-prefix max-pfx)
+                   raw-prefix))
          (pad-sp (if align-p
                      (max 1 (- max-lbl (string-width prefix)))
                    1))
@@ -284,7 +287,7 @@ DATE-FMT, and BASE-PROPS configure formatting."
          (lbl-w (string-width lbl-str))
          (cont-indent (if align-p (make-string lbl-w ?\s) "  "))
          (lines (split-string
-                 (nnus-render-wrap-text val (max 12 (- inner lbl-w)))
+                 (nnus-render-wrap-text val (max 4 (- inner lbl-w)))
                  "\n"))
          (nface (if hl-p
                     (nnus-render-compose-face
@@ -316,8 +319,8 @@ and `:graphic-p'.  Returns plist `(:text STR :header-end POS)'."
                    (plist-get ctx :visible-headers)
                    (plist-get ctx :boring-headers)
                    all-p))
-         (w (max 24 (or (plist-get ctx :width) 72)))
-         (inner (max 16 (- w 4)))
+         (w (max 8 (or (plist-get ctx :width) 72)))
+         (inner (max 4 (- w 4)))
          (style (or (plist-get ctx :style) 'card))
          (hl-p (plist-get ctx :highlight-p))
          (graphic-p (plist-get ctx :graphic-p))
@@ -365,23 +368,30 @@ and `:graphic-p'.  Returns plist `(:text STR :header-end POS)'."
 ;;;; Soft-Wrapped Banners, Cryptographic Boundaries, and Pills
 
 (defun nnus-article-format--emit-banner-actions
-    (b actions bg base-props buttons)
+    (b actions bg base-props buttons &optional inner)
   "Emit clickable banner ACTIONS into B styled on BG with BASE-PROPS.
+When INNER is non-nil, fits labels inside INNER.
 Returns `(USED-WIDTH . UPDATED-BUTTONS)'."
   (let ((afirst t)
-        (aused 0))
+        (aused 0)
+        (lim (and (integerp inner) (max 4 inner))))
     (dolist (act actions)
       (unless afirst
         (nnus-render-emit b "  " (append (list 'face bg) base-props))
         (setq aused (+ aused 2)))
-      (let ((p0 (cdr b)))
+      (let* ((raw (nth 0 act))
+             (lbl (if (and lim (> (+ aused (string-width raw)) lim))
+                      (nnus-render-fit-width
+                       raw (max 4 (- lim aused)))
+                    raw))
+             (p0 (cdr b)))
         (nnus-render-emit
-         b (nth 0 act)
+         b lbl
          (append (list 'face (nnus-render-compose-face
                               'nnus-ui-accent bg))
                  base-props))
         (push (list p0 (cdr b) (nth 1 act) (nth 2 act)) buttons)
-        (setq aused (+ aused (string-width (nth 0 act)))))
+        (setq aused (+ aused (nnus-render-visual-width lbl))))
       (setq afirst nil))
     (cons aused buttons)))
 
@@ -396,7 +406,6 @@ GRAPHIC-P selects spacer alignment and BASE-PROPS tags read-only text."
     (nnus-render-emit
      b (make-string (1+ (max 0 (- inner used))) ?\s)
      (append (list 'face bg) base-props)))
-  (nnus-render-emit b " " (append '(face default) base-props))
   (nnus-render-emit b "\n" base-props))
 
 (defun nnus-article-format-banner
@@ -405,8 +414,8 @@ GRAPHIC-P selects spacer alignment and BASE-PROPS tags read-only text."
 GSTYLE and GRAPHIC-P choose glyphs and GUI versus TTY surface fills.
 Optional ACTIONS is a list of `(LABEL PROP VAL)' clickable buttons
 appended cleanly without truncation.  Returns `(:text :buttons)'."
-  (let* ((w (max 24 (or width 72)))
-         (inner (max 16 (- w 4)))
+  (let* ((w (max 8 (or width 72)))
+         (inner (max 4 (- w 4)))
          (spec (pcase kind
                  ('error '(warn-icon nnus-ui-banner-error error))
                  ('positive
@@ -427,23 +436,25 @@ appended cleanly without truncation.  Returns `(:text :buttons)'."
          (tface (nnus-render-compose-face fg bg))
          (prefix-w (if (string-empty-p glyph)
                        0
-                     (+ (string-width glyph) 1)))
+                     (+ (nnus-render-glyph-cells gkey gstyle) 1)))
          (wrapped (split-string
                    (nnus-render-wrap-text
-                    (or text "") (max 12 (- inner prefix-w)))
+                    (or text "") (max 4 (- inner prefix-w)))
                    "\n"))
          (b (nnus-render-make-builder))
          (buttons nil)
          (base-props '(read-only t front-sticky t))
          (act-w (if actions
-                    (string-width (mapconcat #'car actions "  "))
+                    (nnus-render-visual-width
+                     (mapconcat #'car actions "  ") gstyle)
                   0))
          (nlines (length wrapped))
          (idx 0))
     (dolist (ln wrapped)
       (let* ((first (= idx 0))
              (is-last (= idx (1- nlines)))
-             (used (+ (if first prefix-w 0) (string-width ln)))
+             (used (+ (if first prefix-w 0)
+                      (nnus-render-visual-width ln gstyle)))
              (inline-act (and is-last actions
                               (<= (+ used 2 act-w) inner))))
         (nnus-render-emit b " " (append '(face default) base-props))
@@ -455,7 +466,7 @@ appended cleanly without truncation.  Returns `(:text :buttons)'."
         (when inline-act
           (nnus-render-emit b "  " (append (list 'face bg) base-props))
           (let ((res (nnus-article-format--emit-banner-actions
-                      b actions bg base-props buttons)))
+                      b actions bg base-props buttons inner)))
             (setq buttons (cdr res))))
         (nnus-article-format--emit-banner-pad
          b (if inline-act (+ used 2 act-w) used)
@@ -464,7 +475,7 @@ appended cleanly without truncation.  Returns `(:text :buttons)'."
           (nnus-render-emit b " " (append '(face default) base-props))
           (nnus-render-emit b " " (append (list 'face bg) base-props))
           (let ((res (nnus-article-format--emit-banner-actions
-                      b actions bg base-props buttons)))
+                      b actions bg base-props buttons inner)))
             (setq buttons (cdr res))
             (nnus-article-format--emit-banner-pad
              b (car res) inner bg graphic-p base-props)))
@@ -514,8 +525,9 @@ inside the start band when EXPANDED-P is non-nil."
   "Format multi-line soft-wrapped attachment jump pills for ATTS.
 Wraps cleanly within WIDTH columns using GSTYLE pre-cached icons.
 Returns plist `(:text STR :spans LIST-OF-(BEG END PID))'."
-  (let* ((w (max 24 (or width 72)))
-         (inner (max 16 (- w 4)))
+  (let* ((w (max 8 (or width 72)))
+         (inner (max 4 (- w 4)))
+         (ascii-p (eq gstyle 'ascii))
          (tbl (nnus-render-glyph-table gstyle))
          (b (nnus-render-make-builder))
          (spans nil)
@@ -524,9 +536,9 @@ Returns plist `(:text STR :spans LIST-OF-(BEG END PID))'."
     (nnus-render-emit
      b "  " (append '(face default) base-props))
     (nnus-render-emit
-     b "Attachments:"
+     b (nnus-render-fit-width "Attachments:" inner ascii-p)
      (append '(face nnus-article-attachment) base-props))
-    (setq col (string-width "Attachments:"))
+    (setq col (min inner (string-width "Attachments:")))
     (dolist (part atts)
       (let* ((pid (or (plist-get part :id) 0))
              (mime (or (plist-get part :mime) "part"))
@@ -536,12 +548,14 @@ Returns plist `(:text STR :spans LIST-OF-(BEG END PID))'."
                         (string-prefix-p "video/" mime)))
              (gkey (if enc-p 'enclosure 'attachment))
              (glyph (nnus-render-glyph gkey tbl))
-             (pill (format "[#%d %s (%s)]"
-                           pid name (nnus-article-format-size bytes)))
-             (item-w (+ (if (string-empty-p glyph)
-                            0
-                          (1+ (string-width glyph)))
-                        (string-width pill))))
+             (g-w (if (string-empty-p glyph)
+                      0
+                    (1+ (nnus-render-glyph-cells gkey gstyle))))
+             (raw-pill (format "[#%d %s (%s)]"
+                               pid name (nnus-article-format-size bytes)))
+             (pill (nnus-render-fit-width
+                    raw-pill (max 4 (- inner g-w)) ascii-p))
+             (item-w (+ g-w (nnus-render-visual-width pill gstyle))))
         (when (and (> col 0) (> (+ col 1 item-w) inner))
           (nnus-render-emit b "\n" base-props)
           (nnus-render-emit
@@ -629,7 +643,7 @@ When AUTHOR is non-nil on a quote part, includes `Quoted from AUTHOR'."
 (defun nnus-article-format-prose-width (width max-prose-width graphic-p)
   "Return prose wrap width inside WIDTH for MAX-PROSE-WIDTH and GRAPHIC-P.
 Caps reading measure on graphic frames while leaving TTY full-width."
-  (let ((inner (max 20 (- (max 24 (or width 72)) 4))))
+  (let ((inner (max 4 (- (max 8 (or width 72)) 4))))
     (if (and graphic-p (integerp max-prose-width) (> max-prose-width 0))
         (min inner max-prose-width)
       inner)))
@@ -670,18 +684,20 @@ BASE-PROPS attaches read-only metadata."
     (b text part-depth measure gstyle base-props)
   "Emit quote TEXT with graphic vertical quote bars into builder B.
 PART-DEPTH, MEASURE, GSTYLE, and BASE-PROPS govern wrapping and style."
-  (dolist (rln (split-string (string-trim-right text "\n") "\n"))
-    (let* ((parsed (nnus-article-format--quote-depth-and-body
-                    rln part-depth))
-           (d (car parsed))
-           (wrap-w (max 16 (- measure (* 2 (min 6 d)))))
-           (qface (nnus-article-format--quote-face d)))
-      (dolist (wl (split-string
-                   (nnus-render-wrap-text (cdr parsed) wrap-w) "\n"))
-        (nnus-render-emit b "  " (append '(face default) base-props))
-        (nnus-article-format--emit-quote-bars b d gstyle base-props)
-        (nnus-render-emit b wl (append (list 'face qface) base-props))
-        (nnus-render-emit b "\n" base-props)))))
+  (let ((bar-w (1+ (nnus-render-glyph-cells 'quote-bar gstyle))))
+    (dolist (rln (split-string (string-trim-right text "\n") "\n"))
+      (let* ((parsed (nnus-article-format--quote-depth-and-body
+                      rln part-depth))
+             (max-bars (max 1 (min 6 (/ (max bar-w (- measure 4)) bar-w))))
+             (d (min max-bars (car parsed)))
+             (wrap-w (max 4 (- measure (* bar-w d))))
+             (qface (nnus-article-format--quote-face (car parsed))))
+        (dolist (wl (split-string
+                     (nnus-render-wrap-text (cdr parsed) wrap-w) "\n"))
+          (nnus-render-emit b "  " (append '(face default) base-props))
+          (nnus-article-format--emit-quote-bars b d gstyle base-props)
+          (nnus-render-emit b wl (append (list 'face qface) base-props))
+          (nnus-render-emit b "\n" base-props))))))
 
 (defun nnus-article-format--emit-prose-lines
     (b kind text part ctx measure base-props)
@@ -735,7 +751,8 @@ CTX carries `:width', `:max-prose-width', `:quote-bar', `:gstyle',
 `:next-is-quote'.  Returns `(:text :fold-beg :fold-end :body-start)'."
   (let* ((kind (plist-get part :kind))
          (text (or (plist-get part :text) ""))
-         (w (max 24 (or (plist-get ctx :width) 72)))
+         (w (max 8 (or (plist-get ctx :width) 72)))
+         (inner (max 4 (- w 4)))
          (graphic-p (plist-get ctx :graphic-p))
          (gstyle (or (plist-get ctx :gstyle)
                      (nnus-render-effective-glyph-style)))
@@ -745,12 +762,16 @@ CTX carries `:width', `:max-prose-width', `:quote-bar', `:gstyle',
          (base-props (list 'nnus-part-id (plist-get part :id)
                            'read-only t 'front-sticky t)))
     (if (plist-get part :collapsed)
-        (let ((lbl (nnus-article-format-fold-label
-                    part gstyle (plist-get ctx :attribution-author))))
+        (let ((lbl (nnus-render-fit-width
+                    (string-trim-right
+                     (nnus-article-format-fold-label
+                      part gstyle (plist-get ctx :attribution-author))
+                     "\n")
+                    inner (eq gstyle 'ascii))))
           (nnus-render-emit b "  " (append '(face default) base-props))
           (let ((fbeg (cdr b)))
             (nnus-render-emit
-             b (string-trim-right lbl "\n")
+             b lbl
              (append '(face nnus-article-fold) base-props))
             (let ((fend (cdr b)))
               (nnus-render-emit b "\n" base-props)
@@ -804,8 +825,8 @@ Respects `:max-diff-fontify-lines', `:graphic-p', `:gstyle', and
          (collapsed (plist-get part :collapsed))
          (wrapped-p (plist-get part :code-wrapped))
          (text (or (plist-get part :text) ""))
-         (w (max 24 (or (plist-get ctx :width) 72)))
-         (inner (max 16 (- w 4)))
+         (w (max 8 (or (plist-get ctx :width) 72)))
+         (inner (max 4 (- w 4)))
          (graphic-p (plist-get ctx :graphic-p))
          (gstyle (or (plist-get ctx :gstyle)
                      (nnus-render-effective-glyph-style)))
@@ -814,22 +835,30 @@ Respects `:max-diff-fontify-lines', `:graphic-p', `:gstyle', and
          (base-props (list 'nnus-part-id (plist-get part :id)
                            'read-only t 'front-sticky t)))
     (if collapsed
-        (let ((lbl (nnus-article-format-fold-label part gstyle nil)))
+        (let ((lbl (nnus-render-fit-width
+                    (string-trim-right
+                     (nnus-article-format-fold-label part gstyle nil)
+                     "\n")
+                    inner (eq gstyle 'ascii))))
           (nnus-render-emit
            b "  " (append '(face default) base-props))
           (let ((fbeg (cdr b)))
             (nnus-render-emit
-             b (string-trim-right lbl "\n")
+             b lbl
              (append '(face nnus-article-fold) base-props))
             (let ((fend (cdr b)))
               (nnus-render-emit b "\n" base-props)
               (list :text (nnus-render-build b)
                     :fold-beg fbeg
                     :fold-end fend))))
-      (let* ((body (if wrapped-p
+      (let* ((wrap-pfx (if (eq gstyle 'ascii) "\\ " "↪ "))
+             (wrap-w (if (eq gstyle 'ascii)
+                         inner
+                       (max 4 (1- inner))))
+             (body (if wrapped-p
                        (nnus-render-wrap-text
                         (string-trim-right text "\n")
-                        inner "↪ ")
+                        wrap-w wrap-pfx)
                      (string-trim-right text "\n")))
              (lines (split-string body "\n"))
              (code-bg (and graphic-p (equal kind "code")
@@ -865,9 +894,7 @@ Respects `:max-diff-fontify-lines', `:graphic-p', `:gstyle', and
             (when band-bg
               (nnus-render-emit-spacer
                b (nnus-render-align-right-spacer 1)
-               (append (list 'face band-bg) base-props))
-              (nnus-render-emit
-               b " " (append '(face default) base-props)))
+               (append (list 'face band-bg) base-props)))
             (nnus-render-emit b "\n" base-props)
             (setq count (1+ count))))
         (list :text (nnus-render-build b)
@@ -878,8 +905,8 @@ Respects `:max-diff-fontify-lines', `:graphic-p', `:gstyle', and
   "Format clickable MIME part button for PART within WIDTH and GSTYLE.
 Adds pre-cached leading icons and IMAP undownloaded placeholder hints.
 Returns plist `(:text STR :btn-start POS :btn-end POS)'."
-  (let* ((w (max 24 (or width 72)))
-         (inner (max 16 (- w 4)))
+  (let* ((w (max 8 (or width 72)))
+         (inner (max 4 (- w 4)))
          (tbl (nnus-render-glyph-table gstyle))
          (pid (or (plist-get part :id) 0))
          (mime (or (plist-get part :mime) "application/octet-stream"))
@@ -894,11 +921,21 @@ Returns plist `(:text STR :btn-start POS :btn-end POS)'."
                 (t 'attachment)))
          (gfg (if undown 'nnus-ui-warning 'nnus-ui-info))
          (glyph (nnus-render-glyph gkey tbl))
+         (icon-w (if (string-empty-p glyph)
+                     0
+                   (1+ (nnus-render-glyph-cells gkey gstyle))))
          (sz (nnus-article-format-size bytes))
          (label (if (and (stringp name) (not (string-empty-p name)))
                     (format "[%d. %s; %s (%s)]" pid mime name sz)
                   (format "[%d. %s (%s)]" pid mime sz)))
-         (wrapped (nnus-render-wrap-text label (max 16 (- inner 2))))
+         (wlines (split-string
+                  (nnus-render-wrap-text
+                   label (max 4 (- inner icon-w)))
+                  "\n"))
+         (wrapped (mapconcat #'identity wlines "\n  "))
+         (last-w (+ (if (= (length wlines) 1) icon-w 0)
+                    (nnus-render-visual-width
+                     (car (last wlines)) gstyle)))
          (b (nnus-render-make-builder))
          (ro-props '(read-only t front-sticky t))
          (btn-props (list 'nnus-part-id pid
@@ -920,10 +957,18 @@ Returns plist `(:text STR :btn-start POS :btn-end POS)'."
      b wrapped (append '(face nnus-article-mime-button) btn-props))
     (setq btn-end (cdr b))
     (when undown
-      (let ((sep (if (eq gstyle 'ascii) " | " " · ")))
-        (nnus-render-emit
-         b (concat sep "not downloaded (A C to fetch)")
-         (append '(face nnus-ui-warning) ro-props))))
+      (let* ((sep (if (eq gstyle 'ascii) " | " " · "))
+             (note "not downloaded (A C to fetch)")
+             (inline (concat sep note)))
+        (if (<= (+ last-w (nnus-render-visual-width inline gstyle))
+                inner)
+            (nnus-render-emit
+             b inline (append '(face nnus-ui-warning) ro-props))
+          (dolist (ul (split-string
+                       (nnus-render-wrap-text note inner) "\n"))
+            (nnus-render-emit b "\n  " (append '(face default) ro-props))
+            (nnus-render-emit
+             b ul (append '(face nnus-ui-warning) ro-props))))))
     (nnus-render-emit b "\n" ro-props)
     (list :text (nnus-render-build b)
           :btn-start btn-start
