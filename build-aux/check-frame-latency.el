@@ -18,10 +18,12 @@
 ;;; Commentary:
 
 ;; Live frame rendering and latency harness executed inside a real
-;; PGTK GUI frame or real `-nw' TTY frame during release E2E testing.
-;; Connects to an isolated sandbox `nnusd' seeded with 500 articles,
-;; verifies 70-row Summary scroll P95 <= 16 ms, high-load Summary
-;; commands <= 40 ms, and clean `q' window-configuration restore.
+;; PGTK/X11 GUI frame, real `-nw' TTY frame, or batch run during E2E
+;; testing.  Connects to an isolated sandbox `nnusd' seeded with a
+;; heterogeneous CJK/Latin/threaded corpus, verifies 70-row Summary
+;; scroll P95 <= 16 ms, 3-run median Group/Summary/Article commands
+;; within budget (<= 30 ms batch / <= 40 ms GUI), and clean `q'
+;; window-configuration restore.
 
 ;;; Code:
 
@@ -73,8 +75,73 @@ TEARDOWN is non-nil, call TEARDOWN after each timed run."
                  (buffer-local-value 'nnus-summary-view buf))
       (error "Timed out waiting for Summary view"))))
 
+(defun nnus-frame-bench--measure-group (gbuf)
+  "Return alist of 3-run median Group commands measured in GBUF."
+  (with-current-buffer gbuf
+    (redisplay t)
+    (list
+     (cons "group-next-unread"
+           (nnus-frame-bench--median-ms
+            (lambda ()
+              (goto-char (point-min))
+              (nnus-group-next-unread-group 1)))))))
+
+(defun nnus-frame-bench--measure-summary (sbuf)
+  "Return `(SCROLL-SAMPLES . CMD-ALIST)' measured in Summary SBUF."
+  (let ((scroll-samples nil)
+        (cmd-samples nil))
+    (with-current-buffer sbuf
+      (redisplay t)
+      (dotimes (_ 5)
+        (nnus-summary-next-line 1)
+        (redisplay t))
+      (nnus-summary-beginning-of-buffer)
+      (redisplay t)
+      (garbage-collect)
+      (dotimes (_ 70)
+        (push (nnus-frame-bench--ms
+               (lambda () (nnus-summary-next-line 1)))
+              scroll-samples))
+      (garbage-collect)
+      (push (cons "limit-subject"
+                  (nnus-frame-bench--median-ms
+                   (lambda ()
+                     (nnus-summary-limit-to-subject "Linux"))
+                   nil #'nnus-summary-pop-limit))
+            cmd-samples)
+      (push (cons "pop-limit"
+                  (nnus-frame-bench--median-ms
+                   #'nnus-summary-pop-limit
+                   (lambda ()
+                     (nnus-summary-limit-to-subject "Linux"))))
+            cmd-samples)
+      (push (cons "sort-author"
+                  (nnus-frame-bench--median-ms
+                   (lambda ()
+                     (nnus-summary-sort-by-author nil))))
+            cmd-samples)
+      (push (cons "sort-number"
+                  (nnus-frame-bench--median-ms
+                   (lambda ()
+                     (nnus-summary-sort-by-number nil))))
+            cmd-samples)
+      (push (cons "mark-read"
+                  (nnus-frame-bench--median-ms
+                   (lambda ()
+                     (nnus-summary-mark-as-read-forward 1))))
+            cmd-samples)
+      (nnus-summary-beginning-of-buffer)
+      (redisplay t)
+      (push (cons "article-open"
+                  (nnus-frame-bench--median-ms
+                   (lambda ()
+                     (nnus-summary-select-article t))))
+            cmd-samples))
+    (cons scroll-samples cmd-samples)))
+
 (defun nnus-frame-bench-run ()
   "Run live frame scroll/command benchmark and exit Emacs."
+  (setq select-enable-clipboard nil)
   (condition-case err
       (let* ((sock (or (getenv "NNUS_FRAME_SOCK")
                        (error "NNUS_FRAME_SOCK not set")))
@@ -82,74 +149,35 @@ TEARDOWN is non-nil, call TEARDOWN after each timed run."
              (scroll-budget (string-to-number
                              (or (getenv "NNUS_FRAME_SCROLL_P95_MS")
                                  "16.0")))
+             (default-cmd (if noninteractive "30.0" "40.0"))
              (cmd-budget (string-to-number
                           (or (getenv "NNUS_FRAME_CMD_MAX_MS")
-                              "40.0")))
+                              default-cmd)))
              (nnus-ipc-socket-file sock)
              (nnus-ipc-auto-start nil)
              (nnus-summary-large-group-threshold nil)
              (nnus-ipc-remote-wait-policy 'non-blocking)
-             (frame-kind (if (display-graphic-p) "pgtk-gui" "tty"))
+             (frame-kind (cond
+                          (noninteractive "batch")
+                          ((display-graphic-p) "gui")
+                          (t "tty")))
              (orig-wcfg (current-window-configuration))
              (orig-buf (current-buffer))
              (scroll-samples nil)
              (cmd-samples nil))
-        ;; Open Group -> enter Summary on comp.frame.bench.
         (let ((gbuf (nnus-group-open t)))
-          (redisplay t)
+          (setq cmd-samples (nnus-frame-bench--measure-group gbuf))
           (with-current-buffer gbuf
-            (unless (nnus-group-select-group)
+            (unless (nnus-group-select-group t)
               (error "Failed to select benchmark group")))
           (let ((sbuf (get-buffer nnus-summary-buffer-name)))
             (unless (buffer-live-p sbuf)
               (error "Summary buffer did not open"))
             (nnus-frame-bench--wait-summary sbuf 5.0)
+            (let ((res (nnus-frame-bench--measure-summary sbuf)))
+              (setq scroll-samples (car res)
+                    cmd-samples (append (cdr res) cmd-samples)))
             (with-current-buffer sbuf
-              (redisplay t)
-              ;; Warm up JIT/font cache for 5 rows.
-              (dotimes (_ 5)
-                (nnus-summary-next-line 1)
-                (redisplay t))
-              (nnus-summary-beginning-of-buffer)
-              (redisplay t)
-              ;; Measure 70 consecutive scrolled rows.
-              (garbage-collect)
-              (dotimes (_ 70)
-                (push (nnus-frame-bench--ms
-                       (lambda () (nnus-summary-next-line 1)))
-                      scroll-samples))
-              ;; Measure 3-run median of high-load Summary commands.
-              (garbage-collect)
-              (push (cons "limit-subject"
-                          (nnus-frame-bench--median-ms
-                           (lambda ()
-                             (nnus-summary-limit-to-subject "Bench"))
-                           nil
-                           #'nnus-summary-pop-limit))
-                    cmd-samples)
-              (push (cons "pop-limit"
-                          (nnus-frame-bench--median-ms
-                           #'nnus-summary-pop-limit
-                           (lambda ()
-                             (nnus-summary-limit-to-subject
-                              "Bench"))))
-                    cmd-samples)
-              (push (cons "sort-author"
-                          (nnus-frame-bench--median-ms
-                           (lambda ()
-                             (nnus-summary-sort-by-author nil))))
-                    cmd-samples)
-              (push (cons "sort-number"
-                          (nnus-frame-bench--median-ms
-                           (lambda ()
-                             (nnus-summary-sort-by-number nil))))
-                    cmd-samples)
-              (push (cons "mark-read"
-                          (nnus-frame-bench--median-ms
-                           (lambda ()
-                             (nnus-summary-mark-as-read-forward 1))))
-                    cmd-samples)
-              ;; Exit Summary and Group, verifying `q' restores window.
               (nnus-summary-exit-no-update)))
           (with-current-buffer gbuf
             (nnus-group-exit))
@@ -186,7 +214,8 @@ TEARDOWN is non-nil, call TEARDOWN after each timed run."
                 (insert (json-serialize report) "\n"))))
           (princ
            (format
-            "frame-bench[%s/%s]: scroll p50=%.2fms p95=%.2fms (<=%.1f) cmd_max=%.2fms (<=%.1f)\n"
+            "frame-bench[%s/%s]: scroll p50=%.2fms p95=%.2fms \
+(<=%.1f) cmd_max=%.2fms (<=%.1f)\n"
             emacs-version frame-kind p50 p95 scroll-budget
             cmax cmd-budget)
            #'external-debugging-output)
@@ -194,7 +223,7 @@ TEARDOWN is non-nil, call TEARDOWN after each timed run."
             (error "Scroll P95 %.2fms exceeded %.1fms budget"
                    p95 scroll-budget))
           (when (> cmax cmd-budget)
-            (error "High-load command %.2fms exceeded %.1fms budget"
+            (error "Command median %.2fms exceeded %.1fms budget"
                    cmax cmd-budget)))
         (kill-emacs 0))
     (error
@@ -202,7 +231,9 @@ TEARDOWN is non-nil, call TEARDOWN after each timed run."
             #'external-debugging-output)
      (kill-emacs 1))))
 
-(add-hook 'emacs-startup-hook #'nnus-frame-bench-run)
+(if noninteractive
+    (nnus-frame-bench-run)
+  (add-hook 'emacs-startup-hook #'nnus-frame-bench-run))
 
 (provide 'check-frame-latency)
 ;;; check-frame-latency.el ends here

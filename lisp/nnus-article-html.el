@@ -688,13 +688,20 @@ background web process leaks across article switches or buffer kills."
               (when (markerp fe) (set-marker fe nil))
               (when (and xw live-fn kill-fn (xwidget-live-p xw))
                 (push xw seen)
+                (when (fboundp 'xwidget-put)
+                  (ignore-errors (xwidget-put xw 'callback nil))
+                  (ignore-errors (xwidget-put xw 'nnus-entry nil)))
                 (ignore-errors (kill-xwidget xw)))))
           (setq nnus-article-html--xwidgets nil)
           (when (and (fboundp 'get-buffer-xwidgets) live-fn kill-fn)
             (dolist (xw (get-buffer-xwidgets buf))
               (when (and (not (memq xw seen)) (xwidget-live-p xw))
+                (push xw seen)
+                (when (fboundp 'xwidget-put)
+                  (ignore-errors (xwidget-put xw 'callback nil))
+                  (ignore-errors (xwidget-put xw 'nnus-entry nil)))
                 (ignore-errors (kill-xwidget xw)))))
-          (when (fboundp 'xwidget-delete-zombies)
+          (when (and seen (fboundp 'xwidget-delete-zombies))
             (ignore-errors (xwidget-delete-zombies))))))))
 
 (defun nnus-article-html-mount-xwidget
@@ -823,8 +830,10 @@ or nil when the caller should scroll the Emacs buffer instead."
       (when nnus-article-html--xwidgets
         (dolist (entry nnus-article-html--xwidgets)
           (plist-put entry :paper-p paper-p)
-          (nnus-article-html--inject-live-css
-           (plist-get entry :xwidget) paper-p))))))
+          (let ((xw (plist-get entry :xwidget)))
+            (if (plist-get entry :loaded-p)
+                (nnus-article-html--inject-live-css xw paper-p)
+              (nnus-article-html--reload-entry xw entry))))))))
 
 (defun nnus-article-html-xwidget-count (&optional buffer)
   "Return count of currently tracked embedded `xwidget' objects in BUFFER."

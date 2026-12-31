@@ -53,6 +53,7 @@ ELISP_CHECK_FILES = \
 	build-aux/check-elisp-privacy.el \
 	build-aux/check-elisp-style.el \
 	build-aux/check-frame-latency.el \
+	build-aux/check-ui-e2e.el \
 	test/nnus/run-tests.el \
 	test/nnus/nnus-test-helpers.el \
 	test/nnus/nnus-tests.el \
@@ -67,6 +68,7 @@ ELISP_CHECK_FILES = \
 	test/nnus/nnus-server-tests.el \
 	test/nnus/nnus-summary-tests.el \
 	test/nnus/nnus-topic-tests.el \
+	test/nnus/nnus-ui-tests.el \
 	test/nnus/nnus-util-tests.el \
 	test/nnus/nnus-window-tests.el \
 	test/bench/nnus-bench.el
@@ -121,6 +123,7 @@ EXTRA_DIST = \
 	build-aux/check-lsloc.sh \
 	build-aux/check-no-gnus.sh \
 	build-aux/check-rustdoc.sh \
+	build-aux/check-ui-e2e.el \
 	build-aux/rust-fn-lsloc-waivers.txt \
 	build-aux/run-e2e.sh \
 	src/core/Cargo.toml \
@@ -470,6 +473,7 @@ EXTRA_DIST = \
 	test/nnus/nnus-test-helpers.el \
 	test/nnus/nnus-tests.el \
 	test/nnus/nnus-topic-tests.el \
+	test/nnus/nnus-ui-tests.el \
 	test/nnus/nnus-util-tests.el \
 	test/nnus/nnus-window-tests.el \
 	test/nnus/run-tests.el \
@@ -487,6 +491,7 @@ EXTRA_DIST = \
 	test/nnusd/tests/article_fetch_stage.rs \
 	test/nnusd/tests/article_refer.rs \
 	test/nnusd/tests/article_wash_mime.rs \
+	test/nnusd/tests/chaos_security_e2e.rs \
 	test/nnusd/tests/config_runtime_matrix.rs \
 	test/nnusd/tests/feed_e2e.rs \
 	test/nnusd/tests/groups_topics_servers.rs \
@@ -620,12 +625,14 @@ check-local: dag-check dist-check doc-check lsloc-check \
 check-e2e: rust-build
 	CARGO="$(CARGO)" EMACS="$(EMACS)" TEXTUI_DIR="$(TEXTUI_DIR)" \
 		$(SHELL) "$(srcdir)/build-aux/run-e2e.sh" --tier1 \
-		--srcdir "$(srcdir)" --builddir "$(abs_top_builddir)"
+		--srcdir "$(srcdir)" --builddir "$(abs_top_builddir)" \
+		$(E2E_FLAGS)
 
 check-e2e-full: rust-build
 	CARGO="$(CARGO)" EMACS="$(EMACS)" TEXTUI_DIR="$(TEXTUI_DIR)" \
 		$(SHELL) "$(srcdir)/build-aux/run-e2e.sh" --tier2 \
-		--srcdir "$(srcdir)" --builddir "$(abs_top_builddir)"
+		--srcdir "$(srcdir)" --builddir "$(abs_top_builddir)" \
+		$(E2E_FLAGS)
 
 bench-rust:
 	$(MKDIR_P) "$(abs_top_builddir)/bench-results"
