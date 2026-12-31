@@ -7,13 +7,13 @@
 @cindex storage architecture
 
   @command{nnusd} splits local state cleanly into three specialized
-stores: append-only Zstd-compressed @file{.nnpk} packfiles for
-unmodified raw @acronym{RFC} 5322 article bytes, a 25-table SQLite
-@code{STRICT} WAL database (@file{meta.sqlite}) for metadata,
-threading, and @code{RoaringBitmap} marks, and a rebuildable two-tier
-Tantivy full-text index (@file{$XDG_CACHE_HOME/nnus/index/}).  This
-chapter documents their exact byte layouts, schemas, and crash-safety
-invariants.
+stores.  Append-only Zstd-compressed @file{.nnpk} packfiles hold raw
+@acronym{RFC} 5322 article bytes, while a 25-table SQLite
+@code{STRICT} WAL database (@file{meta.sqlite}) stores metadata,
+threading, and @code{RoaringBitmap} marks.  A rebuildable two-tier
+Tantivy full-text index lives in @file{$XDG_CACHE_HOME/nnus/index/}.
+This chapter documents their exact byte layouts, schemas, and
+crash-safety invariants.
 
 @menu
 * Packfile Format: PackFmt.      .nnpk header, records, and footer.
@@ -48,9 +48,9 @@ frames at Zstd level @code{19}.
 Stored under @file{$XDG_CACHE_HOME/nnus/cache/}.  Holds disposable
 generational cache bodies, targeting @code{64 MiB} per packfile before
 rotation.  Compaction triggers when @code{live_bytes / bytes} falls
-below @code{0.25} (bounding write amplification to at most
-@code{1 / 0.75 = 1.33}) using zero-recompress raw frame copy whenever
-source and destination share the same dictionary ID.
+below @code{0.25}, bounding write amplification to at most
+@code{1 / 0.75 = 1.33}.  When source and destination share a
+dictionary ID, compaction uses zero-recompress raw frame copy.
 @end table
 
   On Linux, @code{nnus-pack} applies @code{FS_NOCOMP_FL} via
@@ -272,14 +272,15 @@ PRIMARY KEY (grp, topic)) WITHOUT ROWID, STRICT}.  Ordered many-to-one
 or many-to-many group-to-topic assignments.
 
 @item maildir_entry
-@code{(grp INTEGER, epoch INTEGER DEFAULT 0, artnum INTEGER, aid
-INTEGER, subdir TEXT CHECK (subdir IN ('cur', 'new')), filename TEXT,
-base_prefix TEXT, uid INTEGER, disk_flags TEXT DEFAULT '', size
-INTEGER, mtime_ns INTEGER, PRIMARY KEY (grp, epoch, artnum)) WITHOUT
-ROWID, STRICT}.  Secondary index: @code{maildir_entry_aid(aid)}.
-Maps Maildir group article numbers to on-disk message filenames and
-tracks the last scanned @code{:2,@var{flags}} baseline so incremental
-rescans apply only external flag deltas.
+Columns: @code{(grp INTEGER, epoch INTEGER DEFAULT 0, artnum INTEGER,
+aid INTEGER, subdir TEXT CHECK (subdir IN ('cur', 'new')), filename
+TEXT)}.  Additional columns: @code{(base_prefix TEXT, uid INTEGER,
+disk_flags TEXT DEFAULT '', size INTEGER, mtime_ns INTEGER)} with
+@code{PRIMARY KEY (grp, epoch, artnum) WITHOUT ROWID, STRICT} and
+index @code{maildir_entry_aid(aid)}.  Maps Maildir group article
+numbers to on-disk message filenames and tracks the last scanned
+@code{:2,@var{flags}} baseline so incremental rescans apply only
+external flag deltas.
 
 @item maildir_folder_state
 @code{(grp INTEGER PRIMARY KEY REFERENCES group_info(id) ON DELETE
@@ -321,11 +322,11 @@ labels with active-epoch @code{group_article} rows.
 @code{(seq INTEGER PRIMARY KEY, grp, epoch, artnum, op, arg,
 base_modseq, state DEFAULT 0, tries DEFAULT 0, created, error)} with
 partial index @code{sync_oplog_pending(grp, state) WHERE state IN (0,
-1)}.  Durable write-back queue for writable IMAP and Maildir servers:
-@code{op = 1} add flags, @code{2} remove flags, @code{3} move,
-@code{4} copy, @code{5} expunge, @code{6} add keyword, @code{7} remove
-keyword; @code{state = 0} pending, @code{1} in-flight (reset to
-pending on startup crash recovery), @code{2} done, @code{3} conflict,
+1)}.  Durable write-back queue for writable IMAP and Maildir servers.
+Operation codes: @code{1} add flags, @code{2} remove flags, @code{3}
+move, @code{4} copy, @code{5} expunge, @code{6} add keyword, @code{7}
+remove keyword.  States: @code{0} pending, @code{1} in-flight (reset
+to pending on crash recovery), @code{2} done, @code{3} conflict,
 @code{4} failed.  Cross-backend moves and archival expiry always
 commit and @code{fdatasync} destination @file{.nnpk} or Maildir
 payloads and SQLite metadata before enqueuing source deletion.
@@ -360,11 +361,11 @@ version @value{VERSION}; inactive at runtime.
 
 @table @code
 @item article.state
-@code{0} = @code{Sparse} (placeholder synthesized from
-@code{References}), @code{1} = @code{Overview} (header metadata only),
-@code{2} = @code{Fetched} (body readable from @code{Pool::Cache} or a
-mounted/managed Maildir entry), @code{3} = @code{Persistent} (body in
-@code{Pool::Persistent}, immune to cache expiry).
+@code{0} = @code{Sparse} (synthesized from @code{References});
+@code{1} = @code{Overview} (header metadata only).  @code{2} =
+@code{Fetched} (body in @code{Pool::Cache} or Maildir); @code{3} =
+@code{Persistent} (body in @code{Pool::Persistent}, exempt from cache
+expiry).
 
 @item article.xflags
 Bit 0 (@code{1}): @code{XFLAG_REMOTE_ABSENT} (NNTP @code{430}, 30-day
@@ -373,13 +374,12 @@ cooldown); Bit 1 (@code{2}): @code{XFLAG_SERVER_GONE} (below
 metadata forgotten); Bit 3 (@code{8}): @code{XFLAG_HAS_REVISIONS}.
 
 @item article.thread_flags
-Bit 0 (@code{1}): @code{THREAD_FLAG_SUBJECT_FALLBACK} (linked via
-30-day bounded subject fallback); Bit 1 (@code{2}):
-@code{THREAD_FLAG_CYCLE_BROKEN}; Bit 2 (@code{4}):
-@code{THREAD_FLAG_REFS_INCONSISTENT}; Bit 3 (@code{8}):
-@code{THREAD_FLAG_REFS_MALFORMED}; Bit 4 (@code{16}):
+Bit 0 (@code{1}): @code{THREAD_FLAG_SUBJECT_FALLBACK} (30-day bounded
+subject fallback); Bit 1 (@code{2}): @code{THREAD_FLAG_CYCLE_BROKEN}.
+Bit 2 (@code{4}): @code{THREAD_FLAG_REFS_INCONSISTENT}; Bit 3
+(@code{8}): @code{THREAD_FLAG_REFS_MALFORMED}.  Bit 4 (@code{16}):
 @code{THREAD_FLAG_PROVISIONAL_PARENT} (inferred on a sparse node,
-overridable when the authoritative header arrives).
+overridable when the real header arrives).
 
 @item article.mime_class
 8-bit classification bitmask.  Low bits: 0 (@code{1})
@@ -406,10 +406,10 @@ SQLite.
 @subheading Two-Tier Document Schema (11 Fields)
 
   Every indexable article (@code{state >= 1} and not
-@code{XFLAG_FORGOTTEN}) produces one Tantivy document at either
-@code{tier = 0} (@code{TIER_HEADER}: metadata and headers only) or
-@code{tier = 1} (@code{TIER_BODY}: adds decoded unquoted body text and
-extracted code identifiers):
+@code{XFLAG_FORGOTTEN}) produces one Tantivy document.  Tier @code{0}
+(@code{TIER_HEADER}) indexes metadata and headers only; tier @code{1}
+(@code{TIER_BODY}) adds decoded unquoted body text and extracted code
+identifiers:
 
 @table @code
 @item aid (u64, INDEXED | FAST)
@@ -476,8 +476,8 @@ intersect @code{global_marks} and @code{within_view}
 @subheading Crash-Safe @code{index_queue} Replay and Rebuild Fallback
 
   The background index thread reads @code{index_queue} batches (up to
-10,000 rows per batch, coalescing duplicate @code{aid}s), builds
-documents outside the SQLite writer lock, and commits via Tantivy
+10,000 rows per batch, coalescing duplicate @code{aid}s) and builds
+documents outside the SQLite writer lock.  It commits via Tantivy
 @code{PreparedCommit::set_payload("@{\"seq\": @var{max_seq}@}")}.
 Only after Tantivy commits does the worker ask @code{StoreWriter} to
 delete rows with @code{seq <= max_seq} while persisting

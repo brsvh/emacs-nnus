@@ -12,7 +12,8 @@ and the local data store.
 When
 .BR nnusd (1)
 holds its active runtime lock, write commands targeting the default XDG
-database refuse concurrent writes unless you stop the daemon, use
+database refuse concurrent writes.
+Stop the daemon, use
 .BR "nnusctl rpc" ,
 or explicitly pass
 .B \-\-db
@@ -21,12 +22,12 @@ or
 .SH COMMANDS
 .TP
 .BR doctor " [" \-\-json ]
-Inspect resolved XDG directories, verify whether
+Inspect resolved XDG directories, verify
 .B XDG_RUNTIME_DIR
-is mounted on tmpfs for staging bypass, probe FS_NOCOMP_FL support on
-pack directories, detect legacy SQLite server-kind schemas before
-in-place upgrade, and report the linked SQLite version (STRICT support)
-along with gpg and gpg-agent availability.
+tmpfs staging support, and probe FS_NOCOMP_FL on pack directories.
+Also detect legacy SQLite server-kind schemas before in-place upgrade,
+and report the linked SQLite version (STRICT support) plus gpg
+availability.
 Pass
 .B \-\-json
 for machine-readable JSON output on stdout.
@@ -422,11 +423,14 @@ with crosspost deduplication and disconnect resume.
 [\fB\-\-db\fR \fIFILE\fR] [\fB\-\-json\fR]
 Refer sparse ancestors along
 .IR AID 's
-thread chain, refer an entire thread up to
+thread chain or refer an entire thread up to
 .I N
-articles (default 500), or fetch a single article by
+articles (default 500).
+With
+.BR \-\-mid ,
+fetch a single article by
 .I Message-ID
-via pipelined ARTICLE <Message-ID> with 30-day 430 cooldown.
+via pipelined ARTICLE <Message-ID> with a 30-day 430 cooldown.
 .TP
 .B show
 .I AID

@@ -83,9 +83,9 @@ and @file{tmpfs} @acronym{HTML} browsing.
 @item nnus-article-format.el
 @cindex nnus-article-format.el
 Pure functional Article layout engine rendering aligned header cards,
-boring-header suppression, suspicious-header warnings, attachment
-pills, graphic prose measure limits, tiered vertical quote bars,
-diffs, code blocks, banners, and two-zone header-line specs.
+boring-header suppression, suspicious-header warnings, and attachment
+pills.  Also formats graphic prose limits, tiered quote bars, diffs,
+code blocks, banners, and header-line specs.
 
 @item nnus-article-html.el
 @cindex nnus-article-html.el
@@ -121,10 +121,9 @@ Summary key delegation for @samp{*nnus-article*}.
 @item nnus-summary-format.el
 @cindex nnus-summary-format.el
 Pure functional Summary layout engine rendering @code{thread},
-@code{two-line}, and @code{single-line} layouts, compact or fixed
-@code{2ch} status and content slots, active reading gutters, deep
-thread tree compression, soft-wrapped notices, and two-zone
-header-line specifications.
+@code{two-line}, and @code{single-line} layouts with compact or fixed
+@code{2ch} status and content slots.  Also formats active gutters,
+deep thread compression, soft-wrapped notices, and header-line specs.
 
 @item nnus-summary-core.el
 @cindex nnus-summary-core.el
@@ -175,10 +174,9 @@ keymaps, and @code{nnus-summary-mode}.
 @item nnus-group-format.el
 @cindex nnus-group-format.el
 Pure functional Group and Topic layout engine implementing responsive
-single-line, two-line, and narrow-sidebar tiers, flush-right leading
-status slots, @acronym{RFC} 6154 role and protocol icons, topic
-rollups, duplicate-name disambiguation, and two-zone header-line
-specifications.
+single-line, two-line, and narrow-sidebar tiers with flush-right
+status slots.  Also formats @acronym{RFC} 6154 icons, topic rollups,
+duplicate-name disambiguation, and header-line specs.
 
 @item nnus-group-core.el
 @cindex nnus-group-core.el

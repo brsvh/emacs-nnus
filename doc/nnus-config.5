@@ -109,7 +109,7 @@ pool.
 Named
 .BI [agent.categories. name ]
 tables (\fBdefault\fR applies to unassigned groups).
-Each category table supports:
+Each category table supports prefetch keys:
 .B fetch_mode
 (\fBnone\fR, \fBrecent\fR, or \fBall\fR; default \fBnone\fR),
 .B recent_count
@@ -117,23 +117,24 @@ Each category table supports:
 .B max_bytes
 (default \fB0\fR = unlimited),
 .B max_lines
-(default \fB0\fR = unlimited),
+(default \fB0\fR = unlimited), and
 .B unread_only
-(default \fBtrue\fR),
+(default \fBtrue\fR).
+Local cache expiry keys are:
 .B expire_read_days
 (default \fB7\fR; \fB0\fR disables),
 .B expire_unread_days
 (default \fB30\fR; \fB0\fR disables),
 .B expirable_wait_days
-(default \fB7\fR; \fB0\fR = immediate),
+(default \fB7\fR; \fB0\fR = immediate), and
 .B forget_after_days
-(default \fB0\fR = keep headers),
+(default \fB0\fR = keep headers).
+Writable mail expiry and membership keys are:
 .B mail_expiry_action
-(default \fBkeep\fR = disabled; \fBdelete\fR or \fBmove\fR for
-writable \fBimap\fR/\fBmaildir\fR groups),
+(default \fBkeep\fR; \fBdelete\fR or \fBmove\fR for writable
+\fBimap\fR/\fBmaildir\fR groups),
 .B mail_expiry_group
-(destination archive group such as \fBlocal:archive.2026\fR, required
-only when \fBmail_expiry_action = "move"\fR), and
+(archive group required when \fBmail_expiry_action = "move"\fR), and
 .B groups
 (array of group names).
 .SH [servers.<name>] SECTION
@@ -330,37 +331,38 @@ Annotated example template distributed with nnus.
 .B nnusctl config check
 and
 .B nnusd
-reject cross-key configuration errors immediately: network keys or
+reject cross-key errors immediately.
+Rejected combinations include network keys or
 .B body_storage = "nnpk"
 on
 .B maildir
-servers; Maildir keys
+servers, Maildir keys
 .RB ( path ", " layout ", " delete_mode )
-on non-Maildir servers; IMAP
+on non-Maildir servers, and IMAP
 .B idle*
-keys on non-IMAP servers;
+keys on non-IMAP servers.
+They also reject
 .B read_only = false
 on
 .B feed
-servers;
+servers,
 .B mail_expiry_action = "move"
 without
 .B mail_expiry_group
-(or vice versa); and plaintext
+(or vice versa), and
 .B tls = "none"
 with
 .B auth
-unless
-.B allow_insecure_auth = true
-is explicitly set.
+without
+.BR "allow_insecure_auth = true" .
 Non-blocking advisories warn on
 .B nntp
 with
 .B read_only = false
 or
 .BR "body_storage = ""maildir""" ,
-mail expiry configured without writable mail servers, unknown or
-non-network servers in
+and on mail expiry without writable mail servers.
+Advisories also warn on unknown servers in
 .BR agent.covered_servers ,
 periodic sync blocked by
 .BR "background_auth = ""anonymous""" ,

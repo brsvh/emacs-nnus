@@ -250,10 +250,11 @@ Maildir deletion defaults to adding the @samp{T} trash flag
 @item B i
 @itemx B I
 Import an existing @acronym{RFC} 5322 file (@kbd{B i},
-@code{nnus-summary-import-article}) or compose and submit a fresh
-@acronym{RFC} 5322 message in @code{nnus-summary-create-mode}
-(@kbd{B I}, @code{nnus-summary-create-article}; press @kbd{C-c C-c} to
-submit or @kbd{C-c C-k} to cancel) into the current writable group.
+@code{nnus-summary-import-article}) into the current writable group.
+Or compose and submit a fresh @acronym{RFC} 5322 message in
+@code{nnus-summary-create-mode} (@kbd{B I},
+@code{nnus-summary-create-article}; press @kbd{C-c C-c} to submit or
+@kbd{C-c C-k} to cancel).
 
 @item B e
 Run non-blocking local expiry and cache compaction on the current
@@ -420,6 +421,6 @@ current view to articles whose indexed headers match a query
 @end table
 
   Selecting or marking articles inside a search Summary buffer routes
-the mark updates to the matching origin group(s) (plus @acronym{NNTP}
-@code{Xref} siblings) and broadcasts live unread counts back to
+mark updates to the matching origin groups and @acronym{NNTP}
+@code{Xref} siblings.  It also broadcasts live unread counts back to
 @samp{*nnus-group*}.

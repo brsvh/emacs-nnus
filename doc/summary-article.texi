@@ -30,31 +30,29 @@ includes already-read articles.  When a group has zero unread or
 ticked articles, all cached articles become candidates automatically.
 
   Summary display, layouts, slots, dates, authors, thread guides,
-padding, scrolling, and paging are controlled by
+padding, scrolling, and paging are controlled by customizable options
+(@pxref{UserOpts}).  Layout and density options include
 @code{nnus-summary-default-mode} (default @code{threaded}; Feed and
-search views open in @code{flat}), @code{nnus-summary-flat-style}
-(default @code{two-line} cards, or @code{single-line}),
-@code{nnus-summary-slot-align} (default @code{compact} right-packed
-@code{2ch} slots, or @code{fixed}),
-@code{nnus-summary-entry-padding} (default @code{0.5} on graphic
-frames, disabled on terminals),
-@code{nnus-summary-thread-inner-padding} (default @code{0}),
-@code{nnus-summary-user-addresses} (enabling outgoing recipient
-display), @code{nnus-summary-date-style} (default @code{smart}),
-@code{nnus-summary-date-format}, @code{nnus-summary-author-style},
-@code{nnus-summary-thread-guide-style},
-@code{nnus-summary-scroll-margin} (default @code{2} rows),
+search views open @code{flat}), @code{nnus-summary-flat-style}
+(default @code{two-line}), @code{nnus-summary-slot-align} (default
+@code{compact}), @code{nnus-summary-entry-padding} (default @code{0.5}
+on graphic frames), and @code{nnus-summary-thread-inner-padding}
+(default @code{0}).  Formatting options cover
+@code{nnus-summary-user-addresses}, @code{nnus-summary-date-style}
+(default @code{smart}), @code{nnus-summary-date-format},
+@code{nnus-summary-author-style}, and
+@code{nnus-summary-thread-guide-style}.  Behavior and paging options
+include @code{nnus-summary-scroll-margin} (default @code{2} rows),
 @code{nnus-summary-large-group-threshold},
 @code{nnus-summary-large-ephemeral-threshold},
 @code{nnus-summary-default-sort}, @code{nnus-summary-goto-unread},
 @code{nnus-summary-confirm-catchup},
 @code{nnus-summary-process-mark-toggle},
 @code{nnus-summary-auto-select-first}, and
-@code{nnus-summary-end-of-article-action} (@pxref{UserOpts}).  Visual
-theme adaptation and tri-mode glyphs (@code{unicode}, @code{ascii}, or
-optional soft @code{nerd-icons}) are governed by
-@code{nnus-ui-glyph-style}, @code{nnus-ui-use-header-line}, and
-@code{nnus-ui-surface-tint}.
+@code{nnus-summary-end-of-article-action}.  Visual theme adaptation
+and tri-mode glyphs (@code{unicode}, @code{ascii}, or optional soft
+@code{nerd-icons}) are governed by @code{nnus-ui-glyph-style},
+@code{nnus-ui-use-header-line}, and @code{nnus-ui-surface-tint}.
 
   When background sync inserts new articles while
 @samp{*nnus-summary*} is open, @command{nnusd} keeps the previous
@@ -470,23 +468,24 @@ widget aligned within consistent one-column outer safe gaps.  Prose,
 quotes, signatures, and rendered @acronym{HTML} soft-wrap inside
 @code{:textui-layout} via @code{nnus-render-wrap-text}.  On graphic
 frames prose wraps to at most @code{nnus-article-max-prose-width}
-columns (default @code{92}, left-aligned), while text terminals fill
-the full window width.  Unified diffs and code stay verbatim with
+columns (default @code{92}, left-aligned), while text terminals fill the
+full window width.  Unified diffs and code stay verbatim with
 @code{truncate-lines} enabled, highlighting up to
-@code{nnus-article-max-diff-fontify-lines} and shading code blocks
-with a subtle graphic surface tint.  Citation attribution lines
-receive @code{nnus-article-cite-attribution}, graphic frames draw
-tiered vertical quote bars when @code{nnus-article-quote-bar} is
-non-@code{nil} (terminals always retain @samp{>}), and folded quotes
-display the attributed author, line count, and byte size.  Inline
-@samp{<id@@host>} references buttonize for one-click referral.
+@code{nnus-article-max-diff-fontify-lines} and shading code blocks with
+a subtle graphic surface tint.  Citation attribution lines receive
+@code{nnus-article-cite-attribution}, and graphic frames draw tiered
+vertical quote bars when @code{nnus-article-quote-bar} is non-@code{nil}
+(terminals always retain @samp{>}).  Folded quotes display the
+attributed author, line count, and byte size.  Inline @samp{<id@@host>}
+references buttonize for one-click referral.
 
   Header cards (@code{nnus-article-header-style}, default @code{card})
-align visible header labels in standard mode, suppress redundant
-fields listed in @code{nnus-article-boring-headers}, highlight
-crossposted @code{Newsgroups} and routing headers, and warn on
-spoofed display names, Unicode bidirectional overrides, or Punycode
-domains when @code{nnus-article-suspicious-header-check} is enabled.
+align visible header labels in standard mode, suppress fields listed
+in @code{nnus-article-boring-headers}, and highlight crossposted
+@code{Newsgroups} and routing headers.  When
+@code{nnus-article-suspicious-header-check} is enabled, header cards
+also warn on spoofed display names, Unicode bidirectional overrides,
+or Punycode domains.
 When an article includes attachments or feed enclosures and
 @code{nnus-article-show-header-attachments} is non-@code{nil} (the
 default), clickable soft-wrapped jump pills appear beneath the header

@@ -54,14 +54,19 @@ semantic UI, Group, and Summary faces, differentiated
 `nnus-article-prepare-hook`, `nnus-after-sync-functions`,
 `nnus-before-exit-hook`, and `nnus-summary-active-group-functions`.
 
-*** Modularize Summary and Article frontends and large Rust modules.
-Split `lisp/nnus-summary.el` into an acyclic five-module DAG
-(`nnus-summary-format.el`, `nnus-summary-core.el`,
-`nnus-summary-marks.el`, `nnus-summary-ops.el`, `nnus-summary.el`) and
-split `lisp/nnus-article.el` into three acyclic modules
-(`nnus-article-format.el`, `nnus-article-html.el`, `nnus-article.el`)
-with zero cross-file private references.  Upgraded `*nnus-article*`
-with aligned header cards, boring-header suppression
+*** Modularize Lisp frontends, canonicalize shared UI names, and harden E2E.
+Unified shared cross-view diagnostic banner faces under
+`nnus-ui-banner-{warning,error,info,positive}` and renamed the shared
+prose wrapper to `nnus-render-wrap-text`.  Split the Emacs Lisp
+frontend into 32 acyclic modules with zero cross-file private
+references (including `nnus-render-glyphs.el`, `nnus-group-core.el`,
+`nnus-group-ops.el`, `nnus-browse.el`, `nnus-category.el`,
+`nnus-summary-viewport.el`, `nnus-summary-article.el`,
+`nnus-summary-refer.el`, `nnus-article-view.el`,
+`nnus-article-widgets.el`, and `nnus-article-wash.el`) and decomposed
+large Rust decoding, sync, store, and daemon modules into modern
+`foo.rs + foo/*.rs` trees.  Upgraded `*nnus-article*` with aligned
+header cards, boring-header suppression
 (`nnus-article-boring-headers`), suspicious-header detection
 (`nnus-article-suspicious-header-check`), default soft-wrapped
 attachment jump pills (`nnus-article-show-header-attachments`),
@@ -72,9 +77,11 @@ referral buttons, three-tier HTML routing and privacy controls
 (`nnus-article-html-renderer`, `nnus-article-xwidget-max-height-ratio`,
 `nnus-article-block-remote-images`, `nnus-article-html-dark-mode`,
 `nnus-article-cycle-html-renderer`, `nnus-article-toggle-html-paper`),
-and an adaptive split/standalone sticky header-line.  Also split large
-Rust snapshot, view, and sync transfer modules into modern
-`foo.rs + foo/*.rs` submodule trees.
+hardened `xwidget-webkit` teardown cleanup, and an adaptive
+split/standalone sticky header-line.  Made `make check-e2e` and
+`make check-e2e-full` 100% offline and portable (removing host-coupled
+`check-live*` targets and adding multi-mode batch, real PTY TTY, real
+GUI/`xwidget-webkit`, and chaos/security verification).
 
 ** IPC protocol and CLI (nnusd / nnusctl)
 

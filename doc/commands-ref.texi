@@ -2700,13 +2700,12 @@ Default binding: @kbd{<mouse-2>} (MIME button).
 
 @deffn Command nnus-article-read-summary-keys
 Read a Summary key sequence and run it in @samp{*nnus-summary*}.
-Pushes @code{last-command-event} back to the front of
-@code{unread-command-events}, reads the complete key sequence vector
-with the Summary buffer active, preserves @code{current-prefix-arg},
-executes the command in the Summary window, and returns focus to the
-Article window when it remains live.  Default binding: @kbd{C-d},
-@kbd{e}, @kbd{H} (Article).  Signals @code{user-error} when required
-buffer context or input is missing.
+Pushes @code{last-command-event} back onto @code{unread-command-events}
+and reads the complete key sequence with the Summary buffer active.
+Preserves @code{current-prefix-arg}, runs the command in the Summary
+window, and returns focus to the Article window while it stays live.
+Default binding: @kbd{C-d}, @kbd{e}, @kbd{H} (Article).  Signals
+@code{user-error} when required buffer context or input is missing.
 @end deffn
 
 @deffn Command nnus-article-refer-article

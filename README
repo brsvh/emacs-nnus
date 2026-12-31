@@ -55,10 +55,16 @@ Useful ~configure~ options:
 
 - ~--enable-debug~ :: Build Rust crates in the debug profile.
 - ~--with-textui=DIR~ :: Add ~DIR~ to Emacs ~load-path~ for
-  ~yibie/textui~.
+  ~yibie/textui~ (>= 0.9.0); pass
+  ~DISTCHECK_CONFIGURE_FLAGS="--with-textui=DIR"~ when running
+  ~make distcheck~.
 
-Component test targets include ~make check-engine~, ~make check-nnusd~,
-~make check-nnusctl~, and ~make check-nnus~.
+Component and portable offline test targets include ~make check-engine~,
+~make check-nnusd~, ~make check-nnusctl~, ~make check-nnus~,
+~make check-e2e~ (fast offline isolated suite), and
+~make check-e2e-full~ (full offline chaos, GUI/TTY UI, and VPATH
+~distcheck~ suite).  Build Info and HTML manuals with ~make info~ and
+~make html~.
 
 ** Development
 

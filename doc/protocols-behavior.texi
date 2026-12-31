@@ -213,7 +213,7 @@ nnusctl group list --max-level 8 --json
 
 # Fetch and cache newsgroup descriptions via LIST NEWSGROUPS
 nnusctl group describe --refresh --server local-inn \
-  --endpoint 127.0.0.1:1119 --json
+  --endpoint 127.0.0.1:119 --json
 
 # Pull older overview headers or restore forgotten headers
 nnusctl backfill --group comp.security.ssh --count 200 \
@@ -324,9 +324,9 @@ on the same socket.
 
 @item
 @strong{Worker isolation:} @command{nnusd} isolates SQLite writes on
-@code{nnus-db-writer}, heavy compaction and expiry on
-@code{nnus-maint-worker}, Tantivy indexing on a dedicated index
-thread, and blocking pack or MIME work on Tokio's blocking pool.  A
+@code{nnus-db-writer} and heavy compaction or expiry on
+@code{nnus-maint-worker}.  Tantivy indexing runs on a dedicated
+thread, and blocking pack or MIME work uses Tokio's blocking pool.  A
 singleflight coordinator deduplicates remote jobs by
 @code{(server, kind, scope)}.
 

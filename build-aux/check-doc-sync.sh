@@ -408,6 +408,36 @@ awk '
 ' $texi_files "$DOC_DIR/nnusd.1" "$DOC_DIR/nnusctl.1" \
   "$DOC_DIR/nnus-config.5" || STATUS=1
 
+# 9f. README target sync and optional manpage linter (groff / mandoc)
+readme="$SRC_ROOT/README"
+if [ -f "$readme" ]; then
+  for tok in check-e2e check-e2e-full --with-textui; do
+    if ! grep -Fq -- "$tok" "$readme"; then
+      fail "README missing documented build/test token: $tok"
+    fi
+  done
+  if grep -Eq 'check-live(-external)?' "$readme"; then
+    fail "README contains stale host-coupled check-live target"
+  fi
+fi
+if command -v groff >/dev/null 2>&1; then
+  for mp in "$DOC_DIR/nnusd.1" "$DOC_DIR/nnusctl.1" \
+    "$DOC_DIR/nnus-config.5"; do
+    gwarn="$(groff -ww -z -man "$mp" 2>&1 || true)"
+    if [ -n "$gwarn" ]; then
+      printf '%s\n' "$gwarn" >&2
+      fail "groff warnings in $mp"
+    fi
+  done
+elif command -v mandoc >/dev/null 2>&1; then
+  for mp in "$DOC_DIR/nnusd.1" "$DOC_DIR/nnusctl.1" \
+    "$DOC_DIR/nnus-config.5"; do
+    if ! mandoc -Tlint "$mp" >&2; then
+      fail "mandoc lint warnings in $mp"
+    fi
+  done
+fi
+
 doc_files="$(find "$DOC_DIR" -maxdepth 1 \
   \( -name '*.texi' ! -name 'fdl.texi' -o -name '*.1' -o -name '*.5' \) |
   sort)"

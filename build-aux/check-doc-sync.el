@@ -321,6 +321,330 @@ Appends diagnostics onto ERRORS and returns ERRORS."
           (goto-char (point-max))))
       (buffer-string))))
 
+(defun nnus-doc-sync--strip-texi (text)
+  "Strip Texinfo inline commands from TEXT leaving readable prose."
+  (let ((s text)
+        (prev nil))
+    (while (not (equal s prev))
+      (setq prev s
+            s (replace-regexp-in-string
+               "@[A-Za-z]+{\\([^{}]*\\)}" "\\1" s)))
+    (setq s (replace-regexp-in-string "@[*.:!?'\"`^~=,{}@-]" " " s))
+    (replace-regexp-in-string "@[A-Za-z]+" " " s)))
+
+(defun nnus-doc-sync--check-prose-sents (path paras errors)
+  "Verify every sentence in PARAS of PATH has <= 30 prose words.
+PARAS is a list of `(LINE . TEXT)' pairs.  Returns updated ERRORS."
+  (dolist (p paras)
+    (let* ((ln (car p))
+           (clean (cdr p))
+           (prot (replace-regexp-in-string
+                  "\\b\\(e\\.g\\|i\\.e\\|etc\\|vs\\|Dr\\|Mr\\|Ms\\)\\."
+                  "\\1<DOT>" clean))
+           (pos 0)
+           (len (length prot))
+           (sents nil))
+      (while (< pos len)
+        (if (string-match
+             "[.!?]\\(?:  +\\| +\\([A-Z0-9`\"'(]\\)\\)" prot pos)
+            (progn
+              (push (substring prot pos (1+ (match-beginning 0))) sents)
+              (setq pos (or (match-beginning 1) (match-end 0))))
+          (push (substring prot pos) sents)
+          (setq pos len)))
+      (dolist (s (nreverse sents))
+        (let* ((restored (string-trim
+                          (replace-regexp-in-string "<DOT>" "." s t t)))
+               (wc 0)
+               (wpos 0))
+          (while (string-match "[A-Za-z0-9][A-Za-z0-9_./:-]*"
+                               restored wpos)
+            (setq wc (1+ wc)
+                  wpos (match-end 0)))
+          (when (> wc 30)
+            (push (format "STE100 >30w (%dw) %s:%d: %.72s..."
+                          wc (file-name-nondirectory path) ln restored)
+                  errors))))))
+  errors)
+
+(defun nnus-doc-sync--collect-texi-paras (path)
+  "Collect prose `(LINE . STRIPPED-TEXT)' paragraphs from Texinfo PATH."
+  (let ((skip-re
+         (concat "^@\\(example\\|verbatim\\|copying\\|menu\\|direntry\\|"
+                 "titlepage\\|ifnottex\\|tex\\|display\\|format\\|"
+                 "multitable\\)\\b"))
+        (end-re
+         (concat "^@end +\\(example\\|verbatim\\|copying\\|menu\\|"
+                 "direntry\\|titlepage\\|ifnottex\\|tex\\|display\\|"
+                 "format\\|multitable\\)\\b"))
+        (cmd-re
+         (concat "^@\\(node\\|chapter\\|section\\|subsection\\|"
+                 "subsubsection\\|appendix\\|top\\|set\\|include\\|"
+                 "end \\|table\\|ftable\\|vtable\\|itemize\\|"
+                 "enumerate\\|heading\\|subheading\\|cindex\\|findex\\|"
+                 "vindex\\|kindex\\|pindex\\|printindex\\|contents\\|"
+                 "bye\\|paragraphindent\\|setfilename\\|settitle\\|"
+                 "dircategory\\|insertcopying\\|anchor\\|need\\|page\\|"
+                 "vskip\\|sp\\|noindent\\|group\\|cartouche\\|"
+                 "quotation\\|footnote\\)\\b"))
+        (item-re
+         "^@\\(item\\|itemx\\|defopt\\|defvar\\|deffn\\|defvr\\)\\b")
+        (in-skip 0)
+        (in-item-hdr nil)
+        (paras nil)
+        (cur nil)
+        (cur-line 1)
+        (ln 0))
+    (with-temp-buffer
+      (insert-file-contents path)
+      (goto-char (point-min))
+      (while (not (eobp))
+        (setq ln (1+ ln))
+        (let ((line (buffer-substring-no-properties
+                     (line-beginning-position) (line-end-position))))
+          (cond
+           ((string-match-p end-re line)
+            (setq in-skip (max 0 (1- in-skip))
+                  in-item-hdr nil))
+           ((string-match-p skip-re line)
+            (when cur
+              (push (cons cur-line
+                          (nnus-doc-sync--strip-texi
+                           (mapconcat #'identity (nreverse cur) " ")))
+                    paras)
+              (setq cur nil))
+            (setq in-skip (1+ in-skip)
+                  in-item-hdr nil))
+           ((> in-skip 0) nil)
+           ((string-match-p item-re line)
+            (when cur
+              (push (cons cur-line
+                          (nnus-doc-sync--strip-texi
+                           (mapconcat #'identity (nreverse cur) " ")))
+                    paras)
+              (setq cur nil))
+            (setq in-item-hdr t))
+           ((or (string-empty-p (string-trim line))
+                (string-prefix-p "@c " line)
+                (string= line "@c")
+                (string-match-p cmd-re line))
+            (when cur
+              (push (cons cur-line
+                          (nnus-doc-sync--strip-texi
+                           (mapconcat #'identity (nreverse cur) " ")))
+                    paras)
+              (setq cur nil))
+            (setq in-item-hdr nil))
+           ((and in-item-hdr
+                 (string-match-p "^[ \t]*@kbd{" line))
+            nil)
+           (t
+            (setq in-item-hdr nil)
+            (let ((trimmed (string-trim line)))
+              (unless cur (setq cur-line ln))
+              (when (and cur (string-match-p "[.!?]\\'" (car cur)))
+                (setq trimmed (concat " " trimmed)))
+              (push trimmed cur)))))
+        (forward-line 1)))
+    (when cur
+      (push (cons cur-line
+                  (nnus-doc-sync--strip-texi
+                   (mapconcat #'identity (nreverse cur) " ")))
+            paras))
+    (nreverse paras)))
+
+(defun nnus-doc-sync--collect-man-paras (path)
+  "Collect prose `(LINE . TEXT)' paragraphs from manpage PATH."
+  (let ((in-ex nil)
+        (skip-tp 0)
+        (paras nil)
+        (cur nil)
+        (cur-line 1)
+        (ln 0))
+    (with-temp-buffer
+      (insert-file-contents path)
+      (goto-char (point-min))
+      (while (not (eobp))
+        (setq ln (1+ ln))
+        (let ((line (buffer-substring-no-properties
+                     (line-beginning-position) (line-end-position))))
+          (cond
+           ((or (string-prefix-p ".EX" line) (string-prefix-p ".nf" line))
+            (when cur
+              (push (cons cur-line
+                          (mapconcat #'identity (nreverse cur) " "))
+                    paras)
+              (setq cur nil))
+            (setq in-ex t))
+           ((or (string-prefix-p ".EE" line) (string-prefix-p ".fi" line))
+            (setq in-ex nil))
+           (in-ex nil)
+           ((or (string-empty-p (string-trim line))
+                (string-prefix-p ".\\\"" line))
+            (when cur
+              (push (cons cur-line
+                          (mapconcat #'identity (nreverse cur) " "))
+                    paras)
+              (setq cur nil))
+            (setq skip-tp 0))
+           ((string-prefix-p ".TP" line)
+            (when cur
+              (push (cons cur-line
+                          (mapconcat #'identity (nreverse cur) " "))
+                    paras)
+              (setq cur nil))
+            (setq skip-tp 1))
+           ((> skip-tp 0)
+            (cond
+             ((string-match-p "^\\.\\(B\\|I\\|BI\\|BR\\|RB\\|RI\\)\\b"
+                              line)
+              (setq skip-tp 2))
+             ((and (= skip-tp 2)
+                   (string-match-p
+                    (concat "^\\(\\[\\|(\\|\\\\f[BI]\\|"
+                            "[A-Z0-9_|-]+\\'\\|[a-z]+|[a-z]+\\'\\)")
+                    line))
+              (setq skip-tp 2))
+             ((= skip-tp 1)
+              (setq skip-tp 2))
+             (t
+              (setq skip-tp 0)
+              (unless (string-prefix-p "." line)
+                (unless cur (setq cur-line ln))
+                (push (string-trim line) cur)))))
+           ((string-prefix-p "." line)
+            (if (string-match-p
+                 (concat "^\\.\\(TH\\|SH\\|SS\\|PP\\|P\\|LP\\|"
+                         "IP\\|RS\\|RE\\|br\\|sp\\)\\b")
+                 line)
+                (when cur
+                  (push (cons cur-line
+                              (mapconcat #'identity (nreverse cur) " "))
+                        paras)
+                  (setq cur nil))
+              (let ((txt (string-trim
+                          (replace-regexp-in-string
+                           "\"" ""
+                           (replace-regexp-in-string
+                            "^\\.[A-Z]+[ \t]*" "" line)))))
+                (unless cur (setq cur-line ln))
+                (when (and cur (string-match-p "[.!?]\\'" (car cur)))
+                  (setq txt (concat " " txt)))
+                (push txt cur))))
+           (t
+            (let ((txt (string-trim line)))
+              (unless cur (setq cur-line ln))
+              (when (and cur (string-match-p "[.!?]\\'" (car cur)))
+                (setq txt (concat " " txt)))
+              (push txt cur)))))
+        (forward-line 1)))
+    (when cur
+      (push (cons cur-line (mapconcat #'identity (nreverse cur) " "))
+            paras))
+    (mapcar
+     (lambda (p)
+       (let ((s (replace-regexp-in-string "\\\\-" "-" (cdr p) t t)))
+         (cons (car p)
+               (replace-regexp-in-string "\\\\f[A-Z]" "" s))))
+     (nreverse paras))))
+
+(defun nnus-doc-sync--check-opt-defaults-and-faces (opt-text errors)
+  "Check 3-tier `@defopt' defaults, Face `:inherit', and hollowing.
+Inspects OPT-TEXT against live Emacs definitions; returns ERRORS."
+  (let ((opt-seen 0)
+        (face-seen 0))
+    (with-temp-buffer
+      (insert opt-text)
+      (goto-char (point-min))
+      (while (re-search-forward "^@defopt \\([^\n]+\\)$" nil t)
+        (let* ((name (string-trim (match-string 1)))
+               (beg (min (point-max) (1+ (point))))
+               (end (if (re-search-forward "^@end defopt$" nil t)
+                        (match-beginning 0)
+                      (point-max)))
+               (body (buffer-substring-no-properties beg end))
+               (sym (intern-soft name))
+               (val (and sym (boundp sym) (default-value sym)))
+               (def-sent
+                (when (string-match
+                       (concat "Default[s]?\\(?: value\\|:\\| is\\| to\\)"
+                               "\\(?:.\\|\n\\)*?\\.\\(?:  \\|\n\\|\\'\\)")
+                       body)
+                  (match-string 0 body)))
+               (words (split-string (nnus-doc-sync--strip-texi body)
+                                    "[ \t\n]+" t)))
+          (setq opt-seen (1+ opt-seen))
+          (when (< (length words) 8)
+            (push (format "hollow @defopt (%dw): %s" (length words) name)
+                  errors))
+          (cond
+           ((null def-sent)
+            (push (format "@defopt missing Default sentence: %s" name)
+                  errors))
+           ((or (null val) (eq val t) (numberp val)
+                (symbolp val) (stringp val))
+            (let ((tok (cond ((null val) "nil")
+                             ((eq val t) "t")
+                             ((stringp val) val)
+                             (t (format "%s" val)))))
+              (unless (or (string-match-p
+                           (concat "@code{" (regexp-quote tok) "}")
+                           def-sent)
+                          (string-match-p
+                           (concat "@samp{" (regexp-quote tok) "}")
+                           def-sent)
+                          (string-match-p
+                           (concat "\\<" (regexp-quote tok) "\\>")
+                           def-sent))
+                (push (format "@defopt default drift %s (live=%S)"
+                              name val)
+                      errors)))))))
+      (goto-char (point-min))
+      (while (re-search-forward "^@defvr Face \\([^\n]+\\)$" nil t)
+        (let* ((name (string-trim (match-string 1)))
+               (beg (min (point-max) (1+ (point))))
+               (end (if (re-search-forward "^@end defvr$" nil t)
+                        (match-beginning 0)
+                      (point-max)))
+               (body (buffer-substring-no-properties beg end))
+               (sym (intern-soft name))
+               (inh (and sym (facep sym) (face-attribute sym :inherit)))
+               (words (split-string (nnus-doc-sync--strip-texi body)
+                                    "[ \t\n]+" t)))
+          (setq face-seen (1+ face-seen))
+          (when (< (length words) 6)
+            (push (format "hollow @defvr Face (%dw): %s"
+                          (length words) name)
+                  errors))
+          (when (and inh (not (eq inh 'unspecified)))
+            (dolist (parent (if (listp inh) inh (list inh)))
+              (when (and (symbolp parent)
+                         (not (string-match-p
+                               (regexp-quote (symbol-name parent))
+                               body)))
+                (push (format "@defvr Face %s missing :inherit `%s'"
+                              name parent)
+                      errors)))))))
+    (when (= opt-seen 0)
+      (push "internal error: zero @defopt entries scanned" errors))
+    (when (= face-seen 0)
+      (push "internal error: zero @defvr Face entries scanned" errors)))
+  errors)
+
+(defun nnus-doc-sync--check-ste100-length (doc-dir errors)
+  "Check STE100 <= 30-word prose sentences across DOC-DIR manuals.
+Appends violations onto ERRORS and returns updated ERRORS."
+  (dolist (f (sort (directory-files doc-dir t "\\.texi\\'") #'string<))
+    (unless (string= (file-name-nondirectory f) "fdl.texi")
+      (setq errors (nnus-doc-sync--check-prose-sents
+                    f (nnus-doc-sync--collect-texi-paras f) errors))))
+  (dolist (mp '("nnusd.1" "nnusctl.1" "nnus-config.5"))
+    (let ((f (expand-file-name mp doc-dir)))
+      (when (file-exists-p f)
+        (setq errors (nnus-doc-sync--check-prose-sents
+                      f (nnus-doc-sync--collect-man-paras f) errors)))))
+  errors)
+
 (defun nnus-doc-sync--run (lisp-dir doc-dir &optional info-file)
   "Verify LISP-DIR symbols and keymaps against DOC-DIR manuals.
 When INFO-FILE is non-nil, also inspect every node in `Info-mode'."
@@ -394,6 +718,9 @@ When INFO-FILE is non-nil, also inspect every node in `Info-mode'."
                   errors "command" commands cmd-text "@deffn Command"))
     (dolist (msym nnus-doc-sync--runtime-maps)
       (setq errors (nnus-doc-sync--check-keymap errors msym km-text)))
+    (setq errors (nnus-doc-sync--check-opt-defaults-and-faces
+                  opt-text errors))
+    (setq errors (nnus-doc-sync--check-ste100-length doc-dir errors))
     (when info-file
       (setq errors (nnus-doc-sync--check-info info-file errors)))
     (if errors

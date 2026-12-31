@@ -70,12 +70,12 @@ Default: @code{nil}.  Type: boolean.  Group: @code{nnus-ipc}.
 
 @defopt nnus-ipc-remote-wait-policy
 Controls whether frontend commands wait for remote @command{nnusd}
-background jobs.  Valid symbols: @code{non-blocking} (return cached
-data immediately and refresh in place as events arrive),
-@code{wait-empty} (wait only when local cache has no rows yet), and
-@code{wait-explicit} (wait interruptibly with @kbd{C-g} on explicit
-open and refresh commands).  Invalid symbols signal @code{user-error}
-via @code{:set}.
+background jobs.  Value @code{non-blocking} returns cached data
+immediately and refreshes in place as events arrive.  Value
+@code{wait-empty} waits only when local cache has no rows yet, and
+@code{wait-explicit} waits interruptibly (@kbd{C-g}) on explicit open
+and refresh commands.  Invalid symbols signal @code{user-error} via
+@code{:set}.
 
 Default: @code{non-blocking}.  Group: @code{nnus-ipc}.
 @end defopt
@@ -126,28 +126,26 @@ Default: @code{0.1} seconds.  Type: number (@code{>= 0}).  Group:
 
 @defopt nnus-ui-glyph-style
 Glyph preset for status marks, badges, and tree indicators.  Valid
-symbols: @code{auto} (select @code{unicode} on graphic frames and
-@code{ascii} on text terminals), @code{unicode} (built-in),
-@code{ascii} (built-in), and @code{nerd-icons} (optional soft
-integration when the external @code{nerd-icons} package is installed;
-falls back to @code{unicode} on graphic frames when absent).  All
-glyph strings are pre-cached once per style.  Invalid values signal
-@code{user-error} via @code{:set}.
+built-in symbols are @code{auto} (@code{unicode} on graphic frames and
+@code{ascii} on terminals), @code{unicode}, and @code{ascii}.  Value
+@code{nerd-icons} uses the optional external @code{nerd-icons} package
+when installed, falling back to @code{unicode} on graphic frames when
+absent.  All glyph strings are pre-cached once per style.  Invalid
+values signal @code{user-error} via @code{:set}.
 
 Default: @code{auto}.  Type: symbol.  Group: @code{nnus-ui}.
 @end defopt
 
 @defopt nnus-ui-surface-tint
 When non-@code{nil}, derive subtle graphic-frame surface backgrounds
-for @code{nnus-surface-card}, @code{nnus-summary-current},
-@code{nnus-summary-active}, @code{nnus-summary-undated},
-@code{nnus-group-current}, @code{nnus-group-active},
-@code{nnus-topic-heading}, @code{nnus-article-header-card},
-@code{nnus-article-code-block}, @code{nnus-article-html-bar}, and
-@code{nnus-ui-banner-@{info,positive,warning,error@}} by blending
-@code{default} background and foreground via built-in
-@code{color-blend}.  Resets automatically to @code{unspecified} on
-text terminals or when @code{nil}.
+by blending @code{default} background and foreground via built-in
+@code{color-blend}.  Applies to @code{nnus-surface-card},
+@code{nnus-summary-@{current,active,undated@}},
+@code{nnus-group-@{current,active@}}, @code{nnus-topic-heading},
+@code{nnus-article-@{header-card,code-block,html-bar@}}, and
+@code{nnus-ui-banner-@{info,positive,warning,error@}}.  Resets
+automatically to @code{unspecified} on text terminals or when
+@code{nil}.
 
 Default: @code{t}.  Type: boolean.  Group: @code{nnus-ui}.
 @end defopt
@@ -201,8 +199,8 @@ Default: @code{0.2}.  Type: number (@code{0..2.0}).  Group:
 
 @defopt nnus-group-layout
 Row presentation for @samp{*nnus-group*} on normal-width windows.
-Value @code{single-line} renders compact single-line rows (with an
-aligned description column at 96 columns or wider); @code{two-line}
+Value @code{single-line} renders compact rows with an aligned
+description column at 96 columns or wider.  Value @code{two-line}
 expands a second detail line with subscription level, watermarks,
 storage mode, Agent category, and last sync time.  Narrow sidebars
 automatically use @code{single-line}.  Invalid symbols signal
@@ -365,11 +363,11 @@ Default: @code{activity}.  Group: @code{nnus-summary}.
 
 @defopt nnus-summary-end-of-article-action
 Action when pressing @kbd{@key{SPC}} past the end of an article.
-@code{next-unread} advances to the next unread article (or next
-adjacent row when @code{nnus-summary-goto-unread} is @code{never});
-@code{next-article} selects the next row regardless of read state;
-@code{stop} stays at the end of the current article.  Invalid symbols
-signal @code{user-error} via @code{:set}.
+Value @code{next-unread} advances to the next unread article (or next
+adjacent row when @code{nnus-summary-goto-unread} is @code{never}).
+Value @code{next-article} selects the next row regardless of read
+state, and @code{stop} stays at the end of the current article.
+Invalid symbols signal @code{user-error} via @code{:set}.
 
 Default: @code{next-unread}.  Group: @code{nnus-summary}.
 @end defopt
@@ -533,11 +531,11 @@ Default: @code{nil}.  Group: @code{nnus-summary}.
 @defopt nnus-article-block-remote-images
 Remote image privacy policy for rendered @acronym{HTML} parts in
 @samp{*nnus-article*}.  Value @code{t} blocks remote images across all
-backends and displays a privacy banner with one-key @kbd{W D W}
-per-article override; @code{feed-only-allow} allows non-tracking
-remote images on Web Feeds only; @code{nil} allows non-tracking remote
-images globally.  Tracking pixels are always stripped.  Invalid
-symbols signal @code{user-error} via @code{:set}.
+backends behind a privacy banner with one-key @kbd{W D W} per-article
+override.  Value @code{feed-only-allow} allows non-tracking remote
+images on Web Feeds only, and @code{nil} allows them globally.
+Tracking pixels are always stripped.  Invalid symbols signal
+@code{user-error} via @code{:set}.
 
 Default: @code{t}.  Group: @code{nnus-article}.
 @end defopt
@@ -622,8 +620,8 @@ Default: @code{theme}.  Group: @code{nnus-article}.
 Preferred renderer for @code{text/html} parts in
 @samp{*nnus-article*}.  Value @code{auto} routes rich layouts to
 embedded @code{xwidget-webkit} on graphic frames and simple parts to
-@code{shr} or daemon plain text; @code{webkit}, @code{shr}, and
-@code{text} select those renderers with automatic fallback when
+@code{shr} or daemon plain text.  Values @code{webkit}, @code{shr},
+and @code{text} select those renderers with automatic fallback when
 unavailable.  Invalid symbols signal @code{user-error} via
 @code{:set}.
 

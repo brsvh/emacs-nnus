@@ -129,9 +129,9 @@ never stages temporary or decoded data under @file{/tmp}.
 @code{null}, or an empty array, and response blobs are empty unless
 noted.  All named JSON object fields use symmetric canonical names
 (@code{article_id}, @code{article_ids}, @code{group_id},
-@code{server_id}, @code{topic_id}); compact positional table headers
+@code{server_id}, @code{topic_id}).  Compact positional table headers
 (@code{cols}) intentionally keep short tags (@code{aid}, @code{gid},
-@code{sid}, @code{tid}) to minimize high-frequency row bandwidth.
+@code{sid}, @code{tid}) to minimize row bandwidth.
 
 @subheading Session and Diagnostics (3 Methods)
 
@@ -171,49 +171,50 @@ Result: @code{enabled}, @code{root}, @code{session_quota_bytes},
 @item article.get
 @cindex article.get (RPC)
 Fetch (if uncached and @code{fetch} is @code{true}), decode, and
-optionally wash an article into structured UTF-8 parts.  Params:
+optionally wash an article into structured UTF-8 parts.  Core params:
 @code{article_id} (required integer), @code{prefer} (default
 @code{["text/plain", "text/html"]}), @code{raw} (bool),
 @code{quote_fold} (default @code{true}), @code{headers}
-(@code{"standard"}, @code{"all"}, or @code{"none"}), @code{charset}
-(optional override), @code{wash} (optional declarative wash object
-supporting @code{html_source}, @code{view_all_parts},
-@code{decode_mime_words}, @code{header_fold} (@code{"default"},
-@code{"fold"}, @code{"unfold"}, or @code{"fold_newsgroups"}),
-@code{remove_header_whitespace}, @code{date} (@code{"default"},
-@code{"orig"}, @code{"ut"}, @code{"local"}, @code{"iso"},
-@code{"english"}, or @code{"lapsed"}),
-@code{tz_offset_secs}, @code{cr}, @code{trailing_space},
-@code{leading_space}, @code{all_blank_lines}, @code{blank_lines},
-@code{multiple_blank_lines}, @code{leading_blank},
+(@code{"standard"}, @code{"all"}, or @code{"none"}), and optional
+@code{charset}.  View params: @code{select} (mark @code{Read} +
+@code{Seen} while preserving protected marks), @code{view},
+@code{group_id}, and @code{fetch} (default @code{true}).  Optional
+@code{wash} header/date keys: @code{html_source},
+@code{view_all_parts}, @code{decode_mime_words}, @code{header_fold}
+(@code{"default"}, @code{"fold"}, @code{"unfold"},
+@code{"fold_newsgroups"}), @code{remove_header_whitespace}, @code{date}
+(@code{"default"}, @code{"orig"}, @code{"ut"}, @code{"local"},
+@code{"iso"}, @code{"english"}, @code{"lapsed"}), and
+@code{tz_offset_secs}.  Whitespace/hide @code{wash} keys: @code{cr},
+@code{trailing_space}, @code{leading_space}, @code{all_blank_lines},
+@code{blank_lines}, @code{multiple_blank_lines}, @code{leading_blank},
 @code{trailing_blank}, @code{hide_citation} (@code{"default"},
-@code{"all"}, @code{"maybe"}, @code{"followups"}, or @code{"show"}),
+@code{"all"}, @code{"maybe"}, @code{"followups"}, @code{"show"}),
 @code{signature_hide}, @code{hide_pem}, @code{strip_banner},
-@code{hide_list_identifiers}, @code{strip_headers_in_body},
-@code{stop_page_break}, @code{caesar}, @code{morse}, @code{qp},
-@code{base64}, @code{hz}, @code{idna}, @code{smartquotes},
-@code{non_ascii}, @code{ansi}, @code{overstrike}, @code{capitalize},
-@code{emojize}, @code{outlook_unwrap}, @code{outlook_attribution},
-@code{outlook_citation}, @code{fill_cited}, @code{fill_long_lines},
-@code{fill_column}, @code{remove_images}, @code{repair_multipart}),
-@code{select} (bool: mark @code{Read} + @code{Seen} while preserving
-protected marks), @code{view}, @code{group_id}, @code{fetch} (default
-@code{true}).  Result: @code{article_id}, @code{state} (@code{2}
-fetched or @code{3} persistent), @code{mime_class} (8-bit mask),
-@code{headers} (ordered @code{[[name, value], ...]}),
-@code{parts} (objects with @code{id}, @code{kind}, @code{mime},
-@code{charset_orig}, @code{name}, @code{depth}, @code{fold},
-@code{bytes}, @code{lines}, @code{w}, @code{h}, optional
-@code{html_meta} with @code{rich}/@code{has_plain_alt}/
-@code{remote_images}/@code{tracking_pixels}/@code{remote_domains}/
-@code{cid_images}, optional @code{undownloaded}, and either
-@code{blob: [offset, len]} or @code{file}), @code{crypto},
+@code{hide_list_identifiers}, @code{strip_headers_in_body}, and
+@code{stop_page_break}.  Transform @code{wash} keys: @code{caesar},
+@code{morse}, @code{qp}, @code{base64}, @code{hz}, @code{idna},
+@code{smartquotes}, @code{non_ascii}, @code{ansi}, @code{overstrike},
+@code{capitalize}, @code{emojize}, @code{outlook_unwrap},
+@code{outlook_attribution}, @code{outlook_citation},
+@code{fill_cited}, @code{fill_long_lines}, @code{fill_column},
+@code{remove_images}, and @code{repair_multipart}.  Result header
+fields: @code{article_id}, @code{state} (@code{2} fetched or @code{3}
+persistent), @code{mime_class} (8-bit mask), @code{headers} (ordered
+@code{[[name, value], ...]}), and @code{crypto}.  Status fields report
 @code{thread} (@code{@{parent, root, depth@}}), @code{unread},
 @code{mflags}, @code{xref}, @code{fetched_remote}, @code{date_epoch},
-and optional @code{revisions} (when stored revision count exceeds 1).
-Standard headers also include @code{X-Nnus-Feed-Link} and
-@code{Archived-At} when present.  @command{nnusd} delivers part
-payloads in the frame blob or via @file{stage/}.
+and optional @code{revisions} (when revision count exceeds 1).  Each
+entry of @code{parts} includes @code{id}, @code{kind}, @code{mime},
+@code{charset_orig}, @code{name}, @code{depth}, @code{fold},
+@code{bytes}, @code{lines}, @code{w}, @code{h}, optional
+@code{undownloaded}, and @code{blob: [offset, len]} or @code{file}.
+HTML parts also carry optional @code{html_meta} (@code{rich},
+@code{has_plain_alt}, @code{remote_images}, @code{tracking_pixels},
+@code{remote_domains}, @code{cid_images}).  Standard headers also
+include @code{X-Nnus-Feed-Link} and @code{Archived-At} when present.
+@command{nnusd} delivers part payloads in the frame blob or via
+@file{stage/}.
 
 @item article.raw
 @cindex article.raw (RPC)
@@ -225,27 +226,26 @@ staged; otherwise raw bytes occupy the frame blob).
 @item article.part
 @cindex article.part (RPC)
 Extract, save, re-decode, pipe, sanitize for embedded HTML viewing, or
-stage a MIME part or whole article.  Params: @code{article_id},
-@code{part} (optional 1-indexed part ID), @code{op} (@code{"save"},
+stage a MIME part or whole article.  Core params: @code{article_id},
+@code{part} (optional 1-indexed part ID), and @code{op} (@code{"save"},
 @code{"view"}, @code{"inline"}, @code{"as-type"}, @code{"charset"},
-@code{"pipe"}, @code{"browse-html"}, or @code{"embed-html"}),
-@code{dest}, @code{append}, @code{format} (@code{"part"},
-@code{"raw"}, @code{"body"}, or @code{"mbox"}), @code{mime},
+@code{"pipe"}, @code{"browse-html"}, or @code{"embed-html"}).  Option
+params: @code{dest}, @code{append}, @code{format} (@code{"part"},
+@code{"raw"}, @code{"body"}, @code{"mbox"}), @code{mime},
 @code{charset}, @code{prefer}, @code{view_all_parts},
 @code{repair_multipart}, @code{include_headers} (default @code{true}),
-@code{allow_remote_images} (default @code{false}, used by
-@code{"embed-html"}), @code{view}, @code{group_id}, @code{mark_saved}
-(default @code{true}), @code{fetch} (default @code{true}).  Result:
-@code{article_id}, @code{part}, @code{mime}, @code{name},
-@code{bytes}, @code{mode} (@code{"saved"}, @code{"stage"},
-@code{"inband"}, @code{"blob"}, or @code{"notice"}), @code{file},
-@code{blob: [offset, len]}, @code{saved_marked}, @code{mflags},
-@code{degraded}.  For @code{"embed-html"}, @command{nnusd} returns
-sanitized, @acronym{CSP}-hardened @acronym{HTML} in-memory
-(@code{"blob"}) when no @code{cid:} images are present, stages
-@code{cid:} bundles under @file{stage/} (@code{"stage"}) when
-@env{XDG_RUNTIME_DIR} is available, or inlines small raster images as
-@code{data:} URIs in-memory without writing to @file{/tmp}.
+@code{allow_remote_images} (default @code{false}), @code{view},
+@code{group_id}, @code{mark_saved} (default @code{true}), and
+@code{fetch} (default @code{true}).  Result: @code{article_id},
+@code{part}, @code{mime}, @code{name}, @code{bytes}, @code{mode}
+(@code{"saved"}, @code{"stage"}, @code{"inband"}, @code{"blob"}, or
+@code{"notice"}), @code{file}, @code{blob: [offset, len]},
+@code{saved_marked}, @code{mflags}, @code{degraded}.  For
+@code{"embed-html"}, @command{nnusd} returns sanitized
+@acronym{CSP}-hardened @acronym{HTML} in-memory (@code{"blob"}) when
+no @code{cid:} images exist.  With @code{cid:} bundles, it stages
+under @file{stage/} when @env{XDG_RUNTIME_DIR} exists, or inlines
+small raster images as @code{data:} URIs without touching @file{/tmp}.
 
 @item article.refer
 @cindex article.refer (RPC)
@@ -313,18 +313,18 @@ Query groups in positional tabular format.  Params: @code{max_level}
 (name), @code{topic_id} (tid), @code{pattern}, @code{kinds} (integer
 array), @code{with_desc}, @code{with_detail} (default @code{false}),
 @code{unread_only}, @code{ticked_only}, @code{dormant_only},
-@code{persistent_only}.  Result: @code{cols} (@code{["gid", "level",
-"unread", "ticked", "total", "name", "active_status", "kind", "topic",
-"pos", "desc", "server", "server_kind", "server_state"]}), @code{rows}
-(14-element tuples), optional sparse parallel arrays @code{special_use}
-(RFC 6154 role strings), @code{health} (@code{imap_idle},
-@code{feed_error}, @code{feed_http_status}, @code{oplog_pending},
-@code{oplog_failed}, @code{last_sync}), and @code{detail} (included only
-when @code{with_detail} is true: @code{dormant}, @code{ov_low},
-@code{ov_high}, @code{active_low}, @code{active_high},
+@code{persistent_only}.  Result table fields: @code{cols} (@code{["gid",
+"level", "unread", "ticked", "total", "name", "active_status", "kind",
+"topic", "pos", "desc", "server", "server_kind", "server_state"]}) and
+@code{rows} (14-element tuples).  Optional sparse parallel arrays carry
+@code{special_use} (RFC 6154 role strings) and @code{health}
+(@code{imap_idle}, @code{feed_error}, @code{feed_http_status},
+@code{oplog_pending}, @code{oplog_failed}, @code{last_sync}).  When
+@code{with_detail} is true, @code{detail} adds @code{dormant},
+@code{ov_low}, @code{ov_high}, @code{active_low}, @code{active_high},
 @code{active_count}, @code{highest_modseq}, @code{body_storage},
-@code{maildir_bytes}, @code{agent_category}, @code{params_summary}),
-plus view-level scalars @code{plugged}, @code{last_sync},
+@code{maildir_bytes}, @code{agent_category}, and @code{params_summary}.
+View-level scalars report @code{plugged}, @code{last_sync},
 @code{writeback_pending}, @code{writeback_failed}, and
 @code{config_warnings}.
 
@@ -594,18 +594,18 @@ encode 7 @code{FORWARDED}, 8 @code{SAVED}, 9 @code{UNSEEN}, 10
 @code{FETCHED}.  The @code{tflags} low byte carries persistent thread
 diagnostics (0 @code{SUBJECT_FALLBACK}, 1 @code{CYCLE_BROKEN}, 2
 @code{REFS_INCONSISTENT}, 3 @code{REFS_MALFORMED}, 4
-@code{PROVISIONAL_PARENT}), and its high byte encodes tree topology:
-bit 8 @code{LAST_CHILD}, bit 9 @code{HAS_CHILDREN}, and bit 10
+@code{PROVISIONAL_PARENT}).  Its high byte encodes tree topology: bit
+8 @code{LAST_CHILD}, bit 9 @code{HAS_CHILDREN}, and bit 10
 @code{COLLAPSED}.  The 8-bit @code{mime_class} integer packs cached
 article classification flags (0 @code{MULTIPART}, 1 @code{HTML}, 2
 @code{ATTACHMENT}, 3 @code{SIGNED}, 4 @code{ENCRYPTED}, 5
 @code{PATCH}, 6 @code{NON_UTF8}, 7 @code{BINARY}; @code{0} when
 unclassified).  Column @code{bytes} holds the article byte size
-(@code{0} when unknown).  The 16-bit @code{xflags} integer packs
-persistent article flags in its low byte (0 @code{REMOTE_ABSENT}, 1
-@code{SERVER_GONE}, 2 @code{FORGOTTEN}, 3 @code{HAS_REVISIONS}) and
-window-derived status flags in its high byte (8 @code{SYNC_PENDING},
-9 @code{SYNC_FAILED}, 10 @code{SUBJECT_CHANGED}).
+(@code{0} when unknown).  The 16-bit @code{xflags} low byte holds
+persistent flags: 0 @code{REMOTE_ABSENT}, 1 @code{SERVER_GONE}, 2
+@code{FORGOTTEN}, and 3 @code{HAS_REVISIONS}.  Its high byte holds
+window-derived status flags: 8 @code{SYNC_PENDING}, 9
+@code{SYNC_FAILED}, and 10 @code{SUBJECT_CHANGED}.
 
   Methods accepting @code{targets} use @code{TargetsWire}
 (@code{@{view, n, region: [start_aid, end_aid], process, current,
@@ -636,16 +636,17 @@ or landing selector @code{at} (@code{"first-unread"}, @code{"first"},
 or @code{"last"}) with @code{before} (default @code{10}), @code{after}
 (default @code{60}), and optional @code{prev_index}.  Params:
 @code{view}, @code{snap}, @code{anchor}, @code{artnum}, @code{at},
-@code{prev_index}, @code{before}, @code{after}.  Result: @code{snap},
-@code{anchor}, @code{index}, @code{start_index}, @code{total},
-@code{fallback}, @code{cols}, @code{rows}, @code{guides}, and sparse
-optional projections @code{origins} (search views), @code{thread_meta}
-(@code{[unread, total, has_ticked]} on thread roots and folded rows),
-@code{labels} (IMAP keywords), @code{recipients} (@code{to},
-@code{cc}, @code{list_id}, @code{newsgroups}, @code{url}),
-@code{revisions} (@code{[count, unseen]}), @code{updated} (Feed
-update timestamps), @code{rsv} (normalized @code{1..100} search
-relevance scores), @code{like_fallback}, @code{writeback_pending}, and
+@code{prev_index}, @code{before}, @code{after}.  Result core fields:
+@code{snap}, @code{anchor}, @code{index}, @code{start_index},
+@code{total}, @code{fallback}, @code{cols}, @code{rows}, and
+@code{guides}.  Optional sparse projections include
+@code{origins} (search views), @code{thread_meta} (@code{[unread,
+total, has_ticked]} on roots and folded rows), @code{labels} (IMAP
+keywords), and @code{recipients} (@code{to}, @code{cc},
+@code{list_id}, @code{newsgroups}, @code{url}).  Additional sparse
+fields report @code{revisions} (@code{[count, unseen]}),
+@code{updated} (Feed timestamps), @code{rsv} (@code{1..100} search
+relevance), @code{like_fallback}, @code{writeback_pending}, and
 @code{writeback_failed}.  Returns @code{snap_expired} with
 @code{@{requested, current_snap@}} when @code{snap} was evicted from
 the 2-version ring.
@@ -668,38 +669,37 @@ and the view is non-ephemeral, merge displayed articles into
 @item view.process
 @cindex view.process (RPC)
 Manipulate the session-scoped process-mark set (@code{#} / @code{M P})
-for @code{view}.  Params: @code{view}, @code{op} (@code{"set"},
+for @code{view}.  Params: @code{view} and @code{op} (@code{"set"},
 @code{"clear"}, @code{"toggle"}, @code{"invert"}, @code{"all"},
 @code{"none"}, @code{"push"}, @code{"pop"}, @code{"kill"},
 @code{"regexp"}, @code{"thread-set"}, @code{"thread-clear"},
 @code{"series"}, @code{"sparse"}, @code{"series-all"}, @code{"match"},
-or @code{"list"}), @code{targets}, @code{pattern}, @code{field}
-(@code{"subject"}, @code{"author"}, @code{"date"}, @code{"lines"},
-@code{"artnum"}, @code{"mid"}, or @code{"any"}), @code{unmark},
-@code{backward}.  Result: @code{count}, @code{resolved},
-@code{stack_depth}.
+or @code{"list"}).  Additional params: @code{targets}, @code{pattern},
+@code{field} (@code{"subject"}, @code{"author"}, @code{"date"},
+@code{"lines"}, @code{"artnum"}, @code{"mid"}, or @code{"any"}),
+@code{unmark}, and @code{backward}.  Result: @code{count},
+@code{resolved}, @code{stack_depth}.
 
 @item view.limit.push
 @cindex view.limit.push (RPC)
-Evaluate a limit predicate or widening operation and push a new
-snapshot onto the view's limit stack.  Params: @code{view}, @code{op}
+Evaluate a limit predicate or widening operation and push a new snapshot
+onto the view's limit stack.  Params: @code{view} and @code{op}
 (@code{"subject"}, @code{"author"}, @code{"address"},
 @code{"recipient"}, @code{"extra"}, @code{"unread"}, @code{"marks"},
 @code{"age"}, @code{"articles"}, @code{"unseen"}, @code{"replied"},
-@code{"singletons"}, @code{"exclude-dormant"},
-@code{"include-dormant"}, @code{"exclude-childless-dormant"},
-@code{"include-thread"}, @code{"display-predicate"},
-@code{"insert-old"}, @code{"insert-new"}, @code{"persistent"},
-@code{"include-persistent"}, @code{"body"}, or @code{"headers"}),
-plus op-specific fields (@code{pattern}, @code{header}, @code{marks},
-@code{exclude}, @code{case_fold}, @code{strict}, @code{younger},
-@code{days}, @code{cutoff}, @code{targets}, @code{thread_only},
-@code{predicate}, @code{count}, @code{all}, @code{max_auto},
-@code{sync_remote}).  Result: @code{snap}, @code{total}, @code{unread},
-@code{unseen}, @code{removed}, @code{depth}, @code{label},
-@code{unknown}, @code{process_count}, @code{prompt_needed},
-@code{available}, @code{changed}, @code{job}, @code{partial},
-@code{unindexed}.
+@code{"singletons"}, @code{"exclude-dormant"}, @code{"include-dormant"},
+@code{"exclude-childless-dormant"}, @code{"include-thread"},
+@code{"display-predicate"}, @code{"insert-old"}, @code{"insert-new"},
+@code{"persistent"}, @code{"include-persistent"}, @code{"body"}, or
+@code{"headers"}).  Op-specific fields: @code{pattern}, @code{header},
+@code{marks}, @code{exclude}, @code{case_fold}, @code{strict},
+@code{younger}, @code{days}, @code{cutoff}, @code{targets},
+@code{thread_only}, @code{predicate}, @code{count}, @code{all},
+@code{max_auto}, and @code{sync_remote}.  Result: @code{snap},
+@code{total}, @code{unread}, @code{unseen}, @code{removed},
+@code{depth}, @code{label}, @code{unknown}, @code{process_count},
+@code{prompt_needed}, @code{available}, @code{changed}, @code{job},
+@code{partial}, @code{unindexed}.
 
 @item view.limit.pop
 @cindex view.limit.pop (RPC)
@@ -738,19 +738,19 @@ Params: @code{view}, @code{by} (@code{"number"},
 Apply an atomic user mark mutation (strictly mapped to
 @code{ArticleMark}, never @code{SyncRange}) across resolved targets,
 with optional scope expansion and NNTP @code{Xref} propagation.
-Params: @code{group_id}, @code{view}, @code{targets}, @code{op}
+Params: @code{group_id}, @code{view}, @code{targets}, and @code{op}
 (@code{"read"}, @code{"unread"}, @code{"clear"}, @code{"tick"},
 @code{"untick"}, @code{"dormant"}, @code{"undormant"},
 @code{"expirable"}, @code{"unexpirable"}, @code{"killed"},
 @code{"unkilled"}, @code{"replied"}, @code{"unreplied"},
 @code{"forwarded"}, @code{"unforwarded"}, @code{"saved"},
 @code{"unsaved"}, @code{"seen"}, @code{"unseen"},
-@code{"downloadable"}, or @code{"undownloadable"}), @code{scope}
-(@code{"same-subject"}, @code{"thread"}, @code{"from-here"},
-@code{"to-here"}, @code{"all"}, @code{"unread-only"},
-@code{"excluded"}, or @code{"unhandled"}), @code{include_protected},
-@code{unread_only}, @code{omit_resolved} (omit the @code{resolved}
-array for O(1) bulk catch-up replies).  Result: @code{unread},
+@code{"downloadable"}, or @code{"undownloadable"}).  Optional scope
+params: @code{scope} (@code{"same-subject"}, @code{"thread"},
+@code{"from-here"}, @code{"to-here"}, @code{"all"},
+@code{"unread-only"}, @code{"excluded"}, or @code{"unhandled"}),
+@code{include_protected}, @code{unread_only}, and @code{omit_resolved}
+(omits @code{resolved} for O(1) bulk catch-up).  Result: @code{unread},
 @code{applied}, @code{resolved}, @code{xref}, @code{process_count}.
 @end table
 
@@ -779,15 +779,16 @@ server flags, and declarative fetch/expiry categories persisted in
 @code{"server-enroll"}, @code{"server-remove"},
 @code{"category-upsert"}, @code{"category-copy"},
 @code{"category-delete"}, @code{"group-assign"},
-@code{"group-unassign"}, or @code{"sync-flags"}), plus op-specific
-parameters (@code{plugged}, @code{offline}, @code{server_id},
+@code{"group-unassign"}, or @code{"sync-flags"}).  Op-specific
+parameters: @code{plugged}, @code{offline}, @code{server_id},
 @code{server}, @code{category}, @code{to}, @code{group_ids},
-@code{groups}, @code{fetch_mode}, @code{recent_count}, @code{max_bytes},
-@code{max_lines}, @code{unread_only}, @code{expire_read_days},
-@code{expire_unread_days}, @code{expirable_wait_days},
-@code{forget_after_days}).  Result: @code{plugged},
-@code{covered_servers}, @code{categories}, @code{server_state},
-@code{server_id}, @code{synced_flags}, @code{updated_groups}.
+@code{groups}, @code{fetch_mode}, @code{recent_count},
+@code{max_bytes}, @code{max_lines}, @code{unread_only},
+@code{expire_read_days}, @code{expire_unread_days},
+@code{expirable_wait_days}, and @code{forget_after_days}.  Result:
+@code{plugged}, @code{covered_servers}, @code{categories},
+@code{server_state}, @code{server_id}, @code{synced_flags},
+@code{updated_groups}.
 
 @item agent.fetch
 @cindex agent.fetch (RPC)

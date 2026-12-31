@@ -83,7 +83,7 @@ mail_expiry_action = "keep"
 [servers.local-inn]
 kind = "nntp"
 host = "127.0.0.1"
-port = 1119
+port = 119
 tls = "none"
 compress = "off"
 read_only = true

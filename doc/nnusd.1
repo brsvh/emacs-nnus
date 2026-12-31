@@ -18,9 +18,9 @@ instance lock and speaks the 18-byte hexadecimal framed IPC protocol.
 When
 .B XDG_RUNTIME_DIR
 is mounted on tmpfs, payloads larger than 32 KiB use per-session
-staging files that are removed on disconnect; otherwise staging is
-disabled and payloads up to 64 MiB are transferred in-band without
-ever using
+staging files removed on disconnect.
+Otherwise staging is disabled, and payloads up to 64 MiB travel
+in-band without ever touching
 .IR /tmp .
 .SH OPTIONS
 .TP
@@ -75,9 +75,10 @@ Background remote jobs deduplicate per
 .SH SIGNALS
 .TP
 .BR SIGINT ", " SIGTERM
-Stop accepting new connections, signal background index and maintenance
-workers, drain active connections (up to 2 seconds), evict idle NNTP
-sockets, shut down the SQLite writer cleanly, and remove per-session
+Stop accepting new connections and signal background index and
+maintenance workers.
+Drain active connections (up to 2 seconds), evict idle NNTP sockets,
+shut down the SQLite writer cleanly, and remove per-session
 .I stage/
 directories.
 .SH EXIT STATUS

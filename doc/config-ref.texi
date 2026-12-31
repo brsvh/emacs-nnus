@@ -15,11 +15,10 @@ must never be stored in @file{config.toml}; secrets are retrieved on
 demand by pluggable credential providers and held in zeroized memory.
 
   Changes to @file{config.toml} take effect dynamically when
-@code{server.reload} is invoked (for example after editing from
-@samp{*nnus-server*} or calling @command{nnusctl rpc server.reload}),
-which synchronizes redacted metadata into @file{meta.sqlite} and
-resets optional periodic refresh timers.  See also
-@command{man 5 nnus-config}.
+@code{server.reload} runs (for example from @samp{*nnus-server*} or
+@command{nnusctl rpc server.reload}).  Reloading synchronizes redacted
+metadata into @file{meta.sqlite} and resets periodic refresh timers.
+See also @command{man 5 nnus-config}.
 
 @menu
 * General Config: CfgGen.        Global defaults and policies.
@@ -63,12 +62,11 @@ Integer seconds (default @code{30}).  Per-operation network I/O
 timeout for TCP/TLS reads, writes, and protocol handshakes.
 
 @item active_refresh
-String enum (default @code{"ttl"}).  On-demand cache revalidation
-policy for @code{LIST ACTIVE}: @code{"ttl"} (revalidate silently in
-background when older than @code{active_ttl_secs}), @code{"manual"}
-(only refresh on explicit user request or empty local cache), or
-@code{"always"} (return cache immediately and revalidate in
-background on every open).
+String enum (default @code{"ttl"}).  Controls on-demand revalidation
+for @code{LIST ACTIVE}.  Value @code{"ttl"} revalidates silently in
+the background after @code{active_ttl_secs}.  Value @code{"manual"}
+refreshes only on explicit request or empty cache, and @code{"always"}
+revalidates in the background on every open.
 
 @item active_ttl_secs
 Integer seconds (default @code{86400}, 24 hours).  Freshness TTL for
@@ -218,13 +216,13 @@ Server names must match @code{[A-Za-z0-9._-]+} (non-empty, not
 
 @vtable @code
 @item kind
-String enum (default @code{"nntp"}).  Server protocol kind:
+String enum (default @code{"nntp"}).  Selects the server protocol:
 @code{"nntp"} (read-only NNTP client), @code{"imap"} (native
-@acronym{IMAP} client with incremental sync and asynchronous
-@code{sync_oplog} write-back), @code{"maildir"} (local external
-Maildir tree with token-preserving asynchronous write-back),
-@code{"feed"} (syndication feed container for @acronym{RSS}, Atom, and
-@acronym{JSON} Feed groups), or @code{"smtp"} (reserved schema value).
+@acronym{IMAP} client with incremental sync and @code{sync_oplog}
+write-back), or @code{"maildir"} (local Maildir tree with
+token-preserving write-back).  Also accepts @code{"feed"}
+(@acronym{RSS}, Atom, and @acronym{JSON} Feed container) or
+@code{"smtp"} (reserved schema value).
 
 @item host
 DNS hostname or IP address of the upstream server.  Required for
@@ -414,10 +412,10 @@ required @code{path}, required @code{username}, and @code{mode}.
 @end table
 
   Authentication trigger @code{mode} controls when @code{AUTHINFO} is
-sent: @code{"proactive"} (default for servers whose anonymous
-@code{LIST ACTIVE} hides full hierarchies) authenticates immediately
-after TLS upgrade, while @code{"on-demand"} authenticates only after
-receiving a @code{480} challenge.
+sent.  Value @code{"proactive"} (default) authenticates immediately
+after TLS upgrade, supporting servers whose anonymous
+@code{LIST ACTIVE} hides full hierarchies.  Value @code{"on-demand"}
+authenticates only after receiving a @code{480} challenge.
 
 @node CfgRules
 @section Cross-Key Validation and Advisories
