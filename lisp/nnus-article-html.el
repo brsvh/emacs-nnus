@@ -85,8 +85,8 @@
   "Return non-nil when `xwidget-webkit' is usable on FRAME."
   (and (display-graphic-p frame)
        (featurep 'xwidget-internal)
-       (fboundp 'xwidget-insert)
        (require 'xwidget nil t)
+       (fboundp 'xwidget-insert)
        t))
 
 (defun nnus-article-html-shr-available-p ()
