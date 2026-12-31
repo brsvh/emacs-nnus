@@ -422,15 +422,17 @@ async fn mock_backfill_past_srv_low_and_refetch_forgotten()
             .filter_map(|n| {
                 let a = sample_article(n, n);
                 nnus_store::OverviewRow::from_fields(
-                    "g.hist",
-                    n,
-                    a.subject,
-                    a.from,
-                    &a.date,
-                    &a.message_id,
-                    &a.references,
-                    Some(a.bytes),
-                    Some(a.lines),
+                    nnus_store::OverviewFields {
+                        group_name: "g.hist",
+                        num: n,
+                        subject: a.subject,
+                        author: a.from,
+                        date_raw: &a.date,
+                        mid_raw: &a.message_id,
+                        refs_raw: &a.references,
+                        bytes: Some(a.bytes),
+                        lines: Some(a.lines),
+                    },
                 )
             })
             .collect();
@@ -941,18 +943,23 @@ async fn backfill_refetch_forgotten_stitches_provisional_override()
     Ok(())
 }
 
-/// Live read-only audit E2E test against local INN (`:1119`),
-/// invoked via `make check-live` (`cargo test -- --ignored`).
+/// Live read-only audit E2E test against an opt-in NNTP server
+/// configured via `NNUS_LIVE_NNTP_ENDPOINT`.
 #[tokio::test]
-#[ignore = "requires local read-only INN archive at 127.0.0.1:1119"]
-async fn live_1119_readonly_bench_and_audit() -> Result<(), String> {
+#[ignore = "requires NNUS_LIVE_NNTP_ENDPOINT read-only archive"]
+async fn live_readonly_overviews_and_audit() -> Result<(), String> {
+    let endpoint =
+        std::env::var("NNUS_LIVE_NNTP_ENDPOINT").map_err(|_| {
+            "set NNUS_LIVE_NNTP_ENDPOINT to a read-only NNTP server"
+                .to_owned()
+        })?;
     let ctl = find_nnusctl()
         .ok_or_else(|| "missing built nnusctl binary".to_owned())?;
     let out = Command::new(ctl)
         .args([
             "bench",
             "nntp",
-            "127.0.0.1:1119",
+            &endpoint,
             "--read-only",
             "--suite",
             "overview",
@@ -972,7 +979,7 @@ async fn live_1119_readonly_bench_and_audit() -> Result<(), String> {
     let rep: serde_json::Value = serde_json::from_slice(&out.stdout)
         .map_err(|e| e.to_string())?;
     assert_eq!(rep["strictly_readonly"].as_bool(), Some(true));
-    assert!(rep["rows"].as_u64().unwrap_or(0) >= 1_500_000);
+    assert!(rep["rows"].as_u64().unwrap_or(0) > 0);
     let secs = rep["secs"].as_f64().unwrap_or(f64::INFINITY);
     assert!(secs <= 15.0, "download took {secs:.2}s > 15s");
     assert!(

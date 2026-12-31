@@ -41,6 +41,7 @@ use crate::errors::{error_frame, map_sync_err_code, response_frame};
 use crate::jobs::ServerJobKind;
 use crate::state::DaemonState;
 
+/// Maximum number of articles pulled by a single thread-referral job.
 pub(super) const MAX_THREAD_REFER_LIMIT: usize = 50_000;
 
 /// Return `true` when `XFLAG_REMOTE_ABSENT` was recorded within the
@@ -72,6 +73,8 @@ pub(super) const fn needs_refer_fetch(
             && (xflags & XFLAG_FORGOTTEN) != 0)
 }
 
+/// Result of evaluating an `article.refer` request against local
+/// SQLite state before deciding whether to launch a remote fetch job.
 #[derive(Debug, Clone)]
 pub(super) struct LocalPlan {
     pub(super) needs_remote: bool,

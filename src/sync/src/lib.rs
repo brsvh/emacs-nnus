@@ -76,10 +76,11 @@ pub use feed::{
     sync_declarative_feeds_to_store,
 };
 pub use imap::{
-    ImapBackend, ImapMailboxSyncReport, ImapServerSyncReport,
-    ImapSyncPath, ResolvedImapServer, download_imap_article,
-    fetch_imap_bodies, probe_imap_server, resolve_imap_server,
-    sync_imap_active_list, sync_imap_mailbox, sync_imap_server,
+    ImapBackend, ImapBodyFetchRequest, ImapMailboxSyncReport,
+    ImapServerSyncReport, ImapSyncPath, ResolvedImapServer,
+    download_imap_article, fetch_imap_bodies, probe_imap_server,
+    resolve_imap_server, sync_imap_active_list, sync_imap_mailbox,
+    sync_imap_server,
 };
 pub use lifecycle::{
     CompactConfig, CompactReport, ExpireConfig, ExpireReport,

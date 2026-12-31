@@ -33,7 +33,8 @@ use nnus_proto::{
     StageStatsResult,
 };
 use nnus_store::{
-    FetchedBodyUpdate, PackMetaUpdate, StoreWriter, mid_hash,
+    FetchedBodyUpdate, OverviewFields, PackMetaUpdate, StoreWriter,
+    mid_hash,
 };
 use nnus_test_support::harness::{
     ChildGuard, find_bin_or_err as find_bin, rpc_roundtrip,
@@ -693,7 +694,9 @@ fn daemon_show_stage_lru_quota_and_no_tmpfs_degrade()
 #[test]
 fn forgotten_batch_fetch_skips_and_explicit_show_restores()
 -> Result<(), String> {
-    use nnus_store::{FetchSelector, OverviewRow, StoreReader};
+    use nnus_store::{
+        FetchSelector, OverviewFields, OverviewRow, StoreReader,
+    };
     use nnus_sync::{FetchConfig, fetch_nntp_bodies};
     use nnus_test_support::mock_nntp::{
         MockArticle, MockGroup, MockNntpServer, MockNntpState,
@@ -798,17 +801,17 @@ fn forgotten_batch_fetch_skips_and_explicit_show_restores()
         (3u32, "<fg-gone@test.local>"),
     ] {
         rows.push(
-            OverviewRow::from_fields(
-                "g.fg",
+            OverviewRow::from_fields(OverviewFields {
+                group_name: "g.fg",
                 num,
-                "Old".to_owned(),
-                "Old <o@ex>".to_owned(),
-                "Fri, 26 Dec 2026 07:00:00 +0000",
-                mid,
-                "",
-                Some(100),
-                Some(4),
-            )
+                subject: "Old".to_owned(),
+                author: "Old <o@ex>".to_owned(),
+                date_raw: "Fri, 26 Dec 2026 07:00:00 +0000",
+                mid_raw: mid,
+                refs_raw: "",
+                bytes: Some(100),
+                lines: Some(4),
+            })
             .ok_or_else(|| "bad row".to_owned())?,
         );
     }
@@ -1202,29 +1205,29 @@ fn concurrent_daemon_forgotten_restores_do_not_race_or_corrupt()
         .ensure_server("nntp", "mock", &acct_cfg)
         .map_err(|e| e.to_string())?;
     let rows = vec![
-        OverviewRow::from_fields(
-            "g.conc",
-            1,
-            "OldA".to_owned(),
-            "Old <o@ex>".to_owned(),
-            "Fri, 26 Dec 2026 07:00:00 +0000",
-            "<conc-a@test.local>",
-            "",
-            Some(100),
-            Some(4),
-        )
+        OverviewRow::from_fields(OverviewFields {
+            group_name: "g.conc",
+            num: 1,
+            subject: "OldA".to_owned(),
+            author: "Old <o@ex>".to_owned(),
+            date_raw: "Fri, 26 Dec 2026 07:00:00 +0000",
+            mid_raw: "<conc-a@test.local>",
+            refs_raw: "",
+            bytes: Some(100),
+            lines: Some(4),
+        })
         .ok_or_else(|| "bad row a".to_owned())?,
-        OverviewRow::from_fields(
-            "g.conc",
-            2,
-            "OldB".to_owned(),
-            "Old <o@ex>".to_owned(),
-            "Fri, 26 Dec 2026 07:01:00 +0000",
-            "<conc-b@test.local>",
-            "",
-            Some(100),
-            Some(4),
-        )
+        OverviewRow::from_fields(OverviewFields {
+            group_name: "g.conc",
+            num: 2,
+            subject: "OldB".to_owned(),
+            author: "Old <o@ex>".to_owned(),
+            date_raw: "Fri, 26 Dec 2026 07:01:00 +0000",
+            mid_raw: "<conc-b@test.local>",
+            refs_raw: "",
+            bytes: Some(100),
+            lines: Some(4),
+        })
         .ok_or_else(|| "bad row b".to_owned())?,
     ];
     let _ =
@@ -1509,53 +1512,53 @@ fn daemon_article_get_fetch_select_headers_charset_and_ephemeral()
         .ensure_server("nntp", "mock", &cfg)
         .map_err(|e| e.to_string())?;
     let rows = vec![
-        OverviewRow::from_fields(
-            "g.main",
-            1,
-            "Fetch and select".to_owned(),
-            "Alice <a@example.org>".to_owned(),
-            "Sun, 27 Dec 2026 10:00:00 +0000",
-            "<sel-1@test.local>",
-            "",
-            Some(220),
-            Some(2),
-        )
+        OverviewRow::from_fields(OverviewFields {
+            group_name: "g.main",
+            num: 1,
+            subject: "Fetch and select".to_owned(),
+            author: "Alice <a@example.org>".to_owned(),
+            date_raw: "Sun, 27 Dec 2026 10:00:00 +0000",
+            mid_raw: "<sel-1@test.local>",
+            refs_raw: "",
+            bytes: Some(220),
+            lines: Some(2),
+        })
         .ok_or_else(|| "bad row 1".to_owned())?,
-        OverviewRow::from_fields(
-            "g.sib",
-            10,
-            "Fetch and select".to_owned(),
-            "Alice <a@example.org>".to_owned(),
-            "Sun, 27 Dec 2026 10:00:00 +0000",
-            "<sel-1@test.local>",
-            "",
-            Some(220),
-            Some(2),
-        )
+        OverviewRow::from_fields(OverviewFields {
+            group_name: "g.sib",
+            num: 10,
+            subject: "Fetch and select".to_owned(),
+            author: "Alice <a@example.org>".to_owned(),
+            date_raw: "Sun, 27 Dec 2026 10:00:00 +0000",
+            mid_raw: "<sel-1@test.local>",
+            refs_raw: "",
+            bytes: Some(220),
+            lines: Some(2),
+        })
         .ok_or_else(|| "bad row sib".to_owned())?,
-        OverviewRow::from_fields(
-            "g.main",
-            2,
-            "Ticked article".to_owned(),
-            "Bob <b@example.org>".to_owned(),
-            "Sun, 27 Dec 2026 10:01:00 +0000",
-            "<sel-2@test.local>",
-            "",
-            Some(200),
-            Some(2),
-        )
+        OverviewRow::from_fields(OverviewFields {
+            group_name: "g.main",
+            num: 2,
+            subject: "Ticked article".to_owned(),
+            author: "Bob <b@example.org>".to_owned(),
+            date_raw: "Sun, 27 Dec 2026 10:01:00 +0000",
+            mid_raw: "<sel-2@test.local>",
+            refs_raw: "",
+            bytes: Some(200),
+            lines: Some(2),
+        })
         .ok_or_else(|| "bad row 2".to_owned())?,
-        OverviewRow::from_fields(
-            "g.main",
-            3,
-            "Ephemeral article".to_owned(),
-            "Carol <c@example.org>".to_owned(),
-            "Sun, 27 Dec 2026 10:02:00 +0000",
-            "<sel-3@test.local>",
-            "",
-            Some(200),
-            Some(2),
-        )
+        OverviewRow::from_fields(OverviewFields {
+            group_name: "g.main",
+            num: 3,
+            subject: "Ephemeral article".to_owned(),
+            author: "Carol <c@example.org>".to_owned(),
+            date_raw: "Sun, 27 Dec 2026 10:02:00 +0000",
+            mid_raw: "<sel-3@test.local>",
+            refs_raw: "",
+            bytes: Some(200),
+            lines: Some(2),
+        })
         .ok_or_else(|| "bad row 3".to_owned())?,
     ];
     let _ =
@@ -1978,29 +1981,29 @@ fn daemon_concurrent_cold_article_fetch_and_warm_writer()
     let s_fast = w
         .ensure_server("nntp", "fast", &fast_cfg)
         .map_err(|e| e.to_string())?;
-    let r_slow = OverviewRow::from_fields(
-        "g.slow",
-        1,
-        "Slow article".to_owned(),
-        "Slow <slow@example.org>".to_owned(),
-        "Fri, 26 Dec 2026 08:00:00 +0000",
-        "<slow-art@test.local>",
-        "",
-        Some(slow_raw.len() as i64),
-        Some(6),
-    )
+    let r_slow = OverviewRow::from_fields(OverviewFields {
+        group_name: "g.slow",
+        num: 1,
+        subject: "Slow article".to_owned(),
+        author: "Slow <slow@example.org>".to_owned(),
+        date_raw: "Fri, 26 Dec 2026 08:00:00 +0000",
+        mid_raw: "<slow-art@test.local>",
+        refs_raw: "",
+        bytes: Some(slow_raw.len() as i64),
+        lines: Some(6),
+    })
     .ok_or_else(|| "bad slow overview".to_owned())?;
-    let r_fast = OverviewRow::from_fields(
-        "g.fast",
-        1,
-        "Fast article".to_owned(),
-        "Fast <fast@example.org>".to_owned(),
-        "Fri, 26 Dec 2026 08:01:00 +0000",
-        "<fast-art@test.local>",
-        "",
-        Some(fast_raw.len() as i64),
-        Some(6),
-    )
+    let r_fast = OverviewRow::from_fields(OverviewFields {
+        group_name: "g.fast",
+        num: 1,
+        subject: "Fast article".to_owned(),
+        author: "Fast <fast@example.org>".to_owned(),
+        date_raw: "Fri, 26 Dec 2026 08:01:00 +0000",
+        mid_raw: "<fast-art@test.local>",
+        refs_raw: "",
+        bytes: Some(fast_raw.len() as i64),
+        lines: Some(6),
+    })
     .ok_or_else(|| "bad fast overview".to_owned())?;
     w.import_overviews(s_slow, vec![r_slow])
         .map_err(|e| e.to_string())?;

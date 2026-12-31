@@ -257,6 +257,10 @@ EXTRA_DIST = \
 	src/mime/src/charset.rs \
 	src/mime/src/classify.rs \
 	src/mime/src/decode.rs \
+	src/mime/src/decode/extract.rs \
+	src/mime/src/decode/headers.rs \
+	src/mime/src/decode/mbox.rs \
+	src/mime/src/decode/tree.rs \
 	src/mime/src/error.rs \
 	src/mime/src/flowed.rs \
 	src/mime/src/html.rs \
@@ -342,9 +346,13 @@ EXTRA_DIST = \
 	src/store/src/writer/group_data.rs \
 	src/store/src/writer/group_order.rs \
 	src/store/src/writer/imap.rs \
+	src/store/src/writer/imap/apply.rs \
+	src/store/src/writer/imap/marks.rs \
 	src/store/src/writer/lifecycle.rs \
 	src/store/src/writer/maildir.rs \
 	src/store/src/writer/marks.rs \
+	src/store/src/writer/marks/batch.rs \
+	src/store/src/writer/marks/select.rs \
 	src/store/src/writer/marks_bulk.rs \
 	src/store/src/writer/marks_global.rs \
 	src/store/src/writer/oplog.rs \
@@ -386,6 +394,8 @@ EXTRA_DIST = \
 	src/sync/src/nntp/describe.rs \
 	src/sync/src/nntp/headers.rs \
 	src/sync/src/nntp/overview.rs \
+	src/sync/src/nntp/overview/pipeline.rs \
+	src/sync/src/nntp/overview/ranges.rs \
 	src/sync/src/nntp/refer.rs \
 	src/sync/src/nntp/roller.rs \
 	src/sync/src/nntp/runtime.rs \

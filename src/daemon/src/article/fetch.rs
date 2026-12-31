@@ -28,6 +28,8 @@ use nnus_sync::BodyResolver;
 use crate::errors::map_sync_err_code;
 use crate::state::DaemonState;
 
+/// Raw RFC 5322 article bytes and thread metadata loaded from local
+/// storage or downloaded on demand.
 pub(super) struct LoadedArticle {
     pub(super) state: i64,
     pub(super) parent: Option<i64>,

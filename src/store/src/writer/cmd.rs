@@ -22,7 +22,7 @@ use roaring::RoaringBitmap;
 use rusqlite::Transaction;
 
 use super::imap::{ImapSyncBatch, ImapSyncBatchResult};
-use super::oplog::MaildirWritebackRename;
+use super::oplog::MaildirWritebackCommit;
 use super::transfer::{
     AttachArticleRequest, AttachArticleResult, DeleteGroupResult,
     RemoveArticlesResult,
@@ -497,13 +497,7 @@ pub(super) enum WriteCmd {
         reply: Reply<()>,
     },
     CommitMaildirWriteback {
-        group: GroupId,
-        epoch: Epoch,
-        renames: Vec<MaildirWritebackRename>,
-        removed_artnums: Vec<u32>,
-        cur_mtime_ns: i64,
-        new_mtime_ns: i64,
-        now: i64,
+        commit: Box<MaildirWritebackCommit>,
         reply: Reply<()>,
     },
     RenameGroup {

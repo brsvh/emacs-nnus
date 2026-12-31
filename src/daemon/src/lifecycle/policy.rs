@@ -231,6 +231,549 @@ pub(super) fn sync_group_agent_params(
     });
 }
 
+async fn save_and_apply_config(
+    state: &Arc<DaemonState>,
+    cfg: &nnus_core::NnusConfig,
+) -> Result<(), (RpcErrorCode, String)> {
+    let cfg_file = state.config_file.clone();
+    let cfg_w = cfg.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        write_config_atomic(&cfg_file, &cfg_w)
+    })
+    .await
+    .unwrap_or_else(|e| {
+        Err(nnus_sync::SyncError::Task(e.to_string()))
+    });
+    if let Err(err) = res {
+        return Err((
+            map_sync_err_code(&err),
+            format!("failed saving config.toml: {err}"),
+        ));
+    }
+    state.nntp().replace_config(cfg.clone());
+    state.notify_config_reload();
+    Ok(())
+}
+
+async fn policy_set_plugged(
+    id: u64,
+    params: &AgentPolicyParams,
+    state: &Arc<DaemonState>,
+) -> RawFrame {
+    let next = params.plugged.unwrap_or(!state.is_plugged());
+    state.set_plugged(next);
+    let mut cfg = state.nntp().config();
+    cfg.agent.plugged = next;
+    if !next {
+        for name in cfg.servers.keys() {
+            state.nntp().evict_server(name);
+        }
+        state.nntp().evict_all_idle();
+    }
+    if let Err((code, msg)) = save_and_apply_config(state, &cfg).await
+    {
+        return error_frame(Some(id), code, msg);
+    }
+    if next {
+        state.notify_oplog_dirty();
+    }
+    let res = build_policy_result(state, &cfg);
+    response_frame(id, &res, Vec::new())
+}
+
+async fn policy_set_server_offline(
+    id: u64,
+    params: &AgentPolicyParams,
+    state: &Arc<DaemonState>,
+) -> RawFrame {
+    let store = state.store.clone();
+    let sid_p = params.server_id;
+    let srv_p = params.server.clone();
+    let grps_p = params.group_ids.clone();
+    let srv = match tokio::task::spawn_blocking(move || {
+        store.with_reader(|r| {
+            resolve_server_for_policy(
+                r,
+                sid_p,
+                srv_p.as_deref(),
+                &grps_p,
+            )
+        })
+    })
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err((code, msg))) => {
+            return error_frame(Some(id), code, msg);
+        }
+        Err(err) => {
+            return error_frame(
+                Some(id),
+                RpcErrorCode::InternalError,
+                format!("server lookup task failed: {err}"),
+            );
+        }
+    };
+    if srv.kind == "local" {
+        return error_frame(
+            Some(id),
+            RpcErrorCode::InvalidParams,
+            "cannot set built-in local server offline".to_owned(),
+        );
+    }
+    let currently_offline =
+        state.is_server_explicitly_offline(srv.id, srv.state);
+    let next_offline = params.offline.unwrap_or(!currently_offline);
+    let next_db_state = if next_offline {
+        SERVER_STATE_OFFLINE
+    } else {
+        SERVER_STATE_OK
+    };
+    let next_rt_state =
+        if next_offline { "offline" } else { "closed" };
+    if next_offline {
+        state.nntp().evict_server(&srv.name);
+    }
+    let store = state.store.clone();
+    let sid = ServerId::new(srv.id);
+    match tokio::task::spawn_blocking(move || {
+        store.with_writer(|w| {
+            w.update_server_state(sid, next_db_state)
+        })
+    })
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err((code, msg))) => {
+            return error_frame(Some(id), code, msg);
+        }
+        Err(err) => {
+            return error_frame(
+                Some(id),
+                RpcErrorCode::InternalError,
+                format!("server offline update failed: {err}"),
+            );
+        }
+    }
+    state.set_server_runtime_state(srv.id, next_rt_state, None);
+    if !next_offline {
+        state.notify_oplog_dirty();
+    }
+    let cfg = state.nntp().config();
+    let mut res = build_policy_result(state, &cfg);
+    res.server_id = Some(srv.id);
+    res.server_state = Some(next_rt_state.to_owned());
+    response_frame(id, &res, Vec::new())
+}
+
+async fn policy_server_membership(
+    id: u64,
+    params: &AgentPolicyParams,
+    state: &Arc<DaemonState>,
+    enroll: bool,
+) -> RawFrame {
+    let store = state.store.clone();
+    let sid_p = params.server_id;
+    let srv_p = params.server.clone();
+    let srv = match tokio::task::spawn_blocking(move || {
+        store.with_reader(|r| {
+            resolve_server_for_policy(r, sid_p, srv_p.as_deref(), &[])
+        })
+    })
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err((code, msg))) => {
+            return error_frame(Some(id), code, msg);
+        }
+        Err(err) => {
+            return error_frame(
+                Some(id),
+                RpcErrorCode::InternalError,
+                format!("server lookup task failed: {err}"),
+            );
+        }
+    };
+    if srv.kind == "local" {
+        return error_frame(
+            Some(id),
+            RpcErrorCode::InvalidParams,
+            "built-in local server does not use Agent".to_owned(),
+        );
+    }
+    let mut cfg = state.nntp().config();
+    if enroll {
+        cfg.agent.enroll_server(&srv.name);
+    } else {
+        cfg.agent.remove_server(&srv.name);
+    }
+    if let Err(err) = cfg.validate() {
+        return error_frame(
+            Some(id),
+            RpcErrorCode::InvalidParams,
+            err.to_string(),
+        );
+    }
+    if let Err((code, msg)) = save_and_apply_config(state, &cfg).await
+    {
+        return error_frame(Some(id), code, msg);
+    }
+    let mut res = build_policy_result(state, &cfg);
+    res.server_id = Some(srv.id);
+    response_frame(id, &res, Vec::new())
+}
+
+fn apply_category_fields(
+    entry: &mut nnus_core::AgentCategoryConfig,
+    params: &AgentPolicyParams,
+) -> Result<(), (RpcErrorCode, String)> {
+    if let Some(ref fm) = params.fetch_mode {
+        entry.fetch_mode = parse_fetch_mode(fm)?;
+    }
+    if let Some(v) = params.recent_count {
+        entry.recent_count = v;
+    }
+    if let Some(v) = params.max_bytes {
+        entry.max_bytes = v;
+    }
+    if let Some(v) = params.max_lines {
+        entry.max_lines = v;
+    }
+    if let Some(v) = params.unread_only {
+        entry.unread_only = v;
+    }
+    if let Some(v) = params.expire_read_days {
+        entry.expire_read_days = v;
+    }
+    if let Some(v) = params.expire_unread_days {
+        entry.expire_unread_days = v;
+    }
+    if let Some(v) = params.expirable_wait_days {
+        entry.expirable_wait_days = v;
+    }
+    if let Some(v) = params.forget_after_days {
+        entry.forget_after_days = v;
+    }
+    if let Some(ref action) = params.mail_expiry_action {
+        entry.mail_expiry_action = match action.trim() {
+            "keep" => MailExpiryAction::Keep,
+            "delete" => MailExpiryAction::Delete,
+            "move" => MailExpiryAction::Move,
+            other => {
+                return Err((
+                    RpcErrorCode::InvalidParams,
+                    format!(
+                        concat!(
+                            "invalid mail_expiry_action '{0}'; ",
+                            "expected keep, delete, or move"
+                        ),
+                        other
+                    ),
+                ));
+            }
+        };
+        if entry.mail_expiry_action != MailExpiryAction::Move
+            && params.mail_expiry_group.is_none()
+        {
+            entry.mail_expiry_group = None;
+        }
+    }
+    if let Some(ref grp) = params.mail_expiry_group {
+        let g = grp.trim();
+        entry.mail_expiry_group =
+            (!g.is_empty()).then(|| g.to_owned());
+    }
+    Ok(())
+}
+
+async fn policy_category_upsert(
+    id: u64,
+    params: AgentPolicyParams,
+    state: &Arc<DaemonState>,
+) -> RawFrame {
+    let Some(cat_name) = params
+        .category
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return error_frame(
+            Some(id),
+            RpcErrorCode::InvalidParams,
+            "category name is required".to_owned(),
+        );
+    };
+    if let Err(err) = validate_category_name(cat_name) {
+        return error_frame(
+            Some(id),
+            RpcErrorCode::InvalidParams,
+            err.to_string(),
+        );
+    }
+    let mut cfg = state.nntp().config();
+    let mut entry = cfg
+        .agent
+        .categories
+        .get(cat_name)
+        .cloned()
+        .unwrap_or_default();
+    if let Err((code, msg)) =
+        apply_category_fields(&mut entry, &params)
+    {
+        return error_frame(Some(id), code, msg);
+    }
+    if let Some(mut gnames) = params.groups {
+        gnames.retain(|g| !g.trim().is_empty());
+        gnames.sort();
+        gnames.dedup();
+        if cat_name != DEFAULT_AGENT_CATEGORY {
+            for (other_name, other_cat) in &mut cfg.agent.categories {
+                if other_name != cat_name {
+                    other_cat.groups.retain(|g| !gnames.contains(g));
+                }
+            }
+            entry.groups = gnames;
+        } else {
+            entry.groups.clear();
+        }
+    }
+    cfg.agent.categories.insert(cat_name.to_owned(), entry);
+    if let Err(err) = cfg.validate() {
+        return error_frame(
+            Some(id),
+            RpcErrorCode::InvalidParams,
+            err.to_string(),
+        );
+    }
+    if let Err((code, msg)) = save_and_apply_config(state, &cfg).await
+    {
+        return error_frame(Some(id), code, msg);
+    }
+    let res = build_policy_result(state, &cfg);
+    response_frame(id, &res, Vec::new())
+}
+
+async fn policy_category_copy(
+    id: u64,
+    params: &AgentPolicyParams,
+    state: &Arc<DaemonState>,
+) -> RawFrame {
+    let Some(src_name) = params
+        .category
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return error_frame(
+            Some(id),
+            RpcErrorCode::InvalidParams,
+            "source category name is required".to_owned(),
+        );
+    };
+    let Some(dst_name) = params
+        .to
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return error_frame(
+            Some(id),
+            RpcErrorCode::InvalidParams,
+            "destination category name 'to' is required".to_owned(),
+        );
+    };
+    if let Err(err) = validate_category_name(dst_name) {
+        return error_frame(
+            Some(id),
+            RpcErrorCode::InvalidParams,
+            err.to_string(),
+        );
+    }
+    let mut cfg = state.nntp().config();
+    let all = cfg.agent.all_categories_with_default();
+    let Some(mut copied) = all.get(src_name).cloned() else {
+        return error_frame(
+            Some(id),
+            RpcErrorCode::NotFound,
+            format!("category '{src_name}' not found"),
+        );
+    };
+    copied.groups.clear();
+    cfg.agent.categories.insert(dst_name.to_owned(), copied);
+    if let Err((code, msg)) = save_and_apply_config(state, &cfg).await
+    {
+        return error_frame(Some(id), code, msg);
+    }
+    let res = build_policy_result(state, &cfg);
+    response_frame(id, &res, Vec::new())
+}
+
+async fn policy_category_delete(
+    id: u64,
+    params: &AgentPolicyParams,
+    state: &Arc<DaemonState>,
+) -> RawFrame {
+    let Some(cat_name) = params
+        .category
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return error_frame(
+            Some(id),
+            RpcErrorCode::InvalidParams,
+            "category name is required".to_owned(),
+        );
+    };
+    if cat_name == DEFAULT_AGENT_CATEGORY {
+        return error_frame(
+            Some(id),
+            RpcErrorCode::InvalidParams,
+            "cannot delete the built-in 'default' category"
+                .to_owned(),
+        );
+    }
+    let mut cfg = state.nntp().config();
+    if cfg.agent.categories.remove(cat_name).is_none() {
+        return error_frame(
+            Some(id),
+            RpcErrorCode::NotFound,
+            format!("category '{cat_name}' not found"),
+        );
+    }
+    if let Err((code, msg)) = save_and_apply_config(state, &cfg).await
+    {
+        return error_frame(Some(id), code, msg);
+    }
+    let res = build_policy_result(state, &cfg);
+    response_frame(id, &res, Vec::new())
+}
+
+async fn policy_group_assignment(
+    id: u64,
+    params: &AgentPolicyParams,
+    state: &Arc<DaemonState>,
+    assign: bool,
+) -> RawFrame {
+    let cat_name = if assign {
+        let Some(c) = params
+            .category
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return error_frame(
+                Some(id),
+                RpcErrorCode::InvalidParams,
+                "category is required for group-assign".to_owned(),
+            );
+        };
+        if let Err(err) = validate_category_name(c) {
+            return error_frame(
+                Some(id),
+                RpcErrorCode::InvalidParams,
+                err.to_string(),
+            );
+        }
+        c.to_owned()
+    } else {
+        DEFAULT_AGENT_CATEGORY.to_owned()
+    };
+    if params.group_ids.is_empty() {
+        return error_frame(
+            Some(id),
+            RpcErrorCode::InvalidParams,
+            "group_ids must not be empty".to_owned(),
+        );
+    }
+    let store = state.store.clone();
+    let gids: Vec<GroupId> =
+        params.group_ids.iter().map(|&g| GroupId::new(g)).collect();
+    let resolved_groups =
+        match tokio::task::spawn_blocking(move || {
+            store.with_reader(|r| {
+                let mut out = Vec::with_capacity(gids.len());
+                for gid in gids {
+                    if let Some(meta) =
+                        r.group_view_meta(gid).map_err(|e| {
+                            (
+                                RpcErrorCode::StoreError,
+                                format!("group lookup: {e}"),
+                            )
+                        })?
+                    {
+                        out.push((gid, meta.group_name));
+                    }
+                }
+                Ok(out)
+            })
+        })
+        .await
+        {
+            Ok(Ok(v)) => v,
+            Ok(Err((code, msg))) => {
+                return error_frame(Some(id), code, msg);
+            }
+            Err(err) => {
+                return error_frame(
+                    Some(id),
+                    RpcErrorCode::InternalError,
+                    format!("group lookup failed: {err}"),
+                );
+            }
+        };
+    let mut cfg = state.nntp().config();
+    for (_, gname) in &resolved_groups {
+        if assign {
+            cfg.agent.assign_group(&cat_name, gname);
+        } else {
+            cfg.agent.unassign_group(gname);
+        }
+    }
+    if let Err((code, msg)) = save_and_apply_config(state, &cfg).await
+    {
+        return error_frame(Some(id), code, msg);
+    }
+    let state_p = Arc::clone(state);
+    let cfg_p = cfg.clone();
+    let updated_gids: Vec<GroupId> =
+        resolved_groups.iter().map(|(g, _)| *g).collect();
+    let _ = tokio::task::spawn_blocking(move || {
+        sync_group_agent_params(&state_p, &cfg_p, &updated_gids);
+    })
+    .await;
+    let mut res = build_policy_result(state, &cfg);
+    res.updated_groups = resolved_groups.len();
+    response_frame(id, &res, Vec::new())
+}
+
+async fn policy_sync_flags(
+    id: u64,
+    state: &Arc<DaemonState>,
+) -> RawFrame {
+    if !state.is_plugged() {
+        return error_frame(
+            Some(id),
+            RpcErrorCode::SyncError,
+            "cannot synchronize flags while unplugged".to_owned(),
+        );
+    }
+    let rep = match drain_oplog_for_daemon(state, None).await {
+        Ok(r) => r,
+        Err(msg) => {
+            return error_frame(
+                Some(id),
+                RpcErrorCode::SyncError,
+                format!("sync-flags failed: {msg}"),
+            );
+        }
+    };
+    let cfg = state.nntp().config();
+    let mut res = build_policy_result(state, &cfg);
+    res.synced_flags = rep.rows_completed + rep.rows_conflict;
+    response_frame(id, &res, Vec::new())
+}
+
 /// Handle `agent.policy` (declarative `[agent]` config CRUD,
 /// plugged/offline toggles, and offline flag sync).
 pub(crate) async fn handle_agent_policy(
@@ -257,591 +800,34 @@ pub(crate) async fn handle_agent_policy(
             response_frame(id, &res, Vec::new())
         }
         AgentPolicyOpWire::SetPlugged => {
-            let next = params.plugged.unwrap_or(!state.is_plugged());
-            state.set_plugged(next);
-            let mut cfg = state.nntp().config();
-            cfg.agent.plugged = next;
-            if !next {
-                for name in cfg.servers.keys() {
-                    state.nntp().evict_server(name);
-                }
-                state.nntp().evict_all_idle();
-            }
-            let cfg_file = state.config_file.clone();
-            let cfg_w = cfg.clone();
-            if let Err(err) = tokio::task::spawn_blocking(move || {
-                write_config_atomic(&cfg_file, &cfg_w)
-            })
-            .await
-            .unwrap_or_else(|e| {
-                Err(nnus_sync::SyncError::Task(e.to_string()))
-            }) {
-                return error_frame(
-                    Some(id),
-                    map_sync_err_code(&err),
-                    format!("failed saving config.toml: {err}"),
-                );
-            }
-            state.nntp().replace_config(cfg.clone());
-            state.notify_config_reload();
-            if next {
-                state.notify_oplog_dirty();
-            }
-            let res = build_policy_result(state, &cfg);
-            response_frame(id, &res, Vec::new())
+            policy_set_plugged(id, &params, state).await
         }
         AgentPolicyOpWire::SetServerOffline => {
-            let store = state.store.clone();
-            let sid_p = params.server_id;
-            let srv_p = params.server.clone();
-            let grps_p = params.group_ids.clone();
-            let srv_res = tokio::task::spawn_blocking(move || {
-                store.with_reader(|r| {
-                    resolve_server_for_policy(
-                        r,
-                        sid_p,
-                        srv_p.as_deref(),
-                        &grps_p,
-                    )
-                })
-            })
-            .await;
-            let srv = match srv_res {
-                Ok(Ok(s)) => s,
-                Ok(Err((code, msg))) => {
-                    return error_frame(Some(id), code, msg);
-                }
-                Err(err) => {
-                    return error_frame(
-                        Some(id),
-                        RpcErrorCode::InternalError,
-                        format!("server lookup task failed: {err}"),
-                    );
-                }
-            };
-            if srv.kind == "local" {
-                return error_frame(
-                    Some(id),
-                    RpcErrorCode::InvalidParams,
-                    "cannot set built-in local server offline"
-                        .to_owned(),
-                );
-            }
-            let currently_offline =
-                state.is_server_explicitly_offline(srv.id, srv.state);
-            let next_offline =
-                params.offline.unwrap_or(!currently_offline);
-            let next_db_state = if next_offline {
-                SERVER_STATE_OFFLINE
-            } else {
-                SERVER_STATE_OK
-            };
-            let next_rt_state =
-                if next_offline { "offline" } else { "closed" };
-            if next_offline {
-                state.nntp().evict_server(&srv.name);
-            }
-            let store = state.store.clone();
-            let sid = ServerId::new(srv.id);
-            let upd = tokio::task::spawn_blocking(move || {
-                store.with_writer(|w| {
-                    w.update_server_state(sid, next_db_state)
-                })
-            })
-            .await;
-            match upd {
-                Ok(Ok(())) => {}
-                Ok(Err((code, msg))) => {
-                    return error_frame(Some(id), code, msg);
-                }
-                Err(err) => {
-                    return error_frame(
-                        Some(id),
-                        RpcErrorCode::InternalError,
-                        format!(
-                            "server offline update failed: {err}"
-                        ),
-                    );
-                }
-            }
-            state.set_server_runtime_state(
-                srv.id,
-                next_rt_state,
-                None,
-            );
-            if !next_offline {
-                state.notify_oplog_dirty();
-            }
-            let cfg = state.nntp().config();
-            let mut res = build_policy_result(state, &cfg);
-            res.server_id = Some(srv.id);
-            res.server_state = Some(next_rt_state.to_owned());
-            response_frame(id, &res, Vec::new())
+            policy_set_server_offline(id, &params, state).await
         }
-        AgentPolicyOpWire::ServerEnroll
-        | AgentPolicyOpWire::ServerRemove => {
-            let enroll = params.op == AgentPolicyOpWire::ServerEnroll;
-            let store = state.store.clone();
-            let sid_p = params.server_id;
-            let srv_p = params.server.clone();
-            let srv_res = tokio::task::spawn_blocking(move || {
-                store.with_reader(|r| {
-                    resolve_server_for_policy(
-                        r,
-                        sid_p,
-                        srv_p.as_deref(),
-                        &[],
-                    )
-                })
-            })
-            .await;
-            let srv = match srv_res {
-                Ok(Ok(s)) => s,
-                Ok(Err((code, msg))) => {
-                    return error_frame(Some(id), code, msg);
-                }
-                Err(err) => {
-                    return error_frame(
-                        Some(id),
-                        RpcErrorCode::InternalError,
-                        format!("server lookup task failed: {err}"),
-                    );
-                }
-            };
-            if srv.kind == "local" {
-                return error_frame(
-                    Some(id),
-                    RpcErrorCode::InvalidParams,
-                    "built-in local server does not use Agent"
-                        .to_owned(),
-                );
-            }
-            let mut cfg = state.nntp().config();
-            if enroll {
-                cfg.agent.enroll_server(&srv.name);
-            } else {
-                cfg.agent.remove_server(&srv.name);
-            }
-            if let Err(err) = cfg.validate() {
-                return error_frame(
-                    Some(id),
-                    RpcErrorCode::InvalidParams,
-                    err.to_string(),
-                );
-            }
-            let cfg_file = state.config_file.clone();
-            let cfg_w = cfg.clone();
-            if let Err(err) = tokio::task::spawn_blocking(move || {
-                write_config_atomic(&cfg_file, &cfg_w)
-            })
-            .await
-            .unwrap_or_else(|e| {
-                Err(nnus_sync::SyncError::Task(e.to_string()))
-            }) {
-                return error_frame(
-                    Some(id),
-                    map_sync_err_code(&err),
-                    format!("failed saving config.toml: {err}"),
-                );
-            }
-            state.nntp().replace_config(cfg.clone());
-            state.notify_config_reload();
-            let mut res = build_policy_result(state, &cfg);
-            res.server_id = Some(srv.id);
-            response_frame(id, &res, Vec::new())
+        AgentPolicyOpWire::ServerEnroll => {
+            policy_server_membership(id, &params, state, true).await
+        }
+        AgentPolicyOpWire::ServerRemove => {
+            policy_server_membership(id, &params, state, false).await
         }
         AgentPolicyOpWire::CategoryUpsert => {
-            let Some(cat_name) = params
-                .category
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                return error_frame(
-                    Some(id),
-                    RpcErrorCode::InvalidParams,
-                    "category name is required".to_owned(),
-                );
-            };
-            if let Err(err) = validate_category_name(cat_name) {
-                return error_frame(
-                    Some(id),
-                    RpcErrorCode::InvalidParams,
-                    err.to_string(),
-                );
-            }
-            let mut cfg = state.nntp().config();
-            let mut entry = cfg
-                .agent
-                .categories
-                .get(cat_name)
-                .cloned()
-                .unwrap_or_default();
-            if let Some(ref fm) = params.fetch_mode {
-                match parse_fetch_mode(fm) {
-                    Ok(m) => entry.fetch_mode = m,
-                    Err((code, msg)) => {
-                        return error_frame(Some(id), code, msg);
-                    }
-                }
-            }
-            if let Some(v) = params.recent_count {
-                entry.recent_count = v;
-            }
-            if let Some(v) = params.max_bytes {
-                entry.max_bytes = v;
-            }
-            if let Some(v) = params.max_lines {
-                entry.max_lines = v;
-            }
-            if let Some(v) = params.unread_only {
-                entry.unread_only = v;
-            }
-            if let Some(v) = params.expire_read_days {
-                entry.expire_read_days = v;
-            }
-            if let Some(v) = params.expire_unread_days {
-                entry.expire_unread_days = v;
-            }
-            if let Some(v) = params.expirable_wait_days {
-                entry.expirable_wait_days = v;
-            }
-            if let Some(v) = params.forget_after_days {
-                entry.forget_after_days = v;
-            }
-            if let Some(ref action) = params.mail_expiry_action {
-                entry.mail_expiry_action = match action.trim() {
-                    "keep" => MailExpiryAction::Keep,
-                    "delete" => MailExpiryAction::Delete,
-                    "move" => MailExpiryAction::Move,
-                    other => {
-                        return error_frame(
-                            Some(id),
-                            RpcErrorCode::InvalidParams,
-                            format!(
-                                concat!(
-                                    "invalid mail_expiry_action ",
-                                    "'{0}'; expected keep, delete, ",
-                                    "or move"
-                                ),
-                                other
-                            ),
-                        );
-                    }
-                };
-                if entry.mail_expiry_action != MailExpiryAction::Move
-                    && params.mail_expiry_group.is_none()
-                {
-                    entry.mail_expiry_group = None;
-                }
-            }
-            if let Some(ref grp) = params.mail_expiry_group {
-                let g = grp.trim();
-                entry.mail_expiry_group = if g.is_empty() {
-                    None
-                } else {
-                    Some(g.to_owned())
-                };
-            }
-            if let Some(mut gnames) = params.groups {
-                gnames.retain(|g| !g.trim().is_empty());
-                gnames.sort();
-                gnames.dedup();
-                if cat_name != DEFAULT_AGENT_CATEGORY {
-                    for (other_name, other_cat) in
-                        &mut cfg.agent.categories
-                    {
-                        if other_name != cat_name {
-                            other_cat
-                                .groups
-                                .retain(|g| !gnames.contains(g));
-                        }
-                    }
-                    entry.groups = gnames;
-                } else {
-                    entry.groups.clear();
-                }
-            }
-            cfg.agent.categories.insert(cat_name.to_owned(), entry);
-            if let Err(err) = cfg.validate() {
-                return error_frame(
-                    Some(id),
-                    RpcErrorCode::InvalidParams,
-                    err.to_string(),
-                );
-            }
-            let cfg_file = state.config_file.clone();
-            let cfg_w = cfg.clone();
-            if let Err(err) = tokio::task::spawn_blocking(move || {
-                write_config_atomic(&cfg_file, &cfg_w)
-            })
-            .await
-            .unwrap_or_else(|e| {
-                Err(nnus_sync::SyncError::Task(e.to_string()))
-            }) {
-                return error_frame(
-                    Some(id),
-                    map_sync_err_code(&err),
-                    format!("failed saving config.toml: {err}"),
-                );
-            }
-            state.nntp().replace_config(cfg.clone());
-            state.notify_config_reload();
-            let res = build_policy_result(state, &cfg);
-            response_frame(id, &res, Vec::new())
+            policy_category_upsert(id, params, state).await
         }
         AgentPolicyOpWire::CategoryCopy => {
-            let Some(src_name) = params
-                .category
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                return error_frame(
-                    Some(id),
-                    RpcErrorCode::InvalidParams,
-                    "source category name is required".to_owned(),
-                );
-            };
-            let Some(dst_name) = params
-                .to
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                return error_frame(
-                    Some(id),
-                    RpcErrorCode::InvalidParams,
-                    "destination category name 'to' is required"
-                        .to_owned(),
-                );
-            };
-            if let Err(err) = validate_category_name(dst_name) {
-                return error_frame(
-                    Some(id),
-                    RpcErrorCode::InvalidParams,
-                    err.to_string(),
-                );
-            }
-            let mut cfg = state.nntp().config();
-            let all = cfg.agent.all_categories_with_default();
-            let Some(mut copied) = all.get(src_name).cloned() else {
-                return error_frame(
-                    Some(id),
-                    RpcErrorCode::NotFound,
-                    format!("category '{src_name}' not found"),
-                );
-            };
-            copied.groups.clear();
-            cfg.agent.categories.insert(dst_name.to_owned(), copied);
-            let cfg_file = state.config_file.clone();
-            let cfg_w = cfg.clone();
-            if let Err(err) = tokio::task::spawn_blocking(move || {
-                write_config_atomic(&cfg_file, &cfg_w)
-            })
-            .await
-            .unwrap_or_else(|e| {
-                Err(nnus_sync::SyncError::Task(e.to_string()))
-            }) {
-                return error_frame(
-                    Some(id),
-                    map_sync_err_code(&err),
-                    format!("failed saving config.toml: {err}"),
-                );
-            }
-            state.nntp().replace_config(cfg.clone());
-            state.notify_config_reload();
-            let res = build_policy_result(state, &cfg);
-            response_frame(id, &res, Vec::new())
+            policy_category_copy(id, &params, state).await
         }
         AgentPolicyOpWire::CategoryDelete => {
-            let Some(cat_name) = params
-                .category
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                return error_frame(
-                    Some(id),
-                    RpcErrorCode::InvalidParams,
-                    "category name is required".to_owned(),
-                );
-            };
-            if cat_name == DEFAULT_AGENT_CATEGORY {
-                return error_frame(
-                    Some(id),
-                    RpcErrorCode::InvalidParams,
-                    "cannot delete the built-in 'default' category"
-                        .to_owned(),
-                );
-            }
-            let mut cfg = state.nntp().config();
-            if cfg.agent.categories.remove(cat_name).is_none() {
-                return error_frame(
-                    Some(id),
-                    RpcErrorCode::NotFound,
-                    format!("category '{cat_name}' not found"),
-                );
-            }
-            let cfg_file = state.config_file.clone();
-            let cfg_w = cfg.clone();
-            if let Err(err) = tokio::task::spawn_blocking(move || {
-                write_config_atomic(&cfg_file, &cfg_w)
-            })
-            .await
-            .unwrap_or_else(|e| {
-                Err(nnus_sync::SyncError::Task(e.to_string()))
-            }) {
-                return error_frame(
-                    Some(id),
-                    map_sync_err_code(&err),
-                    format!("failed saving config.toml: {err}"),
-                );
-            }
-            state.nntp().replace_config(cfg.clone());
-            state.notify_config_reload();
-            let res = build_policy_result(state, &cfg);
-            response_frame(id, &res, Vec::new())
+            policy_category_delete(id, &params, state).await
         }
-        AgentPolicyOpWire::GroupAssign
-        | AgentPolicyOpWire::GroupUnassign => {
-            let assign = params.op == AgentPolicyOpWire::GroupAssign;
-            let cat_name = if assign {
-                let Some(c) = params
-                    .category
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    return error_frame(
-                        Some(id),
-                        RpcErrorCode::InvalidParams,
-                        "category is required for group-assign"
-                            .to_owned(),
-                    );
-                };
-                if let Err(err) = validate_category_name(c) {
-                    return error_frame(
-                        Some(id),
-                        RpcErrorCode::InvalidParams,
-                        err.to_string(),
-                    );
-                }
-                c.to_owned()
-            } else {
-                DEFAULT_AGENT_CATEGORY.to_owned()
-            };
-            if params.group_ids.is_empty() {
-                return error_frame(
-                    Some(id),
-                    RpcErrorCode::InvalidParams,
-                    "group_ids must not be empty".to_owned(),
-                );
-            }
-            let store = state.store.clone();
-            let gids: Vec<GroupId> = params
-                .group_ids
-                .iter()
-                .map(|&g| GroupId::new(g))
-                .collect();
-            let gids_q = gids.clone();
-            let names_res = tokio::task::spawn_blocking(move || {
-                store.with_reader(|r| {
-                    let mut out = Vec::with_capacity(gids_q.len());
-                    for gid in gids_q {
-                        if let Some(meta) =
-                            r.group_view_meta(gid).map_err(|e| {
-                                (
-                                    RpcErrorCode::StoreError,
-                                    format!("group lookup: {e}"),
-                                )
-                            })?
-                        {
-                            out.push((gid, meta.group_name));
-                        }
-                    }
-                    Ok(out)
-                })
-            })
-            .await;
-            let resolved_groups = match names_res {
-                Ok(Ok(v)) => v,
-                Ok(Err((code, msg))) => {
-                    return error_frame(Some(id), code, msg);
-                }
-                Err(err) => {
-                    return error_frame(
-                        Some(id),
-                        RpcErrorCode::InternalError,
-                        format!("group lookup failed: {err}"),
-                    );
-                }
-            };
-            let mut cfg = state.nntp().config();
-            for (_, gname) in &resolved_groups {
-                if assign {
-                    cfg.agent.assign_group(&cat_name, gname);
-                } else {
-                    cfg.agent.unassign_group(gname);
-                }
-            }
-            let cfg_file = state.config_file.clone();
-            let cfg_w = cfg.clone();
-            if let Err(err) = tokio::task::spawn_blocking(move || {
-                write_config_atomic(&cfg_file, &cfg_w)
-            })
-            .await
-            .unwrap_or_else(|e| {
-                Err(nnus_sync::SyncError::Task(e.to_string()))
-            }) {
-                return error_frame(
-                    Some(id),
-                    map_sync_err_code(&err),
-                    format!("failed saving config.toml: {err}"),
-                );
-            }
-            state.nntp().replace_config(cfg.clone());
-            state.notify_config_reload();
-            let state_p = Arc::clone(state);
-            let cfg_p = cfg.clone();
-            let updated_gids: Vec<GroupId> =
-                resolved_groups.iter().map(|(g, _)| *g).collect();
-            let _ = tokio::task::spawn_blocking(move || {
-                sync_group_agent_params(
-                    &state_p,
-                    &cfg_p,
-                    &updated_gids,
-                );
-            })
-            .await;
-            let mut res = build_policy_result(state, &cfg);
-            res.updated_groups = resolved_groups.len();
-            response_frame(id, &res, Vec::new())
+        AgentPolicyOpWire::GroupAssign => {
+            policy_group_assignment(id, &params, state, true).await
+        }
+        AgentPolicyOpWire::GroupUnassign => {
+            policy_group_assignment(id, &params, state, false).await
         }
         AgentPolicyOpWire::SyncFlags => {
-            if !state.is_plugged() {
-                return error_frame(
-                    Some(id),
-                    RpcErrorCode::SyncError,
-                    "cannot synchronize flags while unplugged"
-                        .to_owned(),
-                );
-            }
-            let rep = match drain_oplog_for_daemon(state, None).await
-            {
-                Ok(r) => r,
-                Err(msg) => {
-                    return error_frame(
-                        Some(id),
-                        RpcErrorCode::SyncError,
-                        format!("sync-flags failed: {msg}"),
-                    );
-                }
-            };
-            let cfg = state.nntp().config();
-            let mut res = build_policy_result(state, &cfg);
-            res.synced_flags = rep.rows_completed + rep.rows_conflict;
-            response_frame(id, &res, Vec::new())
+            policy_sync_flags(id, state).await
         }
     }
 }

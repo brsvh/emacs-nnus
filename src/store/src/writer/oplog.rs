@@ -58,6 +58,36 @@ pub struct MaildirWritebackRename {
     pub mtime_ns: i64,
 }
 
+/// Atomic Maildir post-writeback reconciliation payload passed to
+/// [`StoreWriter::commit_maildir_writeback`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaildirWritebackCommit {
+    /// Target Maildir folder group identifier.
+    pub group: GroupId,
+    /// Active group epoch.
+    pub epoch: Epoch,
+    /// Updated Maildir filenames and flag baselines after disk
+    /// rename.
+    pub renames: Vec<MaildirWritebackRename>,
+    /// Article numbers removed from the folder during write-back.
+    pub removed_artnums: Vec<u32>,
+    /// Updated `cur/` nanosecond directory `mtime`.
+    pub cur_mtime_ns: i64,
+    /// Updated `new/` nanosecond directory `mtime`.
+    pub new_mtime_ns: i64,
+    /// Current Unix timestamp (seconds).
+    pub now: i64,
+}
+
+/// Target group and server descriptors for enqueuing flag oplog rows.
+pub(super) struct FlagOplogTarget<'a> {
+    pub(super) group: GroupId,
+    pub(super) epoch: i64,
+    pub(super) base_modseq: Option<i64>,
+    pub(super) server_kind: &'a str,
+    pub(super) server_config: &'a str,
+}
+
 impl StoreWriter {
     /// Append `entries` to `sync_oplog` in a single transaction,
     /// returning their assigned `seq` primary keys.
@@ -176,25 +206,12 @@ impl StoreWriter {
     /// # Errors
     ///
     /// Returns [`StoreError`] on SQLite or channel failure.
-    #[allow(clippy::too_many_arguments)]
     pub fn commit_maildir_writeback(
         &self,
-        group: GroupId,
-        epoch: Epoch,
-        renames: Vec<MaildirWritebackRename>,
-        removed_artnums: Vec<u32>,
-        cur_mtime_ns: i64,
-        new_mtime_ns: i64,
-        now: i64,
+        commit: MaildirWritebackCommit,
     ) -> Result<(), StoreError> {
         self.call(|reply| WriteCmd::CommitMaildirWriteback {
-            group,
-            epoch,
-            renames,
-            removed_artnums,
-            cur_mtime_ns,
-            new_mtime_ns,
-            now,
+            commit: Box::new(commit),
             reply,
         })
     }
@@ -203,27 +220,25 @@ impl StoreWriter {
 /// Enqueue flag write-back rows inside an already-open mark
 /// transaction when the group belongs to a writable `imap` or
 /// `maildir` server.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn enqueue_flag_oplog_in_tx(
     tx: &Transaction<'_>,
-    group: GroupId,
-    epoch: i64,
-    base_modseq: Option<i64>,
-    server_kind: &str,
-    server_config: &str,
+    target: &FlagOplogTarget<'_>,
     op: OplogOp,
     flag_arg: &str,
     nums: &[u32],
 ) -> Result<usize, StoreError> {
     if nums.is_empty()
         || flag_arg.is_empty()
-        || !server_is_oplog_writable(server_kind, server_config)
+        || !server_is_oplog_writable(
+            target.server_kind,
+            target.server_config,
+        )
     {
         return Ok(0);
     }
     let now = now_unix_secs();
-    let bm = if server_kind == "imap" {
-        base_modseq
+    let bm = if target.server_kind == "imap" {
+        target.base_modseq
     } else {
         None
     };
@@ -236,8 +251,8 @@ pub(super) fn enqueue_flag_oplog_in_tx(
     let mut inserted = 0usize;
     for &num in nums {
         stmt.execute((
-            group.get(),
-            epoch,
+            target.group.get(),
+            target.epoch,
             i64::from(num),
             op.as_i64(),
             flag_arg,
@@ -303,7 +318,7 @@ impl WriterEngine {
                 "SELECT seq, grp, epoch, artnum, op, arg, ",
                 "base_modseq, state, tries, created, error ",
                 "FROM sync_oplog ",
-                "WHERE grp = ?1 AND state = 0 ",
+                "WHERE grp = ?1 AND state = 0 AND state IN (0, 1) ",
                 "ORDER BY seq ASC LIMIT ?2"
             ))?;
             let mut rows = sel.query((group.get(), lim))?;
@@ -362,7 +377,10 @@ impl WriterEngine {
     ) -> Result<usize, StoreError> {
         let tx = self.conn.transaction()?;
         let n = tx.execute(
-            "UPDATE sync_oplog SET state = 0 WHERE state = 1",
+            concat!(
+                "UPDATE sync_oplog SET state = 0 ",
+                "WHERE state = 1 AND state IN (0, 1)"
+            ),
             [],
         )?;
         tx.commit()?;
@@ -559,17 +577,17 @@ impl WriterEngine {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn commit_maildir_writeback(
         &mut self,
-        group: GroupId,
-        epoch: Epoch,
-        renames: &[MaildirWritebackRename],
-        removed_artnums: &[u32],
-        cur_mtime_ns: i64,
-        new_mtime_ns: i64,
-        now: i64,
+        commit: &MaildirWritebackCommit,
     ) -> Result<(), StoreError> {
+        let group = commit.group;
+        let epoch = commit.epoch;
+        let renames = commit.renames.as_slice();
+        let removed_artnums = commit.removed_artnums.as_slice();
+        let cur_mtime_ns = commit.cur_mtime_ns;
+        let new_mtime_ns = commit.new_mtime_ns;
+        let now = commit.now;
         let tx = self.conn.transaction()?;
         if !renames.is_empty() {
             let mut upd_md = tx.prepare_cached(concat!(

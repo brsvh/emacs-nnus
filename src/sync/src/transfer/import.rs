@@ -32,7 +32,8 @@ use crate::nntp::{classify_extra, parse_rfc5322_headers};
 use crate::oplog::OplogTransferArg;
 
 use super::delivery::{
-    deliver_to_external_maildir_group, write_body_to_pack,
+    PackWriteSpec, deliver_to_external_maildir_group,
+    write_body_to_pack,
 };
 use super::helpers::{
     ensure_group_writable, load_group_meta,
@@ -144,13 +145,17 @@ pub async fn execute_article_import(
                                 write_body_to_pack(
                                     &ctx_c.writer,
                                     r,
-                                    Pool::Persistent,
-                                    &ctx_c.persistent_dir,
-                                    Aid::new(0),
-                                    &raw,
-                                    ArticleState::Persistent,
-                                    Some(body_h),
-                                    mime_class,
+                                    &PackWriteSpec {
+                                        pool: Pool::Persistent,
+                                        pool_dir: &ctx_c
+                                            .persistent_dir,
+                                        aid: Aid::new(0),
+                                        raw: &raw,
+                                        state:
+                                            ArticleState::Persistent,
+                                        body_h: Some(body_h),
+                                        mime_class,
+                                    },
                                 )
                             },
                         )?;
@@ -162,13 +167,15 @@ pub async fn execute_article_import(
                                 write_body_to_pack(
                                     &ctx_c.writer,
                                     r,
-                                    Pool::Cache,
-                                    &ctx_c.cache_dir,
-                                    Aid::new(0),
-                                    &raw,
-                                    ArticleState::Fetched,
-                                    Some(body_h),
-                                    mime_class,
+                                    &PackWriteSpec {
+                                        pool: Pool::Cache,
+                                        pool_dir: &ctx_c.cache_dir,
+                                        aid: Aid::new(0),
+                                        raw: &raw,
+                                        state: ArticleState::Fetched,
+                                        body_h: Some(body_h),
+                                        mime_class,
+                                    },
                                 )
                             },
                         )?;

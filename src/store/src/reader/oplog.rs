@@ -141,7 +141,7 @@ impl StoreReader {
     ) -> Result<Vec<GroupId>, StoreError> {
         let mut stmt = self.conn.prepare_cached(concat!(
             "SELECT grp FROM sync_oplog ",
-            "WHERE state = 0 ",
+            "WHERE state = 0 AND state IN (0, 1) ",
             "GROUP BY grp ORDER BY MIN(seq) ASC"
         ))?;
         let mut rows = stmt.query([])?;

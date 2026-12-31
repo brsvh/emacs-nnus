@@ -29,7 +29,7 @@ use super::marks_global::{
     persist_bitmap_global_marks_in_tx, recalc_global_marks_in_tx,
     write_group_mark_bitmap,
 };
-use super::oplog::enqueue_flag_oplog_in_tx;
+use super::oplog::{FlagOplogTarget, enqueue_flag_oplog_in_tx};
 use super::types::MarkUpdateResult;
 use crate::StoreError;
 use crate::hash::{normalize_subject, subj_hash};
@@ -155,14 +155,17 @@ impl WriterEngine {
             server_is_oplog_writable(&server_kind, &server_cfg);
         let scan =
             scan_catchup_group(&tx, group, epoch, all, track_oplog)?;
+        let oplog_target = FlagOplogTarget {
+            group,
+            epoch,
+            base_modseq: highest_modseq,
+            server_kind: &server_kind,
+            server_config: &server_cfg,
+        };
         if !scan.newly_read_nums.is_empty() {
             enqueue_flag_oplog_in_tx(
                 &tx,
-                group,
-                epoch,
-                highest_modseq,
-                &server_kind,
-                &server_cfg,
+                &oplog_target,
                 OplogOp::AddFlags,
                 "S",
                 &scan.newly_read_nums,
@@ -171,11 +174,7 @@ impl WriterEngine {
         if !scan.unticked_nums.is_empty() {
             enqueue_flag_oplog_in_tx(
                 &tx,
-                group,
-                epoch,
-                highest_modseq,
-                &server_kind,
-                &server_cfg,
+                &oplog_target,
                 OplogOp::RemoveFlags,
                 "F",
                 &scan.unticked_nums,

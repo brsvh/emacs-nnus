@@ -85,7 +85,7 @@ fn check_no_gnus_script_blocks_injected_gnus_require()
 
 #[test]
 fn nntp_readonly_client_rejects_write_verbs() {
-    let client = NntpClient::new_readonly("127.0.0.1:1119");
+    let client = NntpClient::new_readonly("127.0.0.1:119");
     assert!(client.check_command("CAPABILITIES").is_ok());
     assert!(client.check_command("OVER 1-100").is_ok());
     assert!(client.check_command("POST").is_err());

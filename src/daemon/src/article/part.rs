@@ -188,6 +188,94 @@ fn execute_part_op(
     ))
 }
 
+fn stage_html_bundle(
+    params: &ArticlePartParams,
+    mgr: &Arc<StageManager>,
+    sess: Option<&str>,
+    hname: String,
+    html: &[u8],
+    resources: &[(String, Vec<u8>)],
+    label: &str,
+) -> PartWorkResult {
+    let total_bytes: usize = html.len()
+        + resources.iter().map(|(_, b)| b.len()).sum::<usize>();
+    let quota = mgr.session_quota_bytes();
+    if quota > 0 && (total_bytes as u64) > quota {
+        let notice = format!(
+            concat!(
+                "[{label} omitted: {total_bytes} bytes ",
+                "exceeds session staging quota ({quota} bytes)]"
+            ),
+            label = label,
+            total_bytes = total_bytes,
+            quota = quota
+        );
+        return Ok(notice_part_result(
+            PartMeta {
+                aid: params.article_id,
+                part: params.part,
+                mime: "text/html".to_owned(),
+                name: Some(hname),
+                bytes: total_bytes,
+            },
+            notice,
+        ));
+    }
+    let Some(s) = sess else {
+        return Err((
+            RpcErrorCode::StageUnavailable,
+            "missing stage session".to_owned(),
+        ));
+    };
+    let mut pin = StagePinGuard::new(Arc::clone(mgr), s.to_owned());
+    for (rname, rbytes) in resources {
+        let _ =
+            mgr.write_file_pinned(s, rname, rbytes, Some(&mut pin));
+    }
+    match mgr.write_file_pinned(s, &hname, html, Some(&mut pin)) {
+        Ok(path) => Ok((
+            ArticlePartResult {
+                article_id: params.article_id,
+                part: params.part,
+                mime: "text/html".to_owned(),
+                name: Some(hname),
+                bytes: html.len(),
+                mode: "stage".to_owned(),
+                file: Some(path.to_string_lossy().into_owned()),
+                blob: None,
+                saved_marked: false,
+                mflags: None,
+                degraded: false,
+            },
+            Vec::new(),
+        )),
+        Err(err) if err.kind() == io::ErrorKind::FileTooLarge => {
+            let notice = format!(
+                concat!(
+                    "[{label} omitted: {bytes} bytes ",
+                    "exceeds staging quota]"
+                ),
+                label = label,
+                bytes = html.len()
+            );
+            Ok(notice_part_result(
+                PartMeta {
+                    aid: params.article_id,
+                    part: params.part,
+                    mime: "text/html".to_owned(),
+                    name: Some(hname),
+                    bytes: html.len(),
+                },
+                notice,
+            ))
+        }
+        Err(err) => Err((
+            RpcErrorCode::StageWriteError,
+            format!("failed staging {label}: {err}"),
+        )),
+    }
+}
+
 fn handle_browse_html(
     raw: &[u8],
     params: &ArticlePartParams,
@@ -211,91 +299,16 @@ fn handle_browse_html(
             "article contains no text/html part".to_owned(),
         ));
     };
-    let total_bytes: usize = bundle.html.len()
-        + bundle
-            .resources
-            .iter()
-            .map(|(_, b)| b.len())
-            .sum::<usize>();
     let hname = format!("a{}-browse.html", params.article_id);
-    let quota = mgr.session_quota_bytes();
-    if quota > 0 && (total_bytes as u64) > quota {
-        let notice = format!(
-            concat!(
-                "[HTML export omitted: {total_bytes} bytes ",
-                "exceeds session staging quota ({quota} bytes)]"
-            ),
-            total_bytes = total_bytes,
-            quota = quota
-        );
-        return Ok(notice_part_result(
-            PartMeta {
-                aid: params.article_id,
-                part: params.part,
-                mime: "text/html".to_owned(),
-                name: Some(hname),
-                bytes: total_bytes,
-            },
-            notice,
-        ));
-    }
-    let Some(s) = sess else {
-        return Err((
-            RpcErrorCode::StageUnavailable,
-            "missing stage session".to_owned(),
-        ));
-    };
-    let mut pin = StagePinGuard::new(Arc::clone(mgr), s.to_owned());
-    for (rname, rbytes) in &bundle.resources {
-        let _ =
-            mgr.write_file_pinned(s, rname, rbytes, Some(&mut pin));
-    }
-    match mgr.write_file_pinned(
-        s,
-        &hname,
+    stage_html_bundle(
+        params,
+        mgr,
+        sess,
+        hname,
         &bundle.html,
-        Some(&mut pin),
-    ) {
-        Ok(path) => Ok((
-            ArticlePartResult {
-                article_id: params.article_id,
-                part: params.part,
-                mime: "text/html".to_owned(),
-                name: Some(hname),
-                bytes: bundle.html.len(),
-                mode: "stage".to_owned(),
-                file: Some(path.to_string_lossy().into_owned()),
-                blob: None,
-                saved_marked: false,
-                mflags: None,
-                degraded: false,
-            },
-            Vec::new(),
-        )),
-        Err(err) if err.kind() == io::ErrorKind::FileTooLarge => {
-            let notice = format!(
-                concat!(
-                    "[HTML export omitted: {bytes} bytes ",
-                    "exceeds staging quota]"
-                ),
-                bytes = bundle.html.len()
-            );
-            Ok(notice_part_result(
-                PartMeta {
-                    aid: params.article_id,
-                    part: params.part,
-                    mime: "text/html".to_owned(),
-                    name: Some(hname),
-                    bytes: bundle.html.len(),
-                },
-                notice,
-            ))
-        }
-        Err(err) => Err((
-            RpcErrorCode::StageWriteError,
-            format!("failed staging HTML export: {err}"),
-        )),
-    }
+        &bundle.resources,
+        "HTML export",
+    )
 }
 
 fn handle_embed_html(
@@ -372,90 +385,15 @@ fn handle_embed_html(
         ));
     }
 
-    let total_bytes: usize = bundle.html.len()
-        + bundle
-            .resources
-            .iter()
-            .map(|(_, b)| b.len())
-            .sum::<usize>();
-    let quota = mgr.session_quota_bytes();
-    if quota > 0 && (total_bytes as u64) > quota {
-        let notice = format!(
-            concat!(
-                "[Embedded HTML omitted: {total_bytes} bytes ",
-                "exceeds session staging quota ({quota} bytes)]"
-            ),
-            total_bytes = total_bytes,
-            quota = quota
-        );
-        return Ok(notice_part_result(
-            PartMeta {
-                aid: params.article_id,
-                part: params.part,
-                mime: "text/html".to_owned(),
-                name: Some(hname),
-                bytes: total_bytes,
-            },
-            notice,
-        ));
-    }
-    let Some(s) = sess else {
-        return Err((
-            RpcErrorCode::StageUnavailable,
-            "missing stage session".to_owned(),
-        ));
-    };
-    let mut pin = StagePinGuard::new(Arc::clone(mgr), s.to_owned());
-    for (rname, rbytes) in &bundle.resources {
-        let _ =
-            mgr.write_file_pinned(s, rname, rbytes, Some(&mut pin));
-    }
-    match mgr.write_file_pinned(
-        s,
-        &hname,
+    stage_html_bundle(
+        params,
+        mgr,
+        sess,
+        hname,
         &bundle.html,
-        Some(&mut pin),
-    ) {
-        Ok(path) => Ok((
-            ArticlePartResult {
-                article_id: params.article_id,
-                part: params.part,
-                mime: "text/html".to_owned(),
-                name: Some(hname),
-                bytes: bundle.html.len(),
-                mode: "stage".to_owned(),
-                file: Some(path.to_string_lossy().into_owned()),
-                blob: None,
-                saved_marked: false,
-                mflags: None,
-                degraded: false,
-            },
-            Vec::new(),
-        )),
-        Err(err) if err.kind() == io::ErrorKind::FileTooLarge => {
-            let notice = format!(
-                concat!(
-                    "[Embedded HTML omitted: {bytes} bytes ",
-                    "exceeds staging quota]"
-                ),
-                bytes = bundle.html.len()
-            );
-            Ok(notice_part_result(
-                PartMeta {
-                    aid: params.article_id,
-                    part: params.part,
-                    mime: "text/html".to_owned(),
-                    name: Some(hname),
-                    bytes: bundle.html.len(),
-                },
-                notice,
-            ))
-        }
-        Err(err) => Err((
-            RpcErrorCode::StageWriteError,
-            format!("failed staging embedded HTML: {err}"),
-        )),
-    }
+        &bundle.resources,
+        "Embedded HTML",
+    )
 }
 
 fn extract_part_payload(

@@ -16,40 +16,39 @@
 //! Pipelined NNTP overview synchronization, epoch remap, and range
 //! gap arithmetic.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+mod pipeline;
+mod ranges;
+
+use std::sync::Arc;
 use std::time::Instant;
 
-use nnus_core::{
-    CredentialSource, Epoch, GroupId, ServerId, now_unix_secs,
-};
+use nnus_core::{CredentialSource, GroupId, ServerId, now_unix_secs};
 use nnus_nntp::{
     Capabilities, DEFAULT_IO_TIMEOUT, MAX_IN_FLIGHT_DEFAULT,
-    NntpConn, NntpConnectConfig, RawOverview, ServerPool, VerbAudit,
+    NntpConn, NntpConnectConfig, ServerPool, VerbAudit,
 };
 use nnus_store::{
-    EpochRemapResult, LEVEL_SUBSCRIBED_MAX, OverviewRow,
-    StoreReaderPool, StoreWriter, SyncRange, mid_hash,
+    EpochRemapResult, LEVEL_SUBSCRIBED_MAX, StoreReaderPool,
+    StoreWriter,
 };
-use nnus_thread::{
-    rethread, stitch_overview_batch, verify_thread_invariants,
-};
-use roaring::RoaringBitmap;
+use nnus_thread::{rethread, verify_thread_invariants};
 use serde::Serialize;
 use tokio::sync::mpsc;
-use tokio::task::JoinSet;
 
+use self::pipeline::{
+    WorkerOutcome, WriterMsg, spawn_overview_workers,
+    spawn_overview_writer,
+};
+pub(super) use self::ranges::{
+    compress_nums_to_ranges, convert_raw_overview, missing_in_span,
+};
+use super::runtime::ResolvedNntpServer;
 use crate::SyncError;
-
-use super::runtime::{ResolvedNntpServer, SessionHandle};
 
 const DEFAULT_MAX_CONNS: usize = 4;
 const DEFAULT_OVER_BATCH: u32 = 1_000;
 const DEFAULT_DB_BATCH: usize = 25_000;
 const WRITER_CHAN_CAP: usize = 4;
-const WORKER_STREAM_SLICE: usize = 5_000;
-const BULK_RETHREAD_THRESHOLD: usize = 10_000;
 
 /// Configuration for [`sync_nntp_overviews`].
 #[derive(Debug, Clone)]
@@ -182,69 +181,6 @@ pub struct OverviewSyncReport {
     pub audit: VerbAudit,
 }
 
-enum WriterMsg {
-    Rows {
-        rows: Vec<OverviewRow>,
-    },
-    MarkRanges {
-        group: GroupId,
-        kind: SyncRange,
-        ranges: Vec<(u32, u32)>,
-    },
-    Watermarks {
-        group: GroupId,
-        active_low: Option<i64>,
-        active_high: Option<i64>,
-        active_count: Option<i64>,
-        ov_low: Option<i64>,
-        ov_high: Option<i64>,
-    },
-}
-
-struct WorkerOutcome {
-    groups_synced: usize,
-    rows_downloaded: usize,
-    wire_bytes: u64,
-    used_hdr_fallback: bool,
-    epoch_remaps: Vec<EpochRemapResult>,
-    audit: VerbAudit,
-}
-
-struct WriterOutcome {
-    messages_inserted: usize,
-    group_articles_inserted: usize,
-    total_rows: usize,
-    used_incremental_stitch: bool,
-    missing_sparse: Vec<String>,
-}
-
-struct SyncWorkerCtx {
-    connect_cfg: NntpConnectConfig,
-    auth: Option<Arc<dyn CredentialSource>>,
-    pool: Option<ServerPool>,
-    overview_depth: u64,
-    readers: StoreReaderPool,
-    server: ServerId,
-    queue: Arc<Mutex<VecDeque<String>>>,
-    cancel: Arc<AtomicBool>,
-    writer: StoreWriter,
-    tx: mpsc::Sender<WriterMsg>,
-    over_batch: u32,
-    max_in_flight: usize,
-    db_batch: usize,
-}
-
-type PendingWatermarkMap = HashMap<
-    GroupId,
-    (
-        Option<i64>,
-        Option<i64>,
-        Option<i64>,
-        Option<i64>,
-        Option<i64>,
-    ),
->;
-
 /// Synchronize NNTP overview headers using pipelined `OVER` (with
 /// automatic `HDR` fallback, Linux `TCP_QUICKACK`, numbering-reset
 /// epoch remap, `overview_depth` sliding window, and thread
@@ -279,45 +215,19 @@ pub async fn sync_nntp_overviews(
         return Ok(empty_sync_report(cfg, total_start));
     }
 
-    let now = now_unix_secs();
     let (caps, explicit_status, mut total_audit) =
         fetch_control_caps(cfg, &connect_cfg).await?;
     let has_xref = caps.overview_fmt.has_xref();
-    let caps_json = serde_json::to_string(&caps)?;
-
-    tokio::task::spawn_blocking({
-        let w = writer.clone();
-        move || -> Result<(), SyncError> {
-            w.update_server_caps(acct_id, &caps_json)?;
-            if let (Some(gid), Some(st)) =
-                (explicit_gid, explicit_status)
-            {
-                w.update_group_active_status(gid, &st, now)?;
-            }
-            Ok(())
-        }
-    })
-    .await
-    .map_err(|e| SyncError::Task(e.to_string()))??;
-
-    let existing_msgs = tokio::task::spawn_blocking({
-        let rp = readers.clone();
-        move || -> Result<i64, SyncError> {
-            Ok(rp.with_reader(|r| {
-                r.with_conn(|c| {
-                    Ok(c.query_row(
-                        "SELECT COUNT(*) FROM article",
-                        [],
-                        |row| row.get(0),
-                    )?)
-                })
-            })?)
-        }
-    })
-    .await
-    .map_err(|e| SyncError::Task(e.to_string()))??;
-    let bulk_mode =
-        cfg.group.is_none() && groups.len() > 1 && existing_msgs == 0;
+    let bulk_mode = record_caps_and_check_bulk(
+        writer,
+        readers,
+        acct_id,
+        &caps,
+        explicit_gid,
+        explicit_status,
+        cfg.group.is_none() && groups.len() > 1,
+    )
+    .await?;
 
     let (tx, rx) = mpsc::channel::<WriterMsg>(WRITER_CHAN_CAP);
     let writer_handle = spawn_overview_writer(
@@ -329,7 +239,7 @@ pub async fn sync_nntp_overviews(
     );
 
     let net_start = Instant::now();
-    let mut workers = spawn_overview_workers(
+    let workers = spawn_overview_workers(
         writer,
         readers,
         cfg,
@@ -338,38 +248,10 @@ pub async fn sync_nntp_overviews(
         groups,
         tx,
     );
-
-    let mut groups_synced = 0usize;
-    let mut rows_downloaded = 0usize;
-    let mut wire_bytes = 0u64;
-    let mut used_hdr_fallback = false;
-    let mut epoch_remaps = Vec::new();
-    let mut worker_err: Option<SyncError> = None;
-
-    while let Some(joined) = workers.join_next().await {
-        match joined {
-            Ok(Ok(res)) => {
-                groups_synced += res.groups_synced;
-                rows_downloaded += res.rows_downloaded;
-                wire_bytes += res.wire_bytes;
-                used_hdr_fallback |= res.used_hdr_fallback;
-                epoch_remaps.extend(res.epoch_remaps);
-                total_audit.merge(&res.audit);
-            }
-            Ok(Err(err)) => {
-                if worker_err.is_none() {
-                    worker_err = Some(err);
-                }
-            }
-            Err(err) => {
-                if worker_err.is_none() && !err.is_cancelled() {
-                    worker_err =
-                        Some(SyncError::Task(err.to_string()));
-                }
-            }
-        }
-    }
+    let (combined, worker_err) =
+        collect_worker_outcomes(workers).await;
     let network_secs = net_start.elapsed().as_secs_f64();
+    total_audit.merge(&combined.audit);
 
     let writer_out = writer_handle
         .await
@@ -393,38 +275,128 @@ pub async fn sync_nntp_overviews(
         return Err(err);
     }
 
-    let invariants_ok = tokio::task::spawn_blocking({
-        let rp = readers.clone();
-        move || -> Result<bool, SyncError> {
-            let inv = rp.with_reader(|r| {
-                verify_thread_invariants(r).map_err(|e| {
-                    nnus_store::StoreError::InvalidInput(
-                        e.to_string(),
-                    )
-                })
-            })?;
-            Ok(inv.ok)
-        }
-    })
-    .await
-    .map_err(|e| SyncError::Task(e.to_string()))??;
-
+    let invariants_ok = check_thread_invariants(readers).await?;
     Ok(OverviewSyncReport {
         endpoint: cfg.endpoint.clone(),
         server: cfg.server_name.clone(),
-        groups_synced,
-        rows_downloaded,
+        groups_synced: combined.groups_synced,
+        rows_downloaded: combined.rows_downloaded,
         messages_inserted: writer_out.messages_inserted,
         group_articles_inserted: writer_out.group_articles_inserted,
-        wire_bytes,
-        used_hdr_fallback,
+        wire_bytes: combined.wire_bytes,
+        used_hdr_fallback: combined.used_hdr_fallback,
         has_xref,
-        epoch_remaps,
+        epoch_remaps: combined.epoch_remaps,
         network_secs,
         total_secs: total_start.elapsed().as_secs_f64(),
         invariants_ok,
         audit: total_audit,
     })
+}
+
+async fn record_caps_and_check_bulk(
+    writer: &StoreWriter,
+    readers: &StoreReaderPool,
+    acct_id: ServerId,
+    caps: &Capabilities,
+    explicit_gid: Option<GroupId>,
+    explicit_status: Option<String>,
+    multi_group: bool,
+) -> Result<bool, SyncError> {
+    let now = now_unix_secs();
+    let caps_json = serde_json::to_string(caps)?;
+    tokio::task::spawn_blocking({
+        let w = writer.clone();
+        move || -> Result<(), SyncError> {
+            w.update_server_caps(acct_id, &caps_json)?;
+            if let (Some(gid), Some(st)) =
+                (explicit_gid, explicit_status)
+            {
+                w.update_group_active_status(gid, &st, now)?;
+            }
+            Ok(())
+        }
+    })
+    .await
+    .map_err(|e| SyncError::Task(e.to_string()))??;
+
+    if !multi_group {
+        return Ok(false);
+    }
+    let existing_msgs = tokio::task::spawn_blocking({
+        let rp = readers.clone();
+        move || -> Result<i64, SyncError> {
+            Ok(rp.with_reader(|r| {
+                r.with_conn(|c| {
+                    Ok(c.query_row(
+                        "SELECT COUNT(*) FROM article",
+                        [],
+                        |row| row.get(0),
+                    )?)
+                })
+            })?)
+        }
+    })
+    .await
+    .map_err(|e| SyncError::Task(e.to_string()))??;
+    Ok(existing_msgs == 0)
+}
+
+async fn collect_worker_outcomes(
+    mut workers: tokio::task::JoinSet<
+        Result<WorkerOutcome, SyncError>,
+    >,
+) -> (WorkerOutcome, Option<SyncError>) {
+    let mut combined = WorkerOutcome {
+        groups_synced: 0,
+        rows_downloaded: 0,
+        wire_bytes: 0,
+        used_hdr_fallback: false,
+        epoch_remaps: Vec::new(),
+        audit: VerbAudit::default(),
+    };
+    let mut worker_err: Option<SyncError> = None;
+
+    while let Some(joined) = workers.join_next().await {
+        match joined {
+            Ok(Ok(res)) => {
+                combined.groups_synced += res.groups_synced;
+                combined.rows_downloaded += res.rows_downloaded;
+                combined.wire_bytes += res.wire_bytes;
+                combined.used_hdr_fallback |= res.used_hdr_fallback;
+                combined.epoch_remaps.extend(res.epoch_remaps);
+                combined.audit.merge(&res.audit);
+            }
+            Ok(Err(err)) => {
+                if worker_err.is_none() {
+                    worker_err = Some(err);
+                }
+            }
+            Err(err) => {
+                if worker_err.is_none() && !err.is_cancelled() {
+                    worker_err =
+                        Some(SyncError::Task(err.to_string()));
+                }
+            }
+        }
+    }
+    (combined, worker_err)
+}
+
+async fn check_thread_invariants(
+    readers: &StoreReaderPool,
+) -> Result<bool, SyncError> {
+    let rp = readers.clone();
+    tokio::task::spawn_blocking(move || -> Result<bool, SyncError> {
+        let inv = rp.with_reader(|r| {
+            verify_thread_invariants(r).map_err(|e| {
+                nnus_store::StoreError::InvalidInput(e.to_string())
+            })
+        })?;
+        Ok(inv.ok)
+    })
+    .await
+    .map_err(|e| SyncError::Task(e.to_string()))?
 }
 
 fn empty_sync_report(
@@ -566,188 +538,6 @@ async fn fetch_control_caps(
     }
 }
 
-fn spawn_overview_writer(
-    writer: StoreWriter,
-    acct_id: ServerId,
-    db_batch: usize,
-    bulk_mode: bool,
-    mut rx: mpsc::Receiver<WriterMsg>,
-) -> tokio::task::JoinHandle<Result<WriterOutcome, SyncError>> {
-    tokio::spawn(async move {
-        let mut out = WriterOutcome {
-            messages_inserted: 0,
-            group_articles_inserted: 0,
-            total_rows: 0,
-            used_incremental_stitch: !bulk_mode,
-            missing_sparse: Vec::new(),
-        };
-        let mut seen_real_h: HashSet<i64> = HashSet::new();
-        let mut missing_ph: HashMap<i64, String> = HashMap::new();
-        let mut pending: Vec<OverviewRow> =
-            Vec::with_capacity(db_batch);
-        let mut pending_marks: HashMap<
-            (GroupId, SyncRange),
-            Vec<(u32, u32)>,
-        > = HashMap::new();
-        let mut pending_watermarks: PendingWatermarkMap =
-            HashMap::new();
-
-        while let Some(msg) = rx.recv().await {
-            match msg {
-                WriterMsg::Rows { rows } => {
-                    for r in rows {
-                        out.total_rows += 1;
-                        if bulk_mode
-                            || out.total_rows
-                                > BULK_RETHREAD_THRESHOLD
-                        {
-                            out.used_incremental_stitch = false;
-                        }
-                        seen_real_h.insert(r.mid_h);
-                        missing_ph.remove(&r.mid_h);
-                        for rm in &r.ref_mids {
-                            let rh = mid_hash(rm);
-                            if !seen_real_h.contains(&rh) {
-                                missing_ph
-                                    .entry(rh)
-                                    .or_insert_with(|| rm.clone());
-                            }
-                        }
-                        pending.push(r);
-                        if pending.len() >= db_batch {
-                            let batch = std::mem::replace(
-                                &mut pending,
-                                Vec::with_capacity(db_batch),
-                            );
-                            flush_rows_batch(
-                                &writer,
-                                acct_id,
-                                batch,
-                                out.used_incremental_stitch,
-                                &mut out,
-                            )
-                            .await?;
-                            flush_marks_and_watermarks(
-                                &writer,
-                                &mut pending_marks,
-                                &mut pending_watermarks,
-                            )
-                            .await?;
-                        }
-                    }
-                }
-                WriterMsg::MarkRanges {
-                    group,
-                    kind,
-                    ranges,
-                } => {
-                    pending_marks
-                        .entry((group, kind))
-                        .or_default()
-                        .extend(ranges);
-                }
-                WriterMsg::Watermarks {
-                    group,
-                    active_low,
-                    active_high,
-                    active_count,
-                    ov_low,
-                    ov_high,
-                } => {
-                    pending_watermarks.insert(
-                        group,
-                        (
-                            active_low,
-                            active_high,
-                            active_count,
-                            ov_low,
-                            ov_high,
-                        ),
-                    );
-                }
-            }
-        }
-
-        if !pending.is_empty() {
-            flush_rows_batch(
-                &writer,
-                acct_id,
-                pending,
-                out.used_incremental_stitch,
-                &mut out,
-            )
-            .await?;
-        }
-        flush_marks_and_watermarks(
-            &writer,
-            &mut pending_marks,
-            &mut pending_watermarks,
-        )
-        .await?;
-        if !out.used_incremental_stitch {
-            out.missing_sparse = missing_ph.into_values().collect();
-        }
-        Ok(out)
-    })
-}
-
-fn spawn_overview_workers(
-    writer: &StoreWriter,
-    readers: &StoreReaderPool,
-    cfg: &SyncConfig,
-    connect_cfg: &NntpConnectConfig,
-    acct_id: ServerId,
-    groups: Vec<String>,
-    tx: mpsc::Sender<WriterMsg>,
-) -> JoinSet<Result<WorkerOutcome, SyncError>> {
-    let group_count = groups.len();
-    let queue = Arc::new(Mutex::new(VecDeque::from(groups)));
-    let cancel = Arc::new(AtomicBool::new(false));
-    let pool_cap = cfg
-        .pool
-        .as_ref()
-        .map_or(cfg.max_conns, ServerPool::max_conns);
-    let n_workers = cfg
-        .max_conns
-        .min(pool_cap)
-        .clamp(1, 8)
-        .min(group_count.max(1));
-    let over_batch = cfg.over_batch_size.clamp(100, 2_000);
-    let max_in_flight =
-        cfg.max_in_flight.clamp(1, MAX_IN_FLIGHT_DEFAULT);
-    let stream_slice =
-        cfg.db_batch_size.clamp(100, WORKER_STREAM_SLICE);
-
-    let mut workers = JoinSet::new();
-    for _ in 0..n_workers {
-        let cancel_err = Arc::clone(&cancel);
-        let ctx = SyncWorkerCtx {
-            connect_cfg: connect_cfg.clone(),
-            auth: cfg.auth.clone(),
-            pool: cfg.pool.clone(),
-            overview_depth: cfg.overview_depth,
-            readers: readers.clone(),
-            server: acct_id,
-            queue: Arc::clone(&queue),
-            cancel: Arc::clone(&cancel),
-            writer: writer.clone(),
-            tx: tx.clone(),
-            over_batch,
-            max_in_flight,
-            db_batch: stream_slice,
-        };
-        workers.spawn(async move {
-            let res = run_sync_worker(ctx).await;
-            if res.is_err() {
-                cancel_err.store(true, Ordering::Relaxed);
-            }
-            res
-        });
-    }
-    drop(tx);
-    workers
-}
-
 async fn finalize_bulk_rethread(
     writer: &StoreWriter,
     readers: &StoreReaderPool,
@@ -780,462 +570,6 @@ async fn finalize_bulk_rethread(
     })
     .await
     .map_err(|e| SyncError::Task(e.to_string()))?
-}
-
-async fn flush_rows_batch(
-    writer: &StoreWriter,
-    server: ServerId,
-    rows: Vec<OverviewRow>,
-    incremental_stitch: bool,
-    out: &mut WriterOutcome,
-) -> Result<(), SyncError> {
-    let w = writer.clone();
-    let (msgs, mems) = tokio::task::spawn_blocking(move || {
-        if incremental_stitch {
-            let imp = w.import_overviews(server, rows.clone())?;
-            let _ = stitch_overview_batch(&w, server, &rows)?;
-            Ok::<(usize, usize), SyncError>((
-                imp.messages_inserted,
-                imp.group_articles_inserted,
-            ))
-        } else {
-            let imp = w.import_overviews(server, rows)?;
-            Ok((imp.messages_inserted, imp.group_articles_inserted))
-        }
-    })
-    .await
-    .map_err(|e| SyncError::Task(e.to_string()))??;
-    out.messages_inserted += msgs;
-    out.group_articles_inserted += mems;
-    Ok(())
-}
-
-async fn flush_marks_and_watermarks(
-    writer: &StoreWriter,
-    pending_marks: &mut HashMap<
-        (GroupId, SyncRange),
-        Vec<(u32, u32)>,
-    >,
-    pending_watermarks: &mut PendingWatermarkMap,
-) -> Result<(), SyncError> {
-    if pending_marks.is_empty() && pending_watermarks.is_empty() {
-        return Ok(());
-    }
-    let marks = std::mem::take(pending_marks);
-    let wms = std::mem::take(pending_watermarks);
-    let w = writer.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
-        for ((group, kind), ranges) in marks {
-            w.mark_group_ranges(group, kind, ranges)?;
-        }
-        for (group, (sl, sh, sc, ol, oh)) in wms {
-            w.update_group_watermarks(group, sl, sh, sc, ol, oh)?;
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|e| SyncError::Task(e.to_string()))??;
-    Ok(())
-}
-
-async fn run_sync_worker(
-    ctx: SyncWorkerCtx,
-) -> Result<WorkerOutcome, SyncError> {
-    let mut outcome = WorkerOutcome {
-        groups_synced: 0,
-        rows_downloaded: 0,
-        wire_bytes: 0,
-        used_hdr_fallback: false,
-        epoch_remaps: Vec::new(),
-        audit: VerbAudit::default(),
-    };
-
-    if ctx.cancel.load(Ordering::Relaxed) {
-        return Ok(outcome);
-    }
-    let Some(mut cur_group) = pop_next_group(&ctx.queue) else {
-        return Ok(outcome);
-    };
-
-    let mut sess = SessionHandle::open(
-        &ctx.connect_cfg,
-        ctx.auth.as_ref(),
-        ctx.pool.as_ref(),
-    )
-    .await?;
-
-    loop {
-        if ctx.cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        let gi = match sess.conn_mut()?.select_group(&cur_group).await
-        {
-            Ok(info) => info,
-            Err(err)
-                if sess.is_reused_pooled()
-                    && ServerPool::is_retryable_error(&err) =>
-            {
-                sess = sess
-                    .reopen_fresh(
-                        &ctx.connect_cfg,
-                        ctx.auth.as_ref(),
-                        ctx.pool.as_ref(),
-                    )
-                    .await?;
-                sess.conn_mut()?.select_group(&cur_group).await?
-            }
-            Err(err) => return Err(err.into()),
-        };
-
-        let (gid, mut state) = tokio::task::spawn_blocking({
-            let w = ctx.writer.clone();
-            let rp = ctx.readers.clone();
-            let srv = ctx.server;
-            let gname = cur_group.clone();
-            move || -> Result<_, SyncError> {
-                let gid = w.ensure_group(srv, &gname, 0)?;
-                let st =
-                    rp.with_reader(|r| r.group_sync_state(gid))?;
-                Ok((gid, st))
-            }
-        })
-        .await
-        .map_err(|e| SyncError::Task(e.to_string()))??;
-
-        // NNTP numbering reset (`high < ov_high`).
-        if state.ov_high > 0 && gi.high < state.ov_high as u64 {
-            let new_epoch = Epoch::new(state.epoch + 1);
-            let remap_ranges = if gi.high > 0 && gi.high >= gi.low {
-                chunk_range(
-                    gi.low.max(1) as u32,
-                    gi.high as u32,
-                    ctx.over_batch,
-                )
-            } else {
-                Vec::new()
-            };
-            let (pairs, nb) = sess
-                .conn_mut()?
-                .hdr_field_pipelined(
-                    "Message-ID",
-                    &remap_ranges,
-                    ctx.max_in_flight,
-                )
-                .await?;
-            outcome.wire_bytes += nb;
-
-            let remap = tokio::task::spawn_blocking({
-                let w = ctx.writer.clone();
-                move || w.remap_group_epoch(gid, new_epoch, pairs)
-            })
-            .await
-            .map_err(|e| SyncError::Task(e.to_string()))??;
-            outcome.epoch_remaps.push(remap);
-
-            state.epoch = new_epoch.get();
-            state.active_low = None;
-            state.ov_low = None;
-            state.ov_high = 0;
-            state.ov_synced = RoaringBitmap::new();
-            state.server_gone = RoaringBitmap::new();
-        }
-
-        // Rising `active_low` -> `sync_range[ServerGone]`.
-        if let Some(prev_low) = state.active_low
-            && gi.low > prev_low as u64
-            && gi.low > 1
-        {
-            let gone_lo = prev_low.max(1) as u32;
-            let gone_hi = (gi.low - 1) as u32;
-            if gone_lo <= gone_hi {
-                ctx.tx
-                    .send(WriterMsg::MarkRanges {
-                        group: gid,
-                        kind: SyncRange::ServerGone,
-                        ranges: vec![(gone_lo, gone_hi)],
-                    })
-                    .await
-                    .map_err(|e| SyncError::Task(e.to_string()))?;
-                state.server_gone.insert_range(gone_lo..=gone_hi);
-            }
-        }
-
-        // Compute missing ranges (sliding window on initial sync).
-        let (chunks, window_floor) = if state.ov_high == 0
-            && ctx.overview_depth > 0
-            && gi.high > 0
-            && gi.high >= gi.low
-        {
-            let span = ctx.overview_depth.saturating_sub(1);
-            let win_lo =
-                gi.high.saturating_sub(span).max(gi.low).max(1);
-            let lo_u32 = u32::try_from(win_lo).unwrap_or(u32::MAX);
-            let hi_u32 = u32::try_from(gi.high).unwrap_or(u32::MAX);
-            (
-                chunk_range(lo_u32, hi_u32, ctx.over_batch),
-                Some(i64::from(lo_u32)),
-            )
-        } else {
-            (
-                compute_missing_chunks(
-                    gi.low,
-                    gi.high,
-                    state.ov_low,
-                    state.ov_high,
-                    &state.ov_synced,
-                    &state.server_gone,
-                    ctx.over_batch,
-                ),
-                None,
-            )
-        };
-
-        let mut min_synced = state.ov_low.or(window_floor);
-        let mut max_synced = state.ov_high;
-
-        // Pipelined OVER (or HDR fallback) in waves.
-        for wave in chunks.chunks(ctx.max_in_flight) {
-            if ctx.cancel.load(Ordering::Relaxed) {
-                break;
-            }
-            let out = sess
-                .conn_mut()?
-                .fetch_overviews(wave, ctx.max_in_flight)
-                .await?;
-            outcome.wire_bytes += out.wire_bytes;
-            outcome.used_hdr_fallback |= out.used_hdr_fallback;
-            outcome.rows_downloaded += out.rows.len();
-
-            if let (Some(&(lo, _)), Some(&(_, hi))) =
-                (wave.first(), wave.last())
-            {
-                min_synced = Some(match min_synced {
-                    Some(prev) => prev.min(i64::from(lo)),
-                    None => i64::from(lo),
-                });
-                max_synced = max_synced.max(i64::from(hi));
-            }
-
-            let mut batch_buf: Vec<OverviewRow> =
-                Vec::with_capacity(ctx.db_batch);
-            for raw_ov in out.rows {
-                if let Some(row) =
-                    convert_raw_overview(&cur_group, raw_ov)
-                {
-                    batch_buf.push(row);
-                    if batch_buf.len() >= ctx.db_batch {
-                        let send_rows = std::mem::replace(
-                            &mut batch_buf,
-                            Vec::with_capacity(ctx.db_batch),
-                        );
-                        ctx.tx
-                            .send(WriterMsg::Rows { rows: send_rows })
-                            .await
-                            .map_err(|e| {
-                                SyncError::Task(e.to_string())
-                            })?;
-                    }
-                }
-            }
-            if !batch_buf.is_empty() {
-                ctx.tx
-                    .send(WriterMsg::Rows { rows: batch_buf })
-                    .await
-                    .map_err(|e| SyncError::Task(e.to_string()))?;
-            }
-            ctx.tx
-                .send(WriterMsg::MarkRanges {
-                    group: gid,
-                    kind: SyncRange::OvSynced,
-                    ranges: wave.to_vec(),
-                })
-                .await
-                .map_err(|e| SyncError::Task(e.to_string()))?;
-        }
-
-        if ctx.cancel.load(Ordering::Relaxed) {
-            break;
-        }
-
-        ctx.tx
-            .send(WriterMsg::Watermarks {
-                group: gid,
-                active_low: Some(gi.low as i64),
-                active_high: Some(gi.high as i64),
-                active_count: Some(gi.count as i64),
-                ov_low: min_synced,
-                ov_high: Some(max_synced.max(gi.high as i64)),
-            })
-            .await
-            .map_err(|e| SyncError::Task(e.to_string()))?;
-
-        outcome.groups_synced += 1;
-
-        match pop_next_group(&ctx.queue) {
-            Some(next) => cur_group = next,
-            None => break,
-        }
-    }
-
-    outcome.audit = sess.finish().await?;
-    Ok(outcome)
-}
-
-pub(super) fn pop_next_group<T>(
-    queue: &Mutex<VecDeque<T>>,
-) -> Option<T> {
-    let mut guard = queue.lock().ok()?;
-    guard.pop_front()
-}
-
-pub(super) fn convert_raw_overview(
-    group: &str,
-    raw: RawOverview,
-) -> Option<OverviewRow> {
-    let subject = nnus_mime::decode_rfc2047_header(raw.subject);
-    let from = nnus_mime::decode_rfc2047_header(raw.from);
-    OverviewRow::from_fields(
-        group,
-        raw.num,
-        subject,
-        from,
-        &raw.date,
-        &raw.message_id,
-        &raw.references,
-        raw.bytes,
-        raw.lines,
-    )
-}
-
-pub(super) fn chunk_range(
-    lo: u32,
-    hi: u32,
-    batch: u32,
-) -> Vec<(u32, u32)> {
-    if lo == 0 || lo > hi {
-        return Vec::new();
-    }
-    let step = batch.max(1);
-    let mut out = Vec::new();
-    let mut cur = lo;
-    while cur <= hi {
-        let end = cur.saturating_add(step - 1).min(hi);
-        out.push((cur, end));
-        if end == u32::MAX {
-            break;
-        }
-        cur = end + 1;
-    }
-    out
-}
-
-fn compute_missing_chunks(
-    active_low: u64,
-    active_high: u64,
-    ov_low: Option<i64>,
-    ov_high: i64,
-    ov_synced: &RoaringBitmap,
-    server_gone: &RoaringBitmap,
-    batch: u32,
-) -> Vec<(u32, u32)> {
-    if active_high == 0 || active_low > active_high {
-        return Vec::new();
-    }
-    let lo_u32 = active_low.max(1) as u32;
-    let hi_u32 = active_high as u32;
-
-    let mut out = Vec::new();
-
-    if let Some(ol) = ov_low
-        && ov_high >= ol
-        && ov_high > 0
-    {
-        let gap_lo = (ol.max(1) as u32).max(lo_u32);
-        let gap_hi = (ov_high as u32).min(hi_u32);
-        if gap_lo <= gap_hi {
-            out.extend(missing_in_span(
-                gap_lo,
-                gap_hi,
-                ov_synced,
-                server_gone,
-                batch,
-            ));
-        }
-    }
-
-    let head_lo = if ov_high > 0 {
-        ((ov_high as u32).saturating_add(1)).max(lo_u32)
-    } else {
-        lo_u32
-    };
-    if head_lo <= hi_u32 {
-        out.extend(chunk_range(head_lo, hi_u32, batch));
-    }
-
-    out
-}
-
-pub(super) fn missing_in_span(
-    lo: u32,
-    hi: u32,
-    ov_synced: &RoaringBitmap,
-    server_gone: &RoaringBitmap,
-    batch: u32,
-) -> Vec<(u32, u32)> {
-    if lo > hi {
-        return Vec::new();
-    }
-    if ov_synced.is_empty() && server_gone.is_empty() {
-        return chunk_range(lo, hi, batch);
-    }
-    let mut covered = RoaringBitmap::new();
-    covered.insert_range(lo..=hi);
-    covered -= ov_synced;
-    covered -= server_gone;
-    if covered.is_empty() {
-        return Vec::new();
-    }
-
-    let mut out = Vec::new();
-    let mut iter = covered.iter();
-    let Some(mut run_start) = iter.next() else {
-        return out;
-    };
-    let mut run_end = run_start;
-    for n in iter {
-        if n == run_end + 1 && (n - run_start + 1) <= batch {
-            run_end = n;
-        } else {
-            out.push((run_start, run_end));
-            run_start = n;
-            run_end = n;
-        }
-    }
-    out.push((run_start, run_end));
-    out
-}
-
-pub(super) fn compress_nums_to_ranges(
-    nums: &[u32],
-    batch: u32,
-) -> Vec<(u32, u32)> {
-    if nums.is_empty() {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    let mut run_start = nums[0];
-    let mut run_end = nums[0];
-    for &n in &nums[1..] {
-        if n == run_end + 1 && (n - run_start + 1) <= batch {
-            run_end = n;
-        } else {
-            out.push((run_start, run_end));
-            run_start = n;
-            run_end = n;
-        }
-    }
-    out.push((run_start, run_end));
-    out
 }
 
 #[cfg(test)]

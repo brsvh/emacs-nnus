@@ -76,29 +76,29 @@ fn nntp_xref_read_propagates_while_imap_stays_group_local()
     let nntp_acc = w
         .ensure_server("nntp", "nntp-local", "{}")
         .map_err(|e| e.to_string())?;
-    let row_a = OverviewRow::from_fields(
-        "g.a",
-        10,
-        "Cross".to_owned(),
-        "Alice".to_owned(),
-        "",
-        "<cross@nntp>",
-        "bad-ref-token",
-        Some(100),
-        Some(5),
-    )
+    let row_a = OverviewRow::from_fields(OverviewFields {
+        group_name: "g.a",
+        num: 10,
+        subject: "Cross".to_owned(),
+        author: "Alice".to_owned(),
+        date_raw: "",
+        mid_raw: "<cross@nntp>",
+        refs_raw: "bad-ref-token",
+        bytes: Some(100),
+        lines: Some(5),
+    })
     .ok_or_else(|| "row_a".to_owned())?;
-    let row_b = OverviewRow::from_fields(
-        "g.b",
-        20,
-        "Cross".to_owned(),
-        "Alice".to_owned(),
-        "",
-        "<cross@nntp>",
-        "",
-        Some(100),
-        Some(5),
-    )
+    let row_b = OverviewRow::from_fields(OverviewFields {
+        group_name: "g.b",
+        num: 20,
+        subject: "Cross".to_owned(),
+        author: "Alice".to_owned(),
+        date_raw: "",
+        mid_raw: "<cross@nntp>",
+        refs_raw: "",
+        bytes: Some(100),
+        lines: Some(5),
+    })
     .ok_or_else(|| "row_b".to_owned())?;
     let _ = w
         .import_overviews(nntp_acc, vec![row_a, row_b])
@@ -893,17 +893,17 @@ fn forgotten_messages_skip_reindex_and_restore_on_reimport()
     let acct = w
         .ensure_server("nntp", "local-nntp", "{}")
         .map_err(|e| e.to_string())?;
-    let row1 = OverviewRow::from_fields(
-        "g.one",
-        1,
-        "Original Subject".to_owned(),
-        "Alice <a@ex>".to_owned(),
-        "Fri, 26 Dec 2026 07:00:00 +0000",
-        "<fg@ex>",
-        "",
-        Some(100),
-        Some(5),
-    )
+    let row1 = OverviewRow::from_fields(OverviewFields {
+        group_name: "g.one",
+        num: 1,
+        subject: "Original Subject".to_owned(),
+        author: "Alice <a@ex>".to_owned(),
+        date_raw: "Fri, 26 Dec 2026 07:00:00 +0000",
+        mid_raw: "<fg@ex>",
+        refs_raw: "",
+        bytes: Some(100),
+        lines: Some(5),
+    })
     .ok_or_else(|| "bad overview row1".to_owned())?;
     let _ = w
         .import_overviews(acct, vec![row1])
@@ -951,17 +951,17 @@ fn forgotten_messages_skip_reindex_and_restore_on_reimport()
 
     // Crossposted overview re-import restores headers, clears
     // xflags.forgotten, and enqueues exactly one op=1 entry.
-    let row2 = OverviewRow::from_fields(
-        "g.two",
-        7,
-        "Restored Subject".to_owned(),
-        "Alice <a@ex>".to_owned(),
-        "Fri, 26 Dec 2026 07:00:00 +0000",
-        "<fg@ex>",
-        "",
-        Some(100),
-        Some(5),
-    )
+    let row2 = OverviewRow::from_fields(OverviewFields {
+        group_name: "g.two",
+        num: 7,
+        subject: "Restored Subject".to_owned(),
+        author: "Alice <a@ex>".to_owned(),
+        date_raw: "Fri, 26 Dec 2026 07:00:00 +0000",
+        mid_raw: "<fg@ex>",
+        refs_raw: "",
+        bytes: Some(100),
+        lines: Some(5),
+    })
     .ok_or_else(|| "bad overview row2".to_owned())?;
     let _ = w
         .import_overviews(acct, vec![row2])
@@ -1012,17 +1012,17 @@ fn import_overviews_crosspost_forgotten_clears_read_all()
     let acct = w
         .ensure_server("nntp", "local-nntp", "{}")
         .map_err(|e| e.to_string())?;
-    let row1 = OverviewRow::from_fields(
-        "g.one",
-        1,
-        "Original Subject".to_owned(),
-        "Alice <a@ex>".to_owned(),
-        "Fri, 26 Dec 2026 07:00:00 +0000",
-        "<fg-read@ex>",
-        "",
-        Some(100),
-        Some(5),
-    )
+    let row1 = OverviewRow::from_fields(OverviewFields {
+        group_name: "g.one",
+        num: 1,
+        subject: "Original Subject".to_owned(),
+        author: "Alice <a@ex>".to_owned(),
+        date_raw: "Fri, 26 Dec 2026 07:00:00 +0000",
+        mid_raw: "<fg-read@ex>",
+        refs_raw: "",
+        bytes: Some(100),
+        lines: Some(5),
+    })
     .ok_or_else(|| "bad overview row1".to_owned())?;
     let _ = w
         .import_overviews(acct, vec![row1])
@@ -1072,17 +1072,17 @@ fn import_overviews_crosspost_forgotten_clears_read_all()
 
     // Crosspost an unread copy into g.two: must restore headers,
     // write index_queue(op=1), and clear global_marks[ReadAll].
-    let row2 = OverviewRow::from_fields(
-        "g.two",
-        7,
-        "Restored Crosspost".to_owned(),
-        "Alice <a@ex>".to_owned(),
-        "Fri, 26 Dec 2026 07:00:00 +0000",
-        "<fg-read@ex>",
-        "",
-        Some(100),
-        Some(5),
-    )
+    let row2 = OverviewRow::from_fields(OverviewFields {
+        group_name: "g.two",
+        num: 7,
+        subject: "Restored Crosspost".to_owned(),
+        author: "Alice <a@ex>".to_owned(),
+        date_raw: "Fri, 26 Dec 2026 07:00:00 +0000",
+        mid_raw: "<fg-read@ex>",
+        refs_raw: "",
+        bytes: Some(100),
+        lines: Some(5),
+    })
     .ok_or_else(|| "bad overview row2".to_owned())?;
     let _ = w
         .import_overviews(acct, vec![row2])
@@ -1164,17 +1164,17 @@ fn import_overviews_sparse_upgrade_enqueues_and_keeps_unread()
         })
         .map_err(|e| e.to_string())?;
 
-    let row = OverviewRow::from_fields(
-        "g.one",
-        3,
-        "Referred Sparse".to_owned(),
-        "Bob <b@ex>".to_owned(),
-        "Fri, 26 Dec 2026 07:05:00 +0000",
-        "<ph-upg@ex>",
-        "",
-        Some(120),
-        Some(6),
-    )
+    let row = OverviewRow::from_fields(OverviewFields {
+        group_name: "g.one",
+        num: 3,
+        subject: "Referred Sparse".to_owned(),
+        author: "Bob <b@ex>".to_owned(),
+        date_raw: "Fri, 26 Dec 2026 07:05:00 +0000",
+        mid_raw: "<ph-upg@ex>",
+        refs_raw: "",
+        bytes: Some(120),
+        lines: Some(6),
+    })
     .ok_or_else(|| "bad overview row".to_owned())?;
     let _ = w
         .import_overviews(acct, vec![row])
@@ -1251,29 +1251,29 @@ fn forgotten_excluded_from_batch_fetch_and_included_in_refer()
     let acct = w
         .ensure_server("nntp", "local-nntp", "{}")
         .map_err(|e| e.to_string())?;
-    let r1 = OverviewRow::from_fields(
-        "g.one",
-        1,
-        "Forgotten Subject".to_owned(),
-        "Alice <a@ex>".to_owned(),
-        "Fri, 26 Dec 2026 07:00:00 +0000",
-        "<fg-body@ex>",
-        "",
-        Some(100),
-        Some(5),
-    )
+    let r1 = OverviewRow::from_fields(OverviewFields {
+        group_name: "g.one",
+        num: 1,
+        subject: "Forgotten Subject".to_owned(),
+        author: "Alice <a@ex>".to_owned(),
+        date_raw: "Fri, 26 Dec 2026 07:00:00 +0000",
+        mid_raw: "<fg-body@ex>",
+        refs_raw: "",
+        bytes: Some(100),
+        lines: Some(5),
+    })
     .ok_or_else(|| "bad row 1".to_owned())?;
-    let r2 = OverviewRow::from_fields(
-        "g.one",
-        2,
-        "Normal Subject".to_owned(),
-        "Bob <b@ex>".to_owned(),
-        "Fri, 26 Dec 2026 07:01:00 +0000",
-        "<norm-body@ex>",
-        "",
-        Some(120),
-        Some(6),
-    )
+    let r2 = OverviewRow::from_fields(OverviewFields {
+        group_name: "g.one",
+        num: 2,
+        subject: "Normal Subject".to_owned(),
+        author: "Bob <b@ex>".to_owned(),
+        date_raw: "Fri, 26 Dec 2026 07:01:00 +0000",
+        mid_raw: "<norm-body@ex>",
+        refs_raw: "",
+        bytes: Some(120),
+        lines: Some(6),
+    })
     .ok_or_else(|| "bad row 2".to_owned())?;
     let _ = w
         .import_overviews(acct, vec![r1, r2])
@@ -1449,7 +1449,7 @@ fn ensure_server_updates_config_and_rejects_kind_mismatch()
     let id1 = w
         .ensure_server("nntp", "local-nntp", "{}")
         .map_err(|e| e.to_string())?;
-    let cfg = r#"{"endpoint":"127.0.0.1:1119"}"#;
+    let cfg = r#"{"endpoint":"127.0.0.1:119"}"#;
     let id2 = w
         .ensure_server("nntp", "local-nntp", cfg)
         .map_err(|e| e.to_string())?;
@@ -1494,29 +1494,29 @@ fn restore_forgotten_sets_malformed_and_requires_state1()
     let acct = w
         .ensure_server("nntp", "local-nntp", "{}")
         .map_err(|e| e.to_string())?;
-    let r1 = OverviewRow::from_fields(
-        "g.one",
-        1,
-        "S1".to_owned(),
-        "A <a@ex>".to_owned(),
-        "Fri, 26 Dec 2026 07:00:00 +0000",
-        "<fg-malf@ex>",
-        "",
-        Some(100),
-        Some(4),
-    )
+    let r1 = OverviewRow::from_fields(OverviewFields {
+        group_name: "g.one",
+        num: 1,
+        subject: "S1".to_owned(),
+        author: "A <a@ex>".to_owned(),
+        date_raw: "Fri, 26 Dec 2026 07:00:00 +0000",
+        mid_raw: "<fg-malf@ex>",
+        refs_raw: "",
+        bytes: Some(100),
+        lines: Some(4),
+    })
     .ok_or_else(|| "bad row 1".to_owned())?;
-    let r2 = OverviewRow::from_fields(
-        "g.one",
-        2,
-        "S2".to_owned(),
-        "B <b@ex>".to_owned(),
-        "Fri, 26 Dec 2026 07:01:00 +0000",
-        "<cached-nonfg@ex>",
-        "",
-        Some(100),
-        Some(4),
-    )
+    let r2 = OverviewRow::from_fields(OverviewFields {
+        group_name: "g.one",
+        num: 2,
+        subject: "S2".to_owned(),
+        author: "B <b@ex>".to_owned(),
+        date_raw: "Fri, 26 Dec 2026 07:01:00 +0000",
+        mid_raw: "<cached-nonfg@ex>",
+        refs_raw: "",
+        bytes: Some(100),
+        lines: Some(4),
+    })
     .ok_or_else(|| "bad row 2".to_owned())?;
     let _ = w
         .import_overviews(acct, vec![r1, r2])
@@ -1545,30 +1545,30 @@ fn restore_forgotten_sets_malformed_and_requires_state1()
     })
     .map_err(|e| e.to_string())?;
 
-    let mut rr1 = OverviewRow::from_fields(
-        "g.one",
-        1,
-        "Restored".to_owned(),
-        "A <a@ex>".to_owned(),
-        "Fri, 26 Dec 2026 07:00:00 +0000",
-        "<fg-malf@ex>",
-        "not-a-valid-ref <ok@ex>",
-        Some(100),
-        Some(4),
-    )
+    let mut rr1 = OverviewRow::from_fields(OverviewFields {
+        group_name: "g.one",
+        num: 1,
+        subject: "Restored".to_owned(),
+        author: "A <a@ex>".to_owned(),
+        date_raw: "Fri, 26 Dec 2026 07:00:00 +0000",
+        mid_raw: "<fg-malf@ex>",
+        refs_raw: "not-a-valid-ref <ok@ex>",
+        bytes: Some(100),
+        lines: Some(4),
+    })
     .ok_or_else(|| "bad rr1".to_owned())?;
     rr1.refs_malformed = true;
-    let rr2 = OverviewRow::from_fields(
-        "g.one",
-        2,
-        "ShouldSkip".to_owned(),
-        "B <b@ex>".to_owned(),
-        "Fri, 26 Dec 2026 07:01:00 +0000",
-        "<cached-nonfg@ex>",
-        "",
-        Some(100),
-        Some(4),
-    )
+    let rr2 = OverviewRow::from_fields(OverviewFields {
+        group_name: "g.one",
+        num: 2,
+        subject: "ShouldSkip".to_owned(),
+        author: "B <b@ex>".to_owned(),
+        date_raw: "Fri, 26 Dec 2026 07:01:00 +0000",
+        mid_raw: "<cached-nonfg@ex>",
+        refs_raw: "",
+        bytes: Some(100),
+        lines: Some(4),
+    })
     .ok_or_else(|| "bad rr2".to_owned())?;
 
     let restored = w
@@ -1619,17 +1619,17 @@ fn remap_group_epoch_rejects_same_epoch_and_skips_sparse()
     let acct = w
         .ensure_server("nntp", "local-nntp", "{}")
         .map_err(|e| e.to_string())?;
-    let r1 = OverviewRow::from_fields(
-        "g.rm",
-        10,
-        "Forgotten Real".to_owned(),
-        "A <a@ex>".to_owned(),
-        "Fri, 26 Dec 2026 07:00:00 +0000",
-        "<real-fg@ex>",
-        "",
-        Some(100),
-        Some(4),
-    )
+    let r1 = OverviewRow::from_fields(OverviewFields {
+        group_name: "g.rm",
+        num: 10,
+        subject: "Forgotten Real".to_owned(),
+        author: "A <a@ex>".to_owned(),
+        date_raw: "Fri, 26 Dec 2026 07:00:00 +0000",
+        mid_raw: "<real-fg@ex>",
+        refs_raw: "",
+        bytes: Some(100),
+        lines: Some(4),
+    })
     .ok_or_else(|| "bad row".to_owned())?;
     let _ = w
         .import_overviews(acct, vec![r1])
@@ -2247,7 +2247,7 @@ fn persist_group_descriptions_rejects_empty_path_and_updates()
         &db,
         "nntp",
         "local-nntp",
-        r#"{"endpoint":"127.0.0.1:1119"}"#,
+        r#"{"endpoint":"127.0.0.1:119"}"#,
         &[(
             "comp.lang.rust".to_owned(),
             "Rust language discussion".to_owned(),
@@ -2399,41 +2399,41 @@ fn group_management_ordering_sort_and_clear_data_roundtrip()
 
     // Catchup (c vs C) and clear_group_data (M-c) with crosspost.
     let rows = vec![
-        OverviewRow::from_fields(
-            "a.group",
-            1,
-            "One".to_owned(),
-            "u@x".to_owned(),
-            "",
-            "<one@x>",
-            "",
-            Some(10),
-            Some(1),
-        )
+        OverviewRow::from_fields(OverviewFields {
+            group_name: "a.group",
+            num: 1,
+            subject: "One".to_owned(),
+            author: "u@x".to_owned(),
+            date_raw: "",
+            mid_raw: "<one@x>",
+            refs_raw: "",
+            bytes: Some(10),
+            lines: Some(1),
+        })
         .ok_or("row 1")?,
-        OverviewRow::from_fields(
-            "a.group",
-            2,
-            "Two".to_owned(),
-            "u@x".to_owned(),
-            "",
-            "<two@x>",
-            "",
-            Some(10),
-            Some(1),
-        )
+        OverviewRow::from_fields(OverviewFields {
+            group_name: "a.group",
+            num: 2,
+            subject: "Two".to_owned(),
+            author: "u@x".to_owned(),
+            date_raw: "",
+            mid_raw: "<two@x>",
+            refs_raw: "",
+            bytes: Some(10),
+            lines: Some(1),
+        })
         .ok_or("row 2")?,
-        OverviewRow::from_fields(
-            "z.group",
-            10,
-            "One".to_owned(),
-            "u@x".to_owned(),
-            "",
-            "<one@x>",
-            "",
-            Some(10),
-            Some(1),
-        )
+        OverviewRow::from_fields(OverviewFields {
+            group_name: "z.group",
+            num: 10,
+            subject: "One".to_owned(),
+            author: "u@x".to_owned(),
+            date_raw: "",
+            mid_raw: "<one@x>",
+            refs_raw: "",
+            bytes: Some(10),
+            lines: Some(1),
+        })
         .ok_or("row 3")?,
     ];
     let _ =
@@ -3128,17 +3128,19 @@ fn persist_migration_expiry_50pct_forgotten_and_crash_recovery()
         .map_err(|e| e.to_string())?;
     let rows: Vec<OverviewRow> = (1..=6u32)
         .filter_map(|n| {
-            OverviewRow::from_fields(
-                "comp.expire.test",
-                n,
-                format!("Subject {n}"),
-                format!("User{n} <u{n}@example.org>"),
-                &format!("Mon, 0{n} Dec 2025 00:00:00 +0000"),
-                &format!("<exp-{n}@example.org>"),
-                "",
-                Some(200),
-                Some(5),
-            )
+            OverviewRow::from_fields(OverviewFields {
+                group_name: "comp.expire.test",
+                num: n,
+                subject: format!("Subject {n}"),
+                author: format!("User{n} <u{n}@example.org>"),
+                date_raw: &format!(
+                    "Mon, 0{n} Dec 2025 00:00:00 +0000"
+                ),
+                mid_raw: &format!("<exp-{n}@example.org>"),
+                refs_raw: "",
+                bytes: Some(200),
+                lines: Some(5),
+            })
         })
         .collect();
     w.import_overviews(sid, rows).map_err(|e| e.to_string())?;

@@ -1054,7 +1054,7 @@ mod tests {
         stitch_referred_articles,
     };
     use nnus_core::Aid;
-    use nnus_store::{OverviewRow, mid_hash};
+    use nnus_store::{OverviewFields, OverviewRow, mid_hash};
 
     #[test]
     fn forgotten_inferred_parent_is_provisional_and_overrides()
@@ -1075,53 +1075,53 @@ mod tests {
         // G (100) <- P (200) <- F (300, Forgotten)
         // <- C (400, refs=[G, F])
         let rows = vec![
-            OverviewRow::from_fields(
-                "g.t",
-                1,
-                "Root".to_owned(),
-                "A <a@ex>".to_owned(),
-                "Fri, 26 Dec 2026 01:00:00 +0000",
-                "<g@ex>",
-                "",
-                Some(100),
-                Some(4),
-            )
+            OverviewRow::from_fields(OverviewFields {
+                group_name: "g.t",
+                num: 1,
+                subject: "Root".to_owned(),
+                author: "A <a@ex>".to_owned(),
+                date_raw: "Fri, 26 Dec 2026 01:00:00 +0000",
+                mid_raw: "<g@ex>",
+                refs_raw: "",
+                bytes: Some(100),
+                lines: Some(4),
+            })
             .ok_or_else(|| "bad G".to_owned())?,
-            OverviewRow::from_fields(
-                "g.t",
-                2,
-                "Re: Root".to_owned(),
-                "B <b@ex>".to_owned(),
-                "Fri, 26 Dec 2026 02:00:00 +0000",
-                "<p@ex>",
-                "<g@ex>",
-                Some(100),
-                Some(4),
-            )
+            OverviewRow::from_fields(OverviewFields {
+                group_name: "g.t",
+                num: 2,
+                subject: "Re: Root".to_owned(),
+                author: "B <b@ex>".to_owned(),
+                date_raw: "Fri, 26 Dec 2026 02:00:00 +0000",
+                mid_raw: "<p@ex>",
+                refs_raw: "<g@ex>",
+                bytes: Some(100),
+                lines: Some(4),
+            })
             .ok_or_else(|| "bad P".to_owned())?,
-            OverviewRow::from_fields(
-                "g.t",
-                3,
-                "Re: Root".to_owned(),
-                "C <c@ex>".to_owned(),
-                "Fri, 26 Dec 2026 03:00:00 +0000",
-                "<f@ex>",
-                "<g@ex> <p@ex>",
-                Some(100),
-                Some(4),
-            )
+            OverviewRow::from_fields(OverviewFields {
+                group_name: "g.t",
+                num: 3,
+                subject: "Re: Root".to_owned(),
+                author: "C <c@ex>".to_owned(),
+                date_raw: "Fri, 26 Dec 2026 03:00:00 +0000",
+                mid_raw: "<f@ex>",
+                refs_raw: "<g@ex> <p@ex>",
+                bytes: Some(100),
+                lines: Some(4),
+            })
             .ok_or_else(|| "bad F".to_owned())?,
-            OverviewRow::from_fields(
-                "g.t",
-                4,
-                "Re: Root".to_owned(),
-                "D <d@ex>".to_owned(),
-                "Fri, 26 Dec 2026 04:00:00 +0000",
-                "<c@ex>",
-                "<g@ex> <f@ex>",
-                Some(100),
-                Some(4),
-            )
+            OverviewRow::from_fields(OverviewFields {
+                group_name: "g.t",
+                num: 4,
+                subject: "Re: Root".to_owned(),
+                author: "D <d@ex>".to_owned(),
+                date_raw: "Fri, 26 Dec 2026 04:00:00 +0000",
+                mid_raw: "<c@ex>",
+                refs_raw: "<g@ex> <f@ex>",
+                bytes: Some(100),
+                lines: Some(4),
+            })
             .ok_or_else(|| "bad C".to_owned())?,
         ];
         let _ = import_and_stitch_overviews(&w, acct, rows)

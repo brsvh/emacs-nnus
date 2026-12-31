@@ -283,6 +283,117 @@ fn compute_row_last_sync(
     .max()
 }
 
+fn group_matches_list_filter(
+    g: &GroupWireRow,
+    params: &GroupListParams,
+    pers_gids: Option<&HashSet<i64>>,
+) -> bool {
+    if let Some(ref srv) = params.server
+        && g.server_name != *srv
+    {
+        return false;
+    }
+    if let Some(tid) = params.topic_id
+        && g.topic != Some(tid)
+    {
+        return false;
+    }
+    if let Some(ref kinds) = params.kinds
+        && !kinds.contains(&g.kind)
+    {
+        return false;
+    }
+    if let Some(ref pat) = params.pattern
+        && !pat.is_empty()
+        && !pattern_matches(pat, &g.name)
+    {
+        return false;
+    }
+    if params.unread_only
+        && g.unread <= 0
+        && g.kind != GroupKind::Search.as_i64()
+    {
+        return false;
+    }
+    if params.ticked_only && g.ticked == 0 {
+        return false;
+    }
+    if params.dormant_only && g.dormant == 0 {
+        return false;
+    }
+    if let Some(pset) = pers_gids
+        && !pset.contains(&g.gid)
+    {
+        return false;
+    }
+    true
+}
+
+fn build_group_row_health(
+    g: &GroupWireRow,
+    idle_active: &HashSet<(i64, String)>,
+    oplog_counts: &HashMap<i64, (u32, u32)>,
+    row_last_sync: Option<i64>,
+    with_detail: bool,
+) -> Option<GroupRowHealth> {
+    let (op_pend, op_fail) =
+        oplog_counts.get(&g.gid).copied().unwrap_or((0, 0));
+    let imap_idle = g.server_kind == "imap"
+        && idle_active.contains(&(g.server_id, g.name.clone()));
+    let feed_error = g.feed_error.clone().filter(|s| !s.is_empty());
+    let feed_http_status = g
+        .feed_http_status
+        .and_then(|c| u16::try_from(c).ok())
+        .filter(|&c| feed_error.is_some() || c >= 400);
+    let has_signal = imap_idle
+        || feed_error.is_some()
+        || feed_http_status.is_some()
+        || op_pend > 0
+        || op_fail > 0;
+    if !(has_signal || with_detail) {
+        return None;
+    }
+    let h = GroupRowHealth {
+        imap_idle,
+        feed_error,
+        feed_http_status,
+        oplog_pending: op_pend,
+        oplog_failed: op_fail,
+        last_sync: row_last_sync,
+    };
+    (!h.is_empty()).then_some(h)
+}
+
+fn build_group_row_detail(
+    cfg: &NnusConfig,
+    g: &GroupWireRow,
+    params_obj: Option<&serde_json::Map<String, serde_json::Value>>,
+    maildir_bytes: Option<&HashMap<i64, u64>>,
+) -> GroupRowDetail {
+    let (cat_name, _) =
+        cfg.agent.effective_category_for_group(&g.name);
+    let agent_category =
+        (cat_name != DEFAULT_AGENT_CATEGORY).then_some(cat_name);
+    let body_storage = resolve_body_storage_label(cfg, g);
+    let mbytes = maildir_bytes
+        .and_then(|m| m.get(&g.gid).copied())
+        .filter(|&b| b > 0);
+    let ov_high = (g.ov_high > 0).then_some(g.ov_high);
+    GroupRowDetail {
+        dormant: g.dormant,
+        ov_low: g.ov_low,
+        ov_high,
+        active_low: g.active_low,
+        active_high: g.active_high,
+        active_count: g.active_count,
+        highest_modseq: g.highest_modseq,
+        body_storage,
+        maildir_bytes: mbytes,
+        agent_category,
+        params_summary: summarize_group_params(params_obj),
+    }
+}
+
 fn assemble_group_list_result(
     state: &DaemonState,
     params: &GroupListParams,
@@ -298,69 +409,28 @@ fn assemble_group_list_result(
     let config_warnings =
         u32::try_from(cfg.warnings().len()).unwrap_or(u32::MAX);
 
-    let mut writeback_pending: u32 = 0;
-    let mut writeback_failed: u32 = 0;
-    for &(pend, fail) in oplog_counts.values() {
-        writeback_pending = writeback_pending.saturating_add(pend);
-        writeback_failed = writeback_failed.saturating_add(fail);
-    }
+    let (writeback_pending, writeback_failed) = oplog_counts
+        .values()
+        .fold((0u32, 0u32), |(p, f), &(dp, df)| {
+            (p.saturating_add(dp), f.saturating_add(df))
+        });
 
-    let mut rows: Vec<GroupRowWire> =
-        Vec::with_capacity(raw_rows.len());
-    let mut special_use_vec: Vec<Option<String>> =
-        Vec::with_capacity(raw_rows.len());
-    let mut health_vec: Vec<Option<GroupRowHealth>> =
-        Vec::with_capacity(raw_rows.len());
-    let mut detail_vec: Vec<Option<GroupRowDetail>> =
-        if params.with_detail {
-            Vec::with_capacity(raw_rows.len())
-        } else {
-            Vec::new()
-        };
+    let mut rows = Vec::with_capacity(raw_rows.len());
+    let mut special_use_vec = Vec::with_capacity(raw_rows.len());
+    let mut health_vec = Vec::with_capacity(raw_rows.len());
+    let mut detail_vec = if params.with_detail {
+        Vec::with_capacity(raw_rows.len())
+    } else {
+        Vec::new()
+    };
     let mut has_special_use = false;
     let mut has_health = false;
     let mut view_last_sync: Option<i64> = None;
 
     for g in raw_rows {
-        if let Some(ref srv) = params.server
-            && g.server_name != *srv
-        {
+        if !group_matches_list_filter(&g, params, pers_gids) {
             continue;
         }
-        if let Some(tid) = params.topic_id
-            && g.topic != Some(tid)
-        {
-            continue;
-        }
-        if let Some(ref kinds) = params.kinds
-            && !kinds.contains(&g.kind)
-        {
-            continue;
-        }
-        if let Some(ref pat) = params.pattern
-            && !pat.is_empty()
-            && !pattern_matches(pat, &g.name)
-        {
-            continue;
-        }
-        if params.unread_only
-            && g.unread <= 0
-            && g.kind != GroupKind::Search.as_i64()
-        {
-            continue;
-        }
-        if params.ticked_only && g.ticked == 0 {
-            continue;
-        }
-        if params.dormant_only && g.dormant == 0 {
-            continue;
-        }
-        if let Some(pset) = pers_gids
-            && !pset.contains(&g.gid)
-        {
-            continue;
-        }
-
         let (server_state, _) = state.effective_server_state(
             g.server_id,
             &g.server_kind,
@@ -374,9 +444,7 @@ fn assemble_group_list_result(
             .and_then(serde_json::Value::as_object);
 
         let su = extract_special_use(params_obj);
-        if su.is_some() {
-            has_special_use = true;
-        }
+        has_special_use |= su.is_some();
         special_use_vec.push(su);
 
         let row_last_sync = compute_row_last_sync(&g, &mem_sync);
@@ -385,69 +453,27 @@ fn assemble_group_list_result(
                 Some(view_last_sync.map_or(ts, |cur| cur.max(ts)));
         }
 
-        let (op_pend, op_fail) =
-            oplog_counts.get(&g.gid).copied().unwrap_or((0, 0));
-        let imap_idle = g.server_kind == "imap"
-            && idle_active.contains(&(g.server_id, g.name.clone()));
-        let feed_error =
-            g.feed_error.clone().filter(|s| !s.is_empty());
-        let feed_http_status = g
-            .feed_http_status
-            .and_then(|c| u16::try_from(c).ok())
-            .filter(|&c| feed_error.is_some() || c >= 400);
-        let has_signal = imap_idle
-            || feed_error.is_some()
-            || feed_http_status.is_some()
-            || op_pend > 0
-            || op_fail > 0;
-        let health_entry = if has_signal || params.with_detail {
-            let h = GroupRowHealth {
-                imap_idle,
-                feed_error,
-                feed_http_status,
-                oplog_pending: op_pend,
-                oplog_failed: op_fail,
-                last_sync: row_last_sync,
-            };
-            if h.is_empty() { None } else { Some(h) }
-        } else {
-            None
-        };
-        if health_entry.is_some() {
-            has_health = true;
-        }
+        let health_entry = build_group_row_health(
+            &g,
+            &idle_active,
+            oplog_counts,
+            row_last_sync,
+            params.with_detail,
+        );
+        has_health |= health_entry.is_some();
         health_vec.push(health_entry);
 
         if params.with_detail {
-            let (cat_name, _) =
-                cfg.agent.effective_category_for_group(&g.name);
-            let agent_category = (cat_name != DEFAULT_AGENT_CATEGORY)
-                .then_some(cat_name);
-            let body_storage = resolve_body_storage_label(&cfg, &g);
-            let mbytes = maildir_bytes
-                .and_then(|m| m.get(&g.gid).copied())
-                .filter(|&b| b > 0);
-            let ov_high = (g.ov_high > 0).then_some(g.ov_high);
-            detail_vec.push(Some(GroupRowDetail {
-                dormant: g.dormant,
-                ov_low: g.ov_low,
-                ov_high,
-                active_low: g.active_low,
-                active_high: g.active_high,
-                active_count: g.active_count,
-                highest_modseq: g.highest_modseq,
-                body_storage,
-                maildir_bytes: mbytes,
-                agent_category,
-                params_summary: summarize_group_params(params_obj),
-            }));
+            detail_vec.push(Some(build_group_row_detail(
+                &cfg,
+                &g,
+                params_obj,
+                maildir_bytes,
+            )));
         }
 
-        let desc = if params.with_desc {
-            g.description
-        } else {
-            None
-        };
+        let desc =
+            params.with_desc.then_some(g.description).flatten();
         rows.push(GroupRowWire(
             g.gid,
             g.level,
@@ -479,6 +505,211 @@ fn assemble_group_list_result(
         writeback_failed,
         config_warnings,
     }
+}
+
+struct DescribeBatch {
+    srv_kind: String,
+    srv_name: String,
+    srv_cfg: String,
+    gnames: Vec<String>,
+    gids: Vec<i64>,
+}
+
+fn should_refresh_descriptions(
+    state: &DaemonState,
+    batch: &DescribeBatch,
+    desc_map: &BTreeMap<i64, (Option<String>, Option<i64>)>,
+    explicit_refresh: bool,
+    now_secs: i64,
+    refresh_skipped: &mut Option<String>,
+) -> (bool, bool) {
+    let cold_missing = batch.gids.iter().any(|gid| {
+        desc_map
+            .get(gid)
+            .is_none_or(|(_, fetched)| fetched.is_none())
+    });
+    let explicit_or_cold = explicit_refresh || cold_missing;
+    if explicit_or_cold {
+        return (true, true);
+    }
+    let pol = state.nntp().effective_policies(&batch.srv_name);
+    let revalidate = match pol.description_refresh {
+        RefreshPolicy::Manual => false,
+        RefreshPolicy::Always => true,
+        RefreshPolicy::Ttl => {
+            let ttl = i64::try_from(pol.description_ttl_secs)
+                .unwrap_or(i64::MAX);
+            batch.gids.iter().any(|gid| {
+                desc_map.get(gid).is_none_or(|(_, f)| {
+                    f.is_none_or(|ts| {
+                        now_secs.saturating_sub(ts) >= ttl
+                    })
+                })
+            })
+        }
+        _ => false,
+    };
+    if !revalidate {
+        return (false, false);
+    }
+    if state
+        .nntp()
+        .allows_background_auth(&batch.srv_name, Some(&batch.srv_cfg))
+    {
+        (true, false)
+    } else {
+        *refresh_skipped = Some("cold_auth".to_owned());
+        (false, false)
+    }
+}
+
+struct DescribeTaskSpec {
+    sid_i64: i64,
+    srv_name: String,
+    srv_cfg: String,
+    wildmat: Option<String>,
+    target_gids: Vec<i64>,
+    gcount: u64,
+    backend: Arc<dyn nnus_sync::ServerBackend>,
+}
+
+fn submit_group_describe_job(
+    state: &Arc<DaemonState>,
+    sid_i64: i64,
+    batch: DescribeBatch,
+    backend: Arc<dyn nnus_sync::ServerBackend>,
+    single_target: bool,
+) -> u64 {
+    let DescribeBatch {
+        srv_name,
+        srv_cfg,
+        gnames,
+        gids: target_gids,
+        ..
+    } = batch;
+    let wildmat = (single_target && gnames.len() == 1)
+        .then(|| gnames[0].clone());
+    let scope = wildmat.clone();
+    let st = Arc::clone(state);
+    let events = Arc::clone(&state.events);
+    let spec = DescribeTaskSpec {
+        sid_i64,
+        srv_name,
+        srv_cfg,
+        wildmat,
+        target_gids,
+        gcount: gnames.len() as u64,
+        backend,
+    };
+    state.jobs.submit_singleflight(
+        sid_i64,
+        ServerJobKind::GroupDescribe,
+        scope,
+        events,
+        move |_job| async move {
+            run_group_describe_task(st, spec).await
+        },
+    )
+}
+
+async fn run_group_describe_task(
+    st: Arc<DaemonState>,
+    spec: DescribeTaskSpec,
+) -> Result<Option<u64>, String> {
+    let DescribeTaskSpec {
+        sid_i64,
+        srv_name,
+        srv_cfg,
+        wildmat,
+        target_gids,
+        gcount,
+        backend,
+    } = spec;
+    let grp_label = wildmat.as_deref().unwrap_or("*").to_owned();
+    st.events.emit_sync_progress(
+        SyncProgressEvent {
+            server: srv_name.clone(),
+            group: grp_label.clone(),
+            phase: "describe".to_owned(),
+            done: 0,
+            total: gcount,
+        },
+        true,
+    );
+    let sref = BackendServerRef {
+        server_name: &srv_name,
+        stored_config_json: Some(&srv_cfg),
+    };
+    let pairs = backend
+        .fetch_descriptions(sref, wildmat.as_deref())
+        .await
+        .map_err(|e| e.to_string())?;
+    let writer = st.shared_writer().await?;
+    let now = now_unix_secs();
+    let updated = tokio::task::spawn_blocking(move || {
+        writer.update_group_descriptions(
+            ServerId::new(sid_i64),
+            pairs,
+            now,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+
+    st.events.emit_sync_progress(
+        SyncProgressEvent {
+            server: srv_name.clone(),
+            group: grp_label,
+            phase: "describe".to_owned(),
+            done: updated as u64,
+            total: gcount,
+        },
+        true,
+    );
+
+    let store_reload = st.store.clone();
+    let single_scope = wildmat.is_some();
+    let loaded = tokio::task::spawn_blocking(move || {
+        store_reload
+            .with_reader(|reader| {
+                let all = reader
+                    .group_descriptions(Some(&srv_name), None)
+                    .map_err(map_store_err)?;
+                let mut rows: Vec<(
+                    i64,
+                    Option<String>,
+                    Option<i64>,
+                )> = all
+                    .into_iter()
+                    .filter(|d| {
+                        !single_scope
+                            || target_gids.contains(&d.group_id)
+                    })
+                    .map(|d| {
+                        (d.group_id, d.description, d.desc_fetched)
+                    })
+                    .collect();
+                let truncated = rows.len() > MAX_DESC_EVENT_ROWS;
+                if truncated {
+                    rows.truncate(MAX_DESC_EVENT_ROWS);
+                }
+                Ok((rows, truncated))
+            })
+            .ok()
+    })
+    .await
+    .ok()
+    .flatten();
+
+    if let Some((ev_rows, truncated)) = loaded {
+        st.events.emit_group_descriptions(GroupDescriptionsEvent {
+            server_id: sid_i64,
+            rows: ev_rows,
+            truncated,
+        });
+    }
+    Ok(Some(updated as u64))
 }
 
 /// Handle `group.describe`: return cached descriptions immediately
@@ -559,14 +790,6 @@ pub(crate) async fn handle_group_describe(
     let srv_by_id: BTreeMap<i64, ServerRow> =
         servers.into_iter().map(|s| (s.id, s)).collect();
 
-    struct DescribeBatch {
-        srv_kind: String,
-        srv_name: String,
-        srv_cfg: String,
-        gnames: Vec<String>,
-        gids: Vec<i64>,
-    }
-
     let mut by_server: BTreeMap<i64, DescribeBatch> = BTreeMap::new();
     for t in &targets {
         if state
@@ -580,10 +803,9 @@ pub(crate) async fn handle_group_describe(
         let Some(srv) = srv_by_id.get(&sid_i64) else {
             continue;
         };
-        if state.is_server_network_blocked(sid_i64, srv.state) {
-            continue;
-        }
-        if target_ids.is_none() && srv.ephemeral {
+        if state.is_server_network_blocked(sid_i64, srv.state)
+            || (target_ids.is_none() && srv.ephemeral)
+        {
             continue;
         }
         let entry = by_server.entry(sid_i64).or_insert_with(|| {
@@ -604,68 +826,28 @@ pub(crate) async fn handle_group_describe(
     let mut refresh_skipped: Option<String> = None;
 
     for (sid_i64, batch) in by_server {
-        let DescribeBatch {
-            srv_kind,
-            srv_name,
-            srv_cfg,
-            gnames,
-            gids,
-        } = batch;
-        let cold_missing = gids.iter().any(|gid| {
-            desc_map
-                .get(gid)
-                .is_none_or(|(_, fetched)| fetched.is_none())
-        });
-        let explicit_or_cold = params.refresh || cold_missing;
-
-        let should_fetch = if explicit_or_cold {
-            true
-        } else {
-            let pol = state.nntp().effective_policies(&srv_name);
-            let revalidate = match pol.description_refresh {
-                RefreshPolicy::Manual => false,
-                RefreshPolicy::Always => true,
-                RefreshPolicy::Ttl => {
-                    let ttl = i64::try_from(pol.description_ttl_secs)
-                        .unwrap_or(i64::MAX);
-                    gids.iter().any(|gid| {
-                        desc_map.get(gid).is_none_or(|(_, f)| {
-                            f.is_none_or(|ts| {
-                                now_secs.saturating_sub(ts) >= ttl
-                            })
-                        })
-                    })
-                }
-                _ => false,
-            };
-            if revalidate {
-                if state
-                    .nntp()
-                    .allows_background_auth(&srv_name, Some(&srv_cfg))
-                {
-                    true
-                } else {
-                    refresh_skipped = Some("cold_auth".to_owned());
-                    false
-                }
-            } else {
-                false
-            }
-        };
-
+        let (should_fetch, explicit_or_cold) =
+            should_refresh_descriptions(
+                state,
+                &batch,
+                &desc_map,
+                params.refresh,
+                now_secs,
+                &mut refresh_skipped,
+            );
         if !should_fetch {
             continue;
         }
-
         let Some(backend) =
-            state.backends.get_by_kind_str(&srv_kind).cloned()
+            state.backends.get_by_kind_str(&batch.srv_kind).cloned()
         else {
             continue;
         };
-        if srv_kind == "nntp"
-            && let Err(err) = state
-                .nntp()
-                .resolve_nntp_server(&srv_name, Some(&srv_cfg))
+        if batch.srv_kind == "nntp"
+            && let Err(err) = state.nntp().resolve_nntp_server(
+                &batch.srv_name,
+                Some(&batch.srv_cfg),
+            )
         {
             if explicit_or_cold {
                 return error_frame(
@@ -676,123 +858,12 @@ pub(crate) async fn handle_group_describe(
             }
             continue;
         }
-
-        let wildmat = if target_ids.is_some() && gnames.len() == 1 {
-            Some(gnames[0].clone())
-        } else {
-            None
-        };
-        let scope = wildmat.clone();
-        let st = Arc::clone(state);
-        let events = Arc::clone(&state.events);
-        let target_gids = gids;
-        let gcount = gnames.len() as u64;
-        let jid = state.jobs.submit_singleflight(
+        let jid = submit_group_describe_job(
+            state,
             sid_i64,
-            ServerJobKind::GroupDescribe,
-            scope,
-            events,
-            move |_job| async move {
-                let grp_label =
-                    wildmat.as_deref().unwrap_or("*").to_owned();
-                st.events.emit_sync_progress(
-                    SyncProgressEvent {
-                        server: srv_name.clone(),
-                        group: grp_label.clone(),
-                        phase: "describe".to_owned(),
-                        done: 0,
-                        total: gcount,
-                    },
-                    true,
-                );
-                let sref = BackendServerRef {
-                    server_name: &srv_name,
-                    stored_config_json: Some(&srv_cfg),
-                };
-                let pairs = backend
-                    .fetch_descriptions(sref, wildmat.as_deref())
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let writer = st.shared_writer().await?;
-                let now = now_unix_secs();
-                let updated =
-                    tokio::task::spawn_blocking(move || {
-                        writer.update_group_descriptions(
-                            ServerId::new(sid_i64),
-                            pairs,
-                            now,
-                        )
-                    })
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .map_err(|e| e.to_string())?;
-
-                st.events.emit_sync_progress(
-                    SyncProgressEvent {
-                        server: srv_name.clone(),
-                        group: grp_label,
-                        phase: "describe".to_owned(),
-                        done: updated as u64,
-                        total: gcount,
-                    },
-                    true,
-                );
-
-                let store_reload = st.store.clone();
-                let filter_gids = target_gids;
-                let single_scope = wildmat.is_some();
-                let loaded = tokio::task::spawn_blocking(move || {
-                    store_reload
-                        .with_reader(|reader| {
-                            let all = reader
-                                .group_descriptions(
-                                    Some(&srv_name),
-                                    None,
-                                )
-                                .map_err(map_store_err)?;
-                            let mut rows: Vec<(
-                                i64,
-                                Option<String>,
-                                Option<i64>,
-                            )> = all
-                                .into_iter()
-                                .filter(|d| {
-                                    !single_scope
-                                        || filter_gids
-                                            .contains(&d.group_id)
-                                })
-                                .map(|d| {
-                                    (
-                                        d.group_id,
-                                        d.description,
-                                        d.desc_fetched,
-                                    )
-                                })
-                                .collect();
-                            let truncated =
-                                rows.len() > MAX_DESC_EVENT_ROWS;
-                            if truncated {
-                                rows.truncate(MAX_DESC_EVENT_ROWS);
-                            }
-                            Ok((rows, truncated))
-                        })
-                        .ok()
-                })
-                .await
-                .ok()
-                .flatten();
-
-                if let Some((ev_rows, truncated)) = loaded {
-                    st.events.emit_group_descriptions(
-                        GroupDescriptionsEvent {
-                            server_id: sid_i64,
-                            rows: ev_rows,
-                            truncated,
-                        },
-                    );
-                }
-                Ok(Some(updated as u64))
-            },
+            batch,
+            backend,
+            target_ids.is_some(),
         );
         if !jobs.contains(&jid) {
             jobs.push(jid);

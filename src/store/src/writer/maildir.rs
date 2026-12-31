@@ -740,8 +740,8 @@ mod tests {
     use crate::marks::{GlobalMarkKind, MarkAction};
     use crate::reader::{BodyLocator, StoreReader};
     use crate::writer::{
-        ExpireBodyItem, FetchedBodyUpdate, OverviewRow,
-        PackMetaUpdate,
+        ExpireBodyItem, FetchedBodyUpdate, OverviewFields,
+        OverviewRow, PackMetaUpdate,
     };
 
     fn tmp_db(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
@@ -922,17 +922,17 @@ mod tests {
         let md_gid = w.ensure_group(md_sid, "INBOX", 1)?;
 
         // Seed NNTP overview + cache pack body.
-        let ov = OverviewRow::from_fields(
-            "g.test",
-            1,
-            "Cross".to_owned(),
-            "Bob <b@example.org>".to_owned(),
-            "Mon, 01 Jan 2024 00:00:00 +0000",
-            "<cross@example.org>",
-            "",
-            Some(200),
-            Some(4),
-        )
+        let ov = OverviewRow::from_fields(OverviewFields {
+            group_name: "g.test",
+            num: 1,
+            subject: "Cross".to_owned(),
+            author: "Bob <b@example.org>".to_owned(),
+            date_raw: "Mon, 01 Jan 2024 00:00:00 +0000",
+            mid_raw: "<cross@example.org>",
+            refs_raw: "",
+            bytes: Some(200),
+            lines: Some(4),
+        })
         .ok_or_else(|| StoreError::InvalidInput("bad ov".into()))?;
         w.import_overviews(nntp_sid, vec![ov])?;
 

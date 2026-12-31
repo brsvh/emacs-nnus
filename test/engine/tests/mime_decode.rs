@@ -327,14 +327,20 @@ fn mime_charsets_flowed_html_binary_and_patch_fixtures() {
 }
 
 #[test]
-#[ignore = "requires local real article sample corpus"]
+#[ignore = "requires NNUS_BENCH_ARTICLES_DIR article corpus"]
 fn live_real_corpus_zero_panic_and_throughput() -> Result<(), String>
 {
-    let dir = Path::new("/tmp/nnus-probe/data/articles");
+    let raw_dir =
+        std::env::var("NNUS_BENCH_ARTICLES_DIR").map_err(|_| {
+            "set NNUS_BENCH_ARTICLES_DIR to a corpus directory"
+                .to_owned()
+        })?;
+    let dir = Path::new(&raw_dir);
     if !dir.is_dir() {
-        return Err(
-            "missing /tmp/nnus-probe/data/articles".to_owned()
-        );
+        return Err(format!(
+            "corpus directory not found: {}",
+            dir.display()
+        ));
     }
     let nnusctl = find_bin("nnusctl")?;
     let out = Command::new(&nnusctl)
@@ -349,7 +355,10 @@ fn live_real_corpus_zero_panic_and_throughput() -> Result<(), String>
     }
     let v: Value = serde_json::from_slice(&out.stdout)
         .map_err(|e| e.to_string())?;
-    assert_eq!(v["articles"].as_u64(), Some(2289));
+    assert!(
+        v["articles"].as_u64().unwrap_or(0) > 0,
+        "expected at least one decoded article"
+    );
     assert_eq!(v["utf8_lf_valid"].as_bool(), Some(true));
     let rate =
         v["single_thread_articles_per_sec"].as_f64().unwrap_or(0.0);

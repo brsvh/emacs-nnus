@@ -33,7 +33,6 @@ use serde::Serialize;
 pub(crate) use self::config_auth::{run_auth, run_config};
 use crate::args::{ArgCursor, next_opt, take_opt, usage_error};
 
-const DEFAULT_NNTP_ENDPOINT: &str = "127.0.0.1:1119";
 const DEFAULT_BROWSE_LIMIT: usize = 50;
 
 /// Resolve the `config.toml` path from an explicit CLI override or
@@ -81,8 +80,7 @@ pub(crate) fn load_runtime(
 /// Resolve an NNTP server target for CLI subcommands.
 ///
 /// Precedence: explicit `--endpoint`, then `config.toml` server
-/// entry, then SQLite `server.config` row, and finally the default
-/// local endpoint when targeting `"local-nntp"`.
+/// entry, then SQLite `server.config` row.
 pub(crate) fn resolve_nntp_for_cli(
     explicit_config: Option<&Path>,
     db: &Path,
@@ -112,14 +110,6 @@ pub(crate) fn resolve_nntp_for_cli(
         return runtime
             .resolve_nntp_server(server_name, Some(&db_cfg))
             .map_err(|e| e.to_string());
-    }
-
-    if server_name == "local-nntp" {
-        return ResolvedNntpServer::from_plain_endpoint(
-            server_name,
-            DEFAULT_NNTP_ENDPOINT,
-        )
-        .map_err(|e| e.to_string());
     }
 
     Err(format!(

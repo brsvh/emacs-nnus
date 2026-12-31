@@ -61,7 +61,7 @@ pub use imap::{
     ImapFlagChange, ImapNewMessage, ImapSyncBatch,
     ImapSyncBatchResult,
 };
-pub use oplog::MaildirWritebackRename;
+pub use oplog::{MaildirWritebackCommit, MaildirWritebackRename};
 pub use transfer::{
     AttachArticleRequest, AttachArticleResult, AttachMaildirEntry,
     AttachNewMessage, AttachPackUpdate, DeleteGroupResult,
@@ -74,7 +74,7 @@ pub use types::{
     FetchedBodyUpdate, ImportBatchResult, MaildirEntryRefresh,
     MaildirNewEntry, MaildirRemovedEntry, MaildirScanCommit,
     MaildirScanResult, MaildirUpdatedEntry, MarkBatchResult,
-    MarkUpdateResult, OverviewRow, PackMetaUpdate,
+    MarkUpdateResult, OverviewFields, OverviewRow, PackMetaUpdate,
     ReferredArticleUpdate, SelectArticleResult, TargetPackUpdate,
     parse_overview_tsv_line, persist_group_descriptions,
 };

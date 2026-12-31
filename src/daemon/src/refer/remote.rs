@@ -178,6 +178,7 @@ async fn fetch_and_persist_mids(
     Ok((found_aids, n_ref, n_abs))
 }
 
+/// Summary emitted by a background remote article-referral job.
 #[derive(Debug, Default)]
 pub(super) struct JobReferOutcome {
     pub(super) aids: Vec<i64>,

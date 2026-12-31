@@ -36,8 +36,8 @@ use nnus_store::{
     StoreError, StoreReader, StoreReaderPool, StoreWriter,
 };
 use nnus_sync::{
-    ImapSyncPath, ResolvedImapServer, fetch_imap_bodies,
-    sync_imap_active_list, sync_imap_mailbox,
+    ImapBodyFetchRequest, ImapSyncPath, ResolvedImapServer,
+    fetch_imap_bodies, sync_imap_active_list, sync_imap_mailbox,
 };
 use nnus_test_support::harness::secure_temp_dir;
 use nnus_test_support::mock_imap::{
@@ -476,8 +476,16 @@ async fn imap_uidvalidity_reset_reuses_bodies_and_migrates_marks()
     assert_eq!(aids.len(), 3);
 
     let fetch_rep = fetch_imap_bodies(
-        &writer, &readers, &resolved, None, gid, "INBOX", &aids,
-        &cache_dir,
+        &writer,
+        &readers,
+        &resolved,
+        None,
+        &ImapBodyFetchRequest {
+            group_id: gid,
+            mailbox: "INBOX",
+            aids: &aids,
+            cache_dir: &cache_dir,
+        },
     )
     .await
     .map_err(|e| e.to_string())?;

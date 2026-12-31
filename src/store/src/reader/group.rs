@@ -210,27 +210,8 @@ impl StoreReader {
         with_counts: bool,
     ) -> Result<Vec<GroupSummary>, StoreError> {
         let max_lv = validate_group_level(max_level)?;
-        let mut out = Vec::new();
-        if with_counts {
-            struct ListRow {
-                id: i64,
-                server_id: i64,
-                server_name: String,
-                name: String,
-                kind: i64,
-                level: i64,
-                unread: i64,
-                active_low: Option<i64>,
-                active_high: Option<i64>,
-                active_count: Option<i64>,
-                active_status: Option<String>,
-                first_seen: Option<i64>,
-                pos: i64,
-                description: Option<String>,
-                desc_fetched: Option<i64>,
-                tick_blob: Option<Vec<u8>>,
-            }
-            let mut stmt = self.conn.prepare(concat!(
+        let mut stmt = if with_counts {
+            self.conn.prepare(concat!(
                 "SELECT g.id, g.server, s.name, g.name, g.kind, ",
                 "g.level, g.unread, g.active_low, g.active_high, ",
                 "g.active_count, g.active_status, g.first_seen, ",
@@ -241,99 +222,30 @@ impl StoreReader {
                 "AND m.kind = ?1 AND m.epoch = g.epoch ",
                 "WHERE g.level <= ?2 ",
                 "ORDER BY g.level, g.pos, g.id"
-            ))?;
-            let rows = stmt.query_map(
-                (ArticleMark::Ticked as i64, max_lv),
-                |r| -> rusqlite::Result<ListRow> {
-                    Ok(ListRow {
-                        id: r.get(0)?,
-                        server_id: r.get(1)?,
-                        server_name: r.get(2)?,
-                        name: r.get(3)?,
-                        kind: r.get(4)?,
-                        level: r.get(5)?,
-                        unread: r.get(6)?,
-                        active_low: r.get(7)?,
-                        active_high: r.get(8)?,
-                        active_count: r.get(9)?,
-                        active_status: r.get(10)?,
-                        first_seen: r.get(11)?,
-                        pos: r.get(12)?,
-                        description: r.get(13)?,
-                        desc_fetched: r.get(14)?,
-                        tick_blob: r.get(15)?,
-                    })
-                },
-            )?;
-            for row in rows {
-                let row = row?;
-                let ticked = match row.tick_blob {
-                    Some(b) => deserialize_bitmap(&b)?.len(),
-                    None => 0,
-                };
-                let posting =
-                    posting_allowed(row.active_status.as_deref());
-                out.push(GroupSummary {
-                    id: row.id,
-                    server_id: row.server_id,
-                    server_name: row.server_name,
-                    name: row.name,
-                    kind: row.kind,
-                    level: row.level,
-                    subscribed: is_group_subscribed(row.level),
-                    unread: row.unread,
-                    ticked,
-                    active_low: row.active_low,
-                    active_high: row.active_high,
-                    active_count: row.active_count,
-                    active_status: row.active_status,
-                    posting,
-                    first_seen: row.first_seen,
-                    pos: row.pos,
-                    description: row.description,
-                    desc_fetched: row.desc_fetched,
-                });
-            }
+            ))?
         } else {
-            let mut stmt = self.conn.prepare(concat!(
+            self.conn.prepare(concat!(
                 "SELECT g.id, g.server, s.name, g.name, g.kind, ",
                 "g.level, g.unread, g.active_low, g.active_high, ",
                 "g.active_count, g.active_status, g.first_seen, ",
-                "g.pos, g.description, g.desc_fetched ",
+                "g.pos, g.description, g.desc_fetched, NULL ",
                 "FROM group_info g ",
                 "JOIN server s ON s.id = g.server ",
-                "WHERE g.level <= ?1 ",
+                "WHERE g.level <= ?2 ",
                 "ORDER BY g.level, g.pos, g.id"
-            ))?;
-            let rows = stmt.query_map([max_lv], |r| {
-                let level: i64 = r.get(5)?;
-                let active_status: Option<String> = r.get(10)?;
-                let posting =
-                    posting_allowed(active_status.as_deref());
-                Ok(GroupSummary {
-                    id: r.get(0)?,
-                    server_id: r.get(1)?,
-                    server_name: r.get(2)?,
-                    name: r.get(3)?,
-                    kind: r.get(4)?,
-                    level,
-                    subscribed: is_group_subscribed(level),
-                    unread: r.get(6)?,
-                    ticked: 0,
-                    active_low: r.get(7)?,
-                    active_high: r.get(8)?,
-                    active_count: r.get(9)?,
-                    active_status,
-                    posting,
-                    first_seen: r.get(11)?,
-                    pos: r.get(12)?,
-                    description: r.get(13)?,
-                    desc_fetched: r.get(14)?,
-                })
-            })?;
-            for row in rows {
-                out.push(row?);
+            ))?
+        };
+        let rows = stmt.query_map(
+            (ArticleMark::Ticked as i64, max_lv),
+            parse_group_summary_row,
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (mut summary, tick_blob) = row?;
+            if let Some(b) = tick_blob {
+                summary.ticked = deserialize_bitmap(&b)?.len();
             }
+            out.push(summary);
         }
         Ok(out)
     }
@@ -355,39 +267,6 @@ impl StoreReader {
         let max_lv = validate_group_level(max_level)?;
         if min_lv > max_lv {
             return Ok(Vec::new());
-        }
-        struct RawWire {
-            gid: i64,
-            server_id: i64,
-            server_name: String,
-            server_kind: String,
-            server_state: i64,
-            server_config: String,
-            server_active_fetched: Option<i64>,
-            level: i64,
-            unread: i64,
-            active_low: Option<i64>,
-            active_high: Option<i64>,
-            active_count: Option<i64>,
-            active_seen: Option<i64>,
-            ov_low: Option<i64>,
-            ov_high: i64,
-            highest_modseq: Option<i64>,
-            params: Option<String>,
-            name: String,
-            active_status: Option<String>,
-            kind: i64,
-            topic: Option<i64>,
-            pos: i64,
-            description: Option<String>,
-            desc_fetched: Option<i64>,
-            feed_error: Option<String>,
-            feed_http_status: Option<i64>,
-            feed_last_fetch: Option<i64>,
-            maildir_last_scan: Option<i64>,
-            read_blob: Option<Vec<u8>>,
-            tick_blob: Option<Vec<u8>>,
-            dorm_blob: Option<Vec<u8>>,
         }
         let mut stmt = self.conn.prepare(concat!(
             "SELECT g.id, g.server, s.name, s.kind, s.state, ",
@@ -421,99 +300,11 @@ impl StoreReader {
                 min_lv,
                 max_lv,
             ),
-            |r| -> rusqlite::Result<RawWire> {
-                Ok(RawWire {
-                    gid: r.get(0)?,
-                    server_id: r.get(1)?,
-                    server_name: r.get(2)?,
-                    server_kind: r.get(3)?,
-                    server_state: r.get(4)?,
-                    server_config: r.get(5)?,
-                    server_active_fetched: r.get(6)?,
-                    level: r.get(7)?,
-                    unread: r.get(8)?,
-                    active_low: r.get(9)?,
-                    active_high: r.get(10)?,
-                    active_count: r.get(11)?,
-                    active_seen: r.get(12)?,
-                    ov_low: r.get(13)?,
-                    ov_high: r.get(14)?,
-                    highest_modseq: r.get(15)?,
-                    params: r.get(16)?,
-                    name: r.get(17)?,
-                    active_status: r.get(18)?,
-                    kind: r.get(19)?,
-                    topic: r.get(20)?,
-                    pos: r.get(21)?,
-                    description: r.get(22)?,
-                    desc_fetched: r.get(23)?,
-                    feed_error: r.get(24)?,
-                    feed_http_status: r.get(25)?,
-                    feed_last_fetch: r.get(26)?,
-                    maildir_last_scan: r.get(27)?,
-                    read_blob: r.get(28)?,
-                    tick_blob: r.get(29)?,
-                    dorm_blob: r.get(30)?,
-                })
-            },
+            parse_group_wire_row,
         )?;
         let mut out = Vec::new();
         for row in rows {
-            let row = row?;
-            let read_cnt = match row.read_blob {
-                Some(b) => deserialize_bitmap(&b)?.len(),
-                None => 0,
-            };
-            let ticked = match row.tick_blob {
-                Some(b) => deserialize_bitmap(&b)?.len(),
-                None => 0,
-            };
-            let dormant = match row.dorm_blob {
-                Some(b) => deserialize_bitmap(&b)?.len(),
-                None => 0,
-            };
-            let unread_u64 = u64::try_from(row.unread).unwrap_or(0);
-            let local_total = unread_u64.saturating_add(read_cnt);
-            let total = if local_total > 0 {
-                local_total
-            } else {
-                row.active_count
-                    .and_then(|c| u64::try_from(c).ok())
-                    .unwrap_or(0)
-            };
-            out.push(GroupWireRow {
-                gid: row.gid,
-                server_id: row.server_id,
-                server_name: row.server_name,
-                server_kind: row.server_kind,
-                server_state: row.server_state,
-                server_config: row.server_config,
-                server_active_fetched: row.server_active_fetched,
-                level: row.level,
-                unread: row.unread,
-                ticked,
-                dormant,
-                total,
-                name: row.name,
-                active_status: row.active_status,
-                kind: row.kind,
-                topic: row.topic,
-                pos: row.pos,
-                description: row.description,
-                desc_fetched: row.desc_fetched,
-                ov_low: row.ov_low,
-                ov_high: row.ov_high,
-                active_low: row.active_low,
-                active_high: row.active_high,
-                active_count: row.active_count,
-                active_seen: row.active_seen,
-                highest_modseq: row.highest_modseq,
-                params: row.params,
-                feed_error: row.feed_error,
-                feed_http_status: row.feed_http_status,
-                feed_last_fetch: row.feed_last_fetch,
-                maildir_last_scan: row.maildir_last_scan,
-            });
+            out.push(finalize_group_wire_row(row?)?);
         }
         Ok(out)
     }
@@ -995,4 +786,164 @@ impl StoreReader {
             .flatten();
         Ok(ts.filter(|&v| v > 0))
     }
+}
+
+fn parse_group_summary_row(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(GroupSummary, Option<Vec<u8>>)> {
+    let level: i64 = r.get(5)?;
+    let active_status: Option<String> = r.get(10)?;
+    let posting = posting_allowed(active_status.as_deref());
+    let summary = GroupSummary {
+        id: r.get(0)?,
+        server_id: r.get(1)?,
+        server_name: r.get(2)?,
+        name: r.get(3)?,
+        kind: r.get(4)?,
+        level,
+        subscribed: is_group_subscribed(level),
+        unread: r.get(6)?,
+        ticked: 0,
+        active_low: r.get(7)?,
+        active_high: r.get(8)?,
+        active_count: r.get(9)?,
+        active_status,
+        posting,
+        first_seen: r.get(11)?,
+        pos: r.get(12)?,
+        description: r.get(13)?,
+        desc_fetched: r.get(14)?,
+    };
+    Ok((summary, r.get(15)?))
+}
+
+struct RawWire {
+    gid: i64,
+    server_id: i64,
+    server_name: String,
+    server_kind: String,
+    server_state: i64,
+    server_config: String,
+    server_active_fetched: Option<i64>,
+    level: i64,
+    unread: i64,
+    active_low: Option<i64>,
+    active_high: Option<i64>,
+    active_count: Option<i64>,
+    active_seen: Option<i64>,
+    ov_low: Option<i64>,
+    ov_high: i64,
+    highest_modseq: Option<i64>,
+    params: Option<String>,
+    name: String,
+    active_status: Option<String>,
+    kind: i64,
+    topic: Option<i64>,
+    pos: i64,
+    description: Option<String>,
+    desc_fetched: Option<i64>,
+    feed_error: Option<String>,
+    feed_http_status: Option<i64>,
+    feed_last_fetch: Option<i64>,
+    maildir_last_scan: Option<i64>,
+    read_blob: Option<Vec<u8>>,
+    tick_blob: Option<Vec<u8>>,
+    dorm_blob: Option<Vec<u8>>,
+}
+
+fn parse_group_wire_row(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<RawWire> {
+    Ok(RawWire {
+        gid: r.get(0)?,
+        server_id: r.get(1)?,
+        server_name: r.get(2)?,
+        server_kind: r.get(3)?,
+        server_state: r.get(4)?,
+        server_config: r.get(5)?,
+        server_active_fetched: r.get(6)?,
+        level: r.get(7)?,
+        unread: r.get(8)?,
+        active_low: r.get(9)?,
+        active_high: r.get(10)?,
+        active_count: r.get(11)?,
+        active_seen: r.get(12)?,
+        ov_low: r.get(13)?,
+        ov_high: r.get(14)?,
+        highest_modseq: r.get(15)?,
+        params: r.get(16)?,
+        name: r.get(17)?,
+        active_status: r.get(18)?,
+        kind: r.get(19)?,
+        topic: r.get(20)?,
+        pos: r.get(21)?,
+        description: r.get(22)?,
+        desc_fetched: r.get(23)?,
+        feed_error: r.get(24)?,
+        feed_http_status: r.get(25)?,
+        feed_last_fetch: r.get(26)?,
+        maildir_last_scan: r.get(27)?,
+        read_blob: r.get(28)?,
+        tick_blob: r.get(29)?,
+        dorm_blob: r.get(30)?,
+    })
+}
+
+fn finalize_group_wire_row(
+    row: RawWire,
+) -> Result<GroupWireRow, StoreError> {
+    let read_cnt = match row.read_blob {
+        Some(b) => deserialize_bitmap(&b)?.len(),
+        None => 0,
+    };
+    let ticked = match row.tick_blob {
+        Some(b) => deserialize_bitmap(&b)?.len(),
+        None => 0,
+    };
+    let dormant = match row.dorm_blob {
+        Some(b) => deserialize_bitmap(&b)?.len(),
+        None => 0,
+    };
+    let unread_u64 = u64::try_from(row.unread).unwrap_or(0);
+    let local_total = unread_u64.saturating_add(read_cnt);
+    let total = if local_total > 0 {
+        local_total
+    } else {
+        row.active_count
+            .and_then(|c| u64::try_from(c).ok())
+            .unwrap_or(0)
+    };
+    Ok(GroupWireRow {
+        gid: row.gid,
+        server_id: row.server_id,
+        server_name: row.server_name,
+        server_kind: row.server_kind,
+        server_state: row.server_state,
+        server_config: row.server_config,
+        server_active_fetched: row.server_active_fetched,
+        level: row.level,
+        unread: row.unread,
+        ticked,
+        dormant,
+        total,
+        name: row.name,
+        active_status: row.active_status,
+        kind: row.kind,
+        topic: row.topic,
+        pos: row.pos,
+        description: row.description,
+        desc_fetched: row.desc_fetched,
+        ov_low: row.ov_low,
+        ov_high: row.ov_high,
+        active_low: row.active_low,
+        active_high: row.active_high,
+        active_count: row.active_count,
+        active_seen: row.active_seen,
+        highest_modseq: row.highest_modseq,
+        params: row.params,
+        feed_error: row.feed_error,
+        feed_http_status: row.feed_http_status,
+        feed_last_fetch: row.feed_last_fetch,
+        maildir_last_scan: row.maildir_last_scan,
+    })
 }

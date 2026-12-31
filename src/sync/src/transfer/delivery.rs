@@ -93,37 +93,45 @@ async fn load_transfer_source_items(
     .map_err(|e| SyncError::Task(e.to_string()))?
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "same-IMAP fast-path attach context"
-)]
-async fn attach_same_imap_article(
-    ctx: &TransferContext,
+struct SameImapAttachSpec<'a> {
     src_gid: GroupId,
     src_epoch: Epoch,
     src_num: u32,
-    dst_meta: &GroupViewMeta,
+    dst_meta: &'a GroupViewMeta,
     aid: Aid,
     marks: ArticleTransferMarks,
     sflags: i64,
     is_move: bool,
     crosspost: bool,
+}
+
+async fn attach_same_imap_article(
+    ctx: &TransferContext,
+    spec: &SameImapAttachSpec<'_>,
 ) -> Result<nnus_store::AttachArticleResult, SyncError> {
-    let op_kind = if is_move {
+    let op_kind = if spec.is_move {
         OplogOp::Move
     } else {
         OplogOp::Copy
     };
     let arg = serde_json::json!(OplogTransferArg {
-        dst_group: dst_meta.group_name.clone(),
-        dst_gid: Some(dst_meta.group_id.get()),
-        aid: Some(aid.get()),
+        dst_group: spec.dst_meta.group_name.clone(),
+        dst_gid: Some(spec.dst_meta.group_id.get()),
+        aid: Some(spec.aid.get()),
         append: false,
-        flags: marks_to_oplog_flag_str(marks),
+        flags: marks_to_oplog_flag_str(spec.marks),
     })
     .to_string();
     let w = ctx.writer.clone();
-    let dst_gid = dst_meta.group_id;
+    let dst_gid = spec.dst_meta.group_id;
+    let src_gid = spec.src_gid;
+    let src_epoch = spec.src_epoch;
+    let src_num = spec.src_num;
+    let aid = spec.aid;
+    let marks = spec.marks;
+    let sflags = spec.sflags;
+    let is_move = spec.is_move;
+    let crosspost = spec.crosspost;
     tokio::task::spawn_blocking(move || {
         w.attach_article_to_group(AttachArticleRequest {
             group_id: dst_gid,
@@ -160,22 +168,28 @@ struct PreparedCrossDelivery {
     extra_oplog: Option<NewOplogEntry>,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "cross-backend durable delivery context"
-)]
-async fn deliver_and_attach_cross_backend(
-    ctx: &TransferContext,
-    dst_meta: &GroupViewMeta,
+struct CrossBackendDeliverSpec<'a> {
+    dst_meta: &'a GroupViewMeta,
     use_managed_md: bool,
     aid: Aid,
     marks: ArticleTransferMarks,
     sflags: i64,
     crosspost: bool,
     raw: Vec<u8>,
+}
+
+async fn deliver_and_attach_cross_backend(
+    ctx: &TransferContext,
+    spec: CrossBackendDeliverSpec<'_>,
 ) -> Result<nnus_store::AttachArticleResult, SyncError> {
     let ctx_c = ctx.clone();
-    let dst_meta_c = dst_meta.clone();
+    let dst_meta_c = spec.dst_meta.clone();
+    let use_managed_md = spec.use_managed_md;
+    let aid = spec.aid;
+    let marks = spec.marks;
+    let sflags = spec.sflags;
+    let crosspost = spec.crosspost;
+    let raw = spec.raw;
     tokio::task::spawn_blocking(move || -> Result<_, SyncError> {
         let _pack_guard = match dst_meta_c.server_kind.as_str() {
             "local" if !use_managed_md => {
@@ -314,13 +328,15 @@ fn persist_raw_for_transfer(
         write_body_to_pack(
             &ctx.writer,
             r,
-            Pool::Persistent,
-            &ctx.persistent_dir,
-            aid,
-            raw,
-            ArticleState::Persistent,
-            Some(body_h),
-            mime_class,
+            &PackWriteSpec {
+                pool: Pool::Persistent,
+                pool_dir: &ctx.persistent_dir,
+                aid,
+                raw,
+                state: ArticleState::Persistent,
+                body_h: Some(body_h),
+                mime_class,
+            },
         )
     })
 }
@@ -467,8 +483,18 @@ pub(super) async fn execute_article_transfer(
         let sflags = marks_to_sflags(marks);
         let attached = if same_imap_server {
             attach_same_imap_article(
-                ctx, src_gid, src_epoch, src_num, &dst_meta, aid,
-                marks, sflags, is_move, crosspost,
+                ctx,
+                &SameImapAttachSpec {
+                    src_gid,
+                    src_epoch,
+                    src_num,
+                    dst_meta: &dst_meta,
+                    aid,
+                    marks,
+                    sflags,
+                    is_move,
+                    crosspost,
+                },
             )
             .await?
         } else {
@@ -477,13 +503,15 @@ pub(super) async fn execute_article_transfer(
                     .await?;
             deliver_and_attach_cross_backend(
                 ctx,
-                &dst_meta,
-                use_managed_md,
-                aid,
-                marks,
-                sflags,
-                crosspost,
-                raw,
+                CrossBackendDeliverSpec {
+                    dst_meta: &dst_meta,
+                    use_managed_md,
+                    aid,
+                    marks,
+                    sflags,
+                    crosspost,
+                    raw,
+                },
             )
             .await?
         };
@@ -572,18 +600,28 @@ pub(super) fn deliver_to_external_maildir_group(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct PackWriteSpec<'a> {
+    pub(super) pool: Pool,
+    pub(super) pool_dir: &'a Path,
+    pub(super) aid: Aid,
+    pub(super) raw: &'a [u8],
+    pub(super) state: ArticleState,
+    pub(super) body_h: Option<[u8; 16]>,
+    pub(super) mime_class: Option<i64>,
+}
+
 pub(super) fn write_body_to_pack(
     store_writer: &StoreWriter,
     reader: &StoreReader,
-    pool: Pool,
-    pool_dir: &Path,
-    aid: Aid,
-    raw: &[u8],
-    state: ArticleState,
-    body_h: Option<[u8; 16]>,
-    mime_class: Option<i64>,
+    spec: &PackWriteSpec<'_>,
 ) -> Result<AttachPackUpdate, SyncError> {
+    let pool = spec.pool;
+    let pool_dir = spec.pool_dir;
+    let aid = spec.aid;
+    let raw = spec.raw;
+    let state = spec.state;
+    let body_h = spec.body_h;
+    let mime_class = spec.mime_class;
     let now_secs = now_unix_secs();
     let generation = if pool == Pool::Persistent { 0 } else { 1 };
     let target_limit = match pool {

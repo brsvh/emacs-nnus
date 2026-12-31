@@ -112,10 +112,24 @@ pub async fn download_imap_article(
     })
 }
 
-/// Batch-download uncached IMAP bodies for `aids` inside `group_id`
-/// via `BODY.PEEK[]`, flushing compressed frames into `.nnpk`
-/// `Pool::Cache` with `fdatasync` before committing `loc` and
-/// `body_h` into SQLite.
+/// Target mailbox, article set, and cache directory for
+/// [`fetch_imap_bodies`].
+#[derive(Debug)]
+pub struct ImapBodyFetchRequest<'a> {
+    /// Target mailbox group identifier (`group_info.id`).
+    pub group_id: GroupId,
+    /// Remote IMAP mailbox name (`EXAMINE`).
+    pub mailbox: &'a str,
+    /// Candidate article identifiers to download when uncached.
+    pub aids: &'a [Aid],
+    /// Local `.nnpk` cache pack directory.
+    pub cache_dir: &'a Path,
+}
+
+/// Batch-download uncached IMAP bodies for `req.aids` inside
+/// `req.group_id` via `BODY.PEEK[]`, flushing compressed frames
+/// into `.nnpk` `Pool::Cache` with `fdatasync` before committing
+/// `loc` and `body_h` into SQLite.
 ///
 /// # Cancellation
 ///
@@ -126,20 +140,17 @@ pub async fn download_imap_article(
 /// # Errors
 ///
 /// Returns [`SyncError`] on network, packfile, or store failure.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "batch IMAP body download context"
-)]
 pub async fn fetch_imap_bodies(
     writer: &StoreWriter,
     readers: &StoreReaderPool,
     resolved: &ResolvedImapServer,
     pool: Option<&ImapPool>,
-    group_id: GroupId,
-    mailbox: &str,
-    aids: &[Aid],
-    cache_dir: &Path,
+    req: &ImapBodyFetchRequest<'_>,
 ) -> Result<BodyFetchReport, SyncError> {
+    let group_id = req.group_id;
+    let mailbox = req.mailbox;
+    let aids = req.aids;
+    let cache_dir = req.cache_dir;
     let started = Instant::now();
     let rp = readers.clone();
     let aids_owned = aids.to_vec();

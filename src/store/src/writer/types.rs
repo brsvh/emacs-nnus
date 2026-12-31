@@ -599,51 +599,61 @@ pub struct FeedPollCommitResult {
     pub affected_aids: Vec<Aid>,
 }
 
+/// Decoded 9-column RFC 3977 overview fields passed to
+/// [`OverviewRow::from_fields`].
+#[derive(Debug, Clone)]
+pub struct OverviewFields<'a> {
+    /// Owning group or mailbox name.
+    pub group_name: &'a str,
+    /// Group-scoped article number.
+    pub num: u32,
+    /// Decoded UTF-8 subject line.
+    pub subject: String,
+    /// Decoded UTF-8 author (`From`) line.
+    pub author: String,
+    /// Raw RFC 2822 `Date` header value.
+    pub date_raw: &'a str,
+    /// Raw `Message-ID` header value.
+    pub mid_raw: &'a str,
+    /// Raw `References` header value.
+    pub refs_raw: &'a str,
+    /// Optional raw article byte length.
+    pub bytes: Option<i64>,
+    /// Optional article line count.
+    pub lines: Option<i64>,
+}
+
 impl OverviewRow {
     /// Build an [`OverviewRow`] directly from decoded header fields.
     #[must_use]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors the 9-column RFC 3977 overview row"
-    )]
-    pub fn from_fields(
-        group_name: &str,
-        num: u32,
-        subject: String,
-        author: String,
-        date_raw: &str,
-        mid_raw: &str,
-        refs_raw: &str,
-        bytes: Option<i64>,
-        lines: Option<i64>,
-    ) -> Option<Self> {
-        let group = group_name.trim();
-        let norm_mid = normalize_mid(mid_raw);
+    pub fn from_fields(fields: OverviewFields<'_>) -> Option<Self> {
+        let group = fields.group_name.trim();
+        let norm_mid = normalize_mid(fields.mid_raw);
         if group.is_empty() || norm_mid.is_empty() {
             return None;
         }
         let m_hash = mid_hash(norm_mid);
-        let parsed_refs = parse_refs_tokens(refs_raw, m_hash);
+        let parsed_refs = parse_refs_tokens(fields.refs_raw, m_hash);
         let s_hash = if parsed_refs.blob.is_none() {
-            subj_hash(&subject)
+            subj_hash(&fields.subject)
         } else {
             None
         };
 
         Some(Self {
             group_name: group.to_owned(),
-            artnum: num,
-            subject,
-            author,
-            date: parse_rfc2822_timestamp(date_raw),
+            artnum: fields.num,
+            subject: fields.subject,
+            author: fields.author,
+            date: parse_rfc2822_timestamp(fields.date_raw),
             mid: norm_mid.to_owned(),
             mid_h: m_hash,
             refs: parsed_refs.blob,
             ref_mids: parsed_refs.mids,
             refs_malformed: parsed_refs.malformed,
             subj_h: s_hash,
-            bytes,
-            lines,
+            bytes: fields.bytes,
+            lines: fields.lines,
             sflags: 0,
         })
     }
@@ -666,10 +676,17 @@ pub fn parse_overview_tsv_line(line: &str) -> Option<OverviewRow> {
     let lines =
         fields.next().and_then(|s| s.trim().parse::<i64>().ok());
 
-    OverviewRow::from_fields(
-        group, num, subject, author, date_raw, mid_raw, refs_raw,
-        bytes, lines,
-    )
+    OverviewRow::from_fields(OverviewFields {
+        group_name: group,
+        num,
+        subject,
+        author,
+        date_raw,
+        mid_raw,
+        refs_raw,
+        bytes,
+        lines,
+    })
 }
 
 /// Persist `group_info.description` and `desc_fetched` in a single

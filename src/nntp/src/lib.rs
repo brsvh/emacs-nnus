@@ -37,7 +37,7 @@
 //! use nnus_nntp::{NntpClient, ReadOnly};
 //!
 //! let mut client: NntpClient<ReadOnly> =
-//!     NntpClient::new_readonly("127.0.0.1:1119");
+//!     NntpClient::new_readonly("127.0.0.1:119");
 //! let _ = client.post(b"From: a@b\r\n\r\nhello\r\n");
 //! ```
 //!
@@ -362,8 +362,8 @@ mod tests {
             "COMPRESS DEFLATE",
             "QUIT",
         ];
-        let client = NntpClient::new_readonly("127.0.0.1:1119");
-        assert_eq!(client.endpoint(), "127.0.0.1:1119");
+        let client = NntpClient::new_readonly("127.0.0.1:119");
+        assert_eq!(client.endpoint(), "127.0.0.1:119");
         for cmd in allowed {
             assert!(
                 client.check_command(cmd).is_ok(),

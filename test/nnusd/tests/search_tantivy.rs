@@ -25,8 +25,8 @@ use nnus_core::Aid;
 use nnus_mime::classify_raw;
 use nnus_pack::{PackWriter, Pool, RecordKind};
 use nnus_store::{
-    FetchedBodyUpdate, GroupKind, MarkOp, OverviewRow,
-    PackMetaUpdate, StoreReader, StoreWriter,
+    FetchedBodyUpdate, GroupKind, MarkOp, OverviewFields,
+    OverviewRow, PackMetaUpdate, StoreReader, StoreWriter,
 };
 use nnus_test_support::harness::{
     RpcClient, TestDaemon, find_bin, secure_temp_dir,
@@ -68,62 +68,64 @@ fn seed_search_corpus(dir: &Path) -> Result<SeededCorpus, String> {
         .map_err(|e| e.to_string())?;
 
     let rows: Vec<OverviewRow> = [
-        OverviewRow::from_fields(
-            "comp.search.rust",
-            1,
-            "Patch json_parse_buffer optimization".to_owned(),
-            "Alice <alice@gnu.org>".to_owned(),
-            "Mon, 12 Jan 2026 10:00:00 +0000",
-            "<s1@lab.org>",
-            "",
-            Some(420),
-            Some(14),
-        ),
-        OverviewRow::from_fields(
-            "comp.search.rust",
-            2,
-            "Re: Patch json_parse_buffer optimization".to_owned(),
-            "Bob <bob@gnu.org>".to_owned(),
-            "Mon, 12 Jan 2026 12:00:00 +0000",
-            "<s2@lab.org>",
-            "<s1@lab.org>",
-            Some(250),
-            Some(8),
-        ),
-        OverviewRow::from_fields(
-            "comp.search.cjk",
-            1,
-            "中文全文搜索与主题归档".to_owned(),
-            "Wei <wei@example.org>".to_owned(),
-            "Tue, 13 Jan 2026 09:00:00 +0000",
-            "<s3@lab.org>",
-            "",
-            Some(260),
-            Some(7),
-        ),
+        OverviewRow::from_fields(OverviewFields {
+            group_name: "comp.search.rust",
+            num: 1,
+            subject: "Patch json_parse_buffer optimization"
+                .to_owned(),
+            author: "Alice <alice@gnu.org>".to_owned(),
+            date_raw: "Mon, 12 Jan 2026 10:00:00 +0000",
+            mid_raw: "<s1@lab.org>",
+            refs_raw: "",
+            bytes: Some(420),
+            lines: Some(14),
+        }),
+        OverviewRow::from_fields(OverviewFields {
+            group_name: "comp.search.rust",
+            num: 2,
+            subject: "Re: Patch json_parse_buffer optimization"
+                .to_owned(),
+            author: "Bob <bob@gnu.org>".to_owned(),
+            date_raw: "Mon, 12 Jan 2026 12:00:00 +0000",
+            mid_raw: "<s2@lab.org>",
+            refs_raw: "<s1@lab.org>",
+            bytes: Some(250),
+            lines: Some(8),
+        }),
+        OverviewRow::from_fields(OverviewFields {
+            group_name: "comp.search.cjk",
+            num: 1,
+            subject: "中文全文搜索与主题归档".to_owned(),
+            author: "Wei <wei@example.org>".to_owned(),
+            date_raw: "Tue, 13 Jan 2026 09:00:00 +0000",
+            mid_raw: "<s3@lab.org>",
+            refs_raw: "",
+            bytes: Some(260),
+            lines: Some(7),
+        }),
         // Crossposted article in g1 and g2.
-        OverviewRow::from_fields(
-            "comp.search.rust",
-            3,
-            "Crosspost allocator RFC".to_owned(),
-            "Carol <carol@example.org>".to_owned(),
-            "Wed, 14 Jan 2026 08:00:00 +0000",
-            "<s4@lab.org>",
-            "",
-            Some(300),
-            Some(9),
-        ),
-        OverviewRow::from_fields(
-            "comp.search.cjk",
-            2,
-            "Crosspost allocator RFC".to_owned(),
-            "Carol <carol@example.org>".to_owned(),
-            "Wed, 14 Jan 2026 08:00:00 +0000",
-            "<s4@lab.org>",
-            "",
-            Some(300),
-            Some(9),
-        ),
+        OverviewRow::from_fields(OverviewFields {
+            group_name: "comp.search.rust",
+            num: 3,
+            subject: "Crosspost allocator RFC".to_owned(),
+            author: "Carol <carol@example.org>".to_owned(),
+            date_raw: "Wed, 14 Jan 2026 08:00:00 +0000",
+            mid_raw: "<s4@lab.org>",
+            refs_raw: "",
+            bytes: Some(300),
+            lines: Some(9),
+        }),
+        OverviewRow::from_fields(OverviewFields {
+            group_name: "comp.search.cjk",
+            num: 2,
+            subject: "Crosspost allocator RFC".to_owned(),
+            author: "Carol <carol@example.org>".to_owned(),
+            date_raw: "Wed, 14 Jan 2026 08:00:00 +0000",
+            mid_raw: "<s4@lab.org>",
+            refs_raw: "",
+            bytes: Some(300),
+            lines: Some(9),
+        }),
     ]
     .into_iter()
     .flatten()

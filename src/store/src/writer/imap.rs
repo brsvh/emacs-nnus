@@ -32,43 +32,35 @@
 //!   re-discovered messages to their existing `article.loc` without
 //!   re-downloading bodies.
 
+mod apply;
+mod marks;
+
 use std::collections::{HashMap, HashSet};
 
 use nnus_core::{Aid, Epoch, GroupId, ServerId};
-use roaring::RoaringBitmap;
-use rusqlite::{OptionalExtension, Transaction};
+use rusqlite::OptionalExtension;
 use serde::Serialize;
 
+use self::apply::{
+    ImapApplyCtx, apply_imap_flag_updates, apply_imap_new_messages,
+    apply_imap_vanished,
+};
+use self::marks::{
+    ArchivedEpochMarks, ImapMarkBuffers, merge_json_params,
+};
 use super::StoreWriter;
 use super::cmd::WriteCmd;
 use super::engine::WriterEngine;
 use super::marks_global::{
-    alloc_seq, enqueue_group_reindex_in_tx, next_index_seq_in_tx,
-    recalc_global_marks_in_tx, write_group_mark_bitmap,
-    write_sync_range_bitmap,
+    enqueue_group_reindex_in_tx, next_index_seq_in_tx,
+    recalc_global_marks_in_tx, write_sync_range_bitmap,
 };
 use crate::StoreError;
-use crate::hash::mid_hash;
-use crate::marks::{
-    ArticleMark, SyncRange, deserialize_bitmap, serialize_bitmap,
-};
+use crate::marks::{ArticleMark, SyncRange, serialize_bitmap};
 use crate::recovery::{
     compute_group_unread, load_group_mark_bitmap,
     load_sync_range_bitmap,
 };
-use crate::state::{
-    ArticleState, XFLAG_FORGOTTEN, XFLAG_REMOTE_ABSENT,
-};
-
-const IMAP_BIT_SEEN: i64 = 1 << 0;
-const IMAP_BIT_ANSWERED: i64 = 1 << 1;
-const IMAP_BIT_FLAGGED: i64 = 1 << 2;
-
-const SFLAG_MARK_MAP: [(i64, ArticleMark); 3] = [
-    (IMAP_BIT_SEEN, ArticleMark::Read),
-    (IMAP_BIT_ANSWERED, ArticleMark::Replied),
-    (IMAP_BIT_FLAGGED, ArticleMark::Ticked),
-];
 
 /// Newly discovered IMAP message header ready for batched SQLite
 /// commit.
@@ -256,233 +248,6 @@ impl StoreWriter {
     }
 }
 
-struct ImapMarkBuffers {
-    maps: [(i64, RoaringBitmap, bool); 10],
-}
-
-impl ImapMarkBuffers {
-    fn load(
-        tx: &Transaction<'_>,
-        group_id: i64,
-    ) -> Result<Self, StoreError> {
-        let mut maps: [(i64, RoaringBitmap, bool); 10] =
-            std::array::from_fn(|_| (0, RoaringBitmap::new(), false));
-        for kind in ArticleMark::ALL {
-            let (_, ver, bm) =
-                load_group_mark_bitmap(tx, group_id, kind)?;
-            maps[kind as usize] = (ver, bm, false);
-        }
-        Ok(Self { maps })
-    }
-
-    fn set(&mut self, kind: ArticleMark, uid: u32) {
-        let entry = &mut self.maps[kind as usize];
-        if entry.1.insert(uid) {
-            entry.2 = true;
-        }
-    }
-
-    fn clear(&mut self, kind: ArticleMark, uid: u32) {
-        let entry = &mut self.maps[kind as usize];
-        if entry.1.remove(uid) {
-            entry.2 = true;
-        }
-    }
-
-    fn clear_all(&mut self, uid: u32) {
-        for kind in ArticleMark::ALL {
-            self.clear(kind, uid);
-        }
-    }
-
-    fn flush(
-        &mut self,
-        tx: &Transaction<'_>,
-        group_id: i64,
-        epoch: i64,
-    ) -> Result<(), StoreError> {
-        for kind in ArticleMark::ALL {
-            let (ver, bm, dirty) = &mut self.maps[kind as usize];
-            if *dirty {
-                *ver += 1;
-                write_group_mark_bitmap(
-                    tx, group_id, kind, epoch, *ver, bm,
-                )?;
-                *dirty = false;
-            }
-        }
-        Ok(())
-    }
-}
-
-struct ArchivedEpochMarks {
-    old_aid_to_uid: HashMap<i64, (u32, i64)>,
-    bitmaps: [RoaringBitmap; 10],
-}
-
-impl ArchivedEpochMarks {
-    fn load_if_present(
-        tx: &Transaction<'_>,
-        group_id: i64,
-        active_epoch: i64,
-    ) -> Result<Option<Self>, StoreError> {
-        let mut bitmaps: [RoaringBitmap; 10] =
-            std::array::from_fn(|_| RoaringBitmap::new());
-        let mut old_epoch_opt: Option<i64> = None;
-        {
-            let mut stmt = tx.prepare_cached(concat!(
-                "SELECT kind, epoch, bitmap FROM mark ",
-                "WHERE grp = ?1 AND kind >= 100 AND kind < 110 ",
-                "  AND epoch <> ?2"
-            ))?;
-            let mut rows = stmt.query((group_id, active_epoch))?;
-            while let Some(r) = rows.next()? {
-                let kind_i64: i64 = r.get(0)?;
-                let ep: i64 = r.get(1)?;
-                let blob: Vec<u8> = r.get(2)?;
-                let idx = usize::try_from(kind_i64 - 100).ok();
-                if let Some(i) = idx
-                    && i < 10
-                {
-                    old_epoch_opt = Some(ep);
-                    bitmaps[i] = deserialize_bitmap(&blob)?;
-                }
-            }
-        }
-        let Some(old_ep) = old_epoch_opt else {
-            return Ok(None);
-        };
-        let mut old_aid_to_uid = HashMap::new();
-        {
-            let mut stmt = tx.prepare_cached(concat!(
-                "SELECT aid, artnum, sflags FROM group_article ",
-                "WHERE grp = ?1 AND epoch = ?2"
-            ))?;
-            let mut rows = stmt.query((group_id, old_ep))?;
-            while let Some(r) = rows.next()? {
-                let aid: i64 = r.get(0)?;
-                let artnum: i64 = r.get(1)?;
-                let sflags: i64 = r.get(2)?;
-                if let Ok(uid) = u32::try_from(artnum) {
-                    old_aid_to_uid.insert(aid, (uid, sflags));
-                }
-            }
-        }
-        Ok(Some(Self {
-            old_aid_to_uid,
-            bitmaps,
-        }))
-    }
-}
-
-fn apply_initial_sflags(
-    marks: &mut ImapMarkBuffers,
-    uid: u32,
-    sflags: i64,
-) {
-    for (bit, kind) in SFLAG_MARK_MAP {
-        if (sflags & bit) != 0 {
-            marks.set(kind, uid);
-        }
-    }
-}
-
-fn apply_sflag_delta(
-    marks: &mut ImapMarkBuffers,
-    uid: u32,
-    old_sflags: i64,
-    new_sflags: i64,
-) -> bool {
-    let diff = old_sflags ^ new_sflags;
-    if diff == 0 {
-        return false;
-    }
-    let mut changed = false;
-    for (bit, kind) in SFLAG_MARK_MAP {
-        if (diff & bit) != 0 {
-            if (new_sflags & bit) != 0 {
-                marks.set(kind, uid);
-            } else {
-                marks.clear(kind, uid);
-            }
-            changed = true;
-        }
-    }
-    changed
-}
-
-fn extra_gm_msgid(extra: Option<&str>) -> Option<u64> {
-    let raw = extra?;
-    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
-    val.get("gm_msgid").and_then(serde_json::Value::as_u64)
-}
-
-fn replace_keywords_in_tx(
-    tx: &Transaction<'_>,
-    server_id: i64,
-    group_id: i64,
-    epoch: i64,
-    uid: u32,
-    keywords: &[String],
-    kw_cache: &mut HashMap<String, i64>,
-) -> Result<(), StoreError> {
-    let mut del = tx.prepare_cached(concat!(
-        "DELETE FROM group_article_kw ",
-        "WHERE grp = ?1 AND epoch = ?2 AND artnum = ?3"
-    ))?;
-    del.execute((group_id, epoch, i64::from(uid)))?;
-    if keywords.is_empty() {
-        return Ok(());
-    }
-
-    let mut sel_kw = tx.prepare_cached(concat!(
-        "SELECT id FROM keyword ",
-        "WHERE server = ?1 AND name = ?2"
-    ))?;
-    let mut ins_kw = tx.prepare_cached(concat!(
-        "INSERT OR IGNORE INTO keyword(server, name) ",
-        "VALUES (?1, ?2)"
-    ))?;
-    let mut ins_link = tx.prepare_cached(concat!(
-        "INSERT OR IGNORE INTO group_article_kw(",
-        "grp, epoch, artnum, kw",
-        ") VALUES (?1, ?2, ?3, ?4)"
-    ))?;
-
-    for raw_kw in keywords {
-        let kw = raw_kw.trim();
-        if kw.is_empty() {
-            continue;
-        }
-        let kw_id = if let Some(&id) = kw_cache.get(kw) {
-            id
-        } else {
-            ins_kw.execute((server_id, kw))?;
-            let id: i64 =
-                sel_kw.query_row((server_id, kw), |r| r.get(0))?;
-            kw_cache.insert(kw.to_owned(), id);
-            id
-        };
-        ins_link.execute((group_id, epoch, i64::from(uid), kw_id))?;
-    }
-    Ok(())
-}
-
-fn merge_json_params(
-    existing: Option<&str>,
-    key: &str,
-    value: serde_json::Value,
-) -> String {
-    let mut map = existing
-        .and_then(|s| {
-            serde_json::from_str::<serde_json::Value>(s).ok()
-        })
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
-    map.insert(key.to_owned(), value);
-    serde_json::Value::Object(map).to_string()
-}
-
 impl WriterEngine {
     pub(super) fn update_imap_mailbox_params(
         &mut self,
@@ -572,7 +337,6 @@ impl WriterEngine {
         }
 
         if old_epoch != 0 {
-            // Archive active mark bitmaps under kind = 100 + kind.
             for kind in ArticleMark::ALL {
                 let (ep, ver, bm) =
                     load_group_mark_bitmap(&tx, group.get(), kind)?;
@@ -711,9 +475,8 @@ impl WriterEngine {
             ..ImapSyncBatchResult::default()
         };
 
-        apply_imap_new_messages(
-            &tx,
-            ImapNewCtx {
+        {
+            let mut ctx = ImapApplyCtx {
                 server_id: srv_id,
                 group_id: batch.group_id.get(),
                 epoch: active_epoch,
@@ -727,33 +490,19 @@ impl WriterEngine {
                 kw_cache: &mut kw_cache,
                 affected_aids: &mut affected_aids,
                 res: &mut res,
-            },
-            &batch.new_messages,
-        )?;
-
-        apply_imap_flag_updates(
-            &tx,
-            srv_id,
-            batch.group_id.get(),
-            active_epoch,
-            &batch.flag_updates,
-            &mut marks,
-            &mut kw_cache,
-            &mut affected_aids,
-            &mut res,
-        )?;
-
-        apply_imap_vanished(
-            &tx,
-            batch.group_id.get(),
-            active_epoch,
-            &batch.vanished_uids,
-            &mut marks,
-            &mut ov_bm,
-            &mut ov_dirty,
-            &mut affected_aids,
-            &mut res,
-        )?;
+            };
+            apply_imap_new_messages(
+                &tx,
+                &mut ctx,
+                &batch.new_messages,
+            )?;
+            apply_imap_flag_updates(
+                &tx,
+                &mut ctx,
+                &batch.flag_updates,
+            )?;
+            apply_imap_vanished(&tx, &mut ctx, &batch.vanished_uids)?;
+        }
 
         marks.flush(&tx, batch.group_id.get(), active_epoch)?;
         if ov_dirty {
@@ -866,385 +615,13 @@ impl WriterEngine {
     }
 }
 
-struct ImapNewCtx<'a> {
-    server_id: i64,
-    group_id: i64,
-    epoch: i64,
-    now: i64,
-    next_aid: &'a mut i64,
-    next_iq: &'a mut i64,
-    marks: &'a mut ImapMarkBuffers,
-    ov_bm: &'a mut RoaringBitmap,
-    ov_dirty: &'a mut bool,
-    archived: Option<&'a ArchivedEpochMarks>,
-    kw_cache: &'a mut HashMap<String, i64>,
-    affected_aids: &'a mut HashSet<i64>,
-    res: &'a mut ImapSyncBatchResult,
-}
-
-fn apply_imap_new_messages(
-    tx: &Transaction<'_>,
-    ctx: ImapNewCtx<'_>,
-    messages: &[ImapNewMessage],
-) -> Result<(), StoreError> {
-    if messages.is_empty() {
-        return Ok(());
-    }
-    let mut sel_art = tx.prepare_cached(concat!(
-        "SELECT id, state, xflags, loc, extra FROM article ",
-        "WHERE mid_h = ?1 AND mid = ?2 LIMIT 1"
-    ))?;
-    let mut ins_art = tx.prepare_cached(concat!(
-        "INSERT INTO article(",
-        "id, mid_h, state, xflags, thread_flags, date, arrived, ",
-        "root, bytes, subj_h, mid, subject, author, refs, extra",
-        ") VALUES (",
-        "?1, ?2, ?3, 0, ?4, ?5, ?6, ?1, ?7, ?8, ?9, ?10, ?11, ",
-        "?12, ?13",
-        ")"
-    ))?;
-    let mut upg_art = tx.prepare_cached(concat!(
-        "UPDATE article SET ",
-        "state = CASE WHEN state < ?1 THEN ?1 ELSE state END, ",
-        "xflags = xflags & ?2, ",
-        "thread_flags = thread_flags | ?3, ",
-        "date = COALESCE(?4, date), ",
-        "arrived = COALESCE(arrived, ?5), ",
-        "bytes = COALESCE(?6, bytes), ",
-        "subj_h = COALESCE(?7, subj_h), ",
-        "subject = COALESCE(?8, subject), ",
-        "author = COALESCE(?9, author), ",
-        "refs = COALESCE(?10, refs), ",
-        "extra = COALESCE(?11, extra) ",
-        "WHERE id = ?12"
-    ))?;
-    let mut sel_ga = tx.prepare_cached(concat!(
-        "SELECT aid, sflags FROM group_article ",
-        "WHERE grp = ?1 AND epoch = ?2 AND artnum = ?3"
-    ))?;
-    let mut ins_ga = tx.prepare_cached(concat!(
-        "INSERT INTO group_article(",
-        "grp, epoch, artnum, aid, sflags, modseq",
-        ") VALUES (?1, ?2, ?3, ?4, ?5, ?6) ",
-        "ON CONFLICT(grp, epoch, artnum) DO UPDATE SET ",
-        "sflags = excluded.sflags, ",
-        "modseq = COALESCE(excluded.modseq, group_article.modseq)"
-    ))?;
-    let mut ins_iq = tx.prepare_cached(concat!(
-        "INSERT INTO index_queue(seq, aid, op) ",
-        "VALUES (?1, ?2, 1)"
-    ))?;
-
-    let overview_st = ArticleState::Overview.as_i64();
-    let fetched_st = ArticleState::Fetched.as_i64();
-    let clr_flags = !(XFLAG_FORGOTTEN | XFLAG_REMOTE_ABSENT);
-
-    struct ExistingArticle {
-        id: i64,
-        state: i64,
-        xflags: i64,
-        loc: Option<i64>,
-        extra: Option<String>,
-    }
-
-    for msg in messages {
-        let mut eff_mid = msg.mid.clone();
-        let mut eff_mid_h = msg.mid_h;
-        let existing = sel_art
-            .query_row((eff_mid_h, &eff_mid), |r| {
-                Ok(ExistingArticle {
-                    id: r.get(0)?,
-                    state: r.get(1)?,
-                    xflags: r.get(2)?,
-                    loc: r.get(3)?,
-                    extra: r.get(4)?,
-                })
-            })
-            .optional()?;
-
-        // Disambiguate two distinct Gmail messages sharing a broken
-        // duplicate RFC Message-ID via their distinct X-GM-MSGID.
-        let resolved_existing = match existing {
-            Some(row) => {
-                if let Some(in_gm) = msg.gm_msgid
-                    && let Some(ex_gm) =
-                        extra_gm_msgid(row.extra.as_deref())
-                    && ex_gm != in_gm
-                {
-                    eff_mid =
-                        format!("gm-{in_gm}@gmail.nnus.invalid");
-                    eff_mid_h = mid_hash(&eff_mid);
-                    sel_art
-                        .query_row((eff_mid_h, &eff_mid), |r| {
-                            Ok(ExistingArticle {
-                                id: r.get(0)?,
-                                state: r.get(1)?,
-                                xflags: r.get(2)?,
-                                loc: r.get(3)?,
-                                extra: r.get(4)?,
-                            })
-                        })
-                        .optional()?
-                } else {
-                    Some(row)
-                }
-            }
-            None => None,
-        };
-
-        let malformed_bit: i64 =
-            if msg.refs_malformed { 1 << 3 } else { 0 };
-        let arrived = msg.arrived.or(Some(ctx.now));
-
-        let aid = match resolved_existing {
-            Some(ExistingArticle {
-                id,
-                state: st,
-                xflags,
-                loc,
-                extra: existing_extra,
-            }) => {
-                ctx.res.rematched_articles += 1;
-                if st >= fetched_st && loc.is_some() {
-                    ctx.res.bodies_reused += 1;
-                }
-                let needs_upgrade = st < overview_st
-                    || (xflags & XFLAG_FORGOTTEN) != 0
-                    || (existing_extra.is_none()
-                        && msg.extra.is_some());
-                if needs_upgrade {
-                    upg_art.execute((
-                        overview_st,
-                        clr_flags,
-                        malformed_bit,
-                        msg.date,
-                        arrived,
-                        msg.bytes,
-                        msg.subj_h,
-                        &msg.subject,
-                        &msg.author,
-                        msg.refs.as_deref(),
-                        msg.extra.as_deref(),
-                        id,
-                    ))?;
-                    ins_iq.execute((alloc_seq(ctx.next_iq), id))?;
-                    ctx.res.added_aids.push(Aid::new(id));
-                }
-                id
-            }
-            None => {
-                let id = *ctx.next_aid;
-                if u32::try_from(id).is_err() {
-                    return Err(StoreError::InvalidInput(format!(
-                        "aid {id} exceeds u32::MAX"
-                    )));
-                }
-                *ctx.next_aid += 1;
-                ins_art.execute((
-                    id,
-                    eff_mid_h,
-                    overview_st,
-                    malformed_bit,
-                    msg.date,
-                    arrived,
-                    msg.bytes,
-                    msg.subj_h,
-                    &eff_mid,
-                    &msg.subject,
-                    &msg.author,
-                    msg.refs.as_deref(),
-                    msg.extra.as_deref(),
-                ))?;
-                ins_iq.execute((alloc_seq(ctx.next_iq), id))?;
-                ctx.res.added_aids.push(Aid::new(id));
-                id
-            }
-        };
-
-        let prev_ga: Option<(i64, i64)> = sel_ga
-            .query_row(
-                (ctx.group_id, ctx.epoch, i64::from(msg.uid)),
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let modseq_i64 =
-            msg.modseq.and_then(|v| i64::try_from(v).ok());
-        ins_ga.execute((
-            ctx.group_id,
-            ctx.epoch,
-            i64::from(msg.uid),
-            aid,
-            msg.sflags,
-            modseq_i64,
-        ))?;
-
-        match prev_ga {
-            Some((_, old_sflags)) => {
-                if apply_sflag_delta(
-                    ctx.marks, msg.uid, old_sflags, msg.sflags,
-                ) {
-                    ctx.affected_aids.insert(aid);
-                }
-            }
-            None => {
-                ctx.res.added += 1;
-                if let Some(arch) = ctx.archived
-                    && let Some(&(old_uid, old_sflags)) =
-                        arch.old_aid_to_uid.get(&aid)
-                {
-                    for kind in ArticleMark::ALL {
-                        if arch.bitmaps[kind as usize]
-                            .contains(old_uid)
-                        {
-                            ctx.marks.set(kind, msg.uid);
-                        }
-                    }
-                    apply_sflag_delta(
-                        ctx.marks, msg.uid, old_sflags, msg.sflags,
-                    );
-                } else {
-                    apply_initial_sflags(
-                        ctx.marks, msg.uid, msg.sflags,
-                    );
-                }
-                ctx.affected_aids.insert(aid);
-            }
-        }
-
-        if ctx.ov_bm.insert(msg.uid) {
-            *ctx.ov_dirty = true;
-        }
-        replace_keywords_in_tx(
-            tx,
-            ctx.server_id,
-            ctx.group_id,
-            ctx.epoch,
-            msg.uid,
-            &msg.keywords,
-            ctx.kw_cache,
-        )?;
-    }
-    Ok(())
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "transactional IMAP flag delta batch context"
-)]
-fn apply_imap_flag_updates(
-    tx: &Transaction<'_>,
-    server_id: i64,
-    group_id: i64,
-    epoch: i64,
-    updates: &[ImapFlagChange],
-    marks: &mut ImapMarkBuffers,
-    kw_cache: &mut HashMap<String, i64>,
-    affected_aids: &mut HashSet<i64>,
-    res: &mut ImapSyncBatchResult,
-) -> Result<(), StoreError> {
-    if updates.is_empty() {
-        return Ok(());
-    }
-    let mut sel = tx.prepare_cached(concat!(
-        "SELECT aid, sflags FROM group_article ",
-        "WHERE grp = ?1 AND epoch = ?2 AND artnum = ?3"
-    ))?;
-    let mut upd = tx.prepare_cached(concat!(
-        "UPDATE group_article SET ",
-        "sflags = ?1, modseq = COALESCE(?2, modseq) ",
-        "WHERE grp = ?3 AND epoch = ?4 AND artnum = ?5"
-    ))?;
-
-    for item in updates {
-        let existing: Option<(i64, i64)> = sel
-            .query_row((group_id, epoch, i64::from(item.uid)), |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .optional()?;
-        let Some((aid, old_sflags)) = existing else {
-            continue;
-        };
-        let modseq_i64 =
-            item.modseq.and_then(|v| i64::try_from(v).ok());
-        upd.execute((
-            item.sflags,
-            modseq_i64,
-            group_id,
-            epoch,
-            i64::from(item.uid),
-        ))?;
-        if apply_sflag_delta(marks, item.uid, old_sflags, item.sflags)
-        {
-            affected_aids.insert(aid);
-        }
-        if let Some(ref kws) = item.keywords {
-            replace_keywords_in_tx(
-                tx, server_id, group_id, epoch, item.uid, kws,
-                kw_cache,
-            )?;
-        }
-        res.flags_updated += 1;
-    }
-    Ok(())
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "transactional IMAP vanished UID cleanup context"
-)]
-fn apply_imap_vanished(
-    tx: &Transaction<'_>,
-    group_id: i64,
-    epoch: i64,
-    vanished_uids: &[u32],
-    marks: &mut ImapMarkBuffers,
-    ov_bm: &mut RoaringBitmap,
-    ov_dirty: &mut bool,
-    affected_aids: &mut HashSet<i64>,
-    res: &mut ImapSyncBatchResult,
-) -> Result<(), StoreError> {
-    if vanished_uids.is_empty() {
-        return Ok(());
-    }
-    let mut sel = tx.prepare_cached(concat!(
-        "SELECT aid FROM group_article ",
-        "WHERE grp = ?1 AND epoch = ?2 AND artnum = ?3"
-    ))?;
-    let mut del_kw = tx.prepare_cached(concat!(
-        "DELETE FROM group_article_kw ",
-        "WHERE grp = ?1 AND epoch = ?2 AND artnum = ?3"
-    ))?;
-    let mut del_ga = tx.prepare_cached(concat!(
-        "DELETE FROM group_article ",
-        "WHERE grp = ?1 AND epoch = ?2 AND artnum = ?3"
-    ))?;
-
-    for &uid in vanished_uids {
-        let aid_opt: Option<i64> = sel
-            .query_row((group_id, epoch, i64::from(uid)), |r| {
-                r.get(0)
-            })
-            .optional()?;
-        let Some(aid) = aid_opt else {
-            continue;
-        };
-        del_kw.execute((group_id, epoch, i64::from(uid)))?;
-        del_ga.execute((group_id, epoch, i64::from(uid)))?;
-        marks.clear_all(uid);
-        if ov_bm.remove(uid) {
-            *ov_dirty = true;
-        }
-        affected_aids.insert(aid);
-        res.vanished += 1;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use nnus_core::{PackId, PackLoc};
 
+    use self::marks::{IMAP_BIT_FLAGGED, IMAP_BIT_SEEN};
     use super::*;
+    use crate::hash::mid_hash;
     use crate::marks::MarkAction;
     use crate::reader::StoreReader;
     use crate::writer::types::{FetchedBodyUpdate, PackMetaUpdate};
@@ -1303,7 +680,6 @@ mod tests {
         let sid = w.ensure_server("imap", "mail", "{}")?;
         let gid = w.ensure_group(sid, "INBOX", 1)?;
 
-        // Initial sync: UID 1 unread, UID 2 seen + custom keyword.
         let r1 = w.commit_imap_sync_batch(ImapSyncBatch {
             group_id: gid,
             server_id: sid,
@@ -1334,7 +710,6 @@ mod tests {
             vec!["$Important"]
         );
 
-        // User marks UID 1 read locally in nnus (read-only phase).
         let aid1 = r1.added_aids[0];
         let aid1_u32 = u32::try_from(aid1.get()).unwrap_or(0);
         let mb = w.apply_mark_batch(
@@ -1344,7 +719,6 @@ mod tests {
         )?;
         assert_eq!(mb.unread, 0);
 
-        // Record cached .nnpk body for aid1 so we verify reuse.
         let pid = PackId::new(1)
             .map_err(|e| StoreError::InvalidInput(e.to_string()))?;
         let loc = PackLoc::new(pid, 64)
@@ -1375,8 +749,6 @@ mod tests {
             }),
         )?;
 
-        // Rescan with unchanged remote sflags=0 for UID 1 MUST NOT
-        // regress local Read mark back to unread!
         let r2 = w.commit_imap_sync_batch(ImapSyncBatch {
             group_id: gid,
             server_id: sid,
@@ -1398,7 +770,6 @@ mod tests {
         })?;
         assert_eq!(r2.unread, 0);
 
-        // UIDVALIDITY changes 100 -> 200; UID 1 becomes UID 50.
         let ep =
             w.begin_imap_uidvalidity_reset(gid, 200, 1_700_000_300)?;
         assert_eq!(ep, Epoch::new(200));
@@ -1424,11 +795,9 @@ mod tests {
             vanished_uids: Vec::new(),
             now: 1_700_000_305,
         })?;
-        // Body reused with 0 re-download, AND local Read preserved!
         assert_eq!(r3.bodies_reused, 1);
         assert_eq!(r3.unread, 0);
 
-        // Prune orphans before cutoff: skipped; after 30d: deleted.
         assert_eq!(
             w.prune_imap_orphan_epochs(gid, 1_700_000_299)?,
             0

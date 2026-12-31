@@ -134,6 +134,239 @@ fn compute_group_read_only(
     }
 }
 
+enum BuiltViewKind {
+    Group {
+        target: GroupViewMeta,
+        snap: Box<ThreadSnapshot>,
+        slab: Box<HeaderSlab>,
+        last_sync: Option<i64>,
+    },
+    SavedSearch {
+        target: GroupViewMeta,
+        built: Box<BuiltSearchView>,
+    },
+}
+
+fn build_view_blocking(
+    st: &DaemonState,
+    params: &ViewOpenParams,
+    mode: nnus_thread::ViewMode,
+    sort: nnus_thread::SortOrder,
+    filter: SnapshotFilter,
+) -> Result<BuiltViewKind, (RpcErrorCode, String)> {
+    let target = resolve_view_target_group(st, params)?;
+    if target.group_kind == GroupKind::Search.as_i64() {
+        let Some(spec) =
+            parse_saved_search_params(target.group_params.as_deref())
+        else {
+            return Err((
+                RpcErrorCode::InvalidParams,
+                format!(
+                    "search group '{}' has no query parameters",
+                    target.group_name
+                ),
+            ));
+        };
+        let built_search = execute_and_build_search_view_blocking(
+            st,
+            target.group_id,
+            &spec.q,
+            &spec.scope,
+            spec.limit,
+            mode,
+            sort,
+        )?;
+        return Ok(BuiltViewKind::SavedSearch {
+            target,
+            built: Box::new(built_search),
+        });
+    }
+    st.store.with_reader(|reader| {
+        let empty = HashSet::new();
+        let (snap, slab) = ThreadSnapshot::build_with_headers(
+            reader,
+            &SnapshotSpec {
+                group_id: target.group_id,
+                snap: 1,
+                mode,
+                sort,
+                collapsed_roots: &empty,
+                filter,
+                extra_aids: &empty,
+            },
+        )
+        .map_err(|e| {
+            (
+                RpcErrorCode::StoreError,
+                format!("failed building snapshot: {e}"),
+            )
+        })?;
+        let last_sync =
+            st.last_group_sync(target.group_id).or_else(|| {
+                reader
+                    .group_last_sync_fallback(
+                        target.group_id,
+                        target.server_id,
+                        &target.server_kind,
+                        target.group_kind,
+                    )
+                    .ok()
+                    .flatten()
+            });
+        Ok(BuiltViewKind::Group {
+            target,
+            snap: Box::new(snap),
+            slab: Box::new(slab),
+            last_sync,
+        })
+    })
+}
+
+fn finish_saved_search_view_open(
+    id: u64,
+    state: &DaemonState,
+    session: &str,
+    params: &ViewOpenParams,
+    target: GroupViewMeta,
+    built: BuiltSearchView,
+) -> RawFrame {
+    let BuiltSearchView {
+        snap,
+        slab,
+        meta,
+        outcome,
+    } = built;
+    let total = snap.len();
+    let unread = snap.unread_count();
+    let unseen = snap.unseen_count();
+    let q = meta.query.clone();
+    let sc = meta.scope.clone();
+    let view_id = state.views.insert(ViewInsertSpec {
+        session: session.to_owned(),
+        group_id: target.group_id,
+        server_kind: "search".to_owned(),
+        group_kind: target.group_kind,
+        read_only: false,
+        mode: map_mode(params.mode),
+        sort: map_sort(params.sort),
+        filter: SnapshotFilter::all(),
+        ephemeral: params.ephemeral,
+        search: Some(meta),
+        initial: snap,
+        header_slab: Some(Arc::new(slab)),
+    });
+    let res = ViewOpenResult {
+        view: view_id,
+        snap: 1,
+        group_id: target.group_id.get(),
+        group: target.group_name,
+        server: target.server_name,
+        server_kind: "search".to_owned(),
+        group_kind: target.group_kind,
+        read_only: false,
+        last_sync: None,
+        total,
+        unread,
+        unseen,
+        ephemeral: params.ephemeral,
+        cols: SUMMARY_COLS.iter().map(|&s| s.to_owned()).collect(),
+        job: None,
+        search_query: Some(q),
+        search_scope: Some(sc),
+        partial: outcome.partial,
+        unindexed: outcome.unindexed,
+        truncated: outcome.truncated,
+        like_fallback: outcome.used_like_fallback,
+    };
+    response_frame(id, &res, Vec::new())
+}
+
+struct BuiltGroupView {
+    target: GroupViewMeta,
+    snap: ThreadSnapshot,
+    slab: HeaderSlab,
+    last_sync: Option<i64>,
+}
+
+fn finish_group_view_open(
+    id: u64,
+    state: &Arc<DaemonState>,
+    session: &str,
+    params: &ViewOpenParams,
+    filter: SnapshotFilter,
+    built: BuiltGroupView,
+) -> RawFrame {
+    let BuiltGroupView {
+        target,
+        snap,
+        slab,
+        last_sync,
+    } = built;
+    let total = snap.len();
+    let unread = snap.unread_count();
+    let unseen = snap.unseen_count();
+    let read_only = compute_group_read_only(
+        &target.server_kind,
+        target.group_kind,
+        &target.server_config,
+    );
+    let view_id = state.views.insert(ViewInsertSpec {
+        session: session.to_owned(),
+        group_id: target.group_id,
+        server_kind: target.server_kind.clone(),
+        group_kind: target.group_kind,
+        read_only,
+        mode: map_mode(params.mode),
+        sort: map_sort(params.sort),
+        filter,
+        ephemeral: params.ephemeral,
+        search: None,
+        initial: snap,
+        header_slab: Some(Arc::new(slab)),
+    });
+    let job = if params.auto_sync
+        && target.ov_high == 0
+        && total == 0
+        && matches!(
+            target.server_kind.as_str(),
+            "nntp" | "imap" | "maildir" | "feed"
+        )
+        && (target.server_kind == "feed"
+            || !state.is_server_blocked_for_kind(
+                target.server_id.get(),
+                &target.server_kind,
+                target.server_state,
+            )) {
+        submit_single_group_sync(state, &target)
+    } else {
+        None
+    };
+    let res = ViewOpenResult {
+        view: view_id,
+        snap: 1,
+        group_id: target.group_id.get(),
+        group: target.group_name,
+        server: target.server_name,
+        server_kind: target.server_kind,
+        group_kind: target.group_kind,
+        read_only,
+        last_sync,
+        total,
+        unread,
+        unseen,
+        ephemeral: params.ephemeral,
+        cols: SUMMARY_COLS.iter().map(|&s| s.to_owned()).collect(),
+        job,
+        search_query: None,
+        search_scope: None,
+        partial: false,
+        unindexed: 0,
+        truncated: false,
+        like_fallback: false,
+    };
+    response_frame(id, &res, Vec::new())
+}
+
 /// Handle `view.open`.
 pub(crate) async fn handle_view_open(
     id: u64,
@@ -162,226 +395,37 @@ pub(crate) async fn handle_view_open(
         include_all_dormant: params.include_dormant,
     };
 
-    enum BuiltViewKind {
-        Group {
-            target: GroupViewMeta,
-            snap: Box<ThreadSnapshot>,
-            slab: Box<HeaderSlab>,
-            last_sync: Option<i64>,
-        },
-        SavedSearch {
-            target: GroupViewMeta,
-            built: Box<BuiltSearchView>,
-        },
-    }
-
     let st = Arc::clone(state);
     let p_clone = params.clone();
     let built = tokio::task::spawn_blocking(move || {
-        let target = resolve_view_target_group(&st, &p_clone)?;
-        if target.group_kind == GroupKind::Search.as_i64() {
-            let Some(spec) = parse_saved_search_params(
-                target.group_params.as_deref(),
-            ) else {
-                return Err((
-                    RpcErrorCode::InvalidParams,
-                    format!(
-                        "search group '{}' has no query parameters",
-                        target.group_name
-                    ),
-                ));
-            };
-            let built_search =
-                execute_and_build_search_view_blocking(
-                    &st,
-                    target.group_id,
-                    &spec.q,
-                    &spec.scope,
-                    spec.limit,
-                    mode,
-                    sort,
-                )?;
-            return Ok(BuiltViewKind::SavedSearch {
-                target,
-                built: Box::new(built_search),
-            });
-        }
-        st.store.with_reader(|reader| {
-            let empty = HashSet::new();
-            let (snap, slab) = ThreadSnapshot::build_with_headers(
-                reader,
-                &SnapshotSpec {
-                    group_id: target.group_id,
-                    snap: 1,
-                    mode,
-                    sort,
-                    collapsed_roots: &empty,
-                    filter,
-                    extra_aids: &empty,
-                },
-            )
-            .map_err(|e| {
-                (
-                    RpcErrorCode::StoreError,
-                    format!("failed building snapshot: {e}"),
-                )
-            })?;
-            let last_sync =
-                st.last_group_sync(target.group_id).or_else(|| {
-                    reader
-                        .group_last_sync_fallback(
-                            target.group_id,
-                            target.server_id,
-                            &target.server_kind,
-                            target.group_kind,
-                        )
-                        .ok()
-                        .flatten()
-                });
-            Ok(BuiltViewKind::Group {
-                target,
-                snap: Box::new(snap),
-                slab: Box::new(slab),
-                last_sync,
-            })
-        })
+        build_view_blocking(&st, &p_clone, mode, sort, filter)
     })
     .await;
 
     match built {
         Ok(Ok(BuiltViewKind::SavedSearch { target, built })) => {
-            let BuiltSearchView {
-                snap,
-                slab,
-                meta,
-                outcome,
-            } = *built;
-            let total = snap.len();
-            let unread = snap.unread_count();
-            let unseen = snap.unseen_count();
-            let q = meta.query.clone();
-            let sc = meta.scope.clone();
-            let view_id = state.views.insert(ViewInsertSpec {
-                session: session.to_owned(),
-                group_id: target.group_id,
-                server_kind: "search".to_owned(),
-                group_kind: target.group_kind,
-                read_only: false,
-                mode,
-                sort,
-                filter: SnapshotFilter::all(),
-                ephemeral: params.ephemeral,
-                search: Some(meta),
-                initial: snap,
-                header_slab: Some(Arc::new(slab)),
-            });
-            let res = ViewOpenResult {
-                view: view_id,
-                snap: 1,
-                group_id: target.group_id.get(),
-                group: target.group_name,
-                server: target.server_name,
-                server_kind: "search".to_owned(),
-                group_kind: target.group_kind,
-                read_only: false,
-                last_sync: None,
-                total,
-                unread,
-                unseen,
-                ephemeral: params.ephemeral,
-                cols: SUMMARY_COLS
-                    .iter()
-                    .map(|&s| s.to_owned())
-                    .collect(),
-                job: None,
-                search_query: Some(q),
-                search_scope: Some(sc),
-                partial: outcome.partial,
-                unindexed: outcome.unindexed,
-                truncated: outcome.truncated,
-                like_fallback: outcome.used_like_fallback,
-            };
-            response_frame(id, &res, Vec::new())
+            finish_saved_search_view_open(
+                id, state, session, &params, target, *built,
+            )
         }
         Ok(Ok(BuiltViewKind::Group {
             target,
             snap,
             slab,
             last_sync,
-        })) => {
-            let total = snap.len();
-            let unread = snap.unread_count();
-            let unseen = snap.unseen_count();
-            let read_only = compute_group_read_only(
-                &target.server_kind,
-                target.group_kind,
-                &target.server_config,
-            );
-            let view_id = state.views.insert(ViewInsertSpec {
-                session: session.to_owned(),
-                group_id: target.group_id,
-                server_kind: target.server_kind.clone(),
-                group_kind: target.group_kind,
-                read_only,
-                mode,
-                sort,
-                filter,
-                ephemeral: params.ephemeral,
-                search: None,
-                initial: *snap,
-                header_slab: Some(Arc::new(*slab)),
-            });
-
-            // Zero-cache remote NNTP or local Maildir group (e.g.
-            // Browse RET or G M): dispatch a non-blocking
-            // singleflight sync so `view.grew` populates the view as
-            // headers arrive.
-            let job = if params.auto_sync
-                && target.ov_high == 0
-                && total == 0
-                && matches!(
-                    target.server_kind.as_str(),
-                    "nntp" | "imap" | "maildir" | "feed"
-                )
-                && (target.server_kind == "feed"
-                    || !state.is_server_blocked_for_kind(
-                        target.server_id.get(),
-                        &target.server_kind,
-                        target.server_state,
-                    )) {
-                submit_single_group_sync(state, &target)
-            } else {
-                None
-            };
-
-            let res = ViewOpenResult {
-                view: view_id,
-                snap: 1,
-                group_id: target.group_id.get(),
-                group: target.group_name,
-                server: target.server_name,
-                server_kind: target.server_kind,
-                group_kind: target.group_kind,
-                read_only,
+        })) => finish_group_view_open(
+            id,
+            state,
+            session,
+            &params,
+            filter,
+            BuiltGroupView {
+                target,
+                snap: *snap,
+                slab: *slab,
                 last_sync,
-                total,
-                unread,
-                unseen,
-                ephemeral: params.ephemeral,
-                cols: SUMMARY_COLS
-                    .iter()
-                    .map(|&s| s.to_owned())
-                    .collect(),
-                job,
-                search_query: None,
-                search_scope: None,
-                partial: false,
-                unindexed: 0,
-                truncated: false,
-                like_fallback: false,
-            };
-            response_frame(id, &res, Vec::new())
-        }
+            },
+        ),
         Ok(Err((code, msg))) => error_frame(Some(id), code, msg),
         Err(err) => error_frame(
             Some(id),

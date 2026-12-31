@@ -27,8 +27,8 @@ use nnus_store::{
     FetchSelector, LEVEL_KILLED, LEVEL_SUBSCRIBED_MAX, MarkOp,
 };
 use nnus_sync::{
-    FetchConfig, fetch_imap_bodies, fetch_nntp_bodies,
-    resolve_imap_server,
+    FetchConfig, ImapBodyFetchRequest, fetch_imap_bodies,
+    fetch_nntp_bodies, resolve_imap_server,
 };
 use serde_json::Value;
 
@@ -130,10 +130,12 @@ async fn execute_agent_fetch_plan(
                 state.store.reader_pool(),
                 &resolved,
                 Some(&pool),
-                item.group_id,
-                &item.group_name,
-                &item.aids,
-                &eff_cache,
+                &ImapBodyFetchRequest {
+                    group_id: item.group_id,
+                    mailbox: &item.group_name,
+                    aids: &item.aids,
+                    cache_dir: &eff_cache,
+                },
             )
             .await
             .map_err(|e| {

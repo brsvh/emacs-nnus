@@ -417,27 +417,31 @@ fn daemon_group_management_rpcs_persist_and_verify()
             .map_err(|e| e.to_string())?;
         let rows = vec![
             nnus_store::OverviewRow::from_fields(
-                "a.news",
-                1,
-                "First".to_owned(),
-                "a@x".to_owned(),
-                "",
-                "<m1@x>",
-                "",
-                Some(20),
-                Some(2),
+                nnus_store::OverviewFields {
+                    group_name: "a.news",
+                    num: 1,
+                    subject: "First".to_owned(),
+                    author: "a@x".to_owned(),
+                    date_raw: "",
+                    mid_raw: "<m1@x>",
+                    refs_raw: "",
+                    bytes: Some(20),
+                    lines: Some(2),
+                },
             )
             .ok_or("row 1")?,
             nnus_store::OverviewRow::from_fields(
-                "a.news",
-                2,
-                "Second".to_owned(),
-                "b@x".to_owned(),
-                "",
-                "<m2@x>",
-                "",
-                Some(20),
-                Some(2),
+                nnus_store::OverviewFields {
+                    group_name: "a.news",
+                    num: 2,
+                    subject: "Second".to_owned(),
+                    author: "b@x".to_owned(),
+                    date_raw: "",
+                    mid_raw: "<m2@x>",
+                    refs_raw: "",
+                    bytes: Some(20),
+                    lines: Some(2),
+                },
             )
             .ok_or("row 2")?,
         ];

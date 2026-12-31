@@ -79,7 +79,7 @@ fn cli_maildir_sync_show_search_roundtrip_consume_and_warnings()
             "[servers.big-news]\n",
             "kind = \"nntp\"\n",
             "host = \"127.0.0.1\"\n",
-            "port = 1119\n",
+            "port = 119\n",
             "tls = \"none\"\n",
             "body_storage = \"maildir\"\n"
         ),

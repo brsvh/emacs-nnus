@@ -839,23 +839,31 @@ async fn consumer_missing_dict_error_is_not_masked_by_channel_close()
     Ok(())
 }
 
-/// Live read-only bodies & refer benchmark against `:1119` (`make
-/// check-live`).
+/// Live read-only bodies & refer benchmark against an opt-in
+/// read-only NNTP endpoint configured via `NNUS_LIVE_NNTP_ENDPOINT`.
 #[tokio::test]
-#[ignore = "requires local read-only INN archive at 127.0.0.1:1119"]
-async fn live_1119_bodies_and_refer_bench() -> Result<(), String> {
+#[ignore = "requires NNUS_LIVE_NNTP_ENDPOINT read-only archive"]
+async fn live_readonly_bodies_and_refer_bench() -> Result<(), String>
+{
+    let endpoint =
+        std::env::var("NNUS_LIVE_NNTP_ENDPOINT").map_err(|_| {
+            "set NNUS_LIVE_NNTP_ENDPOINT to a read-only NNTP server"
+                .to_owned()
+        })?;
+    let group = std::env::var("NNUS_LIVE_NNTP_GROUP")
+        .unwrap_or_else(|_| "gmane.emacs.devel".to_owned());
     let ctl = find_nnusctl()
         .ok_or_else(|| "missing built nnusctl binary".to_owned())?;
     let h_out = Command::new(&ctl)
         .args([
             "bench",
             "nntp",
-            "127.0.0.1:1119",
+            &endpoint,
             "--read-only",
             "--suite",
             "refer",
             "--group",
-            "gmane.emacs.devel",
+            &group,
             "--limit",
             "200",
             "--json",
@@ -871,7 +879,7 @@ async fn live_1119_bodies_and_refer_bench() -> Result<(), String> {
         serde_json::from_slice(&h_out.stdout)
             .map_err(|e| e.to_string())?;
     assert_eq!(hrep["strictly_readonly"].as_bool(), Some(true));
-    assert_eq!(hrep["found"].as_u64(), Some(200));
+    assert!(hrep["found"].as_u64().unwrap_or(0) > 0);
     let p50 = hrep["p50_ms"].as_f64().unwrap_or(f64::INFINITY);
     assert!(p50 <= 1.0, "refer P50 {p50:.3}ms > 1.0ms");
 
@@ -879,7 +887,7 @@ async fn live_1119_bodies_and_refer_bench() -> Result<(), String> {
         .args([
             "bench",
             "nntp",
-            "127.0.0.1:1119",
+            &endpoint,
             "--read-only",
             "--suite",
             "bodies",
@@ -898,7 +906,7 @@ async fn live_1119_bodies_and_refer_bench() -> Result<(), String> {
         serde_json::from_slice(&b_out.stdout)
             .map_err(|e| e.to_string())?;
     assert_eq!(brep["strictly_readonly"].as_bool(), Some(true));
-    assert_eq!(brep["articles"].as_u64(), Some(195_207));
+    assert!(brep["articles"].as_u64().unwrap_or(0) > 0);
     let rate = brep["articles_per_sec"].as_f64().unwrap_or(0.0);
     assert!(rate >= 5_000.0, "bodies rate {rate:.1}/s < 5000/s");
     Ok(())

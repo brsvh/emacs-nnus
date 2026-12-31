@@ -25,8 +25,9 @@ use std::time::{Duration, Instant};
 
 use nnus_proto::FrameKind;
 use nnus_store::{
-    ArticleState, FetchedBodyUpdate, MarkOp, OverviewRow,
-    PACK_STATE_SEALED, PackMetaUpdate, StoreReader, StoreWriter,
+    ArticleState, FetchedBodyUpdate, MarkOp, OverviewFields,
+    OverviewRow, PACK_STATE_SEALED, PackMetaUpdate, StoreReader,
+    StoreWriter,
 };
 use nnus_test_support::harness::{
     RpcClient, TestDaemon, find_bin, secure_temp_dir,
@@ -59,17 +60,17 @@ fn seed_demo_db(
 
     let mut rows = Vec::new();
     for n in 1..=6u32 {
-        if let Some(r) = OverviewRow::from_fields(
-            "comp.agent.lab",
-            n,
-            format!("Agent Lab #{n}"),
-            "Alice <alice@example.org>".to_owned(),
-            &format!("Mon, 01 Jan 2024 0{n}:00:00 +0000"),
-            &format!("<ag-{n}@example.org>"),
-            "",
-            Some(1024),
-            Some(10),
-        ) {
+        if let Some(r) = OverviewRow::from_fields(OverviewFields {
+            group_name: "comp.agent.lab",
+            num: n,
+            subject: format!("Agent Lab #{n}"),
+            author: "Alice <alice@example.org>".to_owned(),
+            date_raw: &format!("Mon, 01 Jan 2024 0{n}:00:00 +0000"),
+            mid_raw: &format!("<ag-{n}@example.org>"),
+            refs_raw: "",
+            bytes: Some(1024),
+            lines: Some(10),
+        }) {
             rows.push(r);
         }
     }

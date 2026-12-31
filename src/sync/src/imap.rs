@@ -44,7 +44,9 @@ use crate::backend::{
 };
 use crate::nntp::{NntpRuntime, ServerTestReport};
 
-pub use bodies::{download_imap_article, fetch_imap_bodies};
+pub use bodies::{
+    ImapBodyFetchRequest, download_imap_article, fetch_imap_bodies,
+};
 pub use sync::{
     ImapMailboxSyncReport, ImapServerSyncReport, ImapSyncPath,
     sync_imap_mailbox, sync_imap_server,

@@ -18,9 +18,8 @@
 //! `news.solani.org`).
 //!
 //! Strictly gated behind `NNUS_LIVE_EXTERNAL=1` so offline `make
-//! check`, `make distcheck`, and local `:1119` `make check-live`
-//! never contact external networks.  All outputs redact credentials
-//! and personal account names.
+//! check` and `make distcheck` never contact external networks.  All
+//! outputs redact credentials and personal account names.
 
 use std::collections::BTreeMap;
 use std::env;

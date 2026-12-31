@@ -22,8 +22,8 @@ use std::process::ExitCode;
 use nnus_core::{Aid, GroupId, ServerKind};
 use nnus_store::{FetchSelector, StoreReader, StoreReaderPool};
 use nnus_sync::{
-    FetchConfig, fetch_imap_bodies, fetch_nntp_bodies,
-    resolve_imap_server,
+    FetchConfig, ImapBodyFetchRequest, fetch_imap_bodies,
+    fetch_nntp_bodies, resolve_imap_server,
 };
 
 use crate::args::{ArgCursor, next_opt, take_opt, usage_error};
@@ -169,14 +169,16 @@ pub(crate) fn run_fetch(
 
     if endpoint_opt.is_none()
         && let Some(code) = try_run_imap_fetch(
-            config_opt.as_deref(),
-            db_path.as_deref(),
-            &db,
-            &cdir,
-            server_name,
-            &group_name,
-            selector.as_ref(),
-            json,
+            &ImapFetchCli {
+                config_opt: config_opt.as_deref(),
+                explicit_db: db_path.as_deref(),
+                db: &db,
+                cache_dir: &cdir,
+                server_name,
+                group_name: &group_name,
+                selector: selector.as_ref(),
+                json,
+            },
             out,
             err,
         )
@@ -269,22 +271,30 @@ pub(crate) fn run_fetch(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "CLI dispatch context for IMAP body fetch"
-)]
-fn try_run_imap_fetch(
-    config_opt: Option<&std::path::Path>,
-    explicit_db: Option<&std::path::Path>,
-    db: &std::path::Path,
-    cache_dir: &std::path::Path,
-    server_name: &str,
-    group_name: &str,
-    selector: Option<&FetchSelector>,
+struct ImapFetchCli<'a> {
+    config_opt: Option<&'a std::path::Path>,
+    explicit_db: Option<&'a std::path::Path>,
+    db: &'a std::path::Path,
+    cache_dir: &'a std::path::Path,
+    server_name: &'a str,
+    group_name: &'a str,
+    selector: Option<&'a FetchSelector>,
     json: bool,
+}
+
+fn try_run_imap_fetch(
+    cli: &ImapFetchCli<'_>,
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> Option<ExitCode> {
+    let config_opt = cli.config_opt;
+    let explicit_db = cli.explicit_db;
+    let db = cli.db;
+    let cache_dir = cli.cache_dir;
+    let server_name = cli.server_name;
+    let group_name = cli.group_name;
+    let selector = cli.selector;
+    let json = cli.json;
     let runtime = match load_runtime(config_opt) {
         Ok((_, _, rt)) => rt,
         Err(_) => return None,
@@ -381,8 +391,16 @@ fn try_run_imap_fetch(
         }
     };
     let res = rt.block_on(fetch_imap_bodies(
-        &writer, &readers, &resolved, None, gid, group_name, &aids,
-        cache_dir,
+        &writer,
+        &readers,
+        &resolved,
+        None,
+        &ImapBodyFetchRequest {
+            group_id: gid,
+            mailbox: group_name,
+            aids: &aids,
+            cache_dir,
+        },
     ));
     let _ = writer.shutdown();
     let report = match res {

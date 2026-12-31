@@ -22,7 +22,7 @@ use nnus_core::GroupId;
 use roaring::RoaringBitmap;
 use rusqlite::{OptionalExtension, Transaction};
 
-use super::oplog::enqueue_flag_oplog_in_tx;
+use super::oplog::{FlagOplogTarget, enqueue_flag_oplog_in_tx};
 use super::types::MarkUpdateResult;
 use crate::StoreError;
 use crate::marks::{
@@ -550,11 +550,13 @@ pub(super) fn apply_marks_in_tx(
         let flag_str = ch.encode_utf8(&mut buf);
         enqueue_flag_oplog_in_tx(
             tx,
-            group,
-            epoch,
-            highest_modseq,
-            &server_kind,
-            &server_cfg,
+            &FlagOplogTarget {
+                group,
+                epoch,
+                base_modseq: highest_modseq,
+                server_kind: &server_kind,
+                server_config: &server_cfg,
+            },
             oplog_op,
             flag_str,
             &changed_nums,

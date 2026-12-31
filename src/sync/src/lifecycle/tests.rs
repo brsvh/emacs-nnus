@@ -22,8 +22,9 @@ use std::sync::atomic::AtomicBool;
 use nnus_core::{AgentConfig, Aid};
 use nnus_pack::{PackReader, PackWriter, Pool, RecordKind};
 use nnus_store::{
-    ArticleState, FetchedBodyUpdate, MarkOp, OverviewRow,
-    PACK_STATE_SEALED, PackMetaUpdate, StoreReader, StoreWriter,
+    ArticleState, FetchedBodyUpdate, MarkOp, OverviewFields,
+    OverviewRow, PACK_STATE_SEALED, PackMetaUpdate, StoreReader,
+    StoreWriter,
 };
 
 use super::target::{cache_pack_path, utc_year_from_unix};
@@ -68,17 +69,17 @@ fn expiry_compaction_keeps_write_amplification_under_1_4()
     // - Pack 3 (21..=30): 5 exp, 5 tick -> ~50% live -> retain!
     let rows: Vec<OverviewRow> = (1..=30u32)
         .filter_map(|n| {
-            OverviewRow::from_fields(
-                "comp.wa.test",
-                n,
-                format!("WA subject {n}"),
-                "Alice <alice@example.org>".to_owned(),
-                "Mon, 01 Jan 2024 00:00:00 +0000",
-                &format!("<wa-{n}@example.org>"),
-                "",
-                Some(2048),
-                Some(40),
-            )
+            OverviewRow::from_fields(OverviewFields {
+                group_name: "comp.wa.test",
+                num: n,
+                subject: format!("WA subject {n}"),
+                author: "Alice <alice@example.org>".to_owned(),
+                date_raw: "Mon, 01 Jan 2024 00:00:00 +0000",
+                mid_raw: &format!("<wa-{n}@example.org>"),
+                refs_raw: "",
+                bytes: Some(2048),
+                lines: Some(40),
+            })
         })
         .collect();
     w.import_overviews(sid, rows).map_err(|e| e.to_string())?;

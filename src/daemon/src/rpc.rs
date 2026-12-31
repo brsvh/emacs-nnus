@@ -63,15 +63,19 @@ use crate::views::{
     handle_view_window,
 };
 
+/// Boxed `Send` future returned by every RPC method handler.
 pub(crate) type HandlerFuture<'a> =
     Pin<Box<dyn Future<Output = RawFrame> + Send + 'a>>;
 
+/// Function pointer type stored in [`MethodRegistry`] for RPC
+/// dispatch.
 pub(crate) type MethodHandler = for<'a> fn(
     RequestContext<'a>,
     serde_json::Value,
     Vec<u8>,
 ) -> HandlerFuture<'a>;
 
+/// Per-request metadata passed to every RPC handler.
 pub(crate) struct RequestContext<'a> {
     pub(crate) id: u64,
     pub(crate) state: &'a Arc<DaemonState>,
@@ -87,6 +91,7 @@ impl RequestContext<'_> {
     }
 }
 
+/// Registry mapping IPC method names to async [`MethodHandler`]s.
 pub(crate) struct MethodRegistry {
     handlers: HashMap<&'static str, MethodHandler>,
 }

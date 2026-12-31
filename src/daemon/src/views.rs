@@ -79,6 +79,7 @@ pub(super) fn lock_entry(
     }
 }
 
+/// Saved snapshot state pushed onto a view's `/ w` limit stack.
 #[derive(Debug, Clone)]
 pub(super) struct LimitFrame {
     pub(super) prev_uncollapsed: Arc<ThreadSnapshot>,
@@ -118,6 +119,7 @@ pub(crate) struct ViewInsertSpec {
     pub(crate) header_slab: Option<Arc<HeaderSlab>>,
 }
 
+/// Mutable per-view state guarded by a mutex inside [`ViewManager`].
 #[derive(Debug)]
 pub(super) struct ViewEntry {
     pub(super) id: u64,
@@ -220,6 +222,8 @@ impl ViewEntry {
     }
 }
 
+/// Snapshot rebuild parameters cloned out of a [`ViewEntry`] lock
+/// before rebuilding on `spawn_blocking`.
 #[derive(Debug, Clone)]
 pub(crate) struct RebuildSpec {
     pub(crate) view_id: u64,

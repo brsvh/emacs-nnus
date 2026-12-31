@@ -580,4 +580,127 @@ mod tests {
         )?;
         Ok(())
     }
+
+    #[test]
+    fn schema_enforces_strict_tables_fk_and_hot_query_indexes()
+    -> Result<(), StoreError> {
+        let mut conn = Connection::open_in_memory()?;
+        init_schema(&mut conn)?;
+
+        let fk_on: i64 =
+            conn.pragma_query_value(None, "foreign_keys", |r| {
+                r.get(0)
+            })?;
+        assert_eq!(fk_on, 1, "PRAGMA foreign_keys must be enabled");
+
+        // Every user table in sqlite_master must be STRICT.
+        let mut stmt = conn.prepare(concat!(
+            "SELECT name, sql FROM sqlite_master ",
+            "WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+        ))?;
+        let mut count = 0usize;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let name: String = r.get(0)?;
+            let sql: String = r.get(1)?;
+            assert!(
+                sql.to_ascii_uppercase().contains("STRICT"),
+                "table {name} is missing STRICT: {sql}"
+            );
+            count += 1;
+        }
+        assert_eq!(count, EXPECTED_TABLES.len());
+
+        // Zero FK violations on initialized schema.
+        let mut fk_stmt = conn.prepare("PRAGMA foreign_key_check")?;
+        let mut fk_rows = fk_stmt.query([])?;
+        assert!(
+            fk_rows.next()?.is_none(),
+            "unexpected foreign_key_check violation"
+        );
+
+        // Hot-path queries must use indexes rather than full table
+        // scans.
+        let hot_queries: &[(&str, &str)] = &[
+            (
+                "article by mid_h",
+                concat!(
+                    "SELECT id FROM article ",
+                    "WHERE mid_h = 42 AND mid = 'a'"
+                ),
+            ),
+            (
+                "article by root",
+                "SELECT id FROM article WHERE root = 1",
+            ),
+            (
+                "article by parent",
+                "SELECT id FROM article WHERE parent = 1",
+            ),
+            (
+                "group_article window",
+                concat!(
+                    "SELECT artnum, aid FROM group_article ",
+                    "WHERE grp = 1 AND epoch = 0 ",
+                    "ORDER BY artnum DESC LIMIT 50"
+                ),
+            ),
+            (
+                "group_article by aid",
+                concat!(
+                    "SELECT grp, epoch, artnum ",
+                    "FROM group_article WHERE aid = 1"
+                ),
+            ),
+            (
+                "group_info level order",
+                concat!(
+                    "SELECT id FROM group_info ",
+                    "WHERE level <= 5 ORDER BY level, pos, id"
+                ),
+            ),
+            (
+                "mark by group and kind",
+                "SELECT bitmap FROM mark WHERE grp = 1 AND kind = 0",
+            ),
+            (
+                "send_queue pending",
+                concat!(
+                    "SELECT id FROM send_queue ",
+                    "WHERE state = 0 ORDER BY next_try"
+                ),
+            ),
+            (
+                "sync_oplog pending by group",
+                concat!(
+                    "SELECT seq FROM sync_oplog ",
+                    "WHERE grp = 1 AND state = 0 ",
+                    "AND state IN (0, 1) ORDER BY seq"
+                ),
+            ),
+            (
+                "maildir_entry by aid",
+                "SELECT filename FROM maildir_entry WHERE aid = 1",
+            ),
+        ];
+        for &(label, sql) in hot_queries {
+            let eqp = format!("EXPLAIN QUERY PLAN {sql}");
+            let mut ps = conn.prepare(&eqp)?;
+            let details: Vec<String> = ps
+                .query_map([], |r| r.get::<_, String>(3))?
+                .collect::<rusqlite::Result<_>>()?;
+            let joined = details.join(" | ");
+            assert!(
+                joined.contains("SEARCH")
+                    || joined.contains("USING INDEX")
+                    || joined.contains("USING COVERING INDEX"),
+                "hot query '{label}' missed index: {joined}"
+            );
+            assert!(
+                !joined.contains("SCAN "),
+                "hot query '{label}' performed full SCAN: {joined}"
+            );
+        }
+        Ok(())
+    }
 }

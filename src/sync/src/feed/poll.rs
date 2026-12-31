@@ -191,6 +191,12 @@ pub async fn poll_feed_group(
 /// Dropping the future aborts all in-flight HTTP fetch tasks in the
 /// internal `JoinSet`; once the blocking pack/SQLite commit phase is
 /// entered, that atomic batch finishes cleanly.
+///
+/// # Errors
+///
+/// Each returned element yields `Err((group_id, SyncError))` when
+/// that feed's fetch, parse, pack write, or SQLite commit fails,
+/// without aborting sibling feeds in the same batch.
 pub async fn poll_feeds_concurrent(
     writer: &StoreWriter,
     reader_pool: &StoreReaderPool,

@@ -44,8 +44,12 @@ use crate::views::ViewManager;
 
 const DEFAULT_READER_POOL_SIZE: usize = 16;
 
+/// Thread-safe group kill-ring history (`(gid, prev_level)` batches)
+/// backing `group.kill` and `group.yank`.
 pub(crate) type KillRing = Arc<StdMutex<Vec<Vec<(i64, i64)>>>>;
 
+/// Deferred background maintenance closure executed by the
+/// single-threaded maintenance worker.
 pub(crate) struct MaintTask(pub(crate) Box<dyn FnOnce() + Send>);
 
 impl fmt::Debug for MaintTask {
@@ -54,6 +58,7 @@ impl fmt::Debug for MaintTask {
     }
 }
 
+/// In-memory runtime connection state and last error for one server.
 #[derive(Debug, Clone)]
 pub(crate) struct ServerRuntimeInfo {
     pub(crate) state: String,

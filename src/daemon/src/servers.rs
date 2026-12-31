@@ -45,6 +45,8 @@ pub(crate) use self::manage::{
 use crate::errors::{error_frame, response_frame};
 use crate::state::{DaemonState, StoreHandles};
 
+/// Maximum number of groups returned by a single `server.browse`
+/// page.
 pub(super) const MAX_BROWSE_LIMIT: usize = 2_000;
 
 /// Obtain the shared `StoreWriter` handle and run synchronous write

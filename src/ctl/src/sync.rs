@@ -155,48 +155,31 @@ pub(crate) fn run_sync(
         }
     };
 
+    let sync_cli = SyncCliCtx {
+        config_opt: config_opt.as_deref(),
+        explicit_db: db_path.as_deref(),
+        db: &db,
+        cache_dir_opt: cache_dir_opt.as_deref(),
+        server_name: &server_name,
+        group: group.as_deref(),
+        depth_opt,
+        json,
+    };
+
     if endpoint_opt.is_none()
-        && let Some(code) = try_run_maildir_sync(
-            config_opt.as_deref(),
-            db_path.as_deref(),
-            &db,
-            &server_name,
-            group.as_deref(),
-            json,
-            out,
-            err,
-        )
+        && let Some(code) = try_run_maildir_sync(&sync_cli, out, err)
     {
         return code;
     }
 
     if endpoint_opt.is_none()
-        && let Some(code) = try_run_feed_sync(
-            db_path.as_deref(),
-            &db,
-            cache_dir_opt.as_deref(),
-            &server_name,
-            group.as_deref(),
-            json,
-            out,
-            err,
-        )
+        && let Some(code) = try_run_feed_sync(&sync_cli, out, err)
     {
         return code;
     }
 
     if endpoint_opt.is_none()
-        && let Some(code) = try_run_imap_sync(
-            config_opt.as_deref(),
-            db_path.as_deref(),
-            &db,
-            &server_name,
-            group.as_deref(),
-            depth_opt,
-            json,
-            out,
-            err,
-        )
+        && let Some(code) = try_run_imap_sync(&sync_cli, out, err)
     {
         return code;
     }
@@ -286,20 +269,28 @@ pub(crate) fn run_sync(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "CLI dispatch context for Maildir sync"
-)]
-fn try_run_maildir_sync(
-    config_opt: Option<&Path>,
-    explicit_db: Option<&Path>,
-    db: &Path,
-    server_name: &str,
-    group: Option<&str>,
+struct SyncCliCtx<'a> {
+    config_opt: Option<&'a Path>,
+    explicit_db: Option<&'a Path>,
+    db: &'a Path,
+    cache_dir_opt: Option<&'a Path>,
+    server_name: &'a str,
+    group: Option<&'a str>,
+    depth_opt: Option<u64>,
     json: bool,
+}
+
+fn try_run_maildir_sync(
+    cli: &SyncCliCtx<'_>,
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> Option<ExitCode> {
+    let config_opt = cli.config_opt;
+    let explicit_db = cli.explicit_db;
+    let db = cli.db;
+    let server_name = cli.server_name;
+    let group = cli.group;
+    let json = cli.json;
     let runtime = match load_runtime(config_opt) {
         Ok((_, _, rt)) => rt,
         Err(_) => return None,
@@ -398,20 +389,17 @@ struct FeedSyncCliReport {
     failed: usize,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "CLI dispatch context for RSS/Atom/JSON Feed sync"
-)]
 fn try_run_feed_sync(
-    explicit_db: Option<&Path>,
-    db: &Path,
-    cache_dir_opt: Option<&Path>,
-    server_name: &str,
-    group: Option<&str>,
-    json: bool,
+    cli: &SyncCliCtx<'_>,
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> Option<ExitCode> {
+    let explicit_db = cli.explicit_db;
+    let db = cli.db;
+    let cache_dir_opt = cli.cache_dir_opt;
+    let server_name = cli.server_name;
+    let group = cli.group;
+    let json = cli.json;
     let is_feeds = server_name == BUILTIN_FEEDS_SERVER
         || (db.exists()
             && StoreReader::open(db)
@@ -540,21 +528,18 @@ fn try_run_feed_sync(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "CLI dispatch context for IMAP sync"
-)]
 fn try_run_imap_sync(
-    config_opt: Option<&Path>,
-    explicit_db: Option<&Path>,
-    db: &Path,
-    server_name: &str,
-    group: Option<&str>,
-    depth_opt: Option<u64>,
-    json: bool,
+    cli: &SyncCliCtx<'_>,
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> Option<ExitCode> {
+    let config_opt = cli.config_opt;
+    let explicit_db = cli.explicit_db;
+    let db = cli.db;
+    let server_name = cli.server_name;
+    let group = cli.group;
+    let depth_opt = cli.depth_opt;
+    let json = cli.json;
     let runtime = match load_runtime(config_opt) {
         Ok((_, _, rt)) => rt,
         Err(_) => return None,

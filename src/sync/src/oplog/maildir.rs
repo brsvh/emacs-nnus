@@ -28,9 +28,9 @@ use nnus_maildir::{
     unlink_entry,
 };
 use nnus_store::{
-    GroupViewMeta, MaildirEntryRow, MaildirWritebackRename,
-    OplogCompletion, OplogOp, OplogRow, OplogState, StoreReaderPool,
-    StoreWriter,
+    GroupViewMeta, MaildirEntryRow, MaildirWritebackCommit,
+    MaildirWritebackRename, OplogCompletion, OplogOp, OplogRow,
+    OplogState, StoreReaderPool, StoreWriter,
 };
 
 use super::{
@@ -470,15 +470,15 @@ fn run_maildir_micro_batch(
         || !acc.removed_artnums.is_empty()
         || acc.touched_disk
     {
-        writer.commit_maildir_writeback(
-            group_id,
-            Epoch::new(0),
-            acc.renames,
-            acc.removed_artnums,
-            cur_ns,
-            new_ns,
-            now_unix_secs(),
-        )?;
+        writer.commit_maildir_writeback(MaildirWritebackCommit {
+            group: group_id,
+            epoch: Epoch::new(0),
+            renames: acc.renames,
+            removed_artnums: acc.removed_artnums,
+            cur_mtime_ns: cur_ns,
+            new_mtime_ns: new_ns,
+            now: now_unix_secs(),
+        })?;
     }
     Ok(acc.report)
 }

@@ -823,25 +823,9 @@ impl WriterEngine {
                     highest_modseq,
                 ));
             }
-            WriteCmd::CommitMaildirWriteback {
-                group,
-                epoch,
-                renames,
-                removed_artnums,
-                cur_mtime_ns,
-                new_mtime_ns,
-                now,
-                reply,
-            } => {
-                let _ = reply.send(self.commit_maildir_writeback(
-                    group,
-                    epoch,
-                    &renames,
-                    &removed_artnums,
-                    cur_mtime_ns,
-                    new_mtime_ns,
-                    now,
-                ));
+            WriteCmd::CommitMaildirWriteback { commit, reply } => {
+                let _ = reply
+                    .send(self.commit_maildir_writeback(&commit));
             }
             WriteCmd::RenameGroup {
                 group,

@@ -14,8 +14,8 @@
 // along with nnus.  If not, see <https://www.gnu.org/licenses/>.
 
 //! Opt-in live integration and 100k-message initial-sync benchmark
-//! tests against a real rootless Dovecot 2.4+ IMAP server (`make
-//! check-live`).
+//! tests against a real rootless Dovecot 2.4+ IMAP server (`cargo
+//! test -- --ignored`).
 //!
 //! Run inside `nix shell nixpkgs#dovecot` or with `NNUS_DOVECOT_IMAP`
 //! pointing at `libexec/dovecot/imap`.
@@ -38,9 +38,9 @@ use nnus_store::{
     MarkOp, StoreError, StoreReader, StoreReaderPool, StoreWriter,
 };
 use nnus_sync::{
-    ImapSyncPath, NntpRuntime, ResolvedImapServer, TransferContext,
-    create_writable_group, delete_writable_group,
-    drain_pending_oplog, execute_article_move,
+    ImapBodyFetchRequest, ImapSyncPath, NntpRuntime,
+    ResolvedImapServer, TransferContext, create_writable_group,
+    delete_writable_group, drain_pending_oplog, execute_article_move,
     expunge_writable_group, fetch_imap_bodies, rename_writable_group,
     resolve_imap_server, sync_imap_active_list, sync_imap_mailbox,
 };
@@ -231,7 +231,7 @@ fn write_maildir_msg(
 }
 
 #[tokio::test]
-#[ignore = "requires local Dovecot 2.4+ (`make check-live`)"]
+#[ignore = "requires local Dovecot 2.4+ (`NNUS_DOVECOT_IMAP`)"]
 async fn dovecot_live_qresync_idle_compress_peek_and_uidvalidity()
 -> Result<(), String> {
     let dir = secure_temp_dir("dovecot-live", "qresync")?;
@@ -318,8 +318,16 @@ async fn dovecot_live_qresync_idle_compress_peek_and_uidvalidity()
         .map_err(|e| e.to_string())?;
     assert_eq!(aids.len(), 3);
     let ft = fetch_imap_bodies(
-        &writer, &readers, &resolved, None, gid, "INBOX", &aids,
-        &cache_dir,
+        &writer,
+        &readers,
+        &resolved,
+        None,
+        &ImapBodyFetchRequest {
+            group_id: gid,
+            mailbox: "INBOX",
+            aids: &aids,
+            cache_dir: &cache_dir,
+        },
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -460,7 +468,7 @@ async fn dovecot_live_qresync_idle_compress_peek_and_uidvalidity()
 }
 
 #[tokio::test]
-#[ignore = "100k Dovecot initial-sync benchmark (`make check-live`)"]
+#[ignore = "100k Dovecot sync benchmark (`NNUS_DOVECOT_IMAP`)"]
 async fn dovecot_live_100k_mailbox_initial_sync_bench()
 -> Result<(), String> {
     const TOTAL: usize = 100_000;
@@ -596,7 +604,7 @@ async fn dovecot_live_100k_mailbox_initial_sync_bench()
 }
 
 #[tokio::test]
-#[ignore = "requires local Dovecot 2.4+ (`make check-live`)"]
+#[ignore = "requires local Dovecot 2.4+ (`NNUS_DOVECOT_IMAP`)"]
 async fn dovecot_live_writable_ops_and_1000_oplog_replay_bench()
 -> Result<(), String> {
     const COUNT: usize = 1_000;

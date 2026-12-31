@@ -1227,8 +1227,8 @@ mod tests {
     use nnus_mime::classify_raw;
     use nnus_pack::{PackWriter, Pool, RecordKind};
     use nnus_store::{
-        ExpireBodyItem, FetchedBodyUpdate, MarkOp, OverviewRow,
-        PackMetaUpdate, StoreWriter,
+        ExpireBodyItem, FetchedBodyUpdate, MarkOp, OverviewFields,
+        OverviewRow, PackMetaUpdate, StoreWriter,
     };
 
     use super::*;
@@ -1261,51 +1261,51 @@ mod tests {
         let g1 = writer.ensure_group(sid, "comp.lang.rust", 0)?;
         let g2 = writer.ensure_group(sid, "comp.emacs.cjk", 0)?;
 
-        let r1 = OverviewRow::from_fields(
-            "comp.lang.rust",
-            1,
-            "Patch for json_parse_buffer".to_owned(),
-            "Alice <alice@gnu.org>".to_owned(),
-            "Mon, 12 Jan 2026 10:00:00 +0000",
-            "<m1@example.org>",
-            "",
-            Some(400),
-            Some(12),
-        );
-        let r2 = OverviewRow::from_fields(
-            "comp.emacs.cjk",
-            1,
-            "中文搜索测试主题".to_owned(),
-            "Bob <bob@example.org>".to_owned(),
-            "Tue, 13 Jan 2026 10:00:00 +0000",
-            "<m2@example.org>",
-            "",
-            Some(200),
-            Some(8),
-        );
+        let r1 = OverviewRow::from_fields(OverviewFields {
+            group_name: "comp.lang.rust",
+            num: 1,
+            subject: "Patch for json_parse_buffer".to_owned(),
+            author: "Alice <alice@gnu.org>".to_owned(),
+            date_raw: "Mon, 12 Jan 2026 10:00:00 +0000",
+            mid_raw: "<m1@example.org>",
+            refs_raw: "",
+            bytes: Some(400),
+            lines: Some(12),
+        });
+        let r2 = OverviewRow::from_fields(OverviewFields {
+            group_name: "comp.emacs.cjk",
+            num: 1,
+            subject: "中文搜索测试主题".to_owned(),
+            author: "Bob <bob@example.org>".to_owned(),
+            date_raw: "Tue, 13 Jan 2026 10:00:00 +0000",
+            mid_raw: "<m2@example.org>",
+            refs_raw: "",
+            bytes: Some(200),
+            lines: Some(8),
+        });
         // Cross-posted article in both g1 and g2.
-        let r3_g1 = OverviewRow::from_fields(
-            "comp.lang.rust",
-            2,
-            "Crossposted thread".to_owned(),
-            "Carol <carol@example.org>".to_owned(),
-            "Wed, 14 Jan 2026 10:00:00 +0000",
-            "<m3@example.org>",
-            "",
-            Some(200),
-            Some(6),
-        );
-        let r3_g2 = OverviewRow::from_fields(
-            "comp.emacs.cjk",
-            2,
-            "Crossposted thread".to_owned(),
-            "Carol <carol@example.org>".to_owned(),
-            "Wed, 14 Jan 2026 10:00:00 +0000",
-            "<m3@example.org>",
-            "",
-            Some(200),
-            Some(6),
-        );
+        let r3_g1 = OverviewRow::from_fields(OverviewFields {
+            group_name: "comp.lang.rust",
+            num: 2,
+            subject: "Crossposted thread".to_owned(),
+            author: "Carol <carol@example.org>".to_owned(),
+            date_raw: "Wed, 14 Jan 2026 10:00:00 +0000",
+            mid_raw: "<m3@example.org>",
+            refs_raw: "",
+            bytes: Some(200),
+            lines: Some(6),
+        });
+        let r3_g2 = OverviewRow::from_fields(OverviewFields {
+            group_name: "comp.emacs.cjk",
+            num: 2,
+            subject: "Crossposted thread".to_owned(),
+            author: "Carol <carol@example.org>".to_owned(),
+            date_raw: "Wed, 14 Jan 2026 10:00:00 +0000",
+            mid_raw: "<m3@example.org>",
+            refs_raw: "",
+            bytes: Some(200),
+            lines: Some(6),
+        });
         let rows: Vec<OverviewRow> =
             [r1, r2, r3_g1, r3_g2].into_iter().flatten().collect();
         assert!(writer.import_overviews(sid, rows).is_ok());
@@ -1657,17 +1657,17 @@ mod tests {
         let reader = StoreReader::open(&db_path)?;
         let sid = writer.ensure_server("nntp", "test-nntp", "{}")?;
         let _g = writer.ensure_group(sid, "comp.crash", 0)?;
-        let r1 = OverviewRow::from_fields(
-            "comp.crash",
-            1,
-            "Crash recovery article".to_owned(),
-            "Alice <alice@gnu.org>".to_owned(),
-            "Mon, 12 Jan 2026 10:00:00 +0000",
-            "<crash1@example.org>",
-            "",
-            Some(120),
-            Some(4),
-        );
+        let r1 = OverviewRow::from_fields(OverviewFields {
+            group_name: "comp.crash",
+            num: 1,
+            subject: "Crash recovery article".to_owned(),
+            author: "Alice <alice@gnu.org>".to_owned(),
+            date_raw: "Mon, 12 Jan 2026 10:00:00 +0000",
+            mid_raw: "<crash1@example.org>",
+            refs_raw: "",
+            bytes: Some(120),
+            lines: Some(4),
+        });
         let rows: Vec<OverviewRow> = r1.into_iter().collect();
         writer.import_overviews(sid, rows)?;
 
