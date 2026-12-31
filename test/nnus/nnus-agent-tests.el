@@ -31,6 +31,7 @@
 (require 'nnus)
 (require 'nnus-agent)
 (require 'nnus-article)
+(require 'nnus-category)
 (require 'nnus-group)
 (require 'nnus-server)
 (require 'nnus-summary)

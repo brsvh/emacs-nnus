@@ -30,13 +30,17 @@
 ;; news reader frontend backed by the external `nnusd' daemon.
 ;;
 ;; This library loads the subsystem modules (`nnus-group',
-;; `nnus-group-format', `nnus-summary', `nnus-summary-format',
-;; `nnus-article', `nnus-article-format', `nnus-article-html',
-;; `nnus-mime', `nnus-server', `nnus-topic', `nnus-agent',
-;; `nnus-search', `nnus-ipc', `nnus-window', `nnus-render',
-;; `nnus-faces', `nnus-util'), registers the global `nnus-user-agent'
-;; mail user agent, and provides `nnus', `nnus-check-env', `nnus-ping',
-;; and `nnus-version'.
+;; `nnus-group-core', `nnus-group-ops', `nnus-group-format',
+;; `nnus-summary', `nnus-summary-core', `nnus-summary-viewport',
+;; `nnus-summary-marks', `nnus-summary-ops', `nnus-summary-article',
+;; `nnus-summary-refer', `nnus-summary-format', `nnus-article',
+;; `nnus-article-view', `nnus-article-widgets', `nnus-article-wash',
+;; `nnus-article-format', `nnus-article-html', `nnus-mime',
+;; `nnus-server', `nnus-browse', `nnus-topic', `nnus-agent',
+;; `nnus-category', `nnus-search', `nnus-ipc', `nnus-window',
+;; `nnus-render', `nnus-render-glyphs', `nnus-faces', `nnus-util'),
+;; registers the global `nnus-user-agent' mail user agent, and
+;; provides `nnus', `nnus-check-env', `nnus-ping', and `nnus-version'.
 
 ;;; Code:
 
@@ -44,6 +48,8 @@
 (require 'json)
 (require 'nnus-agent)
 (require 'nnus-article)
+(require 'nnus-browse)
+(require 'nnus-category)
 (require 'nnus-group)
 (require 'nnus-ipc)
 (require 'nnus-mime)
@@ -56,9 +62,6 @@
 (require 'package)
 (require 'seq)
 (require 'subr-x)
-
-(defconst nnus-version "0.4.0"
-  "Version string of the nnus Emacs frontend.")
 
 (defvar nnus--required-textui-functions
   '(textui-open
@@ -208,12 +211,6 @@ With prefix argument ARG, list all subscribed groups including
 those with zero unread articles."
   (interactive "P")
   (nnus-group-open arg))
-
-;;;###autoload
-(defun nnus-version ()
-  "Display the nnus version string in the echo area."
-  (interactive)
-  (message "nnus %s" nnus-version))
 
 ;;;###autoload
 (defun nnus-compose-mail

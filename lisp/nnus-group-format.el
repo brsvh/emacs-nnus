@@ -45,14 +45,6 @@
 
 ;;;; Row Extractors and Sanitizers
 
-(defun nnus-group-format--sanitize (str)
-  "Normalize control characters in STR to single spaces."
-  (if (and (stringp str)
-           (string-match-p "[\000-\037\177]" str))
-      (string-trim
-       (replace-regexp-in-string "[\000-\037\177]+" " " str))
-    (if (stringp str) (string-trim str) "")))
-
 (defsubst nnus-group-format--row-server (row)
   "Return optional server name column (index 11) from ROW, or nil."
   (and (> (length row) 11) (aref row 11)))
@@ -64,13 +56,6 @@
 (defsubst nnus-group-format--row-server-state (row)
   "Return optional server state column (index 13) from ROW, or nil."
   (and (> (length row) 13) (aref row 13)))
-
-(defun nnus-group-format--compose-face (face extra-bg)
-  "Combine FACE with optional EXTRA-BG surface tint face."
-  (cond
-   ((null extra-bg) face)
-   ((listp face) (append face (list extra-bg)))
-   (t (list face extra-bg))))
 
 (defun nnus-group-format--fit-tag (text max-w ascii-p)
   "Truncate tag TEXT to MAX-W columns, preserving closing brackets.
@@ -94,7 +79,7 @@ When ASCII-P is non-nil, uses `~' instead of `…'."
 Paths middle-truncate, multi-segment dotted names abbreviate like
 Gnus `%g', and plain titles truncate with CJK-safe width.
 ASCII-P selects `~' over `…' for ellipsis."
-  (let ((clean (nnus-group-format--sanitize raw)))
+  (let ((clean (nnus-render-sanitize-line raw)))
     (cond
      ((<= (string-width clean) max-w) clean)
      ((string-match-p "/\\|\\.mbox\\|\\.gz" clean)
@@ -128,7 +113,7 @@ Checks explicit SPECIAL-USE attribute first, then standard folder
 names case-insensitively."
   (when (= (if (> (length row) 7) (or (aref row 7) 0) 0) 1)
     (let* ((su (and (stringp special-use) (downcase special-use)))
-           (nm (downcase (nnus-group-format--sanitize (aref row 5)))))
+           (nm (downcase (nnus-render-sanitize-line (aref row 5)))))
       (cond
        ((or (equal su "\\inbox") (equal nm "inbox"))
         '(role-inbox . nnus-ui-accent))
@@ -247,59 +232,29 @@ HEALTH is the optional per-group health plist."
           (seq-take ordered max-slots)
         ordered))))
 
-;;;; Fast Chunk Builder (Pre-Propertized C-Concatenated Output)
-
-(defun nnus-group-format--make-builder ()
-  "Return mutable `(CHUNKS . OFFSET)' chunk-string builder."
-  (cons nil 0))
-
-(defun nnus-group-format--emit (b str &optional props)
-  "Append STR with text PROPS to builder B."
-  (when (> (length str) 0)
-    (let ((chunk (if props
-                     (apply #'propertize str props)
-                   str)))
-      (push chunk (car b))
-      (setcdr b (+ (cdr b) (length str))))))
-
-(defun nnus-group-format--emit-spacer (b spacer-str props)
-  "Append aligned SPACER-STR to builder B keeping `:display' and PROPS."
-  (let ((disp (get-text-property 0 'display spacer-str)))
-    (nnus-group-format--emit b " " (append (list 'display disp) props))))
-
-(defun nnus-group-format--emit-pad-line (b height)
-  "Emit a single standalone GUI vertical separator line into B.
-HEIGHT is applied via face `:height' so sub-line spacing renders
-accurately on GUI."
-  (when (and (numberp height) (> height 0))
-    (nnus-group-format--emit
-     b "\n" (list 'face (list :height height)
-                  'read-only t 'front-sticky t))))
-
 (defun nnus-group-format--emit-gutter
     (b active-p tbl gstyle bg-face row-props)
   "Emit 1ch safe-gap (optional active bar) and 1ch left-pad into B.
 ACTIVE-P, TBL, GSTYLE, BG-FACE, and ROW-PROPS configure the gutter."
   (if active-p
-      (nnus-group-format--emit
+      (nnus-render-emit
        b (nnus-render-glyph 'active-bar tbl)
        (append (list 'face (nnus-render-glyph-face
                             'nnus-group-active-bar
                             'active-bar gstyle))
                row-props))
-    (nnus-group-format--emit
-     b " " (append '(face default) row-props)))
-  (nnus-group-format--emit
+    (nnus-render-emit b " " (append '(face default) row-props)))
+  (nnus-render-emit
    b " " (append (list 'face (or bg-face 'default)) row-props)))
 
 (defun nnus-group-format--emit-line-end (b bg-face row-props)
   "Emit right-padding, safe-gap, and newline closing a row in B.
 BG-FACE tints the interior padding; ROW-PROPS attach row metadata."
-  (nnus-group-format--emit
+  (nnus-render-emit
    b " " (append (list 'face (or bg-face 'default)) row-props))
-  (nnus-group-format--emit
+  (nnus-render-emit
    b " " '(face default read-only t front-sticky t))
-  (nnus-group-format--emit b "\n" '(read-only t front-sticky t)))
+  (nnus-render-emit b "\n" '(read-only t front-sticky t)))
 
 ;;;; Inline Tags, Two-Line Detail, and Right-Docked Stats
 
@@ -434,7 +389,7 @@ ASCII-P selects ` | ' instead of ` · ' as the separator."
 DETAIL supplies Agent category and params; SRV-DISAMBIG prevents
 repeating an `@server' suffix already shown on line 1.  ASCII-P
 selects the separator and ellipsis."
-  (let* ((desc (nnus-group-format--sanitize (aref row 10)))
+  (let* ((desc (nnus-render-sanitize-line (aref row 10)))
          (srv (nnus-group-format--row-server row))
          (cat (and detail (plist-get detail :agent_category)))
          (prm (and detail (plist-get detail :params_summary)))
@@ -457,10 +412,182 @@ selects the separator and ellipsis."
 
 ;;;; Group and Topic Row Emitters
 
-(defun nnus-group-format--emit-group (b entry ctx)
-  "Emit a single-line or two-line Group ENTRY into builder B.
-CTX supplies viewport width, style, active state, and lookup maps.
-Returns a span vector `[group GID OWNER BEG END INTERACT LINES]'."
+(defun nnus-group-format--emit-group-slots
+    (b slots proto-col seg-gap tbl gstyle bg-face row-props)
+  "Emit right-packed leading SLOTS before PROTO-COL into builder B.
+SEG-GAP, TBL, GSTYLE, BG-FACE, and ROW-PROPS style each slot cell."
+  (let ((m (length slots))
+        (k 0))
+    (dolist (sp slots)
+      (let* ((key (car sp))
+             (col (max 2 (- proto-col seg-gap (* 2 (- m k)))))
+             (sf (nnus-render-compose-face
+                  (nnus-render-glyph-face (cdr sp) key gstyle)
+                  bg-face)))
+        (nnus-render-emit-spacer
+         b (nnus-render-align-spacer col)
+         (append (list 'face (or bg-face 'default)) row-props))
+        (nnus-render-emit
+         b (nnus-render-glyph key tbl)
+         (append (list 'face sf) row-props))
+        (setq k (1+ k))))))
+
+(defun nnus-group-format--emit-group-line1 (b row env)
+  "Emit primary Group line for ROW into B using layout plist ENV.
+Returns `(INTERACT-POS . LINE-SPAN)'."
+  (let* ((l1-beg (cdr b))
+         (tbl (plist-get env :tbl))
+         (gstyle (plist-get env :gstyle))
+         (ascii-p (eq gstyle 'ascii))
+         (bg-face (plist-get env :bg-face))
+         (row-props (plist-get env :row-props))
+         (proto-col (plist-get env :proto-col))
+         (name-col (plist-get env :name-col))
+         (deep-txt (plist-get env :deep-txt))
+         (icon-sp (plist-get env :icon-sp))
+         (icon-f (nnus-render-compose-face
+                  (nnus-render-glyph-face (cdr icon-sp)
+                                          (car icon-sp) gstyle)
+                  bg-face))
+         (right-w (plist-get env :right-w))
+         (right-start (plist-get env :right-start))
+         (right-gap (plist-get env :right-gap))
+         (desc-col (plist-get env :desc-col))
+         (desc (plist-get env :desc))
+         (show-tick (plist-get env :show-tick))
+         (interact-pos 0))
+    (nnus-group-format--emit-gutter
+     b (plist-get env :active-p) tbl gstyle bg-face row-props)
+    (nnus-group-format--emit-group-slots
+     b (plist-get env :slots) proto-col (plist-get env :seg-gap)
+     tbl gstyle bg-face row-props)
+    (nnus-render-emit-spacer
+     b (nnus-render-align-spacer proto-col)
+     (append (list 'face (or bg-face 'default)) row-props))
+    (unless (string-empty-p deep-txt)
+      (nnus-render-emit
+       b deep-txt
+       (append (list 'face (nnus-render-compose-face
+                            'nnus-ui-muted bg-face))
+               row-props)))
+    (nnus-render-emit
+     b (nnus-render-glyph (car icon-sp) tbl)
+     (append (list 'face icon-f) row-props))
+    (nnus-render-emit-spacer
+     b (nnus-render-align-spacer name-col)
+     (append (list 'face (or bg-face 'default)) row-props))
+    (setq interact-pos (cdr b))
+    (nnus-render-emit
+     b (plist-get env :name-fit)
+     (append (list 'face (nnus-render-compose-face
+                          (nnus-group-format--name-face row) bg-face)
+                   'mouse-face 'highlight 'follow-link t)
+             row-props))
+    (dolist (tg (plist-get env :kept-tags))
+      (nnus-render-emit
+       b " " (append (list 'face (or bg-face 'default)) row-props))
+      (nnus-render-emit
+       b (car tg)
+       (append (list 'face (nnus-render-compose-face
+                            (cdr tg) bg-face))
+               row-props)))
+    (when (plist-get env :desc-on)
+      (let ((dfit (nnus-render-fit-width
+                   desc (max 8 (- right-start desc-col 2)) ascii-p)))
+        (nnus-render-emit-spacer
+         b (nnus-render-align-spacer desc-col)
+         (append (list 'face (or bg-face 'default)) row-props))
+        (nnus-render-emit
+         b dfit
+         (append (list 'face (nnus-render-compose-face
+                              'nnus-group-description bg-face))
+                 row-props))))
+    (nnus-render-emit-spacer
+     b (nnus-render-align-right-spacer (+ 2 right-w))
+     (append (list 'face (or bg-face 'default)) row-props))
+    (when show-tick
+      (let ((tf (nnus-render-compose-face
+                 (nnus-render-glyph-face 'nnus-group-ticked
+                                         'ticked gstyle)
+                 bg-face)))
+        (nnus-render-emit
+         b (nnus-render-glyph 'ticked tbl)
+         (append (list 'face tf) row-props))
+        (nnus-render-emit
+         b (concat " " (plist-get env :tck-s)
+                   (make-string right-gap ?\s))
+         (append (list 'face (nnus-render-compose-face
+                              'nnus-group-ticked bg-face))
+                 row-props))))
+    (nnus-render-emit
+     b (plist-get env :unr-str)
+     (append (list 'face (plist-get env :unr-face)) row-props))
+    (nnus-group-format--emit-line-end b bg-face row-props)
+    (cons interact-pos (cons l1-beg (1- (cdr b))))))
+
+(defun nnus-group-format--emit-group-line2 (b row env ctx)
+  "Emit optional two-line detail row for ROW into B using ENV and CTX.
+Returns `(BEG . END)' span for the emitted detail line."
+  (let* ((l2-beg (cdr b))
+         (lvl (aref row 1))
+         (tbl (plist-get env :tbl))
+         (gstyle (plist-get env :gstyle))
+         (ascii-p (eq gstyle 'ascii))
+         (bg-face (plist-get env :bg-face))
+         (row-props (plist-get env :row-props))
+         (proto-col (plist-get env :proto-col))
+         (name-col (plist-get env :name-col))
+         (lvl-col (max 2 (- proto-col 3)))
+         (dr (nnus-group-format--format-detail-right
+              row (plist-get env :detail) (plist-get env :health)
+              (plist-get ctx :now) ascii-p))
+         (dr-w (string-width dr))
+         (l2-avail (max 8 (- (plist-get env :right-end) name-col
+                             (if (> dr-w 0) (+ dr-w 2) 0))))
+         (dl (nnus-group-format--format-detail-left
+              row (plist-get env :detail) (plist-get env :srv-disambig)
+              l2-avail ascii-p))
+         (mf (nnus-render-compose-face 'nnus-group-meta bg-face)))
+    (nnus-group-format--emit-gutter
+     b (plist-get env :active-p) tbl gstyle bg-face row-props)
+    (nnus-render-emit-spacer
+     b (nnus-render-align-spacer lvl-col)
+     (append (list 'face (or bg-face 'default)) row-props))
+    (nnus-render-emit
+     b (format "L%d" lvl)
+     (append (list 'face (nnus-render-compose-face
+                          'nnus-group-level bg-face))
+             row-props))
+    (nnus-render-emit-spacer
+     b (nnus-render-align-spacer name-col)
+     (append (list 'face (or bg-face 'default)) row-props))
+    (unless (string-empty-p dl)
+      (nnus-render-emit b dl (append (list 'face mf) row-props)))
+    (if (> dr-w 0)
+        (progn
+          (nnus-render-emit-spacer
+           b (nnus-render-align-right-spacer (+ 2 dr-w))
+           (append (list 'face (or bg-face 'default)) row-props))
+          (nnus-render-emit b dr (append (list 'face mf) row-props)))
+      (nnus-render-emit-spacer
+       b (nnus-render-align-right-spacer 2)
+       (append (list 'face (or bg-face 'default)) row-props)))
+    (nnus-group-format--emit-line-end b bg-face row-props)
+    (cons l2-beg (1- (cdr b)))))
+
+(defun nnus-group-format--group-unread-face (row unr lvl bg-face)
+  "Return composed unread count face for ROW with UNR, LVL, BG-FACE."
+  (nnus-render-compose-face
+   (cond
+    ((null unr) 'nnus-ui-warning)
+    ((and (> unr 0) (<= lvl 2) (nnus-group-format--mail-p row))
+     'nnus-group-mail-1)
+    ((> unr 0) 'nnus-group-count)
+    (t 'nnus-group-count-zero))
+   bg-face))
+
+(defun nnus-group-format--group-env (entry ctx)
+  "Build resolved geometry and data plist for Group ENTRY under CTX."
   (let* ((row (plist-get entry :row))
          (depth (or (plist-get entry :depth) 0))
          (owner (plist-get entry :owner))
@@ -468,88 +595,55 @@ Returns a span vector `[group GID OWNER BEG END INTERACT LINES]'."
          (lvl (aref row 1))
          (unr (aref row 2))
          (tck (or (aref row 3) 0))
-         (name (nnus-group-format--sanitize (aref row 5)))
-         (desc (nnus-group-format--sanitize (aref row 10)))
+         (name (nnus-render-sanitize-line (aref row 5)))
+         (desc (nnus-render-sanitize-line (aref row 10)))
          (w (plist-get ctx :width))
          (sidebar-p (plist-get ctx :sidebar-p))
          (two-line-p (and (not sidebar-p)
                           (eq (plist-get ctx :layout) 'two-line)))
          (gstyle (plist-get ctx :gstyle))
          (ascii-p (eq gstyle 'ascii))
-         (graphic-p (plist-get ctx :graphic-p))
-         (tbl (nnus-render-glyph-table gstyle))
          (pmarks (plist-get ctx :process-marks))
          (proc-p (and (hash-table-p pmarks) (gethash gid pmarks)))
          (active-p (eql gid (plist-get ctx :active-gid)))
-         (su-tbl (plist-get ctx :special-use))
-         (su (and (hash-table-p su-tbl) (gethash gid su-tbl)))
-         (h-tbl (plist-get ctx :health))
-         (health (and (hash-table-p h-tbl) (gethash gid h-tbl)))
-         (d-tbl (plist-get ctx :detail))
-         (detail (and (hash-table-p d-tbl) (gethash gid d-tbl)))
-         (ncounts (plist-get ctx :name-counts))
+         (su (and (hash-table-p (plist-get ctx :special-use))
+                  (gethash gid (plist-get ctx :special-use))))
+         (health (and (hash-table-p (plist-get ctx :health))
+                      (gethash gid (plist-get ctx :health))))
+         (detail (and (hash-table-p (plist-get ctx :detail))
+                      (gethash gid (plist-get ctx :detail))))
          (srv (nnus-group-format--row-server row))
+         (ncounts (plist-get ctx :name-counts))
          (srv-disambig
           (and (stringp srv) (not (string-empty-p srv))
                (hash-table-p ncounts)
-               (> (gethash name ncounts 0) 1)
-               srv))
-         (bg-face (and graphic-p active-p 'nnus-group-active))
-         (row-props (append (list 'nnus-gid gid
-                                  'read-only t 'front-sticky t)
-                            (when owner
-                              (list 'nnus-topic-owner owner))))
-         (beg (cdr b))
-         (l1-beg beg)
+               (> (gethash name ncounts 0) 1) srv))
+         (bg-face (and (plist-get ctx :graphic-p)
+                       active-p 'nnus-group-active))
          (max-ind (if sidebar-p 1 3))
          (comp-p (> depth max-ind))
-         (ind-sp (if comp-p (* 2 max-ind) (* 2 depth)))
          (deep-txt (if comp-p
                        (format (if ascii-p "..[%d] " "…[%d] ") depth)
                      ""))
-         (deep-w (string-width deep-txt))
-         (seg-gap (if sidebar-p 0 1))
-         (content-start (if sidebar-p 4 7))
-         (proto-col (+ content-start ind-sp))
-         (slots (nnus-group-format--leading-slots
-                 row proc-p health (if sidebar-p 1 2)))
-         (icon-sp (nnus-group-format--icon-spec row su))
-         (icon-g (nnus-render-glyph (car icon-sp) tbl))
-         (icon-f (nnus-group-format--compose-face
-                  (nnus-render-glyph-face (cdr icon-sp)
-                                          (car icon-sp) gstyle)
-                  bg-face))
+         (proto-col (+ (if sidebar-p 4 7)
+                       (if comp-p (* 2 max-ind) (* 2 depth))))
          (right-end (- w 2))
          (show-tick (and (> tck 0) (> w 38)))
-         (tck-g (and show-tick (nnus-render-glyph 'ticked tbl)))
          (tck-s (and show-tick (nnus-render-compact-count tck)))
-         (tck-w (if show-tick (+ 2 (string-width tck-s)) 0))
-         (unr-unknown (null unr))
-         (unr-raw (if unr-unknown "*" (nnus-render-compact-count unr)))
-         (unr-str (nnus-group-format--pad-right unr-raw 5))
-         (unr-f
-          (nnus-group-format--compose-face
-           (cond
-            (unr-unknown 'nnus-ui-warning)
-            ((and (> unr 0) (<= lvl 2) (nnus-group-format--mail-p row))
-             'nnus-group-mail-1)
-            ((> unr 0) 'nnus-group-count)
-            (t 'nnus-group-count-zero))
-           bg-face))
          (right-gap (if sidebar-p 1 2))
-         (right-w (+ 5 (if show-tick (+ tck-w right-gap) 0)))
+         (right-w (+ 5 (if show-tick
+                           (+ 2 (string-width tck-s) right-gap)
+                         0)))
          (right-start (- right-end right-w))
          (desc-col (min 56 (max 42 (floor (* w 0.44)))))
-         (desc-on (and (not sidebar-p)
-                       (not two-line-p)
-                       (plist-get ctx :show-desc)
-                       (>= w 96)
+         (desc-on (and (not sidebar-p) (not two-line-p)
+                       (plist-get ctx :show-desc) (>= w 96)
                        (not (string-empty-p desc))
                        (>= (- right-start desc-col) 14)))
+         (name-col (+ proto-col 3 (string-width deep-txt)))
          (left-lim (if desc-on
                        (- desc-col 2)
                      (- right-start (if sidebar-p 1 2))))
-         (name-col (+ proto-col 3 deep-w))
          (left-avail (max 6 (- left-lim name-col)))
          (tags (nnus-group-format--collect-tags
                 row health srv-disambig sidebar-p
@@ -558,189 +652,60 @@ Returns a span vector `[group GID OWNER BEG END INTERACT LINES]'."
                         (max 4 (string-width name))))
          (tag-pack (nnus-group-format--select-tags
                     tags (max 0 (- left-avail min-name))
-                    left-avail sidebar-p ascii-p))
-         (name-fit (nnus-group-format--fit-name
-                    name (max 4 (- left-avail (cdr tag-pack))) ascii-p))
-         (name-f (nnus-group-format--compose-face
-                  (nnus-group-format--name-face row) bg-face))
-         (interact-pos 0)
-         (lines nil))
-    ;; Line 1: gutter + right-packed slots + proto + name + tags + desc + stats
-    (nnus-group-format--emit-gutter
-     b active-p tbl gstyle bg-face row-props)
-    (let ((m (length slots))
-          (k 0))
-      (dolist (sp slots)
-        (let* ((key (car sp))
-               (col (max 2 (- proto-col seg-gap (* 2 (- m k)))))
-               (sf (nnus-group-format--compose-face
-                    (nnus-render-glyph-face (cdr sp) key gstyle)
-                    bg-face)))
-          (nnus-group-format--emit-spacer
-           b (nnus-render-align-spacer col)
-           (append (list 'face (or bg-face 'default)) row-props))
-          (nnus-group-format--emit
-           b (nnus-render-glyph key tbl)
-           (append (list 'face sf) row-props))
-          (setq k (1+ k)))))
-    (nnus-group-format--emit-spacer
-     b (nnus-render-align-spacer proto-col)
-     (append (list 'face (or bg-face 'default)) row-props))
-    (when (> deep-w 0)
-      (nnus-group-format--emit
-       b deep-txt
-       (append (list 'face (nnus-group-format--compose-face
-                            'nnus-ui-muted bg-face))
-               row-props)))
-    (nnus-group-format--emit
-     b icon-g (append (list 'face icon-f) row-props))
-    (nnus-group-format--emit-spacer
-     b (nnus-render-align-spacer name-col)
-     (append (list 'face (or bg-face 'default)) row-props))
-    (setq interact-pos (cdr b))
-    (nnus-group-format--emit
-     b name-fit
-     (append (list 'face name-f 'mouse-face 'highlight 'follow-link t)
-             row-props))
-    (dolist (tg (car tag-pack))
-      (nnus-group-format--emit
-       b " " (append (list 'face (or bg-face 'default)) row-props))
-      (nnus-group-format--emit
-       b (car tg)
-       (append (list 'face (nnus-group-format--compose-face
-                            (cdr tg) bg-face))
-               row-props)))
-    (when desc-on
-      (let ((dfit (nnus-render-fit-width
-                   desc (max 8 (- right-start desc-col 2)) ascii-p)))
-        (nnus-group-format--emit-spacer
-         b (nnus-render-align-spacer desc-col)
-         (append (list 'face (or bg-face 'default)) row-props))
-        (nnus-group-format--emit
-         b dfit
-         (append (list 'face (nnus-group-format--compose-face
-                              'nnus-group-description bg-face))
-                 row-props))))
-    (nnus-group-format--emit-spacer
-     b (nnus-render-align-right-spacer (+ 2 right-w))
-     (append (list 'face (or bg-face 'default)) row-props))
-    (when show-tick
-      (let ((tf (nnus-group-format--compose-face
-                 (nnus-render-glyph-face 'nnus-group-ticked
-                                         'ticked gstyle)
-                 bg-face)))
-        (nnus-group-format--emit
-         b tck-g (append (list 'face tf) row-props))
-        (nnus-group-format--emit
-         b (concat " " tck-s (make-string right-gap ?\s))
-         (append (list 'face (nnus-group-format--compose-face
-                              'nnus-group-ticked bg-face))
-                 row-props))))
-    (nnus-group-format--emit
-     b unr-str (append (list 'face unr-f) row-props))
-    (nnus-group-format--emit-line-end b bg-face row-props)
-    (push (cons l1-beg (1- (cdr b))) lines)
-    ;; Optional Line 2 (Two-Line rich detail mode)
-    (when two-line-p
-      (let* ((l2-beg (cdr b))
-             (lvl-col (max 2 (- proto-col 3)))
-             (dr (nnus-group-format--format-detail-right
-                  row detail health (plist-get ctx :now) ascii-p))
-             (dr-w (string-width dr))
-             (l2-avail (max 8 (- right-end name-col
-                                 (if (> dr-w 0) (+ dr-w 2) 0))))
-             (dl (nnus-group-format--format-detail-left
-                  row detail srv-disambig l2-avail ascii-p))
-             (mf (nnus-group-format--compose-face
-                  'nnus-group-meta bg-face)))
-        (nnus-group-format--emit-gutter
-         b active-p tbl gstyle bg-face row-props)
-        (nnus-group-format--emit-spacer
-         b (nnus-render-align-spacer lvl-col)
-         (append (list 'face (or bg-face 'default)) row-props))
-        (nnus-group-format--emit
-         b (format "L%d" lvl)
-         (append (list 'face (nnus-group-format--compose-face
-                              'nnus-group-level bg-face))
-                 row-props))
-        (nnus-group-format--emit-spacer
-         b (nnus-render-align-spacer name-col)
-         (append (list 'face (or bg-face 'default)) row-props))
-        (unless (string-empty-p dl)
-          (nnus-group-format--emit b dl (append (list 'face mf)
-                                                row-props)))
-        (if (> dr-w 0)
-            (progn
-              (nnus-group-format--emit-spacer
-               b (nnus-render-align-right-spacer (+ 2 dr-w))
-               (append (list 'face (or bg-face 'default)) row-props))
-              (nnus-group-format--emit
-               b dr (append (list 'face mf) row-props)))
-          (nnus-group-format--emit-spacer
-           b (nnus-render-align-right-spacer 2)
-           (append (list 'face (or bg-face 'default)) row-props)))
-        (nnus-group-format--emit-line-end b bg-face row-props)
-        (push (cons l2-beg (1- (cdr b))) lines)))
-    (vector 'group gid owner beg (cdr b) interact-pos
-            (nreverse lines))))
+                    left-avail sidebar-p ascii-p)))
+    (list :gid gid :owner owner :desc desc :two-line-p two-line-p
+          :gstyle gstyle :tbl (nnus-render-glyph-table gstyle)
+          :active-p active-p :health health :detail detail
+          :srv-disambig srv-disambig :bg-face bg-face
+          :row-props (append (list 'nnus-gid gid
+                                   'read-only t 'front-sticky t)
+                             (when owner
+                               (list 'nnus-topic-owner owner)))
+          :deep-txt deep-txt :seg-gap (if sidebar-p 0 1)
+          :proto-col proto-col :name-col name-col
+          :slots (nnus-group-format--leading-slots
+                  row proc-p health (if sidebar-p 1 2))
+          :icon-sp (nnus-group-format--icon-spec row su)
+          :right-end right-end :right-w right-w
+          :right-start right-start :right-gap right-gap
+          :desc-col desc-col :desc-on desc-on
+          :show-tick show-tick :tck-s tck-s
+          :unr-str (nnus-group-format--pad-right
+                    (if (null unr) "*"
+                      (nnus-render-compact-count unr))
+                    5)
+          :unr-face (nnus-group-format--group-unread-face
+                     row unr lvl bg-face)
+          :kept-tags (car tag-pack)
+          :name-fit (nnus-group-format--fit-name
+                     name (max 4 (- left-avail (cdr tag-pack)))
+                     ascii-p))))
 
-(defun nnus-group-format--emit-topic (b entry ctx)
-  "Emit a Topic header row ENTRY into builder B using CTX.
-Returns a span vector `[topic TID DEPTH BEG END INTERACT LINES]'."
-  (let* ((trow (plist-get entry :row))
-         (depth (or (plist-get entry :depth) 0))
-         (st (or (plist-get entry :stats) '(0 0 0 0 0)))
-         (tid (aref trow 0))
-         (name (nnus-group-format--sanitize (aref trow 2)))
-         (hidden (let ((v (aref trow 4))) (and v (not (eq v :false)))))
-         (gcnt (nth 0 st))
-         (ucnt (nth 1 st))
-         (tcnt (nth 2 st))
-         (mcnt (nth 3 st))
-         (ecnt (nth 4 st))
-         (w (plist-get ctx :width))
-         (sidebar-p (plist-get ctx :sidebar-p))
-         (gstyle (plist-get ctx :gstyle))
-         (ascii-p (eq gstyle 'ascii))
-         (graphic-p (plist-get ctx :graphic-p))
-         (tbl (nnus-render-glyph-table gstyle))
-         (bg-face (and graphic-p (= depth 0) 'nnus-topic-heading))
-         (row-props (list 'nnus-tid tid 'nnus-topic-depth depth
-                          'read-only t 'front-sticky t))
+(defun nnus-group-format--emit-group (b entry ctx)
+  "Emit a single-line or two-line Group ENTRY into builder B.
+CTX supplies viewport width, style, active state, and lookup maps.
+Returns a span vector `[group GID OWNER BEG END INTERACT LINES]'."
+  (let* ((row (plist-get entry :row))
+         (env (nnus-group-format--group-env entry ctx))
          (beg (cdr b))
-         (max-ind (if sidebar-p 1 3))
-         (comp-p (> depth max-ind))
-         (ind-w (if comp-p (* 2 max-ind) (* 2 depth)))
-         (deep-txt (if comp-p
-                       (format (if ascii-p "..[%d] " "…[%d] ") depth)
-                     ""))
-         (chev-key (if hidden 'topic-closed 'topic-open))
-         (chev-g (nnus-render-glyph chev-key tbl))
-         (chev-f (nnus-group-format--compose-face
-                  (nnus-render-glyph-face 'nnus-ui-muted
-                                          chev-key gstyle)
-                  bg-face))
-         (title-f (nnus-group-format--compose-face
-                   (cond
-                    ((= gcnt 0) 'nnus-topic-empty)
-                    ((= depth 0) 'nnus-topic)
-                    (t 'nnus-topic-sub))
-                   bg-face))
-         (sfx (cond
-               ((and hidden (> gcnt 0)) (format " (+%d)" gcnt))
-               (hidden " (collapsed)")
-               ((= gcnt 0) " (empty)")
-               (t "")))
-         (r-parts nil)
-         (r-w 5)
-         (unr-str (nnus-group-format--pad-right
-                   (nnus-render-compact-count ucnt) 5))
-         (unr-f (nnus-group-format--compose-face
-                 (if (> ucnt 0) 'nnus-header-line-unread
-                   'nnus-group-count-zero)
-                 bg-face))
-         (interact-pos 0))
-    ;; Build optional right-side rollup chips `[⚠E] [#M] [★T] [Ng]'
+         (l1 (nnus-group-format--emit-group-line1 b row env))
+         (lines (list (cdr l1))))
+    (when (plist-get env :two-line-p)
+      (push (nnus-group-format--emit-group-line2 b row env ctx) lines))
+    (vector 'group (plist-get env :gid) (plist-get env :owner)
+            beg (cdr b) (car l1) (nreverse lines))))
+
+(defun nnus-group-format--topic-rollups
+    (st hidden w sidebar-p tbl gstyle ascii-p)
+  "Build right-side rollup chips `(PARTS . WIDTH)' for Topic stats ST.
+HIDDEN, W, SIDEBAR-P, TBL, GSTYLE, and ASCII-P filter and format
+error, process mark, ticked, and group-count chips."
+  (let ((gcnt (nth 0 st))
+        (tcnt (nth 2 st))
+        (mcnt (nth 3 st))
+        (ecnt (nth 4 st))
+        (r-parts nil)
+        (r-w 5))
     (when (and (> ecnt 0) (or (not sidebar-p) (> w 26)))
       (let ((txt (format (if ascii-p "!%d" "⚠%d") ecnt)))
         (push (list (cons txt 'nnus-group-error)) r-parts)
@@ -762,61 +727,132 @@ Returns a span vector `[topic TID DEPTH BEG END INTERACT LINES]'."
       (let ((txt (format "%dg" gcnt)))
         (push (list (cons txt 'nnus-topic-count)) r-parts)
         (setq r-w (+ r-w (string-width txt) 2))))
-    (setq r-parts (nreverse r-parts))
-    (let* ((start-col (+ 2 ind-w))
-           (chev-end (+ start-col (string-width deep-txt) 3))
-           (avail (max 6 (- w 2 r-w chev-end 2)))
-           (sfx-w (string-width sfx))
-           (show-sfx (and (> sfx-w 0) (>= (- avail sfx-w) 4)))
-           (name-fit (nnus-render-fit-width
-                      name (if show-sfx (- avail sfx-w) avail)
-                      ascii-p)))
-      (nnus-group-format--emit-gutter
-       b nil tbl gstyle bg-face row-props)
-      (when (> ind-w 0)
-        (nnus-group-format--emit-spacer
-         b (nnus-render-align-spacer start-col)
-         (append (list 'face (or bg-face 'default)) row-props)))
-      (unless (string-empty-p deep-txt)
-        (nnus-group-format--emit
-         b deep-txt
-         (append (list 'face (nnus-group-format--compose-face
-                              'nnus-ui-muted bg-face))
+    (cons (nreverse r-parts) r-w)))
+
+(defun nnus-group-format--topic-env (entry ctx)
+  "Precompute layout fields for Topic header ENTRY using CTX."
+  (let* ((trow (plist-get entry :row))
+         (depth (or (plist-get entry :depth) 0))
+         (st (or (plist-get entry :stats) '(0 0 0 0 0)))
+         (tid (aref trow 0))
+         (name (nnus-render-sanitize-line (aref trow 2)))
+         (hidden (let ((v (aref trow 4))) (and v (not (eq v :false)))))
+         (gcnt (nth 0 st))
+         (ucnt (nth 1 st))
+         (w (plist-get ctx :width))
+         (sidebar-p (plist-get ctx :sidebar-p))
+         (gstyle (plist-get ctx :gstyle))
+         (ascii-p (eq gstyle 'ascii))
+         (tbl (nnus-render-glyph-table gstyle))
+         (bg-face (and (plist-get ctx :graphic-p)
+                       (= depth 0) 'nnus-topic-heading))
+         (max-ind (if sidebar-p 1 3))
+         (comp-p (> depth max-ind))
+         (ind-w (if comp-p (* 2 max-ind) (* 2 depth)))
+         (deep-txt (if comp-p
+                       (format (if ascii-p "..[%d] " "…[%d] ") depth)
+                     ""))
+         (chev-key (if hidden 'topic-closed 'topic-open))
+         (sfx (cond ((and hidden (> gcnt 0)) (format " (+%d)" gcnt))
+                    (hidden " (collapsed)")
+                    ((= gcnt 0) " (empty)")
+                    (t "")))
+         (rollups (nnus-group-format--topic-rollups
+                   st hidden w sidebar-p tbl gstyle ascii-p))
+         (r-w (cdr rollups))
+         (start-col (+ 2 ind-w))
+         (chev-end (+ start-col (string-width deep-txt) 3))
+         (avail (max 6 (- w 2 r-w chev-end 2)))
+         (show-sfx (and (> (string-width sfx) 0)
+                        (>= (- avail (string-width sfx)) 4))))
+    (list :tid tid :depth depth :gstyle gstyle :tbl tbl
+          :bg-face bg-face
+          :row-props (list 'nnus-tid tid 'nnus-topic-depth depth
+                           'read-only t 'front-sticky t)
+          :ind-w ind-w :start-col start-col :deep-txt deep-txt
+          :chev-key chev-key :chev-end chev-end
+          :chev-f (nnus-render-compose-face
+                   (nnus-render-glyph-face 'nnus-ui-muted
+                                           chev-key gstyle)
+                   bg-face)
+          :title-f (nnus-render-compose-face
+                    (cond ((= gcnt 0) 'nnus-topic-empty)
+                          ((= depth 0) 'nnus-topic)
+                          (t 'nnus-topic-sub))
+                    bg-face)
+          :sfx sfx :show-sfx show-sfx
+          :name-fit (nnus-render-fit-width
+                     name (if show-sfx
+                              (- avail (string-width sfx))
+                            avail)
+                     ascii-p)
+          :r-parts (car rollups) :r-w r-w
+          :unr-str (nnus-group-format--pad-right
+                    (nnus-render-compact-count ucnt) 5)
+          :unr-f (nnus-render-compose-face
+                  (if (> ucnt 0) 'nnus-header-line-unread
+                    'nnus-group-count-zero)
+                  bg-face))))
+
+(defun nnus-group-format--emit-topic (b entry ctx)
+  "Emit a Topic header row ENTRY into builder B using CTX.
+Returns a span vector `[topic TID DEPTH BEG END INTERACT LINES]'."
+  (let* ((env (nnus-group-format--topic-env entry ctx))
+         (bg-face (plist-get env :bg-face))
+         (row-props (plist-get env :row-props))
+         (beg (cdr b))
+         (interact-pos 0))
+    (nnus-group-format--emit-gutter
+     b nil (plist-get env :tbl) (plist-get env :gstyle)
+     bg-face row-props)
+    (when (> (plist-get env :ind-w) 0)
+      (nnus-render-emit-spacer
+       b (nnus-render-align-spacer (plist-get env :start-col))
+       (append (list 'face (or bg-face 'default)) row-props)))
+    (unless (string-empty-p (plist-get env :deep-txt))
+      (nnus-render-emit
+       b (plist-get env :deep-txt)
+       (append (list 'face (nnus-render-compose-face
+                            'nnus-ui-muted bg-face))
+               row-props)))
+    (nnus-render-emit
+     b (nnus-render-glyph (plist-get env :chev-key)
+                          (plist-get env :tbl))
+     (append (list 'face (plist-get env :chev-f)) row-props))
+    (nnus-render-emit-spacer
+     b (nnus-render-align-spacer (plist-get env :chev-end))
+     (append (list 'face (or bg-face 'default)) row-props))
+    (setq interact-pos (cdr b))
+    (nnus-render-emit
+     b (plist-get env :name-fit)
+     (append (list 'face (plist-get env :title-f)
+                   'mouse-face 'highlight 'follow-link t)
+             row-props))
+    (when (plist-get env :show-sfx)
+      (nnus-render-emit
+       b (plist-get env :sfx)
+       (append (list 'face (nnus-render-compose-face
+                            'nnus-topic-count bg-face))
+               row-props)))
+    (nnus-render-emit-spacer
+     b (nnus-render-align-right-spacer (+ 2 (plist-get env :r-w)))
+     (append (list 'face (or bg-face 'default)) row-props))
+    (dolist (rp (plist-get env :r-parts))
+      (dolist (seg rp)
+        (nnus-render-emit
+         b (car seg)
+         (append (list 'face (nnus-render-compose-face
+                              (cdr seg) bg-face))
                  row-props)))
-      (nnus-group-format--emit
-       b chev-g (append (list 'face chev-f) row-props))
-      (nnus-group-format--emit-spacer
-       b (nnus-render-align-spacer chev-end)
-       (append (list 'face (or bg-face 'default)) row-props))
-      (setq interact-pos (cdr b))
-      (nnus-group-format--emit
-       b name-fit
-       (append (list 'face title-f 'mouse-face 'highlight
-                     'follow-link t)
-               row-props))
-      (when show-sfx
-        (nnus-group-format--emit
-         b sfx
-         (append (list 'face (nnus-group-format--compose-face
-                              'nnus-topic-count bg-face))
-                 row-props)))
-      (nnus-group-format--emit-spacer
-       b (nnus-render-align-right-spacer (+ 2 r-w))
-       (append (list 'face (or bg-face 'default)) row-props))
-      (dolist (rp r-parts)
-        (dolist (seg rp)
-          (nnus-group-format--emit
-           b (car seg)
-           (append (list 'face (nnus-group-format--compose-face
-                                (cdr seg) bg-face))
-                   row-props)))
-        (nnus-group-format--emit
-         b "  " (append (list 'face (or bg-face 'default)) row-props)))
-      (nnus-group-format--emit
-       b unr-str (append (list 'face unr-f) row-props))
-      (nnus-group-format--emit-line-end b bg-face row-props)
-      (vector 'topic tid depth beg (cdr b) interact-pos
-              (list (cons beg (1- (cdr b))))))))
+      (nnus-render-emit
+       b "  " (append (list 'face (or bg-face 'default)) row-props)))
+    (nnus-render-emit
+     b (plist-get env :unr-str)
+     (append (list 'face (plist-get env :unr-f)) row-props))
+    (nnus-group-format--emit-line-end b bg-face row-props)
+    (vector 'topic (plist-get env :tid) (plist-get env :depth)
+            beg (cdr b) interact-pos
+            (list (cons beg (1- (cdr b)))))))
 
 (defun nnus-group-format--emit-ungrouped (b ctx)
   "Emit the ungrouped section heading into builder B for CTX."
@@ -825,9 +861,9 @@ Returns a span vector `[topic TID DEPTH BEG END INTERACT LINES]'."
          (gstyle (plist-get ctx :gstyle))
          (tbl (nnus-render-glyph-table gstyle)))
     (nnus-group-format--emit-gutter b nil tbl gstyle nil row-props)
-    (nnus-group-format--emit
+    (nnus-render-emit
      b "(Ungrouped)" (append '(face nnus-topic-empty) row-props))
-    (nnus-group-format--emit-spacer
+    (nnus-render-emit-spacer
      b (nnus-render-align-right-spacer 2)
      (append '(face default) row-props))
     (nnus-group-format--emit-line-end b nil row-props)
@@ -835,76 +871,11 @@ Returns a span vector `[topic TID DEPTH BEG END INTERACT LINES]'."
 
 ;;;; Banners, Empty Notice, and Public Entry Points
 
-(defun nnus-group-format--emit-banners (b banners width)
-  "Emit soft-wrapped BANNERS into builder B within WIDTH columns."
-  (let ((lines-out 0)
-        (inner (max 16 (- width 4))))
-    (dolist (bn banners)
-      (let* ((kind (car bn))
-             (txt (cdr bn))
-             (face (if (eq kind 'error)
-                       'nnus-ui-banner-error
-                     'nnus-ui-banner-warning))
-             (wrapped (split-string
-                       (nnus-render-wrap-text txt inner) "\n")))
-        (dolist (line wrapped)
-          (let ((pad (max 0 (- inner (string-width line)))))
-            (nnus-group-format--emit
-             b " " '(face default read-only t front-sticky t))
-            (nnus-group-format--emit
-             b (concat " " line (make-string (1+ pad) ?\s))
-             (list 'face face 'read-only t 'front-sticky t))
-            (nnus-group-format--emit
-             b " " '(face default read-only t front-sticky t))
-            (nnus-group-format--emit
-             b "\n" '(read-only t front-sticky t))
-            (setq lines-out (1+ lines-out))))))
-    lines-out))
-
-(defun nnus-group-format--emit-empty-notice (b notice width)
-  "Emit soft-wrapped empty-state NOTICE `(TEXT . HINT)' into B."
-  (let* ((inner (max 16 (- width 4)))
-         (text (or (car notice) "No groups shown."))
-         (hint (cdr notice))
-         (wrapped (split-string
-                   (nnus-render-wrap-text text inner) "\n"))
-         (last-idx (1- (length wrapped)))
-         (i 0))
-    (dolist (line wrapped)
-      (let ((can-hint (and (= i last-idx)
-                           (stringp hint)
-                           (not (string-empty-p hint))
-                           (<= (+ (string-width line) 2
-                                  (string-width hint))
-                               inner))))
-        (nnus-group-format--emit
-         b "  " '(face default read-only t front-sticky t))
-        (nnus-group-format--emit
-         b line '(face nnus-group-empty read-only t front-sticky t))
-        (when can-hint
-          (nnus-group-format--emit-spacer
-           b (nnus-render-align-right-spacer (+ 2 (string-width hint)))
-           '(face default read-only t front-sticky t))
-          (nnus-group-format--emit
-           b hint '(face nnus-ui-muted read-only t front-sticky t)))
-        (nnus-group-format--emit
-         b "\n" '(read-only t front-sticky t))
-        (when (and (= i last-idx) (not can-hint)
-                   (stringp hint) (not (string-empty-p hint)))
-          (nnus-group-format--emit
-           b "  " '(face default read-only t front-sticky t))
-          (nnus-group-format--emit
-           b (nnus-render-fit-width hint inner)
-           '(face nnus-ui-muted read-only t front-sticky t))
-          (nnus-group-format--emit
-           b "\n" '(read-only t front-sticky t))))
-      (setq i (1+ i)))))
-
 (defun nnus-group-format--name-counts (rows)
   "Return hash table counting occurrences of each group name in ROWS."
   (let ((tbl (make-hash-table :test 'equal :size (max 16 (length rows)))))
     (dolist (row rows tbl)
-      (let ((nm (nnus-group-format--sanitize (aref row 5))))
+      (let ((nm (nnus-render-sanitize-line (aref row 5))))
         (puthash nm (1+ (gethash nm tbl 0)) tbl)))))
 
 (defun nnus-group-format-flat-entries (rows)
@@ -940,27 +911,28 @@ a list of row span descriptors relative to offset 0."
                                  :now (or (plist-get ctx :now)
                                           (floor (float-time))))
                            ctx))
-         (b (nnus-group-format--make-builder))
-         (blines (nnus-group-format--emit-banners
-                  b (plist-get ctx :banners) w))
+         (b (nnus-render-make-builder))
+         (blines (nnus-render-emit-banners
+                  #'nnus-render-emit b (plist-get ctx :banners) w))
          (spans nil)
          (prev-kind nil))
     (if (null entries)
-        (nnus-group-format--emit-empty-notice
-         b (or (plist-get ctx :empty-notice)
-               '("No groups shown." . "[L] list all · [g] sync"))
-         w)
+        (nnus-render-emit-empty-notice
+         #'nnus-render-emit #'nnus-render-emit-spacer b
+         (or (plist-get ctx :empty-notice)
+             '("No groups shown." . "[L] list all · [g] sync"))
+         w "No groups shown." 'nnus-group-empty 'nnus-ui-muted)
       (dolist (entry entries)
         (let ((kind (plist-get entry :kind))
               (depth (or (plist-get entry :depth) 0)))
           (when prev-kind
             (cond
              ((and (eq kind 'topic) (= depth 0) (> tp 0))
-              (nnus-group-format--emit-pad-line b tp))
+              (nnus-render-emit-pad-line #'nnus-render-emit b tp))
              ((and (eq kind 'ungrouped) (> tp 0))
-              (nnus-group-format--emit-pad-line b tp))
+              (nnus-render-emit-pad-line #'nnus-render-emit b tp))
              ((and (eq kind 'group) (eq prev-kind 'group) (> ep 0))
-              (nnus-group-format--emit-pad-line b ep))))
+              (nnus-render-emit-pad-line #'nnus-render-emit b ep))))
           (pcase kind
             ('group
              (push (nnus-group-format--emit-group b entry full-ctx)
@@ -972,7 +944,7 @@ a list of row span descriptors relative to offset 0."
              (push (nnus-group-format--emit-ungrouped b full-ctx)
                    spans)))
           (setq prev-kind kind))))
-    (list :text (if (car b) (apply #'concat (nreverse (car b))) "")
+    (list :text (nnus-render-build b)
           :spans (nreverse spans)
           :banner-lines blines)))
 

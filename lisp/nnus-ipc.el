@@ -747,10 +747,9 @@ TIMEOUT specifies the handshake timeout in seconds (default
           (let* ((session (format "nnus-el-%d-%d"
                                   (emacs-pid)
                                   nnus-ipc--session-counter))
-                 (ver (or (bound-and-true-p nnus-version)
-                          "0.3.0"))
                  (params (list :proto nnus-ipc-protocol-version
-                               :client (format "nnus.el/%s" ver)
+                               :client (format "nnus.el/%s"
+                                               nnus-version)
                                :emacs emacs-version
                                :session session))
                  (reply (nnus-ipc-request

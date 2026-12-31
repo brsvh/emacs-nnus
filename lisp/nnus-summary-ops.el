@@ -37,11 +37,28 @@
 (require 'nnus-ipc)
 (require 'nnus-mime)
 (require 'nnus-summary-core)
+(require 'nnus-summary-viewport)
 (require 'nnus-util)
 (require 'nnus-window)
 (require 'seq)
 (require 'subr-x)
 (require 'time-date)
+
+(defcustom nnus-summary-default-saver #'nnus-summary-save-article-mail
+  "Default article saver function called by `o' and `O o'.
+Defaults to `nnus-summary-save-article-mail' (Unix mbox format)."
+  :type '(choice (function-item :tag "Unix mbox file"
+                                nnus-summary-save-article-mail)
+                 (function-item :tag "Append raw RFC 5322 file"
+                                nnus-summary-save-article-file)
+                 (function-item :tag "Overwrite raw RFC 5322 file"
+                                nnus-summary-write-article-file)
+                 (function-item :tag "Append body file"
+                                nnus-summary-save-article-body-file)
+                 (function-item :tag "Overwrite body file"
+                                nnus-summary-write-article-body-file)
+                 function)
+  :group 'nnus-summary)
 
 
 ;;;; Article saving, piping, and MIME commands (`O *`, `X m`, `K b/m`)

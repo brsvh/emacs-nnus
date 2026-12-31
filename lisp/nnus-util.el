@@ -300,6 +300,15 @@ When ALLOW-T is non-nil, symbol t is also accepted."
 
 ;;;; Shared Commands
 
+(defconst nnus-version "0.4.0"
+  "Version string of the nnus Emacs frontend.")
+
+;;;###autoload
+(defun nnus-version ()
+  "Display the nnus version string in the echo area."
+  (interactive)
+  (message "nnus %s" nnus-version))
+
 ;;;###autoload
 (defun nnus-info-find-node ()
   "Open the nnus Texinfo manual in Info."
@@ -312,7 +321,7 @@ When ALLOW-T is non-nil, symbol t is also accepted."
   (interactive)
   (message
    "Report nnus %s issues at https://github.com/brsvh/emacs-nnus"
-   (or (bound-and-true-p nnus-version) "0.4.0")))
+   nnus-version))
 
 (provide 'nnus-util)
 ;;; nnus-util.el ends here

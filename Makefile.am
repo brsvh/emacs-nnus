@@ -14,19 +14,30 @@ dist_lisp_LISP = \
 	lisp/nnus-agent.el \
 	lisp/nnus-article-format.el \
 	lisp/nnus-article-html.el \
+	lisp/nnus-article-view.el \
+	lisp/nnus-article-wash.el \
+	lisp/nnus-article-widgets.el \
 	lisp/nnus-article.el \
+	lisp/nnus-browse.el \
+	lisp/nnus-category.el \
 	lisp/nnus-faces.el \
+	lisp/nnus-group-core.el \
 	lisp/nnus-group-format.el \
+	lisp/nnus-group-ops.el \
 	lisp/nnus-group.el \
 	lisp/nnus-ipc.el \
 	lisp/nnus-mime.el \
+	lisp/nnus-render-glyphs.el \
 	lisp/nnus-render.el \
 	lisp/nnus-search.el \
 	lisp/nnus-server.el \
+	lisp/nnus-summary-article.el \
 	lisp/nnus-summary-core.el \
 	lisp/nnus-summary-format.el \
 	lisp/nnus-summary-marks.el \
 	lisp/nnus-summary-ops.el \
+	lisp/nnus-summary-refer.el \
+	lisp/nnus-summary-viewport.el \
 	lisp/nnus-summary.el \
 	lisp/nnus-topic.el \
 	lisp/nnus-util.el \

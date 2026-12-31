@@ -859,6 +859,11 @@ With prefix argument ARG, refresh server active lists first."
   "T S e" #'nnus-topic-sort-groups-by-server
   "T S r" #'nnus-topic-sort-groups-by-rank)
 
+(defun nnus-topic--subtree-gids-at-point ()
+  "Return group IDs under the topic heading at point, or nil."
+  (when-let* ((tid (nnus-topic-tid-at-point)))
+    (nnus-topic-subtree-gids tid)))
+
 ;;;###autoload
 (define-minor-mode nnus-topic-mode
   "Minor mode for organizing `*nnus-group*' into foldable topics."
@@ -869,14 +874,20 @@ With prefix argument ARG, refresh server active lists first."
     (user-error "`nnus-topic-mode' can only be used in `*nnus-group*'"))
   (if nnus-topic-mode
       (progn
-        (setq nnus-group-rows-formatter #'nnus-topic--format-tree)
+        (setq nnus-group-rows-formatter #'nnus-topic--format-tree
+              nnus-group-topic-show-empty-handler
+              #'nnus-topic-show-empty-p
+              nnus-group-topic-subtree-handler
+              #'nnus-topic--subtree-gids-at-point)
         (add-hook 'nnus-group-after-reload-hook
                   #'nnus-topic--reload nil t)
         (if (nnus-ipc-connected-p)
             (nnus-topic--reload)
           (nnus-topic--rebuild-indexes)
           (nnus-topic--refresh)))
-    (setq nnus-group-rows-formatter nil)
+    (setq nnus-group-rows-formatter nil
+          nnus-group-topic-show-empty-handler nil
+          nnus-group-topic-subtree-handler nil)
     (remove-hook 'nnus-group-after-reload-hook
                  #'nnus-topic--reload t)
     (nnus-topic--refresh))

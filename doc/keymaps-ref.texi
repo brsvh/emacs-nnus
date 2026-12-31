@@ -32,14 +32,13 @@ cross-module calls use only public functions, shared constants in
 @table @file
 @item nnus.el
 @cindex nnus.el
-Top-level entry point (@code{nnus}), @code{nnus-version},
-@code{nnus-check-env}, @code{nnus-ping}, and global
-@code{nnus-user-agent} registration.
+Top-level entry point (@code{nnus}), @code{nnus-check-env},
+@code{nnus-ping}, and global @code{nnus-user-agent} registration.
 
 @item nnus-util.el
 @cindex nnus-util.el
 Root @code{defgroup} customization hierarchy, @code{:set} option
-validators, wire mark and thread flag bitmasks,
+validators, wire mark and thread flag bitmasks, @code{nnus-version},
 @code{nnus-expert-user}, @code{nnus-plugged}, @code{nnus-bug}, and
 @code{nnus-info-find-node}.
 
@@ -48,15 +47,19 @@ validators, wire mark and thread flag bitmasks,
 Theme-neutral semantic faces inheriting strictly from core Emacs
 @file{faces.el} base faces.
 
+@item nnus-render-glyphs.el
+@cindex nnus-render-glyphs.el
+Tri-mode (@code{unicode}, @code{ascii}, optional @code{nerd-icons})
+glyph caches, @code{2ch} slot cells, @code{article.mime_class} badge
+caches, and shared @acronym{UI} display customization options.
+
 @item nnus-render.el
 @cindex nnus-render.el
 Shared modern @acronym{UI} rendering primitives: sticky header-line
-formatters (four-zone, priority-filtered two-zone, and narrow-sidebar
-mode), pre-cached tri-mode glyph tables with @code{2ch} slot cells,
-@code{article.mime_class} badge caches, calendar-year smart dates,
-prose word wrapping (@code{nnus-render-wrap-text}), group-name
-abbreviation, label and byte formatters, declarative column width
-resolution, and optional theme-derived graphic surface tinting.
+formatters, shared string/segment builders, soft-wrapped banners,
+calendar-year smart dates, prose word wrapping
+(@code{nnus-render-wrap-text}), group-name abbreviation, declarative
+column width resolution, and theme-derived surface tinting.
 
 @item nnus-ipc.el
 @cindex nnus-ipc.el
@@ -80,25 +83,40 @@ and @file{tmpfs} @acronym{HTML} browsing.
 @item nnus-article-format.el
 @cindex nnus-article-format.el
 Pure functional Article layout engine rendering aligned header cards,
-boring-header suppression, suspicious-header warnings, soft-wrapped
-attachment pills, graphic prose measure limits, tiered vertical quote
-bars, full-band diffs and code blocks, soft-wrapped banners, and
-adaptive two-zone Article header-line specifications.
+boring-header suppression, suspicious-header warnings, attachment
+pills, graphic prose measure limits, tiered vertical quote bars,
+diffs, code blocks, banners, and two-zone header-line specs.
 
 @item nnus-article-html.el
 @cindex nnus-article-html.el
 Three-tier @acronym{HTML} rendering router (@code{webkit}, @code{shr},
 @code{text}, and @code{source}), theme-derived dynamic @acronym{CSS}
 generation with a per-article light-paper toggle, remote-image privacy
-banners, and deterministic embedded @code{xwidget-webkit} lifecycle
-cleanup.
+banners, and deterministic embedded @code{xwidget-webkit} cleanup.
+
+@item nnus-article-view.el
+@cindex nnus-article-view.el
+Article customization options, per-buffer state, payload decoding,
+asynchronous @code{article.get} and embedded @acronym{HTML} fetching,
+and resize/theme/kill lifecycle hooks for @samp{*nnus-article*}.
+
+@item nnus-article-widgets.el
+@cindex nnus-article-widgets.el
+Flat top-level TextUI custom block widgets, inline @acronym{URL}/MID/
+fold buttonizers, sticky header-line rendering, and frame assembly for
+@samp{*nnus-article*}.
+
+@item nnus-article-wash.el
+@cindex nnus-article-wash.el
+Declarative daemon-side and zero-@acronym{RPC} client-side article
+washing commands (@kbd{W *}) and inline @acronym{HTML} toolbar action
+dispatch.
 
 @item nnus-article.el
 @cindex nnus-article.el
-Flat top-level TextUI block-widget reader (@samp{*nnus-article*}),
-delegating layout to @file{nnus-article-format.el} and @acronym{HTML}
-routing to @file{nnus-article-html.el}, declarative washing toggles
-(@kbd{W *}), and Summary key delegation.
+Major mode (@code{nnus-article-mode}), keymap, @acronym{MIME} backend
+registration, article paging, Message-ID referral (@kbd{C-c ^}), and
+Summary key delegation for @samp{*nnus-article*}.
 
 @item nnus-summary-format.el
 @cindex nnus-summary-format.el
@@ -110,17 +128,23 @@ header-line specifications.
 
 @item nnus-summary-core.el
 @cindex nnus-summary-core.el
-Core Summary state, customizable layout and padding options, sticky
-two-zone @code{header-line-format}, anchor-centric bidirectional
-viewport packing, three-window prefetch cache, overlay focus tracking,
-and shared view and mark @acronym{RPC} primitives.
+Core Summary options, buffer-local state structure, positional row
+accessors, formatting-context builders, row-anchor placement, and
+low-level daemon view lifecycle helpers.
+
+@item nnus-summary-viewport.el
+@cindex nnus-summary-viewport.el
+Summary TextUI block widgets, sticky header-line rendering, in-place
+single-row repainting, three-window prefetch cache, multi-line
+viewport packing, virtual line motion, and mark/process @acronym{RPC}
+helpers.
 
 @item nnus-summary-marks.el
 @cindex nnus-summary-marks.el
 Summary marking commands (@kbd{d}, @kbd{!}, @kbd{?}, @kbd{E},
 @kbd{M-u}), the 25-command @kbd{M M} precision marking matrix,
-Process/Prefix batching (@kbd{#}, @kbd{M-&}, @kbd{&}), and catch-up
-commands (@kbd{c}, @kbd{Z *}).
+Process/Prefix batching (@kbd{#}, @kbd{M-&}, @kbd{&}), and buffer
+catch-up commands (@kbd{M C}, @kbd{M h}).
 
 @item nnus-summary-ops.el
 @cindex nnus-summary-ops.el
@@ -129,12 +153,24 @@ Summary limiting (@kbd{/ *}), thread folding and rethreading
 @kbd{X m}), persistence (@kbd{*}), Agent controls (@kbd{J *}), and
 writable backend mail operations (@kbd{B *}).
 
+@item nnus-summary-article.el
+@cindex nnus-summary-article.el
+Summary article selection, reading history, article paging
+(@kbd{@key{SPC}}, @kbd{@key{DEL}}, @kbd{@key{RET}}), display and wash
+shortcuts, @acronym{URL} browsing, button traversal, and mouse article
+picking.
+
+@item nnus-summary-refer.el
+@cindex nnus-summary-refer.el
+Viewport paging and info helpers, ancestor/references/thread/MID
+referral (@kbd{^}, @kbd{A *}, @kbd{M-^}), article-number jumps, and
+cross-article regexp search (@kbd{M-s M-s}, @kbd{M-s M-r}).
+
 @item nnus-summary.el
 @cindex nnus-summary.el
 Top-level Summary entry points (@samp{*nnus-summary*} and search
-views), article selection and reading orchestration, ancestor and
-thread referral (@kbd{^}, @kbd{A *}), daemon event dispatch, keymaps,
-and @code{nnus-summary-mode}.
+views), daemon event dispatch, catch-up exit and cross-group stepping,
+keymaps, and @code{nnus-summary-mode}.
 
 @item nnus-group-format.el
 @cindex nnus-group-format.el
@@ -144,29 +180,50 @@ status slots, @acronym{RFC} 6154 role and protocol icons, topic
 rollups, duplicate-name disambiguation, and two-zone header-line
 specifications.
 
+@item nnus-group-core.el
+@cindex nnus-group-core.el
+Core Group options, buffer-local row state, TextUI block widget,
+sticky header-line, focus overlays, row-anchor navigation, IPC query
+helpers, and daemon push event handling for @samp{*nnus-group*}.
+
+@item nnus-group-ops.el
+@cindex nnus-group-ops.el
+Interactive Group listing and composable set operations (@kbd{A *}),
+descriptions, process marks, subscription/level management, sorting,
+catch-up, local expiry, and writable folder lifecycle (@kbd{G *}).
+
 @item nnus-group.el
 @cindex nnus-group.el
-Group listing buffer (@samp{*nnus-group*}), pure-cursor navigation,
-subscription levels 1--9, set-based filters, kill and yank, sorting,
-catch-up, focus overlays, active Summary gutter sync, and public Group
-row contracts.
+Major mode (@code{nnus-group-mode}), keymaps, pure-cursor navigation,
+and Summary group-selection entry points for @samp{*nnus-group*}.
 
 @item nnus-topic.el
 @cindex nnus-topic.el
 Foldable hierarchical topic minor mode (@code{nnus-topic-mode})
-layered on public @file{nnus-group.el} and @file{nnus-group-format.el}
-contracts.
+layered on public @file{nnus-group-core.el}, @file{nnus-group.el}, and
+@file{nnus-group-format.el} contracts.
+
+@item nnus-browse.el
+@cindex nnus-browse.el
+Paginated remote active-group browser (@samp{*nnus-browse*}),
+interactive filtering, batch subscription toggling, group description
+lookup, and foreign server browsing (@kbd{B}).
 
 @item nnus-server.el
 @cindex nnus-server.el
-Server management buffer (@samp{*nnus-server*}), paginated
-active-group browse buffer (@samp{*nnus-browse*}), non-secret
-@file{config.toml} editing, and bogus-group checks.
+Server management buffer (@samp{*nnus-server*}), non-secret
+@file{config.toml} editing, server lifecycle commands, and bogus-group
+checks.
 
 @item nnus-agent.el
 @cindex nnus-agent.el
-Declarative Agent controls (@kbd{J *}, @kbd{@@}), persistent article
-migration, and the @samp{*nnus-category*} policy editor.
+Declarative Agent controls (@kbd{J *}, @kbd{@@}), plugged/unplugged
+state synchronization, and persistent article migration.
+
+@item nnus-category.el
+@cindex nnus-category.el
+Interactive @samp{*nnus-category*} declarative Agent policy editor
+layered one-way on @file{nnus-agent.el}.
 
 @item nnus-search.el
 @cindex nnus-search.el

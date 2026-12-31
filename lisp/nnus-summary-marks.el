@@ -22,28 +22,21 @@
 ;; Article marking commands (`d', `!', `?', `E', `M-u', `M k'), the
 ;; 25-command `M M <mark> <move>' precision marking matrix, Gnus
 ;; Process/Prefix (`#', `M P *', `T #', `M-&', `&') batching,
-;; catch-up commands (`c', `Z *', `M C', `M h'), and ticked/dormant
-;; reinsertion (`Y t', `Y d') for `*nnus-summary*'.
+;; catch-up commands (`M C', `M C-c', `M h', `M H') for
+;; `*nnus-summary*'.
 ;;
-;; Depends strictly on `nnus-summary-core' with forward declarations
-;; for navigation exit helpers in `nnus-summary' (zero cycles).
+;; Depends strictly on `nnus-summary-viewport' and `nnus-summary-core'
+;; with zero reverse references to `nnus-summary'.
 
 ;;; Code:
 
 (require 'cl-lib)
 (require 'nnus-ipc)
 (require 'nnus-summary-core)
+(require 'nnus-summary-viewport)
 (require 'nnus-util)
 (require 'seq)
 (require 'subr-x)
-
-(declare-function nnus-summary-exit "nnus-summary"
-                  (&optional temporary no-update))
-(declare-function nnus-summary-next-group "nnus-summary"
-                  (&optional arg))
-(declare-function nnus-summary-prev-group "nnus-summary"
-                  (&optional arg))
-(declare-function nnus-summary-open "nnus-summary" (&rest args))
 
 
 (defun nnus-summary--move-after-mark (dir goto-unread-p)
@@ -750,7 +743,7 @@ completion echo-area notice, and ON-DONE runs after the daemon reply."
          (nnus-summary-end-view-op vid))))
     t))
 
-(defun nnus-summary--catchup-with-continuation
+(defun nnus-summary-catchup-with-continuation
     (&optional all quietly on-done)
   "Confirm and asynchronously catch up current Summary view.
 With ALL non-nil, include ticked and dormant articles.  With QUIETLY
@@ -778,14 +771,14 @@ read.  When QUIETLY is non-nil or `nnus-summary-confirm-catchup' is
 nil, skip confirmation.  Submits a non-blocking `marks.apply' request
 and returns non-nil when dispatched, or nil if canceled."
   (interactive "P")
-  (nnus-summary--catchup-with-continuation all quietly nil))
+  (nnus-summary-catchup-with-continuation all quietly nil))
 
 (defun nnus-summary-catchup-all (&optional quietly)
   "Asynchronously mark all articles in the Summary view as read.
 When QUIETLY is non-nil, skip confirmation.  Returns non-nil when
 the non-blocking `marks.apply' request is dispatched."
   (interactive "P")
-  (nnus-summary--catchup-with-continuation t quietly nil))
+  (nnus-summary-catchup-with-continuation t quietly nil))
 
 (defun nnus-summary-catchup-from-here (&optional all)
   "Asynchronously mark unread articles from point to end as read.
@@ -816,91 +809,6 @@ completion."
      "to-here"
      (and all t)
      "Marked %d article%s as read up to here")))
-
-(defun nnus-summary-catchup-and-exit (&optional all quietly)
-  "Asynchronously mark unread articles read, then exit Summary.
-With prefix argument ALL, mark ticked and dormant articles too.
-When QUIETLY is non-nil, skip confirmation.  Exits the Summary
-buffer non-blockingly once the `marks.apply' request finishes."
-  (interactive "P")
-  (nnus-summary--catchup-with-continuation
-   all quietly #'nnus-summary-exit))
-
-(defun nnus-summary-catchup-all-and-exit (&optional quietly)
-  "Asynchronously mark all articles read, then exit Summary.
-When QUIETLY is non-nil, skip confirmation.  Exits non-blockingly
-once the `marks.apply' request finishes."
-  (interactive "P")
-  (nnus-summary-catchup-and-exit t quietly))
-
-(defun nnus-summary-catchup-and-goto-next-group (&optional all)
-  "Asynchronously catch up current group and open next unread group.
-With prefix argument ALL, mark ticked and dormant articles too.
-Navigates non-blockingly once the `marks.apply' request finishes."
-  (interactive "P")
-  (nnus-summary--catchup-with-continuation
-   all nil #'nnus-summary-next-group))
-
-(defun nnus-summary-catchup-and-goto-prev-group (&optional all)
-  "Asynchronously catch up current group and open previous unread group.
-With prefix argument ALL, mark ticked and dormant articles too.
-Navigates non-blockingly once the `marks.apply' request finishes."
-  (interactive "P")
-  (nnus-summary--catchup-with-continuation
-   all nil #'nnus-summary-prev-group))
-
-;;;; Insert ticked / dormant articles into current view (`Y t`, `Y d`)
-
-(defun nnus-summary--reopen-with-extra (ticked dormant label)
-  "Reopen current view enabling TICKED and/or DORMANT inclusion.
-LABEL is used in the echo-area feedback message."
-  (unless nnus-summary-gid
-    (user-error "No active summary group"))
-  (let ((prev-total nnus-summary-total)
-        (anchor nnus-summary-anchor-aid)
-        (screen-row (max 0 (- nnus-summary-anchor-index
-                              nnus-summary-start-index)))
-        (gid nnus-summary-gid)
-        (all (nnus-summary-s-all (nnus-summary-st)))
-        (last (nnus-summary-s-last (nnus-summary-st)))
-        (eph (nnus-summary-s-ephemeral (nnus-summary-st)))
-        (mode nnus-summary-layout-mode)
-        (sort nnus-summary-sort)
-        (ret nnus-summary-return-to)
-        (inc-t (or ticked (nnus-summary-s-include-ticked (nnus-summary-st))))
-        (inc-d (or dormant (nnus-summary-s-include-dormant (nnus-summary-st)))))
-    (nnus-summary-open
-     :group gid
-     :all all
-     :last last
-     :ephemeral eph
-     :include-ticked inc-t
-     :include-dormant inc-d
-     :mode mode
-     :sort sort
-     :return-to ret
-     :auto-sync nil
-     :anchor-aid anchor
-     :screen-row screen-row
-     :on-ready
-     (lambda (buf)
-       (with-current-buffer buf
-         (let ((added (max 0 (- nnus-summary-total prev-total))))
-           (if (> added 0)
-               (message "Inserted %d %s article%s"
-                        added label (if (= added 1) "" "s"))
-             (message "No additional %s articles for this group"
-                      label))))))))
-
-(defun nnus-summary-insert-ticked-articles ()
-  "Insert all ticked articles for this group into `*nnus-summary*'."
-  (interactive)
-  (nnus-summary--reopen-with-extra t nil "ticked"))
-
-(defun nnus-summary-insert-dormant-articles ()
-  "Insert all dormant articles for this group into `*nnus-summary*'."
-  (interactive)
-  (nnus-summary--reopen-with-extra nil t "dormant"))
 
 (provide 'nnus-summary-marks)
 ;;; nnus-summary-marks.el ends here

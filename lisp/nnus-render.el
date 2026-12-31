@@ -19,21 +19,19 @@
 
 ;;; Commentary:
 
-;; Shared modern UI rendering primitives for all seven nnus views:
+;; Shared modern UI rendering primitives for all nnus views:
 ;;
-;; - Sticky four-zone `header-line-format' layout for general views
-;;   and a memoized priority-filtered two-zone header-line engine for
-;;   `*nnus-summary*' sized cleanly for 72/80/120+ columns without
-;;   calling `string-pixel-width'.
-;; - Pre-cached tri-mode glyph tables (`unicode' on GUI, `ascii' on
-;;   TTY, and optional soft `nerd-icons' integration with `:family'
-;;   preservation and automatic fallback to `unicode' when absent).
-;; - Pre-cached `2ch' slot cells, O(1) 16-state `article.mime_class'
-;;   badge lookup, `(space :align-to COL)' / `(- right OFFSET)'
-;;   spacers, fast prose soft wrapping (`nnus-render-wrap-text'), smart
-;;   calendar-year dates, author/group/label/byte formatters, and
-;;   theme-derived GUI surface tinting via Emacs built-in
-;;   `color-blend'.
+;; - Re-exports `nnus-render-glyphs' (pre-cached tri-mode glyph tables,
+;;   alignment spacers, `2ch' slot cells, and O(1) MIME badges).
+;; - Shared propertized chunk builders, segment builders, face
+;;   composition, GUI padding lines, soft-wrapped banner emitters, and
+;;   empty-state notice emitters reused across Group, Summary, and
+;;   Article formatters.
+;; - Fast prose soft wrapping (`nnus-render-wrap-text'), width-safe
+;;   truncation, sticky four-zone and memoized two-zone header-lines,
+;;   smart calendar-year dates, author/group/label/byte formatters,
+;;   declarative column width resolution, and theme-derived GUI surface
+;;   tinting via Emacs built-in `color-blend'.
 ;;
 ;; All hot-path helpers strictly avoid `string-pixel-width' and
 ;; dynamic icon generation so 70-row Summary scrolling remains well
@@ -44,72 +42,12 @@
 (require 'cl-lib)
 (require 'color)
 (require 'nnus-faces)
+(require 'nnus-render-glyphs)
 (require 'nnus-util)
 (require 'seq)
 (require 'subr-x)
 
-(declare-function nerd-icons-mdicon "nerd-icons"
-                  (icon-name &rest args))
-(declare-function nerd-icons-codicon "nerd-icons"
-                  (icon-name &rest args))
-(declare-function nerd-icons-octicon "nerd-icons"
-                  (icon-name &rest args))
-
-;;;; Customization Options
-
-(defcustom nnus-ui-glyph-style 'auto
-  "Glyph preset used for status marks, badges, and tree indicators.
-`auto' selects `unicode' on graphic frames and `ascii' on text
-terminals.  `unicode' and `ascii' have zero external dependencies.
-`nerd-icons' enables optional soft integration when the external
-`nerd-icons' package is installed, falling back to `unicode' when
-absent.  All glyph strings are pre-cached once per style."
-  :type '(choice (const :tag "Auto (Unicode on GUI, ASCII on TTY)"
-                        auto)
-                 (const :tag "Unicode (built-in)" unicode)
-                 (const :tag "ASCII (built-in)" ascii)
-                 (const :tag "Nerd Icons (optional soft integration)"
-                        nerd-icons))
-  :set (lambda (sym val)
-         (nnus-util-set-choice
-          sym val '(auto unicode ascii nerd-icons))
-         (when (fboundp 'nnus-render-clear-caches)
-           (nnus-render-clear-caches)))
-  :group 'nnus-ui)
-
-(defcustom nnus-ui-use-header-line t
-  "When non-nil, display a sticky `header-line-format'.
-Removes the duplicated in-buffer title line across all seven nnus
-views.  Set to nil to keep the classic in-buffer first-line header."
-  :type 'boolean
-  :group 'nnus-ui)
-
-(defcustom nnus-ui-surface-tint t
-  "When non-nil, derive subtle GUI surface tints from the theme.
-On graphic frames, blends `default' background with theme accent and
-status foreground colors using built-in `color-blend' to style cards,
-focused rows, and banners without hardcoded RGB values.  Disabled
-automatically on TTY frames."
-  :type 'boolean
-  :set (lambda (sym val)
-         (set-default sym (not (null val)))
-         (when (fboundp 'nnus-render-refresh-surface-tint)
-           (nnus-render-refresh-surface-tint)))
-  :group 'nnus-ui)
-
-;;;; Pre-Cached Spacer, Slot, and Glyph Tables
-
-(defvar nnus-render--spacer-cache (make-hash-table :test 'equal)
-  "Cache mapping column numbers to `(space :align-to COL)' spacers.")
-
-(defvar nnus-render--right-spacer-cache (make-hash-table :test 'equal)
-  "Cache mapping offsets to `(- right OFFSET)' alignment spacers.")
-
-(defvar nnus-render--slot-cell-cache (make-hash-table :test 'equal)
-  "Cache mapping `(STYLE KEY FACE)' to pre-formatted `2ch' cells.")
-
-(defvar nnus-render--nerd-families (make-hash-table :test 'eq)
-  "Map from glyph symbol keys to extracted Nerd Font `:family' names.")
+;;;; Internal Caches and Reusable Scratch State
 
 (defvar nnus-render--header-zones-key nil
   "Last cache key for memoized `nnus-render-header-line-zones'.")
@@ -119,297 +57,6 @@ automatically on TTY frames."
 
 (defvar nnus-render--wrap-scratch nil
   "Reusable hidden scratch buffer for `nnus-render-wrap-text'.")
-
-(defvar nnus-render--glyph-unicode
-  '((active-bar . "┃")
-    (process . "☑")
-    (score-high . "↑")
-    (score-low . "↓")
-    (sync-failed . "✕")
-    (sync-pending . "⟳")
-    (remote-absent . "⊘")
-    (persistent . "▣")
-    (downloadable . "⇣")
-    (undownloaded . "·")
-    (replied-forwarded . "⇄")
-    (replied . "↶")
-    (forwarded . "↷")
-    (saved . "↓")
-    (spam . "⚠")
-    (canceled . "⊘")
-    (sparse . "⋯")
-    (ticked . "★")
-    (dormant . "☾")
-    (expirable . "◷")
-    (killed . "×")
-    (unseen . "✦")
-    (unread . "•")
-    (read . "◦")
-    (draft . "✎")
-    (draft-hold . "↛")
-    (queue-delayed . "◷")
-    (queue-sending . "→")
-    (queue-retry . "⟳")
-    (queue-failed . "✕")
-    (queue-uncertain . "?")
-    (attachment . "⊞")
-    (patch . "±")
-    (signed . "✓")
-    (signed-bad . "✗")
-    (signed-unknown . "?")
-    (encrypted . "◈")
-    (decrypted . "◇")
-    (importance-high . "!")
-    (calendar . "▦")
-    (calendar-cancel . "✕")
-    (revision . "Δ")
-    (thread-folded . "▸")
-    (total . "≈")
-    (undated . "⚠")
-    ;; Non-Summary shared UI glyphs
-    (topic-open . "▾")
-    (topic-closed . "▸")
-    (server-open . "•")
-    (server-closed . "◦")
-    (server-offline . "·")
-    (server-denied . "✕")
-    (server-error . "!")
-    (server-opening . "◐")
-    (proto-nntp . "§")
-    (proto-mail . "✉")
-    (proto-imap . "✉")
-    (proto-maildir . "▤")
-    (proto-feed . "◉")
-    (proto-search . "⌕")
-    (proto-queue . "◷")
-    (proto-drafts . "✎")
-    (proto-archive . "▣")
-    (proto-nndoc . "☰")
-    (proto-local . "▣")
-    (role-inbox . "⇩")
-    (role-sent . "→")
-    (role-drafts . "✎")
-    (role-trash . "×")
-    (role-junk . "⚠")
-    (role-archive . "▣")
-    (role-all . "≈")
-    (imap-idle . "↯")
-    (auth-needed . "◈")
-    (group-error . "✕")
-    (groups-total . "≈")
-    (sep-h . "─")
-    (quote-bar . "│")
-    ;; Article, HTML, privacy, and security glyphs
-    (html-webkit . "◈")
-    (html-text . "≡")
-    (html-source . "<>")
-    (external-link . "↗")
-    (image-blocked . "⊘")
-    (privacy-shield . "⛨")
-    (light-paper . "☀")
-    (dark-theme . "☾")
-    (enclosure . "♪")
-    (feed-link . "↗")
-    (warn-icon . "⚠")
-    (cloud-download . "⇣")
-    (certificate . "✓")
-    (code-tags . "‹›"))
-  "Built-in zero-dependency Unicode glyph alist.")
-
-(defvar nnus-render--glyph-ascii
-  '((active-bar . ">")
-    (process . "#")
-    (score-high . "+")
-    (score-low . "-")
-    (sync-failed . "!")
-    (sync-pending . "~")
-    (remote-absent . "x")
-    (persistent . "*")
-    (downloadable . "%")
-    (undownloaded . "-")
-    (replied-forwarded . "R")
-    (replied . "A")
-    (forwarded . "F")
-    (saved . "S")
-    (spam . "$")
-    (canceled . "G")
-    (sparse . "Q")
-    (ticked . "!")
-    (dormant . "?")
-    (expirable . "E")
-    (killed . "K")
-    (unseen . ".")
-    (unread . "*")
-    (read . "O")
-    (draft . "D")
-    (draft-hold . "=")
-    (queue-delayed . "Q")
-    (queue-sending . ">")
-    (queue-retry . "~")
-    (queue-failed . "!")
-    (queue-uncertain . "?")
-    (attachment . "@")
-    (patch . "+")
-    (signed . "S")
-    (signed-bad . "!")
-    (signed-unknown . "?")
-    (encrypted . "C")
-    (decrypted . "D")
-    (importance-high . "!")
-    (calendar . "c")
-    (calendar-cancel . "x")
-    (revision . "v")
-    (thread-folded . "+")
-    (total . "#")
-    (undated . "!")
-    ;; Non-Summary shared UI glyphs
-    (topic-open . "v")
-    (topic-closed . ">")
-    (server-open . "*")
-    (server-closed . "-")
-    (server-offline . "o")
-    (server-denied . "x")
-    (server-error . "!")
-    (server-opening . "~")
-    (proto-nntp . "N")
-    (proto-mail . "M")
-    (proto-imap . "I")
-    (proto-maildir . "M")
-    (proto-feed . "F")
-    (proto-search . "S")
-    (proto-queue . "Q")
-    (proto-drafts . "D")
-    (proto-archive . "A")
-    (proto-nndoc . "C")
-    (proto-local . "L")
-    (role-inbox . "I")
-    (role-sent . ">")
-    (role-drafts . "D")
-    (role-trash . "X")
-    (role-junk . "$")
-    (role-archive . "A")
-    (role-all . "*")
-    (imap-idle . "~")
-    (auth-needed . "?")
-    (group-error . "!")
-    (groups-total . "#")
-    (sep-h . "-")
-    (quote-bar . "|")
-    ;; Article, HTML, privacy, and security glyphs
-    (html-webkit . "W")
-    (html-text . "T")
-    (html-source . "H")
-    (external-link . "^")
-    (image-blocked . "!")
-    (privacy-shield . "P")
-    (light-paper . "L")
-    (dark-theme . "D")
-    (enclosure . "A")
-    (feed-link . ">")
-    (warn-icon . "!")
-    (cloud-download . "v")
-    (certificate . "S")
-    (code-tags . "<"))
-  "Built-in zero-dependency ASCII glyph alist.")
-
-(defvar nnus-render--nerd-specs
-  '((process md "nf-md-selection_multiple")
-    (score-high md "nf-md-arrow_up_bold")
-    (score-low md "nf-md-arrow_down_bold")
-    (sync-failed md "nf-md-sync_alert")
-    (sync-pending md "nf-md-sync")
-    (remote-absent md "nf-md-cloud_off_outline")
-    (persistent md "nf-md-pin")
-    (downloadable md "nf-md-download")
-    (undownloaded md "nf-md-cloud_outline")
-    (replied-forwarded md "nf-md-reply_all")
-    (replied md "nf-md-reply")
-    (forwarded md "nf-md-forward")
-    (saved md "nf-md-content_save_outline")
-    (spam md "nf-md-shield_alert_outline")
-    (canceled md "nf-md-cancel")
-    (sparse md "nf-md-file_hidden")
-    (ticked md "nf-md-star")
-    (dormant md "nf-md-sleep")
-    (expirable md "nf-md-calendar_clock_outline")
-    (killed md "nf-md-close_circle_outline")
-    (unseen md "nf-md-new_box")
-    (unread md "nf-md-email")
-    (read md "nf-md-email_open_outline")
-    (draft md "nf-md-email_edit_outline")
-    (draft-hold md "nf-md-email_off_outline")
-    (queue-delayed md "nf-md-send_clock_outline")
-    (queue-sending md "nf-md-send")
-    (queue-retry md "nf-md-reload_alert")
-    (queue-failed md "nf-md-alert_circle_outline")
-    (queue-uncertain md "nf-md-help_circle_outline")
-    (attachment md "nf-md-paperclip")
-    (patch md "nf-md-file_compare")
-    (signed md "nf-md-shield_check_outline")
-    (signed-bad md "nf-md-shield_alert_outline")
-    (signed-unknown md "nf-md-shield_half_full")
-    (encrypted md "nf-md-lock_outline")
-    (decrypted md "nf-md-lock_open_outline")
-    (importance-high md "nf-md-exclamation_thick")
-    (calendar md "nf-md-calendar")
-    (calendar-cancel md "nf-md-calendar_remove_outline")
-    (revision md "nf-md-history")
-    (thread-folded md "nf-md-chevron_right")
-    (total md "nf-md-email_multiple_outline")
-    (undated md "nf-md-calendar_alert")
-    ;; Non-Summary shared UI glyphs
-    (topic-open md "nf-md-chevron_down")
-    (topic-closed md "nf-md-chevron_right")
-    (server-open md "nf-md-check_circle_outline")
-    (server-closed md "nf-md-circle_outline")
-    (server-offline md "nf-md-cloud_off_outline")
-    (server-denied md "nf-md-cancel")
-    (server-error md "nf-md-alert_circle_outline")
-    (server-opening md "nf-md-sync")
-    (proto-nntp md "nf-md-newspaper_variant_outline")
-    (proto-mail md "nf-md-email_outline")
-    (proto-imap md "nf-md-email_outline")
-    (proto-maildir md "nf-md-folder_outline")
-    (proto-feed md "nf-md-rss")
-    (proto-search md "nf-md-magnify")
-    (proto-queue md "nf-md-send_clock_outline")
-    (proto-drafts md "nf-md-email_edit_outline")
-    (proto-archive md "nf-md-archive_outline")
-    (proto-nndoc md "nf-md-file_document_outline")
-    (proto-local md "nf-md-archive_outline")
-    (role-inbox md "nf-md-inbox_arrow_down_outline")
-    (role-sent md "nf-md-send_outline")
-    (role-drafts md "nf-md-email_edit_outline")
-    (role-trash md "nf-md-trash_can_outline")
-    (role-junk md "nf-md-shield_alert_outline")
-    (role-archive md "nf-md-archive_outline")
-    (role-all md "nf-md-email_multiple_outline")
-    (imap-idle md "nf-md-lightning_bolt")
-    (auth-needed md "nf-md-key_outline")
-    (group-error md "nf-md-alert_circle_outline")
-    (groups-total md "nf-md-folder_multiple_outline")
-    ;; Article, HTML, privacy, and security glyphs
-    (html-webkit md "nf-md-web")
-    (html-text md "nf-md-text_box_outline")
-    (html-source md "nf-md-file_code_outline")
-    (external-link md "nf-md-open_in_new")
-    (image-blocked md "nf-md-image_off_outline")
-    (privacy-shield md "nf-md-shield_lock_outline")
-    (light-paper md "nf-md-weather_sunny")
-    (dark-theme md "nf-md-weather_night")
-    (enclosure md "nf-md-headphones")
-    (feed-link md "nf-md-link_variant")
-    (warn-icon md "nf-md-alert_outline")
-    (cloud-download md "nf-md-cloud_download_outline")
-    (certificate md "nf-md-certificate_outline")
-    (code-tags md "nf-md-code_tags"))
-  "Optional `nerd-icons' glyph specifications cached once on demand.")
-
-(defvar nnus-render--glyph-tables (make-hash-table :test 'eq)
-  "Pre-cached hash tables keyed by resolved style symbol.")
-
-(defvar nnus-render--mime-badge-cache (make-hash-table :test 'eq)
-  "Pre-cached 16-entry `mime_class' badge vectors per glyph style.")
 
 (defvar nnus-render--date-cache (make-hash-table :test 'equal)
   "Pre-cached formatted date strings keyed by `(STYLE DAY FORMAT)'.")
@@ -422,138 +69,174 @@ automatically on TTY frames."
 
 (defun nnus-render-clear-caches ()
   "Clear pre-cached glyph, slot, badge, date, spacer, and header maps."
-  (clrhash nnus-render--glyph-tables)
-  (clrhash nnus-render--nerd-families)
-  (clrhash nnus-render--slot-cell-cache)
-  (clrhash nnus-render--mime-badge-cache)
+  (nnus-render-glyphs-clear-caches)
   (clrhash nnus-render--date-cache)
   (clrhash nnus-render--year-cache)
-  (clrhash nnus-render--spacer-cache)
-  (clrhash nnus-render--right-spacer-cache)
   (setq nnus-render--header-zones-key nil
         nnus-render--header-zones-val nil))
 
-(defun nnus-render-effective-glyph-style (&optional frame)
-  "Return the resolved glyph style symbol for FRAME.
-Returns one of `unicode', `ascii', or `nerd-icons'."
-  (let ((graphic (display-graphic-p frame)))
-    (pcase nnus-ui-glyph-style
-      ('ascii 'ascii)
-      ('unicode 'unicode)
-      ('nerd-icons
-       (if (and graphic (require 'nerd-icons nil t))
-           'nerd-icons
-         (if graphic 'unicode 'ascii)))
-      (_ (if graphic 'unicode 'ascii)))))
+;;;; Shared Builders, Face Composition, Padding, and Banners
 
-(defun nnus-render--extract-face-family (face-prop)
-  "Extract `:family' string from FACE-PROP returned by `nerd-icons'."
+(defun nnus-render-compose-face (fg bg)
+  "Combine foreground face FG with optional surface face BG."
   (cond
-   ((and (consp face-prop) (keywordp (car face-prop)))
-    (plist-get face-prop :family))
-   ((listp face-prop)
-    (let ((found nil))
-      (dolist (el face-prop found)
-        (when (and (not found) (consp el) (keywordp (car el)))
-          (setq found (plist-get el :family))))))
-   (t nil)))
+   ((null bg) (or fg 'default))
+   ((null fg) bg)
+   ((listp fg) (append fg (list bg)))
+   (t (list fg bg))))
 
-(defun nnus-render--resolve-nerd-glyph (spec)
-  "Evaluate a single `nerd-icons' SPEC safely, preserving `:family'."
-  (let ((key (car spec))
-        (kind (nth 1 spec))
-        (name (nth 2 spec)))
-    (condition-case nil
-        (let ((s (pcase kind
-                   ('md (and (fboundp 'nerd-icons-mdicon)
-                             (nerd-icons-mdicon name)))
-                   ('cod (and (fboundp 'nerd-icons-codicon)
-                              (nerd-icons-codicon name)))
-                   ('oct (and (fboundp 'nerd-icons-octicon)
-                              (nerd-icons-octicon name))))))
-          (when (and (stringp s) (not (string-empty-p s)))
-            (let* ((fprop (get-text-property 0 'face s))
-                   (fam (nnus-render--extract-face-family fprop)))
-              (when (stringp fam)
-                (puthash key fam nnus-render--nerd-families))
-              (copy-sequence s))))
-      (error nil))))
+(defun nnus-render-sanitize-line (str)
+  "Normalize control characters in STR to single spaces and trim."
+  (if (and (stringp str)
+           (string-match-p "[\000-\037\177]" str))
+      (string-trim
+       (replace-regexp-in-string "[\000-\037\177]+" " " str))
+    (if (stringp str) (string-trim str) "")))
 
-(defun nnus-render--build-glyph-table (style)
-  "Construct a fast hash table of glyph strings for resolved STYLE."
-  (let ((tbl (make-hash-table :test 'eq :size 80))
-        (base (if (eq style 'ascii)
-                  nnus-render--glyph-ascii
-                nnus-render--glyph-unicode)))
-    (dolist (pair base)
-      (puthash (car pair) (cdr pair) tbl))
-    (when (and (eq style 'nerd-icons)
-               (require 'nerd-icons nil t))
-      (dolist (spec nnus-render--nerd-specs)
-        (let ((g (nnus-render--resolve-nerd-glyph spec)))
-          (when g
-            (puthash (car spec) g tbl)))))
-    tbl))
+(defun nnus-render-make-builder ()
+  "Return mutable `(CHUNKS . OFFSET)' propertized-string builder."
+  (cons nil 0))
 
-(defun nnus-render-glyph-table (&optional style frame)
-  "Return the pre-cached glyph hash table for STYLE on FRAME."
-  (let ((eff (or style (nnus-render-effective-glyph-style frame))))
-    (or (gethash eff nnus-render--glyph-tables)
-        (puthash eff (nnus-render--build-glyph-table eff)
-                 nnus-render--glyph-tables))))
+(defun nnus-render-emit (b str &optional props)
+  "Append STR with optional text PROPS to chunk builder B."
+  (when (> (length str) 0)
+    (let ((chunk (if props
+                     (apply #'propertize str props)
+                   str)))
+      (push chunk (car b))
+      (setcdr b (+ (cdr b) (length str))))))
 
-(defsubst nnus-render-glyph (key &optional table)
-  "Return pre-cached glyph string for KEY from TABLE."
-  (or (gethash key (or table (nnus-render-glyph-table))) ""))
+(defun nnus-render-emit-spacer (b spacer-str props)
+  "Append aligned SPACER-STR to chunk builder B with PROPS."
+  (let ((disp (get-text-property 0 'display spacer-str)))
+    (nnus-render-emit b " " (append (list 'display disp) props))))
 
-(defun nnus-render-glyph-face (face key &optional style frame)
-  "Compose FACE with any Nerd Font `:family' required by KEY.
-STYLE and FRAME select the effective glyph style.  Returns a face
-list `(FACE (:family FAM))' when STYLE is `nerd-icons' and KEY
-carries a font family, so subsequent text-property painting preserves
-the Nerd Font glyph family alongside semantic foreground colors."
-  (let ((eff (or style (nnus-render-effective-glyph-style frame))))
-    (if (eq eff 'nerd-icons)
-        (progn
-          (nnus-render-glyph-table eff frame)
-          (let ((fam (gethash key nnus-render--nerd-families)))
-            (if (stringp fam)
-                (list face (list :family fam))
-              face)))
-      face)))
+(defun nnus-render-build (b)
+  "Finalize chunk builder B into a single concatenated string."
+  (if (car b) (apply #'concat (nreverse (car b))) ""))
 
-(defun nnus-render-slot-cell (key face &optional style frame)
-  "Return a pre-cached `2ch' cell string for KEY styled with FACE.
-STYLE and FRAME select the resolved glyph preset.  Composes any Nerd
-Font `:family' with FACE and never calls `string-pixel-width'."
-  (let* ((eff (or style (nnus-render-effective-glyph-style frame)))
-         (ckey (list eff key face)))
-    (or (gethash ckey nnus-render--slot-cell-cache)
-        (let* ((tbl (nnus-render-glyph-table eff frame))
-               (g (nnus-render-glyph key tbl))
-               (cface (nnus-render-glyph-face face key eff frame))
-               (txt (if (string-empty-p g)
-                        "  "
-                      (concat (propertize g 'face cface) " "))))
-          (puthash ckey txt nnus-render--slot-cell-cache)))))
+(defun nnus-render-make-seg-builder ()
+  "Return mutable `(PARTS SEGS OFFSET)' segment-span builder."
+  (list nil nil 0))
 
-(defun nnus-render-align-spacer (col)
-  "Return a cached single-space string aligned to display column COL."
-  (let ((c (if (numberp col) (max 0 col) 0)))
-    (or (gethash c nnus-render--spacer-cache)
-        (puthash c
-                 (propertize " " 'display (list 'space :align-to c))
-                 nnus-render--spacer-cache))))
+(defun nnus-render-seg-emit (b str props)
+  "Append STR with deferred text PROPS to segment builder B."
+  (when (> (length str) 0)
+    (let* ((pos (nth 2 b))
+           (end (+ pos (length str))))
+      (push str (nth 0 b))
+      (push (list pos end props) (nth 1 b))
+      (setf (nth 2 b) end))))
 
-(defun nnus-render-align-right-spacer (offset)
-  "Return a cached space aligned OFFSET columns left of right edge."
-  (let ((off (if (numberp offset) (max 0 offset) 0)))
-    (or (gethash off nnus-render--right-spacer-cache)
-        (puthash
-         off
-         (propertize
-          " " 'display (list 'space :align-to (list '- 'right off)))
-         nnus-render--right-spacer-cache))))
+(defun nnus-render-seg-emit-spacer (b spacer-str props)
+  "Append aligned SPACER-STR to segment builder B with PROPS."
+  (let* ((disp (get-text-property 0 'display spacer-str))
+         (full (append (list 'display disp) props)))
+    (nnus-render-seg-emit b " " full)))
+
+(defun nnus-render-seg-build (b)
+  "Materialize segment builder B into a single propertized string."
+  (let ((str (apply #'concat (nreverse (nth 0 b)))))
+    (dolist (seg (nth 1 b))
+      (let ((sb (nth 0 seg))
+            (se (nth 1 seg)))
+        (when (< sb se)
+          (set-text-properties sb se (nth 2 seg) str))))
+    str))
+
+(defun nnus-render-pad-line (height graphic-p)
+  "Return a GUI vertical separator line of HEIGHT, or empty on TTY.
+When GRAPHIC-P is nil or HEIGHT is non-positive, returns empty string
+so terminals preserve a strict integer line grid."
+  (if (and graphic-p (numberp height) (> height 0))
+      (propertize "\n"
+                  'face (list :height height)
+                  'read-only t
+                  'front-sticky t)
+    ""))
+
+(defun nnus-render-emit-pad-line (emit-fn b height)
+  "Emit a standalone GUI vertical separator line via EMIT-FN into B.
+HEIGHT is applied via face `:height' so sub-line spacing renders
+accurately on graphic frames."
+  (when (and (numberp height) (> height 0))
+    (funcall emit-fn
+             b "\n" (list 'face (list :height height)
+                          'read-only t 'front-sticky t))))
+
+(defun nnus-render-emit-banners (emit-fn b banners width)
+  "Emit soft-wrapped BANNERS via EMIT-FN into builder B within WIDTH.
+Each item of BANNERS is `(KIND . TEXT)' where KIND is `error' or
+`warning'.  Returns the number of rendered visual banner lines."
+  (let ((lines-out 0)
+        (inner (max 16 (- width 4))))
+    (dolist (bn banners)
+      (let* ((kind (car bn))
+             (txt (cdr bn))
+             (face (if (eq kind 'error)
+                       'nnus-ui-banner-error
+                     'nnus-ui-banner-warning))
+             (wrapped (split-string
+                       (nnus-render-wrap-text txt inner) "\n")))
+        (dolist (line wrapped)
+          (let ((pad (max 0 (- inner (string-width line)))))
+            (funcall emit-fn
+                     b " " '(face default read-only t front-sticky t))
+            (funcall emit-fn
+                     b (concat " " line (make-string (1+ pad) ?\s))
+                     (list 'face face 'read-only t 'front-sticky t))
+            (funcall emit-fn
+                     b " " '(face default read-only t front-sticky t))
+            (funcall emit-fn
+                     b "\n" '(read-only t front-sticky t))
+            (setq lines-out (1+ lines-out))))))
+    lines-out))
+
+(defun nnus-render-emit-empty-notice
+    (emit-fn spacer-fn b notice width &optional fallback text-face hint-face)
+  "Emit soft-wrapped empty-state NOTICE `(TEXT . HINT)' into B.
+EMIT-FN appends chunks and SPACER-FN appends aligned spacers into B
+within WIDTH columns.  FALLBACK provides default text; TEXT-FACE and
+HINT-FACE override the default muted and info faces."
+  (let* ((inner (max 16 (- width 4)))
+         (text (or (car notice) fallback "(empty)"))
+         (hint (cdr notice))
+         (tface (or text-face 'nnus-ui-muted))
+         (hface (or hint-face 'nnus-ui-info))
+         (wrapped (split-string
+                   (nnus-render-wrap-text text inner) "\n"))
+         (last-idx (1- (length wrapped)))
+         (i 0))
+    (dolist (line wrapped)
+      (let ((can-hint (and (= i last-idx)
+                           (stringp hint)
+                           (not (string-empty-p hint))
+                           (<= (+ (string-width line) 2
+                                  (string-width hint))
+                               inner))))
+        (funcall emit-fn
+                 b "  " '(face default read-only t front-sticky t))
+        (funcall emit-fn
+                 b line (list 'face tface 'read-only t 'front-sticky t))
+        (when can-hint
+          (funcall spacer-fn
+                   b (nnus-render-align-right-spacer
+                      (+ 2 (string-width hint)))
+                   '(face default read-only t front-sticky t))
+          (funcall emit-fn
+                   b hint (list 'face hface 'read-only t 'front-sticky t)))
+        (funcall emit-fn b "\n" '(read-only t front-sticky t))
+        (when (and (= i last-idx) (not can-hint)
+                   (stringp hint) (not (string-empty-p hint)))
+          (funcall emit-fn
+                   b "  " '(face default read-only t front-sticky t))
+          (funcall emit-fn
+                   b (nnus-render-fit-width hint inner)
+                   (list 'face hface 'read-only t 'front-sticky t))
+          (funcall emit-fn b "\n" '(read-only t front-sticky t))))
+      (setq i (1+ i)))))
+
+;;;; Fast Prose Soft Wrapping and Width-Safe Truncation
 
 (defun nnus-render-fit-width (text max-width &optional ascii-p)
   "Truncate TEXT to at most MAX-WIDTH display columns cleanly.
@@ -566,8 +249,6 @@ When ASCII-P is non-nil, uses `~' instead of `…'."
         clean
       (truncate-string-to-width
        clean limit nil nil (if (> limit 1) ell nil)))))
-
-;;;; Fast Prose Soft Wrapping (Shared by Article and Summary Banners)
 
 (defun nnus-render--wrap-buffer ()
   "Return a reusable hidden scratch buffer for `nnus-render-wrap-text'."
@@ -628,7 +309,7 @@ is `quote', preserve each line's own leading `>' citation prefix."
         (forward-line 1))
       (buffer-string))))
 
-;;;; Shared Pure Formatting & Truncation Helpers (Zero Pixel Width)
+;;;; Shared Pure Formatting Helpers (Zero Pixel Width)
 
 (defun nnus-render-abbreviate-group (name max-width &optional ascii-p)
   "Abbreviate dotted group NAME like Gnus `%g' to fit MAX-WIDTH.
@@ -755,56 +436,6 @@ ASCII-P) when the first label alone exceeds MAX-WIDTH."
    (t
     (format "%dM" (/ (+ bytes (* 512 1024)) (* 1024 1024))))))
 
-;;;; Pre-Cached 16-State `article.mime_class' Badges
-
-(defun nnus-render--build-mime-badge-vec (style)
-  "Pre-compute all 16 `(TEXT . SPANS)' badge entries for STYLE.
-Index bits: bit 0 attachment, bit 1 patch, bit 2 signed, bit 3
-encrypted.  Each span is `(START END FACE)' relative to TEXT."
-  (let ((tbl (nnus-render-glyph-table style))
-        (vec (make-vector 16 nil)))
-    (dotimes (idx 16)
-      (let ((parts nil)
-            (spans nil)
-            (off 0))
-        (dolist (spec `((1 attachment nnus-summary-badge-attachment)
-                        (2 patch nnus-summary-badge-patch)
-                        (4 signed nnus-summary-badge-signed)
-                        (8 encrypted nnus-summary-badge-encrypted)))
-          (when (/= (logand idx (nth 0 spec)) 0)
-            (let* ((key (nth 1 spec))
-                   (g (nnus-render-glyph key tbl))
-                   (cface (nnus-render-glyph-face
-                           (nth 2 spec) key style)))
-              (when (and (stringp g) (not (string-empty-p g)))
-                (when (> off 0)
-                  (push " " parts)
-                  (setq off (1+ off)))
-                (push (list off (+ off (length g)) cface) spans)
-                (push g parts)
-                (setq off (+ off (length g)))))))
-        (aset vec idx
-              (cons (if parts (apply #'concat (nreverse parts)) "")
-                    (nreverse spans)))))
-    vec))
-
-(defun nnus-render-mime-badge-entry (mime-class &optional style frame)
-  "Return pre-cached `(TEXT . SPANS)' for 8-bit MIME-CLASS on FRAME.
-STYLE overrides the resolved glyph style when non-nil.  O(1) array
-lookup with zero allocation on the Summary scroll hot path."
-  (let* ((mc (if (integerp mime-class) mime-class 0))
-         (idx (logior
-               (if (/= (logand mc nnus-mime-class-attachment) 0) 1 0)
-               (if (/= (logand mc nnus-mime-class-patch) 0) 2 0)
-               (if (/= (logand mc nnus-mime-class-signed) 0) 4 0)
-               (if (/= (logand mc nnus-mime-class-encrypted) 0) 8 0)))
-         (eff (or style (nnus-render-effective-glyph-style frame)))
-         (vec (or (gethash eff nnus-render--mime-badge-cache)
-                  (puthash eff
-                           (nnus-render--build-mime-badge-vec eff)
-                           nnus-render--mime-badge-cache))))
-    (aref vec idx)))
-
 ;;;; Sticky Four-Zone `header-line-format' (General Views)
 
 (defun nnus-render-header-line
@@ -844,7 +475,7 @@ without calling `string-pixel-width'."
              (rem (- w stats-w used 4)))
         (when (>= rem 6)
           (setq extra-s (nnus-render-fit-width extra-raw rem)))))
-    (let* ((lhs-parts nil))
+    (let ((lhs-parts nil))
       (unless (string-empty-p act-s)
         (push (propertize act-s 'face 'nnus-header-line-action)
               lhs-parts))
@@ -966,6 +597,100 @@ format that text with `nnus-header-line-stats'; otherwise format
        width gstyle tbl
        (plist-get spec :total-icon)))))
 
+(defun nnus-render--format-header-sidebar (spec w gstyle tbl ascii-p)
+  "Format compact narrow-sidebar header-line from SPEC within W cols.
+GSTYLE, TBL, and ASCII-P control glyph selection and truncation."
+  (let* ((unread (or (plist-get spec :unread) 0))
+         (u-g (propertize
+               (nnus-render-glyph 'unread tbl)
+               'face (nnus-render-glyph-face
+                      'nnus-header-line-unread 'unread gstyle)))
+         (u-s (propertize
+               (nnus-render-compact-count unread)
+               'face (if (> unread 0)
+                         'nnus-header-line-unread
+                       'nnus-header-line-action-value)))
+         (rhs (concat u-g " " u-s))
+         (rhs-w (string-width rhs))
+         (lbl-raw (or (plist-get spec :sidebar-label)
+                      (plist-get spec :action-value)
+                      ""))
+         (lbl-face (or (plist-get spec :sidebar-face)
+                       'nnus-header-line-info-label))
+         (lbl (nnus-render-fit-width
+               lbl-raw (max 4 (- w 6 rhs-w)) ascii-p)))
+    (concat "  "
+            (propertize lbl 'face lbl-face)
+            (nnus-render-align-right-spacer (+ 2 rhs-w))
+            rhs)))
+
+(defun nnus-render--format-header-info-val (info-raw budget ascii-p)
+  "Fit header INFO-RAW string into BUDGET columns honoring ASCII-P."
+  (let ((has-space (string-match-p "[ \t]" info-raw)))
+    (cond
+     ((and (not has-space)
+           (string-match-p "/\\|\\.mbox\\|\\.gz\\|https?://" info-raw))
+      (nnus-render-truncate-middle info-raw budget ascii-p))
+     ((and (not has-space)
+           (>= (length (split-string info-raw "\\." nil)) 3))
+      (nnus-render-abbreviate-group info-raw budget ascii-p))
+     (t (nnus-render-fit-width info-raw budget ascii-p)))))
+
+(defun nnus-render--format-header-full (spec w gstyle tbl ascii-p)
+  "Format standard two-zone header-line from SPEC within W columns.
+GSTYLE, TBL, and ASCII-P control glyphs and width-safe truncation."
+  (let* ((inner (max 16 (- w 4)))
+         (act-lbl (or (plist-get spec :action-label) ""))
+         (act-val (or (plist-get spec :action-value) ""))
+         (act-face (or (plist-get spec :action-face)
+                       'nnus-header-line-action-value))
+         (show-act-lbl (and (> w 84) (not (string-empty-p act-lbl))))
+         (act-s (concat
+                 (if show-act-lbl
+                     (propertize (concat act-lbl " ")
+                                 'face 'nnus-header-line-action-label)
+                   "")
+                 (propertize act-val 'face act-face)))
+         (act-w (string-width act-s))
+         (stats-s (nnus-render--format-header-stats-spec
+                   spec w gstyle tbl))
+         (stats-w (string-width stats-s))
+         (extras-max (min (floor (* 0.48 inner))
+                          (max 0 (- inner act-w stats-w 14))))
+         (extra-s (nnus-render--format-header-extras
+                   (plist-get spec :extras) extras-max ascii-p
+                   (plist-get spec :standalone-p)))
+         (extra-w (string-width extra-s))
+         (rhs-s (if (string-empty-p extra-s)
+                    stats-s
+                  (concat extra-s "   " stats-s)))
+         (rhs-w (if (string-empty-p extra-s)
+                    stats-w
+                  (+ extra-w 3 stats-w)))
+         (lhs-gap (if (> act-w 0) 2 0))
+         (info-avail (max 4 (- inner act-w lhs-gap rhs-w 2)))
+         (info-lbl (or (plist-get spec :info-label) ""))
+         (info-raw (or (plist-get spec :info-value) ""))
+         (use-lbl (and (not (string-empty-p info-lbl))
+                       (>= (- info-avail (1+ (string-width info-lbl)))
+                           10)))
+         (val-budget (if use-lbl
+                         (- info-avail (1+ (string-width info-lbl)))
+                       info-avail))
+         (info-val (nnus-render--format-header-info-val
+                    info-raw val-budget ascii-p))
+         (info-s (concat
+                  (if use-lbl
+                      (propertize (concat info-lbl " ")
+                                  'face 'nnus-header-line-info-label)
+                    "")
+                  (propertize info-val
+                              'face 'nnus-header-line-info-value)))
+         (lhs (concat "  " act-s (if (> lhs-gap 0) "  " "") info-s)))
+    (concat lhs
+            (nnus-render-align-right-spacer (+ 2 rhs-w))
+            rhs-s)))
+
 (defun nnus-render-header-line-zones (spec &optional width)
   "Format two-zone sticky header-line from SPEC within WIDTH columns.
 SPEC is a plist with keys `:action-label', `:action-value',
@@ -986,117 +711,11 @@ and never call `string-pixel-width'."
       (let* ((ascii-p (eq gstyle 'ascii))
              (tbl (nnus-render-glyph-table gstyle))
              (sb-thresh (plist-get spec :sidebar-threshold))
-             (res
-              (if (and (integerp sb-thresh) (<= w sb-thresh))
-                  (let* ((unread (or (plist-get spec :unread) 0))
-                         (u-g (propertize
-                               (nnus-render-glyph 'unread tbl)
-                               'face (nnus-render-glyph-face
-                                      'nnus-header-line-unread
-                                      'unread gstyle)))
-                         (u-s (propertize
-                               (nnus-render-compact-count unread)
-                               'face (if (> unread 0)
-                                         'nnus-header-line-unread
-                                       'nnus-header-line-action-value)))
-                         (rhs (concat u-g " " u-s))
-                         (rhs-w (string-width rhs))
-                         (lbl-raw (or (plist-get spec :sidebar-label)
-                                      (plist-get spec :action-value)
-                                      ""))
-                         (lbl-face (or (plist-get spec :sidebar-face)
-                                       'nnus-header-line-info-label))
-                         (lbl-max (max 4 (- w 6 rhs-w)))
-                         (lbl (nnus-render-fit-width
-                               lbl-raw lbl-max ascii-p)))
-                    (concat "  "
-                            (propertize lbl 'face lbl-face)
-                            (nnus-render-align-right-spacer (+ 2 rhs-w))
-                            rhs))
-                (let* ((inner (max 16 (- w 4)))
-                       (act-lbl (or (plist-get spec :action-label) ""))
-                       (act-val (or (plist-get spec :action-value) ""))
-                       (act-face (or (plist-get spec :action-face)
-                                     'nnus-header-line-action-value))
-                       (show-act-lbl (and (> w 84)
-                                          (not (string-empty-p
-                                                act-lbl))))
-                       (act-s
-                        (concat
-                         (if show-act-lbl
-                             (propertize
-                              (concat act-lbl " ")
-                              'face 'nnus-header-line-action-label)
-                           "")
-                         (propertize act-val 'face act-face)))
-                       (act-w (string-width act-s))
-                       (stats-s (nnus-render--format-header-stats-spec
-                                 spec w gstyle tbl))
-                       (stats-w (string-width stats-s))
-                       (extras-max
-                        (min (floor (* 0.48 inner))
-                             (max 0 (- inner act-w stats-w 14))))
-                       (extra-s (nnus-render--format-header-extras
-                                 (plist-get spec :extras)
-                                 extras-max ascii-p
-                                 (plist-get spec :standalone-p)))
-                       (extra-w (string-width extra-s))
-                       (rhs-s (if (string-empty-p extra-s)
-                                  stats-s
-                                (concat extra-s "   " stats-s)))
-                       (rhs-w (if (string-empty-p extra-s)
-                                  stats-w
-                                (+ extra-w 3 stats-w)))
-                       (lhs-gap (if (> act-w 0) 2 0))
-                       (info-avail
-                        (max 4 (- inner act-w lhs-gap rhs-w 2)))
-                       (info-lbl (or (plist-get spec :info-label) ""))
-                       (info-raw (or (plist-get spec :info-value) ""))
-                       (use-info-lbl
-                        (and (not (string-empty-p info-lbl))
-                             (>= (- info-avail
-                                    (1+ (string-width info-lbl)))
-                                 10)))
-                       (val-budget
-                        (if use-info-lbl
-                            (- info-avail
-                               (1+ (string-width info-lbl)))
-                          info-avail))
-                       (has-space (string-match-p "[ \t]" info-raw))
-                       (info-val
-                        (cond
-                         ((and (not has-space)
-                               (string-match-p
-                                "/\\|\\.mbox\\|\\.gz\\|https?://"
-                                info-raw))
-                          (nnus-render-truncate-middle
-                           info-raw val-budget ascii-p))
-                         ((and (not has-space)
-                               (>= (length (split-string
-                                            info-raw "\\." nil))
-                                   3))
-                          (nnus-render-abbreviate-group
-                           info-raw val-budget ascii-p))
-                         (t
-                          (nnus-render-fit-width
-                           info-raw val-budget ascii-p))))
-                       (info-s
-                        (concat
-                         (if use-info-lbl
-                             (propertize
-                              (concat info-lbl " ")
-                              'face 'nnus-header-line-info-label)
-                           "")
-                         (propertize
-                          info-val 'face 'nnus-header-line-info-value)))
-                       (lhs (concat "  "
-                                    act-s
-                                    (if (> lhs-gap 0) "  " "")
-                                    info-s))
-                       (rhs-off (+ 2 rhs-w)))
-                  (concat lhs
-                          (nnus-render-align-right-spacer rhs-off)
-                          rhs-s)))))
+             (res (if (and (integerp sb-thresh) (<= w sb-thresh))
+                      (nnus-render--format-header-sidebar
+                       spec w gstyle tbl ascii-p)
+                    (nnus-render--format-header-full
+                     spec w gstyle tbl ascii-p))))
         (setq nnus-render--header-zones-key mkey
               nnus-render--header-zones-val res)
         res))))
@@ -1143,7 +762,6 @@ current wall time."
            (format "%dmo ago" (/ delta (* 30 86400))))
           (t (format "%dy ago" (/ delta (* 365 86400))))))
         (_
-         ;; `smart': today -> HH:MM, same year -> Mon DD, else ISO
          (let* ((today (/ now 86400))
                 (day (/ ts 86400)))
            (cond
@@ -1298,7 +916,6 @@ Returns a list of plists `(:id ID :col COL :width W :align ALIGN)'."
                     :min min-w :max max-w :align align)
               parsed)))
     (setq parsed (nreverse parsed))
-    ;; Shrink fixed columns proportionally only if window is very tight.
     (let ((min-grow (* grow-count 12)))
       (when (> (+ fixed-sum min-grow) usable)
         (let ((excess (- (+ fixed-sum min-grow) usable)))
@@ -1311,7 +928,6 @@ Returns a list of plists `(:id ID :col COL :width W :align ALIGN)'."
                   (plist-put item :width (- cur cut))
                   (setq fixed-sum (- fixed-sum cut)
                         excess (- excess cut)))))))))
-    ;; Distribute remaining width across grow columns.
     (let ((rem (max 0 (- usable fixed-sum)))
           (col 0)
           (out nil))
@@ -1380,7 +996,6 @@ Uses Emacs built-in `color-blend' on graphic frames when
     (unless tinted
       (dolist (sp specs)
         (set-face-attribute (nth 0 sp) nil :background 'unspecified))
-      ;; Keep GUI focus highlights background-only when tinting is off.
       (when (display-graphic-p)
         (let ((hl-bg (face-background 'highlight nil t)))
           (when (and (stringp hl-bg)

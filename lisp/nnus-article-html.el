@@ -302,6 +302,69 @@ newsletters."
 
 ;;;; Inline HTML Switcher Toolbar and Privacy Banner
 
+(defun nnus-article-html--switcher-items (graphic-p narrow-p webkit-ok shr-ok)
+  "Return inline HTML switcher item list for display capabilities.
+GRAPHIC-P, NARROW-P, WEBKIT-OK, and SHR-OK select labels and targets."
+  (cond
+   ((not graphic-p)
+    (list (list 'text "Text") (list 'source "Source") (list 'ext "Ext")))
+   (narrow-p
+    (delq nil
+          (list (when webkit-ok '(webkit "Web"))
+                (when shr-ok '(shr "shr"))
+                '(text "Txt") '(source "Src") '(ext "Ext"))))
+   (t
+    (delq nil
+          (list (when webkit-ok '(webkit "WebKit"))
+                (when shr-ok '(shr "shr"))
+                '(text "Text") '(source "Source") '(ext "Ext"))))))
+
+(defun nnus-article-html--switcher-rhs (graphic-p dark-p active paper-p)
+  "Return right-side HTML switcher chip `(ACTION LABEL FACE)' or nil.
+GRAPHIC-P, DARK-P, ACTIVE renderer, and PAPER-P choose the toggle."
+  (cond
+   ((not graphic-p)
+    (list nil "[TTY: text fallback]" 'nnus-ui-muted))
+   ((and dark-p (eq active 'webkit))
+    (if paper-p
+        (list 'paper "[Theme dark]" 'nnus-ui-info)
+      (list 'paper "[Light paper]" 'nnus-ui-info)))
+   (t nil)))
+
+(defun nnus-article-html--emit-switcher-rhs
+    (b rhs-spec inner graphic-p bg base-props buttons)
+  "Emit right-side chip RHS-SPEC or trailing pad into builder B.
+INNER, GRAPHIC-P, BG, BASE-PROPS, and BUTTONS accumulate button spans.
+Returns updated BUTTONS."
+  (let* ((rhs-txt (and rhs-spec (nth 1 rhs-spec)))
+         (rhs-w (if rhs-txt (string-width rhs-txt) 0))
+         (cur-w (max 0 (- (cdr b) 2))))
+    (if (and rhs-txt (<= (+ cur-w 2 rhs-w) inner))
+        (progn
+          (if graphic-p
+              (nnus-render-emit-spacer
+               b (nnus-render-align-right-spacer (+ 2 rhs-w))
+               (append (list 'face bg) base-props))
+            (nnus-render-emit
+             b (make-string (max 1 (- inner cur-w rhs-w)) ?\s)
+             (append (list 'face bg) base-props)))
+          (let ((p0 (cdr b)))
+            (nnus-render-emit
+             b rhs-txt
+             (append (list 'face (list (nth 2 rhs-spec) bg)) base-props))
+            (when (car rhs-spec)
+              (push (list p0 (cdr b) 'nnus-html-action (car rhs-spec))
+                    buttons)))
+          (nnus-render-emit b " " (append (list 'face bg) base-props)))
+      (if graphic-p
+          (nnus-render-emit-spacer
+           b (nnus-render-align-right-spacer 1)
+           (append (list 'face bg) base-props))
+        (nnus-render-emit
+         b (make-string (max 1 (1+ (- inner cur-w))) ?\s)
+         (append (list 'face bg) base-props)))))
+  buttons)
+
 (defun nnus-article-html-switcher-bar (ctx)
   "Render 1-line inline HTML renderer switcher toolbar from CTX.
 CTX carries `:active' (`webkit', `shr', `text', `source'), `:width',
@@ -314,118 +377,58 @@ CTX carries `:active' (`webkit', `shr', `text', `source'), `:width',
          (ascii-p (eq gstyle 'ascii))
          (graphic-p (plist-get ctx :graphic-p))
          (active (or (plist-get ctx :active) 'text))
-         (webkit-ok (plist-get ctx :webkit-ok))
-         (shr-ok (plist-get ctx :shr-ok))
-         (dark-p (plist-get ctx :dark-p))
-         (paper-p (plist-get ctx :paper-p))
-         (pid (plist-get ctx :part-id))
          (narrow-p (< inner 54))
          (bg 'nnus-article-html-bar)
-         (tbl (nnus-render-glyph-table gstyle))
          (gkey (pcase active
                  ('webkit 'html-webkit)
                  ('source 'html-source)
                  (_ 'html-text)))
-         (glyph (nnus-render-glyph gkey tbl))
+         (glyph (nnus-render-glyph gkey (nnus-render-glyph-table gstyle)))
          (sep (if narrow-p "|" " | "))
-         (items (cond
-                 ((not graphic-p)
-                  (list (list 'text "Text")
-                        (list 'source "Source")
-                        (list 'ext "Ext")))
-                 (narrow-p
-                  (delq nil
-                        (list (when webkit-ok '(webkit "Web"))
-                              (when shr-ok '(shr "shr"))
-                              '(text "Txt")
-                              '(source "Src")
-                              '(ext "Ext"))))
-                 (t
-                  (delq nil
-                        (list (when webkit-ok '(webkit "WebKit"))
-                              (when shr-ok '(shr "shr"))
-                              '(text "Text")
-                              '(source "Source")
-                              '(ext "Ext"))))))
-         (rhs-spec (cond
-                    ((not graphic-p)
-                     (list nil "[TTY: text fallback]" 'nnus-ui-muted))
-                    ((and dark-p (eq active 'webkit))
-                     (if paper-p
-                         (list 'paper "[Theme dark]" 'nnus-ui-info)
-                       (list 'paper "[Light paper]" 'nnus-ui-info)))
-                    (t nil)))
-         (base-props (list 'nnus-part-id pid
+         (items (nnus-article-html--switcher-items
+                 graphic-p narrow-p
+                 (plist-get ctx :webkit-ok) (plist-get ctx :shr-ok)))
+         (rhs-spec (nnus-article-html--switcher-rhs
+                    graphic-p (plist-get ctx :dark-p)
+                    active (plist-get ctx :paper-p)))
+         (base-props (list 'nnus-part-id (plist-get ctx :part-id)
                            'read-only t 'front-sticky t))
-         (chunks nil)
-         (off 0)
-         (buttons nil))
-    (cl-flet ((emit (s face)
-                (when (> (length s) 0)
-                  (push (apply #'propertize s
-                               (append (list 'face face) base-props))
-                        chunks)
-                  (setq off (+ off (length s))))))
-      (emit " " 'default)
-      (emit " " bg)
-      (unless (string-empty-p glyph)
-        (emit glyph (list (nnus-render-glyph-face
-                           'nnus-ui-accent gkey gstyle)
-                          bg))
-        (emit " " bg))
-      (emit (if narrow-p "[" (if ascii-p "[HTML: " "[HTML · "))
-            (list 'nnus-ui-muted bg))
-      (let ((first t))
-        (dolist (it items)
-          (unless first
-            (emit sep (list 'nnus-ui-muted bg)))
-          (let* ((sym (car it))
-                 (lbl (concat (cadr it)
-                              (if (eq sym active) "*" "")))
-                 (face (if (eq sym active)
-                           (list 'bold 'nnus-ui-accent bg)
-                         (list 'nnus-ui-info bg)))
-                 (p0 off))
-            (emit lbl face)
-            (push (list p0 off 'nnus-html-action sym) buttons))
-          (setq first nil)))
-      (emit "]" (list 'nnus-ui-muted bg))
-      (let* ((rhs-txt (and rhs-spec (nth 1 rhs-spec)))
-             (rhs-w (if rhs-txt (string-width rhs-txt) 0))
-             (cur-w (max 0 (- off 2))))
-        (if (and rhs-txt (<= (+ cur-w 2 rhs-w) inner))
-            (progn
-              (if graphic-p
-                  (let ((sp (nnus-render-align-right-spacer (+ 2 rhs-w))))
-                    (push (apply #'propertize " "
-                                 (append
-                                  (list 'display
-                                        (get-text-property 0 'display sp)
-                                        'face bg)
-                                  base-props))
-                          chunks)
-                    (setq off (1+ off)))
-                (emit (make-string (max 1 (- inner cur-w rhs-w)) ?\s) bg))
-              (let ((p0 off))
-                (emit rhs-txt (list (nth 2 rhs-spec) bg))
-                (when (car rhs-spec)
-                  (push (list p0 off 'nnus-html-action (car rhs-spec))
-                        buttons)))
-              (emit " " bg))
-          (if graphic-p
-              (let ((sp (nnus-render-align-right-spacer 1)))
-                (push (apply #'propertize " "
-                             (append
-                              (list 'display
-                                    (get-text-property 0 'display sp)
-                                    'face bg)
-                              base-props))
-                      chunks)
-                (setq off (1+ off)))
-            (emit (make-string (max 1 (1+ (- inner cur-w))) ?\s) bg))))
-      (emit " " 'default)
-      (emit "\n" 'default))
-    (list :text (apply #'concat (nreverse chunks))
+         (b (nnus-render-make-builder))
+         (buttons nil)
+         (first t))
+    (nnus-render-emit b " " (append '(face default) base-props))
+    (nnus-render-emit b " " (append (list 'face bg) base-props))
+    (unless (string-empty-p glyph)
+      (nnus-render-emit
+       b glyph
+       (append (list 'face (list (nnus-render-glyph-face
+                                  'nnus-ui-accent gkey gstyle)
+                                 bg))
+               base-props))
+      (nnus-render-emit b " " (append (list 'face bg) base-props)))
+    (nnus-render-emit
+     b (if narrow-p "[" (if ascii-p "[HTML: " "[HTML · "))
+     (append (list 'face (list 'nnus-ui-muted bg)) base-props))
+    (dolist (it items)
+      (unless first
+        (nnus-render-emit
+         b sep (append (list 'face (list 'nnus-ui-muted bg)) base-props)))
+      (let* ((sym (car it))
+             (lbl (concat (cadr it) (if (eq sym active) "*" "")))
+             (face (if (eq sym active)
+                       (list 'bold 'nnus-ui-accent bg)
+                     (list 'nnus-ui-info bg)))
+             (p0 (cdr b)))
+        (nnus-render-emit b lbl (append (list 'face face) base-props))
+        (push (list p0 (cdr b) 'nnus-html-action sym) buttons))
+      (setq first nil))
+    (nnus-render-emit
+     b "]" (append (list 'face (list 'nnus-ui-muted bg)) base-props))
+    (setq buttons (nnus-article-html--emit-switcher-rhs
+                   b rhs-spec inner graphic-p bg base-props buttons))
+    (nnus-render-emit b " " (append '(face default) base-props))
+    (nnus-render-emit b "\n" (append '(face default) base-props))
+    (list :text (nnus-render-build b)
           :buttons (nreverse buttons))))
 
 (defun nnus-article-html-privacy-banner

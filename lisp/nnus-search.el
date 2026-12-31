@@ -30,7 +30,7 @@
 ;;; Code:
 
 (require 'cl-lib)
-(require 'nnus-group)
+(require 'nnus-group-core)
 (require 'nnus-ipc)
 (require 'nnus-server)
 (require 'nnus-summary)
@@ -39,10 +39,6 @@
 (require 'seq)
 (require 'subr-x)
 
-(declare-function nnus-topic-tid-at-point "nnus-topic" ())
-(declare-function nnus-topic-subtree-gids "nnus-topic"
-                  (tid &optional displayed-only))
-
 ;;;; Group search commands (`G G', `G g')
 
 (defun nnus-search--group-scope-at-point (&optional arg)
@@ -50,18 +46,15 @@
 Prefix ARG searches all groups.  Otherwise uses `#' process-marked
 groups, the topic subtree when point is on a topic heading, the group
 at point, or all groups if none applies."
-  (let ((marked (nnus-group-marked-gids)))
+  (let ((marked (nnus-group-marked-gids))
+        (topic-gids
+         (when (functionp nnus-group-topic-subtree-handler)
+           (funcall nnus-group-topic-subtree-handler))))
     (cond
      (arg (cons "all" nil))
      (marked (cons (list :groups (vconcat marked)) marked))
-     ((and (bound-and-true-p nnus-topic-mode)
-           (fboundp 'nnus-topic-tid-at-point)
-           (nnus-topic-tid-at-point))
-      (let ((sub (nnus-topic-subtree-gids
-                  (nnus-topic-tid-at-point))))
-        (if sub
-            (cons (list :groups (vconcat sub)) nil)
-          (cons "all" nil))))
+     (topic-gids
+      (cons (list :groups (vconcat topic-gids)) nil))
      ((nnus-group-gid-at-point)
       (cons (list :groups (vector (nnus-group-gid-at-point))) nil))
      (t (cons "all" nil)))))
